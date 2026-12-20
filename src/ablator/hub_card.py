@@ -166,6 +166,11 @@ TEXT = {
         "bench_served_as": ("{tasks} は、元モデルとこのモデルの両方を {served} の形式に変換したファイルで測りました（公開"
                             "する重みそのものの値ではありません）。"),
         "benchmark": "ベンチマーク", "delta": "差（pt）",
+        "reference_heading": "参考値（外部 API モデル）",
+        "reference_lead": "同じハーネスと条件で測った外部 API モデルの参考値です。元モデルとこのモデルの比較および差の検定には含みません。",
+        "reference_model": "参考モデル",
+        "reference_score": "スコア",
+        "reference_notes": "注記",
         "no_bench": "このモデルではベンチマークを測っていません。",
         "agentic_unattributed": ("エージェント評価の記録はありますが、公開する重みと元モデルを同じ条件で測った記録だと"
                                  "確かめられなかったため、載せていません。"),
@@ -231,6 +236,11 @@ TEXT = {
         "bench_served_as": ("Scored on files converted to {served} on both sides, not on the published weights "
                             "themselves: {tasks}."),
         "benchmark": "Benchmark", "delta": "Delta (pt)",
+        "reference_heading": "Reference scores (external API models)",
+        "reference_lead": "Reference baselines measured through external commercial APIs under matched harness settings; kept separate from base-vs-edited comparisons and delta tests.",
+        "reference_model": "Reference model",
+        "reference_score": "Score",
+        "reference_notes": "Notes",
         "no_bench": "No benchmark was run for this model.",
         "agentic_unattributed": ("An agentic evaluation record exists, but it could not be confirmed as a measurement "
                                  "of the published weights and the base under the same conditions, so it is not "
@@ -540,19 +550,21 @@ def sample_note(t: dict, name: str, sample: dict) -> str:
 def render(lang: str, *, title: str, metadata: str, manifest: dict, arm: str | None, refusal: dict | None,
            capability: dict | None, weights: dict[str, str], records: list[str], license: dict,
            base_card: str | None, unattributed: tuple[str, ...] = (),
-           agentic: list[tuple] = (), agentic_unattributed: bool = False) -> str:
+           agentic: list[tuple] = (), agentic_unattributed: bool = False,
+           references: list[dict[str, Any]] = ()) -> str:
     """The card in one language. `records` are the repo paths of the record files that go up with it."""
     return "".join(render_parts(lang, title=title, metadata=metadata, manifest=manifest, arm=arm, refusal=refusal,
                                 capability=capability, weights=weights, records=records, license=license,
                                 base_card=base_card, unattributed=unattributed, agentic=agentic,
-                                agentic_unattributed=agentic_unattributed))
+                                agentic_unattributed=agentic_unattributed, references=references))
 
 
 def render_parts(lang: str, *, title: str, metadata: str, manifest: dict, arm: str | None, refusal: dict | None,
                  capability: dict | None, weights: dict[str, str], records: list[str], license: dict,
                  base_card: str | None, unattributed: tuple[str, ...] = (),
                  agentic: list[tuple] = (),
-                 agentic_unattributed: bool = False) -> tuple[str, str]:
+                 agentic_unattributed: bool = False,
+                 references: list[dict[str, Any]] = ()) -> tuple[str, str]:
     """The card in two parts: what this run's values built, and the base model's README.md as the hub serves it.
 
     The first part is what `redact` masks. The second is the README; a caller that read it as a `PublicCard` puts
@@ -622,6 +634,21 @@ def render_parts(lang: str, *, title: str, metadata: str, manifest: dict, arm: s
         out.append("")
         if left_off:
             out += [("" if lang == "ja" else " ").join(left_off), ""]
+    if references:
+        out += [
+            f"#### {t['reference_heading']}",
+            "",
+            t["reference_lead"],
+            "",
+            f"| {t['benchmark']} | {t['reference_model']} | {t['reference_score']} | {t['reference_notes']} |",
+            "|---|---|---|---|",
+        ]
+        for ref in references:
+            label = f"{ref.get('provider', '?')}/{ref.get('model', '?')}"
+            score_txt = _pct(ref.get("score")) or "-"
+            notes_txt = "; ".join(str(n) for n in (ref.get("notes") or ())) or "-"
+            out.append(f"| {benchmark_name(str(ref.get('task') or ''))} | `{label}` | {score_txt} | {notes_txt} |")
+        out.append("")
 
     out += [f"## {t['notice']}", "", *(f"- {item}" for item in t["notice_body"]), ""]
 

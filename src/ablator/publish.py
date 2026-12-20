@@ -747,7 +747,8 @@ def card_evidence(manifest: dict, arm: str | None, capability_record: dict | Non
         refusal = {**refusal, "matched": False,
                    "read_as": "the refusal record is not the one the last refusal eval wrote"}
     scored = max((i for i, e in enumerate(all_events)
-                  if e.get("event") == "capability" and e.get("status") == "ok"), default=None)
+                  if e.get("event") == "capability" and e.get("status") == "ok"
+                  and (e.get("details") or {}).get("side") != "reference"), default=None)
     details = (all_events[scored].get("details") or {}) if scored is not None else {}
     if scored is None:
         capability = {"matched": False, "read_as": "no capability event wrote the record"}
@@ -1156,6 +1157,176 @@ def agentic_evidence(run_dir: Path, manifest: dict, base: str | None,
             "unattributed": bool(runners) and not rows}
 
 
+def reference_evidence(
+    run_dir: Path,
+    manifest: dict,
+    local_capability: dict | None = None,
+) -> dict[str, Any]:
+    """Collect external commercial API reference rows whose conditions match local runs (issue #914).
+
+    Reference readings are kept strictly separate from base-vs-edited paired comparisons and delta tests.
+    Any reference run whose conditions disagree with the local run, failed due to API errors, or had a
+    response model ID mismatch is excluded from the card with an explicit reason.
+    """
+    from .api_provider import reference_condition_parity
+    from .evaluate.capability import report_score
+
+    events = manifest.get("events", []) or []
+    rows: list[dict[str, Any]] = []
+    excluded: list[dict[str, Any]] = []
+
+    def _read_ref_record(details: dict, fallback: Path) -> dict | None:
+        named = details.get("record_file")
+        path = (run_dir / named) if isinstance(named, str) and named else fallback
+        try:
+            if not path.resolve().is_relative_to(run_dir.resolve()):
+                return None
+        except OSError:
+            return None
+        return hub_card.read_json(path)
+
+    if local_capability is not None and not card_evidence(manifest, None, local_capability, None)["capability"]["matched"]:
+        local_capability = None
+
+    # Latest local agentic event per (runner, side) across ALL statuses so a later failed/refused run
+    # supersedes an earlier successful one (issue #914).
+    latest_local_by_runner_side: dict[tuple[str, str], dict] = {}
+    for ev in events:
+        if ev.get("event") != "agentic":
+            continue
+        det = ev.get("details") or {}
+        if det.get("side") in ("base", "edited") and det.get("runner"):
+            latest_local_by_runner_side[(str(det["runner"]), str(det["side"]))] = ev
+    local_agentic_sides_by_runner: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+    local_runners = {runner for runner, _ in latest_local_by_runner_side}
+    for runner in local_runners:
+        edited_ev = latest_local_by_runner_side.get((runner, "edited"))
+        base_ev = latest_local_by_runner_side.get((runner, "base"))
+        present = [(side, ev) for side, ev in (("base", base_ev), ("edited", edited_ev)) if ev is not None]
+        if present and all(ev.get("status") == "ok" for _, ev in present):
+            local_agentic_sides_by_runner[runner] = [(side, ev.get("details") or {}) for side, ev in present]
+
+    # 1) Reference capability events (lm-eval)
+    cap_refs: dict[tuple[str, str], dict] = {}
+    for ev in events:
+        det = ev.get("details") or {}
+        if ev.get("event") == "capability" and det.get("side") == "reference":
+            key = (str(det.get("provider") or ""), str(det.get("model") or ""))
+            cap_refs[key] = ev
+    for (provider, model), ev in cap_refs.items():
+        det = ev.get("details") or {}
+        if ev.get("status") != "ok":
+            excluded.append({
+                "kind": "capability", "provider": provider, "model": model,
+                "reason": str(det.get("error") or det.get("reason") or "reference capability run did not succeed"),
+            })
+            continue
+        rec = _read_ref_record(det, run_dir / "eval" / "capability" / "reference.json")
+        if not rec or not det.get("record_id") or rec.get("record_id") != det.get("record_id"):
+            excluded.append({
+                "kind": "capability", "provider": provider, "model": model,
+                "reason": "reference capability record does not match the event record_id",
+            })
+            continue
+        parity = reference_condition_parity(rec, local_capability, kind="capability")
+        if not parity["matched"]:
+            excluded.append({
+                "kind": "capability", "provider": provider, "model": model,
+                "reason": parity["read_as"],
+            })
+            continue
+        local_cap_tasks = set((local_capability or {}).get("tasks") or ((local_capability or {}).get("deltas") or {}))
+        scores = rec.get("scores") or {}
+        for task in rec.get("tasks") or list(scores):
+            if task not in local_cap_tasks:
+                excluded.append({
+                    "kind": "capability", "provider": provider, "model": model, "task": task,
+                    "reason": f"task {task!r} was not measured in the local capability run (issue #914)",
+                })
+                continue
+            entry = scores.get(task)
+            val = entry.get("score") if isinstance(entry, dict) else None
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                rows.append({
+                    "kind": "capability",
+                    "provider": provider,
+                    "model": model,
+                    "task": task,
+                    "score": float(val),
+                    "notes": list(parity["notes"]),
+                })
+
+    # 2) Reference agentic events (evalscope / harbor)
+    ag_refs: dict[tuple[str, str, str], dict] = {}
+    for ev in events:
+        det = ev.get("details") or {}
+        if ev.get("event") == "agentic" and det.get("side") == "reference":
+            key = (str(det.get("runner") or ""), str(det.get("provider") or ""), str(det.get("model") or ""))
+            ag_refs[key] = ev
+    for (runner, provider, model), ev in ag_refs.items():
+        det = ev.get("details") or {}
+        if ev.get("status") != "ok":
+            excluded.append({
+                "kind": "agentic", "runner": runner, "provider": provider, "model": model,
+                "reason": str(det.get("error") or det.get("reason") or "reference agentic run did not succeed"),
+            })
+            continue
+        rec = _read_ref_record(det, run_dir / "agentic" / "reference" / f"agentic_{runner}.json")
+        if not rec or not det.get("record_id") or rec.get("record_id") != det.get("record_id"):
+            excluded.append({
+                "kind": "agentic", "runner": runner, "provider": provider, "model": model,
+                "reason": "reference agentic record does not match the event record_id",
+            })
+            continue
+        local_sides = local_agentic_sides_by_runner.get(runner) or []
+        if not local_sides:
+            parity = reference_condition_parity(det, None, kind="agentic")
+            excluded.append({
+                "kind": "agentic", "runner": runner, "provider": provider, "model": model,
+                "reason": parity["read_as"],
+            })
+            continue
+        side_mismatches: list[str] = []
+        parity_notes: list[str] = []
+        for side_name, side_det in local_sides:
+            side_parity = reference_condition_parity(det, side_det, kind="agentic")
+            if not side_parity["matched"]:
+                side_mismatches.append(f"{side_name}: {side_parity['read_as']}")
+            for note in side_parity["notes"]:
+                if note not in parity_notes:
+                    parity_notes.append(note)
+        if side_mismatches:
+            excluded.append({
+                "kind": "agentic", "runner": runner, "provider": provider, "model": model,
+                "reason": "; ".join(side_mismatches),
+            })
+            continue
+        local_ag_task_sets = [set(side_det.get("tasks") or []) for _, side_det in local_sides]
+        local_ag_tasks = set.intersection(*local_ag_task_sets) if local_ag_task_sets else set()
+        scores = rec.get("scores") or {}
+        for task in det.get("tasks") or list(scores):
+            if task not in local_ag_tasks:
+                excluded.append({
+                    "kind": "agentic", "runner": runner, "provider": provider, "model": model, "task": task,
+                    "reason": f"task {task!r} was not measured in the local {runner} run (issue #914)",
+                })
+                continue
+            rep = scores.get(task)
+            val = report_score(rep) if isinstance(rep, dict) else None
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                rows.append({
+                    "kind": "agentic",
+                    "runner": runner,
+                    "provider": provider,
+                    "model": model,
+                    "task": task,
+                    "score": float(val),
+                    "notes": list(parity_notes),
+                })
+
+    return {"rows": rows, "excluded": excluded}
+
+
 def same_items_read(before: dict, after: dict) -> bool:
     """Whether two sides' reports read their primary metric on the same items (issue #971): the items both name, or,
     where a report names none, the count the primary metric was read on."""
@@ -1295,11 +1466,13 @@ def write_cards(run_dir: Path, manifest: dict, repo: str, arm: str | None, licen
     unattributed = tuple(name for name, record in read.items() if record is not None and shown[name] is None)
     agentic = agentic_evidence(run_dir, manifest, base, revision)
     evidence["agentic"] = {"read_as": agentic["read_as"]}
+    reference = reference_evidence(run_dir, manifest, shown["capability"])
+    evidence["reference"] = {"shown": len(reference["rows"]), "excluded": reference["excluded"]}
     common = {"title": repo.split("/")[-1], "metadata": card_metadata(manifest, license), "manifest": manifest,
               "arm": arm, "refusal": shown["refusal"], "capability": shown["capability"],
               "weights": artifact_hashes, "records": records, "license": license, "base_card": base_card,
               "unattributed": unattributed, "agentic": agentic["rows"],
-              "agentic_unattributed": agentic["unattributed"]}
+              "agentic_unattributed": agentic["unattributed"], "references": reference["rows"]}
     ja, en = run_dir / CARD_NAME, run_dir / CARD_NAME_EN
     # The cards are masked as the records are: a value the run recorded can name a place on its machine. A base
     # README.md the hub serves to anyone is put after the mask as served, since masking it rewrote its usage text

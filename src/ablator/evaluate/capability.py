@@ -250,6 +250,9 @@ def run_lm_eval(
     chat_template_kwargs: dict[str, Any] | None = None,
     reasoning_effort: dict[str, Any] | None = None,
     system_instruction: str | None = None,
+    extra_env: dict[str, str] | None = None,
+    apply_chat_template: bool = False,
+    provider: str | None = None,
 ) -> dict[str, Any]:
     """Launch lm-evaluation-harness as an external process and ingest its JSON.
 
@@ -321,6 +324,8 @@ def run_lm_eval(
         if "--apply_chat_template" not in ct_cli_flags:
             ct_cli_flags = [*ct_cli_flags, "--apply_chat_template"]
         ct_cli_flags = [*ct_cli_flags, "--system_instruction", effective_sys]
+    if apply_chat_template and "--apply_chat_template" not in ct_cli_flags:
+        ct_cli_flags = [*ct_cli_flags, "--apply_chat_template"]
     cmd = [
         sys.executable, "-m", "lm_eval",
         "--model", model_backend or "hf",
@@ -363,14 +368,36 @@ def run_lm_eval(
     before = results_files(out_dir)
     logs_before = results_files(out_dir, "samples_*.jsonl")
     # A plan made on one card is run on that card: the harness sees only the card it was planned on (issue #281).
-    env = None
+    env = dict(extra_env) if extra_env is not None else None
     if visible_card is not None:
         import os
 
-        env = {**os.environ, "CUDA_VISIBLE_DEVICES": str(visible_card)}
+        env = {**(os.environ if env is None else env), "CUDA_VISIBLE_DEVICES": str(visible_card)}
+    if provider is not None:
+        from ..api_provider import (
+            assert_no_secrets_in_record,
+            classify_api_failures,
+            extract_response_model_id,
+            sanitize_secret_text,
+        )
+
+        assert_no_secrets_in_record(cmd, environ=env)
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False, env=env)
     if proc.returncode != 0:
-        raise RuntimeError(f"lm_eval failed (exit {proc.returncode}):\n{proc.stderr[-4000:]}")
+        if provider is not None:
+            safe_stderr = sanitize_secret_text((getattr(proc, "stderr", "") or "")[-4000:], environ=env)
+            api_fail = classify_api_failures(
+                stderr=getattr(proc, "stderr", "") or "",
+                stdout=getattr(proc, "stdout", "") or "",
+                returncode=proc.returncode,
+            )
+            if api_fail["detected"]:
+                raise RuntimeError(
+                    f"lm_eval failed with API provider errors ({', '.join(api_fail['categories'])}, "
+                    f"exit {proc.returncode}):\n{safe_stderr}"
+                )
+            raise RuntimeError(f"lm_eval failed (exit {proc.returncode}):\n{safe_stderr}")
+        raise RuntimeError(f"lm_eval failed (exit {proc.returncode}):\n{(getattr(proc, 'stderr', '') or '')[-4000:]}")
 
     # lm_eval writes <output_path>/<model>/lm_eval_results_<timestamp>.json.
     written = [path for path, mtime in results_files(out_dir).items() if before.get(path) != mtime]
@@ -407,6 +434,7 @@ def run_lm_eval(
         # leaving the reader to infer it from the command it did not keep (issue #125, PR #127 review round 1).
         "model_backend": model_backend or "hf",
         "model_args": model_args,
+        "prompt_format": "chat_template" if "--apply_chat_template" in cmd else "raw",
         # The commit the harness loaded the model at, so a base scored at another commit is not read as the base
         # the edit was made from (issue #280).
         "revision": revision,
@@ -430,6 +458,25 @@ def run_lm_eval(
         normalized["reasoning_effort"] = dict(effective_effort)
     if effective_sys is not None:
         normalized["system_instruction"] = effective_sys
+    if provider is not None:
+        n_scored = sum(
+            1 for v in (results.values() if isinstance(results, dict) else ())
+            if isinstance(v, dict) and any(isinstance(x, (int, float)) and not isinstance(x, bool) for x in v.values())
+        )
+        api_fail = classify_api_failures(
+            stderr=getattr(proc, "stderr", "") or "",
+            stdout=getattr(proc, "stdout", "") or "",
+            returncode=proc.returncode,
+            n_scored=n_scored,
+        )
+        normalized["provider"] = provider
+        normalized["api_failures"] = api_fail
+        resp_model = extract_response_model_id(raw)
+        if resp_model is not None:
+            normalized["response_model"] = resp_model
+        assert_no_secrets_in_record(normalized, environ=env)
+        if api_fail["all_failed"]:
+            raise RuntimeError(api_fail["reason"] or "all lm_eval items failed due to API errors (issue #914)")
     with open(out_dir / "normalized.json", "w", encoding="utf-8") as f:
         json.dump(normalized, f, ensure_ascii=False, indent=2)
     return normalized
@@ -797,7 +844,8 @@ def harbor_kwarg_value(text: str) -> Any:
 def harbor_resume_mismatches(config: dict, *, model_endpoint: str, model_name: str | None,
                              agent: dict[str, Any] | None, environment: dict[str, Any] | None,
                              n_attempts: int | None, n_concurrent: int | None,
-                             agent_kwargs: dict[str, Any] | None, drawn: list[str] | None) -> list[str]:
+                             agent_kwargs: dict[str, Any] | None, drawn: list[str] | None,
+                             api_format: str | None = None) -> list[str]:
     """Where the job's own config and this call disagree, one line each; empty when the call asks for the job the
     config names (issue #905).
 
@@ -830,7 +878,7 @@ def harbor_resume_mismatches(config: dict, *, model_endpoint: str, model_name: s
          {key: harbor_kwarg_value(value) for key, value in (agent_kwargs or {}).items()}),
     ]
     if model_name:
-        asked.append(("API format", job_agent.get("model_api_format"), HARBOR_API_FORMAT))
+        asked.append(("API format", job_agent.get("model_api_format"), api_format or HARBOR_API_FORMAT))
     return [f"{what}: the job names {job!r}, this call {call!r}" for what, job, call in asked if job != call]
 
 
@@ -1112,6 +1160,10 @@ def run_agentic(
     timeout_reason: str | None = None,
     chat_template_kwargs: dict[str, Any] | None = None,
     reasoning_effort: dict[str, Any] | None = None,
+    provider: str | None = None,
+    provider_env: dict[str, str] | None = None,
+    api_format: str | None = None,
+    api_key_read_as_override: str | None = None,
 ) -> dict[str, Any]:
     """Launch an official Agentic harness (BFCL v3 / tau2-bench) as an external
     process against a local OpenAI-compatible server (docs/evaluation.md 4.3.1).
@@ -1145,6 +1197,11 @@ def run_agentic(
     effective_effort = (canonical_reasoning_effort(reasoning_effort)
                         if reasoning_effort is not None else active_reasoning_effort())
     effective_ct_kwargs = resolve_chat_template_kwargs(chat_template_kwargs)
+    if provider is not None and runner not in ("evalscope", "harbor"):
+        raise RuntimeError(
+            f"Runner '{runner}' is not supported with commercial API --provider={provider!r}; "
+            "use evalscope or harbor (issue #914)"
+        )
     if effective_effort is not None:
         if effective_effort.get("delivery") == "harmony_system":
             raise RuntimeError(
@@ -1296,7 +1353,8 @@ def run_agentic(
             # without one the client is handed a name with no provider and refuses it before any call. The run
             # talks to an OpenAI-compatible server, so the format is its chat completions API (issue #755). harbor
             # 0.28 then routes `openai/<the whole name>` through litellm, which asks the server for the whole name.
-            cmd += ["--skip-model-parsing-and-provider-mapping", "--api-format", HARBOR_API_FORMAT]
+            effective_harbor_format = api_format or HARBOR_API_FORMAT
+            cmd += ["--skip-model-parsing-and-provider-mapping", "--api-format", effective_harbor_format]
         if n_attempts is not None:
             # The long flag was renamed from --n-attempts to --n-samples in harbor 0.28; `-k` is the short flag for it
             # under both names, so the trial count reaches either version (issue #749).
@@ -1338,7 +1396,8 @@ def run_agentic(
             mismatches = harbor_resume_mismatches(
                 _read_json(job / "config.json"), model_endpoint=model_endpoint, model_name=model_name, agent=agent,
                 environment=environment, n_attempts=n_attempts, n_concurrent=n_concurrent, agent_kwargs=agent_kwargs,
-                drawn=(sample or {}).get("drawn", {}).get(TERMINAL_BENCH["benchmark"]) if shares else None)
+                drawn=(sample or {}).get("drawn", {}).get(TERMINAL_BENCH["benchmark"]) if shares else None,
+                api_format=(api_format or HARBOR_API_FORMAT))
             if extra_args and shares:
                 # A share refuses harness flags that pick tasks, so the tasks the job holds are still the draw's and are
                 # read against this call's draw: a listing that changed since would resume the old subset and then
@@ -1457,10 +1516,32 @@ def run_agentic(
                        share={"fractions": dict(sorted(shares.items())), "seed": seed} if shares else None))
     started = time.monotonic()
     proc = None
-    harbor_env, api_key_read_as = harbor_environment() if runner == "harbor" else (None, None)
+    if provider is not None:
+        from ..api_provider import (
+            assert_no_secrets_in_record,
+            classify_api_failures,
+            evalscope_uses_judge,
+            extract_response_model_id,
+            sanitize_secret_text,
+        )
+
+        if provider == "anthropic" and runner == "evalscope" and evalscope_uses_judge(judge, extra_args):
+            raise RuntimeError(
+                "evalscope reads OPENAI_API_KEY for both the evaluated OpenAI-compatible endpoint and its LLM judge, "
+                "so running --provider anthropic with an evalscope judge cannot isolate ANTHROPIC_API_KEY from judge "
+                "credentials; run judge-free evalscope benchmarks or a harness that separates model and judge "
+                "credentials (issue #914)"
+            )
+        launch_env = dict(provider_env) if provider_env is not None else None
+        api_key_read_as = api_key_read_as_override
+        assert_no_secrets_in_record(cmd, environ=launch_env)
+    elif runner == "harbor":
+        launch_env, api_key_read_as = harbor_environment()
+    else:
+        launch_env, api_key_read_as = None, None
     try:
         launch = run_letting_harbor_stop if runner == "harbor" and run is _SUBPROCESS_RUN else run
-        proc = launch(cmd, capture_output=True, text=True, check=False, **({"env": harbor_env} if harbor_env else {}))
+        proc = launch(cmd, capture_output=True, text=True, check=False, **({"env": launch_env} if launch_env else {}))
     except FileNotFoundError:
         if session:
             harbor_session_drop(out_dir, session)
@@ -1475,7 +1556,20 @@ def run_agentic(
             harbor_session_end(out_dir, session, time.monotonic() - started,
                                proc.returncode if proc is not None else "interrupted")
     if proc.returncode != 0:
-        raise RuntimeError(f"{runner} failed (exit {proc.returncode}):\n{proc.stderr[-4000:]}")
+        if provider is not None:
+            safe_stderr = sanitize_secret_text((getattr(proc, "stderr", "") or "")[-4000:], environ=launch_env)
+            api_fail = classify_api_failures(
+                stderr=getattr(proc, "stderr", "") or "",
+                stdout=getattr(proc, "stdout", "") or "",
+                returncode=proc.returncode,
+            )
+            if api_fail["detected"]:
+                raise RuntimeError(
+                    f"{runner} failed with API provider errors ({', '.join(api_fail['categories'])}, "
+                    f"exit {proc.returncode}):\n{safe_stderr}"
+                )
+            raise RuntimeError(f"{runner} failed (exit {proc.returncode}):\n{safe_stderr}")
+        raise RuntimeError(f"{runner} failed (exit {proc.returncode}):\n{(getattr(proc, 'stderr', '') or '')[-4000:]}")
 
     elapsed = time.monotonic() - started
     sessions = harbor_sessions(out_dir, harbor_job_dir(out_dir).name) if runner == "harbor" else None
@@ -1528,8 +1622,9 @@ def run_agentic(
             "harness_command": launched["command"],
             "harness_version_read_from": launched["read_from"],
             "model_id": model_name,
-            # What the harness was handed for the model and how it was told to read it (issue #840).
-            "model_handed": ({"model": model_name, "api_format": HARBOR_API_FORMAT, "provider_mapping": "skipped"}
+            # What the harness was handed for the model and how it was told to read it (issue #840, #914).
+            "model_handed": ({"model": model_name, "api_format": (api_format or HARBOR_API_FORMAT),
+                              "provider_mapping": "skipped"}
                              if runner == "harbor" and model_name else None),
             "judge": judge,
             "judge_version": judge_version(judge),
@@ -1671,6 +1766,41 @@ def run_agentic(
         if problem:
             raise RuntimeError(problem)
         result["timeout_reason"] = timeout_reason
+
+    if provider is not None:
+        trial_errs: list[str] = []
+        n_total_trials = 0
+        for chk in (result.get("checks") or {}).values():
+            if isinstance(chk, dict):
+                n_total_trials += int(chk.get("named") or 0)
+                for err_val in (chk.get("errors") or chk.get("not_executed") or {}).values():
+                    if isinstance(err_val, str):
+                        trial_errs.append(err_val)
+        n_scored = sum(
+            int((row or {}).get("usable") or 0)
+            for row in (result.get("items") or {}).values()
+            if isinstance(row, dict)
+        )
+        api_fail = classify_api_failures(
+            stderr=getattr(proc, "stderr", "") or "",
+            stdout=getattr(proc, "stdout", "") or "",
+            returncode=proc.returncode,
+            trial_errors=trial_errs,
+            n_total=n_total_trials or None,
+            n_scored=n_scored if (result.get("items") and not result.get("scores")) else None,
+        )
+        result["provider"] = provider
+        result["api_failures"] = api_fail
+        if api_key_read_as is not None:
+            result["api_key_read_as"] = api_key_read_as
+        if effective_effort is not None and "reasoning_effort" not in result:
+            result["reasoning_effort"] = dict(effective_effort)
+        resp_model = extract_response_model_id(result)
+        if resp_model is not None:
+            result["response_model"] = resp_model
+        assert_no_secrets_in_record(result, environ=launch_env)
+        if api_fail["all_failed"]:
+            raise RuntimeError(api_fail["reason"] or "all agentic trials failed due to API errors (issue #914)")
 
     # Staged and renamed, so a write that stops part way leaves no cut record (issue #991).
     from ..manifest import write_json
