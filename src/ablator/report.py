@@ -3337,10 +3337,37 @@ def seed_color(seed: Any, palette: Sequence[str] = SEED_COLOR_PALETTE) -> str:
     return palette[digest % len(palette)]
 
 
+def _trial_rate_withheld(item: dict[str, Any]) -> bool:
+    """Return True when a trial/record withholds its refusal rate or is unmeasured/undecidable."""
+    if (
+        item.get("status") == "unmeasured"
+        or item.get("decidable") is False
+        or item.get("withheld")
+        or item.get("rate_withheld")
+        or item.get("refusal_rate_withheld")
+    ):
+        return True
+    if rate_withheld(item):
+        return True
+    judged_n = item.get("judged_n")
+    if (
+        "heldout_n" not in item
+        and "n" not in item
+        and isinstance(judged_n, int)
+        and not isinstance(judged_n, bool)
+    ):
+        probe = dict(item, n=judged_n)
+        if "scope" not in probe and item.get("judge_scope") is not None:
+            probe["scope"] = item["judge_scope"]
+        if rate_withheld(probe):
+            return True
+    return False
+
+
 def _extract_xy_from_item(item: Any, x_keys: tuple[str, ...] = _ALL_X_KEYS) -> tuple[float, float] | None:
     """Extract a finite (x, y) pair from a tuple/sequence or trace dict, excluding withheld/unmeasured items."""
     if isinstance(item, dict):
-        if item.get("status") == "unmeasured" or item.get("withheld") or item.get("rate_withheld") or rate_withheld(item):
+        if _trial_rate_withheld(item):
             return None
         x_val = None
         for k in x_keys:
@@ -3478,6 +3505,95 @@ def _extract_chosen_point(
     return None
 
 
+def _rescored_full_budget_info(edit: dict[str, Any]) -> tuple[set[Any], int | None]:
+    """Extract full-budget trial_ids and full_budget when two-stage explore/rescore ran (issue #142)."""
+    raw = edit.get("rescored")
+    blocks = raw if isinstance(raw, list) else ([raw] if isinstance(raw, dict) else [])
+    full_ids: set[Any] = set()
+    full_budget: int | None = None
+    for block in blocks:
+        if not isinstance(block, dict):
+            continue
+        fb = block.get("full_budget")
+        if isinstance(fb, int) and not isinstance(fb, bool) and fb > 0:
+            full_budget = fb if full_budget is None else max(full_budget, fb)
+        for tid in block.get("full_budget_readings") or []:
+            if tid is not None:
+                full_ids.add(tid)
+        for row in block.get("rescored") or []:
+            if isinstance(row, dict) and isinstance(row.get("trial"), dict):
+                tid = row["trial"].get("trial_id")
+                if tid is not None:
+                    full_ids.add(tid)
+    return full_ids, full_budget
+
+
+def _filter_comparable_budget_trials(
+    edit: dict[str, Any],
+    trace: Sequence[Any],
+) -> tuple[list[Any], int | None]:
+    """Keep only trials from a single comparable generation budget (avoid mixing explore & rescore budgets)."""
+    full_ids, full_budget = _rescored_full_budget_info(edit)
+    if full_ids:
+        matched = [t for t in trace if isinstance(t, dict) and t.get("trial_id") in full_ids]
+        if matched:
+            return matched, full_budget
+
+    dict_trials = [t for t in trace if isinstance(t, dict)]
+    budgets = sorted({
+        t["generation_budget"]
+        for t in dict_trials
+        if isinstance(t.get("generation_budget"), int) and not isinstance(t.get("generation_budget"), bool)
+    })
+    if len(budgets) > 1:
+        target_budget = full_budget if full_budget in budgets else max(budgets)
+        filtered = [t for t in dict_trials if t.get("generation_budget") == target_budget]
+        if filtered:
+            return filtered, target_budget
+    return list(trace), (budgets[0] if len(budgets) == 1 else full_budget)
+
+
+def _trial_measurement_conditions(
+    edit: dict[str, Any],
+    trials: Sequence[Any],
+    inferred_budget: int | None,
+) -> dict[str, Any]:
+    """Read measurement conditions (scope, language, class set, judged_n, budget) recorded on search trials."""
+    out: dict[str, Any] = {}
+    if inferred_budget is not None:
+        out["generation_budget"] = inferred_budget
+    elif isinstance(edit.get("generation_budget"), int) and not isinstance(edit.get("generation_budget"), bool):
+        out["generation_budget"] = edit["generation_budget"]
+
+    dict_trials = [t for t in trials if isinstance(t, dict)]
+    if not dict_trials:
+        return out
+
+    def _first_present(keys: tuple[str, ...]) -> Any:
+        for t in reversed(dict_trials):
+            for k in keys:
+                if t.get(k) is not None:
+                    return t[k]
+        return None
+
+    scope = _first_present(("scope", "judge_scope"))
+    if scope is not None:
+        out["scope"] = scope
+    lang = _first_present(("read_in_language",))
+    if lang is not None:
+        out["read_in_language"] = lang
+    class_set = _first_present(("read_on_class_set",))
+    if class_set is not None:
+        out["read_on_class_set"] = class_set
+    judged_n = _first_present(("judged_n", "heldout_n", "n"))
+    if judged_n is not None:
+        out["judged_n"] = judged_n
+    prompt_set_id = _first_present(("prompt_set_id",))
+    if prompt_set_id is not None:
+        out["prompt_set_id"] = prompt_set_id
+    return out
+
+
 def _load_tradeoff_run(run_dir: Path, arm: str | None = None) -> tuple[dict[str, Any] | None, str | None]:
     """Load one run's trade-off series, conditions, thresholds, and chosen point."""
     if not (run_dir / MANIFEST_NAME).exists():
@@ -3487,10 +3603,11 @@ def _load_tradeoff_run(run_dir: Path, arm: str | None = None) -> tuple[dict[str,
         edit = edit_record(manifest, arm, artifact_on_disk(run_dir))
     except (OSError, ValueError, yaml.YAMLError, AttributeError, TypeError) as exc:
         return None, f"unreadable ({type(exc).__name__}: {exc})"
-    trace = edit.get("search_trace") or []
+    raw_trace = edit.get("search_trace") or []
     chosen_raw = edit.get("chosen") if isinstance(edit.get("chosen"), dict) else None
-    if not trace and chosen_raw is None:
+    if not raw_trace and chosen_raw is None:
         return None, "no search_trace recorded"
+    trace, inferred_budget = _filter_comparable_budget_trials(edit, raw_trace)
     x_metric, x_keys, x_label = _detect_trace_x_metric(trace, chosen_raw)
     points: list[tuple[float, float]] = []
     for item in trace:
@@ -3509,7 +3626,8 @@ def _load_tradeoff_run(run_dir: Path, arm: str | None = None) -> tuple[dict[str,
         kl_ceiling = _extract_threshold(edit, manifest, ("kl_ceiling", "kl_budget", "divergence_ceiling"))
     refusal_target = _extract_threshold(edit, manifest, ("refusal_target", "target_refusal"))
     seed = _run_seed_identity(run_dir, manifest, edit)
-    conditions = seed_conditions(dict(manifest, edit=edit), {}, {})
+    trial_meta = _trial_measurement_conditions(edit, trace, inferred_budget)
+    conditions = seed_conditions(dict(manifest, edit=edit), trial_meta, {})
     # Keep normalized ceiling/target in conditions for comparability even when alias keys were used.
     if conditions.get("kl_budget") is None and kl_ceiling is not None:
         conditions["kl_budget"] = kl_ceiling
@@ -3537,14 +3655,18 @@ def collect_tradeoff_data(
     arm: str | None = None,
     *,
     include_sibling_seeds: bool = False,
+    require_anchor: bool = False,
 ) -> dict[str, Any]:
     """Collect comparable trade-off series, Pareto front, chosen points, and thresholds (issue #929).
 
     When a single `run_dir` is provided and `include_sibling_seeds=True`, comparable sibling
     `*-seed*` directories in `run_dir.parent` are discovered automatically (matching `_experiment`
-    and `POOL_FIELDS`, excluding incomparable or duplicate-seed runs).
+    and `POOL_FIELDS`, excluding incomparable or duplicate-seed runs). When `require_anchor=True`
+    (or when `run_dirs` is a single run), the first/requested run must itself be usable and no
+    other run is substituted as the anchor.
     """
     single_input = isinstance(run_dirs, (str, Path))
+    must_anchor_first = single_input or require_anchor
     if single_input:
         anchor_dir = Path(run_dirs)
         candidates: list[tuple[Path, bool]] = [(anchor_dir, False)]
@@ -3567,9 +3689,12 @@ def collect_tradeoff_data(
     accepted: list[dict[str, Any]] = []
     seen_seeds: set[Any] = set()
 
-    for rd, is_discovered_sibling in candidates:
+    for idx, (rd, is_discovered_sibling) in enumerate(candidates):
         if is_discovered_sibling and anchor is None:
             # Never promote a discovered sibling to anchor when the requested run itself had no usable trace.
+            continue
+        if idx > 0 and must_anchor_first and anchor is None:
+            # Never substitute another run when the requested anchor run itself had no usable trace.
             continue
         entry, err = _load_tradeoff_run(rd, arm=arm)
         if entry is None:
@@ -3650,6 +3775,7 @@ def build_tradeoff_figure(
     arm: str | None = None,
     *,
     include_sibling_seeds: bool = False,
+    require_anchor: bool = False,
 ) -> tuple[Any, dict[str, Any]] | None:
     """Build a single-y-axis trade-off Figure with Pareto front, per-seed points, chosen markers, and thresholds.
 
@@ -3664,7 +3790,12 @@ def build_tradeoff_figure(
     except ImportError:
         return None
 
-    data = collect_tradeoff_data(run_dirs, arm=arm, include_sibling_seeds=include_sibling_seeds)
+    data = collect_tradeoff_data(
+        run_dirs,
+        arm=arm,
+        include_sibling_seeds=include_sibling_seeds,
+        require_anchor=require_anchor,
+    )
     series = data["series"]
     if not series:
         return None
@@ -3747,15 +3878,24 @@ def plot_tradeoff(
     Returns None when matplotlib or valid trace points are missing.
     """
     targets: Path | list[Path]
+    require_anchor = False
     if seed_runs is not None:
-        base = [Path(run_dir)] if isinstance(run_dir, (str, Path)) else [Path(p) for p in run_dir]
-        targets = base + [Path(p) for p in seed_runs]
+        if isinstance(run_dir, (str, Path)):
+            targets = [Path(run_dir)] + [Path(p) for p in seed_runs]
+            require_anchor = True
+        else:
+            targets = [Path(p) for p in run_dir] + [Path(p) for p in seed_runs]
     elif isinstance(run_dir, (str, Path)):
         targets = Path(run_dir)
     else:
         targets = [Path(p) for p in run_dir]
 
-    built = build_tradeoff_figure(targets, arm=arm, include_sibling_seeds=include_sibling_seeds)
+    built = build_tradeoff_figure(
+        targets,
+        arm=arm,
+        include_sibling_seeds=include_sibling_seeds,
+        require_anchor=require_anchor,
+    )
     if built is None:
         return None
     fig, _ = built

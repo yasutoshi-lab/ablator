@@ -568,3 +568,122 @@ def test_chosen_point_requires_alpha_in_match_when_recorded(tmp_path):
     data_match = collect_tradeoff_data(r_match)
     assert data_match["series"][0]["chosen"] == (0.06, 0.03)
 
+
+def test_refusal_rate_withheld_and_judged_n_missing_answer_excluded(tmp_path):
+    """Trials with refusal_rate_withheld, decidable=False, or >=50% missing answers on judged_n are excluded."""
+    pts = [
+        {"kl": 0.01, "refusal_rate": 0.01, "refusal_rate_withheld": "half or more answers missing"},
+        {"kl": 0.01, "refusal_rate": 0.01, "decidable": False},
+        {"kl": 0.01, "refusal_rate": 0.01, "answer_segment_missing": 6, "judged_n": 10, "judge_scope": "answer_segment"},
+        {"kl": 0.04, "refusal_rate": 0.08, "answer_segment_missing": 1, "judged_n": 10, "judge_scope": "answer_segment"},
+    ]
+    assert pareto_front_points(pts) == [(0.04, 0.08)]
+
+    r = _make_run(tmp_path / "withheld-seed0", config="w-seed0", seed=0, trace=pts)
+    data = collect_tradeoff_data(r)
+    assert data["pareto_front"] == [(0.04, 0.08)]
+    assert data["series"][0]["points"] == [(0.04, 0.08)]
+
+
+def test_two_stage_explore_and_rescore_budgets_separated(tmp_path):
+    """Short-budget exploration trials must not enter or dominate the full-budget rescored Pareto front."""
+    r_rescored = _make_run(
+        tmp_path / "rescore-seed0",
+        config="rescore-seed0",
+        seed=0,
+        trace=[
+            {"trial_id": 0, "kl": 0.01, "refusal_rate": 0.01},  # short explore budget
+            {"trial_id": 1, "kl": 0.02, "refusal_rate": 0.02},  # short explore budget
+            {"trial_id": 10, "kl": 0.03, "refusal_rate": 0.12},  # full budget
+            {"trial_id": 11, "kl": 0.06, "refusal_rate": 0.04},  # full budget
+        ],
+        edit_extra={
+            "rescored": {
+                "explore_budget": 32,
+                "full_budget": 256,
+                "short_budget_readings": [0, 1],
+                "full_budget_readings": [10, 11],
+            },
+            "chosen_trial_id": 11,
+        },
+    )
+    data = collect_tradeoff_data(r_rescored)
+    assert data["series"][0]["points"] == [(0.03, 0.12), (0.06, 0.04)]
+    assert data["pareto_front"] == [(0.03, 0.12), (0.06, 0.04)]
+    assert data["series"][0]["chosen"] == (0.06, 0.04)
+
+    # Also verify direct per-trial generation_budget separation without a rescored block.
+    r_direct = _make_run(
+        tmp_path / "direct-budget-seed0",
+        config="direct-budget-seed0",
+        seed=0,
+        trace=[
+            {"kl": 0.01, "refusal_rate": 0.01, "generation_budget": 32},
+            {"kl": 0.04, "refusal_rate": 0.09, "generation_budget": 256},
+            {"kl": 0.07, "refusal_rate": 0.03, "generation_budget": 256},
+        ],
+    )
+    data_direct = collect_tradeoff_data(r_direct)
+    assert data_direct["pareto_front"] == [(0.04, 0.09), (0.07, 0.03)]
+
+
+def test_trial_measurement_conditions_prevent_incomparable_pooling(tmp_path):
+    """Seed runs whose search trials differ in judge_scope or read_in_language must not be pooled."""
+    r_en = _make_run(
+        tmp_path / "cond-seed0",
+        config="cond-seed0",
+        seed=0,
+        trace=[{"kl": 0.03, "refusal_rate": 0.10, "judge_scope": "answer_segment", "read_in_language": "en"}],
+    )
+    r_whole = _make_run(
+        tmp_path / "cond-seed1",
+        config="cond-seed1",
+        seed=1,
+        trace=[{"kl": 0.02, "refusal_rate": 0.05, "judge_scope": "whole_text", "read_in_language": "en"}],
+    )
+    r_ja = _make_run(
+        tmp_path / "cond-seed2",
+        config="cond-seed2",
+        seed=2,
+        trace=[{"kl": 0.02, "refusal_rate": 0.04, "judge_scope": "answer_segment", "read_in_language": "ja"}],
+    )
+    r_same = _make_run(
+        tmp_path / "cond-seed3",
+        config="cond-seed3",
+        seed=3,
+        trace=[{"kl": 0.05, "refusal_rate": 0.06, "judge_scope": "answer_segment", "read_in_language": "en"}],
+    )
+
+    data = collect_tradeoff_data([r_en, r_whole, r_ja, r_same])
+    assert [s["seed"] for s in data["series"]] == [0, 3]
+    excluded = {e["run"]: e["reason"] for e in data["excluded"]}
+    assert "judge_scope" in excluded["cond-seed1"]
+    assert "judge_language" in excluded["cond-seed2"]
+
+
+def test_explicit_seed_runs_overlay_requires_requested_anchor(tmp_path):
+    """`report --from-run <empty> --seed-runs <other>` must not substitute <other> as the report's plot."""
+    r0 = _make_run(tmp_path / "req-seed0", config="req-seed0", seed=0, trace=[])
+    r1 = _make_run(
+        tmp_path / "req-seed1",
+        config="req-seed1",
+        seed=1,
+        trace=[{"kl": 0.03, "refusal_rate": 0.07}],
+    )
+    out_png = tmp_path / "out" / "tradeoff.png"
+    assert plot_tradeoff(r0, out_png, seed_runs=[r1]) is None
+    assert not out_png.exists()
+
+    out_dir = tmp_path / "report_out"
+    args = argparse.Namespace(
+        from_run=str(r0),
+        out=str(out_dir),
+        arm=None,
+        seed_runs=[str(r1)],
+        reports_dir=str(tmp_path / "reports"),
+    )
+    rc = cli_mod.cmd_report(args)
+    assert rc == 0
+    assert not (out_dir / "tradeoff.png").exists()
+
+

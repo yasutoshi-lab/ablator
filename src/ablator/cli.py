@@ -10542,7 +10542,7 @@ def cmd_report(args: argparse.Namespace) -> int:
         (Path(args.out) / "comparison.md").write_text(table, encoding="utf-8")
         seed_runs = getattr(args, "seed_runs", None) or []
         if seed_runs:
-            plot_tradeoff([run_dir, *(Path(p) for p in seed_runs)], Path(args.out) / "tradeoff.png", arm)
+            plot_tradeoff(run_dir, Path(args.out) / "tradeoff.png", arm, seed_runs=[Path(p) for p in seed_runs])
         else:
             plot_tradeoff(run_dir, Path(args.out) / "tradeoff.png", arm, include_sibling_seeds=True)
         # The card is written at a fixed name, so an arm's card is only distinguishable in the
