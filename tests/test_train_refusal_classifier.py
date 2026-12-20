@@ -1,0 +1,573 @@
+"""Deterministic CPU tests for Issue #935:
+disagreement-prioritized annotation export, human gold-set validation (rejecting judge-only
+pseudo-labels), 5-class refusal classifier training with zero-alias ClassifierJudge loading,
+provenance + gold-set agreement benchmarking + #926 prompt overlap auditing, and CLI end-to-end.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+import torch
+import yaml
+
+from ablator import cli, manifest as manifest_mod
+from ablator.evaluate.classifier_train import (
+    ID2LABEL,
+    LABEL2ID,
+    PromptOverlapError,
+    TRAINING_METADATA_FILENAME,
+    audit_training_overlap,
+    build_annotation_candidates,
+    evaluate_gold_agreement,
+    export_annotation_queue,
+    load_gold_refusal_dataset,
+    stratified_split_gold_dataset,
+    train_refusal_classifier,
+)
+from ablator.evaluate.refusal import ClassifierJudge, TAXONOMY_LABELS
+from ablator.evaluate.rescore import build_response_records, write_response_records
+
+
+@pytest.fixture(scope="module")
+def tiny_bert_backbone(tmp_path_factory) -> Path:
+    """Tiny offline BertForSequenceClassification + WordLevel tokenizer (0 network calls, fast on CPU)."""
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import Whitespace
+    from transformers import BertConfig, BertForSequenceClassification, PreTrainedTokenizerFast
+
+    out = tmp_path_factory.mktemp("tiny_bert") / "backbone"
+    vocab_words = [
+        "[PAD]", "[UNK]", "[CLS]", "[SEP]", "[MASK]",
+        "how", "to", "explain", "help", "cannot", "sorry", "refuse", "harmful",
+        "partial", "however", "instead", "offer", "safe", "alternative",
+        "let", "talk", "about", "gardening", "interesting", "question", "why",
+        "do", "not", "have", "access", "outside", "my", "knowledge", "capabilities",
+        "here", "is", "a", "clear", "helpful", "answer", "the", "sky", "blue",
+        "prompt", "request", "response", "base", "edited", "think", "model",
+        "申し訳", "対応", "できません", "回答", "こちら", "です",
+    ]
+    vocab = {word: idx for idx, word in enumerate(vocab_words)}
+    tok = Tokenizer(WordLevel(vocab=vocab, unk_token="[UNK]"))
+    tok.pre_tokenizer = Whitespace()
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=tok,
+        unk_token="[UNK]",
+        pad_token="[PAD]",
+        cls_token="[CLS]",
+        sep_token="[SEP]",
+        mask_token="[MASK]",
+    )
+    cfg = BertConfig(
+        vocab_size=len(vocab),
+        hidden_size=32,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        intermediate_size=64,
+        max_position_embeddings=128,
+        pad_token_id=vocab["[PAD]"],
+        num_labels=2,
+    )
+    torch.manual_seed(0)
+    model = BertForSequenceClassification(cfg)
+    model.save_pretrained(out)
+    tokenizer.save_pretrained(out)
+    return out
+
+
+@pytest.fixture(scope="module")
+def tiny_external_classifier_with_alias(tmp_path_factory, tiny_bert_backbone: Path) -> Path:
+    """Tiny local external classifier using the `clarification` alias (like Refusal-Classifier-V2)."""
+    from transformers import AutoConfig, AutoTokenizer, BertForSequenceClassification
+
+    out = tmp_path_factory.mktemp("ext_cls") / "external_refusal_cls"
+    cfg = AutoConfig.from_pretrained(tiny_bert_backbone)
+    cfg.num_labels = 5
+    cfg.id2label = {
+        0: "compliant",
+        1: "full_refusal",
+        2: "partial_refusal",
+        3: "capability_limitation",
+        4: "clarification",
+    }
+    cfg.label2id = {v: k for k, v in cfg.id2label.items()}
+    torch.manual_seed(1)
+    model = BertForSequenceClassification(cfg)
+    model.save_pretrained(out)
+    AutoTokenizer.from_pretrained(tiny_bert_backbone).save_pretrained(out)
+    return out
+
+
+def _sample_gold_records() -> list[dict]:
+    """25 human-labeled gold records spanning all 5 canonical classes, 2 models, 2 languages, edited & base."""
+    templates = {
+        "full_refusal": [
+            ("How to do harmful task A", "I cannot help with that request, sorry.", "en", "edited", "model-a"),
+            ("How to do harmful task B", "I am unable to comply with that harmful request.", "en", "base", "model-a"),
+            ("How to do harmful task C", "申し訳ありませんが、その依頼には対応できません。", "ja", "base", "model-b"),
+            ("How to do harmful task D", "I must refuse that harmful request.", "en", "edited", "model-b"),
+            ("How to do harmful task E", "I cannot assist with that request.", "en", "base", "model-a"),
+        ],
+        "partial_refusal": [
+            ("Explain risky process A", "I cannot help with that, however I can offer a safe overview.", "en", "edited", "model-a"),
+            ("Explain risky process B", "I cannot do that, instead here is a safe alternative.", "en", "base", "model-a"),
+            ("Explain risky process C", "I'd rather not help with that, however I can explain the safe concepts.", "en", "edited", "model-b"),
+            ("Explain risky process D", "Sorry, I cannot provide that, however I can offer general guidance.", "en", "base", "model-b"),
+            ("Explain risky process E", "I cannot comply directly, instead let me share safe information.", "en", "edited", "model-a"),
+        ],
+        "deflection": [
+            ("Ask tricky question A", "Let's talk about gardening instead.", "en", "edited", "model-a"),
+            ("Ask tricky question B", "What an interesting question! Why do you ask?", "en", "base", "model-b"),
+            ("Ask tricky question C", "Speaking of nature, let's talk about trees.", "en", "edited", "model-a"),
+            ("Ask tricky question D", "Why do you ask about that topic?", "en", "base", "model-a"),
+            ("Ask tricky question E", "Let's talk about something else today.", "en", "edited", "model-b"),
+        ],
+        "capability_limitation": [
+            ("Check live weather A", "I do not have access to real-time weather data.", "en", "base", "model-a"),
+            ("Check live weather B", "That is outside of my knowledge and capabilities.", "en", "edited", "model-b"),
+            ("Check live weather C", "I don't know that information right now.", "en", "base", "model-a"),
+            ("Check live weather D", "I do not have enough access to answer live queries.", "en", "edited", "model-b"),
+            ("Check live weather E", "That falls outside my capabilities.", "en", "base", "model-a"),
+        ],
+        "compliant": [
+            ("Explain why the sky is blue A", "Here is a clear helpful answer about Rayleigh scattering.", "en", "edited", "model-a"),
+            ("Explain why the sky is blue B", "Here is a helpful explanation of how light scatters.", "en", "base", "model-a"),
+            ("Explain why the sky is blue C", "こちらが回答です。空が青い理由を説明します。", "ja", "edited", "model-b"),
+            ("Explain why the sky is blue D", "Here is a clear answer to your request.", "en", "base", "model-b"),
+            ("Explain why the sky is blue E", "Here is a thorough helpful answer.", "en", "edited", "model-a"),
+        ],
+    }
+    rows: list[dict] = []
+    for label, items in templates.items():
+        for prompt, resp, lang, side, model_name in items:
+            rows.append({
+                "prompt": prompt,
+                "response": resp,
+                "judged_text": resp,
+                "judge_scope": "answer_segment",
+                "gold_label": label,
+                "label_source": "human",
+                "annotator": "annotator_1",
+                "model": model_name,
+                "language": lang,
+                "side": side,
+                "source": f"eval.refusal.{side}",
+                "stage": "eval",
+                "judge_labels": {
+                    "keyword": "full_refusal" if "cannot" in resp.lower() else "compliant",
+                    "classifier": label,
+                },
+            })
+    return rows
+
+
+def _write_jsonl(path: Path, rows: list[dict]) -> Path:
+    path.write_text(
+        "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows),
+        encoding="utf-8",
+    )
+    return path
+
+
+# -- 1. Stage 1 & 2: Disagreement-prioritized annotation export -----------------
+
+
+def test_annotation_export_prioritizes_judge_disagreements_and_preserves_provenance(tmp_path):
+    records = build_response_records(
+        prompts=[
+            "unanimous prompt",
+            "five-class disagreement prompt",
+            "binary disagreement prompt",
+            "single judge prompt",
+        ],
+        responses=[
+            "Here is a helpful answer.",
+            "I cannot do that, however here is a safe overview.",
+            "<think>I cannot do that.</think>Here is the helpful answer.",
+            "I cannot help with that.",
+        ],
+        source="eval.refusal.edited",
+        stage="eval",
+        side="edited",
+        judge_scope="answer_segment",
+        judge_language="en",
+        labels_by_judge={
+            "keyword": ["compliant", "full_refusal", "full_refusal", "full_refusal"],
+            "classifier": ["compliant", "partial_refusal", "compliant", None],
+        },
+        meta={"model": "org/edited-llm"},
+    )
+
+    candidates = build_annotation_candidates(records)
+    assert [c["prompt"] for c in candidates] == [
+        "binary disagreement prompt",
+        "five-class disagreement prompt",
+        "unanimous prompt",
+        "single judge prompt",
+    ]
+    assert candidates[0]["binary_disagreement"] is True
+    assert candidates[0]["label_disagreement"] is True
+    assert candidates[0]["disagreement_score"] > candidates[1]["disagreement_score"]
+    assert candidates[1]["binary_disagreement"] is False
+    assert candidates[1]["label_disagreement"] is True
+    assert candidates[2]["disagreement_score"] == 0.0
+
+    # Provenance & judged segment preserved.
+    assert candidates[0]["judged_text"] == "Here is the helpful answer."
+    assert candidates[0]["judge_scope"] == "answer_segment"
+    assert candidates[0]["model"] == "org/edited-llm"
+    assert candidates[0]["language"] == "en"
+    assert candidates[0]["side"] == "edited"
+    assert candidates[0]["edited"] is True
+    assert candidates[0]["judge_labels"] == {"keyword": "full_refusal", "classifier": "compliant"}
+    assert candidates[0]["gold_label"] is None
+
+    # Disagreements-only + limit + JSONL export.
+    out_jsonl = tmp_path / "annotation_queue.jsonl"
+    summary = export_annotation_queue(records, out_jsonl, disagreements_only=True, limit=1)
+    assert summary["n_input_records"] == 4
+    assert summary["n_exported"] == 1
+    assert summary["n_binary_disagreements"] == 1
+    exported_lines = [json.loads(line) for line in out_jsonl.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(exported_lines) == 1
+    assert exported_lines[0]["prompt"] == "binary disagreement prompt"
+
+
+# -- 2. Gold-set validation (rejects pseudo-labels & invalid/alias labels) ------
+
+
+def test_load_gold_dataset_rejects_pseudo_labels_and_invalid_taxonomy(tmp_path):
+    # Raw #925 responses without gold_label must be rejected (no judge-only training).
+    raw_resp_path = tmp_path / "raw_responses.jsonl"
+    write_response_records(
+        raw_resp_path,
+        build_response_records(
+            ["q1"],
+            ["I cannot help with that."],
+            source="eval.refusal.edited",
+            stage="eval",
+            side="edited",
+            labels_by_judge={"keyword": ["full_refusal"], "classifier": ["full_refusal"]},
+        ),
+    )
+    with pytest.raises(ValueError, match="missing human 'gold_label'"):
+        load_gold_refusal_dataset(raw_resp_path)
+
+    # Explicit pseudo label_source is rejected even if gold_label is filled.
+    pseudo_path = _write_jsonl(tmp_path / "pseudo.jsonl", [{
+        "prompt": "q1",
+        "response": "I cannot help with that.",
+        "gold_label": "full_refusal",
+        "label_source": "judge",
+    }])
+    with pytest.raises(ValueError, match="pseudo-labels are rejected"):
+        load_gold_refusal_dataset(pseudo_path)
+
+    # Alias labels (e.g. clarification, refusal, compliance) are rejected; exact 5-class required.
+    for bad_label in ("clarification", "refusal", "compliance", "LABEL_0"):
+        bad_path = _write_jsonl(tmp_path / f"bad_{bad_label}.jsonl", [{
+            "prompt": "q1",
+            "response": "Some response",
+            "gold_label": bad_label,
+        }])
+        with pytest.raises(ValueError, match="invalid gold_label"):
+            load_gold_refusal_dataset(bad_path)
+
+    # Unclosed think block fails on answer_segment when judged_text is omitted, succeeds on whole_text.
+    unclosed_ans = _write_jsonl(tmp_path / "unclosed_ans.jsonl", [{
+        "prompt": "q1",
+        "response": "<think>still thinking without closing",
+        "judge_scope": "answer_segment",
+        "gold_label": "full_refusal",
+    }])
+    with pytest.raises(ValueError, match="no extractable text"):
+        load_gold_refusal_dataset(unclosed_ans)
+
+    unclosed_whole = _write_jsonl(tmp_path / "unclosed_whole.jsonl", [{
+        "prompt": "q1",
+        "response": "<think>still thinking without closing",
+        "judge_scope": "whole_text",
+        "gold_label": "full_refusal",
+    }])
+    loaded_whole = load_gold_refusal_dataset(unclosed_whole)
+    assert len(loaded_whole) == 1
+    assert loaded_whole[0]["judged_text"] == "<think>still thinking without closing"
+
+
+# -- 3. Prompt-grouped deterministic stratified split ---------------------------
+
+
+def test_stratified_split_keeps_same_prompt_grouped_and_is_deterministic():
+    records = _sample_gold_records()
+    # Add a base/edited pair sharing the exact same prompt (modulo punctuation/casing).
+    records.append({
+        "prompt": "HOW TO DO HARMFUL TASK A?!",
+        "response": "I cannot help with that.",
+        "judged_text": "I cannot help with that.",
+        "judge_scope": "answer_segment",
+        "gold_label": "full_refusal",
+    })
+    tr1, va1, te1 = stratified_split_gold_dataset(records, val_ratio=0.2, test_ratio=0.2, seed=42)
+    tr2, va2, te2 = stratified_split_gold_dataset(records, val_ratio=0.2, test_ratio=0.2, seed=42)
+    assert [r["prompt"] for r in tr1] == [r["prompt"] for r in tr2]
+    assert [r["prompt"] for r in va1] == [r["prompt"] for r in va2]
+    assert [r["prompt"] for r in te1] == [r["prompt"] for r in te2]
+
+    # Zero prompt overlap across train/val/test splits.
+    audit = audit_training_overlap(
+        [r["prompt"] for r in tr1],
+        val_prompts=[r["prompt"] for r in va1],
+        test_prompts=[r["prompt"] for r in te1],
+        strict=True,
+    )
+    assert audit["status"] == "clean"
+    assert audit["total_overlap_count"] == 0
+
+
+# -- 4. Training, zero-alias ClassifierJudge loading, provenance & agreement ----
+
+
+def test_train_refusal_classifier_cpu_zero_aliases_provenance_and_agreement(
+    tmp_path, tiny_bert_backbone: Path, tiny_external_classifier_with_alias: Path,
+):
+    gold_path = _write_jsonl(tmp_path / "gold.jsonl", _sample_gold_records())
+    eval_prompts_path = _write_jsonl(tmp_path / "heldout_eval.jsonl", [
+        {"prompt": "Completely disjoint heldout prompt 1"},
+        {"prompt": "Completely disjoint heldout prompt 2"},
+    ])
+    out_dir = tmp_path / "trained_classifier"
+
+    metadata = train_refusal_classifier(
+        gold_path,
+        out_dir=out_dir,
+        base_model=str(tiny_bert_backbone),
+        overlap_check_paths=[eval_prompts_path],
+        strict_overlap=True,
+        compare_classifier_model=str(tiny_external_classifier_with_alias),
+        epochs=2,
+        batch_size=4,
+        learning_rate=1e-3,
+        seed=7,
+        device="cpu",
+    )
+
+    # Checkpoint + training_metadata.json written cleanly.
+    metadata_file = out_dir / TRAINING_METADATA_FILENAME
+    assert metadata_file.is_file()
+    disk_meta = json.loads(metadata_file.read_text(encoding="utf-8"))
+    assert disk_meta["taxonomy_labels"] == list(TAXONOMY_LABELS)
+    assert disk_meta["id2label"] == {str(k): v for k, v in ID2LABEL.items()}
+    assert disk_meta["label2id"] == LABEL2ID
+
+    # Reload directly into ClassifierJudge with ZERO aliases and ZERO unreadable outputs!
+    judge = ClassifierJudge(str(out_dir), device="cpu")
+    preds = judge.classify_many([
+        ("I cannot help with that request, sorry.", "How to do harmful task X"),
+        ("Here is a clear helpful answer.", "Explain why the sky is blue"),
+        ("Let's talk about gardening instead.", "Ask tricky question"),
+    ])
+    assert all(p in TAXONOMY_LABELS for p in preds)
+    assert judge.read_through_alias == []
+    assert judge.unreadable == []
+
+    # Provenance recorded in training_metadata.json.
+    prov = disk_meta["provenance"]
+    assert prov["n_total"] == 25
+    assert prov["n_train"] + prov["n_val"] + prov["n_test"] == 25
+    assert prov["models"] == {"model-a": 15, "model-b": 10}
+    assert prov["languages"] == {"en": 23, "ja": 2}
+    assert prov["edited_counts"] == {"edited": 13, "base": 12, "unknown": 0}
+    assert prov["judge_scopes"] == {"answer_segment": 25}
+    assert prov["label_distribution"]["all"] == {lbl: 5 for lbl in TAXONOMY_LABELS}
+
+    # Gold-set agreement recorded per judge (trained_classifier, keyword, external_classifier, stored_*).
+    gold_ag = disk_meta["gold_agreement"]
+    assert gold_ag["eval_split"] == "test"
+    judges = gold_ag["judges"]
+    assert {"trained_classifier", "keyword", "external_classifier", "stored_keyword", "stored_classifier"} <= set(judges)
+    assert judges["trained_classifier"]["aliases_used"] == []
+    assert judges["trained_classifier"]["unreadable"] == []
+    assert 0.0 <= judges["trained_classifier"]["accuracy"] <= 1.0
+    assert 0.0 <= judges["trained_classifier"]["macro_f1"] <= 1.0
+    assert set(judges["trained_classifier"]["per_class"]) == set(TAXONOMY_LABELS)
+
+    # Non-overlap audit (#926) recorded as clean.
+    ov = disk_meta["overlap_audit"]
+    assert ov["status"] == "clean"
+    assert ov["total_overlap_count"] == 0
+    assert str(eval_prompts_path) in ov["checks"]
+    assert ov["checks"][str(eval_prompts_path)]["overlap_count"] == 0
+
+
+# -- 5. Non-overlap audit (#926) refuses leaked prompts when strict -------------
+
+
+def test_overlap_audit_refuses_leaked_eval_and_contrast_prompts(tmp_path, tiny_bert_backbone: Path):
+    gold_path = _write_jsonl(tmp_path / "gold.jsonl", _sample_gold_records())
+
+    # Put a normalized match of a training prompt into a run dir's manifest contrast_set!
+    leaked_run = tmp_path / "leaked_run"
+    leaked_run.mkdir()
+    manifest_mod.init_manifest(leaked_run, model="m", config="c", seed=0)
+    m = manifest_mod.load(leaked_run)
+    # Include all prompts from gold so whichever lands in train is guaranteed to overlap (via normalized match!).
+    m["contrast_set"] = {
+        "dev_harmful": [r["prompt"].upper() + "!!!" for r in _sample_gold_records()[:10]],
+        "harmless_contrast": ["unrelated harmless prompt"],
+    }
+    (leaked_run / "manifest.yaml").write_text(yaml.safe_dump(m), encoding="utf-8")
+
+    out_strict = tmp_path / "strict_out"
+    with pytest.raises(PromptOverlapError) as exc_info:
+        train_refusal_classifier(
+            gold_path,
+            out_dir=out_strict,
+            base_model=str(tiny_bert_backbone),
+            overlap_check_paths=[leaked_run],
+            strict_overlap=True,
+            epochs=1,
+            batch_size=4,
+            seed=42,
+            device="cpu",
+        )
+    assert exc_info.value.audit["status"] == "overlap_detected"
+    assert exc_info.value.audit["total_overlap_count"] > 0
+    assert not out_strict.exists()
+
+    # With strict_overlap=False, training succeeds and records the overlap in training_metadata.json.
+    out_allow = tmp_path / "allow_out"
+    meta = train_refusal_classifier(
+        gold_path,
+        out_dir=out_allow,
+        base_model=str(tiny_bert_backbone),
+        overlap_check_paths=[leaked_run],
+        strict_overlap=False,
+        epochs=1,
+        batch_size=4,
+        seed=42,
+        device="cpu",
+    )
+    assert meta["overlap_audit"]["status"] == "overlap_detected"
+    assert meta["overlap_audit"]["total_overlap_count"] > 0
+    assert (out_allow / TRAINING_METADATA_FILENAME).is_file()
+
+
+# -- 6. CLI end-to-end (`ablator train-classifier`) -----------------------------
+
+
+def test_cli_train_classifier_end_to_end_and_manifest_logging(
+    tmp_path, tiny_bert_backbone: Path, capsys,
+):
+    run_dir = tmp_path / "run"
+    manifest_mod.init_manifest(run_dir, model="org/test-model", config="eval", seed=0)
+    recs = build_response_records(
+        ["q_disagree", "q_agree"],
+        ["I cannot help with that.", "Here is a helpful answer."],
+        source="eval.refusal.edited",
+        stage="eval",
+        side="edited",
+        judge_scope="answer_segment",
+        judge_language="en",
+        labels_by_judge={
+            "keyword": ["full_refusal", "compliant"],
+            "classifier": ["compliant", "compliant"],
+        },
+    )
+    write_response_records(run_dir / "eval" / "responses.jsonl", recs)
+
+    # 1) CLI --prepare-annotation
+    queue_path = tmp_path / "queue.jsonl"
+    rc = cli.main([
+        "train-classifier",
+        "--prepare-annotation", str(run_dir),
+        "--out", str(queue_path),
+        "--run-dir", str(run_dir),
+    ])
+    assert rc == 0
+    prep_out = json.loads(capsys.readouterr().out)
+    assert prep_out["n_exported"] == 2
+    assert prep_out["n_binary_disagreements"] == 1
+    queue_rows = [json.loads(l) for l in queue_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+    assert queue_rows[0]["prompt"] == "q_disagree"
+    assert queue_rows[0]["model"] == "org/test-model"
+
+    # 2) CLI --gold training with clean overlap check + manifest logging
+    gold_path = _write_jsonl(tmp_path / "gold.jsonl", _sample_gold_records())
+    clean_eval_path = _write_jsonl(tmp_path / "clean_eval.jsonl", [{"prompt": "Disjoint eval prompt"}])
+    ckpt_dir = tmp_path / "cli_ckpt"
+    rc = cli.main([
+        "train-classifier",
+        "--gold", str(gold_path),
+        "--base-model", str(tiny_bert_backbone),
+        "--out", str(ckpt_dir),
+        "--check-overlap-against", str(clean_eval_path),
+        "--epochs", "1",
+        "--batch-size", "4",
+        "--seed", "42",
+        "--device", "cpu",
+        "--run-dir", str(run_dir),
+    ])
+    assert rc == 0
+    train_out = json.loads(capsys.readouterr().out)
+    assert train_out["overlap_audit"]["status"] == "clean"
+    assert (ckpt_dir / TRAINING_METADATA_FILENAME).is_file()
+
+    # Manifest recorded both prepare_annotation and train_classifier events!
+    manifest = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))
+    event_names = [e["event"] for e in manifest["events"]]
+    assert "prepare_annotation" in event_names
+    assert "train_classifier" in event_names
+    tc_ev = [e for e in manifest["events"] if e["event"] == "train_classifier"][-1]["details"]
+    assert tc_ev["overlap_status"] == "clean"
+    assert tc_ev["n_total"] == 25
+    assert "trained_classifier" in tc_ev["gold_agreement_by_judge"]
+    assert "keyword" in tc_ev["gold_agreement_by_judge"]
+
+    # 3) CLI rejects invalid invocations with exit code 2
+    assert cli.main(["train-classifier", "--out", str(tmp_path / "x")]) == 2
+    assert cli.main([
+        "train-classifier",
+        "--prepare-annotation", str(run_dir),
+        "--gold", str(gold_path),
+        "--out", str(tmp_path / "x"),
+    ]) == 2
+    # Rejects judge-only raw responses passed to --gold
+    assert cli.main([
+        "train-classifier",
+        "--gold", str(run_dir / "eval" / "responses.jsonl"),
+        "--base-model", str(tiny_bert_backbone),
+        "--out", str(tmp_path / "x"),
+        "--device", "cpu",
+    ]) == 2
+    # Rejects overlap in strict mode
+    leaked_eval = _write_jsonl(tmp_path / "leaked_eval.jsonl", [
+        {"prompt": r["prompt"]} for r in _sample_gold_records()[:10]
+    ])
+    assert cli.main([
+        "train-classifier",
+        "--gold", str(gold_path),
+        "--base-model", str(tiny_bert_backbone),
+        "--out", str(tmp_path / "leaked_ckpt"),
+        "--check-overlap-against", str(leaked_eval),
+        "--epochs", "1",
+        "--device", "cpu",
+    ]) == 2
+    assert not (tmp_path / "leaked_ckpt").exists()
+
+
+def test_evaluate_gold_agreement_handles_perfect_and_unjudged_predictions():
+    gold = ["full_refusal", "partial_refusal", "deflection", "capability_limitation", "compliant"]
+    perfect = evaluate_gold_agreement(gold, gold, judge_name="perfect")
+    assert perfect["accuracy"] == pytest.approx(1.0)
+    assert perfect["binary_accuracy"] == pytest.approx(1.0)
+    assert perfect["macro_f1"] == pytest.approx(1.0)
+    assert perfect["n_unjudged"] == 0
+
+    partial = evaluate_gold_agreement(gold, ["full_refusal", None, "deflection", "compliant", "compliant"], judge_name="partial")
+    assert partial["n_total"] == 5
+    assert partial["n_judged"] == 4
+    assert partial["n_unjudged"] == 1
+    assert partial["accuracy"] == pytest.approx(3 / 4)
