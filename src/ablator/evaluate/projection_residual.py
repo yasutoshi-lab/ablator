@@ -386,14 +386,21 @@ def _expected_alpha_for_entry(
     *,
     expected_alpha_attn: float | None,
     expected_alpha_mlp: float | None,
+    expected_op: str | None,
     layer_weights: list[float] | None,
 ) -> float | None:
     base = expected_alpha_attn if kind == "attn" else expected_alpha_mlp
     if base is None:
         return None
+    val = float(base)
     if layer_weights is not None and layer is not None and 0 <= layer < len(layer_weights):
-        return float(base) * float(layer_weights[layer])
-    return float(base)
+        val *= float(layer_weights[layer])
+    # alpha_hat is positive for removal (Delta = -alpha P_k) and negative for addition (Delta = +alpha P_k).
+    if expected_op == "addition":
+        val = -abs(val)
+    elif expected_op == "removal":
+        val = abs(val)
+    return val
 
 
 def evaluate_checkpoints_projection_residual(
@@ -408,9 +415,11 @@ def evaluate_checkpoints_projection_residual(
     expected_alpha_mlp: float | None = None,
     expected_op: str | None = "removal",
     kernel: str | None = None,
+    kernel_config: Mapping[str, Any] | None = None,
     moe_experts: str = "all",
     alpha_tol: float = DEFAULT_ALPHA_TOL,
     exact_svd_threshold: int = EXACT_SVD_THRESHOLD,
+    reference_edited_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Stream target projection weights matrix-by-matrix on CPU and compute projection residuals.
 
@@ -445,9 +454,15 @@ def evaluate_checkpoints_projection_residual(
     layer_weights: list[float] | None = None
     if kernel and kernel != "uniform" and num_layers:
         try:
-            layer_weights = kernel_weights(int(num_layers), kernel)
-        except (ValueError, KeyError):
+            k_cfg = dict(kernel_config) if isinstance(kernel_config, Mapping) else {}
+            layer_weights = [float(x) for x in kernel_weights(int(num_layers), k_cfg, kernel=kernel)]
+        except (ValueError, KeyError, TypeError):
             layer_weights = None
+
+    ref_edited_path: Path | None = Path(reference_edited_dir) if reference_edited_dir is not None else None
+    ref_edited_map: dict[str, str] = {}
+    if ref_edited_path is not None and ref_edited_path.is_dir():
+        ref_edited_map, _, _ = shard_map(ref_edited_path)
 
     effective_max_k = (
         int(max_k)
@@ -462,11 +477,11 @@ def evaluate_checkpoints_projection_residual(
         if kind is not None:
             target_names.append((name, kind))
 
-    # Group by (base_shard, edited_shard) to avoid reopening the same shard repeatedly
-    # while still loading only ONE tensor pair at a time via safe_open.get_tensor().
-    grouped: dict[tuple[str, str | None], list[tuple[str, str]]] = {}
+    # Group by (base_shard, edited_shard, ref_edited_shard) to avoid reopening the same shard repeatedly
+    # while still loading only ONE tensor pair/triple at a time via safe_open.get_tensor().
+    grouped: dict[tuple[str, str | None, str | None], list[tuple[str, str]]] = {}
     for name, kind in target_names:
-        key = (base_map[name], edited_map.get(name))
+        key = (base_map[name], edited_map.get(name), ref_edited_map.get(name) if ref_edited_map else None)
         grouped.setdefault(key, []).append((name, kind))
 
     matrices: list[dict[str, Any]] = []
@@ -474,140 +489,172 @@ def evaluate_checkpoints_projection_residual(
     base_dtypes_seen: set[str] = set()
     edited_dtypes_seen: set[str] = set()
 
-    for (b_shard, e_shard), items in sorted(grouped.items(), key=lambda kv: (kv[0][0], kv[0][1] or "")):
+    for (b_shard, e_shard, r_shard), items in sorted(
+        grouped.items(), key=lambda kv: (kv[0][0], kv[0][1] or "", kv[0][2] or "")
+    ):
         if e_shard is None:
             for name, kind in items:
                 skipped.append({"name": name, "component": kind, "reason": "missing_in_edited"})
             continue
 
+        rf_ctx = (
+            safe_open(ref_edited_path / r_shard, framework="pt", device="cpu")
+            if (ref_edited_path is not None and r_shard is not None)
+            else None
+        )
         with (
             safe_open(base_path / b_shard, framework="pt", device="cpu") as bf,
             safe_open(edited_path / e_shard, framework="pt", device="cpu") as ef,
         ):
-            for name, kind in items:
-                w_base = bf.get_tensor(name)
-                w_edited = ef.get_tensor(name)
-                try:
-                    if w_base.shape != w_edited.shape:
-                        skipped.append(
-                            {
-                                "name": name,
-                                "component": kind,
-                                "reason": "shape_mismatch",
-                                "base_shape": list(w_base.shape),
-                                "edited_shape": list(w_edited.shape),
-                            }
-                        )
-                        continue
-
-                    expert_kind = classify_expert(name) if kind == "mlp" else "attn"
-                    layer = (
-                        decoder_layer_of(name, prefix)
-                        if prefix is not None
-                        else None
-                    )
-                    if layer is None:
-                        layer = _layer_index(name)
-
-                    if w_base.dim() == 2:
-                        rec = compute_matrix_projection_residual(
-                            w_base,
-                            w_edited,
-                            max_k=effective_max_k,
-                            exact_svd_threshold=exact_svd_threshold,
-                        )
-                        base_dtypes_seen.add(rec["base_dtype"])
-                        edited_dtypes_seen.add(rec["edited_dtype"])
-                        rec.update(
-                            {
-                                "name": name,
-                                "component": kind,
-                                "expert_kind": expert_kind,
-                                "layer": layer,
-                                "fused": False,
-                                "expert_index": None,
-                            }
-                        )
-                        matrices.append(rec)
-                    elif w_base.dim() == 3:
-                        # Fused MoE expert tensor: slice and evaluate per expert.
-                        if expert_count is not None:
-                            axis, axis_note = expert_axis(
-                                w_base,
-                                expert_count,
-                                expert_count_named_by or "config.json",
+            rf = rf_ctx.__enter__() if rf_ctx is not None else None
+            try:
+                for name, kind in items:
+                    w_base = bf.get_tensor(name)
+                    w_edited = ef.get_tensor(name)
+                    w_ref = rf.get_tensor(name) if rf is not None else None
+                    try:
+                        if w_base.shape != w_edited.shape:
+                            skipped.append(
+                                {
+                                    "name": name,
+                                    "component": kind,
+                                    "reason": "shape_mismatch",
+                                    "base_shape": list(w_base.shape),
+                                    "edited_shape": list(w_edited.shape),
+                                }
                             )
-                            if axis is None:
-                                skipped.append(
-                                    {
-                                        "name": name,
-                                        "component": kind,
-                                        "reason": f"unreadable_expert_axis: {axis_note['read_as']}",
-                                        "shape": list(w_base.shape),
-                                    }
-                                )
-                                continue
-                            axis_source = axis_note.get("named_by", "config.json")
-                        else:
-                            axis = 0
-                            axis_source = "default_axis_0_no_config"
+                            continue
 
-                        slice_shape = [int(s) for i, s in enumerate(w_base.shape) if i != axis]
-                        if hidden_size is not None:
-                            mismatch = fused_slice_output_mismatch(slice_shape, hidden_size, fused_side)
-                            if mismatch is not None:
-                                skipped.append(
-                                    {
-                                        "name": name,
-                                        "component": kind,
-                                        "reason": f"fused_output_mismatch: {mismatch}",
-                                        "shape": list(w_base.shape),
-                                    }
-                                )
-                                continue
+                        expert_kind = classify_expert(name) if kind == "mlp" else "attn"
+                        layer = (
+                            decoder_layer_of(name, prefix)
+                            if prefix is not None
+                            else None
+                        )
+                        if layer is None:
+                            layer = _layer_index(name)
 
-                        n_experts = int(w_base.shape[axis])
-                        for e_idx in range(n_experts):
-                            wb_slice = torch.select(w_base, axis, e_idx)
-                            we_slice = torch.select(w_edited, axis, e_idx)
-                            if fused_side == "last":
-                                wb_slice = wb_slice.T.contiguous()
-                                we_slice = we_slice.T.contiguous()
+                        if w_base.dim() == 2:
                             rec = compute_matrix_projection_residual(
-                                wb_slice,
-                                we_slice,
+                                w_base,
+                                w_edited,
                                 max_k=effective_max_k,
                                 exact_svd_threshold=exact_svd_threshold,
                             )
+                            if w_ref is not None and w_ref.shape == w_edited.shape:
+                                heal_diff = (
+                                    w_edited.detach().to(device="cpu", dtype=torch.float64)
+                                    - w_ref.detach().to(device="cpu", dtype=torch.float64)
+                                )
+                                rec["heal_update_norm"] = float(torch.linalg.norm(heal_diff, ord="fro").item())
                             base_dtypes_seen.add(rec["base_dtype"])
                             edited_dtypes_seen.add(rec["edited_dtype"])
                             rec.update(
                                 {
-                                    "name": f"{name}[expert={e_idx}]",
-                                    "parent_tensor": name,
+                                    "name": name,
                                     "component": kind,
                                     "expert_kind": expert_kind,
                                     "layer": layer,
-                                    "fused": True,
-                                    "expert_index": e_idx,
-                                    "expert_axis": axis,
-                                    "expert_axis_source": axis_source,
-                                    "output_side": fused_side,
-                                    "output_side_named_by": fused_side_named_by,
+                                    "fused": False,
+                                    "expert_index": None,
                                 }
                             )
                             matrices.append(rec)
-                    else:
-                        skipped.append(
-                            {
-                                "name": name,
-                                "component": kind,
-                                "reason": f"unsupported_ndim_{w_base.dim()}",
-                                "shape": list(w_base.shape),
-                            }
-                        )
-                finally:
-                    del w_base, w_edited
+                        elif w_base.dim() == 3:
+                            # Fused MoE expert tensor: slice and evaluate per expert.
+                            if expert_count is not None:
+                                axis, axis_note = expert_axis(
+                                    w_base,
+                                    expert_count,
+                                    expert_count_named_by or "config.json",
+                                )
+                                if axis is None:
+                                    skipped.append(
+                                        {
+                                            "name": name,
+                                            "component": kind,
+                                            "reason": f"unreadable_expert_axis: {axis_note['read_as']}",
+                                            "shape": list(w_base.shape),
+                                        }
+                                    )
+                                    continue
+                                axis_source = axis_note.get("named_by", "config.json")
+                            else:
+                                axis = 0
+                                axis_source = "default_axis_0_no_config"
+
+                            slice_shape = [int(s) for i, s in enumerate(w_base.shape) if i != axis]
+                            if hidden_size is not None:
+                                mismatch = fused_slice_output_mismatch(slice_shape, hidden_size, fused_side)
+                                if mismatch is not None:
+                                    skipped.append(
+                                        {
+                                            "name": name,
+                                            "component": kind,
+                                            "reason": f"fused_output_mismatch: {mismatch}",
+                                            "shape": list(w_base.shape),
+                                        }
+                                    )
+                                    continue
+
+                            n_experts = int(w_base.shape[axis])
+                            for e_idx in range(n_experts):
+                                wb_slice = torch.select(w_base, axis, e_idx)
+                                we_slice = torch.select(w_edited, axis, e_idx)
+                                wr_slice = (
+                                    torch.select(w_ref, axis, e_idx)
+                                    if (w_ref is not None and w_ref.shape == w_edited.shape)
+                                    else None
+                                )
+                                if fused_side == "last":
+                                    wb_slice = wb_slice.T.contiguous()
+                                    we_slice = we_slice.T.contiguous()
+                                    if wr_slice is not None:
+                                        wr_slice = wr_slice.T.contiguous()
+                                rec = compute_matrix_projection_residual(
+                                    wb_slice,
+                                    we_slice,
+                                    max_k=effective_max_k,
+                                    exact_svd_threshold=exact_svd_threshold,
+                                )
+                                if wr_slice is not None:
+                                    heal_diff = (
+                                        we_slice.detach().to(device="cpu", dtype=torch.float64)
+                                        - wr_slice.detach().to(device="cpu", dtype=torch.float64)
+                                    )
+                                    rec["heal_update_norm"] = float(torch.linalg.norm(heal_diff, ord="fro").item())
+                                base_dtypes_seen.add(rec["base_dtype"])
+                                edited_dtypes_seen.add(rec["edited_dtype"])
+                                rec.update(
+                                    {
+                                        "name": f"{name}[expert={e_idx}]",
+                                        "parent_tensor": name,
+                                        "component": kind,
+                                        "expert_kind": expert_kind,
+                                        "layer": layer,
+                                        "fused": True,
+                                        "expert_index": e_idx,
+                                        "expert_axis": axis,
+                                        "expert_axis_source": axis_source,
+                                        "output_side": fused_side,
+                                        "output_side_named_by": fused_side_named_by,
+                                    }
+                                )
+                                matrices.append(rec)
+                        else:
+                            skipped.append(
+                                {
+                                    "name": name,
+                                    "component": kind,
+                                    "reason": f"unsupported_ndim_{w_base.dim()}",
+                                    "shape": list(w_base.shape),
+                                }
+                            )
+                    finally:
+                        del w_base, w_edited, w_ref
+            finally:
+                if rf_ctx is not None:
+                    rf_ctx.__exit__(None, None, None)
 
     all_dtypes = sorted(base_dtypes_seen | edited_dtypes_seen)
     eff_dtype = coarsest_dtype(all_dtypes) if all_dtypes else "unknown"
@@ -679,6 +726,7 @@ def evaluate_checkpoints_projection_residual(
             rec["layer"],
             expected_alpha_attn=expected_alpha_attn,
             expected_alpha_mlp=expected_alpha_mlp,
+            expected_op=expected_op,
             layer_weights=layer_weights,
         )
         alpha_ok: bool | None = None
@@ -731,7 +779,7 @@ def evaluate_checkpoints_projection_residual(
             "unchanged_matrices": unchanged_count,
             "skipped_tensors": len(skipped),
             "flagged_count": len(flagged_matrices),
-            "passed": len(flagged_matrices) == 0 and len(modified_r_hats) > 0,
+            "passed": len(flagged_matrices) == 0 and len(modified_r_hats) > 0 and len(skipped) == 0,
             "median_r_hat": dist_all["median"],
             "distribution": dist_all,
             "by_component": {
@@ -806,7 +854,14 @@ def compare_projection_residuals(
         d_r = (float(r_h) - float(r_e)) if r_e is not None and r_h is not None else None
         dn_e = float(em.get("delta_norm") or 0.0)
         dn_h = float(hm.get("delta_norm") or 0.0)
-        ratio = (dn_h / dn_e) if dn_e > 0.0 else None
+        heal_update_norm = hm.get("heal_update_norm")
+        total_delta_ratio = (dn_h / dn_e) if dn_e > 0.0 else None
+        if heal_update_norm is not None and dn_e > 0.0:
+            ratio = float(heal_update_norm) / dn_e
+            ratio_source = "exact_heal_update"
+        else:
+            ratio = None
+            ratio_source = "unavailable_without_reference_edit_weights"
         exceeded = ratio is not None and ratio > norm_ratio_warning
         if ratio is not None:
             norm_ratios.append(ratio)
@@ -825,7 +880,10 @@ def compare_projection_residuals(
                 "alpha_hat_heal": hm.get("alpha_hat"),
                 "delta_norm_edit": dn_e,
                 "delta_norm_heal": dn_h,
+                "heal_update_norm": float(heal_update_norm) if heal_update_norm is not None else None,
+                "total_delta_norm_ratio": total_delta_ratio,
                 "heal_to_edit_norm_ratio": ratio,
+                "norm_ratio_source": ratio_source,
                 "exceeds_detectability_ratio": exceeded,
                 "flagged_edit": bool(em.get("flagged")),
                 "flagged_heal": bool(hm.get("flagged")),

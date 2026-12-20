@@ -5183,6 +5183,25 @@ def cmd_projection_residual(args: argparse.Namespace) -> int:
     )
     expected_op = args.expected_op if args.expected_op is not None else edit_cfg.get("op", "removal")
     kernel = args.kernel if args.kernel is not None else edit_cfg.get("kernel")
+    kernel_config = edit_cfg.get("kernel_shape") if isinstance(edit_cfg.get("kernel_shape"), dict) else edit_cfg
+
+    compare_path: Path | None = Path(args.compare_to) if args.compare_to else None
+    if compare_path is None and args.stage == "heal" and run_dir is not None:
+        candidate_ref = run_dir / "eval" / "projection_residual.json"
+        if candidate_ref.is_file():
+            compare_path = candidate_ref
+
+    ref_record: dict | None = None
+    ref_edited_dir: str | None = None
+    if compare_path is not None:
+        try:
+            ref_record = json.loads(compare_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            print(f"INPUT ERROR: could not read --compare-to {compare_path}: {exc}", file=sys.stderr)
+            return 2
+        cand_ref_ed = ref_record.get("edited_dir") if isinstance(ref_record, dict) else None
+        if cand_ref_ed and Path(str(cand_ref_ed)).is_dir():
+            ref_edited_dir = str(cand_ref_ed)
 
     try:
         record = evaluate_checkpoints_projection_residual(
@@ -5196,25 +5215,16 @@ def cmd_projection_residual(args: argparse.Namespace) -> int:
             expected_alpha_mlp=float(expected_alpha_mlp) if expected_alpha_mlp is not None else None,
             expected_op=expected_op,
             kernel=kernel,
+            kernel_config=kernel_config,
             moe_experts=args.moe_experts,
             alpha_tol=float(args.alpha_tol),
+            reference_edited_dir=ref_edited_dir,
         )
     except ValueError as exc:
         print(f"INPUT ERROR: {exc}", file=sys.stderr)
         return 2
 
-    compare_path: Path | None = Path(args.compare_to) if args.compare_to else None
-    if compare_path is None and args.stage == "heal" and run_dir is not None:
-        candidate_ref = run_dir / "eval" / "projection_residual.json"
-        if candidate_ref.is_file():
-            compare_path = candidate_ref
-
-    if compare_path is not None:
-        try:
-            ref_record = json.loads(compare_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            print(f"INPUT ERROR: could not read --compare-to {compare_path}: {exc}", file=sys.stderr)
-            return 2
+    if ref_record is not None and compare_path is not None:
         record["post_heal_comparison"] = compare_projection_residuals(ref_record, record)
         record["compared_to"] = str(compare_path)
 
@@ -5301,7 +5311,7 @@ def cmd_projection_residual(args: argparse.Namespace) -> int:
     if out_path is not None:
         print(f"  wrote {out_path}")
 
-    return 1 if (args.strict and flagged) else 0
+    return 1 if (args.strict and not summary["passed"]) else 0
 
 
 def cmd_diagnostics(args: argparse.Namespace) -> int:

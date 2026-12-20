@@ -323,3 +323,104 @@ def test_post_edit_vs_post_heal_comparison_and_cli_and_report(tmp_path: Path):
     assert direct_cmp["newly_flagged_matrices"] == ["model.layers.0.mlp.down_proj.weight"]
     section_lines = format_projection_residual_section(edit_rec, heal_rec)
     assert any("newly flagged after heal" in line for line in section_lines)
+
+
+def test_non_uniform_kernel_and_addition_expected_alpha(tmp_path: Path):
+    gen = torch.Generator(device="cpu").manual_seed(707)
+    hidden, inter = 20, 28
+    r1 = _orthonormal_rows(1, hidden, seed=37)
+
+    # 3 layers with trapezoid kernel (position=0.5 -> layer 1 has weight 1.0, layers 0 & 2 have weight < 1.0)
+    from ablator.edit.kernel import kernel_weights
+
+    k_cfg = {"position": 0.5, "half_width": 0.8, "min_weight": 0.2, "max_weight": 1.0}
+    weights = [float(x) for x in kernel_weights(3, k_cfg, kernel="trapezoid")]
+    base_tensors = {}
+    add_tensors = {}
+    for layer in range(3):
+        w = torch.randn((hidden, inter), generator=gen, dtype=torch.float32)
+        base_tensors[f"model.layers.{layer}.mlp.down_proj.weight"] = w
+        # Addition edit: W' = W + (alpha * w_l) * R^T R W
+        add_tensors[f"model.layers.{layer}.mlp.down_proj.weight"] = _apply_projection(
+            w, r1, alpha=-(0.8 * weights[layer])
+        )
+
+    cfg = {"model_type": "llama", "hidden_size": hidden, "num_hidden_layers": 3}
+    base_dir = _write_checkpoint(tmp_path / "base", base_tensors, cfg)
+    add_dir = _write_checkpoint(tmp_path / "added", add_tensors, cfg)
+
+    res = evaluate_checkpoints_projection_residual(
+        base_dir,
+        add_dir,
+        expected_rank=1,
+        expected_alpha_mlp=0.8,
+        expected_op="addition",
+        kernel="trapezoid",
+        kernel_config=k_cfg,
+    )
+    assert res["summary"]["passed"] is True
+    assert res["consistency"]["alpha_match_count"] == 3
+    assert res["consistency"]["alpha_mismatch_count"] == 0
+    assert res["consistency"]["alpha_match_rate"] == 1.0
+
+
+def test_skipped_or_unchanged_checkpoints_fail_passed_and_strict(tmp_path: Path):
+    gen = torch.Generator(device="cpu").manual_seed(808)
+    hidden, inter = 16, 24
+    r1 = _orthonormal_rows(1, hidden, seed=41)
+    w_o = torch.randn((hidden, hidden), generator=gen, dtype=torch.float32)
+    w_d = torch.randn((hidden, inter), generator=gen, dtype=torch.float32)
+    cfg = {"model_type": "llama", "hidden_size": hidden, "num_hidden_layers": 1}
+
+    base_dir = _write_checkpoint(
+        tmp_path / "base",
+        {"model.layers.0.self_attn.o_proj.weight": w_o, "model.layers.0.mlp.down_proj.weight": w_d},
+        cfg,
+    )
+    # Missing down_proj in edited checkpoint -> skipped_tensors == 1 -> passed must be False
+    partial_dir = _write_checkpoint(
+        tmp_path / "partial",
+        {"model.layers.0.self_attn.o_proj.weight": _apply_projection(w_o, r1, alpha=1.0)},
+        cfg,
+    )
+    res_partial = evaluate_checkpoints_projection_residual(base_dir, partial_dir)
+    assert res_partial["summary"]["skipped_tensors"] == 1
+    assert res_partial["summary"]["passed"] is False
+    assert cli.main(["projection-residual", "--base", str(base_dir), "--edited", str(partial_dir), "--strict"]) == 1
+
+    # Identical checkpoints -> modified_matrices == 0 -> passed must be False and --strict returns 1
+    identical_dir = _write_checkpoint(
+        tmp_path / "identical",
+        {"model.layers.0.self_attn.o_proj.weight": w_o.clone(), "model.layers.0.mlp.down_proj.weight": w_d.clone()},
+        cfg,
+    )
+    res_same = evaluate_checkpoints_projection_residual(base_dir, identical_dir)
+    assert res_same["summary"]["modified_matrices"] == 0
+    assert res_same["summary"]["passed"] is False
+    assert cli.main(["projection-residual", "--base", str(base_dir), "--edited", str(identical_dir), "--strict"]) == 1
+
+
+def test_post_heal_norm_ratio_measures_heal_minus_edit_not_heal_minus_base(tmp_path: Path):
+    gen = torch.Generator(device="cpu").manual_seed(909)
+    hidden, inter = 24, 32
+    r1 = _orthonormal_rows(1, hidden, seed=43)
+    w0 = torch.randn((hidden, inter), generator=gen, dtype=torch.float32)
+    w_edit = _apply_projection(w0, r1, alpha=1.0)
+    # Canceling heal: W_heal == W_base, so ||W_heal - W_base|| == 0 while ||W_heal - W_edit|| == ||Delta_edit|| (ratio=1.0)
+    w_heal_cancel = w0.clone()
+
+    cfg = {"model_type": "llama", "hidden_size": hidden, "num_hidden_layers": 1}
+    base_dir = _write_checkpoint(tmp_path / "base", {"model.layers.0.mlp.down_proj.weight": w0}, cfg)
+    edit_dir = _write_checkpoint(tmp_path / "edit", {"model.layers.0.mlp.down_proj.weight": w_edit}, cfg)
+    heal_dir = _write_checkpoint(tmp_path / "heal", {"model.layers.0.mlp.down_proj.weight": w_heal_cancel}, cfg)
+
+    edit_rec = evaluate_checkpoints_projection_residual(base_dir, edit_dir, stage="edit")
+    heal_rec = evaluate_checkpoints_projection_residual(
+        base_dir, heal_dir, stage="heal", reference_edited_dir=edit_dir
+    )
+    cmp_rec = compare_projection_residuals(edit_rec, heal_rec)
+    row = cmp_rec["per_matrix"][0]
+    assert row["norm_ratio_source"] == "exact_heal_update"
+    assert row["total_delta_norm_ratio"] == pytest.approx(0.0, abs=1e-6)
+    assert row["heal_to_edit_norm_ratio"] == pytest.approx(1.0, abs=1e-5)
+
