@@ -602,5 +602,51 @@ def test_stale_projection_residual_excluded_after_new_edit_and_invalid_dirs_retu
     assert cli.main(["projection-residual", "--base", str(base_dir), "--edited", str(a_file)]) == 2
 
 
+def test_overwritten_ref_checkpoint_and_incompatible_report_records(tmp_path: Path):
+    gen = torch.Generator(device="cpu").manual_seed(1414)
+    hidden, inter = 20, 28
+    r1 = _orthonormal_rows(1, hidden, seed=67)
+    w = torch.randn((hidden, inter), generator=gen, dtype=torch.float32)
+    cfg = {"model_type": "llama", "hidden_size": hidden, "num_hidden_layers": 1}
+
+    base_a = _write_checkpoint(tmp_path / "base_a", {"model.layers.0.mlp.down_proj.weight": w}, cfg)
+    base_b = _write_checkpoint(tmp_path / "base_b", {"model.layers.0.mlp.down_proj.weight": w.clone()}, cfg)
+    run_dir = tmp_path / "run"
+    _write_checkpoint(
+        run_dir / "artifacts",
+        {"model.layers.0.mlp.down_proj.weight": _apply_projection(w, r1, alpha=1.0)},
+        cfg,
+    )
+    manifest = manifest_mod.init_manifest(run_dir, model=str(base_a), config="test", seed=0)
+    manifest["edit"] = {"rank": 1, "alpha_mlp": 1.0, "op": "removal"}
+    manifest_mod.write(run_dir, manifest)
+
+    assert cli.main(["projection-residual", "--run-dir", str(run_dir)]) == 0
+
+    # Overwrite artifacts/ in place with heavily perturbed healed weights
+    _write_checkpoint(
+        run_dir / "artifacts",
+        {"model.layers.0.mlp.down_proj.weight": w + 3.0 * torch.randn((hidden, inter), generator=gen)},
+        cfg,
+    )
+    assert cli.main(
+        ["projection-residual", "--run-dir", str(run_dir), "--edited", str(run_dir / "artifacts"), "--stage", "heal"]
+    ) == 0
+    heal_rec = json.loads((run_dir / "eval" / "projection_residual_heal.json").read_text(encoding="utf-8"))
+    cmp_rec = heal_rec["post_heal_comparison"]
+    # Because artifacts/ was overwritten in place, exact heal update ratio must be unavailable (not bogus 0.0)
+    assert cmp_rec["norm_ratio_measured_count"] == 0
+    assert cmp_rec["exceeded_detectability_ratio_count"] is None
+
+    # Incompatible independent records in run_dir/eval/ (different base_dir) must not crash summarize() or render_model_card()
+    heal_other_base = evaluate_checkpoints_projection_residual(base_b, run_dir / "artifacts", stage="heal")
+    (run_dir / "eval" / "projection_residual_heal.json").write_text(json.dumps(heal_other_base), encoding="utf-8")
+    summary = summarize(run_dir)
+    assert "post_heal_comparison_unavailable" in summary["projection_residual"]
+    card = render_model_card(run_dir)
+    assert "post-heal vs post-edit**: unavailable" in card
+
+
+
 
 

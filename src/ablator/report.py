@@ -1902,6 +1902,7 @@ def _projection_residual_summary(evals: dict[str, Any]) -> dict[str, Any] | None
         "consistency": record.get("consistency"),
     }
     comparison = None
+    comparison_unavailable: str | None = None
     if isinstance(heal, dict) and isinstance(heal.get("post_heal_comparison"), dict):
         comparison = heal["post_heal_comparison"]
     elif isinstance(primary, dict) and isinstance(primary.get("post_heal_comparison"), dict):
@@ -1909,11 +1910,16 @@ def _projection_residual_summary(evals: dict[str, Any]) -> dict[str, Any] | None
     elif isinstance(primary, dict) and isinstance(heal, dict):
         from .evaluate.projection_residual import compare_projection_residuals
 
-        comparison = compare_projection_residuals(primary, heal)
+        try:
+            comparison = compare_projection_residuals(primary, heal)
+        except ValueError as exc:
+            comparison_unavailable = str(exc)
     if comparison is not None:
         out["post_heal_comparison"] = {
             k: v for k, v in comparison.items() if k != "per_matrix"
         }
+    elif comparison_unavailable is not None:
+        out["post_heal_comparison_unavailable"] = comparison_unavailable
     return out
 
 
@@ -1972,6 +1978,7 @@ def format_projection_residual_section(
         lines.append(f"- **flagged matrices**: {shown}{suffix}")
 
     comparison = None
+    comparison_unavailable: str | None = None
     if isinstance(heal_payload, dict) and isinstance(heal_payload.get("post_heal_comparison"), dict):
         comparison = heal_payload["post_heal_comparison"]
     elif isinstance(payload, dict) and isinstance(payload.get("post_heal_comparison"), dict):
@@ -1979,7 +1986,10 @@ def format_projection_residual_section(
     elif isinstance(payload, dict) and isinstance(heal_payload, dict):
         from .evaluate.projection_residual import compare_projection_residuals
 
-        comparison = compare_projection_residuals(payload, heal_payload)
+        try:
+            comparison = compare_projection_residuals(payload, heal_payload)
+        except ValueError as exc:
+            comparison_unavailable = str(exc)
 
     if comparison is not None:
         e_med = comparison.get("edit_median_r_hat")
@@ -2005,6 +2015,8 @@ def format_projection_residual_section(
             shown_n = ", ".join(f"`{name}`" for name in newly[:10])
             suffix_n = f" (+{len(newly) - 10} more)" if len(newly) > 10 else ""
             lines.append(f"  - newly flagged after heal: {shown_n}{suffix_n}")
+    elif comparison_unavailable is not None:
+        lines.append(f"- **post-heal vs post-edit**: unavailable ({comparison_unavailable})")
     return lines
 
 

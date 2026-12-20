@@ -5221,7 +5221,21 @@ def cmd_projection_residual(args: argparse.Namespace) -> int:
             return 2
         cand_ref_ed = ref_record.get("edited_dir")
         if cand_ref_ed and Path(str(cand_ref_ed)).is_dir():
-            ref_edited_dir = str(cand_ref_ed)
+            cand_path = Path(str(cand_ref_ed))
+            # Verify the reference checkpoint is not the current target dir and has not been overwritten
+            # since the post-edit measurement (issue #931).
+            same_dir = cand_path.resolve() == Path(edited_arg).resolve()
+            recorded_hashes = ref_record.get("edited_shard_hashes")
+            hashes_ok = False
+            if not same_dir and isinstance(recorded_hashes, dict) and recorded_hashes:
+                from .shard_export import _hash_file_sha256
+
+                hashes_ok = all(
+                    (cand_path / shard).is_file() and _hash_file_sha256(cand_path / shard) == digest
+                    for shard, digest in recorded_hashes.items()
+                )
+            if hashes_ok:
+                ref_edited_dir = str(cand_ref_ed)
 
     try:
         record = evaluate_checkpoints_projection_residual(

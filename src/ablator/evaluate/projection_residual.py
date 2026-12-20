@@ -49,6 +49,7 @@ from ..edit.weights import (
     model_types_of,
 )
 from ..shard_export import (
+    _hash_file_sha256,
     decoder_layer_of,
     decoder_prefix,
     is_bias,
@@ -500,6 +501,7 @@ def evaluate_checkpoints_projection_residual(
     skipped: list[dict[str, Any]] = []
     base_dtypes_seen: set[str] = set()
     edited_dtypes_seen: set[str] = set()
+    edited_shards_read: set[str] = set()
 
     for (b_shard, e_shard, r_shard), items in sorted(
         grouped.items(), key=lambda kv: (kv[0][0], kv[0][1] or "", kv[0][2] or "")
@@ -508,6 +510,7 @@ def evaluate_checkpoints_projection_residual(
             for name, kind in items:
                 skipped.append({"name": name, "component": kind, "reason": "missing_in_edited"})
             continue
+        edited_shards_read.add(e_shard)
 
         rf_ctx = (
             safe_open(ref_edited_path / r_shard, framework="pt", device="cpu")
@@ -784,11 +787,16 @@ def evaluate_checkpoints_projection_residual(
     if threshold is None and len(thresholds_by_dtype) > 1:
         threshold_source = "per_matrix_dtype_default"
 
+    edited_shard_hashes = {
+        shard: _hash_file_sha256(edited_path / shard) for shard in sorted(edited_shards_read)
+    }
+
     return {
         "schema_version": 1,
         "stage": stage,
         "base_dir": str(base_path),
         "edited_dir": str(edited_path),
+        "edited_shard_hashes": edited_shard_hashes,
         "max_k": effective_max_k,
         "moe_experts": moe_experts,
         "measured_dtypes": {
