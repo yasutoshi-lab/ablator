@@ -465,7 +465,9 @@ class ServedGeneration:
         except BaseException:
             for fut in in_flight:
                 fut.cancel()
-            pool.shutdown(wait=False, cancel_futures=True)
+            # Drain already-running requests before returning so callers (e.g. LoRA adapter unload) never race
+            # with in-flight server inference (PR #1091 review round 5).
+            pool.shutdown(wait=True, cancel_futures=True)
             raise
         else:
             pool.shutdown(wait=True)
