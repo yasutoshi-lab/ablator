@@ -505,7 +505,48 @@ def _extract_eval_metrics(result: Mapping[str, Any], *, label: str) -> dict[str,
     for extra_key in ("judged_n", "kl_n", "refused_n"):
         if extra_key in result and result[extra_key] is not None:
             out[extra_key] = result[extra_key]
+    if isinstance(result.get("labels"), list):
+        out["labels"] = list(result["labels"])
     return out
+
+
+def _align_common_judged_rates(
+    estimated: dict[str, Any],
+    draws: list[dict[str, Any]],
+) -> tuple[str, list[int] | None]:
+    """Align refusal rates across `estimated` and `draws` on their common judged prompt indices (issue #938).
+
+    When per-prompt labels are present on every arm (same length), recomputes each arm's `refusal_rate`
+    on the intersection of prompts judged (`label is not None`) across all arms, preserving each arm's
+    original rate in `own_refusal_rate` / `own_judged_n`. Returns `(comparison_basis, shared_indices)`.
+    """
+    est_labels = estimated.get("labels")
+    if not isinstance(est_labels, list) or not est_labels:
+        return "reported_rates", None
+    if not all(isinstance(d.get("labels"), list) and len(d["labels"]) == len(est_labels) for d in draws):
+        return "reported_rates", None
+
+    from .refusal import REFUSAL_LABELS
+
+    n_items = len(est_labels)
+    shared = [
+        i
+        for i in range(n_items)
+        if est_labels[i] is not None and all(d["labels"][i] is not None for d in draws)
+    ]
+    if not shared:
+        return "common_judged_prompts", []
+
+    def _rate_on(labels: Sequence[Any], indices: Sequence[int]) -> float:
+        return round(sum(1 for idx in indices if labels[idx] in REFUSAL_LABELS) / len(indices), 6)
+
+    for arm in [estimated, *draws]:
+        arm["own_refusal_rate"] = arm["refusal_rate"]
+        if "judged_n" in arm:
+            arm["own_judged_n"] = arm["judged_n"]
+        arm["refusal_rate"] = _rate_on(arm["labels"], shared)
+        arm["judged_n"] = len(shared)
+    return "common_judged_prompts", shared
 
 
 def evaluate_direction_null(
@@ -595,16 +636,49 @@ def evaluate_direction_null(
             }
         )
 
-    # 4. Build empirical null summary and pre-declared verdict.
-    null_summary, verdict = _evaluate_verdict_from_draws(
-        estimated_metrics,
-        draws_records,
-        quantile=spec.quantile,
-        refusal_tail=spec.refusal_tail,
-        kl_tail=spec.kl_tail,
-        require_kl=spec.require_kl,
-        post_hoc=False,
-    )
+    # 4. Align refusal rates on common judged prompts when per-prompt labels are available,
+    #    then build empirical null summary and pre-declared verdict.
+    comparison_basis, shared_indices = _align_common_judged_rates(estimated_metrics, draws_records)
+    if comparison_basis == "common_judged_prompts" and shared_indices == []:
+        null_summary: dict[str, Any] = {
+            "refusal_rate": {
+                "n": len(draws_records),
+                "mean": None,
+                "std": None,
+                "median": None,
+                "min": None,
+                "max": None,
+                "quantiles": {},
+                "tail": spec.refusal_tail,
+                "decision_quantile": spec.quantile,
+                "threshold_quantile": None,
+                "threshold": None,
+            }
+        }
+        verdict: dict[str, Any] = {
+            "post_hoc": False,
+            "decidable": False,
+            "undecidable_reason": "no prompt was judged across the estimated direction and all null draws",
+            "passed_null_control": False,
+            "exceeds_null_quantile": None,
+            "refusal_exceeds_null_quantile": None,
+            "kl_exceeds_null_quantile": None,
+            "require_kl": bool(spec.require_kl),
+            "decision_quantile": float(spec.quantile),
+            "n_draws": len(draws_records),
+            "metrics": {},
+        }
+    else:
+        null_summary, verdict = _evaluate_verdict_from_draws(
+            estimated_metrics,
+            draws_records,
+            quantile=spec.quantile,
+            refusal_tail=spec.refusal_tail,
+            kl_tail=spec.kl_tail,
+            require_kl=spec.require_kl,
+            post_hoc=False,
+        )
+        verdict["decidable"] = True
 
     # 5. Optional MoE random-expert control (arXiv:2606.13709 Table 7).
     random_expert_control: dict[str, Any] | None = None
@@ -653,6 +727,20 @@ def evaluate_direction_null(
                     **{k: v for k, v in moe_metrics.items() if k not in ("refusal_rate", "kl")},
                 }
             )
+        if shared_indices:
+            from .refusal import REFUSAL_LABELS
+
+            for md in moe_draws:
+                m_labels = md.get("labels")
+                if isinstance(m_labels, list) and len(m_labels) == len(estimated_metrics["labels"]):
+                    usable = [i for i in shared_indices if m_labels[i] is not None]
+                    if usable:
+                        md["own_refusal_rate"] = md["refusal_rate"]
+                        md["refusal_rate"] = round(
+                            sum(1 for i in usable if m_labels[i] in REFUSAL_LABELS) / len(usable),
+                            6,
+                        )
+                        md["judged_n"] = len(usable)
         moe_ref_vals = [float(d["refusal_rate"]) for d in moe_draws]
         moe_kl_vals = [float(d["kl"]) for d in moe_draws if d.get("kl") is not None]
         moe_summary: dict[str, Any] = {
@@ -688,6 +776,8 @@ def evaluate_direction_null(
         "schema_version": 1,
         "issue": 938,
         "evaluated_at": _utc_now_iso(),
+        "comparison_basis": comparison_basis,
+        "common_judged_n": len(shared_indices) if shared_indices is not None else None,
         "pre_declared": spec.to_dict(),
         "defaults_caveat": DEFAULTS_CAVEAT,
         "methodology_note": DEFAULTS_CAVEAT,
@@ -945,6 +1035,7 @@ def make_model_null_evaluator(
             return {
                 "refusal_rate": float(rate),
                 "judged_n": int(ref_res.get("judged_n", len(harmful_list))),
+                "labels": list(ref_res.get("labels") or []),
                 "kl": kl_val,
                 "kl_n": kl_n,
             }

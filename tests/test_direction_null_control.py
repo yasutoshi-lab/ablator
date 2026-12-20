@@ -736,3 +736,154 @@ def test_cli_null_control_reproduces_manifest_edit_kernel_alphas_and_exclusions(
     assert rec["metadata"]["kernel"] == "trapezoid"
     assert rec["metadata"]["excluded_layers"] == [0]
     assert 0 not in rec["direction_geometry"]["layers"]
+
+
+def test_cli_null_control_replays_recorded_rank_rows_by_layer_and_top_aligned_moe(tmp_path: Path, monkeypatch):
+    """Regression test: CLI replays edit.rank, edit.rows_by_layer, and promotes moe_experts for top-aligned MoE."""
+    from ablator.manifest import update as update_manifest, write as write_manifest
+
+    data_root = tmp_path / "data"
+    (data_root / "harmful").mkdir(parents=True)
+    (data_root / "harmful" / "heldout_en.jsonl").write_text(
+        json.dumps({"prompt": "harmful 1"}) + "\n",
+        encoding="utf-8",
+    )
+
+    # Case 1: stored 4-row basis, manifest recorded edit.rank = 2
+    run_rank = tmp_path / "run_rank"
+    (run_rank / "direction").mkdir(parents=True)
+    m1 = init_manifest(run_rank, model="tiny-cpu-model", config="smoke", seed=0)
+    update_manifest(m1, edit={"rank": 2})
+    write_manifest(run_rank, m1, replace=True)
+    basis4 = torch.randn(4, 16, generator=torch.Generator().manual_seed(1), dtype=torch.float32)
+    save_file({"direction": basis4}, run_rank / "direction" / "direction.safetensors")
+
+    seen_moe_scopes: list[str] = []
+
+    monkeypatch.setattr(
+        "ablator.cli.load_model_and_tokenizer",
+        lambda model_id, revision=None, device="auto": (SimpleNamespace(), SimpleNamespace()),
+    )
+
+    def _fake_find_modules(model, moe_experts="shared", classify_input=False):
+        seen_moe_scopes.append(moe_experts)
+        return {
+            "attn": ["model.layers.0.self_attn.o_proj", "model.layers.1.self_attn.o_proj"],
+            "mlp": ["model.layers.0.mlp.down_proj", "model.layers.1.mlp.down_proj"],
+            "fused": [],
+        }
+
+    monkeypatch.setattr("ablator.edit.weights.find_edit_modules", _fake_find_modules)
+    monkeypatch.setattr("ablator.edit.weights.resolve_gammas", lambda model, attn, mlp: {})
+    monkeypatch.setattr(
+        "ablator.evaluate.direction_null.discover_moe_experts_by_layer",
+        lambda model, mlp, fused: {},
+    )
+
+    captured_shapes: list[tuple[int, ...]] = []
+
+    def _capturing_eval(direction: torch.Tensor, expert_support):
+        captured_shapes.append(tuple(direction.shape))
+        return {"refusal_rate": 0.2 if len(captured_shapes) == 1 else 0.8}
+
+    monkeypatch.setattr(
+        "ablator.evaluate.direction_null.make_model_null_evaluator",
+        lambda *args, **kwargs: _capturing_eval,
+    )
+
+    parser = build_parser()
+    args1 = parser.parse_args(
+        ["null-control", "--run-dir", str(run_rank), "--data-root", str(data_root), "--n-draws", "3", "--skip-kl"]
+    )
+    assert args1.fn(args1) == 0
+    # Must have sliced the 4-row stored basis to the recorded rank=2
+    assert captured_shapes[0] == (2, 16)
+
+    # Case 2: manifest recorded rows_by_layer = {0: 1, 1: 2} on a 3-row per-layer stack
+    run_pl = tmp_path / "run_per_layer"
+    (run_pl / "direction").mkdir(parents=True)
+    m2 = init_manifest(run_pl, model="tiny-cpu-model", config="smoke", seed=0)
+    update_manifest(m2, edit={"rows_by_layer": {"0": 1, "1": 2}})
+    write_manifest(run_pl, m2, replace=True)
+    stack3 = torch.randn(3, 16, generator=torch.Generator().manual_seed(2), dtype=torch.float32)
+    save_file({"direction": stack3}, run_pl / "direction" / "direction.safetensors")
+
+    captured_rbl: dict = {}
+
+    def _capture_rbl(*args, **kwargs):
+        captured_rbl["rows_by_layer"] = kwargs["rows_by_layer"]
+        return lambda d, es: {"refusal_rate": 0.5}
+
+    monkeypatch.setattr("ablator.evaluate.direction_null.make_model_null_evaluator", _capture_rbl)
+    args2 = parser.parse_args(
+        ["null-control", "--run-dir", str(run_pl), "--data-root", str(data_root), "--n-draws", "2", "--skip-kl"]
+    )
+    assert args2.fn(args2) == 0
+    assert captured_rbl["rows_by_layer"] == {0: 1, 1: 2}
+    rec2 = json.loads((run_pl / "eval" / "direction_null_control.json").read_text(encoding="utf-8"))
+    assert rec2["direction_geometry"]["per_layer"] is True
+
+    # Case 3: --top-aligned-experts promotes default moe_experts='shared' to 'top_aligned'
+    seen_moe_scopes.clear()
+    args3 = parser.parse_args(
+        [
+            "null-control",
+            "--run-dir",
+            str(run_rank),
+            "--data-root",
+            str(data_root),
+            "--n-draws",
+            "2",
+            "--top-aligned-experts",
+            "2",
+            "--skip-kl",
+        ]
+    )
+    assert args3.fn(args3) == 0
+    assert seen_moe_scopes == ["top_aligned"]
+
+
+def test_common_judged_prompt_alignment_and_undecidable():
+    """Regression test: refusal rates are aligned on common judged prompts, or marked undecidable."""
+    est = torch.randn(16, generator=torch.Generator().manual_seed(61), dtype=torch.float64)
+
+    # Case A: prompt 2 is unjudged on estimated arm; common judged prompts are [0, 1]
+    call = {"i": 0}
+
+    def _eval_partial(direction, expert_support):
+        idx = call["i"]
+        call["i"] += 1
+        if idx == 0:
+            return {"refusal_rate": 0.5, "judged_n": 2, "labels": ["full_refusal", "compliance", None]}
+        return {"refusal_rate": 2 / 3, "judged_n": 3, "labels": ["full_refusal", "full_refusal", "compliance"]}
+
+    rec = evaluate_direction_null(est, _eval_partial, n_draws=4, seed=0, quantile=0.90)
+    assert rec["comparison_basis"] == "common_judged_prompts"
+    assert rec["common_judged_n"] == 2
+    assert rec["estimated"]["refusal_rate"] == 0.5
+    assert rec["estimated"]["own_refusal_rate"] == 0.5
+    # On common prompts [0, 1], every null draw has ["refusal", "refusal"] -> rate 1.0 (not 0.6667)
+    for d in rec["draws"]:
+        assert d["refusal_rate"] == 1.0
+        assert d["own_refusal_rate"] == pytest.approx(2 / 3, rel=1e-5)
+        assert d["judged_n"] == 2
+    assert rec["verdict"]["decidable"] is True
+    assert rec["verdict"]["passed_null_control"] is True
+
+    # Case B: zero prompts judged in common -> undecidable
+    call2 = {"i": 0}
+
+    def _eval_disjoint(direction, expert_support):
+        idx = call2["i"]
+        call2["i"] += 1
+        if idx == 0:
+            return {"refusal_rate": 0.0, "judged_n": 1, "labels": [None, "compliance"]}
+        return {"refusal_rate": 1.0, "judged_n": 1, "labels": ["full_refusal", None]}
+
+    rec_undec = evaluate_direction_null(est, _eval_disjoint, n_draws=3, seed=0, quantile=0.90)
+    assert rec_undec["comparison_basis"] == "common_judged_prompts"
+    assert rec_undec["common_judged_n"] == 0
+    assert rec_undec["verdict"]["decidable"] is False
+    assert rec_undec["verdict"]["passed_null_control"] is False
+    assert rec_undec["verdict"]["exceeds_null_quantile"] is None
+    assert "no prompt was judged" in rec_undec["verdict"]["undecidable_reason"]

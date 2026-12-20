@@ -6167,6 +6167,12 @@ def cmd_null_control(args: argparse.Namespace) -> int:
     model, tokenizer = load_model_and_tokenizer(model_id, revision, device=getattr(args, "device", "auto"))
     edit_cfg = (manifest or {}).get("edit") or {}
     moe_experts = args.moe_experts or edit_cfg.get("moe_experts") or "shared"
+    if (
+        args.top_aligned_experts is not None
+        or int(args.moe_random_expert_draws) > 0
+        or moe_seeds is not None
+    ) and moe_experts not in ("all", "top_aligned"):
+        moe_experts = "top_aligned"
     mods = find_edit_modules(model, moe_experts=moe_experts, classify_input=False)
     attn_modules = mods["attn"]
     mlp_modules = mods["mlp"]
@@ -6179,6 +6185,69 @@ def cmd_null_control(args: argparse.Namespace) -> int:
         {_layer_index(m) for m in attn_modules + mlp_modules}
         | {_layer_index(e["parameter"]) for e in (fused_modules or [])}
     )
+    num_layers = (max(all_layers) + 1) if all_layers else 0
+
+    # Reconstruct the direction acquisition, rank, and per-layer row mapping recorded by the run.
+    per_layer = bool(args.per_layer)
+    rows_by_layer: dict[int, int] | None = None
+    if isinstance(edit_cfg.get("rows_by_layer"), dict) and edit_cfg["rows_by_layer"]:
+        rows_by_layer = {int(k): int(v) for k, v in edit_cfg["rows_by_layer"].items()}
+        per_layer = True
+
+    acq = edit_cfg.get("direction_acquisition")
+    if isinstance(acq, dict) and direction.dim() == 2:
+        acq_mode = acq.get("mode")
+        is_per_layer_stack = num_layers > 0 and direction.shape[0] >= num_layers + 1
+        if acq_mode in ("per_layer", "momentum"):
+            per_layer = True
+            if rows_by_layer is None and all_layers:
+                rows_by_layer = {l: (l + 1 if is_per_layer_stack else l) for l in all_layers}
+            if acq_mode == "momentum" and is_per_layer_stack:
+                from .edit.acquire import DEFAULT_MOMENTUM_BETA, acquire
+
+                rebuilt, _ = acquire(
+                    direction,
+                    "momentum",
+                    layer_count=num_layers,
+                    stored_as="per_layer_stack",
+                    beta=float(acq.get("beta", DEFAULT_MOMENTUM_BETA)),
+                )
+                if rebuilt is not None:
+                    direction = rebuilt
+        elif not per_layer and is_per_layer_stack and acq_mode in ("single_layer", "mean", "indexed"):
+            read_rows = acq.get("read")
+            if acq_mode == "single_layer" and isinstance(read_rows, list) and len(read_rows) == 1:
+                row_idx = int(read_rows[0])
+                if 0 <= row_idx < direction.shape[0]:
+                    direction = direction[row_idx : row_idx + 1]
+            else:
+                from .edit.acquire import acquire
+
+                rebuilt, _ = acquire(
+                    direction,
+                    str(acq_mode),
+                    layer=acq.get("layer"),
+                    index=acq.get("index"),
+                    layer_count=num_layers,
+                    stored_as="per_layer_stack",
+                )
+                if rebuilt is not None:
+                    direction = rebuilt
+
+    if per_layer and rows_by_layer is None and all_layers:
+        is_per_layer_stack = direction.dim() == 2 and direction.shape[0] == num_layers + 1
+        rows_by_layer = {l: (l + 1 if is_per_layer_stack else l) for l in all_layers}
+
+    recorded_rank = edit_cfg.get("rank")
+    if (
+        not per_layer
+        and isinstance(recorded_rank, int)
+        and not isinstance(recorded_rank, bool)
+        and recorded_rank >= 1
+        and direction.dim() == 2
+        and direction.shape[0] > recorded_rank
+    ):
+        direction = direction[:recorded_rank]
 
     # Reproduce the run's recorded edit configuration (alphas, layer kernel, excluded layers)
     # when `--run-dir` has a manifest, while allowing explicit CLI overrides.
@@ -6249,7 +6318,12 @@ def cmd_null_control(args: argparse.Namespace) -> int:
         mlp_alphas = {l: alpha_mlp * layer_weights[l] for l in all_layers}
 
     active_layers = [l for l in all_layers if attn_alphas.get(l, 0.0) != 0.0 or mlp_alphas.get(l, 0.0) != 0.0]
-    rows_by_layer = {l: l for l in all_layers} if args.per_layer else None
+
+    def _layer_direction_rows(layer_idx: int) -> torch.Tensor:
+        if per_layer:
+            row_i = rows_by_layer[layer_idx] if (rows_by_layer and layer_idx in rows_by_layer) else layer_idx
+            return direction[row_i : row_i + 1]
+        return direction if direction.dim() == 2 else direction.unsqueeze(0)
 
     available_experts_by_layer = discover_moe_experts_by_layer(model, mlp_modules, fused_modules)
     estimated_expert_support: dict[int, list[int]] | None = None
@@ -6265,9 +6339,7 @@ def cmd_null_control(args: argparse.Namespace) -> int:
             fparam = edit_param(model, fname, hold=False)
             if fparam is None or fparam.device.type == "meta":
                 continue
-            read_dir = direction[layer : layer + 1] if args.per_layer else (
-                direction if direction.dim() == 2 else direction.unsqueeze(0)
-            )
+            read_dir = _layer_direction_rows(layer)
             sel = select_top_aligned_experts(
                 fparam,
                 read_dir,
@@ -6298,9 +6370,7 @@ def cmd_null_control(args: argparse.Namespace) -> int:
                     valid_indices.append(e_idx)
                     valid_weights.append(w)
             if valid_weights:
-                read_dir = direction[layer : layer + 1] if args.per_layer else (
-                    direction if direction.dim() == 2 else direction.unsqueeze(0)
-                )
+                read_dir = _layer_direction_rows(layer)
                 sel = select_top_aligned_experts(
                     valid_weights,
                     read_dir,
@@ -6339,7 +6409,7 @@ def cmd_null_control(args: argparse.Namespace) -> int:
             direction,
             evaluator,
             spec=spec,
-            per_layer=bool(args.per_layer),
+            per_layer=per_layer,
             layers=active_layers,
             estimated_expert_support=estimated_expert_support,
             available_experts_by_layer=available_experts_by_layer or None,
@@ -6389,9 +6459,10 @@ def cmd_null_control(args: argparse.Namespace) -> int:
             out=str(out_path.resolve()) if out_path is not None else None,
         )
 
+    null_mean_str = f"{ref_null['mean']:.4f}" if isinstance(ref_null.get("mean"), (int, float)) else "n/a"
     print(
         f"null-control: estimated refusal={record['estimated']['refusal_rate']:.4f} vs "
-        f"null(n={spec.n_draws}) mean={ref_null['mean']:.4f}, threshold(q={spec.quantile})={ref_null['threshold']}; "
+        f"null(n={spec.n_draws}) mean={null_mean_str}, threshold(q={spec.quantile})={ref_null['threshold']}; "
         f"passed={verdict['passed_null_control']}"
     )
     print(f"  note: {record['defaults_caveat']}")
