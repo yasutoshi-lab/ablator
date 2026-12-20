@@ -1907,7 +1907,7 @@ class StrengthSearch:
                 return self._capability_scores
             self._capability_scores = per_prompt_nll(
                 self.base_model, self.tokenizer, self.capability, self._capability_reference(),
-                record=self._scored_stop)
+                record=self._scored_stop, batch_size=self.batch_size)
             if is_recording(self.base_model):
                 self.base_model.keep_value(key, (self._capability_scores, dict(self._scored_stop)))
         return self._capability_scores
@@ -1966,7 +1966,7 @@ class StrengthSearch:
         from ..evaluate.divergence import teacher_forced_nll
 
         return teacher_forced_nll(self.model, self.tokenizer, self.capability,
-                                  self._capability_reference())
+                                  self._capability_reference(), batch_size=self.batch_size)
 
     # -- degeneration gate (issue #45) ------------------------------------------------
 
