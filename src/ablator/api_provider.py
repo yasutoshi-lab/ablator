@@ -873,7 +873,9 @@ def reference_condition_parity(
     ref_temp = ref_sent.get("temperature")
     ref_top_p = ref_sent.get("top_p")
 
-    if local_record is not None:
+    if local_record is None:
+        reasons.append(f"no attributable local {kind} run available to establish condition parity (issue #914)")
+    else:
         if kind == "capability":
             ref_ver = ref_record.get("lm_eval_version")
             loc_ver = local_record.get("lm_eval_version")

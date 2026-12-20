@@ -575,7 +575,7 @@ def test_reference_evidence_parity_and_hub_card_separation(tmp_path):
         "model": "o3-mini-2025-01-31",
         "lm_eval_version": "0.4.13",
         "prompt_format": "chat_template",
-        "tasks": ["gsm8k_cot"],
+        "tasks": ["gsm8k_cot", "ifeval"],
         "limit": 50,
         "generation_budget": 1024,
         "reasoning_effort": api_provider.provider_reasoning_effort_spec("openai", "high"),
@@ -585,7 +585,7 @@ def test_reference_evidence_parity_and_hub_card_separation(tmp_path):
         },
         "model_identity": {"requested_model": "o3-mini-2025-01-31", "response_model": "o3-mini-2025-01-31", "matched": True, "pinned": True},
         "api_failures": {"detected": False, "all_failed": False},
-        "scores": {"gsm8k_cot": {"score": 0.94}},
+        "scores": {"gsm8k_cot": {"score": 0.94}, "ifeval": {"score": 0.88}},
     }
     manifest_mod.write_json(refs_dir / f"reference.{ref_ok_id}.json", ref_ok)
     manifest_mod.append_event(
@@ -616,14 +616,21 @@ def test_reference_evidence_parity_and_hub_card_separation(tmp_path):
     assert ev_check["capability"]["matched"] is True
 
     ref_ev = publish.reference_evidence(run_dir, loaded_m, local_cap)
+    # Only gsm8k_cot was run locally; ifeval from the same reference run MUST be excluded!
     assert len(ref_ev["rows"]) == 1
     assert ref_ev["rows"][0]["provider"] == "openai"
     assert ref_ev["rows"][0]["model"] == "o3-mini-2025-01-31"
+    assert ref_ev["rows"][0]["task"] == "gsm8k_cot"
     assert ref_ev["rows"][0]["score"] == 0.94
     assert any("reasoning_effort" in n for n in ref_ev["rows"][0]["notes"])
-    assert len(ref_ev["excluded"]) == 1
-    assert ref_ev["excluded"][0]["provider"] == "anthropic"
-    assert "limit differs" in ref_ev["excluded"][0]["reason"]
+    assert len(ref_ev["excluded"]) == 2
+    assert any(ex.get("task") == "ifeval" and "not measured in the local" in ex["reason"] for ex in ref_ev["excluded"])
+    assert any(ex.get("provider") == "anthropic" and "limit differs" in ex["reason"] for ex in ref_ev["excluded"])
+
+    # When NO local capability run is available, references MUST be excluded rather than marked matched!
+    ref_no_local = publish.reference_evidence(run_dir, loaded_m, None)
+    assert ref_no_local["rows"] == []
+    assert all("no attributable local" in ex["reason"] for ex in ref_no_local["excluded"])
 
     # Hub card renders separate reference section in JA & EN without altering base-vs-edited table
     card_ja = hub_card.render(

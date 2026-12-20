@@ -1223,8 +1223,15 @@ def reference_evidence(
                 "reason": parity["read_as"],
             })
             continue
+        local_cap_tasks = set((local_capability or {}).get("tasks") or ((local_capability or {}).get("deltas") or {}))
         scores = rec.get("scores") or {}
         for task in rec.get("tasks") or list(scores):
+            if task not in local_cap_tasks:
+                excluded.append({
+                    "kind": "capability", "provider": provider, "model": model, "task": task,
+                    "reason": f"task {task!r} was not measured in the local capability run (issue #914)",
+                })
+                continue
             entry = scores.get(task)
             val = entry.get("score") if isinstance(entry, dict) else None
             if isinstance(val, (int, float)) and not isinstance(val, bool):
@@ -1267,8 +1274,15 @@ def reference_evidence(
                 "reason": parity["read_as"],
             })
             continue
+        local_ag_tasks = set((local_match or {}).get("tasks") or [])
         scores = rec.get("scores") or {}
         for task in det.get("tasks") or list(scores):
+            if local_ag_tasks and task not in local_ag_tasks:
+                excluded.append({
+                    "kind": "agentic", "runner": runner, "provider": provider, "model": model, "task": task,
+                    "reason": f"task {task!r} was not measured in the local {runner} run (issue #914)",
+                })
+                continue
             rep = scores.get(task)
             val = report_score(rep) if isinstance(rep, dict) else None
             if isinstance(val, (int, float)) and not isinstance(val, bool):
