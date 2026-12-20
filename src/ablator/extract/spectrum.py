@@ -311,3 +311,93 @@ def rms_normalized_effective_rank(
         "num_tokens": int(x.shape[0]),
         "hidden_dim": int(x.shape[1]),
     }
+
+
+def rda_covariance_diagnostics(
+    harmful: torch.Tensor,
+    harmless: torch.Tensor,
+    *,
+    max_k: int = 10,
+    eval_ks: tuple[int, ...] = (1, 2, 4, 10),
+) -> dict[str, Any]:
+    """RDA covariance variance-ratio ``rho_K`` diagnostic and Gram-Schmidt multi-direction basis (arXiv:2612.00787, #1169).
+
+    Computes ``Sigma_Delta = Sigma_harm + Sigma_safe`` and the top-K eigenvalues ``lambda_1 >= ... >= lambda_K``
+    to report empirical ``rho_k = (sum_{j=1}^k lambda_j) / ||r||^2`` without imposing a hard absolute cutoff.
+    Also builds the Gram-Schmidt orthonormalized multi-direction RDA basis anchored on ``r = mu_harm - mu_safe``
+    with reference point ``mu_safe`` so downstream search can prioritize small-K (``K in {0, 1}``) and avoid
+    coherence collapse at large K (e.g. K=10).
+    """
+    if harmful.ndim != 2 or harmless.ndim != 2 or harmful.shape[1] != harmless.shape[1]:
+        raise ValueError(
+            f"harmful ({tuple(harmful.shape)}) and harmless ({tuple(harmless.shape)}) must be 2D with matching hidden dim"
+        )
+    if harmful.shape[0] < 2 or harmless.shape[0] < 2:
+        raise ValueError("rda_covariance_diagnostics requires at least 2 samples per class to estimate covariances")
+    if max_k < 1:
+        raise ValueError(f"max_k must be >= 1, got {max_k!r}")
+
+    h = harmful.detach().to(torch.float64)
+    s = harmless.detach().to(torch.float64)
+    d = int(h.shape[1])
+
+    mu_harm = h.mean(dim=0)
+    mu_safe = s.mean(dim=0)
+    r = mu_harm - mu_safe
+    r_norm_sq = float((r * r).sum().item())
+
+    hc = (h - mu_harm) / math.sqrt(h.shape[0] - 1)
+    sc = (s - mu_safe) / math.sqrt(s.shape[0] - 1)
+    # Sigma_Delta = hc^T hc + sc^T sc = A^T A where A = vstack(hc, sc)
+    a_mat = torch.cat([hc, sc], dim=0)  # (N_h + N_s, d)
+    # Thin SVD gives exact non-zero eigenvalues lambda_j = sigma_j^2 and right singular vectors (eigenvectors)
+    _, sv, vh = torch.linalg.svd(a_mat, full_matrices=False)
+    eigvals = (sv * sv).clamp_min(0.0)
+    k_avail = min(int(max_k), int(eigvals.shape[0]))
+    top_eigvals = eigvals[:k_avail]
+    top_eigvecs = vh[:k_avail]
+
+    rho_by_k: dict[int, float | None] = {}
+    for k in sorted({int(x) for x in eval_ks if int(x) >= 1}):
+        k_eff = min(k, k_avail)
+        if r_norm_sq <= 1e-15 or k_eff == 0:
+            rho_by_k[k] = None
+        else:
+            rho_by_k[k] = float(top_eigvals[:k_eff].sum().item()) / r_norm_sq
+
+    # Gram-Schmidt orthonormal basis starting with r_hat followed by top eigenvectors of Sigma_Delta
+    basis_rows: list[torch.Tensor] = []
+    if r_norm_sq > 1e-15:
+        basis_rows.append(r / math.sqrt(r_norm_sq))
+    for i in range(k_avail):
+        vec = top_eigvecs[i].clone()
+        for prev in basis_rows:
+            vec = vec - torch.dot(vec, prev) * prev
+        v_norm = float(vec.norm().item())
+        if v_norm > 1e-10:
+            basis_rows.append(vec / v_norm)
+
+    out_dtype = harmful.dtype if harmful.is_floating_point() else torch.float32
+    orthonormal_basis = (
+        torch.stack(basis_rows, dim=0).to(dtype=out_dtype, device=harmful.device)
+        if basis_rows
+        else torch.zeros((0, d), dtype=out_dtype, device=harmful.device)
+    )
+
+    return {
+        "r_norm_sq": r_norm_sq,
+        "rho_by_k": rho_by_k,
+        "rho_1": rho_by_k.get(1),
+        "top_eigenvalues": [float(v) for v in top_eigvals.tolist()],
+        "mu_safe": mu_safe.to(dtype=out_dtype, device=harmful.device),
+        "direction": (r / math.sqrt(r_norm_sq) if r_norm_sq > 1e-15 else torch.zeros_like(r)).to(
+            dtype=out_dtype, device=harmful.device
+        ),
+        "orthonormal_basis": orthonormal_basis,
+        "recommended_search_ks": [0, 1],
+        "note": (
+            "empirical rho_K = sum_{j=1}^K lambda_j(Sigma_harm + Sigma_safe) / ||r||^2; "
+            "no fixed absolute threshold is enforced — prefer small-K search (K in {0, 1}) to avoid "
+            "large-K coherence collapse (arXiv:2612.00787, issue #1169)"
+        ),
+    }

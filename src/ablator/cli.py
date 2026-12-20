@@ -13960,6 +13960,12 @@ def build_parser() -> argparse.ArgumentParser:
                         "0.6L layer is kept (issue #19)")
     p.add_argument("--spectrum", action="store_true",
                    help="diagnose the refusal-subspace spectrum (rank-1 sufficiency) and plot it")
+    p.add_argument("--sequential-da", action="store_true",
+                   help="opt-in causal sequential Directional Ablation + Momentum extraction (arXiv:2612.08673; "
+                        "Sequential ActAdd is disallowed; issue #1169)")
+    p.add_argument("--sequential-da-beta", type=float, default=0.95,
+                   help="momentum coefficient beta in (-1, 1) for --sequential-da (recommended: 0.95 or 0.99; "
+                        "issue #1169)")
     def rank_value(value: str):
         return "auto" if value == "auto" else int(value)
 

@@ -341,3 +341,106 @@ def iterative_hard_negative_refinement(
     if stopped_target_projection is not None:
         result["stopped_target_projection"] = stopped_target_projection
     return result
+
+
+# -- Causal Sequential Directional Ablation (DA) + Momentum extraction (arXiv:2612.08673, issue #1169) --
+
+SEQUENTIAL_DA_RECOMMENDED_BETAS = (0.95, 0.99)
+
+
+def directional_ablation_project(x: torch.Tensor, direction: torch.Tensor) -> torch.Tensor:
+    """Apply directional ablation ``x - (x . v_hat) v_hat`` along unit vector ``direction`` (issue #1169)."""
+    v = direction.to(device=x.device, dtype=torch.float32).reshape(-1)
+    norm = float(v.norm().item())
+    if norm <= 1e-12:
+        return x
+    v_hat = v / norm
+    x32 = x.to(torch.float32)
+    proj = (x32 @ v_hat).unsqueeze(-1) * v_hat
+    return (x32 - proj).to(dtype=x.dtype)
+
+
+def sequential_da_extract(
+    layers: Sequence[Any],
+    collect_layer_states_fn: Callable[[int], tuple[torch.Tensor, torch.Tensor]],
+    *,
+    beta: float = 0.95,
+    intervention: str = "da",
+    renormalize: bool = True,
+) -> dict[str, Any]:
+    """Causal sequential direction extraction with Directional Ablation + Momentum (arXiv:2612.08673, #1169).
+
+    For each layer ``k = 0 .. L-1``:
+    1. Runs ``collect_layer_states_fn(k)`` while DA forward hooks on layers ``0 .. k-1`` project out their
+       accumulated momentum directions ``v^(j)``.
+    2. Computes ``r^(k) = mean(harmful_k) - mean(harmless_k)`` on the post-intervention activations.
+    3. Updates ``v^(k) = beta * v^(k-1) + r^(k)`` in float64 (stability region ``beta in (-1, 1)``; recommended
+       ``beta in {0.95, 0.99}``).
+    4. Attaches a DA hook on ``layers[k]`` before advancing to layer ``k + 1``.
+
+    Sequential ActAdd (``intervention='aa'``) is explicitly refused because it degrades tinyMMLU by up to
+    -26.2 pt; only Sequential Directional Ablation (``intervention='da'``) is permitted.
+    """
+    if str(intervention).strip().lower() != "da":
+        raise ValueError(
+            f"intervention={intervention!r} is refused for sequential_da_extract: Sequential ActAdd (AA) "
+            "degrades tinyMMLU by up to -26.2 pt; use Sequential Directional Ablation (intervention='da') "
+            "(arXiv:2612.08673, issue #1169)"
+        )
+    if isinstance(beta, bool) or not isinstance(beta, (int, float)) or not math.isfinite(beta) or not (-1.0 < float(beta) < 1.0):
+        raise ValueError(f"beta must be strictly inside (-1.0, 1.0), got {beta!r} (issue #1169)")
+    beta_f = float(beta)
+    layer_list = list(layers)
+    if not layer_list:
+        raise ValueError("sequential_da_extract requires at least one layer module")
+
+    handles: list[Any] = []
+    directions: dict[int, torch.Tensor] = {}
+    raw_directions: dict[int, torch.Tensor] = {}
+    state: torch.Tensor | None = None
+
+    def _make_da_hook(unit_v: torch.Tensor):
+        def _hook(_module, _inputs, output):
+            if isinstance(output, tuple):
+                if not output or not isinstance(output[0], torch.Tensor):
+                    return output
+                return (directional_ablation_project(output[0], unit_v), *output[1:])
+            if isinstance(output, torch.Tensor):
+                return directional_ablation_project(output, unit_v)
+            return output
+        return _hook
+
+    try:
+        for k, layer_mod in enumerate(layer_list):
+            harm_k, safe_k = collect_layer_states_fn(k)
+            h64 = harm_k.detach().to(torch.float64)
+            s64 = safe_k.detach().to(torch.float64)
+            if h64.ndim != 2 or s64.ndim != 2 or h64.shape[1] != s64.shape[1]:
+                raise ValueError(
+                    f"layer {k}: harmful ({tuple(h64.shape)}) and harmless ({tuple(s64.shape)}) must be 2D "
+                    "with matching hidden dim"
+                )
+            r_k = h64.mean(dim=0) - s64.mean(dim=0)
+            state = r_k.clone() if state is None else beta_f * state + r_k
+            out_dtype = harm_k.dtype if harm_k.is_floating_point() else torch.float32
+            raw_directions[k] = r_k.to(dtype=out_dtype)
+
+            norm = float(state.norm().item())
+            unit_state = (state / norm) if norm > 1e-12 else torch.zeros_like(state)
+            directions[k] = (unit_state if renormalize else state).to(dtype=out_dtype)
+
+            handles.append(layer_mod.register_forward_hook(_make_da_hook(unit_state.to(torch.float32))))
+    finally:
+        for h in handles:
+            h.remove()
+
+    return {
+        "mode": "sequential_da",
+        "intervention": "da",
+        "beta": beta_f,
+        "recommended_betas": list(SEQUENTIAL_DA_RECOMMENDED_BETAS),
+        "renormalize": bool(renormalize),
+        "n_layers": len(layer_list),
+        "directions": directions,
+        "raw_directions": raw_directions,
+    }
