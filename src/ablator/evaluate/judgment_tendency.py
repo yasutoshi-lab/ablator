@@ -1295,10 +1295,11 @@ def cluster_bootstrap_delta(
     )
     rng = random.Random(metric_hash)
 
-    # Pre-aggregate per-cluster paired sums and counts for fast, exact cluster bootstrap.
+    # Pre-aggregate per-cluster paired sums and counts over clusters that actually have paired
+    # measurements so completely unmeasurable clusters never perturb the bootstrap CI.
     cluster_stats: list[tuple[float, float, int]] = []
-    for cid in cluster_ids:
-        pairs = clusters.get(cid) or []
+    for cid in paired_cluster_ids:
+        pairs = clusters[cid]
         b_sum = sum(bv for bv, _ in pairs)
         e_sum = sum(ev for _, ev in pairs)
         cluster_stats.append((b_sum, e_sum, len(pairs)))
@@ -1308,8 +1309,8 @@ def cluster_bootstrap_delta(
         b_sum_r = 0.0
         e_sum_r = 0.0
         cnt_r = 0
-        for _ in range(n_clusters):
-            bs, es, cnt = cluster_stats[rng.randrange(n_clusters)]
+        for _ in range(n_clusters_paired):
+            bs, es, cnt = cluster_stats[rng.randrange(n_clusters_paired)]
             b_sum_r += bs
             e_sum_r += es
             cnt_r += cnt

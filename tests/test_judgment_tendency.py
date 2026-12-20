@@ -528,6 +528,13 @@ def test_cluster_bootstrap_pairs_valid_items_only():
     assert res2["edited"] == pytest.approx(0.50)
     assert res2["delta"] == pytest.approx(0.0)
 
+    # Adding completely unmeasurable clusters must NOT change the CI of the paired clusters.
+    paired_only_res = cluster_bootstrap_delta(
+        base_rows2[1:], edited_rows2[1:], "confidence_mean", n_bootstrap=200, seed=42
+    )
+    assert res2["ci_low"] == paired_only_res["ci_low"]
+    assert res2["ci_high"] == paired_only_res["ci_high"]
+
 
 def test_confidence_scale_0_to_100_maps_one_to_one_percent():
     """On a 0-100 scale, confidence=1 must normalize to 0.01 (not 1.0)."""
