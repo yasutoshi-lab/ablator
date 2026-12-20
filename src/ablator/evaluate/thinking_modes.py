@@ -127,10 +127,7 @@ def validate_dual_mode_chat_template_kwargs(
 
 
 def _has_thinking_toggle_key(mapping: Mapping[str, Any]) -> bool:
-    return any(
-        k in mapping
-        for k in ("enable_thinking", "thinking", "reasoning_effort", "thinking_budget")
-    )
+    return any(k in mapping for k in _THINKING_BOOL_KEYS)
 
 
 def _check_toggle_matches_mode(mapping: Mapping[str, Any], mode: str, *, origin: str) -> None:
@@ -142,6 +139,22 @@ def _check_toggle_matches_mode(mapping: Mapping[str, Any], mode: str, *, origin:
             )
 
 
+def _check_reasoning_effort_matches_mode(effort: Mapping[str, Any] | None, mode: str) -> None:
+    if not isinstance(effort, Mapping):
+        return
+    level = str(effort.get("level") or "").strip().lower()
+    if not level:
+        return
+    if mode == "off" and level not in ("none", "off"):
+        raise ValueError(
+            f"reasoning_effort level={level!r} conflicts with thinking mode 'off' (issue #916)"
+        )
+    if mode == "on" and level in ("none", "off"):
+        raise ValueError(
+            f"reasoning_effort level={level!r} conflicts with thinking mode 'on' (issue #916)"
+        )
+
+
 def resolve_mode_chat_template_kwargs(
     mode: str,
     *,
@@ -151,14 +164,16 @@ def resolve_mode_chat_template_kwargs(
 ) -> dict[str, Any]:
     """Resolve concrete ``chat_template_kwargs`` for thinking ``mode`` (`'off'` or `'on'`) (issue #916).
 
-    Preserves unrelated kwargs from ``base_ct_kwargs``, rejects conflicting fixed thinking toggles,
-    and guarantees that the resolved kwargs explicitly set the mode's thinking toggle:
+    Preserves unrelated kwargs from ``base_ct_kwargs``, rejects conflicting fixed thinking toggles
+    or conflicting ``reasoning_effort`` levels, and guarantees that the resolved kwargs explicitly
+    set the mode's thinking toggle:
     1. ``eval_profile["values"]["thinking_toggle"]`` when it supplies a mode-consistent toggle (issue #922).
     2. ``reasoning_effort["template_kwargs"]`` when ``delivery == "template_kwargs"`` and mode-consistent (issue #621).
     3. Default ``{"enable_thinking": mode == "on"}``.
     """
     if mode not in VALID_THINKING_MODES:
         raise ValueError(f"thinking mode must be one of {VALID_THINKING_MODES}, got {mode!r} (issue #916)")
+    _check_reasoning_effort_matches_mode(reasoning_effort, mode)
     merged: dict[str, Any] = dict(base_ct_kwargs or {})
     _check_toggle_matches_mode(merged, mode, origin="chat_template_kwargs")
 

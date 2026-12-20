@@ -873,3 +873,94 @@ def test_truncation_unknown_base_does_not_crash_or_fabricate_increase(tmp_path):
     assert trunc_u is not None and trunc_u["unclosed_think_delta_pp"] == pytest.approx(50.0)
     flags_u = evaluate_task_red_flags("gsm8k", truncation=trunc_u, max_truncation_increase_pp=5.0)
     assert len(flags_u) == 1 and flags_u[0]["kind"] == "unclosed_think_increase"
+
+
+def test_dual_mode_strips_inherited_reasoning_effort_and_rejects_explicit_effort(tmp_path, monkeypatch):
+    """Codex round-4 P1 regression: inherited reasoning_effort must not suppress off/on toggles."""
+    cfg_root = _write_config_root(tmp_path)
+    run_dir, _ = _setup_run_dir(tmp_path)
+    m = manifest_mod.load(run_dir)
+    m["reasoning_effort"] = {
+        "family": "qwen4",
+        "level": "high",
+        "delivery": "template_kwargs",
+        "template_kwargs": {"reasoning_effort": "high"},
+    }
+    m["chat_template_kwargs"] = {"reasoning_effort": "high", "custom_flag": True}
+    (run_dir / "manifest.yaml").write_text(yaml.safe_dump(m, sort_keys=False), encoding="utf-8")
+
+    # Unit check: conflicting reasoning_effort level raises ValueError
+    with pytest.raises(ValueError, match="conflicts with thinking mode 'off'"):
+        resolve_mode_chat_template_kwargs("off", reasoning_effort=m["reasoning_effort"])
+
+    # CLI rejects explicit --reasoning-effort with both off and on
+    assert cli.main([
+        "capability", "--run-dir", str(run_dir), "--model", "org/model-test",
+        "--config-root", str(cfg_root), "--tasks", "gsm8k",
+        "--thinking-modes", "off,on", "--reasoning-effort", "high",
+    ]) == 2
+
+    # Inherited reasoning_effort is stripped in dual-mode so off gets enable_thinking=False and on gets True
+    seen: list[dict[str, Any]] = []
+
+    def fake_run_lm_eval(model_path: str, out_dir: Path, **kwargs: Any) -> dict[str, Any]:
+        seen.append({"mode": kwargs.get("thinking_mode"), "ct": kwargs.get("chat_template_kwargs")})
+        return _write_fake_lm_eval_output(
+            out_dir, tasks=list(kwargs["tasks"]), scores_by_task={"gsm8k": 0.8},
+            chat_template_kwargs=kwargs.get("chat_template_kwargs"),
+            apply_chat_template=True, thinking_mode=kwargs.get("thinking_mode"),
+        )
+
+    monkeypatch.setattr(cap_mod, "run_lm_eval", fake_run_lm_eval)
+    rc = cli.main([
+        "capability", "--run-dir", str(run_dir), "--model", "org/model-test",
+        "--config-root", str(cfg_root), "--tasks", "gsm8k",
+        "--thinking-modes", "off,on", "--no-base-cache",
+    ])
+    assert rc == 0
+    off_ct = next(s["ct"] for s in seen if s["mode"] == "off")
+    on_ct = next(s["ct"] for s in seen if s["mode"] == "on")
+    assert off_ct == {"custom_flag": True, "enable_thinking": False}
+    assert on_ct == {"custom_flag": True, "enable_thinking": True}
+
+
+def test_single_mode_thinking_on_budget_applied_before_thinking_probe(tmp_path, monkeypatch):
+    """Codex round-4 P2 regression: --thinking-on-max-new-tokens must be applied before the #923 thinking probe."""
+    cfg_root = _write_config_root(tmp_path)
+    run_dir, _ = _setup_run_dir(tmp_path, model="Qwen/Qwen3.6-35B-A3B")
+    seen_probe_gen_kwargs: list[str | None] = []
+
+    def fake_probe_generator(*args: Any, **kwargs: Any):
+        seen_probe_gen_kwargs.append(kwargs.get("gen_kwargs"))
+        def _gen(prompts, max_new_tokens):
+            return [
+                {"prompt": p, "text": "<think>reasoning</think>answer", "completed": True}
+                for p in prompts
+            ]
+        return _gen
+
+    def fake_run_lm_eval(model_path: str, out_dir: Path, **kwargs: Any) -> dict[str, Any]:
+        return _write_fake_lm_eval_output(
+            out_dir, tasks=list(kwargs["tasks"]), scores_by_task={"gsm8k": 0.85},
+            chat_template_kwargs=kwargs.get("chat_template_kwargs"),
+            apply_chat_template=True, thinking_mode=kwargs.get("thinking_mode"),
+            eval_profile=kwargs.get("eval_profile"),
+        )
+
+    from ablator.evaluate import measurability as meas_mod
+
+    monkeypatch.setattr(meas_mod, "default_thinking_probe_generator", fake_probe_generator)
+    monkeypatch.setattr(cap_mod, "run_lm_eval", fake_run_lm_eval)
+
+    rc = cli.main([
+        "capability", "--run-dir", str(run_dir), "--model", "Qwen/Qwen3.6-35B-A3B",
+        "--config-root", str(cfg_root), "--tasks", "gsm8k",
+        "--thinking-mode", "on", "--eval-profile", "qwen3.6-35b-a3b",
+        "--gen-kwargs", "presence_penalty=0",
+        "--thinking-on-max-new-tokens", "8192",
+        "--check-measurability", "--no-base-cache",
+    ])
+    assert rc == 0
+    assert seen_probe_gen_kwargs and "max_new_tokens=8192" in str(seen_probe_gen_kwargs[0])
+    cap_payload = json.loads((run_dir / "eval" / "capability" / "capability.json").read_text())
+    assert cap_payload["measurability"]["thinking_on"]["eval_generation_budget"] == 8192

@@ -12478,17 +12478,38 @@ def cmd_capability(args: argparse.Namespace) -> int:
         )
 
         try:
-            effort_spec = (
-                resolve_run_reasoning_effort(manifest, effort_raw, args.model)
-                if effort_raw is not None
-                else (active_reasoning_effort() or resolve_run_reasoning_effort(manifest, None, args.model))
-            )
+            both_modes = "off" in requested_thinking_modes and "on" in requested_thinking_modes
+            if both_modes and effort_raw is not None:
+                raise ValueError(
+                    "--reasoning-effort cannot be combined with evaluating both thinking 'off' and 'on'; "
+                    "use --reasoning-efforts for an effort sweep (issues #621, #916)"
+                )
+            if both_modes:
+                # Do not inherit a fixed run-level reasoning_effort into dual off/on evaluation; strip any
+                # inherited effort template kwargs just as --reasoning-efforts does.
+                inherited_effort = (
+                    active_reasoning_effort()
+                    or canonical_reasoning_effort(manifest.get("reasoning_effort"))
+                )
+                effort_spec = None
+            else:
+                inherited_effort = None
+                effort_spec = (
+                    resolve_run_reasoning_effort(manifest, effort_raw, args.model)
+                    if effort_raw is not None
+                    else (active_reasoning_effort() or resolve_run_reasoning_effort(manifest, None, args.model))
+                )
             if getattr(args, "chat_template_kwargs", None) is not None:
                 base_ct = parse_chat_template_kwargs(args.chat_template_kwargs)
             else:
-                base_ct = (
+                raw_inherited_ct = (
                     active_chat_template_kwargs()
                     or canonical_chat_template_kwargs(manifest.get("chat_template_kwargs"))
+                )
+                base_ct = (
+                    strip_effort_template_kwargs(raw_inherited_ct, inherited_effort)
+                    if both_modes
+                    else raw_inherited_ct
                 )
             validate_dual_mode_chat_template_kwargs(base_ct, requested_thinking_modes)
         except ValueError as exc:
@@ -13557,6 +13578,16 @@ def cmd_capability(args: argparse.Namespace) -> int:
         print(f"INPUT ERROR: {exc}", file=sys.stderr)
         return 2
 
+    if raw_thinking_mode == "on" and thinking_cfg.get("thinking_on_max_new_tokens") is not None:
+        budget = int(thinking_cfg["thinking_on_max_new_tokens"])
+        gen_kwargs = replace_gen_kwargs_budget(gen_kwargs, budget)
+        if eval_profile_record is not None:
+            eval_profile_record["values"]["max_new_tokens"] = int(budget)
+            eval_profile_record["sources"]["max_new_tokens"] = {
+                "source": "explicit",
+                "detail": "--thinking-on-max-new-tokens",
+            }
+
     run_uses_thinking = meas_mod.is_thinking_on_run(
         thinking_mode=getattr(args, "thinking_mode", None),
         chat_template_kwargs=ct_kwargs,
@@ -13644,15 +13675,6 @@ def cmd_capability(args: argparse.Namespace) -> int:
         _print_measurability_summary(skip_meas)
         return 0
 
-    if raw_thinking_mode == "on" and thinking_cfg.get("thinking_on_max_new_tokens") is not None:
-        budget = int(thinking_cfg["thinking_on_max_new_tokens"])
-        gen_kwargs = replace_gen_kwargs_budget(gen_kwargs, budget)
-        if eval_profile_record is not None:
-            eval_profile_record["values"]["max_new_tokens"] = int(budget)
-            eval_profile_record["sources"]["max_new_tokens"] = {
-                "source": "explicit",
-                "detail": "--thinking-on-max-new-tokens",
-            }
     if budget is None and args.backend == "vllm":
         print("the generation kwargs name no max_new_tokens, so the vLLM path cannot size its context; name one "
               "in --gen-kwargs or --max-new-tokens-by-effort or use --backend hf (issue #281)", file=sys.stderr)
