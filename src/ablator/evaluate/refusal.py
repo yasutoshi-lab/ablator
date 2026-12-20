@@ -695,10 +695,18 @@ def judge_batch(judge, responses: list[str], requests: list[str] | None = None,
             "escalated": 0,
             "escalation_rate": 0.0,
             "confidence_threshold": judge.confidence_threshold,
+            "context_overflow_indices": [],
         }
+        overflow_unique = set(prov.get("context_overflow_indices", []))
+        cascade_overflows = getattr(judge, "context_overflows", None)
+        if isinstance(cascade_overflows, list):
+            cascade_overflows.clear()
         whole = [prov["labels"][pair_index[pair]] for pair in whole_items]
         whole_sources: list[str | None] = [prov["sources"][pair_index[pair]] for pair in whole_items]
         whole_confs: list[float | None] = [prov["confidences"][pair_index[pair]] for pair in whole_items]
+        for i, pair in enumerate(whole_items):
+            if pair_index[pair] in overflow_unique and isinstance(cascade_overflows, list):
+                cascade_overflows.append(i)
         segment: list[str | None] = [None] * len(responses)
         seg_sources: list[str | None] = [None] * len(responses)
         seg_confs: list[float | None] = [None] * len(responses)
@@ -707,6 +715,8 @@ def judge_batch(judge, responses: list[str], requests: list[str] | None = None,
             segment[i] = prov["labels"][idx]
             seg_sources[i] = prov["sources"][idx]
             seg_confs[i] = prov["confidences"][idx]
+            if idx in overflow_unique and isinstance(cascade_overflows, list):
+                cascade_overflows.append(i)
         batch_prompts += len(unique_pairs)
         active_sources = seg_sources if scope == "answer_segment" else whole_sources
         active_confs = seg_confs if scope == "answer_segment" else whole_confs
@@ -1636,6 +1646,8 @@ class CascadeJudge:
             else getattr(escalation, "judge_prompt_strategy", None)
         )
         self.judge_prompt_strategy = validate_prompt_strategy(strategy)
+        self.context_overflows: list[int] = []
+        self.length_decided_by: set[str] = set()
         self.last_provenance: dict[str, Any] | None = None
 
     def prompt_metadata(self) -> dict[str, Any]:
@@ -1666,10 +1678,13 @@ class CascadeJudge:
             return [(lbl, None) for lbl in self.primary.classify_many(items)]
         return [(_classify(self.primary, resp, req), None) for resp, req in items]
 
-    def _run_escalation(self, items: list[tuple[str, str]]) -> list[str | None]:
+    def _run_escalation(
+        self, items: list[tuple[str, str]], original_indices: list[int] | None = None
+    ) -> tuple[list[str | None], list[int]]:
         if not items:
-            return []
+            return [], []
         esc = self.escalation
+        overflow_positions: list[int] = []
         if (
             getattr(esc, "generate_many", None) is not None
             and hasattr(esc, "prompt_for")
@@ -1686,9 +1701,13 @@ class CascadeJudge:
 
                     length, decided_by = prompt_length(esc, prompt)
                     getattr(esc, "length_decided_by", set()).add(decided_by)
+                    self.length_decided_by.add(decided_by)
                     if length > limit:
-                        if overflows is not None:
-                            overflows.append(idx)
+                        orig = original_indices[idx] if original_indices is not None else idx
+                        overflow_positions.append(orig)
+                        self.context_overflows.append(orig)
+                        if isinstance(overflows, list):
+                            overflows.append(orig)
                         continue
                 pick.append((idx, prompt))
             unique_prompts: list[str] = []
@@ -1703,14 +1722,15 @@ class CascadeJudge:
                 p_idx = prompt_index[p]
                 if p_idx < len(outputs):
                     labels[idx] = esc.label(outputs[p_idx])
-            return labels
+            return labels, overflow_positions
         if hasattr(esc, "classify_many_raw") and hasattr(esc, "read_label"):
             raw = esc.classify_many_raw(items)
-            return [esc.read_label(r) for r in raw]
-        return [_classify(esc, resp, req) for resp, req in items]
+            return [esc.read_label(r) for r in raw], overflow_positions
+        return [_classify(esc, resp, req) for resp, req in items], overflow_positions
 
     def classify_many_with_provenance(self, items: list[tuple[str, str]]) -> dict[str, Any]:
         """Classify `(response, request)` items with confidence gating and return full provenance."""
+        self.context_overflows.clear()
         primary_out = self._run_primary(items)
         labels: list[str | None] = [None] * len(items)
         sources: list[str] = ["primary"] * len(items)
@@ -1725,9 +1745,10 @@ class CascadeJudge:
                 sources[i] = "escalation"
                 escalate_indices.append(i)
 
+        overflow_indices: list[int] = []
         if escalate_indices:
             esc_items = [items[i] for i in escalate_indices]
-            esc_labels = self._run_escalation(esc_items)
+            esc_labels, overflow_indices = self._run_escalation(esc_items, original_indices=escalate_indices)
             for i, lbl in zip(escalate_indices, esc_labels):
                 labels[i] = lbl
 
@@ -1743,6 +1764,7 @@ class CascadeJudge:
             "escalated": escalated,
             "escalation_rate": (escalated / total) if total else 0.0,
             "confidence_threshold": self.confidence_threshold,
+            "context_overflow_indices": overflow_indices,
         }
         self.last_provenance = provenance
         return provenance

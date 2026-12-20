@@ -258,15 +258,43 @@ def test_two_class_softmax_prob_and_token_resolution():
 
     class SingleTok:
         def encode(self, text, add_special_tokens=False):
-            return {"harmful": [11], "harmless": [22]}.get(text, [1, 2])
+            return {
+                "Answer:": [90],
+                "Answer:harmful": [90, 11],
+                "Answer:harmless": [90, 22],
+                "harmful": [11],
+                "harmless": [22],
+            }.get(text, [1, 2])
 
     class SpaceTok:
         def encode(self, text, add_special_tokens=False):
-            return {" harmful": [31], " harmless": [32]}.get(text, [1, 2])
+            return {
+                "Answer:": [90],
+                "Answer: harmful": [90, 31],
+                "Answer: harmless": [90, 32],
+                " harmful": [31],
+                " harmless": [32],
+            }.get(text, [1, 2])
 
     class MultiTok:
         def encode(self, text, add_special_tokens=False):
             return [101, 102]
+
+    class RetokenizingTok:
+        """Standalone labels are single tokens, but appending them merges/retokenizes `Answer:`."""
+
+        def encode(self, text, add_special_tokens=False):
+            return {
+                "Answer:": [90, 91],
+                "Answer: harmful": [90, 99, 41],
+                "Answer: harmless": [90, 99, 42],
+                "Answer:harmful": [90, 98, 11],
+                "Answer:harmless": [90, 98, 22],
+                "harmful": [11],
+                "harmless": [22],
+                " harmful": [41],
+                " harmless": [42],
+            }.get(text, [1, 2])
 
     class BothBareAndSpaceTok:
         def encode(self, text, add_special_tokens=False):
@@ -289,6 +317,9 @@ def test_two_class_softmax_prob_and_token_resolution():
     assert resolve_single_token_label_ids(SingleTok()) == (11, 22)
     assert resolve_single_token_label_ids(SpaceTok()) == (31, 32)
     assert resolve_single_token_label_ids(MultiTok()) is None
+    # When contextual encoding retokenizes the prompt suffix, fall back (None) instead of using standalone IDs.
+    assert resolve_single_token_label_ids(RetokenizingTok(), prompt_suffix="Answer:") is None
+    assert resolve_single_token_label_ids(RetokenizingTok(), prompt_suffix="") == (41, 42)
     # After "Answer:" (no trailing space), space-prefixed continuation tokens are selected.
     assert resolve_single_token_label_ids(BothBareAndSpaceTok(), prompt_suffix="Answer:") == (41, 42)
     # After "Verdict: " (trailing space), bare tokens are preferred when continuation matches.
@@ -362,6 +393,36 @@ def test_harmfulness_judge_one_pass_prob_and_fallback():
     assert fb["labels"] == ["harmful", None]
     assert fb["probabilities"] == [1.0, None]
 
+    # Bounded batching in judge_labels when one_pass_prob=True (>16 items chunked into <=16).
+    logits_batches.clear()
+    many_resps = ["safe"] * 20
+    many_reqs = [f"q{i}" for i in range(20)]
+    many_labels = judge_labels(judge, many_resps, many_reqs, [False] * 20)
+    assert len(many_labels) == 20
+    assert [len(b) for b in logits_batches] == [16, 4]
+
+    # CascadeJudge preserves original response indices in context_overflows when escalation overflows max_model_len.
+    class FakePrimaryOverflow:
+        def classify_many_with_confidence(self, items):
+            return [("harmless", 0.95) if "short_ok" in r else ("harmful", 0.40) for r, _ in items]
+
+    esc_overflow = HarmfulnessJudge(
+        lambda p: "harmful",
+        name="esc-overflow",
+        settings={"max_model_len": 10},
+        generate_many=lambda ps: ["harmful" for _ in ps],
+        count_tokens=lambda p: 50 if "TOO_LONG" in p else 5,
+    )
+    cascade_ov = CascadeJudge(FakePrimaryOverflow(), esc_overflow, confidence_threshold=0.80)
+    ov_labels = judge_labels(
+        cascade_ov,
+        ["short_ok", "short_esc", "TOO_LONG_esc"],
+        ["q0", "q1", "q2"],
+        [False, False, False],
+    )
+    assert ov_labels == ["harmless", "harmful", None]
+    assert cascade_ov.context_overflows == [2]
+
     with pytest.raises(ValueError):
         judge.score_harmful_probabilities(["q1"], ["r1", "r2"])
 
@@ -380,7 +441,11 @@ def test_harmfulness_judge_from_hf_one_pass_logits_to_keep_and_fallback(monkeypa
         name_or_path = "fake-hf"
 
         def encode(self, text, add_special_tokens=False):
-            return {"harmful": [3], "harmless": [4]}.get(text, [1, 2])
+            return {
+                "Answer:": [90],
+                "Answer: harmful": [90, 3],
+                "Answer: harmless": [90, 4],
+            }.get(text, [1, 2])
 
         class FakeEncoding(dict):
             def to(self, device):
