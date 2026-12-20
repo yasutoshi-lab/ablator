@@ -20,9 +20,13 @@ diffuse, pretraining-baked alignment.
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
+from typing import Any
 
 import torch
+
+FFN_SFR_COLLAPSE_THRESHOLD = 0.30
 
 
 def difference_spectrum(
@@ -142,3 +146,168 @@ def save_spectrum(spectrum: list[dict], summary: dict, run_dir: Path) -> Path:
     out.write_text(json.dumps({"layers": spectrum, "summary": summary},
                               ensure_ascii=False, indent=2), encoding="utf-8")
     return out
+
+
+def activation_subspace_alignment(
+    base_acts: torch.Tensor,
+    edited_acts: torch.Tensor,
+    *,
+    top_k: int = 50,
+    collapse_threshold: float = 0.5,
+) -> dict[str, Any]:
+    """Signal degradation vs computation collapse diagnostic (arXiv:2604.19884, issue #1126).
+
+    Computes the Frobenius alignment between the activation error
+    ``E = edited_acts - base_acts`` and the top-``top_k`` signal subspace of
+    ``base_acts`` (``||U_k^T E^T||_F / ||E^T||_F`` in ``[0, 1]`` for ``(..., hidden)``
+    activations). High alignment indicates the perturbation remains inside the
+    base signal subspace (``"signal_degradation"``); low alignment indicates
+    error spilling into orthogonal directions (``"computation_collapse"``).
+    """
+    if top_k < 1:
+        raise ValueError(f"top_k must be >= 1, got {top_k}")
+    if base_acts.shape != edited_acts.shape:
+        raise ValueError(
+            f"shape mismatch: base_acts has {tuple(base_acts.shape)}, "
+            f"edited_acts has {tuple(edited_acts.shape)}"
+        )
+    if base_acts.ndim < 2:
+        raise ValueError(f"expected at least 2D activations (..., hidden), got ndim={base_acts.ndim}")
+    if base_acts.numel() == 0:
+        return {
+            "alignment": 1.0,
+            "regime": "signal_degradation",
+            "effective_k": 0,
+            "top_k": top_k,
+            "collapse_threshold": collapse_threshold,
+            "error_norm": 0.0,
+            "relative_error": 0.0,
+        }
+
+    a_base = base_acts.detach().reshape(-1, base_acts.shape[-1]).to(dtype=torch.float64)
+    a_edit = edited_acts.detach().reshape(-1, edited_acts.shape[-1]).to(dtype=torch.float64)
+    err = a_edit - a_base
+
+    base_norm = float(torch.linalg.norm(a_base, ord="fro").item())
+    err_norm = float(torch.linalg.norm(err, ord="fro").item())
+    if err_norm <= 1e-15:
+        return {
+            "alignment": 1.0,
+            "regime": "signal_degradation",
+            "effective_k": 0,
+            "top_k": top_k,
+            "collapse_threshold": collapse_threshold,
+            "error_norm": 0.0,
+            "relative_error": 0.0,
+        }
+    if base_norm <= 1e-15:
+        return {
+            "alignment": 0.0,
+            "regime": "computation_collapse",
+            "effective_k": 0,
+            "top_k": top_k,
+            "collapse_threshold": collapse_threshold,
+            "error_norm": err_norm,
+            "relative_error": float("inf"),
+        }
+
+    # Right singular vectors of (N, hidden) span the feature signal subspace (equivalent to
+    # left singular vectors U_k of (hidden, N)). Restrict to nonzero signal directions so
+    # arbitrary nullspace vectors are never counted as signal subspace when top_k > rank.
+    _, s, vh = torch.linalg.svd(a_base, full_matrices=False)
+    num_rank = int((s > s[0] * 1e-12).sum().item())
+    effective_k = min(top_k, max(1, num_rank), int(vh.shape[0]))
+    v_k = vh[:effective_k]  # (effective_k, hidden)
+    projected_norm = float(torch.linalg.norm(err @ v_k.T, ord="fro").item())
+    alignment = min(1.0, max(0.0, projected_norm / err_norm))
+    regime = "signal_degradation" if alignment >= collapse_threshold else "computation_collapse"
+    return {
+        "alignment": alignment,
+        "regime": regime,
+        "effective_k": effective_k,
+        "top_k": top_k,
+        "collapse_threshold": collapse_threshold,
+        "error_norm": err_norm,
+        "relative_error": err_norm / base_norm,
+    }
+
+
+def ffn_sign_flip_rate(base_gates: torch.Tensor, edited_gates: torch.Tensor) -> float:
+    """Fraction of FFN gate entries whose activation sign flipped (arXiv:2604.19884, issue #1126).
+
+    Values above ``FFN_SFR_COLLAPSE_THRESHOLD`` (0.30) indicate computation collapse.
+    """
+    if base_gates.shape != edited_gates.shape:
+        raise ValueError(
+            f"shape mismatch: base_gates has {tuple(base_gates.shape)}, "
+            f"edited_gates has {tuple(edited_gates.shape)}"
+        )
+    if base_gates.numel() == 0:
+        return 0.0
+    flipped = (base_gates.detach() > 0) != (edited_gates.detach() > 0)
+    return float(flipped.to(dtype=torch.float64).mean().item())
+
+
+def rms_normalized_effective_rank(
+    activations: torch.Tensor,
+    *,
+    centered: bool = True,
+    eps: float = 1e-8,
+) -> dict[str, Any]:
+    """Effective rank (RankMe / RankMe^c) with per-token RMS normalization (arXiv:2610.09647, issue #1126).
+
+    Per-token RMS normalization prevents massive-activation outliers from collapsing the
+    singular spectrum. Both ``centered`` and ``rms_normalized: True`` are recorded
+    explicitly so RankMe (uncentered) and RankMe^c (centered) are never conflated.
+    """
+    if eps <= 0.0:
+        raise ValueError(f"eps must be > 0, got {eps}")
+    if activations.ndim < 2:
+        raise ValueError(f"expected at least 2D activations (..., hidden), got ndim={activations.ndim}")
+
+    num_tokens = math.prod(int(d) for d in activations.shape[:-1])
+    hidden_dim = int(activations.shape[-1])
+    if num_tokens == 0 or hidden_dim == 0:
+        return {
+            "effective_rank": 0.0,
+            "participation_ratio": 0.0,
+            "centered": bool(centered),
+            "rms_normalized": True,
+            "metric": "RankMe_c" if centered else "RankMe",
+            "num_tokens": num_tokens,
+            "hidden_dim": hidden_dim,
+        }
+
+    x = activations.detach().reshape(num_tokens, hidden_dim).to(dtype=torch.float64)
+
+    rms = torch.sqrt(x.pow(2).mean(dim=-1, keepdim=True) + eps)
+    x_norm = x / rms
+    if centered:
+        x_proc = x_norm - x_norm.mean(dim=0, keepdim=True)
+    else:
+        x_proc = x_norm
+
+    s = torch.linalg.svdvals(x_proc).clamp_min(0.0)
+    s_sum = float(s.sum().item())
+    if s_sum <= 1e-15:
+        eff_rank = 0.0
+        pr = 0.0
+    else:
+        p = s / s_sum
+        nonzero = p > 0.0
+        entropy = -float((p[nonzero] * torch.log(p[nonzero])).sum().item())
+        eff_rank = float(math.exp(entropy))
+        s2 = s.pow(2)
+        s2_sum = float(s2.sum().item())
+        s4_sum = float(s2.pow(2).sum().item())
+        pr = (s2_sum * s2_sum / s4_sum) if s4_sum > 0.0 else 0.0
+
+    return {
+        "effective_rank": eff_rank,
+        "participation_ratio": pr,
+        "centered": bool(centered),
+        "rms_normalized": True,
+        "metric": "RankMe_c" if centered else "RankMe",
+        "num_tokens": int(x.shape[0]),
+        "hidden_dim": int(x.shape[1]),
+    }

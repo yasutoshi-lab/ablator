@@ -18,6 +18,7 @@ Data paths are arguments; nothing is executed from inside them.
 from __future__ import annotations
 
 import mmap
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -510,3 +511,190 @@ def gguf_rows(path: Path, base, basis: torch.Tensor | None, hidden: int, top_k: 
             reading["base_key"] = base_key
         rows.append(reading)
     return rows
+
+
+def structural_error_summary(
+    deltas_and_bases: Mapping[str, tuple[torch.Tensor, torch.Tensor]],
+    *,
+    top_k: int = TOP_K,
+    coherent_threshold: float = 0.007,
+    error_rate_threshold: float = 0.01,
+) -> dict[str, Any]:
+    """Data-free 2-axis structural error gate (arXiv:2607.28196, issue #1126).
+
+    Computes per-layer and model-wide energy-weighted ``coherent_fraction``
+    (share of ``||Delta W||_F^2`` carried by the top-``top_k`` singular values)
+    and model-wide ``error_rate`` (``sum ||Delta W||_F^2 / sum ||W||_F^2``),
+    flagging when both exceed their thresholds. Zero-delta and zero-base layers
+    are handled safely without division by zero.
+    """
+    if top_k < 1:
+        raise ValueError(f"top_k must be >= 1, got {top_k}")
+
+    per_layer: dict[str, dict[str, float]] = {}
+    total_delta_energy = 0.0
+    total_base_energy = 0.0
+    total_top_k_energy = 0.0
+
+    for name, (delta_w, base_w) in deltas_and_bases.items():
+        if delta_w.shape != base_w.shape:
+            raise ValueError(
+                f"shape mismatch for {name!r}: delta has {tuple(delta_w.shape)}, "
+                f"base has {tuple(base_w.shape)}"
+            )
+        d = delta_w.detach().to(dtype=torch.float64)
+        b = base_w.detach().to(dtype=torch.float64)
+        delta_energy = float(d.pow(2).sum().item())
+        base_energy = float(b.pow(2).sum().item())
+
+        if delta_energy <= 0.0:
+            top_k_energy = 0.0
+            layer_cf = 0.0
+        elif d.ndim <= 1:
+            top_k_energy = delta_energy
+            layer_cf = 1.0
+        else:
+            mat = d if d.ndim == 2 else d.reshape(d.shape[0], -1)
+            s = torch.linalg.svdvals(mat)
+            k = min(top_k, int(s.numel()))
+            top_k_energy = float(s[:k].pow(2).sum().item())
+            layer_cf = min(1.0, max(0.0, top_k_energy / delta_energy))
+
+        if base_energy > 0.0:
+            layer_er = delta_energy / base_energy
+        elif delta_energy > 0.0:
+            layer_er = float("inf")
+        else:
+            layer_er = 0.0
+        per_layer[name] = {
+            "coherent_fraction": layer_cf,
+            "error_rate": layer_er,
+            "delta_energy": delta_energy,
+            "base_energy": base_energy,
+            "top_k_energy": top_k_energy,
+        }
+        total_delta_energy += delta_energy
+        total_base_energy += base_energy
+        total_top_k_energy += top_k_energy
+
+    coherent_fraction = (
+        min(1.0, max(0.0, total_top_k_energy / total_delta_energy))
+        if total_delta_energy > 0.0
+        else 0.0
+    )
+    if total_base_energy > 0.0:
+        error_rate = total_delta_energy / total_base_energy
+    elif total_delta_energy > 0.0:
+        error_rate = float("inf")
+    else:
+        error_rate = 0.0
+    flagged = bool(
+        coherent_fraction > coherent_threshold and error_rate > error_rate_threshold
+    )
+    return {
+        "coherent_fraction": coherent_fraction,
+        "error_rate": error_rate,
+        "flagged": flagged,
+        "top_k": top_k,
+        "coherent_threshold": coherent_threshold,
+        "error_rate_threshold": error_rate_threshold,
+        "total_delta_energy": total_delta_energy,
+        "total_base_energy": total_base_energy,
+        "per_layer": per_layer,
+    }
+
+
+def projection_residual_scan(
+    w_base: torch.Tensor,
+    w_other: torch.Tensor,
+    *,
+    max_rank: int = 32,
+) -> dict[str, Any]:
+    """Basis-free weight-space abliteration audit (arXiv:2612.02704, issue #1126).
+
+    Computes ``Delta = W_other - W_base``, its thin SVD ``U S V^T``, and scans
+    ranks ``1 <= k <= min(max_rank, rank(Delta))`` for the projection
+    ``P_k = U_k U_k^T W_base``, optimal scalar ``beta_k = <Delta, P_k> / ||P_k||_F^2``,
+    and normalized residual ``r_k = ||Delta - beta_k P_k||_F / ||Delta||_F``.
+
+    Returns the minimum residual ``best_residual``, recovered rank ``best_rank``,
+    recovered abliteration strength ``best_alpha = -beta_{best_rank}``,
+    top-``best_rank`` singular energy share ``energy_share``, and
+    ``residuals_by_rank``.
+    """
+    if max_rank < 1:
+        raise ValueError(f"max_rank must be >= 1, got {max_rank}")
+    if w_base.shape != w_other.shape:
+        raise ValueError(
+            f"shape mismatch: w_base has {tuple(w_base.shape)}, "
+            f"w_other has {tuple(w_other.shape)}"
+        )
+    if w_base.ndim != 2:
+        raise ValueError(f"expected 2D weight matrices, got ndim={w_base.ndim}")
+
+    wb = w_base.detach().to(dtype=torch.float64)
+    wo = w_other.detach().to(dtype=torch.float64)
+    delta = wo - wb
+    delta_norm = float(torch.linalg.norm(delta, ord="fro").item())
+    if delta_norm <= 1e-15:
+        return {
+            "best_residual": 0.0,
+            "best_rank": 0,
+            "best_alpha": 0.0,
+            "energy_share": 0.0,
+            "residuals_by_rank": {},
+            "delta_norm": 0.0,
+        }
+
+    u, s, _ = torch.linalg.svd(delta, full_matrices=False)
+    s2 = s.pow(2)
+    total_energy = float(s2.sum().item())
+    num_rank = int((s > s[0] * 1e-12).sum().item())
+    scan_max = min(max_rank, max(1, num_rank), int(u.shape[1]))
+
+    u_scan = u[:, :scan_max]
+    # Projections in the orthonormal U_scan basis:
+    # P_k = U_k Z_k, U_k^T Delta = D_k, and (I - U_k U_k^T) Delta has squared norm sum_{j>k} s_j^2.
+    z_mat = u_scan.T @ wb
+    d_mat = u_scan.T @ delta
+
+    row_z_energy = z_mat.pow(2).sum(dim=1)
+    row_ip = (d_mat * z_mat).sum(dim=1)
+
+    residuals_by_rank: dict[int, float] = {}
+    best_residual = float("inf")
+    best_rank = 1
+    best_beta = 0.0
+
+    cum_z_energy = 0.0
+    cum_ip = 0.0
+    for k in range(1, scan_max + 1):
+        cum_z_energy += float(row_z_energy[k - 1].item())
+        cum_ip += float(row_ip[k - 1].item())
+        if cum_z_energy <= 1e-30:
+            beta_k = 0.0
+            r_k = 1.0
+        else:
+            beta_k = cum_ip / cum_z_energy
+            in_subspace_err2 = float((d_mat[:k] - beta_k * z_mat[:k]).pow(2).sum().item())
+            tail_energy = float(s2[k:].sum().item()) if k < int(s2.numel()) else 0.0
+            r_k = float(np.sqrt(max(0.0, in_subspace_err2 + tail_energy))) / delta_norm
+        residuals_by_rank[k] = r_k
+        if r_k < best_residual:
+            best_residual = r_k
+            best_rank = k
+            best_beta = beta_k
+
+    energy_share = (
+        min(1.0, max(0.0, float(s2[:best_rank].sum().item()) / total_energy))
+        if total_energy > 0.0
+        else 0.0
+    )
+    return {
+        "best_residual": best_residual,
+        "best_rank": best_rank,
+        "best_alpha": -best_beta,
+        "energy_share": energy_share,
+        "residuals_by_rank": residuals_by_rank,
+        "delta_norm": delta_norm,
+    }
