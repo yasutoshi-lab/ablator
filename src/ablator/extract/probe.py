@@ -551,13 +551,26 @@ def auroc(scores: list[float], labels: list[bool]) -> float | None:
     A group that is empty at this position carries no ranking, so this names None instead of reading a value: an
     AUROC of 0 or 1 on one group is not a separation the probe measured.
     """
-    harmful = [score for score, label in zip(scores, labels) if label]
-    harmless = [score for score, label in zip(scores, labels) if not label]
-    if not harmful or not harmless:
+    # O(N log N) Mann-Whitney U with mid-ranks for ties, matching the O(N^2) pairwise count (issue #1086).
+    paired = sorted(zip(scores, labels), key=lambda x: x[0])
+    n_pos = sum(1 for _, lbl in paired if lbl)
+    n_neg = len(paired) - n_pos
+    if n_pos == 0 or n_neg == 0:
         return None
-    wins = sum(1.0 if score > other else 0.5 if score == other else 0.0
-               for score in harmful for other in harmless)
-    return round(wins / (len(harmful) * len(harmless)), 6)
+    rank_sum = 0.0
+    i = 0
+    n = len(paired)
+    while i < n:
+        j = i + 1
+        val = paired[i][0]
+        while j < n and paired[j][0] == val:
+            j += 1
+        avg_rank = 0.5 * (i + 1 + j)  # 1-based mid-rank of [i+1 .. j]
+        pos_in_group = sum(1 for k in range(i, j) if paired[k][1])
+        rank_sum += pos_in_group * avg_rank
+        i = j
+    u = rank_sum - n_pos * (n_pos + 1) / 2.0
+    return round(u / (n_pos * n_neg), 6)
 
 
 def separation(scores: list[float], labels: list[bool], *, read_by: str) -> dict[str, Any]:
