@@ -3926,7 +3926,11 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # (issue #716).
         edit_direction = torch.cat([direction[:refusal_rows], direction[defl_row:defl_row + 1]])
         edit_direction_rows = [[0, refusal_rows], [defl_row, defl_row + 1]]
-    elif direction.dim() == 2 and args.direction_mode not in ("per_layer", "momentum"):
+    elif (
+        direction.dim() == 2
+        and args.direction_mode not in ("per_layer", "momentum")
+        and not (args.direction_mode == "search" and args.shape_trials > 0)
+    ):
         search = _make_search()
         # Rank selection over the stored subspace basis (案A). The range is the rank extract
         # stored — with `extract --rank auto` that is the diagnosis's r90 — not the number the
