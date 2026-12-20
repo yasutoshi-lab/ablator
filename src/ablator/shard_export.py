@@ -15,12 +15,18 @@ cannot write different numbers for the same tensor.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
 import shutil
 from pathlib import Path
 from typing import Any
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX platforms
+    fcntl = None  # type: ignore[assignment]
 
 import torch
 from safetensors.torch import load_file, save_file
@@ -57,6 +63,77 @@ INDEX_NAMES = ("model.safetensors.index.json", "pytorch_model.bin.index.json")
 # publish writes its card to on disk (`publish.CARD_NAME`). publish refuses an artifact that holds either, so the
 # export does not copy one (issue #391, PR #430 review round 1).
 BASE_CARD_NAMES = ("README.md", "model_card.md")
+_FICLONE = 0x40049409  # Linux <linux/fs.h> _IOW(0x94, 9, int)
+COPY_MAX_WORKERS = 4
+
+
+def _try_reflink(src: Path, dst: Path) -> bool:
+    """Attempt a Linux CoW clone via `FICLONE` ioctl. Returns True on success, False if unsupported."""
+    if fcntl is None:
+        return False
+    try:
+        with open(src, "rb") as fin, open(dst, "wb") as fout:
+            fcntl.ioctl(fout.fileno(), _FICLONE, fin.fileno())
+        return True
+    except OSError:
+        try:
+            dst.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False
+
+
+def _hash_file_sha256(path: Path) -> str:
+    """Compute SHA-256 of a file using `hashlib.file_digest` on Python 3.11+ with a 3.10-compatible fallback."""
+    with open(path, "rb") as f:
+        if hasattr(hashlib, "file_digest"):
+            return hashlib.file_digest(f, "sha256").hexdigest()
+        h = hashlib.sha256()
+        while True:
+            chunk = f.read(4 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+        return h.hexdigest()
+
+
+def _copy_and_hash(src: Path, dst: Path, *, reflink: bool = False) -> str:
+    """Copy a file while computing its SHA-256 (#1077, #1114).
+
+    When `reflink=True`, attempts Linux CoW `FICLONE` first and computes SHA-256 strictly so manifest provenance
+    stays exact; transparently falls back to single-pass streaming copy+hash on `OSError`.
+    """
+    src, dst = Path(src), Path(dst)
+    if dst.exists() and os.path.samefile(src, dst):
+        raise shutil.SameFileError(f"{str(src)!r} and {str(dst)!r} are the same file")
+    if reflink and _try_reflink(src, dst):
+        shutil.copystat(src, dst)
+        return _hash_file_sha256(dst)
+    h = hashlib.sha256()
+    with open(src, "rb") as fin, open(dst, "wb") as fout:
+        while True:
+            chunk = fin.read(4 << 20)
+            if not chunk:
+                break
+            fout.write(chunk)
+            h.update(chunk)
+    shutil.copystat(src, dst)
+    return h.hexdigest()
+
+
+def _copy_shards_parallel(artifact: Path, out: Path, shards: list[str], *, reflink: bool = False,
+                          max_workers: int = COPY_MAX_WORKERS) -> dict[str, str]:
+    """Copy unchanged shards in parallel with bounded workers, preserving deterministic dict order and errors."""
+    if not shards:
+        return {}
+    if len(shards) == 1:
+        shard = shards[0]
+        return {shard: _copy_and_hash(artifact / shard, out / shard, reflink=reflink)}
+    workers = max(1, min(max_workers, len(shards)))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {shard: pool.submit(_copy_and_hash, artifact / shard, out / shard, reflink=reflink)
+                   for shard in shards}
+        return {shard: futures[shard].result() for shard in shards}
 
 
 def shard_map(artifact: Path) -> tuple[dict[str, str], str | None, list[str]]:
@@ -351,7 +428,8 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
                     # The classification the record put for the input side, and the rule version it carried. A record
                     # with no rule version was written with the formula issue #144 wrote, so this path writes that
                     # formula and not the one its own table would put (issue #508, review round 1).
-                    input_gain_block: dict | None = None, input_gain_rule: str | None = None
+                    input_gain_block: dict | None = None, input_gain_rule: str | None = None,
+                    reflink: bool = False
                     ) -> dict[str, Any]:
     """Write the edited weights one shard at a time and name what the run read from where (issue #151).
 
@@ -922,24 +1000,7 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
             mixed[shard] = {"read_as": sorted(set(stored.values())), "written_as": "bfloat16 for the floating tensors"}
         del tensors
 
-    def _copy_and_hash(src: Path, dst: Path) -> str:
-        """Copy a file while computing its SHA256 in a single pass, avoiding a second full disk read (#1077)."""
-        if dst.exists() and os.path.samefile(src, dst):
-            raise shutil.SameFileError(f"{str(src)!r} and {str(dst)!r} are the same file")
-        h = hashlib.sha256()
-        with open(src, "rb") as fin, open(dst, "wb") as fout:
-            while True:
-                chunk = fin.read(4 << 20)
-                if not chunk:
-                    break
-                fout.write(chunk)
-                h.update(chunk)
-        shutil.copystat(src, dst)
-        return h.hexdigest()
-
-    copied_hashes: dict[str, str] = {}
-    for shard in copied:
-        copied_hashes[shard] = _copy_and_hash(artifact / shard, out / shard)
+    copied_hashes: dict[str, str] = _copy_shards_parallel(artifact, out, copied, reflink=reflink)
 
     weights = set(mapping.values())
     # The dtypes each weight shard holds as written, read back from the headers the output put. A copied shard
@@ -972,7 +1033,7 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
     copied_files = sorted(n for n in (p.name for p in artifact.iterdir() if p.is_file())
                           if n not in weights and n not in left_out and n not in card_left_out)
     for name in copied_files:
-        copied_hashes[name] = _copy_and_hash(artifact / name, out / name)
+        copied_hashes[name] = _copy_and_hash(artifact / name, out / name, reflink=reflink)
 
     return {"path": str(out), "streamed": True, "method": "shard by shard",
             # the post-norm gains the output side divided by, with their condition (issue #975)

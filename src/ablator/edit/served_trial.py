@@ -13,15 +13,21 @@ with the adapter, not as the process's generations.
 
 from __future__ import annotations
 
+import errno
 import json
+import os
 import re
 import shutil
+import sys
 import tempfile
 import uuid
 from pathlib import Path
 from typing import Any
 
 import torch
+
+DEV_SHM_DIR = Path("/dev/shm")
+DEFAULT_SHM_MIN_FREE_BYTES = 512 * 1024 * 1024  # 512 MiB
 
 # The names the checkpoint (and so the engine) gives a routed expert's gate, output and up projections, per model type,
 # where they are not `gate_proj`, `down_proj`, `up_proj`. transformers fuses the experts into one parameter
@@ -53,14 +59,17 @@ def engine_module_name(name: str, model_type: str | None) -> str:
 
 def pad_experts(factors: dict[str, tuple[torch.Tensor, torch.Tensor]], *, model_type: str | None, num_experts: int,
                 hidden: int, intermediate: int,
-                dtype: torch.dtype = torch.bfloat16) -> dict[str, tuple[torch.Tensor, torch.Tensor]]:
+                dtype: torch.dtype = torch.bfloat16,
+                zero_cache: dict[tuple[tuple[int, ...], torch.dtype], torch.Tensor] | None = None
+                ) -> dict[str, tuple[torch.Tensor, torch.Tensor]]:
     """Fill every expert of a layer whose experts the trial wrote with a zero change where it wrote none.
 
     The engine packs a layer's expert adapters into one tensor per projection, and reads the gate, output and up
     projections of every expert there (vLLM 0.35 `PackedLoRALayerWeights.pack_moe`): a layer where only the output
     side of some experts carries a change is refused. A zero adapter changes nothing, so the change the engine applies
     is still the trial's (PR #1061, found on the first served run). Zero tensors are allocated directly in `dtype`
-    (bfloat16 by default) to avoid allocating hundreds of megabytes of float32 zeros per trial (issue #1072).
+    (bfloat16 by default) to avoid allocating hundreds of megabytes of float32 zeros per trial (issue #1072), and
+    shared read-only zero tensors are cached by `(shape, dtype)` across experts and trials (issue #1114).
     """
     gate, down, up = EXPERT_NAMES.get(str(model_type or "").lower(), DEFAULT_EXPERT_NAMES)
     pattern = re.compile(rf"^(.*\.experts)\.(\d+)\.{re.escape(down)}$")
@@ -68,15 +77,25 @@ def pad_experts(factors: dict[str, tuple[torch.Tensor, torch.Tensor]], *, model_
     if not layers:
         return factors
     rank = max(a.shape[0] for a, _ in factors.values())
+    cache = zero_cache if zero_cache is not None else {}
+
+    def _zeros(shape: tuple[int, ...]) -> torch.Tensor:
+        key = (shape, dtype)
+        cached = cache.get(key)
+        if cached is None:
+            cached = torch.zeros(shape, dtype=dtype)
+            cache[key] = cached
+        return cached
+
+    down_zeros = (_zeros((rank, intermediate)), _zeros((hidden, rank)))
+    gate_up_zeros = (_zeros((rank, hidden)), _zeros((intermediate, rank)))
     out = dict(factors)
     for layer in sorted(layers):
         for expert in range(num_experts):
             base = f"{layer}.{expert}"
-            out.setdefault(f"{base}.{down}",
-                           (torch.zeros(rank, intermediate, dtype=dtype), torch.zeros(hidden, rank, dtype=dtype)))
+            out.setdefault(f"{base}.{down}", down_zeros)
             for name in (gate, up):
-                out.setdefault(f"{base}.{name}",
-                               (torch.zeros(rank, hidden, dtype=dtype), torch.zeros(intermediate, rank, dtype=dtype)))
+                out.setdefault(f"{base}.{name}", gate_up_zeros)
     return out
 
 
@@ -109,6 +128,102 @@ def adapter_factors(changes: list[dict], model_type: str | None = None) -> dict[
     return out
 
 
+def _save_adapter_tensors(tensors: dict[str, torch.Tensor], path: Path) -> None:
+    """Save adapter tensors to safetensors, supporting shared read-only zero tensors without duplicating memory.
+
+    `safetensors.torch.save_file` rejects dicts whose values alias the same storage. When `pad_experts` reuses cached
+    zero tensors (issue #1114), serialize via `safetensors.serialize_file` + `TensorSpec` so zero buffers are read
+    directly without extra copies, falling back to cloning aliases on older safetensors or big-endian hosts.
+    """
+    import safetensors
+    from safetensors.torch import save_file
+
+    seen_storage: set[int] = set()
+    has_shared = False
+    for tensor in tensors.values():
+        if tensor.numel() == 0:
+            continue
+        storage_ptr = tensor.untyped_storage().data_ptr()
+        if storage_ptr in seen_storage:
+            has_shared = True
+            break
+        seen_storage.add(storage_ptr)
+
+    if not has_shared:
+        save_file(tensors, str(path))
+        return
+
+    if hasattr(safetensors, "TensorSpec") and sys.byteorder == "little":
+        keep_alive: list[torch.Tensor] = []
+        specs = {}
+        for key, tensor in tensors.items():
+            cpu_tensor = tensor.detach().to("cpu").contiguous()
+            keep_alive.append(cpu_tensor)
+            specs[key] = safetensors.TensorSpec(
+                dtype=str(cpu_tensor.dtype).split(".")[-1],
+                shape=cpu_tensor.shape,
+                data_ptr=cpu_tensor.data_ptr(),
+                data_len=cpu_tensor.numel() * cpu_tensor.element_size(),
+            )
+        safetensors.serialize_file(specs, str(path))
+        return
+
+    unique: dict[str, torch.Tensor] = {}
+    used_storage: set[int] = set()
+    for key, tensor in tensors.items():
+        if tensor.numel() > 0:
+            storage_ptr = tensor.untyped_storage().data_ptr()
+            if storage_ptr in used_storage:
+                tensor = tensor.clone()
+            used_storage.add(tensor.untyped_storage().data_ptr())
+        unique[key] = tensor
+    save_file(unique, str(path))
+
+
+def _create_temp_adapter_root() -> Path:
+    """Create a private (`0700`) temp directory in the system temporary directory."""
+    root = Path(tempfile.mkdtemp(prefix="ablator-trial-"))
+    os.chmod(root, 0o700)
+    return root
+
+
+def _create_adapter_root(*, shm_dir: Path | None = None,
+                         min_free_bytes: int = DEFAULT_SHM_MIN_FREE_BYTES) -> tuple[Path, bool]:
+    """Create a private (`0700`) temp directory for trial adapters, preferring `/dev/shm` when writable with
+    sufficient free space and falling back cleanly to the system temp directory otherwise (issue #1114).
+
+    Returns `(path, using_shm)`.
+    """
+    target_shm = DEV_SHM_DIR if shm_dir is None else Path(shm_dir)
+    try:
+        if target_shm.is_dir() and os.access(target_shm, os.W_OK | os.X_OK):
+            if shutil.disk_usage(target_shm).free >= min_free_bytes:
+                root = Path(tempfile.mkdtemp(prefix="ablator-trial-", dir=str(target_shm)))
+                os.chmod(root, 0o700)
+                return root, True
+    except OSError:
+        pass
+    return _create_temp_adapter_root(), False
+
+
+def _estimated_adapter_bytes(factors: dict[str, tuple[torch.Tensor, torch.Tensor]],
+                             dtype: torch.dtype = torch.bfloat16) -> int:
+    """Conservative upper bound on serialized adapter size in bytes (tensors + header/config margin)."""
+    if not factors:
+        return 0
+    rank = max(a.shape[0] for a, _ in factors.values())
+    elem_size = torch.empty((), dtype=dtype).element_size()
+    total = sum((rank * a.shape[1] + b.shape[0] * rank) * elem_size for a, b in factors.values())
+    return total + (1 << 20)
+
+
+def _is_enospc(exc: BaseException) -> bool:
+    """Whether an exception represents an out-of-space error (including Rust safetensors errors)."""
+    if isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
+        return True
+    return "no space left on device" in str(exc).lower()
+
+
 def write_adapter(directory: Path, factors: dict[str, tuple[torch.Tensor, torch.Tensor]], *,
                   base_model: str, dtype: torch.dtype = torch.bfloat16) -> dict[str, Any]:
     """Write the factors as a PEFT LoRA adapter the engine loads, and return what was written.
@@ -116,8 +231,6 @@ def write_adapter(directory: Path, factors: dict[str, tuple[torch.Tensor, torch.
     Every module gets the same rank (the largest), padded with zeros: the engine holds one rank per adapter.
     `lora_alpha` equals the rank, so the scaling is 1 and the change is `B @ A` as computed.
     """
-    from safetensors.torch import save_file
-
     if not factors:
         raise AdapterNotWritable("the trial wrote nothing, so there is no adapter to write (issue #1058)")
     rank = max(a.shape[0] for a, _ in factors.values())
@@ -133,7 +246,7 @@ def write_adapter(directory: Path, factors: dict[str, tuple[torch.Tensor, torch.
               "lora_dropout": 0.0, "bias": "none", "fan_in_fan_out": False, "target_modules": leaves,
               "base_model_name_or_path": base_model}
     directory.mkdir(parents=True, exist_ok=True)
-    save_file(tensors, str(directory / "adapter_model.safetensors"))
+    _save_adapter_tensors(tensors, directory / "adapter_model.safetensors")
     (directory / "adapter_config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
     # The access is the one the directory above grants, whatever the caller's umask (PR #1061 review rounds 10 and
     # 11): a shared directory the call named shares the adapters, and the default private one keeps them private.
@@ -153,12 +266,15 @@ class TrialServer:
     """
 
     def __init__(self, served, *, base_model: str, model_type: str | None, adapter_root: Path | None = None,
-                 experts: dict | None = None, weights_match: dict | None = None):
+                 experts: dict | None = None, weights_match: dict | None = None,
+                 shm_min_free_bytes: int = DEFAULT_SHM_MIN_FREE_BYTES):
         self.served = served
         self.base_model = base_model
         self.model_type = model_type
         # `{"num_experts", "hidden", "intermediate"}` of the routed experts, for the padding the engine needs.
         self.experts = experts
+        # Shared read-only zero tensors for unedited expert padding across trials, keyed by `(shape, dtype)`.
+        self._zero_cache: dict[tuple[tuple[int, ...], torch.dtype], torch.Tensor] = {}
         # Whether the server's weights were matched to the run's or vouched for, kept apart from `served.server`,
         # which a later describe() replaces, and put in every trial's record (PR #1061 review round 6).
         self.weights_match = dict(weights_match) if weights_match else None
@@ -168,16 +284,26 @@ class TrialServer:
             # Sent to the server as an absolute path: a relative one would be read from the server's own working
             # directory (PR #1061 review round 7).
             self.adapter_root = Path(adapter_root).expanduser().resolve()
+            self._adapter_root_is_shm = False
         else:
+            # Prefer `/dev/shm` when writable with sufficient free space, falling back to system temp dir (issue #1114).
             # mkdtemp makes the directory for its owner alone (0700), and the adapters stay that private: they are
             # read from the weights, which may not be public (PR #1061 review round 11). A server run as another
             # user reads them from a directory the call names, with the access that directory grants.
-            self.adapter_root = Path(tempfile.mkdtemp(prefix="ablator-trial-"))
+            self.adapter_root, self._adapter_root_is_shm = _create_adapter_root(min_free_bytes=shm_min_free_bytes)
+        self._shm_load_verified = False
         self.loaded = 0
         self.records: list[dict] = []
         # Adapter names unique to this search, so two searches on one server never load, read or unload each
         # other's adapter (PR #1061 review round 1).
         self.namespace = uuid.uuid4().hex[:12]
+
+    def _fallback_to_temp_root(self) -> None:
+        """Switch from `/dev/shm` to a private system temp directory when an adapter does not fit in shm."""
+        old_root = self.adapter_root
+        self.adapter_root = _create_temp_adapter_root()
+        self._adapter_root_is_shm = False
+        shutil.rmtree(old_root, ignore_errors=True)
 
     def _post(self, path: str, body: dict) -> None:
         """Call an adapter endpoint. vLLM answers these in plain text, not JSON, so the answer is not parsed: a
@@ -221,19 +347,56 @@ class TrialServer:
             return out, record
         factors = adapter_factors(changes, self.model_type)
         if self.experts:
-            factors = pad_experts(factors, model_type=self.model_type, **self.experts)
+            factors = pad_experts(factors, model_type=self.model_type, zero_cache=self._zero_cache, **self.experts)
         name = f"trial-{self.namespace}-{trial_key}"
+        if self._adapter_root_is_shm:
+            needed = _estimated_adapter_bytes(factors)
+            try:
+                has_room = shutil.disk_usage(self.adapter_root).free >= needed
+            except OSError:
+                has_room = False
+            if not has_room:
+                self._fallback_to_temp_root()
         directory = self.adapter_root / name
         try:
             written = write_adapter(directory, factors, base_model=self.base_model)
-        except BaseException:
+        except Exception as exc:
             # A write that failed part way (a full disk) leaves no file behind (PR #1061 review round 7).
+            shutil.rmtree(directory, ignore_errors=True)
+            if self._adapter_root_is_shm and _is_enospc(exc):
+                self._fallback_to_temp_root()
+                directory = self.adapter_root / name
+                try:
+                    written = write_adapter(directory, factors, base_model=self.base_model)
+                except BaseException:
+                    shutil.rmtree(directory, ignore_errors=True)
+                    raise
+            else:
+                raise
+        except BaseException:
             shutil.rmtree(directory, ignore_errors=True)
             raise
         self.loaded += 1
         failed = False
         try:
-            self._post("/v1/load_lora_adapter", {"lora_name": name, "lora_path": str(directory)})
+            try:
+                self._post("/v1/load_lora_adapter", {"lora_name": name, "lora_path": str(directory)})
+                if self._adapter_root_is_shm:
+                    self._shm_load_verified = True
+            except Exception:
+                if not (self._adapter_root_is_shm and not self._shm_load_verified):
+                    raise
+                # The serving engine may run in a separate container that shares the system temp dir but not
+                # `/dev/shm`: fall back to the system temp dir once and retry loading there (issue #1114).
+                try:
+                    self._post("/v1/unload_lora_adapter", {"lora_name": name})
+                except Exception:
+                    pass
+                shutil.rmtree(directory, ignore_errors=True)
+                self._fallback_to_temp_root()
+                directory = self.adapter_root / name
+                written = write_adapter(directory, factors, base_model=self.base_model)
+                self._post("/v1/load_lora_adapter", {"lora_name": name, "lora_path": str(directory)})
             self.served.model = name
             out = generate_responses(self.served, tokenizer, prompts, max_new_tokens=max_new_tokens,
                                      batch_size=batch, device="cpu",
