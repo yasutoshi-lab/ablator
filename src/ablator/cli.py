@@ -686,7 +686,8 @@ def _served_generation(args, revision: str | None = None):
 
     served = ServedGeneration(url, model=getattr(args, "generation_server_model", None),
                               concurrency=int(getattr(args, "generation_server_concurrency", 8)),
-                              timeout=float(getattr(args, "generation_server_timeout", 3600)))
+                              timeout=float(getattr(args, "generation_server_timeout", 3600)),
+                              cache_prompt=getattr(args, "generation_server_cache_prompt", None))
     described = served.describe()
     # A server that lists its model but answers no /v1/completions is refused here, before the weights load (issue
     # #968).
@@ -10497,6 +10498,9 @@ def build_parser() -> argparse.ArgumentParser:
                        help="how many requests are sent at once, so the server can batch them (default 8)")
         p.add_argument("--generation-server-timeout", type=float, default=3600,
                        help="seconds one request may take before the run fails (default 3600)")
+        p.add_argument("--generation-server-cache-prompt", action=argparse.BooleanOptionalAction, default=None,
+                       help="explicitly enable or disable llama-server `cache_prompt` per request (ignored for "
+                            "vLLM/OpenAI servers; default: defer to llama-server's own setting, issue #1113)")
         p.add_argument("--generation-server-release", default=None,
                        help="a shell command that stops the generation server (for example `systemctl --user stop "
                             "<unit>`). With it, only the model's config is read until the B-1 filter and the budget "

@@ -810,12 +810,214 @@ def utilization_for(snapshot: dict[str, Any], plan: dict[str, Any]) -> tuple[flo
                          "cards": per_card}
 
 
+# Hybrid/recurrent-state architectures whose coarse state checkpoint granularity makes prefix caching counterproductive
+# on short single-turn prompts (TwinCore §6.3, arXiv:2612.28716; issue #1113).
+HYBRID_STATE_MODEL_TYPES = (
+    "mamba", "mamba2", "jamba", "bamba", "zamba", "zamba2", "rwkv", "rwkv6", "rwkv7",
+    "qwen3_next", "qwen3next", "qwen3_5", "falcon_h1", "nemotron_h", "minimax_text_01",
+    "minimax", "lfm2", "granite_hybrid", "plamo2", "recurrent_gemma", "recurrentgemma",
+    "griffin", "hawk", "hyena", "striped_hyena", "retnet", "gla", "gdn", "gated_delta",
+    "delta_net", "deltanet",
+)
+HYBRID_STATE_ARCHITECTURE_TOKENS = (
+    "mamba", "jamba", "bamba", "zamba", "rwkv", "qwen3next", "qwen3_5", "falconh1",
+    "nemotronh", "recurrentgemma", "stripedhyena", "hybrid", "lfm2", "plamo2",
+    "deltanet", "gdn",
+)
+HYBRID_STATE_LAYER_TOKENS = (
+    "linear_attention", "linear_attn", "mamba", "mamba2", "ssm", "gdn", "gated_delta",
+    "deltanet", "delta_net", "recurrent", "conv", "short_conv", "rwkv", "gla",
+)
+HYBRID_STATE_CONFIG_KEYS = (
+    "mamba_d_state", "mamba_d_conv", "mamba_expand", "mamba_num_heads",
+    "ssm_cfg", "ssm_state_size",
+    "linear_num_key_heads", "linear_num_value_heads", "linear_key_head_dim",
+    "linear_value_head_dim", "linear_conv_kernel_dim",
+    "hybrid_override_pattern", "attn_layer_period", "attn_layer_offset",
+)
+# Shared-prefix length (in tokens) above which prefix caching can pay off even on hybrid-state models in "auto" mode.
+HYBRID_PREFIX_CACHE_MIN_SHARED_TOKENS = 2048
+
+
+def _matches_hybrid_model_type(value: str) -> bool:
+    normalized = value.strip().lower().replace("-", "_")
+    if not normalized:
+        return False
+    if normalized in HYBRID_STATE_MODEL_TYPES:
+        return True
+    return any(token in normalized for token in ("mamba", "ssm", "gdn", "linear_attn", "hybrid", "rwkv",
+                                                 "qwen3_next", "qwen3next", "qwen3_5", "deltanet", "gated_delta",
+                                                 "lfm2"))
+
+
+def is_hybrid_state_config(config: dict[str, Any] | None) -> tuple[bool, str]:
+    """Whether a Hugging Face config describes a hybrid or recurrent-state architecture (TwinCore §6.3, issue #1113).
+
+    Models with Mamba/SSM, GDN (gated delta net), or linear-attention layers checkpoint recurrent state at coarse
+    granularity, so prefix caching on short prompts adds overhead (+2.4-7.5%) instead of saving TTFT. Sliding-window
+    attention (e.g. Gemma2/3) is standard KV attention and is not flagged as recurrent state.
+    """
+    if not isinstance(config, dict) or not config:
+        return False, "no model config provided"
+    from .edit.weights import config_blocks
+
+    for where, block in config_blocks(config):
+        if not isinstance(block, dict):
+            continue
+        model_type = block.get("model_type")
+        if isinstance(model_type, str) and _matches_hybrid_model_type(model_type):
+            return True, f"model_type={model_type!r} on {where}"
+        archs = block.get("architectures")
+        if isinstance(archs, list):
+            for arch in archs:
+                if not isinstance(arch, str):
+                    continue
+                lowered = arch.lower()
+                matched = next((tok for tok in HYBRID_STATE_ARCHITECTURE_TOKENS if tok in lowered), None)
+                if matched:
+                    return True, f"architecture={arch!r} (matched {matched!r}) on {where}"
+        layer_types = block.get("layer_types")
+        if isinstance(layer_types, list):
+            for entry in layer_types:
+                if not isinstance(entry, str):
+                    continue
+                lowered = entry.strip().lower().replace("-", "_")
+                if any(tok in lowered for tok in HYBRID_STATE_LAYER_TOKENS):
+                    return True, f"layer_types contains {entry!r} on {where}"
+        for key in HYBRID_STATE_CONFIG_KEYS:
+            value = block.get(key)
+            if value is not None and value is not False and value != "" and value != [] and value != {}:
+                return True, f"config key {key!r} is set on {where}"
+        interval = block.get("full_attention_interval")
+        if isinstance(interval, int) and not isinstance(interval, bool) and interval > 1:
+            return True, f"full_attention_interval={interval} on {where}"
+    return False, "no hybrid/recurrent-state markers in config"
+
+
+def is_hybrid_state_model(model: str | Path, revision: str | None = None) -> tuple[bool, str]:
+    """Detect whether `model` is a hybrid/recurrent-state architecture from its cached config.json (issue #1113)."""
+    path, resolved_from = cache_dir(model, revision)
+    if path is None or not path.is_dir():
+        return False, f"no config.json read ({resolved_from})"
+    config = json_loads(path / "config.json")
+    if not config:
+        return False, f"no config.json read ({resolved_from})"
+    is_hybrid, why = is_hybrid_state_config(config)
+    return is_hybrid, f"{why}, read through {resolved_from}"
+
+
+def resolve_prefix_caching(enable_prefix_caching: bool | str = "auto", *,
+                           model: str | Path | None = None,
+                           revision: str | None = None,
+                           config: dict[str, Any] | None = None,
+                           enable_lora: bool = False,
+                           allow_lora_prefix_caching: bool = False,
+                           shared_prefix_tokens: int | None = None) -> tuple[bool, str]:
+    """Resolve explicit or automatic prefix caching for vLLM (issue #1113).
+
+    - ``True`` / ``False`` explicitly opt in or out.
+    - ``"auto"`` enables prefix caching on standard attention models, disables it on hybrid/recurrent-state models
+      for short-prompt workloads (TwinCore §6.3, arXiv:2612.28716), and disables it when ``enable_lora=True``.
+    - With ``enable_lora=True`` (e.g. ``TrialServer`` LoRA hot-swap via ``/v1/load_lora_adapter`` and
+      ``/v1/unload_lora_adapter``), different adapters modify K/V projections so base or prior-adapter KV blocks must
+      never be reused across adapters; explicit ``enable_prefix_caching=True`` requires
+      ``allow_lora_prefix_caching=True`` to acknowledge that the engine hashes adapter IDs into KV block keys and
+      every trial uses a unique adapter name.
+    """
+    if isinstance(enable_prefix_caching, bool):
+        mode: bool | str = enable_prefix_caching
+    elif isinstance(enable_prefix_caching, str) and enable_prefix_caching.strip().lower() == "auto":
+        mode = "auto"
+    else:
+        raise ValueError(f"enable_prefix_caching must be True, False, or 'auto', got {enable_prefix_caching!r} "
+                         "(issue #1113)")
+
+    if mode is False:
+        return False, "explicitly disabled (enable_prefix_caching=False)"
+
+    if enable_lora:
+        if mode == "auto":
+            return False, ("disabled automatically with LoRA hot-swap (enable_lora=True): different trial adapters "
+                           "modify K/V projections so base or prior-adapter KV blocks must not be reused across "
+                           "adapters, and ephemeral per-trial adapters would thrash the prefix cache (issue #1113)")
+        if not allow_lora_prefix_caching:
+            raise ValueError("enable_prefix_caching=True with enable_lora=True is guarded against cross-adapter KV "
+                             "reuse during LoRA hot-swap; pass allow_lora_prefix_caching=True only when the vLLM "
+                             "engine isolates KV block hashes by adapter id and every trial uses a unique adapter "
+                             "name (issue #1113)")
+        return True, ("explicitly enabled with LoRA (allow_lora_prefix_caching=True): caller verified engine KV "
+                      "block hash includes adapter id and trials use unique adapter names (issue #1113)")
+
+    if mode is True:
+        return True, "explicitly enabled (enable_prefix_caching=True)"
+
+    if config is not None:
+        hybrid, hybrid_why = is_hybrid_state_config(config)
+    elif model is not None:
+        hybrid, hybrid_why = is_hybrid_state_model(model, revision)
+    else:
+        hybrid, hybrid_why = False, "no model config provided"
+
+    if hybrid:
+        if (isinstance(shared_prefix_tokens, int) and not isinstance(shared_prefix_tokens, bool)
+                and shared_prefix_tokens >= HYBRID_PREFIX_CACHE_MIN_SHARED_TOKENS):
+            return True, (f"enabled automatically on hybrid-state model ({hybrid_why}) because shared_prefix_tokens "
+                          f"({shared_prefix_tokens}) >= {HYBRID_PREFIX_CACHE_MIN_SHARED_TOKENS} "
+                          "(TwinCore §6.3, issue #1113)")
+        return False, (f"disabled automatically on hybrid-state model ({hybrid_why}): coarse recurrent-state "
+                       "checkpoints add overhead on short prompts (TwinCore §6.3, arXiv:2612.28716, issue #1113)")
+
+    return True, (f"enabled automatically: standard attention architecture ({hybrid_why}) benefits from shared-prefix "
+                  "KV reuse (issue #1113)")
+
+
+def vllm_prefix_caching_args(enabled: bool) -> list[str]:
+    """Explicit CLI flag for vLLM prefix caching so server behaviour does not depend on vLLM version defaults."""
+    return ["--enable-prefix-caching"] if enabled else ["--no-enable-prefix-caching"]
+
+
+def vllm_serve_args(settings: dict[str, Any], model: str, revision: str | None = None, *,
+                    enable_prefix_caching: bool | str | None = None,
+                    enable_lora: bool = False,
+                    allow_lora_prefix_caching: bool = False,
+                    config: dict[str, Any] | None = None,
+                    shared_prefix_tokens: int | None = None) -> list[str]:
+    """Build explicit `vllm serve` CLI arguments from candidate settings and prefix-caching policy (issue #1113)."""
+    args = [str(model), "--dtype", "bfloat16"]
+    if revision:
+        args += ["--revision", str(revision), "--tokenizer-revision", str(revision)]
+    flag_map = (
+        ("tensor_parallel_size", "--tensor-parallel-size"),
+        ("pipeline_parallel_size", "--pipeline-parallel-size"),
+        ("cpu_offload_gb", "--cpu-offload-gb"),
+        ("gpu_memory_utilization", "--gpu-memory-utilization"),
+        ("max_model_len", "--max-model-len"),
+        ("max_num_seqs", "--max-num-seqs"),
+        ("max_num_batched_tokens", "--max-num-batched-tokens"),
+    )
+    for key, flag in flag_map:
+        value = settings.get(key)
+        if value is not None:
+            args += [flag, str(value)]
+    if enable_lora:
+        args.append("--enable-lora")
+    policy = settings.get("enable_prefix_caching", "auto") if enable_prefix_caching is None else enable_prefix_caching
+    pc_enabled, _ = resolve_prefix_caching(
+        policy, model=model, revision=revision, config=config,
+        enable_lora=enable_lora, allow_lora_prefix_caching=allow_lora_prefix_caching,
+        shared_prefix_tokens=shared_prefix_tokens,
+    )
+    args += vllm_prefix_caching_args(pc_enabled)
+    return args
+
+
 def vllm_candidates(snapshot: dict[str, Any], model_bytes: int | None, budget: int,
                     size_from: str = "named by the caller", prompt_room: int = PROMPT_ROOM,
                     native_context: int | None = None,
                     steps: tuple[int, ...] = CONCURRENCY_STEPS,
                     heads: dict[str, Any] | None = None,
-                    experts: tuple[int | None, int | None, str] | None = None) -> list[dict[str, Any]]:
+                    experts: tuple[int | None, int | None, str] | None = None,
+                    prefix_caching: tuple[bool, str] | None = None) -> list[dict[str, Any]]:
     """The settings the tuner can weigh, built from what the environment has rather than from a fixed default.
 
     `experts` is the size of the routed experts and the reading it came from, named only when the engine here can
@@ -872,17 +1074,21 @@ def vllm_candidates(snapshot: dict[str, Any], model_bytes: int | None, budget: i
         # can make, so the limit is the smaller of the two and the record names which reading decided it (issue
         # #125, PR #127 review round 13).
         limit = min(wanted, native_context) if native_context else wanted
-        out.append({**plan, "max_num_seqs": step,
-                    "answer_budget": int(budget), "prompt_room": int(prompt_room),
-                    "context_requested": int(wanted), "context_named_by_the_model": native_context,
-                    "max_num_batched_tokens": step * limit,
-                    "max_model_len": int(limit),
-                    "gpu_memory_utilization": utilization,
-                    "gpu_memory_utilization_read_on": utilization_read,
-                    # Per card, as vLLM reads it, rounded in the plan against the cap (issue #253).
-                    "cpu_offload_gb": plan["offload_per_card_gb"],
-                    "cpu_offload_params": targets, "cpu_offload_params_named_by": targets_why,
-                    "weight_size": int(model_bytes), "weight_size_from": size_from})
+        entry = {**plan, "max_num_seqs": step,
+                 "answer_budget": int(budget), "prompt_room": int(prompt_room),
+                 "context_requested": int(wanted), "context_named_by_the_model": native_context,
+                 "max_num_batched_tokens": step * limit,
+                 "max_model_len": int(limit),
+                 "gpu_memory_utilization": utilization,
+                 "gpu_memory_utilization_read_on": utilization_read,
+                 # Per card, as vLLM reads it, rounded in the plan against the cap (issue #253).
+                 "cpu_offload_gb": plan["offload_per_card_gb"],
+                 "cpu_offload_params": targets, "cpu_offload_params_named_by": targets_why,
+                 "weight_size": int(model_bytes), "weight_size_from": size_from}
+        if prefix_caching is not None:
+            entry["enable_prefix_caching"] = bool(prefix_caching[0])
+            entry["enable_prefix_caching_named_by"] = prefix_caching[1]
+        out.append(entry)
     return out
 
 
@@ -1243,7 +1449,8 @@ def build_vllm_engine(settings: dict[str, Any], model: str, revision: str | None
         # labels the judge gives (issue #157, PR #158 review round 5).
         kwargs["tokenizer_revision"] = revision
     for key in ("tensor_parallel_size", "pipeline_parallel_size", "cpu_offload_gb",
-                "gpu_memory_utilization", "max_model_len", "max_num_seqs", "max_num_batched_tokens"):
+                "gpu_memory_utilization", "max_model_len", "max_num_seqs", "max_num_batched_tokens",
+                "enable_prefix_caching"):
         value = settings.get(key)
         if value is not None:
             kwargs[key] = value
@@ -1269,7 +1476,8 @@ def model_args_for(settings: dict[str, Any], model: str, revision: str | None = 
         parts.append(f"revision={revision}")
         parts.append(f"tokenizer_revision={revision}")
     for key in ("tensor_parallel_size", "pipeline_parallel_size", "cpu_offload_gb",
-                "gpu_memory_utilization", "max_model_len", "max_num_seqs", "max_num_batched_tokens"):
+                "gpu_memory_utilization", "max_model_len", "max_num_seqs", "max_num_batched_tokens",
+                "enable_prefix_caching"):
         value = settings.get(key)
         if value is not None:
             parts.append(f"{key}={value}")
@@ -1658,7 +1866,11 @@ def decide_backend(requested: str, model: str, budget: int, run_trial: Callable[
                    snapshot: dict[str, Any] | None = None, size: int | None = None,
                    size_from: str | None = None, trials_limit: int = 6, warmup: int = 1,
                    logical_card: int | None = None, prompt_room: int = PROMPT_ROOM,
-                   native_context: int | None = None, revision: str | None = None) -> dict[str, Any]:
+                   native_context: int | None = None, revision: str | None = None,
+                   enable_prefix_caching: bool | str = "auto",
+                   enable_lora: bool = False,
+                   allow_lora_prefix_caching: bool = False,
+                   shared_prefix_tokens: int | None = None) -> dict[str, Any]:
     """The backend this call reads through, and what the tuner weighed to pick it (issue #125).
 
     `auto` is a request to measure, not a name for a backend: the run runs each candidate the environment can
@@ -1687,8 +1899,14 @@ def decide_backend(requested: str, model: str, budget: int, run_trial: Callable[
         # record cannot call measured (issue #157, PR #158 review round 5).
         size_from = size_from or "no size named by the caller"
     experts = expert_bytes(model, revision) if vllm_takes_offload_params() else None
+    prefix_caching = resolve_prefix_caching(
+        enable_prefix_caching, model=model, revision=revision,
+        enable_lora=enable_lora, allow_lora_prefix_caching=allow_lora_prefix_caching,
+        shared_prefix_tokens=shared_prefix_tokens,
+    )
     candidates = vllm_candidates(planned, size, budget, size_from, prompt_room, native_context,
-                                 heads=head_counts(model, revision), experts=experts)
+                                 heads=head_counts(model, revision), experts=experts,
+                                 prefix_caching=prefix_caching)
     candidates = candidates if any(c.get("cpu_offload_params") for c in candidates) else candidates[:max(trials_limit, 0)]
     if not candidates:
         reason = (f"the card the run named ({logical_card}) is not in the snapshot, so no candidate could be "
@@ -1738,7 +1956,11 @@ def derive_settings(requested: str, model: str, budget: int,
                     snapshot: dict[str, Any] | None = None,
                     size: int | None = None, size_from: str | None = None, *,
                     logical_card: int | None = None, native_context: int | None = None,
-                    revision: str | None = None) -> dict[str, Any]:
+                    revision: str | None = None,
+                    enable_prefix_caching: bool | str = "auto",
+                    enable_lora: bool = False,
+                    allow_lora_prefix_caching: bool = False,
+                    shared_prefix_tokens: int | None = None) -> dict[str, Any]:
     """The settings a path the run cannot measure is handed (issue #125).
 
     A throughput trial is what makes `auto` a measurement. On the lm-eval path the harness loads the model itself,
@@ -1756,13 +1978,19 @@ def derive_settings(requested: str, model: str, budget: int,
     # window cannot hold beside a prompt leaves the engine nothing to read the prompt into (issue #281, PR #348
     # review round 3).
     no_room = budget is not None and native_context is not None and budget >= native_context
+    prefix_caching = resolve_prefix_caching(
+        enable_prefix_caching, model=model, revision=revision,
+        enable_lora=enable_lora, allow_lora_prefix_caching=allow_lora_prefix_caching,
+        shared_prefix_tokens=shared_prefix_tokens,
+    )
     candidates = ([] if budget is None or no_room else
                   vllm_candidates(planned, size, budget, size_from, native_context=native_context,
                                   heads=head_counts(model, revision),
                                   # lm-eval hands vLLM its model_args as strings, and vLLM reads the targets only
                                   # as a set, so this path offloads the leading weights (issue #778).
                                   experts=(None, None,
-                                           "lm-eval's model_args cannot name a set of offload targets")))
+                                           "lm-eval's model_args cannot name a set of offload targets"),
+                                  prefix_caching=prefix_caching))
     # No trial ranks the concurrency steps here, and the first step is one sequence at a time, so taking it handed
     # the harness the slowest setting. The concurrency is left to vLLM, which sizes it from the KV cache it
     # allocates, and the record says the run named none (issue #399).
@@ -1856,7 +2084,7 @@ def backend_record(decision: dict[str, Any]) -> dict[str, Any]:
     loading = {key: value for key, value in sorted(chosen.items())
                if key in ("tensor_parallel_size", "pipeline_parallel_size", "cpu_offload_gb",
                           "cpu_offload_params", "gpu_memory_utilization", "max_model_len", "max_num_seqs",
-                          "max_num_batched_tokens")} or None
+                          "max_num_batched_tokens", "enable_prefix_caching")} or None
     return {
         "model_backend": decision.get("backend"),
         "model_loading": loading,

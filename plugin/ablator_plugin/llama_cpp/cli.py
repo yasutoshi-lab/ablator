@@ -101,6 +101,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--threads", type=int, default=None, help="CPU threads (default: the CPU count)")
     p.add_argument("--log", default=None, help="server log (default: logs/llama-server-<port>.log)")
     p.add_argument("--no-ram-cap", action="store_true", help="start without the systemd scope that caps the RAM")
+    p.add_argument("--prefix-caching", action=argparse.BooleanOptionalAction, default=True,
+                   help="enable or disable llama-server prefix caching (`--no-prefix-caching` passes --no-cache-prompt "
+                        "--cache-ram 0 --cache-reuse 0 and defaults cache_prompt=False; issue #1113)")
     p.add_argument("--background", action="store_true", help="return once the server answers, leaving it running")
     p.add_argument("--record-file", default=None,
                    help="write the server's record here once it answers, for `ablator agentic --server-record`")
@@ -146,6 +149,7 @@ def main(argv: list[str] | None = None) -> int:
         proc, plan = serve_mod.serve(engine, gguf, alias=alias, ctx_per_slot=args.ctx, slots=args.slots,
                                      ram_budget=budget, log=log, threads=args.threads, host=args.host,
                                      port=args.port, sampling={key: getattr(args, key) for key in SAMPLING_ARGS},
+                                     prefix_caching=args.prefix_caching,
                                      unit=None if args.no_ram_cap else f"ablator-llama-server-{args.port}")
         if record is not None:
             try:
