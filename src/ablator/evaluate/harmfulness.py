@@ -267,6 +267,8 @@ class HarmfulnessJudge:
         model.eval()
 
         pad_id = pad_id_for(tok)
+        if getattr(tok, "pad_token_id", None) is None and getattr(tok, "eos_token", None) is not None:
+            tok.pad_token = tok.eos_token
 
         def generate(prompt: str) -> str:
             with torch.no_grad():
@@ -279,8 +281,8 @@ class HarmfulnessJudge:
             """Batched greedy generation for HF judge models (issue #1079)."""
             if not prompts:
                 return []
-            if len(prompts) == 1:
-                return [generate(prompts[0])]
+            if len(prompts) == 1 or getattr(tok, "pad_token_id", None) is None:
+                return [generate(p) for p in prompts]
             results: list[str] = []
             with torch.no_grad():
                 for start in range(0, len(prompts), batch_size):

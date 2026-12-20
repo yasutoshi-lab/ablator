@@ -670,6 +670,7 @@ def judge_batch(judge, responses: list[str], requests: list[str] | None = None,
     elif hasattr(judge, "classify_many"):
         # Batched classifier path (e.g. ClassifierJudge): deduplicate identical (response, request) pairs across
         # whole_text and answer_segment and run one batched pipeline pass while preserving per-scope counters (#1079).
+        read_through = "batch"
         kept = getattr(judge, "unreadable", None)
         before = len(kept) if isinstance(kept, list) else None
         aliased = getattr(judge, "read_through_alias", None)
@@ -699,6 +700,7 @@ def judge_batch(judge, responses: list[str], requests: list[str] | None = None,
         segment = [None] * len(responses)
         for i, text, req in seg_items:
             segment[i] = judge.read_label(raw_labels[pair_index[(text, req)]])
+        batch_prompts += len(whole_items) + len(seg_items)
         if before is not None:
             unreadable_by_scope = {"whole_text": between - before, "answer_segment": len(kept) - between}
         if alias_before is not None:
