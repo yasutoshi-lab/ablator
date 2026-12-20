@@ -1112,7 +1112,10 @@ def run_agentic(
                 f"Runner '{runner}' does not support forwarding --chat-template-kwargs ({effective_ct_kwargs!r}); "
                 "refusing to run rather than recording an unapplied template setting (issue #620)"
             )
-        gen_kwargs = merge_evalscope_chat_template_kwargs(gen_kwargs, effective_ct_kwargs)
+        try:
+            gen_kwargs = merge_evalscope_chat_template_kwargs(gen_kwargs, effective_ct_kwargs)
+        except ValueError as exc:
+            raise RuntimeError(str(exc)) from None
     # read at call time, so a caller that replaces `subprocess.run` replaces what the harness is launched with
     run = run or subprocess.run
     if resume and runner != "harbor":

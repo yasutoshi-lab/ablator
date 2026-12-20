@@ -265,6 +265,15 @@ def test_lm_eval_and_evalscope_pass_chat_template_kwargs_and_compare_guards(tmp_
     assert parsed_es["max_tokens"] == 1024
     assert parsed_es["extra_body"]["chat_template_kwargs"] == {"enable_thinking": False}
 
+    # Conflicting chat_template_kwargs in evalscope gen_kwargs raises RuntimeError for cmd_agentic's error handler
+    with pytest.raises(RuntimeError, match="conflicts with --chat-template-kwargs"):
+        cap_mod.run_agentic(
+            "evalscope", "http://127.0.0.1:8000/v1", tmp_path / "es_conflict",
+            model_name="m",
+            gen_kwargs='{"max_tokens": 1024, "extra_body": {"chat_template_kwargs": {"enable_thinking": true}}}',
+            chat_template_kwargs={"enable_thinking": False},
+        )
+
     # 4. evalscope_settings distinguishes runs with different chat_template_kwargs
     s1 = cap_mod.evalscope_settings({"generation_config": {"max_tokens": 1024, "extra_body": {"chat_template_kwargs": {"enable_thinking": False}}}})
     s2 = cap_mod.evalscope_settings({"generation_config": {"max_tokens": 1024, "extra_body": {"chat_template_kwargs": {"enable_thinking": True}}}})
