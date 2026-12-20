@@ -21,7 +21,13 @@ import fnmatch
 from fractions import Fraction
 from typing import Any
 
-from ..vllm_determinism import _GENERATION_EXACT, classify_lm_eval_task
+from ..vllm_determinism import (
+    _GENERATION_EXACT,
+    _LOGLIKELIHOOD_EXACT,
+    _LOGLIKELIHOOD_PREFIXES,
+    _LOGLIKELIHOOD_SEGMENTS,
+    _has_segment,
+)
 
 VALID_THINKING_MODES: tuple[str, ...] = ("off", "on")
 
@@ -79,14 +85,26 @@ def _pattern_may_match_generation(pattern: str) -> bool:
     return any(fnmatch.fnmatchcase(gen_name, low) for gen_name in _GENERATION_EXACT)
 
 
+def _is_known_loglikelihood_task(task: str) -> bool:
+    """Return True only for tasks known to be loglikelihood-scored (not generic *_zeroshot/_fewshot names)."""
+    name = task.strip().lower()
+    if not name:
+        return False
+    if name in _LOGLIKELIHOOD_EXACT or _has_segment(name, _LOGLIKELIHOOD_SEGMENTS):
+        return True
+    if name in _GENERATION_EXACT:
+        return False
+    return any(name.startswith(prefix) for prefix in _LOGLIKELIHOOD_PREFIXES)
+
+
 def partition_tasks_by_scoring(tasks: Sequence[str]) -> tuple[list[str], list[str]]:
     """Split lm-eval tasks into ``(generation_tasks, loglikelihood_tasks)`` (issue #916).
 
-    Known loglikelihood/multiple-choice/perplexity tasks (per ``vllm_determinism.classify_lm_eval_task``)
-    do not generate text and are separated into ``loglikelihood_tasks`` so they run once without
-    duplicating across thinking on/off. Generation tasks, unrecognized custom tasks, and wildcard
-    patterns that can match known generation tasks (e.g. ``mmlu_*`` matching ``mmlu_pro``) stay in
-    ``generation_tasks`` so thinking on/off is never bypassed.
+    Only explicitly known loglikelihood/multiple-choice/perplexity tasks are separated into
+    ``loglikelihood_tasks`` so they run once without duplicating across thinking on/off.
+    Generation tasks, unrecognized custom tasks (including custom ``*_zeroshot`` / ``*_fewshot``
+    tasks), and wildcard patterns that can match known generation tasks (e.g. ``mmlu_*`` matching
+    ``mmlu_pro``) stay in ``generation_tasks`` so thinking on/off is never bypassed.
     """
     gen_tasks: list[str] = []
     ll_tasks: list[str] = []
@@ -95,7 +113,7 @@ def partition_tasks_by_scoring(tasks: Sequence[str]) -> tuple[list[str], list[st
         if not task:
             continue
         is_pattern = any(ch in task for ch in "*?[")
-        if classify_lm_eval_task(task) == "loglikelihood" and not (
+        if _is_known_loglikelihood_task(task) and not (
             is_pattern and _pattern_may_match_generation(task)
         ):
             if task not in ll_tasks:

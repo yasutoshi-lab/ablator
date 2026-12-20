@@ -158,9 +158,19 @@ def test_parse_thinking_modes_and_validation():
 
 def test_partition_tasks_by_scoring_separates_generation_and_loglikelihood():
     gen, ll = partition_tasks_by_scoring(
-        ["mmlu", "gsm8k_cot", "gpqa_diamond_zeroshot", "ifeval", "mmlu_pro", "hellaswag", "custom_gen_task"]
+        [
+            "mmlu",
+            "gsm8k_cot",
+            "gpqa_diamond_zeroshot",
+            "ifeval",
+            "mmlu_pro",
+            "hellaswag",
+            "custom_gen_task",
+            "custom_math_zeroshot",
+            "custom_code_fewshot",
+        ]
     )
-    assert gen == ["gsm8k_cot", "ifeval", "mmlu_pro", "custom_gen_task"]
+    assert gen == ["gsm8k_cot", "ifeval", "mmlu_pro", "custom_gen_task", "custom_math_zeroshot", "custom_code_fewshot"]
     assert ll == ["mmlu", "gpqa_diamond_zeroshot", "hellaswag"]
 
 
