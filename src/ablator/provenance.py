@@ -798,11 +798,12 @@ def load_model_and_tokenizer(
     # it (issue #763). The forward is the model's own, so the numbers are the ones the offload hook gives.
     from .expert_offload import pin_offloaded_experts, requested_mode
 
-    if requested_mode() == "pinned":
-        model._ablator_expert_offload = pin_offloaded_experts(model)
+    offload_mode = requested_mode()
+    if offload_mode in ("pinned", "pageable"):
+        model._ablator_expert_offload = pin_offloaded_experts(model, pin=(offload_mode == "pinned"))
         offload = model._ablator_expert_offload
-        print(f"expert offload: {offload['modules']} fused expert modules pinned "
-              f"({offload['pinned_bytes'] / 2**30:.2f} GiB), routed experts copied per forward (issue #763)")
+        print(f"expert offload: {offload['modules']} fused expert modules ({offload['mode']}, "
+              f"{offload['stored_bytes'] / 2**30:.2f} GiB), routed experts copied per forward (issue #763, #1071)")
     return model, tokenizer
 
 
