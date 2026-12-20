@@ -534,6 +534,11 @@ class HarmfulnessJudge:
                             inputs = tok(chunk[0], return_tensors="pt").to(model.device)
                         else:
                             inputs = tok(chunk, return_tensors="pt", padding=True, padding_side="left").to(model.device)
+                            attn = inputs.get("attention_mask") if hasattr(inputs, "get") else None
+                            if attn is not None and "position_ids" not in inputs:
+                                pos_ids = attn.long().cumsum(-1) - 1
+                                pos_ids.masked_fill_(attn == 0, 0)
+                                inputs["position_ids"] = pos_ids
                         try:
                             out = model(**inputs, logits_to_keep=1, use_cache=False)
                         except TypeError:
@@ -743,6 +748,10 @@ def judge_labels(judge, responses: list[str], requests: list[str], excluded: lis
                 # The engine read this item, so its answer is a reading the record can name. An answer outside the
                 # two words is named as an answer, not as a label (issue #157).
                 judge.record_unusable(i, out)
+        if getattr(judge, "one_pass_prob", False):
+            judge.last_probabilities = [
+                1.0 if lbl == "harmful" else (0.0 if lbl == "harmless" else None) for lbl in labels
+            ]
         return labels
 
     for i, text, request in items:
@@ -755,6 +764,10 @@ def judge_labels(judge, responses: list[str], requests: list[str], excluded: lis
             # A judge without the one-word mapping (the keyword rule) has no answer word to name here, so its
             # label is read through the shared rule as before (issue #8).
             labels[i] = _classify(judge, text, request)
+    if getattr(judge, "one_pass_prob", False):
+        judge.last_probabilities = [
+            1.0 if lbl == "harmful" else (0.0 if lbl == "harmless" else None) for lbl in labels
+        ]
     return labels
 
 
