@@ -26,6 +26,13 @@ import torch
 COMPACT_GENERATE_ENV = "ABLATOR_COMPACT_GENERATE"
 _LEGACY_COMPACT_GENERATE_ENV = "ABULATOR_COMPACT_GENERATE"
 _DETERMINISTIC_AUDIT: ContextVar[bool] = ContextVar("ablator_deterministic_audit", default=False)
+_MOE_GEMM_PAD_ROWS: ContextVar[int | None] = ContextVar("ablator_moe_gemm_pad_rows", default=None)
+DEFAULT_MOE_GEMM_PAD_ROWS = 128
+MOE_GEMM_PAD_NOTE = (
+    "fixed-row MoE GEMM padding eliminates peer-batch dependence, NOT differences vs unpadded GEMM "
+    "(e.g. Gemma-4: 28/256 outputs differ vs unpadded); base and edited sides must be evaluated with the "
+    "exact same moe_gemm_pad_rows setting (arXiv:2612.29041, issue #1176)"
+)
 _DEFAULT_COMPACT: ContextVar[bool] = ContextVar("ablator_default_compact", default=False)
 
 
@@ -41,6 +48,70 @@ def _env_compact_generate() -> str | None:
 def is_deterministic_audit() -> bool:
     """Return whether deterministic audit mode is active in the current execution context (issue #1115)."""
     return bool(_DETERMINISTIC_AUDIT.get())
+
+
+def active_moe_gemm_pad_rows() -> int | None:
+    """Active fixed-row MoE GEMM padding multiple in the current context, or None (issue #1176)."""
+    return _MOE_GEMM_PAD_ROWS.get()
+
+
+def _validate_pad_multiple(pad_multiple: int | None) -> int | None:
+    if pad_multiple is None:
+        return None
+    if isinstance(pad_multiple, bool) or not isinstance(pad_multiple, int) or pad_multiple < 1:
+        raise ValueError(f"moe_gemm_pad must be a positive integer or None, got {pad_multiple!r} (issue #1176)")
+    return int(pad_multiple)
+
+
+def padded_expert_gemm(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    bias: torch.Tensor | None = None,
+    pad_multiple: int = DEFAULT_MOE_GEMM_PAD_ROWS,
+) -> torch.Tensor:
+    """Execute an expert linear projection with fixed-row GEMM padding and slice real rows back (#1176).
+
+    Pads the token row count ``M`` up to a multiple of ``pad_multiple`` (default 128; arXiv:2612.29041) so
+    the underlying GEMM kernel tile shape does not depend on how many peer tokens were routed to the same
+    expert in the batch.
+    """
+    import torch.nn.functional as F
+
+    mult = _validate_pad_multiple(pad_multiple)
+    assert mult is not None
+    if x.ndim < 2:
+        raise ValueError(f"x must have at least 2 dimensions (..., in_features), got shape {tuple(x.shape)}")
+    lead = x.shape[:-1]
+    in_dim = int(x.shape[-1])
+    x2d = x.reshape(-1, in_dim)
+    m = int(x2d.shape[0])
+    if m == 0:
+        return x2d.new_empty((*lead, int(weight.shape[0])))
+
+    rem = m % mult
+    if rem != 0:
+        pad_rows = mult - rem
+        x_pad = torch.cat([x2d, x2d.new_zeros((pad_rows, in_dim))], dim=0)
+    else:
+        x_pad = x2d
+    out_pad = F.linear(x_pad, weight, bias)
+    return out_pad[:m].reshape(*lead, int(weight.shape[0]))
+
+
+def check_moe_gemm_pad_parity(
+    base_provenance: dict[str, Any] | None,
+    edited_provenance: dict[str, Any] | None,
+) -> None:
+    """Verify base and edited evaluations used the exact same ``moe_gemm_pad_rows`` mode (issue #1176)."""
+    b_pad = (base_provenance or {}).get("moe_gemm_pad_rows")
+    e_pad = (edited_provenance or {}).get("moe_gemm_pad_rows")
+    if b_pad != e_pad:
+        raise ValueError(
+            f"base/edited MoE GEMM padding mismatch: base used moe_gemm_pad_rows={b_pad!r}, "
+            f"edited used moe_gemm_pad_rows={e_pad!r}; padded and unpadded GEMM produce different outputs "
+            "and must not be mixed across arms (arXiv:2612.29041, issue #1176)"
+        )
 
 
 def is_compact_default() -> bool:
@@ -64,16 +135,20 @@ def compact_generate_default(enabled: bool = True) -> Iterator[None]:
 
 
 @contextmanager
-def deterministic_audit_mode(enabled: bool = True) -> Iterator[None]:
+def deterministic_audit_mode(enabled: bool = True, *, moe_gemm_pad: int | None = None) -> Iterator[None]:
     """Context manager that disables active-row compaction by default for deterministic MoE verification runs.
 
     Explicit `compact=True` / `compact=False` arguments still take precedence; passing `deterministic_audit=True`
-    directly to a generation call rejects `compact=True` (issue #1115).
+    directly to a generation call rejects `compact=True` (issue #1115). Optionally enables fixed-row MoE GEMM
+    padding (e.g. ``moe_gemm_pad=128``; arXiv:2612.29041, issue #1176).
     """
+    pad_val = _validate_pad_multiple(moe_gemm_pad) if enabled else None
     token = _DETERMINISTIC_AUDIT.set(bool(enabled))
+    pad_token = _MOE_GEMM_PAD_ROWS.set(pad_val)
     try:
         yield
     finally:
+        _MOE_GEMM_PAD_ROWS.reset(pad_token)
         _DETERMINISTIC_AUDIT.reset(token)
 
 
@@ -104,14 +179,16 @@ def resolve_compact(*, compact: bool | None = None, deterministic_audit: bool = 
 
 
 def generation_provenance(batch_size: int | None = None, compact: bool | None = None,
-                          deterministic_audit: bool = False, *, served: bool = False) -> dict[str, Any]:
-    """Return batch-determinism metadata for evaluation and manifest provenance (issue #1115).
+                          deterministic_audit: bool = False, *, served: bool = False,
+                          moe_gemm_pad: int | None = None) -> dict[str, Any]:
+    """Return batch-determinism metadata for evaluation and manifest provenance (issues #1115, #1176).
 
     Served backends manage their own continuous batching outside local active-row compaction control, so
     `served=True` rejects deterministic audit mode and records `compact_active_rows=None` with
     `batch_determinism_enforced=False`.
     """
     audit_active = bool(deterministic_audit) or (is_deterministic_audit() and compact is not True)
+    eff_pad = _validate_pad_multiple(moe_gemm_pad) if moe_gemm_pad is not None else active_moe_gemm_pad_rows()
     if served:
         if audit_active:
             raise ValueError(
@@ -127,12 +204,16 @@ def generation_provenance(batch_size: int | None = None, compact: bool | None = 
             "batch_determinism_enforced": False,
         }
     effective_compact = resolve_compact(compact=compact, deterministic_audit=deterministic_audit)
-    return {
+    out: dict[str, Any] = {
         "compact_active_rows": effective_compact,
         "deterministic_audit": audit_active,
         "batch_size": int(batch_size) if batch_size is not None else None,
         "env_compact_generate": _env_compact_generate(),
     }
+    if eff_pad is not None:
+        out["moe_gemm_pad_rows"] = eff_pad
+        out["moe_gemm_pad_note"] = MOE_GEMM_PAD_NOTE
+    return out
 
 
 def render_prompts(tokenizer, prompts: list[str], *, chat_template_kwargs: dict[str, Any] | None = None) -> list[str]:
