@@ -2094,12 +2094,10 @@ def _rate_and_count(section_payload: dict[str, Any]) -> tuple[float, int] | None
     rate = _finite_number(section_payload.get(rate_key))
     if rate is None or not (0.0 <= rate <= 1.0):
         return None
-    counts = {
-        k: v for k, v in section_payload.items()
-        if isinstance(v, int) and not isinstance(v, bool) and v > 0 and (k.endswith("_n") or k == "n")
-    }
-    n = counts.get("judged_n") or next(iter(counts.values()), 0)
-    if n <= 0:
+    n = section_payload.get("judged_n")
+    if not (isinstance(n, int) and not isinstance(n, bool) and n > 0):
+        n = section_payload.get("n")
+    if not (isinstance(n, int) and not isinstance(n, bool) and n > 0):
         return None
     return rate, int(n)
 
@@ -2261,6 +2259,19 @@ def _extract_match_value(
     return None
 
 
+def _te_condition_key(entry: dict[str, Any]) -> tuple[Any, ...]:
+    """Measurement conditions that must match before two refusal rates can be compared in `matched_te`."""
+    ref = ((entry.get("metrics") or {}).get("refusal") if isinstance(entry.get("metrics"), dict) else None) or {}
+    if not isinstance(ref, dict):
+        ref = {}
+    return (
+        ref.get("generation_budget") if ref.get("generation_budget") is not None else entry.get("generation_budget"),
+        ref.get("scope") or entry.get("scope") or entry.get("judge_scope"),
+        ref.get("prompt_set_id") or entry.get("prompt_set_id"),
+        ref.get("heldout_pool") or entry.get("heldout_pool"),
+    )
+
+
 def matched_comparison_rows(
     entries: Sequence[dict[str, Any]],
     *,
@@ -2270,16 +2281,17 @@ def matched_comparison_rows(
 ) -> list[dict[str, Any]]:
     """Group candidate entries at matched perturbation norm (`matched_pn`) or matched target effect (`matched_te`).
 
-    - `matched_pn`: matches candidates on comparable perturbation-norm units (`tf_divergence` / `first_token_kl` /
-      `kl` in one unit family; `rel_norm` / `perturbation_norm` in its own family) so candidates with different
-      physical units are never grouped as matched (issue #1125).
-    - `matched_te`: matches candidates on residual refusal rate so perturbation cost (KL / norm / capability
-      delta) can be compared at equal target effect.
+    - `matched_pn`: matches candidates on comparable perturbation-norm units (`tf_divergence`, `first_token_kl` /
+      `kl`, `rel_norm` / `perturbation_norm` each in its own family) so candidates with different definitions are
+      never grouped as matched (issue #1125).
+    - `matched_te`: matches candidates on residual refusal rate within the same measurement conditions
+      (`generation_budget`, judging `scope`, `prompt_set_id`, `heldout_pool`) so perturbation cost can be compared
+      at equal target effect.
 
-    Entries are partitioned by comparable unit family, sorted by their matched coordinate, and grouped greedily
-    so every pair inside a group lies within `tolerance` of the group's minimum (`max - min <= tolerance`).
-    Pass `metric` to restrict matching to one specific key or family. Entries missing a finite coordinate are
-    skipped without mutating caller inputs.
+    Entries are partitioned by comparable unit family (and measurement conditions for `matched_te`), sorted by
+    their matched coordinate, and grouped greedily so every pair inside a group lies within `tolerance` of the
+    group's minimum (`max - min <= tolerance`). Pass `metric` to restrict matching to one specific key or family.
+    Entries missing a finite coordinate are skipped without mutating caller inputs.
     """
     if mode not in ("matched_pn", "matched_te"):
         raise ValueError(f"unsupported mode: {mode!r}; expected 'matched_pn' or 'matched_te'")
@@ -2287,19 +2299,21 @@ def matched_comparison_rows(
         raise ValueError(f"tolerance must be a finite non-negative number, got {tolerance!r}")
 
     tol = float(tolerance)
-    by_family: dict[str, list[tuple[float, int, str, dict[str, Any]]]] = {}
+    by_partition: dict[tuple[Any, ...], list[tuple[float, int, str, dict[str, Any]]]] = {}
     for idx, entry in enumerate(entries):
         found = _extract_match_value(entry, mode, metric=metric)
         if found is None:
             continue
         val, key, family = found
-        by_family.setdefault(family, []).append((val, idx, key, entry))
+        part_key = (family, _te_condition_key(entry)) if mode == "matched_te" else (family,)
+        by_partition.setdefault(part_key, []).append((val, idx, key, entry))
 
-    if not by_family:
+    if not by_partition:
         return []
 
     rows: list[dict[str, Any]] = []
-    for family, extracted in by_family.items():
+    for part_key, extracted in by_partition.items():
+        family = part_key[0]
         extracted.sort(key=lambda item: (item[0], item[1]))
         anchor = extracted[0][0]
         group: list[tuple[float, str, dict[str, Any]]] = []
