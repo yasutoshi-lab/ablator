@@ -252,6 +252,7 @@ def build_base_cache_key(
     reasoning_effort: Mapping[str, Any] | None = None,
     system_instruction: str | None = None,
     eval_profile: Mapping[str, Any] | None = None,
+    thinking_mode: str | None = None,
     extra_args: Sequence[str] | None = None,
     lm_eval_version: str | None = None,
     transformers_version: str | None = None,
@@ -408,6 +409,7 @@ def build_base_cache_key(
             if canonical_profile is not None
             else None
         ),
+        **({"thinking_mode": str(thinking_mode)} if thinking_mode is not None else {}),
         "backend": eff_backend,
         "dtype": dtype,
         "device_mode": _normalize_device_mode(device, eff_backend),

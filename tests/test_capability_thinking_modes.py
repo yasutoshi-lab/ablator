@@ -1019,3 +1019,26 @@ def test_incorrect_items_without_metadata_counted_as_truncation_unknown_not_non_
     assert trunc["before"]["incorrect_and_truncated_count"] == 1
     assert trunc["before"]["incorrect_not_truncated_count"] == 1
     assert trunc["before"]["incorrect_truncation_unknown_count"] == 1
+
+
+def test_base_cache_key_distinguishes_thinking_mode():
+    """Codex round-6 P1 regression: base-cache key must include thinking_mode so unlabeled cache entries do not collide."""
+    from ablator.capability_cache import build_base_cache_key
+
+    common = dict(
+        model="org/model-test",
+        resolved_revision="a" * 40,
+        tasks=["gsm8k"],
+        limit=10,
+        gen_kwargs="max_new_tokens=1024",
+        apply_chat_template=True,
+        chat_template_kwargs={"enable_thinking": True},
+        lm_eval_version="0.4.9",
+        transformers_version="4.50.0",
+    )
+    k_none = build_base_cache_key(**common)
+    k_on = build_base_cache_key(**common, thinking_mode="on")
+    k_off = build_base_cache_key(**common, thinking_mode="off")
+    assert k_none["cacheable"] and k_on["cacheable"] and k_off["cacheable"]
+    assert k_none["fingerprint"] != k_on["fingerprint"]
+    assert k_on["fingerprint"] != k_off["fingerprint"]

@@ -12142,6 +12142,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
                 chat_template_kwargs=run_ct_kwargs,
                 reasoning_effort=run_effort_spec,
                 eval_profile=run_common.get("eval_profile"),
+                thinking_mode=run_common.get("thinking_mode"),
                 extra_args=run_common.get("extra_args"),
                 lm_eval_version=_lm_eval_version(),
             )
