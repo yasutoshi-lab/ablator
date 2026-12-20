@@ -480,6 +480,12 @@ def linear_attention_check(model: str | Path | None = None, revision: str | None
             f"{', '.join(missing)}. Generation will fall back to transformers' slower reference PyTorch "
             f"implementation (install with `./run.sh --setup linear-attention` or `--with-linear-attention`)."
         )
+    elif uses_la and not cuda_available:
+        warning = (
+            f"model config uses linear attention ({reason}), and kernel packages are installed, but CUDA is "
+            f"unavailable ({state}). Generation will fall back to transformers' slower reference PyTorch "
+            f"implementation."
+        )
     return {
         "uses_linear_attention": uses_la,
         "reason": reason,

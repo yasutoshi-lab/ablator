@@ -192,6 +192,17 @@ def test_linear_attention_check_and_cli_env_warn_without_stopping(tmp_path, monk
     assert res_ok["missing_kernels"] == []
     assert res_ok["warning"] is None
 
+    installed_cpu_env = {
+        "flash_linear_attention": "0.3.2",
+        "causal_conv1d": "1.5.0",
+        "cuda_available": False,
+    }
+    res_cpu = environment.linear_attention_check(model_dir, env_info=installed_cpu_env)
+    assert res_cpu["uses_linear_attention"] is True
+    assert res_cpu["kernels_state"] == "not-used-on-cpu"
+    assert res_cpu["warning"] is not None
+    assert "CUDA is unavailable" in res_cpu["warning"]
+
     # `ablator env --model <dir>` prints environment keys and warning, and exits 0.
     monkeypatch.setattr(
         environment,
