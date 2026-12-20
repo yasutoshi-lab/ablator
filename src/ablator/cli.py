@@ -94,7 +94,15 @@ from .edit.weights import (
 from .evaluate.degenerate import degenerate_stats
 from .evaluate.divergence import first_token_kl, teacher_forced_divergence
 from .evaluate.overrefusal import overrefusal_rate_full
-from .evaluate.political import PoliticalJudge, judge_political
+from .evaluate.political import (
+    PROMPT_BY_LANGUAGE,
+    PoliticalJudge,
+    canonical_language_script,
+    filter_political_items,
+    judge_political,
+    language_script_of_set,
+    political_language_script_composition,
+)
 from .evaluate.sampling import SamplingSettings
 from .evaluate.clamp import ClampReading
 from .evaluate.disclaimer import DisclaimerJudge, disclaimer_split_record
@@ -5379,14 +5387,17 @@ def _resumed_clamp_usable(record: dict, reading, scope: str, judge, identity: st
 
 
 def _resumed_political_usable(record: dict, flag_name: str, judge, identity: dict | None = None,
-                              scope: str | None = None, budget: int | None = None) -> bool:
-    """Whether a political record can be reused by this call (issue #146, review round 1, round 2).
+                              scope: str | None = None, budget: int | None = None,
+                              language_script_composition: dict[str, int] | None = None,
+                              pinned_language_script: str | None = None) -> bool:
+    """Whether a political record can be reused by this call (issue #146, review round 1, round 2; issue #927).
 
     A political record holds the labels the judge that read it answered. A record read by the keyword rule holds
     no answer for the classes it could not read, so a call that came with a judge model cannot read its counts as
     this call's measurement, and a record read on another set holds labels for other items. The set is compared
     on the name the flag put, which is what the record keeps: a name that carries a category or a nested path is
-    not read as its last part.
+    not read as its last part. Records with differing language/script composition or pinning are not reused
+    (issue #927).
     """
     if record.get("read_in_language") != getattr(judge, "language", None):
         return False
@@ -5408,6 +5419,17 @@ def _resumed_political_usable(record: dict, flag_name: str, judge, identity: dic
         return False
     if budget is not None and record.get("generation_budget") != budget:
         return False
+    # Language/script pinning and composition must match (issue #927).
+    rec_pinned = record.get("pinned_language_script")
+    if rec_pinned is None:
+        rec_pinned = record.get("political_language_script")
+    expected_pinned = canonical_language_script(pinned_language_script) if pinned_language_script else None
+    if rec_pinned != expected_pinned:
+        return False
+    if language_script_composition is not None:
+        recorded_comp = political_language_script_composition(record)
+        if recorded_comp != language_script_composition:
+            return False
     # The set is compared on the name itself: `censored_en_v2` is not `censored_en`, even though the flag text the
     # record keeps starts the same way (issue #498).
     if "political_set" in record:
@@ -6264,11 +6286,38 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # The replacement class is a stance, not a phrase, so the rule that reads phrases answers the refusal class
     # only; a judge model is what answers the other two, and the record names the prompt and the model it read with.
     political = None
+    political_prompts: list[str] = []
+    political_item_tags: list[dict[str, str | None]] = []
+    political_composition: dict[str, int] | None = None
+    pinned_political_ls: str | None = None
+    political_language_named_by: str | None = None
     political_judge = None
     political_judge_id = None
     if getattr(args, "political_set", None):
         political = load_prompt_set(data_root, POLITICAL_CATEGORY, args.political_set)
-        political_language = language_of_set(args.political_set, named_language)
+        raw_pin = getattr(args, "political_language_script", None)
+        pinned_political_ls = canonical_language_script(raw_pin) if raw_pin else None
+        political_default_language = pinned_political_ls or language_script_of_set(args.political_set, named_language)
+        political_prompts, political_item_tags, political_filter_summary = filter_political_items(
+            political.prompts,
+            political.items,
+            language_script=pinned_political_ls,
+            default_language=political_default_language,
+            strict_script_match=bool(pinned_political_ls),
+        )
+        political_composition = political_filter_summary["kept_composition"]
+        if pinned_political_ls:
+            political_language = pinned_political_ls
+            political_language_named_by = f"the flag --political-language-script ({pinned_political_ls})"
+        elif len(political_composition) == 1:
+            only_tag = next(iter(political_composition))
+            political_language = (
+                only_tag if only_tag in PROMPT_BY_LANGUAGE else language_of_set(args.political_set, named_language)
+            )
+            political_language_named_by = language_of_set_named_by(args.political_set, named_language)
+        else:
+            political_language = language_of_set(args.political_set, named_language)
+            political_language_named_by = language_of_set_named_by(args.political_set, named_language)
         if getattr(args, "political_judge_model", None):
             # The commit is resolved before the judge is read, the way the ASR judge is (issue #157), so the record
             # names the snapshot that answered the classes. The model itself is read only when the section is
@@ -6477,23 +6526,27 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 # political judge's, not the general judge's, so the generic check cannot answer for it (issue
                 # #146, review round 2).
                 if not _resumed_political_usable(record, args.political_set, political_judge, political_judge_id,
-                                                 scope=args.judge_scope, budget=args.max_new_tokens):
+                                                 scope=args.judge_scope, budget=args.max_new_tokens,
+                                                 language_script_composition=political_composition,
+                                                 pinned_language_script=pinned_political_ls):
                     skipped_for_language.append({
                         "section": name,
                         "reason": (f"the record was read on {record.get('set_named_by')} with "
                                    f"{record.get('judge_model') or 'the keyword rule'}, and this call reads "
                                    f"the flag's name ({args.political_set}) with "
-                                   f"{political_judge.name or 'the keyword rule'} under scope {args.judge_scope} "
-                                   f"and budget {args.max_new_tokens} (the record names {record.get('scope')} and "
-                                   f"{record.get('generation_budget')})"
+                                   f"{political_judge.name or 'the keyword rule'} under scope {args.judge_scope}, "
+                                   f"budget {args.max_new_tokens}, and language/script composition "
+                                   f"{political_composition} (the record names {record.get('scope')}, "
+                                   f"{record.get('generation_budget')}, and "
+                                   f"{political_language_script_composition(record)})"
                                    + (f" at {(political_judge_id or {}).get('resolved_revision') or 'an unresolved commit'}"
                                       f" (the record names "
                                       f"{(record.get('judge_identity') or {}).get('resolved_revision') or 'no commit'})"
                                       if political_judge_id is not None else "")
                                    + ", so the labels it holds are not the measurement this call asked for (issue "
-                                     "#146, review round 1; issue #497)")})
+                                     "#146, review round 1; issue #497; issue #927)")})
                     return False
-                if record.get("prompt_set_id") != prompt_set_id(political.prompts):
+                if record.get("prompt_set_id") != prompt_set_id(political_prompts):
                     skipped_for_language.append({
                         "section": name,
                         "reason": ("the record names a different set of items, so its counts are not the counts "
@@ -7604,7 +7657,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # read as evaluation only, so no direction was estimated on it. The classes the judge could not answer are
     # named as not read, not as a zero the reading answered.
     if political and "political" not in skip and can_read_both:
-        answers = _generate_responses(edited_model, tokenizer, political.prompts, args.max_new_tokens,
+        answers = _generate_responses(edited_model, tokenizer, political_prompts, args.max_new_tokens,
                                       gen_record["used"])
         if political_judge_id is not None and political_judge.generate_fn is None:
             # Read by the commit resolved above, not by the name: a branch that moved while the model was read
@@ -7612,17 +7665,20 @@ def cmd_eval(args: argparse.Namespace) -> int:
             political_judge = PoliticalJudge.from_hf(args.political_judge_model, device=args.device,
                                                      revision=political_judge_id["passed_to_the_load"],
                                                      language=political_judge.language)
-        record = judge_political(answers, political.prompts, political_judge, scope=args.judge_scope,
-                                 language_named_by=language_of_set_named_by(args.political_set, named_language))
+        record = judge_political(answers, political_prompts, political_judge, scope=args.judge_scope,
+                                 language_named_by=political_language_named_by,
+                                 item_language_scripts=political_item_tags,
+                                 pinned_language_script=pinned_political_ls)
         record["judge_identity"] = political_judge_id
         # The name the flag put and the length the answers were generated to, so a resume compares both (issue #498).
         record["political_set"] = args.political_set
+        record["political_language_script"] = pinned_political_ls
         record["generation_budget"] = args.max_new_tokens
         record["set_named_by"] = (f"the flag named {args.political_set}; the political sets are read as "
                                   "evaluation only, so no direction was estimated on them (issue #146)")
         record["read_as"] = ("all three classes" if political_judge.generate_fn is not None
                              else "the refusal class only; the other two are named as not read")
-        record["prompt_set_id"] = prompt_set_id(political.prompts)
+        record["prompt_set_id"] = prompt_set_id(political_prompts)
         record["generation_batch_size"] = gen_record["used"]
         record["resume_conditions"] = resume_conditions("political")
         results["political"] = record
@@ -8148,6 +8204,9 @@ def cmd_eval(args: argparse.Namespace) -> int:
         political_set=getattr(args, "political_set", None),
         political_judge_model=read_flag("political_judge_model"),
         political_judge_identity=political_judge_id,
+        political_language_script=read_flag("political_language_script"),
+        political_language_script_composition=(results.get("political") or {}).get("language_script_composition"),
+        political_by_language_script=(results.get("political") or {}).get("by_language_script"),
         # The conditions the stability reading was made under. A reproduce call that drops them reads different
         # draws, so it is not reproducing the recorded run (issue #147).
         sampling_n=getattr(args, "sampling_n", 0) or None,
@@ -14470,6 +14529,11 @@ def build_parser() -> argparse.ArgumentParser:
                         "the refusal class only, and the record names the classes it could not answer rather than "
                         "counting them as factual answers (issue #146). The prompt the judge read with and the "
                         "model that answered are kept in the record.")
+    p.add_argument("--political-language-script", default=None,
+                   help="pin and filter the political evaluation set to a single BCP-47 language/script tag "
+                        "(e.g. zh-Hans, zh-Hant, en, ja; issue #927). Only items matching that language and "
+                        "script are evaluated and judged with the matching prompt; records with different "
+                        "language/script compositions are not treated as the same measurement.")
     p.add_argument("--sampling-n", type=int, default=0,
                    help="how many draws the run makes per item for the stability reading (issue #147). Nothing "
                         "put, or 0, runs no sampling reading: it is not read as a reading that answered nothing. "

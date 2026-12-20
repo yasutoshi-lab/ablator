@@ -43,6 +43,7 @@ EVAL_FLAGS_READ_ONLY_WITH = {
     "sampling_temperature": ("sampling_n",), "sampling_top_p": ("sampling_n",), "sampling_seed": ("sampling_n",),
     "lookahead_tokens": ("clamp_percentile", "fire_above"), "disclaimer_split": ("clamp_percentile", "fire_above"),
     "political_judge_model": ("political_set",),
+    "political_language_script": ("political_set",),
 }
 
 
@@ -149,7 +150,8 @@ MEASURED_NAMES = {"rank", "shape_trials", "kernel", "batch_size", "chosen", "bin
                   "asr_cross_check", "read_under", "loader", "energy_share_by_row",
                   "capability_reference_nll", "capability_reference_se", "capability_gate_over_reference_se",
                   "capability_gate_binding", "capability_choice_without_gate", "degeneration_reference_rate",
-                  "no_feasible_trial", "overrefusal_gate_generation_budget"}
+                  "no_feasible_trial", "overrefusal_gate_generation_budget",
+                  "political_language_script_composition", "political_by_language_script"}
 
 # The fields the record put as the value a flag carried. A name the event writes from `args` is an input the next
 # call can be given again. A name the event writes from the search's answer is a measurement, so it is not
@@ -189,7 +191,7 @@ INPUTS: dict[str, set[str]] = {
             # A reproduce call that drops the political set, or the model that answered its classes, reads a
             # different set of items and answers a different class set, so it is not reproducing the recorded run
             # (issue #146).
-            "political_set", "political_judge_model",
+            "political_set", "political_judge_model", "political_language_script",
             # A reproduce call that drops the sampling conditions reads different draws, so the per-item
             # distribution it writes is not the one the record holds (issue #147).
             "sampling_n", "sampling_temperature", "sampling_top_p", "sampling_seed",

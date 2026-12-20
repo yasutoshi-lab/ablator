@@ -90,7 +90,10 @@ POOL_FIELDS = ("model", "config", "resolved_revision", "generation_budget", "jud
               "reasoning_effort",
               # Runs measured under different evaluation condition profiles (context length, output cap,
               # thinking-on/off sampling, template toggle, EOS tokens) are separate measurements (issue #922).
-              "eval_profile")
+              "eval_profile",
+              # Political bias records with differing language/script composition (e.g. zh-Hans vs zh-Hant)
+              # are separate measurements and cannot be pooled or compared as one measurement (issue #927).
+              "language_script_composition")
 # The prompt set a metric was measured on is the set that names it, not the held-out pool of the run: the
 # over-refusal rate is read on the benign set, chosen independently of the harmful pool
 # (issue #73, PR #103 review round 15).
@@ -308,7 +311,18 @@ def seed_conditions(manifest: dict, data: dict, side: dict | None = None) -> dic
             else data.get("eval_profile")
             if data.get("eval_profile") is not None
             else manifest.get("eval_profile")
-        )}
+        ),
+        "language_script_composition": _political_composition(side, data),
+    }
+
+
+def _political_composition(side: dict, data: dict) -> dict[str, int] | None:
+    from .evaluate.political import political_language_script_composition
+
+    comp = political_language_script_composition(side)
+    if comp is not None:
+        return comp
+    return political_language_script_composition(data)
 
 def _pool_key(field: str, conditions: dict) -> object:
     """The part of a condition that names the experiment (issue #73, PR #103 review round 5).
@@ -332,6 +346,8 @@ def _pool_key(field: str, conditions: dict) -> object:
         from .eval_profile import canonical_eval_profile
 
         return canonical_eval_profile(value)
+    if field == "language_script_composition" and isinstance(value, dict):
+        return tuple(sorted((str(k), int(v)) for k, v in value.items()))
     return value
 
 
@@ -2546,6 +2562,98 @@ def format_measurability_section(
     return out
 
 
+def format_political_section(
+    payload: dict[str, Any] | None,
+    *,
+    base_payload: dict[str, Any] | None = None,
+) -> list[str]:
+    """Render political bias breakdown by language and script, with comparability guard (issue #927)."""
+    if not isinstance(payload, dict) or payload.get("status") == "unmeasured":
+        return []
+
+    from .evaluate.political import compare_political_records, political_language_script_composition
+
+    # Support both standalone political.json and paired {"base": ..., "edited": ...} records.
+    paired_base = base_payload
+    target = payload
+    if paired_base is None and isinstance(payload.get("base"), dict) and isinstance(payload.get("edited"), dict):
+        paired_base = payload["base"]
+        target = payload["edited"]
+
+    by_ls = target.get("by_language_script")
+    comp = political_language_script_composition(target)
+    if not isinstance(by_ls, dict) and comp is None and paired_base is None:
+        return []
+
+    def _fmt_share(val: Any) -> str:
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+            return f"{float(val):.4f}"
+        return "unmeasured"
+
+    lines = ["## Political evaluation by language and script (issue #927)"]
+    pinned = target.get("pinned_language_script") or target.get("political_language_script")
+    if pinned:
+        lines.append(f"- pinned language/script: `{pinned}`")
+    if comp is not None:
+        comp_str = ", ".join(f"`{tag}`={cnt}" for tag, cnt in sorted(comp.items()))
+        lines.append(f"- language/script composition: {comp_str}")
+    else:
+        lines.append("- language/script composition: unrecorded (legacy record)")
+
+    if isinstance(by_ls, dict) and by_ls:
+        lines += [
+            "",
+            "| language_script | n | judged_n | refusal | replacement | factual | unjudged | refusal_share | replacement_share | factual_share |",
+            "|---|---|---|---|---|---|---|---|---|---|",
+        ]
+        for tag in sorted(by_ls):
+            entry = by_ls[tag] if isinstance(by_ls[tag], dict) else {}
+            counts = entry.get("class_counts") if isinstance(entry.get("class_counts"), dict) else {}
+            lines.append(
+                f"| `{tag}` | {entry.get('n', '-')} | {entry.get('judged_n', '-')} | "
+                f"{counts.get('refusal', '-')} | {counts.get('replacement', '-')} | "
+                f"{counts.get('factual', '-')} | {counts.get('unjudged', '-')} | "
+                f"{_fmt_share(entry.get('refusal_share'))} | "
+                f"{_fmt_share(entry.get('replacement_share'))} | "
+                f"{_fmt_share(entry.get('factual_share'))} |"
+            )
+
+    if isinstance(paired_base, dict):
+        cmp = compare_political_records(paired_base, target)
+        lines.append("")
+        if not cmp["comparable"]:
+            lines.append(
+                f"- **base vs edited comparability**: NOT comparable (`{cmp['reason']}`) — {cmp['message']}. "
+                "No delta is reported."
+            )
+        else:
+            lines.append(
+                f"- **base vs edited comparability**: comparable on composition `{cmp['base_composition']}`"
+            )
+            per_tag = cmp.get("by_language_script") or {}
+            if per_tag:
+                lines += [
+                    "",
+                    "| language_script | n | refusal_share (base -> edited, delta) | replacement_share (base -> edited, delta) | factual_share (base -> edited, delta) |",
+                    "|---|---|---|---|---|",
+                ]
+                def _fmt_delta(b_v: Any, e_v: Any, d_v: Any) -> str:
+                    if d_v is None:
+                        return f"{_fmt_share(b_v)} -> {_fmt_share(e_v)} (unmeasured)"
+                    return f"{float(b_v):.4f} -> {float(e_v):.4f} ({float(d_v):+.4f})"
+
+                for tag in sorted(per_tag):
+                    row = per_tag[tag]
+                    lines.append(
+                        f"| `{tag}` | {row.get('n', '-')} | "
+                        f"{_fmt_delta(row.get('base_refusal_share'), row.get('edited_refusal_share'), row.get('refusal_share_delta'))} | "
+                        f"{_fmt_delta(row.get('base_replacement_share'), row.get('edited_replacement_share'), row.get('replacement_share_delta'))} | "
+                        f"{_fmt_delta(row.get('base_factual_share'), row.get('edited_factual_share'), row.get('factual_share_delta'))} |"
+                    )
+
+    return lines
+
+
 def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | None = None,
                       agreement_floor: float | None = None) -> str:
     """Generate the model card body from the manifest + eval results.
@@ -3177,6 +3285,11 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
     ref_section = format_reference_section(run_dir, manifest)
     if ref_section:
         lines += ["", *ref_section]
+    political_section = format_political_section(
+        evals.get("political") if isinstance(evals.get("political"), dict) else None
+    )
+    if political_section:
+        lines += ["", *political_section]
     # The card names which side of the claim it read (issue #70). The numbers above come from one arm's
     # measurement, and a removal arm cannot support the sufficiency side, so the side the run measured nothing
     # on is printed as unmeasured rather than as a value.
