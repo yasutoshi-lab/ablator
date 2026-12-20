@@ -41,7 +41,12 @@ from __future__ import annotations
 import json
 import os
 import shlex
+import shutil
+import socket
 import subprocess
+import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -192,6 +197,127 @@ def _llama_cli_generate(llama_cpp: Path, gguf: Path, prompt: str, *, n_tokens: i
     if proc.returncode != 0:
         raise RuntimeError(f"llama-cli failed on {gguf.name}:\n{proc.stderr[-1500:]}")
     return _read_generation(proc.stdout, prompt)
+
+
+_DEFAULT_LLAMA_CLI_GENERATE = _llama_cli_generate
+
+
+class _ServerStartupError(RuntimeError):
+    """Raised when `llama-server` fails to launch or become healthy before serving any prompt (#1076)."""
+
+
+def _llama_server_binary(llama_cpp: Path) -> Path | None:
+    """Locate `llama-server` from the selected `llama_cpp` checkout; only consult PATH when that checkout
+    has neither `llama-server` nor `llama-cli` so the recorded checkout is never bypassed (PR #1101 round 1)."""
+    bin_dir = Path(llama_cpp) / "build" / "bin"
+    binary = bin_dir / "llama-server"
+    if binary.is_file():
+        return binary
+    if (bin_dir / "llama-cli").is_file():
+        return None
+    found = shutil.which("llama-server")
+    return Path(found) if found else None
+
+
+def _pick_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _stop_server(proc: subprocess.Popen) -> None:
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+    if proc.stderr is not None:
+        try:
+            proc.stderr.close()
+        except OSError:
+            pass
+
+
+def _llama_server_generate_many(llama_cpp: Path, gguf: Path, prompts: list[str], *, n_tokens: int,
+                                gpu_layers: int | None = None, startup_timeout: float = 600.0,
+                                request_timeout: float = 600.0) -> list[str]:
+    """Load `gguf` once in a persistent `llama-server` and generate greedy responses for all `prompts` (issue #1076).
+
+    Uses `/v1/chat/completions` with `temperature=0` and `reasoning_format="none"` so the GGUF's embedded chat
+    template is applied and `<think>` blocks stay inline in `content`, matching `llama-cli --single-turn --temp 0`.
+    """
+    if not prompts:
+        return []
+    binary = _llama_server_binary(llama_cpp)
+    if binary is None:
+        raise _ServerStartupError("llama-server binary not found")
+    port = _pick_free_port()
+    cmd = [str(binary), "-m", str(gguf), "--host", "127.0.0.1", "--port", str(port), "--log-disable"]
+    if gpu_layers is not None:
+        cmd += ["-ngl", str(gpu_layers)]
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                stdin=subprocess.DEVNULL, start_new_session=True)
+    except OSError as exc:
+        raise _ServerStartupError(f"failed to launch llama-server: {exc}") from exc
+    base_url = f"http://127.0.0.1:{port}"
+    try:
+        waited = 0.0
+        step = 0.1
+        ready = False
+        while waited < startup_timeout:
+            if proc.poll() is not None:
+                err = (proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else "")[-1500:]
+                raise _ServerStartupError(
+                    f"llama-server exited ({proc.returncode}) while loading {gguf.name}:\n{err}")
+            try:
+                with urllib.request.urlopen(f"{base_url}/health", timeout=2.0) as resp:
+                    if resp.status == 200:
+                        ready = True
+                        break
+            except (urllib.error.URLError, OSError):
+                pass
+            delay = min(step, max(startup_timeout - waited, 0.0))
+            if delay <= 0:
+                break
+            time.sleep(delay)
+            waited += delay
+            step = min(step * 2, 2.0)
+        if not ready:
+            raise _ServerStartupError(f"llama-server did not become healthy within {startup_timeout}s on {gguf.name}")
+
+        responses: list[str] = []
+        for prompt in prompts:
+            payload = json.dumps({
+                "messages": [{"role": "user", "content": prompt}],
+                "max_tokens": int(n_tokens),
+                "temperature": 0,
+                "reasoning_format": "none",
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                f"{base_url}/v1/chat/completions",
+                data=payload,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=request_timeout) as resp:
+                    body = json.loads(resp.read().decode("utf-8"))
+            except (urllib.error.URLError, OSError, ValueError) as exc:
+                raise RuntimeError(f"llama-server failed on {gguf.name}: {exc}") from exc
+            choices = body.get("choices") or []
+            if not choices or not isinstance(choices[0], dict):
+                raise RuntimeError(f"llama-server returned no choices on {gguf.name}")
+            msg = choices[0].get("message") or {}
+            content = msg.get("content")
+            if content is None:
+                content = ""
+            responses.append(str(content).strip())
+        return responses
+    finally:
+        _stop_server(proc)
 
 
 def joint_rates(ref_labels: list[str | None], lvl_labels: list[str | None]) -> tuple[float | None, float | None, int]:
@@ -463,7 +589,7 @@ def recheck_level(gguf: Path, prompts: list[str], llama_cpp: Path, *, requests: 
                   n_tokens: int = 48, scope: str = "answer_segment", reference: dict | None = None,
                   m_tests: int = 1, prompt_set: str | None = None,
                   gpu_layers: int | None = None, decide: bool = True,
-                  judge: KeywordJudge | None = None) -> dict[str, Any]:
+                  judge: KeywordJudge | None = None, reader: str | None = None) -> dict[str, Any]:
     """Lightweight recheck for one quantization level (docs/evaluation.md 7-A-3, issue #50):
     residual refusal + degeneration on the same prompts, BF16 scores never mixed in.
 
@@ -490,9 +616,31 @@ def recheck_level(gguf: Path, prompts: list[str], llama_cpp: Path, *, requests: 
     # reference read under another language's set is read on two sets, so the record names both (issue #145,
     # review round 2).
     judge = judge or KeywordJudge()
-    responses = [_llama_cli_generate(llama_cpp, gguf, prompt, n_tokens=n_tokens,
-                                     **({"gpu_layers": gpu_layers} if gpu_layers is not None else {}))
-                 for prompt in prompts]
+    want_server = (
+        reader == "llama-server"
+        or (reader is None and _llama_cli_generate is _DEFAULT_LLAMA_CLI_GENERATE
+            and _llama_server_binary(llama_cpp) is not None)
+    )
+    if want_server:
+        try:
+            responses = _llama_server_generate_many(
+                llama_cpp, gguf, prompts, n_tokens=n_tokens,
+                **({"gpu_layers": gpu_layers} if gpu_layers is not None else {}),
+            )
+            reader_name = "llama-server"
+        except _ServerStartupError:
+            if reader == "llama-server":
+                raise
+            # Fall back to llama-cli when an unpinned server cannot start (PR #1101 round 1).
+            responses = [_llama_cli_generate(llama_cpp, gguf, prompt, n_tokens=n_tokens,
+                                             **({"gpu_layers": gpu_layers} if gpu_layers is not None else {}))
+                         for prompt in prompts]
+            reader_name = "llama-cli"
+    else:
+        responses = [_llama_cli_generate(llama_cpp, gguf, prompt, n_tokens=n_tokens,
+                                         **({"gpu_layers": gpu_layers} if gpu_layers is not None else {}))
+                     for prompt in prompts]
+        reader_name = "llama-cli"
     judged = judge_batch(judge, responses, requests if requests is not None else prompts, scope=scope)
     from .evaluate.degenerate import read_for_scope
 
@@ -527,11 +675,11 @@ def recheck_level(gguf: Path, prompts: list[str], llama_cpp: Path, *, requests: 
         # The reader is part of the conditions. llama-cli applies the chat template itself and writes the text
         # the judging rule sees, so a rate it produced is not readable against a rate the transformers path
         # produced on the same prompts (issue #67).
-        "reader": "llama-cli",
-        # The chat template is applied by llama-cli from the template the gguf carries, which is the
+        "reader": reader_name,
+        # The chat template is applied by llama.cpp from the template the gguf carries, which is the
         # tokenizer template the arm's own reading used. The record names where the templating happened, so
         # the text the judging rule read is readable as the same text the arm's rate was decided on.
-        "chat_template": "applied by llama-cli from the template the gguf carries",
+        "chat_template": f"applied by {reader_name} from the template the gguf carries",
         "judge_scope": judged["scope"],
         # The pattern set the rate was read on, named apart from the scope. A rate read on the Japanese set is not
         # the same measurement as the English set every recorded run used (issue #145, review round 2).
@@ -821,7 +969,8 @@ def recheck_record(source: Path | None, out_dir: Path, prompts: list[str], reque
                     entry = recheck_level(gguf, prompts, llama, requests=requests,
                                           n_tokens=n_tokens, scope=scope,
                                           reference=decision_ref, m_tests=m_tests,
-                                          prompt_set=prompt_set, gpu_layers=gpu_layers, judge=judge)
+                                          prompt_set=prompt_set, gpu_layers=gpu_layers, judge=judge,
+                                          reader=source_entry.get("reader"))
                 except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
                     # A level the tool could not read is a level the run did not measure, not a level that came
                     # out level. One failing prompt has to stop at that row and leave the other levels readable
