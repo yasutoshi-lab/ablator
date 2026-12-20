@@ -341,6 +341,12 @@ def test_cans_neuron_scales_validation():
         cans_neuron_scales(g, f, kl_budget=-0.1)
     with pytest.raises(ValueError, match="non-negative"):
         cans_neuron_scales(g, torch.tensor([-0.1, 0.1, 0.1, 0.1]), kl_budget=0.1)
+    with pytest.raises(ValueError, match="direction_sign"):
+        cans_neuron_scales(g, f, kl_budget=0.1, direction_sign=2.0)
+    with pytest.raises(ValueError, match="must include 1.0"):
+        cans_neuron_scales(g, f, kl_budget=0.0, min_scale=1.5, max_scale=2.0)
+    with pytest.raises(ValueError, match="must include 1.0"):
+        cans_neuron_scales(g, f, kl_budget=0.0, min_scale=0.0, max_scale=0.5)
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])

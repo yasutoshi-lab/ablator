@@ -2306,8 +2306,14 @@ def cans_neuron_scales(
         raise ValueError(f"kl_budget must be non-negative, got {kl_budget}")
     if damping < 0.0:
         raise ValueError(f"damping must be non-negative, got {damping}")
+    if float(direction_sign) not in (-1.0, 1.0):
+        raise ValueError(f"direction_sign must be -1.0 or 1.0, got {direction_sign}")
     if min_scale > max_scale:
         raise ValueError(f"min_scale ({min_scale}) must be <= max_scale ({max_scale})")
+    if min_scale > 1.0 or max_scale < 1.0:
+        raise ValueError(
+            f"[min_scale, max_scale] ([{min_scale}, {max_scale}]) must include 1.0 so the identity scale is feasible"
+        )
 
     out_dtype = grad.dtype if grad.is_floating_point() else torch.float32
     g = grad.detach().to(dtype=torch.float64)
