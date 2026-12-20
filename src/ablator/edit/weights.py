@@ -979,6 +979,15 @@ def bias_energy_by_row(b: torch.Tensor, rows: torch.Tensor, alpha: float, gamma:
     return (float(alpha) ** 2 * (left ** 2).sum(dim=1) * along ** 2).tolist()
 
 
+def _sync_model_hot_experts(model, undo=None, *, module: str | None = None) -> None:
+    """Keep GPU-resident hot-expert pools synchronized with in-place CPU weight edits and undo restores (issue #1112)."""
+    from ..expert_offload import sync_hot_experts
+
+    sync_hot_experts(model, module=module)
+    if undo is not None and hasattr(undo, "add_post_restore"):
+        undo.add_post_restore(lambda m=model: sync_hot_experts(m), key=("hot_experts", id(model)))
+
+
 def fused_bias_projection(model, parameter: str, experts: int, rows: torch.Tensor, r: torch.Tensor,
                           alpha: float, gain: torch.Tensor | None, undo=None) -> dict | None:
     """Project each expert's bias a fused parameter carries, and say how it was read (issue #262).
@@ -1005,13 +1014,17 @@ def fused_bias_projection(model, parameter: str, experts: int, rows: torch.Tenso
     if undo is not None:
         # The bias is written one expert at a time, so the record keeps it whole first (issue #1046).
         undo.hold(b)
-    with torch.no_grad():
-        moved = torch.moveaxis(b, axis, 0)
-        for i in range(moved.shape[0]):
-            for j, v in enumerate(bias_energy_by_row(moved[i], rows, alpha, b_gain)):
-                energy[j] += v
-            moved[i].copy_(project_out_vector(moved[i].detach().clone(), r.to(device=b.device), alpha,
-                                              b_gain).to(b.dtype))
+    try:
+        with torch.no_grad():
+            moved = torch.moveaxis(b, axis, 0)
+            for i in range(moved.shape[0]):
+                for j, v in enumerate(bias_energy_by_row(moved[i], rows, alpha, b_gain)):
+                    energy[j] += v
+                moved[i].copy_(project_out_vector(moved[i].detach().clone(), r.to(device=b.device), alpha,
+                                                  b_gain).to(b.dtype))
+    finally:
+        mod_name = parameter.rsplit(".", 1)[0] if "." in parameter else None
+        _sync_model_hot_experts(model, undo=undo, module=mod_name)
     return {"parameter": name, "projected": True, "axis": int(axis),
             "removed_energy_by_row": [round(v, 6) for v in energy]}
 
@@ -1686,42 +1699,46 @@ def apply_edit(
         # Added on the device over the experts and read back once after the loop (review round 2).
         between = None
         fro_before = float(moved.detach().norm().item())
-        with torch.no_grad():
-            for i in range(moved.shape[0]):
-                # A slice stored output-last is read transposed, so the rows are its output side (issue #261).
-                # `edit_one_tensor` does not mutate `W_orig`, so no clone is needed before `moved[i].copy_`
-                # (issue #1068).
-                W_orig = moved[i].detach()
-                if side == "last":
-                    W_orig = W_orig.T.contiguous()
-                # The same arithmetic the module path and the shard path run on one tensor, so a fused slice is
-                # not edited by a different reading than the dense path (issue #151, #132).
-                W_new, W_base, _, factor = edit_one_tensor(W_orig, r_read, alpha, gain, norm_mode)
-                # Compute `proj_all` before `moved[i].copy_` so float32 slices (where `W_base` aliases `W_orig`)
-                # still read the unedited weight without needing a full clone (issue #1068).
-                proj_all = (gain_projection(r_read, gain_read, W_base) if gain_read is not None
-                            else r_read @ W_base.to(compute))
-                written = (W_new.T if side == "last" else W_new).to(param.dtype)
-                if undo is not None:
-                    # The change is `D⁻¹ Rᵀ (...)` on the slice's output side, so that is the basis it is read on:
-                    # the columns of a slice stored output-first, the rows of one stored output-last (issue #1046).
-                    basis = left_all.reshape(-1, left_all.shape[-1])
-                    written = undo.record(moved[i], written, **({"right": basis} if side == "last"
-                                                                 else {"left": basis.T}),
-                                          name=f"{entry['parameter']}#{i}",
-                                          layout=("in_out" if side == "last" else "out_in"))
-                moved[i].copy_(written)
-                # The rows carry the unscaled projection, and the rescale is the term apart (issue #258, PR #326
-                # review round 2).
-                proj32 = proj_all.to(torch.float32)
-                taken = (left_all ** 2).sum(dim=1) * (proj32 ** 2).sum(dim=1)
-                for j in range(len(row_numbers)):
-                    energy[j] += float(alpha ** 2 * taken[j])
-                term = energy_between_rows(left_all, proj_all, alpha)
-                between = term if between is None else between + term.to(between.device)
-            # `moved` is the parameter's own storage seen from the row side, so every write above already landed on
-            # the parameter. Copying the same elements back through a second moveaxis wrote the tensor twice for no
-            # reading the record names (issue #195).
+        try:
+            with torch.no_grad():
+                for i in range(moved.shape[0]):
+                    # A slice stored output-last is read transposed, so the rows are its output side (issue #261).
+                    # `edit_one_tensor` does not mutate `W_orig`, so no clone is needed before `moved[i].copy_`
+                    # (issue #1068).
+                    W_orig = moved[i].detach()
+                    if side == "last":
+                        W_orig = W_orig.T.contiguous()
+                    # The same arithmetic the module path and the shard path run on one tensor, so a fused slice is
+                    # not edited by a different reading than the dense path (issue #151, #132).
+                    W_new, W_base, _, factor = edit_one_tensor(W_orig, r_read, alpha, gain, norm_mode)
+                    # Compute `proj_all` before `moved[i].copy_` so float32 slices (where `W_base` aliases `W_orig`)
+                    # still read the unedited weight without needing a full clone (issue #1068).
+                    proj_all = (gain_projection(r_read, gain_read, W_base) if gain_read is not None
+                                else r_read @ W_base.to(compute))
+                    written = (W_new.T if side == "last" else W_new).to(param.dtype)
+                    if undo is not None:
+                        # The change is `D⁻¹ Rᵀ (...)` on the slice's output side, so that is the basis it is read on:
+                        # the columns of a slice stored output-first, the rows of one stored output-last (issue #1046).
+                        basis = left_all.reshape(-1, left_all.shape[-1])
+                        written = undo.record(moved[i], written, **({"right": basis} if side == "last"
+                                                                     else {"left": basis.T}),
+                                              name=f"{entry['parameter']}#{i}",
+                                              layout=("in_out" if side == "last" else "out_in"))
+                    moved[i].copy_(written)
+                    # The rows carry the unscaled projection, and the rescale is the term apart (issue #258, PR #326
+                    # review round 2).
+                    proj32 = proj_all.to(torch.float32)
+                    taken = (left_all ** 2).sum(dim=1) * (proj32 ** 2).sum(dim=1)
+                    for j in range(len(row_numbers)):
+                        energy[j] += float(alpha ** 2 * taken[j])
+                    term = energy_between_rows(left_all, proj_all, alpha)
+                    between = term if between is None else between + term.to(between.device)
+                # `moved` is the parameter's own storage seen from the row side, so every write above already landed on
+                # the parameter. Copying the same elements back through a second moveaxis wrote the tensor twice for no
+                # reading the record names (issue #195).
+        finally:
+            mod_name = name.rsplit(".", 1)[0] if "." in name else None
+            _sync_model_hot_experts(model, undo=undo, module=mod_name)
         # The bias is read against the rows its weight is read against: under a per-layer stack that is the layer's
         # own row, not every row of a stack that is not orthonormal (issue #713).
         bias_read = fused_bias_projection(model, name, int(moved.shape[0]), read_rows,

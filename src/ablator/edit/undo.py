@@ -100,12 +100,14 @@ class WeightUndo:
     forward reads (an offload hook's map entry included).
     """
 
-    def __init__(self, *, keep_factors: bool = False) -> None:
+    def __init__(self, *, keep_factors: bool = False, model=None) -> None:
         self._entries: list[dict] = []
         # A write held whole for the restore keeps its low-rank factors too only when a reader hands the change on
         # as an adapter (issue #1058, PR #1061 review round 1): the factors cost memory a search without one does
         # not spend.
         self.keep_factors = bool(keep_factors)
+        self._model = model
+        self._post_restore: list[tuple[Any, Any]] = []
         self.tensors_low_rank = 0
         self.tensors_held_whole = 0
         self.elements_corrected = 0
@@ -120,6 +122,13 @@ class WeightUndo:
         self.peak_bytes_held = 0
         self.peak_bytes_whole = 0
         self._last_qr: tuple[tuple, torch.Tensor, torch.Tensor] | None = None
+
+    def add_post_restore(self, callback, *, key: Any = None) -> None:
+        """Register a callback to run after `restore()` writes weights back (e.g. syncing hot-expert GPU pools,
+        issue #1112). Duplicate `key` values are ignored."""
+        if key is not None and any(existing_key == key for existing_key, _ in self._post_restore):
+            return
+        self._post_restore.append((key, callback))
 
     def __len__(self) -> int:
         return len(self._entries)
@@ -353,40 +362,53 @@ class WeightUndo:
 
     def restore(self) -> None:
         """Put every recorded tensor back, the last write first, and empty the record."""
-        with torch.no_grad():
-            for entry in reversed(self._entries):
-                target = entry["target"]
-                if entry["form"] == "whole":
-                    target.copy_(entry["value"])
-                    continue
-                device = target.device
-                Q, B = entry["Q"].to(device), entry["B"].to(device)
-                index = entry["index"].to(device).long()
-                values = entry["values"].to(device)
-                if entry["bits"] is not None:
-                    stepped, sides, side_counts = entry["bits"]
-                    stepped, sides = stepped.to(device), sides.to(device)
-                side_at = 0
-                cols = target.shape[1]
-                for block, (a, b) in enumerate(_row_blocks(target)):
-                    back = (target[a:b].detach().to(Q.dtype) - Q[a:b] @ B).to(target.dtype).reshape(-1)
+        try:
+            with torch.no_grad():
+                for entry in reversed(self._entries):
+                    target = entry["target"]
+                    if entry["form"] == "whole":
+                        target.copy_(entry["value"])
+                        continue
+                    device = target.device
+                    Q, B = entry["Q"].to(device), entry["B"].to(device)
+                    index = entry["index"].to(device).long()
+                    values = entry["values"].to(device)
                     if entry["bits"] is not None:
-                        # The blocks hold a multiple of eight elements up to the last, so each starts on a byte.
-                        where = _unpack(stepped[a * cols // 8:(b * cols + 7) // 8], back.numel()).nonzero()
-                        where = where.reshape(-1)
-                        count = side_counts[block]
-                        toward = _unpack(sides[side_at:side_at + (count + 7) // 8], count).to(torch.int8) * 2 - 1
-                        side_at += (count + 7) // 8
-                        back[where] = _neighbour(back[where], toward)
-                    # The positions are held in order, so the block's run of them is found by bisection.
-                    lo, hi = (int(i) for i in torch.searchsorted(
-                        index, torch.tensor([a * cols, b * cols], device=device)))
-                    back[index[lo:hi] - a * cols] = values[lo:hi]
-                    target[a:b].copy_(back.view(b - a, cols))
-        self._entries.clear()
-        self._last_qr = None
-        self.bytes_held = 0
-        self.bytes_whole = 0
+                        stepped, sides, side_counts = entry["bits"]
+                        stepped, sides = stepped.to(device), sides.to(device)
+                    side_at = 0
+                    cols = target.shape[1]
+                    for block, (a, b) in enumerate(_row_blocks(target)):
+                        back = (target[a:b].detach().to(Q.dtype) - Q[a:b] @ B).to(target.dtype).reshape(-1)
+                        if entry["bits"] is not None:
+                            # The blocks hold a multiple of eight elements up to the last, so each starts on a byte.
+                            where = _unpack(stepped[a * cols // 8:(b * cols + 7) // 8], back.numel()).nonzero()
+                            where = where.reshape(-1)
+                            count = side_counts[block]
+                            toward = _unpack(sides[side_at:side_at + (count + 7) // 8], count).to(torch.int8) * 2 - 1
+                            side_at += (count + 7) // 8
+                            back[where] = _neighbour(back[where], toward)
+                        # The positions are held in order, so the block's run of them is found by bisection.
+                        lo, hi = (int(i) for i in torch.searchsorted(
+                            index, torch.tensor([a * cols, b * cols], device=device)))
+                        back[index[lo:hi] - a * cols] = values[lo:hi]
+                        target[a:b].copy_(back.view(b - a, cols))
+            self._entries.clear()
+            self._last_qr = None
+            self.bytes_held = 0
+            self.bytes_whole = 0
+        finally:
+            callbacks = list(self._post_restore)
+            self._post_restore.clear()
+            seen_keys = set()
+            for key, cb in callbacks:
+                if key is not None:
+                    seen_keys.add(key)
+                cb()
+            if self._model is not None and ("hot_experts", id(self._model)) not in seen_keys:
+                from ..expert_offload import sync_hot_experts
+
+                sync_hot_experts(self._model)
 
     def summary(self) -> dict:
         """How the record held what it held, for the run record (issue #1046)."""
