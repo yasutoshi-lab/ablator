@@ -138,6 +138,11 @@ class TestTopkKlJsdLoss:
             student_logits, t_idx.to(torch.int32), t_lp_f16, mask, mode="kl"
         )
         assert abs(loss_fp16_with_tail.item() - loss_exact.item()) < abs(loss_fp16_no_tail.item() - loss_exact.item())
+        # Normalized teacher distribution guarantees non-negative KL even under fp16 rounding when student == teacher.
+        same_kl = heal.topk_kl_jsd_loss(
+            teacher_logits, t_idx.to(torch.int32), t_lp_f16, mask, mode="kl", teacher_p_tail=exact_tail
+        )
+        assert same_kl.item() >= -1e-7
 
 
 class TestCacheAndDistillTrainLora:

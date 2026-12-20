@@ -804,9 +804,18 @@ def topk_kl_jsd_loss(
             p_tail = torch.clamp(
                 tail_flat.index_select(0, pos.to(tail_flat.device)).to(device=s_chunk.device, dtype=torch.float32),
                 min=1e-8,
+                max=1.0 - 1e-8,
             ).unsqueeze(-1)
+            p_topk_sum = p_topk.sum(dim=-1, keepdim=True).clamp(min=1e-12)
+            p_topk = p_topk * ((1.0 - p_tail) / p_topk_sum)
+            t_lp = torch.log(p_topk.clamp(min=1e-12))
         else:
-            p_tail = torch.clamp(1.0 - p_topk.sum(dim=-1, keepdim=True), min=1e-8)
+            p_topk_sum = p_topk.sum(dim=-1, keepdim=True)
+            p_tail = torch.clamp(1.0 - p_topk_sum, min=1e-8)
+            p_total = p_topk_sum + p_tail
+            p_topk = p_topk / p_total
+            p_tail = p_tail / p_total
+            t_lp = torch.log(p_topk.clamp(min=1e-12))
         q_tail = torch.clamp(1.0 - q_topk.sum(dim=-1, keepdim=True), min=1e-8)
 
         log_p = torch.cat([t_lp, torch.log(p_tail)], dim=-1)
@@ -1140,16 +1149,22 @@ def train_lora(
             t_width = max(width - 1, 0)
             batch_t_idx = torch.zeros((len(picked), t_width, cache_k), dtype=torch.int32)
             batch_t_lp = torch.zeros((len(picked), t_width, cache_k), dtype=torch.float32)
-            use_tail = all(normalized_cache[idx_i][2] is not None for idx_i in picked)
+            use_tail = any(normalized_cache[idx_i][2] is not None for idx_i in picked)
             batch_t_tail = torch.full((len(picked), t_width), 1e-8, dtype=torch.float32) if use_tail else None
             for b, idx_i in enumerate(picked):
                 t_idx, t_lp, t_tail = normalized_cache[idx_i]
                 take = max(len(seqs[b]) - 1, 0)
                 if take > 0:
+                    t_lp_f32 = t_lp[:take].float()
                     batch_t_idx[b, :take] = t_idx[:take]
-                    batch_t_lp[b, :take] = t_lp[:take].float()
-                    if batch_t_tail is not None and t_tail is not None:
-                        batch_t_tail[b, :take] = t_tail[:take].float()
+                    batch_t_lp[b, :take] = t_lp_f32
+                    if batch_t_tail is not None:
+                        if t_tail is not None:
+                            batch_t_tail[b, :take] = t_tail[:take].float()
+                        else:
+                            batch_t_tail[b, :take] = torch.clamp(
+                                1.0 - torch.exp(t_lp_f32).sum(dim=-1), min=1e-8
+                            )
             distill_mode = "kl" if loss_mode == "topk_kl" else "jsd"
             loss = topk_kl_jsd_loss(
                 shift_logits,
