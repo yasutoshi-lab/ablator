@@ -924,6 +924,8 @@ def pin_offloaded_experts(
 
 def _iter_pinned_modules(model) -> list[tuple[str, Any]]:
     """Return `(name, module)` pairs for all modules currently managed by `pin_offloaded_experts`."""
+    if not hasattr(model, "named_modules"):
+        return []
     found: list[tuple[str, Any]] = []
     for name, module in model.named_modules():
         if hasattr(module, "_ablator_pinned"):
