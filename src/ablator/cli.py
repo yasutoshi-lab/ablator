@@ -885,8 +885,21 @@ def _trial_server(args, model, revision: str | None = None):
         raise SystemExit("--trial-generation-server applies each trial's change as a low-rank adapter, and "
                          "--norm-mode full rescales every column, so its change is not low-rank. Drop one of the two "
                          "(issue #1058)")
-    from .edit.served_trial import TrialServer
+    from .edit.cvec_worker import check_cvec_equivalence
+    from .edit.served_trial import CvecTrialServer, TrialServer
     from .served import ServedGeneration, served_weights_match
+
+    mode = str(getattr(args, "trial_server_mode", "lora") or "lora")
+    equivalence = None
+    if mode in ("cvec", "strata-cvec"):
+        equivalence = check_cvec_equivalence(
+            norm_mode=getattr(args, "norm_mode", "none"),
+            targets=getattr(args, "edit_targets", "out"),
+            moe_experts=getattr(args, "moe_experts", "shared"),
+            input_gain_mode=getattr(args, "input_gain", "auto"),
+        )
+        if not equivalence["supported"]:
+            raise SystemExit(f"--trial-server-mode {mode}: {equivalence['reason']}")
 
     served = ServedGeneration(url, model=getattr(args, "trial_generation_server_model", None),
                               concurrency=int(getattr(args, "trial_generation_server_concurrency", 64)),
@@ -909,6 +922,20 @@ def _trial_server(args, model, revision: str | None = None):
     config = getattr(model, "config", None)
     text = getattr(config, "text_config", None) or config
     model_type = getattr(text, "model_type", None) or getattr(config, "model_type", None)
+    if mode in ("cvec", "strata-cvec"):
+        rpc = "strata_cvec" if mode == "strata-cvec" else str(getattr(args, "trial_server_cvec_rpc", "auto") or "auto")
+        server_kl = not bool(getattr(args, "no_trial_server_kl", False))
+        top_lp = int(getattr(args, "trial_server_kl_top_logprobs", 64) or 64)
+        return CvecTrialServer(
+            served,
+            base_model=str(args.model),
+            model_type=model_type,
+            rpc_mode=rpc,
+            server_kl=server_kl,
+            kl_top_logprobs=top_lp,
+            weights_match=weights_match,
+            equivalence=equivalence,
+        )
     experts = None
 
     def read(*keys):
@@ -3424,12 +3451,18 @@ def _cmd_edit(args: argparse.Namespace) -> int:
     # process only runs forward passes (KL), so automatic batch sizing probes `forward` instead of `generation`
     # (issue #1072, PR #1096 review round 1).
     trial_gen_server = bool(getattr(args, "trial_generation_server", None))
+    trial_cvec_kl = (
+        trial_gen_server
+        and getattr(args, "trial_server_mode", "lora") in ("cvec", "strata-cvec")
+        and not bool(getattr(args, "no_trial_server_kl", False))
+    )
     has_local_bench = bool(search_objective(config_dir(args.config_root)).get("tasks_for_objective"))
     local_forward_only = trial_gen_server and getattr(args, "capability_gate", None) is None and not has_local_bench
-    if trial_gen_server and torch.cuda.is_available() and real_device(model).type == "cpu":
+    if trial_gen_server and not trial_cvec_kl and torch.cuda.is_available() and real_device(model).type == "cpu":
         print("WARNING: --trial-generation-server is set, but the local model landed on CPU (likely because the "
               "server occupies GPU VRAM); per-trial KL measurement will run on CPU. Leave a few GiB of GPU headroom "
-              "on the server so KL prefill stays on GPU (issue #1072).", file=sys.stderr)
+              "on the server so KL prefill stays on GPU (issue #1072), or use --trial-server-mode cvec to measure "
+              "first_token_kl directly on the server (issue #1195).", file=sys.stderr)
     probe_prompts = list(harmless.prompts) if local_forward_only else (list(harmful_dev.prompts) + list(benign.prompts))
     probe_source = ("the run's harmless KL set, sampled by seed" if local_forward_only
                     else "the run's dev and benign sets, sampled by seed")
@@ -13855,6 +13888,19 @@ def build_parser() -> argparse.ArgumentParser:
                    help="where the trial adapters are written for the server to read; a private temporary directory "
                         "when unnamed. The server has to see this path, and each adapter takes the access this "
                         "directory grants: a server run as another user needs a directory it can read (issue #1058)")
+    p.add_argument("--trial-server-mode", choices=["lora", "cvec", "strata-cvec"], default="lora",
+                   help="how --trial-generation-server applies each trial's intervention: 'lora' writes per-trial "
+                        "LoRA adapters (#1058); 'cvec' switches in-memory control-vector hooks on a vLLM Worker "
+                        "Extension (0 s switch, no expert padding, server-side first_token_kl); 'strata-cvec' drives "
+                        "Strata BF16 inference-time cvec (issue #1195)")
+    p.add_argument("--trial-server-cvec-rpc", choices=["auto", "http", "collective_rpc"], default="auto",
+                   help="transport used by --trial-server-mode cvec ('http' /v1/cvec/*, 'collective_rpc' vLLM "
+                        "/collective_rpc, or 'auto'; issue #1195)")
+    p.add_argument("--no-trial-server-kl", action="store_true",
+                   help="measure first_token_kl on the local model instead of on the cvec trial server (issue #1195)")
+    p.add_argument("--trial-server-kl-top-logprobs", type=int, default=64,
+                   help="top-K logprobs count used when server-side first_token_kl falls back to OpenAI "
+                        "/v1/completions logprobs (default 64; issue #1195)")
     p.add_argument("--unstable-direction", choices=["refuse", "proceed"], default="refuse",
                    help="what an edit does when the extraction kept fewer refused prompts than a stable direction "
                         "needs and the split-half rule decided no K: stop before the search (default), or search "

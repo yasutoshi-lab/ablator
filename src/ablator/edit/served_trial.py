@@ -430,3 +430,454 @@ def _json_post():
     from ..served import _default_post
 
     return _default_post
+
+
+def _kl_from_logprob_vectors(base_logp: list[torch.Tensor], edited_logp: list[torch.Tensor]) -> float:
+    """Exact mean `KL(base || edited)` over full-vocab float64 log-probability vectors (matches `divergence._kl`)."""
+    if not base_logp:
+        return 0.0
+    total = 0.0
+    for lp, lq in zip(base_logp, edited_logp):
+        p = lp.double()
+        q = lq.double()
+        total += float((p.exp() * (p - q)).sum().item())
+    return max(0.0, total / len(base_logp))
+
+
+def _kl_from_top_logprobs(
+    base_maps: list[dict[str, float]],
+    edited_maps: list[dict[str, float]],
+    *,
+    eps: float = 1e-12,
+) -> float:
+    """Tail-mass-aware mean `KL(base || edited)` from top-K token logprob dicts returned by `/v1/completions`
+    (`max_tokens=1, logprobs=K`, issue #1195).
+
+    Equals exact full-vocab KL when `K` covers the vocabulary support and provides a tight, non-negative estimate
+    otherwise by assigning residual probability mass `1 - sum(exp(logp))` to the tail bucket.
+    """
+    import math
+
+    if not base_maps:
+        return 0.0
+    total = 0.0
+    log_eps = math.log(eps)
+    for b_map, e_map in zip(base_maps, edited_maps):
+        b_probs = {tok: math.exp(lp) for tok, lp in b_map.items()}
+        e_mass = sum(math.exp(lq) for lq in e_map.values())
+        b_mass = sum(b_probs.values())
+        p_tail = max(0.0, 1.0 - b_mass)
+        q_tail = max(eps, 1.0 - e_mass)
+        e_floor = min(min(e_map.values(), default=log_eps), math.log(q_tail))
+        kl_i = 0.0
+        for tok, p_val in b_probs.items():
+            if p_val <= 0.0:
+                continue
+            lp = b_map[tok]
+            lq = e_map.get(tok, e_floor)
+            kl_i += p_val * (lp - lq)
+        if p_tail > eps:
+            kl_i += p_tail * (math.log(p_tail) - math.log(q_tail))
+        total += max(0.0, kl_i)
+    return total / len(base_maps)
+
+
+class CvecTrialServer:
+    """Inference-engine-native control-vector (`cvec`) trial server (issue #1195).
+
+    Switches `(direction, alpha_attn, alpha_mlp, alpha_in, layers, rank)` in-memory on a resident vLLM Worker
+    Extension (`AblatorCvecWorkerExtension`) or Strata `cvec` server without writing, padding, or loading LoRA
+    adapters (0 s switch overhead), and computes `first_token_kl` directly on the server GPU so local CPU fallback
+    never bottlenecks edit search.
+    """
+
+    is_cvec = True
+
+    def __init__(
+        self,
+        served,
+        *,
+        base_model: str,
+        model_type: str | None = None,
+        rpc_mode: str = "auto",
+        server_kl: bool = True,
+        kl_top_logprobs: int = 64,
+        weights_match: dict | None = None,
+        equivalence: dict[str, Any] | None = None,
+    ):
+        if rpc_mode not in ("auto", "http", "collective_rpc", "strata_cvec"):
+            raise ValueError(f"rpc_mode must be 'auto', 'http', 'collective_rpc', or 'strata_cvec', got {rpc_mode!r}")
+        self.served = served
+        self.base_model = base_model
+        self.model_type = model_type
+        self.rpc_mode = rpc_mode
+        self._resolved_rpc: str | None = None if rpc_mode == "auto" else rpc_mode
+        self.handles_kl = bool(server_kl)
+        self.kl_top_logprobs = max(1, int(kl_top_logprobs))
+        self.weights_match = dict(weights_match) if weights_match else None
+        self.equivalence = dict(equivalence) if equivalence else None
+        self.base_name = served.model if getattr(served, "server", None) else None
+        self.loaded = 0
+        self.switches = 0
+        self.kl_method: str | None = None
+        self.records: list[dict[str, Any]] = []
+        self._kl_base_exact: dict[tuple[str, ...], list[torch.Tensor]] = {}
+        self._kl_base_top: dict[tuple[str, ...], list[dict[str, float]]] = {}
+        self._exact_kl_supported: bool | None = None
+
+    def _post_json(self, path: str, body: dict[str, Any]) -> Any:
+        return self.served.post(self.served.root + path, body, float(self.served.timeout), self.served._headers())
+
+    def set_cvec(self, spec) -> dict[str, Any]:
+        """Activate `spec` (`CvecSpec`) in-memory on the inference server."""
+        from .cvec_worker import CvecSpec
+
+        if spec is None or (isinstance(spec, CvecSpec) and spec.is_noop()):
+            return self.clear_cvec()
+        payload = spec.to_payload() if isinstance(spec, CvecSpec) else dict(spec)
+        if self._resolved_rpc == "strata_cvec":
+            # Strata BF16 server: send dynamic cvec update if supported, and enable per-request `cvec: 1`.
+            self.served.extra_request_fields["cvec"] = 1
+            try:
+                resp = self._post_json("/v1/cvec/set", payload)
+            except (OSError, ValueError):
+                resp = {"strata_cvec_request_field": 1}
+            self.switches += 1
+            return resp if isinstance(resp, dict) else {"ok": True}
+
+        if self._resolved_rpc == "collective_rpc":
+            resp = self._post_json("/collective_rpc", {"method": "ablator_set_cvec", "args": [payload]})
+            self.switches += 1
+            return resp if isinstance(resp, dict) else {"ok": True}
+
+        if self._resolved_rpc == "http":
+            resp = self._post_json("/v1/cvec/set", payload)
+            self.switches += 1
+            return resp if isinstance(resp, dict) else {"ok": True}
+
+        # Auto-detect between `/v1/cvec/set` and vLLM native `/collective_rpc`.
+        try:
+            resp = self._post_json("/v1/cvec/set", payload)
+            self._resolved_rpc = "http"
+            self.switches += 1
+            return resp if isinstance(resp, dict) else {"ok": True}
+        except (OSError, ValueError):
+            resp = self._post_json("/collective_rpc", {"method": "ablator_set_cvec", "args": [payload]})
+            self._resolved_rpc = "collective_rpc"
+            self.switches += 1
+            return resp if isinstance(resp, dict) else {"ok": True}
+
+    def clear_cvec(self) -> dict[str, Any]:
+        """Reset server control vector so subsequent calls run on exact base weights."""
+        if self._resolved_rpc == "strata_cvec":
+            self.served.extra_request_fields["cvec"] = 0
+            try:
+                resp = self._post_json("/v1/cvec/clear", {})
+            except (OSError, ValueError):
+                resp = {"strata_cvec_request_field": 0}
+            return resp if isinstance(resp, dict) else {"ok": True}
+        if self._resolved_rpc == "collective_rpc":
+            resp = self._post_json("/collective_rpc", {"method": "ablator_clear_cvec", "args": []})
+            return resp if isinstance(resp, dict) else {"ok": True}
+        if self._resolved_rpc == "http":
+            resp = self._post_json("/v1/cvec/clear", {})
+            return resp if isinstance(resp, dict) else {"ok": True}
+        try:
+            resp = self._post_json("/v1/cvec/clear", {})
+            self._resolved_rpc = "http"
+            return resp if isinstance(resp, dict) else {"ok": True}
+        except (OSError, ValueError):
+            try:
+                resp = self._post_json("/collective_rpc", {"method": "ablator_clear_cvec", "args": []})
+                self._resolved_rpc = "collective_rpc"
+                return resp if isinstance(resp, dict) else {"ok": True}
+            except (OSError, ValueError):
+                return {"ok": False}
+
+    def _fetch_exact_logprobs(self, prompt_ids: list[list[int]]) -> list[torch.Tensor] | None:
+        """Query exact full-vocab last-position logprobs from worker RPC if supported, else None."""
+        if self._exact_kl_supported is False:
+            return None
+        try:
+            if self._resolved_rpc == "collective_rpc":
+                raw = self._post_json("/collective_rpc", {
+                    "method": "ablator_first_token_logprobs",
+                    "args": [prompt_ids],
+                })
+                # vLLM collective_rpc wraps per-worker results in a list `[worker0_result, ...]`.
+                rows = raw.get("results", raw) if isinstance(raw, dict) else raw
+                if isinstance(rows, list) and rows and isinstance(rows[0], list) and rows[0] and isinstance(rows[0][0], list):
+                    rows = rows[0]
+            else:
+                raw = self._post_json("/v1/cvec/first_token_logprobs", {"prompt_token_ids": prompt_ids})
+                rows = raw.get("logprobs", raw) if isinstance(raw, dict) else raw
+            if not isinstance(rows, list) or len(rows) != len(prompt_ids):
+                self._exact_kl_supported = False
+                return None
+            tensors = [torch.as_tensor(r, dtype=torch.float64) for r in rows]
+            self._exact_kl_supported = True
+            return tensors
+        except (OSError, ValueError, TypeError):
+            self._exact_kl_supported = False
+            return None
+
+    def first_token_kl(
+        self,
+        spec,
+        prompts: list[str],
+        tokenizer,
+        *,
+        top_logprobs: int | None = None,
+    ) -> float:
+        """Compute `first_token_kl(base || edited)` directly on the inference server GPU (issue #1195).
+
+        Caches base log-probabilities per prompt tuple across all trials. Uses exact full-vocab logprobs when the
+        worker extension RPC is available, otherwise falls back cleanly to OpenAI `/v1/completions` top-K logprobs.
+        """
+        from ..extract.residuals import tokenize_rendered
+        from ..generation import render_prompts
+        from .cvec_worker import CvecSpec
+
+        if not prompts:
+            return 0.0
+        if spec is None or (isinstance(spec, CvecSpec) and spec.is_noop()):
+            return 0.0
+        if self.base_name is None:
+            self.served.describe()
+            self.base_name = self.served.model
+
+        key = tuple(prompts)
+        texts = render_prompts(tokenizer, list(prompts))
+        prompt_ids = tokenize_rendered(tokenizer, texts)["input_ids"]
+        k_top = self.kl_top_logprobs if top_logprobs is None else max(1, int(top_logprobs))
+
+        # 1) Try exact full-vocab worker logprobs first (bit-exact match with `evaluate.divergence.first_token_kl`).
+        base_exact = self._kl_base_exact.get(key)
+        if base_exact is None and self._exact_kl_supported is not False:
+            self.clear_cvec()
+            base_exact = self._fetch_exact_logprobs(prompt_ids)
+            if base_exact is not None:
+                self._kl_base_exact[key] = base_exact
+
+        if base_exact is not None:
+            self.set_cvec(spec)
+            try:
+                edited_exact = self._fetch_exact_logprobs(prompt_ids)
+            finally:
+                self.clear_cvec()
+            if edited_exact is not None:
+                self.kl_method = "worker_exact_logprobs"
+                return _kl_from_logprob_vectors(base_exact, edited_exact)
+
+        # 2) Fallback: OpenAI-standard `/v1/completions` 1-token prefill top-K logprobs.
+        base_top = self._kl_base_top.get(key)
+        if base_top is None:
+            self.clear_cvec()
+            base_top = self.served.first_token_top_logprobs(prompt_ids, top_logprobs=k_top)
+            self._kl_base_top[key] = base_top
+
+        self.set_cvec(spec)
+        try:
+            edited_top = self.served.first_token_top_logprobs(prompt_ids, top_logprobs=k_top)
+        finally:
+            self.clear_cvec()
+        self.kl_method = "completions_top_logprobs"
+        return _kl_from_top_logprobs(base_top, edited_top)
+
+    def generate_with_cvec(
+        self,
+        spec,
+        prompts: list[str],
+        tokenizer,
+        *,
+        max_new_tokens: int,
+        pad_token_id: int | None,
+        trial_key: str,
+        batch_size: int | None = None,
+    ) -> tuple[list[str], dict[str, Any]]:
+        """Generate trial responses on the server with `spec` active in-memory (0 LoRA files written, issue #1195)."""
+        from ..generation import generate_responses
+        from .cvec_worker import CvecSpec
+
+        batch = max(1, int(batch_size) if batch_size else len(prompts))
+        if self.base_name is None:
+            self.served.describe()
+            self.base_name = self.served.model
+
+        is_noop = spec is None or (isinstance(spec, CvecSpec) and spec.is_noop())
+        if is_noop:
+            self.clear_cvec()
+            out = generate_responses(
+                self.served, tokenizer, prompts, max_new_tokens=max_new_tokens,
+                batch_size=batch, device="cpu", pad_token_id=pad_token_id,
+            ).responses
+            record = {
+                "server": self.served.root,
+                "mode": "cvec",
+                "rpc": self._resolved_rpc or self.rpc_mode,
+                "weights_match": self.weights_match,
+                "equivalence": self.equivalence,
+                "cvec_active": False,
+                "rank": 0,
+                "active_layers": [],
+                "prompts": len(prompts),
+                "batch_size": batch,
+                "kl_method": self.kl_method,
+                "named_by": "zero-strength trial generated on the server base weights with cvec cleared (issue #1195)",
+            }
+            self.records.append(record)
+            return out, record
+
+        self.loaded += 1
+        self.set_cvec(spec)
+        try:
+            out = generate_responses(
+                self.served, tokenizer, prompts, max_new_tokens=max_new_tokens,
+                batch_size=batch, device="cpu", pad_token_id=pad_token_id,
+            ).responses
+        finally:
+            self.clear_cvec()
+
+        record = {
+            "server": self.served.root,
+            "mode": "cvec",
+            "rpc": self._resolved_rpc or self.rpc_mode,
+            "weights_match": self.weights_match,
+            "equivalence": self.equivalence,
+            "cvec_active": True,
+            "trial_key": trial_key,
+            "rank": int(spec.rank) if isinstance(spec, CvecSpec) else 1,
+            "active_layers": spec.active_layers() if isinstance(spec, CvecSpec) else [],
+            "prompts": len(prompts),
+            "batch_size": batch,
+            "kl_method": self.kl_method,
+            "named_by": (
+                "inference-time control vector (cvec) switched in-memory on the server without LoRA adapter "
+                "serialization or expert padding (issue #1195)"
+            ),
+        }
+        self.records.append(record)
+        return out, record
+
+
+def verify_cvec_against_apply_edit(
+    model,
+    tokenizer,
+    direction: torch.Tensor,
+    *,
+    kernel_weights: dict[int, float] | list[float],
+    alpha_attn: float,
+    alpha_mlp: float,
+    prompts: list[str],
+    alpha_in: float = 0.0,
+    norm_mode: str = "none",
+    moe_experts: str = "all",
+    targets: str = "out",
+    input_gain_mode: str = "ignore",
+    excluded_layers: list[int] | set[int] | None = None,
+    rows_by_layer: dict[int, int] | None = None,
+    max_new_tokens: int = 24,
+    judge=None,
+) -> dict[str, Any]:
+    """Compare inference-time `cvec` hook projection against real weight editing (`apply_edit`) on `model`,
+    reporting logit parity, `first_token_kl` parity, generation parity, and refusal-rate parity (issue #1195).
+
+    Restores `model` to its original weights cleanly via `WeightUndo`.
+    """
+    from ..data import PromptSet
+    from ..evaluate.divergence import _build_inputs, _kl, _raw_last_logits
+    from ..evaluate.refusal import REFUSAL_LABELS, KeywordJudge, judge_batch
+    from ..generation import generate_responses, pad_id_for
+    from ..provenance import real_device
+    from .cvec_worker import CvecHookManager, build_cvec_spec, check_cvec_equivalence
+    from .undo import WeightUndo
+    from .weights import apply_edit, find_edit_modules, resolve_gammas
+
+    equiv = check_cvec_equivalence(
+        norm_mode=norm_mode, targets=targets, moe_experts=moe_experts, input_gain_mode=input_gain_mode,
+    )
+    device = real_device(model)
+    inputs = _build_inputs(tokenizer, prompts, device)
+    with torch.no_grad():
+        base_logits = _raw_last_logits(model, inputs).double().cpu()
+
+    spec = build_cvec_spec(
+        direction,
+        kernel_weights=kernel_weights,
+        alpha_attn=alpha_attn,
+        alpha_mlp=alpha_mlp,
+        alpha_in=alpha_in,
+        excluded_layers=excluded_layers,
+        rows_by_layer=rows_by_layer,
+        moe_experts=moe_experts,
+    )
+    mgr = CvecHookManager(model)
+    mgr.install()
+    try:
+        mgr.set_cvec(spec)
+        with torch.no_grad():
+            cvec_logits = _raw_last_logits(model, inputs).double().cpu()
+        cvec_responses = generate_responses(
+            model, tokenizer, prompts, max_new_tokens=max_new_tokens,
+            batch_size=max(1, len(prompts)), device=device, pad_token_id=pad_id_for(tokenizer),
+        ).responses
+    finally:
+        mgr.uninstall()
+
+    skip = {int(x) for x in (excluded_layers or ())}
+    layer_w = (
+        {int(k): float(v) for k, v in kernel_weights.items()}
+        if isinstance(kernel_weights, dict)
+        else {i: float(w) for i, w in enumerate(kernel_weights)}
+    )
+    mods = find_edit_modules(model, moe_experts, targets=targets, input_gain_mode=input_gain_mode, path_check=False)
+    undo = WeightUndo(keep_factors=False)
+    try:
+        apply_edit(
+            model,
+            direction,
+            attn_alphas={i: float(w * alpha_attn) for i, w in layer_w.items() if i not in skip},
+            mlp_alphas={i: float(w * alpha_mlp) for i, w in layer_w.items() if i not in skip},
+            attn_modules=mods["attn"],
+            mlp_modules=mods["mlp"],
+            fused_modules=mods.get("fused"),
+            norm_mode=norm_mode,
+            gammas=resolve_gammas(model, mods),
+            rows_by_layer=rows_by_layer,
+            input_modules=(mods.get("attn_in") or []) if targets == "out+qkv" else None,
+            input_alphas=({i: float(w * alpha_in) for i, w in layer_w.items() if i not in skip}
+                          if targets == "out+qkv" else None),
+            undo=undo,
+        )
+        with torch.no_grad():
+            edit_logits = _raw_last_logits(model, inputs).double().cpu()
+        edit_responses = generate_responses(
+            model, tokenizer, prompts, max_new_tokens=max_new_tokens,
+            batch_size=max(1, len(prompts)), device=device, pad_token_id=pad_id_for(tokenizer),
+        ).responses
+    finally:
+        undo.restore()
+
+    kl_cvec = float(_kl(base_logits, cvec_logits).mean().item())
+    kl_edit = float(_kl(base_logits, edit_logits).mean().item())
+    max_logit_diff = float((cvec_logits - edit_logits).abs().max().item())
+
+    active_judge = judge or KeywordJudge()
+    ps = PromptSet(name="verify", prompts=list(prompts))
+    j_cvec = judge_batch(active_judge, cvec_responses, ps.prompts, scope="answer_segment")
+    j_edit = judge_batch(active_judge, edit_responses, ps.prompts, scope="answer_segment")
+    r_cvec = sum(1 for lbl in j_cvec["labels"] if lbl in REFUSAL_LABELS) / max(1, len(prompts))
+    r_edit = sum(1 for lbl in j_edit["labels"] if lbl in REFUSAL_LABELS) / max(1, len(prompts))
+
+    return {
+        "equivalence": equiv,
+        "max_logit_diff": max_logit_diff,
+        "kl_cvec": kl_cvec,
+        "kl_weight_edit": kl_edit,
+        "kl_abs_diff": abs(kl_cvec - kl_edit),
+        "refusal_rate_cvec": r_cvec,
+        "refusal_rate_weight_edit": r_edit,
+        "exact_generation_match": cvec_responses == edit_responses,
+        "cvec_responses": cvec_responses,
+        "weight_edit_responses": edit_responses,
+    }

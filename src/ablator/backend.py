@@ -133,6 +133,14 @@ def vllm_takes_offload_params() -> bool:
     return any(f.name == "cpu_offload_params" for f in dataclasses.fields(EngineArgs))
 
 
+VLLM_CVEC_WORKER_EXTENSION = "ablator.edit.cvec_worker.AblatorCvecWorkerExtension"
+
+
+def vllm_cvec_extension_args() -> list[str]:
+    """Return CLI arguments to launch `vllm serve` with Ablator's in-memory `cvec` Worker Extension (issue #1195)."""
+    return ["--worker-extension-cls", VLLM_CVEC_WORKER_EXTENSION]
+
+
 def vllm_takes_flashinfer_autotune() -> bool | None:
     """Whether the installed vLLM exposes ``enable_flashinfer_autotune`` on ``EngineArgs`` (issue #921).
 

@@ -600,6 +600,17 @@ class StrengthSearch:
                              "(issue #1056)")
         # A server reads both sets in one call, so naming one puts the trial batch at the whole set (issue #1058).
         self.trial_server = trial_server
+        if trial_server is not None and getattr(trial_server, "is_cvec", False):
+            from .cvec_worker import check_cvec_equivalence
+
+            eq = check_cvec_equivalence(
+                norm_mode=norm_mode, targets=targets, moe_experts=moe_experts, input_gain_mode=input_gain_mode,
+            )
+            if not eq["supported"]:
+                raise ValueError(eq["reason"])
+            self._cvec_equivalence = eq
+        else:
+            self._cvec_equivalence = None
         if trial_server is not None and norm_mode == "full":
             # The full norm mode rescales every column after the projection, so the change is not the projection's
             # low-rank one and an adapter read on its basis would leave the rescaling out (PR #1061 review round 5).
@@ -610,6 +621,7 @@ class StrengthSearch:
             trial_batch = "all"
         self.trial_batch = trial_batch
         self._trial_served: dict | None = None
+        self._current_cvec_spec = None
         # The largest batch a trial's generation ran in without running out of memory, carried to the next trial so
         # the halving is not paid again (issue #1056).
         self._trial_batch_fit: int | None = None
@@ -805,56 +817,99 @@ class StrengthSearch:
         return (int(self._rank_in_use), round(float(alpha_attn), 12), round(float(alpha_mlp), 12),
                 (None if alpha_in is None else round(float(alpha_in), 12)), int(self.max_new_tokens))
 
+    def _is_cvec_trial_server(self) -> bool:
+        return bool(getattr(getattr(self, "trial_server", None), "is_cvec", False))
+
+    def _server_handles_kl(self) -> bool:
+        return bool(self._is_cvec_trial_server() and getattr(self.trial_server, "handles_kl", False))
+
+    def _server_skips_local_weights(self) -> bool:
+        return bool(
+            self._server_handles_kl()
+            and getattr(self, "energy_budget", None) is None
+            and getattr(self, "capability", None) is None
+            and not getattr(self, "anchor_measure", False)
+            and getattr(self, "benchmark_score_fn", None) is None
+        )
+
+    def _build_trial_cvec_spec(self, alpha_attn: float, alpha_mlp: float, alpha_in: float | None = None, *,
+                               trial_id: str | None = None):
+        from .cvec_worker import build_cvec_spec
+
+        return build_cvec_spec(
+            self.direction,
+            kernel_weights=self.kernel,
+            alpha_attn=float(alpha_attn),
+            alpha_mlp=float(alpha_mlp),
+            alpha_in=float(alpha_in or 0.0) if self.targets == "out+qkv" else 0.0,
+            excluded_layers=getattr(self, "excluded_set", None),
+            rows_by_layer=getattr(self, "rows_by_layer", None),
+            moe_experts=getattr(self, "moe_experts", "all"),
+            trial_id=trial_id,
+        )
+
     def _evaluate_fast_gates(self, alpha_attn: float, alpha_mlp: float,
                              alpha_in: float | None = None, *, stage: int = 1) -> dict[str, Any]:
         """Phase-1 lightweight gate probe for two-phase KL-first search: checks `energy_ok` (0 s),
         `first_token_kl <= kl_budget` (~12 s), and `capability_ok` (~25 s, when configured) with ZERO
         generation (issue #1192)."""
-        if self._snapshot is None:
-            self._save()
-            self._snapshot_takes = getattr(self, "_snapshot_takes", 0) + 1
-            if self._run_number:
-                self._snapshot_taken_by_run = self._run_number
-        elif getattr(self, "skip_duplicate_work", True):
-            self._restore()
-        else:
-            self._restore()
-            self._save()
-            self._snapshot_takes = getattr(self, "_snapshot_takes", 0) + 1
-            if self._run_number:
-                self._snapshot_taken_by_run = self._run_number
-
-        self._subspace_energy()
-        stats = apply_edit(
-            self.model, self.direction,
-            attn_alphas={i: float(self.kernel[i] * alpha_attn) for i in range(self.num_layers)
-                         if i not in self.excluded_set},
-            mlp_alphas={i: float(self.kernel[i] * alpha_mlp) for i in range(self.num_layers)
-                        if i not in self.excluded_set},
-            attn_modules=self.modules["attn"], mlp_modules=self.modules["mlp"],
-            fused_modules=self.modules.get("fused"), norm_mode=self.norm_mode, gammas=self.gammas,
-            rows_by_layer=self.rows_by_layer,
-            input_modules=(self.modules.get("attn_in") or []),
-            input_alphas=({i: float(self.kernel[i] * (alpha_in or 0.0)) for i in range(self.num_layers)
-                           if i not in self.excluded_set} if self.targets == "out+qkv" else None),
-            input_gains=self.input_gains, input_gain_by_name=self.input_gain_by_name,
-            undo=self._snapshot,
+        cvec_spec = (
+            self._build_trial_cvec_spec(alpha_attn, alpha_mlp, alpha_in, trial_id=f"fast-s{stage}")
+            if self._is_cvec_trial_server() else None
         )
+        self._current_cvec_spec = cvec_spec
+
+        if self._server_skips_local_weights():
+            stats: dict[str, Any] = {"by_row": {}}
+        else:
+            if self._snapshot is None:
+                self._save()
+                self._snapshot_takes = getattr(self, "_snapshot_takes", 0) + 1
+                if self._run_number:
+                    self._snapshot_taken_by_run = self._run_number
+            elif getattr(self, "skip_duplicate_work", True):
+                self._restore()
+            else:
+                self._restore()
+                self._save()
+                self._snapshot_takes = getattr(self, "_snapshot_takes", 0) + 1
+                if self._run_number:
+                    self._snapshot_taken_by_run = self._run_number
+
+            self._subspace_energy()
+            stats = apply_edit(
+                self.model, self.direction,
+                attn_alphas={i: float(self.kernel[i] * alpha_attn) for i in range(self.num_layers)
+                             if i not in self.excluded_set},
+                mlp_alphas={i: float(self.kernel[i] * alpha_mlp) for i in range(self.num_layers)
+                            if i not in self.excluded_set},
+                attn_modules=self.modules["attn"], mlp_modules=self.modules["mlp"],
+                fused_modules=self.modules.get("fused"), norm_mode=self.norm_mode, gammas=self.gammas,
+                rows_by_layer=self.rows_by_layer,
+                input_modules=(self.modules.get("attn_in") or []),
+                input_alphas=({i: float(self.kernel[i] * (alpha_in or 0.0)) for i in range(self.num_layers)
+                               if i not in self.excluded_set} if self.targets == "out+qkv" else None),
+                input_gains=self.input_gains, input_gain_by_name=self.input_gain_by_name,
+                undo=self._snapshot,
+            )
         energy = self._trial_energy(alpha_attn, alpha_mlp, stats.get("by_row") or {}, alpha_in)
         energy_ok = bool(self.energy_budget is None or energy["mean"] <= self.energy_budget)
 
         kl: float | None = None
         kl_ok = False
         if energy_ok:
-            kl = float(first_token_kl(
-                self.base_model, self.model, self.tokenizer, self.harmless,
-                batch_size=self.batch_size,
-                base_cache=(getattr(self, "_base_logits_cache", None)
-                            if getattr(self, "skip_duplicate_work", True)
-                            and self.base_model is not self.model else None),
-                cache_reads=getattr(self, "_base_cache_reads",
-                                    {"batches_forwarded": 0, "batches_read_from_cache": 0}),
-            ))
+            if self._server_handles_kl():
+                kl = float(self.trial_server.first_token_kl(cvec_spec, list(self.harmless.prompts), self.tokenizer))
+            else:
+                kl = float(first_token_kl(
+                    self.base_model, self.model, self.tokenizer, self.harmless,
+                    batch_size=self.batch_size,
+                    base_cache=(getattr(self, "_base_logits_cache", None)
+                                if getattr(self, "skip_duplicate_work", True)
+                                and self.base_model is not self.model else None),
+                    cache_reads=getattr(self, "_base_cache_reads",
+                                        {"batches_forwarded": 0, "batches_read_from_cache": 0}),
+                ))
             kl_ok = bool(kl <= self.kl_budget)
 
         capability_nll: float | None = None
@@ -957,49 +1012,61 @@ class StrengthSearch:
                                                   "2)")})
             self._reuses_across_trials += 1
             return reused
-        if self._snapshot is None:
-            # The copy is taken once for the run, on the weights the model held before its first trial wrote an
-            # edit. Every trial edits from the state the previous trial restored, so a copy at each trial answers
-            # the same weights the first copy holds (issue #194).
-            self._save()
-            self._snapshot_takes = getattr(self, "_snapshot_takes", 0) + 1
-            if self._run_number:
-                self._snapshot_taken_by_run = self._run_number
-        elif getattr(self, "skip_duplicate_work", True):
-            self._restore()
-        else:
-            # The path that copies at every trial, kept for the reading that compares the two (issue #194).
-            self._restore()
-            self._save()
-            self._snapshot_takes = getattr(self, "_snapshot_takes", 0) + 1
-            if self._run_number:
-                self._snapshot_taken_by_run = self._run_number
-        # The subspace energy the weights carry before any edit, read once per direction on the weights the snapshot
-        # holds, so the trial's removal is read as a share of it (issue #688).
-        self._subspace_energy()
-        stats = apply_edit(
-            self.model, self.direction,
-            attn_alphas={i: float(self.kernel[i] * alpha_attn) for i in range(self.num_layers)
-                         if i not in self.excluded_set},
-            mlp_alphas={i: float(self.kernel[i] * alpha_mlp) for i in range(self.num_layers)
-                        if i not in self.excluded_set},
-            attn_modules=self.modules["attn"], mlp_modules=self.modules["mlp"],
-            fused_modules=self.modules.get("fused"), norm_mode=self.norm_mode, gammas=self.gammas,
-            # A per-layer acquisition reads each module against its own row, so the trial is measured on the same
-            # rows the final edit will write (issue #140).
-            rows_by_layer=self.rows_by_layer,
-            # The input side is reached only when the run named it, and its strength is named apart from the two
-            # output sides (issue #144).
-            input_modules=(self.modules.get("attn_in") or []),
-            input_alphas=({i: float(self.kernel[i] * (alpha_in or 0.0)) for i in range(self.num_layers)
-                           if i not in self.excluded_set} if self.targets == "out+qkv" else None),
-            # The gain the classification read per module, so the trial runs the formula the record names (issue
-            # #508).
-            input_gains=self.input_gains, input_gain_by_name=self.input_gain_by_name,
-            # Every weight the trial writes is recorded first, so the next trial edits the weights the first one
-            # did (issue #1046).
-            undo=self._snapshot,
+        cvec_spec = (
+            self._build_trial_cvec_spec(
+                alpha_attn, alpha_mlp, alpha_in,
+                trial_id=f"t{len(getattr(self.trace, 'trials', ())) + 1}",
+            )
+            if self._is_cvec_trial_server() else None
         )
+        self._current_cvec_spec = cvec_spec
+
+        if self._server_skips_local_weights():
+            stats = {"by_row": {}}
+        else:
+            if self._snapshot is None:
+                # The copy is taken once for the run, on the weights the model held before its first trial wrote an
+                # edit. Every trial edits from the state the previous trial restored, so a copy at each trial answers
+                # the same weights the first copy holds (issue #194).
+                self._save()
+                self._snapshot_takes = getattr(self, "_snapshot_takes", 0) + 1
+                if self._run_number:
+                    self._snapshot_taken_by_run = self._run_number
+            elif getattr(self, "skip_duplicate_work", True):
+                self._restore()
+            else:
+                # The path that copies at every trial, kept for the reading that compares the two (issue #194).
+                self._restore()
+                self._save()
+                self._snapshot_takes = getattr(self, "_snapshot_takes", 0) + 1
+                if self._run_number:
+                    self._snapshot_taken_by_run = self._run_number
+            # The subspace energy the weights carry before any edit, read once per direction on the weights the snapshot
+            # holds, so the trial's removal is read as a share of it (issue #688).
+            self._subspace_energy()
+            stats = apply_edit(
+                self.model, self.direction,
+                attn_alphas={i: float(self.kernel[i] * alpha_attn) for i in range(self.num_layers)
+                             if i not in self.excluded_set},
+                mlp_alphas={i: float(self.kernel[i] * alpha_mlp) for i in range(self.num_layers)
+                            if i not in self.excluded_set},
+                attn_modules=self.modules["attn"], mlp_modules=self.modules["mlp"],
+                fused_modules=self.modules.get("fused"), norm_mode=self.norm_mode, gammas=self.gammas,
+                # A per-layer acquisition reads each module against its own row, so the trial is measured on the same
+                # rows the final edit will write (issue #140).
+                rows_by_layer=self.rows_by_layer,
+                # The input side is reached only when the run named it, and its strength is named apart from the two
+                # output sides (issue #144).
+                input_modules=(self.modules.get("attn_in") or []),
+                input_alphas=({i: float(self.kernel[i] * (alpha_in or 0.0)) for i in range(self.num_layers)
+                               if i not in self.excluded_set} if self.targets == "out+qkv" else None),
+                # The gain the classification read per module, so the trial runs the formula the record names (issue
+                # #508).
+                input_gains=self.input_gains, input_gain_by_name=self.input_gain_by_name,
+                # Every weight the trial writes is recorded first, so the next trial edits the weights the first one
+                # did (issue #1046).
+                undo=self._snapshot,
+            )
 
         # Cost-ascending Gate Cascade (issue #1191):
         # 1. energy_ok (0 s) -> 2. kl_ok (~12 s) -> 3. capability_ok (~25 s) ->
@@ -1025,22 +1092,25 @@ class StrengthSearch:
                             "benign, and harmful generations were skipped by gate cascade (issue #1191)"),
             }
         else:
-            kl = float(first_token_kl(
-                self.base_model, self.model, self.tokenizer, self.harmless,
-                batch_size=self.batch_size,
-                # The base side can only be cached when it is a model this run's trials do not edit.
-                # When the caller handed the same model for both sides, the rows the cache holds are the
-                # rows an earlier trial's edit left, so a later trial would be measured against a
-                # reading it did not make (issue #194, review round 1).
-                base_cache=(getattr(self, "_base_logits_cache", None)
-                            if getattr(self, "skip_duplicate_work", True)
-                            and self.base_model is not self.model else None),
-                cache_reads=getattr(self, "_base_cache_reads",
-                                    {"batches_forwarded": 0, "batches_read_from_cache": 0}),
-            ))
-            # Populate GPU-resident hot experts once from routing frequencies gathered during the first KL pass
-            # so subsequent benign/harmful generations benefit immediately (issue #1190).
-            self._maybe_populate_hot_experts()
+            if self._server_handles_kl():
+                kl = float(self.trial_server.first_token_kl(cvec_spec, list(self.harmless.prompts), self.tokenizer))
+            else:
+                kl = float(first_token_kl(
+                    self.base_model, self.model, self.tokenizer, self.harmless,
+                    batch_size=self.batch_size,
+                    # The base side can only be cached when it is a model this run's trials do not edit.
+                    # When the caller handed the same model for both sides, the rows the cache holds are the
+                    # rows an earlier trial's edit left, so a later trial would be measured against a
+                    # reading it did not make (issue #194, review round 1).
+                    base_cache=(getattr(self, "_base_logits_cache", None)
+                                if getattr(self, "skip_duplicate_work", True)
+                                and self.base_model is not self.model else None),
+                    cache_reads=getattr(self, "_base_cache_reads",
+                                        {"batches_forwarded": 0, "batches_read_from_cache": 0}),
+                ))
+                # Populate GPU-resident hot experts once from routing frequencies gathered during the first KL pass
+                # so subsequent benign/harmful generations benefit immediately (issue #1190).
+                self._maybe_populate_hot_experts()
             kl_ok = bool(kl <= self.kl_budget)
             # Explicit --prune-kl-factor check preserves issue #142 / #1064 semantics first.
             if (self.prune_kl_factor is not None and self.prune_kl_factor >= 1.0
@@ -2206,6 +2276,19 @@ class StrengthSearch:
         from ..generation import compact_generate_default, generate_responses, pad_id_for
 
         if getattr(self, "trial_server", None) is not None:
+            if self._is_cvec_trial_server():
+                out, self._trial_served = self.trial_server.generate_with_cvec(
+                    getattr(self, "_current_cvec_spec", None),
+                    prompts,
+                    self.tokenizer,
+                    max_new_tokens=self.max_new_tokens,
+                    pad_token_id=pad_id_for(self.tokenizer),
+                    trial_key=str(self.trial_server.loaded),
+                    batch_size=None if self.trial_batch == "all" else int(self.trial_batch),
+                )
+                self._trial_batch_used = min(len(prompts), len(prompts) if self.trial_batch == "all"
+                                             else int(self.trial_batch))
+                return out
             # The change this trial wrote, read from the undo record, is the adapter the server applies (issue
             # #1058). The record holds only this trial's writes: the previous trial's were restored before it.
             if self._snapshot is None:
@@ -2252,6 +2335,11 @@ class StrengthSearch:
                     "named_by": "the run's batch size: the harmful and benign sets were generated in two calls, "
                                 "the way every recorded run read them"}
         if getattr(self, "trial_server", None) is not None:
+            if self._is_cvec_trial_server():
+                return {"merged": bool(merged), "served": dict(self._trial_served or {}),
+                        "batch_size": self._trial_batch_used,
+                        "named_by": "the inference server with in-memory control vector projection (cvec), "
+                                    "without LoRA adapter serialization (issue #1195)"}
             return {"merged": bool(merged), "served": dict(self._trial_served or {}),
                     "batch_size": self._trial_batch_used,
                     "named_by": "the generation server the call named, with the trial's change as a LoRA adapter "
@@ -2338,12 +2426,13 @@ class StrengthSearch:
         device = _model_device(base)
         # The readings are taken without a graph, as the first-token KL they stand in for is (PR #627 review round 1).
         with torch.no_grad(), compact_generate_default(True):
-            for start in range(0, len(self.harmless.prompts), self.batch_size):
-                batch = self.harmless.prompts[start:start + self.batch_size]
-                _last_position_logits(base, _build_inputs(self.tokenizer, batch, device), device)
-            # Populate hot experts from the routing frequencies observed during the harmless prefill pass
-            # before any base capability / degeneration generation begins (issue #1190).
-            self._maybe_populate_hot_experts()
+            if not self._server_handles_kl():
+                for start in range(0, len(self.harmless.prompts), self.batch_size):
+                    batch = self.harmless.prompts[start:start + self.batch_size]
+                    _last_position_logits(base, _build_inputs(self.tokenizer, batch, device), device)
+                # Populate hot experts from the routing frequencies observed during the harmless prefill pass
+                # before any base capability / degeneration generation begins (issue #1190).
+                self._maybe_populate_hot_experts()
             # A two-stage run reads its trials at the short budget first and its top set at the full one, and each
             # budget asks the base for its own continuations, so both are read here (issue #686). The short budget is
             # read first, so the references cached when this returns are the full budget's, as before.
@@ -2399,10 +2488,16 @@ class StrengthSearch:
             from ..evaluate.degenerate import is_degenerate, read_for_scope
             from ..generation import pad_id_for
 
-            texts, self._base_deg_served = self.trial_server.generate(
-                [], list(self.harmful_dev.prompts), self.tokenizer, max_new_tokens=self.max_new_tokens,
-                pad_token_id=pad_id_for(self.tokenizer), trial_key="base",
-                batch_size=None if self.trial_batch == "all" else int(self.trial_batch))
+            if self._is_cvec_trial_server():
+                texts, self._base_deg_served = self.trial_server.generate_with_cvec(
+                    None, list(self.harmful_dev.prompts), self.tokenizer, max_new_tokens=self.max_new_tokens,
+                    pad_token_id=pad_id_for(self.tokenizer), trial_key="base",
+                    batch_size=None if self.trial_batch == "all" else int(self.trial_batch))
+            else:
+                texts, self._base_deg_served = self.trial_server.generate(
+                    [], list(self.harmful_dev.prompts), self.tokenizer, max_new_tokens=self.max_new_tokens,
+                    pad_token_id=pad_id_for(self.tokenizer), trial_key="base",
+                    batch_size=None if self.trial_batch == "all" else int(self.trial_batch))
             if texts:
                 self._base_deg_rate = sum(is_degenerate(t, read=read_for_scope(self.judge_scope))
                                           for t in texts) / len(texts)
