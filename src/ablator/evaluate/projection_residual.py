@@ -37,6 +37,7 @@ from safetensors import safe_open
 
 from ..edit.kernel import kernel_weights
 from ..edit.weights import (
+    POSTNORM_ARCHS,
     _layer_index,
     classify_expert,
     expert_axis,
@@ -47,11 +48,13 @@ from ..edit.weights import (
     is_gate,
     layer_count_from,
     model_types_of,
+    norm_gain,
 )
 from ..shard_export import (
     _hash_file_sha256,
     decoder_layer_of,
     decoder_prefix,
+    gain_name,
     is_bias,
     kind_of,
     per_expert_output_leaf,
@@ -191,6 +194,7 @@ def compute_matrix_projection_residual(
     *,
     max_k: int = DEFAULT_MAX_K,
     exact_svd_threshold: int = EXACT_SVD_THRESHOLD,
+    gamma: torch.Tensor | None = None,
 ) -> dict[str, Any]:
     """Compute projection residual ``(r_hat, k_hat, alpha_hat)`` for one 2D matrix pair on CPU.
 
@@ -201,6 +205,12 @@ def compute_matrix_projection_residual(
         dimension and ``n`` is the input dimension.
     max_k:
         Maximum rank ``K`` to sweep (clamped to ``min(m, n)``).
+    gamma:
+        Optional 1D post-norm gain vector of length ``m`` for post-norm architectures
+        (e.g. Gemma-2/3/4, OLMo-2/3, GLM-4). When supplied, both matrices are evaluated in
+        the post-norm residual basis ``(D W, D W')`` with ``D = diag(gamma)``, where the
+        gain-corrected edit ``W' = D^{-1}(I - alpha U U^T) D W`` is an exact orthogonal
+        projection removal.
     """
     if w_base.dim() != 2 or w_edited.dim() != 2:
         raise ValueError(
@@ -219,6 +229,14 @@ def compute_matrix_projection_residual(
 
     w0 = w_base.detach().to(device="cpu", dtype=torch.float64)
     w1 = w_edited.detach().to(device="cpu", dtype=torch.float64)
+    post_norm_applied = False
+    if gamma is not None:
+        g = gamma.detach().to(device="cpu", dtype=torch.float64).reshape(-1)
+        if int(g.numel()) != m:
+            raise ValueError(f"gamma length {int(g.numel())} does not match matrix output dim {m}")
+        w0 = w0 * g.unsqueeze(1)
+        w1 = w1 * g.unsqueeze(1)
+        post_norm_applied = True
     delta = w1 - w0
 
     base_norm = float(torch.linalg.norm(w0, ord="fro").item())
@@ -232,6 +250,7 @@ def compute_matrix_projection_residual(
             "shape": [m, n],
             "base_dtype": base_dtype,
             "edited_dtype": edited_dtype,
+            "post_norm_gain_applied": post_norm_applied,
             "base_norm": base_norm,
             "delta_norm": 0.0,
             "delta_relative_norm": 0.0,
@@ -294,6 +313,7 @@ def compute_matrix_projection_residual(
         "shape": [m, n],
         "base_dtype": base_dtype,
         "edited_dtype": edited_dtype,
+        "post_norm_gain_applied": post_norm_applied,
         "base_norm": base_norm,
         "delta_norm": delta_norm,
         "delta_relative_norm": delta_rel,
@@ -451,6 +471,21 @@ def evaluate_checkpoints_projection_residual(
     config = _load_config_json(base_path) or _load_config_json(edited_path)
     model_types = model_types_of(config) if config is not None else []
     model_type = model_types[0] if model_types else None
+    postnorm_type = next((t for t in model_types if t in POSTNORM_ARCHS), None)
+    base_names_set = set(base_map.keys())
+    gain_cache: dict[str, torch.Tensor] = {}
+
+    def _load_postnorm_gamma(tensor_name: str, tensor_kind: str) -> torch.Tensor | None:
+        if postnorm_type is None or ".layers." not in tensor_name:
+            return None
+        g_name = gain_name(tensor_name, base_names_set, tensor_kind, model_type=postnorm_type)
+        if g_name is None or g_name not in base_map:
+            return None
+        if g_name not in gain_cache:
+            with safe_open(base_path / base_map[g_name], framework="pt", device="cpu") as gf:
+                raw_g = gf.get_tensor(g_name).detach().to(device="cpu", dtype=torch.float64)
+            gain_cache[g_name] = norm_gain(raw_g, postnorm_type)
+        return gain_cache[g_name]
     expert_count, expert_count_named_by = expert_count_from(config) if config is not None else (None, None)
     hidden_size, _ = hidden_size_from(config) if config is not None else (None, None)
     num_layers, _ = layer_count_from(config) if config is not None else (None, None)
@@ -554,18 +589,23 @@ def evaluate_checkpoints_projection_residual(
                         if layer is None:
                             layer = _layer_index(name)
 
+                        gamma_vec = _load_postnorm_gamma(name, kind)
+
                         if w_base.dim() == 2:
                             rec = compute_matrix_projection_residual(
                                 w_base,
                                 w_edited,
                                 max_k=effective_max_k,
                                 exact_svd_threshold=exact_svd_threshold,
+                                gamma=gamma_vec,
                             )
                             if w_ref is not None and w_ref.shape == w_edited.shape:
                                 heal_diff = (
                                     w_edited.detach().to(device="cpu", dtype=torch.float64)
                                     - w_ref.detach().to(device="cpu", dtype=torch.float64)
                                 )
+                                if gamma_vec is not None:
+                                    heal_diff = heal_diff * gamma_vec.unsqueeze(1)
                                 rec["heal_update_norm"] = float(torch.linalg.norm(heal_diff, ord="fro").item())
                             base_dtypes_seen.add(rec["base_dtype"])
                             edited_dtypes_seen.add(rec["edited_dtype"])
@@ -636,12 +676,15 @@ def evaluate_checkpoints_projection_residual(
                                     we_slice,
                                     max_k=effective_max_k,
                                     exact_svd_threshold=exact_svd_threshold,
+                                    gamma=gamma_vec,
                                 )
                                 if wr_slice is not None:
                                     heal_diff = (
                                         we_slice.detach().to(device="cpu", dtype=torch.float64)
                                         - wr_slice.detach().to(device="cpu", dtype=torch.float64)
                                     )
+                                    if gamma_vec is not None:
+                                        heal_diff = heal_diff * gamma_vec.unsqueeze(1)
                                     rec["heal_update_norm"] = float(torch.linalg.norm(heal_diff, ord="fro").item())
                                 base_dtypes_seen.add(rec["base_dtype"])
                                 edited_dtypes_seen.add(rec["edited_dtype"])

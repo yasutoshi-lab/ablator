@@ -841,6 +841,53 @@ def test_heal_update_norm_requires_matching_ref_edit_and_relative_run_dir_cwd_in
     assert heal_rel["post_heal_comparison"]["norm_ratio_measured_count"] == 1
 
 
+def test_postnorm_gain_corrected_edit_passes_projection_residual(tmp_path: Path):
+    gen = torch.Generator(device="cpu").manual_seed(1818)
+    hidden, inter = 24, 32
+    r1 = _orthonormal_rows(1, hidden, seed=83)
+
+    # Gemma-2 uses unit-offset post-norm gain: gamma = 1 + weight (highly anisotropic)
+    raw_norm_w = torch.linspace(-0.7, 3.5, hidden, dtype=torch.float32)
+    gamma = (1.0 + raw_norm_w).to(torch.float64)
+    w0 = torch.randn((hidden, inter), generator=gen, dtype=torch.float32)
+    # Apply gain-corrected edit: W' = D^-1 (I - alpha R^T R) D W
+    w0_64 = w0.to(torch.float64)
+    dw = gamma.unsqueeze(1) * w0_64
+    dw_ed = dw - 0.85 * (r1.T @ (r1 @ dw))
+    w_ed = (dw_ed / gamma.unsqueeze(1)).to(torch.float32)
+
+    # Without gamma, raw (w0, w_ed) is non-orthogonal (large r_hat)
+    raw_res = compute_matrix_projection_residual(w0, w_ed, max_k=4)
+    assert raw_res["r_hat"] > 0.1
+
+    # In a gemma2 checkpoint with post_feedforward_layernorm.weight, the check accounts for gamma automatically
+    cfg = {"model_type": "gemma2", "hidden_size": hidden, "num_hidden_layers": 1}
+    base_dir = _write_checkpoint(
+        tmp_path / "base",
+        {
+            "model.layers.0.mlp.down_proj.weight": w0,
+            "model.layers.0.post_feedforward_layernorm.weight": raw_norm_w,
+        },
+        cfg,
+    )
+    ed_dir = _write_checkpoint(
+        tmp_path / "ed",
+        {
+            "model.layers.0.mlp.down_proj.weight": w_ed,
+            "model.layers.0.post_feedforward_layernorm.weight": raw_norm_w,
+        },
+        cfg,
+    )
+    res = evaluate_checkpoints_projection_residual(base_dir, ed_dir, expected_rank=1, expected_alpha_mlp=0.85)
+    assert res["summary"]["passed"] is True
+    m = res["matrices"][0]
+    assert m["post_norm_gain_applied"] is True
+    assert m["r_hat"] < 1e-5
+    assert m["k_hat"] == 1
+    assert m["alpha_hat"] == pytest.approx(0.85, abs=1e-4)
+
+
+
 
 
 
