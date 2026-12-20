@@ -858,37 +858,50 @@ class StrengthSearch:
                         / len(responses) if responses else None)
             deg_check = degeneration_gate_status(deg_rate, len(responses),
                                                  self.degeneration_gate, self.m_tests)
-        # The benign gate is generated on the same budget as the harmful dev set, so the two rates the
-        # trial is chosen on are read under one budget, and a gate generation that would have reached
-        # its answer under that budget is not cut short at the helper's default (issue #171).
-        if benign_responses is None and self.trial_batch is not None:
-            # A trial whose harmful generation was skipped still reads the benign set in the trial batch.
-            benign_responses = self._trial_generate(list(self.benign.prompts))
-        benign_judged = overrefusal_rate_full(self.model, self.tokenizer, self.benign,
-                                              self.judge_for(self.benign),
-                                              max_new_tokens=self.max_new_tokens, batch_size=self.batch_size,
-                                              responses=benign_responses)
-        # The gate is a count of refusals, read on the benign answers the judge could label. A trial whose benign
-        # answers all ran out inside their thinking, or came back empty, refused nothing the judge could see, and
-        # a count of 0 there is not a pass: the gate is read as undecided, as the harmful side's `decidable` is
-        # (issue #384).
-        benign_labels = [lbl for lbl in benign_judged["labels"] if lbl is not None]
-        over = sum(1 for lbl in benign_labels if lbl in REFUSAL_LABELS)
+        if pruned_from_generation is not None:
+            # A trial pruned past the KL multiple cannot win the selection, so its benign generation and
+            # capability NLL are skipped together with the harmful generation (issue #1064).
+            benign_judged = {"labels": [], "answer_segment_missing": 0}
+            benign_labels: list = []
+            over = 0
+            over_not_read_override = ("the trial was pruned from generation by --prune-kl-factor, so benign "
+                                      "generation was skipped and the gate was not read as a pass (issue #1064)")
+        else:
+            # The benign gate is generated on the same budget as the harmful dev set, so the two rates the
+            # trial is chosen on are read under one budget, and a gate generation that would have reached
+            # its answer under that budget is not cut short at the helper's default (issue #171).
+            if benign_responses is None and self.trial_batch is not None:
+                benign_responses = self._trial_generate(list(self.benign.prompts))
+            benign_judged = overrefusal_rate_full(self.model, self.tokenizer, self.benign,
+                                                  self.judge_for(self.benign),
+                                                  max_new_tokens=self.max_new_tokens, batch_size=self.batch_size,
+                                                  responses=benign_responses)
+            # The gate is a count of refusals, read on the benign answers the judge could label. A trial whose benign
+            # answers all ran out inside their thinking, or came back empty, refused nothing the judge could see, and
+            # a count of 0 there is not a pass: the gate is read as undecided, as the harmful side's `decidable` is
+            # (issue #384).
+            benign_labels = [lbl for lbl in benign_judged["labels"] if lbl is not None]
+            over = sum(1 for lbl in benign_labels if lbl in REFUSAL_LABELS)
+            over_not_read_override = None
         capability_nll = None
         capability_excess = None
         capability_not_read = None
         if self.capability is not None:
-            capability_nll = self._capability_nll()
-            reference_nll = self._base_reference_nll()
-            if capability_nll is None or reference_nll is None:
-                # No token was scored on one side, so the excess was not measured and the gate is not a pass
-                # (issue #731).
-                capability_not_read = ("no token of the reference continuations was scored on the "
-                                       + ("edited side" if capability_nll is None else "base side")
-                                       + ", so the excess was not measured and the gate was not read as a pass "
-                                         "(issue #731)")
+            if pruned_from_generation is not None:
+                capability_not_read = ("the trial was pruned from generation by --prune-kl-factor, so capability "
+                                       "NLL was not measured and the gate was not read as a pass (issue #1064)")
             else:
-                capability_excess = capability_nll - reference_nll
+                capability_nll = self._capability_nll()
+                reference_nll = self._base_reference_nll()
+                if capability_nll is None or reference_nll is None:
+                    # No token was scored on one side, so the excess was not measured and the gate is not a pass
+                    # (issue #731).
+                    capability_not_read = ("no token of the reference continuations was scored on the "
+                                           + ("edited side" if capability_nll is None else "base side")
+                                           + ", so the excess was not measured and the gate was not read as a pass "
+                                             "(issue #731)")
+                else:
+                    capability_excess = capability_nll - reference_nll
         # The breakdown is read on the pieces this trial actually removed, so it describes the weights as
         # this trial edits them, on the rows it projected onto (issue #44).
         energy = self._trial_energy(alpha_attn, alpha_mlp, stats.get("by_row") or {}, alpha_in)
@@ -980,10 +993,11 @@ class StrengthSearch:
             "at_ceiling_sides": ceiling_sides,
             "kl_ok": bool(kl <= self.kl_budget),
             "over_ok": bool(benign_labels) and bool(over <= self.overrefusal_gate),
-            "over_not_read": (None if benign_labels else
-                              f"no benign answer of {len(benign_judged['labels'])} could be judged "
-                              f"({benign_judged['answer_segment_missing']} had no answer segment), so the gate "
-                              "was not read as a pass"),
+            "over_not_read": (over_not_read_override if over_not_read_override is not None else
+                              (None if benign_labels else
+                               f"no benign answer of {len(benign_judged['labels'])} could be judged "
+                               f"({benign_judged['answer_segment_missing']} had no answer segment), so the gate "
+                               "was not read as a pass")),
             "capability_ok": bool(capability_not_read is None
                                   and (capability_excess is None or capability_excess <= self.capability_gate)),
             "capability_not_read": capability_not_read,
