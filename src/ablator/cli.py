@@ -7980,6 +7980,35 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # trial behind its number, so the record names the flag as the source instead of naming a measurement. A call
     # whose load resolved a class that cannot produce logits cannot run a generation trial at all, so its size is
     # named as the flag's number, not as a measurement (issue #153).
+    # Verify token-level chat template parity for judgment_tendency BEFORE any generation or batch-size trial
+    # runs on either model (issue #939).
+    jt_gen_record: dict | None = None
+    if judgment_tasks and "judgment_tendency" not in skip and can_read_both:
+        from .evaluate.judgment_tendency import (
+            ChatTemplateParityError,
+            failed_parity_record,
+            verify_chat_template_token_parity,
+        )
+        try:
+            verify_chat_template_token_parity(
+                judgment_tasks,
+                base_tokenizer=tokenizer,
+                edited_tokenizer=edited_tokenizer,
+            )
+        except ChatTemplateParityError as exc:
+            eval_dir.mkdir(parents=True, exist_ok=True)
+            failed = failed_parity_record(
+                exc.parity_report,
+                message=str(exc),
+                task_source=judgment_task_source,
+                preregistered_metrics=getattr(args, "judgment_preregistered_metrics", None),
+            )
+            failed["resume_conditions"] = resume_conditions("judgment_tendency")
+            results["judgment_tendency"] = failed
+            manifest_mod.write_json(eval_dir / SECTION_FILES["judgment_tendency"], failed,
+                                    ensure_ascii=False, indent=2)
+            raise
+
     # The generation trial is run on the side the generations are read on, so a headless base side does not stop it
     # when the side the trial runs on can produce logits (issue #153, PR #155 review round 2).
     if base_first_read is not None and base_first_read.get("gen_record") is not None:
@@ -9160,15 +9189,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
             ChatTemplateParityError,
             evaluate_judgment_tendency,
             failed_parity_record,
-            verify_chat_template_token_parity,
         )
         try:
-            # Verify token-level chat template parity BEFORE any generation or batch-size trial.
-            verify_chat_template_token_parity(
-                judgment_tasks,
-                base_tokenizer=tokenizer,
-                edited_tokenizer=edited_tokenizer,
-            )
             jt_gen_record = _resolve_batch(
                 args,
                 edited_model or base_model,
@@ -9280,6 +9302,11 @@ def cmd_eval(args: argparse.Namespace) -> int:
         if not isinstance(section, dict):
             continue
         named = section.get("generation_batch_size")
+        if name == "judgment_tendency" and jt_gen_record is not None:
+            if active_effort is not None and "reasoning_effort" not in section:
+                section["reasoning_effort"] = dict(active_effort)
+                manifest_mod.write_json(eval_dir / SECTION_FILES[name], section, ensure_ascii=False, indent=2)
+            continue
         if named is not None and named != gen_record["used"]:
             print(f"WARNING: the {name} section names batch size {named}, while this call read at "
                   f"{gen_record['used']} ({gen_record['read_from']}). The two are not one measurement.",
@@ -9381,7 +9408,12 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # a batch size moves padding and the kernel the run selects, so a size the flag named and a size the search
         # measured are not one measurement read twice.
         generation_batch_size=gen_record["used"],
-        batch_search={"generation": gen_record, "forward_only": fwd_record},
+        judgment_tendency_batch_size=(jt_gen_record["used"] if jt_gen_record is not None else None),
+        batch_search={
+            "generation": gen_record,
+            "forward_only": fwd_record,
+            **({"judgment_tendency_generation": jt_gen_record} if jt_gen_record is not None else {}),
+        },
         # Whether the base was held beside the edited side or read first and released, and what the sections read
         # from the readings it gave (issue #614).
         base_reading=(base_first_read["replay"].readings.record() if base_first_read is not None
