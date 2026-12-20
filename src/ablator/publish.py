@@ -1454,7 +1454,9 @@ def same_items_read(before: dict, after: dict) -> bool:
     union are not treated as identical; otherwise compares the items both name, or, where a report names none,
     the count the primary metric was read on."""
     per_rep = (before.get("per_repeat_items_read"), after.get("per_repeat_items_read"))
-    if any(isinstance(entry, list) for entry in per_rep):
+    both_per_rep = all(isinstance(entry, list) for entry in per_rep)
+    any_multi_per_rep = any(isinstance(entry, list) and len(entry) > 1 for entry in per_rep)
+    if both_per_rep or any_multi_per_rep:
         def _rep_sets(report: dict) -> list[list[str]] | None:
             raw = report.get("per_repeat_items_read")
             if isinstance(raw, list) and all(isinstance(s, list) for s in raw):

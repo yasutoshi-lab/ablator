@@ -1514,6 +1514,20 @@ def test_noise_and_null_repeat_normalize_single_repeat_with_omitted_repeats():
     m_nr = nr_mod.identity_mismatch({**base_cond, "repeats": 3}, dict(base_cond))
     assert m_nr and "repeats (3 against 1)" in m_nr[0]
 
+    # Single-repeat report (--repeats 1, has per_repeat_items_read) vs ordinary single run (only metrics.num)
+    single_rep = {
+        "repeats": 1,
+        "items_read": ["default::0", "default::1", "default::2"],
+        "per_repeat_items_read": [["default::0", "default::1", "default::2"]],
+        "metrics": [{"name": "acc", "score": 0.67, "num": 3}],
+    }
+    ordinary_same_num = {"metrics": [{"name": "acc", "score": 0.67, "num": 3}]}
+    ordinary_diff_num = {"metrics": [{"name": "acc", "score": 0.50, "num": 2}]}
+    assert publish.same_items_read(single_rep, ordinary_same_num) is True
+    assert publish.same_items_read(ordinary_same_num, single_rep) is True
+    assert publish.same_items_read(single_rep, ordinary_diff_num) is False
+
+
 
 
 
