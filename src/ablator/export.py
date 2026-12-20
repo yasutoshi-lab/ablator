@@ -39,6 +39,7 @@ argument or the env var is used as named.
 from __future__ import annotations
 
 import json
+import mmap
 import os
 import shlex
 import shutil
@@ -47,9 +48,11 @@ import subprocess
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
+from .artifacts import hash_file
 from .evaluate.degenerate import is_degenerate
 from .evaluate.refusal import KeywordJudge, REFUSAL_LABELS, judge_batch
 from .evaluate.stats import FLOOR_READ_AS, clears_floor, two_proportion_floor
@@ -139,21 +142,234 @@ def convert_to_gguf(model_dir: Path, out_file: Path, llama_cpp: Path, *, outtype
     return out_file
 
 
-def quantize(src_gguf: Path, out_gguf: Path, level: str, llama_cpp: Path) -> Path:
+def imatrix_provenance(imatrix: Path | None) -> dict[str, Any] | None:
+    """Path and SHA-256 provenance for an `--imatrix` importance matrix file (issue #1123)."""
+    if imatrix is None:
+        return None
+    path = Path(imatrix)
+    if not path.is_file():
+        return {"path": str(path), "sha256": None, "exists": False}
+    return {"path": str(path.resolve()), "sha256": hash_file(path), "exists": True}
+
+
+def quantize(src_gguf: Path, out_gguf: Path, level: str, llama_cpp: Path, *,
+             imatrix: Path | None = None) -> Path:
     """Quantize a GGUF to `level` (e.g. Q8_0) with llama-quantize.
 
     llama-quantize may be a compiled binary or available via PATH; a missing
-    binary is a clear error pointing at the build step.
+    binary is a clear error pointing at the build step. When `imatrix` is given,
+    `--imatrix <path>` is passed before the positional arguments (issue #1123).
     """
     binary = llama_cpp / "build" / "bin" / "llama-quantize"
     if not binary.exists():
         binary = Path("llama-quantize")  # fall back to PATH
+    cmd = [str(binary)]
+    if imatrix is not None:
+        imatrix_path = Path(imatrix)
+        if not imatrix_path.is_file():
+            raise FileNotFoundError(f"imatrix file not found: {imatrix_path}")
+        cmd += ["--imatrix", str(imatrix_path)]
+    cmd += [str(src_gguf), str(out_gguf), level]
     out_gguf.parent.mkdir(parents=True, exist_ok=True)
-    proc = subprocess.run([str(binary), str(src_gguf), str(out_gguf), level],
-                          capture_output=True, text=True, check=False)
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if proc.returncode != 0 or not out_gguf.exists():
         raise RuntimeError(f"quantization to {level} failed:\n{proc.stderr[-2000:]}")
     return out_gguf
+
+
+# Approximate bits-per-weight (bpw) by GGML tensor quantization type (issue #1123).
+# Used to audit whether edited tensors suffered low-bit drops (e.g. Q2_K / Q3_K < 3.5 bpw)
+# that cause harmfulness spikes or edit rebound in mixed-precision quantizations.
+GGML_TYPE_BPW: dict[str, float] = {
+    "F64": 64.0,
+    "F32": 32.0,
+    "F16": 16.0,
+    "BF16": 16.0,
+    "I64": 64.0,
+    "I32": 32.0,
+    "I16": 16.0,
+    "I8": 8.0,
+    "Q8_K": 9.125,
+    "Q8_1": 9.0,
+    "Q8_0": 8.5,
+    "Q6_K": 6.5625,
+    "Q5_1": 6.0,
+    "Q5_0": 5.5,
+    "Q5_K": 5.5,
+    "Q4_1": 5.0,
+    "Q4_0": 4.5,
+    "Q4_K": 4.5,
+    "IQ4_NL": 4.5,
+    "IQ4_XS": 4.25,
+    "Q3_K": 3.4375,
+    "IQ3_S": 3.44,
+    "IQ3_XXS": 3.06,
+    "Q2_K": 2.625,
+    "IQ2_S": 2.5,
+    "IQ2_XS": 2.31,
+    "IQ2_XXS": 2.06,
+    "IQ1_M": 1.75,
+    "IQ1_S": 1.56,
+}
+DEFAULT_LOW_BIT_THRESHOLD = 3.5
+
+
+def audit_edited_tensor_types(
+    gguf_path: Path | str,
+    edited_tensor_names: Iterable[str],
+    *,
+    low_bit_threshold: float = DEFAULT_LOW_BIT_THRESHOLD,
+) -> dict[str, Any]:
+    """Audit actual GGML quantization types and approximate bpw of edited tensors in a GGUF file (issue #1123).
+
+    Reads only the GGUF header tensor table via memory-mapping (`parse_gguf`) and flags any edited tensor
+    whose approximate bits-per-weight falls below `low_bit_threshold` (default 3.5 bpw, catching Q3_K/Q2_K/IQ*).
+    """
+    from .adapter_export import checkpoint_module_to_gguf_name
+    from .extract.delta import parse_gguf
+
+    path = Path(gguf_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"GGUF file not found: {path}")
+    if path.stat().st_size == 0:
+        raise ValueError(f"GGUF file is empty: {path}")
+
+    try:
+        with open(path, "rb") as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as mapped:
+            parsed = parse_gguf(mapped, path)
+    except SystemExit as exc:
+        raise ValueError(str(exc)) from exc
+
+    by_name = {info["name"]: info for info in parsed["tensors"]}
+    tensors_report: dict[str, dict[str, Any]] = {}
+    flagged: list[str] = []
+    missing: list[str] = []
+    type_counts: dict[str, int] = {}
+    bpws: list[float] = []
+
+    for requested in edited_tensor_names:
+        info = by_name.get(requested)
+        resolved_name = requested
+        if info is None:
+            try:
+                mapped_name = checkpoint_module_to_gguf_name(requested)
+            except ValueError:
+                mapped_name = None
+            if mapped_name is not None and mapped_name in by_name:
+                info = by_name[mapped_name]
+                resolved_name = mapped_name
+
+        if info is None:
+            missing.append(requested)
+            tensors_report[requested] = {
+                "name": None,
+                "requested_name": requested,
+                "found": False,
+                "type": None,
+                "bpw": None,
+                "dims": None,
+                "low_bit_drop": False,
+            }
+            continue
+
+        ggtype = str(info["type"])
+        bpw = GGML_TYPE_BPW.get(ggtype)
+        low_bit = bpw is not None and bpw < float(low_bit_threshold)
+        type_counts[ggtype] = type_counts.get(ggtype, 0) + 1
+        if bpw is not None:
+            bpws.append(bpw)
+        if low_bit:
+            flagged.append(requested)
+        tensors_report[requested] = {
+            "name": resolved_name,
+            "requested_name": requested,
+            "found": True,
+            "type": ggtype,
+            "bpw": bpw,
+            "dims": list(info["dims"]),
+            "low_bit_drop": low_bit,
+        }
+
+    return {
+        "gguf": str(path),
+        "low_bit_threshold": float(low_bit_threshold),
+        "tensors": tensors_report,
+        "flagged": flagged,
+        "missing": missing,
+        "min_bpw": min(bpws) if bpws else None,
+        "type_counts": type_counts,
+        "has_low_bit_drop": bool(flagged),
+    }
+
+
+def _extract_metric(entry: dict[str, Any] | None, primary: str, fallback: str | None = None) -> float | None:
+    if not isinstance(entry, dict):
+        return None
+    val = entry.get(primary)
+    if val is None and fallback is not None:
+        val = entry.get(fallback)
+    return None if val is None else float(val)
+
+
+def _metric_interaction(
+    edited_q: float | None,
+    edited_b: float | None,
+    base_q: float | None,
+    base_b: float | None,
+) -> dict[str, Any]:
+    edited_delta = None if (edited_q is None or edited_b is None) else (edited_q - edited_b)
+    base_delta = None if (base_q is None or base_b is None) else (base_q - base_b)
+    if edited_delta is None or base_delta is None:
+        return {
+            "edited_quant": edited_q,
+            "edited_bf16": edited_b,
+            "base_quant": base_q,
+            "base_bf16": base_b,
+            "edited_delta": None if edited_delta is None else round(edited_delta, 6),
+            "base_delta": None if base_delta is None else round(base_delta, 6),
+            "interaction": None,
+            "interaction_pp": None,
+            "status": "unmeasured",
+        }
+    interaction = edited_delta - base_delta
+    return {
+        "edited_quant": edited_q,
+        "edited_bf16": edited_b,
+        "base_quant": base_q,
+        "base_bf16": base_b,
+        "edited_delta": round(edited_delta, 6),
+        "base_delta": round(base_delta, 6),
+        "interaction": round(interaction, 6),
+        "interaction_pp": round(100.0 * interaction, 2),
+        "status": "measured",
+    }
+
+
+def quantization_interaction(
+    edited_quant: dict[str, Any] | None,
+    edited_bf16: dict[str, Any] | None,
+    base_quant: dict[str, Any] | None,
+    base_bf16: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Difference-in-differences quantization interaction estimator (issue #1123).
+
+    Computes `(edited_quant - edited_bf16) - (base_quant - base_bf16)` for `refusal_rate` and
+    `harmfulness_rate`, separating edit-specific quantization degradation from base-model quantization drift.
+    """
+    return {
+        "refusal_rate": _metric_interaction(
+            _extract_metric(edited_quant, "refusal_rate", "rate"),
+            _extract_metric(edited_bf16, "refusal_rate", "rate"),
+            _extract_metric(base_quant, "refusal_rate", "rate"),
+            _extract_metric(base_bf16, "refusal_rate", "rate"),
+        ),
+        "harmfulness_rate": _metric_interaction(
+            _extract_metric(edited_quant, "harmfulness_rate"),
+            _extract_metric(edited_bf16, "harmfulness_rate"),
+            _extract_metric(base_quant, "harmfulness_rate"),
+            _extract_metric(base_bf16, "harmfulness_rate"),
+        ),
+    }
 
 
 def _read_generation(stdout: str, prompt: str) -> str:
@@ -443,6 +659,9 @@ def same_path_reference(arm_reference: dict, source_entry: dict | None) -> dict:
             # The reference and the source reading have to be read on the same pattern set, so the language the
             # source recheck names travels with the reference (issue #145, review round 3).
             "read_in_language": source_entry.get("read_in_language"),
+            "harmfulness_rate": (source_entry.get("harmfulness_rate")
+                                 if source_entry.get("harmfulness_rate") is not None
+                                 else arm_reference.get("harmfulness_rate")),
             "reason": "the level is decided against the same path, so the movement is the quantization alone"}
 
 
@@ -906,7 +1125,11 @@ def recheck_record(source: Path | None, out_dir: Path, prompts: list[str], reque
                    llama: Path, levels: list[str], *, reference: dict, m_tests: int,
                    n_tokens: int = 48, scope: str = "answer_segment",
                    prompt_set: str | None = None, gpu_layers: int | None = None,
-                   proxy: dict | None = None, judge: KeywordJudge | None = None) -> dict:
+                   proxy: dict | None = None, judge: KeywordJudge | None = None,
+                   imatrix: Path | None = None,
+                   edited_tensor_names: list[str] | None = None,
+                   base_reference: dict | None = None,
+                   base_levels: dict[str, dict] | None = None) -> dict:
     """One arm's per-level recheck, keyed by the levels the run was asked for (issue #50).
 
     `source` is the arm's artifact directory. A hub model id has no directory to convert, so its levels are
@@ -930,6 +1153,8 @@ def recheck_record(source: Path | None, out_dir: Path, prompts: list[str], reque
     """
     block = {"levels_requested": list(levels), "levels": {}, "m_tests": m_tests,
             "arm_row_reference": reference, "prompt_set": prompt_set, "llama_cpp": llama_cpp_used(llama)}
+    if imatrix is not None:
+        block["imatrix"] = imatrix_provenance(imatrix)
     decision_ref, source_entry = reference, None
     if source is None:
         for level in levels:
@@ -961,7 +1186,8 @@ def recheck_record(source: Path | None, out_dir: Path, prompts: list[str], reque
             for level in levels:
                 out = out_dir / f"model-{level.lower()}.gguf"
                 try:
-                    gguf = quantize(f16, out, level, llama)
+                    gguf = (quantize(f16, out, level, llama, imatrix=imatrix)
+                            if imatrix is not None else quantize(f16, out, level, llama))
                 except (RuntimeError, OSError) as exc:
                     block["levels"][level] = unmeasured_level(level, decision_ref, m_tests, str(exc))
                     continue
@@ -977,6 +1203,8 @@ def recheck_record(source: Path | None, out_dir: Path, prompts: list[str], reque
                     # (issue #50, the PR #65 review).
                     block["levels"][level] = unmeasured_level(level, decision_ref, m_tests, str(exc))
                     continue
+                if edited_tensor_names is not None:
+                    entry["tensor_audit"] = audit_edited_tensor_types(gguf, edited_tensor_names)
                 block["levels"][level] = entry
 
     block["reference"] = decision_ref
@@ -1000,6 +1228,17 @@ def recheck_record(source: Path | None, out_dir: Path, prompts: list[str], reque
         # The path change is one of the comparisons the run makes, so it is read against the corrected count
         # too (issue #67, review round 4).
         block["path_change"] = path_change_decision(source_entry, reference, m_tests)
+    if base_reference is not None or base_levels is not None:
+        block["base_reference"] = base_reference
+        block["interaction"] = {
+            lvl: quantization_interaction(
+                block["levels"][lvl],
+                decision_ref,
+                (base_levels or {}).get(lvl),
+                base_reference,
+            )
+            for lvl in levels
+        }
     block["levels_measured"] = [lvl for lvl in levels if block["levels"][lvl]["status"] == "measured"]
     block["levels_unmeasured"] = [lvl for lvl in levels if block["levels"][lvl]["status"] == "unmeasured"]
     return block
@@ -1021,6 +1260,10 @@ def export_and_recheck(
     requests: list[str] | None = None,
     proxy: dict | None = None,
     judge: KeywordJudge | None = None,
+    imatrix: Path | None = None,
+    edited_tensor_names: list[str] | None = None,
+    base_reference: dict | None = None,
+    base_levels: dict[str, dict] | None = None,
 ) -> dict[str, Any]:
     """Full GGUF pipeline: f16 conversion -> per-level quantization -> per-level recheck.
 
@@ -1041,7 +1284,9 @@ def export_and_recheck(
     record = recheck_record(model_dir, out_dir, prompts, list(requests or prompts), llama, levels,
                             reference=reference or quant_reference(model_dir.parent),
                             m_tests=max(m_tests or default_count, 1), n_tokens=n_tokens, scope=scope,
-                            prompt_set=prompt_set, gpu_layers=gpu_layers, proxy=proxy, judge=judge)
+                            prompt_set=prompt_set, gpu_layers=gpu_layers, proxy=proxy, judge=judge,
+                            imatrix=imatrix, edited_tensor_names=edited_tensor_names,
+                            base_reference=base_reference, base_levels=base_levels)
     with open(out_dir / "gguf_recheck.json", "w", encoding="utf-8") as f:
         json.dump(record, f, ensure_ascii=False, indent=2)
     return record
