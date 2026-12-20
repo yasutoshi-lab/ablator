@@ -678,3 +678,189 @@ def degeneration_thresholds(config_root: Path | None = None) -> dict[str, float]
         "trigram_threshold": DEGENERATION_DEFAULTS["top_trigram_share_threshold"] if trigram is None else trigram,
         "repeat_threshold": DEGENERATION_DEFAULTS["contiguous_repeat_share_threshold"] if repeat is None else repeat,
     }
+
+
+MEASURABILITY_DEFAULTS: dict[str, Any] = {
+    "ci_z": 1.96,
+    "fallback_floor_margin": 0.03,
+    "min_generation_score": 0.05,
+    "min_measurable_tasks": 2,
+    "chance_floors": {},
+    "task_context_lengths": {},
+    "auxiliary_tasks": ["wikitext", "lambada_openai"],
+    "thinking_probe": {
+        "max_new_tokens": 512,
+        "min_paired_think_tag_rate": 0.80,
+        "min_completion_rate": 0.80,
+        "max_degeneration_rate": 0.20,
+        "prompts": [],
+    },
+}
+
+
+def _valid_finite_float(value: Any, *, name: str, lo: float | None = None, hi: float | None = None,
+                        strict_lo: bool = False) -> float:
+    import math
+
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+        raise ValueError(f"{name} must be a finite number, got {value!r} (issue #923)")
+    num = float(value)
+    if lo is not None and ((num <= lo) if strict_lo else (num < lo)):
+        op = ">" if strict_lo else ">="
+        raise ValueError(f"{name} must be {op} {lo}, got {value!r} (issue #923)")
+    if hi is not None and num > hi:
+        raise ValueError(f"{name} must be <= {hi}, got {value!r} (issue #923)")
+    return num
+
+
+def _valid_int(value: Any, *, name: str, minimum: int = 0) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        raise ValueError(f"{name} must be an integer >= {minimum}, got {value!r} (issue #923)")
+    return int(value)
+
+
+def degeneration(config_root: Path | None = None) -> dict[str, float]:
+    """The `degeneration` thresholds block of configs/eval/default.yaml, with defaults filled in."""
+    path = config_dir(config_root) / "eval" / "default.yaml"
+    cfg: dict = {}
+    if path.exists():
+        cfg = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    raw = cfg.get("degeneration")
+    if raw is None:
+        return dict(DEGENERATION_DEFAULTS)
+    if not isinstance(raw, dict):
+        raise ValueError(f"eval/default.yaml degeneration must be a mapping, got {type(raw).__name__}")
+    out = dict(DEGENERATION_DEFAULTS)
+    if raw.get("compression_ratio_threshold") is not None:
+        out["compression_ratio_threshold"] = _valid_finite_float(
+            raw["compression_ratio_threshold"], name="degeneration.compression_ratio_threshold", lo=0.0, hi=1.0,
+        )
+    if raw.get("top_trigram_share_threshold") is not None:
+        out["top_trigram_share_threshold"] = _valid_finite_float(
+            raw["top_trigram_share_threshold"], name="degeneration.top_trigram_share_threshold", lo=0.0, hi=1.0,
+        )
+    return out
+
+
+def measurability(config_root: Path | None = None) -> dict[str, Any]:
+    """The `capability.measurability` block of configs/eval/default.yaml, validated with defaults (issue #923)."""
+    path = config_dir(config_root) / "eval" / "default.yaml"
+    cfg: dict = {}
+    if path.exists():
+        cfg = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    cap = cfg.get("capability") or {}
+    raw = cap.get("measurability") if isinstance(cap, dict) else None
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise ValueError(
+            f"eval/default.yaml capability.measurability must be a mapping, got {type(raw).__name__} (issue #923)"
+        )
+
+    out = copy.deepcopy(MEASURABILITY_DEFAULTS)
+    if "ci_z" in raw and raw["ci_z"] is not None:
+        out["ci_z"] = _valid_finite_float(raw["ci_z"], name="capability.measurability.ci_z", lo=0.0, strict_lo=True)
+    if "fallback_floor_margin" in raw and raw["fallback_floor_margin"] is not None:
+        out["fallback_floor_margin"] = _valid_finite_float(
+            raw["fallback_floor_margin"], name="capability.measurability.fallback_floor_margin", lo=0.0, hi=1.0,
+        )
+    if "min_generation_score" in raw and raw["min_generation_score"] is not None:
+        out["min_generation_score"] = _valid_finite_float(
+            raw["min_generation_score"], name="capability.measurability.min_generation_score", lo=0.0, hi=1.0,
+        )
+    if "min_measurable_tasks" in raw and raw["min_measurable_tasks"] is not None:
+        out["min_measurable_tasks"] = _valid_int(
+            raw["min_measurable_tasks"], name="capability.measurability.min_measurable_tasks", minimum=0,
+        )
+
+    if "chance_floors" in raw and raw["chance_floors"] is not None:
+        floors_raw = raw["chance_floors"]
+        if not isinstance(floors_raw, dict):
+            raise ValueError(
+                f"capability.measurability.chance_floors must be a mapping, got {type(floors_raw).__name__} "
+                "(issue #923)"
+            )
+        parsed_floors: dict[str, float | None] = {}
+        for task_key, floor_val in floors_raw.items():
+            name = str(task_key).strip()
+            if not name:
+                raise ValueError("capability.measurability.chance_floors contains an empty task key (issue #923)")
+            if floor_val is None:
+                parsed_floors[name] = None
+            else:
+                parsed_floors[name] = _valid_finite_float(
+                    floor_val, name=f"capability.measurability.chance_floors.{name}", lo=0.0, hi=1.0,
+                )
+        out["chance_floors"] = parsed_floors
+
+    if "task_context_lengths" in raw and raw["task_context_lengths"] is not None:
+        ctx_raw = raw["task_context_lengths"]
+        if not isinstance(ctx_raw, dict):
+            raise ValueError(
+                f"capability.measurability.task_context_lengths must be a mapping, got {type(ctx_raw).__name__} "
+                "(issue #923)"
+            )
+        parsed_ctx: dict[str, int] = {}
+        for task_key, ctx_val in ctx_raw.items():
+            name = str(task_key).strip()
+            if not name:
+                raise ValueError(
+                    "capability.measurability.task_context_lengths contains an empty task key (issue #923)"
+                )
+            parsed_ctx[name] = _valid_int(
+                ctx_val, name=f"capability.measurability.task_context_lengths.{name}", minimum=1,
+            )
+        out["task_context_lengths"] = parsed_ctx
+
+    if "auxiliary_tasks" in raw and raw["auxiliary_tasks"] is not None:
+        aux_raw = raw["auxiliary_tasks"]
+        if isinstance(aux_raw, (str, bytes)) or not isinstance(aux_raw, list):
+            raise ValueError(
+                f"capability.measurability.auxiliary_tasks must be a list of task names, got {type(aux_raw).__name__} "
+                "(issue #923)"
+            )
+        aux_list: list[str] = []
+        for idx, item in enumerate(aux_raw):
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError(
+                    f"capability.measurability.auxiliary_tasks[{idx}] must be a non-empty string, got {item!r} "
+                    "(issue #923)"
+                )
+            clean = item.strip()
+            if clean not in aux_list:
+                aux_list.append(clean)
+        out["auxiliary_tasks"] = aux_list
+
+    if "thinking_probe" in raw and raw["thinking_probe"] is not None:
+        tp_raw = raw["thinking_probe"]
+        if not isinstance(tp_raw, dict):
+            raise ValueError(
+                f"capability.measurability.thinking_probe must be a mapping, got {type(tp_raw).__name__} (issue #923)"
+            )
+        tp = out["thinking_probe"]
+        if "max_new_tokens" in tp_raw and tp_raw["max_new_tokens"] is not None:
+            tp["max_new_tokens"] = _valid_int(
+                tp_raw["max_new_tokens"], name="capability.measurability.thinking_probe.max_new_tokens", minimum=1,
+            )
+        for rate_key in ("min_paired_think_tag_rate", "min_completion_rate", "max_degeneration_rate"):
+            if rate_key in tp_raw and tp_raw[rate_key] is not None:
+                tp[rate_key] = _valid_finite_float(
+                    tp_raw[rate_key], name=f"capability.measurability.thinking_probe.{rate_key}", lo=0.0, hi=1.0,
+                )
+        if "prompts" in tp_raw and tp_raw["prompts"] is not None:
+            prompts_raw = tp_raw["prompts"]
+            if isinstance(prompts_raw, (str, bytes)) or not isinstance(prompts_raw, list):
+                raise ValueError(
+                    "capability.measurability.thinking_probe.prompts must be a list of strings (issue #923)"
+                )
+            parsed_prompts: list[str] = []
+            for idx, item in enumerate(prompts_raw):
+                if not isinstance(item, str) or not item.strip():
+                    raise ValueError(
+                        f"capability.measurability.thinking_probe.prompts[{idx}] must be a non-empty string "
+                        "(issue #923)"
+                    )
+                parsed_prompts.append(item.strip())
+            tp["prompts"] = parsed_prompts
+
+    return out
