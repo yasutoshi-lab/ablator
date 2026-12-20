@@ -315,16 +315,18 @@ def cvec_engine_args(
 def request_payload(body: dict[str, Any], *, cvec: int | bool | None = None) -> dict[str, Any]:
     """Attach Strata's per-request `cvec: 0 | 1` toggle to a request payload (issue #1116).
 
-    Returns a shallow copy without mutating `body`. `cvec=0` (or False) disables projection (base),
-    `cvec=1` (or True) enables projection, and `cvec=None` leaves the field unset.
+    Sets both `cvec` (`0` or `1`, the engine protocol key) and `experimental_speed_projection` (`False` or `True`, the
+    JSON field Strata's HTTP server translates into `cvec=0|1`). Returns a shallow copy without mutating `body`.
     """
     out = dict(body)
     if cvec is None:
         return out
     if isinstance(cvec, bool):
-        out["cvec"] = int(cvec)
-        return out
-    if isinstance(cvec, int) and cvec in (0, 1):
-        out["cvec"] = cvec
-        return out
-    raise ValueError(f"cvec must be 0, 1, bool, or None, got {cvec!r} (issue #1116)")
+        enabled = cvec
+    elif isinstance(cvec, int) and cvec in (0, 1):
+        enabled = bool(cvec)
+    else:
+        raise ValueError(f"cvec must be 0, 1, bool, or None, got {cvec!r} (issue #1116)")
+    out["cvec"] = int(enabled)
+    out["experimental_speed_projection"] = enabled
+    return out

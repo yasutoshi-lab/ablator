@@ -214,11 +214,18 @@ def test_strata_plan_and_serve_wire_cvec_args_and_record(made, hf, tmp_path, mon
     req_proj = p.request_payload(base_body, cvec=1)
     assert "cvec" not in base_body  # input not mutated
     assert req_default["cvec"] == 1
+    assert req_default["experimental_speed_projection"] is True
     assert req_base["cvec"] == 0
+    assert req_base["experimental_speed_projection"] is False
     assert req_proj["cvec"] == 1
-    # Explicit cvec=0 in the body is preserved when cvec kwarg is omitted
-    assert p.request_payload({**base_body, "cvec": 0})["cvec"] == 0
+    assert req_proj["experimental_speed_projection"] is True
+    # Explicit cvec=0 or experimental_speed_projection=False in the body is preserved when cvec kwarg is omitted
+    assert p.request_payload({**base_body, "cvec": 0})["experimental_speed_projection"] is False
+    assert p.request_payload({**base_body, "experimental_speed_projection": False})["cvec"] == 0
     assert p.request_payload({**base_body, "cvec": 0}, cvec=1)["cvec"] == 1
+    assert p.request_payload({**base_body, "cvec": 0}, cvec=1)["experimental_speed_projection"] is True
+    with pytest.raises(ValueError, match="conflicting"):
+        p.request_payload({**base_body, "cvec": 0, "experimental_speed_projection": True})
 
 
 def test_strata_plan_without_cvec_omits_flags_and_guards_cvec_1(made, tmp_path):
@@ -270,10 +277,16 @@ def test_strata_serve_rejects_unsupported_family_and_warns_once_on_override(made
 
 def test_strata_request_payload_validation():
     body = {"model": "m", "messages": []}
-    assert serve_mod.request_payload(body, cvec=0) == {"model": "m", "messages": [], "cvec": 0}
-    assert serve_mod.request_payload(body, cvec=1) == {"model": "m", "messages": [], "cvec": 1}
+    assert serve_mod.request_payload(body, cvec=0) == {
+        "model": "m", "messages": [], "cvec": 0, "experimental_speed_projection": False,
+    }
+    assert serve_mod.request_payload(body, cvec=1) == {
+        "model": "m", "messages": [], "cvec": 1, "experimental_speed_projection": True,
+    }
     assert serve_mod.request_payload(body, cvec=False)["cvec"] == 0
+    assert serve_mod.request_payload(body, cvec=False)["experimental_speed_projection"] is False
     assert serve_mod.request_payload(body, cvec=True)["cvec"] == 1
+    assert serve_mod.request_payload(body, cvec=True)["experimental_speed_projection"] is True
     assert "cvec" not in serve_mod.request_payload(body, cvec=None)
     for bad in (-1, 2, "0", "1", 1.0):
         with pytest.raises(ValueError, match="cvec must be"):

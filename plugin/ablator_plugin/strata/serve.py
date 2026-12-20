@@ -139,9 +139,21 @@ class Plan:
         server launched without a control vector is refused.
         """
         if cvec is None:
-            effective = body["cvec"] if ("cvec" in body and body["cvec"] is not None) else (
-                1 if self.cvec is not None else None
-            )
+            has_cvec = "cvec" in body and body["cvec"] is not None
+            has_proj = "experimental_speed_projection" in body and body["experimental_speed_projection"] is not None
+            if has_cvec and has_proj:
+                cvec_norm = request_payload({}, cvec=body["cvec"])["cvec"]
+                proj_norm = request_payload({}, cvec=body["experimental_speed_projection"])["cvec"]
+                if cvec_norm != proj_norm:
+                    raise ValueError("conflicting cvec and experimental_speed_projection values in request body "
+                                     "(issue #1116)")
+                effective = cvec_norm
+            elif has_cvec:
+                effective = body["cvec"]
+            elif has_proj:
+                effective = body["experimental_speed_projection"]
+            else:
+                effective = 1 if self.cvec is not None else None
         else:
             effective = cvec
         payload = request_payload(body, cvec=effective)
