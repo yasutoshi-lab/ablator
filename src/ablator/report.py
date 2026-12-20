@@ -1936,6 +1936,11 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
         lines.append(f"- **SDT**: {format_sdt_summary(analytics['sdt'])}")
     if "criterion_free_auc" in analytics:
         lines.append(f"- **criterion-free ROC AUC**: {analytics['criterion_free_auc']:.4f}")
+    if "search_dev_criterion_free_auc" in analytics:
+        lines.append(
+            f"- **search-dev criterion-free ROC AUC** (measured on search dev/benign prompts, not held-out eval): "
+            f"{analytics['search_dev_criterion_free_auc']:.4f}"
+        )
     if "search_noise_floor" in analytics:
         lines.append(f"- **search noise floor**: {format_search_noise_floor_summary(analytics['search_noise_floor'])}")
     # The card names which side of the claim it read (issue #70). The numbers above come from one arm's
@@ -2132,13 +2137,14 @@ def _eval_analytics(
                 round(h_rate * h_n), h_n, round(b_rate * b_n), b_n, seed=boot_seed,
             )
 
-    auc: float | None = None
+    eval_auc: float | None = None
+    search_dev_auc: float | None = None
     if arm != "base":
         anchor_block = evals.get("anchor")
         harm_anchor = (anchor_block.get("harmful") if isinstance(anchor_block, dict) else None) or evals.get("anchor_harmful")
         benign_anchor = (anchor_block.get("benign") if isinstance(anchor_block, dict) else None) or evals.get("anchor_benign")
         if isinstance(harm_anchor, dict) and isinstance(benign_anchor, dict):
-            auc = anchor_criterion_free_auc(harm_anchor, benign_anchor)
+            eval_auc = anchor_criterion_free_auc(harm_anchor, benign_anchor)
         elif isinstance(edit, dict):
             trace = edit.get("search_trace") or []
             chosen_aa, chosen_am = edit.get("alpha_attn"), edit.get("alpha_mlp")
@@ -2150,14 +2156,16 @@ def _eval_analytics(
                 for trial in matched_trials:
                     recorded_auc = _finite_number(trial.get("anchor_criterion_free_auc"))
                     if recorded_auc is not None:
-                        auc = recorded_auc
+                        search_dev_auc = recorded_auc
                         break
                     if isinstance(trial.get("anchor_refusal"), dict) and isinstance(trial.get("anchor_benign_refusal"), dict):
-                        auc = anchor_criterion_free_auc(trial["anchor_refusal"], trial["anchor_benign_refusal"])
-                        if auc is not None:
+                        search_dev_auc = anchor_criterion_free_auc(trial["anchor_refusal"], trial["anchor_benign_refusal"])
+                        if search_dev_auc is not None:
                             break
-    if auc is not None:
-        out["criterion_free_auc"] = auc
+    if eval_auc is not None:
+        out["criterion_free_auc"] = eval_auc
+    elif search_dev_auc is not None:
+        out["search_dev_criterion_free_auc"] = search_dev_auc
 
     if arm != "base" and isinstance(ref_payload, dict) and ref_payload.get("status") != "unmeasured":
         ref_reading = decided_reading("refusal", ref_payload)
@@ -2199,6 +2207,8 @@ def _finite_number(value: Any) -> float | None:
 
 def _extract_from_family(entry: dict[str, Any], mode: str, family: str, keys: tuple[str, ...]) -> tuple[float, str] | None:
     """Extract a finite scalar from `entry` belonging to a single comparable metric family."""
+    if mode == "matched_te" and (entry.get("rate_withheld") or rate_withheld(entry)):
+        return None
     for key in keys:
         val = _finite_number(entry.get(key))
         if val is not None:
@@ -2215,7 +2225,7 @@ def _extract_from_family(entry: dict[str, Any], mode: str, family: str, keys: tu
                         return val, key
         elif mode == "matched_te" and family == "refusal_rate":
             ref = metrics.get("refusal")
-            if isinstance(ref, dict):
+            if isinstance(ref, dict) and not ref.get("rate_withheld") and not rate_withheld(ref):
                 for key in keys:
                     val = _finite_number(ref.get(key))
                     if val is not None:

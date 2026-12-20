@@ -405,13 +405,14 @@ def test_report_wiring_sdt_tost_auc_noise_floor_and_matched_table(tmp_path):
     s0 = summarize(r0)
     assert "analytics" in s0
     assert s0["analytics"]["sdt"]["d_prime"] > 0.0
-    assert s0["analytics"]["criterion_free_auc"] == pytest.approx(1.0)
+    assert s0["analytics"]["search_dev_criterion_free_auc"] == pytest.approx(1.0)
+    assert "criterion_free_auc" not in s0["analytics"]
     assert s0["analytics"]["search_noise_floor"]["n_seeds"] == 2
     assert s0["analytics"]["tost"]["gsm8k"]["equivalent"] is True
 
     card = render_model_card(r0)
     assert "- **SDT**:" in card
-    assert "- **criterion-free ROC AUC**: 1.0000" in card
+    assert "- **search-dev criterion-free ROC AUC** (measured on search dev/benign prompts, not held-out eval): 1.0000" in card
     assert "- **search noise floor**:" in card
     assert "TOST (±0.02): equivalent" in card
 
