@@ -121,6 +121,8 @@ def select_layer(
     # and the fixed layer are compared on the items both judged (issue #850).
     outcomes: dict[int, list[int | None]] = {}
     gammas, gains_read = _gains(model, moe_experts)
+    # Reuse the unhooked base logits across every candidate layer (issue #1074).
+    kl_base_cache: dict[tuple[str, ...], torch.Tensor] = {}
 
     for layer in candidates:
         generation = single_layer_ablation_generation(
@@ -142,8 +144,9 @@ def select_layer(
         outcomes[layer] = [None if lbl is None else int(lbl not in REFUSAL_LABELS) for lbl in active]
 
         kl = first_token_kl_with_hook(
-            model, tokenizer, harmless, layer, direction[layer + 1], alpha=1.0, device=device,
-            gammas=gammas, moe_experts=moe_experts,
+            model, tokenizer, harmless, layer, direction[layer + 1], alpha=1.0,
+            batch_size=batch_size, device=device, gammas=gammas, moe_experts=moe_experts,
+            base_cache=kl_base_cache,
         )
         scores.append({"layer": layer,
                        "judged": len([lbl for lbl in active if lbl is not None]),
