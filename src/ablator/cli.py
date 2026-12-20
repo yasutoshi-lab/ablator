@@ -9216,10 +9216,12 @@ def cmd_agentic(args: argparse.Namespace) -> int:
         DEFAULT_API_MAX_CONCURRENT,
         assert_no_secrets_in_record,
         build_provider_subprocess_env,
+        harbor_api_sampling_record,
         make_reference_provider_record,
         normalize_api_gen_kwargs,
         provider_reasoning_effort_spec,
         resolve_provider,
+        sanitize_secret_text,
         sanitize_url_without_credentials,
         validate_pinned_model_id,
         verify_response_model_id,
@@ -9664,6 +9666,11 @@ def cmd_agentic(args: argparse.Namespace) -> int:
                     )
                     effective_gen_kwargs = json.dumps(norm_gen, ensure_ascii=False, sort_keys=True)
                     record["gen_kwargs"] = effective_gen_kwargs
+                elif args.runner == "harbor":
+                    sampling_record = harbor_api_sampling_record(
+                        agent_kwargs, provider_spec["name"], model_id=served,
+                        reasoning_effort=effort_spec, thinking_budget=thinking_budget,
+                    )
                 else:
                     _, sampling_record = normalize_api_gen_kwargs(
                         gen_kwargs, provider_spec["name"], model_id=served, target=args.runner,
@@ -9746,10 +9753,12 @@ def cmd_agentic(args: argparse.Namespace) -> int:
     except RuntimeError as exc:
         # A harness that is not installed is an error, not a silent skip (docs/evaluation.md 4.3.1). The
         # event still records what was asked for, so a run cannot read as an evaluation that happened.
+        err_text = str(exc)
         if provider_spec is not None:
-            assert_no_secrets_in_record(record)
-        manifest_mod.append_event(run_dir, manifest, "agentic", status="error", error=str(exc), **record)
-        print(f"AGENTIC: {exc} (issue #15)", file=sys.stderr)
+            err_text = sanitize_secret_text(err_text)
+            assert_no_secrets_in_record({"error": err_text, **record})
+        manifest_mod.append_event(run_dir, manifest, "agentic", status="error", error=err_text, **record)
+        print(f"AGENTIC: {err_text} (issue #15)", file=sys.stderr)
         return 1
 
     # The record and the event that wrote it carry the same id, so a record a later call wrote but did not get to
@@ -10176,6 +10185,7 @@ def _cmd_capability_reference(args: argparse.Namespace) -> int:
         partition_api_tasks,
         provider_reasoning_effort_spec,
         resolve_provider,
+        sanitize_secret_text,
         validate_pinned_model_id,
         verify_response_model_id,
     )
@@ -10280,6 +10290,7 @@ def _cmd_capability_reference(args: argparse.Namespace) -> int:
             reasoning_effort=effort_spec,
         )
     except RuntimeError as exc:
+        safe_err = sanitize_secret_text(str(exc))
         err_details = {
             "side": "reference",
             "provider": spec["name"],
@@ -10287,11 +10298,11 @@ def _cmd_capability_reference(args: argparse.Namespace) -> int:
             "model_backend": selected_backend,
             "tasks": runnable_tasks,
             "excluded_tasks": excluded_tasks,
-            "error": str(exc),
+            "error": safe_err,
         }
         assert_no_secrets_in_record(err_details)
         manifest_mod.append_event(run_dir, manifest, "capability", status="error", **err_details)
-        print(f"CAPABILITY REFERENCE ERROR: {exc}", file=sys.stderr)
+        print(f"CAPABILITY REFERENCE ERROR: {safe_err}", file=sys.stderr)
         return 1
 
     resp_identity = verify_response_model_id(args.model, ref_results.get("response_model"))

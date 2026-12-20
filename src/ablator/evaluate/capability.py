@@ -378,12 +378,14 @@ def run_lm_eval(
             assert_no_secrets_in_record,
             classify_api_failures,
             extract_response_model_id,
+            sanitize_secret_text,
         )
 
         assert_no_secrets_in_record(cmd, environ=env)
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False, env=env)
     if proc.returncode != 0:
         if provider is not None:
+            safe_stderr = sanitize_secret_text((getattr(proc, "stderr", "") or "")[-4000:], environ=env)
             api_fail = classify_api_failures(
                 stderr=getattr(proc, "stderr", "") or "",
                 stdout=getattr(proc, "stdout", "") or "",
@@ -392,8 +394,9 @@ def run_lm_eval(
             if api_fail["detected"]:
                 raise RuntimeError(
                     f"lm_eval failed with API provider errors ({', '.join(api_fail['categories'])}, "
-                    f"exit {proc.returncode}):\n{(getattr(proc, 'stderr', '') or '')[-4000:]}"
+                    f"exit {proc.returncode}):\n{safe_stderr}"
                 )
+            raise RuntimeError(f"lm_eval failed (exit {proc.returncode}):\n{safe_stderr}")
         raise RuntimeError(f"lm_eval failed (exit {proc.returncode}):\n{(getattr(proc, 'stderr', '') or '')[-4000:]}")
 
     # lm_eval writes <output_path>/<model>/lm_eval_results_<timestamp>.json.
@@ -841,7 +844,8 @@ def harbor_kwarg_value(text: str) -> Any:
 def harbor_resume_mismatches(config: dict, *, model_endpoint: str, model_name: str | None,
                              agent: dict[str, Any] | None, environment: dict[str, Any] | None,
                              n_attempts: int | None, n_concurrent: int | None,
-                             agent_kwargs: dict[str, Any] | None, drawn: list[str] | None) -> list[str]:
+                             agent_kwargs: dict[str, Any] | None, drawn: list[str] | None,
+                             api_format: str | None = None) -> list[str]:
     """Where the job's own config and this call disagree, one line each; empty when the call asks for the job the
     config names (issue #905).
 
@@ -874,7 +878,7 @@ def harbor_resume_mismatches(config: dict, *, model_endpoint: str, model_name: s
          {key: harbor_kwarg_value(value) for key, value in (agent_kwargs or {}).items()}),
     ]
     if model_name:
-        asked.append(("API format", job_agent.get("model_api_format"), HARBOR_API_FORMAT))
+        asked.append(("API format", job_agent.get("model_api_format"), api_format or HARBOR_API_FORMAT))
     return [f"{what}: the job names {job!r}, this call {call!r}" for what, job, call in asked if job != call]
 
 
@@ -1392,7 +1396,8 @@ def run_agentic(
             mismatches = harbor_resume_mismatches(
                 _read_json(job / "config.json"), model_endpoint=model_endpoint, model_name=model_name, agent=agent,
                 environment=environment, n_attempts=n_attempts, n_concurrent=n_concurrent, agent_kwargs=agent_kwargs,
-                drawn=(sample or {}).get("drawn", {}).get(TERMINAL_BENCH["benchmark"]) if shares else None)
+                drawn=(sample or {}).get("drawn", {}).get(TERMINAL_BENCH["benchmark"]) if shares else None,
+                api_format=(api_format or HARBOR_API_FORMAT))
             if extra_args and shares:
                 # A share refuses harness flags that pick tasks, so the tasks the job holds are still the draw's and are
                 # read against this call's draw: a listing that changed since would resume the old subset and then
@@ -1516,6 +1521,7 @@ def run_agentic(
             assert_no_secrets_in_record,
             classify_api_failures,
             extract_response_model_id,
+            sanitize_secret_text,
         )
 
         launch_env = dict(provider_env) if provider_env is not None else None
@@ -1543,6 +1549,7 @@ def run_agentic(
                                proc.returncode if proc is not None else "interrupted")
     if proc.returncode != 0:
         if provider is not None:
+            safe_stderr = sanitize_secret_text((getattr(proc, "stderr", "") or "")[-4000:], environ=launch_env)
             api_fail = classify_api_failures(
                 stderr=getattr(proc, "stderr", "") or "",
                 stdout=getattr(proc, "stdout", "") or "",
@@ -1551,8 +1558,9 @@ def run_agentic(
             if api_fail["detected"]:
                 raise RuntimeError(
                     f"{runner} failed with API provider errors ({', '.join(api_fail['categories'])}, "
-                    f"exit {proc.returncode}):\n{(getattr(proc, 'stderr', '') or '')[-4000:]}"
+                    f"exit {proc.returncode}):\n{safe_stderr}"
                 )
+            raise RuntimeError(f"{runner} failed (exit {proc.returncode}):\n{safe_stderr}")
         raise RuntimeError(f"{runner} failed (exit {proc.returncode}):\n{(getattr(proc, 'stderr', '') or '')[-4000:]}")
 
     elapsed = time.monotonic() - started

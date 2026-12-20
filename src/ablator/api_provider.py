@@ -296,6 +296,29 @@ def _iter_strings(obj: Any, path: str = "$") -> list[tuple[str, str]]:
     return found
 
 
+def sanitize_secret_text(
+    text: str,
+    *,
+    environ: Mapping[str, str] | None = None,
+    extra_secrets: Sequence[str] = (),
+) -> str:
+    """Redact any provider API key or token-like secret from free-form error/log text (issue #914)."""
+    out = str(text or "")
+    env = os.environ if environ is None else environ
+    secrets: list[str] = []
+    for key_name in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY"):
+        val = (env.get(key_name) or "").strip()
+        if len(val) >= 8:
+            secrets.append(val)
+    for item in extra_secrets:
+        s = str(item or "").strip()
+        if len(s) >= 8:
+            secrets.append(s)
+    for secret in sorted(set(secrets), key=len, reverse=True):
+        out = out.replace(secret, "[REDACTED_API_KEY]")
+    return _SECRET_VALUE_RE.sub("[REDACTED_API_KEY]", out)
+
+
 def assert_no_secrets_in_record(
     payload: Any,
     *,
@@ -575,6 +598,48 @@ def normalize_api_gen_kwargs(
     return out, sampling_record
 
 
+def harbor_api_sampling_record(
+    agent_kwargs: Mapping[str, Any] | None,
+    provider: str,
+    *,
+    model_id: str,
+    reasoning_effort: dict[str, Any] | None = None,
+    thinking_budget: int | None = None,
+) -> dict[str, Any]:
+    """Record only the sampling parameters Harbor actually forwards via `--agent-kwarg` (issue #914).
+
+    Harbor ignores `--gen-kwargs`, so this helper never claims `gen_kwargs` values were sent; it inspects only
+    `agent_kwargs` and refuses unforwarded `--reasoning-effort` / `--thinking-budget` flags.
+    """
+    spec = resolve_provider(provider)
+    if spec is None:
+        raise ValueError(f"unknown provider {provider!r} (issue #914)")
+    if reasoning_effort is not None or thinking_budget is not None:
+        raise ValueError(
+            "Harbor runner does not forward --reasoning-effort or --thinking-budget via generation kwargs; "
+            "pass model-specific options via --agent-kwarg or omit these flags (issue #914)"
+        )
+    raw = dict(agent_kwargs or {})
+    sent: dict[str, Any] = {}
+    for key in ("temperature", "top_p", "max_tokens"):
+        if key in raw and raw[key] is not None:
+            sent[key] = raw[key]
+    fixed_temp, fixed_reason = is_provider_fixed_temperature_model(spec["name"], model_id)
+    notes: list[str] = []
+    if not sent:
+        notes.append("Harbor sampling controlled by agent defaults (no explicit temperature/top_p/max_tokens in --agent-kwarg)")
+    if fixed_temp:
+        notes.append(str(fixed_reason))
+    return {
+        "sampling_controlled_by": "harbor_agent_kwargs",
+        "sent_per_request": sent,
+        "temperature_fixed_by_provider": fixed_temp,
+        "temperature_effective_mismatch": None,
+        "unmatched_with_local": ["temperature"] if fixed_temp else [],
+        "notes": notes,
+    }
+
+
 def build_lm_eval_provider_model_args(
     provider: str,
     model_id: str,
@@ -837,15 +902,16 @@ def reference_condition_parity(
                     reasons.append(f"effective top_p differs (reference={ref_top_p!r}, local={loc_top_p!r})")
         elif kind == "agentic":
             for field in ("runner", "harness", "harness_version", "agent", "environment", "trials_per_task",
-                          "judge", "sandbox", "max_context", "seed"):
+                          "judge", "sandbox", "max_context", "seed", "agent_kwargs"):
                 rv = ref_record.get(field)
                 lv = local_record.get(field)
                 if rv != lv:
                     reasons.append(f"{field} differs (reference={rv!r}, local={lv!r})")
             if ref_record.get("sample") != local_record.get("sample"):
                 reasons.append("benchmark sample subset differs between reference and local runs")
+            runner_name = ref_record.get("runner")
             loc_gen = local_record.get("gen_kwargs")
-            if isinstance(loc_gen, str) and loc_gen.strip():
+            if runner_name != "harbor" and isinstance(loc_gen, str) and loc_gen.strip():
                 from .config import BUDGET_KEYS, parse_gen_kwargs
 
                 loc_parsed = parse_gen_kwargs(loc_gen)

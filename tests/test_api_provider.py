@@ -464,10 +464,56 @@ def test_cli_agentic_provider_evalscope_harbor_judge_isolation_and_failures(tmp_
     assert hb_call["env"]["ANTHROPIC_API_KEY"] == secret_an
     assert secret_an not in " ".join(hb_call["cmd"])
     assert secret_an not in (run_dir / "manifest.yaml").read_text(encoding="utf-8")
+    # Harbor reference must NOT claim unforwarded gen_kwargs were sent!
+    hb_ev = manifest_mod.load(run_dir)["events"][-1]
+    assert hb_ev["details"]["sampling"]["sampling_controlled_by"] == "harbor_agent_kwargs"
+    assert hb_ev["details"]["sampling"]["sent_per_request"] == {}
 
-    # Rate limit failure (429) must NOT end with status="ok"
+    # Harbor resume check accepts anthropic_messages when api_format matches (issue #914)
+    hb_cfg = {
+        "n_samples": 1,
+        "n_concurrent_trials": 3,
+        "datasets": [{"name": capability_mod.TERMINAL_BENCH["dataset"]}],
+        "environment": {"type": "docker"},
+        "agents": [{
+            "name": "terminus-2",
+            "model_name": "claude-sonnet-4-20250514",
+            "base_url": "https://api.anthropic.com/v1",
+            "model_api_format": "anthropic_messages",
+            "kwargs": {},
+        }],
+    }
+    assert capability_mod.harbor_resume_mismatches(
+        hb_cfg,
+        model_endpoint="https://api.anthropic.com/v1",
+        model_name="claude-sonnet-4-20250514",
+        agent={"name": "terminus-2"},
+        environment={"type": "docker"},
+        n_attempts=1,
+        n_concurrent=3,
+        agent_kwargs={},
+        drawn=None,
+        api_format="anthropic_messages",
+    ) == []
+    assert capability_mod.harbor_resume_mismatches(
+        hb_cfg,
+        model_endpoint="https://api.anthropic.com/v1",
+        model_name="claude-sonnet-4-20250514",
+        agent={"name": "terminus-2"},
+        environment={"type": "docker"},
+        n_attempts=1,
+        n_concurrent=3,
+        agent_kwargs={},
+        drawn=None,
+        api_format="openai_chat_completions",
+    )
+
+    # Rate limit failure (429) with leaked API key in stderr MUST fail AND redact the key from manifest!
     def fake_rate_limit(cmd, **kw):
-        return SimpleNamespace(returncode=1, stdout="", stderr="Error 429: RateLimitError exceeded")
+        return SimpleNamespace(
+            returncode=1, stdout="",
+            stderr=f"Error 429: RateLimitError exceeded using Authorization: Bearer {secret_oa}",
+        )
 
     monkeypatch.setattr(capability_mod.subprocess, "run", fake_rate_limit)
     rc_429 = cli.main([
@@ -481,6 +527,9 @@ def test_cli_agentic_provider_evalscope_harbor_judge_isolation_and_failures(tmp_
         "--judge-api-url", "http://127.0.0.1:9000/v1",
     ])
     assert rc_429 == 1
+    manifest_after_err = (run_dir / "manifest.yaml").read_text(encoding="utf-8")
+    assert secret_oa not in manifest_after_err
+    assert "[REDACTED_API_KEY]" in manifest_mod.load(run_dir)["events"][-1]["details"]["error"]
     assert "rate_limit" in manifest_mod.load(run_dir)["events"][-1]["details"]["error"]
 
 
