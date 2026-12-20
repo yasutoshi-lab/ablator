@@ -18,6 +18,7 @@ routed experts are left untouched unless the run names a scope that reaches them
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 import torch
@@ -1308,13 +1309,42 @@ def projection_compute_dtype(W: torch.Tensor, gamma: torch.Tensor | None = None)
     return torch.float32
 
 
+def _resolve_column_indices(column_mask: torch.Tensor, num_columns: int, device: torch.device) -> torch.Tensor:
+    """Convert a 1D boolean mask or 1D integer index tensor into unique sorted `torch.long` column indices."""
+    if not isinstance(column_mask, torch.Tensor) or column_mask.dim() != 1:
+        raise ValueError(
+            f"column_mask must be a 1D torch.Tensor, got {type(column_mask).__name__}"
+            + (f" with shape {tuple(column_mask.shape)}" if isinstance(column_mask, torch.Tensor) else "")
+        )
+    if column_mask.dtype == torch.bool:
+        if column_mask.shape[0] != num_columns:
+            raise ValueError(
+                f"boolean column_mask length {column_mask.shape[0]} does not match weight columns {num_columns}"
+            )
+        return torch.nonzero(column_mask.to(device=device), as_tuple=False).reshape(-1).to(torch.long)
+    if column_mask.dtype in (torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64):
+        idx = column_mask.to(device=device, dtype=torch.long)
+        if idx.numel() == 0:
+            return idx
+        min_idx = int(idx.min().item())
+        max_idx = int(idx.max().item())
+        if min_idx < 0 or max_idx >= num_columns:
+            raise ValueError(f"column index out of range [0, {num_columns}): min={min_idx}, max={max_idx}")
+        return torch.unique(idx, sorted=True)
+    raise ValueError(f"column_mask must have boolean or integer dtype, got {column_mask.dtype}")
+
+
 def project_out_rows(W: torch.Tensor, r: torch.Tensor, alpha: float,
-                     gamma: torch.Tensor | None = None, cast: bool = True) -> torch.Tensor:
+                     gamma: torch.Tensor | None = None, cast: bool = True,
+                     column_indices: torch.Tensor | None = None) -> torch.Tensor:
     """(I - alpha r r^T) W, optionally sandwiched by the post-norm gain:
     W' = D^-1 (I - alpha r r^T) D W with D = diag(gamma).
 
     r is a (hidden,) unit vector (rank-1) or an (rank, hidden) stack of
     orthonormal unit vectors (subspace projection, sum of outer products).
+
+    When `column_indices` is provided (a 1D boolean mask or 1D integer index tensor), only the selected
+    columns are projected and all unselected columns are left bit-for-bit untouched (issue #1119).
 
     The arithmetic runs in the precision `projection_compute_dtype` names. `cast` puts the result back into the
     weight's dtype, which is what a write does; a caller that keeps the projection for a further reading — the
@@ -1326,6 +1356,13 @@ def project_out_rows(W: torch.Tensor, r: torch.Tensor, alpha: float,
     review round 4) — the dtype change costs one block, not a copy of the tensor.
     """
     dtype = projection_compute_dtype(W, gamma)
+    if column_indices is not None:
+        idx = _resolve_column_indices(column_indices, W.shape[1], W.device)
+        out = W.clone() if cast else W.to(dtype).clone()
+        if idx.numel() == 0:
+            return out
+        out[:, idx] = project_out_rows(W[:, idx], r, alpha, gamma=gamma, cast=cast)
+        return out
     rc = r.to(dtype)
     # The buffer holds the arithmetic until the write casts it, so `cast=False` cannot be handed a tensor in the
     # storage dtype — assigning into it would round at every block, which is the reading issue #299 removes.
@@ -1384,9 +1421,31 @@ def project_out_columns(W: torch.Tensor, r: torch.Tensor, alpha: float) -> torch
     return W - alpha * ((W @ rows.T) @ rows)
 
 
+def project_out_columns_masked(
+    weight: torch.Tensor,
+    basis: torch.Tensor,
+    column_mask: torch.Tensor,
+    strength: float = 1.0,
+    *,
+    gamma: torch.Tensor | None = None,
+    cast: bool = True,
+) -> torch.Tensor:
+    """Closed-form rank-k projection on selected writer columns only (issue #1119).
+
+    Applies `W[:, S] <- W[:, S] - strength * R^T (R W[:, S])` (or `D^-1 (I - strength * R^T R) D W[:, S]`
+    when post-norm gain `gamma` is given) only to columns `S` selected by `column_mask` (a 1D boolean mask
+    or 1D integer index tensor), leaving all unselected columns bit-for-bit untouched.
+    """
+    r = normalize_direction(basis.to(device=weight.device))
+    rows = r if r.dim() == 2 else r.unsqueeze(0)
+    refuse_not_orthonormal(rows, "project_out_columns_masked")
+    return project_out_rows(weight, r, float(strength), gamma=gamma, cast=cast, column_indices=column_mask)
+
+
 def edit_one_tensor(W: torch.Tensor, r: torch.Tensor, alpha: float, gamma: torch.Tensor | None,
                     norm_mode: str, side: str = "out",
-                    input_gain: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+                    input_gain: torch.Tensor | None = None,
+                    column_indices: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """The weight one tensor gets, the column norms, the base the projection read, and the rescale factor.
 
     The whole-model path and the shard path have to write the same numbers, so the arithmetic lives here once
@@ -1426,6 +1485,20 @@ def edit_one_tensor(W: torch.Tensor, r: torch.Tensor, alpha: float, gamma: torch
         else:
             W_new = project_out_columns(W_base, r, alpha)
         return W_new.to(W.dtype), W_base, None, None
+    if column_indices is not None:
+        idx = _resolve_column_indices(column_indices, W_orig.shape[1], W_orig.device)
+        if idx.numel() == 0:
+            return W_orig.clone(), W_base, None, None
+        sub_orig = W_orig[:, idx]
+        sub_new = project_out_rows(sub_orig, r, alpha, gamma, cast=False)
+        col_norms = _col_norms(sub_orig) if norm_mode == "full" else None
+        factor = None
+        if norm_mode == "full":
+            factor = (col_norms / _col_norms(sub_new).clamp_min(1e-12)).reshape(-1)
+            sub_new = rescale_columns(sub_new, factor)
+        W_out = W_orig.clone()
+        W_out[:, idx] = sub_new.to(W.dtype)
+        return W_out, W_base, col_norms, factor
     W_new = project_out_rows(W_base, r, alpha, gamma, cast=False)
     col_norms = _col_norms(W_orig) if norm_mode == "full" else None
     factor = None
@@ -1517,6 +1590,8 @@ def apply_edit(
     # The record a caller puts its weights back from (issue #1046): every weight this call writes is handed to it
     # before the write, with the value it takes. None writes without keeping anything.
     undo=None,
+    # Optional per-module sparse column masks/indices for Sparbliteration closed-form column editing (issue #1119).
+    column_masks: Mapping[str, torch.Tensor] | None = None,
 ) -> dict:
     """Apply the weight edit in place. direction is the (hidden,) residual-space
     direction; the alpha dicts map decoder-layer index -> scale (0 = untouched).
@@ -1648,6 +1723,21 @@ def apply_edit(
                 continue
             refuse_unread_gain(input_gains, name)
 
+    if column_masks:
+        for name in input_modules or []:
+            if name in column_masks and (input_alphas or {}).get(_layer_index(name), 0.0) != 0.0:
+                raise ValueError(
+                    f"column_masks is only supported for output-side writer modules, got input-side module {name!r} "
+                    "(issue #1119)"
+                )
+        for kind_names, alphas in ((attn_modules, attn_alphas), (mlp_modules, mlp_alphas)):
+            for name in kind_names:
+                if name not in column_masks or alphas.get(_layer_index(name), 0.0) == 0.0:
+                    continue
+                W_decl = getattr(model.get_submodule(name), "weight", None)
+                if W_decl is not None:
+                    _resolve_column_indices(column_masks[name], int(W_decl.shape[1]), torch.device("cpu"))
+
     fused_read = stats["fused"]
     for entry in (fused_modules or []):
         name = entry["parameter"]
@@ -1708,13 +1798,27 @@ def apply_edit(
                     W_orig = moved[i].detach()
                     if side == "last":
                         W_orig = W_orig.T.contiguous()
+                    col_mask = ((column_masks or {}).get(f"{name}#{i}")
+                                if (column_masks and f"{name}#{i}" in column_masks)
+                                else (column_masks or {}).get(name))
+                    col_idx = (_resolve_column_indices(col_mask, W_orig.shape[1], W_orig.device)
+                               if col_mask is not None else None)
                     # The same arithmetic the module path and the shard path run on one tensor, so a fused slice is
                     # not edited by a different reading than the dense path (issue #151, #132).
-                    W_new, W_base, _, factor = edit_one_tensor(W_orig, r_read, alpha, gain, norm_mode)
+                    W_new, W_base, _, factor = edit_one_tensor(
+                        W_orig, r_read, alpha, gain, norm_mode, column_indices=col_idx)
                     # Compute `proj_all` before `moved[i].copy_` so float32 slices (where `W_base` aliases `W_orig`)
                     # still read the unedited weight without needing a full clone (issue #1068).
-                    proj_all = (gain_projection(r_read, gain_read, W_base) if gain_read is not None
-                                else r_read @ W_base.to(compute))
+                    if col_idx is not None:
+                        if col_idx.numel() == 0:
+                            proj_all = torch.zeros((r_read.shape[0], 0), dtype=compute, device=W_base.device)
+                        else:
+                            W_sub = W_base[:, col_idx]
+                            proj_all = (gain_projection(r_read, gain_read, W_sub) if gain_read is not None
+                                        else r_read @ W_sub.to(compute))
+                    else:
+                        proj_all = (gain_projection(r_read, gain_read, W_base) if gain_read is not None
+                                    else r_read @ W_base.to(compute))
                     written = (W_new.T if side == "last" else W_new).to(param.dtype)
                     if undo is not None:
                         # The change is `D⁻¹ Rᵀ (...)` on the slice's output side, so that is the basis it is read on:
@@ -1803,6 +1907,8 @@ def apply_edit(
             compute = projection_compute_dtype(W, gain)
             r_read = read_rows.to(device=W.device, dtype=compute)
             gain_read = gain.to(compute) if gain is not None else None
+            col_mask = (column_masks or {}).get(name) if side != "in" else None
+            col_idx = _resolve_column_indices(col_mask, W.shape[1], W.device) if col_mask is not None else None
             W_orig = W.detach()
             fro_before = float(W_orig.norm().item())
             # The same arithmetic the shard path runs, so the two paths cannot write different numbers for the
@@ -1812,7 +1918,7 @@ def apply_edit(
             # the record names the path the classification read (issue #508, review round 1).
             W_new, W_base, col_norms, factor = edit_one_tensor(
                 W_orig, r_read, alpha, (None if side == "in" else gain), norm_mode, side=side,
-                input_gain=(gain if side == "in" else None))
+                input_gain=(gain if side == "in" else None), column_indices=col_idx)
             # Compute `proj_all` before `W.copy_(written)` so float32 weights (where `W_base` aliases `W`)
             # still read the unedited base without needing `W.detach().clone()` (issue #1068).
             if side == "in":
@@ -1824,8 +1930,16 @@ def apply_edit(
                     proj_all = (W_base.to(compute) @ r_read.to(compute).T).T
             else:
                 left_all = r_read / safe_gain(gain_read) if gain_read is not None else r_read
-                proj_all = (gain_projection(r_read, gain_read, W_base) if gain_read is not None
-                            else r_read @ W_base.to(compute))
+                if col_idx is not None:
+                    if col_idx.numel() == 0:
+                        proj_all = torch.zeros((r_read.shape[0], 0), dtype=compute, device=W_base.device)
+                    else:
+                        W_sub = W_base[:, col_idx]
+                        proj_all = (gain_projection(r_read, gain_read, W_sub) if gain_read is not None
+                                    else r_read @ W_sub.to(compute))
+                else:
+                    proj_all = (gain_projection(r_read, gain_read, W_base) if gain_read is not None
+                                else r_read @ W_base.to(compute))
             written = W_new.to(W.dtype)
             if undo is not None:
                 # The edit's own basis, on the side it acts on: `D⁻¹ Rᵀ` over the output side, `R` (or `R diag(1/g)`
@@ -1888,6 +2002,12 @@ def apply_edit(
                 "removed_energy_between_rows": round(between, 6),
                 "removed_energy_unattributed_to_rows": round(unattributed + between, 6),
             }
+            if col_idx is not None:
+                stats[kind][name]["sparse_columns"] = {
+                    "selected": int(col_idx.numel()),
+                    "total": int(W.shape[1]),
+                    "fraction": float(col_idx.numel() / W.shape[1]) if W.shape[1] else 0.0,
+                }
             if side == "in":
                 gain_entry = (input_gain_by_name or {}).get(name)
                 if gain_entry is not None:
@@ -1914,7 +2034,7 @@ def apply_edit(
             # The hook projects the output with the bias in it, so the bias takes the same projection; the energy
             # it gives up is recorded apart from the weight's rows (issue #262).
             b = edit_bias(model, name)
-            if b is not None and b.device.type != "meta":
+            if b is not None and b.device.type != "meta" and (col_idx is None or col_idx.numel() > 0):
                 b_gain = gain.to(device=b.device) if gain is not None else None
                 # The bias is read against the rows its weight is read against: under a per-layer stack that is the
                 # layer's own row, not every row of a stack that is not orthonormal (issue #713).
