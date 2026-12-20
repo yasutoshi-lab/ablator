@@ -2100,6 +2100,13 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                                  f"n={delta.get('n_pairs', delta.get('n_items'))}, "
                                  + capability_decision_text(delta, payload.get("m_tests"))
                                  + tost_txt)
+                vllm_det = payload.get("vllm_determinism")
+                if isinstance(vllm_det, dict) and vllm_det.get("read_as"):
+                    det_line = f"- **{key} vLLM determinism**: {vllm_det['read_as']}"
+                    guard = vllm_det.get("loglikelihood_guard")
+                    if isinstance(guard, dict) and guard.get("overridden") and guard.get("reason"):
+                        det_line += f" (loglikelihood prefix-caching override: {guard['reason']})"
+                    lines.append(det_line)
     analytics = _eval_analytics(run_dir, evals, arm=arm, seed=edit_seed(edit, manifest), edit=edit)
     if "sdt" in analytics:
         lines.append(f"- **SDT**: {format_sdt_summary(analytics['sdt'])}")

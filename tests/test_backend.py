@@ -652,7 +652,9 @@ def test_the_harness_command_names_the_backend_the_run_read_through(tmp_path, mo
         return Proc()
 
     monkeypatch.setattr(capability.subprocess, "run", fake_run)
-    args, backend_name = backend.harness_args({"backend": "vllm", "chosen": {"max_num_seqs": 4}}, "model")
+    args, backend_name = backend.harness_args(
+        {"backend": "vllm", "chosen": {"max_num_seqs": 4, "enable_prefix_caching": False}}, "model",
+    )
     record = capability.run_lm_eval("model", tmp_path / "out", model_args=args, model_backend=backend_name)
     cmd = commands[0]
     assert cmd[cmd.index("--model") + 1] == "vllm"

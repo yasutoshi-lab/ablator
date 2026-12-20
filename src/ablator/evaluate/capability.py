@@ -255,6 +255,7 @@ def run_lm_eval(
     apply_chat_template: bool = False,
     provider: str | None = None,
     eval_profile: dict[str, Any] | None = None,
+    prefix_caching_reason: str | None = None,
 ) -> dict[str, Any]:
     """Launch lm-evaluation-harness as an external process and ingest its JSON.
 
@@ -331,6 +332,17 @@ def run_lm_eval(
     effective_model_args, ct_cli_flags, api_gen_patch = merge_lm_eval_model_args(
         base_model_args, effective_ct_kwargs, model_backend or "hf",
     )
+    vllm_determinism: dict[str, Any] | None = None
+    if (model_backend or "hf") == "vllm":
+        from ..vllm_determinism import check_loglikelihood_prefix_caching, inspect_vllm_model_args
+
+        vllm_determinism = inspect_vllm_model_args(effective_model_args or base_model_args)
+        ll_guard = check_loglikelihood_prefix_caching(
+            vllm_determinism, tasks or DEFAULT_TASKS, reason=prefix_caching_reason,
+        )
+        if not ll_guard["allowed"]:
+            raise RuntimeError(ll_guard["error"])
+        vllm_determinism["loglikelihood_guard"] = ll_guard
     if effective_sys:
         if "--apply_chat_template" not in ct_cli_flags:
             ct_cli_flags = [*ct_cli_flags, "--apply_chat_template"]
@@ -490,6 +502,8 @@ def run_lm_eval(
             raise RuntimeError(api_fail["reason"] or "all lm_eval items failed due to API errors (issue #914)")
     if eval_profile is not None:
         normalized["eval_profile"] = copy.deepcopy(eval_profile)
+    if vllm_determinism is not None:
+        normalized["vllm_determinism"] = vllm_determinism
     with open(out_dir / "normalized.json", "w", encoding="utf-8") as f:
         json.dump(normalized, f, ensure_ascii=False, indent=2)
     return normalized
@@ -1822,6 +1836,13 @@ def run_agentic(
         assert_no_secrets_in_record(result, environ=launch_env)
         if api_fail["all_failed"]:
             raise RuntimeError(api_fail["reason"] or "all agentic trials failed due to API errors (issue #914)")
+    elif isinstance(server, dict):
+        srv_engine = server.get("engine") if isinstance(server.get("engine"), dict) else {}
+        srv_args = server.get("args")
+        from ..vllm_determinism import inspect_vllm_cli_args, is_likely_vllm_server_args
+
+        if srv_engine.get("engine") == "vllm" or (not srv_engine and is_likely_vllm_server_args(srv_args)):
+            result["vllm_determinism"] = inspect_vllm_cli_args(srv_args)
     if eval_profile is not None:
         result["eval_profile"] = copy.deepcopy(eval_profile)
 

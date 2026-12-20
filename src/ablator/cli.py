@@ -9528,6 +9528,14 @@ def cmd_agentic(args: argparse.Namespace) -> int:
                                       if getattr(args, "resume", False) else None)}
     if provider_spec is not None:
         record["provider"] = provider_spec["name"]
+    else:
+        srv_engine_block = server.get("engine") if isinstance(server.get("engine"), dict) else {}
+        from .vllm_determinism import inspect_vllm_cli_args, is_likely_vllm_server_args
+
+        if srv_engine_block.get("engine") == "vllm" or (
+            not srv_engine_block and is_likely_vllm_server_args(server.get("args"))
+        ):
+            record["vllm_determinism"] = inspect_vllm_cli_args(server.get("args"))
     side = effective_side
     if side and args.runner not in ("evalscope", "harbor"):
         # The card compares the scores a side's record carries, and only these runners read their scores into the
@@ -10398,6 +10406,18 @@ def _cmd_capability_reference(args: argparse.Namespace) -> int:
         print("INPUT ERROR: --eval-profile and --thinking-mode configure local model evaluation profiles and "
               "cannot be combined with commercial API --provider reference runs (issues #914, #922)", file=sys.stderr)
         return 2
+    if (
+        getattr(args, "enable_prefix_caching", None) is not None
+        or getattr(args, "enable_flashinfer_autotune", None) is not None
+        or (getattr(args, "prefix_caching_reason", None) or "").strip()
+    ):
+        print(
+            "INPUT ERROR: --enable-prefix-caching, --no-enable-prefix-caching, --prefix-caching-reason, "
+            "--enable-flashinfer-autotune, and --no-enable-flashinfer-autotune apply only to local --backend "
+            "vllm|auto, not commercial API --provider runs (issue #921)",
+            file=sys.stderr,
+        )
+        return 2
     try:
         spec = resolve_provider(getattr(args, "provider", None), backend=args.backend)
         if spec is None:
@@ -10850,6 +10870,63 @@ def cmd_capability(args: argparse.Namespace) -> int:
               file=sys.stderr)
         return 2
 
+    from .vllm_determinism import (
+        check_loglikelihood_prefix_caching,
+        inspect_vllm_model_args,
+        loglikelihood_tasks,
+    )
+
+    req_prefix_caching = getattr(args, "enable_prefix_caching", None)
+    req_flashinfer_autotune = getattr(args, "enable_flashinfer_autotune", None)
+    prefix_caching_reason = (getattr(args, "prefix_caching_reason", None) or "").strip() or None
+    if args.backend == "hf" and (
+        req_prefix_caching is not None or req_flashinfer_autotune is not None or prefix_caching_reason is not None
+    ):
+        print(
+            "INPUT ERROR: --enable-prefix-caching, --no-enable-prefix-caching, --prefix-caching-reason, "
+            "--enable-flashinfer-autotune, and --no-enable-flashinfer-autotune apply only to --backend vllm|auto "
+            "(issue #921)",
+            file=sys.stderr,
+        )
+        return 2
+    if req_prefix_caching is False and prefix_caching_reason is not None:
+        print(
+            "INPUT ERROR: --prefix-caching-reason justifies enabling prefix caching on loglikelihood tasks and "
+            "cannot be combined with --no-enable-prefix-caching (issue #921)",
+            file=sys.stderr,
+        )
+        return 2
+    ll_tasks = loglikelihood_tasks(tasks, include_unknown=True)
+    if args.backend in ("vllm", "auto") and req_prefix_caching is True and ll_tasks and not prefix_caching_reason:
+        print(
+            f"INPUT ERROR: --enable-prefix-caching cannot be used with loglikelihood/unclassified task(s) "
+            f"{', '.join(ll_tasks)} on vLLM without an explicit --prefix-caching-reason <reason>; prefix-cache hits "
+            "can shift logits (issue #921)",
+            file=sys.stderr,
+        )
+        return 2
+    effective_pc_policy: bool | str = (
+        bool(req_prefix_caching)
+        if req_prefix_caching is not None
+        else (False if ll_tasks else "auto")
+    )
+    effective_fi_autotune: bool | None = req_flashinfer_autotune
+    if args.backend in ("vllm", "auto") and effective_fi_autotune is not None:
+        if backend.vllm_takes_flashinfer_autotune() is False:
+            print(
+                "INPUT ERROR: installed vLLM EngineArgs does not expose enable_flashinfer_autotune; upgrade vLLM "
+                "or omit --enable-flashinfer-autotune / --no-enable-flashinfer-autotune (issue #921)",
+                file=sys.stderr,
+            )
+            return 2
+
+    def _cap_vllm_determinism(res: dict[str, Any], used_model_args: str | None) -> dict[str, Any]:
+        if isinstance(res.get("vllm_determinism"), dict):
+            return dict(res["vllm_determinism"])
+        det = inspect_vllm_model_args(used_model_args)
+        det["loglikelihood_guard"] = check_loglikelihood_prefix_caching(det, tasks, reason=prefix_caching_reason)
+        return det
+
     if efforts_raw is not None:
         try:
             effort_specs = parse_reasoning_efforts(efforts_raw, args.model)
@@ -10904,6 +10981,8 @@ def cmd_capability(args: argparse.Namespace) -> int:
                 args.backend, args.model, eff_budget,
                 logical_card=logical_card, native_context=native_context, revision=load_revision,
                 **eff_prompt_room_kw,
+                enable_prefix_caching=effective_pc_policy,
+                enable_flashinfer_autotune=effective_fi_autotune,
             )
             eff_decision["native_context_from"] = native_from
             eff_model_args, eff_model_backend = backend.harness_args(eff_decision, args.model, load_revision)
@@ -10956,6 +11035,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
                 model_args=eff_model_args, model_backend=eff_model_backend, device=args.device,
                 visible_card=eff_visible_card, chat_template_kwargs=sweep_base_ct, reasoning_effort=spec,
                 apply_chat_template=bool(getattr(args, "apply_chat_template", False)),
+                prefix_caching_reason=prefix_caching_reason,
                 **({"eval_profile": eff_profile_record} if eff_profile_record is not None else {}),
             )
             print(f"lm-eval (base, effort={lvl}): tasks={tasks} limit={args.limit} revision={load_revision}")
@@ -10998,6 +11078,8 @@ def cmd_capability(args: argparse.Namespace) -> int:
                 lvl_record["chat_template_kwargs"] = dict(spec.get("template_kwargs") or {})
             if eff_profile_record is not None:
                 lvl_record["eval_profile"] = eff_profile_record
+            if eff_model_backend == "vllm":
+                lvl_record["vllm_determinism"] = _cap_vllm_determinism(base_res, eff_model_args)
             manifest_mod.write_json(lvl_dir / "capability.json", lvl_record, ensure_ascii=False, indent=2)
             by_effort[lvl] = lvl_record
             for task, delta in comp["deltas"].items():
@@ -11085,7 +11167,9 @@ def cmd_capability(args: argparse.Namespace) -> int:
     )
     decision = backend.derive_settings(args.backend, args.model, budget, logical_card=logical_card,
                                        native_context=native_context, revision=load_revision,
-                                       **prompt_room_kw)
+                                       **prompt_room_kw,
+                                       enable_prefix_caching=effective_pc_policy,
+                                       enable_flashinfer_autotune=effective_fi_autotune)
     decision["native_context_from"] = native_from
     # A candidate the run built from the environment is vLLM's shape: `max_num_seqs` and `cpu_offload_gb` are not
     # settings the HF loader reads. The harness is handed them only when the path that ran is vLLM, so the default
@@ -11124,6 +11208,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
                   model_args=model_args, model_backend=model_backend, device=args.device,
                   visible_card=visible_card, chat_template_kwargs=ct_kwargs, reasoning_effort=effort_spec,
                   apply_chat_template=bool(getattr(args, "apply_chat_template", False)),
+                  prefix_caching_reason=prefix_caching_reason,
                   **({"eval_profile": eval_profile_record} if eval_profile_record is not None else {}))
     print(f"lm-eval (base): tasks={tasks} limit={args.limit} revision={load_revision}")
     base_results = run_lm_eval(args.model, eval_dir / "base", **common, revision=load_revision)
@@ -11177,6 +11262,9 @@ def cmd_capability(args: argparse.Namespace) -> int:
         payload["reasoning_effort"] = dict(effort_spec)
     if eval_profile_record is not None:
         payload["eval_profile"] = eval_profile_record
+    cap_vllm_det = _cap_vllm_determinism(base_results, model_args) if model_backend == "vllm" else None
+    if cap_vllm_det is not None:
+        payload["vllm_determinism"] = cap_vllm_det
     manifest_mod.write_json(eval_dir / "capability.json", payload, ensure_ascii=False, indent=2)
 
     cap_event_extra: dict[str, Any] = {}
@@ -11188,6 +11276,8 @@ def cmd_capability(args: argparse.Namespace) -> int:
         cap_event_extra["reasoning_effort"] = dict(effort_spec)
     if eval_profile_record is not None:
         cap_event_extra["eval_profile"] = eval_profile_record
+    if cap_vllm_det is not None:
+        cap_event_extra["vllm_determinism"] = cap_vllm_det
     manifest_mod.append_event(run_dir, manifest, "capability", record_id=record_id,
                               lm_eval_version=payload["lm_eval_version"],
                               tasks=tasks, limit=args.limit, reporting=payload["reporting"],
@@ -12990,6 +13080,16 @@ def build_parser() -> argparse.ArgumentParser:
                         "environment's numbers and the record names them as derived, not measured (issue #280). "
                         "A host where vLLM cannot be imported is recorded as a fallback to `--model hf` with the "
                         "reason. bf16 on both paths: no quantization")
+    p.add_argument("--enable-prefix-caching", action=argparse.BooleanOptionalAction, default=None,
+                   help="explicitly enable or disable vLLM prefix caching on --backend vllm|auto (default: "
+                        "disabled automatically for loglikelihood/unclassified tasks to prevent KV-cache logit "
+                        "drift, auto for pure generation tasks; issue #921)")
+    p.add_argument("--prefix-caching-reason", default=None,
+                   help="explicit justification required when enabling vLLM prefix caching on loglikelihood tasks "
+                        "(recorded in capability.json and manifest.yaml; issue #921)")
+    p.add_argument("--enable-flashinfer-autotune", action=argparse.BooleanOptionalAction, default=None,
+                   help="explicitly enable or disable vLLM FlashInfer kernel autotuning on --backend vllm|auto "
+                        "(default: disabled to avoid runtime autotune logit drift; issue #921)")
     p.add_argument("--bootstrap-seed", type=int, default=None,
                    help="seed for the bootstrap resample of the paired per-item scores "
                         "(default: the run's manifest seed). The interval is reproducible only "

@@ -57,7 +57,9 @@ def test_the_harness_loads_the_base_at_the_revision(tmp_path, monkeypatch):
     cmd = commands[-1]
     assert cmd[cmd.index("--model_args") + 1] == "pretrained=org/model,dtype=bfloat16,revision=abc123"
     assert cmd[cmd.index("--device") + 1] == "cpu" and record["revision"] == "abc123"
-    args, name = backend.harness_args({"backend": "vllm", "chosen": {"max_num_seqs": 4}}, "org/model", "abc123")
+    args, name = backend.harness_args(
+        {"backend": "vllm", "chosen": {"max_num_seqs": 4, "enable_prefix_caching": False}}, "org/model", "abc123",
+    )
     assert name == "vllm" and "revision=abc123" in args.split(",")
     capability.run_lm_eval("org/model", tmp_path / "vllm", model_args=args, model_backend=name, device="cpu")
     # The vLLM path does not read the HF loader's device flag.
