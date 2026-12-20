@@ -1956,10 +1956,9 @@ class StrengthSearch:
         # another direction put other rows, so a later run cannot answer a point from an earlier direction's
         # measurement (issue #194, review round 1).
         # Reuse base logits across `run()` calls (e.g. rank / shape searches) when the base model object is
-        # non-offloaded, distinct from the edited model, and all parameters & buffers have unchanged pointers and
-        # version counters (issue #1082, PR #1107 review rounds 1-2).
-        if not hasattr(self, "_base_logits_by_model"):
-            self._base_logits_by_model: dict[tuple, dict] = {}
+        # non-offloaded, in eval mode, distinct from the edited model, and all parameters, buffers, and tokenizer
+        # identity/template are unchanged. Only the current signature's cache is retained so obsolete logits are
+        # freed immediately (issue #1082, PR #1107 review rounds 1-4).
         base_key = None
         if base_model is not None and base_model is not self.model and hasattr(base_model, "parameters"):
             try:
@@ -1971,13 +1970,17 @@ class StrengthSearch:
                         if hasattr(base_model, "modules") else (bool(getattr(base_model, "training", False)),)
                     if not any(modes):
                         sig = tuple((t.data_ptr(), int(t._version)) for t in tensors)
-                        base_key = (id(base_model), sig, modes)
+                        tok_sig = (id(self.tokenizer),
+                                   getattr(self.tokenizer, "chat_template", None),
+                                   getattr(self.tokenizer, "padding_side", None))
+                        base_key = (id(base_model), sig, modes, tok_sig)
             except RuntimeError:
                 base_key = None
-        if base_key is not None:
-            self._base_logits_cache = self._base_logits_by_model.setdefault(base_key, {})
+        if base_key is not None and getattr(self, "_base_logits_cache_key", None) == base_key:
+            pass  # keep existing self._base_logits_cache
         else:
             self._base_logits_cache = {}
+            self._base_logits_cache_key = base_key
         self._base_cache_reads = {"batches_forwarded": 0, "batches_read_from_cache": 0}
         # The points an earlier run measured are not this run's measurements, so the cache starts empty for each
         # run while the trace keeps what the runs before it put (issue #194, review round 2).
