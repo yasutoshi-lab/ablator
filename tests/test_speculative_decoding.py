@@ -168,7 +168,13 @@ def test_build_vllm_engine_and_derive_settings_forward_speculative_config(monkey
         "method": "ngram", "num_speculative_tokens": 3, "prompt_lookup_max": 6,
     }
     margs = backend.model_args_for(dec_ngram["chosen"], str(model_dir))
-    assert 'speculative_config={"method":"ngram","num_speculative_tokens":3,"prompt_lookup_max":6}' in margs
+    # Encoded as a single JSON object so lm-eval does not split nested commas in speculative_config
+    parsed_margs = json.loads(margs)
+    assert parsed_margs["pretrained"] == str(model_dir)
+    assert parsed_margs["dtype"] == "bfloat16"
+    assert parsed_margs["speculative_config"] == {
+        "method": "ngram", "num_speculative_tokens": 3, "prompt_lookup_max": 6,
+    }
 
 
 def test_ablator_cli_exposes_vllm_speculative_decoding_flags():

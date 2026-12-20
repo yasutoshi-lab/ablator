@@ -216,6 +216,9 @@ def test_strata_plan_and_serve_wire_cvec_args_and_record(made, hf, tmp_path, mon
     assert req_default["cvec"] == 1
     assert req_base["cvec"] == 0
     assert req_proj["cvec"] == 1
+    # Explicit cvec=0 in the body is preserved when cvec kwarg is omitted
+    assert p.request_payload({**base_body, "cvec": 0})["cvec"] == 0
+    assert p.request_payload({**base_body, "cvec": 0}, cvec=1)["cvec"] == 1
 
 
 def test_strata_plan_without_cvec_omits_flags_and_guards_cvec_1(made, tmp_path):
