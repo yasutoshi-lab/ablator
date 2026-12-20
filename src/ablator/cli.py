@@ -3349,7 +3349,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
     probe_source = ("the run's harmless KL set, sampled by seed" if local_forward_only
                     else "the run's dev and benign sets, sampled by seed")
     gen_record = _resolve_batch(args, model, tokenizer, probe_prompts,
-                                "forward" if local_forward_only else "generation",
+                                "forward_only" if local_forward_only else "generation",
                                 probe_source, args.seed,
                                 f"the flag named {args.seed}", run_dir=run_dir, manifest=manifest, event="edit",
                                 resident_models=(model,) if base_first else (base_model, model))
