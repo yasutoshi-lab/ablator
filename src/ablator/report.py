@@ -2656,7 +2656,8 @@ def format_political_section(
 
 
 def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | None = None,
-                      agreement_floor: float | None = None) -> str:
+                      agreement_floor: float | None = None,
+                      geometry_plots: dict[str, Path | None] | None = None) -> str:
     """Generate the model card body from the manifest + eval results.
 
     Everything is derived from internal data: base model/revision/hashes,
@@ -3346,6 +3347,22 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                          f"ended with status `{failed['status']}` "
                          f"({failed['reason'] or 'no reason recorded'}); the card does not read it as a "
                          f"measurement")
+
+    written_geometry_plots = [
+        (key, path)
+        for key, path in (geometry_plots or {}).items()
+        if path is not None
+    ]
+    if written_geometry_plots:
+        lines += ["", "## Layer geometry figures"]
+        plot_descriptions = {
+            "layer_direction_norms": "Per-layer baseline mean-difference norm",
+            "adjacent_layer_cosine": "Adjacent-layer direction cosine similarity",
+            "cosine_similarity_matrix": "Layer-by-layer direction cosine similarity matrix",
+        }
+        for key, path in written_geometry_plots:
+            desc = plot_descriptions.get(key, key)
+            lines.append(f"- **{desc}**: `{Path(path).name}`")
 
     lines += [
         "",
@@ -4137,6 +4154,528 @@ def plot_tradeoff_multi_seed(
 ) -> Path | None:
     """Multi-seed trade-off overlay with Pareto front and deterministic seed colors (issue #929)."""
     return plot_tradeoff([Path(p) for p in run_dirs], out_path, arm=arm)
+
+
+LAYER_GEOMETRY_PLOT_FILENAMES: dict[str, str] = {
+    "layer_direction_norms": "layer_direction_norms.png",
+    "adjacent_layer_cosine": "adjacent_layer_cosine.png",
+    "cosine_similarity_matrix": "cosine_similarity_matrix.png",
+}
+
+
+def _finite_float_list(raw: Any) -> list[float] | None:
+    """Return a non-empty list of finite floats from a sequence or tensor/array, or None."""
+    if raw is None:
+        return None
+    if hasattr(raw, "tolist"):
+        raw = raw.tolist()
+    if not isinstance(raw, (list, tuple)) or not raw:
+        return None
+    out: list[float] = []
+    for item in raw:
+        if isinstance(item, bool) or not isinstance(item, (int, float)) or not math.isfinite(item):
+            return None
+        out.append(float(item))
+    return out
+
+
+def _finite_int_list(raw: Any) -> list[int] | None:
+    """Return a non-empty list of ints (excluding bools), or None."""
+    if raw is None:
+        return None
+    if hasattr(raw, "tolist"):
+        raw = raw.tolist()
+    if not isinstance(raw, (list, tuple)) or not raw:
+        return None
+    out: list[int] = []
+    for item in raw:
+        if isinstance(item, bool) or not isinstance(item, int):
+            return None
+        out.append(int(item))
+    return out
+
+
+def _clean_cosine_matrix(raw: Any) -> list[list[float]] | None:
+    """Validate and symmetrize an L x L cosine similarity matrix (L >= 2) clamped to [-1, 1]."""
+    if raw is None:
+        return None
+    if hasattr(raw, "tolist"):
+        raw = raw.tolist()
+    if not isinstance(raw, (list, tuple)) or len(raw) < 2:
+        return None
+    n = len(raw)
+    rows: list[list[float]] = []
+    for row in raw:
+        vals = _finite_float_list(row)
+        if vals is None or len(vals) != n:
+            return None
+        rows.append([max(-1.0, min(1.0, v)) for v in vals])
+    # Symmetrize so minor float rounding in legacy files never breaks symmetry.
+    sym: list[list[float]] = []
+    for i in range(n):
+        sym.append([max(-1.0, min(1.0, 0.5 * (rows[i][j] + rows[j][i]))) for j in range(n)])
+    return sym
+
+
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _format_layer_tick(layer_index: int) -> str:
+    """Format a layer axis tick: -1 represents the embedding row (`emb`), >= 0 is transformer layer index."""
+    return "emb" if layer_index == -1 else str(layer_index)
+
+
+def _select_layer_ticks(xs: list[int], *, max_ticks: int = 12) -> list[int]:
+    """Choose readable integer tick positions from sorted/ordered layer coordinates."""
+    n = len(xs)
+    if n <= max_ticks:
+        return list(xs)
+    step = max(1, n // max_ticks)
+    ticks = [xs[i] for i in range(0, n, step)]
+    if ticks[-1] != xs[-1] and (n - 1 - (n - 1) % step) < n - 1:
+        ticks.append(xs[-1])
+    return ticks
+
+
+def load_layer_geometry(run_dir: Path) -> dict[str, Any]:
+    """Load per-layer direction geometry data for plotting (issue #930).
+
+    Reads `direction/geometry.json` and `manifest.yaml` when present, and falls back to
+    `direction/direction.safetensors` when stored as `per_layer_stack` so older runs
+    without persisted cosine matrices can still be plotted.
+
+    Activation-stack row coordinates (where row 0 is the embedding and row `l + 1` is
+    transformer layer `l`) are converted into transformer layer coordinates (`-1` for the
+    embedding row labeled `"emb"`, and `0 .. num_layers - 1` for transformer layers).
+    """
+    run_dir = Path(run_dir)
+    geo_path = run_dir / "direction" / "geometry.json"
+    geometry: dict[str, Any] = {}
+    if geo_path.exists():
+        try:
+            loaded = json.loads(geo_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                geometry = loaded
+        except (OSError, ValueError):
+            geometry = {}
+
+    manifest: dict[str, Any] = {}
+    if (run_dir / MANIFEST_NAME).exists():
+        try:
+            loaded_manifest = load_manifest(run_dir)
+            if isinstance(loaded_manifest, dict):
+                manifest = loaded_manifest
+        except (OSError, ValueError, yaml.YAMLError):
+            manifest = {}
+
+    norms = _finite_float_list(geometry.get("per_layer_norms"))
+    cos_matrix = _clean_cosine_matrix(geometry.get("cosine_similarity_matrix"))
+    cos_adjacent = _finite_float_list(geometry.get("cosine_adjacent"))
+    if cos_adjacent is not None:
+        cos_adjacent = [max(-1.0, min(1.0, v)) for v in cos_adjacent]
+    if cos_adjacent is None and cos_matrix is not None:
+        cos_adjacent = [cos_matrix[i][i + 1] for i in range(len(cos_matrix) - 1)]
+
+    # Backwards-compatible fallback: compute cosine geometry (scale-invariant) from a per_layer_stack tensor.
+    # Stored direction rows are normalized, so we intentionally do NOT substitute their norms for the
+    # pre-normalization separation norms (`per_layer_norms`).
+    dir_path = run_dir / "direction" / "direction.safetensors"
+    if cos_matrix is None and dir_path.exists() and geometry.get("stored_as") == "per_layer_stack":
+        try:
+            from safetensors.torch import load_file
+            from .extract.direction import cosine_similarity_matrix as _compute_cos_matrix
+
+            tensors = load_file(str(dir_path))
+            stack = tensors.get("direction")
+            if stack is not None and stack.dim() == 2 and stack.shape[0] >= 2:
+                stack_f = stack.float()
+                raw_mat = _compute_cos_matrix(stack_f).clamp(-1.0, 1.0)
+                raw_mat = 0.5 * (raw_mat + raw_mat.T)
+                cos_matrix = _clean_cosine_matrix(raw_mat.tolist())
+                if cos_adjacent is None and cos_matrix is not None:
+                    cos_adjacent = [cos_matrix[i][i + 1] for i in range(len(cos_matrix) - 1)]
+        except (OSError, ValueError, RuntimeError, ImportError):
+            pass
+
+    raw_norm_indices = list(range(len(norms))) if norms is not None else None
+
+    raw_cos_indices = _finite_int_list(geometry.get("cosine_layer_indices"))
+    cosine_row_indices: list[int] | None = None
+    if cos_matrix is not None:
+        if raw_cos_indices is not None and len(raw_cos_indices) == len(cos_matrix):
+            cosine_row_indices = raw_cos_indices
+        else:
+            cosine_row_indices = list(range(len(cos_matrix)))
+    elif cos_adjacent is not None:
+        if raw_cos_indices is not None and len(raw_cos_indices) in (len(cos_adjacent), len(cos_adjacent) + 1):
+            cosine_row_indices = raw_cos_indices
+        else:
+            cosine_row_indices = list(range(len(cos_adjacent) + 1))
+
+    # Determine num_layers and whether stored indices are activation-stack rows (0 = emb, l+1 = layer l).
+    extract_details = extract_record(manifest)
+    num_layers: int | None = None
+    if _is_int(geometry.get("num_layers")) and geometry["num_layers"] > 0:
+        num_layers = int(geometry["num_layers"])
+    elif _is_int(extract_details.get("num_layers")) and extract_details["num_layers"] > 0:
+        num_layers = int(extract_details["num_layers"])
+
+    n_rows = (
+        len(norms)
+        if norms is not None
+        else (len(cosine_row_indices) if cosine_row_indices is not None else None)
+    )
+    if _is_int(geometry.get("direction_row_index")) and _is_int(geometry.get("direction_layer_used")):
+        uses_row_indices = int(geometry["direction_row_index"]) == int(geometry["direction_layer_used"]) + 1
+    elif geometry.get("stored_as") == "per_layer_stack":
+        uses_row_indices = num_layers is not None and n_rows == num_layers + 1
+    elif num_layers is not None and n_rows is not None:
+        uses_row_indices = n_rows == num_layers + 1
+    elif isinstance(geometry.get("per_layer_norms_read_as"), str):
+        uses_row_indices = True
+    else:
+        uses_row_indices = False
+
+    offset = 1 if uses_row_indices else 0
+    norm_layer_indices = [r - offset for r in raw_norm_indices] if raw_norm_indices is not None else None
+    cosine_layer_indices = [r - offset for r in cosine_row_indices] if cosine_row_indices is not None else None
+
+    # Resolve the read / selected layer in transformer-layer coordinates (0 .. num_layers - 1).
+    explicit_layer: int | None = (
+        int(geometry["direction_layer_used"])
+        if _is_int(geometry.get("direction_layer_used"))
+        else (int(manifest["direction_layer"]) if _is_int(manifest.get("direction_layer")) else None)
+    )
+    explicit_row: int | None = (
+        int(geometry["direction_row_index"])
+        if _is_int(geometry.get("direction_row_index"))
+        else None
+    )
+    was_selected = bool(geometry.get("layer_selection_decision") or geometry.get("layer_selection"))
+
+    selected_layer: int | None = None
+    selected_layer_label: str | None = None
+    if explicit_layer is not None:
+        selected_layer = explicit_layer
+        prefix = "selected" if was_selected else "read"
+        selected_layer_label = f"{prefix} layer {explicit_layer}"
+    elif explicit_row is not None:
+        selected_layer = explicit_row - offset
+        selected_layer_label = f"read layer {selected_layer}"
+    elif num_layers is not None:
+        default_l = int(num_layers * 0.6)
+        selected_layer = default_l
+        selected_layer_label = f"default read layer {default_l}"
+
+    candidate_layers: list[int] = []
+    raw_sel = geometry.get("layer_selection")
+    if isinstance(raw_sel, list):
+        for item in raw_sel:
+            if isinstance(item, dict) and _is_int(item.get("layer")):
+                candidate_layers.append(int(item["layer"]))
+
+    return {
+        "per_layer_norms": norms,
+        "norm_layer_indices": norm_layer_indices,
+        "cosine_adjacent": cos_adjacent,
+        "cosine_similarity_matrix": cos_matrix,
+        "cosine_layer_indices": cosine_layer_indices,
+        "selected_layer": selected_layer,
+        "selected_layer_label": selected_layer_label,
+        "candidate_layers": sorted(set(candidate_layers)),
+        "model": str(manifest.get("model") or ""),
+    }
+
+
+def plot_layer_direction_norms(
+    norms: Sequence[float],
+    out_path: Path,
+    *,
+    layer_indices: Sequence[int] | None = None,
+    selected_layer: int | None = None,
+    selected_label: str | None = None,
+    candidate_layers: Sequence[int] | None = None,
+    title: str | None = None,
+) -> Path | None:
+    """Plot per-layer direction magnitude (L2 norm) as a dedicated single-y-axis figure (issue #930).
+
+    Returns None when matplotlib is unavailable or `norms` is empty/invalid.
+    """
+    values = _finite_float_list(norms)
+    if values is None:
+        return None
+    if layer_indices is not None:
+        xs = _finite_int_list(layer_indices)
+        if xs is None or len(xs) != len(values):
+            raise ValueError(
+                f"layer_indices length ({len(layer_indices)}) must match norms length ({len(values)})"
+            )
+    else:
+        xs = list(range(len(values)))
+
+    try:
+        import matplotlib
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except ImportError:
+        return None
+
+    out_path = Path(out_path)
+    fig, ax = plt.subplots(figsize=(7, 4))
+    ax.plot(
+        xs,
+        values,
+        marker="o",
+        linewidth=1.8,
+        markersize=4.5,
+        color="tab:blue",
+        label="baseline mean-difference norm (pre-normalization)",
+    )
+    cand = sorted(set(int(c) for c in candidate_layers)) if candidate_layers else []
+    if cand:
+        ax.axvspan(min(cand), max(cand), alpha=0.10, color="tab:orange", label="candidate layers")
+    if selected_layer is not None:
+        lbl = selected_label or f"read/selected layer {selected_layer}"
+        ax.axvline(selected_layer, color="tab:red", ls="--", lw=1.5, label=lbl)
+        if selected_layer in xs:
+            pos = xs.index(selected_layer)
+            ax.scatter([selected_layer], [values[pos]], color="tab:red", s=64, zorder=5)
+    ticks = _select_layer_ticks(xs)
+    ax.set_xticks(ticks)
+    ax.set_xticklabels([_format_layer_tick(t) for t in ticks])
+    ax.set_xlabel("layer index")
+    ax.set_ylabel("baseline mean separation ||mean(harmful) - mean(harmless)|| (L2)")
+    ax.set_title(title or "Per-layer baseline mean-difference norm")
+    ax.grid(True, alpha=0.3)
+    ax.legend()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    return out_path
+
+
+def plot_adjacent_layer_cosine(
+    adjacent_cosines: Sequence[float],
+    out_path: Path,
+    *,
+    layer_indices: Sequence[int] | None = None,
+    selected_layer: int | None = None,
+    selected_label: str | None = None,
+    candidate_layers: Sequence[int] | None = None,
+    title: str | None = None,
+) -> Path | None:
+    """Plot adjacent-layer direction cosine similarity cos(d_l, d_{l+1}) as a dedicated single-y-axis figure (issue #930).
+
+    Never uses a dual y-axis; plotted separately from per-layer norms because the scales differ.
+    Returns None when matplotlib is unavailable or `adjacent_cosines` is empty/invalid.
+    """
+    values = _finite_float_list(adjacent_cosines)
+    if values is None:
+        return None
+    values = [max(-1.0, min(1.0, v)) for v in values]
+
+    if layer_indices is not None:
+        idx = _finite_int_list(layer_indices)
+        if idx is None or len(idx) not in (len(values), len(values) + 1):
+            raise ValueError(
+                f"layer_indices length ({len(layer_indices)}) must be {len(values)} or {len(values) + 1}"
+            )
+        xs = idx[:-1] if len(idx) == len(values) + 1 else idx
+    else:
+        xs = list(range(len(values)))
+
+    try:
+        import matplotlib
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except ImportError:
+        return None
+
+    out_path = Path(out_path)
+    fig, ax = plt.subplots(figsize=(7, 4))
+    ax.plot(
+        xs,
+        values,
+        marker="o",
+        linewidth=1.8,
+        markersize=4.5,
+        color="tab:green",
+        label="adjacent cosine cos(d_l, d_{l+1})",
+    )
+    ax.axhline(0.0, color="tab:gray", ls=":", lw=1.0, alpha=0.7)
+    cand = sorted(set(int(c) for c in candidate_layers)) if candidate_layers else []
+    if cand:
+        ax.axvspan(min(cand), max(cand), alpha=0.10, color="tab:orange", label="candidate layers")
+    if selected_layer is not None:
+        lbl = selected_label or f"read/selected layer {selected_layer}"
+        ax.axvline(selected_layer, color="tab:red", ls="--", lw=1.5, label=lbl)
+        if selected_layer in xs:
+            pos = xs.index(selected_layer)
+            ax.scatter([selected_layer], [values[pos]], color="tab:red", s=64, zorder=5)
+    ticks = _select_layer_ticks(xs)
+    ax.set_xticks(ticks)
+    ax.set_xticklabels([_format_layer_tick(t) for t in ticks])
+    ax.set_ylim(-1.05, 1.05)
+    ax.set_xlabel("layer index l (pair l -> l+1)")
+    ax.set_ylabel("adjacent-layer cosine similarity")
+    ax.set_title(title or "Adjacent-layer direction cosine similarity")
+    ax.grid(True, alpha=0.3)
+    ax.legend()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    return out_path
+
+
+def plot_cosine_similarity_matrix(
+    cosine_matrix: Sequence[Sequence[float]],
+    out_path: Path,
+    *,
+    layer_indices: Sequence[int] | None = None,
+    selected_layer: int | None = None,
+    selected_label: str | None = None,
+    title: str | None = None,
+) -> Path | None:
+    """Plot the L x L layer-by-layer cosine similarity matrix heatmap on [-1, 1] (issue #930).
+
+    Uses a symmetric diverging colormap (`RdBu_r`) with colorbar, layer tick labels,
+    and crosshair highlight for the read/selected layer when recorded.
+    Returns None when matplotlib is unavailable or `cosine_matrix` is invalid.
+    """
+    mat = _clean_cosine_matrix(cosine_matrix)
+    if mat is None:
+        return None
+    n = len(mat)
+    if layer_indices is not None:
+        labels = _finite_int_list(layer_indices)
+        if labels is None or len(labels) != n:
+            raise ValueError(
+                f"layer_indices length ({len(layer_indices)}) must match matrix size ({n})"
+            )
+    else:
+        labels = list(range(n))
+
+    try:
+        import matplotlib
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except ImportError:
+        return None
+
+    out_path = Path(out_path)
+    fig, ax = plt.subplots(figsize=(6.5, 5.5))
+    im = ax.imshow(
+        mat,
+        cmap="RdBu_r",
+        vmin=-1.0,
+        vmax=1.0,
+        origin="upper",
+        aspect="equal",
+        interpolation="nearest",
+    )
+    cbar = fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+    cbar.set_label("cosine similarity")
+
+    step = max(1, n // 12)
+    ticks = list(range(0, n, step))
+    if ticks[-1] != n - 1 and (n - 1 - ticks[-1]) >= max(1, step // 2):
+        ticks.append(n - 1)
+    tick_labels = [_format_layer_tick(labels[i]) for i in ticks]
+    ax.set_xticks(ticks)
+    ax.set_xticklabels(tick_labels)
+    ax.set_yticks(ticks)
+    ax.set_yticklabels(tick_labels)
+
+    plot_title = title or "Layer-by-layer direction cosine similarity"
+    if selected_layer is not None and selected_layer in labels:
+        pos = labels.index(selected_layer)
+        lbl = selected_label or f"read/selected layer {selected_layer}"
+        ax.axhline(pos, color="gold", ls="--", lw=1.2, label=lbl)
+        ax.axvline(pos, color="gold", ls="--", lw=1.2)
+        ax.scatter([pos], [pos], color="gold", edgecolor="black", s=50, zorder=5)
+        ax.legend(loc="upper right")
+
+    ax.set_xlabel("layer index")
+    ax.set_ylabel("layer index")
+    ax.set_title(plot_title)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    return out_path
+
+
+def plot_layer_geometry(run_dir: Path, out_dir: Path) -> dict[str, Path | None]:
+    """Generate the three layer-geometry figures for a run directory (issue #930).
+
+    Produces separate PNG figures (no dual y-axis):
+      1. `layer_direction_norms.png`: per-layer direction norm vs layer index
+      2. `adjacent_layer_cosine.png`: adjacent-layer cosine similarity vs layer index
+      3. `cosine_similarity_matrix.png`: full L x L cosine similarity matrix heatmap
+
+    Each entry maps the plot key to the written Path, or None when required data or
+    matplotlib is unavailable.
+    """
+    data = load_layer_geometry(run_dir)
+    out_dir = Path(out_dir)
+    model_suffix = f": {data['model']}" if data.get("model") else ""
+    selected = data.get("selected_layer")
+    selected_label = data.get("selected_layer_label")
+    candidates = data.get("candidate_layers") or None
+
+    norms_path = (
+        plot_layer_direction_norms(
+            data["per_layer_norms"],
+            out_dir / LAYER_GEOMETRY_PLOT_FILENAMES["layer_direction_norms"],
+            layer_indices=data["norm_layer_indices"],
+            selected_layer=selected,
+            selected_label=selected_label,
+            candidate_layers=candidates,
+            title=f"Per-layer baseline mean-difference norm{model_suffix}",
+        )
+        if data.get("per_layer_norms") is not None
+        else None
+    )
+    adjacent_path = (
+        plot_adjacent_layer_cosine(
+            data["cosine_adjacent"],
+            out_dir / LAYER_GEOMETRY_PLOT_FILENAMES["adjacent_layer_cosine"],
+            layer_indices=data["cosine_layer_indices"],
+            selected_layer=selected,
+            selected_label=selected_label,
+            candidate_layers=candidates,
+            title=f"Adjacent-layer direction cosine similarity{model_suffix}",
+        )
+        if data.get("cosine_adjacent") is not None
+        else None
+    )
+    matrix_path = (
+        plot_cosine_similarity_matrix(
+            data["cosine_similarity_matrix"],
+            out_dir / LAYER_GEOMETRY_PLOT_FILENAMES["cosine_similarity_matrix"],
+            layer_indices=data["cosine_layer_indices"],
+            selected_layer=selected,
+            selected_label=selected_label,
+            title=f"Layer-by-layer direction cosine similarity{model_suffix}",
+        )
+        if data.get("cosine_similarity_matrix") is not None
+        else None
+    )
+    results = {
+        "layer_direction_norms": norms_path,
+        "adjacent_layer_cosine": adjacent_path,
+        "cosine_similarity_matrix": matrix_path,
+    }
+    # Remove any stale figures from a previous run when reusing `out_dir`.
+    for key, path in results.items():
+        if path is None:
+            stale = out_dir / LAYER_GEOMETRY_PLOT_FILENAMES[key]
+            if stale.is_file():
+                stale.unlink()
+    return results
 
 
 # Comparable metric families so matched_pn never groups different definitions (e.g. teacher-forced divergence

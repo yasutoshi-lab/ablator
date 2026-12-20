@@ -159,6 +159,7 @@ from .report import (
     comparison_table,
     load_eval_results,
     current_eval_results,
+    plot_layer_geometry,
     plot_tradeoff,
     plot_tradeoff_multi_seed,
     render_model_card,
@@ -2287,8 +2288,21 @@ def cmd_extract(args: argparse.Namespace) -> int:
                    else ", without the harmless-mode projection the run did not apply"))
     if method_rows and multiple_rows:
         read_on += ". Row 0, the embedding row, is not one of them"
-    geometry_adjacent = (float(cosine_similarity_matrix(diagnostic_stack).diagonal(1).mean())
-                         if multiple_rows else None)
+    if multiple_rows:
+        cos_matrix_t = cosine_similarity_matrix(diagnostic_stack.float()).clamp(-1.0, 1.0)
+        cos_matrix_t = 0.5 * (cos_matrix_t + cos_matrix_t.T)
+        cos_adjacent_t = cos_matrix_t.diagonal(1)
+        geometry_adjacent = float(cos_adjacent_t.mean().item())
+        geometry_adjacent_list = [round(float(v), 6) for v in cos_adjacent_t.tolist()]
+        geometry_cosine_matrix = [[round(float(v), 6) for v in row] for row in cos_matrix_t.tolist()]
+        geometry_cosine_layer_indices = (
+            [int(r) for r in method_rows] if method_rows else list(range(int(diagnostic_stack.shape[0])))
+        )
+    else:
+        geometry_adjacent = None
+        geometry_adjacent_list = None
+        geometry_cosine_matrix = None
+        geometry_cosine_layer_indices = None
     geometry_adjacent_read_on = (read_on if multiple_rows else
                                   "nothing: the run read one row, so there is no adjacent mean to name")
 
@@ -2503,7 +2517,9 @@ def cmd_extract(args: argparse.Namespace) -> int:
     contrast_samples = answer["samples"][0] - answer["samples"][1].mean(dim=0, keepdim=True)
 
     geometry = {
+        "num_layers": num_layers,
         "direction_layer_used": selected_layer,
+        "direction_row_index": layer_index,
         # The position the collector read, the items it could read there, and the items it could not (issue #143).
         # A set that names no position contributes no row, so the count the direction was read on is not the count
         # the run was given.
@@ -2530,6 +2546,9 @@ def cmd_extract(args: argparse.Namespace) -> int:
         # The adjacent mean is read on the rows the method answered, not on the whole stack the selection indexes:
         # row 0 is the embedding row and comes from the baseline reading, and a run that read one row has no
         # adjacent mean to name (issue #143, PR #170 review rounds 2 and 6).
+        "cosine_adjacent": geometry_adjacent_list,
+        "cosine_similarity_matrix": geometry_cosine_matrix,
+        "cosine_layer_indices": geometry_cosine_layer_indices,
         "cosine_adjacent_mean": geometry_adjacent,
         "cosine_adjacent_mean_read_on": geometry_adjacent_read_on,
         "b1_filter": filter_stats,
@@ -10610,24 +10629,48 @@ def cmd_report(args: argparse.Namespace) -> int:
         print(msg)
         return 1
     manifest = manifest_mod.load(run_dir)
-    text = render_model_card(run_dir, Path(args.out) / "MODEL_CARD.md" if args.out else None, arm)
+    geometry_plots: dict[str, Path | None] | None = None
     if args.out:
+        out_dir = Path(args.out)
         table = comparison_table([run_dir], arm)
-        (Path(args.out) / "comparison.md").write_text(table, encoding="utf-8")
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "comparison.md").write_text(table, encoding="utf-8")
         seed_runs = getattr(args, "seed_runs", None) or []
         if seed_runs:
-            plot_tradeoff(run_dir, Path(args.out) / "tradeoff.png", arm, seed_runs=[Path(p) for p in seed_runs])
+            plot_tradeoff(run_dir, out_dir / "tradeoff.png", arm, seed_runs=[Path(p) for p in seed_runs])
         else:
-            plot_tradeoff(run_dir, Path(args.out) / "tradeoff.png", arm, include_sibling_seeds=True)
+            plot_tradeoff(run_dir, out_dir / "tradeoff.png", arm, include_sibling_seeds=True)
+        geometry_plots = plot_layer_geometry(run_dir, out_dir)
+    text = render_model_card(
+        run_dir,
+        Path(args.out) / "MODEL_CARD.md" if args.out else None,
+        arm,
+        geometry_plots=geometry_plots,
+    )
+    if args.out:
         # The card is written at a fixed name, so an arm's card is only distinguishable in the
         # event that recorded it (issue #20). The claim type is recorded with it: the manifest holds which
         # side of the claim this run read, and the side it read nothing on stays unmeasured there too
         # (issue #70).
-        manifest_mod.append_event(run_dir, manifest, "report", arm=arm, out=args.out,
-                                  claim_types=claim_types(manifest, arm,
-                                                          # The sections of the current weights only (issue #964).
-                                                          current_eval_results(run_dir, manifest, arm)[0],
-                                                          (run_dir / "artifacts").exists()))
+        report_event_kwargs: dict[str, Any] = {
+            "arm": arm,
+            "out": args.out,
+            "claim_types": claim_types(
+                manifest,
+                arm,
+                # The sections of the current weights only (issue #964).
+                current_eval_results(run_dir, manifest, arm)[0],
+                (run_dir / "artifacts").exists(),
+            ),
+        }
+        written_geo_plots = {
+            name: path.name
+            for name, path in (geometry_plots or {}).items()
+            if path is not None
+        }
+        if written_geo_plots:
+            report_event_kwargs["geometry_plots"] = written_geo_plots
+        manifest_mod.append_event(run_dir, manifest, "report", **report_event_kwargs)
     print(text)
     return 0
 
