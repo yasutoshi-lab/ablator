@@ -74,10 +74,29 @@ def resolve_compact(*, compact: bool | None = None, deterministic_audit: bool = 
 
 
 def generation_provenance(batch_size: int | None = None, compact: bool | None = None,
-                          deterministic_audit: bool = False) -> dict[str, Any]:
-    """Return batch-determinism metadata for evaluation and manifest provenance (issue #1115)."""
-    effective_compact = resolve_compact(compact=compact, deterministic_audit=deterministic_audit)
+                          deterministic_audit: bool = False, *, served: bool = False) -> dict[str, Any]:
+    """Return batch-determinism metadata for evaluation and manifest provenance (issue #1115).
+
+    Served backends manage their own continuous batching outside local active-row compaction control, so
+    `served=True` rejects deterministic audit mode and records `compact_active_rows=None` with
+    `batch_determinism_enforced=False`.
+    """
     audit_active = bool(deterministic_audit) or (is_deterministic_audit() and compact is not True)
+    if served:
+        if audit_active:
+            raise ValueError(
+                "deterministic_audit cannot be enforced with served generation; "
+                "run against a local model for fixed-width batching"
+            )
+        return {
+            "compact_active_rows": None,
+            "deterministic_audit": False,
+            "batch_size": int(batch_size) if batch_size is not None else None,
+            "env_compact_generate": _env_compact_generate(),
+            "backend": "served",
+            "batch_determinism_enforced": False,
+        }
+    effective_compact = resolve_compact(compact=compact, deterministic_audit=deterministic_audit)
     return {
         "compact_active_rows": effective_compact,
         "deterministic_audit": audit_active,
@@ -448,8 +467,13 @@ def generate_batches(model, tokenizer, prompts: list[str], *, max_new_tokens: in
     if int(batch_size) < 1:
         raise ValueError(f"batch_size must be at least 1, got {batch_size}")
     use_compact = resolve_compact(compact=compact, deterministic_audit=deterministic_audit)
-    texts = render_prompts(tokenizer, prompts)
     served = model if getattr(model, "served_generation", False) else None
+    if served is not None and (deterministic_audit or (is_deterministic_audit() and compact is not True)):
+        raise ValueError(
+            "deterministic_audit cannot be enforced with served generation; "
+            "run against a local model for fixed-width batching"
+        )
+    texts = render_prompts(tokenizer, prompts)
     if served is not None:
         if not texts:
             return
@@ -578,8 +602,9 @@ def generate_responses(model, tokenizer, prompts: list[str], *, max_new_tokens: 
     """
     from .evaluate.decode import decode_generations
 
+    is_served = bool(getattr(model, "served_generation", False))
     provenance = generation_provenance(batch_size=int(batch_size), compact=compact,
-                                       deterministic_audit=deterministic_audit)
+                                       deterministic_audit=deterministic_audit, served=is_served)
     responses: list[str] = []
     generated_ids: list[list[int]] = []
     served_rows: list[dict[str, Any]] = []

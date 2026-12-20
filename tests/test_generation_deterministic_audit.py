@@ -205,3 +205,42 @@ def test_cli_deterministic_audit_flag_and_batch_provenance(monkeypatch):
         "batch_size": 4,
         "env_compact_generate": "1",
     }
+
+    # CLI refuses --deterministic-audit combined with --generation-server.
+    with pytest.raises(SystemExit, match="cannot be combined with --generation-server"):
+        cli.main(["extract", "--model", "m", "--run-dir", "/tmp/r",
+                  "--generation-server", "http://127.0.0.1:8000", "--deterministic-audit"])
+
+
+def test_served_generation_distinguishes_provenance_and_rejects_deterministic_audit(monkeypatch):
+    _clear_compact_envs(monkeypatch)
+
+    class _FakeServed:
+        served_generation = True
+
+        def complete(self, prompt_ids, max_new_tokens, tokenizer):
+            return [SimpleNamespace(ids=[4, 5], ids_from="server", text="ok") for _ in prompt_ids]
+
+    tok = _StubTok()
+    # Non-audit served generation records served backend with uncontrolled batch determinism.
+    out = generation.generate_responses(_FakeServed(), tok, ["a", "b"], max_new_tokens=2, batch_size=2,
+                                        device="cpu", pad_token_id=0)
+    assert out.provenance == {
+        "compact_active_rows": None,
+        "deterministic_audit": False,
+        "batch_size": 2,
+        "env_compact_generate": None,
+        "backend": "served",
+        "batch_determinism_enforced": False,
+    }
+    assert "deterministic_audit" not in out.record()
+
+    # Served generation rejects deterministic_audit both via kwarg and context manager.
+    with pytest.raises(ValueError, match="cannot be enforced with served generation"):
+        generation.generate_responses(_FakeServed(), tok, ["a", "b"], max_new_tokens=2, batch_size=2,
+                                      device="cpu", pad_token_id=0, deterministic_audit=True)
+    with generation.deterministic_audit_mode(True):
+        with pytest.raises(ValueError, match="cannot be enforced with served generation"):
+            list(generation.generate_batches(_FakeServed(), tok, ["a", "b"], max_new_tokens=2, batch_size=2,
+                                             device="cpu", pad_token_id=0))
+

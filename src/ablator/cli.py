@@ -951,6 +951,7 @@ def _resolve_batch(args, model, tokenizer, prompts, kind: str, named_by: str, se
             record["generation_provenance"] = generation_provenance(
                 batch_size=record.get("used"),
                 deterministic_audit=bool(getattr(args, "deterministic_audit", False)),
+                served=bool(getattr(model, "served_generation", False)),
             )
         return record
     # The conditions a cached size has to share with this call: the limit, the cards, the memory cap and the models
@@ -985,6 +986,7 @@ def _resolve_batch(args, model, tokenizer, prompts, kind: str, named_by: str, se
         record["generation_provenance"] = generation_provenance(
             batch_size=record["used"],
             deterministic_audit=bool(getattr(args, "deterministic_audit", False)),
+            served=bool(getattr(model, "served_generation", False)),
         )
     # The flag's value stays the flag's value: the record names the number it named, and the run uses the number
     # the search measured. Mutating the flag here would make a second kind read the first kind's answer as a
@@ -11656,6 +11658,11 @@ def cmd_vendor(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if getattr(args, "deterministic_audit", False):
+        if getattr(args, "generation_server", None):
+            raise SystemExit(
+                "--deterministic-audit cannot be combined with --generation-server because server continuous "
+                "batching is outside local fixed-width control (issue #1115)"
+            )
         from .generation import deterministic_audit_mode
 
         with deterministic_audit_mode(True):
