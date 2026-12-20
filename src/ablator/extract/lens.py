@@ -289,14 +289,24 @@ def _apply_translator(
             out = translator(inp)
             zero_out = translator(torch.zeros_like(inp))
         else:
-            try:
-                inp = d
-                out = translator(inp)
-            except RuntimeError:
-                if direction.dtype == torch.float64:
-                    raise
-                inp = direction
-                out = translator(inp)
+            candidates = [d]
+            if direction.dtype != torch.float64:
+                candidates.append(direction)
+            if direction.dtype != torch.float32:
+                candidates.append(direction.to(dtype=torch.float32))
+            last_err: RuntimeError | None = None
+            inp = d
+            out = None
+            for cand in candidates:
+                try:
+                    inp = cand
+                    out = translator(inp)
+                    last_err = None
+                    break
+                except RuntimeError as err:
+                    last_err = err
+            if last_err is not None:
+                raise last_err
             zero_out = translator(torch.zeros_like(inp))
         if not torch.is_tensor(out) or not torch.is_tensor(zero_out):
             raise TypeError(f"translator callable must return a torch.Tensor, got {type(out).__name__}")
@@ -559,7 +569,18 @@ def reader_token_sensitivity(
 
     directions: list[dict[str, Any]] = []
     if top_k_singular > 0 and energy > 0.0 and vocab_size > 0:
-        _, s_vals, vh = torch.linalg.svd(w, full_matrices=False)
+        # Bounded randomized block SVD on w.T so right singular vectors v_i are computed in
+        # O(out_dim * hidden * (top_k_singular + OVERSAMPLE)) instead of a full CPU SVD.
+        wt = w.T  # (hidden, out_dim)
+        m_cols = int(wt.shape[1])
+        block = min(top_k_singular + OVERSAMPLE, int(wt.shape[0]), m_cols)
+        generator = torch.Generator().manual_seed(SEED_STABLE)
+        q = wt @ torch.randn(m_cols, block, generator=generator, dtype=torch.float64)
+        q, _ = torch.linalg.qr(q)
+        for _ in range(SVD_ITER):
+            q, _ = torch.linalg.qr(wt @ (wt.T @ q))
+        left, s_vals, _ = torch.linalg.svd(q.T @ wt, full_matrices=False)
+        vh = (q @ left).T  # (block, hidden), rows are unit right singular vectors of w
         emb_norms = emb.norm(dim=1, keepdim=True)
         valid_mask = emb_norms.squeeze(1) > 1e-12
         emb_unit = emb / emb_norms.clamp_min(1e-12)

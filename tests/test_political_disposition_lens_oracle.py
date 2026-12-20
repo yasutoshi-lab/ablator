@@ -231,13 +231,19 @@ def test_lens_scores_translator_matrix_and_callable():
     )
     assert torch.allclose(bf16_scores, expected_bf16)
 
-    # lens_side passes translator through
+    # lens_side passes translator through (including a float32 callable lambda)
     delta = torch.outer(d, torch.ones(4))
     vocab_map = {i: f"tok_{i}" for i in range(vocab)}
     side = lens_side("own", "down_proj", 2, delta, hidden, w_u, vocab_map, num_layers=8,
                      gains=gains, k=3, translator=j_mat)
     assert len(side["directions"]) == 1
     assert len(side["directions"][0]["tokens"]) == 3
+
+    f32_mat = j_mat.float()
+    side_f32 = lens_side("own", "down_proj", 2, delta, hidden, w_u, vocab_map, num_layers=8,
+                         gains=gains, k=3, translator=lambda x: f32_mat @ x)
+    assert len(side_f32["directions"]) == 1
+    assert [t["id"] for t in side_f32["directions"][0]["tokens"]] == [t["id"] for t in side["directions"][0]["tokens"]]
 
     # Validation
     with pytest.raises(ValueError, match="translator tensor"):
