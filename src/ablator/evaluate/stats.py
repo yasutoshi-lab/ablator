@@ -800,3 +800,175 @@ def mcnemar_exact(b: int, c: int) -> dict[str, Any]:
         "statistic": m,
         "p_value": p_value,
     }
+
+
+# -- Distribution-free small-calibration guarantees: FS-floor & P_fire (arXiv:2610.09541, issue #1167) --
+
+
+def fs_floor_min_n(alpha: float, delta_prime: float) -> int:
+    """Zero-error certification floor ``a_0*(alpha, delta') = ceil(log(1/delta') / (-log(1 - alpha)))`` (issue #1167).
+
+    Minimum number of accepted calibration examples with zero observed errors required for an exact
+    binomial test to certify risk ``R(lambda) <= alpha`` at confidence level ``1 - delta'`` (arXiv:2610.09541).
+    """
+    if not (0.0 < alpha < 1.0):
+        raise ValueError(f"alpha must be in (0, 1), got {alpha!r}")
+    if not (0.0 < delta_prime < 1.0):
+        raise ValueError(f"delta_prime must be in (0, 1), got {delta_prime!r}")
+    return int(math.ceil(math.log(1.0 / delta_prime) / (-math.log(1.0 - alpha))))
+
+
+def _fs_floor_run_once(
+    scores: list[float],
+    errors: list[int],
+    *,
+    alpha: float,
+    delta: float,
+    a0: int,
+    grid_quantiles: Sequence[float] | None,
+) -> dict[str, Any]:
+    n = len(scores)
+    if n < a0:
+        return {
+            "fired": False,
+            "threshold": None,
+            "accepted_count": 0,
+            "accepted_errors": 0,
+            "coverage": 0.0,
+            "empirical_error_given_fire": None,
+            "p_value": None,
+        }
+
+    # Build candidate thresholds from strictest (fewest accepted >= a0) to most permissive.
+    sorted_desc = sorted(scores, reverse=True)
+    if grid_quantiles is not None:
+        qs = sorted({float(q) for q in grid_quantiles}, reverse=True)
+        candidates: list[float] = []
+        for q in qs:
+            idx = min(n - 1, max(0, int(math.floor((1.0 - q) * n))))
+            val = sorted_desc[idx]
+            if not candidates or val != candidates[-1]:
+                candidates.append(val)
+    else:
+        # Distinct score thresholds ordered descending (strictest -> most permissive)
+        candidates = []
+        for val in sorted_desc:
+            if not candidates or val != candidates[-1]:
+                candidates.append(val)
+
+    # Fixed-sequence binomial test starting at the first threshold accepting >= a0 items.
+    best: dict[str, Any] | None = None
+    started = False
+    for lam in candidates:
+        acc_errs = [e for s, e in zip(scores, errors) if s >= lam]
+        k = len(acc_errs)
+        if k < a0:
+            continue
+        started = True
+        e_count = sum(acc_errs)
+        p_val = _binomial_cdf(e_count, k, alpha)
+        if p_val <= delta:
+            best = {
+                "fired": True,
+                "threshold": lam,
+                "accepted_count": k,
+                "accepted_errors": e_count,
+                "coverage": k / n,
+                "empirical_error_given_fire": e_count / k,
+                "p_value": p_val,
+            }
+        else:
+            # Fixed-sequence rule stops at the first failing hypothesis (no multiplicity penalty).
+            break
+
+    if best is not None:
+        return best
+    return {
+        "fired": False,
+        "threshold": None,
+        "accepted_count": 0,
+        "accepted_errors": 0,
+        "coverage": 0.0,
+        "empirical_error_given_fire": None,
+        "p_value": None if not started else p_val,
+    }
+
+
+def fs_floor_calibrate(
+    scores: Sequence[float],
+    errors: Sequence[int | bool],
+    *,
+    alpha: float = 0.10,
+    delta: float = 0.05,
+    grid_quantiles: Sequence[float] | None = None,
+    post_selection: bool = False,
+    selection_pool_size: int | None = None,
+    n_bootstrap_p_fire: int = 0,
+    seed: int = 0,
+) -> dict[str, Any]:
+    """Fixed-sequence binomial calibration starting at zero-error floor ``a_0*`` (FS-floor; arXiv:2610.09541, #1167).
+
+    Does not assume monotonicity of risk in ``lambda``. Always reports ``p_fire`` and the conditional failure bound
+    ``min(1, delta / p_fire)`` so abstention cannot hide high conditional error. When ``post_selection=True`` or
+    ``selection_pool_size > 1`` (e.g. TPE / best-of-n search), emits an explicit exchangeability-violation warning.
+    """
+    score_list = _finite_floats(scores, "scores")
+    err_list = [1 if bool(e) else 0 for e in errors]
+    if len(score_list) != len(err_list):
+        raise ValueError(f"scores ({len(score_list)}) and errors ({len(err_list)}) must have the same length")
+    if grid_quantiles is not None:
+        for q in grid_quantiles:
+            if not (0.0 <= float(q) <= 1.0):
+                raise ValueError(f"grid_quantiles entries must be in [0, 1], got {q!r}")
+    if n_bootstrap_p_fire < 0:
+        raise ValueError(f"n_bootstrap_p_fire must be >= 0, got {n_bootstrap_p_fire!r}")
+
+    a0 = fs_floor_min_n(alpha, delta)
+    res = _fs_floor_run_once(
+        score_list, err_list, alpha=alpha, delta=delta, a0=a0, grid_quantiles=grid_quantiles,
+    )
+
+    if n_bootstrap_p_fire > 0 and score_list:
+        import random as _random
+
+        rng = _random.Random(seed)
+        n = len(score_list)
+        fires = 0
+        for _ in range(n_bootstrap_p_fire):
+            idxs = [rng.randrange(n) for _ in range(n)]
+            b_scores = [score_list[i] for i in idxs]
+            b_errs = [err_list[i] for i in idxs]
+            if _fs_floor_run_once(b_scores, b_errs, alpha=alpha, delta=delta, a0=a0,
+                                  grid_quantiles=grid_quantiles)["fired"]:
+                fires += 1
+        p_fire = fires / n_bootstrap_p_fire
+        p_fire_source = f"bootstrap ({n_bootstrap_p_fire} resamples, seed={seed})"
+    else:
+        p_fire = 1.0 if res["fired"] else 0.0
+        p_fire_source = "point indicator (set n_bootstrap_p_fire > 0 to estimate P_fire)"
+
+    cond_bound = min(1.0, delta / p_fire) if p_fire > 0.0 else 1.0
+
+    exch_violated = bool(post_selection) or (selection_pool_size is not None and int(selection_pool_size) > 1)
+    exchangeability_warning = (
+        f"post-selection / best-of-n pressure (pool={selection_pool_size or 'unspecified'}) breaks calibration "
+        "exchangeability and can inflate accepted error by 1.12-1.52x above alpha; certify on a fresh held-out "
+        "calibration split (arXiv:2610.09541, issue #1167)"
+        if exch_violated
+        else None
+    )
+
+    return {
+        "method": "fs_floor",
+        "n_calibration": len(score_list),
+        "alpha": float(alpha),
+        "delta": float(delta),
+        "a0_star": a0,
+        **res,
+        "p_fire": p_fire,
+        "p_fire_source": p_fire_source,
+        "conditional_failure_bound": cond_bound,
+        "post_selection": exch_violated,
+        "selection_pool_size": selection_pool_size,
+        "exchangeability_warning": exchangeability_warning,
+    }
