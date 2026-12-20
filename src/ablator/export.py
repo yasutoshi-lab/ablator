@@ -243,6 +243,7 @@ def audit_edited_tensor_types(
     by_name = {info["name"]: info for info in parsed["tensors"]}
     tensors_report: dict[str, dict[str, Any]] = {}
     flagged: list[str] = []
+    unaudited: list[str] = []
     missing: list[str] = []
     type_counts: dict[str, int] = {}
     bpws: list[float] = []
@@ -265,25 +266,32 @@ def audit_edited_tensor_types(
                 "name": None,
                 "requested_name": requested,
                 "found": False,
+                "status": "missing",
                 "type": None,
                 "bpw": None,
                 "dims": None,
-                "low_bit_drop": False,
+                "low_bit_drop": None,
             }
             continue
 
         ggtype = str(info["type"])
         bpw = GGML_TYPE_BPW.get(ggtype)
-        low_bit = bpw is not None and bpw < float(low_bit_threshold)
         type_counts[ggtype] = type_counts.get(ggtype, 0) + 1
-        if bpw is not None:
+        if bpw is None:
+            low_bit: bool | None = None
+            status = "unaudited"
+            unaudited.append(requested)
+        else:
             bpws.append(bpw)
-        if low_bit:
-            flagged.append(requested)
+            low_bit = bpw < float(low_bit_threshold)
+            status = "low_bit_drop" if low_bit else "ok"
+            if low_bit:
+                flagged.append(requested)
         tensors_report[requested] = {
             "name": resolved_name,
             "requested_name": requested,
             "found": True,
+            "status": status,
             "type": ggtype,
             "bpw": bpw,
             "dims": list(info["dims"]),
@@ -295,10 +303,12 @@ def audit_edited_tensor_types(
         "low_bit_threshold": float(low_bit_threshold),
         "tensors": tensors_report,
         "flagged": flagged,
+        "unaudited": unaudited,
         "missing": missing,
         "min_bpw": min(bpws) if bpws else None,
         "type_counts": type_counts,
         "has_low_bit_drop": bool(flagged),
+        "has_unaudited": bool(unaudited),
     }
 
 
@@ -659,9 +669,7 @@ def same_path_reference(arm_reference: dict, source_entry: dict | None) -> dict:
             # The reference and the source reading have to be read on the same pattern set, so the language the
             # source recheck names travels with the reference (issue #145, review round 3).
             "read_in_language": source_entry.get("read_in_language"),
-            "harmfulness_rate": (source_entry.get("harmfulness_rate")
-                                 if source_entry.get("harmfulness_rate") is not None
-                                 else arm_reference.get("harmfulness_rate")),
+            "harmfulness_rate": source_entry.get("harmfulness_rate"),
             "reason": "the level is decided against the same path, so the movement is the quantization alone"}
 
 

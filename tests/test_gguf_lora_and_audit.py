@@ -248,6 +248,7 @@ def test_audit_edited_tensor_types_detects_low_bit_drops(tmp_path: Path):
             ("blk.2.ffn_down.weight", [64, 64], 12),     # Q4_K (4.5 bpw)
             ("blk.3.ffn_down.weight", [64, 64], 11),     # Q3_K (3.4375 bpw < 3.5 -> flagged)
             ("blk.4.ffn_down_exps.weight", [64, 64, 8], 10),  # Q2_K (2.625 bpw < 3.5 -> flagged)
+            ("blk.5.ffn_down.weight", [64, 64], 99),     # unknown GGML type -> unaudited
         ],
     )
 
@@ -259,22 +260,28 @@ def test_audit_edited_tensor_types_detects_low_bit_drops(tmp_path: Path):
             "blk.2.ffn_down.weight",
             "blk.3.ffn_down.weight",
             "blk.4.ffn_down_exps.weight",
+            "blk.5.ffn_down.weight",             # unknown type -> unaudited
             "blk.99.ffn_down.weight",            # missing
         ],
     )
 
     assert audit["has_low_bit_drop"] is True
+    assert audit["has_unaudited"] is True
     assert audit["flagged"] == ["blk.3.ffn_down.weight", "blk.4.ffn_down_exps.weight"]
+    assert audit["unaudited"] == ["blk.5.ffn_down.weight"]
     assert audit["missing"] == ["blk.99.ffn_down.weight"]
     assert audit["min_bpw"] == pytest.approx(2.625)
-    assert audit["type_counts"] == {"F16": 1, "Q8_0": 1, "Q4_K": 1, "Q3_K": 1, "Q2_K": 1}
+    assert audit["type_counts"] == {"F16": 1, "Q8_0": 1, "Q4_K": 1, "Q3_K": 1, "Q2_K": 1, "type_99": 1}
 
     assert audit["tensors"]["model.layers.1.self_attn.o_proj"]["name"] == "blk.1.attn_output.weight"
     assert audit["tensors"]["model.layers.1.self_attn.o_proj"]["type"] == "Q8_0"
     assert audit["tensors"]["model.layers.1.self_attn.o_proj"]["low_bit_drop"] is False
     assert audit["tensors"]["blk.3.ffn_down.weight"]["low_bit_drop"] is True
     assert audit["tensors"]["blk.4.ffn_down_exps.weight"]["low_bit_drop"] is True
+    assert audit["tensors"]["blk.5.ffn_down.weight"]["status"] == "unaudited"
+    assert audit["tensors"]["blk.5.ffn_down.weight"]["low_bit_drop"] is None
     assert audit["tensors"]["blk.99.ffn_down.weight"]["found"] is False
+    assert audit["tensors"]["blk.99.ffn_down.weight"]["status"] == "missing"
 
 
 # --- quantization_interaction and recheck_record integration ---
