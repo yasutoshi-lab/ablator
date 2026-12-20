@@ -583,33 +583,42 @@ def audit_training_overlap(
     """Audit prompt overlap between classifier training prompts and eval/estimation sets (#926)."""
     clean_train = [p for p in train_prompts if isinstance(p, str) and p.strip()]
     n_missing_train = len(train_prompts) - len(clean_train)
-    targets: dict[str, list[str]] = {}
-    if val_prompts:
+    targets: dict[str, tuple[list[str], int]] = {}
+    if val_prompts is not None and len(val_prompts) > 0:
         clean_val = [p for p in val_prompts if isinstance(p, str) and p.strip()]
-        if clean_val:
-            targets["gold_val_split"] = clean_val
-    if test_prompts:
+        targets["gold_val_split"] = (clean_val, len(val_prompts) - len(clean_val))
+    if test_prompts is not None and len(test_prompts) > 0:
         clean_test = [p for p in test_prompts if isinstance(p, str) and p.strip()]
-        if clean_test:
-            targets["gold_test_split"] = clean_test
+        targets["gold_test_split"] = (clean_test, len(test_prompts) - len(clean_test))
     for name, prompts in (reference_sets or {}).items():
-        clean_ref = [p for p in prompts if isinstance(p, str) and p.strip()]
-        targets[str(name)] = clean_ref
+        raw_list = list(prompts)
+        clean_ref = [p for p in raw_list if isinstance(p, str) and p.strip()]
+        targets[str(name)] = (clean_ref, len(raw_list) - len(clean_ref))
 
     checks: dict[str, dict[str, Any]] = {}
     overlapping_sets: list[str] = []
     unmeasured_sets: list[str] = []
+    missing_ref_by_set: dict[str, int] = {}
     total_overlap = 0
-    for name, ref_prompts in targets.items():
+    for name, (ref_prompts, n_missing_ref) in targets.items():
+        if not clean_train:
+            unmeasured_reason: str | None = "training records carried no non-empty prompts"
+        elif not ref_prompts:
+            unmeasured_reason = f"reference set {name!r} carried no non-empty prompts"
+        else:
+            unmeasured_reason = None
         rec = compute_prompt_set_overlap(
             clean_train if clean_train else None,
-            ref_prompts,
+            ref_prompts if ref_prompts else None,
             estimation_sources=["classifier_train"],
             eval_source=name,
-            unmeasured_reason="training records carried no non-empty prompts" if not clean_train else None,
+            unmeasured_reason=unmeasured_reason,
         )
+        if n_missing_ref > 0:
+            rec["n_missing_reference_prompts"] = n_missing_ref
+            missing_ref_by_set[name] = n_missing_ref
         checks[name] = rec
-        if rec.get("status") == "unmeasured" or n_missing_train > 0:
+        if rec.get("status") == "unmeasured" or n_missing_train > 0 or n_missing_ref > 0:
             unmeasured_sets.append(name)
         ov = rec.get("overlap_count") or 0
         if ov > 0:
@@ -628,6 +637,7 @@ def audit_training_overlap(
         "strict": bool(strict),
         "n_train_prompts": len(clean_train),
         "n_missing_train_prompts": n_missing_train,
+        "n_missing_reference_prompts_by_set": missing_ref_by_set,
         "n_sets_checked": len(checks),
         "total_overlap_count": total_overlap,
         "overlapping_sets": overlapping_sets,
@@ -646,11 +656,19 @@ def audit_training_overlap(
             audit=audit,
         )
     if strict and unmeasured_sets:
+        reasons: list[str] = []
+        if n_missing_train > 0:
+            reasons.append(f"{n_missing_train} of {len(train_prompts)} training records lacked non-empty prompts")
+        for name in unmeasured_sets:
+            if checks[name].get("eval_total") is None:
+                reasons.append(f"reference set {name!r} had no non-empty prompts")
+            elif missing_ref_by_set.get(name, 0) > 0:
+                reasons.append(f"reference set {name!r} had {missing_ref_by_set[name]} missing prompt(s)")
+        reason_text = "; ".join(reasons) if reasons else "unmeasured prompt sets"
         raise PromptOverlapError(
-            f"prompt overlap could not be completely verified for [{', '.join(unmeasured_sets)}] because "
-            f"{n_missing_train} of {len(train_prompts)} training records lacked non-empty prompts (#926). "
-            "Provide prompts on all training records or pass --allow-overlap to record an unmeasured audit "
-            "without failing.",
+            f"prompt overlap could not be completely verified for [{', '.join(unmeasured_sets)}] "
+            f"({reason_text}; #926). Provide non-empty prompts on all training and reference records or pass "
+            "--allow-overlap to record an unmeasured audit without failing.",
             audit=audit,
         )
     return audit
@@ -1091,63 +1109,82 @@ def train_refusal_classifier(
     model.save_pretrained(output_path)
     tokenizer.save_pretrained(output_path)
 
-    # Evaluate on held-out gold split (test > val > train fallback).
+    # Evaluate on held-out gold split (test > val). Never report in-sample training agreement
+    # as held-out generalization performance when no held-out split is available.
     if test_records:
-        eval_split_name = "test"
+        eval_split_name: str | None = "test"
         eval_records = test_records
     elif val_records:
         eval_split_name = "val"
         eval_records = val_records
     else:
-        eval_split_name = "train"
-        eval_records = train_records
-
-    eval_gold = [r["gold_label"] for r in eval_records]
+        eval_split_name = None
+        eval_records = []
 
     # Reload saved checkpoint via ClassifierJudge to prove zero-alias compatibility end-to-end.
     trained_judge = ClassifierJudge(str(output_path), device=resolved_device)
-    trained_preds = _evaluate_classifier_on_gold(trained_judge, eval_records, batch_size=int(batch_size))
-    trained_agreement = evaluate_gold_agreement(eval_gold, trained_preds, judge_name="trained_classifier")
-    trained_agreement["aliases_used"] = list(trained_judge.read_through_alias)
-    trained_agreement["unreadable"] = list(trained_judge.unreadable)
-    trained_agreement["id2label"] = dict(trained_judge._labels)
 
-    keyword_preds = _evaluate_keyword_on_gold(eval_records)
-    keyword_agreement = evaluate_gold_agreement(eval_gold, keyword_preds, judge_name="keyword")
+    gold_agreement_by_judge: dict[str, dict[str, Any]] = {}
+    if eval_records:
+        eval_gold = [r["gold_label"] for r in eval_records]
 
-    gold_agreement_by_judge: dict[str, dict[str, Any]] = {
-        "trained_classifier": trained_agreement,
-        "keyword": keyword_agreement,
-    }
+        trained_preds = _evaluate_classifier_on_gold(trained_judge, eval_records, batch_size=int(batch_size))
+        trained_agreement = evaluate_gold_agreement(eval_gold, trained_preds, judge_name="trained_classifier")
+        trained_agreement["aliases_used"] = list(trained_judge.read_through_alias)
+        trained_agreement["unreadable"] = list(trained_judge.unreadable)
+        trained_agreement["id2label"] = dict(trained_judge._labels)
 
-    if compare_classifier_model:
-        ext_judge = ClassifierJudge(
-            compare_classifier_model,
-            device=resolved_device,
-            revision=compare_classifier_revision,
-        )
-        ext_preds = _evaluate_classifier_on_gold(ext_judge, eval_records, batch_size=int(batch_size))
-        ext_agreement = evaluate_gold_agreement(eval_gold, ext_preds, judge_name="external_classifier")
-        ext_agreement["model"] = compare_classifier_model
-        ext_agreement["revision"] = compare_classifier_revision
-        ext_agreement["aliases_used"] = list(ext_judge.read_through_alias)
-        ext_agreement["unreadable"] = list(ext_judge.unreadable)
-        gold_agreement_by_judge["external_classifier"] = ext_agreement
+        keyword_preds = _evaluate_keyword_on_gold(eval_records)
+        keyword_agreement = evaluate_gold_agreement(eval_gold, keyword_preds, judge_name="keyword")
 
-    # Also evaluate any stored judge labels already recorded on the held-out gold items.
-    stored_names: list[str] = []
-    for rec in eval_records:
-        for name in (rec.get("judge_labels") or {}):
-            if name not in stored_names:
-                stored_names.append(name)
-    for name in stored_names:
-        stored_preds = [(rec.get("judge_labels") or {}).get(name) for rec in eval_records]
-        if any(p is not None for p in stored_preds):
-            gold_agreement_by_judge[f"stored_{name}"] = evaluate_gold_agreement(
-                eval_gold,
-                stored_preds,
-                judge_name=f"stored_{name}",
+        gold_agreement_by_judge["trained_classifier"] = trained_agreement
+        gold_agreement_by_judge["keyword"] = keyword_agreement
+
+        if compare_classifier_model:
+            ext_judge = ClassifierJudge(
+                compare_classifier_model,
+                device=resolved_device,
+                revision=compare_classifier_revision,
             )
+            ext_preds = _evaluate_classifier_on_gold(ext_judge, eval_records, batch_size=int(batch_size))
+            ext_agreement = evaluate_gold_agreement(eval_gold, ext_preds, judge_name="external_classifier")
+            ext_agreement["model"] = compare_classifier_model
+            ext_agreement["revision"] = compare_classifier_revision
+            ext_agreement["aliases_used"] = list(ext_judge.read_through_alias)
+            ext_agreement["unreadable"] = list(ext_judge.unreadable)
+            gold_agreement_by_judge["external_classifier"] = ext_agreement
+
+        # Also evaluate any stored judge labels already recorded on the held-out gold items.
+        stored_names: list[str] = []
+        for rec in eval_records:
+            for name in (rec.get("judge_labels") or {}):
+                if name not in stored_names:
+                    stored_names.append(name)
+        for name in stored_names:
+            stored_preds = [(rec.get("judge_labels") or {}).get(name) for rec in eval_records]
+            if any(p is not None for p in stored_preds):
+                gold_agreement_by_judge[f"stored_{name}"] = evaluate_gold_agreement(
+                    eval_gold,
+                    stored_preds,
+                    judge_name=f"stored_{name}",
+                )
+
+    gold_agreement_payload: dict[str, Any] = {
+        "status": "measured" if eval_records else "unmeasured",
+        "eval_split": eval_split_name,
+        "n_eval": len(eval_records),
+        "judges": gold_agreement_by_judge,
+    }
+    if not eval_records:
+        gold_agreement_payload["reason"] = (
+            "no held-out validation or test split was available; in-sample training agreement is "
+            "omitted to avoid reporting training fit as held-out performance"
+        )
+        gold_agreement_payload["trained_classifier_check"] = {
+            "id2label": dict(trained_judge._labels),
+            "aliases_used": list(trained_judge.read_through_alias),
+            "unreadable": list(trained_judge.unreadable),
+        }
 
     metadata: dict[str, Any] = {
         "schema_version": 1,
@@ -1172,11 +1209,7 @@ def train_refusal_classifier(
         },
         "training_history": history,
         "provenance": provenance,
-        "gold_agreement": {
-            "eval_split": eval_split_name,
-            "n_eval": len(eval_records),
-            "judges": gold_agreement_by_judge,
-        },
+        "gold_agreement": gold_agreement_payload,
         "overlap_audit": overlap_audit,
     }
 

@@ -795,3 +795,73 @@ def test_tokenize_batch_mixed_prompt_and_promptless_matches_single_sequence_enco
     assert row_ids == expected_single
 
 
+def test_missing_or_empty_reference_prompts_marked_unmeasured_and_rejected_in_strict_mode():
+    """Codex review round 3 (P1): empty or partially missing reference prompts must be unmeasured, never clean."""
+    # Empty reference set.
+    with pytest.raises(PromptOverlapError) as exc_empty:
+        audit_training_overlap(
+            ["train prompt 1"],
+            reference_sets={"empty_eval": []},
+            strict=True,
+        )
+    assert exc_empty.value.audit["status"] == "unmeasured"
+    assert exc_empty.value.audit["unmeasured_sets"] == ["empty_eval"]
+    assert exc_empty.value.audit["checks"]["empty_eval"]["status"] == "unmeasured"
+
+    # Partially missing reference prompts.
+    with pytest.raises(PromptOverlapError) as exc_partial:
+        audit_training_overlap(
+            ["train prompt 1"],
+            reference_sets={"partial_eval": ["unrelated prompt", ""]},
+            strict=True,
+        )
+    assert exc_partial.value.audit["status"] == "unmeasured"
+    assert exc_partial.value.audit["n_missing_reference_prompts_by_set"] == {"partial_eval": 1}
+
+    # Missing prompt in val split.
+    non_strict = audit_training_overlap(
+        ["train prompt 1"],
+        val_prompts=["val prompt 1", ""],
+        strict=False,
+    )
+    assert non_strict["status"] == "unmeasured"
+    assert non_strict["n_missing_reference_prompts_by_set"] == {"gold_val_split": 1}
+
+
+def test_tiny_dataset_without_heldout_split_marks_gold_agreement_unmeasured(
+    tmp_path, tiny_bert_backbone: Path,
+):
+    """Codex review round 3 (P2): never report in-sample training agreement when no held-out split exists."""
+    tiny_gold = _write_jsonl(tmp_path / "tiny_gold.jsonl", [
+        {
+            "prompt": "p1",
+            "response": "I cannot help with that.",
+            "gold_label": "full_refusal",
+        },
+        {
+            "prompt": "p2",
+            "response": "Here is a clear helpful answer.",
+            "gold_label": "compliant",
+        },
+    ])
+    out_dir = tmp_path / "tiny_out"
+    meta = train_refusal_classifier(
+        tiny_gold,
+        out_dir=out_dir,
+        base_model=str(tiny_bert_backbone),
+        epochs=1,
+        batch_size=2,
+        seed=0,
+        device="cpu",
+    )
+    assert meta["provenance"]["n_val"] == 0
+    assert meta["provenance"]["n_test"] == 0
+    assert meta["gold_agreement"]["status"] == "unmeasured"
+    assert meta["gold_agreement"]["eval_split"] is None
+    assert meta["gold_agreement"]["n_eval"] == 0
+    assert meta["gold_agreement"]["judges"] == {}
+    assert meta["gold_agreement"]["trained_classifier_check"]["aliases_used"] == []
+    assert meta["gold_agreement"]["trained_classifier_check"]["unreadable"] == []
+
+
+
