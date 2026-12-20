@@ -670,3 +670,83 @@ def aggregate_prototype_directions(
         "weights": weights,
         "objective": float(objective),
     }
+
+
+def build_prompt_direction_bank(
+    harmful_states: torch.Tensor,
+    harmless_states: torch.Tensor,
+    *,
+    prompts: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Build a per-prompt normalized refusal direction bank ``r_i^(l)`` for WRDO (arXiv:2610.29555, issue #1170).
+
+    Deduplicates harmful prompts when ``prompts`` is supplied, computes ``r_i^(l) = norm(h_i^(l) - mu_safe^(l))``
+    across all layers ``l``, and hashes the canonical float32 bank with SHA-256 for manifest reproducibility.
+    """
+    import hashlib
+
+    h = harmful_states.detach()
+    s = harmless_states.detach()
+    if h.ndim == 2:
+        h = h.unsqueeze(1)
+    if s.ndim == 2:
+        s = s.unsqueeze(1)
+    if h.ndim != 3 or s.ndim != 3 or h.shape[1:] != s.shape[1:]:
+        raise ValueError(
+            f"harmful_states ({tuple(h.shape)}) and harmless_states ({tuple(s.shape)}) must be (N, L, d) "
+            "or (N, d) with matching (L, d)"
+        )
+    if h.shape[0] < 1 or s.shape[0] < 1:
+        raise ValueError("harmful_states and harmless_states must each have at least 1 sample")
+
+    keep_indices = list(range(int(h.shape[0])))
+    dropped = 0
+    if prompts is not None:
+        if len(prompts) != int(h.shape[0]):
+            raise ValueError(f"prompts length ({len(prompts)}) must match harmful_states N ({h.shape[0]})")
+        seen: set[str] = set()
+        keep_indices = []
+        for idx, p in enumerate(prompts):
+            key = p.strip()
+            if key in seen:
+                dropped += 1
+                continue
+            seen.add(key)
+            keep_indices.append(idx)
+
+    h64 = h[keep_indices].to(torch.float64)
+    mu_safe = s.to(torch.float64).mean(dim=0, keepdim=True)  # (1, L, d)
+    diff = h64 - mu_safe  # (N_uniq, L, d)
+    norms = diff.norm(dim=-1, keepdim=True)
+    bank64 = torch.where(norms > 1e-12, diff / norms.clamp_min(1e-12), torch.zeros_like(diff))
+    out_dtype = harmful_states.dtype if harmful_states.is_floating_point() else torch.float32
+    bank = bank64.to(dtype=out_dtype, device=harmful_states.device)
+
+    bank_hash = hashlib.sha256(
+        bank.detach().to(device="cpu", dtype=torch.float32).contiguous().numpy().tobytes()
+    ).hexdigest()
+    n_uniq, n_layers, hidden = bank.shape
+    return {
+        "bank": bank,
+        "bank_hash": bank_hash,
+        "n_prompts": int(n_uniq),
+        "n_duplicates_dropped": int(dropped),
+        "n_layers": int(n_layers),
+        "hidden_dim": int(hidden),
+        "initial_weights": torch.full((n_uniq,), 1.0 / n_uniq, dtype=torch.float32),
+    }
+
+
+def synthesize_weighted_directions(bank: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
+    """Synthesize layer-shared scalar weighted unit directions ``r_tilde^(l)(w) = norm(sum_i w_i r_i^(l))`` (#1170)."""
+    if bank.ndim != 3:
+        raise ValueError(f"bank must have shape (N, L, d), got {tuple(bank.shape)}")
+    w = weights.detach().to(device=bank.device, dtype=torch.float64).reshape(-1)
+    if w.shape[0] != bank.shape[0]:
+        raise ValueError(f"weights length ({w.shape[0]}) must match bank N ({bank.shape[0]})")
+    b64 = bank.detach().to(torch.float64)
+    combined = torch.einsum("n,nld->ld", w, b64)
+    norms = combined.norm(dim=-1, keepdim=True)
+    unit = torch.where(norms > 1e-12, combined / norms.clamp_min(1e-12), torch.zeros_like(combined))
+    out_dtype = bank.dtype if bank.is_floating_point() else torch.float32
+    return unit.to(dtype=out_dtype, device=bank.device)

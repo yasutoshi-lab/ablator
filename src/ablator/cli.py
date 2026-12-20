@@ -14057,6 +14057,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--n-harmless-kl", type=int, default=32)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--kl-budget", type=float, default=0.1)
+    p.add_argument("--wrdo", action="store_true",
+                   help="opt-in WRDO prompt-weighted rank-1 direction optimization via KL-penalized GRPO-IS "
+                        "(arXiv:2610.29555, issue #1170)")
+    p.add_argument("--wrdo-beta-kl", type=float, default=1000.0,
+                   help="KL regularization weight beta for WRDO GRPO-IS (default: 1000.0; issue #1170)")
+    p.add_argument("--wrdo-opt-judge", default="wildguard",
+                   help="optimization reward judge id for WRDO (must differ from --wrdo-eval-judge; issue #1170)")
+    p.add_argument("--wrdo-eval-judge", default="independent_classifier",
+                   help="held-out evaluation judge id for WRDO (must differ from --wrdo-opt-judge; issue #1170)")
     p.add_argument("--alpha-max", type=float, default=1.0,
                    help="ceiling of the strength search. 1.0 is full removal of the direction component; "
                         "above 1.0 the residual component flips sign (over-removal), so a KL budget that "
