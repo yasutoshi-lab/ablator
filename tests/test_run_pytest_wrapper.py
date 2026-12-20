@@ -189,6 +189,72 @@ def test_concurrent_invocations_are_strictly_serialized(tmp_path: Path) -> None:
     assert events[2][2] >= events[1][2]
 
 
+def test_concurrent_invocations_serialized_when_flock_binary_missing(tmp_path: Path) -> None:
+    log_file = tmp_path / "timeline_fallback.log"
+    lock_file = tmp_path / "fallback.lock"
+    fake_pytest = _make_executable(
+        tmp_path / "fake_pytest.py",
+        f"#!{sys.executable}\n"
+        "import sys, time\n"
+        "worker_id = sys.argv[1]\n"
+        f"log_path = {str(log_file)!r}\n"
+        "t_start = time.time()\n"
+        "with open(log_path, 'a', encoding='utf-8') as f:\n"
+        "    f.write(f'START {worker_id} {t_start:.6f}\\n')\n"
+        "time.sleep(0.4)\n"
+        "t_end = time.time()\n"
+        "with open(log_path, 'a', encoding='utf-8') as f:\n"
+        "    f.write(f'END {worker_id} {t_end:.6f}\\n')\n",
+    )
+
+    bin_dir = tmp_path / "no_flock_bin"
+    bin_dir.mkdir()
+    for tool in ("bash", "dirname", "mkdir", "uname", "nice", "timeout"):
+        resolved = shutil.which(tool)
+        if resolved is not None:
+            (bin_dir / tool).symlink_to(resolved)
+    (bin_dir / "python3").symlink_to(sys.executable)
+
+    env = _base_env(
+        tmp_path,
+        fake_pytest,
+        ABLATOR_PYTEST_LOCK=str(lock_file),
+        PATH=str(bin_dir),
+    )
+    p1 = subprocess.Popen(
+        [str(WRAPPER), "worker-1"],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    p2 = subprocess.Popen(
+        [str(WRAPPER), "worker-2"],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+    out1, err1 = p1.communicate(timeout=15)
+    out2, err2 = p2.communicate(timeout=15)
+    assert p1.returncode == 0, (out1, err1)
+    assert p2.returncode == 0, (out2, err2)
+
+    lines = [line.strip().split() for line in log_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(lines) == 4, lines
+
+    events = [(kind, worker, float(ts)) for kind, worker, ts in lines]
+    assert events[0][0] == "START"
+    assert events[1][0] == "END"
+    assert events[0][1] == events[1][1]
+    assert events[2][0] == "START"
+    assert events[3][0] == "END"
+    assert events[2][1] == events[3][1]
+    assert {events[0][1], events[2][1]} == {"worker-1", "worker-2"}
+    assert events[2][2] >= events[1][2]
+
+
 @pytest.mark.skipif(platform.system() != "Linux", reason="systemd-run is Linux-only")
 def test_systemd_mode_passes_configured_resource_limits(tmp_path: Path) -> None:
     systemd_log = tmp_path / "systemd_args.json"

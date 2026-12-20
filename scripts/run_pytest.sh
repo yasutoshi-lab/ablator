@@ -27,29 +27,11 @@ if [[ -n "${ABLATOR_PYTEST_BIN:-}" ]]; then
   pytest_cmd=("$ABLATOR_PYTEST_BIN")
 elif [[ -x "$repo_root/.venv/bin/python" ]]; then
   pytest_cmd=("$repo_root/.venv/bin/python" -m pytest)
+elif command -v python3 >/dev/null 2>&1; then
+  pytest_cmd=(python3 -m pytest)
 else
-  common_venv_python=""
-  if command -v git >/dev/null 2>&1; then
-    git_common_dir="$(git -C "$repo_root" rev-parse --git-common-dir 2>/dev/null || true)"
-    if [[ -n "$git_common_dir" ]]; then
-      if [[ "$git_common_dir" != /* ]]; then
-        git_common_dir="$repo_root/$git_common_dir"
-      fi
-      common_root="$(cd "$git_common_dir/.." 2>/dev/null && pwd || true)"
-      if [[ -n "$common_root" && -x "$common_root/.venv/bin/python" ]]; then
-        common_venv_python="$common_root/.venv/bin/python"
-      fi
-    fi
-  fi
-
-  if [[ -n "$common_venv_python" ]]; then
-    pytest_cmd=("$common_venv_python" -m pytest)
-  elif command -v python3 >/dev/null 2>&1; then
-    pytest_cmd=(python3 -m pytest)
-  else
-    echo "run_pytest.sh: unable to locate pytest or python3" >&2
-    exit 127
-  fi
+  echo "run_pytest.sh: unable to locate pytest or python3" >&2
+  exit 127
 fi
 
 if [[ $# -gt 0 ]]; then
@@ -104,9 +86,20 @@ if [[ "$use_systemd" -eq 1 ]]; then
 fi
 
 lock_file="${ABLATOR_PYTEST_LOCK:-/tmp/ablator-pytest.lock}"
+mkdir -p "$(dirname "$lock_file")"
 if command -v flock >/dev/null 2>&1; then
-  mkdir -p "$(dirname "$lock_file")"
   exec flock "$lock_file" "${run_cmd[@]}"
+elif command -v python3 >/dev/null 2>&1; then
+  exec python3 -c '
+import fcntl, os, subprocess, sys
+lock_path = sys.argv[1]
+cmd = sys.argv[2:]
+fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o666)
+fcntl.flock(fd, fcntl.LOCK_EX)
+rc = subprocess.call(cmd)
+sys.exit(128 + (-rc) if rc < 0 else rc)
+' "$lock_file" "${run_cmd[@]}"
 else
-  exec "${run_cmd[@]}"
+  echo "run_pytest.sh: neither flock nor python3 is available for locking" >&2
+  exit 1
 fi

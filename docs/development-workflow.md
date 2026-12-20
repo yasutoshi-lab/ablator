@@ -40,10 +40,10 @@ uv run --no-sync python -m pytest tests/ plugin/tests/ -q
 ./scripts/run_pytest.sh tests/ plugin/tests/ -q
 ```
 
-- `flock`（既定 `/tmp/ablator-pytest.lock`、`ABLATOR_PYTEST_LOCK` で変更可）により、`pytest` の同時実行数を 1 に直列化します。
+- `flock`（既定 `/tmp/ablator-pytest.lock`、`ABLATOR_PYTEST_LOCK` で変更可、`flock` が無い環境では `python3` の `fcntl.flock` にフォールバック）により、`pytest` の同時実行数を 1 に直列化します。
 - スレッド数上限の既定値として `OMP_NUM_THREADS=4` / `OPENBLAS_NUM_THREADS=4` / `MKL_NUM_THREADS=4` / `NUMEXPR_NUM_THREADS=4` を設定します（環境変数で上書き可）。
 - Linux で `systemd-run --user --scope` が利用可能な場合は、`MemoryMax=8G` / `CPUQuota=400%` / `TasksMax=1024`、`timeout 1200`、`nice -n 10` を適用します（`ABLATOR_PYTEST_SYSTEMD=0` で無効化、`ABLATOR_PYTEST_MEMORY_MAX` / `ABLATOR_PYTEST_CPU_QUOTA` / `ABLATOR_PYTEST_TASKS_MAX` / `ABLATOR_PYTEST_TIMEOUT` で上書き可）。`systemd-run` が使えない環境（CI コンテナや macOS 等）では自動的にフォールバックします。
-- 実行する `pytest` コマンドは `ABLATOR_PYTEST_BIN`、リポジトリ（または親リポジトリ）の `.venv/bin/python -m pytest`、`python3 -m pytest` の順で自動検出されます。
+- 実行する `pytest` コマンドは `ABLATOR_PYTEST_BIN`、リポジトリの `.venv/bin/python -m pytest`、`python3 -m pytest` の順で自動検出されます。
 
 ## 3. issue 起票
 
