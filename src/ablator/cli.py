@@ -3207,6 +3207,20 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         print(f"REFUSED: --prune-kl-factor {args.prune_kl_factor} is below 1, so the skip threshold is below the "
               "KL budget the run judged its gates against (issue #142)", file=sys.stderr)
         return 2
+    if (getattr(args, "alpha_max", None) is not None and float(args.alpha_max) >= 4.0
+            and getattr(args, "prune_kl_factor", None) is None):
+        cascade_disabled = (
+            bool(getattr(args, "no_gate_cascade", False))
+            or bool(getattr(args, "deterministic_audit", False))
+            or getattr(args, "search_sampler", "binary") != "binary"
+        )
+        detail = ("Gate Cascade is disabled for this run, so KL-exceeding trials will run full generation unless "
+                  "--prune-kl-factor (e.g. 2.0) is set"
+                  if cascade_disabled else
+                  "consider setting --prune-kl-factor (e.g. 2.0) if you also want extreme-KL trials excluded "
+                  "from fallback/rescoring")
+        print(f"WARNING: wide --alpha-max {args.alpha_max} with --prune-kl-factor unset; {detail} (issue #1196).",
+              file=sys.stderr)
 
     # The two-stage reading is one reading with two sides, so naming only one leaves the run with no short reading
     # or no second reading, and the record would say nothing about what it read. A count of 0 or less puts no

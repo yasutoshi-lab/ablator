@@ -803,8 +803,13 @@ def load_model_and_tokenizer(
         refuse_quantized(source, named_by)
     # The offloaded fused experts are read from pinned memory, the routed ones only, when the environment asks for
     # it (issue #763). Remaining offloaded AlignDevicesHooks are patched to avoid per-parameter empty_cache() stalls
-    # (issue #1189).
-    from .expert_offload import patch_offload_hooks, pin_offloaded_experts, requested_mode
+    # (issue #1189). Startup diagnostics flag silent offload misconfigurations (issue #1196).
+    from .expert_offload import (
+        diagnose_offload_configuration,
+        patch_offload_hooks,
+        pin_offloaded_experts,
+        requested_mode,
+    )
 
     offload_mode = requested_mode()
     if offload_mode in ("pinned", "pageable"):
@@ -821,6 +826,7 @@ def load_model_and_tokenizer(
               f"{promoted_note} (issue #763, #1071, #1189)")
     else:
         patch_offload_hooks(model)
+    diagnose_offload_configuration(model)
     return model, tokenizer
 
 
