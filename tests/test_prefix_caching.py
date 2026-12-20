@@ -231,6 +231,15 @@ def test_served_generation_sends_cache_prompt_only_to_llama_server():
     assert llama_off.record()["request"]["cache_prompt"] is False
     assert llama_off.request_body({"model": "m", "messages": []})["cache_prompt"] is False
 
+    # 2b. llama-server reporting cache_prompt=False on /props is honored when caller left cache_prompt=None
+    llama_props_off = ServedGeneration("http://127.0.0.1:8000", model="m", concurrency=1, post=fake_post)
+    llama_props_off.server = {
+        "listed_model": {"id": "m"},
+        "reported": {"/props": {"default_generation_settings": {"params": {"cache_prompt": False}}}},
+    }
+    llama_props_off.complete([[1, 2, 3]], 4, None)
+    assert seen_bodies[-1]["cache_prompt"] is False
+
     # 3. vLLM server (identified by /version, no /props): never sends cache_prompt
     vllm_served = ServedGeneration("http://127.0.0.1:8000", model="m", concurrency=1, cache_prompt=True, post=fake_post)
     vllm_served.server = {"listed_model": {"id": "m"}, "reported": {"/version": {"version": "0.8.0"}}}
@@ -289,6 +298,16 @@ def test_llama_cpp_request_payload_and_plan_prefix_caching(tmp_path):
     rec = p.record(eng, tmp_path / "m.gguf")
     assert rec["prefix_caching"] is False
     assert rec["default_cache_prompt"] is False
+
+    # server_args enforces --cache-ram 0 --cache-reuse 0 when prefix_caching=False
+    placed = fit_mod.Fit(ctx=4096, n_gpu_layers=99, overrides=[], host_bytes=0)
+    args_on = serve_mod.server_args(placed, alias="m", slots=2, threads=4, host="127.0.0.1", port=8000,
+                                    prefix_caching=True)
+    args_off = serve_mod.server_args(placed, alias="m", slots=2, threads=4, host="127.0.0.1", port=8000,
+                                     prefix_caching=False)
+    assert "--cache-ram" not in args_on and "--cache-reuse" not in args_on
+    assert args_off[args_off.index("--cache-ram") + 1] == "0"
+    assert args_off[args_off.index("--cache-reuse") + 1] == "0"
 
     # CLI flag parsing
     parser = llama_cli.build_parser()

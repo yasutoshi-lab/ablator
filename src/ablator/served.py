@@ -322,10 +322,19 @@ class ServedGeneration:
 
         vLLM controls prefix caching at server launch (`--enable-prefix-caching` / `--no-enable-prefix-caching`) and
         strict OpenAI-compatible endpoints reject unknown fields, so `cache_prompt` is only sent to llama-server.
+        When `self.cache_prompt` is None, honors `/props` default `cache_prompt` if reported, otherwise True.
         """
         if not self.is_llama_server():
             return None
-        return True if self.cache_prompt is None else self.cache_prompt
+        if self.cache_prompt is not None:
+            return self.cache_prompt
+        props = self.server["reported"].get("/props")
+        if isinstance(props, dict):
+            gen = props.get("default_generation_settings")
+            params = gen.get("params") if isinstance(gen, dict) else None
+            if isinstance(params, dict) and isinstance(params.get("cache_prompt"), bool):
+                return params["cache_prompt"]
+        return True
 
     def request_body(self, base: dict[str, Any]) -> dict[str, Any]:
         """Build a completion or chat-completion payload, attaching `cache_prompt` only for llama-server (issue #1113)."""

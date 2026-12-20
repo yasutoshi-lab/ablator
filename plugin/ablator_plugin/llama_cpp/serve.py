@@ -125,9 +125,12 @@ def sampling_args(sampling: dict | None) -> list[str]:
 
 
 def server_args(placed: fit_mod.Fit, *, alias: str, slots: int, threads: int, host: str, port: int,
-                sampling: dict | None = None) -> list[str]:
+                sampling: dict | None = None, prefix_caching: bool = True) -> list[str]:
+    if not isinstance(prefix_caching, bool):
+        raise TypeError(f"prefix_caching must be a bool, got {prefix_caching!r} (issue #1113)")
+    cache_flags = [] if prefix_caching else ["--cache-ram", "0", "--cache-reuse", "0"]
     return [*placed.args(), "--fit", "off", "-np", str(slots), "-fa", "on", "-lm", "none", "-t", str(threads),
-            "--alias", alias, "--host", host, "--port", str(port), *sampling_args(sampling)]
+            "--alias", alias, "--host", host, "--port", str(port), *cache_flags, *sampling_args(sampling)]
 
 
 def plan(engine: LlamaCpp, gguf: Path, *, alias: str, ctx_per_slot: int, slots: int, ram_budget: int,
@@ -139,7 +142,7 @@ def plan(engine: LlamaCpp, gguf: Path, *, alias: str, ctx_per_slot: int, slots: 
     placed = fit_mod.fit(engine, gguf, ctx_per_slot=ctx_per_slot, slots=slots, ram_budget=ram_budget,
                          fit_target_mib=fit_target_mib, run=run)
     args = server_args(placed, alias=alias, slots=slots, threads=threads or (os.cpu_count() or 1), host=host,
-                       port=port, sampling=sampling)
+                       port=port, sampling=sampling, prefix_caching=prefix_caching)
     # The path the server is handed is the one the record names, absolute, so the server's /props model_path and the
     # record's gguf are one string (issue #860).
     argv = [str(engine.program("llama-server")), "-m", str(absolute(gguf)), *args]
