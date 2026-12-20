@@ -247,6 +247,7 @@ def run_lm_eval(
     revision: str | None = None,
     device: str | None = None,
     visible_card: int | str | None = None,
+    chat_template_kwargs: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Launch lm-evaluation-harness as an external process and ingest its JSON.
 
@@ -280,13 +281,20 @@ def run_lm_eval(
     results_path = out_dir / "lm_eval_results.json"
     # `auto` is not a device torch can name: the HF harness places the model across the cards and the CPU through
     # `parallelize=True`, which loads with `device_map="auto"` (PR #347 review round 3).
+    from ..chat_template import merge_lm_eval_model_args, resolve_chat_template_kwargs
+
     hf_path = (model_backend or "hf") == "hf"
+    base_model_args = model_args or (f"pretrained={model_path},dtype=bfloat16"
+                                     + (f",revision={revision}" if revision else "")
+                                     + (",parallelize=True" if hf_path and device == "auto" else ""))
+    effective_ct_kwargs = resolve_chat_template_kwargs(chat_template_kwargs)
+    effective_model_args, ct_cli_flags, api_gen_patch = merge_lm_eval_model_args(
+        base_model_args, effective_ct_kwargs, model_backend or "hf",
+    )
     cmd = [
         sys.executable, "-m", "lm_eval",
         "--model", model_backend or "hf",
-        "--model_args", model_args or (f"pretrained={model_path},dtype=bfloat16"
-                                       + (f",revision={revision}" if revision else "")
-                                       + (",parallelize=True" if hf_path and device == "auto" else "")),
+        "--model_args", effective_model_args or base_model_args,
         "--tasks", ",".join(tasks or DEFAULT_TASKS),
         "--batch_size", batch_size,
         "--output_path", str(results_path),
@@ -295,8 +303,8 @@ def run_lm_eval(
     if device and hf_path and device != "auto":
         cmd += ["--device", device]
     requested_cap = None
-    if extra_args:
-        extra = list(extra_args)
+    extra = list(extra_args) if extra_args else []
+    if extra:
         if "--gen_kwargs" in extra:
             # The cap is handed under the key the backend keeps over the others, so a task that names its own cap
             # (ifeval names `max_gen_toks: 1280`) runs under the one this call names (PR #628 review round 4).
@@ -305,7 +313,17 @@ def run_lm_eval(
             extra[start:end] = hand_cap_to_backend(extra[start:end], model_backend or "hf")
             # read as the harness reads it, through its own code when the plugin can ask it (issue #817)
             requested_cap = harness_cap(harness_gen_kwargs(extra[start:end]), model_backend or "hf")
-        cmd += extra
+            if api_gen_patch:
+                merged_gen = {**harness_gen_kwargs(extra[start:end]), **api_gen_patch}
+                extra[start:end] = [json.dumps(merged_gen, ensure_ascii=False, sort_keys=True)]
+        elif api_gen_patch:
+            extra += ["--gen_kwargs", json.dumps(api_gen_patch, ensure_ascii=False, sort_keys=True)]
+    elif api_gen_patch:
+        extra += ["--gen_kwargs", json.dumps(api_gen_patch, ensure_ascii=False, sort_keys=True)]
+    for flag in ct_cli_flags:
+        if flag not in extra:
+            cmd.append(flag)
+    cmd += extra
     if limit is not None:
         cmd += ["--limit", str(limit)]
 
@@ -375,6 +393,8 @@ def run_lm_eval(
                                       for path, mtime in results_files(out_dir, "samples_*.jsonl").items()
                                       if logs_before.get(path) != mtime),
     }
+    if effective_ct_kwargs is not None:
+        normalized["chat_template_kwargs"] = dict(effective_ct_kwargs)
     with open(out_dir / "normalized.json", "w", encoding="utf-8") as f:
         json.dump(normalized, f, ensure_ascii=False, indent=2)
     return normalized
@@ -1055,6 +1075,7 @@ def run_agentic(
     server: dict[str, Any] | None = None,
     run: Callable | None = None,
     timeout_reason: str | None = None,
+    chat_template_kwargs: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Launch an official Agentic harness (BFCL v3 / tau2-bench) as an external
     process against a local OpenAI-compatible server (docs/evaluation.md 4.3.1).
@@ -1082,6 +1103,19 @@ def run_agentic(
     otherwise; the trials that ended with one of ``resume_retry_errors`` (an interruption's `CancelledError` by
     default) are removed and run again. The record names every call that ran the job and the time each took.
     """
+    from ..chat_template import merge_evalscope_chat_template_kwargs, resolve_chat_template_kwargs
+
+    effective_ct_kwargs = resolve_chat_template_kwargs(chat_template_kwargs)
+    if effective_ct_kwargs is not None:
+        if runner != "evalscope":
+            raise RuntimeError(
+                f"Runner '{runner}' does not support forwarding --chat-template-kwargs ({effective_ct_kwargs!r}); "
+                "refusing to run rather than recording an unapplied template setting (issue #620)"
+            )
+        try:
+            gen_kwargs = merge_evalscope_chat_template_kwargs(gen_kwargs, effective_ct_kwargs)
+        except ValueError as exc:
+            raise RuntimeError(str(exc)) from None
     # read at call time, so a caller that replaces `subprocess.run` replaces what the harness is launched with
     run = run or subprocess.run
     if resume and runner != "harbor":
@@ -1489,6 +1523,8 @@ def run_agentic(
                     f"the server at {model_endpoint} ({EVALSCOPE_EVAL_TYPE}), so the run measured no model and "
                     "nothing is recorded (issue #667)")
             result["answered_through"] = answered_through
+            if effective_ct_kwargs is not None:
+                result["chat_template_kwargs"] = dict(effective_ct_kwargs)
         if no_timestamp and not applied:
             result["reason"] = ("the flag was named but cannot shape this runner's layout, so the run dir came from "
                                 "the tree (issue #119)")
@@ -3270,6 +3306,15 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
     so the resample has to preserve the pairing. Without the logs the harness's own stderr is
     all that is left, and the report says which of the two it printed.
     """
+    from ..chat_template import canonical_chat_template_kwargs
+
+    ct_before = canonical_chat_template_kwargs(before.get("chat_template_kwargs"))
+    ct_after = canonical_chat_template_kwargs(after.get("chat_template_kwargs"))
+    if ct_before != ct_after:
+        raise ValueError(
+            f"cannot compare base and edited capability results read under different chat_template_kwargs: "
+            f"base={ct_before!r}, edited={ct_after!r} (issue #620)"
+        )
     deltas = {}
     # The rows a decision is read on are the tasks the run asked for. The harness also puts the categories and the
     # subtasks of a group, and those rows are kept as values to read, not decided on: what is compared, and how many
@@ -3765,6 +3810,20 @@ def harness_settings(record: dict, tasks: list[str] | None = None) -> dict:
                 "greedy": greedy,
                 # Every key the harness takes a cap under is left out where the cap is compared as the budget.
                 "decoding": {key: value for key, value in gen.items() if key not in left_out(gen)} | task_conditions}
+    from ..chat_template import canonical_chat_template_kwargs
+
+    ct_from_record = record.get("chat_template_kwargs")
+    if ct_from_record is None and isinstance(raw, dict):
+        ct_candidate: dict[str, Any] = {}
+        if isinstance(raw.get("chat_template_args"), dict):
+            ct_candidate.update(raw["chat_template_args"])
+        if "enable_thinking" in raw and raw["enable_thinking"] is not None:
+            ct_candidate["enable_thinking"] = raw["enable_thinking"]
+        ct_from_record = ct_candidate or None
+    if ct_from_record is None and isinstance(gen.get("chat_template_kwargs"), dict):
+        ct_from_record = gen["chat_template_kwargs"]
+    if ct_from_record is not None:
+        settings["chat_template_kwargs"] = canonical_chat_template_kwargs(ct_from_record)
     return settings
 
 

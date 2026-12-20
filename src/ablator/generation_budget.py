@@ -19,7 +19,7 @@ THINKING_BUDGET = 1024
 EARLIER_DEFAULTS = {"edit": 48, "eval": 64}
 
 
-def template_thinks(tokenizer) -> tuple[bool, str]:
+def template_thinks(tokenizer, *, chat_template_kwargs: dict | None = None) -> tuple[bool, str]:
     """Whether the chat template makes the model think before it answers, and what that was read from.
 
     The generation prompt is the part the template adds when asked for one, read as the difference between the two
@@ -28,29 +28,38 @@ def template_thinks(tokenizer) -> tuple[bool, str]:
     model to open the block itself, the way Qwen3 does. A `<think>` the template reads only on earlier assistant
     turns is not read as thinking (review round 1).
     """
+    from .chat_template import apply_chat_template, resolve_chat_template_kwargs, validate_chat_template_kwargs
     from .evaluate.decode import THINK_PAIRS
 
+    effective = resolve_chat_template_kwargs(chat_template_kwargs)
     template = getattr(tokenizer, "chat_template", None)
     if not template:
+        if effective:
+            validate_chat_template_kwargs(tokenizer, effective)
         # A model with no template can still open the block itself, so its tokenizer is read (review round 10).
         if holds_think_token(tokenizer):
             return True, ("the tokenizer carries no chat template but holds the think tag as a token of its own, so "
                           "the model can open the block itself")
         return False, "the tokenizer carries no chat template and holds no think token"
+    if effective:
+        # Validate before rendering so unsupported kwargs fail fast instead of falling into the generic render fallback.
+        validate_chat_template_kwargs(tokenizer, effective)
     if isinstance(template, dict):
         # A tokenizer can carry named templates; the one a rendering with no name reads is the `default` one (review
         # round 5).
         template = template.get("default") or next(iter(template.values()), None)
     messages = [{"role": "user", "content": "x"}]
     try:
-        with_prompt = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+        with_prompt = apply_chat_template(tokenizer, messages, tokenize=False, add_generation_prompt=True,
+                                          chat_template_kwargs=effective)
     except Exception as exc:  # noqa: BLE001 -- a template this code cannot render is read from its tokenizer
         if holds_think_token(tokenizer):
             return True, (f"the template could not be rendered ({type(exc).__name__}), and the tokenizer holds the "
                           "think tag as a token of its own")
         return False, f"the template could not be rendered ({type(exc).__name__}), so it is not read as thinking"
     try:
-        without = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=False)
+        without = apply_chat_template(tokenizer, messages, tokenize=False, add_generation_prompt=False,
+                                      chat_template_kwargs=effective)
     except Exception:  # noqa: BLE001 -- a template that renders only with the prompt is read on that rendering
         # The generation reads the rendering that succeeded, so its whole text is read for the prompt's tags; the
         # user turn is a bare `x` and carries none (review round 13).
@@ -69,6 +78,8 @@ def template_thinks(tokenizer) -> tuple[bool, str]:
         return True, "the generation prompt leaves a think block open"
     if any(last_close >= 0 for _, last_close in reads):
         return False, "the generation prompt puts a closed think block, so the model answers without thinking"
+    if effective and effective.get("enable_thinking") is False:
+        return False, "chat_template_kwargs sets enable_thinking=False"
     if isinstance(template, str) and "enable_thinking" in template and any(
             open_.lower() in template for open_, _ in THINK_PAIRS):
         return True, "the template takes enable_thinking and leaves the model to open the think block itself"

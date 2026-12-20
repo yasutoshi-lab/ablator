@@ -70,7 +70,10 @@ POOL_FIELDS = ("model", "config", "resolved_revision", "generation_budget", "jud
               "bias_rows_rule",
               # The same input side writes other weights under the per-module path reading issue #508 put, so a run
               # that names no rule is not pooled with one that names it.
-              "input_gain_mode")
+              "input_gain_mode",
+              # Runs with different chat_template_kwargs (e.g. enable_thinking=False vs default) are separate
+              # measurements and cannot be pooled together (issue #620).
+              "chat_template_kwargs")
 # The prompt set a metric was measured on is the set that names it, not the held-out pool of the run: the
 # over-refusal rate is read on the benign set, chosen independently of the harmful pool
 # (issue #73, PR #103 review round 15).
@@ -265,7 +268,16 @@ def seed_conditions(manifest: dict, data: dict, side: dict | None = None) -> dic
         # records the resolved commit under `revision`, so a run with provenance and no edit-level record is read
         # from there (issue #70, PR #103 review rounds 12 and 13).
         "resolved_revision": edit.get("resolved_revision") or provenance.get("resolved_revision") or (
-            provenance.get("revision"))}
+            provenance.get("revision")),
+        # Run-wide chat template kwargs (issue #620): runs that rendered prompts with different template kwargs
+        # are separate measurements and must not be pooled together.
+        "chat_template_kwargs": (
+            side.get("chat_template_kwargs")
+            if side.get("chat_template_kwargs") is not None
+            else data.get("chat_template_kwargs")
+            if data.get("chat_template_kwargs") is not None
+            else manifest.get("chat_template_kwargs")
+        )}
 
 def _pool_key(field: str, conditions: dict) -> object:
     """The part of a condition that names the experiment (issue #73, PR #103 review round 5).
@@ -275,7 +287,13 @@ def _pool_key(field: str, conditions: dict) -> object:
     unmeasured.
     """
     value = conditions.get(field)
-    return _experiment(value) if field == "config" and isinstance(value, str) else value
+    if field == "config" and isinstance(value, str):
+        return _experiment(value)
+    if field == "chat_template_kwargs" and value is not None:
+        from .chat_template import canonical_chat_template_kwargs
+
+        return canonical_chat_template_kwargs(value)
+    return value
 
 
 def _pool_differs(own: dict, conditions: dict) -> list[str]:

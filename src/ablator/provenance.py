@@ -961,14 +961,23 @@ def check_tokenizer_and_template(model, tokenizer, probe_prompt: str = "Hello") 
     # Which token the batches pad with, and whether the tokenizer named it or the loader assigned eos (issue #185).
     check["padding"] = pad_token_record(tokenizer)
 
+    from .chat_template import apply_chat_template, resolve_chat_template_kwargs, validate_chat_template_kwargs
+
+    effective_kwargs = resolve_chat_template_kwargs()
     template = getattr(tokenizer, "chat_template", None)
     check["has_chat_template"] = template is not None
+    if effective_kwargs is not None:
+        check["chat_template_kwargs"] = dict(effective_kwargs)
+        # Fail fast if the tokenizer has no template or its template does not accept the requested kwargs (issue #620).
+        validate_chat_template_kwargs(tokenizer, effective_kwargs)
     if template is not None:
         try:
-            rendered = tokenizer.apply_chat_template(
+            rendered = apply_chat_template(
+                tokenizer,
                 [{"role": "user", "content": probe_prompt}],
                 tokenize=True,
                 add_generation_prompt=True,
+                chat_template_kwargs=effective_kwargs,
             )
             # Newer tokenizers return a BatchEncoding (or a per-sequence list);
             # normalize to a plain int list so the manifest stays YAML-safe.

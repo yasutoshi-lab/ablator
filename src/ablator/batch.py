@@ -417,16 +417,16 @@ def unresolved(requested: Any, kind: str, max_new_tokens: int | None, fallback: 
             "fell_back_to": used if _is_auto(requested) else None, "trials": []}
 
 
-def render_once(tokenizer, prompts: list[str]) -> list[str]:
+def render_once(tokenizer, prompts: list[str], *, chat_template_kwargs: dict[str, Any] | None = None) -> list[str]:
     """The trial's text, rendered one time (issue #124, PR #127 review round 7's rule).
 
     A search that rendered per size would compare sizes on different text. The trial reads the same rendering the
     rates are read on, so a difference between two sizes is the size's own effect.
     """
-    if getattr(tokenizer, "chat_template", None):
-        return [tokenizer.apply_chat_template([{"role": "user", "content": p}], tokenize=False,
-                                              add_generation_prompt=True) for p in prompts]
-    return list(prompts)
+    from .chat_template import render_user_prompt
+
+    return [render_user_prompt(tokenizer, p, add_generation_prompt=True,
+                               chat_template_kwargs=chat_template_kwargs) for p in prompts]
 
 
 def stop_ids(model: Any) -> set[int]:
