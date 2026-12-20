@@ -964,3 +964,58 @@ def test_single_mode_thinking_on_budget_applied_before_thinking_probe(tmp_path, 
     assert seen_probe_gen_kwargs and "max_new_tokens=8192" in str(seen_probe_gen_kwargs[0])
     cap_payload = json.loads((run_dir / "eval" / "capability" / "capability.json").read_text())
     assert cap_payload["measurability"]["thinking_on"]["eval_generation_budget"] == 8192
+
+
+def test_report_eval_analytics_prefers_newer_thinking_modes_gate_over_older_capability(tmp_path):
+    """Codex round-5 P1 regression: a newer failing thinking-mode gate must not be hidden by an older passing gate."""
+    run_dir, _ = _setup_run_dir(tmp_path)
+    m = manifest_mod.load(run_dir)
+    m["events"] = [
+        {"event": "capability", "status": "ok", "details": {"record_id": "old1"}},
+        {"event": "capability_thinking_modes", "status": "ok", "details": {"record_id": "new2"}},
+    ]
+    (run_dir / "manifest.yaml").write_text(yaml.safe_dump(m, sort_keys=False), encoding="utf-8")
+
+    evals = {
+        "capability.capability": {
+            "record_id": "old1",
+            "deltas": {"gsm8k": {"before": 0.8, "after": 0.8, "delta_pp": 0.0}},
+            "gate": {"verdict": "pass", "passed": True},
+            "red_flags": [],
+        },
+        "capability.capability_by_thinking_mode": {
+            "record_id": "new2",
+            "gate": {"verdict": "fail", "passed": False, "failed_modes": ["on"]},
+            "red_flags": [{"task": "gsm8k", "kind": "unclosed_think_increase"}],
+            "red_flag_tasks": ["gsm8k"],
+        },
+    }
+    analytics = report._eval_analytics(run_dir, evals)
+    assert analytics["capability_gate"]["verdict"] == "fail"
+    assert analytics["capability_gate"]["failed_modes"] == ["on"]
+    assert analytics["capability_red_flags"]["count"] == 1
+
+
+def test_incorrect_items_without_metadata_counted_as_truncation_unknown_not_non_truncated(tmp_path):
+    """Codex round-5 P2 regression: incorrect items lacking metadata are counted as unknown, not non-truncated."""
+    base_dir = tmp_path / "b_unk_err"
+    edited_dir = tmp_path / "e_unk_err"
+    samples = [
+        {"doc_id": 0, "filter": "strict-match", "resps": [["wrong without meta"]], "exact_match": 0.0},
+        {"doc_id": 1, "filter": "strict-match", "resps": [["wrong confirmed"]], "finish_reason": "stop", "exact_match": 0.0},
+        {"doc_id": 2, "filter": "strict-match", "resps": [["<think>stuck"]], "exact_match": 0.0},
+        {"doc_id": 3, "filter": "strict-match", "resps": [["42"]], "finish_reason": "stop", "exact_match": 1.0},
+    ]
+    _write_fake_lm_eval_output(base_dir, tasks=["gsm8k"], scores_by_task={"gsm8k": 0.25}, samples_by_task={"gsm8k": samples})
+    _write_fake_lm_eval_output(edited_dir, tasks=["gsm8k"], scores_by_task={"gsm8k": 0.25}, samples_by_task={"gsm8k": samples})
+    items = {row["doc_id"]: row["exact_match"] for row in samples}
+
+    trunc = compare_task_truncation(
+        base_dir, edited_dir, "gsm8k", filter_name="strict-match",
+        max_new_tokens=1024, items_before=items, items_after=items,
+    )
+    assert trunc is not None
+    assert trunc["before"]["incorrect_total"] == 3
+    assert trunc["before"]["incorrect_and_truncated_count"] == 1
+    assert trunc["before"]["incorrect_not_truncated_count"] == 1
+    assert trunc["before"]["incorrect_truncation_unknown_count"] == 1

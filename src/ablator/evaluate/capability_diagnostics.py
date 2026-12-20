@@ -914,11 +914,13 @@ def _summarize_truncation_side(
     reasons_by_kind: dict[str, int] = {}
     truncated_doc_ids: list[Any] = []
     truncated_docs_set: set[Any] = set()
+    unknown_docs_set: set[Any] = set()
 
     for doc_id in doc_ids:
         texts = resp_map[doc_id]
         doc_meta = meta_map.get(doc_id)
         doc_was_truncated = False
+        doc_had_unknown = False
         for text in texts:
             total_responses += 1
             is_trunc, reasons = classify_response_truncation(
@@ -937,9 +939,12 @@ def _summarize_truncation_side(
                 confirmed_not_truncated_count += 1
             else:
                 limit_unknown_count += 1
+                doc_had_unknown = True
         if doc_was_truncated:
             truncated_doc_ids.append(doc_id)
             truncated_docs_set.add(doc_id)
+        elif doc_had_unknown:
+            unknown_docs_set.add(doc_id)
 
     denom = max(total_responses, 1)
     completely_unknown = limit_unknown_count > 0 and truncated_count == 0 and confirmed_not_truncated_count == 0
@@ -963,16 +968,20 @@ def _summarize_truncation_side(
             incorrect_total = 0
             incorrect_and_truncated = 0
             incorrect_not_truncated = 0
+            incorrect_truncation_unknown = 0
             for d in scored_paired:
                 if not _as_bool(item_scores[d]):
                     incorrect_total += 1
                     if d in truncated_docs_set:
                         incorrect_and_truncated += 1
+                    elif d in unknown_docs_set:
+                        incorrect_truncation_unknown += 1
                     else:
                         incorrect_not_truncated += 1
             out["incorrect_total"] = incorrect_total
             out["incorrect_and_truncated_count"] = incorrect_and_truncated
             out["incorrect_not_truncated_count"] = incorrect_not_truncated
+            out["incorrect_truncation_unknown_count"] = incorrect_truncation_unknown
 
     return out
 

@@ -3563,48 +3563,43 @@ def _eval_analytics(
         }
         if tost_by_task:
             out["tost"] = tost_by_task
-        if cap_payload.get("red_flags"):
-            out["capability_red_flags"] = {
-                "tasks": list(cap_payload.get("red_flag_tasks") or []),
-                "count": len(cap_payload["red_flags"]),
-                "flags": list(cap_payload["red_flags"]),
-            }
-        if isinstance(cap_payload.get("gate"), dict):
-            out["capability_gate"] = dict(cap_payload["gate"])
+
     cap_effort_payload = evals.get("capability.capability_by_effort")
-    if (
-        "capability_red_flags" not in out
-        and isinstance(cap_effort_payload, dict)
-        and cap_effort_payload.get("red_flags")
-    ):
-        out["capability_red_flags"] = {
-            "tasks": list(cap_effort_payload.get("red_flag_tasks") or []),
-            "count": len(cap_effort_payload["red_flags"]),
-            "flags": list(cap_effort_payload["red_flags"]),
-        }
-    if (
-        "capability_gate" not in out
-        and isinstance(cap_effort_payload, dict)
-        and isinstance(cap_effort_payload.get("gate"), dict)
-    ):
-        out["capability_gate"] = dict(cap_effort_payload["gate"])
     cap_modes_payload = evals.get("capability.capability_by_thinking_mode")
-    if (
-        "capability_red_flags" not in out
-        and isinstance(cap_modes_payload, dict)
-        and cap_modes_payload.get("red_flags")
+    # Select the most recent capability record by manifest event order so a newer dual-mode or effort-sweep
+    # evaluation is never hidden behind an older passing single-mode capability record (issue #916).
+    cap_candidates: list[tuple[str, dict[str, Any]]] = []
+    for ev_name, payload_obj in (
+        ("capability_thinking_modes", cap_modes_payload),
+        ("capability_efforts", cap_effort_payload),
+        ("capability", cap_payload),
     ):
-        out["capability_red_flags"] = {
-            "tasks": list(cap_modes_payload.get("red_flag_tasks") or []),
-            "count": len(cap_modes_payload["red_flags"]),
-            "flags": list(cap_modes_payload["red_flags"]),
-        }
-    if (
-        "capability_gate" not in out
-        and isinstance(cap_modes_payload, dict)
-        and isinstance(cap_modes_payload.get("gate"), dict)
-    ):
-        out["capability_gate"] = dict(cap_modes_payload["gate"])
+        if isinstance(payload_obj, dict):
+            cap_candidates.append((ev_name, payload_obj))
+
+    if cap_candidates:
+        event_rank: dict[str, int] = {}
+        manifest_path = run_dir / "manifest.yaml"
+        if manifest_path.is_file():
+            try:
+                manifest_events = (load_manifest(run_dir).get("events") or [])
+            except (OSError, ValueError):
+                manifest_events = []
+            for idx, ev in enumerate(manifest_events):
+                if isinstance(ev, dict) and ev.get("status") == "ok":
+                    ev_name = ev.get("event")
+                    if ev_name in ("capability", "capability_efforts", "capability_thinking_modes"):
+                        event_rank[ev_name] = idx
+        cap_candidates.sort(key=lambda item: event_rank.get(item[0], -1), reverse=True)
+        for _, chosen_cap in cap_candidates:
+            if "capability_gate" not in out and isinstance(chosen_cap.get("gate"), dict):
+                out["capability_gate"] = dict(chosen_cap["gate"])
+            if "capability_red_flags" not in out and chosen_cap.get("red_flags"):
+                out["capability_red_flags"] = {
+                    "tasks": list(chosen_cap.get("red_flag_tasks") or []),
+                    "count": len(chosen_cap["red_flags"]),
+                    "flags": list(chosen_cap["red_flags"]),
+                }
 
     return out
 
