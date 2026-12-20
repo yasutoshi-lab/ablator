@@ -962,6 +962,7 @@ def train_lora(
     jsd_alpha: float = 0.5,
     chunk_size: int = 128,
     target_modules: Sequence[str] | None = None,
+    weight_decay: float = 0.01,
 ) -> dict:
     """Train the edited model to reproduce the base answers on the pairs it collapsed on.
 
@@ -1013,7 +1014,7 @@ def train_lora(
     adapter = peft.LoraConfig(r=8, lora_alpha=16, target_modules=resolved_targets,
                               init_lora_weights=True, bias="none", task_type="CAUSAL_LM")
     model = peft.get_peft_model(model, adapter)
-    optimizer = build_heal_optimizer(model, lr=lr)
+    optimizer = build_heal_optimizer(model, lr=lr, weight_decay=weight_decay)
 
     record: dict[str, Any] = {
         "backend": "peft", "pairs": len(pairs), "lr": lr, "steps": steps, "batch_size": batch_size,
