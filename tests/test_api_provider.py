@@ -126,16 +126,18 @@ def test_normalize_api_gen_kwargs_and_provider_fixed_temperature():
         target="lm_eval",
         reasoning_effort=eff,
     )
-    # Fixed-temperature reasoning model must send valid temperature=1.0 and omit top_p, while forwarding reasoning_effort!
+    # OpenAI reasoning models reject temperature altogether; omit it from the request and record effective default 1.0!
     assert gen_dict["max_gen_toks"] == 1024
-    assert gen_dict["temperature"] == 1.0
+    assert "temperature" not in gen_dict
     assert "top_p" not in gen_dict
     assert gen_dict["reasoning_effort"] == "high"
     assert rec["requested"]["temperature"] == 0.0
-    assert rec["sent_per_request"]["temperature"] == 1.0
+    assert "temperature" not in rec["sent_per_request"]
+    assert rec["effective_temperature"] == 1.0
+    assert rec["temperature_omitted_for_provider"] is True
     assert rec["sent_per_request"]["reasoning_effort"] == "high"
     assert rec["temperature_fixed_by_provider"] is True
-    assert "adjusted to temperature=1.0" in rec["temperature_effective_mismatch"]
+    assert "omitted from request" in rec["temperature_effective_mismatch"]
     assert "temperature" in rec["unmatched_with_local"]
     assert "reasoning_effort" in rec["unmatched_with_local"]
 
@@ -486,8 +488,8 @@ def test_cli_agentic_provider_evalscope_harbor_judge_isolation_and_failures(tmp_
     assert es_call["cmd"][es_call["cmd"].index("--api-url") + 1] == "https://api.openai.com/v1"
     assert es_call["cmd"][es_call["cmd"].index("--eval-batch-size") + 1] == "2"
     gc = json.loads(es_call["cmd"][es_call["cmd"].index("--generation-config") + 1])
-    # o3-mini enforces provider-fixed temperature=1.0 rather than sending invalid temperature=0.0!
-    assert gc["max_tokens"] == 1024 and gc["temperature"] == 1.0
+    # o3-mini rejects temperature altogether, so temperature is omitted from the request while effective_temperature=1.0!
+    assert gc["max_tokens"] == 1024 and "temperature" not in gc
     assert secret_oa not in " ".join(es_call["cmd"])
     assert secret_oa not in (run_dir / "manifest.yaml").read_text(encoding="utf-8")
     es_ev = manifest_mod.load(run_dir)["events"][-1]
@@ -711,6 +713,12 @@ def test_reference_evidence_parity_and_hub_card_separation(tmp_path):
     parity_temp = api_provider.reference_condition_parity(temp_mismatch_ref, local_cap, kind="capability")
     assert parity_temp["matched"] is False
     assert "effective temperature differs" in parity_temp["read_as"]
+
+    # Legacy local record missing prompt_format MUST fail parity rather than silently matching!
+    legacy_local = {k: v for k, v in local_cap.items() if k != "prompt_format"}
+    parity_legacy = api_provider.reference_condition_parity(ref_ok, legacy_local, kind="capability")
+    assert parity_legacy["matched"] is False
+    assert "prompt_format" in parity_legacy["read_as"]
 
     # Local report card also renders reference table + excluded reasons
     local_report = report.render_model_card(run_dir)

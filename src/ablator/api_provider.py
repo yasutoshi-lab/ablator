@@ -535,16 +535,18 @@ def normalize_api_gen_kwargs(
     out.pop("temperature", None)
     out.pop("top_p", None)
 
-    sent_temp = 1.0 if fixed_temp else requested_temp
+    omit_temp_in_request = fixed_temp and prov_name == "openai"
+    effective_temp = 1.0 if fixed_temp else requested_temp
     sent_top_p = None if fixed_temp else requested_top_p
 
     if prov_name == "anthropic" and sent_top_p is not None:
         raise ValueError(
-            f"Anthropic API does not allow specifying both temperature ({sent_temp}) and top_p ({sent_top_p}) "
+            f"Anthropic API does not allow specifying both temperature ({effective_temp}) and top_p ({sent_top_p}) "
             "simultaneously on modern Claude models; omit top_p or use greedy decoding (temperature=0) (issue #914)"
         )
 
-    out["temperature"] = sent_temp
+    if not omit_temp_in_request:
+        out["temperature"] = effective_temp
     if sent_top_p is not None:
         out["top_p"] = sent_top_p
     if resolved_cap is not None:
@@ -565,10 +567,9 @@ def normalize_api_gen_kwargs(
             out["extra_body"] = extra_body
 
     temp_mismatch = None
-    if fixed_temp and requested_temp != sent_temp:
-        temp_mismatch = (
-            f"requested temperature={requested_temp}, adjusted to temperature={sent_temp} because {fixed_reason}"
-        )
+    if fixed_temp and requested_temp != effective_temp:
+        action = "omitted from request (provider default 1.0)" if omit_temp_in_request else f"adjusted to temperature={effective_temp}"
+        temp_mismatch = f"requested temperature={requested_temp}, {action} because {fixed_reason}"
     top_p_omitted = None
     if fixed_temp and requested_top_p is not None:
         top_p_omitted = (
@@ -605,12 +606,14 @@ def normalize_api_gen_kwargs(
             **({"max_tokens": int(resolved_cap)} if resolved_cap is not None else {}),
         },
         "sent_per_request": {
-            "temperature": sent_temp,
+            **({} if omit_temp_in_request else {"temperature": effective_temp}),
             **({"top_p": sent_top_p} if sent_top_p is not None else {}),
             **({"max_tokens": int(resolved_cap)} if resolved_cap is not None else {}),
             **({"reasoning_effort": str(reasoning_effort["level"])} if reasoning_effort is not None else {}),
             **({"thinking_budget": int(thinking_budget)} if thinking_budget is not None else {}),
         },
+        "effective_temperature": effective_temp,
+        "temperature_omitted_for_provider": omit_temp_in_request,
         "temperature_fixed_by_provider": fixed_temp,
         "temperature_effective_mismatch": temp_mismatch,
         "unmatched_with_local": unmatched,
@@ -899,7 +902,11 @@ def reference_condition_parity(
         notes.append("unpinned model alias (snapshot not pinned)")
 
     ref_sent = sampling.get("sent_per_request") if isinstance(sampling.get("sent_per_request"), Mapping) else {}
-    ref_temp = ref_sent.get("temperature")
+    ref_temp = (
+        sampling.get("effective_temperature")
+        if sampling.get("effective_temperature") is not None
+        else ref_sent.get("temperature")
+    )
     ref_top_p = ref_sent.get("top_p")
 
     if local_record is None:
@@ -920,8 +927,10 @@ def reference_condition_parity(
                 reasons.append(f"generation_budget differs (reference={ref_budget}, local={loc_budget})")
             ref_fmt = ref_record.get("prompt_format")
             loc_fmt = local_record.get("prompt_format")
-            if ref_fmt and loc_fmt and ref_fmt != loc_fmt:
-                reasons.append(f"prompt_format differs (reference={ref_fmt!r}, local={loc_fmt!r})")
+            if ref_fmt != loc_fmt or not ref_fmt or not loc_fmt:
+                reasons.append(
+                    f"prompt_format differs or is unrecorded (reference={ref_fmt!r}, local={loc_fmt!r})"
+                )
             loc_temp, loc_top_p = _effective_local_sampling(local_record.get("gen_kwargs"))
             if isinstance(ref_temp, (int, float)) and not isinstance(ref_temp, bool) and loc_temp is not None:
                 if float(ref_temp) != float(loc_temp):
