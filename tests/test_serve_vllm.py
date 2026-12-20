@@ -230,7 +230,7 @@ def test_resolve_edited_from_save_and_ignores_adapter_export(tmp_path):
 
 
 def test_resolve_edited_handles_moved_run_dir_artifacts(tmp_path):
-    run_dir, artifacts, hashes = _make_run_dir(tmp_path, with_save=False)
+    run_dir, artifacts, _ = _make_run_dir(tmp_path, with_save=False)
     sizes, hashes = _write_fake_weights(artifacts)
     m = manifest_mod.load(run_dir)
     append_event(
@@ -921,6 +921,100 @@ def test_publish_server_settings_and_served_as_for_vllm():
         },
     }
     assert publish.server_settings(bad_tok) != publish.server_settings(edited_side)
+
+
+def test_publish_accepts_relative_local_base_served_with_resolved_path(tmp_path, monkeypatch):
+    """A local base named by a relative path in manifest.yaml still pairs cleanly in publish.agentic_evidence."""
+    local_base = tmp_path / "models" / "my-base"
+    _write_fake_weights(local_base)
+    other_base = tmp_path / "models" / "other-base"
+    _write_fake_weights(other_base)
+
+    monkeypatch.chdir(tmp_path)
+    rel_base = "models/my-base"
+    run_dir, artifacts, _ = _make_run_dir(
+        tmp_path, model=rel_base, revision="local", with_save=True, save_model_on_event=False,
+    )
+    base_plan = serve.build_plan(
+        run_dir, "base", port=8300, extra_args=["--max-model-len", "8192"], require_vllm=False,
+    )
+    edited_plan = serve.build_plan(
+        run_dir, "edited", port=8301, extra_args=["--max-model-len", "8192"], require_vllm=False,
+    )
+    assert base_plan.target.source_repo == str(local_base.resolve())
+    assert base_plan.target.source_revision == "local"
+
+    for side_name, score in (("base", 0.50), ("edited", 0.55)):
+        folder = run_dir / "agentic" / side_name
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "agentic_evalscope.json").write_text(
+            json.dumps({
+                "record_id": f"rec-{side_name}",
+                "scores": {"aa_lcr": {"name": "aa_lcr", "metrics": [{"name": "acc", "score": score, "num": 50}]}},
+            }),
+            encoding="utf-8",
+        )
+
+    m = manifest_mod.load(run_dir)
+    base_engine = base_plan.record()
+    edited_engine = edited_plan.record()
+    events = list(m["events"]) + [
+        {
+            "event": "agentic",
+            "status": "ok",
+            "details": {
+                "runner": "evalscope",
+                "side": "base",
+                "model": rel_base,
+                "model_path": str(local_base.resolve()),
+                "record_id": "rec-base",
+                "tasks": ["aa_lcr"],
+                "server": {"model_id": base_plan.served_model_name, "args": base_plan.server_args, "engine": base_engine},
+            },
+        },
+        {
+            "event": "agentic",
+            "status": "ok",
+            "details": {
+                "runner": "evalscope",
+                "side": "edited",
+                "model": str(artifacts),
+                "model_path": str(artifacts.resolve()),
+                "record_id": "rec-edited",
+                "tasks": ["aa_lcr"],
+                "server": {"model_id": edited_plan.served_model_name, "args": edited_plan.server_args, "engine": edited_engine},
+            },
+        },
+    ]
+
+    # Even when publish runs from another cwd, model_path + resolved source.repo match cleanly.
+    other_cwd = tmp_path / "elsewhere"
+    other_cwd.mkdir()
+    monkeypatch.chdir(other_cwd)
+    base_name, base_rev = publish.artifact_base(m)
+    assert (base_name, base_rev) == (rel_base, "local")
+    evidence = publish.agentic_evidence(run_dir, {**m, "events": events}, base_name, base_rev)
+    assert evidence["read_as"] == {"evalscope": "shown"}
+    assert evidence["rows"] == [("aa_lcr", 0.50, 0.55, None, None, None)]
+
+    # A server that loaded a different local directory is still rejected.
+    wrong_events = [
+        *events[:-2],
+        {
+            **events[-2],
+            "details": {
+                **events[-2]["details"],
+                "server": {
+                    **events[-2]["details"]["server"],
+                    "engine": {**base_engine, "source": {"repo": str(other_base.resolve()), "revision": "local"}},
+                },
+            },
+        },
+        events[-1],
+    ]
+    bad_evidence = publish.agentic_evidence(run_dir, {**m, "events": wrong_events}, base_name, base_rev)
+    assert bad_evidence["rows"] == []
+    assert "another checkpoint" in bad_evidence["read_as"]["evalscope"]
 
 
 # ---------------------------------------------------------------------------

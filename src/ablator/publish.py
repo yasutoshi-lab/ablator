@@ -900,6 +900,22 @@ def served_checkpoint(details: dict) -> str | None:
     return str(repo) if repo else None
 
 
+def _base_checkpoint_matches(details: dict, base: str | None, revision: str | None) -> bool:
+    """Whether a base server's recorded checkpoint matches ``base`` (normalizing paths for ``revision == 'local'``)."""
+    checkpoint = served_checkpoint(details)
+    if not checkpoint or not base:
+        return False
+    if checkpoint == base:
+        return True
+    if revision == "local":
+        expected = details.get("model_path") or base
+        try:
+            return Path(checkpoint).expanduser().resolve() == Path(str(expected)).expanduser().resolve()
+        except OSError:
+            return False
+    return False
+
+
 def server_settings(details: dict) -> list[str]:
     """The server's flags apart from the weights it loaded, which differ between the sides by design, and the
     engine that read them when the launcher's record names it: the same flags on another engine, another build of
@@ -997,7 +1013,7 @@ def agentic_evidence(run_dir: Path, manifest: dict, base: str | None,
             read_as[runner] = "the base side's server did not name the commit the artifact was made from"
         elif (b_tok_rev := _server_flag(b_details, "--tokenizer-revision")) is not None and b_tok_rev != revision:
             read_as[runner] = "the base side's server did not pin the tokenizer to the commit the artifact was made from"
-        elif served_engine(b_details) and served_checkpoint(b_details) != base:
+        elif served_engine(b_details) and not _base_checkpoint_matches(b_details, base, revision):
             # A server the launcher's record names read the file converted from that checkpoint, whatever alias it
             # answered to, so the checkpoint is the base the side names or the side is not the base (issue #778).
             read_as[runner] = "the base side's server read weights converted from another checkpoint"
