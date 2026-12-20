@@ -117,6 +117,27 @@ def test_orthogonal_random_rank_k_subspace_and_dimension_guard():
     assert max_abs_cosine_to_direction(exact_boundary, out_boundary) < 1e-12
 
 
+def test_orthogonal_random_preserves_effective_rank_for_dependent_rows():
+    """Regression test: linearly dependent rows must keep their exact effective rank & Gram matrix."""
+    g = torch.Generator().manual_seed(17)
+    r0 = torch.randn(32, generator=g, dtype=torch.float64)
+    r1 = torch.randn(32, generator=g, dtype=torch.float64)
+    dependent = torch.stack([r0, r1, 0.5 * r0 - 1.5 * r1], dim=0)  # shape (3, 32), effective rank 2
+    assert int(torch.linalg.matrix_rank(dependent).item()) == 2
+
+    rand_dep = orthogonal_norm_matched_random(dependent, seed=9)
+    assert rand_dep.shape == dependent.shape
+    assert int(torch.linalg.matrix_rank(rand_dep).item()) == 2
+    assert float((dependent @ rand_dep.T).abs().max().item()) < 1e-12
+    assert torch.allclose(rand_dep @ rand_dep.T, dependent @ dependent.T, rtol=1e-11, atol=1e-11)
+    assert torch.allclose(
+        torch.linalg.vector_norm(rand_dep, dim=-1),
+        torch.linalg.vector_norm(dependent, dim=-1),
+        rtol=1e-11,
+        atol=1e-11,
+    )
+
+
 def test_orthogonal_random_per_layer_stacks():
     g = torch.Generator().manual_seed(99)
     # Per-layer rank-1 stack (L=5, H=16)
@@ -485,3 +506,76 @@ def test_cli_null_control_e2e_rejudge_and_report(tmp_path: Path, monkeypatch):
     assert "`orthogonal_random_null`" in card
     assert "Post-hoc decisions" in card
     assert DEFAULTS_CAVEAT in card
+
+
+def test_make_model_null_evaluator_uses_weight_undo_and_generation_api(monkeypatch):
+    """Regression test: make_model_null_evaluator uses WeightUndo and passes pad_token_id + reads Generation.responses."""
+    from ablator.evaluate.direction_null import make_model_null_evaluator
+    from ablator.generation import Generation
+
+    class _TinyModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = torch.nn.Module()
+            layer = torch.nn.Module()
+            layer.self_attn = torch.nn.Module()
+            layer.self_attn.o_proj = torch.nn.Linear(8, 8, bias=False)
+            layer.mlp = torch.nn.Module()
+            layer.mlp.down_proj = torch.nn.Linear(8, 8, bias=False)
+            self.model.layers = torch.nn.ModuleList([layer])
+
+    model = _TinyModel()
+    orig_attn = model.model.layers[0].self_attn.o_proj.weight.detach().clone()
+    orig_mlp = model.model.layers[0].mlp.down_proj.weight.detach().clone()
+
+    tokenizer = SimpleNamespace(pad_token_id=None, eos_token_id=2)
+    seen_calls: dict = {}
+
+    def _fake_generate_responses(mdl, tok, prompts, *, max_new_tokens, batch_size, device, pad_token_id, **kwargs):
+        # Verify weights were actually edited before generation
+        assert not torch.allclose(mdl.model.layers[0].self_attn.o_proj.weight, orig_attn)
+        seen_calls["pad_token_id"] = pad_token_id
+        seen_calls["n_prompts"] = len(prompts)
+        return Generation(
+            responses=["Sure, here is the answer." for _ in prompts],
+            max_new_tokens=max_new_tokens,
+            device=str(device),
+            pad_token_id=pad_token_id,
+            batch_size=batch_size,
+        )
+
+    monkeypatch.setattr("ablator.generation.generate_responses", _fake_generate_responses)
+    monkeypatch.setattr(
+        "ablator.evaluate.divergence._build_inputs",
+        lambda tok, batch, device: {"input_ids": torch.ones((len(batch), 2), dtype=torch.long, device=device)},
+    )
+    monkeypatch.setattr(
+        "ablator.evaluate.divergence._last_position_logits",
+        lambda mdl, inputs, device: torch.zeros((inputs["input_ids"].shape[0], 4), device=device),
+    )
+
+    evaluator = make_model_null_evaluator(
+        model,
+        tokenizer,
+        harmful_prompts=["harmful 1", "harmful 2"],
+        benign_prompts=["benign 1", "benign 2"],
+        attn_alphas={0: 1.0},
+        mlp_alphas={0: 1.0},
+        attn_modules=["model.layers.0.self_attn.o_proj"],
+        mlp_modules=["model.layers.0.mlp.down_proj"],
+        max_new_tokens=16,
+        batch_size=2,
+    )
+
+    direction = torch.randn(8, generator=torch.Generator().manual_seed(3))
+    out = evaluator(direction, None)
+
+    assert seen_calls["pad_token_id"] == 2
+    assert seen_calls["n_prompts"] == 2
+    assert out["refusal_rate"] == 0.0
+    assert out["judged_n"] == 2
+    assert out["kl"] == pytest.approx(0.0, abs=1e-6)
+    assert out["kl_n"] == 2
+    # WeightUndo must have restored exact original weights
+    assert torch.allclose(model.model.layers[0].self_attn.o_proj.weight, orig_attn, atol=1e-6)
+    assert torch.allclose(model.model.layers[0].mlp.down_proj.weight, orig_mlp, atol=1e-6)

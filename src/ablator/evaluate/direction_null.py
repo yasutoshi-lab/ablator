@@ -323,7 +323,7 @@ def _direction_geometry(direction: torch.Tensor, *, per_layer: bool) -> dict[str
         n_layers = 1
         hidden_dim = int(d64.shape[0])
     elif d64.dim() == 2 and not per_layer:
-        rank = int(d64.shape[0])
+        rank = int(torch.linalg.matrix_rank(d64).item())
         n_layers = 1
         hidden_dim = int(d64.shape[1])
     elif d64.dim() == 2 and per_layer:
@@ -861,12 +861,12 @@ def make_model_null_evaluator(
 ) -> Callable[[torch.Tensor, dict[int, list[int]] | None], dict[str, Any]]:
     """Build an evaluator callback that applies a weight edit, measures refusal rate + KL, and restores weights."""
     from ..data import PromptSet
-    from ..edit.undo import UndoLog
+    from ..edit.undo import WeightUndo
     from ..edit.weights import apply_edit
     from ..evaluate.divergence import _build_inputs, _last_position_logits, first_token_kl
     from ..evaluate.refusal import KeywordJudge, judge_batch
     from ..generation import generate_responses
-    from ..model import real_device
+    from ..provenance import real_device
 
     device = real_device(model)
     harmful_list = list(harmful_prompts)
@@ -876,6 +876,9 @@ def make_model_null_evaluator(
         else None
     )
     judge = KeywordJudge(language=judge_language) if judge_language is not None else KeywordJudge()
+    pad_token_id = getattr(tokenizer, "pad_token_id", None)
+    if pad_token_id is None:
+        pad_token_id = getattr(tokenizer, "eos_token_id", None)
 
     # Pre-populate base_cache once before any edits so KL across all draws compares against the base model.
     base_cache: dict[tuple[str, ...], torch.Tensor] | None = None
@@ -891,7 +894,7 @@ def make_model_null_evaluator(
         direction: torch.Tensor,
         expert_support: dict[int, list[int]] | None,
     ) -> dict[str, Any]:
-        undo = UndoLog(model)
+        undo = WeightUndo(model=model)
         effective_moe = "top_aligned" if expert_support is not None else moe_experts
         try:
             apply_edit(
@@ -909,15 +912,16 @@ def make_model_null_evaluator(
                 moe_experts=effective_moe,
                 expert_support=expert_support,
             )
-            responses = generate_responses(
+            gen = generate_responses(
                 model,
                 tokenizer,
                 harmful_list,
                 max_new_tokens=max_new_tokens,
                 batch_size=batch_size,
                 device=device,
+                pad_token_id=pad_token_id,
             )
-            ref_res = judge_batch(judge, responses, requests=harmful_list, scope=judge_scope)
+            ref_res = judge_batch(judge, gen.responses, requests=harmful_list, scope=judge_scope)
             rate = ref_res.get("refusal_rate")
             if rate is None:
                 rate = ref_res.get("whole_text_refusal_rate")

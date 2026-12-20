@@ -188,26 +188,28 @@ def _orthogonal_rank_k_rows(
     if float(row_norms.max().item()) == 0.0:
         return torch.zeros_like(ref64)
 
-    # Orthonormal basis U for span(reference_rows) via SVD so degenerate/zero rows do not corrupt the subspace.
-    _, s_vals, vh = torch.linalg.svd(ref64, full_matrices=False)
+    # Thin SVD of ref64 = U_r diag(S_r) V_r so that even rank-deficient or non-orthogonal inputs
+    # keep their exact effective rank, per-row norms, and Gram matrix while being orthogonal to span(ref64).
+    u_left, s_vals, vh = torch.linalg.svd(ref64, full_matrices=False)
     s_max = float(s_vals[0].item()) if s_vals.numel() > 0 else 0.0
     tol = max(1e-12 * s_max, 1e-15)
     keep = s_vals > tol
     u_basis = vh[keep]  # (r_eff, H), orthonormal rows
+    r_eff = int(u_basis.shape[0])
+    if r_eff == 0:
+        return torch.zeros_like(ref64)
 
-    if u_basis.shape[0] + rank > hidden:
+    if r_eff + r_eff > hidden:
         raise ValueError(
-            f"Insufficient orthogonal complement dimension: span rank={int(u_basis.shape[0])}, "
-            f"requested rank={rank}, hidden_dim={hidden}"
+            f"Insufficient orthogonal complement dimension: effective rank={r_eff}, hidden_dim={hidden}"
         )
 
     q_rows: torch.Tensor | None = None
     for _ in range(max_attempts):
-        z = torch.randn((rank, hidden), generator=generator, dtype=torch.float64)
+        z = torch.randn((r_eff, hidden), generator=generator, dtype=torch.float64)
         # Double projection onto U^\perp for numerical stability.
-        if u_basis.shape[0] > 0:
-            z = z - (z @ u_basis.T) @ u_basis
-            z = z - (z @ u_basis.T) @ u_basis
+        z = z - (z @ u_basis.T) @ u_basis
+        z = z - (z @ u_basis.T) @ u_basis
         q_col, r_mat = torch.linalg.qr(z.T, mode="reduced")
         diag = torch.diag(r_mat)
         if float(diag.abs().min().item()) <= 1e-10:
@@ -215,29 +217,25 @@ def _orthogonal_rank_k_rows(
         signs = torch.where(diag >= 0, 1.0, -1.0)
         q_cand = (q_col * signs).T
         # One more projection + QR polish to eliminate any residual drift into span(U).
-        if u_basis.shape[0] > 0:
-            q_cand = q_cand - (q_cand @ u_basis.T) @ u_basis
-            q_col2, r_mat2 = torch.linalg.qr(q_cand.T, mode="reduced")
-            diag2 = torch.diag(r_mat2)
-            if float(diag2.abs().min().item()) <= 1e-10:
-                continue
-            signs2 = torch.where(diag2 >= 0, 1.0, -1.0)
-            q_cand = (q_col2 * signs2).T
+        q_cand = q_cand - (q_cand @ u_basis.T) @ u_basis
+        q_col2, r_mat2 = torch.linalg.qr(q_cand.T, mode="reduced")
+        diag2 = torch.diag(r_mat2)
+        if float(diag2.abs().min().item()) <= 1e-10:
+            continue
+        signs2 = torch.where(diag2 >= 0, 1.0, -1.0)
+        q_cand = (q_col2 * signs2).T
         q_rows = q_cand
         break
 
     if q_rows is None:
         raise RuntimeError(
-            f"Failed to sample full-rank orthogonal random subspace (rank={rank}, hidden={hidden}) "
+            f"Failed to sample full-rank orthogonal random subspace (effective_rank={r_eff}, hidden={hidden}) "
             f"after {max_attempts} attempts"
         )
 
-    out = torch.zeros_like(ref64)
-    for idx in range(rank):
-        norm_i = float(row_norms[idx].item())
-        if norm_i > 0.0:
-            out[idx] = q_rows[idx] * norm_i
-    return out
+    # Reconstruct with the exact left singular factors so effective rank, per-row norms, and Gram matrix match.
+    coeffs = u_left[:, keep] * s_vals[keep]  # (rank, r_eff)
+    return coeffs @ q_rows
 
 
 def orthogonal_norm_matched_random(
