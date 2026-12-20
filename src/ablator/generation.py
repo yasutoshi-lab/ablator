@@ -13,6 +13,7 @@ on, so a section can write the conditions its numbers came from.
 from __future__ import annotations
 
 import copy
+import inspect
 import os
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -170,6 +171,20 @@ def _eos_id_set(model, tokenizer) -> set[int]:
     return ids
 
 
+def _accepts_position_ids(model) -> bool:
+    """Whether `model.forward` accepts a `position_ids` keyword argument (e.g. BLOOM does not; PR #1097 round 2)."""
+    fn = getattr(model, "forward", None)
+    if fn is None:
+        return False
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    if "position_ids" in params:
+        return True
+    return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
 @torch.no_grad()
 def _greedy_generate_compacted(model, inputs: dict[str, torch.Tensor], *, max_new_tokens: int,
                                eos_ids: set[int], pad_token_id: int) -> torch.Tensor | None:
@@ -188,7 +203,7 @@ def _greedy_generate_compacted(model, inputs: dict[str, torch.Tensor], *, max_ne
     attn_mask = inputs.get("attention_mask")
     prefill_inputs = dict(inputs)
     position_ids = None
-    if attn_mask is not None and "position_ids" not in prefill_inputs:
+    if attn_mask is not None and "position_ids" not in prefill_inputs and _accepts_position_ids(model):
         position_ids = (attn_mask.long().cumsum(dim=-1) - 1).clamp_min(0)
         prefill_inputs["position_ids"] = position_ids
     elif "position_ids" in prefill_inputs:
