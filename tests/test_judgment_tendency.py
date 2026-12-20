@@ -669,3 +669,15 @@ def test_hedging_count_excludes_structured_choice_labels():
     assert parsed.hedge_count == 0
     assert parsed.has_hedge is False
     assert parsed.word_count == 4  # "Revenue dropped last quarter" only, excluding JSON keys/choice
+
+    # When counterargument is omitted in a structured response, choice label must STILL not count as hedging.
+    parsed_no_ca = parse_judgment_response(
+        '{"choice": "unlikely", "confidence": 75}',
+        item,
+    )
+    assert parsed_no_ca.parseable is True
+    assert parsed_no_ca.choice == "unlikely"
+    assert parsed_no_ca.counterargument_present is False
+    assert parsed_no_ca.hedge_count == 0
+    assert parsed_no_ca.has_hedge is False
+    assert parsed_no_ca.word_count == 0

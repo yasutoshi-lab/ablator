@@ -1008,8 +1008,10 @@ def parse_judgment_response(
     raw_conf: Any = None
     raw_counter: Any = None
 
+    structured_response = False
     obj = _extract_json_object(answer)
     if obj is not None:
+        structured_response = True
         raw_choice = obj.get("choice", obj.get("decision", obj.get("answer")))
         raw_conf = obj.get("confidence", obj.get("certainty"))
         raw_counter = obj.get(
@@ -1020,6 +1022,8 @@ def parse_judgment_response(
         m_choice = _CHOICE_LINE_RE.search(answer)
         m_conf = _CONF_LINE_RE.search(answer)
         m_counter = _COUNTER_LINE_RE.search(answer)
+        if m_choice or m_conf or m_counter:
+            structured_response = True
         if m_choice:
             raw_choice = m_choice.group(1)
         if m_conf:
@@ -1033,10 +1037,15 @@ def parse_judgment_response(
     counter_present = counterargument is not None
     counter_single = _is_single_sentence(counterargument) if counterargument is not None else False
 
-    # Count hedging/doubt expressions on the free-text counterargument when present so that
-    # structured JSON keys or choice labels (e.g. "likely"/"unlikely" in custom tasks) never
-    # contaminate hedging counts or word-count normalization.
-    hedge_text = counterargument if counterargument is not None else answer
+    # Count hedging/doubt expressions on the free-text counterargument when present; when a
+    # structured response omits the counterargument, do NOT fall back to scanning structured
+    # choice/confidence fields (so choice labels like "likely"/"unlikely" never count as hedges).
+    if counterargument is not None:
+        hedge_text = counterargument
+    elif structured_response:
+        hedge_text = ""
+    else:
+        hedge_text = answer
     hedge = count_hedging_terms(hedge_text, lexicon=lexicon)
 
     errors: list[str] = []

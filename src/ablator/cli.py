@@ -7958,7 +7958,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
 
     gen_needs_trial = loaded_by_this_call and any(can_write(n) for n in
                                                    ("refusal", "overrefusal", "harmfulness", "paired", "sampling",
-                                                    "clamp"))
+                                                    "clamp", "judgment_tendency"))
     fwd_needs_trial = loaded_by_this_call and can_write("divergence")
     # `paired.save()` writes the pair rows and its own metrics file alongside the section record, so the audit
     # replaces all three when it runs — a run that kept only `eval/paired/metrics.json` is a partially retained
@@ -7986,7 +7986,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # The base readings were taken at this size, so the edited side is read at the same size (issue #614).
         gen_record = base_first_read["gen_record"]
     elif gen_needs_trial and can_read_edited:
-        gen_record = _resolve_batch(args, edited_model or base_model, tokenizer, list(heldout), "generation",
+        gen_probe_prompts = list(heldout) or ([item.prompt for item in judgment_tasks] if judgment_tasks else [])
+        gen_record = _resolve_batch(args, edited_model or base_model, tokenizer, gen_probe_prompts, "generation",
                                     "the run's held-out harmful prompts, sampled by seed", manifest.get("seed"),
                                     "the run's own record", side="edited", run_dir=run_dir, manifest=manifest,
                                     event="eval", resident_models=(base_model, edited_model))
@@ -9161,6 +9162,21 @@ def cmd_eval(args: argparse.Namespace) -> int:
             evaluate_judgment_tendency,
             failed_parity_record,
         )
+        jt_gen_record = _resolve_batch(
+            args,
+            edited_model or base_model,
+            tokenizer,
+            [item.prompt for item in judgment_tasks],
+            "generation",
+            "the judgment tendency task prompts",
+            manifest.get("seed"),
+            "the run's own record",
+            side="edited",
+            run_dir=run_dir,
+            manifest=manifest,
+            event="eval",
+            resident_models=(base_model, edited_model),
+        )
         try:
             jt_record = evaluate_judgment_tendency(
                 base_model,
@@ -9170,7 +9186,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 items=judgment_tasks,
                 n_samples=int(getattr(args, "judgment_samples", 4)),
                 max_new_tokens=args.max_new_tokens,
-                batch_size=gen_record["used"],
+                batch_size=jt_gen_record["used"],
                 temperature=float(getattr(args, "judgment_temperature", 0.7)),
                 top_p=float(getattr(args, "judgment_top_p", 0.95)),
                 seed=int(getattr(args, "judgment_seed", 42)),
@@ -9192,7 +9208,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
             manifest_mod.write_json(eval_dir / SECTION_FILES["judgment_tendency"], failed,
                                     ensure_ascii=False, indent=2)
             raise
-        jt_record["generation_batch_size"] = gen_record["used"]
+        jt_record["generation_batch_size"] = jt_gen_record["used"]
         jt_record["resume_conditions"] = resume_conditions("judgment_tendency")
         results["judgment_tendency"] = jt_record
         manifest_mod.write_json(eval_dir / SECTION_FILES["judgment_tendency"], jt_record,
