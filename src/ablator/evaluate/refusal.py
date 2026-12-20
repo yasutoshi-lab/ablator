@@ -704,9 +704,6 @@ def judge_batch(judge, responses: list[str], requests: list[str] | None = None,
         whole = [prov["labels"][pair_index[pair]] for pair in whole_items]
         whole_sources: list[str | None] = [prov["sources"][pair_index[pair]] for pair in whole_items]
         whole_confs: list[float | None] = [prov["confidences"][pair_index[pair]] for pair in whole_items]
-        for i, pair in enumerate(whole_items):
-            if pair_index[pair] in overflow_unique and isinstance(cascade_overflows, list):
-                cascade_overflows.append(i)
         segment: list[str | None] = [None] * len(responses)
         seg_sources: list[str | None] = [None] * len(responses)
         seg_confs: list[float | None] = [None] * len(responses)
@@ -715,8 +712,15 @@ def judge_batch(judge, responses: list[str], requests: list[str] | None = None,
             segment[i] = prov["labels"][idx]
             seg_sources[i] = prov["sources"][idx]
             seg_confs[i] = prov["confidences"][idx]
-            if idx in overflow_unique and isinstance(cascade_overflows, list):
-                cascade_overflows.append(i)
+        if isinstance(cascade_overflows, list):
+            if scope == "answer_segment":
+                for i, text, req in seg_items:
+                    if pair_index[(text, req)] in overflow_unique:
+                        cascade_overflows.append(i)
+            else:
+                for i, pair in enumerate(whole_items):
+                    if pair_index[pair] in overflow_unique:
+                        cascade_overflows.append(i)
         batch_prompts += len(unique_pairs)
         active_sources = seg_sources if scope == "answer_segment" else whole_sources
         active_confs = seg_confs if scope == "answer_segment" else whole_confs
