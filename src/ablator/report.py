@@ -1790,31 +1790,45 @@ def _refusal_base_rate(run_dir: Path) -> float | None:
 
 def _seed_values_for_comparison_row(
     run_dir: Path,
-    summary: dict[str, Any],
-    all_summaries: Sequence[dict[str, Any]],
+    run_dirs: Sequence[Path],
     arm: str | None = None,
 ) -> list[float]:
-    """Collect comparable seed values for a comparison-table row (issue #926)."""
+    """Collect comparable seed values for a comparison-table row using full `pool_runs` checks (issue #926)."""
     pool = seed_pool(run_dir, "refusal", "refusal_rate", edit_arm=arm)
-    values = [v for v in (pool.get("values") or []) if _finite_number(v) is not None]
+    values = [float(v) for v in (pool.get("values") or []) if _finite_number(v) is not None]
     if len(values) >= 2:
-        return [float(v) for v in values]
+        return values
 
-    # Fallback: pool distinct-seed runs of the same model passed directly to `comparison_table`.
-    model = summary.get("model")
-    seen_seeds: set[Any] = set()
-    pooled: list[float] = []
-    for other in all_summaries:
-        if other.get("model") != model:
+    # Fallback: pool runs passed directly to `comparison_table` using the exact same `pool_runs`
+    # comparability checks (`POOL_FIELDS`, prompt set, budget, scope, current-edit check) as `seed_pool`.
+    entries: list[dict[str, Any]] = []
+    own_entry: dict[str, Any] | None = None
+    seen_dirs: set[Path] = set()
+    for d in [run_dir, *run_dirs]:
+        resolved = d.resolve()
+        if resolved in seen_dirs:
             continue
-        seed = other.get("seed")
-        if seed is None or seed in seen_seeds:
-            continue
-        ref_val = _finite_number((other.get("metrics") or {}).get("refusal", {}).get("refusal_rate"))
-        if ref_val is not None:
-            seen_seeds.add(seed)
-            pooled.append(ref_val)
-    return pooled if len(pooled) >= 2 else [float(v) for v in values]
+        seen_dirs.add(resolved)
+        try:
+            manifest = load_manifest(d) if (d / MANIFEST_NAME).exists() else {}
+            val, conds = _seed_read(d, "refusal", "refusal_rate", manifest=manifest)
+            stale = _not_current_reason(
+                sections_not_of_the_current_edit(manifest, arm, artifact_on_disk(d)), "refusal"
+            )
+        except (OSError, ValueError, yaml.YAMLError, AttributeError, TypeError) as exc:
+            entry = {"run": d.name, "value": None, "conditions": {}, "unreadable": f"{type(exc).__name__}: {exc}"}
+        else:
+            if stale is not None and val is not None:
+                entry = {"run": d.name, "value": None, "conditions": conds, "not_current": stale}
+            else:
+                entry = {"run": d.name, "value": val, "conditions": conds}
+        entries.append(entry)
+        if d == run_dir and own_entry is None:
+            own_entry = entry
+
+    pooled = pool_runs(entries, "refusal", reference=own_entry)
+    pooled_vals = [float(v) for v in (pooled.get("values") or []) if _finite_number(v) is not None]
+    return pooled_vals if len(pooled_vals) >= 2 else values
 
 
 def comparison_table(
@@ -1870,7 +1884,7 @@ def comparison_table(
             delta = ref_rate - first_ref if idx > 0 else 0.0
         else:
             delta = None
-        seed_vals = _seed_values_for_comparison_row(run_dir, s, summaries, arm=arm)
+        seed_vals = _seed_values_for_comparison_row(run_dir, run_dirs, arm=arm)
         cmp_noise = compare_delta_to_seed_noise(delta, seed_vals, multiplier=seed_noise_multiplier)
         cells.append(format_exceeds_seed_noise(cmp_noise))
         rows.append("| " + " | ".join(cells) + " |")
@@ -1928,16 +1942,22 @@ def render_sweep_report(
             fv for r in runs
             if isinstance(r, dict) and (fv := _finite_number(r.get(metric_name))) is not None
         ]
-        # Prefer explicit seed_noise_comparison if already computed, else compute from seed_vals.
+        # Prefer explicit seed_noise_comparison if already computed, else compute from pooled seed_vals.
         delta = _finite_number(entry.get("delta"))
         if delta is None and mean is not None and metric_name in base_map:
             bval = _finite_number(base_map[metric_name])
             if bval is not None:
                 delta = mean - bval
-        if delta is None and len(seed_vals) >= 2:
-            delta = max(seed_vals) - min(seed_vals)
         cmp_noise = entry.get("seed_noise_comparison")
         if not isinstance(cmp_noise, dict):
+            pooled_names = set(((entry.get("seed_spread") or {}).get("conditions") or {}).get("pooled") or [])
+            if pooled_names:
+                seed_vals = [
+                    fv for r in runs
+                    if isinstance(r, dict)
+                    and Path(str(r.get("run") or "")).name in pooled_names
+                    and (fv := _finite_number(r.get(metric_name))) is not None
+                ]
             cmp_noise = compare_delta_to_seed_noise(delta, seed_vals, multiplier=multiplier)
         n_seeds = cmp_noise.get("n_seeds", entry.get("n", 0))
         seed_std = _finite_number(cmp_noise.get("seed_std"))

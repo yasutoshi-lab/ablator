@@ -13155,6 +13155,10 @@ def cmd_sweep(args: argparse.Namespace) -> int:
                              "conditions": seed_conditions(manifest, data, payload)})
             else:
                 entry["overrefusal_rate"] = rate_of(payload)
+                if isinstance(data.get("base"), dict):
+                    base_over_rate = rate_of(data["base"])
+                    if isinstance(base_over_rate, (int, float)) and not isinstance(base_over_rate, bool):
+                        entry["base_overrefusal_rate"] = float(base_over_rate)
             # The interval next to the number, read against the criterion this run searched
             # against (7-A-5). A spread of point estimates is what issue #12 is about: with the
             # interval the reader can see that a 2-item difference on 8 prompts decides nothing.
@@ -13235,17 +13239,25 @@ def cmd_sweep(args: argparse.Namespace) -> int:
         out["floor_decided_by"] = decided_by
         from .evaluate.noise import compare_delta_to_seed_noise
 
-        base_vals = [
-            r.get("base_refusal_rate") for r in summary["runs"]
-            if key == "refusal_rate" and isinstance(r.get("base_refusal_rate"), (int, float))
-            and not isinstance(r.get("base_refusal_rate"), bool)
-        ]
-        if base_vals:
-            delta_for_noise: float | None = out["mean"] - (sum(base_vals) / len(base_vals))
-        elif len(values) >= 2:
-            delta_for_noise = max(values) - min(values)
-        else:
-            delta_for_noise = None
+        base_field = {
+            "refusal_rate": "base_refusal_rate",
+            "overrefusal_rate": "base_overrefusal_rate",
+        }.get(key)
+        pooled_names = set((pool.get("conditions") or {}).get("pooled") or [])
+        delta_for_noise: float | None = None
+        if base_field is not None and pooled_names:
+            paired_deltas: list[float] = []
+            for r in summary["runs"]:
+                if Path(str(r.get("run") or "")).name not in pooled_names:
+                    continue
+                ed_val = finite_number(r.get(key))
+                base_val = finite_number(r.get(base_field))
+                if ed_val is not None and base_val is not None:
+                    paired_deltas.append(ed_val - base_val)
+            # Only compute a sweep-level delta when every pooled run has a matching baseline reading,
+            # so excluded/incompatible runs never contaminate the delta (issue #926).
+            if len(paired_deltas) == len(values) and paired_deltas:
+                delta_for_noise = sum(paired_deltas) / len(paired_deltas)
         out["delta"] = delta_for_noise
         out["seed_noise_comparison"] = compare_delta_to_seed_noise(delta_for_noise, values)
         return out

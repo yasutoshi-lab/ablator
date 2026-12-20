@@ -506,3 +506,59 @@ def test_render_sweep_report_multi_seed_and_single_seed():
     assert "kl_budget=0.15" in md
     assert "NVIDIA A100-SXM4-80GB (x1)" in md
     assert "exact=0, normalized=0" in md
+
+
+def test_comparison_table_does_not_pool_incompatible_experiments_by_model_name(tmp_path: Path):
+    """Two distinct-seed runs of the same model with different KL budgets must not be pooled."""
+    r0 = _make_full_run(tmp_path / "run-a", seed=0, refusal_rate=0.10, base_refusal_rate=0.90, kl_budget=0.15)
+    r1 = _make_full_run(tmp_path / "run-b", seed=1, refusal_rate=0.40, base_refusal_rate=0.90, kl_budget=0.50)
+
+    md = comparison_table([r0, r1])
+    assert "| Exceeds seed noise |" in md
+    # Neither run has a comparable second seed, so both rows must stay unmeasured.
+    data_rows = [line for line in md.splitlines() if line.startswith("| tiny/model/")]
+    assert len(data_rows) == 2
+    for row in data_rows:
+        assert "n/a (<2 seeds)" in row
+
+
+def test_render_sweep_report_leaves_delta_unmeasured_without_baseline():
+    """Without a baseline, seed range must never be substituted as an observed effect delta."""
+    sweep_summary = {
+        "model": "tiny/model",
+        "seeds": [0, 1, 2],
+        "runs": [
+            {"run": "/tmp/exp-seed0", "seed": 0, "first_token_kl": 0.05},
+            {"run": "/tmp/exp-seed1", "seed": 1, "first_token_kl": 0.09},
+            {"run": "/tmp/exp-seed2", "seed": 2, "first_token_kl": 0.07},
+        ],
+        "spread": {
+            "first_token_kl": {"n": 3, "mean": 0.07},
+        },
+    }
+    md = render_sweep_report(sweep_summary)
+    assert "| first_token_kl | 3 | 0.07 | 0.02 | n/a | n/a (no delta) |" in md
+
+
+def test_render_sweep_report_respects_pooled_run_subset():
+    """Only runs in `seed_spread.conditions.pooled` enter `seed_std` when recomputed."""
+    sweep_summary = {
+        "model": "tiny/model",
+        "seeds": [0, 1, 2],
+        "runs": [
+            {"run": "/tmp/exp-seed0", "seed": 0, "refusal_rate": 0.10},
+            {"run": "/tmp/exp-seed1", "seed": 1, "refusal_rate": 0.10},
+            # Excluded outlier run (incompatible condition)
+            {"run": "/tmp/exp-seed2", "seed": 2, "refusal_rate": 0.90},
+        ],
+        "spread": {
+            "refusal_rate": {
+                "n": 2,
+                "mean": 0.10,
+                "delta": -0.80,
+                "seed_spread": {"conditions": {"pooled": ["exp-seed0", "exp-seed1"]}},
+            },
+        },
+    }
+    md = render_sweep_report(sweep_summary)
+    assert "| refusal_rate | 2 | 0.1 | 0 | -0.8 | yes (seed_std=0, n=2) |" in md
