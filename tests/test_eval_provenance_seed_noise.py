@@ -935,6 +935,19 @@ def test_prompt_set_overlap_distinguishes_unreadable_judge_outputs_from_missing_
     assert "excluded_overlap_refusal_rate_withheld" not in rec_unmeasured
     assert rec_unmeasured["missing_answer_withholding_status"] == "unmeasured"
 
+    # Also handles per-scope dict format produced by `judge_batch`.
+    rec_dict = compute_prompt_set_overlap(
+        est,
+        ev,
+        labels=labels,
+        estimation_sources=["contrast_set.dev_harmful", "contrast_set.harmless_contrast"],
+        eval_source="heldout_en",
+        scope="answer_segment",
+        judge_outputs_unreadable={"answer_segment": 1, "whole_text": 0},
+    )
+    assert "excluded_overlap_refusal_rate_withheld" not in rec_dict
+    assert rec_dict["missing_answer_withholding_status"] == "unmeasured"
+
     # With explicit per-item answers_absent=[False, False, False], None label is judge-unreadable, not missing answer.
     rec_exact = compute_prompt_set_overlap(
         est,

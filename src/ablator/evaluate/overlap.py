@@ -114,6 +114,19 @@ def estimation_prompts_from_manifest(
     return prompts, sources, None, missing_sources
 
 
+def _unreadable_judge_count(value: Any, scope: str) -> int:
+    """Extract the unreadable-judge count for `scope` from an int or per-scope dict."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    if isinstance(value, dict):
+        scoped = value.get(scope)
+        if isinstance(scoped, int) and not isinstance(scoped, bool):
+            return scoped
+        ints = [v for v in value.values() if isinstance(v, int) and not isinstance(v, bool)]
+        return max(ints, default=0)
+    return 0
+
+
 def compute_prompt_set_overlap(
     estimation_prompts: Sequence[str] | None,
     eval_prompts: Sequence[str] | None,
@@ -125,7 +138,7 @@ def compute_prompt_set_overlap(
     missing_estimation_sources: Sequence[str] = (),
     scope: str | None = "answer_segment",
     answers_absent: Sequence[bool] | None = None,
-    judge_outputs_unreadable: int | None = None,
+    judge_outputs_unreadable: int | dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Measure exact and normalized overlap between direction-estimation and eval prompt sets.
 
@@ -239,7 +252,7 @@ def compute_prompt_set_overlap(
                     if n_non_overlapping > 0
                     else None
                 )
-            elif isinstance(judge_outputs_unreadable, int) and not isinstance(judge_outputs_unreadable, bool) and judge_outputs_unreadable > 0:
+            elif _unreadable_judge_count(judge_outputs_unreadable, effective_scope) > 0:
                 # Per-item answer-absence flags were not provided and some None labels came from
                 # unreadable judge outputs, so we cannot attribute None labels to missing answers.
                 record["missing_answer_withholding_status"] = "unmeasured"
