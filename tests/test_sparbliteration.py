@@ -526,3 +526,16 @@ def test_mixed_sparse_and_dense_fused_experts_project_only_unmasked_biases():
         assert torch.equal(p, held[n]), n
 
 
+def test_uneven_splits_compute_refusal_contrib_from_full_set_means():
+    W = torch.tensor([[1.0, 1.0], [0.0, 0.0]])
+    r = torch.tensor([1.0, 0.0])
+    # 5 harmful prompts split into 2 chunks of sizes (3, 2).
+    harm = torch.tensor([[1.0, 10.0], [1.0, 10.0], [1.0, 10.0], [4.0, 1.0], [4.0, 1.0]])
+    benign = torch.zeros((5, 2))
+
+    res = score_writer_columns(W, r, harm, benign, splits=2)
+    expected = harm.mean(dim=0) - benign.mean(dim=0)  # [2.2, 6.4]
+    assert torch.allclose(res.refusal_contrib, expected, atol=1e-6)
+
+
+

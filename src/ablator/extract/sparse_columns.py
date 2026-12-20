@@ -201,6 +201,8 @@ def score_writer_columns(
             w_proj_signed = torch.zeros(in_features, dtype=torch.float32)
 
     # Disjoint subset split consistency filter: retain columns with z_j > 0 on every split.
+    # Compute the overall refusal contribution from the full-set means so unequal split sizes
+    # do not overweight smaller splits.
     harm_chunks = torch.tensor_split(harm_cpu, splits, dim=0)
     benign_chunks = torch.tensor_split(benign_cpu, splits, dim=0)
     split_zs = [
@@ -209,7 +211,7 @@ def score_writer_columns(
     ]
     stacked_zs = torch.stack(split_zs, dim=0)  # (splits, in_features)
     consistent = (stacked_zs > 0.0).all(dim=0)
-    z_mean = stacked_zs.mean(dim=0)
+    z_mean = w_proj_signed * (harm_cpu.mean(dim=0) - benign_cpu.mean(dim=0))
 
     # Benign refusal-direction write RMS, with optional post-norm Jacobian scaling.
     W_proj_benign, prompt_scale = _apply_post_norm_jacobian(
