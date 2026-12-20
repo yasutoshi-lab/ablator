@@ -196,6 +196,22 @@ def test_ablator_cli_exposes_vllm_speculative_decoding_flags():
     eval_default = parser.parse_args(["eval", "--model", "org/m", "--run-dir", "out"])
     assert eval_default.speculative_decoding is None
 
+    # cmd_eval explicitly rejects --speculative-decoding when no vLLM judge path is active (never silently ignored)
+    assert cli.cmd_eval(parser.parse_args([
+        "eval", "--model", "org/m", "--run-dir", "out",
+        "--speculative-decoding", "mtp",
+    ])) == 2
+    assert cli.cmd_eval(parser.parse_args([
+        "eval", "--model", "org/m", "--run-dir", "out",
+        "--asr-judge-model", "org/judge", "--backend", "hf",
+        "--speculative-decoding", "ngram",
+    ])) == 2
+    assert cli.cmd_eval(parser.parse_args([
+        "eval", "--model", "org/m", "--run-dir", "out",
+        "--asr-judge-model", "org/judge", "--backend", "vllm",
+        "--speculative-decoding", "mtp", "--prompt-lookup-max", "4",
+    ])) == 2
+
 
 # --- llama-server speculative decoding flags & CLI ---
 

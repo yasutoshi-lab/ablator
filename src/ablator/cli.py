@@ -5875,6 +5875,30 @@ def cmd_eval(args: argparse.Namespace) -> int:
         """The flag's value when this call read it, None when its reading was not built (issue #711)."""
         return None if name in unread_flags else getattr(args, name, None)
 
+    spec_flags = (
+        getattr(args, "speculative_decoding", None),
+        getattr(args, "num_speculative_tokens", None),
+        getattr(args, "prompt_lookup_max", None),
+        getattr(args, "prompt_lookup_min", None),
+    )
+    if any(v is not None for v in spec_flags):
+        if not getattr(args, "asr_judge_model", None) or getattr(args, "backend", "hf") == "hf":
+            print("ERROR: --speculative-decoding on `ablator eval` applies only to the vLLM harmfulness judge "
+                  "(--asr-judge-model with --backend vllm|auto); it cannot be applied to the HF transformers "
+                  "evaluation path (issue #1116)", file=sys.stderr)
+            return 2
+        from ablator import backend as _backend
+        try:
+            _backend.resolve_speculative_config(
+                spec_flags[0],
+                num_speculative_tokens=spec_flags[1],
+                prompt_lookup_max=spec_flags[2],
+                prompt_lookup_min=spec_flags[3],
+            )
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
     # The held-out rate is judged under the budget the run's extract judged its filter under, unless the call names
@@ -11188,7 +11212,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="seed for the tuning sample (default: the run's manifest seed). The trial is a seeded "
                         "draw, so a rerun has to name the seed it read the rate on (issue #125)")
     p.add_argument("--speculative-decoding", choices=["mtp", "ngram"], default=None,
-                   help="opt-in training-free speculative decoding for vLLM (`mtp` or `ngram`; off by default so "
+                   help="opt-in training-free speculative decoding for the vLLM harmfulness judge "
+                        "(--asr-judge-model with --backend vllm|auto; `mtp` or `ngram`; off by default so "
                         "high-concurrency workloads are not degraded; issue #1116)")
     p.add_argument("--num-speculative-tokens", type=int, default=None,
                    help="number of speculative tokens per step for --speculative-decoding (issue #1116)")
