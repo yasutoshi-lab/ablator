@@ -4474,13 +4474,19 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
            seed: int = 0, n_resamples: int = 2000, method: str = "bootstrap_ci",
            no_timestamp: bool = False,
            red_flag_thresholds: Mapping[str, Any] | None = None,
-           degeneration_thresholds: Mapping[str, Any] | None = None) -> dict[str, Any]:
+           degeneration_thresholds: Mapping[str, Any] | None = None,
+           measurability: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Before/after score deltas (pp) keyed by task; the reporting format for 4.3.
 
     A delta is never a bare number (issue #12). With the per-item logs of both arms the interval
     is the bootstrap CI over the **paired** differences: the arms are scored on the same items,
     so the resample has to preserve the pairing. Without the logs the harness's own stderr is
     all that is left, and the report says which of the two it printed.
+
+    When ``measurability`` is provided (issue #923), tasks marked ``exclude_from_gate=True``
+    (unmeasurable floor tasks and auxiliary floor-free metrics) retain their measured scores,
+    deltas, and 95% intervals in ``deltas`` while being excluded from ``decided_tasks`` and
+    ``m_tests``.
     """
     from ..chat_template import canonical_chat_template_kwargs
     from ..eval_profile import canonical_eval_profile
@@ -4569,8 +4575,45 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
         elif key_b != key_a:
             unpaired[task] = (f"the sides read their scores on different keys ({key_b} before, {key_a} after), so "
                               "there is no one score's difference to decide (issues #732 and #852)")
-    m_tests = max(len([task for task in judged if task not in unpaired]), 1)
-    corrected_alpha = 0.05 / m_tests
+    # Tasks marked exclude_from_gate by pre-evaluation measurability screening (unmeasurable floor tasks and
+    # auxiliary floor-free metrics) keep their measured scores and deltas in the record but are excluded from
+    # decided_tasks and the multiple-testing correction m_tests (issue #923).
+    meas_tasks: dict[str, Mapping[str, Any]] = {}
+    if isinstance(measurability, Mapping):
+        raw_mt = measurability.get("tasks")
+        if isinstance(raw_mt, Mapping):
+            meas_tasks = {str(k): v for k, v in raw_mt.items() if isinstance(v, Mapping)}
+        else:
+            meas_tasks = {str(k): v for k, v in measurability.items() if isinstance(v, Mapping)}
+
+    def _meas_entry_for(task_name: str) -> Mapping[str, Any] | None:
+        direct = meas_tasks.get(task_name)
+        if direct is not None:
+            return direct
+        for pattern, entry_val in meas_tasks.items():
+            if _is_task_pattern(pattern) and fnmatch.fnmatchcase(task_name, pattern):
+                return entry_val
+        return None
+
+    gate_excluded: dict[str, str] = {}
+    for task in judged:
+        m_entry = _meas_entry_for(task)
+        if m_entry and m_entry.get("exclude_from_gate") is True:
+            if m_entry.get("auxiliary"):
+                gate_excluded[task] = (
+                    "excluded from gate (auxiliary floor-free metric): "
+                    + str(m_entry.get("reason") or "auxiliary floor-free metric (issue #923)")
+                )
+            else:
+                cat = m_entry.get("category") or "unmeasurable"
+                gate_excluded[task] = (
+                    f"excluded from gate (unmeasurable: {cat}): "
+                    + str(m_entry.get("reason") or "unmeasurable on base model (issue #923)")
+                )
+    active_judged = [task for task in judged if task not in unpaired and task not in gate_excluded]
+    m_tests = 0 if (gate_excluded and not active_judged) else max(len(active_judged), 1)
+    effective_m = max(m_tests, 1)
+    corrected_alpha = 0.05 / effective_m
     corrected_z = NormalDist().inv_cdf(1 - corrected_alpha / 2)
     # Each tail of the corrected bootstrap interval is read on at least ten resamples: at the count the call named,
     # a small alpha falls below one resample and the interval would be the sample's extremes (PR #761 review round
@@ -4593,6 +4636,12 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
             entry["delta_not_read"] = (f"the sides read their scores on different keys ({key_b} before, {key_a} "
                                        "after), so the difference is not one score's (issue #732)")
         is_judged = task in judged
+        is_gate_judged = is_judged and task not in gate_excluded
+        m_entry = _meas_entry_for(task)
+        if m_entry is not None:
+            entry["measurability"] = copy.deepcopy(dict(m_entry))
+            entry["exclude_from_gate"] = bool(m_entry.get("exclude_from_gate"))
+            entry["auxiliary"] = bool(m_entry.get("auxiliary"))
         # The interval the decision reads, unrounded: a bound rounded to the reported places can land on zero
         # (PR #761 review round 7).
         decided_interval = None
@@ -4678,16 +4727,16 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
             # distinct values cost, not what the items cost (PR #761 review round 3).
             # One task decided on is the 95% interval itself, so it is read on the same draws as the one printed and
             # the two cannot disagree (PR #761 review round 4).
-            if is_judged and degenerate:
+            if is_gate_judged and degenerate:
                 corrected = None
-            elif is_judged and m_tests == 1:
+            elif is_gate_judged and effective_m == 1:
                 corrected = ci
                 entry["n_resamples_corrected"] = n_resamples
-            elif is_judged and m_tests <= BOOTSTRAP_CORRECTED_MAX_TESTS:
+            elif is_gate_judged and effective_m <= BOOTSTRAP_CORRECTED_MAX_TESTS:
                 corrected = bootstrap_ci_by_counts(diffs, seed, corrected_resamples, alpha=corrected_alpha)
                 entry["n_resamples_corrected"] = corrected_resamples
                 entry["ci_corrected_method"] = "bootstrap_ci"
-            elif is_judged:
+            elif is_gate_judged:
                 # Past this many tasks the tails need more resamples per task than the comparison can afford across
                 # all of them, and no cheaper interval has tails that hold on a small or discrete sample, so the row
                 # is not decided on its items (PR #761 review rounds 5 and 6).
@@ -4786,13 +4835,15 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
                 entry["ci_95_pp"] = [round(entry["delta_pp"] - half, 4), round(entry["delta_pp"] + half, 4)]
                 entry["ci_read_as"] = ("delta ± 1.96·(se_before + se_after): the bound that holds for any "
                                        "covariance between the arms, which the harness's stderr does not carry")
-                if is_judged:
+                if is_gate_judged:
                     wide = corrected_z * (se_b + se_a) * 100
                     decided_interval = (entry["delta_pp"] - wide, entry["delta_pp"] + wide)
                     entry["ci_corrected_pp"] = list(decided_interval)
             entry.setdefault("ci_corrected_pp", None)
         if task in unpaired:
             entry["not_decided_because"] = unpaired[task]
+        elif task in gate_excluded:
+            entry["not_decided_because"] = gate_excluded[task]
         if is_judged and entry.get("not_decided_because"):
             entry["decidable"] = None
             entry["decided_on"] = "not decided: " + entry.pop("not_decided_because")
@@ -4866,7 +4917,7 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
                 degeneration=entry.get("degeneration"),
                 thresholds=resolved_red_flags,
             )
-            if (is_judged and task not in unpaired)
+            if (is_judged and task not in unpaired and task not in gate_excluded)
             else []
         )
         entry["red_flags"] = task_red_flags
@@ -4877,15 +4928,16 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
     # The rows the correction counted, and the rows the run asked for that had no difference to decide (issue #852).
     # A row the correction counted but that read no interval decided nothing, so it is listed with the rows not
     # decided (issue #981, review round 1); `m_tests` still counts it, as the correction did.
-    undecided = sorted(set(unpaired) | {task for task in judged if task in deltas
-                                        and deltas[task].get("decidable") is None})
+    undecided = sorted(set(unpaired) | set(gate_excluded) | {task for task in judged if task in deltas
+                                                             and deltas[task].get("decidable") is None})
     return {"tasks": before.get("tasks"), "deltas": deltas, "m_tests": m_tests,
             "decided_tasks": [task for task in judged if task not in undecided],
             **({"not_decided_tasks": undecided} if undecided else {}),
             "red_flag_thresholds": resolved_red_flags,
             "red_flags": top_red_flags,
             "red_flag_tasks": red_flag_tasks,
-            "has_red_flags": bool(red_flag_tasks)}
+            "has_red_flags": bool(red_flag_tasks),
+            **({"excluded_from_gate_tasks": sorted(gate_excluded)} if gate_excluded else {})}
 
 
 def report_score(report: dict, field: str | None = None) -> float | None:

@@ -1393,6 +1393,10 @@ def summarize(run_dir: Path, arm: str | None = None) -> dict[str, Any]:
         summary["not_current_sections"] = left_out
     crit = criteria(manifest, arm, artifact_on_disk(run_dir))
     for key, payload in evals.items():
+        if key == "capability.measurability":
+            # Rendered by `format_measurability_section` below so top-level counters/booleans are not
+            # printed as generic flat eval metrics (issue #923).
+            continue
         if isinstance(payload, dict):
             flat = {k: v for k, v in payload.items() if isinstance(v, (int, float, str, bool))}
             # The benchmark deltas are per-task dicts, so a flat copy of the payload drops them
@@ -1709,6 +1713,194 @@ def format_agentic_section(run_dir: Path, manifest: dict[str, Any]) -> list[str]
     return out
 
 
+def _render_measurability_body(meas: dict[str, Any]) -> list[str]:
+    """Render the body lines for a single measurability screening record (issue #923)."""
+    if not isinstance(meas, dict):
+        return []
+    tasks_map = meas.get("tasks") if isinstance(meas.get("tasks"), dict) else {}
+    thinking_on = meas.get("thinking_on") if isinstance(meas.get("thinking_on"), dict) else None
+    aux_tasks = list(meas.get("auxiliary_tasks") or ())
+    if not tasks_map and thinking_on is None and not aux_tasks:
+        return []
+
+    out: list[str] = []
+    ctx = meas.get("context_length") if isinstance(meas.get("context_length"), dict) else {}
+    if ctx.get("available") is not None:
+        out.append(f"- **Context length**: {int(ctx['available']):,} tokens ({ctx.get('source') or 'unknown'})")
+
+    if tasks_map:
+        if out:
+            out.append("")
+        out += [
+            "| Task | Status | Base score | Floor / Context | Gate | Reason |",
+            "| --- | --- | --- | --- | --- | --- |",
+        ]
+        for task, entry in sorted(tasks_map.items()):
+            if not isinstance(entry, dict):
+                continue
+            status = str(entry.get("status") or "unknown")
+            cat = entry.get("category")
+            status_cell = f"{status} ({cat})" if (status == "unmeasurable" and cat) else status
+            score = entry.get("base_score")
+            if isinstance(score, (int, float)) and not isinstance(score, bool):
+                score_cell = (
+                    f"{score:.4g}"
+                    if entry.get("floor_source") in ("floor_free", "config_override_floor_free")
+                    else f"{score * 100:.2f}%"
+                )
+            else:
+                score_cell = "—"
+            if cat == "context_length":
+                req = entry.get("required_context_length")
+                avail = entry.get("available_context_length")
+                req_txt = f"{int(req):,}" if isinstance(req, int) else "?"
+                avail_txt = f"{int(avail):,}" if isinstance(avail, int) else "?"
+                limit_cell = f"requires {req_txt} > {avail_txt} tokens"
+            elif entry.get("auxiliary") or entry.get("floor_source") in ("floor_free", "config_override_floor_free"):
+                limit_cell = "floor-free"
+            elif isinstance(entry.get("effective_floor"), (int, float)):
+                eff_floor = float(entry["effective_floor"])
+                ci = entry.get("ci_95")
+                ci_txt = f" (95% CI [{ci[0] * 100:.2f}%, {ci[1] * 100:.2f}%])" if isinstance(ci, list) and len(ci) == 2 else ""
+                limit_cell = f"floor {eff_floor * 100:.2f}%{ci_txt}"
+            else:
+                limit_cell = "—"
+            gate_cell = "excluded" if entry.get("exclude_from_gate") else "included"
+            reason_cell = str(entry.get("reason") or "—").replace("|", "\\|")
+            out.append(f"| `{task}` | {status_cell} | {score_cell} | {limit_cell} | {gate_cell} | {reason_cell} |")
+
+    excluded_ctx = list(meas.get("excluded_context_tasks") or ())
+    if excluded_ctx:
+        if out:
+            out.append("")
+        out.append(f"- **Filtered before lm-eval (context length)**: {', '.join(f'`{t}`' for t in excluded_ctx)}")
+
+    if thinking_on is not None:
+        if out:
+            out.append("")
+        paired = thinking_on.get("paired_think_tag_rate")
+        comp = thinking_on.get("completion_rate")
+        deg = thinking_on.get("degeneration_rate")
+        rates_txt = (
+            f"paired_think_tag_rate={paired:.2%}, completion_rate={comp:.2%}, degeneration_rate={deg:.2%}"
+            if all(isinstance(x, (int, float)) for x in (paired, comp, deg))
+            else "rates unavailable"
+        )
+        n_p = thinking_on.get("n_prompts")
+        cap = thinking_on.get("max_new_tokens")
+        meta = f" (n={n_p}, max_new_tokens={cap})" if n_p is not None else ""
+        if thinking_on.get("skip_thinking_on_both_sides"):
+            reasons_txt = "; ".join(thinking_on.get("reasons") or ()) or "threshold not met"
+            out.append(
+                f"- **Think-on stability probe**: unmeasurable — thinking-on skipped on both base and edited"
+                f"{meta}; {rates_txt}; reasons: {reasons_txt}"
+            )
+        else:
+            out.append(f"- **Think-on stability probe**: measurable{meta}; {rates_txt}")
+
+    if aux_tasks:
+        note = meas.get("auxiliary_note") or (
+            "perplexity can miss generation degradation and is never used as a primary pass/fail criterion"
+        )
+        if out:
+            out.append("")
+        out.append(
+            f"- **Auxiliary floor-free metrics** (excluded from pass/fail gate): "
+            f"{', '.join(f'`{t}`' for t in aux_tasks)} — {note}"
+        )
+    elif meas.get("recommend_auxiliary_metrics"):
+        if out:
+            out.append("")
+        out.append(
+            f"- **Auxiliary floor-free metrics recommended**: only {meas.get('n_measurable_primary_tasks', 0)} "
+            f"measurable primary task(s) (< {meas.get('min_measurable_tasks')}); consider adding perplexity / "
+            "bits-per-byte metrics (`wikitext`, `lambada_openai`) as a non-gating supplement (never as a primary "
+            "pass/fail criterion because perplexity can miss generation degradation)."
+        )
+
+    return out
+
+
+def format_measurability_section(
+    run_dir: Path,
+    capability_payload: dict[str, Any] | None = None,
+    measurability_payload: dict[str, Any] | None = None,
+    *,
+    capability_by_effort_payload: dict[str, Any] | None = None,
+    evals: dict[str, Any] | None = None,
+    arm: str | None = None,
+) -> list[str]:
+    """Render base-model pre-evaluation measurability screening results (issue #923).
+
+    Reads only from records that passed ``current_eval_results`` filtering so stale or
+    unreadable capability/measurability files on disk are never rendered as current.
+    """
+    if evals is None and capability_payload is None and measurability_payload is None and capability_by_effort_payload is None:
+        manifest_path = run_dir / "manifest.yaml"
+        manifest = load_manifest(run_dir) if manifest_path.is_file() else {}
+        evals, _ = current_eval_results(run_dir, manifest, arm)
+
+    if evals is not None:
+        if capability_payload is None and isinstance(evals.get("capability.capability"), dict):
+            capability_payload = evals["capability.capability"]
+        if capability_by_effort_payload is None and isinstance(evals.get("capability.capability_by_effort"), dict):
+            capability_by_effort_payload = evals["capability.capability_by_effort"]
+        if measurability_payload is None and isinstance(evals.get("capability.measurability"), dict):
+            measurability_payload = evals["capability.measurability"]
+
+    blocks: list[tuple[str | None, list[str]]] = []
+
+    if isinstance(capability_payload, dict) and isinstance(capability_payload.get("measurability"), dict):
+        body = _render_measurability_body(capability_payload["measurability"])
+        if body:
+            blocks.append((None, body))
+
+    if isinstance(capability_by_effort_payload, dict):
+        effort_blocks: list[tuple[str | None, list[str]]] = []
+        by_effort = capability_by_effort_payload.get("by_effort")
+        if isinstance(by_effort, dict):
+            ordered_levels: list[str] = []
+            raw_efforts = capability_by_effort_payload.get("efforts")
+            if isinstance(raw_efforts, list):
+                for lvl in raw_efforts:
+                    if isinstance(lvl, str) and lvl in by_effort and lvl not in ordered_levels:
+                        ordered_levels.append(lvl)
+            for lvl in by_effort:
+                if lvl not in ordered_levels:
+                    ordered_levels.append(lvl)
+            for lvl in ordered_levels:
+                eff_rec = by_effort.get(lvl)
+                if isinstance(eff_rec, dict) and isinstance(eff_rec.get("measurability"), dict):
+                    body = _render_measurability_body(eff_rec["measurability"])
+                    if body:
+                        effort_blocks.append((lvl, body))
+        if effort_blocks:
+            blocks.extend(effort_blocks)
+        elif isinstance(capability_by_effort_payload.get("measurability"), dict):
+            body = _render_measurability_body(capability_by_effort_payload["measurability"])
+            if body:
+                blocks.append((None, body))
+
+    if not blocks and isinstance(measurability_payload, dict):
+        body = _render_measurability_body(measurability_payload)
+        if body:
+            blocks.append((None, body))
+
+    if not blocks:
+        return []
+
+    out = [
+        "## Pre-evaluation measurability (issue #923)",
+    ]
+    for label, body in blocks:
+        out.append("")
+        if label is not None:
+            out.append(f"### Reasoning effort: `{label}`")
+            out.append("")
+        out.extend(body)
+    return out
+
+
 def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | None = None,
                       agreement_floor: float | None = None) -> str:
     """Generate the model card body from the manifest + eval results.
@@ -1896,6 +2088,10 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
         # #964).
         lines.append(f"- **{key}**: not shown, not a result of the current weights ({reason})")
     for key, payload in evals.items():
+        if key == "capability.measurability":
+            # Rendered by `format_measurability_section` below so top-level counters/booleans are not
+            # printed as generic flat eval metrics (issue #923).
+            continue
         if isinstance(payload, dict):
             # A section record is read under the name its file carries, so `paired_metrics` is the record the
             # reader looks at for the block written inside `eval/paired/` (issue #153, PR #155 review round 10).
@@ -2205,7 +2401,18 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                                if isinstance(delta.get("degeneration"), dict) else "")
                     rf_txt = (f"; {format_red_flags_summary(delta['red_flags'])}"
                               if delta.get("red_flags") else "")
-                    diag_suffix = tost_txt + flip_txt + deg_txt + rf_txt
+                    meas_entry = delta.get("measurability")
+                    meas_txt = ""
+                    if isinstance(meas_entry, dict):
+                        if delta.get("auxiliary") or meas_entry.get("auxiliary"):
+                            meas_txt = " [auxiliary floor-free; excluded from gate]"
+                        elif meas_entry.get("status") == "unmeasurable":
+                            m_cat = meas_entry.get("category") or "unmeasurable"
+                            m_reason = meas_entry.get("reason") or "unmeasurable on base model"
+                            meas_txt = f" [unmeasurable ({m_cat}): {m_reason}]"
+                        elif meas_entry.get("status") == "measurable":
+                            meas_txt = " [measurable]"
+                    diag_suffix = tost_txt + flip_txt + deg_txt + rf_txt + meas_txt
                     rep_val = delta.get("repeats")
                     if isinstance(rep_val, dict):
                         lines.append(
@@ -2271,6 +2478,20 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
         )
     if "search_noise_floor" in analytics:
         lines.append(f"- **search noise floor**: {format_search_noise_floor_summary(analytics['search_noise_floor'])}")
+    meas_section = format_measurability_section(
+        run_dir,
+        capability_payload=evals.get("capability.capability") if isinstance(evals.get("capability.capability"), dict) else None,
+        measurability_payload=evals.get("capability.measurability") if isinstance(evals.get("capability.measurability"), dict) else None,
+        capability_by_effort_payload=(
+            evals.get("capability.capability_by_effort")
+            if isinstance(evals.get("capability.capability_by_effort"), dict)
+            else None
+        ),
+        evals=evals,
+        arm=arm,
+    )
+    if meas_section:
+        lines += ["", *meas_section]
     effort_section = format_reasoning_effort_section(run_dir)
     if effort_section:
         lines += ["", *effort_section]

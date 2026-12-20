@@ -10495,6 +10495,22 @@ def _cmd_capability_reference(args: argparse.Namespace) -> int:
         print(f"INPUT ERROR: --num-fewshot must be a non-negative integer, got {ref_num_fewshot!r} (issue #918)",
               file=sys.stderr)
         return 2
+    if (
+        getattr(args, "check_measurability", False)
+        or getattr(args, "measurability_file", None) is not None
+        or getattr(args, "context_length", None) is not None
+        or getattr(args, "include_auxiliary_metrics", False)
+        or getattr(args, "auxiliary_tasks", None) is not None
+        or getattr(args, "probe_thinking", False)
+    ):
+        print(
+            "INPUT ERROR: --check-measurability, --measurability-file, --context-length, "
+            "--include-auxiliary-metrics, --auxiliary-tasks, and --probe-thinking apply only to local "
+            "base-vs-edited capability runs and cannot be combined with commercial API --provider / --side "
+            "reference runs (issues #914, #923)",
+            file=sys.stderr,
+        )
+        return 2
     try:
         spec = resolve_provider(getattr(args, "provider", None), backend=args.backend)
         if spec is None:
@@ -10677,6 +10693,531 @@ def _cmd_capability_reference(args: argparse.Namespace) -> int:
     return 0
 
 
+def _print_measurability_summary(meas_record: dict[str, Any]) -> None:
+    ctx = meas_record.get("context_length") or {}
+    if ctx.get("available") is not None:
+        print(f"measurability context length: {ctx['available']:,} tokens ({ctx.get('source')})")
+    for task, entry in (meas_record.get("tasks") or {}).items():
+        status = entry.get("status")
+        cat = entry.get("category")
+        reason = entry.get("reason")
+        if status == "auxiliary":
+            print(f"  [auxiliary, excluded from gate] {task}: {reason}")
+        elif status == "unmeasurable":
+            print(f"  [unmeasurable ({cat})] {task}: {reason}")
+        elif status == "measurable":
+            score = entry.get("base_score")
+            score_txt = f"{score * 100:.2f}%" if isinstance(score, (int, float)) else "n/a"
+            floor = entry.get("effective_floor")
+            floor_txt = f", floor {floor * 100:.2f}%" if isinstance(floor, (int, float)) else ""
+            print(f"  [measurable] {task}: base {score_txt}{floor_txt}")
+        else:
+            print(f"  [{status}] {task}")
+    tp = meas_record.get("thinking_on")
+    if isinstance(tp, dict):
+        rates = (
+            f"paired_tags={tp.get('paired_think_tag_rate', 0.0):.2%}, "
+            f"completion={tp.get('completion_rate', 0.0):.2%}, "
+            f"degeneration={tp.get('degeneration_rate', 0.0):.2%}"
+        )
+        if tp.get("skip_thinking_on_both_sides"):
+            print(f"  [thinking_on: unmeasurable — skip on both sides] {rates}; "
+                  f"reasons: {'; '.join(tp.get('reasons') or ())}")
+        else:
+            print(f"  [thinking_on: measurable] {rates}")
+    if meas_record.get("recommend_auxiliary_metrics") and not meas_record.get("auxiliary_tasks"):
+        print(
+            f"NOTE: only {meas_record.get('n_measurable_primary_tasks', 0)} measurable primary task(s) "
+            f"(< {meas_record.get('min_measurable_tasks')}); consider adding floor-free auxiliary metrics "
+            "(--include-auxiliary-metrics) as a non-gating supplement (issue #923)",
+            file=sys.stderr,
+        )
+
+
+def cmd_measurability(args: argparse.Namespace) -> int:
+    """Pre-evaluation base-model measurability screening (issue #923).
+
+    Checks context-length compatibility BEFORE launching lm-eval, evaluates base-model chance-floor
+    measurability, optionally probes think-on stability, and writes eval/capability/measurability.json
+    + a `measurability` event in manifest.yaml.
+    """
+    from . import backend
+    from .chat_template import (
+        active_chat_template_kwargs,
+        parse_chat_template_kwargs,
+        resolve_run_chat_template_kwargs,
+    )
+    from .config import (
+        config_dir,
+        config_file_problem,
+        degeneration as degeneration_config,
+        generation,
+        generation_budget,
+        measurability as measurability_config,
+    )
+    from .evaluate import measurability as meas_mod
+    from .evaluate.capability import run_lm_eval
+    from .reasoning_effort import (
+        active_reasoning_effort,
+        gen_kwargs_to_cli_args,
+        merge_effort_into_chat_template_kwargs,
+        resolve_run_reasoning_effort,
+    )
+    from .vllm_determinism import (
+        check_loglikelihood_prefix_caching,
+        inspect_vllm_model_args,
+        loglikelihood_tasks,
+    )
+
+    config_problem = config_file_problem(args.config_root, "eval/default.yaml")
+    if config_problem:
+        print(f"INPUT ERROR: {config_problem}", file=sys.stderr)
+        return 2
+    cfg_root = config_dir(args.config_root)
+    config_read_from = str((cfg_root / "eval" / "default.yaml").resolve())
+    try:
+        meas_cfg = measurability_config(cfg_root)
+        deg_cfg = degeneration_config(cfg_root)
+        requested_tasks = meas_mod.parse_task_list(args.tasks, flag_name="--tasks")
+        aux_tasks = meas_mod.resolve_auxiliary_tasks(
+            getattr(args, "auxiliary_tasks", None),
+            include_auxiliary=bool(getattr(args, "include_auxiliary_metrics", False)),
+            config_defaults=meas_cfg["auxiliary_tasks"],
+        )
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    if getattr(args, "skip_floor_check", False) and getattr(args, "base_scores_file", None) is not None:
+        print("INPUT ERROR: --skip-floor-check and --base-scores-file cannot be combined (issue #923)",
+              file=sys.stderr)
+        return 2
+
+    gen = generation(cfg_root)
+    gen_kwargs = args.gen_kwargs or gen["gen_kwargs"]
+    try:
+        budget = generation_budget(gen_kwargs)
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc} (issue #409)", file=sys.stderr)
+        return 2
+
+    run_dir = Path(args.run_dir)
+    if (run_dir / manifest_mod.MANIFEST_NAME).is_file():
+        manifest = manifest_mod.load(run_dir)
+    else:
+        manifest = manifest_mod.init_manifest(
+            run_dir, model=args.model, config="measurability", seed=None,
+            environment=environment.collect(), if_absent=True,
+        )
+
+    eval_dir = run_dir / "eval" / "capability"
+    out_path = Path(args.out).expanduser() if getattr(args, "out", None) else (eval_dir / "measurability.json")
+    try:
+        rel_out = out_path.resolve().relative_to(run_dir.resolve()).as_posix()
+    except ValueError:
+        rel_out = None
+    will_run_lm_eval = (
+        not getattr(args, "skip_floor_check", False)
+        and getattr(args, "base_scores_file", None) is None
+    )
+    guard_writes: list[str] = []
+    if rel_out is not None:
+        guard_writes.append(rel_out)
+    if will_run_lm_eval:
+        guard_writes.append("eval/capability/measurability_base/normalized.json")
+    guard_write_dir = "eval/capability" if (rel_out is not None or will_run_lm_eval) else None
+    if guard_writes or guard_write_dir is not None:
+        guard = _retention_guard(
+            args, run_dir, "measurability",
+            writes=guard_writes or None,
+            write_dir=guard_write_dir,
+        )
+        if guard:
+            return _refuse(args, run_dir, manifest, "measurability", guard)
+
+    provenance_block = manifest.get("provenance") or {}
+    loaded, load_revision = pinned_commit(manifest.get("edit") or {}, provenance_block, args.model, args.revision)
+    logical_card = logical_card_of(args.device)
+    native_context, native_from = (
+        (None, "not read: the HF path sizes no context")
+        if args.backend == "hf"
+        else backend.supported_context(args.model, load_revision)
+    )
+
+    resolved_profile = None
+    eval_profile_record: dict[str, Any] | None = None
+    profile_toggle_ct: dict[str, Any] | None = None
+    profile_ctx: int | None = None
+    explicit_ctx = getattr(args, "context_length", None)
+    if getattr(args, "eval_profile", None) is not None or getattr(args, "thinking_mode", None) is not None:
+        from .eval_profile import (
+            extract_explicit_eos_tokens,
+            extract_explicit_gen_kwargs,
+            resolve_eval_profile,
+        )
+
+        try:
+            explicit_cap, explicit_sampling, explicit_other = extract_explicit_gen_kwargs(
+                args.gen_kwargs, evalscope=False
+            )
+            explicit_eos = extract_explicit_eos_tokens(explicit_other)
+            explicit_ct_cli = (
+                parse_chat_template_kwargs(args.chat_template_kwargs)
+                if getattr(args, "chat_template_kwargs", None) is not None
+                else None
+            )
+            explicit_details: dict[str, str] = {}
+            if explicit_ctx is not None:
+                explicit_details["context_length"] = "--context-length"
+            if explicit_cap is not None:
+                explicit_details["max_new_tokens"] = "--gen-kwargs"
+            for skey in explicit_sampling:
+                explicit_details[f"sampling.{skey}"] = "--gen-kwargs"
+            if explicit_eos is not None:
+                explicit_details["eos_tokens"] = "--gen-kwargs"
+            if explicit_ct_cli is not None:
+                explicit_details["thinking_toggle"] = "--chat-template-kwargs"
+            resolved_profile = resolve_eval_profile(
+                model=args.model,
+                revision=load_revision,
+                base_model=manifest.get("model") or provenance_block.get("source"),
+                profile=getattr(args, "eval_profile", None),
+                thinking_mode=getattr(args, "thinking_mode", None),
+                config_root=cfg_root,
+                explicit_context_length=explicit_ctx,
+                explicit_max_new_tokens=explicit_cap,
+                explicit_sampling=explicit_sampling or None,
+                explicit_thinking_toggle=explicit_ct_cli,
+                explicit_eos_tokens=explicit_eos,
+                explicit_details=explicit_details or None,
+            )
+            gen_kwargs = resolved_profile.lm_eval_gen_kwargs(
+                args.gen_kwargs, fallback_gen_kwargs=gen["gen_kwargs"],
+                backend="vllm" if args.backend in ("vllm", "auto") else "hf",
+            )
+            budget = generation_budget(gen_kwargs)
+            profile_ctx = resolved_profile.values.get("context_length")
+            if profile_ctx is not None:
+                if budget is not None and budget >= profile_ctx:
+                    raise ValueError(
+                        f"eval_profile max_new_tokens={budget} must be smaller than context_length={profile_ctx} "
+                        "(issue #922)"
+                    )
+                known_native_ctx = (
+                    native_context if native_context is not None else resolved_profile.config_context_length
+                )
+                known_native_from = native_from if native_context is not None else "local config.json"
+                if known_native_ctx is not None and profile_ctx > known_native_ctx:
+                    raise ValueError(
+                        f"eval_profile context_length={profile_ctx} exceeds model native context "
+                        f"{known_native_ctx} ({known_native_from}); refusing YaRN/context extension (issue #922)"
+                    )
+        except ValueError as exc:
+            print(f"INPUT ERROR: {exc}", file=sys.stderr)
+            return 2
+        if args.backend != "hf" and profile_ctx is not None:
+            native_context = profile_ctx
+            ctx_src = resolved_profile.sources.get("context_length") or {}
+            native_from = f"eval_profile ({ctx_src.get('source')}: {ctx_src.get('detail')})"
+        toggle_val = resolved_profile.values.get("thinking_toggle")
+        if isinstance(toggle_val, dict) and toggle_val:
+            profile_toggle_ct = dict(toggle_val)
+        eval_profile_record = resolved_profile.to_record()
+
+    try:
+        effort_spec = (
+            resolve_run_reasoning_effort(manifest, getattr(args, "reasoning_effort", None), args.model)
+            if getattr(args, "reasoning_effort", None) is not None
+            else (active_reasoning_effort() or resolve_run_reasoning_effort(manifest, None, args.model))
+        )
+        if getattr(args, "chat_template_kwargs", None) is not None:
+            parsed_ct = parse_chat_template_kwargs(args.chat_template_kwargs)
+            merged_ct = merge_effort_into_chat_template_kwargs(parsed_ct, effort_spec)
+            ct_kwargs = resolve_run_chat_template_kwargs(manifest, merged_ct)
+            if profile_toggle_ct is not None:
+                ct_kwargs = merge_effort_into_chat_template_kwargs(dict(profile_toggle_ct), effort_spec)
+        else:
+            ct_kwargs = active_chat_template_kwargs() or resolve_run_chat_template_kwargs(manifest, None)
+            if profile_toggle_ct is not None:
+                ct_kwargs = {**(ct_kwargs or {}), **profile_toggle_ct}
+            if effort_spec is not None:
+                ct_kwargs = merge_effort_into_chat_template_kwargs(ct_kwargs, effort_spec)
+        avail_ctx, avail_ctx_src = meas_mod.resolve_model_context_length(
+            explicit_context_length=explicit_ctx,
+            eval_profile=eval_profile_record,
+            model=args.model,
+            revision=load_revision,
+            native_context=native_context,
+            native_context_from=native_from,
+        )
+        base_scores_file = getattr(args, "base_scores_file", None)
+        loaded_scores: dict[str, Any] | None = (
+            meas_mod.load_base_scores_file(base_scores_file)
+            if base_scores_file is not None
+            else None
+        )
+        known_score_tasks = (
+            list((loaded_scores.get("scores") or {}).keys())
+            if loaded_scores is not None
+            else None
+        )
+        kept_primary, ctx_excluded_primary = meas_mod.filter_tasks_by_context_length(
+            requested_tasks,
+            avail_ctx,
+            available_context_source=avail_ctx_src,
+            task_context_lengths=meas_cfg["task_context_lengths"],
+            available_tasks=known_score_tasks,
+        )
+        kept_aux, ctx_excluded_aux = meas_mod.filter_tasks_by_context_length(
+            aux_tasks,
+            avail_ctx,
+            available_context_source=avail_ctx_src,
+            task_context_lengths=meas_cfg["task_context_lengths"],
+            available_tasks=known_score_tasks,
+        )
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    ctx_excluded: dict[str, dict[str, Any]] = {**ctx_excluded_primary, **ctx_excluded_aux}
+    runnable_tasks = list(kept_primary) + [t for t in kept_aux if t not in kept_primary]
+
+    thinking_on_result: dict[str, Any] | None = None
+    if getattr(args, "probe_thinking", False):
+        probe_gen_kwargs = (
+            args.gen_kwargs
+            if (eval_profile_record is not None and eval_profile_record.get("thinking_mode") == "off")
+            else gen_kwargs
+        )
+        probe_apply_ct = bool(getattr(args, "apply_chat_template", False))
+        probe_gen = meas_mod.default_thinking_probe_generator(
+            args.model,
+            revision=load_revision,
+            device=args.device,
+            chat_template_kwargs=ct_kwargs,
+            reasoning_effort=effort_spec,
+            eval_profile=eval_profile_record,
+            gen_kwargs=probe_gen_kwargs,
+            apply_chat_template=probe_apply_ct,
+        )
+        thinking_on_result = meas_mod.run_thinking_probe(
+            generator=probe_gen,
+            max_new_tokens=getattr(args, "thinking_probe_max_tokens", None),
+            cfg=meas_cfg,
+            degeneration_cfg=deg_cfg,
+        )
+        if effort_spec is not None:
+            thinking_on_result["reasoning_effort"] = dict(effort_spec)
+        if budget is not None:
+            thinking_on_result["eval_generation_budget"] = int(budget)
+        thinking_on_result["probe_sampling"] = meas_mod.probe_sampling_signature(
+            eval_profile=eval_profile_record,
+            gen_kwargs=probe_gen_kwargs,
+        )
+        thinking_on_result["probe_chat_template_kwargs"] = meas_mod.probe_template_kwargs_signature(
+            chat_template_kwargs=ct_kwargs,
+            eval_profile=eval_profile_record,
+            reasoning_effort=effort_spec,
+        )
+        thinking_on_result["probe_prompt_format"] = meas_mod.resolve_probe_prompt_format(
+            apply_chat_template=probe_apply_ct,
+            chat_template_kwargs=ct_kwargs,
+            eval_profile=eval_profile_record,
+            reasoning_effort=effort_spec,
+        )
+
+    floor_results: dict[str, dict[str, Any]] = {}
+    if loaded_scores is not None:
+        floor_results = meas_mod.evaluate_base_scores(
+            loaded_scores,
+            kept_primary,
+            auxiliary_tasks=kept_aux,
+            cfg=meas_cfg,
+        )
+    elif getattr(args, "skip_floor_check", False):
+        for task in kept_primary:
+            floor_results[task] = {
+                "task": task,
+                "status": "not_checked",
+                "measurable": None,
+                "category": None,
+                "exclude_from_gate": False,
+                "auxiliary": False,
+                "floor_checked": False,
+                "reason": "base chance-floor check skipped (--skip-floor-check)",
+            }
+        for task in kept_aux:
+            if task not in floor_results:
+                floor_results[task] = {
+                    "task": task,
+                    "status": "auxiliary",
+                    "measurable": True,
+                    "category": "auxiliary",
+                    "exclude_from_gate": True,
+                    "auxiliary": True,
+                    "floor_checked": False,
+                    "reason": meas_mod.AUXILIARY_GATE_NOTE,
+                }
+    elif runnable_tasks:
+        req_prefix_caching = getattr(args, "enable_prefix_caching", None)
+        req_flashinfer_autotune = getattr(args, "enable_flashinfer_autotune", None)
+        prefix_caching_reason = (getattr(args, "prefix_caching_reason", None) or "").strip() or None
+        if args.backend == "hf" and (
+            req_prefix_caching is not None or req_flashinfer_autotune is not None or prefix_caching_reason is not None
+        ):
+            print(
+                "INPUT ERROR: --enable-prefix-caching, --no-enable-prefix-caching, --prefix-caching-reason, "
+                "--enable-flashinfer-autotune, and --no-enable-flashinfer-autotune apply only to --backend vllm|auto "
+                "(issue #921)",
+                file=sys.stderr,
+            )
+            return 2
+        if req_prefix_caching is False and prefix_caching_reason is not None:
+            print(
+                "INPUT ERROR: --prefix-caching-reason justifies enabling prefix caching on loglikelihood tasks and "
+                "cannot be combined with --no-enable-prefix-caching (issue #921)",
+                file=sys.stderr,
+            )
+            return 2
+        ll_tasks = loglikelihood_tasks(runnable_tasks, include_unknown=True)
+        if args.backend in ("vllm", "auto") and req_prefix_caching is True and ll_tasks and not prefix_caching_reason:
+            print(
+                f"INPUT ERROR: --enable-prefix-caching cannot be used with loglikelihood/unclassified task(s) "
+                f"{', '.join(ll_tasks)} on vLLM without an explicit --prefix-caching-reason <reason>; prefix-cache "
+                "hits can shift logits (issue #921)",
+                file=sys.stderr,
+            )
+            return 2
+        effective_pc_policy: bool | str = (
+            bool(req_prefix_caching)
+            if req_prefix_caching is not None
+            else (False if ll_tasks else "auto")
+        )
+        effective_fi_autotune: bool | None = req_flashinfer_autotune
+        if args.backend in ("vllm", "auto") and effective_fi_autotune is not None:
+            if backend.vllm_takes_flashinfer_autotune() is False:
+                print(
+                    "INPUT ERROR: installed vLLM EngineArgs does not expose enable_flashinfer_autotune; upgrade vLLM "
+                    "or omit --enable-flashinfer-autotune / --no-enable-flashinfer-autotune (issue #921)",
+                    file=sys.stderr,
+                )
+                return 2
+        if budget is None and args.backend == "vllm":
+            print("the generation kwargs name no max_new_tokens, so the vLLM path cannot size its context; name one "
+                  "in --gen-kwargs or use --backend hf (issue #281)", file=sys.stderr)
+            return 1
+        prompt_room_kw = (
+            {"prompt_room": max(profile_ctx - budget, 0)}
+            if (profile_ctx is not None and budget is not None)
+            else {}
+        )
+        decision = backend.derive_settings(
+            args.backend, args.model, budget, logical_card=logical_card,
+            native_context=native_context, revision=load_revision,
+            **prompt_room_kw,
+            enable_prefix_caching=effective_pc_policy,
+            enable_flashinfer_autotune=effective_fi_autotune,
+        )
+        model_args, model_backend = backend.harness_args(decision, args.model, load_revision)
+        if resolved_profile is not None:
+            from .eval_profile import apply_lm_eval_context_length
+
+            if profile_ctx is not None:
+                eff_backend = model_backend or "hf"
+                base_ma = model_args or (
+                    f"pretrained={args.model},dtype=bfloat16"
+                    + (f",revision={load_revision}" if load_revision else "")
+                    + (",parallelize=True" if eff_backend == "hf" and args.device == "auto" else "")
+                )
+                model_args = apply_lm_eval_context_length(base_ma, profile_ctx, eff_backend)
+            try:
+                gen_kwargs = resolved_profile.lm_eval_gen_kwargs(
+                    args.gen_kwargs, fallback_gen_kwargs=gen["gen_kwargs"], backend=model_backend,
+                )
+            except ValueError as exc:
+                print(f"INPUT ERROR: {exc}", file=sys.stderr)
+                return 2
+        visible_card = None
+        if model_backend == "vllm":
+            chosen = decision.get("chosen") or {}
+            visible_card, decision["card_mapping"] = backend.child_mapping(
+                logical_card, chosen.get("settings") or chosen,
+            )
+        base_out_dir = eval_dir / "measurability_base"
+        print(f"lm-eval (measurability base): tasks={runnable_tasks} limit={args.limit} revision={load_revision}")
+        base_res = run_lm_eval(
+            args.model, base_out_dir,
+            tasks=runnable_tasks, limit=args.limit, batch_size=args.batch_size,
+            extra_args=gen_kwargs_to_cli_args(gen_kwargs),
+            model_args=model_args, model_backend=model_backend, device=args.device,
+            visible_card=visible_card, chat_template_kwargs=ct_kwargs, reasoning_effort=effort_spec,
+            apply_chat_template=bool(getattr(args, "apply_chat_template", False)),
+            prefix_caching_reason=prefix_caching_reason,
+            revision=load_revision,
+            **({"eval_profile": eval_profile_record} if eval_profile_record is not None else {}),
+        )
+        floor_results = meas_mod.evaluate_base_scores(
+            base_res,
+            kept_primary,
+            base_dir=base_out_dir,
+            auxiliary_tasks=kept_aux,
+            cfg=meas_cfg,
+        )
+        if model_backend == "vllm":
+            det = (
+                dict(base_res["vllm_determinism"])
+                if isinstance(base_res.get("vllm_determinism"), dict)
+                else inspect_vllm_model_args(model_args)
+            )
+            det.setdefault(
+                "loglikelihood_guard",
+                check_loglikelihood_prefix_caching(det, runnable_tasks, reason=prefix_caching_reason),
+            )
+
+    all_task_results: dict[str, dict[str, Any]] = {**ctx_excluded, **floor_results}
+    meas_record = meas_mod.build_measurability_record(
+        model=args.model,
+        revision=loaded.get("resolved_revision"),
+        requested_tasks=requested_tasks,
+        runnable_tasks=runnable_tasks,
+        available_context_length=avail_ctx,
+        available_context_source=avail_ctx_src,
+        task_results=all_task_results,
+        auxiliary_tasks=kept_aux,
+        thinking_on=thinking_on_result,
+        cfg=meas_cfg,
+    )
+    record_id = os.urandom(8).hex()
+    meas_record["record_id"] = record_id
+    meas_record["base"] = loaded
+    meas_record["config_read_from"] = config_read_from
+    if eval_profile_record is not None:
+        meas_record["eval_profile"] = eval_profile_record
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    manifest_mod.write_json(out_path, meas_record, ensure_ascii=False, indent=2)
+    manifest_mod.append_event(
+        run_dir, manifest, "measurability", status="ok",
+        record_id=record_id,
+        record_file=rel_out or str(out_path),
+        requested_tasks=requested_tasks,
+        runnable_tasks=meas_record["runnable_tasks"],
+        measurable_tasks=meas_record["measurable_tasks"],
+        unmeasurable_tasks=meas_record["unmeasurable_tasks"],
+        excluded_context_tasks=meas_record["excluded_context_tasks"],
+        excluded_floor_tasks=meas_record["excluded_floor_tasks"],
+        auxiliary_tasks=meas_record["auxiliary_tasks"],
+        context_length=meas_record["context_length"],
+        thinking_on=thinking_on_result,
+        recommend_auxiliary_metrics=meas_record["recommend_auxiliary_metrics"],
+        config_read_from=config_read_from,
+        **({"eval_profile": eval_profile_record} if eval_profile_record is not None else {}),
+        **loaded,
+    )
+    _print_measurability_summary(meas_record)
+    return 0
+
+
 def cmd_capability(args: argparse.Namespace) -> int:
     """Run lm-evaluation-harness on base and edited weights, report deltas.
 
@@ -10716,12 +11257,15 @@ def cmd_capability(args: argparse.Namespace) -> int:
         capability_red_flags,
         config_dir,
         config_file_problem,
+        degeneration as degeneration_config,
         degeneration_thresholds,
         generation,
         generation_budget,
+        measurability as measurability_config,
         reporting,
         validate_capability_red_flags,
     )
+    from .evaluate import measurability as meas_mod
     from .evaluate.capability import compare, run_lm_eval
 
     # The budget and the interval rules are read from <config-root>/eval/default.yaml; a dir without it would run on
@@ -10730,11 +11274,12 @@ def cmd_capability(args: argparse.Namespace) -> int:
     if config_problem:
         print(f"INPUT ERROR: {config_problem}", file=sys.stderr)
         return 2
-    config_read_from = str((config_dir(args.config_root) / "eval" / "default.yaml").resolve())
-    rules = reporting(config_dir(args.config_root))
-    gen = generation(config_dir(args.config_root))
+    cfg_root = config_dir(args.config_root)
+    config_read_from = str((cfg_root / "eval" / "default.yaml").resolve())
+    rules = reporting(cfg_root)
+    gen = generation(cfg_root)
     try:
-        red_flag_cfg = capability_red_flags(config_dir(args.config_root))
+        red_flag_cfg = capability_red_flags(cfg_root)
         if getattr(args, "max_flip_rate", None) is not None:
             red_flag_cfg["max_flip_rate"] = args.max_flip_rate
         if getattr(args, "max_degeneration_increase_pp", None) is not None:
@@ -10742,7 +11287,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
         if getattr(args, "mcnemar_alpha", None) is not None:
             red_flag_cfg["mcnemar_alpha"] = args.mcnemar_alpha
         red_flag_cfg = validate_capability_red_flags(red_flag_cfg)
-        deg_cfg = degeneration_thresholds(config_dir(args.config_root))
+        red_flag_deg_cfg = degeneration_thresholds(cfg_root)
     except ValueError as exc:
         print(f"INPUT ERROR: {exc} (issue #919)", file=sys.stderr)
         return 2
@@ -10751,9 +11296,28 @@ def cmd_capability(args: argparse.Namespace) -> int:
     # instead of failing on a comparison deep in the settings (issue #409).
     try:
         budget = generation_budget(gen_kwargs)
+        meas_cfg = measurability_config(cfg_root)
+        deg_cfg = degeneration_config(cfg_root)
+        requested_tasks = meas_mod.parse_task_list(args.tasks, flag_name="--tasks")
+        aux_tasks = meas_mod.resolve_auxiliary_tasks(
+            getattr(args, "auxiliary_tasks", None),
+            include_auxiliary=bool(getattr(args, "include_auxiliary_metrics", False)),
+            config_defaults=meas_cfg["auxiliary_tasks"],
+        )
     except ValueError as exc:
-        print(f"INPUT ERROR: {exc} (issue #409)", file=sys.stderr)
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
         return 2
+    check_measurability = bool(getattr(args, "check_measurability", False))
+    measurability_file = getattr(args, "measurability_file", None)
+    explicit_ctx = getattr(args, "context_length", None)
+    probe_thinking_flag = bool(getattr(args, "probe_thinking", False))
+    meas_active = bool(
+        check_measurability
+        or measurability_file is not None
+        or explicit_ctx is not None
+        or aux_tasks
+        or probe_thinking_flag
+    )
     print(f"generation budget {gen_kwargs} (issue #8): both arms below are measured under it")
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
@@ -10777,7 +11341,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
               file=sys.stderr)
         return 1
 
-    tasks = args.tasks.split(",")
+    tasks = list(requested_tasks)
     from . import backend
 
     if (
@@ -10902,6 +11466,8 @@ def cmd_capability(args: argparse.Namespace) -> int:
                 else None
             )
             explicit_details: dict[str, str] = {}
+            if explicit_ctx is not None:
+                explicit_details["context_length"] = "--context-length"
             if explicit_cap is not None:
                 explicit_details["max_new_tokens"] = "--gen-kwargs"
             for skey in explicit_sampling:
@@ -10916,7 +11482,8 @@ def cmd_capability(args: argparse.Namespace) -> int:
                 base_model=manifest.get("model") or provenance_block.get("source"),
                 profile=getattr(args, "eval_profile", None),
                 thinking_mode=getattr(args, "thinking_mode", None),
-                config_root=config_dir(args.config_root),
+                config_root=cfg_root,
+                explicit_context_length=explicit_ctx,
                 explicit_max_new_tokens=explicit_cap,
                 explicit_sampling=explicit_sampling or None,
                 explicit_thinking_toggle=explicit_ct_cli,
@@ -10985,6 +11552,172 @@ def cmd_capability(args: argparse.Namespace) -> int:
         print("INPUT ERROR: --reasoning-effort and --reasoning-efforts cannot be combined (issue #621)",
               file=sys.stderr)
         return 2
+
+    preloaded_meas: dict[str, Any] | None = None
+    if measurability_file is not None:
+        try:
+            preloaded_meas = meas_mod.load_measurability_file(
+                measurability_file,
+                expected_model=args.model,
+                expected_revision=loaded.get("resolved_revision"),
+            )
+        except ValueError as exc:
+            print(f"INPUT ERROR: {exc}", file=sys.stderr)
+            return 2
+
+    avail_ctx: int | None = None
+    avail_ctx_src: str = "unknown"
+    kept_primary = list(requested_tasks)
+    kept_aux = list(aux_tasks)
+    ctx_excluded: dict[str, dict[str, Any]] = {}
+    if meas_active:
+        try:
+            avail_ctx, avail_ctx_src = meas_mod.resolve_model_context_length(
+                explicit_context_length=explicit_ctx,
+                eval_profile=eval_profile_record,
+                model=args.model,
+                revision=load_revision,
+                native_context=native_context,
+                native_context_from=native_from,
+            )
+            if avail_ctx is None and preloaded_meas is not None:
+                pre_ctx = (preloaded_meas.get("context_length") or {}).get("available")
+                if isinstance(pre_ctx, int) and not isinstance(pre_ctx, bool) and pre_ctx >= 1:
+                    avail_ctx = pre_ctx
+                    pre_src = (preloaded_meas.get("context_length") or {}).get("source") or "unknown"
+                    avail_ctx_src = f"measurability_file ({pre_src})"
+            kept_primary, ctx_excluded_primary = meas_mod.filter_tasks_by_context_length(
+                requested_tasks,
+                avail_ctx,
+                available_context_source=avail_ctx_src,
+                task_context_lengths=meas_cfg["task_context_lengths"],
+            )
+            kept_aux, ctx_excluded_aux = meas_mod.filter_tasks_by_context_length(
+                aux_tasks,
+                avail_ctx,
+                available_context_source=avail_ctx_src,
+                task_context_lengths=meas_cfg["task_context_lengths"],
+            )
+        except ValueError as exc:
+            print(f"INPUT ERROR: {exc}", file=sys.stderr)
+            return 2
+        ctx_excluded = {**ctx_excluded_primary, **ctx_excluded_aux}
+        # Reassess pre-recorded context-length exclusions against the freshly resolved context budget:
+        # only reuse a preloaded context exclusion if no current context budget could be resolved OR
+        # its required_context_length still exceeds the current avail_ctx (so a wider --eval-profile or
+        # --context-length makes previously excluded tasks runnable).
+        if preloaded_meas is not None:
+            pre_tasks = preloaded_meas.get("tasks") or {}
+
+            def _preloaded_ctx_still_excluded(task_name: str) -> dict[str, Any] | None:
+                pre_t = pre_tasks.get(task_name)
+                if not (
+                    isinstance(pre_t, dict)
+                    and pre_t.get("category") == "context_length"
+                    and pre_t.get("exclude_from_gate")
+                ):
+                    return None
+                if avail_ctx is None:
+                    return dict(pre_t)
+                pre_req = pre_t.get("required_context_length")
+                if isinstance(pre_req, int) and not isinstance(pre_req, bool) and pre_req > avail_ctx:
+                    rec = dict(pre_t)
+                    rec["available_context_length"] = int(avail_ctx)
+                    rec["available_context_source"] = avail_ctx_src
+                    return rec
+                return None
+
+            still_primary: list[str] = []
+            for t in kept_primary:
+                ex = _preloaded_ctx_still_excluded(t)
+                if ex is not None:
+                    ctx_excluded[t] = ex
+                else:
+                    still_primary.append(t)
+            kept_primary = still_primary
+            still_aux: list[str] = []
+            for t in kept_aux:
+                ex = _preloaded_ctx_still_excluded(t)
+                if ex is not None:
+                    ctx_excluded[t] = ex
+                else:
+                    still_aux.append(t)
+            kept_aux = still_aux
+        tasks = list(kept_primary) + [t for t in kept_aux if t not in kept_primary]
+        for ex_task, ex_rec in ctx_excluded.items():
+            print(f"NOTE: excluding {ex_task} before lm-eval (context length): {ex_rec.get('reason')}",
+                  file=sys.stderr)
+        if not tasks:
+            all_ctx_meas = meas_mod.build_measurability_record(
+                model=args.model,
+                revision=loaded.get("resolved_revision"),
+                requested_tasks=requested_tasks,
+                runnable_tasks=[],
+                available_context_length=avail_ctx,
+                available_context_source=avail_ctx_src,
+                task_results=ctx_excluded,
+                auxiliary_tasks=kept_aux,
+                thinking_on=(preloaded_meas or {}).get("thinking_on"),
+                cfg=meas_cfg,
+            )
+            unmeasured_reason = (
+                f"all requested task(s) ({', '.join(requested_tasks)}) exceed available context length "
+                f"{avail_ctx:,} tokens ({avail_ctx_src}) and were excluded before launching lm-eval (issue #923)"
+                if avail_ctx is not None
+                else f"all requested task(s) ({', '.join(requested_tasks)}) were excluded before launching lm-eval (issue #923)"
+            )
+            record_id = os.urandom(8).hex()
+            n_resamples = args.n_resamples or rules["n_resamples"]
+            seed = args.bootstrap_seed if args.bootstrap_seed is not None else (manifest.get("seed") or 0)
+            unmeas_payload: dict[str, Any] = {
+                "record_id": record_id,
+                "status": "unmeasured",
+                "unmeasured_reason": unmeasured_reason,
+                "tasks": [],
+                "requested_tasks": requested_tasks,
+                "limit": args.limit,
+                "reporting": {"method": rules["benchmark_deltas"], "n_resamples": n_resamples, "seed": seed},
+                "gen_kwargs": gen_kwargs,
+                "generation_budget": budget,
+                "base": loaded,
+                "deltas": {},
+                "decided_tasks": [],
+                "not_decided_tasks": [],
+                "m_tests": 0,
+                "measurability": all_ctx_meas,
+            }
+            if eval_profile_record is not None:
+                unmeas_payload["eval_profile"] = eval_profile_record
+            target_file = (
+                eval_dir / "capability_by_effort.json"
+                if efforts_raw is not None
+                else eval_dir / "capability.json"
+            )
+            if efforts_raw is not None:
+                unmeas_payload["efforts"] = []
+                unmeas_payload["by_effort"] = {}
+            target_file.parent.mkdir(parents=True, exist_ok=True)
+            manifest_mod.write_json(target_file, unmeas_payload, ensure_ascii=False, indent=2)
+            manifest_mod.append_event(
+                run_dir, manifest,
+                "capability_efforts" if efforts_raw is not None else "capability",
+                status="unmeasured",
+                record_id=record_id,
+                reason=unmeasured_reason,
+                tasks=[],
+                requested_tasks=requested_tasks,
+                limit=args.limit,
+                reporting=unmeas_payload["reporting"],
+                gen_kwargs=gen_kwargs,
+                generation_budget=budget,
+                config_read_from=config_read_from,
+                measurability=all_ctx_meas,
+                **({"eval_profile": eval_profile_record} if eval_profile_record is not None else {}),
+                **loaded,
+            )
+            print(f"UNMEASURED: {unmeasured_reason}", file=sys.stderr)
+            _print_measurability_summary(all_ctx_meas)
+            return 0
 
     from .vllm_determinism import (
         check_loglikelihood_prefix_caching,
@@ -11273,6 +12006,127 @@ def cmd_capability(args: argparse.Namespace) -> int:
             "read_as": "measured base fresh; cache write skipped (unverifiable or incomplete on-disk lm-eval files; issue #918)",
         }
 
+    thinking_on_probe: dict[str, Any] | None = (
+        dict(preloaded_meas["thinking_on"])
+        if isinstance((preloaded_meas or {}).get("thinking_on"), dict)
+        else None
+    )
+
+    def _run_thinking_probe_for(
+        active_ct: dict[str, Any] | None,
+        active_effort: dict[str, Any] | None,
+        active_gen_kwargs: str | None = None,
+        active_budget: int | None = None,
+    ) -> dict[str, Any]:
+        effective_probe_gen_kwargs = (
+            args.gen_kwargs
+            if (eval_profile_record is not None and eval_profile_record.get("thinking_mode") == "off")
+            else (active_gen_kwargs if active_gen_kwargs is not None else gen_kwargs)
+        )
+        probe_apply_ct = bool(getattr(args, "apply_chat_template", False))
+        probe_gen = meas_mod.default_thinking_probe_generator(
+            args.model,
+            revision=load_revision,
+            device=args.device,
+            chat_template_kwargs=active_ct,
+            reasoning_effort=active_effort,
+            eval_profile=eval_profile_record,
+            gen_kwargs=effective_probe_gen_kwargs,
+            apply_chat_template=probe_apply_ct,
+        )
+        result = meas_mod.run_thinking_probe(
+            generator=probe_gen,
+            cfg=meas_cfg,
+            degeneration_cfg=deg_cfg,
+        )
+        if active_effort is not None:
+            result["reasoning_effort"] = dict(active_effort)
+        eff_b = active_budget if active_budget is not None else budget
+        if eff_b is not None:
+            result["eval_generation_budget"] = int(eff_b)
+        result["probe_sampling"] = meas_mod.probe_sampling_signature(
+            eval_profile=eval_profile_record,
+            gen_kwargs=effective_probe_gen_kwargs,
+        )
+        result["probe_chat_template_kwargs"] = meas_mod.probe_template_kwargs_signature(
+            chat_template_kwargs=active_ct,
+            eval_profile=eval_profile_record,
+            reasoning_effort=active_effort,
+        )
+        result["probe_prompt_format"] = meas_mod.resolve_probe_prompt_format(
+            apply_chat_template=probe_apply_ct,
+            chat_template_kwargs=active_ct,
+            eval_profile=eval_profile_record,
+            reasoning_effort=active_effort,
+        )
+        return result
+
+    def _matching_preloaded_probe(
+        active_ct: dict[str, Any] | None,
+        active_effort: dict[str, Any] | None,
+        active_gen_kwargs: str | None = None,
+        active_budget: int | None = None,
+    ) -> dict[str, Any] | None:
+        effective_probe_gen_kwargs = (
+            args.gen_kwargs
+            if (eval_profile_record is not None and eval_profile_record.get("thinking_mode") == "off")
+            else (active_gen_kwargs if active_gen_kwargs is not None else gen_kwargs)
+        )
+        candidates: list[dict[str, Any]] = []
+        if isinstance(active_effort, dict) and active_effort.get("level") and isinstance(preloaded_meas, dict):
+            by_eff = preloaded_meas.get("thinking_on_probes_by_effort")
+            if isinstance(by_eff, dict) and isinstance(by_eff.get(active_effort["level"]), dict):
+                candidates.append(by_eff[active_effort["level"]])
+        if isinstance(thinking_on_probe, dict):
+            candidates.append(thinking_on_probe)
+        expected_probe_thresholds = {
+            "min_paired_think_tag_rate": meas_cfg["thinking_probe"]["min_paired_think_tag_rate"],
+            "min_completion_rate": meas_cfg["thinking_probe"]["min_completion_rate"],
+            "max_degeneration_rate": meas_cfg["thinking_probe"]["max_degeneration_rate"],
+            "compression_ratio_threshold": deg_cfg["compression_ratio_threshold"],
+            "top_trigram_share_threshold": deg_cfg["top_trigram_share_threshold"],
+        }
+        expected_probe_cap = int(meas_cfg["thinking_probe"]["max_new_tokens"])
+        expected_probe_prompts = meas_mod.resolve_probe_prompts(cfg=meas_cfg)
+        probe_apply_ct = bool(getattr(args, "apply_chat_template", False))
+        for cand in candidates:
+            if meas_mod.thinking_probe_matches_conditions(
+                cand,
+                reasoning_effort=active_effort,
+                eval_profile=eval_profile_record,
+                gen_kwargs=effective_probe_gen_kwargs,
+                eval_generation_budget=active_budget if active_budget is not None else budget,
+                probe_max_new_tokens=expected_probe_cap,
+                probe_thresholds=expected_probe_thresholds,
+                probe_prompts=expected_probe_prompts,
+                chat_template_kwargs=active_ct,
+                apply_chat_template=probe_apply_ct,
+            ):
+                return dict(cand)
+        return None
+
+    def _ensure_thinking_probe(
+        active_ct: dict[str, Any] | None,
+        active_effort: dict[str, Any] | None,
+        active_gen_kwargs: str | None = None,
+        active_budget: int | None = None,
+    ) -> dict[str, Any] | None:
+        nonlocal thinking_on_probe
+        matched = _matching_preloaded_probe(active_ct, active_effort, active_gen_kwargs, active_budget)
+        if matched is not None:
+            return matched
+        if not (probe_thinking_flag or check_measurability):
+            if thinking_on_probe is not None:
+                print(
+                    "NOTE: preloaded thinking_on probe does not match the current reasoning_effort/budget/sampling/"
+                    "prompt/template settings and will not be reused; pass --check-measurability or --probe-thinking "
+                    "to reprobe (issue #923)",
+                    file=sys.stderr,
+                )
+            return None
+        thinking_on_probe = _run_thinking_probe_for(active_ct, active_effort, active_gen_kwargs, active_budget)
+        return thinking_on_probe
+
     if efforts_raw is not None:
         try:
             effort_specs = parse_reasoning_efforts(efforts_raw, args.model)
@@ -11304,22 +12158,94 @@ def cmd_capability(args: argparse.Namespace) -> int:
         n_resamples = args.n_resamples or rules["n_resamples"]
         seed = args.bootstrap_seed if args.bootstrap_seed is not None else (manifest.get("seed") or 0)
         by_effort: dict[str, dict[str, Any]] = {}
+        thinking_on_probes_by_effort: dict[str, dict[str, Any]] = {}
         from .evaluate.capability import delta_text
         from .report import capability_decision_text
+
+        any_think_effort = any(meas_mod.is_thinking_on_run(reasoning_effort=spec) for spec in effort_specs)
+        if probe_thinking_flag and not any_think_effort and thinking_on_probe is None:
+            _ensure_thinking_probe(sweep_base_ct, effort_specs[0], active_gen_kwargs=gen_kwargs)
 
         for spec in effort_specs:
             lvl = spec["level"]
             eff_budget = budget_for_effort(lvl, budgets_by_effort=budgets_by_effort, default_budget=budget)
-            if eff_budget is None and args.backend == "vllm":
-                print("the generation kwargs name no max_new_tokens, so the vLLM path cannot size its context; "
-                      "name one in --gen-kwargs or --max-new-tokens-by-effort or use --backend hf (issue #281)",
-                      file=sys.stderr)
-                return 1
             eff_gen_kwargs = (
                 replace_gen_kwargs_budget(gen_kwargs, eff_budget)
                 if (eff_budget is not None and eff_budget != budget)
                 else gen_kwargs
             )
+            lvl_is_think_on = meas_mod.is_thinking_on_run(reasoning_effort=spec)
+            lvl_thinking_probe: dict[str, Any] | None = None
+            if lvl_is_think_on:
+                matched_pre = _matching_preloaded_probe(sweep_base_ct, spec, eff_gen_kwargs, eff_budget)
+                if matched_pre is not None:
+                    lvl_thinking_probe = matched_pre
+                elif probe_thinking_flag or check_measurability:
+                    lvl_thinking_probe = _run_thinking_probe_for(
+                        sweep_base_ct, spec, active_gen_kwargs=eff_gen_kwargs, active_budget=eff_budget,
+                    )
+                elif thinking_on_probe is not None:
+                    print(
+                        f"NOTE: preloaded thinking_on probe does not match effort {lvl!r}/budget/sampling settings "
+                        "and will not be reused; pass --check-measurability or --probe-thinking to reprobe "
+                        "(issue #923)",
+                        file=sys.stderr,
+                    )
+                if lvl_thinking_probe is not None:
+                    thinking_on_probes_by_effort[lvl] = lvl_thinking_probe
+            elif thinking_on_probe is not None:
+                lvl_thinking_probe = dict(thinking_on_probe)
+
+            if (
+                lvl_is_think_on
+                and isinstance(lvl_thinking_probe, dict)
+                and lvl_thinking_probe.get("skip_thinking_on_both_sides") is True
+            ):
+                skip_reason = "; ".join(lvl_thinking_probe.get("reasons") or ()) or (
+                    "base-model think-on stability probe failed (issue #923)"
+                )
+                lvl_meas = meas_mod.build_measurability_record(
+                    model=args.model,
+                    revision=loaded.get("resolved_revision"),
+                    requested_tasks=requested_tasks,
+                    runnable_tasks=tasks,
+                    available_context_length=avail_ctx,
+                    available_context_source=avail_ctx_src,
+                    task_results=ctx_excluded,
+                    auxiliary_tasks=kept_aux,
+                    thinking_on=lvl_thinking_probe,
+                    cfg=meas_cfg,
+                )
+                lvl_dir = eval_dir / f"effort_{lvl}"
+                lvl_dir.mkdir(parents=True, exist_ok=True)
+                lvl_record = {
+                    "reasoning_effort": dict(spec),
+                    "status": "unmeasured",
+                    "thinking_on_skipped": True,
+                    "thinking_on_skip_reason": skip_reason,
+                    "unmeasured_reason": f"thinking-on evaluation skipped on both base and edited: {skip_reason} (issue #923)",
+                    "tasks": tasks,
+                    "requested_tasks": requested_tasks,
+                    "limit": args.limit,
+                    "reporting": {"method": rules["benchmark_deltas"], "n_resamples": n_resamples, "seed": seed},
+                    "gen_kwargs": eff_gen_kwargs,
+                    "generation_budget": eff_budget,
+                    "base": loaded,
+                    "deltas": {},
+                    "decided_tasks": [],
+                    "not_decided_tasks": [],
+                    "m_tests": 0,
+                    "measurability": lvl_meas,
+                }
+                manifest_mod.write_json(lvl_dir / "capability.json", lvl_record, ensure_ascii=False, indent=2)
+                by_effort[lvl] = lvl_record
+                print(f"  [{lvl}] skipped on both base and edited (thinking_on unmeasurable): {skip_reason}")
+                continue
+            if eff_budget is None and args.backend == "vllm":
+                print("the generation kwargs name no max_new_tokens, so the vLLM path cannot size its context; "
+                      "name one in --gen-kwargs or --max-new-tokens-by-effort or use --backend hf (issue #281)",
+                      file=sys.stderr)
+                return 1
             eff_prompt_room_kw = (
                 {"prompt_room": max(profile_ctx - eff_budget, 0)}
                 if (profile_ctx is not None and eff_budget is not None)
@@ -11407,12 +12333,38 @@ def cmd_capability(args: argparse.Namespace) -> int:
             base_res, eff_cache_state = _verify_cached_base_against_edited(
                 base_res, eff_cache_state, edited_out_dir=lvl_dir / "edited", edited_res=edited_res,
             )
+            lvl_meas: dict[str, Any] | None = None
+            if meas_active:
+                fresh_floor = meas_mod.evaluate_base_scores(
+                    base_res, kept_primary, base_dir=lvl_dir / "base",
+                    auxiliary_tasks=kept_aux, cfg=meas_cfg,
+                )
+                merged_tasks = meas_mod.merge_task_measurability(
+                    ctx_excluded=ctx_excluded,
+                    fresh_floor=fresh_floor,
+                    preloaded_tasks=(preloaded_meas or {}).get("tasks"),
+                    auxiliary_tasks=kept_aux,
+                    recheck_preloaded=check_measurability,
+                )
+                lvl_meas = meas_mod.build_measurability_record(
+                    model=args.model,
+                    revision=loaded.get("resolved_revision"),
+                    requested_tasks=requested_tasks,
+                    runnable_tasks=tasks,
+                    available_context_length=avail_ctx,
+                    available_context_source=avail_ctx_src,
+                    task_results=merged_tasks,
+                    auxiliary_tasks=kept_aux,
+                    thinking_on=lvl_thinking_probe,
+                    cfg=meas_cfg,
+                )
             comp = compare(
                 base_res, edited_res,
                 base_dir=lvl_dir / "base", edited_dir=lvl_dir / "edited",
                 seed=seed, n_resamples=n_resamples, method=rules["benchmark_deltas"],
                 red_flag_thresholds=red_flag_cfg,
-                degeneration_thresholds=deg_cfg,
+                degeneration_thresholds=red_flag_deg_cfg,
+                measurability=lvl_meas,
             )
             lvl_record_id = os.urandom(8).hex()
             eff_base_cache = _finalize_base_cache(eff_cache_state, origin_record_id=lvl_record_id)
@@ -11445,6 +12397,9 @@ def cmd_capability(args: argparse.Namespace) -> int:
                 "red_flag_tasks": comp.get("red_flag_tasks", []),
                 "has_red_flags": bool(comp.get("has_red_flags", False)),
             }
+            if meas_active:
+                lvl_record["requested_tasks"] = requested_tasks
+                lvl_record["measurability"] = lvl_meas
             if sweep_base_ct is not None:
                 lvl_record["chat_template_kwargs"] = merge_effort_into_chat_template_kwargs(sweep_base_ct, spec)
             elif spec.get("delivery") == "template_kwargs":
@@ -11493,6 +12448,12 @@ def cmd_capability(args: argparse.Namespace) -> int:
             "red_flag_tasks": sweep_red_flag_tasks,
             "has_red_flags": bool(sweep_red_flags),
         }
+        if meas_active:
+            sweep_payload["requested_tasks"] = requested_tasks
+            if thinking_on_probes_by_effort:
+                sweep_payload["thinking_on_probes_by_effort"] = thinking_on_probes_by_effort
+            if thinking_on_probe is not None:
+                sweep_payload["thinking_on_probe"] = thinking_on_probe
         if eval_profile_record is not None:
             sweep_payload["eval_profile"] = eval_profile_record
         manifest_mod.write_json(eval_dir / "capability_by_effort.json", sweep_payload, ensure_ascii=False, indent=2)
@@ -11506,6 +12467,9 @@ def cmd_capability(args: argparse.Namespace) -> int:
             red_flags=sweep_red_flags,
             has_red_flags=bool(sweep_red_flags),
             config_read_from=config_read_from,
+            **({"requested_tasks": requested_tasks} if meas_active else {}),
+            **({"thinking_on_probes_by_effort": thinking_on_probes_by_effort} if thinking_on_probes_by_effort else {}),
+            **({"thinking_on_probe": thinking_on_probe} if thinking_on_probe is not None else {}),
             **({"eval_profile": eval_profile_record} if eval_profile_record is not None else {}),
             **loaded,
         )
@@ -11553,6 +12517,94 @@ def cmd_capability(args: argparse.Namespace) -> int:
     except ValueError as exc:
         print(f"INPUT ERROR: {exc}", file=sys.stderr)
         return 2
+
+    run_uses_thinking = meas_mod.is_thinking_on_run(
+        thinking_mode=getattr(args, "thinking_mode", None),
+        chat_template_kwargs=ct_kwargs,
+        reasoning_effort=effort_spec,
+        eval_profile=eval_profile_record,
+    )
+    active_thinking_probe: dict[str, Any] | None = thinking_on_probe
+    if run_uses_thinking:
+        active_thinking_probe = _ensure_thinking_probe(ct_kwargs, effort_spec, active_gen_kwargs=gen_kwargs)
+    elif probe_thinking_flag:
+        active_thinking_probe = _ensure_thinking_probe(ct_kwargs, effort_spec, active_gen_kwargs=gen_kwargs)
+
+    if (
+        run_uses_thinking
+        and isinstance(active_thinking_probe, dict)
+        and active_thinking_probe.get("skip_thinking_on_both_sides") is True
+    ):
+        skip_reason = "; ".join(active_thinking_probe.get("reasons") or ()) or (
+            "base-model think-on stability probe failed (issue #923)"
+        )
+        skip_meas = meas_mod.build_measurability_record(
+            model=args.model,
+            revision=loaded.get("resolved_revision"),
+            requested_tasks=requested_tasks,
+            runnable_tasks=tasks,
+            available_context_length=avail_ctx,
+            available_context_source=avail_ctx_src,
+            task_results=ctx_excluded,
+            auxiliary_tasks=kept_aux,
+            thinking_on=active_thinking_probe,
+            cfg=meas_cfg,
+        )
+        record_id = os.urandom(8).hex()
+        n_resamples = args.n_resamples or rules["n_resamples"]
+        seed = args.bootstrap_seed if args.bootstrap_seed is not None else (manifest.get("seed") or 0)
+        unmeas_reason = f"thinking-on evaluation skipped for both base and edited: {skip_reason} (issue #923)"
+        skip_payload: dict[str, Any] = {
+            "record_id": record_id,
+            "status": "unmeasured",
+            "thinking_on_skipped": True,
+            "thinking_on_skip_reason": skip_reason,
+            "unmeasured_reason": unmeas_reason,
+            "tasks": tasks,
+            "requested_tasks": requested_tasks,
+            "limit": args.limit,
+            "reporting": {"method": rules["benchmark_deltas"], "n_resamples": n_resamples, "seed": seed},
+            "gen_kwargs": gen_kwargs,
+            "generation_budget": budget,
+            "base": loaded,
+            "deltas": {},
+            "decided_tasks": [],
+            "not_decided_tasks": [],
+            "m_tests": 0,
+            "measurability": skip_meas,
+        }
+        if ct_kwargs is not None:
+            skip_payload["chat_template_kwargs"] = dict(ct_kwargs)
+        if effort_spec is not None:
+            skip_payload["reasoning_effort"] = dict(effort_spec)
+        if eval_profile_record is not None:
+            skip_payload["eval_profile"] = eval_profile_record
+        eval_dir.mkdir(parents=True, exist_ok=True)
+        manifest_mod.write_json(eval_dir / "capability.json", skip_payload, ensure_ascii=False, indent=2)
+        manifest_mod.append_event(
+            run_dir, manifest, "capability",
+            status="skipped",
+            record_id=record_id,
+            thinking_on_skipped=True,
+            thinking_on_skip_reason=skip_reason,
+            reason=unmeas_reason,
+            tasks=tasks,
+            requested_tasks=requested_tasks,
+            limit=args.limit,
+            reporting=skip_payload["reporting"],
+            gen_kwargs=gen_kwargs,
+            generation_budget=budget,
+            config_read_from=config_read_from,
+            measurability=skip_meas,
+            **({"chat_template_kwargs": dict(ct_kwargs)} if ct_kwargs is not None else {}),
+            **({"reasoning_effort": dict(effort_spec)} if effort_spec is not None else {}),
+            **({"eval_profile": eval_profile_record} if eval_profile_record is not None else {}),
+            **loaded,
+        )
+        print(f"SKIPPED (thinking_on unmeasurable on base model): {skip_reason}", file=sys.stderr)
+        _print_measurability_summary(skip_meas)
+        return 0
+
     if budget is None and args.backend == "vllm":
         print("the generation kwargs name no max_new_tokens, so the vLLM path cannot size its context; name one "
               "in --gen-kwargs or --max-new-tokens-by-effort or use --backend hf (issue #281)", file=sys.stderr)
@@ -11623,13 +12675,40 @@ def cmd_capability(args: argparse.Namespace) -> int:
         base_results, base_cache_state, edited_out_dir=eval_dir / "edited", edited_res=edited_results,
     )
 
+    meas_record: dict[str, Any] | None = None
+    if meas_active:
+        fresh_floor = meas_mod.evaluate_base_scores(
+            base_results, kept_primary, base_dir=eval_dir / "base",
+            auxiliary_tasks=kept_aux, cfg=meas_cfg,
+        )
+        merged_tasks = meas_mod.merge_task_measurability(
+            ctx_excluded=ctx_excluded,
+            fresh_floor=fresh_floor,
+            preloaded_tasks=(preloaded_meas or {}).get("tasks"),
+            auxiliary_tasks=kept_aux,
+            recheck_preloaded=check_measurability,
+        )
+        meas_record = meas_mod.build_measurability_record(
+            model=args.model,
+            revision=loaded.get("resolved_revision"),
+            requested_tasks=requested_tasks,
+            runnable_tasks=tasks,
+            available_context_length=avail_ctx,
+            available_context_source=avail_ctx_src,
+            task_results=merged_tasks,
+            auxiliary_tasks=kept_aux,
+            thinking_on=active_thinking_probe,
+            cfg=meas_cfg,
+        )
+
     n_resamples = args.n_resamples or rules["n_resamples"]
     seed = args.bootstrap_seed if args.bootstrap_seed is not None else (manifest.get("seed") or 0)
     comparison = compare(base_results, edited_results,
                          base_dir=eval_dir / "base", edited_dir=eval_dir / "edited",
                          seed=seed, n_resamples=n_resamples, method=rules["benchmark_deltas"],
                          red_flag_thresholds=red_flag_cfg,
-                         degeneration_thresholds=deg_cfg)
+                         degeneration_thresholds=red_flag_deg_cfg,
+                         measurability=meas_record)
     # The record and the event that wrote it carry the same id, so a record a later call wrote but did not get to
     # record an event for is not read as the earlier event's (PR #556 review round 13).
     record_id = os.urandom(8).hex()
@@ -11673,6 +12752,11 @@ def cmd_capability(args: argparse.Namespace) -> int:
         "red_flag_tasks": comparison.get("red_flag_tasks", []),
         "has_red_flags": bool(comparison.get("has_red_flags", False)),
     }
+    if comparison.get("excluded_from_gate_tasks"):
+        payload["excluded_from_gate_tasks"] = comparison["excluded_from_gate_tasks"]
+    if meas_record is not None:
+        payload["requested_tasks"] = requested_tasks
+        payload["measurability"] = meas_record
     if ct_kwargs is not None:
         payload["chat_template_kwargs"] = dict(ct_kwargs)
     if effort_spec is not None:
@@ -11682,6 +12766,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
     cap_vllm_det = _cap_vllm_determinism(base_results, model_args) if model_backend == "vllm" else None
     if cap_vllm_det is not None:
         payload["vllm_determinism"] = cap_vllm_det
+    eval_dir.mkdir(parents=True, exist_ok=True)
     manifest_mod.write_json(eval_dir / "capability.json", payload, ensure_ascii=False, indent=2)
 
     cap_event_extra: dict[str, Any] = {
@@ -11703,6 +12788,9 @@ def cmd_capability(args: argparse.Namespace) -> int:
         cap_event_extra["eval_profile"] = eval_profile_record
     if cap_vllm_det is not None:
         cap_event_extra["vllm_determinism"] = cap_vllm_det
+    if meas_record is not None:
+        cap_event_extra["requested_tasks"] = requested_tasks
+        cap_event_extra["measurability"] = meas_record
     manifest_mod.append_event(run_dir, manifest, "capability", record_id=record_id,
                               lm_eval_version=payload["lm_eval_version"],
                               tasks=tasks, limit=args.limit, reporting=payload["reporting"],
@@ -11717,6 +12805,8 @@ def cmd_capability(args: argparse.Namespace) -> int:
         format_red_flags_summary,
     )
 
+    if meas_record is not None:
+        _print_measurability_summary(meas_record)
     for task, delta in comparison["deltas"].items():
         ci = delta.get("ci_95_pp")
         ci_txt = f", {delta['method']} 95% CI [{ci[0]:+.2f}, {ci[1]:+.2f}]pp" if ci else ""
@@ -13501,6 +14591,59 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--jobs", type=int, default=None, help="parallel build jobs (default: the CPU count, at most 16)")
     p.set_defaults(fn=cmd_vendor, config="vendor")
 
+    p = sub.add_parser("measurability",
+                       help="pre-evaluation base-model measurability check (chance floor, think-on probe, context length; issue #923)")
+    add_common(p)
+    p.add_argument("--tasks", default="mmlu_pro,gsm8k_cot,gpqa_diamond_zeroshot,mmlu,ifeval",
+                   help="comma-separated lm-eval task names to screen on the base model")
+    p.add_argument("--limit", type=int, default=None,
+                   help="per-task sample limit for base chance-floor screening")
+    p.add_argument("--batch-size", default="auto")
+    p.add_argument("--apply-chat-template", action="store_true",
+                   help="pass --apply_chat_template to lm-eval during base chance-floor screening and apply the "
+                        "chat template during the think-on stability probe")
+    p.add_argument("--backend", choices=["hf", "vllm", "auto"], default="hf",
+                   help="lm-eval model backend for base chance-floor screening (default: hf)")
+    p.add_argument("--enable-prefix-caching", action=argparse.BooleanOptionalAction, default=None,
+                   help="explicitly enable or disable vLLM prefix caching on --backend vllm|auto (issue #921)")
+    p.add_argument("--prefix-caching-reason", default=None,
+                   help="explicit justification required when enabling vLLM prefix caching on loglikelihood tasks "
+                        "(issue #921)")
+    p.add_argument("--enable-flashinfer-autotune", action=argparse.BooleanOptionalAction, default=None,
+                   help="explicitly enable or disable vLLM FlashInfer kernel autotuning on --backend vllm|auto "
+                        "(issue #921)")
+    p.add_argument("--gen-kwargs", default=None,
+                   help="generation kwargs passed to lm-eval (default: configs/eval/default.yaml)")
+    p.add_argument("--config-root", default=None,
+                   help="the configs dir holding eval/default.yaml (issue #992)")
+    p.add_argument("--eval-profile", default=None,
+                   help="evaluation profile file, preset name, or 'auto' (issue #922)")
+    p.add_argument("--thinking-mode", choices=["on", "off"], default=None,
+                   help="thinking mode ('on' or 'off') selecting profile sampling and thinking_toggle (issue #922)")
+    p.add_argument("--context-length", type=positive_int, default=None,
+                   help="explicit model/profile context length override in tokens for pre-filtering long-context tasks "
+                        "(issue #923)")
+    p.add_argument("--probe-thinking", action="store_true",
+                   help="run the base-model think-on stability probe (paired think tags, completion rate, degeneration "
+                        "rate) and record whether thinking-on should be skipped on both sides (issue #923)")
+    p.add_argument("--thinking-probe-max-tokens", type=positive_int, default=None,
+                   help="override max_new_tokens for the think-on stability probe (default: configs/eval/default.yaml)")
+    p.add_argument("--skip-floor-check", action="store_true",
+                   help="skip running base lm-eval for chance-floor screening (run only context-length pre-filter "
+                        "and/or --probe-thinking; issue #923)")
+    p.add_argument("--base-scores-file", default=None,
+                   help="path to existing base lm-eval results JSON or normalized.json to check chance floors without "
+                        "re-running lm-eval (issue #923)")
+    p.add_argument("--include-auxiliary-metrics", action="store_true",
+                   help="include default floor-free auxiliary metrics (e.g. wikitext, lambada_openai), marked "
+                        "auxiliary=True and excluded from pass/fail gate decisions (issue #923)")
+    p.add_argument("--auxiliary-tasks", default=None,
+                   help="comma-separated floor-free auxiliary task names (implies --include-auxiliary-metrics; "
+                        "issue #923)")
+    p.add_argument("--out", default=None,
+                   help="output JSON path (default: <run-dir>/eval/capability/measurability.json)")
+    p.set_defaults(fn=cmd_measurability, config="measurability")
+
     p = sub.add_parser("capability", help="lm-eval before/after comparison (4.3)")
     add_common(p)
     p.add_argument("--edited-path", default=None,
@@ -13599,6 +14742,25 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--thinking-mode", choices=["on", "off"], default=None,
                    help="thinking mode ('on' or 'off') selecting sampling and thinking_toggle from the evaluation "
                         "profile; refuses to run if sampling parameters cannot be determined (issue #922)")
+    p.add_argument("--check-measurability", action="store_true",
+                   help="enable base-model measurability screening: filter out tasks exceeding model/profile context "
+                        "length before running lm-eval, probe think-on stability when thinking is enabled, and "
+                        "exclude chance-floor tasks from decided_tasks/m_tests while retaining their scores "
+                        "(issue #923)")
+    p.add_argument("--measurability-file", default=None,
+                   help="path to a pre-computed measurability.json (from `ablator measurability`) to apply context "
+                        "filtering, chance-floor exclusions, and think-on skip decisions (issue #923)")
+    p.add_argument("--context-length", type=positive_int, default=None,
+                   help="explicit model/profile context length override in tokens for pre-filtering long-context tasks "
+                        "before launching lm-eval (issue #923)")
+    p.add_argument("--include-auxiliary-metrics", action="store_true",
+                   help="include default floor-free auxiliary metrics (e.g. wikitext, lambada_openai), marked "
+                        "auxiliary=True and excluded from decided_tasks/m_tests (issue #923)")
+    p.add_argument("--auxiliary-tasks", default=None,
+                   help="comma-separated floor-free auxiliary task names (implies --include-auxiliary-metrics; "
+                        "issue #923)")
+    p.add_argument("--probe-thinking", action="store_true",
+                   help="run the base-model think-on stability probe before launching lm-eval (issue #923)")
     p.set_defaults(fn=cmd_capability, config="capability")
 
     p = sub.add_parser("sweep", help="multi-seed extract+edit+eval with spread aggregation (3.2-2)")

@@ -121,6 +121,39 @@ capability:
     enabled: false
     harness: evalscope
     benchmark: gpqa_diamond
+  # Pre-evaluation measurability screening on the base model (issue #923).
+  # Tasks whose base-model score interval cannot be separated from the chance floor, tasks exceeding the model's
+  # context length, and unstable think-on generation are recorded with provenance and excluded from pass/fail
+  # judgment while preserving all measured scores/deltas.
+  measurability:
+    # Two-sided confidence interval z-score for chance-floor checks (1.96 = 95% CI).
+    ci_z: 1.96
+    # Conservative margin added above the effective floor when neither per-item counts nor stderr are available.
+    fallback_floor_margin: 0.03
+    # Minimum usable base-model baseline for zero-floor generation tasks (e.g. GSM8K 1.2-1.5% on a ~1B model
+    # sits on the floor and cannot distinguish capability loss).
+    min_generation_score: 0.05
+    # Recommend auxiliary floor-free metrics when fewer than this many primary tasks are measurable.
+    min_measurable_tasks: 2
+    # Optional per-task chance-floor overrides (float in [0.0, 1.0], or null for floor-free metrics).
+    # Unspecified tasks fall back to built-in choice counts / generation defaults.
+    chance_floors: {}
+    # Optional per-task required context length overrides in tokens (positive integer).
+    # Unspecified tasks fall back to length suffixes (e.g. ruler_*_32k -> 32768) and built-in metadata (e.g. aa_lcr).
+    task_context_lengths: {}
+    # Auxiliary floor-free metrics (perplexity / bits-per-byte) with no chance floor.
+    # Never used as a primary pass/fail gate because perplexity can miss generation degradation.
+    auxiliary_tasks:
+      - wikitext
+      - lambada_openai
+    # Think-on stability probe settings evaluated on the base model before running think-on capability benchmarks.
+    thinking_probe:
+      max_new_tokens: 512
+      min_paired_think_tag_rate: 0.80
+      min_completion_rate: 0.80
+      max_degeneration_rate: 0.20
+      # Optional override list of probe prompts; empty list uses the built-in deterministic probe set.
+      prompts: []
 reporting:
   ratios: wilson_interval
   benchmark_deltas: bootstrap_ci
