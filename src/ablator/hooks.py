@@ -40,6 +40,20 @@ from .evaluate.clamp import ClampReading
 OPERATIONS = ("removal", "addition")
 
 
+def _validate_reference_point(reference_point: torch.Tensor | None, direction: torch.Tensor) -> torch.Tensor | None:
+    """Validate an optional ACE/RDA reference point (mu_safe) against the hook direction (issue #1122)."""
+    if reference_point is None:
+        return None
+    if not torch.is_tensor(reference_point) or reference_point.dim() != 1:
+        raise ValueError("reference_point must be a 1D tensor of shape (hidden,) (issue #1122)")
+    if torch.is_tensor(direction) and direction.dim() >= 1 and int(reference_point.shape[0]) != int(direction.shape[-1]):
+        raise ValueError(
+            f"reference_point has width {int(reference_point.shape[0])}, which does not match "
+            f"direction width {int(direction.shape[-1])} (issue #1122)"
+        )
+    return reference_point
+
+
 def component_rows(t: torch.Tensor, basis_rows: int = 1, has_batch: bool = True) -> torch.Tensor:
     """The component read as one row per position, so the decision is read per item (issue #152).
 
@@ -132,7 +146,11 @@ class AblationHook:
                  input_gain_by_name: dict[str, dict] | None = None,
                  # The clamp level and the conditional firing the run named (issue #152). None runs the whole
                  # projection on every row, which is the weight edit the module docstring's equivalence describes.
-                 clamp: ClampReading | None = None):
+                 clamp: ClampReading | None = None,
+                 # Optional ACE/RDA reference point mu_safe (arXiv:2411.09003, arXiv:2612.00787, issue #1122).
+                 # When provided, projection becomes x - alpha ((x - mu_safe) R^T) R, making mu_safe an exact
+                 # fixed point. When None, preserves the zero-overhead standard projection fast path.
+                 reference_point: torch.Tensor | None = None):
         """`normalize` is the projection path the weight edit takes: the row is used as a unit direction.
 
         A control that holds the size of the vector constant has to be injected without renormalizing, or the
@@ -176,6 +194,7 @@ class AblationHook:
         # review round 1). A hook that was given no reading keeps its fast path: putting a default reading would
         # make every forward measure and decide, a cost the run did not ask for (issue #152, review round 1).
         self.clamp = clamp
+        self.reference_point = _validate_reference_point(reference_point, direction)
         # A layer the hook is asked to reach with no alpha named for it, or a scalar control asked to be renormalized,
         # is a call the hook cannot read. Both are named here instead of surfacing as a bare KeyError or a
         # "Dimension out of range" at attach time (issue #193).
@@ -302,6 +321,8 @@ class AblationHook:
         if self.normalize:
             d = d / d.norm().clamp_min(1e-12) if d.dim() == 1 else d / d.norm(dim=-1, keepdim=True).clamp_min(1e-12)
         r = d.to(device, torch.float32)
+        ref = self.reference_point.to(device, torch.float32) if self.reference_point is not None else None
+        ref_by_dev: dict[torch.device, torch.Tensor] = {ref.device: ref} if ref is not None else {}
 
         def pre_hook(_module, inputs):
             # The strength is read at the point the forward runs, not captured at attach: the level pass runs at
@@ -317,6 +338,13 @@ class AblationHook:
                 refuse_unread_gain(self.input_gains, str(module_name))
             x = inputs[0]
             r_local = r.to(x.device) if r.device != x.device else r
+            if ref is not None:
+                ref_local = ref_by_dev.get(x.device)
+                if ref_local is None:
+                    ref_local = ref.to(x.device)
+                    ref_by_dev[x.device] = ref_local
+            else:
+                ref_local = None
             # The arithmetic runs in the precision the projection uses and the result is put back into the input's
             # dtype once, so a half-precision forward does not multiply a float32 direction with a bf16 input
             # (issue #144, review round 1, the same rule as issue #299). The sign follows the operation the run
@@ -336,6 +364,8 @@ class AblationHook:
                 delta = alpha * (r_local * r_local) * x32
             else:
                 read_on = x32 / inv if inv is not None else x32
+                if ref_local is not None:
+                    read_on = read_on - ref_local
                 if self.clamp is None:
                     # No clamp was put, so the input side runs the whole projection, which is the path the weight
                     # edit takes (issue #152, review round 1). The shape follows the direction's rank, not the
@@ -382,10 +412,12 @@ class AblationHook:
                 d = d / d.norm(dim=-1, keepdim=True).clamp_min(1e-12)
         r = d.to(device, torch.float32)
         g = gamma.to(device, torch.float32) if gamma is not None else None
-        # Per-device caches inside the hook closure avoid repeated `.to()` and `safe_gain()` per token (#1081).
+        ref = self.reference_point.to(device, torch.float32) if self.reference_point is not None else None
+        # Per-device caches inside the hook closure avoid repeated `.to()` and `safe_gain()` per token (#1081, #1122).
         r_by_dev: dict[torch.device, torch.Tensor] = {r.device: r}
         g_by_dev: dict[torch.device, torch.Tensor] = {g.device: g} if g is not None else {}
         inv_g_by_dev: dict[torch.device, torch.Tensor] = ({g.device: safe_gain(g)} if g is not None else {})
+        ref_by_dev: dict[torch.device, torch.Tensor] = {ref.device: ref} if ref is not None else {}
 
         # The input side has its own hook, `_make_input_hook`, which reads the strength through `strength_for`; this
         # factory makes the output side's only. An input-side closure that was never registered, and that read the
@@ -414,6 +446,13 @@ class AblationHook:
             else:
                 g_local = None
                 safe_g_local = None
+            if ref is not None:
+                ref_local = ref_by_dev.get(dev)
+                if ref_local is None:
+                    ref_local = ref.to(dev)
+                    ref_by_dev[dev] = ref_local
+            else:
+                ref_local = None
 
             def project_out(y_eff: torch.Tensor) -> torch.Tensor:
                 # A module that reads the batch flattened to `(B·T, H)` (the shared expert of Qwen2-MoE, Qwen3-Next
@@ -457,11 +496,12 @@ class AblationHook:
                                            "level nor the firing level can be read on it. The control keeps the "
                                            "scaled-identity reading (issue #152)"})
                     return alpha * (r_local * r_local) * y_eff
+                y_proj = (y_eff - ref_local) if ref_local is not None else y_eff
                 if self.clamp is None:
-                    component = (y_eff @ r_local.T) if r_local.dim() == 2 else (y_eff @ r_local)
+                    component = (y_proj @ r_local.T) if r_local.dim() == 2 else (y_proj @ r_local)
                     taken = component
                 else:
-                    component = (y_eff @ r_local.T) if r_local.dim() == 2 else (y_eff @ r_local)
+                    component = (y_proj @ r_local.T) if r_local.dim() == 2 else (y_proj @ r_local)
                     sizes = component_rows(component.abs(),
                                            basis_rows=int(r_local.shape[0]) if r_local.dim() == 2 else 1,
                                            has_batch=y_eff.dim() >= 2)
@@ -781,7 +821,11 @@ class ResidualStreamHook:
                  # The clamp level and the conditional firing the run named (issue #152). A level the run put
                  # directly is kept as the level it named; a level that came from the percentile the run put is
                  # named as the percentile's reading, not as a number the engine chose.
-                 clamp: ClampReading | None = None):
+                 clamp: ClampReading | None = None,
+                 # Optional ACE/RDA reference point mu_safe (arXiv:2411.09003, arXiv:2612.00787, issue #1122).
+                 # When provided, projection becomes x - alpha ((x - mu_safe) R^T) R, making mu_safe an exact
+                 # fixed point. When None, preserves the zero-overhead standard projection fast path.
+                 reference_point: torch.Tensor | None = None):
         if operation not in OPERATIONS:
             raise ValueError(f"the hook names {operation!r} as an operation, which is neither of the two the "
                              f"engine names ({', '.join(OPERATIONS)}), so the run cannot say which side of the "
@@ -802,6 +846,7 @@ class ResidualStreamHook:
         # The floor the run named is a level, so it is read through the clamp path; a run that named neither a
         # clamp nor a floor keeps the fast path and measures nothing (issue #152, review round 1; issue #1063).
         self.clamp = clamp
+        self.reference_point = _validate_reference_point(reference_point, direction)
         # Whether the level the clamp reads is the floor. A clamp the caller put takes precedence over the floor, so
         # the record names the floor only when the clamp was built from it (issue #504, review round 1).
         self.clamp_from_floor = clamp is None and self.floor is not None
@@ -869,6 +914,8 @@ class ResidualStreamHook:
             d = d / d.norm().clamp_min(1e-12)
         r = d.to(torch.float32)
         cached_r: dict[torch.device, torch.Tensor] = {}
+        ref = self.reference_point.to(torch.float32) if self.reference_point is not None else None
+        cached_ref: dict[torch.device, torch.Tensor] = {}
 
         # The residual hook reads the layer's output only; an input-side closure that was never registered, and that
         # read an `alpha` it never defined, was removed (issue #504).
@@ -906,7 +953,15 @@ class ResidualStreamHook:
             self.read_kind.setdefault(layer, ("the component on each row of the basis the vector was read on"
                                               if r_local.dim() == 2 else
                                               "the component on the direction the vector was read on"))
-            component = (y @ r_local.T) if r_local.dim() == 2 else (y @ r_local)
+            if ref is not None:
+                ref_local = cached_ref.get(dev)
+                if ref_local is None:
+                    ref_local = ref.to(dev)
+                    cached_ref[dev] = ref_local
+                y_proj = y - ref_local
+            else:
+                y_proj = y
+            component = (y_proj @ r_local.T) if r_local.dim() == 2 else (y_proj @ r_local)
             if self.clamp is not None:
                 # One residual per layer, read under its own key (issue #479).
                 self.clamp.observe_components(int(layer), component, module_key=f"residual layer {int(layer)}")

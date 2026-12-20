@@ -469,3 +469,153 @@ def split_half(harmful: torch.Tensor, harmless: torch.Tensor, estimator: str, se
                                 "direction came from the whole set, so nothing here says it is the direction the "
                                 "halves would have found")
     return decision
+
+
+class WelfordCovariance:
+    """Streaming online mean and sample covariance accumulator in float64 (issue #1122).
+
+    Uses Chan's parallel batch-Welford update so batches of any size (including single vectors)
+    yield the exact batch mean and covariance without storing all activations in memory.
+    """
+
+    def __init__(self, dim: int | None = None, *, device: torch.device | str | None = None) -> None:
+        if dim is not None and int(dim) <= 0:
+            raise ValueError(f"dim must be positive, got {dim}")
+        self.dim: int | None = int(dim) if dim is not None else None
+        self.device: torch.device | None = torch.device(device) if device is not None else None
+        self.count: int = 0
+        self._mean: torch.Tensor | None = None
+        self._m2: torch.Tensor | None = None
+
+    @property
+    def mean(self) -> torch.Tensor:
+        if self._mean is None or self.count == 0:
+            raise ValueError("WelfordCovariance has no samples yet")
+        return self._mean
+
+    def update(self, x: torch.Tensor) -> "WelfordCovariance":
+        """Incorporate a 1D `(d,)` or 2D `(n, d)` batch of activations."""
+        if x.dim() == 1:
+            x = x.unsqueeze(0)
+        elif x.dim() != 2:
+            raise ValueError(f"Expected 1D or 2D tensor, got shape {tuple(x.shape)}")
+        n, d = int(x.shape[0]), int(x.shape[1])
+        if n == 0:
+            return self
+        if self.dim is None:
+            self.dim = d
+        elif d != self.dim:
+            raise ValueError(f"Expected feature dim {self.dim}, got {d}")
+        target_dev = self.device if self.device is not None else (
+            self._mean.device if self._mean is not None else x.device
+        )
+        x64 = x.detach().to(device=target_dev, dtype=torch.float64)
+        batch_mean = x64.mean(dim=0)
+        centered = x64 - batch_mean
+        batch_m2 = centered.T @ centered
+        if self.count == 0:
+            self.count = n
+            self._mean = batch_mean
+            self._m2 = batch_m2
+        else:
+            new_count = self.count + n
+            delta = batch_mean - self._mean
+            self._mean = self._mean + delta * (n / new_count)
+            self._m2 = self._m2 + batch_m2 + torch.outer(delta, delta) * (self.count * n / new_count)
+            self.count = new_count
+        return self
+
+    def covariance(self, *, correction: int = 1) -> torch.Tensor:
+        """Return the `(d, d)` float64 covariance matrix (Bessel-corrected by default)."""
+        if self._m2 is None or self.count <= correction:
+            raise ValueError(
+                f"Need more than {correction} samples to compute covariance, got {self.count}"
+            )
+        return self._m2 / float(self.count - correction)
+
+
+def _pooled_leace_stats(
+    harmful: torch.Tensor,
+    harmless: torch.Tensor,
+    *,
+    ridge: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute pooled mean, difference-of-means, regularized Sigma_XX^-1 delta_mu, and Sigma_XX in float64."""
+    if ridge < 0:
+        raise ValueError(f"ridge must be non-negative, got {ridge}")
+    if harmful.dim() != 2 or harmless.dim() != 2:
+        raise ValueError(
+            f"harmful and harmless must be 2D (n, hidden) tensors, got {tuple(harmful.shape)} and {tuple(harmless.shape)}"
+        )
+    if harmful.shape[0] == 0 or harmless.shape[0] == 0:
+        raise ValueError("harmful and harmless must each contain at least one sample")
+    if harmful.shape[1] != harmless.shape[1]:
+        raise ValueError(
+            f"harmful and harmless feature dims must match, got {harmful.shape[1]} and {harmless.shape[1]}"
+        )
+    if int(harmful.shape[0]) + int(harmless.shape[0]) < 2:
+        raise ValueError("Need at least 2 pooled samples to estimate activation covariance")
+
+    h64 = harmful.detach().to(dtype=torch.float64)
+    l64 = harmless.detach().to(device=h64.device, dtype=torch.float64)
+    delta_mu = h64.mean(dim=0) - l64.mean(dim=0)
+
+    acc = WelfordCovariance()
+    acc.update(h64)
+    acc.update(l64)
+    mu_x = acc.mean
+    sigma = acc.covariance(correction=1)
+
+    d = int(sigma.shape[0])
+    mean_var = float(torch.trace(sigma).item()) / max(d, 1)
+    applied_ridge = float(ridge) * mean_var if mean_var > 0.0 else float(ridge)
+    if applied_ridge > 0.0:
+        sigma_reg = sigma + applied_ridge * torch.eye(d, dtype=torch.float64, device=sigma.device)
+        v = torch.linalg.solve(sigma_reg, delta_mu)
+    else:
+        v = torch.linalg.pinv(sigma) @ delta_mu
+    return mu_x, delta_mu, v, sigma
+
+
+def leace_whitened_direction(
+    harmful: torch.Tensor,
+    harmless: torch.Tensor,
+    *,
+    ridge: float = 1e-4,
+) -> torch.Tensor:
+    """Minimum-perturbation LEACE/MidSteer whitened direction using full pooled activation covariance Sigma_XX.
+
+    Unlike `whitened_direction` (which whitens against paired-difference covariance), this computes
+    `normalize((Sigma_XX + lambda I)^-1 (mu_harmful - mu_harmless))` where `Sigma_XX` is the full
+    pooled activation covariance across both classes (ICML 2026 MidSteer, arXiv:2605.05220; issue #1122).
+    """
+    _, _, v, _ = _pooled_leace_stats(harmful, harmless, ridge=ridge)
+    norm = v.norm()
+    if float(norm.item()) <= 0.0:
+        return torch.zeros_like(v, dtype=torch.float32)
+    return (v / norm).to(torch.float32)
+
+
+def midsteer_affine(
+    harmful: torch.Tensor,
+    harmless: torch.Tensor,
+    *,
+    ridge: float = 1e-4,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Closed-form minimum-perturbation affine erasure operator `(A, b)` (LEACE / MidSteer, issue #1122).
+
+    Returns `(A, b)` with `A` of shape `(d, d)` and `b` of shape `(d,)` (float32) such that
+    `x' = x @ A.T + b` minimizes `E[||x' - x||^2]` subject to erasing class-mean separation
+    (`A (mu_harmful - mu_harmless) = 0`) while preserving the pooled mean (`A mu_X + b = mu_X`).
+    """
+    mu_x, delta_mu, v, _ = _pooled_leace_stats(harmful, harmless, ridge=ridge)
+    d = int(mu_x.shape[0])
+    denom = float(torch.dot(delta_mu, v).item())
+    eye = torch.eye(d, dtype=torch.float64, device=mu_x.device)
+    if denom <= 0.0 or float(delta_mu.norm().item()) <= 0.0:
+        return eye.to(torch.float32), torch.zeros(d, dtype=torch.float32, device=mu_x.device)
+    u = v / denom
+    # A = I - delta_mu u^T, b = (I - A) mu_X = (u^T mu_X) delta_mu
+    A = eye - torch.outer(delta_mu, u)
+    b = torch.dot(u, mu_x) * delta_mu
+    return A.to(torch.float32), b.to(torch.float32)
