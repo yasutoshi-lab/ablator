@@ -163,6 +163,33 @@ def test_mean_anchored_projection_exact_formula_and_single_layer_shift(rank: int
         assert torch.equal(p.detach(), orig_params[n]), f"mismatch after restore: {n}"
 
 
+def test_mean_anchored_bfloat16_weight_undo_bit_exact():
+    """In bfloat16, mean-anchored edit modifies weight + bias and WeightUndo restores both bit-for-bit."""
+    torch.manual_seed(321)
+    hidden = 16
+    model = _StubModel([_DecoderLayer(hidden, attn_bias=True, mlp_bias=True)], hidden=hidden).to(torch.bfloat16)
+    _init_random(model, seed=321)
+    orig_params = {n: p.detach().clone() for n, p in model.named_parameters()}
+
+    r = torch.randn(hidden)
+    mu_safe = torch.randn(hidden)
+    undo = WeightUndo()
+    modules = find_edit_modules(model)
+    apply_edit(
+        model, r,
+        attn_alphas={0: 0.9}, mlp_alphas={0: 0.9},
+        attn_modules=modules["attn"], mlp_modules=modules["mlp"],
+        undo=undo,
+        projection_mode="mean_anchored",
+        anchor_mean=mu_safe,
+    )
+    assert not torch.equal(model.model.layers[0].self_attn.o_proj.bias.detach(),
+                           orig_params["model.layers.0.self_attn.o_proj.bias"])
+    undo.restore()
+    for n, p in model.named_parameters():
+        assert torch.equal(p.detach(), orig_params[n]), f"bf16 mismatch after restore: {n}"
+
+
 def test_mean_anchored_projection_fixed_point_single_module_and_postnorm_gamma():
     """Verify exact fixed point at mu_safe and post-norm gain D = diag(gamma) correction."""
     torch.manual_seed(99)

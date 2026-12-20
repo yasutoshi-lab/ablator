@@ -3745,21 +3745,28 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         geo_path = run_dir / "direction" / "geometry.json"
         geo = json.loads(geo_path.read_text(encoding="utf-8")) if geo_path.is_file() else {}
         if not geo.get("orthogonalize"):
+            orth_common_mode = str(anchor_provenance.get("common_mode") or "mean")
             mu_for_orth = anchor_mean_tensor
-            if mu_for_orth.dim() == 2:
-                dir_layer = manifest.get("direction_layer")
-                if stored_kind == "per_layer_stack" and mu_for_orth.shape[0] == direction.shape[0]:
-                    pass
-                elif dir_layer is not None and int(dir_layer) + 1 < mu_for_orth.shape[0]:
-                    mu_for_orth = mu_for_orth[int(dir_layer) + 1]
-                else:
-                    mu_for_orth = mu_for_orth.mean(dim=0)
-            direction = prepare_direction_for_mode(
-                direction,
-                mu_for_orth.to(device=direction.device),
-                "orthogonalized",
-                common_mode=str(anchor_provenance.get("common_mode") or "mean"),
-            ).to(direction.dtype)
+            if stored_kind == "per_layer_stack" and mu_for_orth.dim() == 2 and mu_for_orth.shape[0] == direction.shape[0]:
+                # Per-layer stack: orthogonalize each layer's row against its own harmless mean (no cross-row QR).
+                direction = orthogonalize(
+                    direction,
+                    mu_for_orth.to(device=direction.device),
+                    common_mode=orth_common_mode,
+                ).to(direction.dtype)
+            else:
+                if mu_for_orth.dim() == 2:
+                    dir_layer = manifest.get("direction_layer")
+                    if dir_layer is not None and int(dir_layer) + 1 < mu_for_orth.shape[0]:
+                        mu_for_orth = mu_for_orth[int(dir_layer) + 1]
+                    else:
+                        mu_for_orth = mu_for_orth.mean(dim=0)
+                direction = prepare_direction_for_mode(
+                    direction,
+                    mu_for_orth.to(device=direction.device),
+                    "orthogonalized",
+                    common_mode=orth_common_mode,
+                ).to(direction.dtype)
     contrast_cfg = manifest.get("contrast_set", {})
     n_contrast = contrast_cfg.get("n_contrast", 32)
 
