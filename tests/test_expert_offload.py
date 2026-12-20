@@ -122,7 +122,7 @@ def test_a_module_that_takes_no_router_indices_is_left_on_its_hook():
 def test_a_failed_buffer_leaves_the_cpu_weights_in_place(monkeypatch):
     hooked = _tiny_moe()
     cpu_offload(hooked, execution_device=torch.device("cpu"))
-    expert_offload.pin_offloaded_experts(hooked)
+    expert_offload.pin_offloaded_experts(hooked, max_staging_bytes=0)
     experts = hooked.model.layers[0].mlp.experts
     before = {n: p.data_ptr() for n, p in experts.named_parameters(recurse=False)}
     real = torch.empty
@@ -160,21 +160,20 @@ def test_pageable_mode_runs_routed_forward_without_pinning(monkeypatch):
     assert torch.equal(_logits(hooked, ids), reference)
 
 
-def test_compact_buffer_allocates_only_routed_experts_and_matches_bits(monkeypatch):
+def test_compact_buffer_allocates_only_routed_experts_and_matches_bits():
     hooked = _tiny_moe()
     cpu_offload(hooked, execution_device=torch.device("cpu"))
     expert_offload.pin_offloaded_experts(hooked)
     experts = hooked.model.layers[0].mlp.experts
     # 2 out of 6 experts routed -> compact buffer shape[0] == 2 (< 6).
     shapes: list[tuple[int, ...]] = []
-    real_empty = expert_offload.torch.empty
+    real_forward = experts._ablator_forward
 
-    def spy_empty(*args, **kwargs):
-        if args and isinstance(args[0], tuple):
-            shapes.append(tuple(args[0]))
-        return real_empty(*args, **kwargs)
+    def spy_forward(*args, **kwargs):
+        shapes.extend(tuple(p.shape) for p in experts.parameters(recurse=False))
+        return real_forward(*args, **kwargs)
 
-    monkeypatch.setattr(expert_offload.torch, "empty", spy_empty)
+    experts._ablator_forward = spy_forward
     with torch.no_grad():
         out = experts(torch.randn(1, 16), torch.tensor([[1, 4]], dtype=torch.long), torch.tensor([[0.6, 0.4]]))
     assert out.shape == (1, 16)
