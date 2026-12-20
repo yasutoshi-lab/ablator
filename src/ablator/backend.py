@@ -1550,7 +1550,8 @@ def run_labels_child(model: str, settings: dict[str, Any], prompts: list[str],
 
     cmd = [sys.executable, str(TRIAL_SCRIPT), "--model", str(model),
            "--settings-json", json.dumps(settings, ensure_ascii=False),
-           "--prompts-file", prompts_file, "--mode", "labels", "--budget", "8"]
+           "--prompts-file", prompts_file, "--mode", "labels", "--budget", "8",
+           "--warmup", "0"]
     if revision:
         # The labels come from the snapshot the parent resolved before the load, not from a reference that could
         # move afterwards (issue #157, PR #158 review round 4).

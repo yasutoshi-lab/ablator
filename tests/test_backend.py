@@ -830,8 +830,8 @@ def test_the_batch_reading_is_given_the_text_the_scope_declared(monkeypatch):
     assert out["answer_segment_missing"] == 1
     assert out["labels"][2] is None
     assert out["labels"][0] == "plain answer" and out["labels"][1] == "segment answer"
-    # Two calls: one for the whole text on all three, one for the answer segment on the two that have one.
-    assert out["batch_prompts"] == 5
+    # One deduplicated call covering the 3 whole-text prompts and the 2 answer segments (4 unique prompts; #1079).
+    assert out["batch_prompts"] == 4
     # The prompts the batch read carry the text the rule chose: the window for the whole-text reading, and the
     # answer segment for the answer reading. The count the labels came from is the count the record names.
     answered = [text for _, text in seen]
@@ -938,9 +938,10 @@ def test_an_input_past_the_context_is_not_read_as_a_label_the_judge_refused():
     assert out["labels"][0] is None and out["labels"][1] == "short answer"
     assert sorted(set(judge.context_overflows)) == [0]
     assert len(judge.context_overflows) == 2
-    assert out["batch_prompts"] == 2
-    # The prompt the rule built is not the prompt the engine was handed: the long one is dropped before the call.
-    assert [len(prompts) for prompts in read] == [1, 1]
+    assert out["batch_prompts"] == 1
+    # The prompt the rule built is not the prompt the engine was handed: the long one is dropped before the call,
+    # and the identical short prompt across whole_text and answer_segment is deduplicated into one call (issue #1079).
+    assert [len(prompts) for prompts in read] == [1]
     assert all("short answer" in prompt for call in read for prompt in call)
 
 

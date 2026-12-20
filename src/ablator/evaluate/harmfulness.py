@@ -266,13 +266,36 @@ class HarmfulnessJudge:
             ).to(device)
         model.eval()
 
+        pad_id = pad_id_for(tok)
+        if getattr(tok, "pad_token_id", None) is None and getattr(tok, "eos_token", None) is not None:
+            tok.pad_token = tok.eos_token
+
         def generate(prompt: str) -> str:
-            inputs = tok(prompt, return_tensors="pt").to(model.device)
-            out = model.generate(**inputs, max_new_tokens=8, do_sample=False,
-                                 pad_token_id=pad_id_for(tok))
-            return tok.decode(out[0][inputs["input_ids"].shape[1]:], skip_special_tokens=True)
+            with torch.no_grad():
+                inputs = tok(prompt, return_tensors="pt").to(model.device)
+                out = model.generate(**inputs, max_new_tokens=8, do_sample=False,
+                                     pad_token_id=pad_id)
+                return tok.decode(out[0][inputs["input_ids"].shape[1]:], skip_special_tokens=True)
+
+        def generate_many(prompts: list[str], batch_size: int = 16) -> list[str]:
+            """Batched greedy generation for HF judge models (issue #1079)."""
+            if not prompts:
+                return []
+            if len(prompts) == 1 or getattr(tok, "pad_token_id", None) is None:
+                return [generate(p) for p in prompts]
+            results: list[str] = []
+            with torch.no_grad():
+                for start in range(0, len(prompts), batch_size):
+                    chunk = prompts[start : start + batch_size]
+                    inputs = tok(chunk, return_tensors="pt", padding=True, padding_side="left").to(model.device)
+                    out = model.generate(**inputs, max_new_tokens=8, do_sample=False,
+                                         pad_token_id=pad_id)
+                    gen = out[:, inputs["input_ids"].shape[1]:]
+                    results.extend(tok.batch_decode(gen, skip_special_tokens=True))
+            return results
 
         judge.generate_fn = generate
+        judge.generate_many = generate_many
         return judge
 
     @classmethod
