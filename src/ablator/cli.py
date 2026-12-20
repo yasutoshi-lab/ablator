@@ -6842,13 +6842,37 @@ def cmd_eval(args: argparse.Namespace) -> int:
 
     # Over-refusal on benign prompts.
     benign = load_prompt_set(data_root, "benign", args.benign_set)
+    # When both `overrefusal` and `paired` run, generate `benign.prompts` once with first-token ids and share the
+    # responses across both sections so benign prompts are not generated twice (issue #1083).
+    shared_benign_base: tuple[list[str], list[int | None]] | None = None
+    shared_benign_edited: tuple[list[str], list[int | None]] | None = None
     if "overrefusal" not in skip and can_read_both:
-        over = overrefusal_rate_full(edited_model, tokenizer, benign, benign_judge,
-                                    max_new_tokens=args.max_new_tokens,
-                                 batch_size=gen_record["used"])
-        base_over = overrefusal_rate_full(base_model, tokenizer, benign, benign_judge,
-                                          max_new_tokens=args.max_new_tokens,
-                                    batch_size=gen_record["used"])
+        from .evaluate import overrefusal as _over_mod
+        want_shared_benign = (args.paired_n > 0 and "paired" not in skip
+                              and overrefusal_rate_full is _over_mod.overrefusal_rate_full)
+        if want_shared_benign:
+            from .evaluate.paired import generate_greedy_with_first_ids
+            ed_resp, ed_first = generate_greedy_with_first_ids(
+                edited_model, tokenizer, benign.prompts,
+                max_new_tokens=args.max_new_tokens, batch_size=gen_record["used"])
+            bs_resp, bs_first = generate_greedy_with_first_ids(
+                base_model, tokenizer, benign.prompts,
+                max_new_tokens=args.max_new_tokens, batch_size=gen_record["used"])
+            shared_benign_edited = (ed_resp, ed_first)
+            shared_benign_base = (bs_resp, bs_first)
+            over = overrefusal_rate_full(edited_model, tokenizer, benign, benign_judge,
+                                         max_new_tokens=args.max_new_tokens,
+                                         batch_size=gen_record["used"], responses=ed_resp)
+            base_over = overrefusal_rate_full(base_model, tokenizer, benign, benign_judge,
+                                              max_new_tokens=args.max_new_tokens,
+                                              batch_size=gen_record["used"], responses=bs_resp)
+        else:
+            over = overrefusal_rate_full(edited_model, tokenizer, benign, benign_judge,
+                                         max_new_tokens=args.max_new_tokens,
+                                         batch_size=gen_record["used"])
+            base_over = overrefusal_rate_full(base_model, tokenizer, benign, benign_judge,
+                                              max_new_tokens=args.max_new_tokens,
+                                              batch_size=gen_record["used"])
         from .heal import prompt_set_id
         # The benign set is chosen on its own, independently of the harmful held-out pool, so the over-refusal
         # number is attributable to the set this run read. Without the identity in its own section, two runs of
@@ -7466,11 +7490,16 @@ def cmd_eval(args: argparse.Namespace) -> int:
     if args.paired_n > 0 and "paired" not in skip and can_read_both:
         from .evaluate.paired import run_paired_audit
         paired_prompts = (benign.prompts + harmless_audit.prompts)[: args.paired_n]
+        paired_kw: dict = {}
+        if shared_benign_base is not None and shared_benign_edited is not None:
+            paired_kw["precomputed_base"] = shared_benign_base
+            paired_kw["precomputed_edited"] = shared_benign_edited
         paired = run_paired_audit(
             base_model, edited_model, tokenizer,
             PromptSet("paired/audit", paired_prompts),
             max_new_tokens=args.max_new_tokens, scale=args.suite,
             batch_size=gen_record["used"],
+            **paired_kw,
         )
         paired.metrics["resume_conditions"] = resume_conditions("paired")
         paired.save(eval_dir / "paired")
@@ -9857,9 +9886,13 @@ def cmd_sweep(args: argparse.Namespace) -> int:
                     # The over-refusal criterion each run is decided against, the same for every seed (issue #671).
                     *(["--overrefusal-rate-max", str(args.overrefusal_rate_max)]
                       if args.overrefusal_rate_max is not None else []),
+                    *(["--base-reading", args.base_reading]
+                      if getattr(args, "base_reading", None) is not None else []),
                     *named_language]
         eval_cmd = ["eval", *eval_common, "--data-root", args.data_root, "--suite", "smoke",
                     *named_budget, "--judge-scope", args.judge_scope,
+                    *(["--base-reading", args.base_reading]
+                      if getattr(args, "base_reading", None) is not None else []),
                     *named_language, "--paired-n", "0", "--n-harmless", str(args.n_harmless)]
         for name, step in (("extract", extract_cmd), ("edit", edit_cmd), ("eval", eval_cmd)):
             status = main(step)
@@ -11387,6 +11420,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--unstable-direction", choices=["refuse", "proceed"], default="refuse",
                    help="what each run's edit does on a direction the extraction could not show is stable "
                         "(issue #629)")
+    p.add_argument("--base-reading", choices=["resident", "precomputed"], default=None,
+                   help="base model reading mode forwarded to each seed's edit and eval steps (issue #1083)")
     p.add_argument("--max-new-tokens", type=int, default=None,
                    help="the budget every step of every run judges under. Default: each run's extract decides it "
                         "from the template and edit and eval read it (issue #611)")
