@@ -27,7 +27,7 @@ from . import __version__
 # fallback and can introduce numerical differences, so they also change the reading (issue #616).
 CHANGES_THE_READING = ("torch", "torch_cuda", "cuda_available", "gpu", "gpu_count", "transformers", "vllm",
                        "transformers_source", "vllm_source",
-                       "flash_linear_attention", "causal_conv1d", "linear_attention_kernels")
+                       "flash_linear_attention", "causal_conv1d", "hf_kernels", "linear_attention_kernels")
 # The commit, the OS, the CPU and the driver name the machine a card reports, and a difference there does not by
 # itself make two readings different (issue #547).
 NAMES_ONLY = ("python", "ablator", "lm_eval", "lm_eval_source", "ablator_commit", "os", "cpu", "gpu_driver")
@@ -36,6 +36,11 @@ SOURCED = {"transformers": "transformers", "lm_eval": "lm_eval", "vllm": "vllm"}
 LINEAR_ATTENTION_PACKAGES = (
     ("flash_linear_attention", "flash-linear-attention"),
     ("causal_conv1d", "causal-conv1d"),
+)
+HF_KERNELS_PACKAGE = "kernels"
+HF_LINEAR_ATTENTION_KERNEL_REPOS = (
+    "kernels-community/fla",
+    "kernels-community/mamba-ssm",
 )
 LINEAR_ATTENTION_MODEL_TYPES = (
     "qwen3_next", "qwen3next", "qwen3_5", "qwen3_5_moe", "qwen3_5_text", "qwen3_6",
@@ -64,14 +69,78 @@ def _package_version(distribution: str) -> str:
         return "not-installed"
 
 
-def linear_attention_kernels_state(flash_linear_attention: str, causal_conv1d: str,
-                                   cuda_available: bool) -> str:
-    """Summarize whether fast linear-attention kernels can be used in this environment (issue #616)."""
+def _use_kernels_env_disabled() -> bool:
+    import os
+
+    raw = os.environ.get("USE_KERNELS")
+    if raw is None or not raw.strip():
+        return False
+    return raw.strip().lower() in ("0", "false", "no", "off")
+
+
+def detect_hf_hub_linear_kernels(
+    *,
+    kernels_version: str | None = None,
+    hub_cache: Path | None = None,
+) -> dict[str, Any]:
+    """Detect whether HF Hub `kernels` (e.g. `kernels-community/fla`, `kernels-community/mamba-ssm`) are
+    available to transformers for accelerated linear attention (issue #1196)."""
+    import os
+
+    version = _package_version(HF_KERNELS_PACKAGE) if kernels_version is None else str(kernels_version)
+    installed = version != "not-installed"
+    env_disabled = _use_kernels_env_disabled()
+
+    transformers_supports = installed
+    if installed and kernels_version is None:
+        try:
+            from transformers.utils.import_utils import is_kernels_available
+
+            transformers_supports = bool(is_kernels_available())
+        except Exception:  # noqa: BLE001
+            transformers_supports = installed
+
+    if hub_cache is None:
+        env_hub = os.environ.get("HF_HUB_CACHE")
+        env_home = os.environ.get("HF_HOME")
+        if env_hub:
+            hub_cache = Path(env_hub)
+        elif env_home:
+            hub_cache = Path(env_home) / "hub"
+        else:
+            hub_cache = Path.home() / ".cache" / "huggingface" / "hub"
+
+    cached_repos: list[str] = []
+    for repo in HF_LINEAR_ATTENTION_KERNEL_REPOS:
+        repo_dir = hub_cache / ("models--" + repo.replace("/", "--"))
+        if repo_dir.is_dir():
+            cached_repos.append(repo)
+
+    enabled = bool(installed and transformers_supports and not env_disabled)
+    return {
+        "installed": installed,
+        "version": version,
+        "enabled": enabled,
+        "env_disabled": env_disabled,
+        "cached_repos": cached_repos,
+    }
+
+
+def linear_attention_kernels_state(
+    flash_linear_attention: str,
+    causal_conv1d: str,
+    cuda_available: bool,
+    *,
+    hf_kernels: str = "not-installed",
+) -> str:
+    """Summarize whether fast linear-attention kernels can be used in this environment (issues #616, #1196)."""
     installed = [v != "not-installed" for v in (flash_linear_attention, causal_conv1d)]
     if not cuda_available:
         return "not-used-on-cpu"
     if all(installed):
         return "available"
+    if hf_kernels != "not-installed":
+        return "available-via-hf-kernels"
     if any(installed):
         return "partial"
     return "not-installed"
@@ -112,8 +181,13 @@ def collect() -> dict[str, Any]:
     info["vllm"] = _package_version("vllm")
     for key, distribution in LINEAR_ATTENTION_PACKAGES:
         info[key] = _package_version(distribution)
+    hf_hub = detect_hf_hub_linear_kernels()
+    info["hf_kernels"] = hf_hub["version"]
     info["linear_attention_kernels"] = linear_attention_kernels_state(
-        info["flash_linear_attention"], info["causal_conv1d"], info["cuda_available"],
+        info["flash_linear_attention"],
+        info["causal_conv1d"],
+        info["cuda_available"],
+        hf_kernels=(hf_hub["version"] if hf_hub["enabled"] else "not-installed"),
     )
     for key, distribution in SOURCED.items():
         info[f"{key}_source"] = package_source(distribution)
@@ -450,7 +524,18 @@ def linear_attention_check(model: str | Path | None = None, revision: str | None
         key: (str(env_info[key]) if env_info is not None and key in env_info else _package_version(dist))
         for key, dist in LINEAR_ATTENTION_PACKAGES
     }
-    missing = [dist for key, dist in LINEAR_ATTENTION_PACKAGES if kernels[key] == "not-installed"]
+    if env_info is not None:
+        raw_hf = env_info.get("hf_kernels") if "hf_kernels" in env_info else env_info.get("kernels", "not-installed")
+        hf_hub = detect_hf_hub_linear_kernels(kernels_version=str(raw_hf or "not-installed"))
+    else:
+        hf_hub = detect_hf_hub_linear_kernels()
+    kernels["hf_kernels"] = hf_hub["version"]
+    hf_kernels_active = bool(hf_hub["enabled"])
+    missing = (
+        []
+        if hf_kernels_active
+        else [dist for key, dist in LINEAR_ATTENTION_PACKAGES if kernels[key] == "not-installed"]
+    )
     if env_info is not None and "cuda_available" in env_info:
         cuda_available = bool(env_info["cuda_available"])
     else:
@@ -468,13 +553,19 @@ def linear_attention_check(model: str | Path | None = None, revision: str | None
         if dev_norm and dev_norm != "auto" and not dev_norm.startswith("cuda"):
             device_allows_cuda = False
     cuda_active = cuda_available and device_allows_cuda
-    state = linear_attention_kernels_state(kernels["flash_linear_attention"], kernels["causal_conv1d"], cuda_active)
+    state = linear_attention_kernels_state(
+        kernels["flash_linear_attention"],
+        kernels["causal_conv1d"],
+        cuda_active,
+        hf_kernels=(hf_hub["version"] if hf_kernels_active else "not-installed"),
+    )
     warning: str | None = None
     if uses_la and missing:
         warning = (
             f"model config uses linear attention ({reason}), but kernel packages are not installed: "
             f"{', '.join(missing)}. Generation will fall back to transformers' slower reference PyTorch "
-            f"implementation (install with `./run.sh --setup linear-attention` or `--with-linear-attention`)."
+            f"implementation (install with `./run.sh --setup linear-attention` or `--with-linear-attention`, "
+            f"or install HF `kernels`)."
         )
     elif uses_la and not cuda_active:
         why_no_cuda = f"device={device!r}" if (cuda_available and not device_allows_cuda) else "CUDA is unavailable"
@@ -487,6 +578,7 @@ def linear_attention_check(model: str | Path | None = None, revision: str | None
         "reason": reason,
         "config_source": source,
         "kernels": kernels,
+        "hf_kernels_cached_repos": hf_hub["cached_repos"],
         "kernels_state": state,
         "missing_kernels": missing,
         "warning": warning,

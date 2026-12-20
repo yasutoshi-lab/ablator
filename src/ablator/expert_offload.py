@@ -26,6 +26,7 @@ from __future__ import annotations
 import inspect
 import math
 import os
+import sys
 import types
 from typing import Any
 
@@ -753,6 +754,114 @@ def requested_mode() -> str:
     return mode
 
 
+_UNIFIED_MEMORY_GPU_MARKERS = ("gb10", "gh200", "grace", "jetson", "orin", "thor")
+
+
+def is_unified_memory_gpu(
+    device_index: int = 0,
+    *,
+    cuda_available: bool | None = None,
+    device_props_fn: Any = None,
+) -> tuple[bool, str | None]:
+    """Detect whether the CUDA device shares physical Unified Memory with the host CPU (e.g. NVIDIA GB10,
+    Grace-Hopper GH200, Jetson) so CPU offloading causes redundant copies within the same DRAM (issue #1196)."""
+    has_cuda = torch.cuda.is_available() if cuda_available is None else bool(cuda_available)
+    if not has_cuda:
+        return False, None
+    query = torch.cuda.get_device_properties if device_props_fn is None else device_props_fn
+    try:
+        props = query(device_index)
+    except Exception:  # noqa: BLE001
+        return False, None
+    name = str(getattr(props, "name", "") or "")
+    if bool(getattr(props, "is_integrated", False)):
+        return True, f"integrated Unified Memory GPU ({name or f'cuda:{device_index}'})"
+    lower = name.lower()
+    if any(tok in lower for tok in _UNIFIED_MEMORY_GPU_MARKERS):
+        return True, f"Unified Memory GPU ({name})"
+    return False, None
+
+
+def _has_cpu_offload(model: Any) -> bool:
+    if not hasattr(model, "modules"):
+        return False
+    for mod in model.modules():
+        if hasattr(mod, "_ablator_pinned"):
+            return True
+        if getattr(getattr(mod, "_hf_hook", None), "offload", False):
+            return True
+    return False
+
+
+def diagnose_offload_configuration(
+    model: Any,
+    *,
+    environ: Any = None,
+    cuda_available: bool | None = None,
+    device_props_fn: Any = None,
+    emit: bool = True,
+) -> list[str]:
+    """Check for silent offload misconfigurations at model load and emit actionable warnings (issue #1196).
+
+    Catches:
+    1. MoE models with CPU-offloaded fused experts running under accelerate's full-tensor hook (`ABULATOR_EXPERT_OFFLOAD`
+       unset or `hook`), especially when `ABULATOR_PIN_OFFLOADED=1` is set alone.
+    2. CPU offloading active on a Unified Memory GPU (e.g. GB10 / Grace-Hopper), which copies tensors across the
+       same physical DRAM on every token.
+    """
+    env = os.environ if environ is None else environ
+    warnings_out: list[str] = []
+
+    offload_env = (env.get(ENV) or "").strip().lower()
+    pin_env = (env.get("ABULATOR_PIN_OFFLOADED") or "").strip()
+    offloaded_fused = _offloaded_experts(model) if hasattr(model, "named_modules") else []
+    if offloaded_fused and offload_env in ("", "hook"):
+        total_bytes = 0
+        for _, mod in offloaded_fused:
+            hook = getattr(mod, "_hf_hook", None)
+            wmap = getattr(hook, "weights_map", None)
+            for pname, _ in mod.named_parameters(recurse=False):
+                try:
+                    t = _read(wmap, pname)[0] if wmap is not None else mod._parameters[pname]
+                    total_bytes += t.numel() * t.element_size()
+                except Exception:  # noqa: BLE001
+                    continue
+        gib = total_bytes / (2**30)
+        if pin_env == "1":
+            warnings_out.append(
+                f"WARNING: {len(offloaded_fused)} offloaded MoE fused expert modules ({gib:.2f} GiB) are running "
+                f"under accelerate's full-tensor AlignDevicesHook because {ENV} is "
+                f"{'unset' if not offload_env else repr(offload_env)} while ABULATOR_PIN_OFFLOADED=1 is set. "
+                f"ABULATOR_PIN_OFFLOADED=1 alone does not enable routed-only expert transfers; set "
+                f"{ENV}=pinned to copy only routed experts per token (issue #1196)."
+            )
+        else:
+            warnings_out.append(
+                f"WARNING: {len(offloaded_fused)} offloaded MoE fused expert modules ({gib:.2f} GiB) are running "
+                f"under accelerate's full-tensor AlignDevicesHook ({ENV}="
+                f"{'unset' if not offload_env else offload_env}). Set {ENV}=pinned to transfer only routed "
+                f"experts per token (issue #1196)."
+            )
+
+    if _has_cpu_offload(model):
+        is_uma, uma_reason = is_unified_memory_gpu(
+            0, cuda_available=cuda_available, device_props_fn=device_props_fn
+        )
+        if is_uma:
+            max_mem = env.get("ABULATOR_MAX_MEMORY")
+            cap_note = f" (ABULATOR_MAX_MEMORY={max_mem!r})" if max_mem else ""
+            warnings_out.append(
+                f"WARNING: CPU offloading is active on a {uma_reason}{cap_note}. Offloading copies weights "
+                f"across the same physical Unified Memory DRAM on every forward; unset or raise "
+                f"ABULATOR_MAX_MEMORY so the model stays resident on GPU (issue #1196)."
+            )
+
+    if emit:
+        for msg in warnings_out:
+            print(msg, file=sys.stderr)
+    return warnings_out
+
+
 def _offloaded_experts(model) -> list[tuple[str, Any]]:
     """The fused expert modules accelerate offloaded: every direct parameter indexed by expert along dim 0."""
     found = []
@@ -842,6 +951,7 @@ def pin_offloaded_experts(
     modules = _offloaded_experts(model)
     mode = "pinned" if pin else "pageable"
     pinned_bytes = 0
+    max_expert_param_bytes = 0
     device_modules: dict[torch.device, list[Any]] = {}
     device_max_aligned: dict[torch.device, int] = {}
 
@@ -864,6 +974,7 @@ def pin_offloaded_experts(
             held[pname] = torch.nn.Parameter(stored, requires_grad=False)
             nbytes = stored.numel() * stored.element_size()
             pinned_bytes += nbytes
+            max_expert_param_bytes = max(max_expert_param_bytes, nbytes)
             module_aligned_bytes += _align_up(nbytes)
         remove_hook_from_module(module)
         for pname, param in held.items():
@@ -894,6 +1005,16 @@ def pin_offloaded_experts(
 
     staging_bytes = sum(p.total_bytes for p in pools.values())
     staging_slots = NUM_STAGING_SLOTS if staging_bytes > 0 else 0
+    staging_slot_shortfall = bool(modules and per_slot_cap > 0 and max_expert_param_bytes > per_slot_cap)
+    if staging_slot_shortfall:
+        rec_mb = math.ceil((max_expert_param_bytes * NUM_STAGING_SLOTS) / (2**20))
+        print(
+            f"WARNING: {STAGING_MB_ENV} per-slot cap ({per_slot_cap / 2**20:.1f} MiB/slot) is smaller than the "
+            f"largest offloaded expert parameter ({max_expert_param_bytes / 2**20:.1f} MiB); large routed slices "
+            f"will fall back to dynamic torch.empty allocations. Raise {STAGING_MB_ENV}>={rec_mb} if VRAM allows "
+            f"(issue #1196).",
+            file=sys.stderr,
+        )
 
     promoted = (
         promote_offloaded_non_experts(
@@ -913,6 +1034,8 @@ def pin_offloaded_experts(
                                                for _, m in modules), default=0)),
             "staging_bytes": int(staging_bytes),
             "staging_slots": staging_slots,
+            "staging_slot_shortfall": staging_slot_shortfall,
+            "max_expert_param_bytes": int(max_expert_param_bytes),
             "track_frequencies": effective_track_freq,
             "promoted_non_expert_modules": int(promoted["promoted_modules"]),
             "promoted_non_expert_bytes": int(promoted["promoted_bytes"]),
