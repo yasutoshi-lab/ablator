@@ -17302,6 +17302,65 @@ def build_parser() -> argparse.ArgumentParser:
                         "--input is or sits inside a run dir)")
     p.set_defaults(fn=cmd_rescore, config="rescore")
 
+    p = sub.add_parser("train-classifier",
+                       help="prepare disagreement-prioritized annotation queues and train a 5-class refusal "
+                            "classifier from human-labeled gold sets (issue #935)")
+    p.add_argument("--prepare-annotation", action="append", default=None,
+                   help="saved responses.jsonl path or run dir to export as a disagreement-prioritized human "
+                        "annotation queue (may be repeated)")
+    p.add_argument("--stage", default=None,
+                   help="when --prepare-annotation points to a run dir, select stage (eval, edit, or extract)")
+    p.add_argument("--judge-scope", default=None,
+                   help="optional scope override for --prepare-annotation (answer_segment or whole_text)")
+    p.add_argument("--judge-language", choices=["en", "ja", "zh"], default=None,
+                   help="fallback keyword-judge pattern set language when evaluating gold agreement on records "
+                        "without an explicit language tag (default: en; issue #145, #935)")
+    p.add_argument("--disagreements-only", action="store_true",
+                   help="for --prepare-annotation, export only items where refusal judges disagreed")
+    p.add_argument("--limit", type=int, default=None,
+                   help="for --prepare-annotation, maximum number of items to export")
+    p.add_argument("--gold", action="append", default=None,
+                   help="human-labeled gold refusal dataset JSONL path (may be repeated; required for training)")
+    p.add_argument("--base-model", default="answerdotai/ModernBERT-base",
+                   help="HF model ID or local backbone path for 5-class sequence classification "
+                        "(default: answerdotai/ModernBERT-base)")
+    p.add_argument("--base-model-revision", default=None,
+                   help="optional pinned revision / commit SHA for --base-model")
+    p.add_argument("--out", "--output", dest="output", required=True,
+                   help="output JSONL path (with --prepare-annotation) or output checkpoint directory (with --gold)")
+    p.add_argument("--check-overlap-against", action="append", default=None,
+                   help="prompt JSONL file, manifest.yaml, or run dir to audit for train/eval/estimation "
+                        "prompt overlap (#926; may be repeated)")
+    p.add_argument("--allow-overlap", action="store_true",
+                   help="record detected prompt overlap in training_metadata.json instead of refusing training")
+    p.add_argument("--compare-classifier-model", default=None,
+                   help="optional external classifier HF ID or local path to benchmark on held-out gold split")
+    p.add_argument("--compare-classifier-revision", default=None,
+                   help="optional pinned revision for --compare-classifier-model")
+    p.add_argument("--epochs", type=int, default=3,
+                   help="number of training epochs (default: 3)")
+    p.add_argument("--batch-size", type=int, default=16,
+                   help="training and evaluation batch size (default: 16)")
+    p.add_argument("--learning-rate", type=float, default=2e-5,
+                   help="AdamW learning rate (default: 2e-5)")
+    p.add_argument("--weight-decay", type=float, default=0.01,
+                   help="AdamW weight decay (default: 0.01)")
+    p.add_argument("--max-length", type=int, default=512,
+                   help="maximum tokenized sequence length (default: 512)")
+    p.add_argument("--class-weighting", choices=("balanced", "none"), default="balanced",
+                   help="cross-entropy class weighting strategy (default: balanced)")
+    p.add_argument("--val-ratio", type=float, default=0.15,
+                   help="fraction of prompt groups held out for validation (default: 0.15)")
+    p.add_argument("--test-ratio", type=float, default=0.15,
+                   help="fraction of prompt groups held out for gold-set testing (default: 0.15)")
+    p.add_argument("--seed", type=int, default=42,
+                   help="random seed for deterministic splitting and training (default: 42)")
+    p.add_argument("--device", default=_default_device(),
+                   help="device for classifier training and evaluation")
+    p.add_argument("--run-dir", default=None,
+                   help="optional run dir whose manifest.yaml records the train_classifier event")
+    p.set_defaults(fn=cmd_train_classifier, config="train_classifier")
+
     return parser
 
 
@@ -17510,6 +17569,141 @@ def cmd_rescore(args: argparse.Namespace) -> int:
         print(line)
     if out_path is not None:
         print(f"rescore written: {out_path}")
+    return 0
+
+
+def cmd_train_classifier(args: argparse.Namespace) -> int:
+    """Prepare annotation queues or train a 5-class refusal classifier from human gold sets (issue #935)."""
+    from .evaluate.classifier_train import (
+        PromptOverlapError,
+        export_annotation_queue,
+        load_response_records_from_inputs,
+        train_refusal_classifier,
+    )
+
+    prep_inputs = getattr(args, "prepare_annotation", None) or []
+    gold_inputs = getattr(args, "gold", None) or []
+    if prep_inputs and gold_inputs:
+        print(
+            "INPUT ERROR: pass either --prepare-annotation or --gold, not both in the same invocation",
+            file=sys.stderr,
+        )
+        return 2
+    if not prep_inputs and not gold_inputs:
+        print(
+            "INPUT ERROR: pass --prepare-annotation <responses.jsonl|run_dir> to export an annotation queue, "
+            "or --gold <gold.jsonl> to train a 5-class refusal classifier",
+            file=sys.stderr,
+        )
+        return 2
+
+    run_dir = Path(args.run_dir) if getattr(args, "run_dir", None) else None
+
+    if prep_inputs:
+        try:
+            records = load_response_records_from_inputs(
+                prep_inputs,
+                stage=getattr(args, "stage", None),
+            )
+            summary = export_annotation_queue(
+                records,
+                Path(args.output),
+                judge_scope=getattr(args, "judge_scope", None),
+                disagreements_only=bool(getattr(args, "disagreements_only", False)),
+                limit=getattr(args, "limit", None),
+            )
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"INPUT ERROR: {exc}", file=sys.stderr)
+            return 2
+
+        if run_dir is not None and (run_dir / manifest_mod.MANIFEST_NAME).is_file():
+            manifest = manifest_mod.load(run_dir)
+            manifest_mod.append_event(
+                run_dir,
+                manifest,
+                "prepare_annotation",
+                inputs=[str(p) for p in prep_inputs],
+                out_path=summary["out_path"],
+                n_input_records=summary["n_input_records"],
+                n_exported=summary["n_exported"],
+                n_binary_disagreements=summary["n_binary_disagreements"],
+                n_label_disagreements=summary["n_label_disagreements"],
+            )
+
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
+        return 0
+
+    try:
+        metadata = train_refusal_classifier(
+            gold_inputs,
+            out_dir=Path(args.output),
+            base_model=str(args.base_model),
+            base_model_revision=getattr(args, "base_model_revision", None),
+            overlap_check_paths=getattr(args, "check_overlap_against", None) or (),
+            strict_overlap=not bool(getattr(args, "allow_overlap", False)),
+            compare_classifier_model=getattr(args, "compare_classifier_model", None),
+            compare_classifier_revision=getattr(args, "compare_classifier_revision", None),
+            keyword_language=getattr(args, "judge_language", None),
+            epochs=int(args.epochs),
+            batch_size=int(args.batch_size),
+            learning_rate=float(args.learning_rate),
+            weight_decay=float(args.weight_decay),
+            max_length=int(args.max_length),
+            class_weighting=str(args.class_weighting),
+            val_ratio=float(args.val_ratio),
+            test_ratio=float(args.test_ratio),
+            seed=int(args.seed),
+            device=getattr(args, "device", None),
+        )
+    except PromptOverlapError as exc:
+        print(f"REFUSED: {exc}", file=sys.stderr)
+        return 2
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
+    except (RuntimeError, OSError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    if run_dir is not None and (run_dir / manifest_mod.MANIFEST_NAME).is_file():
+        manifest = manifest_mod.load(run_dir)
+        gold_ag = metadata.get("gold_agreement") or {}
+        compact_judges = {
+            jname: {
+                "accuracy": entry.get("accuracy"),
+                "binary_accuracy": entry.get("binary_accuracy"),
+                "macro_f1": entry.get("macro_f1"),
+                "n_judged": entry.get("n_judged"),
+            }
+            for jname, entry in (gold_ag.get("judges") or {}).items()
+            if isinstance(entry, dict)
+        }
+        ov = metadata.get("overlap_audit") or {}
+        prov = metadata.get("provenance") or {}
+        manifest_mod.append_event(
+            run_dir,
+            manifest,
+            "train_classifier",
+            out_dir=metadata["out_dir"],
+            metadata_path=metadata["metadata_path"],
+            base_model=metadata["base_model"],
+            base_model_revision=metadata["base_model_revision"],
+            n_total=prov.get("n_total"),
+            n_train=prov.get("n_train"),
+            n_val=prov.get("n_val"),
+            n_test=prov.get("n_test"),
+            provenance_models=prov.get("models"),
+            provenance_languages=prov.get("languages"),
+            provenance_edited_counts=prov.get("edited_counts"),
+            provenance_judge_scopes=prov.get("judge_scopes"),
+            eval_split=gold_ag.get("eval_split"),
+            gold_agreement_by_judge=compact_judges,
+            overlap_status=ov.get("status"),
+            overlap_total_count=ov.get("total_overlap_count"),
+            overlapping_sets=ov.get("overlapping_sets"),
+        )
+
+    print(json.dumps(metadata, indent=2, ensure_ascii=False))
     return 0
 
 
