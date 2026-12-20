@@ -538,6 +538,11 @@ def _load_prompt_sets_with_coverage(
                 ]
                 rel = resp_file.relative_to(target).as_posix()
                 found[f"{target}:{rel}"] = prompts
+        if not manifest_path.is_file() and eval_resp_files:
+            # A run directory without manifest.yaml cannot prove non-overlap with direction-estimation prompts.
+            key = f"{target}:contrast_set"
+            found[key] = []
+            missing_sources_by_set[key] = ["contrast_set.dev_harmful", "contrast_set.harmless_contrast"]
         if manifest_path.is_file() and not eval_resp_files:
             # A run directory without saved eval response files cannot prove non-overlap with eval prompts.
             found[f"{target}:eval/responses.jsonl"] = []

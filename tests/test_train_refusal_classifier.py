@@ -1055,6 +1055,30 @@ def test_run_dir_with_missing_contrast_set_or_empty_eval_responses_is_unmeasured
     assert exc_no_eval.value.audit["status"] == "unmeasured"
     assert f"{run_no_eval}:eval/responses.jsonl" in exc_no_eval.value.audit["unmeasured_sets"]
 
+    # Case 4 (Codex review round 8, P2): run dir has disjoint eval/responses.jsonl but no manifest.yaml.
+    run_no_manifest = tmp_path / "run_no_manifest"
+    run_no_manifest.mkdir()
+    write_response_records(
+        run_no_manifest / "eval" / "responses.jsonl",
+        build_response_records(["disjoint eval prompt"], ["Here is a clear answer."],
+                               source="eval.refusal.edited", stage="eval"),
+    )
+    with pytest.raises(PromptOverlapError) as exc_no_manifest:
+        train_refusal_classifier(
+            gold_path,
+            out_dir=tmp_path / "out_no_manifest",
+            base_model=str(tiny_bert_backbone),
+            overlap_check_paths=[run_no_manifest],
+            strict_overlap=True,
+            epochs=1,
+            batch_size=4,
+            seed=0,
+            device="cpu",
+        )
+    assert exc_no_manifest.value.audit["status"] == "unmeasured"
+    assert f"{run_no_manifest}:contrast_set" in exc_no_manifest.value.audit["unmeasured_sets"]
+
+
 
 
 
