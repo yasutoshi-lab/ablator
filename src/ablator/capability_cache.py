@@ -539,14 +539,22 @@ def extract_dataset_signature(
                             continue
                         doc_id = str(row.get("doc_id", line_idx))
                         item_parts: list[str] = []
+                        present_fields: set[str] = set()
                         for field in ("doc_hash", "prompt_hash", "target_hash"):
                             val = row.get(field)
                             if isinstance(val, str) and val.strip():
                                 item_parts.append(f"{field}={val.strip()}")
-                        if not item_parts and "doc" in row:
+                                present_fields.add(field)
+                        if "doc" in row:
                             doc_json = json.dumps(row["doc"], sort_keys=True, separators=(",", ":"), ensure_ascii=False)
                             item_parts.append("doc=" + hashlib.sha256(doc_json.encode("utf-8")).hexdigest())
-                        if item_parts:
+                            present_fields.add("doc")
+                        has_full_doc_id = (
+                            "doc_hash" in present_fields
+                            or "doc" in present_fields
+                            or ("prompt_hash" in present_fields and "target_hash" in present_fields)
+                        )
+                        if has_full_doc_id:
                             per_item.append((doc_id, "|".join(item_parts)))
                         else:
                             parse_error = True

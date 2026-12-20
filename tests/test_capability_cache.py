@@ -620,6 +620,27 @@ def test_partial_unidentified_sample_log_and_mid_materialization_mutation_and_re
         base_dir=out_dir, base_results=norm, origin_record_id="r1",
     ) is None
 
+    # 1b. prompt_hash alone (without doc_hash, target_hash, or doc) is NOT sufficient document identity;
+    # and when prompt_hash + doc are both present, changing doc (e.g. reference answer) changes the digest!
+    samp_file.write_text(
+        json.dumps({"doc_id": 0, "prompt_hash": "ph-0", "exact_match": 1.0}) + "\n",
+        encoding="utf-8",
+    )
+    assert ccache.extract_dataset_signature(out_dir, norm)["verifiable"] is False
+
+    samp_file.write_text(
+        json.dumps({"doc_id": 0, "prompt_hash": "ph-0", "doc": {"q": "2+2", "a": "4"}, "exact_match": 1.0}) + "\n",
+        encoding="utf-8",
+    )
+    sig_doc_a = ccache.extract_dataset_signature(out_dir, norm)
+    samp_file.write_text(
+        json.dumps({"doc_id": 0, "prompt_hash": "ph-0", "doc": {"q": "2+2", "a": "5"}, "exact_match": 1.0}) + "\n",
+        encoding="utf-8",
+    )
+    sig_doc_b = ccache.extract_dataset_signature(out_dir, norm)
+    assert sig_doc_a["verifiable"] is True and sig_doc_b["verifiable"] is True
+    assert sig_doc_a["sample_doc_digests"] != sig_doc_b["sample_doc_digests"]
+
     # 2. Concurrent mutation between inspect_base_cache and materialization copy is caught and rejected
     samp_file.write_text(
         json.dumps({"doc_id": 0, "doc_hash": "dh-0", "exact_match": 1.0}) + "\n"
