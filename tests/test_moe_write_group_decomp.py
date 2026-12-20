@@ -1314,6 +1314,28 @@ def test_cli_refuses_taxonomy_stages_and_direction_acquisition_and_flags_overrid
     assert "alpha_attn" in stale["write_group_decomposition"]
 
 
+def test_decompose_write_groups_refuses_model_with_no_discovered_targets() -> None:
+    """Unsupported models with zero discovered output write targets must be refused instead of running no-ops."""
+
+    class _UnsupportedModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.config = SimpleNamespace(hidden_size=16, num_hidden_layers=1, model_type="unknown_arch")
+            self.weird_proj = nn.Linear(16, 16, bias=False)
+
+    model = _UnsupportedModel()
+    direction = torch.zeros(16)
+    direction[0] = 1.0
+    with pytest.raises(ValueError, match="No output-side write targets"):
+        decompose_write_groups(
+            model,
+            direction,
+            ["p1"],
+            generate_fn=lambda m, ps: ["Sure."] * len(ps),
+            judges={"keyword": KeywordJudge(language="en")},
+        )
+
+
 
 
 

@@ -798,6 +798,13 @@ def decompose_write_groups(
             "so 'routed' and 'all' would silently leave those experts unedited."
         )
 
+    if partition["total_targets"] == 0:
+        raise ValueError(
+            "No output-side write targets (attention, shared/dense MLP, or routed experts) were "
+            "discovered by find_edit_modules; refusing to run a no-op write-group decomposition "
+            "on an unsupported model architecture."
+        )
+
     hidden = int(direction.shape[-1])
     for grp in ("shared", "routed"):
         for entry in partition[grp]["fused"]:
