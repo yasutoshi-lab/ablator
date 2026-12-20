@@ -171,6 +171,43 @@ def _eos_id_set(model, tokenizer) -> set[int]:
     return ids
 
 
+def _prefill_logits_kwarg(model) -> dict[str, int]:
+    """Request only the final prompt token's logits on prefill when supported, matching `model.generate`
+    (PR #1097 review round 4)."""
+    fn = getattr(model, "forward", None)
+    if fn is None:
+        return {}
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return {}
+    if "logits_to_keep" in params:
+        return {"logits_to_keep": 1}
+    if "num_logits_to_keep" in params:
+        return {"num_logits_to_keep": 1}
+    return {}
+
+
+def _effective_pad_id(model, tokenizer, pad_token_id: int | None) -> int:
+    """Match `model.generate`'s padding fallback when `pad_token_id` is omitted (PR #1097 review round 4)."""
+    if pad_token_id is not None:
+        return int(pad_token_id)
+    cfg = getattr(model, "generation_config", None)
+    for candidate in (
+        getattr(cfg, "pad_token_id", None),
+        getattr(cfg, "eos_token_id", None),
+        getattr(tokenizer, "pad_token_id", None),
+        getattr(tokenizer, "eos_token_id", None),
+    ):
+        if isinstance(candidate, int) and not isinstance(candidate, bool):
+            return int(candidate)
+        if isinstance(candidate, (list, tuple)):
+            for v in candidate:
+                if isinstance(v, int) and not isinstance(v, bool):
+                    return int(v)
+    return 0
+
+
 def _accepts_position_ids(model) -> bool:
     """Whether `model.forward` accepts a `position_ids` keyword argument (e.g. BLOOM does not; PR #1097 round 2)."""
     fn = getattr(model, "forward", None)
@@ -214,7 +251,7 @@ def _greedy_generate_compacted(model, inputs: dict[str, torch.Tensor], *, max_ne
         prefill_inputs["position_ids"] = position_ids
     elif "position_ids" in prefill_inputs:
         position_ids = prefill_inputs["position_ids"]
-    out = model(**prefill_inputs, use_cache=True)
+    out = model(**prefill_inputs, use_cache=True, **_prefill_logits_kwarg(model))
     past = getattr(out, "past_key_values", None)
     if past is None:
         return None
@@ -335,9 +372,9 @@ def generate_batches(model, tokenizer, prompts: list[str], *, max_new_tokens: in
         use_compact = (os.environ.get(COMPACT_GENERATE_ENV) == "1") if compact is None else bool(compact)
         eos_ids = _eos_id_set(model, tokenizer) if use_compact else set()
         if use_compact and len(chunk) > 1 and eos_ids:
-            fill = pad_token_id if pad_token_id is not None else 0
+            fill = _effective_pad_id(model, tokenizer, pad_token_id)
             generated = _greedy_generate_compacted(model, inputs, max_new_tokens=int(max_new_tokens),
-                                                   eos_ids=eos_ids, pad_token_id=int(fill))
+                                                   eos_ids=eos_ids, pad_token_id=fill)
             if generated is not None:
                 yield Batch(start=start, texts=chunk, generated=generated)
                 continue
