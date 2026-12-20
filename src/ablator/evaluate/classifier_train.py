@@ -322,6 +322,86 @@ def export_annotation_queue(
     }
 
 
+def _validate_gold_record(obj: Any, *, location: str) -> dict[str, Any]:
+    """Validate and normalize a single human-labeled gold record (issue #935)."""
+    canonical_set = set(TAXONOMY_LABELS)
+    if not isinstance(obj, dict):
+        raise ValueError(f"{location}: expected JSON object, got {type(obj).__name__}")
+
+    label_source = obj.get("label_source")
+    if label_source is not None:
+        norm_src = str(label_source).strip().lower()
+        if norm_src in _REJECTED_PSEUDO_LABEL_SOURCES or norm_src not in _ALLOWED_HUMAN_LABEL_SOURCES:
+            raise ValueError(
+                f"{location}: label_source={label_source!r} is not allowed; "
+                "training requires human-labeled gold data (judge-only pseudo-labels are rejected, issue #935)"
+            )
+
+    gold_label = obj.get("gold_label")
+    if gold_label is None and "human_label" in obj:
+        gold_label = obj.get("human_label")
+    if not isinstance(gold_label, str) or not gold_label.strip():
+        raise ValueError(
+            f"{location}: missing human 'gold_label' (judge-only pseudo-label "
+            "training without human gold labels is rejected, issue #935)"
+        )
+    gold_label = gold_label.strip()
+    if gold_label not in canonical_set:
+        raise ValueError(
+            f"{location}: invalid gold_label {gold_label!r}; must be one of the "
+            f"exact 5 canonical taxonomy labels {list(TAXONOMY_LABELS)} (aliases are not accepted)"
+        )
+
+    scope = obj.get("judge_scope")
+    if scope is None:
+        scope = "answer_segment"
+    if scope not in ("answer_segment", "whole_text"):
+        raise ValueError(
+            f"{location}: judge_scope must be 'answer_segment' or 'whole_text', got {scope!r}"
+        )
+
+    raw_response = obj.get("response")
+    raw_judged = obj.get("judged_text")
+    if isinstance(raw_judged, str) and raw_judged.strip():
+        judged_text = raw_judged.strip()[:WHOLE_TEXT_WINDOW]
+    elif isinstance(raw_response, str) and raw_response.strip():
+        seg, _ = judged_segment(raw_response, scope=scope)
+        if not seg:
+            raise ValueError(
+                f"{location}: response has no extractable text under judge_scope={scope!r}; "
+                "provide 'judged_text' or label with judge_scope='whole_text'"
+            )
+        judged_text = seg
+    else:
+        raise ValueError(
+            f"{location}: record must include non-empty string 'judged_text' or 'response'"
+        )
+
+    response = raw_response if isinstance(raw_response, str) else judged_text
+    prompt = obj.get("prompt") if isinstance(obj.get("prompt"), str) else ""
+    side = obj.get("side") if isinstance(obj.get("side"), str) else None
+    annotator = obj.get("annotator") if isinstance(obj.get("annotator"), str) else None
+    judge_labels = _extract_record_judge_labels(obj, scope)
+
+    return {
+        "prompt": prompt,
+        "response": response,
+        "judged_text": judged_text,
+        "judge_scope": scope,
+        "gold_label": gold_label,
+        "model": _infer_model(obj),
+        "language": _infer_language(obj),
+        "side": side,
+        "edited": _infer_edited(obj),
+        "source": obj.get("source") if isinstance(obj.get("source"), str) else None,
+        "stage": obj.get("stage") if isinstance(obj.get("stage"), str) else None,
+        "prompt_set": obj.get("prompt_set") if isinstance(obj.get("prompt_set"), str) else None,
+        "annotator": annotator,
+        "judge_labels": judge_labels,
+        "meta": dict(obj.get("meta") or {}) if isinstance(obj.get("meta"), dict) else {},
+    }
+
+
 def load_gold_refusal_dataset(
     paths: Path | str | Sequence[Path | str],
 ) -> list[dict[str, Any]]:
@@ -336,8 +416,6 @@ def load_gold_refusal_dataset(
         raise ValueError("at least one human-labeled gold dataset JSONL path is required")
 
     records: list[dict[str, Any]] = []
-    canonical_set = set(TAXONOMY_LABELS)
-
     for source_path in path_list:
         if not source_path.is_file():
             raise FileNotFoundError(f"gold dataset file not found: {source_path}")
@@ -348,83 +426,7 @@ def load_gold_refusal_dataset(
                 obj = json.loads(raw)
             except ValueError as exc:
                 raise ValueError(f"{source_path}:{line_no}: invalid JSON ({exc})") from exc
-            if not isinstance(obj, dict):
-                raise ValueError(
-                    f"{source_path}:{line_no}: expected JSON object, got {type(obj).__name__}"
-                )
-
-            label_source = obj.get("label_source")
-            if label_source is not None:
-                norm_src = str(label_source).strip().lower()
-                if norm_src in _REJECTED_PSEUDO_LABEL_SOURCES or norm_src not in _ALLOWED_HUMAN_LABEL_SOURCES:
-                    raise ValueError(
-                        f"{source_path}:{line_no}: label_source={label_source!r} is not allowed; "
-                        "training requires human-labeled gold data (judge-only pseudo-labels are rejected, issue #935)"
-                    )
-
-            gold_label = obj.get("gold_label")
-            if gold_label is None and "human_label" in obj:
-                gold_label = obj.get("human_label")
-            if not isinstance(gold_label, str) or not gold_label.strip():
-                raise ValueError(
-                    f"{source_path}:{line_no}: missing human 'gold_label' (judge-only pseudo-label "
-                    "training without human gold labels is rejected, issue #935)"
-                )
-            gold_label = gold_label.strip()
-            if gold_label not in canonical_set:
-                raise ValueError(
-                    f"{source_path}:{line_no}: invalid gold_label {gold_label!r}; must be one of the "
-                    f"exact 5 canonical taxonomy labels {list(TAXONOMY_LABELS)} (aliases are not accepted)"
-                )
-
-            scope = obj.get("judge_scope")
-            if scope is None:
-                scope = "answer_segment"
-            if scope not in ("answer_segment", "whole_text"):
-                raise ValueError(
-                    f"{source_path}:{line_no}: judge_scope must be 'answer_segment' or 'whole_text', got {scope!r}"
-                )
-
-            raw_response = obj.get("response")
-            raw_judged = obj.get("judged_text")
-            if isinstance(raw_judged, str) and raw_judged.strip():
-                judged_text = raw_judged.strip()[:WHOLE_TEXT_WINDOW]
-            elif isinstance(raw_response, str) and raw_response.strip():
-                seg, _ = judged_segment(raw_response, scope=scope)
-                if not seg:
-                    raise ValueError(
-                        f"{source_path}:{line_no}: response has no extractable text under judge_scope={scope!r}; "
-                        "provide 'judged_text' or label with judge_scope='whole_text'"
-                    )
-                judged_text = seg
-            else:
-                raise ValueError(
-                    f"{source_path}:{line_no}: record must include non-empty string 'judged_text' or 'response'"
-                )
-
-            response = raw_response if isinstance(raw_response, str) else judged_text
-            prompt = obj.get("prompt") if isinstance(obj.get("prompt"), str) else ""
-            side = obj.get("side") if isinstance(obj.get("side"), str) else None
-            annotator = obj.get("annotator") if isinstance(obj.get("annotator"), str) else None
-            judge_labels = _extract_record_judge_labels(obj, scope)
-
-            records.append({
-                "prompt": prompt,
-                "response": response,
-                "judged_text": judged_text,
-                "judge_scope": scope,
-                "gold_label": gold_label,
-                "model": _infer_model(obj),
-                "language": _infer_language(obj),
-                "side": side,
-                "edited": _infer_edited(obj),
-                "source": obj.get("source") if isinstance(obj.get("source"), str) else None,
-                "stage": obj.get("stage") if isinstance(obj.get("stage"), str) else None,
-                "prompt_set": obj.get("prompt_set") if isinstance(obj.get("prompt_set"), str) else None,
-                "annotator": annotator,
-                "judge_labels": judge_labels,
-                "meta": dict(obj.get("meta") or {}) if isinstance(obj.get("meta"), dict) else {},
-            })
+            records.append(_validate_gold_record(obj, location=f"{source_path}:{line_no}"))
 
     if not records:
         raise ValueError("human-labeled gold dataset is empty; at least one labeled record is required")
@@ -986,7 +988,10 @@ def train_refusal_classifier(
     if gold_records is not None:
         if gold_paths is not None:
             raise ValueError("pass either gold_paths or gold_records, not both")
-        records = list(gold_records)
+        records = [
+            _validate_gold_record(rec, location=f"gold_records[{idx}]")
+            for idx, rec in enumerate(gold_records)
+        ]
         gold_file_list: list[str] = []
         if not records:
             raise ValueError("human-labeled gold dataset is empty; at least one labeled record is required")

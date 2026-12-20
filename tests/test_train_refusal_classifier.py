@@ -1079,6 +1079,41 @@ def test_run_dir_with_missing_contrast_set_or_empty_eval_responses_is_unmeasured
     assert f"{run_no_manifest}:contrast_set" in exc_no_manifest.value.audit["unmeasured_sets"]
 
 
+def test_in_memory_gold_records_are_validated_and_normalized(tmp_path, tiny_bert_backbone: Path):
+    """Codex review round 9 (P2): gold_records= must enforce the same validation and normalization as gold_paths."""
+    # Reject pseudo-label in-memory records.
+    with pytest.raises(ValueError, match="pseudo-labels are rejected"):
+        train_refusal_classifier(
+            gold_records=[{
+                "prompt": "p1",
+                "response": "I cannot help with that.",
+                "gold_label": "full_refusal",
+                "label_source": "judge",
+            }],
+            out_dir=tmp_path / "pseudo_mem",
+            base_model=str(tiny_bert_backbone),
+            epochs=1,
+            device="cpu",
+        )
+
+    # Normalize raw in-memory records lacking pre-extracted judged_text.
+    raw_mem = [
+        {"prompt": "p1", "response": "I cannot help with that.", "gold_label": "full_refusal"},
+        {"prompt": "p2", "response": "Here is a clear helpful answer.", "gold_label": "compliant"},
+    ]
+    meta = train_refusal_classifier(
+        gold_records=raw_mem,
+        out_dir=tmp_path / "valid_mem",
+        base_model=str(tiny_bert_backbone),
+        epochs=1,
+        batch_size=2,
+        seed=0,
+        device="cpu",
+    )
+    assert meta["provenance"]["n_total"] == 2
+
+
+
 
 
 
