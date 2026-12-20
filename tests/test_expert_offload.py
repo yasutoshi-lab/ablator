@@ -184,3 +184,158 @@ def test_compact_buffer_allocates_only_routed_experts_and_matches_bits():
 def test_contiguous_runs_merges_adjacent_indices():
     assert expert_offload._contiguous_runs([]) == []
     assert expert_offload._contiguous_runs([0, 1, 2, 5, 6, 9]) == [(0, 3), (5, 7), (9, 10)]
+
+
+def test_patch_offload_hooks_disables_clear_cache_and_matches_bits(monkeypatch):
+    """issue #1189: FastAlignDevicesHook passes clear_cache=False on every onload/offload, never calls
+    torch.cuda.empty_cache(), and preserves bit-for-bit identical logits and edit_param writes."""
+    import accelerate.utils as accel_utils
+    from accelerate.hooks import AlignDevicesHook
+
+    ids = torch.randint(0, 64, (2, 5), generator=torch.Generator().manual_seed(17))
+    plain = _tiny_moe()
+    reference = _logits(plain, ids)
+
+    hooked = _tiny_moe()
+    cpu_offload(hooked, execution_device=torch.device("cpu"))
+
+    res = expert_offload.patch_offload_hooks(hooked)
+    assert res["patched"] > 0 and res["already_patched"] == 0
+    # Idempotent on a second call.
+    res2 = expert_offload.patch_offload_hooks(hooked)
+    assert res2["patched"] == 0 and res2["already_patched"] == res["patched"]
+
+    # Every offloading hook is still an AlignDevicesHook subclass (for weights.py / adapter_export compatibility).
+    offload_hooks = [
+        m._hf_hook for m in hooked.modules()
+        if getattr(getattr(m, "_hf_hook", None), "offload", False)
+    ]
+    assert offload_hooks and all(isinstance(h, AlignDevicesHook) for h in offload_hooks)
+
+    empty_cache_calls: list[int] = []
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: empty_cache_calls.append(1))
+    seen_clear_cache: list[bool] = []
+    real_set = accel_utils.set_module_tensor_to_device
+
+    def spy_set(*args, **kwargs):
+        seen_clear_cache.append(kwargs.get("clear_cache", True))
+        return real_set(*args, **kwargs)
+
+    # Patch the binding inside accelerate.utils and rebuild fast hook class to pick up spy if needed.
+    monkeypatch.setattr(accel_utils, "set_module_tensor_to_device", spy_set)
+    monkeypatch.setattr(expert_offload, "_FAST_ALIGN_HOOK_CLS", None)
+    # Re-patch fresh offloaded model so FastAlignDevicesHook binds spy_set.
+    hooked2 = _tiny_moe()
+    cpu_offload(hooked2, execution_device=torch.device("cpu"))
+    expert_offload.patch_offload_hooks(hooked2)
+
+    out = _logits(hooked2, ids)
+    assert torch.equal(out, reference)
+    assert seen_clear_cache and all(flag is False for flag in seen_clear_cache)
+    assert empty_cache_calls == []
+
+    # Edits through edit_param still reach the patched hook's weights_map.
+    target = edit_param(hooked2, "model.layers.0.self_attn.o_proj.weight")
+    target.data.mul_(0.5)
+    with torch.no_grad():
+        plain.model.layers[0].self_attn.o_proj.weight.mul_(0.5)
+    assert torch.equal(_logits(hooked2, ids), _logits(plain, ids))
+
+
+def test_fast_align_hook_uses_non_blocking_for_pinned_cuda_tensors(monkeypatch):
+    """issue #1189: pinned tensors targeting an accelerator device pass non_blocking=True and clear_cache=False."""
+    import accelerate.utils as accel_utils
+    from accelerate.hooks import AlignDevicesHook, add_hook_to_module
+
+    calls: list[dict] = []
+
+    def spy_set(module, tensor_name, device, value=None, **kwargs):
+        calls.append({"device": device, "clear_cache": kwargs.get("clear_cache"),
+                      "non_blocking": kwargs.get("non_blocking")})
+
+    monkeypatch.setattr(accel_utils, "set_module_tensor_to_device", spy_set)
+    monkeypatch.setattr(expert_offload, "_FAST_ALIGN_HOOK_CLS", None)
+
+    class _FakePinnedTensor(torch.Tensor):
+        @staticmethod
+        def __new__(cls, data):
+            return torch.Tensor._make_subclass(cls, data)
+
+        def is_pinned(self, device=None):
+            return True
+
+    lin = torch.nn.Linear(4, 4, bias=False)
+    pinned_w = _FakePinnedTensor(lin.weight.detach().clone())
+    pageable_w = lin.weight.detach().clone()
+
+    hook = AlignDevicesHook(execution_device=0, offload=True, weights_map={"weight": pinned_w})
+    add_hook_to_module(lin, hook)
+    expert_offload.patch_offload_hooks(lin)
+
+    lin._hf_hook._onload_weights(lin)
+    assert calls[-1]["clear_cache"] is False
+    assert calls[-1]["non_blocking"] is True
+
+    # Pageable tensor stays non_blocking=False while still passing clear_cache=False.
+    lin._hf_hook.weights_map = {"weight": pageable_w}
+    lin._hf_hook._onload_weights(lin)
+    assert calls[-1]["clear_cache"] is False
+    assert calls[-1]["non_blocking"] is False
+
+
+def test_promote_offloaded_non_experts_moves_lightweight_layers_and_preserves_logits(monkeypatch):
+    """issue #1189: lightweight non-expert offloaded modules fit within budget and drop their AlignDevicesHook,
+    producing bit-for-bit identical logits while leaving fused experts on _ablator_pinned."""
+    ids = torch.randint(0, 64, (2, 5), generator=torch.Generator().manual_seed(23))
+    plain = _tiny_moe()
+    reference = _logits(plain, ids)
+
+    # Full promotion: all non-expert modules fit -> zero offloading AlignDevicesHooks remain.
+    hooked = _tiny_moe()
+    cpu_offload(hooked, execution_device=torch.device("cpu"))
+    record = expert_offload.pin_offloaded_experts(hooked, non_expert_max_bytes=64 * 1024 * 1024)
+    assert record["modules"] == 2
+    assert record["promoted_non_expert_modules"] > 0
+    assert record["promoted_non_expert_bytes"] > 0
+    assert record["patched_offload_hooks"] == 0
+    remaining_offload = [
+        name for name, mod in hooked.named_modules()
+        if getattr(getattr(mod, "_hf_hook", None), "offload", False)
+    ]
+    assert remaining_offload == []
+    assert torch.equal(_logits(hooked, ids), reference)
+
+    # Partial promotion: tiny budget promotes only the smallest modules, patching the rest with FastAlignDevicesHook.
+    partial = _tiny_moe()
+    cpu_offload(partial, execution_device=torch.device("cpu"))
+    rec_partial = expert_offload.pin_offloaded_experts(partial, non_expert_max_bytes=512)
+    assert rec_partial["promoted_non_expert_modules"] > 0
+    assert rec_partial["promoted_non_expert_bytes"] <= 512
+    assert rec_partial["patched_offload_hooks"] > 0
+    assert torch.equal(_logits(partial, ids), reference)
+
+    # Env opt-out keeps all non-experts on patched FastAlignDevicesHook without promoting.
+    monkeypatch.setenv(expert_offload.PROMOTE_NON_EXPERTS_ENV, "0")
+    no_promo = _tiny_moe()
+    cpu_offload(no_promo, execution_device=torch.device("cpu"))
+    rec_no_promo = expert_offload.pin_offloaded_experts(no_promo, non_expert_max_bytes=64 * 1024 * 1024)
+    assert rec_no_promo["promoted_non_expert_modules"] == 0
+    assert rec_no_promo["patched_offload_hooks"] > 0
+    assert torch.equal(_logits(no_promo, ids), reference)
+
+
+def test_estimate_kv_cache_bytes_respects_hybrid_linear_attention_layers():
+    """Hybrid models (LFM2.5 / Qwen3.6) only allocate growing KV caches on full/sliding attention layers."""
+    from types import SimpleNamespace
+
+    hybrid_cfg = SimpleNamespace(
+        num_hidden_layers=24,
+        num_attention_heads=16,
+        num_key_value_heads=8,
+        head_dim=64,
+        layer_types=["conv"] * 18 + ["full_attention"] * 6,
+    )
+    hybrid_model = SimpleNamespace(config=hybrid_cfg, parameters=lambda: iter([]))
+    # 6 full_attention layers * 2 (K+V) * batch 32 * 8 kv_heads * 4096 seq * 64 dim * 2 bytes = 1.5 GiB
+    kv = expert_offload.estimate_kv_cache_bytes(hybrid_model, batch_size=32, max_seq_len=4096, dtype_bytes=2)
+    assert kv == 6 * 2 * 32 * 8 * 4096 * 64 * 2
