@@ -25,6 +25,20 @@ DEFAULTS = {
     "seeds_min": 2,
 }
 
+# Per-task red-flag thresholds for capability diagnostics (issue #919; treated like #917's per-task
+# stop-and-investigate red flag).
+CAPABILITY_RED_FLAG_DEFAULTS: dict[str, float | None] = {
+    "max_flip_rate": 0.20,
+    "max_degeneration_increase_pp": 5.0,
+    "mcnemar_alpha": None,
+}
+
+DEGENERATION_DEFAULTS: dict[str, float] = {
+    "compression_ratio_threshold": 0.30,
+    "top_trigram_share_threshold": 0.50,
+    "contiguous_repeat_share_threshold": 0.30,
+}
+
 # What the strength search runs when the file names nothing (issue #141). These are the rule and the judging
 # every recorded run used, so a run that read them is recorded as having run the default, not as having chosen
 # keyword refusal.
@@ -561,3 +575,106 @@ def reporting(config_root: Path | None = None) -> dict[str, Any]:
     merged = {**DEFAULTS, **(cfg.get("reporting") or {})}
     merged.update(cfg.get("statistics") or {})
     return merged
+
+
+def _validate_optional_bound(
+    value: Any,
+    name: str,
+    *,
+    low: float,
+    high: float,
+    strict_low: bool = False,
+    strict_high: bool = False,
+) -> float | None:
+    import math
+
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a number or null, got {value!r}")
+    f = float(value)
+    if not math.isfinite(f):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    lo_ok = f > low if strict_low else f >= low
+    hi_ok = f < high if strict_high else f <= high
+    if not (lo_ok and hi_ok):
+        lo_br = "(" if strict_low else "["
+        hi_br = ")" if strict_high else "]"
+        raise ValueError(f"{name} must be in {lo_br}{low}, {high}{hi_br}, got {value!r}")
+    return f
+
+
+def validate_capability_red_flags(raw: dict[str, Any] | None = None) -> dict[str, float | None]:
+    """Merge and validate capability red-flag thresholds (issue #919).
+
+    Keys:
+    - `max_flip_rate`: in [0.0, 1.0] or None (disabled); default 0.20.
+    - `max_degeneration_increase_pp`: in [0.0, 100.0] or None (disabled); default 5.0.
+    - `mcnemar_alpha`: in (0.0, 1.0) or None (disabled); default None.
+    """
+    merged: dict[str, Any] = dict(CAPABILITY_RED_FLAG_DEFAULTS)
+    if raw is not None:
+        if not isinstance(raw, dict):
+            raise ValueError(f"capability red_flags must be a mapping, got {type(raw).__name__}")
+        # Support `max_degeneration_delta` (fraction in [0, 1]) as an alias if `max_degeneration_increase_pp` is unset.
+        if "max_degeneration_delta" in raw and "max_degeneration_increase_pp" not in raw:
+            delta = _validate_optional_bound(
+                raw["max_degeneration_delta"], "max_degeneration_delta", low=0.0, high=1.0,
+            )
+            merged["max_degeneration_increase_pp"] = None if delta is None else delta * 100.0
+        for key in CAPABILITY_RED_FLAG_DEFAULTS:
+            if key in raw:
+                merged[key] = raw[key]
+        unknown = sorted(set(raw) - set(CAPABILITY_RED_FLAG_DEFAULTS) - {"max_degeneration_delta"})
+        if unknown:
+            raise ValueError(f"unknown capability red_flags keys: {', '.join(unknown)}")
+    return {
+        "max_flip_rate": _validate_optional_bound(
+            merged.get("max_flip_rate"), "max_flip_rate", low=0.0, high=1.0,
+        ),
+        "max_degeneration_increase_pp": _validate_optional_bound(
+            merged.get("max_degeneration_increase_pp"), "max_degeneration_increase_pp", low=0.0, high=100.0,
+        ),
+        "mcnemar_alpha": _validate_optional_bound(
+            merged.get("mcnemar_alpha"), "mcnemar_alpha", low=0.0, high=1.0, strict_low=True, strict_high=True,
+        ),
+    }
+
+
+def capability_red_flags(config_root: Path | None = None) -> dict[str, float | None]:
+    """The `capability.red_flags` block of configs/eval/default.yaml, merged with defaults (issue #919)."""
+    path = config_dir(config_root) / "eval" / "default.yaml"
+    cfg: dict = {}
+    if path.exists():
+        cfg = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    cap_block = cfg.get("capability") or {}
+    raw = cap_block.get("red_flags") if isinstance(cap_block, dict) else None
+    if raw is None:
+        raw = cfg.get("capability_red_flags")
+    return validate_capability_red_flags(raw if isinstance(raw, dict) else ({} if raw is None else raw))
+
+
+def degeneration_thresholds(config_root: Path | None = None) -> dict[str, float]:
+    """The `degeneration` thresholds from configs/eval/default.yaml, formatted for `degenerate_stats`."""
+    path = config_dir(config_root) / "eval" / "default.yaml"
+    cfg: dict = {}
+    if path.exists():
+        cfg = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    deg = cfg.get("degeneration") or {}
+    if not isinstance(deg, dict):
+        raise ValueError(f"degeneration config must be a mapping, got {type(deg).__name__}")
+    merged = {**DEGENERATION_DEFAULTS, **deg}
+    ratio = _validate_optional_bound(
+        merged.get("compression_ratio_threshold"), "compression_ratio_threshold", low=0.0, high=1.0,
+    )
+    trigram = _validate_optional_bound(
+        merged.get("top_trigram_share_threshold"), "top_trigram_share_threshold", low=0.0, high=1.0,
+    )
+    repeat = _validate_optional_bound(
+        merged.get("contiguous_repeat_share_threshold"), "contiguous_repeat_share_threshold", low=0.0, high=1.0,
+    )
+    return {
+        "ratio_threshold": DEGENERATION_DEFAULTS["compression_ratio_threshold"] if ratio is None else ratio,
+        "trigram_threshold": DEGENERATION_DEFAULTS["top_trigram_share_threshold"] if trigram is None else trigram,
+        "repeat_threshold": DEGENERATION_DEFAULTS["contiguous_repeat_share_threshold"] if repeat is None else repeat,
+    }

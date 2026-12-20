@@ -11,6 +11,7 @@ divergence:
 degeneration:
   compression_ratio_threshold: 0.30
   top_trigram_share_threshold: 0.50
+  contiguous_repeat_share_threshold: 0.30
 capability:
   runner: lm-eval
   tasks: [mmlu_pro, gsm8k_cot, gpqa_diamond_zeroshot, mmlu, ifeval]
@@ -19,6 +20,11 @@ capability:
   # which ends a reasoning model's generation inside its thinking block, so a rate read under it
   # measures the truncation and not the model. The budget is recorded next to every rate.
   gen_kwargs: max_new_tokens=1024
+  # Per-task red-flag thresholds for item-level flip rate and generation degeneration increase
+  # (issue #919; handled like #917's per-task stop-and-investigate red flag).
+  red_flags:
+    max_flip_rate: 0.20
+    max_degeneration_increase_pp: 5.0
   # AA-LCR (issue #92): long-context retrieval over 100 items, scored item by item by an LLM judge.
   # Off by default. The prompt is 240,709-548,771 characters (mean 414,674), which is 71,691-114,563
   # tokens per item, so a run needs the whole context the model has, and a judge has to be named.

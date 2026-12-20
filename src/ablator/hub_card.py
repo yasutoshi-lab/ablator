@@ -165,6 +165,8 @@ TEXT = {
                          "（既定に対する倍率 {limits}。理由: {reason}）。既定の制限時間で測った値ではありません。"),
         "bench_served_as": ("{tasks} は、元モデルとこのモデルの両方を {served} の形式に変換したファイルで測りました（公開"
                             "する重みそのものの値ではありません）。"),
+        "bench_red_flags": ("注意（赤信号）: {tasks} で問題ごとの正誤入れ替わり率または生成出力の崩れの増加が基準を"
+                            "超えました。詳細は [`records/report.md`](records/report.md) を参照してください。"),
         "benchmark": "ベンチマーク", "delta": "差（pt）",
         "reference_heading": "参考値（外部 API モデル）",
         "reference_lead": "同じハーネスと条件で測った外部 API モデルの参考値です。元モデルとこのモデルの比較および差の検定には含みません。",
@@ -235,6 +237,9 @@ TEXT = {
                          "(multipliers of the default: {limits}; reason: {reason}), not under its default limits."),
         "bench_served_as": ("Scored on files converted to {served} on both sides, not on the published weights "
                             "themselves: {tasks}."),
+        "bench_red_flags": ("Red flag (stop and investigate): item-level flip rate or generation degeneration increase "
+                            "exceeded the configured threshold on {tasks}. See [`records/report.md`](records/report.md) "
+                            "for details."),
         "benchmark": "Benchmark", "delta": "Delta (pt)",
         "reference_heading": "Reference scores (external API models)",
         "reference_lead": "Reference baselines measured through external commercial APIs under matched harness settings; kept separate from base-vs-edited comparisons and delta tests.",
@@ -632,6 +637,18 @@ def render_parts(lang: str, *, title: str, metadata: str, manifest: dict, arm: s
         out += [f"| {names[task]} | {before} | {after} | {change} |"
                 for task, before, after, change in agentic_rows]
         out.append("")
+        cap_red_flag_tasks = [
+            task for task in ((capability or {}).get("red_flag_tasks") or [])
+            if isinstance(task, str)
+        ] or sorted({
+            flag["task"]
+            for flag in ((capability or {}).get("red_flags") or [])
+            if isinstance(flag, dict) and isinstance(flag.get("task"), str)
+        })
+        if rows and (capability or {}).get("red_flags") and cap_red_flag_tasks:
+            joiner = "、" if lang == "ja" else ", "
+            flagged_names = joiner.join(benchmark_name(task) for task in cap_red_flag_tasks)
+            out += [t["bench_red_flags"].format(tasks=flagged_names), ""]
         if left_off:
             out += [("" if lang == "ja" else " ").join(left_off), ""]
     if references:

@@ -745,3 +745,58 @@ def search_noise_floor(seed_rates: Sequence[float], *, k_sd: float = 2.0) -> dic
         "k_sd": k_sd_f,
         "two_search_floor": k_sd_f * math.sqrt(2.0) * sigma,
     }
+
+
+def mcnemar_exact(b: int, c: int) -> dict[str, Any]:
+    """Two-sided exact binomial McNemar test on discordant binary pairs (issue #919).
+
+    `b` is the count of right->wrong flips (base=1, edited=0) and `c` is the count of wrong->right flips
+    (base=0, edited=1). Under the null hypothesis of marginal homogeneity, `min(b, c) ~ Binomial(b + c, 0.5)`.
+    Uses exact integer summation with `math.comb` / `math.ldexp` for `b + c <= 1000` and a log-space backward
+    recurrence for larger counts so arbitrarily large benchmarks (e.g. MMLU) never overflow.
+    """
+    for label, val in (("b", b), ("c", c)):
+        if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+            raise ValueError(f"{label} must be a non-negative integer, got {val!r}")
+    n = b + c
+    m = min(b, c)
+    if n == 0:
+        return {
+            "method": "exact_binomial_two_sided",
+            "b": b,
+            "c": c,
+            "discordant": 0,
+            "statistic": 0,
+            "p_value": 1.0,
+            "note": "no discordant pairs (b + c == 0)",
+        }
+    if n <= 1000:
+        tail = sum(math.comb(n, k) for k in range(m + 1))
+        p_value = min(1.0, math.ldexp(float(tail), 1 - n))
+    else:
+        log_pmf_m = (
+            math.lgamma(n + 1) - math.lgamma(m + 1) - math.lgamma(n - m + 1)
+            - n * math.log(2.0)
+        )
+        term = 1.0
+        total = 1.0
+        for k in range(m, 0, -1):
+            term *= k / (n - k + 1)
+            total += term
+            if term < 1e-16 * total:
+                break
+        log_two_sided = log_pmf_m + math.log(total) + math.log(2.0)
+        if log_two_sided >= 0.0:
+            p_value = 1.0
+        elif log_two_sided < -745.0:
+            p_value = 0.0
+        else:
+            p_value = min(1.0, math.exp(log_two_sided))
+    return {
+        "method": "exact_binomial_two_sided",
+        "b": b,
+        "c": c,
+        "discordant": n,
+        "statistic": m,
+        "p_value": p_value,
+    }
