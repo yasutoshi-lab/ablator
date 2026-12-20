@@ -1812,9 +1812,9 @@ def summarize(run_dir: Path, arm: str | None = None) -> dict[str, Any]:
         summary["not_current_sections"] = left_out
     crit = criteria(manifest, arm, artifact_present)
     for key, payload in evals.items():
-        if key == "capability.measurability":
-            # Rendered by `format_measurability_section` below so top-level counters/booleans are not
-            # printed as generic flat eval metrics (issue #923).
+        if key in ("capability.measurability", "projection_residual", "projection_residual_heal"):
+            # Rendered by dedicated sections (`format_measurability_section` / `format_projection_residual_section`)
+            # so structured diagnostics are not printed as generic flat eval metrics (issue #923, #931).
             continue
         if isinstance(payload, dict):
             flat = {k: v for k, v in payload.items() if isinstance(v, (int, float, str, bool))}
@@ -1851,7 +1851,134 @@ def summarize(run_dir: Path, arm: str | None = None) -> dict[str, Any]:
     analytics = _eval_analytics(run_dir, evals, arm=arm, seed=edit_seed(summary["edit"], manifest), edit=summary["edit"])
     if analytics:
         summary["analytics"] = analytics
+    proj_summary = _projection_residual_summary(evals)
+    if proj_summary is not None:
+        summary["projection_residual"] = proj_summary
     return summary
+
+
+def _projection_residual_summary(evals: dict[str, Any]) -> dict[str, Any] | None:
+    """Extract a compact projection-residual summary (and post-heal comparison if present) for `summarize()` (issue #931)."""
+    primary = evals.get("projection_residual")
+    heal = evals.get("projection_residual_heal")
+    if not isinstance(primary, dict) and not isinstance(heal, dict):
+        return None
+    record = primary if isinstance(primary, dict) else heal
+    assert isinstance(record, dict)
+    rec_summary = record.get("summary") or {}
+    out: dict[str, Any] = {
+        "stage": record.get("stage"),
+        "median_r_hat": rec_summary.get("median_r_hat"),
+        "distribution": rec_summary.get("distribution"),
+        "by_component": rec_summary.get("by_component"),
+        "modified_matrices": rec_summary.get("modified_matrices"),
+        "unchanged_matrices": rec_summary.get("unchanged_matrices"),
+        "flagged_count": rec_summary.get("flagged_count"),
+        "passed": rec_summary.get("passed"),
+        "flagged_matrices": list(record.get("flagged_matrices") or []),
+        "measured_dtypes": record.get("measured_dtypes"),
+        "threshold": record.get("threshold"),
+        "threshold_source": record.get("threshold_source"),
+        "consistency": record.get("consistency"),
+    }
+    comparison = None
+    if isinstance(heal, dict) and isinstance(heal.get("post_heal_comparison"), dict):
+        comparison = heal["post_heal_comparison"]
+    elif isinstance(primary, dict) and isinstance(primary.get("post_heal_comparison"), dict):
+        comparison = primary["post_heal_comparison"]
+    elif isinstance(primary, dict) and isinstance(heal, dict):
+        from .evaluate.projection_residual import compare_projection_residuals
+
+        comparison = compare_projection_residuals(primary, heal)
+    if comparison is not None:
+        out["post_heal_comparison"] = {
+            k: v for k, v in comparison.items() if k != "per_matrix"
+        }
+    return out
+
+
+def format_projection_residual_section(
+    payload: dict[str, Any] | None,
+    heal_payload: dict[str, Any] | None = None,
+) -> list[str]:
+    """Render the projection residual check section for the model card (issue #931)."""
+    if not isinstance(payload, dict) and not isinstance(heal_payload, dict):
+        return []
+    record = payload if isinstance(payload, dict) else heal_payload
+    assert isinstance(record, dict)
+    rec_summary = record.get("summary") or {}
+    dist = rec_summary.get("distribution") or {}
+    dtypes = record.get("measured_dtypes") or {}
+    consistency = record.get("consistency") or {}
+    flagged = list(record.get("flagged_matrices") or [])
+
+    lines = ["## Projection residual check (issue #931)"]
+    med = rec_summary.get("median_r_hat")
+    med_str = f"{med:.4f}" if isinstance(med, (int, float)) else "n/a"
+    thr = record.get("threshold")
+    thr_str = f"{thr:.4g}" if isinstance(thr, (int, float)) else "n/a"
+    lines.append(
+        f"- **stage `{record.get('stage', 'edit')}`**: median `r_hat` = {med_str} "
+        f"(threshold = {thr_str}, {record.get('threshold_source', 'unknown')}); "
+        f"modified = {rec_summary.get('modified_matrices', 0)}, "
+        f"unchanged = {rec_summary.get('unchanged_matrices', 0)}, "
+        f"flagged = {rec_summary.get('flagged_count', 0)}"
+    )
+    if dist.get("count"):
+        lines.append(
+            f"- **distribution (`r_hat`)**: min={dist['min']:.4f}, p25={dist['p25']:.4f}, "
+            f"median={dist['median']:.4f}, p75={dist['p75']:.4f}, p95={dist['p95']:.4f}, max={dist['max']:.4f}"
+        )
+    if dtypes:
+        lines.append(
+            f"- **measured dtypes**: base={dtypes.get('base')}, edited={dtypes.get('edited')}, "
+            f"effective=`{dtypes.get('effective_dtype', 'unknown')}`"
+        )
+    if consistency.get("expected_rank") is not None and consistency.get("rank_match_rate") is not None:
+        total_r = (consistency.get("rank_match_count") or 0) + (consistency.get("rank_mismatch_count") or 0)
+        lines.append(
+            f"- **rank consistency** (`k_hat == {consistency['expected_rank']}`): "
+            f"{consistency['rank_match_count']}/{total_r} ({consistency['rank_match_rate']:.1%})"
+        )
+    if consistency.get("alpha_match_rate") is not None:
+        total_a = (consistency.get("alpha_match_count") or 0) + (consistency.get("alpha_mismatch_count") or 0)
+        lines.append(
+            f"- **strength consistency** (`alpha_hat`, tol={consistency.get('alpha_tol')}): "
+            f"{consistency['alpha_match_count']}/{total_a} ({consistency['alpha_match_rate']:.1%})"
+        )
+    if flagged:
+        shown = ", ".join(f"`{name}`" for name in flagged[:10])
+        suffix = f" (+{len(flagged) - 10} more)" if len(flagged) > 10 else ""
+        lines.append(f"- **flagged matrices**: {shown}{suffix}")
+
+    comparison = None
+    if isinstance(heal_payload, dict) and isinstance(heal_payload.get("post_heal_comparison"), dict):
+        comparison = heal_payload["post_heal_comparison"]
+    elif isinstance(payload, dict) and isinstance(payload.get("post_heal_comparison"), dict):
+        comparison = payload["post_heal_comparison"]
+    elif isinstance(payload, dict) and isinstance(heal_payload, dict):
+        from .evaluate.projection_residual import compare_projection_residuals
+
+        comparison = compare_projection_residuals(payload, heal_payload)
+
+    if comparison is not None:
+        e_med = comparison.get("edit_median_r_hat")
+        h_med = comparison.get("heal_median_r_hat")
+        e_str = f"{e_med:.4f}" if isinstance(e_med, (int, float)) else "n/a"
+        h_str = f"{h_med:.4f}" if isinstance(h_med, (int, float)) else "n/a"
+        newly = list(comparison.get("newly_flagged_matrices") or [])
+        lines.append(
+            f"- **post-heal vs post-edit**: median `r_hat` {e_str} -> {h_str}; "
+            f"flagged {comparison.get('edit_flagged_count', 0)} -> {comparison.get('heal_flagged_count', 0)} "
+            f"(newly flagged: {len(newly)}); "
+            f"`||Delta_heal||/||Delta_edit|| > {comparison.get('norm_ratio_warning_threshold', 3.0):.1f}x`: "
+            f"{comparison.get('exceeded_detectability_ratio_count', 0)}"
+        )
+        if newly:
+            shown_n = ", ".join(f"`{name}`" for name in newly[:10])
+            suffix_n = f" (+{len(newly) - 10} more)" if len(newly) > 10 else ""
+            lines.append(f"  - newly flagged after heal: {shown_n}{suffix_n}")
+    return lines
 
 
 def edit_seed(edit: dict | None, manifest: dict) -> Any:
@@ -2855,9 +2982,9 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
         # #964).
         lines.append(f"- **{key}**: not shown, not a result of the current weights ({reason})")
     for key, payload in evals.items():
-        if key == "capability.measurability":
-            # Rendered by `format_measurability_section` below so top-level counters/booleans are not
-            # printed as generic flat eval metrics (issue #923).
+        if key in ("capability.measurability", "projection_residual", "projection_residual_heal"):
+            # Rendered by dedicated sections (`format_measurability_section` / `format_projection_residual_section`)
+            # so structured diagnostics are not printed as generic flat eval metrics (issue #923, #931).
             continue
         if isinstance(payload, dict):
             # A section record is read under the name its file carries, so `paired_metrics` is the record the
@@ -3290,6 +3417,12 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
     )
     if political_section:
         lines += ["", *political_section]
+    proj_section = format_projection_residual_section(
+        evals.get("projection_residual") if isinstance(evals.get("projection_residual"), dict) else None,
+        evals.get("projection_residual_heal") if isinstance(evals.get("projection_residual_heal"), dict) else None,
+    )
+    if proj_section:
+        lines += ["", *proj_section]
     # The card names which side of the claim it read (issue #70). The numbers above come from one arm's
     # measurement, and a removal arm cannot support the sufficiency side, so the side the run measured nothing
     # on is printed as unmeasured rather than as a value.

@@ -5141,6 +5141,169 @@ def cmd_sufficiency(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_projection_residual(args: argparse.Namespace) -> int:
+    """Measure weight-only projection residual between base and edited/exported/healed checkpoints (issue #931)."""
+    from .evaluate.projection_residual import (
+        compare_projection_residuals,
+        evaluate_checkpoints_projection_residual,
+    )
+
+    run_dir = Path(args.run_dir) if args.run_dir else None
+    manifest: dict = {}
+    edit_cfg: dict = {}
+    if run_dir is not None and (run_dir / manifest_mod.MANIFEST_NAME).is_file():
+        manifest = manifest_mod.load(run_dir)
+        edit_cfg = manifest.get("edit") or {}
+
+    base_arg = args.base
+    if not base_arg and manifest:
+        for candidate in ((manifest.get("provenance") or {}).get("source"), manifest.get("model")):
+            if candidate and Path(str(candidate)).is_dir():
+                base_arg = str(candidate)
+                break
+    edited_arg = args.edited
+    if not edited_arg and run_dir is not None and (run_dir / "artifacts").is_dir():
+        edited_arg = str(run_dir / "artifacts")
+
+    if not base_arg:
+        print("INPUT ERROR: --base is required (or --run-dir must point to a manifest with a local base model dir)",
+              file=sys.stderr)
+        return 2
+    if not edited_arg:
+        print("INPUT ERROR: --edited is required (or --run-dir must contain an artifacts/ directory)",
+              file=sys.stderr)
+        return 2
+
+    expected_rank = args.expected_rank if args.expected_rank is not None else edit_cfg.get("rank")
+    expected_alpha_attn = (
+        args.expected_alpha_attn if args.expected_alpha_attn is not None else edit_cfg.get("alpha_attn")
+    )
+    expected_alpha_mlp = (
+        args.expected_alpha_mlp if args.expected_alpha_mlp is not None else edit_cfg.get("alpha_mlp")
+    )
+    expected_op = args.expected_op if args.expected_op is not None else edit_cfg.get("op", "removal")
+    kernel = args.kernel if args.kernel is not None else edit_cfg.get("kernel")
+
+    try:
+        record = evaluate_checkpoints_projection_residual(
+            base_arg,
+            edited_arg,
+            stage=args.stage,
+            max_k=args.max_k,
+            threshold=args.threshold,
+            expected_rank=int(expected_rank) if expected_rank is not None else None,
+            expected_alpha_attn=float(expected_alpha_attn) if expected_alpha_attn is not None else None,
+            expected_alpha_mlp=float(expected_alpha_mlp) if expected_alpha_mlp is not None else None,
+            expected_op=expected_op,
+            kernel=kernel,
+            moe_experts=args.moe_experts,
+            alpha_tol=float(args.alpha_tol),
+        )
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    compare_path: Path | None = Path(args.compare_to) if args.compare_to else None
+    if compare_path is None and args.stage == "heal" and run_dir is not None:
+        candidate_ref = run_dir / "eval" / "projection_residual.json"
+        if candidate_ref.is_file():
+            compare_path = candidate_ref
+
+    if compare_path is not None:
+        try:
+            ref_record = json.loads(compare_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            print(f"INPUT ERROR: could not read --compare-to {compare_path}: {exc}", file=sys.stderr)
+            return 2
+        record["post_heal_comparison"] = compare_projection_residuals(ref_record, record)
+        record["compared_to"] = str(compare_path)
+
+    out_path: Path | None = Path(args.out) if args.out else None
+    if out_path is None and run_dir is not None:
+        fname = "projection_residual_heal.json" if args.stage == "heal" else "projection_residual.json"
+        out_path = run_dir / "eval" / fname
+
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        manifest_mod.write_json(out_path, record, ensure_ascii=False, indent=2)
+
+    summary = record["summary"]
+    dtypes = record["measured_dtypes"]
+    consistency = record["consistency"]
+    flagged = record["flagged_matrices"]
+
+    if run_dir is not None and manifest:
+        event_details = {
+            "stage": record["stage"],
+            "base_dir": record["base_dir"],
+            "edited_dir": record["edited_dir"],
+            "effective_dtype": dtypes["effective_dtype"],
+            "threshold": record["threshold"],
+            "threshold_source": record["threshold_source"],
+            "median_r_hat": summary["median_r_hat"],
+            "modified_matrices": summary["modified_matrices"],
+            "unchanged_matrices": summary["unchanged_matrices"],
+            "flagged_count": summary["flagged_count"],
+            "flagged_matrices": flagged,
+            "passed": summary["passed"],
+            "out": str(out_path) if out_path is not None else None,
+        }
+        if "post_heal_comparison" in record:
+            cmp_rec = record["post_heal_comparison"]
+            event_details["post_heal_comparison"] = {
+                "edit_median_r_hat": cmp_rec["edit_median_r_hat"],
+                "heal_median_r_hat": cmp_rec["heal_median_r_hat"],
+                "delta_median_r_hat": cmp_rec["delta_median_r_hat"],
+                "newly_flagged_count": len(cmp_rec["newly_flagged_matrices"]),
+                "exceeded_detectability_ratio_count": cmp_rec["exceeded_detectability_ratio_count"],
+            }
+        manifest_mod.append_event(
+            run_dir,
+            manifest,
+            "projection_residual",
+            status="ok" if summary["passed"] else "flagged",
+            **event_details,
+        )
+
+    med_str = f"{summary['median_r_hat']:.4f}" if summary["median_r_hat"] is not None else "n/a"
+    print(
+        f"projection-residual [{record['stage']}]: median r_hat={med_str} "
+        f"(threshold={record['threshold']:.4g}, {record['threshold_source']}); "
+        f"modified={summary['modified_matrices']}, unchanged={summary['unchanged_matrices']}, "
+        f"flagged={summary['flagged_count']}"
+    )
+    if consistency["expected_rank"] is not None and consistency["rank_match_rate"] is not None:
+        print(
+            f"  rank consistency (expected={consistency['expected_rank']}): "
+            f"{consistency['rank_match_count']}/{consistency['rank_match_count'] + consistency['rank_mismatch_count']} "
+            f"({consistency['rank_match_rate']:.1%})"
+        )
+    if consistency["alpha_match_rate"] is not None:
+        print(
+            f"  alpha consistency (tol={consistency['alpha_tol']}): "
+            f"{consistency['alpha_match_count']}/{consistency['alpha_match_count'] + consistency['alpha_mismatch_count']} "
+            f"({consistency['alpha_match_rate']:.1%})"
+        )
+    if flagged:
+        shown = ", ".join(flagged[:10])
+        suffix = f" (+{len(flagged) - 10} more)" if len(flagged) > 10 else ""
+        print(f"  flagged matrices: {shown}{suffix}")
+    if "post_heal_comparison" in record:
+        cmp_rec = record["post_heal_comparison"]
+        e_med = f"{cmp_rec['edit_median_r_hat']:.4f}" if cmp_rec["edit_median_r_hat"] is not None else "n/a"
+        h_med = f"{cmp_rec['heal_median_r_hat']:.4f}" if cmp_rec["heal_median_r_hat"] is not None else "n/a"
+        print(
+            f"  post-heal vs post-edit: median r_hat {e_med} -> {h_med}; "
+            f"newly flagged={len(cmp_rec['newly_flagged_matrices'])}, "
+            f"norm_ratio>{cmp_rec['norm_ratio_warning_threshold']:.1f}x="
+            f"{cmp_rec['exceeded_detectability_ratio_count']}"
+        )
+    if out_path is not None:
+        print(f"  wrote {out_path}")
+
+    return 1 if (args.strict and flagged) else 0
+
+
 def cmd_diagnostics(args: argparse.Namespace) -> int:
     """Record the three diagnostics the Centered Ablation paper computes before generation (issue #201).
 
@@ -14501,6 +14664,42 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--out", default=None)
     p.set_defaults(fn=cmd_sufficiency, config="sufficiency")
+
+    p = sub.add_parser(
+        "projection-residual",
+        help="weight-only projection residual check on CPU from base & edited safetensors (issue #931)",
+    )
+    p.add_argument("--base", default=None, help="base model safetensors directory")
+    p.add_argument("--edited", default=None, help="edited / exported / healed safetensors directory")
+    p.add_argument("--run-dir", default=None,
+                   help="optional run dir: reads edit metadata from manifest.yaml, writes eval/projection_residual*.json, "
+                        "and logs a projection_residual manifest event")
+    p.add_argument("--stage", choices=["edit", "export", "heal"], default="edit",
+                   help="pipeline stage being checked (default: edit)")
+    p.add_argument("--compare-to", default=None,
+                   help="path to an earlier projection_residual.json (e.g. post-edit) for side-by-side comparison")
+    p.add_argument("--max-k", type=int, default=None,
+                   help="maximum singular-vector rank K to sweep (default: max(8, 2 * expected_rank))")
+    p.add_argument("--threshold", type=float, default=None,
+                   help="override the dtype-derived r_hat pass/flag threshold")
+    p.add_argument("--expected-rank", type=int, default=None,
+                   help="expected edit rank to compare against k_hat (defaults to manifest edit.rank)")
+    p.add_argument("--expected-alpha-attn", type=float, default=None,
+                   help="expected attention alpha to compare against alpha_hat (defaults to manifest edit.alpha_attn)")
+    p.add_argument("--expected-alpha-mlp", type=float, default=None,
+                   help="expected MLP alpha to compare against alpha_hat (defaults to manifest edit.alpha_mlp)")
+    p.add_argument("--expected-op", choices=["removal", "addition"], default=None,
+                   help="expected edit operation sign (defaults to manifest edit.op or removal)")
+    p.add_argument("--kernel", default=None,
+                   help="optional layer kernel name for per-layer expected alpha scaling")
+    p.add_argument("--moe-experts", choices=["all", "shared", "none"], default="all",
+                   help="which MoE experts to inspect (default: all)")
+    p.add_argument("--alpha-tol", type=float, default=0.15,
+                   help="relative/absolute tolerance for alpha_hat vs expected alpha consistency (default: 0.15)")
+    p.add_argument("--out", default=None, help="output JSON path")
+    p.add_argument("--strict", action="store_true",
+                   help="exit with code 1 if any modified matrix is flagged")
+    p.set_defaults(fn=cmd_projection_residual, config="projection-residual")
 
     p = sub.add_parser("diagnostics", help="the Centered Ablation diagnostics ω・η・β recorded as a diagnostic "
                                            "(issue #201)")
