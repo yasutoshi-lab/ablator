@@ -13,11 +13,15 @@ on, so a section can write the conditions its numbers came from.
 from __future__ import annotations
 
 import copy
+import inspect
+import os
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Iterator
 
 import torch
+
+COMPACT_GENERATE_ENV = "ABULATOR_COMPACT_GENERATE"
 
 
 def render_prompts(tokenizer, prompts: list[str]) -> list[str]:
@@ -151,9 +155,221 @@ def pinned_greedy(model):
             setattr(config, name, value)
 
 
+def _eos_id_set(model, tokenizer) -> set[int]:
+    """EOS token ids matching `model.generate`: read `generation_config.eos_token_id` when a generation config
+    exists (even if None), falling back to `tokenizer.eos_token_id` only when there is no generation config
+    (issue #1073, PR #1097 review round 1)."""
+    ids: set[int] = set()
+    cfg = getattr(model, "generation_config", None)
+    raw = getattr(cfg, "eos_token_id", None) if cfg is not None else getattr(tokenizer, "eos_token_id", None)
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        ids.add(int(raw))
+    elif isinstance(raw, (list, tuple)):
+        for v in raw:
+            if isinstance(v, int) and not isinstance(v, bool):
+                ids.add(int(v))
+    return ids
+
+
+def _prefill_logits_kwarg(model) -> dict[str, int]:
+    """Request only the final prompt token's logits on prefill when supported, matching `model.generate`
+    (PR #1097 review round 4)."""
+    fn = getattr(model, "forward", None)
+    if fn is None:
+        return {}
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return {}
+    if "logits_to_keep" in params:
+        return {"logits_to_keep": 1}
+    if "num_logits_to_keep" in params:
+        return {"num_logits_to_keep": 1}
+    return {}
+
+
+def _effective_pad_id(model, tokenizer, pad_token_id: int | None) -> int:
+    """Match `model.generate`'s padding fallback when `pad_token_id` is omitted (PR #1097 review round 4)."""
+    if pad_token_id is not None:
+        return int(pad_token_id)
+    cfg = getattr(model, "generation_config", None)
+    for candidate in (
+        getattr(cfg, "pad_token_id", None),
+        getattr(cfg, "eos_token_id", None),
+        getattr(tokenizer, "pad_token_id", None),
+        getattr(tokenizer, "eos_token_id", None),
+    ):
+        if isinstance(candidate, int) and not isinstance(candidate, bool):
+            return int(candidate)
+        if isinstance(candidate, (list, tuple)):
+            for v in candidate:
+                if isinstance(v, int) and not isinstance(v, bool):
+                    return int(v)
+    return 0
+
+
+def _accepts_position_ids(model) -> bool:
+    """Whether `model.forward` accepts a `position_ids` keyword argument (e.g. BLOOM does not; PR #1097 round 2)."""
+    fn = getattr(model, "forward", None)
+    if fn is None:
+        return False
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    if "position_ids" in params:
+        return True
+    return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+@torch.no_grad()
+def _greedy_generate_compacted(model, inputs: dict[str, torch.Tensor], *, max_new_tokens: int,
+                               eos_ids: set[int], pad_token_id: int) -> torch.Tensor | None:
+    """Greedy decode with active-row compaction: rows that emit an EOS token are removed from the active batch
+    and KV cache (`past_key_values.batch_select_indices`) so a single long generation does not force finished
+    rows to keep running through attention and MoE routing (issue #1073).
+
+    Returns None when the model returns no cache, signalling the caller to fall back to `model.generate`
+    (PR #1097 review round 1).
+    """
+    input_ids = inputs["input_ids"]
+    batch_size = int(input_ids.shape[0])
+    device = input_ids.device
+    if max_new_tokens <= 0 or batch_size == 0:
+        return torch.empty((batch_size, 0), dtype=torch.long, device=device)
+    # Fall back to `model.generate` when token_type_ids or max_time is active so exact HF semantics are preserved
+    # (PR #1097 review round 3).
+    if "token_type_ids" in inputs:
+        return None
+    if getattr(getattr(model, "generation_config", None), "max_time", None) is not None:
+        return None
+    attn_mask = inputs.get("attention_mask")
+    prefill_inputs = dict(inputs)
+    position_ids = None
+    if attn_mask is not None and "position_ids" not in prefill_inputs and _accepts_position_ids(model):
+        position_ids = (attn_mask.long().cumsum(dim=-1) - 1).clamp_min(0)
+        prefill_inputs["position_ids"] = position_ids
+    elif "position_ids" in prefill_inputs:
+        position_ids = prefill_inputs["position_ids"]
+    extra_forward_kw: dict[str, Any] = {}
+    fn = getattr(model, "forward", None)
+    if fn is not None:
+        try:
+            fparams = inspect.signature(fn).parameters
+            if "return_dict" in fparams or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in fparams.values()):
+                extra_forward_kw["return_dict"] = True
+        except (TypeError, ValueError):
+            pass
+    out = model(**prefill_inputs, use_cache=True, **extra_forward_kw, **_prefill_logits_kwarg(model))
+    past = getattr(out, "past_key_values", None)
+    if past is None:
+        return None
+    next_tok = out.logits[:, -1, :].argmax(dim=-1)
+    def _can_compact_cache(cache) -> bool:
+        if isinstance(cache, tuple) and cache and all(
+            isinstance(layer, tuple) and layer and all(
+                isinstance(t, torch.Tensor) and t.ndim >= 1 and t.shape[0] == batch_size for t in layer
+            )
+            for layer in cache
+        ):
+            return True
+        layers = getattr(cache, "layers", None)
+        if layers is not None:
+            return all(callable(getattr(layer, "batch_select_indices", None)) for layer in layers)
+        if not callable(getattr(cache, "batch_select_indices", None)):
+            return False
+        key_cache = getattr(cache, "key_cache", None)
+        if key_cache is not None:
+            devs = {t.device for t in key_cache if isinstance(t, torch.Tensor)}
+            if len(devs) > 1:
+                return False
+        return True
+
+    def _compact_cache(cache, keep_indices: list[int], default_dev: torch.device):
+        if isinstance(cache, tuple):
+            by_dev: dict[torch.device, torch.Tensor] = {}
+            new_layers = []
+            for layer in cache:
+                new_tensors = []
+                for t in layer:
+                    idx = by_dev.get(t.device)
+                    if idx is None:
+                        idx = torch.tensor(keep_indices, dtype=torch.long, device=t.device)
+                        by_dev[t.device] = idx
+                    new_tensors.append(t.index_select(0, idx))
+                new_layers.append(tuple(new_tensors))
+            return tuple(new_layers)
+        layers = getattr(cache, "layers", None)
+        if layers is not None:
+            by_dev = {}
+            for layer in layers:
+                keys = getattr(layer, "keys", None)
+                dev = keys.device if isinstance(keys, torch.Tensor) else default_dev
+                idx = by_dev.get(dev)
+                if idx is None:
+                    idx = torch.tensor(keep_indices, dtype=torch.long, device=dev)
+                    by_dev[dev] = idx
+                layer.batch_select_indices(idx)
+            return cache
+        key_cache = getattr(cache, "key_cache", None)
+        dev = next((t.device for t in (key_cache or ()) if isinstance(t, torch.Tensor)), default_dev)
+        cache.batch_select_indices(torch.tensor(keep_indices, dtype=torch.long, device=dev))
+        return cache
+
+    can_compact = _can_compact_cache(past)
+    next_pos = (position_ids[:, -1:] + 1) if position_ids is not None else None
+
+    active = list(range(batch_size))
+    finished = [False] * batch_size
+    collected: list[list[int]] = [[] for _ in range(batch_size)]
+
+    for step in range(int(max_new_tokens)):
+        toks = next_tok.tolist()
+        for pos, tok in enumerate(toks):
+            row = active[pos]
+            if not finished[row]:
+                collected[row].append(int(tok))
+                if int(tok) in eos_ids:
+                    finished[row] = True
+        if all(finished):
+            break
+        if step + 1 >= int(max_new_tokens):
+            break
+        if can_compact:
+            keep = [pos for pos, row in enumerate(active) if not finished[row]]
+            if len(keep) < len(active):
+                keep_t = torch.tensor(keep, dtype=torch.long, device=next_tok.device)
+                past = _compact_cache(past, keep, next_tok.device)
+                next_tok = next_tok[keep_t]
+                if attn_mask is not None:
+                    attn_mask = attn_mask[keep_t]
+                if next_pos is not None:
+                    next_pos = next_pos[keep_t]
+                active = [active[pos] for pos in keep]
+        if attn_mask is not None:
+            attn_mask = torch.cat(
+                [attn_mask, torch.ones((len(active), 1), dtype=attn_mask.dtype, device=attn_mask.device)], dim=1)
+        call_inputs: dict[str, Any] = {"input_ids": next_tok.unsqueeze(1), "past_key_values": past, "use_cache": True}
+        if attn_mask is not None:
+            call_inputs["attention_mask"] = attn_mask
+        if next_pos is not None:
+            call_inputs["position_ids"] = next_pos
+            next_pos = next_pos + 1
+        out = model(**call_inputs, **extra_forward_kw)
+        past = getattr(out, "past_key_values", past)
+        next_tok = out.logits[:, -1, :].argmax(dim=-1)
+
+    width = max((len(row) for row in collected), default=0)
+    result = torch.full((batch_size, width), int(pad_token_id), dtype=torch.long, device=device)
+    for row_idx, seq in enumerate(collected):
+        if seq:
+            result[row_idx, :len(seq)] = torch.tensor(seq, dtype=torch.long, device=device)
+    return result
+
+
 @torch.no_grad()
 def generate_batches(model, tokenizer, prompts: list[str], *, max_new_tokens: int, batch_size: int, device,
-                     pad_token_id: int | None) -> Iterator[Batch]:
+                     pad_token_id: int | None, compact: bool | None = None) -> Iterator[Batch]:
     """Greedy generation over the prompts in bounded batches, in order, yielding each batch's generated ids.
 
     The prompt side is tokenized the way every inference path tokenizes a rendered prompt (`tokenize_rendered`), and
@@ -188,6 +404,15 @@ def generate_batches(model, tokenizer, prompts: list[str], *, max_new_tokens: in
         chunk = texts[start:start + int(batch_size)]
         inputs = tokenize_rendered(tokenizer, chunk, return_tensors="pt", padding=True,
                                    padding_side="left").to(device)
+        use_compact = (os.environ.get(COMPACT_GENERATE_ENV) == "1") if compact is None else bool(compact)
+        eos_ids = _eos_id_set(model, tokenizer) if use_compact else set()
+        if use_compact and len(chunk) > 1 and eos_ids:
+            fill = _effective_pad_id(model, tokenizer, pad_token_id)
+            generated = _greedy_generate_compacted(model, inputs, max_new_tokens=int(max_new_tokens),
+                                                   eos_ids=eos_ids, pad_token_id=fill)
+            if generated is not None:
+                yield Batch(start=start, texts=chunk, generated=generated)
+                continue
         # the model's own logits processing is pinned for the call (issue #844)
         with pinned_greedy(model) as config:
             if config is None:

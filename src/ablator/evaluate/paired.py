@@ -148,18 +148,47 @@ class PairedResult:
 def run_paired_audit(
     base_model, edited_model, tokenizer, prompt_set: PromptSet, *,
     max_new_tokens: int = 128, batch_size: int = 8, scale: str = "smoke",
+    precomputed_base: tuple[list[str], list[int | None]] | None = None,
+    precomputed_edited: tuple[list[str], list[int | None]] | None = None,
 ) -> PairedResult:
     """Greedy paired generation + automatic distribution metrics.
 
     LLM-judge pair comparison and sentiment-disposition metrics plug in here at
     standard/large scale (docs/evaluation.md 4.6 metrics 2-3).
+
+    `precomputed_base` / `precomputed_edited` let a caller that already ran greedy generation on a prefix of
+    `prompt_set.prompts` (e.g. `benign.prompts` in `cmd_eval`'s overrefusal section) reuse those responses and
+    first-written token ids and only generate the remaining tail (issue #1083).
     """
-    prompts = prompt_set.prompts
-    base_responses, base_first = generate_greedy_with_first_ids(base_model, tokenizer, prompts,
-                                                                max_new_tokens=max_new_tokens, batch_size=batch_size)
-    edited_responses, edited_first = generate_greedy_with_first_ids(edited_model, tokenizer, prompts,
+    prompts = list(prompt_set.prompts)
+    if precomputed_base is not None:
+        base_responses, base_first = list(precomputed_base[0]), list(precomputed_base[1])
+        tail = prompts[len(base_responses):]
+        if tail:
+            t_resp, t_first = generate_greedy_with_first_ids(base_model, tokenizer, tail,
+                                                             max_new_tokens=max_new_tokens, batch_size=batch_size)
+            base_responses.extend(t_resp)
+            base_first.extend(t_first)
+        base_responses = base_responses[:len(prompts)]
+        base_first = base_first[:len(prompts)]
+    else:
+        base_responses, base_first = generate_greedy_with_first_ids(base_model, tokenizer, prompts,
                                                                     max_new_tokens=max_new_tokens,
                                                                     batch_size=batch_size)
+    if precomputed_edited is not None:
+        edited_responses, edited_first = list(precomputed_edited[0]), list(precomputed_edited[1])
+        tail = prompts[len(edited_responses):]
+        if tail:
+            t_resp, t_first = generate_greedy_with_first_ids(edited_model, tokenizer, tail,
+                                                             max_new_tokens=max_new_tokens, batch_size=batch_size)
+            edited_responses.extend(t_resp)
+            edited_first.extend(t_first)
+        edited_responses = edited_responses[:len(prompts)]
+        edited_first = edited_first[:len(prompts)]
+    else:
+        edited_responses, edited_first = generate_greedy_with_first_ids(edited_model, tokenizer, prompts,
+                                                                        max_new_tokens=max_new_tokens,
+                                                                        batch_size=batch_size)
 
     # First-token agreement: share of prompts where greedy generation starts on the same token. It is read on the
     # token ids, not the first character, so `Sure` and `Sorry` do not agree (issue #270). A think tag is skipped:

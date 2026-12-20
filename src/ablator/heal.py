@@ -544,7 +544,9 @@ def train_lora(model, tokenizer, pairs: list[dict], *, lr: float = 1e-4, steps: 
     adapter = peft.LoraConfig(r=8, lora_alpha=16, target_modules=["q_proj", "v_proj"],
                               bias="none", task_type="CAUSAL_LM")
     model = peft.get_peft_model(model, adapter)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=lr)
+    # Only pass trainable LoRA parameters to AdamW instead of iterating over all frozen base weights (#1085).
+    trainable = [p for p in model.parameters() if p.requires_grad]
+    optimizer = torch.optim.AdamW(trainable or list(model.parameters()), lr=lr)
 
     record = {"backend": "peft", "pairs": len(pairs), "lr": lr, "steps": steps, "batch_size": batch_size,
               "seed": seed, "lora": {"r": 8, "lora_alpha": 16, "target_modules": ["q_proj", "v_proj"]},
@@ -556,15 +558,29 @@ def train_lora(model, tokenizer, pairs: list[dict], *, lr: float = 1e-4, steps: 
                         "read against); the prompt side is tokenized with the tokenizer's own special "
                         "tokens, as inference tokenizes it"}
 
+    # Pre-tokenize every training pair once before the step loop instead of re-tokenizing on every step (#1085).
+    from .generation import pad_id_for
+
+    pre_tokenized = [training_sequences(tokenizer, [p], terminator) for p in pairs]
+    pad_id = pad_id_for(tokenizer)
+    if pad_id is None:
+        pad_id = 0
+    device = real_device(model)
     order = list(range(len(pairs)))
     last_loss = None
     for _ in range(steps):
-        batch = [pairs[i] for i in rng.sample(order, min(batch_size, len(order)))]
-        input_ids, label_ids, attention_mask = training_sequences(tokenizer, batch, terminator)
-        device = real_device(model)
-        out = model(input_ids=torch.tensor(input_ids).to(device),
-                    attention_mask=torch.tensor(attention_mask).to(device),
-                    labels=torch.tensor(label_ids).to(device))
+        picked = rng.sample(order, min(batch_size, len(order)))
+        seqs = [pre_tokenized[i][0][0] for i in picked]
+        lbls = [pre_tokenized[i][1][0] for i in picked]
+        masks = [pre_tokenized[i][2][0] for i in picked]
+        width = max(len(s) for s in seqs)
+        input_ids = [s + [pad_id] * (width - len(s)) for s in seqs]
+        label_ids = [l + [-100] * (width - len(l)) for l in lbls]
+        attention_mask = [m + [0] * (width - len(m)) for m in masks]
+        out = model(input_ids=torch.tensor(input_ids, device=device),
+                    attention_mask=torch.tensor(attention_mask, device=device),
+                    labels=torch.tensor(label_ids, device=device),
+                    use_cache=False)
         optimizer.zero_grad(set_to_none=True)
         out.loss.backward()
         optimizer.step()

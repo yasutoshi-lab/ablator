@@ -377,9 +377,14 @@ class ClampReading:
             return torch.ones(sizes.shape, dtype=torch.bool, device=sizes.device)
         # The rows of this forward whose answer already ended, read from the positions the forward put (issue #480).
         valid = self.valid_positions
-        stopped = (~valid.to(sizes.device) if valid is not None and tuple(valid.shape) == tuple(sizes.shape[:2])
+        stopped = (~valid if valid is not None and tuple(valid.shape) == tuple(sizes.shape[:2])
                    else None)
-        for position in range(int(sizes.shape[0])):
+        # Transfer sizes and stopped mask once per forward instead of O(B*T) scalar CUDA syncs (issue #1081).
+        sizes_rows = sizes.detach().cpu().tolist()
+        stopped_rows = stopped.detach().cpu().tolist() if stopped is not None else None
+        changed_rows = [[False] * len(r) for r in sizes_rows]
+        any_changed = False
+        for position, row_sizes in enumerate(sizes_rows):
             item = self.item_for(position)
             state = self.state.setdefault(item, self._new_state())
             if state["first_module"] is None:
@@ -391,8 +396,17 @@ class ClampReading:
             # the tokens it names (issue #152, review round 1). A module that ran before the crossing passed that
             # token unchanged, so the record names which module made the decision.
             counts_window = module_key == state["first_module"]
-            for token in range(int(sizes.shape[1])):
-                size = float(sizes[position, token])
+            if is_prompt is True and row_sizes:
+                # Prefill short-circuit: prompt tokens never fire or advance the window (issue #1081).
+                n_toks = len(row_sizes)
+                state["rows_read"] += n_toks
+                state["prompt_rows"] += n_toks
+                row_max = max(row_sizes)
+                if state["largest_component"] is None or row_max > state["largest_component"]:
+                    state["largest_component"] = row_max
+                continue
+            stop_row = stopped_rows[position] if stopped_rows is not None else None
+            for token, size in enumerate(row_sizes):
                 state["rows_read"] += 1
                 if state["largest_component"] is None or size > state["largest_component"]:
                     state["largest_component"] = size
@@ -402,13 +416,11 @@ class ClampReading:
                     # so the row is not read as a decision this module made (issue #152, review round 12).
                     state["cannot_tell_rows"] += 1
                     if state["decided"] and state["fired"]:
-                        changed[position, token] = True
+                        changed_rows[position][token] = True
+                        any_changed = True
                         state["rows_changed"] += 1
                     continue
-                if is_prompt:
-                    state["prompt_rows"] += 1
-                    continue
-                if stopped is not None and bool(stopped[position, token]):
+                if stop_row is not None and stop_row[token]:
                     # The row's answer already ended: the forward fed it its end token or a pad step after it. The
                     # text is settled, so the row advances no window, decides nothing and is not changed (issue
                     # #480).
@@ -416,7 +428,8 @@ class ClampReading:
                     continue
                 if state["decided"]:
                     if state["fired"]:
-                        changed[position, token] = True
+                        changed_rows[position][token] = True
+                        any_changed = True
                         state["rows_changed"] += 1
                     continue
                 if self.lookahead_tokens is not None and counts_window and state["window_rows"] >= self.lookahead_tokens:
@@ -431,9 +444,12 @@ class ClampReading:
                     state["fired"] = True
                     state["decided_at_token"] = state["window_rows"]
                     state["decided_by"] = module_key
-                    changed[position, token] = True
+                    changed_rows[position][token] = True
+                    any_changed = True
                     state["rows_changed"] += 1
-        return changed
+        if not any_changed:
+            return changed
+        return torch.tensor(changed_rows, dtype=torch.bool, device=sizes.device)
 
     @staticmethod
     def _new_state() -> dict[str, Any]:
@@ -523,7 +539,7 @@ class ClampReading:
             # it put is kept, and the record counts the reads that were not masked (issue #479).
             self.observations_not_masked += 1
         key = str(module_key) if module_key is not None else int(layer)
-        self.components.setdefault(key, []).extend([float(v) for v in component.flatten().tolist()])
+        self.components.setdefault(key, []).extend(component.detach().cpu().float().flatten().tolist())
 
     def level_record(self) -> dict:
         """The percentile the observed components answer, as the record names it (issue #152).
