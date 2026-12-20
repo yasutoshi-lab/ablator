@@ -2045,7 +2045,12 @@ class StrengthSearch:
         # another run. The points the run measured belong to the direction this run read: the same strengths on
         # another direction put other rows, so a later run cannot answer a point from an earlier direction's
         # measurement (issue #194, review round 1).
-        self._base_logits_cache = {}
+        # Only reuse base logits across `run()` calls when explicitly requested by an outer multi-candidate search
+        # (`run_rank_search` / `run_shape_search`) that holds `base_model` and `tokenizer` fixed across candidates
+        # (issue #1082, PR #1107 review rounds 5-7).
+        reuse_base = bool(getattr(self, "_reuse_base_cache", False))
+        if not (reuse_base and base_model is not None and base_model is not self.model):
+            self._base_logits_cache = {}
         self._base_cache_reads = {"batches_forwarded": 0, "batches_read_from_cache": 0}
         # The points an earlier run measured are not this run's measurements, so the cache starts empty for each
         # run while the trace keeps what the runs before it put (issue #194, review round 2).
@@ -2445,9 +2450,11 @@ class StrengthSearch:
             self.trace = self._new_trace()
             self.m_tests = planned_m_tests
             try:
+                self._reuse_base_cache = (rank > 1)
                 result = self.run(directions[:rank], base_model,
                                   alpha_max=alpha_max, iterations=iterations)
             finally:
+                self._reuse_base_cache = False
                 self.m_tests = named_m_tests
             chosen = result["chosen"]
             rank_trials.append({
@@ -2651,6 +2658,7 @@ class StrengthSearch:
 
         shape_trials = []
         density_proposed: list[int] = []
+        measured_any = False
 
         def observed(trial: dict) -> None:
             """Hand the measured shape point back to the sampler, so the next proposal is read on this run's
@@ -2727,8 +2735,13 @@ class StrengthSearch:
             named_m_tests = self.m_tests
             self.m_tests = planned_m_tests
             self.trace = self._new_trace()
-            result = self.run(acquired, base_model, alpha_max=alpha_max, iterations=iterations)
-            self.m_tests = named_m_tests
+            try:
+                self._reuse_base_cache = measured_any
+                result = self.run(acquired, base_model, alpha_max=alpha_max, iterations=iterations)
+                measured_any = True
+            finally:
+                self._reuse_base_cache = False
+                self.m_tests = named_m_tests
             trial_record = {
                 "trial_number": trial_number, "point": point, "point_named_by": point_named_by,
                 "acquisition": acquisition_record,
