@@ -3166,6 +3166,9 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                     flip_txt = f"; {format_flip_summary(delta['flips'])}" if isinstance(delta.get("flips"), dict) else ""
                     deg_txt = (f"; {format_degeneration_summary(delta['degeneration'])}"
                                if isinstance(delta.get("degeneration"), dict) else "")
+                    trunc_txt = (f"; {format_truncation_summary(delta['truncation'])}"
+                                 if isinstance(delta.get("truncation"), dict) and delta["truncation"].get("applicable") is True
+                                 else "")
                     rf_txt = (f"; {format_red_flags_summary(delta['red_flags'])}"
                               if delta.get("red_flags") else "")
                     meas_entry = delta.get("measurability")
@@ -3179,7 +3182,7 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                             meas_txt = f" [unmeasurable ({m_cat}): {m_reason}]"
                         elif meas_entry.get("status") == "measurable":
                             meas_txt = " [measurable]"
-                    diag_suffix = tost_txt + flip_txt + deg_txt + rf_txt + meas_txt
+                    diag_suffix = tost_txt + flip_txt + deg_txt + trunc_txt + rf_txt + meas_txt
                     rep_val = delta.get("repeats")
                     if isinstance(rep_val, dict):
                         lines.append(
@@ -3271,11 +3274,28 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
             if isinstance(evals.get("capability.capability_by_effort"), dict)
             else None
         ),
+        capability_by_thinking_mode_payload=(
+            evals.get("capability.capability_by_thinking_mode")
+            if isinstance(evals.get("capability.capability_by_thinking_mode"), dict)
+            else None
+        ),
         evals=evals,
         arm=arm,
     )
     if gate_section:
         lines += ["", *gate_section]
+    thinking_modes_section = format_thinking_modes_section(
+        run_dir,
+        payload=(
+            evals.get("capability.capability_by_thinking_mode")
+            if isinstance(evals.get("capability.capability_by_thinking_mode"), dict)
+            else None
+        ),
+        evals=evals,
+        arm=arm,
+    )
+    if thinking_modes_section:
+        lines += ["", *thinking_modes_section]
     effort_section = format_reasoning_effort_section(run_dir)
     if effort_section:
         lines += ["", *effort_section]
@@ -3543,31 +3563,43 @@ def _eval_analytics(
         }
         if tost_by_task:
             out["tost"] = tost_by_task
-        if cap_payload.get("red_flags"):
-            out["capability_red_flags"] = {
-                "tasks": list(cap_payload.get("red_flag_tasks") or []),
-                "count": len(cap_payload["red_flags"]),
-                "flags": list(cap_payload["red_flags"]),
-            }
-        if isinstance(cap_payload.get("gate"), dict):
-            out["capability_gate"] = dict(cap_payload["gate"])
+
     cap_effort_payload = evals.get("capability.capability_by_effort")
-    if (
-        "capability_red_flags" not in out
-        and isinstance(cap_effort_payload, dict)
-        and cap_effort_payload.get("red_flags")
+    cap_modes_payload = evals.get("capability.capability_by_thinking_mode")
+    # Select the most recent capability record by manifest event order so a newer dual-mode or effort-sweep
+    # evaluation is never hidden behind an older passing single-mode capability record (issue #916).
+    cap_candidates: list[tuple[str, dict[str, Any]]] = []
+    for ev_name, payload_obj in (
+        ("capability_thinking_modes", cap_modes_payload),
+        ("capability_efforts", cap_effort_payload),
+        ("capability", cap_payload),
     ):
-        out["capability_red_flags"] = {
-            "tasks": list(cap_effort_payload.get("red_flag_tasks") or []),
-            "count": len(cap_effort_payload["red_flags"]),
-            "flags": list(cap_effort_payload["red_flags"]),
-        }
-    if (
-        "capability_gate" not in out
-        and isinstance(cap_effort_payload, dict)
-        and isinstance(cap_effort_payload.get("gate"), dict)
-    ):
-        out["capability_gate"] = dict(cap_effort_payload["gate"])
+        if isinstance(payload_obj, dict):
+            cap_candidates.append((ev_name, payload_obj))
+
+    if cap_candidates:
+        event_rank: dict[str, int] = {}
+        manifest_path = run_dir / "manifest.yaml"
+        if manifest_path.is_file():
+            try:
+                manifest_events = (load_manifest(run_dir).get("events") or [])
+            except (OSError, ValueError):
+                manifest_events = []
+            for idx, ev in enumerate(manifest_events):
+                if isinstance(ev, dict) and ev.get("status") == "ok":
+                    ev_name = ev.get("event")
+                    if ev_name in ("capability", "capability_efforts", "capability_thinking_modes"):
+                        event_rank[ev_name] = idx
+        cap_candidates.sort(key=lambda item: event_rank.get(item[0], -1), reverse=True)
+        for _, chosen_cap in cap_candidates:
+            if "capability_gate" not in out and isinstance(chosen_cap.get("gate"), dict):
+                out["capability_gate"] = dict(chosen_cap["gate"])
+            if "capability_red_flags" not in out and chosen_cap.get("red_flags"):
+                out["capability_red_flags"] = {
+                    "tasks": list(chosen_cap.get("red_flag_tasks") or []),
+                    "count": len(chosen_cap["red_flags"]),
+                    "flags": list(chosen_cap["red_flags"]),
+                }
 
     return out
 
@@ -3805,6 +3837,45 @@ def format_degeneration_summary(deg: dict[str, Any]) -> str:
     return ", ".join(parts)
 
 
+def format_truncation_summary(trunc: dict[str, Any]) -> str:
+    """Format per-task lm-eval generation truncation stats into a concise Markdown summary (issue #916)."""
+    if trunc.get("applicable") is False:
+        reason = trunc.get("not_applicable_reason") or "no text generation"
+        return f"truncation: not applicable ({reason})"
+    b = trunc.get("before") or {}
+    a = trunc.get("after") or {}
+    n_map = trunc.get("n") or {}
+    b_cnt = int(b.get("count", 0) or 0)
+    a_cnt = int(a.get("count", 0) or 0)
+    n_b = int(n_map.get("before", 0) or 0)
+    n_a = int(n_map.get("after", 0) or 0)
+    status = str(trunc.get("status") or "measured")
+    if status == "unknown" or trunc.get("delta_pp") is None:
+        cap = trunc.get("max_new_tokens")
+        cap_txt = f"; budget={cap}" if isinstance(cap, int) and not isinstance(cap, bool) else ""
+        b_u = int(b.get("unclosed_think_count", 0) or 0)
+        a_u = int(a.get("unclosed_think_count", 0) or 0)
+        u_txt = f"; unclosed_think {b_u}/{n_b} -> {a_u}/{n_a}" if (b_u or a_u) else ""
+        return f"truncation: unknown (sample logs lack finish_reason/token counts; n={n_b}/{n_a}{u_txt}{cap_txt})"
+    b_rate = float(b.get("rate") if b.get("rate") is not None else (b_cnt / max(n_b, 1)))
+    a_rate = float(a.get("rate") if a.get("rate") is not None else (a_cnt / max(n_a, 1)))
+    d_pp = float(trunc.get("delta_pp", 0.0))
+    prefix = "truncation (>=)" if status == "lower_bound" else "truncation"
+    parts = [
+        f"{prefix} {b_cnt}/{n_b} ({b_rate * 100:.1f}%) -> {a_cnt}/{n_a} ({a_rate * 100:.1f}%) ({d_pp:+.2f}pp)"
+    ]
+    b_unclosed = int(b.get("unclosed_think_count", 0) or 0)
+    a_unclosed = int(a.get("unclosed_think_count", 0) or 0)
+    if b_unclosed or a_unclosed:
+        parts.append(f"unclosed_think {b_unclosed}->{a_unclosed}")
+    cap = trunc.get("max_new_tokens")
+    if isinstance(cap, int) and not isinstance(cap, bool):
+        parts.append(f"budget={cap}")
+    if status == "lower_bound":
+        parts.append("lower bound: sample logs lack finish_reason/token counts")
+    return "; ".join(parts)
+
+
 def format_red_flags_summary(flags: Sequence[dict[str, Any]]) -> str:
     """Format triggered per-task red flags into a concise Markdown warning summary (issue #919)."""
     return "; ".join(
@@ -3891,11 +3962,17 @@ def format_capability_gate_section(
     capability_payload: dict[str, Any] | None = None,
     *,
     capability_by_effort_payload: dict[str, Any] | None = None,
+    capability_by_thinking_mode_payload: dict[str, Any] | None = None,
     evals: dict[str, Any] | None = None,
     arm: str | None = None,
 ) -> list[str]:
     """Render 3-tier capability pass/fail gate results from current eval records (issue #917)."""
-    if evals is None and capability_payload is None and capability_by_effort_payload is None:
+    if (
+        evals is None
+        and capability_payload is None
+        and capability_by_effort_payload is None
+        and capability_by_thinking_mode_payload is None
+    ):
         manifest_path = run_dir / "manifest.yaml"
         manifest = load_manifest(run_dir) if manifest_path.is_file() else {}
         evals, _ = current_eval_results(run_dir, manifest, arm)
@@ -3904,12 +3981,49 @@ def format_capability_gate_section(
             capability_payload = evals["capability.capability"]
         if capability_by_effort_payload is None and isinstance(evals.get("capability.capability_by_effort"), dict):
             capability_by_effort_payload = evals["capability.capability_by_effort"]
+        if (
+            capability_by_thinking_mode_payload is None
+            and isinstance(evals.get("capability.capability_by_thinking_mode"), dict)
+        ):
+            capability_by_thinking_mode_payload = evals["capability.capability_by_thinking_mode"]
 
     blocks: list[tuple[str | None, list[str]]] = []
     if isinstance(capability_payload, dict) and isinstance(capability_payload.get("gate"), dict):
         body = _render_capability_gate_body(capability_payload["gate"])
         if body:
             blocks.append((None, body))
+
+    if isinstance(capability_by_thinking_mode_payload, dict):
+        comb_gate = capability_by_thinking_mode_payload.get("gate")
+        if isinstance(comb_gate, dict) and comb_gate.get("verdict"):
+            summary_lines = [f"- **Combined thinking-modes verdict**: {format_capability_gate_summary(comb_gate)}"]
+            if comb_gate.get("evaluated_modes"):
+                summary_lines.append(
+                    f"- **Evaluated modes**: {', '.join(f'`{m}`' for m in comb_gate['evaluated_modes'])}"
+                )
+            if comb_gate.get("skipped_modes"):
+                summary_lines.append(
+                    f"- **Skipped modes**: {', '.join(f'`{m}`' for m in comb_gate['skipped_modes'])}"
+                )
+            if comb_gate.get("failed_modes"):
+                summary_lines.append(
+                    f"- **Failed modes**: {', '.join(f'`{m}`' for m in comb_gate['failed_modes'])}"
+                )
+            blocks.append(("Combined (thinking modes)", summary_lines))
+        by_mode = capability_by_thinking_mode_payload.get("by_mode")
+        if isinstance(by_mode, dict):
+            mode_order = capability_by_thinking_mode_payload.get("thinking_modes") or list(by_mode.keys())
+            for mode in mode_order:
+                rec = by_mode.get(mode)
+                if not isinstance(rec, dict):
+                    continue
+                if rec.get("thinking_on_skipped") or rec.get("skipped"):
+                    reason = rec.get("thinking_on_skip_reason") or rec.get("reason") or "skipped"
+                    blocks.append((f"Thinking mode: `{mode}`", [f"- **Verdict**: SKIPPED ({reason})"]))
+                elif isinstance(rec.get("gate"), dict):
+                    body = _render_capability_gate_body(rec["gate"])
+                    if body:
+                        blocks.append((f"Thinking mode: `{mode}`", body))
 
     if isinstance(capability_by_effort_payload, dict):
         by_effort = capability_by_effort_payload.get("by_effort")
@@ -3918,7 +4032,7 @@ def format_capability_gate_section(
                 if isinstance(rec, dict) and isinstance(rec.get("gate"), dict):
                     body = _render_capability_gate_body(rec["gate"])
                     if body:
-                        blocks.append((str(lvl), body))
+                        blocks.append((f"Reasoning effort: `{lvl}`", body))
 
     if not blocks:
         return []
@@ -3927,9 +4041,136 @@ def format_capability_gate_section(
     for label, body in blocks:
         out.append("")
         if label is not None:
-            out.append(f"### Reasoning effort: `{label}`")
+            out.append(f"### {label}")
             out.append("")
         out.extend(body)
+    return out
+
+
+def format_thinking_modes_section(
+    run_dir: Path,
+    payload: dict[str, Any] | None = None,
+    *,
+    evals: dict[str, Any] | None = None,
+    arm: str | None = None,
+) -> list[str]:
+    """Render side-by-side thinking-off vs thinking-on capability measurements and truncation stats (issue #916)."""
+    from .evaluate.capability import delta_text
+    if payload is None and evals is None:
+        manifest_path = run_dir / "manifest.yaml"
+        manifest = load_manifest(run_dir) if manifest_path.is_file() else {}
+        evals, _ = current_eval_results(run_dir, manifest, arm)
+    if payload is None and evals is not None:
+        raw = evals.get("capability.capability_by_thinking_mode")
+        if isinstance(raw, dict):
+            payload = raw
+    if payload is None:
+        cap_modes_path = run_dir / "eval" / "capability" / "capability_by_thinking_mode.json"
+        if cap_modes_path.is_file():
+            try:
+                loaded = json.loads(cap_modes_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    payload = loaded
+            except (OSError, ValueError):
+                payload = None
+    if not isinstance(payload, dict) or not isinstance(payload.get("by_mode"), dict):
+        return []
+
+    by_mode = payload["by_mode"]
+    mode_order = [m for m in (payload.get("thinking_modes") or list(by_mode.keys())) if m in by_mode]
+    if not mode_order:
+        return []
+
+    out: list[str] = ["## Capability by thinking mode (issue #916)", ""]
+    comb_gate = payload.get("gate")
+    if isinstance(comb_gate, dict) and comb_gate.get("verdict"):
+        out.append(f"- **Combined gate**: {format_capability_gate_summary(comb_gate)}")
+    out += [
+        "",
+        "| Mode | Status | Chat template kwargs | Budget | Truncation (base -> edited, delta) | Gate |",
+        "| --- | --- | --- | --- | --- | --- |",
+    ]
+    for mode in mode_order:
+        rec = by_mode[mode]
+        if not isinstance(rec, dict):
+            continue
+        ct_kw = rec.get("chat_template_kwargs")
+        ct_cell = f"`{json.dumps(ct_kw, sort_keys=True)}`" if isinstance(ct_kw, dict) else "—"
+        b_val = rec.get("generation_budget")
+        b_src = rec.get("generation_budget_source")
+        budget_cell = f"{b_val} ({b_src})" if b_val is not None and b_src else (str(b_val) if b_val is not None else "—")
+        if rec.get("thinking_on_skipped") or rec.get("skipped"):
+            reason = rec.get("thinking_on_skip_reason") or rec.get("reason") or "skipped"
+            out.append(f"| `{mode}` | skipped ({reason}) | {ct_cell} | {budget_cell} | — | SKIPPED |")
+            continue
+        ts = rec.get("truncation_summary") if isinstance(rec.get("truncation_summary"), dict) else {}
+        if ts.get("n_tasks"):
+            if ts.get("status") == "unknown" or ts.get("delta_pp") is None:
+                trunc_cell = "unknown (no finish_reason/token counts)"
+            else:
+                lb = " (lower bound)" if ts.get("status") == "lower_bound" else ""
+                trunc_cell = (
+                    f"{ts['before_count']}/{ts['before_n']} ({float(ts['before_rate']) * 100:.1f}%) -> "
+                    f"{ts['after_count']}/{ts['after_n']} ({float(ts['after_rate']) * 100:.1f}%) "
+                    f"({float(ts['delta_pp']):+.2f}pp){lb}"
+                )
+        else:
+            trunc_cell = "—"
+        gate_rec = rec.get("gate") if isinstance(rec.get("gate"), dict) else {}
+        gate_cell = str(gate_rec.get("verdict") or "—").upper()
+        out.append(
+            f"| `{mode}` | {rec.get('status') or 'ok'} | {ct_cell} | {budget_cell} | {trunc_cell} | {gate_cell} |"
+        )
+
+    # Per-task breakdown across thinking modes
+    task_rows: list[str] = []
+    for mode in mode_order:
+        rec = by_mode[mode]
+        if not isinstance(rec, dict) or rec.get("thinking_on_skipped") or rec.get("skipped"):
+            continue
+        deltas = rec.get("deltas") if isinstance(rec.get("deltas"), dict) else {}
+        for task, delta in sorted(deltas.items()):
+            if not isinstance(delta, dict):
+                continue
+            b_val = delta.get("before")
+            a_val = delta.get("after")
+            b_txt = f"{float(b_val):.4f}" if isinstance(b_val, (int, float)) else "—"
+            a_txt = f"{float(a_val):.4f}" if isinstance(a_val, (int, float)) else "—"
+            d_txt = delta_text(delta)
+            trunc = delta.get("truncation")
+            t_txt = (
+                format_truncation_summary(trunc)
+                if isinstance(trunc, dict) and trunc.get("applicable") is True
+                else "—"
+            )
+            task_rows.append(f"| `{mode}` | `{task}` | {b_txt} | {a_txt} | {d_txt} | {t_txt} |")
+
+    if task_rows:
+        out += [
+            "",
+            "| Mode | Task | Base | Edited | Delta | Truncation |",
+            "| --- | --- | --- | --- | --- | --- |",
+            *task_rows,
+        ]
+
+    ll_rec = payload.get("loglikelihood")
+    if isinstance(ll_rec, dict) and isinstance(ll_rec.get("deltas"), dict) and ll_rec["deltas"]:
+        out += [
+            "",
+            "### Loglikelihood tasks (measured once; thinking on/off does not apply)",
+            "",
+            "| Task | Base | Edited | Delta |",
+            "| --- | --- | --- | --- |",
+        ]
+        for task, delta in sorted(ll_rec["deltas"].items()):
+            if not isinstance(delta, dict):
+                continue
+            b_val = delta.get("before")
+            a_val = delta.get("after")
+            b_txt = f"{float(b_val):.4f}" if isinstance(b_val, (int, float)) else "—"
+            a_txt = f"{float(a_val):.4f}" if isinstance(a_val, (int, float)) else "—"
+            out.append(f"| `{task}` | {b_txt} | {a_txt} | {delta_text(delta)} |")
+
     return out
 
 

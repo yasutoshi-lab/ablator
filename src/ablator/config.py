@@ -829,6 +829,88 @@ def capability_gate(config_root: Path | None = None) -> dict[str, Any]:
     return validate_capability_gate(raw if isinstance(raw, dict) else ({} if raw is None else raw))
 
 
+CAPABILITY_THINKING_DEFAULTS: dict[str, Any] = {
+    "thinking_modes": None,
+    "thinking_on_max_new_tokens": None,
+    "max_truncation_increase_pp": 5.0,
+}
+
+
+def validate_capability_thinking(raw: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Validate capability dual thinking-mode settings (issue #916)."""
+    merged: dict[str, Any] = copy.deepcopy(CAPABILITY_THINKING_DEFAULTS)
+    if raw is not None:
+        if not isinstance(raw, dict):
+            raise ValueError(
+                f"capability thinking config must be a mapping, got {type(raw).__name__} (issue #916)"
+            )
+        unknown = sorted(set(raw) - set(CAPABILITY_THINKING_DEFAULTS))
+        if unknown:
+            raise ValueError(f"unknown capability thinking keys: {', '.join(unknown)} (issue #916)")
+        for key in CAPABILITY_THINKING_DEFAULTS:
+            if key in raw:
+                merged[key] = raw[key]
+
+    modes_raw = merged.get("thinking_modes")
+    if modes_raw is None:
+        modes_out: list[str] | None = None
+    else:
+        from .evaluate.thinking_modes import parse_thinking_modes
+
+        # YAML 1.1 (`yaml.safe_load`) parses unquoted `off`/`on` as `False`/`True`.
+        if isinstance(modes_raw, bool):
+            normalized_modes_raw: Any = "on" if modes_raw else "off"
+        elif isinstance(modes_raw, (list, tuple)):
+            normalized_modes_raw = [
+                ("on" if item else "off") if isinstance(item, bool) else item
+                for item in modes_raw
+            ]
+        else:
+            normalized_modes_raw = modes_raw
+        modes_out = parse_thinking_modes(normalized_modes_raw, flag_name="capability.thinking_modes")
+
+    on_cap = merged.get("thinking_on_max_new_tokens")
+    if on_cap is None:
+        on_cap_out: int | None = None
+    elif isinstance(on_cap, bool) or not isinstance(on_cap, int) or on_cap < 1:
+        raise ValueError(
+            f"capability.thinking_on_max_new_tokens must be a positive integer or null, got {on_cap!r} (issue #916)"
+        )
+    else:
+        on_cap_out = int(on_cap)
+
+    max_trunc = _validate_optional_bound(
+        merged.get("max_truncation_increase_pp"),
+        "max_truncation_increase_pp",
+        low=0.0,
+        high=100.0,
+    )
+    return {
+        "thinking_modes": modes_out,
+        "thinking_on_max_new_tokens": on_cap_out,
+        "max_truncation_increase_pp": max_trunc,
+    }
+
+
+def capability_thinking(config_root: Path | None = None) -> dict[str, Any]:
+    """Read and validate thinking-mode capability settings from configs/eval/default.yaml (issue #916)."""
+    path = config_dir(config_root) / "eval" / "default.yaml"
+    cfg: dict = {}
+    if path.exists():
+        cfg = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    cap_block = cfg.get("capability") or {}
+    if not isinstance(cap_block, dict):
+        return validate_capability_thinking({})
+    raw: dict[str, Any] = {}
+    nested = cap_block.get("thinking")
+    if isinstance(nested, dict):
+        raw.update(nested)
+    for key in CAPABILITY_THINKING_DEFAULTS:
+        if key in cap_block:
+            raw[key] = cap_block[key]
+    return validate_capability_thinking(raw)
+
+
 def capability_task_categories(config_root: Path | None = None) -> dict[str, list[str]]:
     """The `capability.task_categories` mapping of configs/eval/default.yaml merged with defaults (issue #917)."""
     path = config_dir(config_root) / "eval" / "default.yaml"

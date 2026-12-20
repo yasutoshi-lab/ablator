@@ -713,8 +713,43 @@ def base_verified(details: dict, base: str | None, revision: str | None) -> bool
     return bool(base and revision and details.get("model") == base and details.get("resolved_revision") == revision)
 
 
+def _attribute_capability_event(
+    all_events: list[dict],
+    manifest: dict,
+    written: int | None,
+    record: dict | None,
+    *,
+    event_name: str,
+) -> dict[str, Any]:
+    scored = max(
+        (
+            i for i, e in enumerate(all_events)
+            if e.get("event") == event_name and e.get("status") == "ok"
+            and (e.get("details") or {}).get("side") != "reference"
+        ),
+        default=None,
+    )
+    details = (all_events[scored].get("details") or {}) if scored is not None else {}
+    if scored is None:
+        return {"matched": False, "read_as": f"no {event_name} event wrote the record"}
+    if details.get("edited_weights_attributed"):
+        return {"matched": False, "read_as": details["edited_weights_attributed"]}
+    if not details.get("record_id") or (record or {}).get("record_id") != details["record_id"]:
+        # A later call can write the record and stop before its event, so the record has to name the event that
+        # wrote it (PR #556 review round 13).
+        return {"matched": False, "read_as": f"the capability record is not the one the last {event_name} event wrote"}
+    if written is None or scored < written:
+        return {"matched": False, "read_as": "the capability run came before the save or export that wrote the artifact"}
+    if not base_verified(details, *artifact_base(manifest)):
+        # The base side is compared on the card as the artifact's base, so it has to be that model at the commit
+        # the artifact was made from; a base with no recorded commit cannot be checked (PR #556 review round 15).
+        return {"matched": False, "read_as": "the capability run's base is not verified as the artifact's base"}
+    return {"matched": True, "read_as": "the capability run scored the artifact the last write produced"}
+
+
 def card_evidence(manifest: dict, arm: str | None, capability_record: dict | None = None,
-                  refusal_record: dict | None = None) -> dict[str, dict[str, Any]]:
+                  refusal_record: dict | None = None,
+                  thinking_modes_record: dict | None = None) -> dict[str, dict[str, Any]]:
     """Whether the refusal and the capability records measured the weights that go up (PR #556 review round 1).
 
     The refusal section is read the way the gate reads it: the event that wrote it has to have measured the edit
@@ -746,30 +781,15 @@ def card_evidence(manifest: dict, arm: str | None, capability_record: dict | Non
                                    or all_events[writer].get("status") != "ok"):
         refusal = {**refusal, "matched": False,
                    "read_as": "the refusal record is not the one the last refusal eval wrote"}
-    scored = max((i for i, e in enumerate(all_events)
-                  if e.get("event") == "capability" and e.get("status") == "ok"
-                  and (e.get("details") or {}).get("side") != "reference"), default=None)
-    details = (all_events[scored].get("details") or {}) if scored is not None else {}
-    if scored is None:
-        capability = {"matched": False, "read_as": "no capability event wrote the record"}
-    elif details.get("edited_weights_attributed"):
-        capability = {"matched": False, "read_as": details["edited_weights_attributed"]}
-    elif not details.get("record_id") or (capability_record or {}).get("record_id") != details["record_id"]:
-        # A later call can write the record and stop before its event, so the record has to name the event that
-        # wrote it (PR #556 review round 13).
-        capability = {"matched": False, "read_as": "the capability record is not the one the last capability event "
-                                                    "wrote"}
-    elif written is None or scored < written:
-        capability = {"matched": False,
-                      "read_as": "the capability run came before the save or export that wrote the artifact"}
-    elif not base_verified(details, *artifact_base(manifest)):
-        # The base side is compared on the card as the artifact's base, so it has to be that model at the commit
-        # the artifact was made from; a base with no recorded commit cannot be checked (PR #556 review round 15).
-        capability = {"matched": False,
-                      "read_as": "the capability run's base is not verified as the artifact's base"}
-    else:
-        capability = {"matched": True, "read_as": "the capability run scored the artifact the last write produced"}
-    return {"refusal": refusal, "capability": capability}
+    capability = _attribute_capability_event(
+        all_events, manifest, written, capability_record, event_name="capability",
+    )
+    out = {"refusal": refusal, "capability": capability}
+    if thinking_modes_record is not None:
+        out["capability_by_thinking_mode"] = _attribute_capability_event(
+            all_events, manifest, written, thinking_modes_record, event_name="capability_thinking_modes",
+        )
+    return out
 
 
 # The settings both sides of an agentic comparison have to share: the same benchmark read under another agent,
@@ -1594,20 +1614,36 @@ def write_cards(run_dir: Path, manifest: dict, repo: str, arm: str | None, licen
         license = {**license, **named}
     read = {"refusal": hub_card.read_json(run_dir / "eval" / "refusal.json"),
             "capability": hub_card.read_json(run_dir / "eval" / "capability" / "capability.json")}
-    evidence = card_evidence(manifest, arm, read["capability"], read["refusal"])
+    tm_record = hub_card.read_json(run_dir / "eval" / "capability" / "capability_by_thinking_mode.json")
+    evidence = card_evidence(manifest, arm, read["capability"], read["refusal"], thinking_modes_record=tm_record)
     if read["refusal"] is not None and (read["refusal"].get("measured_by") or {}).get("verified_base") is not True:
         # The base side was read from a model the record cannot tie to the artifact's base, so the card leaves the
         # comparison out and shows this model's rate alone (PR #556 review round 13).
         read["refusal"] = {key: value for key, value in read["refusal"].items() if key != "base"}
         evidence["refusal"] = {**evidence["refusal"], "base_dropped": "the base side's base is not verified"}
     shown = {name: (record if evidence[name]["matched"] else None) for name, record in read.items()}
-    unattributed = tuple(name for name, record in read.items() if record is not None and shown[name] is None)
+    shown_tm = (
+        tm_record
+        if tm_record is not None and (evidence.get("capability_by_thinking_mode") or {}).get("matched")
+        else None
+    )
+    unattributed = tuple(
+        name for name, record in read.items()
+        if record is not None and shown[name] is None
+    ) + (
+        ("capability",)
+        if tm_record is not None and shown_tm is None and "capability" not in (
+            name for name, record in read.items() if record is not None and shown[name] is None
+        )
+        else ()
+    )
     agentic = agentic_evidence(run_dir, manifest, base, revision)
     evidence["agentic"] = {"read_as": agentic["read_as"]}
-    reference = reference_evidence(run_dir, manifest, shown["capability"])
+    reference = reference_evidence(run_dir, manifest, shown["capability"] or shown_tm)
     evidence["reference"] = {"shown": len(reference["rows"]), "excluded": reference["excluded"]}
     common = {"title": repo.split("/")[-1], "metadata": card_metadata(manifest, license), "manifest": manifest,
               "arm": arm, "refusal": shown["refusal"], "capability": shown["capability"],
+              "capability_by_thinking_mode": shown_tm,
               "weights": artifact_hashes, "records": records, "license": license, "base_card": base_card,
               "unattributed": unattributed, "agentic": agentic["rows"],
               "agentic_unattributed": agentic["unattributed"], "references": reference["rows"]}
