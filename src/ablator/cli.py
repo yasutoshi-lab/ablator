@@ -14593,6 +14593,34 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--record-file", default=None,
                    help="write the verified server record JSON here once /v1/models passes checks, for "
                         "`ablator agentic --server-record`")
+    p.add_argument("--deterministic-audit", action="store_true",
+                   help="enable deterministic audit preset: explicitly sets --no-enable-flashinfer-autotune, "
+                        "--no-enable-prefix-caching, --seed 0, --kv-cache-dtype bfloat16, disables speculative "
+                        "decoding, and runs a post-startup 1-request smoke inference check by default (issue #1163)")
+    p.add_argument("--smoke-check", action=argparse.BooleanOptionalAction, default=None,
+                   help="run a 1-request short-prompt smoke inference check (non-empty, non-NaN logprobs) after "
+                        "/v1/models readiness; defaults to enabled under --deterministic-audit (issue #1163)")
+    p.add_argument("--language-model-only", action="store_true",
+                   help="pass --language-model-only to vLLM for text-only evaluation of VLM checkpoints, avoiding "
+                        "vision tower and encoder cache VRAM overhead (issue #1163)")
+    p.add_argument("--batch-invariant", action="store_true",
+                   help="opt-in to VLLM_BATCH_INVARIANT=1 to eliminate MoE peer-batch dependence; rejected before "
+                        "launch on incompatible GDN/linear-attention architectures (arXiv:2612.29041, issue #1163)")
+    p.add_argument("--prefix-cache-kv-tokens", type=int, default=None,
+                   help="per-replica KV cache capacity M (tokens) for prefix-cache thrashing admission cap n* "
+                        "((n-1)*L_max + L_post <= M; arXiv:2612.29390, issue #1163)")
+    p.add_argument("--prefix-cache-l-max", type=int, default=None,
+                   help="max active sequence length L_max (tokens) for prefix-cache thrashing cap n* "
+                        "(defaults to --max-model-len; issue #1163)")
+    p.add_argument("--prefix-cache-l-post", type=int, default=None,
+                   help="post-prefill / final-turn token length L_post for prefix-cache thrashing cap n* "
+                        "(defaults to L_max; issue #1163)")
+    p.add_argument("--prefix-cache-replicas", type=int, default=1,
+                   help="replica count for reporting total prefix-cache cap n* * replicas (enforced per replica; "
+                        "issue #1163)")
+    p.add_argument("--prefix-cache-cap-mode", choices=["clamp", "refuse"], default="clamp",
+                   help="how to enforce per-replica --max-num-seqs against prefix-cache cap n* (default: clamp; "
+                        "issue #1163)")
     p.add_argument("--log", default=None,
                    help="server log file path (default: <run-dir>/logs/vllm-<side>-<port>.log)")
     p.add_argument("--ready-timeout", type=float, default=1800.0,
@@ -15094,6 +15122,14 @@ def cmd_serve(args: argparse.Namespace) -> int:
             eval_profile=getattr(args, "eval_profile", None),
             thinking_mode=getattr(args, "thinking_mode", None),
             config_root=getattr(args, "config_root", None),
+            deterministic_audit=bool(getattr(args, "deterministic_audit", False)),
+            language_model_only=bool(getattr(args, "language_model_only", False)),
+            batch_invariant=bool(getattr(args, "batch_invariant", False)),
+            prefix_cache_kv_tokens=getattr(args, "prefix_cache_kv_tokens", None),
+            prefix_cache_l_max=getattr(args, "prefix_cache_l_max", None),
+            prefix_cache_l_post=getattr(args, "prefix_cache_l_post", None),
+            prefix_cache_replicas=int(getattr(args, "prefix_cache_replicas", 1)),
+            prefix_cache_cap_mode=str(getattr(args, "prefix_cache_cap_mode", "clamp")),
         )
     except (ValueError, RuntimeError, OSError) as exc:
         print(f"serve: {exc}", file=sys.stderr)
@@ -15131,6 +15167,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
                 plan,
                 log=log_path,
                 ready_timeout=args.ready_timeout,
+                smoke_check=getattr(args, "smoke_check", None),
             )
             if args.record_file:
                 try:
