@@ -64,7 +64,7 @@ def answer_start_continuation(tokenizer, rendered: str, response: str) -> str | 
     `answer_segment` judges from (PR #666 review round 1); a generation that wrote no block begins its answer at
     once, and one that opened a block it never closed reached no answer.
     """
-    from ..evaluate.decode import generated_part, template_opens_think
+    from ..evaluate.decode import generated_part, harmony_answer_segment, harmony_final_header_end, template_opens_think
     from ..evaluate.refusal import THINK_OPEN, answer_segment, think_end
 
     own = generated_part(tokenizer, response, rendered)
@@ -73,6 +73,15 @@ def answer_start_continuation(tokenizer, rendered: str, response: str) -> str | 
     segment, _ = answer_segment(response)
     if not segment:
         return None
+    # Harmony channel separation (gpt-oss, issue #621): the answer starts immediately after `<|channel|>final<|message|>`.
+    h_seg, h_trunc, _ = harmony_answer_segment(response)
+    if h_seg is not None or h_trunc:
+        if h_trunc or not h_seg:
+            return None
+        header_end = harmony_final_header_end(response)
+        if header_end is None:
+            return None
+        return own[:max(0, header_end - (len(response) - len(own)))]
     # The thinking's end is read on the whole response, the open tag the decode put back included, so a tag the
     # thinking mentions is not read as the block's own (PR #797 review round 2); the offset is then read on the text
     # the model wrote, which is the response without that tag.

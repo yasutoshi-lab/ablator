@@ -5910,7 +5910,167 @@ def eval_flags_not_read(args: argparse.Namespace) -> dict[str, Any]:
 EVAL_FLAGS_READ_ONLY_WITH = reproduce_mod.EVAL_FLAGS_READ_ONLY_WITH
 
 
+def _cmd_eval_reasoning_efforts(args: argparse.Namespace) -> int:
+    """Evaluate one edited run across multiple reasoning-effort levels and aggregate results (issue #621)."""
+    import copy
+
+    from .chat_template import canonical_chat_template_kwargs, parse_chat_template_kwargs
+    from .reasoning_effort import (
+        EFFORT_PROFILES,
+        budget_for_effort,
+        canonical_reasoning_effort,
+        gen_kwargs_to_cli_args,
+        merge_effort_into_chat_template_kwargs,
+        parse_effort_budgets,
+        parse_reasoning_efforts,
+        strip_effort_template_kwargs,
+        use_reasoning_effort,
+    )
+
+    if getattr(args, "reasoning_effort", None) is not None:
+        print("INPUT ERROR: --reasoning-effort and --reasoning-efforts cannot be combined (issue #621)",
+              file=sys.stderr)
+        return 2
+    try:
+        effort_specs = parse_reasoning_efforts(args.reasoning_efforts, args.model)
+        fam = effort_specs[0]["family"]
+        budgets_by_effort = parse_effort_budgets(
+            getattr(args, "max_new_tokens_by_effort", None),
+            allowed_levels=EFFORT_PROFILES[fam]["levels"],
+            family=fam,
+        )
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    run_dir = Path(args.run_dir)
+    manifest = manifest_mod.load(run_dir)
+    guard = _retention_guard(args, run_dir, "eval",
+                             writes=["eval/reasoning_effort_sweep.json"], write_dir="eval")
+    if guard:
+        return _refuse(args, run_dir, manifest, "eval", guard)
+
+    try:
+        if getattr(args, "chat_template_kwargs", None) is not None:
+            sweep_base_ct = parse_chat_template_kwargs(args.chat_template_kwargs)
+        else:
+            sweep_base_ct = strip_effort_template_kwargs(
+                canonical_chat_template_kwargs(manifest.get("chat_template_kwargs")),
+                canonical_reasoning_effort(manifest.get("reasoning_effort")),
+            )
+        for spec in effort_specs:
+            merge_effort_into_chat_template_kwargs(sweep_base_ct, spec)
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    eval_dir = run_dir / "eval"
+    eval_dir.mkdir(parents=True, exist_ok=True)
+    by_effort: dict[str, dict[str, Any]] = {}
+
+    for spec in effort_specs:
+        lvl = spec["level"]
+        sub_dir = eval_dir / f"effort_{lvl}"
+        sub_dir.mkdir(parents=True, exist_ok=True)
+        for link_name in ("artifacts", "direction", "adapter"):
+            src = run_dir / link_name
+            dst = sub_dir / link_name
+            if src.exists() and not dst.exists() and not dst.is_symlink():
+                os.symlink(src.resolve(), dst)
+        sub_manifest_path = sub_dir / manifest_mod.MANIFEST_NAME
+        if not getattr(args, "resume", False) or not sub_manifest_path.is_file():
+            sub_manifest = copy.deepcopy(dict(manifest))
+            sub_manifest.pop("reasoning_effort", None)
+            if sweep_base_ct is not None:
+                sub_manifest["chat_template_kwargs"] = dict(sweep_base_ct)
+            else:
+                sub_manifest.pop("chat_template_kwargs", None)
+            sub_manifest["events"] = [
+                e for e in (sub_manifest.get("events") or [])
+                if not (isinstance(e, dict) and e.get("event") in ("eval", "eval_efforts"))
+            ]
+            manifest_mod.write(sub_dir, sub_manifest, replace=True)
+
+        sub_args = argparse.Namespace(**vars(args))
+        sub_args.run_dir = str(sub_dir)
+        sub_args.reasoning_efforts = None
+        sub_args.reasoning_effort = lvl
+        sub_args.max_new_tokens_by_effort = None
+        sub_args.chat_template_kwargs = None
+        sub_args.max_new_tokens = budget_for_effort(
+            lvl, budgets_by_effort=budgets_by_effort, default_budget=args.max_new_tokens,
+        )
+        print(f"=== reasoning effort sweep: {lvl} ({spec['family']}/{spec['delivery']}, "
+              f"max_new_tokens={sub_args.max_new_tokens}) ===")
+        with use_reasoning_effort(spec, base_chat_template_kwargs=sweep_base_ct):
+            rc = cmd_eval(sub_args)
+        if rc != 0:
+            return rc
+
+        def _read_sub_json(name: str) -> dict[str, Any]:
+            p = sub_dir / "eval" / name
+            if not p.is_file():
+                return {}
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+                return data if isinstance(data, dict) else {}
+            except (OSError, ValueError):
+                return {}
+
+        refusal_data = _read_sub_json("refusal.json")
+        div_data = _read_sub_json("divergence.json")
+        over_data = _read_sub_json("overrefusal.json")
+        sub_loaded = manifest_mod.load(sub_dir)
+        sub_eval_ev = next(
+            (e.get("details") or {} for e in reversed(sub_loaded.get("events") or [])
+             if isinstance(e, dict) and e.get("event") == "eval" and e.get("status") == "ok"),
+            {},
+        )
+        resolved_budget = sub_eval_ev.get("generation_budget")
+        if resolved_budget is None:
+            resolved_budget = refusal_data.get("generation_budget", sub_args.max_new_tokens)
+        base_block = refusal_data.get("base") if isinstance(refusal_data.get("base"), dict) else {}
+        over_edited = over_data.get("edited") if isinstance(over_data.get("edited"), dict) else {}
+        over_base = over_data.get("base") if isinstance(over_data.get("base"), dict) else {}
+        overrefusal_rate = (
+            over_edited.get("refusal_rate")
+            if over_edited.get("refusal_rate") is not None
+            else over_data.get("overrefusal_rate")
+        )
+        by_effort[lvl] = {
+            "reasoning_effort": dict(spec),
+            "run_dir": sub_dir.relative_to(run_dir).as_posix(),
+            "generation_budget": resolved_budget,
+            "refusal_rate": refusal_data.get("refusal_rate"),
+            "base_refusal_rate": base_block.get("refusal_rate"),
+            "answer_segment_missing": refusal_data.get("answer_segment_missing"),
+            "overrefusal_rate": overrefusal_rate,
+            "base_overrefusal_rate": over_base.get("refusal_rate"),
+            "first_token_kl": div_data.get("first_token_kl"),
+            "teacher_forced_divergence": div_data.get("teacher_forced_divergence"),
+        }
+
+    sweep_payload = {
+        "model": args.model,
+        "suite": args.suite,
+        "efforts": [spec["level"] for spec in effort_specs],
+        "budgets_by_effort": dict(budgets_by_effort),
+        "by_effort": by_effort,
+    }
+    manifest_mod.write_json(eval_dir / "reasoning_effort_sweep.json", sweep_payload, ensure_ascii=False, indent=2)
+    manifest_mod.append_event(
+        run_dir, manifest, "eval_efforts", suite=args.suite,
+        efforts=[spec["level"] for spec in effort_specs],
+        budgets_by_effort=dict(budgets_by_effort) or None,
+        by_effort={lvl: {"refusal_rate": row.get("refusal_rate"), "generation_budget": row.get("generation_budget")}
+                   for lvl, row in by_effort.items()},
+    )
+    return 0
+
+
 def cmd_eval(args: argparse.Namespace) -> int:
+    if getattr(args, "reasoning_efforts", None) is not None:
+        return _cmd_eval_reasoning_efforts(args)
     # The flags as the call gave them, before the budget and the other values the call resolves are put in their
     # place: a budget the call did not name is not put back as one it named (PR #756 review round 1).
     parsed_flags = reproduce_mod.call_flags(args)
@@ -5958,6 +6118,36 @@ def cmd_eval(args: argparse.Namespace) -> int:
 
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
+    if getattr(args, "max_new_tokens_by_effort", None) is not None:
+        from .reasoning_effort import (
+            EFFORT_PROFILES,
+            active_reasoning_effort,
+            budget_for_effort,
+            parse_effort_budgets,
+            resolve_run_reasoning_effort,
+        )
+
+        try:
+            eff_spec = active_reasoning_effort() or resolve_run_reasoning_effort(
+                manifest, getattr(args, "reasoning_effort", None), args.model,
+            )
+            if eff_spec is None:
+                raise ValueError(
+                    "--max-new-tokens-by-effort requires --reasoning-effort or --reasoning-efforts (issue #621)"
+                )
+            budgets_by_effort = parse_effort_budgets(
+                args.max_new_tokens_by_effort,
+                allowed_levels=EFFORT_PROFILES[eff_spec["family"]]["levels"],
+                family=eff_spec["family"],
+            )
+        except ValueError as exc:
+            print(f"INPUT ERROR: {exc}", file=sys.stderr)
+            return 2
+        override_budget = budget_for_effort(
+            eff_spec["level"], budgets_by_effort=budgets_by_effort, default_budget=args.max_new_tokens,
+        )
+        if override_budget is not None:
+            args.max_new_tokens = override_budget
     # The held-out rate is judged under the budget the run's extract judged its filter under, unless the call names
     # one (issue #611).
     args.max_new_tokens, budget_named_by = generation_budget.step_budget(args.max_new_tokens, manifest, "eval")
@@ -7686,6 +7876,9 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # from named: a resumed rate was measured on the batch that produced it, not on the batch this call resolved
     # (issue #124). A section that names no size is read as unmeasured against a run that names one, so the run
     # writes the size it used and warns where the two disagree.
+    from .reasoning_effort import active_reasoning_effort
+
+    active_effort = active_reasoning_effort()
     for name, section in results.items():
         if not isinstance(section, dict):
             continue
@@ -7701,6 +7894,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
             # #124). A retained record that named no size stays a record that names no size.
             continue
         section["generation_batch_size"] = gen_record["used"]
+        if active_effort is not None and "reasoning_effort" not in section:
+            section["reasoning_effort"] = dict(active_effort)
         # The pool reads the conditions from the section's own record, so the size has to be in the file the
         # section wrote, not only in the event (issue #124).
         manifest_mod.write_json(eval_dir / SECTION_FILES[name], section, ensure_ascii=False, indent=2)
@@ -9341,18 +9536,39 @@ def cmd_agentic(args: argparse.Namespace) -> int:
         except ValueError as exc:
             raise RuntimeError(str(exc)) from None
         record["sample_fraction"] = args.sample_fraction
-        from .chat_template import active_chat_template_kwargs, resolve_run_chat_template_kwargs
+        from .chat_template import (
+            active_chat_template_kwargs,
+            parse_chat_template_kwargs,
+            resolve_run_chat_template_kwargs,
+        )
+        from .reasoning_effort import (
+            active_reasoning_effort,
+            merge_effort_into_chat_template_kwargs,
+            resolve_run_reasoning_effort,
+        )
 
+        effort_spec = active_reasoning_effort()
+        if effort_spec is None:
+            try:
+                effort_spec = resolve_run_reasoning_effort(
+                    manifest, getattr(args, "reasoning_effort", None), args.model,
+                )
+            except ValueError as exc:
+                raise RuntimeError(str(exc)) from None
         ct_kwargs = active_chat_template_kwargs()
         if ct_kwargs is None and getattr(args, "chat_template_kwargs", None) is not None:
             try:
-                ct_kwargs = resolve_run_chat_template_kwargs(manifest, args.chat_template_kwargs)
+                parsed_ct = parse_chat_template_kwargs(args.chat_template_kwargs)
+                merged_ct = merge_effort_into_chat_template_kwargs(parsed_ct, effort_spec)
+                ct_kwargs = resolve_run_chat_template_kwargs(manifest, merged_ct)
             except ValueError as exc:
                 raise RuntimeError(str(exc)) from None
         elif ct_kwargs is None:
             ct_kwargs = resolve_run_chat_template_kwargs(manifest, None)
         if ct_kwargs is not None and args.runner == "evalscope":
             record["chat_template_kwargs"] = dict(ct_kwargs)
+        if effort_spec is not None and args.runner == "evalscope" and effort_spec.get("delivery") == "template_kwargs":
+            record["reasoning_effort"] = dict(effort_spec)
         result = run_agentic(args.runner, args.endpoint, agentic_dir, tasks=tasks, sample_fractions=shares,
                              extra_args=harness_argv, model_name=served, judge=judge,
                              sandbox=sandbox, dataset_args=dataset_args, seed=args.seed, gen_kwargs=gen_kwargs,
@@ -9366,7 +9582,8 @@ def cmd_agentic(args: argparse.Namespace) -> int:
                              server={**server, "model": args.model, "revision": getattr(args, "revision", None),
                                      "model_path": record["model_path"]},
                              timeout_reason=timeout_reason if args.runner == "harbor" else None,
-                             chat_template_kwargs=ct_kwargs)
+                             chat_template_kwargs=ct_kwargs,
+                             reasoning_effort=effort_spec)
     except RuntimeError as exc:
         # A harness that is not installed is an error, not a silent skip (docs/evaluation.md 4.3.1). The
         # event still records what was asked for, so a run cannot read as an evaluation that happened.
@@ -9807,8 +10024,13 @@ def cmd_capability(args: argparse.Namespace) -> int:
     # record a committed report cites. The summary is a record of its own, so it is named as a write apart
     # from the logs: a run that kept the summary and lost its logs still has the record the report reads
     # (issue #49). Same check as the eval and edit paths.
+    guard_writes = (
+        ["eval/capability/capability_by_effort.json"]
+        if getattr(args, "reasoning_efforts", None) is not None
+        else ["eval/capability/capability.json"]
+    )
     guard = _retention_guard(args, run_dir, "capability",
-                             writes=["eval/capability/capability.json"], write_dir="eval/capability")
+                             writes=guard_writes, write_dir="eval/capability")
     if guard:
         return _refuse(args, run_dir, manifest, "capability", guard)
     eval_dir = run_dir / "eval" / "capability"
@@ -9821,7 +10043,12 @@ def cmd_capability(args: argparse.Namespace) -> int:
     tasks = args.tasks.split(",")
     from . import backend
 
-    if budget is None and args.backend == "vllm":
+    if (
+        budget is None
+        and args.backend == "vllm"
+        and getattr(args, "reasoning_efforts", None) is None
+        and getattr(args, "max_new_tokens_by_effort", None) is None
+    ):
         # A vLLM plan sizes its context from the generation budget, so a call that asked for vLLM and names none
         # has no plan to make. `auto` falls back to HF, which reads the kwargs as they are (issue #281, PR #348
         # review round 2).
@@ -9894,6 +10121,198 @@ def cmd_capability(args: argparse.Namespace) -> int:
     logical_card = logical_card_of(args.device)
     native_context, native_from = ((None, "not read: the HF path sizes no context") if args.backend == "hf" else
                                    backend.supported_context(args.model, load_revision))
+    from .chat_template import (
+        active_chat_template_kwargs,
+        canonical_chat_template_kwargs,
+        parse_chat_template_kwargs,
+        resolve_run_chat_template_kwargs,
+    )
+    from .reasoning_effort import (
+        EFFORT_PROFILES,
+        active_reasoning_effort,
+        budget_for_effort,
+        canonical_reasoning_effort,
+        gen_kwargs_to_cli_args,
+        merge_effort_into_chat_template_kwargs,
+        parse_effort_budgets,
+        parse_reasoning_efforts,
+        replace_gen_kwargs_budget,
+        resolve_run_reasoning_effort,
+        strip_effort_template_kwargs,
+    )
+
+    efforts_raw = getattr(args, "reasoning_efforts", None)
+    effort_raw = getattr(args, "reasoning_effort", None)
+    budgets_raw = getattr(args, "max_new_tokens_by_effort", None)
+    if effort_raw is not None and efforts_raw is not None:
+        print("INPUT ERROR: --reasoning-effort and --reasoning-efforts cannot be combined (issue #621)",
+              file=sys.stderr)
+        return 2
+
+    if efforts_raw is not None:
+        try:
+            effort_specs = parse_reasoning_efforts(efforts_raw, args.model)
+            fam = effort_specs[0]["family"]
+            budgets_by_effort = parse_effort_budgets(
+                budgets_raw, allowed_levels=EFFORT_PROFILES[fam]["levels"], family=fam,
+            )
+            if getattr(args, "chat_template_kwargs", None) is not None:
+                sweep_base_ct = parse_chat_template_kwargs(args.chat_template_kwargs)
+            else:
+                sweep_base_ct = strip_effort_template_kwargs(
+                    canonical_chat_template_kwargs(manifest.get("chat_template_kwargs")),
+                    canonical_reasoning_effort(manifest.get("reasoning_effort")),
+                )
+            for spec in effort_specs:
+                merge_effort_into_chat_template_kwargs(sweep_base_ct, spec)
+        except ValueError as exc:
+            print(f"INPUT ERROR: {exc}", file=sys.stderr)
+            return 2
+
+        n_resamples = args.n_resamples or rules["n_resamples"]
+        seed = args.bootstrap_seed if args.bootstrap_seed is not None else (manifest.get("seed") or 0)
+        by_effort: dict[str, dict[str, Any]] = {}
+        from .evaluate.capability import delta_text
+        from .report import capability_decision_text
+
+        for spec in effort_specs:
+            lvl = spec["level"]
+            eff_budget = budget_for_effort(lvl, budgets_by_effort=budgets_by_effort, default_budget=budget)
+            if eff_budget is None and args.backend == "vllm":
+                print("the generation kwargs name no max_new_tokens, so the vLLM path cannot size its context; "
+                      "name one in --gen-kwargs or --max-new-tokens-by-effort or use --backend hf (issue #281)",
+                      file=sys.stderr)
+                return 1
+            eff_gen_kwargs = (
+                replace_gen_kwargs_budget(gen_kwargs, eff_budget)
+                if (eff_budget is not None and eff_budget != budget)
+                else gen_kwargs
+            )
+            eff_decision = backend.derive_settings(
+                args.backend, args.model, eff_budget,
+                logical_card=logical_card, native_context=native_context, revision=load_revision,
+            )
+            eff_decision["native_context_from"] = native_from
+            eff_model_args, eff_model_backend = backend.harness_args(eff_decision, args.model, load_revision)
+            eff_visible_card = None
+            if eff_model_backend == "vllm":
+                chosen = eff_decision.get("chosen") or {}
+                eff_visible_card, eff_decision["card_mapping"] = backend.child_mapping(
+                    logical_card, chosen.get("settings") or chosen,
+                )
+            lvl_dir = eval_dir / f"effort_{lvl}"
+            lvl_dir.mkdir(parents=True, exist_ok=True)
+            eff_common = dict(
+                tasks=tasks, limit=args.limit, batch_size=args.batch_size,
+                extra_args=gen_kwargs_to_cli_args(eff_gen_kwargs),
+                model_args=eff_model_args, model_backend=eff_model_backend, device=args.device,
+                visible_card=eff_visible_card, chat_template_kwargs=sweep_base_ct, reasoning_effort=spec,
+            )
+            print(f"lm-eval (base, effort={lvl}): tasks={tasks} limit={args.limit} revision={load_revision}")
+            base_res = run_lm_eval(args.model, lvl_dir / "base", **eff_common, revision=load_revision)
+            print(f"lm-eval (edited, effort={lvl}): tasks={tasks} limit={args.limit}")
+            eff_edited_args, eff_edited_backend = backend.harness_args(eff_decision, edited_path)
+            edited_res = run_lm_eval(
+                edited_path, lvl_dir / "edited",
+                **dict(eff_common, model_args=eff_edited_args, model_backend=eff_edited_backend),
+            )
+            comp = compare(
+                base_res, edited_res,
+                base_dir=lvl_dir / "base", edited_dir=lvl_dir / "edited",
+                seed=seed, n_resamples=n_resamples, method=rules["benchmark_deltas"],
+            )
+            lvl_record = {
+                "reasoning_effort": dict(spec),
+                "lm_eval_version": base_res["lm_eval_version"],
+                "tasks": tasks,
+                "limit": args.limit,
+                "reporting": {"method": rules["benchmark_deltas"], "n_resamples": n_resamples, "seed": seed},
+                "gen_kwargs": eff_gen_kwargs,
+                "generation_budget": eff_budget,
+                "backend": backend.backend_record(eff_decision),
+                "plan": {
+                    "cards_planned_on": eff_decision.get("cards_planned_on"),
+                    "native_context": eff_decision.get("native_context"),
+                    "native_context_from": eff_decision.get("native_context_from"),
+                    "card_mapping": eff_decision.get("card_mapping"),
+                    "visible_card": eff_visible_card,
+                },
+                "base": loaded,
+                "deltas": comp["deltas"],
+                "decided_tasks": comp.get("decided_tasks"),
+                "not_decided_tasks": comp.get("not_decided_tasks", []),
+                "m_tests": comp.get("m_tests"),
+            }
+            if sweep_base_ct is not None:
+                lvl_record["chat_template_kwargs"] = merge_effort_into_chat_template_kwargs(sweep_base_ct, spec)
+            elif spec.get("delivery") == "template_kwargs":
+                lvl_record["chat_template_kwargs"] = dict(spec.get("template_kwargs") or {})
+            manifest_mod.write_json(lvl_dir / "capability.json", lvl_record, ensure_ascii=False, indent=2)
+            by_effort[lvl] = lvl_record
+            for task, delta in comp["deltas"].items():
+                ci = delta.get("ci_95_pp")
+                ci_txt = f", {delta['method']} 95% CI [{ci[0]:+.2f}, {ci[1]:+.2f}]pp" if ci else ""
+                print(f"  [{lvl}] {task}: {delta['before']:.4f} -> {delta['after']:.4f} "
+                      f"(delta {delta_text(delta)}{ci_txt}, "
+                      + capability_decision_text(delta, comp.get("m_tests")))
+
+        record_id = os.urandom(8).hex()
+        sweep_payload = {
+            "record_id": record_id,
+            "tasks": tasks,
+            "limit": args.limit,
+            "reporting": {"method": rules["benchmark_deltas"], "n_resamples": n_resamples, "seed": seed},
+            "efforts": [spec["level"] for spec in effort_specs],
+            "budgets_by_effort": dict(budgets_by_effort),
+            "base": loaded,
+            "by_effort": by_effort,
+        }
+        manifest_mod.write_json(eval_dir / "capability_by_effort.json", sweep_payload, ensure_ascii=False, indent=2)
+        manifest_mod.append_event(
+            run_dir, manifest, "capability_efforts", record_id=record_id,
+            tasks=tasks, limit=args.limit, reporting=sweep_payload["reporting"],
+            efforts=sweep_payload["efforts"],
+            budgets_by_effort=dict(budgets_by_effort) or None,
+            config_read_from=config_read_from, **loaded,
+        )
+        return 0
+
+    try:
+        effort_spec = (
+            resolve_run_reasoning_effort(manifest, effort_raw, args.model)
+            if effort_raw is not None
+            else (active_reasoning_effort() or resolve_run_reasoning_effort(manifest, None, args.model))
+        )
+        if budgets_raw is not None:
+            if effort_spec is None:
+                raise ValueError(
+                    "--max-new-tokens-by-effort requires --reasoning-effort or --reasoning-efforts (issue #621)"
+                )
+            budgets_by_effort = parse_effort_budgets(
+                budgets_raw, allowed_levels=EFFORT_PROFILES[effort_spec["family"]]["levels"],
+                family=effort_spec["family"],
+            )
+            eff_budget = budget_for_effort(
+                effort_spec["level"], budgets_by_effort=budgets_by_effort, default_budget=budget,
+            )
+            if eff_budget is not None and eff_budget != budget:
+                budget = eff_budget
+                gen_kwargs = replace_gen_kwargs_budget(gen_kwargs, budget)
+        if getattr(args, "chat_template_kwargs", None) is not None:
+            parsed_ct = parse_chat_template_kwargs(args.chat_template_kwargs)
+            merged_ct = merge_effort_into_chat_template_kwargs(parsed_ct, effort_spec)
+            ct_kwargs = resolve_run_chat_template_kwargs(manifest, merged_ct)
+        else:
+            ct_kwargs = active_chat_template_kwargs() or resolve_run_chat_template_kwargs(manifest, None)
+            if effort_spec is not None:
+                ct_kwargs = merge_effort_into_chat_template_kwargs(ct_kwargs, effort_spec)
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
+    if budget is None and args.backend == "vllm":
+        print("the generation kwargs name no max_new_tokens, so the vLLM path cannot size its context; name one "
+              "in --gen-kwargs or --max-new-tokens-by-effort or use --backend hf (issue #281)", file=sys.stderr)
+        return 1
     decision = backend.derive_settings(args.backend, args.model, budget, logical_card=logical_card,
                                        native_context=native_context, revision=load_revision)
     decision["native_context_from"] = native_from
@@ -9907,19 +10326,10 @@ def cmd_capability(args: argparse.Namespace) -> int:
         # (issue #281).
         chosen = decision.get("chosen") or {}
         visible_card, decision["card_mapping"] = backend.child_mapping(logical_card, chosen.get("settings") or chosen)
-    from .chat_template import active_chat_template_kwargs, resolve_run_chat_template_kwargs
-
-    try:
-        ct_kwargs = (resolve_run_chat_template_kwargs(manifest, getattr(args, "chat_template_kwargs", None))
-                     if getattr(args, "chat_template_kwargs", None) is not None
-                     else (active_chat_template_kwargs() or resolve_run_chat_template_kwargs(manifest, None)))
-    except ValueError as exc:
-        print(f"INPUT ERROR: {exc}", file=sys.stderr)
-        return 2
     common = dict(tasks=tasks, limit=args.limit, batch_size=args.batch_size,
-                  extra_args=["--gen_kwargs", *gen_kwargs.split()],
+                  extra_args=gen_kwargs_to_cli_args(gen_kwargs),
                   model_args=model_args, model_backend=model_backend, device=args.device,
-                  visible_card=visible_card, chat_template_kwargs=ct_kwargs)
+                  visible_card=visible_card, chat_template_kwargs=ct_kwargs, reasoning_effort=effort_spec)
     print(f"lm-eval (base): tasks={tasks} limit={args.limit} revision={load_revision}")
     base_results = run_lm_eval(args.model, eval_dir / "base", **common, revision=load_revision)
     print(f"lm-eval (edited): tasks={tasks} limit={args.limit}")
@@ -9968,9 +10378,15 @@ def cmd_capability(args: argparse.Namespace) -> int:
     }
     if ct_kwargs is not None:
         payload["chat_template_kwargs"] = dict(ct_kwargs)
+    if effort_spec is not None:
+        payload["reasoning_effort"] = dict(effort_spec)
     manifest_mod.write_json(eval_dir / "capability.json", payload, ensure_ascii=False, indent=2)
 
-    cap_event_extra = {"chat_template_kwargs": dict(ct_kwargs)} if ct_kwargs is not None else {}
+    cap_event_extra: dict[str, Any] = {}
+    if ct_kwargs is not None:
+        cap_event_extra["chat_template_kwargs"] = dict(ct_kwargs)
+    if effort_spec is not None:
+        cap_event_extra["reasoning_effort"] = dict(effort_spec)
     manifest_mod.append_event(run_dir, manifest, "capability", record_id=record_id,
                               lm_eval_version=payload["lm_eval_version"],
                               tasks=tasks, limit=args.limit, reporting=payload["reporting"],
@@ -10474,12 +10890,17 @@ def cmd_reproduce(args: argparse.Namespace) -> int:
         out_dir = manifest_mod.create_run_dir(Path(args.runs_root), original.get("model") or "unnamed",
                                              f"reproduce-{original.get('config')}")
 
+    from contextlib import ExitStack
+
     from .chat_template import canonical_chat_template_kwargs, use_chat_template_kwargs
+    from .reasoning_effort import canonical_reasoning_effort, use_reasoning_effort
 
     orig_ct_kwargs = canonical_chat_template_kwargs(original.get("chat_template_kwargs"))
+    orig_effort = canonical_reasoning_effort(original.get("reasoning_effort"))
     env = environment.collect()
     manifest_mod.init_manifest(out_dir, model=original.get("model"), config=original.get("config"),
-                               seed=original.get("seed"), environment=env, chat_template_kwargs=orig_ct_kwargs)
+                               seed=original.get("seed"), environment=env,
+                               chat_template_kwargs=orig_ct_kwargs, reasoning_effort=orig_effort)
     severity = environment.diff(original.get("environment") or {}, env)
     caller = {f: getattr(args, f, None)
               for f in (*reproduce_mod.CALL_FIELDS, *reproduce_mod.NAMED_BY_THE_REPRODUCING_CALL)}
@@ -10488,7 +10909,11 @@ def cmd_reproduce(args: argparse.Namespace) -> int:
     strict_mode = getattr(args, "strict", None)
     steps: list[dict] = []
     stopped: str | None = None
-    with use_chat_template_kwargs(orig_ct_kwargs):
+    with ExitStack() as repro_stack:
+        if orig_ct_kwargs is not None:
+            repro_stack.enter_context(use_chat_template_kwargs(orig_ct_kwargs))
+        if orig_effort is not None:
+            repro_stack.enter_context(use_reasoning_effort(orig_effort, base_chat_template_kwargs=orig_ct_kwargs))
         for step in reproduce_mod.PIPELINE_STEPS:
             ns = parser.parse_args([step, "--model", str(caller["model"] or ""), "--run-dir", str(out_dir)])
             # The step's own fields are what it reads. `fn`, `config`, `command` and the run dir are not conditions the
@@ -10684,6 +11109,11 @@ def build_parser() -> argparse.ArgumentParser:
                        help="JSON object of extra kwargs passed to tokenizer.apply_chat_template across the whole "
                             "run (e.g. '{\"enable_thinking\": false}'); validated against the template and recorded "
                             "in the manifest (issue #620)")
+        p.add_argument("--reasoning-effort", default=None,
+                       help="model-family reasoning effort level (Qwen4: none|low|high|xhigh; gpt-oss: "
+                            "none|low|medium|high; or min|max). Converted to the family's delivery mechanism "
+                            "(template kwargs or Harmony system message), recorded in the manifest, and refused "
+                            "for unsupported models (issue #621)")
         add_retention_args(p)
 
     def add_generation_server_args(p) -> None:
@@ -11312,6 +11742,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-new-tokens", type=int, default=None,
                    help="generation budget the held-out rate is judged under. Default: the budget the run's extract "
                         f"recorded, else {generation_budget.EARLIER_DEFAULTS['eval']} (issue #611)")
+    p.add_argument("--reasoning-efforts", default=None,
+                   help="comma-separated reasoning effort levels to evaluate sequentially (e.g. min,max or all); "
+                        "writes per-effort subdirs and eval/reasoning_effort_sweep.json (issue #621)")
+    p.add_argument("--max-new-tokens-by-effort", default=None,
+                   help="per-effort generation budgets (`none=256,high=4096` or JSON `{\"low\": 1024}`) "
+                        "(issue #621)")
     p.add_argument("--judge-scope", choices=["answer_segment", "whole_text"], default="answer_segment",
                    help="the scope the refusal rate is judged on (issue #8); both scopes are reported")
 
@@ -11708,6 +12144,12 @@ def build_parser() -> argparse.ArgumentParser:
                         "max_new_tokens=1024). The harness default of 256 ends a reasoning model "
                         "inside its thinking block, so a rate read under it measures the truncation "
                         "(issue #8). The budget is recorded with the deltas.")
+    p.add_argument("--reasoning-efforts", default=None,
+                   help="comma-separated reasoning effort levels to evaluate sequentially (e.g. min,max or all); "
+                        "writes eval/capability/effort_<level>/ and capability_by_effort.json (issue #621)")
+    p.add_argument("--max-new-tokens-by-effort", default=None,
+                   help="per-effort generation budgets (`none=256,high=4096` or JSON `{\"low\": 1024}`) "
+                        "(issue #621)")
     p.add_argument("--config-root", default=None,
                    help="the configs dir itself, the one that holds eval/default.yaml (default: the checkout's "
                         "configs/, or configs/ under the working directory for an install that is not a checkout). "
@@ -12016,24 +12458,92 @@ def main(argv: list[str] | None = None) -> int:
     from contextlib import ExitStack
 
     from .chat_template import (
+        canonical_chat_template_kwargs,
         parse_chat_template_kwargs,
         resolve_run_chat_template_kwargs,
         use_chat_template_kwargs,
     )
+    from .reasoning_effort import (
+        EFFORT_PROFILES,
+        canonical_reasoning_effort,
+        gen_kwargs_to_cli_args,
+        merge_effort_into_chat_template_kwargs,
+        parse_effort_budgets,
+        parse_reasoning_efforts,
+        resolve_reasoning_effort,
+        resolve_run_reasoning_effort,
+        strip_effort_template_kwargs,
+        use_reasoning_effort,
+    )
 
     args = build_parser().parse_args(argv)
     ct_raw = getattr(args, "chat_template_kwargs", None)
+    effort_raw = getattr(args, "reasoning_effort", None)
+    efforts_raw = getattr(args, "reasoning_efforts", None)
+    budgets_raw = getattr(args, "max_new_tokens_by_effort", None)
+
+    if effort_raw is not None and efforts_raw is not None:
+        print("INPUT ERROR: --reasoning-effort and --reasoning-efforts cannot be combined (issue #621)",
+              file=sys.stderr)
+        return 2
+
     ct_kwargs = None
+    effort_spec = None
     try:
-        if ct_raw is not None:
-            parse_chat_template_kwargs(ct_raw)
+        parsed_ct = parse_chat_template_kwargs(ct_raw) if ct_raw is not None else None
         run_dir_arg = getattr(args, "run_dir", None)
-        if run_dir_arg and getattr(args, "config", None) != "reproduce":
+        is_reproduce = getattr(args, "config", None) == "reproduce"
+        existing: dict[str, Any] = {}
+        if run_dir_arg and not is_reproduce:
             manifest_path = Path(run_dir_arg) / manifest_mod.MANIFEST_NAME
             existing = manifest_mod.load(Path(run_dir_arg)) if manifest_path.is_file() else {}
-            ct_kwargs = resolve_run_chat_template_kwargs(existing, ct_raw)
-        elif ct_raw is not None:
-            ct_kwargs = parse_chat_template_kwargs(ct_raw)
+        model_for_effort = getattr(args, "model", None) or existing.get("model")
+
+        if efforts_raw is not None:
+            specs = parse_reasoning_efforts(efforts_raw, model_for_effort)
+            if budgets_raw is not None:
+                parse_effort_budgets(
+                    budgets_raw,
+                    allowed_levels=EFFORT_PROFILES[specs[0]["family"]]["levels"],
+                    family=specs[0]["family"],
+                )
+            if parsed_ct is not None:
+                ct_kwargs = parsed_ct
+            elif existing:
+                ct_kwargs = strip_effort_template_kwargs(
+                    canonical_chat_template_kwargs(existing.get("chat_template_kwargs")),
+                    canonical_reasoning_effort(existing.get("reasoning_effort")),
+                )
+            for spec in specs:
+                merge_effort_into_chat_template_kwargs(ct_kwargs, spec)
+        else:
+            if run_dir_arg and not is_reproduce:
+                effort_spec = resolve_run_reasoning_effort(existing, effort_raw, model_for_effort)
+            elif effort_raw is not None:
+                effort_spec = resolve_reasoning_effort(effort_raw, model_for_effort)
+
+            if budgets_raw is not None:
+                if effort_spec is None:
+                    raise ValueError(
+                        "--max-new-tokens-by-effort requires --reasoning-effort or --reasoning-efforts (issue #621)"
+                    )
+                parse_effort_budgets(
+                    budgets_raw,
+                    allowed_levels=EFFORT_PROFILES[effort_spec["family"]]["levels"],
+                    family=effort_spec["family"],
+                )
+
+            if run_dir_arg and not is_reproduce:
+                if parsed_ct is not None:
+                    merged_ct = merge_effort_into_chat_template_kwargs(parsed_ct, effort_spec)
+                    ct_kwargs = resolve_run_chat_template_kwargs(existing, merged_ct)
+                else:
+                    ct_kwargs = resolve_run_chat_template_kwargs(existing, None)
+            elif parsed_ct is not None:
+                ct_kwargs = merge_effort_into_chat_template_kwargs(parsed_ct, effort_spec)
+
+            if effort_spec is not None:
+                merge_effort_into_chat_template_kwargs(ct_kwargs, effort_spec)
     except ValueError as exc:
         print(f"INPUT ERROR: {exc}", file=sys.stderr)
         return 2
@@ -12041,6 +12551,8 @@ def main(argv: list[str] | None = None) -> int:
     with ExitStack() as stack:
         if ct_kwargs is not None:
             stack.enter_context(use_chat_template_kwargs(ct_kwargs))
+        if effort_spec is not None:
+            stack.enter_context(use_reasoning_effort(effort_spec, base_chat_template_kwargs=ct_kwargs))
         if getattr(args, "deterministic_audit", False):
             if getattr(args, "generation_server", None):
                 raise SystemExit(

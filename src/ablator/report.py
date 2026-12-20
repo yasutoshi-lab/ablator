@@ -73,7 +73,10 @@ POOL_FIELDS = ("model", "config", "resolved_revision", "generation_budget", "jud
               "input_gain_mode",
               # Runs with different chat_template_kwargs (e.g. enable_thinking=False vs default) are separate
               # measurements and cannot be pooled together (issue #620).
-              "chat_template_kwargs")
+              "chat_template_kwargs",
+              # Runs measured at different reasoning effort levels or delivery paths are separate measurements
+              # (issue #621).
+              "reasoning_effort")
 # The prompt set a metric was measured on is the set that names it, not the held-out pool of the run: the
 # over-refusal rate is read on the benign set, chosen independently of the harmful pool
 # (issue #73, PR #103 review round 15).
@@ -277,6 +280,13 @@ def seed_conditions(manifest: dict, data: dict, side: dict | None = None) -> dic
             else data.get("chat_template_kwargs")
             if data.get("chat_template_kwargs") is not None
             else manifest.get("chat_template_kwargs")
+        ),
+        "reasoning_effort": (
+            side.get("reasoning_effort")
+            if side.get("reasoning_effort") is not None
+            else data.get("reasoning_effort")
+            if data.get("reasoning_effort") is not None
+            else manifest.get("reasoning_effort")
         )}
 
 def _pool_key(field: str, conditions: dict) -> object:
@@ -293,6 +303,10 @@ def _pool_key(field: str, conditions: dict) -> object:
         from .chat_template import canonical_chat_template_kwargs
 
         return canonical_chat_template_kwargs(value)
+    if field == "reasoning_effort" and value is not None:
+        from .reasoning_effort import canonical_reasoning_effort
+
+        return canonical_reasoning_effort(value)
     return value
 
 
@@ -1453,6 +1467,93 @@ def comparison_table(
     return table
 
 
+def format_reasoning_effort_section(run_dir: Path) -> list[str]:
+    """Render a side-by-side refusal and capability table across reasoning-effort levels when recorded (issue #621)."""
+    eval_sweep_path = run_dir / "eval" / "reasoning_effort_sweep.json"
+    cap_effort_path = run_dir / "eval" / "capability" / "capability_by_effort.json"
+    cap_main_path = run_dir / "eval" / "capability" / "capability.json"
+
+    eval_by_effort: dict[str, dict[str, Any]] = {}
+    if eval_sweep_path.is_file():
+        try:
+            raw = json.loads(eval_sweep_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and isinstance(raw.get("by_effort"), dict):
+                eval_by_effort = raw["by_effort"]
+        except (OSError, ValueError):
+            eval_by_effort = {}
+
+    cap_by_effort: dict[str, dict[str, Any]] = {}
+    for path in (cap_effort_path, cap_main_path):
+        if not path.is_file():
+            continue
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(raw, dict) and isinstance(raw.get("by_effort"), dict):
+            cap_by_effort = raw["by_effort"]
+            break
+
+    if not eval_by_effort and not cap_by_effort:
+        return []
+
+    levels: list[str] = []
+    for src in (eval_by_effort, cap_by_effort):
+        for lvl in src:
+            if lvl not in levels:
+                levels.append(lvl)
+
+    out = [
+        "## Reasoning effort comparison (issue #621)",
+        "",
+        "| Effort | Family / Delivery | Budget | Refusal rate | Capability delta |",
+        "| --- | --- | --- | --- | --- |",
+    ]
+    for lvl in levels:
+        ev = eval_by_effort.get(lvl) or {}
+        cp = cap_by_effort.get(lvl) or {}
+        spec = ev.get("reasoning_effort") or cp.get("reasoning_effort") or {}
+        fam_deliv = (
+            f"{spec.get('family', 'unknown')} / {spec.get('delivery', 'unknown')}"
+            if spec else "—"
+        )
+        ev_budget = ev.get("generation_budget")
+        cp_budget = cp.get("generation_budget")
+        if ev_budget is not None and cp_budget is not None and ev_budget != cp_budget:
+            budget_txt = f"eval={ev_budget}, cap={cp_budget}"
+        elif ev_budget is not None:
+            budget_txt = str(ev_budget)
+        elif cp_budget is not None:
+            budget_txt = str(cp_budget)
+        else:
+            budget_txt = "—"
+
+        rr = ev.get("refusal_rate")
+        brr = ev.get("base_refusal_rate")
+        if (
+            isinstance(brr, (int, float))
+            and not isinstance(brr, bool)
+            and isinstance(rr, (int, float))
+            and not isinstance(rr, bool)
+        ):
+            refusal_txt = f"{float(brr):.4g} -> {float(rr):.4g}"
+        elif isinstance(rr, (int, float)) and not isinstance(rr, bool):
+            refusal_txt = f"{float(rr):.4g}"
+        else:
+            refusal_txt = "—"
+        deltas = cp.get("deltas") if isinstance(cp.get("deltas"), dict) else {}
+        if deltas:
+            parts = []
+            for task, d in sorted(deltas.items()):
+                val = d.get("delta_pp") if isinstance(d, dict) else None
+                parts.append(f"{task}: {val:+.2f}pp" if isinstance(val, (int, float)) else f"{task}: n/a")
+            cap_txt = ", ".join(parts)
+        else:
+            cap_txt = "—"
+        out.append(f"| `{lvl}` | {fam_deliv} | {budget_txt} | {refusal_txt} | {cap_txt} |")
+    return out
+
+
 def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | None = None,
                       agreement_floor: float | None = None) -> str:
     """Generate the model card body from the manifest + eval results.
@@ -1961,6 +2062,9 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
         )
     if "search_noise_floor" in analytics:
         lines.append(f"- **search noise floor**: {format_search_noise_floor_summary(analytics['search_noise_floor'])}")
+    effort_section = format_reasoning_effort_section(run_dir)
+    if effort_section:
+        lines += ["", *effort_section]
     # The card names which side of the claim it read (issue #70). The numbers above come from one arm's
     # measurement, and a removal arm cannot support the sufficiency side, so the side the run measured nothing
     # on is printed as unmeasured rather than as a value.

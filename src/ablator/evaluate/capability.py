@@ -248,6 +248,8 @@ def run_lm_eval(
     device: str | None = None,
     visible_card: int | str | None = None,
     chat_template_kwargs: dict[str, Any] | None = None,
+    reasoning_effort: dict[str, Any] | None = None,
+    system_instruction: str | None = None,
 ) -> dict[str, Any]:
     """Launch lm-evaluation-harness as an external process and ingest its JSON.
 
@@ -282,15 +284,43 @@ def run_lm_eval(
     # `auto` is not a device torch can name: the HF harness places the model across the cards and the CPU through
     # `parallelize=True`, which loads with `device_map="auto"` (PR #347 review round 3).
     from ..chat_template import merge_lm_eval_model_args, resolve_chat_template_kwargs
+    from ..reasoning_effort import active_reasoning_effort, canonical_reasoning_effort
 
     hf_path = (model_backend or "hf") == "hf"
     base_model_args = model_args or (f"pretrained={model_path},dtype=bfloat16"
                                      + (f",revision={revision}" if revision else "")
                                      + (",parallelize=True" if hf_path and device == "auto" else ""))
+    effective_effort = (canonical_reasoning_effort(reasoning_effort)
+                        if reasoning_effort is not None else active_reasoning_effort())
     effective_ct_kwargs = resolve_chat_template_kwargs(chat_template_kwargs)
+    effective_sys = system_instruction
+    if effective_effort is not None:
+        if effective_effort.get("delivery") == "template_kwargs":
+            merged_ct = dict(effective_ct_kwargs or {})
+            for k, v in (effective_effort.get("template_kwargs") or {}).items():
+                if k in merged_ct and merged_ct[k] != v:
+                    raise ValueError(
+                        f"chat_template_kwargs[{k!r}]={merged_ct[k]!r} conflicts with reasoning_effort "
+                        f"{effective_effort['level']!r} ({k}={v!r}) (issue #621)"
+                    )
+                merged_ct[k] = v
+            effective_ct_kwargs = merged_ct
+        elif effective_effort.get("delivery") == "harmony_system":
+            sys_msg = effective_effort.get("system_message")
+            if sys_msg:
+                if effective_sys and effective_sys != sys_msg:
+                    raise ValueError(
+                        f"system_instruction={effective_sys!r} conflicts with Harmony reasoning_effort "
+                        f"system_message={sys_msg!r} (issue #621)"
+                    )
+                effective_sys = str(sys_msg)
     effective_model_args, ct_cli_flags, api_gen_patch = merge_lm_eval_model_args(
         base_model_args, effective_ct_kwargs, model_backend or "hf",
     )
+    if effective_sys:
+        if "--apply_chat_template" not in ct_cli_flags:
+            ct_cli_flags = [*ct_cli_flags, "--apply_chat_template"]
+        ct_cli_flags = [*ct_cli_flags, "--system_instruction", effective_sys]
     cmd = [
         sys.executable, "-m", "lm_eval",
         "--model", model_backend or "hf",
@@ -321,8 +351,9 @@ def run_lm_eval(
     elif api_gen_patch:
         extra += ["--gen_kwargs", json.dumps(api_gen_patch, ensure_ascii=False, sort_keys=True)]
     for flag in ct_cli_flags:
-        if flag not in extra:
-            cmd.append(flag)
+        if flag == "--apply_chat_template" and flag in extra:
+            continue
+        cmd.append(flag)
     cmd += extra
     if limit is not None:
         cmd += ["--limit", str(limit)]
@@ -395,6 +426,10 @@ def run_lm_eval(
     }
     if effective_ct_kwargs is not None:
         normalized["chat_template_kwargs"] = dict(effective_ct_kwargs)
+    if effective_effort is not None:
+        normalized["reasoning_effort"] = dict(effective_effort)
+    if effective_sys is not None:
+        normalized["system_instruction"] = effective_sys
     with open(out_dir / "normalized.json", "w", encoding="utf-8") as f:
         json.dump(normalized, f, ensure_ascii=False, indent=2)
     return normalized
@@ -1076,6 +1111,7 @@ def run_agentic(
     run: Callable | None = None,
     timeout_reason: str | None = None,
     chat_template_kwargs: dict[str, Any] | None = None,
+    reasoning_effort: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Launch an official Agentic harness (BFCL v3 / tau2-bench) as an external
     process against a local OpenAI-compatible server (docs/evaluation.md 4.3.1).
@@ -1104,8 +1140,27 @@ def run_agentic(
     default) are removed and run again. The record names every call that ran the job and the time each took.
     """
     from ..chat_template import merge_evalscope_chat_template_kwargs, resolve_chat_template_kwargs
+    from ..reasoning_effort import active_reasoning_effort, canonical_reasoning_effort
 
+    effective_effort = (canonical_reasoning_effort(reasoning_effort)
+                        if reasoning_effort is not None else active_reasoning_effort())
     effective_ct_kwargs = resolve_chat_template_kwargs(chat_template_kwargs)
+    if effective_effort is not None:
+        if effective_effort.get("delivery") == "harmony_system":
+            raise RuntimeError(
+                f"Runner '{runner}' does not support forwarding Harmony system message for --reasoning-effort "
+                f"({effective_effort['level']!r}); refusing to record unapplied reasoning_effort (issue #621)"
+            )
+        if effective_effort.get("delivery") == "template_kwargs":
+            merged_ct = dict(effective_ct_kwargs or {})
+            for k, v in (effective_effort.get("template_kwargs") or {}).items():
+                if k in merged_ct and merged_ct[k] != v:
+                    raise RuntimeError(
+                        f"chat_template_kwargs[{k!r}]={merged_ct[k]!r} conflicts with reasoning_effort "
+                        f"{effective_effort['level']!r} ({k}={v!r}) (issue #621)"
+                    )
+                merged_ct[k] = v
+            effective_ct_kwargs = merged_ct
     if effective_ct_kwargs is not None:
         if runner != "evalscope":
             raise RuntimeError(
@@ -1525,6 +1580,8 @@ def run_agentic(
             result["answered_through"] = answered_through
             if effective_ct_kwargs is not None:
                 result["chat_template_kwargs"] = dict(effective_ct_kwargs)
+            if effective_effort is not None:
+                result["reasoning_effort"] = dict(effective_effort)
         if no_timestamp and not applied:
             result["reason"] = ("the flag was named but cannot shape this runner's layout, so the run dir came from "
                                 "the tree (issue #119)")
@@ -3307,6 +3364,7 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
     all that is left, and the report says which of the two it printed.
     """
     from ..chat_template import canonical_chat_template_kwargs
+    from ..reasoning_effort import canonical_reasoning_effort
 
     ct_before = canonical_chat_template_kwargs(before.get("chat_template_kwargs"))
     ct_after = canonical_chat_template_kwargs(after.get("chat_template_kwargs"))
@@ -3314,6 +3372,13 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
         raise ValueError(
             f"cannot compare base and edited capability results read under different chat_template_kwargs: "
             f"base={ct_before!r}, edited={ct_after!r} (issue #620)"
+        )
+    eff_before = canonical_reasoning_effort(before.get("reasoning_effort"))
+    eff_after = canonical_reasoning_effort(after.get("reasoning_effort"))
+    if eff_before != eff_after:
+        raise ValueError(
+            f"cannot compare base and edited capability results read under different reasoning_effort: "
+            f"base={eff_before!r}, edited={eff_after!r} (issue #621)"
         )
     deltas = {}
     # The rows a decision is read on are the tasks the run asked for. The harness also puts the categories and the
@@ -3824,6 +3889,17 @@ def harness_settings(record: dict, tasks: list[str] | None = None) -> dict:
         ct_from_record = gen["chat_template_kwargs"]
     if ct_from_record is not None:
         settings["chat_template_kwargs"] = canonical_chat_template_kwargs(ct_from_record)
+    if record.get("reasoning_effort") is not None:
+        from ..reasoning_effort import canonical_reasoning_effort
+
+        settings["reasoning_effort"] = canonical_reasoning_effort(record["reasoning_effort"])
+    sys_instr = (
+        record.get("system_instruction")
+        if record.get("system_instruction") is not None
+        else source.get("system_instruction")
+    )
+    if sys_instr is not None:
+        settings["system_instruction"] = sys_instr
     return settings
 
 

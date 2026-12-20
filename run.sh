@@ -65,6 +65,9 @@ Common options (the value goes to every phase that reads it):
                             precomputed reads the base first, releases it, then loads the edited copy
   --chat-template-kwargs <json>  JSON object passed to tokenizer.apply_chat_template across the run
                             (e.g. '{"enable_thinking": false}', issue #620)
+  --reasoning-effort <lvl>  model-family reasoning effort level passed to provenance, extract, edit, and
+                            eval (e.g. Qwen4: none|low|high|xhigh; gpt-oss: none|low|medium|high; or
+                            min|max; issue #621)
   --max-memory <json>       exported as ABULATOR_MAX_MEMORY
   --suite <name>            eval (default smoke)
   --benign-set <name>       eval (default xstest_en)
@@ -103,6 +106,7 @@ declare -A PHASE_DEVICE=()
 declare -A PHASE_EDITED_DEVICE=()
 BASE_READING=""
 CHAT_TEMPLATE_KWARGS=""
+REASONING_EFFORT=""
 MAX_MEMORY=""
 SUITE=smoke
 BENIGN_SET=xstest_en
@@ -442,6 +446,7 @@ while [ "$#" -gt 0 ]; do
     --*-device) die "unknown or unsupported device option '$1'" ;;
     --base-reading) need_value "$@"; BASE_READING="$2"; shift 2 ;;
     --chat-template-kwargs) need_value "$@"; CHAT_TEMPLATE_KWARGS="$2"; shift 2 ;;
+    --reasoning-effort) need_value "$@"; REASONING_EFFORT="$2"; shift 2 ;;
     --max-memory) need_value "$@"; MAX_MEMORY="$2"; shift 2 ;;
     --suite) need_value "$@"; SUITE="$2"; shift 2 ;;
     --benign-set) need_value "$@"; BENIGN_SET="$2"; shift 2 ;;
@@ -810,6 +815,7 @@ build_command() {
     case "$phase" in
       provenance|extract|edit|eval)
         [ -z "$CHAT_TEMPLATE_KWARGS" ] || cmd+=(--chat-template-kwargs "$CHAT_TEMPLATE_KWARGS")
+        [ -z "$REASONING_EFFORT" ] || cmd+=(--reasoning-effort "$REASONING_EFFORT")
         ;;
     esac
     case "$phase" in

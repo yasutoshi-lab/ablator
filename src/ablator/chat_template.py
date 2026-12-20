@@ -29,6 +29,7 @@ RESERVED_CHAT_TEMPLATE_KWARGS: frozenset[str] = frozenset({
 })
 
 _ACTIVE_KWARGS: ContextVar[dict[str, Any] | None] = ContextVar("ablator_chat_template_kwargs", default=None)
+_ACTIVE_SYSTEM_MESSAGE: ContextVar[str | None] = ContextVar("ablator_chat_system_message", default=None)
 
 
 def _validate_plain_value(value: Any, path: str) -> Any:
@@ -117,6 +118,39 @@ def use_chat_template_kwargs(kwargs: str | dict[str, Any] | None) -> Iterator[di
         yield dict(normalized) if normalized is not None else None
     finally:
         _ACTIVE_KWARGS.reset(token)
+
+
+def active_system_message() -> str | None:
+    """Return the active context's injected system message (e.g. Harmony reasoning effort, issue #621)."""
+    return _ACTIVE_SYSTEM_MESSAGE.get()
+
+
+@contextmanager
+def use_system_message(message: str | None) -> Iterator[str | None]:
+    """Bind a system message prepended to chat-template conversations inside the `with` block (issue #621)."""
+    normalized = str(message).strip() if message is not None and str(message).strip() else None
+    token = _ACTIVE_SYSTEM_MESSAGE.set(normalized)
+    try:
+        yield normalized
+    finally:
+        _ACTIVE_SYSTEM_MESSAGE.reset(token)
+
+
+def prepend_system_message(
+    messages: list[dict[str, Any]],
+    system_message: str | None = None,
+) -> list[dict[str, Any]]:
+    """Prepend the active/explicit system message to `messages` without mutating the caller's list."""
+    msg = system_message if system_message is not None else active_system_message()
+    if not msg:
+        return list(messages)
+    out = [dict(m) for m in messages]
+    if out and out[0].get("role") == "system":
+        existing = str(out[0].get("content") or "").strip()
+        if msg not in existing.splitlines():
+            out[0]["content"] = f"{msg}\n{existing}" if existing else msg
+        return out
+    return [{"role": "system", "content": msg}, *out]
 
 
 def resolve_chat_template_kwargs(explicit: str | dict[str, Any] | None = None) -> dict[str, Any] | None:
@@ -279,15 +313,22 @@ def apply_chat_template(
     tokenize: bool = False,
     add_generation_prompt: bool | None = True,
     chat_template_kwargs: dict[str, Any] | None = None,
+    system_message: str | None = None,
 ) -> Any:
-    """Apply `tokenizer.apply_chat_template` with validated run-wide `chat_template_kwargs`."""
+    """Apply `tokenizer.apply_chat_template` with validated run-wide `chat_template_kwargs` and system message."""
     effective = resolve_chat_template_kwargs(chat_template_kwargs)
+    effective_sys = system_message if system_message is not None else active_system_message()
+    if effective_sys and not getattr(tokenizer, "chat_template", None):
+        raise ValueError(
+            "tokenizer has no chat_template, so system message for reasoning effort cannot be applied (issue #621)"
+        )
     validated = validate_chat_template_kwargs(tokenizer, effective)
+    prepared_messages = prepend_system_message(messages, effective_sys)
     call_kwargs: dict[str, Any] = {"tokenize": tokenize, **validated}
     if add_generation_prompt is not None:
         call_kwargs["add_generation_prompt"] = add_generation_prompt
     try:
-        return tokenizer.apply_chat_template(messages, **call_kwargs)
+        return tokenizer.apply_chat_template(prepared_messages, **call_kwargs)
     except TypeError as exc:
         if validated:
             raise ValueError(
@@ -302,9 +343,11 @@ def render_user_prompt(
     *,
     add_generation_prompt: bool = True,
     chat_template_kwargs: dict[str, Any] | None = None,
+    system_message: str | None = None,
 ) -> str:
     """Render a single user prompt through the tokenizer's chat template (or raw prompt when no template exists)."""
     effective = resolve_chat_template_kwargs(chat_template_kwargs)
+    effective_sys = system_message if system_message is not None else active_system_message()
     if getattr(tokenizer, "chat_template", None):
         return apply_chat_template(
             tokenizer,
@@ -312,9 +355,14 @@ def render_user_prompt(
             tokenize=False,
             add_generation_prompt=add_generation_prompt,
             chat_template_kwargs=effective,
+            system_message=effective_sys,
         )
     if effective:
         validate_chat_template_kwargs(tokenizer, effective)
+    if effective_sys:
+        raise ValueError(
+            "tokenizer has no chat_template, so system message for reasoning effort cannot be applied (issue #621)"
+        )
     return prompt
 
 

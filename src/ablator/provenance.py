@@ -962,14 +962,23 @@ def check_tokenizer_and_template(model, tokenizer, probe_prompt: str = "Hello") 
     check["padding"] = pad_token_record(tokenizer)
 
     from .chat_template import apply_chat_template, resolve_chat_template_kwargs, validate_chat_template_kwargs
+    from .reasoning_effort import active_reasoning_effort
 
     effective_kwargs = resolve_chat_template_kwargs()
+    effective_effort = active_reasoning_effort()
     template = getattr(tokenizer, "chat_template", None)
     check["has_chat_template"] = template is not None
     if effective_kwargs is not None:
         check["chat_template_kwargs"] = dict(effective_kwargs)
         # Fail fast if the tokenizer has no template or its template does not accept the requested kwargs (issue #620).
         validate_chat_template_kwargs(tokenizer, effective_kwargs)
+    if effective_effort is not None:
+        check["reasoning_effort"] = dict(effective_effort)
+        if effective_effort.get("delivery") == "harmony_system" and template is None:
+            raise ValueError(
+                "tokenizer has no chat_template, so Harmony system message for reasoning effort cannot be applied "
+                "(issue #621)"
+            )
     if template is not None:
         try:
             rendered = apply_chat_template(

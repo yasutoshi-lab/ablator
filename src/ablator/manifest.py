@@ -63,7 +63,8 @@ def create_run_dir(runs_root: Path, model_name: str, config_name: str) -> Path:
 
 def init_manifest(run_dir: Path, *, model: str, config: str, seed: int | None = None,
                   environment: dict[str, Any] | None = None, if_absent: bool = False,
-                  chat_template_kwargs: dict[str, Any] | None = None) -> dict[str, Any]:
+                  chat_template_kwargs: dict[str, Any] | None = None,
+                  reasoning_effort: dict[str, Any] | None = None) -> dict[str, Any]:
     """The record a run dir starts with.
 
     `environment` is what the run read on. A call that names nothing here records nothing, because a run cannot
@@ -74,9 +75,12 @@ def init_manifest(run_dir: Path, *, model: str, config: str, seed: int | None = 
     review round 9). Without it the record is replaced, for a caller that starts the record over.
     """
     from .chat_template import active_chat_template_kwargs, canonical_chat_template_kwargs
+    from .reasoning_effort import active_reasoning_effort, canonical_reasoning_effort
 
     effective_ct = (canonical_chat_template_kwargs(chat_template_kwargs)
                     if chat_template_kwargs is not None else active_chat_template_kwargs())
+    effective_effort = (canonical_reasoning_effort(reasoning_effort)
+                        if reasoning_effort is not None else active_reasoning_effort())
     manifest: dict[str, Any] = RunManifest({
         "manifest_version": MANIFEST_VERSION,
         "created_at": _now(),
@@ -88,6 +92,8 @@ def init_manifest(run_dir: Path, *, model: str, config: str, seed: int | None = 
     })
     if effective_ct is not None:
         manifest["chat_template_kwargs"] = dict(effective_ct)
+    if effective_effort is not None:
+        manifest["reasoning_effort"] = dict(effective_effort)
     # A run dir is started with this record, so it replaces what the dir held rather than being folded into it.
     with _IN_PROCESS:
         if not _write(run_dir, manifest, True, only_if_absent=if_absent):
@@ -465,6 +471,7 @@ def append_event(run_dir: Path, manifest: dict[str, Any], event: str, *, status:
     represent does not stay behind and fail every later append of the same process (issue #400).
     """
     from .chat_template import active_chat_template_kwargs
+    from .reasoning_effort import active_reasoning_effort
 
     active_ct = active_chat_template_kwargs()
     if active_ct is not None and event != "reproduce" and status not in ("error", "refused"):
@@ -472,6 +479,12 @@ def append_event(run_dir: Path, manifest: dict[str, Any], event: str, *, status:
             manifest["chat_template_kwargs"] = dict(active_ct)
         if "chat_template_kwargs" not in details:
             details = {**details, "chat_template_kwargs": dict(active_ct)}
+    active_effort = active_reasoning_effort()
+    if active_effort is not None and event != "reproduce" and status not in ("error", "refused"):
+        if "reasoning_effort" not in manifest:
+            manifest["reasoning_effort"] = dict(active_effort)
+        if "reasoning_effort" not in details:
+            details = {**details, "reasoning_effort": dict(active_effort)}
     entry: dict[str, Any] = {"time": _now(), "event": event, "status": status}
     if details:
         entry["details"] = details
