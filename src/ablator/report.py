@@ -2161,10 +2161,19 @@ def _eval_analytics(
             pool = seed_pool(run_dir, "refusal", ref_key, edit_arm=arm)
             cond = pool.get("conditions") or {}
             # Only attribute cross-seed spread to search noise when every pooled run was evaluated on the
-            # same fixed prompt set; seed-split held-out pools confound search variance with prompt-split variance.
-            fixed_eval_set = cond.get("heldout_pool") is not None or cond.get("prompt_set_id") is not None
-            if fixed_eval_set and len(pool["values"]) >= 2:
-                out["search_noise_floor"] = search_noise_floor(pool["values"])
+            # exact same fixed prompt set; seed-split or differing prompt_set_id confound search variance
+            # with evaluation prompt-set variance.
+            anchor_heldout = cond.get("heldout_pool")
+            anchor_prompt_set = cond.get("prompt_set_id")
+            pooled_names = cond.get("pooled") or []
+            if (anchor_heldout is not None or anchor_prompt_set is not None) and len(pool["values"]) >= 2:
+                same_prompt_set = all(
+                    _seed_read(run_dir.parent / name, "refusal", ref_key)[1].get("heldout_pool") == anchor_heldout
+                    and _seed_read(run_dir.parent / name, "refusal", ref_key)[1].get("prompt_set_id") == anchor_prompt_set
+                    for name in pooled_names
+                )
+                if same_prompt_set:
+                    out["search_noise_floor"] = search_noise_floor(pool["values"])
 
     cap_payload = evals.get("capability")
     if isinstance(cap_payload, dict) and isinstance(cap_payload.get("deltas"), dict):

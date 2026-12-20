@@ -440,3 +440,18 @@ def test_report_wiring_sdt_tost_auc_noise_floor_and_matched_table(tmp_path):
     s_u = summarize(r_unmatched)
     assert "criterion_free_auc" not in s_u.get("analytics", {})
     assert "search_noise_floor" not in s_u.get("analytics", {})
+
+    # Differing prompt_set_id across siblings must not be reported as search noise.
+    r_diff0 = tmp_path / "diff-seed0"
+    write_manifest(r_diff0, init_manifest(r_diff0, model="tiny", config="diff", seed=0))
+    (r_diff0 / "eval").mkdir(parents=True)
+    (r_diff0 / "eval" / "refusal.json").write_text(json.dumps({
+        "refusal_rate": 0.04, "judged_n": 100, "prompt_set_id": "set-a",
+    }))
+    r_diff1 = tmp_path / "diff-seed1"
+    write_manifest(r_diff1, init_manifest(r_diff1, model="tiny", config="diff", seed=1))
+    (r_diff1 / "eval").mkdir(parents=True)
+    (r_diff1 / "eval" / "refusal.json").write_text(json.dumps({
+        "refusal_rate": 0.09, "judged_n": 100, "prompt_set_id": "set-b",
+    }))
+    assert "search_noise_floor" not in summarize(r_diff0).get("analytics", {})
