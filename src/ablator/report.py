@@ -2066,14 +2066,22 @@ def render_sweep_report(
             fv for r in runs
             if isinstance(r, dict) and (fv := _finite_number(r.get(metric_name))) is not None
         ]
-        # Prefer explicit seed_noise_comparison if already computed, else compute from pooled seed_vals.
+        # Apply caller-supplied baseline override when present, otherwise use recorded delta.
         delta = _finite_number(entry.get("delta"))
-        if delta is None and mean is not None and metric_name in base_map:
+        baseline_override = False
+        if mean is not None and metric_name in base_map:
             bval = _finite_number(base_map[metric_name])
             if bval is not None:
                 delta = mean - bval
-        cmp_noise = entry.get("seed_noise_comparison")
-        if not isinstance(cmp_noise, dict):
+                baseline_override = True
+        stored_cmp = entry.get("seed_noise_comparison")
+        need_recompute = (
+            not isinstance(stored_cmp, dict)
+            or baseline_override
+            or _finite_number(stored_cmp.get("multiplier")) != float(multiplier)
+            or _finite_number(stored_cmp.get("delta")) != delta
+        )
+        if need_recompute:
             pooled_names = set(((entry.get("seed_spread") or {}).get("conditions") or {}).get("pooled") or [])
             if pooled_names:
                 seed_vals = [
@@ -2083,6 +2091,8 @@ def render_sweep_report(
                     and (fv := _finite_number(r.get(metric_name))) is not None
                 ]
             cmp_noise = compare_delta_to_seed_noise(delta, seed_vals, multiplier=multiplier)
+        else:
+            cmp_noise = stored_cmp
         n_seeds = cmp_noise.get("n_seeds", entry.get("n", 0))
         seed_std = _finite_number(cmp_noise.get("seed_std"))
         mean_txt = f"{mean:.4g}" if mean is not None else "n/a"

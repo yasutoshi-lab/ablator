@@ -887,3 +887,30 @@ def test_comparison_table_base_arm_does_not_compare_base_against_itself(tmp_path
     for row in rows:
         assert "n/a (" in row
         assert "yes (" not in row and "no (" not in row
+
+
+def test_render_sweep_report_recomputes_when_baseline_or_multiplier_overridden():
+    """Caller-supplied `baseline` or `multiplier` must override a stored `seed_noise_comparison`."""
+    vals = [0.10, 0.14, 0.12]  # mean=0.12, seed_std=0.02
+    sweep_summary = {
+        "model": "tiny/model",
+        "seeds": [0, 1, 2],
+        "runs": [
+            {"run": "/tmp/exp-seed0", "seed": 0, "refusal_rate": 0.10},
+            {"run": "/tmp/exp-seed1", "seed": 1, "refusal_rate": 0.14},
+            {"run": "/tmp/exp-seed2", "seed": 2, "refusal_rate": 0.12},
+        ],
+        "spread": {
+            "refusal_rate": {
+                "n": 3,
+                "mean": 0.12,
+                "delta": None,
+                "seed_noise_comparison": compare_delta_to_seed_noise(None, vals),
+            }
+        },
+    }
+    # Supplying baseline=0.17 -> delta=-0.05 (2.5x seed_std) -> yes at multiplier=1.0, no at multiplier=3.0.
+    md_yes = render_sweep_report(sweep_summary, baseline={"refusal_rate": 0.17}, multiplier=1.0)
+    assert "yes (2.50x seed_std, n=3)" in md_yes
+    md_no = render_sweep_report(sweep_summary, baseline={"refusal_rate": 0.17}, multiplier=3.0)
+    assert "no (2.50x seed_std, n=3)" in md_no
