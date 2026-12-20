@@ -20,6 +20,7 @@ import importlib.util
 import ipaddress
 import json
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -55,7 +56,9 @@ SECRET_EXTRA_FLAGS = frozenset({"--api-key"})
 UNSUPPORTED_TRANSPORT_FLAGS = frozenset({"--ssl-keyfile", "--ssl-certfile", "--uds"})
 QUANTIZATION_FLAGS = frozenset({"--quantization", "-q"})
 REVISION_EXTRA_FLAGS = frozenset({"--revision", "--tokenizer-revision"})
-UNPINNED_REVISIONS = frozenset({"", "unknown"})
+# Immutable git commit hash (matching vendor.py and llama_cpp/convert.py): mutable branches, tags, and short hashes
+# are refused so `--side base` cannot drift from the weights that produced the edited artifact.
+FULL_COMMIT = re.compile(r"[0-9a-f]{40}")
 
 # Direct HTTP opener bypassing proxy environment variables when probing a local vLLM server.
 _DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -258,7 +261,11 @@ def _resolve_base_side(run_dir: Path, manifest: dict[str, Any]) -> SideTarget:
         else:
             raw_model = manifest.get("model") or provenance.get("source")
             model = str(raw_model) if raw_model else ""
-            raw_rev = provenance.get("resolved_revision") or provenance.get("revision")
+            raw_rev = (
+                provenance.get("resolved_revision")
+                if "resolved_revision" in provenance
+                else provenance.get("revision")
+            )
             resolved_from = "manifest provenance"
 
     model = model.strip()
@@ -289,10 +296,17 @@ def _resolve_base_side(run_dir: Path, manifest: dict[str, Any]) -> SideTarget:
             resolved_from=resolved_from,
         )
 
-    if rev_str.lower() in UNPINNED_REVISIONS:
+    if not rev_str or rev_str.lower() == "unknown":
         raise ValueError(
             f"{run_dir / manifest_mod.MANIFEST_NAME} names no pinned base revision for {model!r}; run "
             f"`ablator provenance --model {model} --run-dir {run_dir}` so --side base pins the exact commit"
+        )
+
+    if not FULL_COMMIT.fullmatch(rev_str):
+        raise ValueError(
+            f"{run_dir / manifest_mod.MANIFEST_NAME} names base revision {rev_str!r} for {model!r}, which is not "
+            "an immutable 40-character commit SHA (branches, tags, and short hashes can drift); run "
+            f"`ablator provenance --model {model} --run-dir {run_dir}` to pin the resolved commit"
         )
 
     return SideTarget(
@@ -1175,6 +1189,11 @@ def verify_vllm_record_fields(data: dict[str, Any], recorded: list[str], *, path
         expected_git_rev = source_rev
     else:
         expected_git_rev = None
+
+    if expected_git_rev is not None and not FULL_COMMIT.fullmatch(expected_git_rev):
+        raise ValueError(
+            f"{path} names revision {expected_git_rev!r}, which is not an immutable 40-character commit SHA"
+        )
 
     if data.get("side") == "edited" or source_rev == "local" or (source_rev and source_rev.startswith("sha256:")):
         is_local: bool | None = True

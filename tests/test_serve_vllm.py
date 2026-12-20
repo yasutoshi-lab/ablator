@@ -176,6 +176,23 @@ def test_resolve_base_errors(tmp_path):
     with pytest.raises(ValueError, match="pinned base revision"):
         serve.resolve_side(run_unknown, "base")
 
+    # Mutable branch, tag, or short hash must be refused (only immutable 40-char commit SHAs allowed)
+    for mutable in ("main", "v1.0.0", "refs/pr/1", "abcdef1234", "A" * 40):
+        run_mut = tmp_path / f"mut-{mutable.replace('/', '_')}"
+        m = init_manifest(run_mut, model="org/base-model", config="edit")
+        update(m, provenance={"source": "org/base-model", "revision": mutable})
+        manifest_mod.write(run_mut, m)
+        with pytest.raises(ValueError, match="40-character commit SHA"):
+            serve.resolve_side(run_mut, "base")
+
+    # Explicit resolved_revision=None must not fall back to a requested revision field
+    run_unres = tmp_path / "unresolved-explicit"
+    m = init_manifest(run_unres, model="org/base-model", config="edit")
+    update(m, provenance={"source": "org/base-model", "resolved_revision": None, "revision": REV_A})
+    manifest_mod.write(run_unres, m)
+    with pytest.raises(ValueError, match="pinned base revision"):
+        serve.resolve_side(run_unres, "base")
+
     # Missing local base dir
     run_missing_local = tmp_path / "missing-local"
     m = init_manifest(run_missing_local, model=str(tmp_path / "nonexistent"), config="edit")
@@ -757,6 +774,11 @@ def test_agentic_reads_vllm_server_record_and_verifies_live_models_and_process(m
         {**rec_data, "server_args": rec_data["server_args"] + " --port 9999"},
         {**rec_data, "server_args": rec_data["server_args"] + " --api-key leaked-token"},
         {**rec_data, "server_args": rec_data["server_args"] + " --api-key=leaked-token"},
+        {
+            **rec_data,
+            "source": {"repo": "org/base-model", "revision": "main"},
+            "server_args": rec_data["server_args"].replace(REV_A, "main"),
+        },
     ):
         rec.write_text(json.dumps(bad_record), encoding="utf-8")
         assert cli.main([*base_cmd, "--server-record", str(rec)]) == 1
