@@ -3246,6 +3246,10 @@ def _cmd_edit(args: argparse.Namespace) -> int:
 
     # The binary search has no sample, so it has no place to draw a point from an earlier study around. A run that
     # named such points would report points it never used (issue #142, review rounds 3 and 5).
+    if getattr(args, "kl_first_search", False) and getattr(args, "search_sampler", "binary") != "binary":
+        print(f"REFUSED: --kl-first-search only applies to --search-sampler binary, got {args.search_sampler!r} "
+              "(issue #1192)", file=sys.stderr)
+        return 2
     if getattr(args, "seed_from_study", None) and getattr(args, "search_sampler", "binary") != "tpe":
         print(f"REFUSED: --seed-from-study names initial points for the sampler, but this run reads the "
               f"{getattr(args, 'search_sampler', 'binary')} search, which puts no density on a sample and draws "
@@ -3801,6 +3805,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             prune_kl_factor=args.prune_kl_factor, rescore_top_k=args.rescore_top_k,
             explore_budget=args.explore_budget, anchor_measure=args.anchor_measure, seed_from=seeded,
             gate_cascade=(False if getattr(args, "no_gate_cascade", False) else None),
+            kl_first_search=bool(getattr(args, "kl_first_search", False)),
             # The pattern set the trials are judged on, as the call named it (issue #145, review round 2).
             judge_language=getattr(args, "judge_language", None) or "en",
         )
@@ -4550,6 +4555,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         # Which sampler picked the alphas. A trace is only readable as "the maximum subject to the
         # gates" under binary search, so the sampler is part of the record (issue #5).
         "search_sampler": args.search_sampler, "tpe_trials": args.tpe_trials,
+        "two_phase_kl_search": result.get("two_phase_kl_search"),
         # The per-row measurement is normalized into shares before it is reported, so it is kept unrounded
         # in `apply_edit`; this is the point where the reported number is rounded (issue #44).
         "module_stats": (_reported_stats(edit_stats) if "stages" not in edit_stats else
@@ -12940,6 +12946,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-gate-cascade", action="store_true",
                    help="disable cost-ascending gate short-circuiting during binary search so every infeasible trial "
                         "still runs full benign and harmful generations (issue #1191)")
+    p.add_argument("--kl-first-search", action="store_true",
+                   help="two-phase search: bisect on fast gates (energy/KL/capability) without generation first, "
+                        "then verify the boundary point once with generation and fall back only if over_ok fails "
+                        "(issue #1192)")
     p.add_argument("--prune-kl-factor", type=float, default=None,
                    help="a trial whose KL is past this multiple of the budget skips the refusal generation. The "
                         "skip is recorded with the KL, and a pruned trial is not read as a trial that refused "
