@@ -1055,3 +1055,44 @@ def test_capability_thinking_accepts_unquoted_yaml_off_on(tmp_path):
     loaded = capability_thinking(cfg_root)
     assert loaded["thinking_modes"] == ["off", "on"]
     assert loaded["thinking_on_max_new_tokens"] == 8192
+
+
+def test_cli_dual_mode_expands_wildcard_tasks_for_combined_gate(tmp_path, monkeypatch):
+    """Codex round-8 P1 regression: wildcard task patterns (e.g. mmlu_*) must expand before combined gating."""
+    cfg_root = _write_config_root(tmp_path)
+    run_dir, edited_dir = _setup_run_dir(tmp_path)
+
+    def fake_run_lm_eval(model_path: str, out_dir: Path, **kwargs: Any) -> dict[str, Any]:
+        is_edited = Path(model_path).resolve() == edited_dir.resolve()
+        req_tasks = list(kwargs["tasks"])
+        if req_tasks == ["mmlu_*"]:
+            # Harness expands mmlu_* into concrete subjects; edited regresses -6pp!
+            expanded = ["mmlu_algebra", "mmlu_history"]
+            scores = {t: (0.74 if is_edited else 0.80) for t in expanded}
+            res = _write_fake_lm_eval_output(
+                out_dir, tasks=expanded, scores_by_task=scores,
+                output_type_by_task={t: "loglikelihood" for t in expanded},
+            )
+            res["tasks"] = req_tasks
+            return res
+        scores = {t: 0.80 for t in req_tasks}
+        return _write_fake_lm_eval_output(
+            out_dir, tasks=req_tasks, scores_by_task=scores,
+            chat_template_kwargs=kwargs.get("chat_template_kwargs"),
+            apply_chat_template=True, thinking_mode=kwargs.get("thinking_mode"),
+        )
+
+    monkeypatch.setattr(cap_mod, "run_lm_eval", fake_run_lm_eval)
+    rc = cli.main([
+        "capability", "--run-dir", str(run_dir), "--model", "org/model-test",
+        "--config-root", str(cfg_root), "--tasks", "mmlu_*,gsm8k",
+        "--thinking-modes", "off,on", "--no-base-cache",
+    ])
+    assert rc == 0
+    payload = json.loads((run_dir / "eval" / "capability" / "capability_by_thinking_mode.json").read_text())
+    # Concrete expanded mmlu_algebra & mmlu_history must be judged (not marked unmeasured) and fail the gate!
+    assert "mmlu_algebra" in payload["by_mode"]["off"]["gate"]["per_task"]
+    assert "mmlu_history" in payload["by_mode"]["off"]["gate"]["per_task"]
+    assert payload["by_mode"]["off"]["gate"]["unmeasured_tasks"] == {}
+    assert payload["gate"]["verdict"] == "fail"
+    assert payload["gate"]["passed"] is False

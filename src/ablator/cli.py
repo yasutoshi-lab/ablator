@@ -12775,10 +12775,23 @@ def cmd_capability(args: argparse.Namespace) -> int:
             mode_dir.mkdir(parents=True, exist_ok=True)
 
             if not gen_tasks:
+                import fnmatch as _fnmatch
+
+                ll_deltas = ll_record["deltas"] if ll_record is not None else {}
+                expanded_ll_cands: list[str] = []
+                ll_keys = sorted(str(k) for k in ll_deltas)
+                for req_name in tasks:
+                    if any(ch in req_name for ch in "*?["):
+                        matched = [k for k in ll_keys if _fnmatch.fnmatchcase(k, req_name)]
+                        for m_name in (matched or [req_name]):
+                            if m_name not in expanded_ll_cands:
+                                expanded_ll_cands.append(m_name)
+                    elif req_name not in expanded_ll_cands:
+                        expanded_ll_cands.append(req_name)
                 no_gen_gate = (
                     evaluate_capability_gate(
-                        ll_record["deltas"],
-                        judged_tasks=tasks,
+                        ll_deltas,
+                        judged_tasks=expanded_ll_cands,
                         measurability=ll_record.get("measurability"),
                         gate_thresholds=gate_cfg,
                         task_categories=task_categories_cfg,
@@ -13012,10 +13025,22 @@ def cmd_capability(args: argparse.Namespace) -> int:
                 thinking_mode=mode,
             )
             if ll_record is not None:
+                import fnmatch as _fnmatch
+
                 combined_deltas = {**ll_record["deltas"], **comp["deltas"]}
+                expanded_cands: list[str] = []
+                all_delta_keys = sorted(str(k) for k in combined_deltas)
+                for req_name in tasks:
+                    if any(ch in req_name for ch in "*?["):
+                        matched = [k for k in all_delta_keys if _fnmatch.fnmatchcase(k, req_name)]
+                        for m_name in (matched or [req_name]):
+                            if m_name not in expanded_cands:
+                                expanded_cands.append(m_name)
+                    elif req_name not in expanded_cands:
+                        expanded_cands.append(req_name)
                 mode_gate = evaluate_capability_gate(
                     combined_deltas,
-                    judged_tasks=tasks,
+                    judged_tasks=expanded_cands,
                     measurability=mode_meas_for_gate,
                     gate_thresholds=gate_cfg,
                     task_categories=task_categories_cfg,
