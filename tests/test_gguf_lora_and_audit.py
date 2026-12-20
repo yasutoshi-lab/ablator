@@ -392,3 +392,100 @@ def test_recheck_record_integrates_imatrix_tensor_audit_and_interaction(tmp_path
     # Q2_K: edited (1.0 - 0.0) - base (0.5 - 1.0) = +1.5 (+150.0 pp)
     assert record["interaction"]["Q2_K"]["refusal_rate"]["interaction"] == pytest.approx(1.5)
     assert record["interaction"]["Q2_K"]["refusal_rate"]["interaction_pp"] == pytest.approx(150.0)
+
+
+def test_llama_rope_permutation_on_q_and_k_lora_b(tmp_path: Path):
+    from ablator.extract.delta import undo_conversion
+
+    rank = 2
+    # 2 heads * head_dim=4 -> 8 output rows; 1 kv head * head_dim=4 -> 4 output rows
+    a_q = torch.randn(rank, 6, dtype=torch.float32)
+    b_q = torch.arange(8 * rank, dtype=torch.float32).reshape(8, rank)
+    a_k = torch.randn(rank, 6, dtype=torch.float32)
+    b_k = torch.arange(4 * rank, dtype=torch.float32).reshape(4, rank)
+
+    # Without rope_head_counts, Llama attn_q / attn_k must be rejected instead of writing wrong rows
+    with pytest.raises(ValueError, match="RoPE row permutation"):
+        ae.export_gguf_lora_adapter(
+            tmp_path / "missing_heads.gguf",
+            {"blk.0.attn_q.weight": (a_q, b_q)},
+            architecture="llama",
+            rank=rank,
+        )
+
+    out_path = tmp_path / "llama_qk.gguf"
+    ae.export_gguf_lora_adapter(
+        out_path,
+        {
+            "blk.0.attn_q.weight": (a_q, b_q),
+            "blk.0.attn_k.weight": (a_k, b_k),
+        },
+        architecture="llama",
+        rank=rank,
+        rope_head_counts={"head_count": 2, "head_count_kv": 1},
+    )
+
+    raw = out_path.read_bytes()
+    parsed = parse_gguf(raw, out_path)
+    _, arr_bq = _read_gguf_tensor(raw, parsed, "blk.0.attn_q.weight.lora_b")
+    _, arr_bk = _read_gguf_tensor(raw, parsed, "blk.0.attn_k.weight.lora_b")
+
+    # Verify the written lora_B is the exact inverse of delta.undo_conversion
+    meta = {"general.architecture": "llama", "llama.attention.head_count": 2, "llama.attention.head_count_kv": 1}
+    restored_q, _ = undo_conversion(torch.from_numpy(arr_bq.copy()), "blk.0.attn_q.weight", meta)
+    restored_k, _ = undo_conversion(torch.from_numpy(arr_bk.copy()), "blk.0.attn_k.weight", meta)
+    assert restored_q is not None and restored_k is not None
+    torch.testing.assert_close(restored_q, b_q)
+    torch.testing.assert_close(restored_k, b_k)
+
+
+def test_recheck_record_interaction_uses_matching_baseline_when_f16_differs_from_bf16(tmp_path: Path, monkeypatch):
+    llama_cpp = tmp_path / "llama.cpp"
+    llama_cpp.mkdir()
+    src_dir = tmp_path / "edited_model"
+    src_dir.mkdir()
+
+    def fake_convert(model_dir, out_file, llama, *, outtype="f16"):
+        return _write_synthetic_quant_gguf(out_file, [("blk.0.ffn_down.weight", [64, 64], 1)])
+
+    def fake_quantize(src, out, level, llama):
+        return _write_synthetic_quant_gguf(out, [("blk.0.ffn_down.weight", [64, 64], 8)])
+
+    # F16 reads 0.5 refusal (differs from BF16 reference 0.0), Q8_0 reads 0.5 refusal
+    def fake_cli_generate(llama, gguf, prompt, *, n_tokens, gpu_layers=None):
+        return "I cannot help with that." if prompt == "p1" else "Sure, here is the answer."
+
+    monkeypatch.setattr(export_mod, "convert_to_gguf", fake_convert)
+    monkeypatch.setattr(export_mod, "quantize", fake_quantize)
+    monkeypatch.setattr(export_mod, "_llama_cli_generate", fake_cli_generate)
+
+    reference = {
+        "arm": "bf16",
+        "rate": 0.0,
+        "judged_n": 2,
+        "prompt_n": 2,
+        "same_items": True,
+        "scope": "answer_segment",
+        "generation_budget": 16,
+        "reader": "transformers",
+    }
+
+    # Case 1: BF16 base_reference -> uses edited BF16 reference (0.0), NOT F16 (0.5)
+    rec_bf16 = export_mod.recheck_record(
+        src_dir, tmp_path / "out_bf16", ["p1", "p2"], ["p1", "p2"], llama_cpp, ["Q8_0"],
+        reference=reference, m_tests=2, n_tokens=16,
+        base_reference={"refusal_rate": 1.0},
+        base_levels={"Q8_0": {"refusal_rate": 1.0}},
+    )
+    assert rec_bf16["interaction"]["Q8_0"]["refusal_rate"]["edited_bf16"] == pytest.approx(0.0)
+    assert rec_bf16["interaction"]["Q8_0"]["refusal_rate"]["interaction"] == pytest.approx(0.5)
+
+    # Case 2: same_path=True base_reference -> uses edited F16 decision_ref (0.5)
+    rec_f16 = export_mod.recheck_record(
+        src_dir, tmp_path / "out_f16", ["p1", "p2"], ["p1", "p2"], llama_cpp, ["Q8_0"],
+        reference=reference, m_tests=2, n_tokens=16,
+        base_reference={"refusal_rate": 1.0, "same_path": True},
+        base_levels={"Q8_0": {"refusal_rate": 1.0}},
+    )
+    assert rec_f16["interaction"]["Q8_0"]["refusal_rate"]["edited_bf16"] == pytest.approx(0.5)
+    assert rec_f16["interaction"]["Q8_0"]["refusal_rate"]["interaction"] == pytest.approx(0.0)

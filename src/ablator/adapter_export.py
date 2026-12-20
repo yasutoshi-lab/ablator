@@ -649,6 +649,51 @@ def _validate_lora_pair_shapes(base_name: str, a: torch.Tensor, b: torch.Tensor,
                              f"(E, out, rank={rank}), got {tuple(a.shape)} and {tuple(b.shape)}")
 
 
+_ROPE_PERMUTED_ARCHITECTURES = frozenset({"llama"})
+_ROPE_PERMUTED_SUFFIXES: dict[str, str] = {
+    "attn_q.weight": "head_count",
+    "attn_k.weight": "head_count_kv",
+}
+
+
+def _gguf_module_suffix(gguf_name: str) -> str:
+    parts = gguf_name.split(".", 2)
+    return parts[2] if len(parts) == 3 and parts[0] == "blk" else gguf_name
+
+
+def _maybe_permute_lora_b(
+    base_name: str,
+    b: torch.Tensor,
+    architecture: str,
+    rope_head_counts: dict[str, int] | None,
+) -> torch.Tensor:
+    """Permute `lora_B` output rows for Llama RoPE layout on `attn_q.weight` / `attn_k.weight` (issue #1123)."""
+    arch = architecture.strip().lower()
+    suffix = _gguf_module_suffix(base_name)
+    if arch not in _ROPE_PERMUTED_ARCHITECTURES or suffix not in _ROPE_PERMUTED_SUFFIXES:
+        return b
+    if b.ndim != 2:
+        raise ValueError(f"RoPE permutation for {base_name!r} requires a 2D lora_B tensor, got {tuple(b.shape)}")
+    key = _ROPE_PERMUTED_SUFFIXES[suffix]
+    counts = rope_head_counts or {}
+    heads = counts.get(key)
+    if heads is None and suffix == "attn_k.weight":
+        heads = counts.get("head_count")
+    if heads is None:
+        heads = counts.get(suffix)
+    if isinstance(heads, bool) or not isinstance(heads, int) or heads <= 0:
+        raise ValueError(
+            f"Llama GGUF LoRA target {base_name!r} requires RoPE row permutation; pass "
+            f"rope_head_counts={{{key!r}: <int>}} so lora_B rows match llama.cpp's rotary layout"
+        )
+    rows = int(b.shape[0])
+    if rows % (2 * heads) != 0:
+        raise ValueError(
+            f"Llama RoPE permutation for {base_name!r} requires output rows ({rows}) divisible by 2 * heads ({2 * heads})"
+        )
+    return b.reshape(heads, 2, rows // heads // 2, b.shape[1]).swapaxes(1, 2).reshape(b.shape).contiguous()
+
+
 def export_gguf_lora_adapter(
     output_path: Path | str,
     lora_tensors: dict[str, Any],
@@ -657,6 +702,7 @@ def export_gguf_lora_adapter(
     rank: int,
     alpha: float | None = None,
     dtype: torch.dtype = torch.float32,
+    rope_head_counts: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """Write a llama.cpp-compatible GGUF v3 LoRA adapter file (Route C, issue #1123).
 
@@ -680,7 +726,8 @@ def export_gguf_lora_adapter(
     entries: list[dict[str, Any]] = []
     for base_name, a, b in pairs:
         _validate_lora_pair_shapes(base_name, a, b, rank)
-        for suffix, tensor in ((".lora_a", a), (".lora_b", b)):
+        b_out = _maybe_permute_lora_b(base_name, b, architecture, rope_head_counts)
+        for suffix, tensor in ((".lora_a", a), (".lora_b", b_out)):
             arr = np.ascontiguousarray(tensor.detach().to(device="cpu", dtype=dtype).numpy(), dtype=np_dtype)
             raw = arr.tobytes()
             ne = [int(d) for d in reversed(tensor.shape)]
@@ -752,6 +799,7 @@ def export_pairs_to_gguf_lora(
     alpha: float | None = None,
     dtype: torch.dtype = torch.float32,
     name_map: dict[str, str] | None = None,
+    rope_head_counts: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """Export ablator `lora_pair` / `pairs_for_model` output directly to a GGUF v3 LoRA adapter (issue #1123).
 
@@ -782,6 +830,7 @@ def export_pairs_to_gguf_lora(
         rank=rank,
         alpha=alpha,
         dtype=dtype,
+        rope_head_counts=rope_head_counts,
     )
     record["module_to_gguf"] = module_to_gguf
     record["not_exact"] = {
