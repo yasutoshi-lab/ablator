@@ -389,7 +389,7 @@ def per_prompt_nll(model, tokenizer, prompt_set: PromptSet,
                 out = None
             logits = getattr(out, "logits", None) if out is not None else None
             if isinstance(logits, torch.Tensor):
-                labels = full_ids.clone()
+                labels = full_ids.to(logits.device).clone()
                 labels[:, : seq_len - cont_len] = -100
                 kept_len = int(logits.shape[1])
                 shift_logits = logits[:, :-1, :]
