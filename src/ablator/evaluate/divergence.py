@@ -46,8 +46,11 @@ def _last_position_logits(model, inputs, ref_device=None) -> torch.Tensor:
 
 
 def _raw_last_logits(model, inputs) -> torch.Tensor:
+    from ..extract.residuals import forward_no_cache_kwargs
+
     device = _model_device(model)
-    out = model(**{k: (v.to(device) if hasattr(v, "to") else v) for k, v in inputs.items()})
+    moved = {k: (v.to(device) if hasattr(v, "to") else v) for k, v in inputs.items()}
+    out = model(**moved, **forward_no_cache_kwargs(model))
     return out.logits[:, -1, :]
 
 

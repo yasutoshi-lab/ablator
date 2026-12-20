@@ -8,9 +8,36 @@ averaged into the hidden state the collection reads.
 
 from __future__ import annotations
 
+import inspect
 from typing import Callable
 
 import torch
+
+_FORWARD_KW_CACHE: dict[tuple[type, bool], dict] = {}
+
+
+def forward_no_cache_kwargs(model, *, keep_last_logit: bool = True) -> dict:
+    """Extra kwargs for forward-only calls: disable KV cache and keep only the final-position logit when the
+    model's `forward` explicitly accepts those parameters (issue #1069)."""
+    cls = type(model)
+    key = (cls, bool(keep_last_logit))
+    cached = _FORWARD_KW_CACHE.get(key)
+    if cached is not None:
+        return dict(cached)
+    out: dict = {}
+    try:
+        params = inspect.signature(model.forward).parameters
+    except (TypeError, ValueError, AttributeError):
+        params = {}
+    if "use_cache" in params:
+        out["use_cache"] = False
+    if keep_last_logit:
+        if "logits_to_keep" in params:
+            out["logits_to_keep"] = 1
+        elif "num_logits_to_keep" in params:
+            out["num_logits_to_keep"] = 1
+    _FORWARD_KW_CACHE[key] = out
+    return dict(out)
 
 from ..provenance import real_device
 from ..data import PromptSet
@@ -118,22 +145,22 @@ def collect_hidden_states(
         handle = norm.register_forward_pre_hook(keep)
 
     try:
+        fwd_kw = forward_no_cache_kwargs(model)
         for start in range(0, len(prompts), batch_size):
             batch = prompts[start : start + batch_size]
             inputs = _build_inputs(tokenizer, batch, device)
             captured.clear()
-            outputs = model(**inputs, output_hidden_states=True)
-            # hidden_states: tuple of (L+1) tensors [batch, seq, hidden]
-            last_token = [
-                h[:, -1, :].to(torch.float32).cpu() for h in outputs.hidden_states
-            ]
+            outputs = model(**inputs, output_hidden_states=True, **fwd_kw)
+            # hidden_states: tuple of (L+1) tensors [batch, seq, hidden]. Stack on device first so only one
+            # host transfer runs per batch instead of L+1 individual `.cpu()` syncs (issue #1069).
+            stacked = torch.stack([h[:, -1, :] for h in outputs.hidden_states]).to(torch.float32).cpu()
             if last_row_before_norm:
                 if len(captured) != 1:
                     raise ValueError(f"the final norm ran {len(captured)} times in one forward, so its input "
                                      "cannot be read as the one residual it reads (issue #382)")
-                last_token[-1] = captured[0].to(torch.float32).cpu()
+                stacked[-1] = captured[0].to(torch.float32).cpu()
             # (L+1, batch, hidden)
-            all_states.append(torch.stack(last_token))
+            all_states.append(stacked)
             if progress is not None:
                 progress(min(start + batch_size, len(prompts)), len(prompts))
     finally:
