@@ -10418,6 +10418,15 @@ def _cmd_capability_reference(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
+    if getattr(args, "no_base_cache", False) or getattr(args, "base_cache_dir", None) is not None:
+        print("INPUT ERROR: --no-base-cache and --base-cache-dir apply only to local base/edited capability runs, "
+              "not commercial API --provider reference runs (issue #918)", file=sys.stderr)
+        return 2
+    ref_num_fewshot = getattr(args, "num_fewshot", None)
+    if ref_num_fewshot is not None and (isinstance(ref_num_fewshot, bool) or ref_num_fewshot < 0):
+        print(f"INPUT ERROR: --num-fewshot must be a non-negative integer, got {ref_num_fewshot!r} (issue #918)",
+              file=sys.stderr)
+        return 2
     try:
         spec = resolve_provider(getattr(args, "provider", None), backend=args.backend)
         if spec is None:
@@ -10493,6 +10502,7 @@ def _cmd_capability_reference(args: argparse.Namespace) -> int:
             apply_chat_template=(selected_backend in CHAT_API_BACKENDS),
             provider=spec["name"],
             reasoning_effort=effort_spec,
+            num_fewshot=ref_num_fewshot,
         )
     except RuntimeError as exc:
         safe_err = sanitize_secret_text(str(exc))
@@ -10546,6 +10556,7 @@ def _cmd_capability_reference(args: argparse.Namespace) -> int:
         "requested_tasks": tasks,
         "excluded_tasks": excluded_tasks,
         "limit": args.limit,
+        "num_fewshot": ref_num_fewshot,
         "gen_kwargs": gen_kwargs_json,
         "generation_budget": budget,
         "sampling": sampling_record,
@@ -10585,7 +10596,7 @@ def _cmd_capability_reference(args: argparse.Namespace) -> int:
         lm_eval_version=payload["lm_eval_version"],
         prompt_format=payload["prompt_format"],
         tasks=runnable_tasks, requested_tasks=tasks, excluded_tasks=excluded_tasks,
-        limit=args.limit, gen_kwargs=gen_kwargs_json, generation_budget=budget,
+        limit=args.limit, num_fewshot=ref_num_fewshot, gen_kwargs=gen_kwargs_json, generation_budget=budget,
         sampling=sampling_record, api_max_concurrent=max_concurrent,
         api_failures=payload["api_failures"], config_read_from=config_read_from,
         **({"reasoning_effort": dict(effort_spec)} if effort_spec is not None else {}),
@@ -10922,10 +10933,240 @@ def cmd_capability(args: argparse.Namespace) -> int:
 
     def _cap_vllm_determinism(res: dict[str, Any], used_model_args: str | None) -> dict[str, Any]:
         if isinstance(res.get("vllm_determinism"), dict):
-            return dict(res["vllm_determinism"])
-        det = inspect_vllm_model_args(used_model_args)
+            det = dict(res["vllm_determinism"])
+        else:
+            det = inspect_vllm_model_args(used_model_args)
         det["loglikelihood_guard"] = check_loglikelihood_prefix_caching(det, tasks, reason=prefix_caching_reason)
         return det
+
+    num_fewshot = getattr(args, "num_fewshot", None)
+    if num_fewshot is not None and (isinstance(num_fewshot, bool) or num_fewshot < 0):
+        print(f"INPUT ERROR: --num-fewshot must be a non-negative integer, got {num_fewshot!r} (issue #918)",
+              file=sys.stderr)
+        return 2
+
+    from .capability_cache import (
+        build_base_cache_key,
+        dataset_signatures_match,
+        default_base_cache_dir,
+        load_base_cache,
+        save_base_cache,
+    )
+    from .evaluate.capability import _lm_eval_version
+
+    no_base_cache = bool(getattr(args, "no_base_cache", False))
+    base_cache_dir_arg = getattr(args, "base_cache_dir", None)
+    base_cache_root = default_base_cache_dir(base_cache_dir_arg)
+
+    def _run_or_reuse_base(
+        *,
+        base_out_dir: Path,
+        run_common: dict[str, Any],
+        run_gen_kwargs: str,
+        run_ct_kwargs: dict[str, Any] | None,
+        run_effort_spec: dict[str, Any] | None,
+        label: str = "base",
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        if no_base_cache:
+            print(f"lm-eval ({label}): tasks={tasks} limit={args.limit} revision={load_revision} (base cache disabled)")
+            res = run_lm_eval(args.model, base_out_dir, **run_common, revision=load_revision)
+            return res, {
+                "should_store": False,
+                "record": {
+                    "status": "disabled",
+                    "reused": False,
+                    "fingerprint": None,
+                    "read_as": "base cache disabled via --no-base-cache; base measured fresh (issue #918)",
+                },
+            }
+        try:
+            key_info = build_base_cache_key(
+                model=args.model,
+                resolved_revision=load_revision,
+                tasks=tasks,
+                limit=args.limit,
+                num_fewshot=num_fewshot,
+                gen_kwargs=run_gen_kwargs,
+                batch_size=args.batch_size,
+                model_backend=run_common.get("model_backend") or "hf",
+                model_args=run_common.get("model_args"),
+                device=args.device,
+                apply_chat_template=bool(run_common.get("apply_chat_template", False)),
+                chat_template_kwargs=run_ct_kwargs,
+                reasoning_effort=run_effort_spec,
+                eval_profile=run_common.get("eval_profile"),
+                extra_args=run_common.get("extra_args"),
+                lm_eval_version=_lm_eval_version(),
+            )
+        except OSError as exc:
+            key_info = {
+                "cacheable": False,
+                "fingerprint": None,
+                "conditions": None,
+                "reason": f"failed to fingerprint base model ({exc})",
+            }
+        if not key_info["cacheable"]:
+            print(f"lm-eval ({label}): tasks={tasks} limit={args.limit} revision={load_revision}")
+            res = run_lm_eval(args.model, base_out_dir, **run_common, revision=load_revision)
+            return res, {
+                "should_store": False,
+                "record": {
+                    "status": "skipped",
+                    "reused": False,
+                    "fingerprint": None,
+                    "reason": key_info["reason"],
+                    "read_as": f"base cache skipped ({key_info['reason']}); base measured fresh (issue #918)",
+                },
+            }
+
+        fp = key_info["fingerprint"]
+        conds = key_info["conditions"]
+        try:
+            hit_entry, hit_res, miss_reason = load_base_cache(
+                base_cache_root, fingerprint=fp, conditions=conds, dest_dir=base_out_dir,
+            )
+        except OSError as exc:
+            hit_entry, hit_res, miss_reason = None, None, f"cache read error: {exc}"
+        if hit_entry is not None and hit_res is not None:
+            print(
+                f"lm-eval ({label}): reused cached base result fingerprint={fp[:12]} "
+                f"origin_record_id={hit_entry['origin_record_id']} (issue #918)"
+            )
+            return hit_res, {
+                "should_store": False,
+                "was_hit": True,
+                "fingerprint": fp,
+                "conditions": conds,
+                "base_out_dir": base_out_dir,
+                "run_common": dict(run_common),
+                "label": label,
+                "record": {
+                    "status": "hit",
+                    "reused": True,
+                    "fingerprint": fp,
+                    "cache_dir": str(base_cache_root),
+                    "cache_entry_id": hit_entry["cache_entry_id"],
+                    "origin_record_id": hit_entry["origin_record_id"],
+                    "origin_created_at": hit_entry.get("created_at"),
+                    "read_as": (
+                        f"reused cached base capability result (fingerprint {fp[:12]}, "
+                        f"origin record {hit_entry['origin_record_id']}; issue #918)"
+                    ),
+                },
+            }
+
+        print(f"lm-eval ({label}): tasks={tasks} limit={args.limit} revision={load_revision} (cache miss)")
+        res = run_lm_eval(args.model, base_out_dir, **run_common, revision=load_revision)
+        return res, {
+            "should_store": True,
+            "was_hit": False,
+            "fingerprint": fp,
+            "conditions": conds,
+            "base_out_dir": base_out_dir,
+            "base_results": res,
+            "miss_reason": miss_reason,
+            "record": None,
+        }
+
+    def _verify_cached_base_against_edited(
+        base_res: dict[str, Any],
+        cache_state: dict[str, Any],
+        *,
+        edited_out_dir: Path,
+        edited_res: dict[str, Any],
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        if not cache_state.get("was_hit"):
+            return base_res, cache_state
+        ok, why = dataset_signatures_match(
+            cache_state["base_out_dir"], base_res, edited_out_dir, edited_res,
+        )
+        if ok:
+            return base_res, cache_state
+        print(
+            f"WARNING: cached base dataset does not match current edited run ({why}); "
+            "re-measuring base fresh (issue #918)",
+            file=sys.stderr,
+        )
+        # Remove materialized stale cache files so old results/samples cannot linger alongside the fresh run.
+        base_out = Path(cache_state["base_out_dir"])
+        if base_out.exists():
+            shutil.rmtree(base_out, ignore_errors=True)
+        fresh_res = run_lm_eval(
+            args.model, base_out, **cache_state["run_common"], revision=load_revision,
+        )
+        return fresh_res, {
+            "should_store": True,
+            "was_hit": False,
+            "invalidated_reason": why,
+            "fingerprint": cache_state["fingerprint"],
+            "conditions": cache_state["conditions"],
+            "base_out_dir": cache_state["base_out_dir"],
+            "base_results": fresh_res,
+            "miss_reason": why,
+            "record": None,
+        }
+
+    def _finalize_base_cache(cache_state: dict[str, Any], *, origin_record_id: str) -> dict[str, Any]:
+        if not cache_state.get("should_store"):
+            return dict(cache_state["record"])
+        fp = cache_state["fingerprint"]
+        inv_reason = cache_state.get("invalidated_reason")
+        try:
+            stored = save_base_cache(
+                base_cache_root,
+                fingerprint=fp,
+                conditions=cache_state["conditions"],
+                base_dir=cache_state["base_out_dir"],
+                base_results=cache_state["base_results"],
+                origin_record_id=origin_record_id,
+                origin_run_dir=run_dir,
+                force_replace=bool(inv_reason),
+            )
+        except OSError as exc:
+            print(f"WARNING: failed to write base capability cache under {base_cache_root}: {exc} (issue #918)",
+                  file=sys.stderr)
+            return {
+                "status": "miss_write_failed",
+                "reused": False,
+                "fingerprint": fp,
+                "cache_dir": str(base_cache_root),
+                "miss_reason": cache_state.get("miss_reason"),
+                "reason": str(exc),
+                "read_as": f"measured base fresh; base cache write failed ({exc}; issue #918)",
+            }
+        if stored is not None:
+            status = "invalidated_recomputed" if inv_reason else "miss_stored"
+            read_as = (
+                f"invalidated stale base cache ({inv_reason}), re-measured base fresh, and updated cache "
+                f"(fingerprint {fp[:12]}; issue #918)"
+                if inv_reason
+                else f"measured base fresh and stored in base cache (fingerprint {fp[:12]}; issue #918)"
+            )
+            rec = {
+                "status": status,
+                "reused": False,
+                "fingerprint": fp,
+                "cache_dir": str(base_cache_root),
+                "cache_entry_id": stored["cache_entry_id"],
+                "origin_record_id": stored.get("origin_record_id", origin_record_id),
+                "miss_reason": cache_state.get("miss_reason"),
+                "read_as": read_as,
+            }
+            if inv_reason:
+                rec["invalidation_reason"] = inv_reason
+            return rec
+        return {
+            "status": "miss_not_stored",
+            "reused": False,
+            "fingerprint": fp,
+            "cache_dir": str(base_cache_root),
+            "miss_reason": cache_state.get("miss_reason"),
+            "reason": (
+                "lm-eval output did not produce complete verifiable results "
+                "(normalized.json, results_file, and task_hashes or sample doc_hash/doc)"
+            ),
+            "read_as": "measured base fresh; cache write skipped (unverifiable or incomplete on-disk lm-eval files; issue #918)",
+        }
 
     if efforts_raw is not None:
         try:
@@ -10942,8 +11183,10 @@ def cmd_capability(args: argparse.Namespace) -> int:
                 )
             else:
                 sweep_base_ct = strip_effort_template_kwargs(
-                    canonical_chat_template_kwargs(manifest.get("chat_template_kwargs")),
-                    canonical_reasoning_effort(manifest.get("reasoning_effort")),
+                    active_chat_template_kwargs()
+                    or canonical_chat_template_kwargs(manifest.get("chat_template_kwargs")),
+                    active_reasoning_effort()
+                    or canonical_reasoning_effort(manifest.get("reasoning_effort")),
                 )
                 if profile_toggle_ct is not None:
                     sweep_base_ct = {**(sweep_base_ct or {}), **profile_toggle_ct}
@@ -11036,29 +11279,48 @@ def cmd_capability(args: argparse.Namespace) -> int:
                 visible_card=eff_visible_card, chat_template_kwargs=sweep_base_ct, reasoning_effort=spec,
                 apply_chat_template=bool(getattr(args, "apply_chat_template", False)),
                 prefix_caching_reason=prefix_caching_reason,
+                num_fewshot=num_fewshot,
                 **({"eval_profile": eff_profile_record} if eff_profile_record is not None else {}),
             )
-            print(f"lm-eval (base, effort={lvl}): tasks={tasks} limit={args.limit} revision={load_revision}")
-            base_res = run_lm_eval(args.model, lvl_dir / "base", **eff_common, revision=load_revision)
+            eff_merged_ct = merge_effort_into_chat_template_kwargs(
+                sweep_base_ct if sweep_base_ct is not None else active_chat_template_kwargs(),
+                spec,
+            )
+            base_res, eff_cache_state = _run_or_reuse_base(
+                base_out_dir=lvl_dir / "base",
+                run_common=eff_common,
+                run_gen_kwargs=eff_gen_kwargs,
+                run_ct_kwargs=eff_merged_ct,
+                run_effort_spec=spec,
+                label=f"base, effort={lvl}",
+            )
             print(f"lm-eval (edited, effort={lvl}): tasks={tasks} limit={args.limit}")
             edited_res = run_lm_eval(
                 edited_path, lvl_dir / "edited",
                 **dict(eff_common, model_args=eff_edited_args, model_backend=eff_edited_backend),
+            )
+            base_res, eff_cache_state = _verify_cached_base_against_edited(
+                base_res, eff_cache_state, edited_out_dir=lvl_dir / "edited", edited_res=edited_res,
             )
             comp = compare(
                 base_res, edited_res,
                 base_dir=lvl_dir / "base", edited_dir=lvl_dir / "edited",
                 seed=seed, n_resamples=n_resamples, method=rules["benchmark_deltas"],
             )
+            lvl_record_id = os.urandom(8).hex()
+            eff_base_cache = _finalize_base_cache(eff_cache_state, origin_record_id=lvl_record_id)
             lvl_record = {
+                "record_id": lvl_record_id,
                 "reasoning_effort": dict(spec),
                 "lm_eval_version": base_res["lm_eval_version"],
                 "tasks": tasks,
                 "limit": args.limit,
+                "num_fewshot": num_fewshot,
                 "reporting": {"method": rules["benchmark_deltas"], "n_resamples": n_resamples, "seed": seed},
                 "gen_kwargs": eff_gen_kwargs,
                 "generation_budget": eff_budget,
                 "backend": backend.backend_record(eff_decision),
+                "base_cache": eff_base_cache,
                 "plan": {
                     "cards_planned_on": eff_decision.get("cards_planned_on"),
                     "native_context": eff_decision.get("native_context"),
@@ -11209,12 +11471,22 @@ def cmd_capability(args: argparse.Namespace) -> int:
                   visible_card=visible_card, chat_template_kwargs=ct_kwargs, reasoning_effort=effort_spec,
                   apply_chat_template=bool(getattr(args, "apply_chat_template", False)),
                   prefix_caching_reason=prefix_caching_reason,
+                  num_fewshot=num_fewshot,
                   **({"eval_profile": eval_profile_record} if eval_profile_record is not None else {}))
-    print(f"lm-eval (base): tasks={tasks} limit={args.limit} revision={load_revision}")
-    base_results = run_lm_eval(args.model, eval_dir / "base", **common, revision=load_revision)
+    base_results, base_cache_state = _run_or_reuse_base(
+        base_out_dir=eval_dir / "base",
+        run_common=common,
+        run_gen_kwargs=gen_kwargs,
+        run_ct_kwargs=ct_kwargs,
+        run_effort_spec=effort_spec,
+        label="base",
+    )
     print(f"lm-eval (edited): tasks={tasks} limit={args.limit}")
     edited_results = run_lm_eval(edited_path, eval_dir / "edited",
                                  **dict(common, model_args=edited_args, model_backend=edited_backend))
+    base_results, base_cache_state = _verify_cached_base_against_edited(
+        base_results, base_cache_state, edited_out_dir=eval_dir / "edited", edited_res=edited_results,
+    )
 
     n_resamples = args.n_resamples or rules["n_resamples"]
     seed = args.bootstrap_seed if args.bootstrap_seed is not None else (manifest.get("seed") or 0)
@@ -11224,12 +11496,14 @@ def cmd_capability(args: argparse.Namespace) -> int:
     # The record and the event that wrote it carry the same id, so a record a later call wrote but did not get to
     # record an event for is not read as the earlier event's (PR #556 review round 13).
     record_id = os.urandom(8).hex()
+    base_cache_record = _finalize_base_cache(base_cache_state, origin_record_id=record_id)
     payload = {
         "record_id": record_id,
         "lm_eval_version": base_results["lm_eval_version"],
         "prompt_format": base_results.get("prompt_format"),
         "tasks": tasks,
         "limit": args.limit,
+        "num_fewshot": num_fewshot,
         # The reporting rule the numbers were produced under (7-A-5): a delta printed without
         # its method and resample count cannot be re-derived (issue #12).
         "reporting": {"method": rules["benchmark_deltas"], "n_resamples": n_resamples, "seed": seed},
@@ -11240,6 +11514,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
         # The backend both arms were loaded through, and what the run could and could not measure on it
         # (issue #125). A derived setting is not called a measured one.
         "backend": backend.backend_record(decision),
+        "base_cache": base_cache_record,
         # The card the plan was made on, the window it was sized under and where that window was read, and the
         # mapping the harness ran under, so the record can say which card the settings were read for (issue #281,
         # PR #348 review round 1).
@@ -11267,7 +11542,9 @@ def cmd_capability(args: argparse.Namespace) -> int:
         payload["vllm_determinism"] = cap_vllm_det
     manifest_mod.write_json(eval_dir / "capability.json", payload, ensure_ascii=False, indent=2)
 
-    cap_event_extra: dict[str, Any] = {}
+    cap_event_extra: dict[str, Any] = {"base_cache": base_cache_record}
+    if num_fewshot is not None:
+        cap_event_extra["num_fewshot"] = num_fewshot
     if base_results.get("prompt_format") is not None:
         cap_event_extra["prompt_format"] = base_results["prompt_format"]
     if ct_kwargs is not None:
@@ -13047,6 +13324,15 @@ def build_parser() -> argparse.ArgumentParser:
                    help="comma-separated lm-eval task names (full set: mmlu_pro,gsm8k_cot,gpqa_diamond_zeroshot,mmlu,ifeval)")
     p.add_argument("--limit", type=int, default=None,
                    help="per-task sample limit (smoke: 20-50; full runs omit)")
+    p.add_argument("--num-fewshot", type=int, default=None,
+                   help="number of few-shot examples passed to lm-eval (`--num_fewshot`); included in base "
+                        "capability cache fingerprints (issue #918)")
+    p.add_argument("--no-base-cache", action="store_true",
+                   help="disable reading/writing the shared base capability cache and force fresh base evaluation "
+                        "(issue #918)")
+    p.add_argument("--base-cache-dir", default=None,
+                   help="shared cache directory outside run dirs for cached base capability results "
+                        "(default: $ABLATOR_BASE_CACHE_DIR or ~/.cache/ablator/capability_base; issue #918)")
     p.add_argument("--batch-size", default="auto")
     p.add_argument("--side", choices=["compare", "reference"], default=None,
                    help="evaluation mode: `compare` (default) scores base vs edited weights; `reference` scores a "

@@ -256,6 +256,7 @@ def run_lm_eval(
     provider: str | None = None,
     eval_profile: dict[str, Any] | None = None,
     prefix_caching_reason: str | None = None,
+    num_fewshot: int | None = None,
 ) -> dict[str, Any]:
     """Launch lm-evaluation-harness as an external process and ingest its JSON.
 
@@ -383,6 +384,10 @@ def run_lm_eval(
             continue
         cmd.append(flag)
     cmd += extra
+    if num_fewshot is not None:
+        if isinstance(num_fewshot, bool) or not isinstance(num_fewshot, int) or num_fewshot < 0:
+            raise ValueError(f"num_fewshot must be a non-negative integer, got {num_fewshot!r} (issue #918)")
+        cmd += ["--num_fewshot", str(num_fewshot)]
     if limit is not None:
         cmd += ["--limit", str(limit)]
 
@@ -481,6 +486,8 @@ def run_lm_eval(
         normalized["reasoning_effort"] = dict(effective_effort)
     if effective_sys is not None:
         normalized["system_instruction"] = effective_sys
+    if num_fewshot is not None:
+        normalized["num_fewshot"] = int(num_fewshot)
     if provider is not None:
         n_scored = sum(
             1 for v in (results.values() if isinstance(results, dict) else ())

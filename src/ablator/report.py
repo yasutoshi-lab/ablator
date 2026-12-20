@@ -2107,6 +2107,12 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                     if isinstance(guard, dict) and guard.get("overridden") and guard.get("reason"):
                         det_line += f" (loglikelihood prefix-caching override: {guard['reason']})"
                     lines.append(det_line)
+                bcache = payload.get("base_cache")
+                if isinstance(bcache, dict) and bcache.get("reused"):
+                    lines.append(
+                        f"- **{key} base cache**: reused `{str(bcache.get('fingerprint') or '')[:12]}` "
+                        f"(origin record `{bcache.get('origin_record_id')}`; issue #918)"
+                    )
     analytics = _eval_analytics(run_dir, evals, arm=arm, seed=edit_seed(edit, manifest), edit=edit)
     if "sdt" in analytics:
         lines.append(f"- **SDT**: {format_sdt_summary(analytics['sdt'])}")
