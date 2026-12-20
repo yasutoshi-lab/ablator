@@ -293,6 +293,8 @@ def summarize_mode_truncation(deltas: Mapping[str, Mapping[str, Any]]) -> dict[s
         before_rate: float | None = None
         after_rate: float | None = None
         delta_pp: float | None = None
+        delta_pp_bounds: list[float] | None = None
+        unclosed_delta_pp: float | None = None
     elif all_observable:
         status = "measured"
         before_rate = (before_count / before_n) if before_n > 0 else 0.0
@@ -302,12 +304,9 @@ def summarize_mode_truncation(deltas: Mapping[str, Mapping[str, Any]]) -> dict[s
             if before_n > 0 and after_n > 0
             else 0.0
         )
-    elif before_count > 0 or after_count > 0:
-        status = "lower_bound"
-        before_rate = (before_count / before_n) if before_n > 0 else 0.0
-        after_rate = (after_count / after_n) if after_n > 0 else 0.0
-        delta_pp = (
-            float((Fraction(after_count, after_n) - Fraction(before_count, before_n)) * 100)
+        delta_pp_bounds = [delta_pp, delta_pp]
+        unclosed_delta_pp = (
+            float((Fraction(after_unclosed, after_n) - Fraction(before_unclosed, before_n)) * 100)
             if before_n > 0 and after_n > 0
             else 0.0
         )
@@ -316,6 +315,19 @@ def summarize_mode_truncation(deltas: Mapping[str, Mapping[str, Any]]) -> dict[s
         before_rate = None
         after_rate = None
         delta_pp = None
+        delta_pp_bounds = (
+            [
+                float((Fraction(after_count, after_n) - Fraction(before_count + before_unknown, before_n)) * 100),
+                float((Fraction(after_count + after_unknown, after_n) - Fraction(before_count, before_n)) * 100),
+            ]
+            if before_n > 0 and after_n > 0
+            else None
+        )
+        unclosed_delta_pp = (
+            float((Fraction(after_unclosed, after_n) - Fraction(before_unclosed, before_n)) * 100)
+            if before_n > 0 and after_n > 0
+            else 0.0
+        )
 
     return {
         "status": status,
@@ -328,8 +340,10 @@ def summarize_mode_truncation(deltas: Mapping[str, Mapping[str, Any]]) -> dict[s
         "before_rate": before_rate,
         "after_rate": after_rate,
         "delta_pp": delta_pp,
+        "delta_pp_bounds": delta_pp_bounds,
         "before_unclosed_think": before_unclosed,
         "after_unclosed_think": after_unclosed,
+        "unclosed_think_delta_pp": unclosed_delta_pp,
         "before_unknown": before_unknown,
         "after_unknown": after_unknown,
         "per_task": per_task,

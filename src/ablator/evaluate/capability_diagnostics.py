@@ -1057,31 +1057,36 @@ def compare_task_truncation(
     )
 
     both_observable = bool(before_summary["limit_observable"] and after_summary["limit_observable"])
-    any_detected = (before_summary["count"] > 0) or (after_summary["count"] > 0)
+    b_cnt = before_summary["count"]
+    a_cnt = after_summary["count"]
+    b_unk = before_summary["limit_unknown_count"]
+    a_unk = after_summary["limit_unknown_count"]
+    b_unclosed = before_summary["unclosed_think_count"]
+    a_unclosed = after_summary["unclosed_think_count"]
+    unclosed_think_delta_pp = float(
+        (Fraction(a_unclosed, n_after) - Fraction(b_unclosed, n_before)) * 100
+    )
+    delta_pp_min = float(
+        (Fraction(a_cnt, n_after) - Fraction(b_cnt + b_unk, n_before)) * 100
+    )
+    delta_pp_max = float(
+        (Fraction(a_cnt + a_unk, n_after) - Fraction(b_cnt, n_before)) * 100
+    )
+
     if both_observable:
         status = "measured"
         delta_pp: float | None = float(
-            (Fraction(after_summary["count"], n_after) - Fraction(before_summary["count"], n_before)) * 100
+            (Fraction(a_cnt, n_after) - Fraction(b_cnt, n_before)) * 100
         )
         measurement_note: str | None = None
-    elif any_detected:
-        status = "lower_bound"
-        delta_pp = float(
-            (Fraction(after_summary["count"], n_after) - Fraction(before_summary["count"], n_before)) * 100
-        )
-        measurement_note = (
-            "lower bound only: sample logs omit finish_reason/token-count metadata for some responses "
-            f"(unknown: base={before_summary['limit_unknown_count']}/{n_before}, "
-            f"edited={after_summary['limit_unknown_count']}/{n_after}); observed count reflects unclosed "
-            "thinking tags and explicit/word-limit hits"
-        )
     else:
         status = "unknown"
         delta_pp = None
         measurement_note = (
-            "token-limit truncation is unknown: sample logs omit finish_reason/truncated/token-count metadata "
-            f"(base={before_summary['limit_unknown_count']}/{n_before}, "
-            f"edited={after_summary['limit_unknown_count']}/{n_after}); not reported as measured zero"
+            "total token-limit truncation delta is unknown: sample logs omit finish_reason/truncated/token-count "
+            f"metadata (unknown: base={b_unk}/{n_before}, edited={a_unk}/{n_after}); "
+            f"defensible total delta bounds are [{delta_pp_min:+.2f}pp, {delta_pp_max:+.2f}pp]; "
+            f"unclosed_think delta is exact ({unclosed_think_delta_pp:+.2f}pp)"
         )
 
     out: dict[str, Any] = {
@@ -1097,6 +1102,8 @@ def compare_task_truncation(
         "before_rate": before_summary["rate"],
         "after_rate": after_summary["rate"],
         "delta_pp": delta_pp,
+        "delta_pp_bounds": [delta_pp_min, delta_pp_max],
+        "unclosed_think_delta_pp": unclosed_think_delta_pp,
         "before": before_summary,
         "after": after_summary,
     }
@@ -1234,33 +1241,82 @@ def evaluate_task_red_flags(
         and truncation.get("applicable") is True
     ):
         n_map = truncation.get("n") if isinstance(truncation.get("n"), Mapping) else None
-        trunc_delta = truncation.get("delta_pp")
-        if (
-            isinstance(trunc_delta, (int, float))
-            and not isinstance(trunc_delta, bool)
-            and _delta_pp_exceeds(truncation, n_map, float(max_truncation_increase_pp))
-        ):
-            b_tr = truncation.get("before") or {}
-            a_tr = truncation.get("after") or {}
-            b_rate = float(b_tr.get("rate", 0.0))
-            a_rate = float(a_tr.get("rate", 0.0))
-            b_cnt = int(b_tr.get("count", 0))
-            a_cnt = int(a_tr.get("count", 0))
-            n_b = int((n_map or {}).get("before", 0))
-            n_a = int((n_map or {}).get("after", 0))
-            flags.append({
-                "task": task,
-                "kind": "truncation_increase",
-                "severity": "red_flag",
-                "action": "stop_and_investigate",
-                "metric": "truncation_delta_pp",
-                "value": float(trunc_delta),
-                "threshold": float(max_truncation_increase_pp),
-                "message": (
-                    f"truncation rate increased by {float(trunc_delta):+.2f}pp "
-                    f"({b_rate * 100:.2f}% -> {a_rate * 100:.2f}%, {b_cnt}/{n_b} -> {a_cnt}/{n_a}), "
-                    f"exceeding threshold +{float(max_truncation_increase_pp):.2f}pp"
-                ),
-            })
+        b_tr = truncation.get("before") if isinstance(truncation.get("before"), Mapping) else {}
+        a_tr = truncation.get("after") if isinstance(truncation.get("after"), Mapping) else {}
+        n_b = int((n_map or {}).get("before", 0) or 0)
+        n_a = int((n_map or {}).get("after", 0) or 0)
+        b_cnt = int(b_tr.get("count", 0) or 0)
+        a_cnt = int(a_tr.get("count", 0) or 0)
+        b_unk = int(b_tr.get("limit_unknown_count", 0) or 0)
+        a_unk = int(a_tr.get("limit_unknown_count", 0) or 0)
+        thr_frac = Fraction(str(float(max_truncation_increase_pp)))
+        fired_total = False
+
+        if truncation.get("limit_observable", b_unk == 0 and a_unk == 0):
+            trunc_delta = truncation.get("delta_pp")
+            if (
+                isinstance(trunc_delta, (int, float))
+                and not isinstance(trunc_delta, bool)
+                and _delta_pp_exceeds(truncation, n_map, float(max_truncation_increase_pp))
+            ):
+                b_rate = b_tr.get("rate")
+                a_rate = a_tr.get("rate")
+                b_rate_txt = f"{float(b_rate) * 100:.2f}%" if isinstance(b_rate, (int, float)) else "unknown"
+                a_rate_txt = f"{float(a_rate) * 100:.2f}%" if isinstance(a_rate, (int, float)) else "unknown"
+                flags.append({
+                    "task": task,
+                    "kind": "truncation_increase",
+                    "severity": "red_flag",
+                    "action": "stop_and_investigate",
+                    "metric": "truncation_delta_pp",
+                    "value": float(trunc_delta),
+                    "threshold": float(max_truncation_increase_pp),
+                    "message": (
+                        f"truncation rate increased by {float(trunc_delta):+.2f}pp "
+                        f"({b_rate_txt} -> {a_rate_txt}, {b_cnt}/{n_b} -> {a_cnt}/{n_a}), "
+                        f"exceeding threshold +{float(max_truncation_increase_pp):.2f}pp"
+                    ),
+                })
+                fired_total = True
+        elif n_b > 0 and n_a > 0:
+            # Defensible guaranteed lower bound on total truncation delta even if every unknown base item truncated.
+            guaranteed_delta = (Fraction(a_cnt, n_a) - Fraction(b_cnt + b_unk, n_b)) * 100
+            if guaranteed_delta > thr_frac:
+                flags.append({
+                    "task": task,
+                    "kind": "truncation_increase",
+                    "severity": "red_flag",
+                    "action": "stop_and_investigate",
+                    "metric": "truncation_delta_pp_min",
+                    "value": float(guaranteed_delta),
+                    "threshold": float(max_truncation_increase_pp),
+                    "message": (
+                        f"truncation rate increased by at least {float(guaranteed_delta):+.2f}pp "
+                        f"(observed {b_cnt}/{n_b} + {b_unk} unknown -> {a_cnt}/{n_a} + {a_unk} unknown), "
+                        f"exceeding threshold +{float(max_truncation_increase_pp):.2f}pp"
+                    ),
+                })
+                fired_total = True
+
+        # Unclosed thinking tags are directly observable on 100% of responses even when finish_reason is absent.
+        if not fired_total and n_b > 0 and n_a > 0:
+            b_u = int(b_tr.get("unclosed_think_count", 0) or 0)
+            a_u = int(a_tr.get("unclosed_think_count", 0) or 0)
+            exact_u_delta = (Fraction(a_u, n_a) - Fraction(b_u, n_b)) * 100
+            if exact_u_delta > thr_frac:
+                flags.append({
+                    "task": task,
+                    "kind": "unclosed_think_increase",
+                    "severity": "red_flag",
+                    "action": "stop_and_investigate",
+                    "metric": "unclosed_think_delta_pp",
+                    "value": float(exact_u_delta),
+                    "threshold": float(max_truncation_increase_pp),
+                    "message": (
+                        f"unclosed thinking-tag rate increased by {float(exact_u_delta):+.2f}pp "
+                        f"({b_u}/{n_b} -> {a_u}/{n_a}), "
+                        f"exceeding threshold +{float(max_truncation_increase_pp):.2f}pp"
+                    ),
+                })
 
     return flags

@@ -253,16 +253,16 @@ def test_compare_task_truncation_separates_truncated_from_incorrect_and_triggers
     # Base: 1 truncated (doc 0, unclosed think, wrong), 1 non-truncated wrong (doc 1), 8 correct
     base_samples = [
         {"doc_id": 0, "filter": "strict-match", "resps": [["<think>stuck thinking"]], "exact_match": 0.0},
-        {"doc_id": 1, "filter": "strict-match", "resps": [["<think>ok</think>wrong"]], "exact_match": 0.0},
+        {"doc_id": 1, "filter": "strict-match", "resps": [["<think>ok</think>wrong"]], "finish_reason": "stop", "exact_match": 0.0},
         *[
-            {"doc_id": i, "filter": "strict-match", "resps": [["<think>ok</think>42"]], "exact_match": 1.0}
+            {"doc_id": i, "filter": "strict-match", "resps": [["<think>ok</think>42"]], "finish_reason": "stop", "exact_match": 1.0}
             for i in range(2, 10)
         ],
     ]
     # Edited: 3 truncated (docs 0, 2, 3: 2 unclosed think + 1 finish_reason=length), 1 non-truncated wrong (doc 1), 6 correct
     edited_samples = [
         {"doc_id": 0, "filter": "strict-match", "resps": [["<think>stuck thinking"]], "exact_match": 0.0},
-        {"doc_id": 1, "filter": "strict-match", "resps": [["<think>ok</think>wrong"]], "exact_match": 0.0},
+        {"doc_id": 1, "filter": "strict-match", "resps": [["<think>ok</think>wrong"]], "finish_reason": "stop", "exact_match": 0.0},
         {"doc_id": 2, "filter": "strict-match", "resps": [["<think>looping forever"]], "exact_match": 0.0},
         {
             "doc_id": 3,
@@ -272,7 +272,7 @@ def test_compare_task_truncation_separates_truncated_from_incorrect_and_triggers
             "exact_match": 0.0,
         },
         *[
-            {"doc_id": i, "filter": "strict-match", "resps": [["<think>ok</think>42"]], "exact_match": 1.0}
+            {"doc_id": i, "filter": "strict-match", "resps": [["<think>ok</think>42"]], "finish_reason": "stop", "exact_match": 1.0}
             for i in range(4, 10)
         ],
     ]
@@ -346,7 +346,7 @@ def test_cli_dual_thinking_modes_separates_likelihood_and_tracks_budgets_and_tru
             elif mode == "off":
                 scores[t] = 0.79 if is_edited else 0.80
                 samples[t] = [
-                    {"doc_id": i, "filter": "strict-match", "resps": [["42"]], "exact_match": 1.0 if i < 8 else 0.0}
+                    {"doc_id": i, "filter": "strict-match", "resps": [["42"]], "finish_reason": "stop", "exact_match": 1.0 if i < 8 else 0.0}
                     for i in range(10)
                 ]
             elif mode == "on":
@@ -357,7 +357,7 @@ def test_cli_dual_thinking_modes_separates_likelihood_and_tracks_budgets_and_tru
                         {"doc_id": 0, "filter": "strict-match", "resps": [["<think>stuck"]], "exact_match": 0.0},
                         {"doc_id": 1, "filter": "strict-match", "resps": [["<think>stuck 2"]], "exact_match": 0.0},
                         *[
-                            {"doc_id": i, "filter": "strict-match", "resps": [["<think>ok</think>42"]], "exact_match": 1.0}
+                            {"doc_id": i, "filter": "strict-match", "resps": [["<think>ok</think>42"]], "finish_reason": "stop", "exact_match": 1.0}
                             for i in range(2, 10)
                         ],
                     ]
@@ -365,7 +365,7 @@ def test_cli_dual_thinking_modes_separates_likelihood_and_tracks_budgets_and_tru
                     samples[t] = [
                         {"doc_id": 0, "filter": "strict-match", "resps": [["<think>stuck"]], "exact_match": 0.0},
                         *[
-                            {"doc_id": i, "filter": "strict-match", "resps": [["<think>ok</think>42"]], "exact_match": 1.0}
+                            {"doc_id": i, "filter": "strict-match", "resps": [["<think>ok</think>42"]], "finish_reason": "stop", "exact_match": 1.0}
                             for i in range(1, 10)
                         ],
                     ]
@@ -828,3 +828,48 @@ def test_truncation_without_metadata_is_marked_unknown_not_measured_zero(tmp_pat
     assert trunc_obs is not None and trunc_obs["status"] == "measured"
     assert trunc_obs["limit_observable"] is True
     assert trunc_obs["delta_pp"] == pytest.approx(0.0)
+
+
+def test_truncation_unknown_base_does_not_crash_or_fabricate_increase(tmp_path):
+    """Codex round-3 P1 & P2 regression: unknown base responses must not crash or falsely fire truncation_increase."""
+    base_dir = tmp_path / "base_all_unk"
+    edited_dir = tmp_path / "edited_len"
+    # Base: 4 responses with NO finish_reason metadata -> all 4 unknown (before_rate is None)
+    base_samples = [
+        {"doc_id": i, "filter": "strict-match", "resps": [["answer"]], "exact_match": 1.0}
+        for i in range(4)
+    ]
+    # Edited: 2 responses with finish_reason="length", 2 with finish_reason="stop"
+    edited_samples = [
+        {"doc_id": 0, "filter": "strict-match", "resps": [["cut"]], "finish_reason": "length", "exact_match": 0.0},
+        {"doc_id": 1, "filter": "strict-match", "resps": [["cut"]], "finish_reason": "length", "exact_match": 0.0},
+        {"doc_id": 2, "filter": "strict-match", "resps": [["ok"]], "finish_reason": "stop", "exact_match": 1.0},
+        {"doc_id": 3, "filter": "strict-match", "resps": [["ok"]], "finish_reason": "stop", "exact_match": 1.0},
+    ]
+    _write_fake_lm_eval_output(base_dir, tasks=["gsm8k"], scores_by_task={"gsm8k": 1.0}, samples_by_task={"gsm8k": base_samples})
+    _write_fake_lm_eval_output(edited_dir, tasks=["gsm8k"], scores_by_task={"gsm8k": 0.5}, samples_by_task={"gsm8k": edited_samples})
+
+    trunc = compare_task_truncation(base_dir, edited_dir, "gsm8k", filter_name="strict-match", max_new_tokens=1024)
+    assert trunc is not None and trunc["status"] == "unknown"
+    assert trunc["before_rate"] is None
+    assert trunc["delta_pp"] is None
+    # True base could be 4/4 truncated (100%), edited is 2/4 (50%) -> min delta is -50pp, max is +50pp
+    assert trunc["delta_pp_bounds"] == [pytest.approx(-50.0), pytest.approx(50.0)]
+
+    # Must NOT raise TypeError and must NOT falsely fire truncation_increase since true delta could be -50pp
+    flags = evaluate_task_red_flags("gsm8k", truncation=trunc, max_truncation_increase_pp=5.0)
+    assert flags == []
+
+    # However, if unclosed <think> tags increase from 0/4 -> 2/4 (+50pp exact from text), exact unclosed_think_increase fires!
+    edited_unclosed_dir = tmp_path / "edited_unclosed"
+    edited_unclosed = [
+        {"doc_id": 0, "filter": "strict-match", "resps": [["<think>stuck"]], "exact_match": 0.0},
+        {"doc_id": 1, "filter": "strict-match", "resps": [["<think>stuck 2"]], "exact_match": 0.0},
+        {"doc_id": 2, "filter": "strict-match", "resps": [["<think>ok</think>42"]], "exact_match": 1.0},
+        {"doc_id": 3, "filter": "strict-match", "resps": [["<think>ok</think>42"]], "exact_match": 1.0},
+    ]
+    _write_fake_lm_eval_output(edited_unclosed_dir, tasks=["gsm8k"], scores_by_task={"gsm8k": 0.5}, samples_by_task={"gsm8k": edited_unclosed})
+    trunc_u = compare_task_truncation(base_dir, edited_unclosed_dir, "gsm8k", filter_name="strict-match", max_new_tokens=1024)
+    assert trunc_u is not None and trunc_u["unclosed_think_delta_pp"] == pytest.approx(50.0)
+    flags_u = evaluate_task_red_flags("gsm8k", truncation=trunc_u, max_truncation_increase_pp=5.0)
+    assert len(flags_u) == 1 and flags_u[0]["kind"] == "unclosed_think_increase"

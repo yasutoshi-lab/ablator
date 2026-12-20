@@ -3858,7 +3858,10 @@ def format_truncation_summary(trunc: dict[str, Any]) -> str:
     if status == "unknown" or trunc.get("delta_pp") is None:
         cap = trunc.get("max_new_tokens")
         cap_txt = f"; budget={cap}" if isinstance(cap, int) and not isinstance(cap, bool) else ""
-        return f"truncation: unknown (sample logs lack finish_reason/token counts; n={n_b}/{n_a}{cap_txt})"
+        b_u = int(b.get("unclosed_think_count", 0) or 0)
+        a_u = int(a.get("unclosed_think_count", 0) or 0)
+        u_txt = f"; unclosed_think {b_u}/{n_b} -> {a_u}/{n_a}" if (b_u or a_u) else ""
+        return f"truncation: unknown (sample logs lack finish_reason/token counts; n={n_b}/{n_a}{u_txt}{cap_txt})"
     b_rate = float(b.get("rate") if b.get("rate") is not None else (b_cnt / max(n_b, 1)))
     a_rate = float(a.get("rate") if a.get("rate") is not None else (a_cnt / max(n_a, 1)))
     d_pp = float(trunc.get("delta_pp", 0.0))
