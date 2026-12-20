@@ -1,0 +1,22 @@
+# External abliteration tools `ablator vendor --comparison` fetches and sets up under `vendor/` (issue #1049).
+#
+# Kept separate from `vendor/manifest.yaml` (inference engines):
+#   - default `ablator vendor` only touches inference engines and does not fetch AGPL tools;
+#   - each comparison tool runs in its own isolated `.venv` inside `vendor/<name>/` (`build: tool_venv`),
+#     never installing its dependencies into ablator's own environment.
+#
+# Per-tool Python version, extras, and CUDA torch replacement settings are configured in #1050 (heretic),
+# #1051 (abliterix), and #1052 (obliteratus).
+engines:
+  heretic:
+    git: https://github.com/p-e-w/heretic
+    commit: cd315cbceb0232755a1e4402ac42a5ffb10398e1
+    build: tool_venv
+  abliterix:
+    git: https://github.com/wuwangzhang1216/abliterix
+    commit: cf30bae44c2e94bf8445c21c684709b2473155c9
+    build: tool_venv
+  obliteratus:
+    git: https://github.com/elder-plinius/OBLITERATUS
+    commit: 2e1d7ed03b33e572a2cedaa0847240927c034539
+    build: tool_venv

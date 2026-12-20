@@ -162,8 +162,13 @@ run.sh が流すのは 1 つの run の [0]〜[6] だけです。
 # 複数 seed で回し、ばらつきを集計する。
 uv run --no-sync ablator sweep --model $MODEL --seeds 0,1 --tag myrun
 
+# 比較用の外部ツール（Heretic / abliterix / OBLITERATUS）を vendor/ に commit 固定で取得し、ツールごとの venv を作る。（#1049）
+uv run --no-sync ablator vendor --comparison
+
 # 既存の abliteration ツールと、同じモデル・同じ評価で比較する。（reports/cross-<tag>.md に比較表）
-uv run --no-sync ablator cross-compare --model $MODEL --tools ablator,abliteration --tag cross
+# --tools には ablator, abliteration, deccp, erisforge, heretic, abliterix, obliteratus を指定でき、
+# --clone-root は既定で vendor/ を参照する。
+uv run --no-sync ablator cross-compare --model $MODEL --tools ablator,heretic,abliterix,obliteratus --tag cross
 
 # 公式モデルや外部ツールの成果物と、同じ評価用プロンプト・同じ生成設定で比較する。
 uv run --no-sync python scripts/compare_arms.py --base $MODEL --arm ours=$RUN/artifacts --arm huihui=<model id or path> \
