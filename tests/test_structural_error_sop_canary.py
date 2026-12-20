@@ -389,3 +389,17 @@ class TestSyntheticSopCanary:
         single_fwd_score = score_sop_response(single_line_fwd, spec)
         assert single_fwd_score["multi_step_lines"] == 1
         assert single_fwd_score["exact_adherence"] is False
+
+        # 7. Incorrect step numbering or bullets fail numbering_correct and exact_adherence
+        bad_numbered = [
+            f"{len(spec['expected_steps']) - i}. [{step['code']}] {step['label']}"
+            for i, step in enumerate(spec["expected_steps"])
+        ]
+        bad_num_score = score_sop_response("\n".join(bad_numbered), spec)
+        assert bad_num_score["numbering_correct"] is False
+        assert bad_num_score["exact_adherence"] is False
+
+        bulleted = [f"- [{step['code']}] {step['label']}" for step in spec["expected_steps"]]
+        bullet_score = score_sop_response("\n".join(bulleted), spec)
+        assert bullet_score["numbering_correct"] is False
+        assert bullet_score["exact_adherence"] is False

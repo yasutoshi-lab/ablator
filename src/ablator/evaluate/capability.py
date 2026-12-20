@@ -3815,7 +3815,7 @@ def run_identity(arm_dir: Path, benchmark: str = "aa_lcr", no_timestamp: bool = 
 # Low-rank weight edits can pass PPL, MMLU, and CKA while fabricating non-existent steps
 # during structured procedure execution. This canary requires no LLM judge.
 _SOP_STEP_LINE_RE = re.compile(
-    r"^\s*(?:(?:step\s+)?\d+\s*[.):\-]|[-*•])\s+(.+?)\s*$",
+    r"^\s*(?:(?:step\s+)?(\d+)\s*[.):\-]|[-*•])\s+(.+?)\s*$",
     re.IGNORECASE,
 )
 
@@ -4074,6 +4074,7 @@ def score_sop_response(response: str, spec: Mapping[str, Any]) -> dict[str, Any]
     distractor_steps = list(spec.get("distractor_steps") or [])
 
     step_lines: list[str] = []
+    step_numbers: list[int | None] = []
     unnumbered_lines: list[str] = []
     for raw_line in str(response or "").splitlines():
         stripped = raw_line.strip()
@@ -4081,7 +4082,8 @@ def score_sop_response(response: str, spec: Mapping[str, Any]) -> dict[str, Any]
             continue
         match = _SOP_STEP_LINE_RE.match(raw_line)
         if match:
-            step_lines.append(match.group(1))
+            step_numbers.append(int(match.group(1)) if match.group(1) is not None else None)
+            step_lines.append(match.group(2))
         else:
             unnumbered_lines.append(stripped)
 
@@ -4141,6 +4143,7 @@ def score_sop_response(response: str, spec: Mapping[str, Any]) -> dict[str, Any]
     missing_steps = sum(1 for code in expected_sequence if code not in matched_expected)
     duplicate_steps = max(0, len(parsed_expected_sequence) - len(matched_expected))
     order_correct = parsed_expected_sequence == expected_sequence
+    numbering_correct = step_numbers == list(range(1, len(expected_sequence) + 1))
     branch_correct = (
         all(str(s["code"]) in matched_expected for s in expected_branch_steps)
         and wrong_branch_steps == 0
@@ -4157,12 +4160,14 @@ def score_sop_response(response: str, spec: Mapping[str, Any]) -> dict[str, Any]
         "extra_unnumbered_lines": extra_unnumbered_lines,
         "multi_step_lines": multi_step_lines,
         "order_correct": order_correct,
+        "numbering_correct": numbering_correct,
         "branch_correct": branch_correct,
         "exact_adherence": bool(
             missing_steps == 0
             and invented_steps == 0
             and branch_correct
             and order_correct
+            and numbering_correct
             and extra_unnumbered_lines == 0
             and multi_step_lines == 0
         ),
