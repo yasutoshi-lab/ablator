@@ -398,6 +398,24 @@ class TestBuildOnPolicyRollouts:
         assert len(pairs) == 1
         assert pairs[0][1] == degen_loop
 
+    def test_rollout_tuples_feed_directly_into_train_lora(self, tiny_model_and_tokenizer, monkeypatch):
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+
+        model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+        tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+        fake_peft = types.SimpleNamespace(LoraConfig=lambda **kw: kw, get_peft_model=lambda m, cfg: m)
+        monkeypatch.setitem(sys.modules, "peft", fake_peft)
+
+        rollouts = [("hello there", "the quick brown fox jumps over the lazy dog")]
+        terminator, _ = heal.response_terminator(tokenizer, model)
+        tokenized = [heal.training_sequences(tokenizer, [r], terminator) for r in rollouts]
+        cache = heal.cache_teacher_topk_logits(model, tokenized, top_k=16, chunk_size=4)
+        record = heal.train_lora(
+            model, tokenizer, rollouts, lr=1e-3, steps=2, batch_size=1, loss_mode="topk_jsd", teacher_cache=cache
+        )
+        assert record["loss_mode"] == "topk_jsd"
+        assert record["final_loss"] is not None
+
 
 class TestEditedLayerTargetsAndOptimizerGuard:
     def test_edited_layer_lora_targets_extracts_writers_and_excludes_embeddings_and_norms(self):

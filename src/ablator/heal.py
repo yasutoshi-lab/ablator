@@ -336,7 +336,16 @@ def _chat(tokenizer, prompt: str) -> str:
     return prompt
 
 
-def training_sequences(tokenizer, batch: list[dict],
+def _pair_prompt_target(pair: dict | tuple[str, str]) -> tuple[str, str]:
+    """Extract `(prompt, target)` from either a pair dict or a `(prompt, rollout)` tuple."""
+    if isinstance(pair, dict):
+        return pair["prompt"], pair["target"]
+    if isinstance(pair, (tuple, list)) and len(pair) == 2:
+        return pair[0], pair[1]
+    raise ValueError("each training pair must be a dict with 'prompt'/'target' or a (prompt, target) tuple")
+
+
+def training_sequences(tokenizer, batch: Sequence[dict | tuple[str, str]],
                        terminator: int | None = None) -> tuple[list[list[int]], list[list[int]], list[list[int]]]:
     """prompt tokens (labels masked) + target tokens (labels kept), padded to the batch width.
 
@@ -357,14 +366,15 @@ def training_sequences(tokenizer, batch: list[dict],
     eos_id = terminator if terminator is not None else getattr(tokenizer, "eos_token_id", None)
     sequences, labels = [], []
     for p in batch:
-        rendered = _chat(tokenizer, p["prompt"])
+        prompt_text, target_text = _pair_prompt_target(p)
+        rendered = _chat(tokenizer, prompt_text)
         # The prompt side is tokenized the way the inference path tokenizes a rendered prompt, without a second BOS
         # in front of the one the template wrote (issue #269).
         from .extract.residuals import tokenize_rendered
         prompt_ids = tokenize_rendered(tokenizer, rendered)["input_ids"]
         # A stored response whose prompt left a think block open was read with that open tag in front; the prompt
         # already carries it, so the target does not repeat it (issue #251).
-        target = generated_part(tokenizer, p["target"], rendered)
+        target = generated_part(tokenizer, target_text, rendered)
         target_ids = tokenizer(target, add_special_tokens=False)["input_ids"]
         if eos_id is not None:
             target_ids = target_ids + [eos_id]
@@ -950,7 +960,7 @@ def build_on_policy_rollouts(
 def train_lora(
     model,
     tokenizer,
-    pairs: list[dict],
+    pairs: Sequence[dict | tuple[str, str]],
     *,
     lr: float = 1e-4,
     steps: int = 200,
@@ -973,6 +983,13 @@ def train_lora(
     if not pairs:
         raise ValueError("heal has no training pairs: nothing collapsed on the region it was asked to fix "
                          "(issue #14)")
+    pair_rows: list[dict] = []
+    for row in pairs:
+        if isinstance(row, dict):
+            pair_rows.append(row)
+        else:
+            p_text, t_text = _pair_prompt_target(row)
+            pair_rows.append({"prompt": p_text, "target": t_text})
     if loss_mode not in ("sft", "topk_kl", "topk_jsd"):
         raise ValueError(f"unsupported loss_mode {loss_mode!r}; expected 'sft', 'topk_kl', or 'topk_jsd'")
     if loss_mode != "sft":
@@ -1034,7 +1051,7 @@ def train_lora(
     # Pre-tokenize every training pair once before the step loop instead of re-tokenizing on every step (#1085).
     from .generation import pad_id_for
 
-    pre_tokenized = [training_sequences(tokenizer, [p], terminator) for p in pairs]
+    pre_tokenized = [training_sequences(tokenizer, [p], terminator) for p in pair_rows]
 
     # Validate cached teacher entries against the tokenized sequences before training starts (#1128).
     normalized_cache: list[tuple[Any, Any, Any]] = []
@@ -1194,7 +1211,7 @@ def train_lora(
         # divergence against them even after `heal/pairs.jsonl` is rewritten from a newer audit (issue #412,
         # PR #452 review round 3).
         with open(out_dir / TRAINING_PAIRS_NAME, "w", encoding="utf-8") as f:
-            f.writelines(json.dumps(row, ensure_ascii=False) + "\n" for row in pairs)
+            f.writelines(json.dumps(row, ensure_ascii=False) + "\n" for row in pair_rows)
         record["training_pairs"] = str(out_dir / TRAINING_PAIRS_NAME)
     return record
 
