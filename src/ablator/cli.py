@@ -2918,7 +2918,16 @@ def cmd_extract(args: argparse.Namespace) -> int:
                 "--category-directions requires a categorized harmful pool where every item carries a "
                 "non-empty 'category' field (issue #937)"
             )
-        prompt_to_cat = {item["prompt"]: cat for item, cat in zip(pool_items, pool_cats)}
+        prompt_to_cat: dict[str, str] = {}
+        for item, cat in zip(pool_items, pool_cats):
+            p_text = item["prompt"]
+            prev_cat = prompt_to_cat.get(p_text)
+            if prev_cat is not None and prev_cat != cat:
+                raise ValueError(
+                    f"Duplicate harmful prompt mapped to conflicting categories ({prev_cat!r} vs {cat!r}) "
+                    "in harmful_pool (issue #937)"
+                )
+            prompt_to_cat[p_text] = cat
         kept_categories = [prompt_to_cat.get(p) for p in kept]
         if any(c is None for c in kept_categories):
             raise ValueError(

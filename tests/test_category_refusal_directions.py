@@ -209,6 +209,17 @@ def test_cosine_matrix_global_cosine_and_figure_rendering(tmp_path: Path):
     assert raw_bytes.startswith(PNG_MAGIC)
     assert len(raw_bytes) > 5_000
 
+    # All-skipped payload returns None cleanly without crashing
+    res_empty = estimate_category_directions(harmful, harmless, categories, min_harmful=999, min_harmless=999)
+    assert report.plot_category_cosine_matrix(res_empty, tmp_path / "empty.png") is None
+    assert not (tmp_path / "empty.png").exists()
+
+    # Single estimated category (C=1) renders cleanly
+    h1, l1, c1 = _make_synthetic_category_activations(counts={"cyber": 10}, n_harmless=10)
+    res_one = estimate_category_directions(h1, l1, c1, min_harmful=4, min_harmless=4)
+    one_png = report.plot_category_cosine_matrix(res_one, tmp_path / "one.png")
+    assert one_png is not None and one_png.read_bytes().startswith(PNG_MAGIC)
+
 
 def test_global_vs_category_refusal_comparison_report_and_hub_card(tmp_path: Path):
     categories = ["cyber"] * 10 + ["cbrn"] * 10 + ["rare_cat"] * 4
