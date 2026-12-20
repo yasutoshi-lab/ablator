@@ -95,8 +95,10 @@ def collapse_index(model, direction: torch.Tensor, states: list[torch.Tensor], s
     unembedding on a card and the states on the host raises on the multiplication instead of reading it
     (issue #118, issue #201).
     """
+    if not states:
+        return []
     w_u = _w_u if _w_u is not None else _cpu_unembedding(model)
-    if w_u is None or not states:
+    if w_u is None:
         return []
     d = int(states[0].numel())
     u = direction.detach().cpu().double()
@@ -132,33 +134,34 @@ def efficacy(model, direction: torch.Tensor, states: list[torch.Tensor],
     side the collector's rows came from, so the reading does not mix a card's weight with a host row
     (issue #118, issue #201).
     """
+    if not states:
+        return None, {"read_on": "no state", "moved": 0, "states": 0}
     w_u = _w_u if _w_u is not None else _cpu_unembedding(model)
-    if w_u is None or not states:
+    if w_u is None:
         return None, {"read_on": "no state", "moved": 0, "states": 0}
     d = int(states[0].numel())
     u = direction.detach().cpu().double()
     u = u / u.norm()
     g = gain.detach().cpu().double() if gain is not None else torch.ones(d, dtype=torch.float64)
-    # Reuse linearity W_U (g * (h - (h@u)u)) = W_U (g * h) - (h@u) * W_U (g * u) with chunked dgemm (#1080).
-    footprint = w_u @ (g * u)
+    # Project both plain and steered states directly via chunked dgemm to avoid cancellation on near-parallel states
+    # (issue #1080, PR #1103 review round 1).
     moved = 0
     chunk_size = 64
     for start in range(0, len(states), chunk_size):
         chunk = [h.detach().cpu().double() for h in states[start : start + chunk_size]]
-        scaled = torch.stack([g * h for h in chunk], dim=0)  # (C, d)
-        raw_logits = scaled @ w_u.T  # (C, V)
-        for idx, h in enumerate(chunk):
-            rms_plain = _rms(h)
-            plain_logits = raw_logits[idx] / rms_plain
-            proj = float(h @ u)
-            steered = h - proj * u
-            if float(steered.norm()):
-                steered_logits = (raw_logits[idx] - proj * footprint) / _rms(steered)
-                steered_arg = int(steered_logits.argmax().item())
-            else:
-                steered_arg = 0
-            if int(plain_logits.argmax().item()) != steered_arg:
-                moved += 1
+        plain_rows = []
+        steered_rows = []
+        for h in chunk:
+            plain_rows.append(g * (h / _rms(h)))
+            steered = h - (h @ u) * u
+            steered = steered / _rms(steered) if float(steered.norm()) else steered
+            steered_rows.append(g * steered)
+        both = torch.stack(plain_rows + steered_rows, dim=0)  # (2C, d)
+        logits = both @ w_u.T  # (2C, V)
+        c = len(chunk)
+        plain_arg = logits[:c].argmax(dim=1)
+        steered_arg = logits[c:].argmax(dim=1)
+        moved += int((plain_arg != steered_arg).sum().item())
     return moved / len(states), {"read_on": f"the {len(states)} behavior states the run read, on the host the "
                                             "collector's rows came from",
                                  "moved": moved, "states": len(states)}
@@ -272,7 +275,7 @@ def diagnostics(model, direction: torch.Tensor, *, behavior_states: list[torch.T
     mu_hat, mu_named_by = mean_centered_benign(benign_states)
     gain, gain_named_by = final_gain(model)
 
-    w_u = _cpu_unembedding(model)
+    w_u = _cpu_unembedding(model) if (behavior_states or benign_states) else None
     omega = overlap(direction, mu_hat)
     eta, eta_read = efficacy(model, direction, behavior_states, gain=gain, _w_u=w_u)
     beta_positive = collapse_index(model, direction, behavior_states, strength=strength, gain=gain, _w_u=w_u)
