@@ -5718,17 +5718,19 @@ def cmd_decompose_write_groups(args: argparse.Namespace) -> int:
     norm_mode = str(args.norm_mode) if args.norm_mode is not None else str(edit_cfg.get("norm_mode", "none"))
 
     raw_kernel = edit_cfg.get("kernel")
-    if args.kernel is not None:
-        kernel_name: str | None = args.kernel
-    elif isinstance(raw_kernel, dict):
-        kernel_name = raw_kernel.get("kernel")
-    elif isinstance(raw_kernel, str):
-        kernel_name = raw_kernel
+    if isinstance(raw_kernel, dict):
+        kernel_name: str | None = args.kernel if args.kernel is not None else raw_kernel.get("kernel")
+        kernel_config: dict = dict(raw_kernel)
     else:
-        kernel_name = None
+        kernel_name = args.kernel if args.kernel is not None else (raw_kernel if isinstance(raw_kernel, str) else None)
+        kernel_config = (
+            dict(edit_cfg["kernel_shape"])
+            if isinstance(edit_cfg.get("kernel_shape"), dict)
+            else (dict(edit_cfg) if isinstance(edit_cfg, dict) else {})
+        )
 
     part = partition_write_groups(model)
-    n_layers = layer_count_from(getattr(model, "config", None))
+    n_layers, _ = layer_count_from(getattr(model, "config", None))
     if n_layers is None:
         from .edit.weights import _layer_index
 
@@ -5742,7 +5744,11 @@ def cmd_decompose_write_groups(args: argparse.Namespace) -> int:
         n_layers = (max((_layer_index(n) for n in all_names), default=-1) + 1)
 
     if kernel_name and kernel_name != "flat" and n_layers > 0:
-        kw = kernel_weights(n_layers, kernel_name)
+        try:
+            kw = kernel_weights(n_layers, kernel_config, kernel=kernel_name)
+        except ValueError as exc:
+            print(f"INPUT ERROR: {exc}", file=sys.stderr)
+            return 2
         attn_alphas_map: dict[int, float] | float = {i: alpha_attn * float(kw[i]) for i in range(n_layers)}
         mlp_alphas_map: dict[int, float] | float = {i: alpha_mlp * float(kw[i]) for i in range(n_layers)}
     else:

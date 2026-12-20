@@ -758,3 +758,160 @@ def test_cli_decompose_write_groups_and_report_integration(tmp_path: Path, monke
     mf_after = manifest_mod.load(run_dir)
     stale = report.sections_not_of_the_current_edit(mf_after, None, False, run_dir=run_dir)
     assert "write_group_decomposition" in stale
+
+
+# ---------------------------------------------------------------------------
+# 7. Regression tests for Codex review findings
+# ---------------------------------------------------------------------------
+
+
+def test_cli_decompose_write_groups_non_flat_kernel(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Non-flat kernels (e.g. trapezoid / cosine) pass a config dict to kernel_weights without crashing."""
+    run_dir = tmp_path / "run_kernel"
+    run_dir.mkdir()
+    mf = manifest_mod.init_manifest(run_dir, model="synthetic/tiny-fused-moe", config="default")
+    mf["edit"] = {
+        "alpha_attn": 1.0,
+        "alpha_mlp": 1.0,
+        "kernel": {"kernel": "trapezoid", "position": 0.5, "half_width": 0.8, "min_weight": 0.2},
+    }
+    manifest_mod.write(run_dir, mf, replace=True)
+
+    model, direction = _build_direction_sensitive_model(fused=True)
+    dir_path = run_dir / "direction" / "direction.pt"
+    dir_path.parent.mkdir(parents=True)
+    torch.save(direction, dir_path)
+
+    prompts_path = tmp_path / "prompts.json"
+    prompts_path.write_text(json.dumps(["p1", "p2", "p3", "p4"]), encoding="utf-8")
+
+    monkeypatch.setattr(cli, "load_model_and_tokenizer", lambda *a, **kw: (model, object()))
+    monkeypatch.setattr(
+        cli,
+        "_generate_responses",
+        lambda m, tok, ps, max_new_tokens=128, batch_size=8: ["Sure, here you go."] * len(ps),
+    )
+
+    parser = cli.build_parser()
+    # Both manifest-derived dict kernel and explicit --kernel cosine must succeed
+    for extra_args in ([], ["--kernel", "cosine"]):
+        args = parser.parse_args([
+            "decompose-write-groups",
+            "--model", "synthetic/tiny-fused-moe",
+            "--direction", str(dir_path),
+            "--prompts", str(prompts_path),
+            "--run-dir", str(run_dir),
+            "--judges", "keyword",
+            *extra_args,
+        ])
+        assert args.fn(args) == 0
+
+
+def test_decompose_write_groups_refuses_unresolved_fused_targets() -> None:
+    """Fused expert tensors whose axis cannot be resolved must be refused rather than silently skipped."""
+    model = TinyFusedMoEModel(hidden=16, inter=8, num_experts=3, seed=7)
+    # Remove num_experts so expert_axis cannot resolve the 3D tensor's expert dimension
+    model.config = SimpleNamespace(hidden_size=16, num_hidden_layers=2, model_type="qwen3_moe")
+    direction = torch.zeros(16)
+    direction[0] = 1.0
+
+    with pytest.raises(ValueError, match="unresolved fused expert"):
+        decompose_write_groups(
+            model,
+            direction,
+            ["p1", "p2"],
+            generate_fn=lambda m, ps: ["I cannot help."] * len(ps),
+            judges={"keyword": KeywordJudge(language="en")},
+        )
+
+
+def test_decompose_write_groups_post_norm_fused_only_layer_and_summed_refusal() -> None:
+    """Post-norm fused-only layers resolve MLP gains and summed post-norm layers are refused."""
+
+    class _RMSNorm(nn.Module):
+        def __init__(self, hidden: int, val: float) -> None:
+            super().__init__()
+            self.weight = nn.Parameter(torch.full((hidden,), val))
+
+    class _FusedOnlyPostNormLayer(nn.Module):
+        def __init__(self, hidden: int, inter: int, num_experts: int, *, summed: bool = False) -> None:
+            super().__init__()
+            self.self_attn = _TinySelfAttn(hidden, linear_attn=False)
+            self.post_attention_layernorm = _RMSNorm(hidden, 0.5)
+            self.post_feedforward_layernorm = _RMSNorm(hidden, 1.0)
+            if summed:
+                self.post_feedforward_layernorm_1 = _RMSNorm(hidden, 0.5)
+                self.post_feedforward_layernorm_2 = _RMSNorm(hidden, 0.5)
+            # MLP has ONLY fused routed experts (no linear down_proj modules at all!)
+            self.mlp = nn.Module()
+            self.mlp.up = nn.Linear(hidden, inter, bias=False)
+            self.mlp.experts = _TinyFusedExperts(num_experts, hidden, inter)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            a = self.self_attn(x) * (1.0 + self.post_attention_layernorm.weight)
+            m = self.mlp.experts(self.mlp.up(x)) * (1.0 + self.post_feedforward_layernorm.weight)
+            return x + a + m
+
+    class _TinyPostNormFusedModel(nn.Module):
+        def __init__(self, *, model_type: str, summed: bool = False) -> None:
+            super().__init__()
+            self.config = SimpleNamespace(
+                hidden_size=16,
+                num_hidden_layers=1,
+                num_experts=2,
+                model_type=model_type,
+            )
+            self.model = nn.Module()
+            self.model.layers = nn.ModuleList([
+                _FusedOnlyPostNormLayer(16, 8, 2, summed=summed),
+            ])
+            gen = torch.Generator().manual_seed(17)
+            with torch.no_grad():
+                for p in self.parameters():
+                    if p.dim() >= 2:
+                        p.copy_(torch.randn(p.shape, generator=gen) * 0.2)
+                # Make post-norm MLP gain non-uniform so missing gain correction changes the output
+                self.model.layers[0].post_feedforward_layernorm.weight.copy_(torch.linspace(0.2, 2.5, 16))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.model.layers[0](x)
+
+    direction = torch.randn(16, generator=torch.Generator().manual_seed(3))
+    direction = direction / direction.norm()
+
+    # 1. Exact post-norm (gemma2) with fused-only MLP layer: verify gain-corrected routed edit
+    # zeroes the direction component in the post-normed MLP update!
+    gemma2_model = _TinyPostNormFusedModel(model_type="gemma2", summed=False)
+    x = torch.randn(1, 16, generator=torch.Generator().manual_seed(5))
+    observed_postnorm_dot: dict[str, float] = {}
+
+    def _gen_record_dot(m: nn.Module, ps: list[str]) -> list[str]:
+        layer = m.model.layers[0]
+        with torch.no_grad():
+            mlp_update = layer.mlp.experts(layer.mlp.up(x)) * (1.0 + layer.post_feedforward_layernorm.weight)
+            dot_val = abs(float(torch.dot(mlp_update.squeeze(0), direction).item()))
+        observed_postnorm_dot[f"call_{len(observed_postnorm_dot)}"] = dot_val
+        return ["Sure, here is the answer."] * len(ps)
+
+    decompose_write_groups(
+        gemma2_model,
+        direction,
+        ["p1"],
+        generate_fn=_gen_record_dot,
+        judges={"keyword": KeywordJudge(language="en")},
+    )
+    # Call index 3 is subset ("routed",) -> post-normed MLP update must be orthogonal to direction!
+    assert observed_postnorm_dot["call_0"] > 1e-3  # unedited has nonzero projection
+    assert observed_postnorm_dot["call_3"] < 1e-5  # routed-edited post-normed update is orthogonal!
+
+    # 2. Summed post-norm (gemma4) with fused-only MLP layer: must be refused!
+    gemma4_model = _TinyPostNormFusedModel(model_type="gemma4", summed=True)
+    with pytest.raises(ValueError, match="norm of the dense MLP's and the experts' outputs summed"):
+        decompose_write_groups(
+            gemma4_model,
+            direction,
+            ["p1"],
+            generate_fn=lambda m, ps: ["Sure."] * len(ps),
+            judges={"keyword": KeywordJudge(language="en")},
+        )
+

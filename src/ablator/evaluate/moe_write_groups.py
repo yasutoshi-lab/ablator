@@ -31,8 +31,10 @@ from ..edit.weights import (
     apply_edit,
     classify_expert,
     find_edit_modules,
+    fused_entry_edits,
     normalize_direction,
     projection_compute_dtype,
+    refuse_not_exact,
     refuse_not_orthonormal,
     resolve_gammas,
 )
@@ -351,6 +353,14 @@ def apply_write_group_subset(
     if rows_by_layer is None:
         refuse_not_orthonormal(rows, "apply_write_group_subset")
 
+    hidden = int(rows.shape[-1])
+    for entry in active_fused:
+        if not fused_entry_edits(model, entry, hidden):
+            raise ValueError(
+                f"Fused parameter {entry['parameter']!r} cannot be edited for direction width {hidden} "
+                f"(axis={entry.get('axis')!r}, output_side={entry.get('output_side')!r}); refusing incomplete subset"
+            )
+
     handles: list[Any] = []
     undo: WeightUndo | None = None
 
@@ -358,6 +368,14 @@ def apply_write_group_subset(
 
     try:
         if use_hooks_for_linear:
+            # Validate post-norm exactness & gain divisibility before registering any hook
+            for name in active_attn:
+                layer = _layer_index(name)
+                refuse_not_exact(gammas, "attn", layer, float(attn_alphas.get(layer, 0.0)))
+            for name in active_mlp:
+                layer = _layer_index(name)
+                refuse_not_exact(gammas, "mlp", layer, float(mlp_alphas.get(layer, 0.0)))
+
             modules_map = dict(model.named_modules())
             attn_gammas = (gammas or {}).get("attn") or {}
             mlp_gammas = (gammas or {}).get("mlp") or {}
@@ -736,6 +754,23 @@ def decompose_write_groups(
 
     partition = partition_write_groups(model)
 
+    if partition["fused_unresolved"]:
+        unresolved_names = [e["parameter"] for e in partition["fused_unresolved"]]
+        raise ValueError(
+            "Cannot run write-group decomposition with unresolved fused expert parameter(s) "
+            f"{unresolved_names}: their expert axis could not be determined from model.config, "
+            "so 'routed' and 'all' would silently leave those experts unedited."
+        )
+
+    hidden = int(direction.shape[-1])
+    for grp in ("shared", "routed"):
+        for entry in partition[grp]["fused"]:
+            if not fused_entry_edits(model, entry, hidden):
+                raise ValueError(
+                    f"Fused parameter {entry['parameter']!r} does not match direction width {hidden} "
+                    f"on output_side={entry.get('output_side')!r}; refusing incomplete write-group decomposition."
+                )
+
     # Resolve scalar alphas into per-layer dicts covering all discovered modules
     all_layer_indices: set[int] = set()
     for grp in WRITE_GROUPS:
@@ -756,8 +791,15 @@ def decompose_write_groups(
 
     if gammas is None:
         all_attn = partition["attention"]["modules"]
-        all_mlp = partition["shared"]["modules"] + partition["routed"]["modules"]
-        gammas = resolve_gammas(model, {"attn": all_attn, "mlp": all_mlp})
+        all_fused = partition["shared"]["fused"] + partition["routed"]["fused"]
+        # Include fused parameter names in `mlp` as well as `fused` so layers with ONLY fused
+        # experts still resolve their post-norm MLP gain and summed post-norm layers are detected.
+        all_mlp = (
+            partition["shared"]["modules"]
+            + partition["routed"]["modules"]
+            + [e["parameter"] for e in all_fused]
+        )
+        gammas = resolve_gammas(model, {"attn": all_attn, "mlp": all_mlp, "fused": all_fused})
 
     control_direction, control_meta = make_orthogonal_random_direction(direction, seed=control_seed)
 
