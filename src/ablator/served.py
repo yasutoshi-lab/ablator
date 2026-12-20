@@ -179,6 +179,24 @@ def _keepalive_request(method: str, url: str, body_bytes: bytes | None, timeout:
                 conn.sock.settimeout(timeout)
         try:
             conn.request(method, target, body=body_bytes, headers=req_headers)
+        except _STALE_CONN_ERRORS:
+            # Connection closed while sending on a reused socket before a response was awaited: safe to reconnect once.
+            try:
+                conn.close()
+            except Exception:
+                pass
+            conns.pop(key, None)
+            if reused and attempt == 0:
+                continue
+            raise
+        except (http.client.HTTPException, OSError):
+            try:
+                conn.close()
+            except Exception:
+                pass
+            conns.pop(key, None)
+            raise
+        try:
             resp = conn.getresponse()
             raw = resp.read()
         except _STALE_CONN_ERRORS:
@@ -187,7 +205,9 @@ def _keepalive_request(method: str, url: str, body_bytes: bytes | None, timeout:
             except Exception:
                 pass
             conns.pop(key, None)
-            if reused and attempt == 0:
+            # Only retry idempotent GET after send; never replay POST once the server may have received it
+            # (PR #1091 review round 2).
+            if method == "GET" and reused and attempt == 0:
                 continue
             raise
         except (http.client.HTTPException, OSError):
@@ -501,8 +521,35 @@ class ServedGeneration:
                                  "(issue #957)")
             return read_choice(choices[0], tokenizer)
 
-        with ThreadPoolExecutor(max_workers=int(self.concurrency)) as pool:
-            out = list(pool.map(one, prompt_ids))
+        from concurrent.futures import FIRST_COMPLETED, wait
+
+        max_workers = max(1, int(self.concurrency))
+        out: list[Completion | None] = [None] * len(prompt_ids)
+        # Bounded submission window: keep at most `max_workers` requests in flight and stop submitting immediately
+        # on the first failure instead of queuing all prompts up front (PR #1091 review round 2).
+        pool = ThreadPoolExecutor(max_workers=max_workers)
+        in_flight: dict = {}
+        next_idx = 0
+        try:
+            while next_idx < len(prompt_ids) and len(in_flight) < max_workers:
+                in_flight[pool.submit(one, prompt_ids[next_idx])] = next_idx
+                next_idx += 1
+            while in_flight:
+                done_futs, _ = wait(in_flight, return_when=FIRST_COMPLETED)
+                for fut in done_futs:
+                    idx = in_flight.pop(fut)
+                    out[idx] = fut.result()
+                    if next_idx < len(prompt_ids):
+                        in_flight[pool.submit(one, prompt_ids[next_idx])] = next_idx
+                        next_idx += 1
+        except BaseException:
+            for fut in in_flight:
+                fut.cancel()
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise
+        else:
+            pool.shutdown(wait=True)
+        out = [c for c in out if c is not None]
         for completion in out:
             if len(completion.ids) > int(max_new_tokens) and completion.ids_from != RETOKENIZED:
                 # A server that ignored `max_tokens` read a different budget than the run named. Text tokenized again
