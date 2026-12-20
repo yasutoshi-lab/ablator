@@ -77,6 +77,7 @@ class SideTarget:
     source_revision: str | None
     weights_dir: Path | None
     resolved_from: str
+    verified_fingerprint: dict[str, tuple[int, int, int, int]] | None = None
 
 
 @dataclass
@@ -294,6 +295,7 @@ def _resolve_base_side(run_dir: Path, manifest: dict[str, Any]) -> SideTarget:
             source_revision="local",
             weights_dir=resolved_dir,
             resolved_from=resolved_from,
+            verified_fingerprint=dir_fingerprint(resolved_dir),
         )
 
     if not rev_str or rev_str.lower() == "unknown":
@@ -344,6 +346,7 @@ def _resolve_edited_side(run_dir: Path, manifest: dict[str, Any], *, verify_hash
 
     recorded_sizes = dict(details.get("sizes") or {})
     recorded_hashes = dict(details.get("hashes") or {})
+    fp_before = dir_fingerprint(weights_dir)
     check = artifacts_mod.verify_artifact(
         weights_dir,
         expected=recorded_sizes or None,
@@ -361,6 +364,9 @@ def _resolve_edited_side(run_dir: Path, manifest: dict[str, Any], *, verify_hash
         digest = artifacts_mod.content_digest(recorded_hashes)
     else:
         digest = None
+    fp_after = dir_fingerprint(weights_dir)
+    if fp_after != fp_before:
+        raise ValueError(f"edited weights directory {weights_dir} changed while being verified; try again")
 
     return SideTarget(
         side="edited",
@@ -372,6 +378,7 @@ def _resolve_edited_side(run_dir: Path, manifest: dict[str, Any], *, verify_hash
         source_revision=digest,
         weights_dir=weights_dir,
         resolved_from=f"{writer.get('event')} event",
+        verified_fingerprint=fp_after,
     )
 
 
@@ -971,7 +978,23 @@ def launch_and_verify(
                 "stop it or pick another --port"
             )
 
-        before_fp = dir_fingerprint(plan.target.weights_dir) if plan.target.weights_dir is not None else None
+        before_fp: dict[str, tuple[int, int, int, int]] | None = None
+        if plan.target.weights_dir is not None:
+            try:
+                current_fp = dir_fingerprint(plan.target.weights_dir)
+            except OSError as exc:
+                raise RuntimeError(
+                    f"{plan.target.weights_dir} could not be read before launching vLLM: {exc}"
+                ) from None
+            if (
+                plan.target.verified_fingerprint is not None
+                and current_fp != plan.target.verified_fingerprint
+            ):
+                raise RuntimeError(
+                    f"{plan.target.weights_dir} changed after verification and before vLLM launched; "
+                    "re-verify and restart the server"
+                )
+            before_fp = current_fp
         log_path = Path(log)
         log_path.parent.mkdir(parents=True, exist_ok=True)
         echo(f"starting vLLM ({plan.target.side}): {shlex.join(plan.argv)}")
@@ -1032,15 +1055,19 @@ def launch_and_verify(
                 stop_process(proc)
                 raise RuntimeError(f"live server verification failed: {exc}") from None
 
-            if (
-                before_fp is not None
-                and plan.target.weights_dir is not None
-                and dir_fingerprint(plan.target.weights_dir) != before_fp
-            ):
-                stop_process(proc)
-                raise RuntimeError(
-                    f"{plan.target.weights_dir} changed while vLLM was loading it; restart the server"
-                )
+            if before_fp is not None and plan.target.weights_dir is not None:
+                try:
+                    loaded_fp = dir_fingerprint(plan.target.weights_dir)
+                except OSError as exc:
+                    stop_process(proc)
+                    raise RuntimeError(
+                        f"{plan.target.weights_dir} could not be read after vLLM loaded it: {exc}"
+                    ) from None
+                if loaded_fp != before_fp:
+                    stop_process(proc)
+                    raise RuntimeError(
+                        f"{plan.target.weights_dir} changed while vLLM was loading it; restart the server"
+                    )
 
             if proc.poll() is not None:
                 raise RuntimeError(f"vLLM exited with code {proc.returncode} right after verification; see {log_path}")

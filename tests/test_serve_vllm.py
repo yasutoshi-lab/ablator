@@ -610,13 +610,33 @@ def test_launch_and_verify_stops_process_on_timeout_early_exit_and_toctou(tmp_pa
             echo=lambda _msg: None,
         )
 
-    # TOCTOU: edited weights modified while vLLM loads
-    edited_plan = serve.build_plan(run_dir, "edited", port=8204, require_vllm=False)
+    # TOCTOU before launch: edited weights modified after build_plan() and before launch_and_verify()
+    prelaunch_plan = serve.build_plan(run_dir, "edited", port=8204, require_vllm=False)
+    (artifacts / "model.safetensors").write_bytes(b"changed-before-launch!!")
+    spawned_before: list[list[str]] = []
+    with pytest.raises(RuntimeError, match="changed after verification and before vLLM launched"):
+        serve.launch_and_verify(
+            prelaunch_plan,
+            log=tmp_path / "toctou-pre.log",
+            ready_timeout=10.0,
+            popen=lambda argv, **kw: spawned_before.append(argv),
+            fetch_models=lambda _ep: [{"id": str(artifacts.resolve()), "root": str(artifacts.resolve())}],
+            fetch_version=lambda _ep: None,
+            sleep=lambda _s: None,
+            is_free=lambda _h, _p: True,
+            lock_dir=tmp_path / "locks",
+            echo=lambda _msg: None,
+        )
+    assert spawned_before == []
+
+    # Restore original verified weights before testing TOCTOU during load
+    run_dir2, artifacts2, _ = _make_run_dir(tmp_path / "toctou-during", with_save=True)
+    edited_plan = serve.build_plan(run_dir2, "edited", port=8204, require_vllm=False)
     proc_toctou = _FakeProc(pid=803)
 
     def mutating_models(_ep):
-        (artifacts / "model.safetensors").write_bytes(b"changed-during-load!")
-        return [{"id": str(artifacts.resolve()), "root": str(artifacts.resolve())}]
+        (artifacts2 / "model.safetensors").write_bytes(b"changed-during-load!")
+        return [{"id": str(artifacts2.resolve()), "root": str(artifacts2.resolve())}]
 
     with pytest.raises(RuntimeError, match="changed while vLLM was loading"):
         serve.launch_and_verify(
