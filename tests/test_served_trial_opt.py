@@ -207,3 +207,65 @@ def test_trial_server_falls_back_to_temp_when_adapter_exceeds_shm_space(tmp_path
         assert not list(fake_shm.iterdir())
     finally:
         shutil.rmtree(server.adapter_root, ignore_errors=True)
+
+
+def test_trial_server_falls_back_to_temp_when_server_cannot_read_shm(tmp_path: Path, monkeypatch):
+    from ablator.served import ServedGeneration
+
+    fake_shm = tmp_path / "fake_shm"
+    fake_shm.mkdir()
+    fallback_tmp = tmp_path / "fallback_tmp"
+    fallback_tmp.mkdir()
+    monkeypatch.setattr(st, "DEV_SHM_DIR", fake_shm)
+    monkeypatch.setattr(st.shutil, "disk_usage", lambda p: _Usage(2 << 30, 1 << 30, 1 << 30))
+    monkeypatch.setenv("TMPDIR", str(fallback_tmp))
+    monkeypatch.setattr(st.tempfile, "tempdir", None)
+
+    loaded_paths: list[str] = []
+
+    def fake_post(url, body, timeout, headers):
+        if url.endswith("/v1/load_lora_adapter"):
+            path = Path(body["lora_path"])
+            loaded_paths.append(str(path))
+            if fake_shm in path.parents:
+                raise RuntimeError("lora_path not found in server container")
+            return {}
+        if url.endswith("/v1/unload_lora_adapter"):
+            return {}
+        return {"choices": [{"text": "ok", "token_ids": [1]}]}
+
+    served = ServedGeneration("http://127.0.0.1:8000", post=fake_post,
+                              get=lambda *a: {"data": [{"id": "m", "max_model_len": 128}]}, concurrency=1)
+    served.model = "m"
+    served.server = {"listed_model": {"id": "m"}}
+    server = TrialServer(served, base_model="m", model_type=None, shm_min_free_bytes=512 << 20)
+    assert server.adapter_root.parent == fake_shm
+
+    class _DummyTokenizer:
+        chat_template = None
+        pad_token_id = 0
+        eos_token_id = 2
+
+        def __call__(self, texts, **kwargs):
+            return {"input_ids": [[1, 2] for _ in texts]}
+
+        def batch_decode(self, rows, **kwargs):
+            return ["ok" for _ in rows]
+
+    changes = [{
+        "form": "low_rank",
+        "name": "model.layers.0.self_attn.o_proj",
+        "Q": torch.ones(4, 1),
+        "B": torch.ones(1, 4),
+    }]
+    try:
+        out, _ = server.generate(changes, ["hello"], tokenizer=_DummyTokenizer(), max_new_tokens=4,
+                                 pad_token_id=0, trial_key="0")
+        assert out == ["ok"]
+        assert len(loaded_paths) == 2
+        assert fake_shm in Path(loaded_paths[0]).parents
+        assert fallback_tmp in Path(loaded_paths[1]).parents
+        assert server.adapter_root.parent == fallback_tmp
+        assert not list(fake_shm.iterdir())
+    finally:
+        shutil.rmtree(server.adapter_root, ignore_errors=True)

@@ -291,6 +291,7 @@ class TrialServer:
             # read from the weights, which may not be public (PR #1061 review round 11). A server run as another
             # user reads them from a directory the call names, with the access that directory grants.
             self.adapter_root, self._adapter_root_is_shm = _create_adapter_root(min_free_bytes=shm_min_free_bytes)
+        self._shm_load_verified = False
         self.loaded = 0
         self.records: list[dict] = []
         # Adapter names unique to this search, so two searches on one server never load, read or unload each
@@ -378,7 +379,24 @@ class TrialServer:
         self.loaded += 1
         failed = False
         try:
-            self._post("/v1/load_lora_adapter", {"lora_name": name, "lora_path": str(directory)})
+            try:
+                self._post("/v1/load_lora_adapter", {"lora_name": name, "lora_path": str(directory)})
+                if self._adapter_root_is_shm:
+                    self._shm_load_verified = True
+            except Exception:
+                if not (self._adapter_root_is_shm and not self._shm_load_verified):
+                    raise
+                # The serving engine may run in a separate container that shares the system temp dir but not
+                # `/dev/shm`: fall back to the system temp dir once and retry loading there (issue #1114).
+                try:
+                    self._post("/v1/unload_lora_adapter", {"lora_name": name})
+                except Exception:
+                    pass
+                shutil.rmtree(directory, ignore_errors=True)
+                self._fallback_to_temp_root()
+                directory = self.adapter_root / name
+                written = write_adapter(directory, factors, base_model=self.base_model)
+                self._post("/v1/load_lora_adapter", {"lora_name": name, "lora_path": str(directory)})
             self.served.model = name
             out = generate_responses(self.served, tokenizer, prompts, max_new_tokens=max_new_tokens,
                                      batch_size=batch, device="cpu",
