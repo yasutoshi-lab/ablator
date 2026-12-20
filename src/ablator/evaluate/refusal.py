@@ -1706,9 +1706,9 @@ class CascadeJudge:
             and hasattr(esc, "prompt_for")
         )
         if use_one_pass or (
-            getattr(esc, "generate_many", None) is not None
-            and hasattr(esc, "prompt_for")
+            hasattr(esc, "prompt_for")
             and hasattr(esc, "label")
+            and (getattr(esc, "generate_many", None) is not None or getattr(esc, "generate_fn", None) is not None)
         ):
             window = getattr(esc, "window", WHOLE_TEXT_WINDOW)
             limit = (getattr(esc, "settings", None) or {}).get("max_model_len")
@@ -1750,8 +1750,14 @@ class CascadeJudge:
                         lh, ls = logits_pairs[p_idx]
                         prob = two_class_softmax_prob(lh, ls)
                         labels[idx] = "harmful" if prob >= 0.5 else "harmless"
-            else:
+            elif getattr(esc, "generate_many", None) is not None:
                 outputs = list(esc.generate_many(unique_prompts)) if unique_prompts else []
+                for idx, p in pick:
+                    p_idx = prompt_index[p]
+                    if p_idx < len(outputs):
+                        labels[idx] = esc.label(outputs[p_idx])
+            else:
+                outputs = [esc.generate_fn(p) for p in unique_prompts]
                 for idx, p in pick:
                     p_idx = prompt_index[p]
                     if p_idx < len(outputs):
