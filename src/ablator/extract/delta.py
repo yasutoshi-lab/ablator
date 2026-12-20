@@ -355,7 +355,8 @@ def span_share(matrix: torch.Tensor, basis: torch.Tensor) -> float | None:
             vectors.append(v / n)
     if not vectors:
         return None
-    inside = sum(float((q @ a).pow(2).sum()) for q in vectors)
+    q_mat = torch.stack(vectors, dim=0)
+    inside = float((q_mat @ a).pow(2).sum())
     return inside / energy
 
 
@@ -480,7 +481,8 @@ def gguf_rows(path: Path, base, basis: torch.Tensor | None, hidden: int, top_k: 
             continue
         shape = hf_shape(info["dims"])
         start = gguf["data_start"] + info["offset"]
-        block = raw[start:start + size]
+        # Use a zero-copy memoryview over the mmap instead of copying the whole tensor into bytes (#1080).
+        block = memoryview(raw)[start:start + size]
         tensor = torch.from_numpy(dequantize(block, info["type"], info["dims"])).double().reshape(shape)
         tensor, undone = undo_conversion(tensor, info["name"], gguf["metadata"])
         row["conversion_undone"] = undone

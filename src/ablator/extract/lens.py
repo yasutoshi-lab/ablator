@@ -364,21 +364,30 @@ def lens_side(name: str, key: str, layer: int, matrix: torch.Tensor | None, hidd
         entry["reason"] = f"{how}, so the record cannot name which axis this direction acts on"
         return entry
     entry["residual_axis"] = "the tensor is its own direction" if a.dim() == 1 else "dim 0"
-    for position, found in enumerate(top_directions(a, hidden, k=k), start=1):
-        scores = lens_scores(found["direction"], unembedding, gains)
-        entry["directions"].append({
-            "position": position,
-            "singular_value": round(found["singular_value"], 6),
-            "energy_share": round(found["energy_share"], 6),
-            "method": found.get("method"), "block": found.get("block"),
-            "iterations": found.get("iterations"), "seed": found.get("seed"),
-            "direction": [round(float(x), 6) for x in found["direction"]],
-            "tokens": top_tokens(scores, vocab, k),
-            "tokens_the_other_polarity": top_tokens(-scores, vocab, k),
-            # The entries whose score is not a finite number are left out of both lists, so a reading on a broken
-            # weight difference is named as such rather than as a vocabulary with fewer top entries (issue #502).
-            "non_finite_scores": int((~torch.isfinite(scores)).sum()),
-        })
+    found_dirs = top_directions(a, hidden, k=k)
+    if found_dirs:
+        # Convert unembedding to float64 once outside the loop and project all k directions in one GEMM (#1080).
+        w_u = unembedding.detach().cpu().double()
+        g = gains.detach().cpu().double() if gains is not None else None
+        mat_d = torch.stack([f["direction"].detach().cpu().double() for f in found_dirs], dim=1)
+        if g is not None:
+            mat_d = mat_d * g.unsqueeze(1)
+        all_scores = w_u @ mat_d
+        for position, found in enumerate(found_dirs, start=1):
+            scores = all_scores[:, position - 1]
+            entry["directions"].append({
+                "position": position,
+                "singular_value": round(found["singular_value"], 6),
+                "energy_share": round(found["energy_share"], 6),
+                "method": found.get("method"), "block": found.get("block"),
+                "iterations": found.get("iterations"), "seed": found.get("seed"),
+                "direction": [round(float(x), 6) for x in found["direction"]],
+                "tokens": top_tokens(scores, vocab, k),
+                "tokens_the_other_polarity": top_tokens(-scores, vocab, k),
+                # The entries whose score is not a finite number are left out of both lists, so a reading on a broken
+                # weight difference is named as such rather than as a vocabulary with fewer top entries (issue #502).
+                "non_finite_scores": int((~torch.isfinite(scores)).sum()),
+            })
     return entry
 
 
