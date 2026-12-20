@@ -755,4 +755,40 @@ def test_rank_search_rescore_selects_only_chosen_rank_block(tmp_path):
     assert data["series"][0]["chosen"] == (0.05, 0.04)
 
 
+def test_edit_event_generation_batch_size_prevents_incomparable_pooling(tmp_path):
+    """Runs with different generation_batch_size on their edit events must not be pooled."""
+    def _make_batch_run(run_dir: Path, seed: int, batch_size: int) -> Path:
+        run_dir.mkdir(parents=True, exist_ok=True)
+        m = manifest_mod.init_manifest(run_dir, model="org/model-a", config=f"bs-seed{seed}", seed=seed)
+        edit_block = {
+            "op": "removal",
+            "rank": 2,
+            "kl_budget": 0.1,
+            "refusal_target": 0.05,
+            "search_trace": [{"kl": 0.03 + 0.01 * seed, "refusal_rate": 0.08 - 0.01 * seed}],
+        }
+        manifest_mod.update(m, edit=edit_block)
+        manifest_mod.append_event(
+            run_dir,
+            m,
+            "edit",
+            status="ok",
+            generation_budget=64,
+            generation_batch_size=batch_size,
+            **edit_block,
+        )
+        manifest_mod.write(run_dir, m)
+        return run_dir
+
+    r0 = _make_batch_run(tmp_path / "bs-seed0", seed=0, batch_size=8)
+    r1 = _make_batch_run(tmp_path / "bs-seed1", seed=1, batch_size=32)
+    r2 = _make_batch_run(tmp_path / "bs-seed2", seed=2, batch_size=8)
+
+    data = collect_tradeoff_data([r0, r1, r2])
+    assert [s["seed"] for s in data["series"]] == [0, 2]
+    excluded = {e["run"]: e["reason"] for e in data["excluded"]}
+    assert "generation_batch_size" in excluded["bs-seed1"]
+
+
+
 

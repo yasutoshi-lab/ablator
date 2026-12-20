@@ -3625,8 +3625,6 @@ def _trial_measurement_conditions(
         out["generation_budget"] = event_details["generation_budget"]
 
     dict_trials = [t for t in trials if isinstance(t, dict)]
-    if not dict_trials:
-        return out
 
     def _first_present(keys: tuple[str, ...]) -> Any:
         for t in reversed(dict_trials):
@@ -3634,6 +3632,18 @@ def _trial_measurement_conditions(
                 if t.get(k) is not None:
                     return t[k]
         return None
+
+    batch_size = _first_present(("generation_batch_size",))
+    if batch_size is None:
+        for src in (edit, event_details):
+            if isinstance(src, dict) and src.get("generation_batch_size") is not None:
+                batch_size = src["generation_batch_size"]
+                break
+    if isinstance(batch_size, int) and not isinstance(batch_size, bool):
+        out["generation_batch_size"] = batch_size
+
+    if not dict_trials:
+        return out
 
     scope = _first_present(("scope", "judge_scope"))
     if scope is not None:
@@ -3779,6 +3789,10 @@ def collect_tradeoff_data(
             })
             continue
         differs = _pool_differs(anchor["conditions"], entry["conditions"])
+        a_bs = anchor["conditions"].get("generation_batch_size")
+        e_bs = entry["conditions"].get("generation_batch_size")
+        if (a_bs is not None or e_bs is not None) and a_bs != e_bs:
+            differs.append("generation_batch_size")
         if differs:
             excluded.append({
                 "run": entry["run"],
