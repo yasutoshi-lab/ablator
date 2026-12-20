@@ -208,7 +208,7 @@ def activation_subspace_alignment(
             "top_k": top_k,
             "collapse_threshold": collapse_threshold,
             "error_norm": err_norm,
-            "relative_error": 0.0,
+            "relative_error": float("inf"),
         }
 
     # Right singular vectors of (N, hidden) span the feature signal subspace (equivalent to

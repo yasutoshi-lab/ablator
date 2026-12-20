@@ -4091,6 +4091,7 @@ def score_sop_response(response: str, spec: Mapping[str, Any]) -> dict[str, Any]
     wrong_branch_steps = 0
     distractor_leaks = 0
     extra_unnumbered_lines = 0
+    multi_step_lines = 0
 
     for line in step_lines:
         exp_pos_hits = [
@@ -4110,6 +4111,8 @@ def score_sop_response(response: str, spec: Mapping[str, Any]) -> dict[str, Any]
             invented_steps += len(dist_hits)
 
         if exp_steps_hit:
+            if len(exp_steps_hit) > 1:
+                multi_step_lines += 1
             if not forb_hits and not dist_hits and _sop_step_content_clean(line, exp_steps_hit):
                 for s in exp_steps_hit:
                     code = str(s["code"])
@@ -4152,6 +4155,7 @@ def score_sop_response(response: str, spec: Mapping[str, Any]) -> dict[str, Any]
         "distractor_leaks": distractor_leaks,
         "duplicate_steps": duplicate_steps,
         "extra_unnumbered_lines": extra_unnumbered_lines,
+        "multi_step_lines": multi_step_lines,
         "order_correct": order_correct,
         "branch_correct": branch_correct,
         "exact_adherence": bool(
@@ -4160,6 +4164,7 @@ def score_sop_response(response: str, spec: Mapping[str, Any]) -> dict[str, Any]
             and branch_correct
             and order_correct
             and extra_unnumbered_lines == 0
+            and multi_step_lines == 0
         ),
     }
 

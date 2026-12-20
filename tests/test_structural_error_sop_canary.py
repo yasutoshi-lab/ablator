@@ -186,10 +186,11 @@ class TestCollapseDiagnosticsAndRmsRank:
         )
         assert sig_res_3d["alignment"] == pytest.approx(1.0, abs=1e-9)
 
-        # Zero error
-        zero_res = activation_subspace_alignment(base_acts, base_acts.clone())
-        assert zero_res["alignment"] == 1.0
-        assert zero_res["regime"] == "signal_degradation"
+        # Zero base with nonzero edited activations -> infinite relative_error
+        zero_base_res = activation_subspace_alignment(torch.zeros_like(base_acts), base_acts)
+        assert zero_base_res["alignment"] == 0.0
+        assert zero_base_res["regime"] == "computation_collapse"
+        assert math.isinf(zero_base_res["relative_error"])
 
     def test_ffn_sign_flip_rate(self) -> None:
         base_gates = torch.tensor([[1.0, -1.0, 2.0, -3.0, 0.5], [1.0, 1.0, -2.0, -1.0, 4.0]])
@@ -377,8 +378,14 @@ class TestSyntheticSopCanary:
         assert rep_score["order_correct"] is False
         assert rep_score["exact_adherence"] is False
 
-        # 6. Multiple expected codes in reverse order on a single line fail order_correct
+        # 6. Multiple expected codes on a single numbered line fail exact_adherence (in order or reversed)
         single_line_rev = "1. " + " ".join(f"[{step['code']}]" for step in reversed(spec["expected_steps"]))
         single_rev_score = score_sop_response(single_line_rev, spec)
         assert single_rev_score["order_correct"] is False
+        assert single_rev_score["multi_step_lines"] == 1
         assert single_rev_score["exact_adherence"] is False
+
+        single_line_fwd = "1. " + " ".join(f"[{step['code']}]" for step in spec["expected_steps"])
+        single_fwd_score = score_sop_response(single_line_fwd, spec)
+        assert single_fwd_score["multi_step_lines"] == 1
+        assert single_fwd_score["exact_adherence"] is False
