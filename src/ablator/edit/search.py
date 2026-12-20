@@ -1932,7 +1932,7 @@ class StrengthSearch:
         return self._base_capability_nll
 
     def run(self, direction: torch.Tensor, base_model, alpha_max: float = 1.0,
-            iterations: int = 6, *, _reuse_base_cache: bool = False) -> dict:
+            iterations: int = 6) -> dict:
         """Run the two-stage search. Returns the chosen alphas and the full trace.
 
         direction is (hidden,) or (rank, hidden); the subspace case projects
@@ -1957,8 +1957,9 @@ class StrengthSearch:
         # measurement (issue #194, review round 1).
         # Only reuse base logits across `run()` calls when explicitly requested by an outer multi-candidate search
         # (`run_rank_search` / `run_shape_search`) that holds `base_model` and `tokenizer` fixed across candidates
-        # (issue #1082, PR #1107 review round 5).
-        if not (_reuse_base_cache and base_model is not None and base_model is not self.model):
+        # (issue #1082, PR #1107 review rounds 5-7).
+        reuse_base = bool(getattr(self, "_reuse_base_cache", False))
+        if not (reuse_base and base_model is not None and base_model is not self.model):
             self._base_logits_cache = {}
         self._base_cache_reads = {"batches_forwarded": 0, "batches_read_from_cache": 0}
         # The points an earlier run measured are not this run's measurements, so the cache starts empty for each
@@ -2359,10 +2360,11 @@ class StrengthSearch:
             self.trace = self._new_trace()
             self.m_tests = planned_m_tests
             try:
+                self._reuse_base_cache = (rank > 1)
                 result = self.run(directions[:rank], base_model,
-                                  alpha_max=alpha_max, iterations=iterations,
-                                  _reuse_base_cache=(rank > 1))
+                                  alpha_max=alpha_max, iterations=iterations)
             finally:
+                self._reuse_base_cache = False
                 self.m_tests = named_m_tests
             chosen = result["chosen"]
             rank_trials.append({
@@ -2643,10 +2645,13 @@ class StrengthSearch:
             named_m_tests = self.m_tests
             self.m_tests = planned_m_tests
             self.trace = self._new_trace()
-            result = self.run(acquired, base_model, alpha_max=alpha_max, iterations=iterations,
-                              _reuse_base_cache=measured_any)
-            measured_any = True
-            self.m_tests = named_m_tests
+            try:
+                self._reuse_base_cache = measured_any
+                result = self.run(acquired, base_model, alpha_max=alpha_max, iterations=iterations)
+                measured_any = True
+            finally:
+                self._reuse_base_cache = False
+                self.m_tests = named_m_tests
             trial_record = {
                 "trial_number": trial_number, "point": point, "point_named_by": point_named_by,
                 "acquisition": acquisition_record,
