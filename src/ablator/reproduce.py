@@ -21,6 +21,12 @@ from .artifacts import expected_artifact, failed_write_after_record, hash_compar
 # re-run it.
 PIPELINE_STEPS = ("provenance", "extract", "edit", "eval", "export")
 
+# Exit code for `ablator reproduce --strict` when values or artifact hashes differ under an environment that is
+# judged as the same (distinct from 0 ok, 1 stopped/not_run/refused, 2 CLI usage, and step-specific codes such as
+# edit's 3/4; issue #867).
+REPRODUCE_DIFFERS_EXIT_CODE = 10
+STRICT_MODES = ("same", "names_only")
+
 # Fields a pair of runs cannot share: the moment a call happened and where it wrote are not conditions.
 NOT_COMPARED = ("time", "path", "out", "run_dir", "error", "status",
                 # The eval flags a call named that set nothing: a replay does not restore them, so the original's
@@ -678,3 +684,39 @@ def artifact_compare(original: dict[str, Any], reproduced: dict[str, Any]) -> di
     return hash_comparison((a.get("details") or {}).get("hashes") or {},
                            (b.get("details") or {}).get("hashes") or {},
                            {"original": a.get("event"), "reproduce": b.get("event")})
+
+
+def find_differences(values: dict[str, Any], artifact: dict[str, Any]) -> dict[str, Any]:
+    """Collect differing step fields and differing artifact filenames from `compare` / `artifact_compare` outputs
+    (issue #867)."""
+    step_diffs: dict[str, list[str]] = {}
+    ordered_steps = list(PIPELINE_STEPS) + sorted(s for s in values if s not in PIPELINE_STEPS)
+    for step in ordered_steps:
+        entry = values.get(step)
+        if isinstance(entry, dict) and entry.get("compared") and entry.get("different"):
+            step_diffs[step] = list(entry["different"])
+    artifact_diffs = (list(artifact["different"])
+                      if isinstance(artifact, dict) and artifact.get("compared") and artifact.get("different")
+                      else [])
+    return {
+        "steps": step_diffs,
+        "artifact": artifact_diffs,
+        "has_differences": bool(step_diffs or artifact_diffs),
+    }
+
+
+def strict_judged(severity: str, strict_mode: str | None) -> bool:
+    """Whether an environment diff severity should fail under `--strict` (issue #867).
+
+    `same` fails only when every recorded environment field matches. `names_only` also fails when only
+    non-reading-changing fields (commit, OS, CPU, driver, etc.) differ. `changes_the_reading` and `not_judged`
+    never fail strict reproduction, matching the module policy that two readings across different kernels or
+    unrecorded environments are not a failed reproduction.
+    """
+    if strict_mode is None:
+        return False
+    if strict_mode == "same":
+        return severity == "same"
+    if strict_mode == "names_only":
+        return severity in ("same", "names_only")
+    raise ValueError(f"unknown strict mode {strict_mode!r}; expected one of {STRICT_MODES}")

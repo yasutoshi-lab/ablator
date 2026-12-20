@@ -10334,25 +10334,35 @@ def cmd_env(_args: argparse.Namespace) -> int:
 
 
 def _write_reproduce_event(original_run: Path, original: dict, out_dir: Path, env: dict, severity: dict,
-                           steps: list[dict], stopped: str | None) -> tuple[int, list[dict]]:
-    """Write the reproduce event on the new run dir and return the exit code and the steps no side could name."""
+                           steps: list[dict], stopped: str | None,
+                           strict_mode: str | None = None) -> tuple[int, list[dict], dict, bool]:
+    """Write the reproduce event on the new run dir and return the exit code, unrun steps, collected differences,
+    and whether `--strict` failed the reproduction (issue #867)."""
     reproduced = manifest_mod.load(out_dir)
-    record = {"compared_against": str(original_run), "wrote": str(out_dir), "steps": steps,
-              "stopped_at": stopped,
-              "environment": {"read_on_the_reproduce_run": env,
-                              "named_by_the_original_run": original.get("environment"),
-                              "diff": severity},
-              "values": reproduce_mod.compare(original, reproduced, severity["severity"]),
-              "artifact": reproduce_mod.artifact_compare(original, reproduced)}
+    values = reproduce_mod.compare(original, reproduced, severity["severity"])
+    artifact = reproduce_mod.artifact_compare(original, reproduced)
+    diffs = reproduce_mod.find_differences(values, artifact)
     # A step that stopped with a code, and a step that no side could name, are both an unsuccessful reproduction.
     # Reading only the steps that ran would let a run that produced no record look like a reproduction (issue
     # #150, PR #161 review round 3). A step the original run did not run is not one this run failed to read
     # (issue #990).
     code = next((s["exit_code"] for s in steps if s["status"] == "stopped"), 0)
     unrun = [s for s in steps if s["status"] == "not_run"]
-    status = "stopped" if code else ("not_run" if unrun else "ok")
+    strict_failed = (not code and not unrun
+                     and reproduce_mod.strict_judged(severity["severity"], strict_mode)
+                     and diffs["has_differences"])
+    status = "stopped" if code else ("not_run" if unrun else ("differs" if strict_failed else "ok"))
+    record = {"compared_against": str(original_run), "wrote": str(out_dir), "steps": steps,
+              "stopped_at": stopped,
+              "environment": {"read_on_the_reproduce_run": env,
+                              "named_by_the_original_run": original.get("environment"),
+                              "diff": severity},
+              "values": values,
+              "artifact": artifact,
+              "differences": {"steps": diffs["steps"], "artifact": diffs["artifact"]},
+              "strict": {"mode": strict_mode, "failed": strict_failed}}
     manifest_mod.append_event(out_dir, reproduced, "reproduce", status=status, **record)
-    return code, unrun
+    return code, unrun, diffs, strict_failed
 
 
 def cmd_reproduce(args: argparse.Namespace) -> int:
@@ -10389,6 +10399,7 @@ def cmd_reproduce(args: argparse.Namespace) -> int:
               for f in (*reproduce_mod.CALL_FIELDS, *reproduce_mod.NAMED_BY_THE_REPRODUCING_CALL)}
     parser = build_parser()
 
+    strict_mode = getattr(args, "strict", None)
     steps: list[dict] = []
     stopped: str | None = None
     for step in reproduce_mod.PIPELINE_STEPS:
@@ -10458,7 +10469,8 @@ def cmd_reproduce(args: argparse.Namespace) -> int:
             # before the error goes on (issue #990).
             steps.append({**entry, "status": "stopped", "exit_code": 1,
                           "reason": f"the {step} step raised {type(exc).__name__}: {str(exc)[:500]}"})
-            _write_reproduce_event(original_run, original, out_dir, env, severity, steps, step)
+            _write_reproduce_event(original_run, original, out_dir, env, severity, steps, step,
+                                   strict_mode=strict_mode)
             raise
         if code:
             steps.append({**entry, "status": "stopped", "exit_code": code,
@@ -10468,15 +10480,30 @@ def cmd_reproduce(args: argparse.Namespace) -> int:
             break
         steps.append({**entry, "status": "run", "exit_code": 0})
 
-    code, unrun = _write_reproduce_event(original_run, original, out_dir, env, severity, steps, stopped)
+    code, unrun, diffs, strict_failed = _write_reproduce_event(
+        original_run, original, out_dir, env, severity, steps, stopped, strict_mode=strict_mode)
 
     print(f"reproduced into {out_dir}. environment: {severity['severity']}")
     for step in steps:
         if step["status"] != "run":
             print(f"[{step['step']}] {step['status']}: {step['reason']}")
+    for step_name, fields in diffs["steps"].items():
+        print(f"[{step_name}] differs: {', '.join(fields)}")
+    if diffs["artifact"]:
+        print(f"[artifact] differs: {', '.join(diffs['artifact'])}")
+    if strict_failed:
+        print(f"strict reproduction failed (exit {reproduce_mod.REPRODUCE_DIFFERS_EXIT_CODE}): "
+              f"differences found under environment {severity['severity']} (mode={strict_mode})")
     # A run that stopped at a step is not a successful reproduction, even though the record it wrote names the
-    # steps that ran (issue #150, PR #161 review rounds 2 and 3).
-    return code or (1 if unrun else 0)
+    # steps that ran (issue #150, PR #161 review rounds 2 and 3). Under `--strict`, differences under a matching
+    # environment exit with a dedicated code (`REPRODUCE_DIFFERS_EXIT_CODE`) reserved apart from stopped-step codes
+    # (issue #867): if a stopped step itself ever returns that same number, translate it to 1 at the reproduce
+    # boundary so callers can always distinguish `stopped` from `differs` by exit code.
+    if code:
+        return 1 if code == reproduce_mod.REPRODUCE_DIFFERS_EXIT_CODE else code
+    if unrun:
+        return 1
+    return reproduce_mod.REPRODUCE_DIFFERS_EXIT_CODE if strict_failed else 0
 
 
 # -- parser -----------------------------------------------------------------------
@@ -11709,6 +11736,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--generation-server-trust-model", action="store_true", default=None,
                    help="read that server's generations even when the names it reports do not name the run's "
                         "model. The record's word is not put back: it vouched for the recorded server (issue #967)")
+    p.add_argument("--strict", nargs="?", const="same", default=None, choices=reproduce_mod.STRICT_MODES,
+                   help=f"exit with code {reproduce_mod.REPRODUCE_DIFFERS_EXIT_CODE} and record status 'differs' "
+                        "when values or artifact hashes differ under a matching environment (`--strict` or "
+                        "`--strict same` checks severity 'same'; `--strict names_only` also treats severity "
+                        "'names_only' as matching; 'changes_the_reading' and 'not_judged' never fail; issue #867)")
     p.set_defaults(fn=cmd_reproduce, config="reproduce")
 
     p = sub.add_parser("publish", help="upload to the Hugging Face Hub, gated on the record (issue #148)")
