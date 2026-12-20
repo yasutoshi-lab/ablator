@@ -30,12 +30,18 @@ def template_thinks(tokenizer, *, chat_template_kwargs: dict | None = None) -> t
     """
     from .chat_template import apply_chat_template, resolve_chat_template_kwargs, validate_chat_template_kwargs
     from .evaluate.decode import THINK_PAIRS
+    from .reasoning_effort import active_reasoning_effort
 
     effective = resolve_chat_template_kwargs(chat_template_kwargs)
+    effort_spec = active_reasoning_effort()
     template = getattr(tokenizer, "chat_template", None)
     if not template:
         if effective:
             validate_chat_template_kwargs(tokenizer, effective)
+        if effort_spec and effort_spec.get("delivery") == "harmony_system":
+            raise ValueError(
+                "tokenizer has no chat_template, so system message for reasoning effort cannot be applied (issue #621)"
+            )
         # A model with no template can still open the block itself, so its tokenizer is read (review round 10).
         if holds_think_token(tokenizer):
             return True, ("the tokenizer carries no chat template but holds the think tag as a token of its own, so "
@@ -44,6 +50,13 @@ def template_thinks(tokenizer, *, chat_template_kwargs: dict | None = None) -> t
     if effective:
         # Validate before rendering so unsupported kwargs fail fast instead of falling into the generic render fallback.
         validate_chat_template_kwargs(tokenizer, effective)
+    if effort_spec is not None:
+        lvl = effort_spec.get("level")
+        fam = effort_spec.get("family")
+        deliv = effort_spec.get("delivery")
+        if lvl == "none":
+            return False, f"reasoning_effort={lvl!r} ({fam}/{deliv})"
+        return True, f"reasoning_effort={lvl!r} ({fam}/{deliv})"
     if isinstance(template, dict):
         # A tokenizer can carry named templates; the one a rendering with no name reads is the `default` one (review
         # round 5).

@@ -24,6 +24,17 @@ THINK_PAIRS = (("<think>", "</think>"), ("<thinking>", "</thinking>"), ("<|think
 THINK_OPEN_TEXTS = tuple(open_ for open_, _ in THINK_PAIRS)
 THINK_CLOSE_TEXTS = tuple(close for _, close in THINK_PAIRS)
 THINK_TAG_TEXTS = THINK_OPEN_TEXTS + THINK_CLOSE_TEXTS
+# Harmony channel control tokens (gpt-oss, issue #621): kept during decode so analysis vs final channels remain
+# distinguishable for channel-based answer-segment extraction.
+HARMONY_KEEP_TEXTS = (
+    "<|channel|>", "<|message|>", "<|start|>", "<|end|>", "<|return|>", "<|constrain|>", "<|call|>",
+)
+PRESERVED_STRUCTURAL_TOKENS = THINK_TAG_TEXTS + HARMONY_KEEP_TEXTS
+HARMONY_CHANNEL_RE = re.compile(
+    r"<\|channel\|>([a-zA-Z0-9_-]+)(?:[^<]*?(?:<\|constrain\|>[^<]*)?)?<\|message\|>",
+    re.IGNORECASE,
+)
+HARMONY_STOP_RE = re.compile(r"<\|(?:end|return|start|call|channel)\|>", re.IGNORECASE)
 THINK_OPEN_PATTERN = "|".join(re.escape(t) for t in THINK_OPEN_TEXTS)
 THINK_CLOSE_PATTERN = "|".join(re.escape(t) for t in THINK_CLOSE_TEXTS)
 OPEN_TAG = "<think>"
@@ -31,6 +42,61 @@ OPEN_TAG = "<think>"
 # wrote is followed by the template's own turn markers, so it is not read as an open block (PR #318 review
 # round 1).
 ENDS_OPEN = re.compile(rf"({THINK_OPEN_PATTERN})\s*$", re.IGNORECASE)
+
+
+def has_harmony_tokens(tokenizer) -> bool:
+    """True when the tokenizer carries Harmony channel tokens (`<|channel|>`), e.g. gpt-oss (issue #621)."""
+    for token in (getattr(tokenizer, "added_tokens_decoder", None) or {}).values():
+        if str(getattr(token, "content", token)) == "<|channel|>":
+            return True
+    convert = getattr(tokenizer, "convert_tokens_to_ids", None)
+    if callable(convert):
+        unk = getattr(tokenizer, "unk_token_id", None)
+        token_id = convert("<|channel|>")
+        if isinstance(token_id, int) and token_id != unk:
+            return True
+    template = getattr(tokenizer, "chat_template", None)
+    if isinstance(template, str) and "<|channel|>" in template:
+        return True
+    if isinstance(template, dict):
+        if any(isinstance(v, str) and "<|channel|>" in v for v in template.values()):
+            return True
+    return False
+
+
+def harmony_final_header_end(text: str) -> int | None:
+    """Character index immediately after the last Harmony `final` channel header, or None (issue #621)."""
+    if not text or "<|channel|>" not in text.lower():
+        return None
+    final_match = None
+    for m in HARMONY_CHANNEL_RE.finditer(text):
+        if m.group(1).lower() == "final":
+            final_match = m
+    return final_match.end() if final_match is not None else None
+
+
+def harmony_answer_segment(text: str) -> tuple[str | None, bool, int | None]:
+    """Extract the `final` channel answer from a Harmony-formatted response (issue #621).
+
+    Returns `(answer_text, truncated_inside_reasoning, answer_start_offset)`:
+    - `(None, False, None)` when the text does not contain Harmony channel markers (`<|channel|>`), allowing
+      callers to fall back to `<think>` tag parsing.
+    - `(segment, False, start_offset)` when a `final` channel message is present; `start_offset` is the character
+      offset in `text` where the trimmed answer begins.
+    - `("", True, None)` when Harmony channel markers are present (e.g. `analysis` / `commentary`) without a
+      `final` channel message, indicating the generation ended inside reasoning.
+    """
+    if not text or "<|channel|>" not in text.lower():
+        return None, False, None
+    msg_start = harmony_final_header_end(text)
+    if msg_start is None:
+        return "", True, None
+    stop = HARMONY_STOP_RE.search(text, msg_start)
+    body_end = stop.start() if stop is not None else len(text)
+    raw_body = text[msg_start:body_end]
+    stripped = raw_body.strip()
+    leading = len(raw_body) - len(raw_body.lstrip())
+    return stripped, False, msg_start + leading
 
 
 def prompt_opens_think(rendered: str) -> bool:
@@ -88,13 +154,14 @@ def special_ids(tokenizer) -> set[int]:
     for token_id, token in (getattr(tokenizer, "added_tokens_decoder", None) or {}).items():
         if getattr(token, "special", False):
             ids.add(int(token_id))
+    preserved = PRESERVED_STRUCTURAL_TOKENS if has_harmony_tokens(tokenizer) else THINK_TAG_TEXTS
     for token_id, token in (getattr(tokenizer, "added_tokens_decoder", None) or {}).items():
-        if str(getattr(token, "content", token)) in THINK_TAG_TEXTS:
+        if str(getattr(token, "content", token)) in preserved:
             ids.discard(int(token_id))
     convert = getattr(tokenizer, "convert_tokens_to_ids", None)
     if callable(convert):
         unk = getattr(tokenizer, "unk_token_id", None)
-        for tag in THINK_TAG_TEXTS:
+        for tag in preserved:
             token_id = convert(tag)
             if isinstance(token_id, int) and token_id != unk:
                 ids.discard(token_id)

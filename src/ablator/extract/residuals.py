@@ -41,17 +41,27 @@ def render_pair(tokenizer, prompt: str, *, chat_template_kwargs: dict[str, Any] 
     the last word of the content. The second ends where the model begins generating. A tokenizer with no chat
     template writes the prompt as it is, so the two renders are the same text and the two positions are one place.
     """
-    from ..chat_template import apply_chat_template, resolve_chat_template_kwargs, validate_chat_template_kwargs
+    from ..chat_template import (
+        active_system_message,
+        apply_chat_template,
+        resolve_chat_template_kwargs,
+        validate_chat_template_kwargs,
+    )
 
     effective = resolve_chat_template_kwargs(chat_template_kwargs)
+    effective_sys = active_system_message()
     messages = [{"role": "user", "content": prompt}]
     if getattr(tokenizer, "chat_template", None):
         return (apply_chat_template(tokenizer, messages, tokenize=False, add_generation_prompt=False,
-                                    chat_template_kwargs=effective),
+                                    chat_template_kwargs=effective, system_message=effective_sys),
                 apply_chat_template(tokenizer, messages, tokenize=False, add_generation_prompt=True,
-                                    chat_template_kwargs=effective))
+                                    chat_template_kwargs=effective, system_message=effective_sys))
     if effective:
         validate_chat_template_kwargs(tokenizer, effective)
+    if effective_sys:
+        raise ValueError(
+            "tokenizer has no chat_template, so system message for reasoning effort cannot be applied (issue #621)"
+        )
     return prompt, prompt
 
 
