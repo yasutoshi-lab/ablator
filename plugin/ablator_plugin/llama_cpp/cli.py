@@ -104,6 +104,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--prefix-caching", action=argparse.BooleanOptionalAction, default=True,
                    help="enable or disable llama-server prefix caching (`--no-prefix-caching` passes --no-cache-prompt "
                         "--cache-ram 0 --cache-reuse 0 and defaults cache_prompt=False; issue #1113)")
+    p.add_argument("--speculative-decoding", choices=("ngram",), default=None,
+                   help="opt-in training-free speculative decoding (`ngram` passes --lookup; off by default because "
+                        "speculative decoding can degrade high-concurrency workloads; issue #1116)")
+    p.add_argument("--draft-max", type=positive, default=None,
+                   help="max drafted tokens per step for --speculative-decoding ngram (--draft-max; issue #1116)")
     p.add_argument("--background", action="store_true", help="return once the server answers, leaving it running")
     p.add_argument("--record-file", default=None,
                    help="write the server's record here once it answers, for `ablator agentic --server-record`")
@@ -150,6 +155,8 @@ def main(argv: list[str] | None = None) -> int:
                                      ram_budget=budget, log=log, threads=args.threads, host=args.host,
                                      port=args.port, sampling={key: getattr(args, key) for key in SAMPLING_ARGS},
                                      prefix_caching=args.prefix_caching,
+                                     speculative_decoding=args.speculative_decoding,
+                                     draft_max=args.draft_max,
                                      unit=None if args.no_ram_cap else f"ablator-llama-server-{args.port}")
         if record is not None:
             try:

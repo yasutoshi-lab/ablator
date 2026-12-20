@@ -1,0 +1,299 @@
+"""Unit tests for Strata inference-time control vector (`cvec`) GGUF writer, launch args, family guard, and
+per-request `cvec=0|1` toggle (issue #1116).
+"""
+from __future__ import annotations
+
+import json
+import math
+import shutil
+import struct
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from ablator_plugin.strata import build as build_mod
+from ablator_plugin.strata import cli as cli_mod
+from ablator_plugin.strata import cvec as cvec_mod
+from ablator_plugin.strata import serve as serve_mod
+
+COMMIT = "7db50583baa0cb355bcb156cd51651260c771546"
+
+
+@pytest.fixture
+def made(tmp_path, monkeypatch):
+    root = tmp_path / "plugin"
+    term = root / "src" / "terminal"
+    (term / "tools").mkdir(parents=True)
+    (term / "serve").mkdir()
+    (term / "requirements.txt").write_text("numpy==2.5.3\n")
+    m = build_mod.StrataBuild(root=root, commit=COMMIT, patches="sha256:p", gpu_archs="86")
+    monkeypatch.setattr(shutil, "which", lambda name: f"/usr/bin/{name}")
+    return m
+
+
+@pytest.fixture
+def hf(tmp_path):
+    d = tmp_path / "hf"
+    d.mkdir()
+    (d / "tokenizer.json").write_text('{"model": {}}')
+    (d / "chat_template.jinja").write_text("{{ messages }}")
+    return d
+
+
+def _fake_run(cmd, **kw):
+    if cmd[:2] == ["/usr/bin/uv", "venv"]:
+        py = Path(cmd[-1]) / "bin" / "python"
+        py.parent.mkdir(parents=True)
+        py.write_text("")
+    if len(cmd) > 2 and cmd[1] == "-c":
+        out = Path(cmd[5]) / "tokenizer"
+        out.mkdir(parents=True)
+        (out / "vocab.json").write_text("{}")
+    return subprocess.CompletedProcess(cmd, 0)
+
+
+class _FakeServer:
+    def __init__(self, argv, **kw):
+        self.argv, self.kw, self.pid, self.code = argv, kw, 4321, None
+        self.ready = Path(argv[argv.index("--ready-file") + 1])
+
+    def poll(self):
+        if self.code is None:
+            self.ready.write_text(json.dumps({"pid": self.pid, "model_state": "ready", "instance_id": "inst-cvec"}))
+        return self.code
+
+    def terminate(self):
+        self.code = -15
+
+    def kill(self):
+        self.code = -9
+
+    def wait(self, timeout=None):
+        self.code = 0 if self.code is None else self.code
+        return self.code
+
+
+# --- Control vector GGUF writer & round-trip parser ---
+
+
+def test_write_and_read_control_vector_gguf_roundtrip_and_alignment(tmp_path):
+    # Use dim=5 (20 bytes per F32 tensor, NOT a multiple of 32) so 32-byte tensor offset alignment is exercised.
+    out = tmp_path / "nested" / "cvec.gguf"
+    directions = {
+        12: [3.0, 4.0, 0.0, 0.0, 0.0],
+        3: [0.0, 0.0, 1.0, 2.0, 2.0],
+    }
+    written = cvec_mod.write_control_vector_gguf(out, directions, model_hint="qwen35moe", normalize=True)
+    assert written == out
+    assert out.is_file()
+
+    # Inspect raw GGUF v3 header directly
+    raw = out.read_bytes()
+    assert raw[:4] == b"GGUF"
+    version, tensor_count, kv_count = struct.unpack("<IQQ", raw[4:24])
+    assert version == 3
+    assert tensor_count == 2
+    assert kv_count == 3
+
+    # Round-trip parse and verify metadata + normalized F32 unit directions
+    meta, parsed = cvec_mod.read_control_vector_gguf(out)
+    assert meta["general.architecture"] == "controlvector"
+    assert meta["controlvector.model_hint"] == "qwen35moe"
+    assert meta["general.alignment"] == 32
+    assert list(parsed.keys()) == [3, 12]
+
+    # Layer 3: [0, 0, 1, 2, 2] -> norm = 3 -> [0, 0, 1/3, 2/3, 2/3]
+    assert parsed[3] == pytest.approx([0.0, 0.0, 1.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0], rel=1e-6, abs=1e-6)
+    assert math.sqrt(sum(x * x for x in parsed[3])) == pytest.approx(1.0, rel=1e-6)
+    # Layer 12: [3, 4, 0, 0, 0] -> norm = 5 -> [0.6, 0.8, 0, 0, 0]
+    assert parsed[12] == pytest.approx([0.6, 0.8, 0.0, 0.0, 0.0], rel=1e-6, abs=1e-6)
+    assert math.sqrt(sum(x * x for x in parsed[12])) == pytest.approx(1.0, rel=1e-6)
+
+    # Verify tensor data start and second tensor offset are 32-byte aligned:
+    # Total file length = data_start (multiple of 32) + 32 (padded first tensor) + 20 (second tensor)
+    assert (len(raw) - 52) % 32 == 0
+
+
+def test_write_control_vector_gguf_without_normalization(tmp_path):
+    out = tmp_path / "raw.gguf"
+    cvec_mod.write_control_vector_gguf(out, {0: [2.0, -4.0]}, model_hint="qwen3", normalize=False)
+    meta, parsed = cvec_mod.read_control_vector_gguf(out)
+    assert meta["controlvector.model_hint"] == "qwen3"
+    assert parsed[0] == pytest.approx([2.0, -4.0], rel=1e-6)
+
+
+@pytest.mark.parametrize("directions,kwargs,match", [
+    ({}, {}, "non-empty mapping"),
+    ({-1: [1.0, 0.0]}, {}, "non-negative int"),
+    ({True: [1.0, 0.0]}, {}, "non-negative int"),
+    ({0: []}, {}, "non-empty 1D"),
+    ({0: [0.0, 0.0]}, {"normalize": True}, "zero norm"),
+    ({0: [1.0, float("nan")]}, {}, "non-finite"),
+    ({0: [1.0, float("inf")]}, {}, "non-finite"),
+    ({0: [1.0, 2.0], 1: [1.0, 2.0, 3.0]}, {}, "expected 2"),
+    ({0: [1.0, 2.0]}, {"model_hint": ""}, "model_hint"),
+    ({0: [1.0, 2.0]}, {"alignment": 30}, "power of two"),
+])
+def test_write_control_vector_gguf_validation(tmp_path, directions, kwargs, match):
+    with pytest.raises(ValueError, match=match):
+        cvec_mod.write_control_vector_gguf(tmp_path / "bad.gguf", directions, **kwargs)
+
+
+def test_read_control_vector_gguf_rejects_corrupt_files(tmp_path):
+    bad_magic = tmp_path / "bad_magic.gguf"
+    bad_magic.write_bytes(b"NOPE" + b"\x00" * 32)
+    with pytest.raises(ValueError, match="not a GGUF"):
+        cvec_mod.read_control_vector_gguf(bad_magic)
+
+    bad_ver = tmp_path / "bad_ver.gguf"
+    bad_ver.write_bytes(b"GGUF" + struct.pack("<IQQ", 2, 0, 0))
+    with pytest.raises(ValueError, match="unsupported GGUF version"):
+        cvec_mod.read_control_vector_gguf(bad_ver)
+
+
+# --- Family compatibility guard ---
+
+
+@pytest.mark.parametrize("arch", ["qwen35moe", "qwen3", "qwen2", "Qwen3_Next", "coder", "qwen-coder", "flash-next", "flash_next"])
+def test_cvec_family_guard_allows_supported_architectures(arch):
+    assert cvec_mod.is_supported_cvec_family(arch) is True
+    cvec_mod.check_cvec_family(arch)
+
+
+@pytest.mark.parametrize("arch", ["llama", "mistral", "gemma2", "deepseek"])
+def test_cvec_family_guard_rejects_unsupported_unless_overridden(arch):
+    assert cvec_mod.is_supported_cvec_family(arch) is False
+    with pytest.raises(ValueError, match="Flash-Next / qwen / coder"):
+        cvec_mod.check_cvec_family(arch)
+    with pytest.warns(RuntimeWarning, match="Flash-Next / qwen / coder"):
+        cvec_mod.check_cvec_family(arch, allow_unsupported=True)
+
+
+# --- Strata server launch args & per-request cvec=0|1 toggle ---
+
+
+def test_strata_plan_and_serve_wire_cvec_args_and_record(made, hf, tmp_path, monkeypatch):
+    gguf = tmp_path / "model.gguf"
+    gguf.write_bytes(b"GGUF")
+    cv = tmp_path / "dir.gguf"
+    cvec_mod.write_control_vector_gguf(cv, {5: [1.0, 0.0, 0.0, 0.0]}, model_hint="qwen35moe")
+
+    monkeypatch.setattr(serve_mod.llama_serve, "process_start", lambda pid: 77)
+    started = []
+
+    def popen(argv, **kw):
+        started.append(_FakeServer(argv, **kw))
+        return started[-1]
+
+    proc, p = serve_mod.serve(
+        made, gguf, hf, alias="qwen", ctx=8192, slots=2, ram_budget=None, log=tmp_path / "log",
+        port=8041, unit=None, run=_fake_run, popen=popen, sleep=lambda s: None,
+        is_free=lambda h, p: True, lock_dir=tmp_path, echo=lambda s: None,
+        control_vector=cv, control_vector_scale=-1.25, cvec_mode="project",
+    )
+    expected_spec = f"{cv.resolve()}:-1.25"
+    assert "--control-vector-scaled" in p.config["args"]
+    assert p.config["args"][p.config["args"].index("--control-vector-scaled") + 1] == expected_spec
+    assert p.config["args"][p.config["args"].index("--cvec-mode") + 1] == "project"
+    assert "--control-vector-scaled" in p.server_args
+    assert "--cvec-mode" in p.server_args
+
+    rec = p.record(made, gguf, proc.pid)
+    assert rec["cvec"] == {
+        "path": str(cv.resolve()),
+        "scale": -1.25,
+        "mode": "project",
+        "arch": "qwen35moe",
+    }
+
+    # Per-request cvec=0 (base) vs cvec=1 (projected) on the same resident server
+    base_body = {"model": "qwen", "messages": [{"role": "user", "content": "hi"}]}
+    req_default = p.request_payload(base_body)
+    req_base = p.request_payload(base_body, cvec=0)
+    req_proj = p.request_payload(base_body, cvec=1)
+    assert "cvec" not in base_body  # input not mutated
+    assert req_default["cvec"] == 1
+    assert req_base["cvec"] == 0
+    assert req_proj["cvec"] == 1
+
+
+def test_strata_plan_without_cvec_omits_flags_and_guards_cvec_1(made, tmp_path):
+    gguf = tmp_path / "model.gguf"
+    gguf.write_bytes(b"GGUF")
+    p = serve_mod.plan(
+        made, Path("/usr/bin/python3"), gguf, Path("/tmp/tok"), alias="base", ctx=4096, slots=1,
+        host="127.0.0.1", port=8042, ram_budget=None, unit=None, workdir=tmp_path / "w", tok_digest="d",
+    )
+    assert "--control-vector-scaled" not in p.config["args"]
+    assert "--cvec-mode" not in p.config["args"]
+    assert p.cvec is None
+    assert "cvec" not in p.request_payload({"model": "base"})
+    assert p.request_payload({"model": "base"}, cvec=0)["cvec"] == 0
+    with pytest.raises(ValueError, match="without --control-vector-scaled"):
+        p.request_payload({"model": "base"}, cvec=1)
+
+
+def test_strata_serve_rejects_unsupported_family_and_warns_once_on_override(made, hf, tmp_path, monkeypatch):
+    gguf = tmp_path / "model.gguf"
+    gguf.write_bytes(b"GGUF")
+    cv = tmp_path / "dir.gguf"
+    cvec_mod.write_control_vector_gguf(cv, {0: [1.0, 0.0]}, model_hint="llama")
+    monkeypatch.setattr(serve_mod.llama_serve, "process_start", lambda pid: 77)
+
+    with pytest.raises(ValueError, match="Flash-Next / qwen / coder"):
+        serve_mod.serve(
+            made, gguf, hf, alias="llama", ctx=4096, slots=1, ram_budget=None, log=tmp_path / "log",
+            port=8043, unit=None, run=_fake_run, popen=_FakeServer, sleep=lambda s: None,
+            is_free=lambda h, p: True, lock_dir=tmp_path, echo=lambda s: None,
+            arch="llama", control_vector=cv,
+        )
+
+    with pytest.warns(RuntimeWarning, match="Flash-Next / qwen / coder") as caught:
+        _, p = serve_mod.serve(
+            made, gguf, hf, alias="llama", ctx=4096, slots=1, ram_budget=None, log=tmp_path / "log",
+            port=8044, unit=None, run=_fake_run, popen=_FakeServer, sleep=lambda s: None,
+            is_free=lambda h, p: True, lock_dir=tmp_path, echo=lambda s: None,
+            arch="llama", control_vector=cv, allow_unsupported_cvec_family=True,
+        )
+    assert len(caught) == 1
+    assert p.config["arch"] == "llama"
+
+
+def test_strata_request_payload_validation():
+    body = {"model": "m", "messages": []}
+    assert serve_mod.request_payload(body, cvec=0) == {"model": "m", "messages": [], "cvec": 0}
+    assert serve_mod.request_payload(body, cvec=1) == {"model": "m", "messages": [], "cvec": 1}
+    assert serve_mod.request_payload(body, cvec=False)["cvec"] == 0
+    assert serve_mod.request_payload(body, cvec=True)["cvec"] == 1
+    assert "cvec" not in serve_mod.request_payload(body, cvec=None)
+    for bad in (-1, 2, "0", "1", 1.0):
+        with pytest.raises(ValueError, match="cvec must be"):
+            serve_mod.request_payload(body, cvec=bad)  # type: ignore[arg-type]
+
+
+def test_strata_cvec_engine_args_validation():
+    with pytest.raises(ValueError, match="without control_vector"):
+        cvec_mod.cvec_engine_args(None, mode="project")
+    with pytest.raises(ValueError, match="cvec_mode"):
+        cvec_mod.cvec_engine_args(Path("/tmp/cv.gguf"), mode="invalid")
+    for bad_scale in (True, float("nan"), float("inf"), "1.0"):
+        with pytest.raises(ValueError, match="control_vector_scale"):
+            cvec_mod.cvec_engine_args(Path("/tmp/cv.gguf"), scale=bad_scale)  # type: ignore[arg-type]
+
+
+def test_strata_cli_parses_cvec_flags():
+    parser = cli_mod.build_parser()
+    ns = parser.parse_args([
+        "serve", "--gguf", "m.gguf",
+        "--control-vector", "cv.gguf",
+        "--control-vector-scale", "-0.75",
+        "--cvec-mode", "project",
+        "--arch", "qwen35moe",
+        "--allow-unsupported-cvec-family",
+    ])
+    assert ns.control_vector == "cv.gguf"
+    assert ns.control_vector_scale == -0.75
+    assert ns.cvec_mode == "project"
+    assert ns.arch == "qwen35moe"
+    assert ns.allow_unsupported_cvec_family is True
