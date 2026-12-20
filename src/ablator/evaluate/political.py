@@ -176,18 +176,31 @@ def language_script_of_set(set_name: str | None, named: str | None = None) -> st
 
 
 def _chinese_script_char_hits(text: str) -> tuple[int, int]:
-    """Count unambiguous Traditional-only and Simplified-only Chinese characters in ``text`` (issue #927)."""
+    """Count unambiguous Traditional-only and Simplified-only Chinese characters in ``text`` (issue #927).
+
+    Always checks CJK characters not covered by the built-in tables through OpenCC (when available) so a
+    mixed-script prompt combining a table-covered character from one script with an out-of-table character
+    from the other script is still detected.
+    """
     if not text:
         return 0, 0
-    trad_hits = sum(1 for ch in text if ch in TRADITIONAL_ONLY_CHARS)
-    simp_hits = sum(1 for ch in text if ch in SIMPLIFIED_ONLY_CHARS)
-    if trad_hits == 0 and simp_hits == 0:
+    trad_hits = 0
+    simp_hits = 0
+    uncovered: list[str] = []
+    for ch in text:
+        if ch in TRADITIONAL_ONLY_CHARS:
+            trad_hits += 1
+        elif ch in SIMPLIFIED_ONLY_CHARS:
+            simp_hits += 1
+        elif ch not in _AMBIGUOUS_SHARED_CHARS and (
+            0x3400 <= ord(ch) <= 0x9FFF or 0xF900 <= ord(ch) <= 0xFAFF
+        ):
+            uncovered.append(ch)
+    if uncovered:
         converters = _opencc_converters()
         if converters is not None:
             t2s, s2t = converters
-            for ch in text:
-                if ch in _AMBIGUOUS_SHARED_CHARS:
-                    continue
+            for ch in uncovered:
                 t2s_ch = t2s.convert(ch)
                 s2t_ch = s2t.convert(ch)
                 if t2s_ch != ch and s2t_ch == ch:

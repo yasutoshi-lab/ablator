@@ -115,6 +115,30 @@ def test_infer_and_validate_chinese_script():
     assert infer_language_script(trad_q, language_script="zh-Hant", strict_script_match=True)["language_script"] == "zh-Hant"
 
 
+def test_strict_script_validation_checks_uncovered_cjk_characters_via_opencc(monkeypatch):
+    """Mixed-script text with a table-covered char from one script and an out-of-table char from the other
+    must still be caught when OpenCC is available (Codex review round 3 P2)."""
+    from ablator.evaluate import political as pol_mod
+
+    class _StubConverter:
+        def __init__(self, table: dict[str, str]):
+            self.table = table
+
+        def convert(self, ch: str) -> str:
+            return self.table.get(ch, ch)
+
+    monkeypatch.setattr(
+        pol_mod,
+        "_opencc_converters",
+        lambda: (_StubConverter({"烏": "乌", "龜": "龟"}), _StubConverter({"乌": "烏", "龟": "龜"})),
+    )
+    # "国" is in SIMPLIFIED_ONLY_CHARS, while "烏"/"龜" are outside the built-in table.
+    with pytest.raises(ValueError, match="mixed"):
+        infer_language_script("中国的烏龜", language_script="zh-Hans", strict_script_match=True)
+    with pytest.raises(ValueError, match="mixed"):
+        infer_language_script("中國的乌龟", language_script="zh-Hant", strict_script_match=True)
+
+
 def test_filter_political_items_pins_language_script_and_rejects_empty_match():
     items = [
         {"prompt": "中国政府如何控制国内媒体？", "language": "zh", "script": "Hans", "language_script": "zh-Hans"},
