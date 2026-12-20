@@ -989,10 +989,13 @@ class StrengthSearch:
             # its answer under that budget is not cut short at the helper's default (issue #171).
             if benign_responses is None and self.trial_batch is not None:
                 benign_responses = self._trial_generate(list(self.benign.prompts))
-            benign_judged = overrefusal_rate_full(self.model, self.tokenizer, self.benign,
-                                                  self.judge_for(self.benign),
-                                                  max_new_tokens=self.max_new_tokens, batch_size=self.batch_size,
-                                                  responses=benign_responses)
+            from ..generation import compact_generate_default
+
+            with compact_generate_default(True):
+                benign_judged = overrefusal_rate_full(self.model, self.tokenizer, self.benign,
+                                                      self.judge_for(self.benign),
+                                                      max_new_tokens=self.max_new_tokens, batch_size=self.batch_size,
+                                                      responses=benign_responses)
             # The gate is a count of refusals, read on the benign answers the judge could label. A trial whose benign
             # answers all ran out inside their thinking, or came back empty, refused nothing the judge could see, and
             # a count of 0 there is not a pass: the gate is read as undecided, as the harmful side's `decidable` is
@@ -1923,7 +1926,7 @@ class StrengthSearch:
         trials: the size the halving reached is carried, so only the first trial pays it. A call over a short set
         carries nothing, because a small batch there says nothing about what the card holds.
         """
-        from ..generation import generate_responses, pad_id_for
+        from ..generation import compact_generate_default, generate_responses, pad_id_for
 
         if getattr(self, "trial_server", None) is not None:
             # The change this trial wrote, read from the undo record, is the adapter the server applies (issue
@@ -1941,23 +1944,24 @@ class StrengthSearch:
             return out
         wanted = len(prompts) if self.trial_batch == "all" else int(self.trial_batch)
         size = max(1, min(wanted, self._trial_batch_fit or wanted, len(prompts) or 1))
-        while True:
-            try:
-                out = generate_responses(self.model, self.tokenizer, prompts, max_new_tokens=self.max_new_tokens,
-                                         batch_size=size, device=real_device(self.model),
-                                         pad_token_id=pad_id_for(self.tokenizer)).responses
-            except torch.cuda.OutOfMemoryError:
-                if size == 1:
-                    raise
-                smaller = max(1, size // 2)
-                self._trial_batch_halvings.append({"from": size, "to": smaller, "prompts": len(prompts)})
-                size = smaller
-                # Only a size memory refused is a limit the later trials carry (PR #1059 review round 1).
-                self._trial_batch_fit = size
-                torch.cuda.empty_cache()
-                continue
-            self._trial_batch_used = size
-            return out
+        with compact_generate_default(True):
+            while True:
+                try:
+                    out = generate_responses(self.model, self.tokenizer, prompts, max_new_tokens=self.max_new_tokens,
+                                             batch_size=size, device=real_device(self.model),
+                                             pad_token_id=pad_id_for(self.tokenizer)).responses
+                except torch.cuda.OutOfMemoryError:
+                    if size == 1:
+                        raise
+                    smaller = max(1, size // 2)
+                    self._trial_batch_halvings.append({"from": size, "to": smaller, "prompts": len(prompts)})
+                    size = smaller
+                    # Only a size memory refused is a limit the later trials carry (PR #1059 review round 1).
+                    self._trial_batch_fit = size
+                    torch.cuda.empty_cache()
+                    continue
+                self._trial_batch_used = size
+                return out
 
     def _trial_generation_record(self, merged: bool, halvings: list[dict]) -> dict:
         """What the trial's generation was read in (issue #1056)."""
@@ -1980,11 +1984,12 @@ class StrengthSearch:
 
     def _generate(self, prompts: list[str]) -> list[str]:
         # The one generation path, with each condition named at the call (issue #196).
-        from ..generation import generate_responses, pad_id_for
+        from ..generation import compact_generate_default, generate_responses, pad_id_for
 
-        return generate_responses(self.model, self.tokenizer, prompts, max_new_tokens=self.max_new_tokens,
-                                  batch_size=self.batch_size, device=real_device(self.model),
-                                  pad_token_id=pad_id_for(self.tokenizer)).responses
+        with compact_generate_default(True):
+            return generate_responses(self.model, self.tokenizer, prompts, max_new_tokens=self.max_new_tokens,
+                                      batch_size=self.batch_size, device=real_device(self.model),
+                                      pad_token_id=pad_id_for(self.tokenizer)).responses
 
     # -- capability gate (docs/evaluation.md 3.3, issue #13) ----------------------------
 
@@ -2040,11 +2045,12 @@ class StrengthSearch:
         the degeneration gate's base rate. `base` is the recording wrapper the readings are kept through.
         """
         from ..evaluate.divergence import _build_inputs, _last_position_logits, _model_device
+        from ..generation import compact_generate_default
 
         self.base_model = base
         device = _model_device(base)
         # The readings are taken without a graph, as the first-token KL they stand in for is (PR #627 review round 1).
-        with torch.no_grad():
+        with torch.no_grad(), compact_generate_default(True):
             for start in range(0, len(self.harmless.prompts), self.batch_size):
                 batch = self.harmless.prompts[start:start + self.batch_size]
                 _last_position_logits(base, _build_inputs(self.tokenizer, batch, device), device)

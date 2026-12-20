@@ -3111,6 +3111,15 @@ def split_stages_unestimated(args: argparse.Namespace, run_dir: Path) -> str | N
 
 
 def cmd_edit(args: argparse.Namespace) -> int:
+    # Normal edit search enables active-row compaction by default; --deterministic-audit and
+    # ABLATOR_COMPACT_GENERATE=0 still disable it via resolve_compact() precedence (issue #1187).
+    from .generation import compact_generate_default
+
+    with compact_generate_default(True):
+        return _cmd_edit(args)
+
+
+def _cmd_edit(args: argparse.Namespace) -> int:
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
     # The search judges under the budget the run's extract judged its filter under, unless the call names one, so

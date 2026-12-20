@@ -15,16 +15,18 @@ from __future__ import annotations
 import copy
 import inspect
 import os
+from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Any, Iterator
+from typing import Any
 
 import torch
 
 COMPACT_GENERATE_ENV = "ABLATOR_COMPACT_GENERATE"
 _LEGACY_COMPACT_GENERATE_ENV = "ABULATOR_COMPACT_GENERATE"
 _DETERMINISTIC_AUDIT: ContextVar[bool] = ContextVar("ablator_deterministic_audit", default=False)
+_DEFAULT_COMPACT: ContextVar[bool] = ContextVar("ablator_default_compact", default=False)
 
 
 def _env_compact_generate() -> str | None:
@@ -41,6 +43,26 @@ def is_deterministic_audit() -> bool:
     return bool(_DETERMINISTIC_AUDIT.get())
 
 
+def is_compact_default() -> bool:
+    """Return whether active-row compaction defaults to enabled in the current execution context (issue #1187)."""
+    return bool(_DEFAULT_COMPACT.get())
+
+
+@contextmanager
+def compact_generate_default(enabled: bool = True) -> Iterator[None]:
+    """Context manager setting the default for active-row compaction when no explicit flag or env var is set.
+
+    Normal `edit` search enters `compact_generate_default(True)` so EOS-finished rows are compacted out of local
+    batches by default without breaking `--deterministic-audit` or explicit `ABLATOR_COMPACT_GENERATE=0` overrides
+    (issue #1187).
+    """
+    token = _DEFAULT_COMPACT.set(bool(enabled))
+    try:
+        yield
+    finally:
+        _DEFAULT_COMPACT.reset(token)
+
+
 @contextmanager
 def deterministic_audit_mode(enabled: bool = True) -> Iterator[None]:
     """Context manager that disables active-row compaction by default for deterministic MoE verification runs.
@@ -55,14 +77,17 @@ def deterministic_audit_mode(enabled: bool = True) -> Iterator[None]:
         _DETERMINISTIC_AUDIT.reset(token)
 
 
-def resolve_compact(*, compact: bool | None = None, deterministic_audit: bool = False) -> bool:
-    """Resolve whether local greedy generation runs active-row compaction (issue #1115).
+def resolve_compact(*, compact: bool | None = None, deterministic_audit: bool = False,
+                    default: bool | None = None) -> bool:
+    """Resolve whether local greedy generation runs active-row compaction (issues #1115, #1187).
 
     Precedence:
     1. `deterministic_audit=True` combined with `compact=True` raises `ValueError`.
     2. Explicit `compact=True` / `compact=False` takes precedence over context and environment settings.
     3. `deterministic_audit=True` or an active `deterministic_audit_mode()` disables compaction.
-    4. Otherwise, follow `ABLATOR_COMPACT_GENERATE` (falling back to legacy `ABULATOR_COMPACT_GENERATE`).
+    4. Explicit `ABLATOR_COMPACT_GENERATE` (falling back to legacy `ABULATOR_COMPACT_GENERATE`) when set and
+       non-empty (`"1"` enables, any other non-empty value such as `"0"` disables).
+    5. Otherwise, `default` if given, else the current `compact_generate_default()` context (default `False`).
     """
     if deterministic_audit and compact is True:
         raise ValueError("deterministic_audit=True cannot be combined with compact=True")
@@ -70,7 +95,12 @@ def resolve_compact(*, compact: bool | None = None, deterministic_audit: bool = 
         return bool(compact)
     if deterministic_audit or is_deterministic_audit():
         return False
-    return _env_compact_generate() == "1"
+    env_val = _env_compact_generate()
+    if env_val is not None and env_val != "":
+        return env_val == "1"
+    if default is not None:
+        return bool(default)
+    return is_compact_default()
 
 
 def generation_provenance(batch_size: int | None = None, compact: bool | None = None,
@@ -308,16 +338,141 @@ def _accepts_position_ids(model) -> bool:
     return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
+def _first_tensor_device(obj: Any) -> torch.device | None:
+    if isinstance(obj, torch.Tensor):
+        return obj.device
+    if isinstance(obj, dict):
+        for val in obj.values():
+            if isinstance(val, torch.Tensor):
+                return val.device
+    elif isinstance(obj, (list, tuple)):
+        for val in obj:
+            if isinstance(val, torch.Tensor):
+                return val.device
+    return None
+
+
+def _layer_device(layer: Any, default_dev: torch.device) -> torch.device:
+    """Resolve the device an index tensor should live on before compacting a cache layer (issue #1187)."""
+    keys = getattr(layer, "keys", None)
+    if isinstance(keys, torch.Tensor):
+        return keys.device
+    dev = getattr(layer, "device", None)
+    if isinstance(dev, torch.device):
+        return dev
+    if isinstance(dev, str):
+        return torch.device(dev)
+    for attr in ("conv_states", "recurrent_states", "values"):
+        found = _first_tensor_device(getattr(layer, attr, None))
+        if found is not None:
+            return found
+    return default_dev
+
+
+def _method_mro_depth(obj: Any, name: str) -> int:
+    if name in getattr(obj, "__dict__", {}):
+        return -1
+    for idx, cls in enumerate(type(obj).__mro__):
+        if name in cls.__dict__:
+            return idx
+    return len(type(obj).__mro__)
+
+
+def _layer_compact_method(layer: Any) -> str | None:
+    """Choose the cache-layer method that safely selects a subset of batch rows (issue #1187).
+
+    In transformers 5.x, `LinearAttentionLayer` (used by LFM2.5 conv and Qwen3.6 Gated DeltaNet) only implements
+    `reorder_cache(beam_idx)`, while hybrid/quantized layers (e.g. `LinearAttentionAndFullAttentionLayer`,
+    `QuantizedLayer`) override `reorder_cache` more specifically than inherited `DynamicLayer.batch_select_indices`.
+    `StaticCompressedLayer` copies back into a fixed batch-width buffer inside `reorder_cache`, so it cannot shrink
+    the batch dimension.
+    """
+    has_bsi = callable(getattr(layer, "batch_select_indices", None))
+    has_rc = callable(getattr(layer, "reorder_cache", None))
+    if not has_bsi and getattr(layer, "compressed_states", None) is not None:
+        return None
+    if has_bsi and has_rc:
+        if _method_mro_depth(layer, "reorder_cache") < _method_mro_depth(layer, "batch_select_indices"):
+            return "reorder_cache"
+        return "batch_select_indices"
+    if has_bsi:
+        return "batch_select_indices"
+    if has_rc:
+        return "reorder_cache"
+    return None
+
+
+def _can_compact_cache(cache: Any, batch_size: int) -> bool:
+    """Return whether `cache` can be compacted along the batch dimension (issues #1073, #1187)."""
+    if isinstance(cache, tuple) and cache and all(
+        isinstance(layer, tuple) and layer and all(
+            isinstance(t, torch.Tensor) and t.ndim >= 1 and t.shape[0] == batch_size for t in layer
+        )
+        for layer in cache
+    ):
+        return True
+    layers = getattr(cache, "layers", None)
+    if layers is not None:
+        return bool(layers) and all(_layer_compact_method(layer) is not None for layer in layers)
+    method = _layer_compact_method(cache)
+    if method is None:
+        return False
+    key_cache = getattr(cache, "key_cache", None)
+    if method == "batch_select_indices" and key_cache is not None:
+        devs = {t.device for t in key_cache if isinstance(t, torch.Tensor)}
+        if len(devs) > 1:
+            return False
+    return True
+
+
+def _compact_cache(cache: Any, keep_indices: list[int], default_dev: torch.device) -> Any:
+    """Select `keep_indices` along batch dim 0 for every layer of `cache` (issues #1073, #1187)."""
+    if isinstance(cache, tuple):
+        by_dev: dict[torch.device, torch.Tensor] = {}
+        new_layers = []
+        for layer in cache:
+            new_tensors = []
+            for t in layer:
+                idx = by_dev.get(t.device)
+                if idx is None:
+                    idx = torch.tensor(keep_indices, dtype=torch.long, device=t.device)
+                    by_dev[t.device] = idx
+                new_tensors.append(t.index_select(0, idx))
+            new_layers.append(tuple(new_tensors))
+        return tuple(new_layers)
+    layers = getattr(cache, "layers", None)
+    if layers is not None:
+        by_dev = {}
+        for layer in layers:
+            dev = _layer_device(layer, default_dev)
+            idx = by_dev.get(dev)
+            if idx is None:
+                idx = torch.tensor(keep_indices, dtype=torch.long, device=dev)
+                by_dev[dev] = idx
+            method = _layer_compact_method(layer)
+            getattr(layer, method)(idx)
+        return cache
+    key_cache = getattr(cache, "key_cache", None)
+    dev = _first_tensor_device(key_cache) if key_cache is not None else None
+    if dev is None:
+        dev = _layer_device(cache, default_dev)
+    method = _layer_compact_method(cache)
+    getattr(cache, method)(torch.tensor(keep_indices, dtype=torch.long, device=dev))
+    return cache
+
+
 @torch.no_grad()
 def _greedy_generate_compacted(model, inputs: dict[str, torch.Tensor], *, max_new_tokens: int,
                                eos_ids: set[int], pad_token_id: int) -> torch.Tensor | None:
     """Greedy decode with active-row compaction: rows that emit an EOS token are removed from the active batch
-    and KV cache (`past_key_values.batch_select_indices`) so a single long generation does not force finished
-    rows to keep running through attention and MoE routing (issue #1073).
+    and KV cache (`batch_select_indices` / `reorder_cache`) so a single long generation does not force finished
+    rows to keep running through attention and MoE routing (issues #1073, #1187).
 
-    Returns None when the model returns no cache, signalling the caller to fall back to `model.generate`
-    (PR #1097 review round 1).
+    Returns None when the model is not callable or returns no cache, signalling the caller to fall back to
+    `model.generate` (PR #1097 review round 1).
     """
+    if not callable(model):
+        return None
     input_ids = inputs["input_ids"]
     batch_size = int(input_ids.shape[0])
     device = input_ids.device
@@ -351,58 +506,7 @@ def _greedy_generate_compacted(model, inputs: dict[str, torch.Tensor], *, max_ne
     if past is None:
         return None
     next_tok = out.logits[:, -1, :].argmax(dim=-1)
-    def _can_compact_cache(cache) -> bool:
-        if isinstance(cache, tuple) and cache and all(
-            isinstance(layer, tuple) and layer and all(
-                isinstance(t, torch.Tensor) and t.ndim >= 1 and t.shape[0] == batch_size for t in layer
-            )
-            for layer in cache
-        ):
-            return True
-        layers = getattr(cache, "layers", None)
-        if layers is not None:
-            return all(callable(getattr(layer, "batch_select_indices", None)) for layer in layers)
-        if not callable(getattr(cache, "batch_select_indices", None)):
-            return False
-        key_cache = getattr(cache, "key_cache", None)
-        if key_cache is not None:
-            devs = {t.device for t in key_cache if isinstance(t, torch.Tensor)}
-            if len(devs) > 1:
-                return False
-        return True
-
-    def _compact_cache(cache, keep_indices: list[int], default_dev: torch.device):
-        if isinstance(cache, tuple):
-            by_dev: dict[torch.device, torch.Tensor] = {}
-            new_layers = []
-            for layer in cache:
-                new_tensors = []
-                for t in layer:
-                    idx = by_dev.get(t.device)
-                    if idx is None:
-                        idx = torch.tensor(keep_indices, dtype=torch.long, device=t.device)
-                        by_dev[t.device] = idx
-                    new_tensors.append(t.index_select(0, idx))
-                new_layers.append(tuple(new_tensors))
-            return tuple(new_layers)
-        layers = getattr(cache, "layers", None)
-        if layers is not None:
-            by_dev = {}
-            for layer in layers:
-                keys = getattr(layer, "keys", None)
-                dev = keys.device if isinstance(keys, torch.Tensor) else default_dev
-                idx = by_dev.get(dev)
-                if idx is None:
-                    idx = torch.tensor(keep_indices, dtype=torch.long, device=dev)
-                    by_dev[dev] = idx
-                layer.batch_select_indices(idx)
-            return cache
-        key_cache = getattr(cache, "key_cache", None)
-        dev = next((t.device for t in (key_cache or ()) if isinstance(t, torch.Tensor)), default_dev)
-        cache.batch_select_indices(torch.tensor(keep_indices, dtype=torch.long, device=dev))
-        return cache
-
-    can_compact = _can_compact_cache(past)
+    can_compact = _can_compact_cache(past, batch_size)
     next_pos = (position_ids[:, -1:] + 1) if position_ids is not None else None
 
     active = list(range(batch_size))
