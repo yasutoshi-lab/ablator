@@ -10234,7 +10234,11 @@ def _cmd_capability_reference(args: argparse.Namespace) -> int:
         effort_spec = provider_reasoning_effort_spec(
             spec["name"], getattr(args, "reasoning_effort", None),
         )
-        max_concurrent = getattr(args, "api_max_concurrent", None) or DEFAULT_API_MAX_CONCURRENT
+        max_concurrent = (
+            1
+            if selected_backend == "anthropic-completions"
+            else (getattr(args, "api_max_concurrent", None) or DEFAULT_API_MAX_CONCURRENT)
+        )
         model_args_dict = build_lm_eval_provider_model_args(
             spec["name"], args.model,
             backend=selected_backend,

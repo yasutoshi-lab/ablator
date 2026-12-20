@@ -481,7 +481,13 @@ def normalize_api_gen_kwargs(
     if prov_name == "anthropic" and target == "lm_eval" and reasoning_effort is not None:
         raise ValueError(
             "lm-eval's anthropic-chat backend uses Anthropic's Messages API and does not forward "
-            "--reasoning-effort; use --thinking-budget instead (issue #914)"
+            "--reasoning-effort; use evalscope or omit --reasoning-effort (issue #914)"
+        )
+    if prov_name == "anthropic" and target == "lm_eval" and thinking_budget is not None:
+        raise ValueError(
+            "pinned lm-eval v0.4.13's AnthropicChat.parse_generations reads choices['text'] for every block and "
+            "raises KeyError on Anthropic thinking blocks; omit --thinking-budget on lm-eval or evaluate extended "
+            "thinking via evalscope (issue #914)"
         )
 
     if isinstance(gen_kwargs, Mapping):
@@ -669,13 +675,20 @@ def build_lm_eval_provider_model_args(
         raise ValueError(f"unknown provider {provider!r} (issue #914)")
     if not isinstance(max_concurrent, int) or isinstance(max_concurrent, bool) or max_concurrent < 1:
         raise ValueError(f"--api-max-concurrent must be a positive integer, got {max_concurrent!r}")
+    selected = spec["selected_lm_eval_backend"]
+    if selected == "anthropic-completions":
+        if base_url:
+            raise ValueError(
+                "lm-eval backend 'anthropic-completions' does not support custom --api-base-url "
+                "(unrecognized model_args are forwarded to completions.create); use 'anthropic-chat' (issue #914)"
+            )
+        return {"model": str(model_id).strip()}
     args: dict[str, Any] = {
         "model": str(model_id).strip(),
         "num_concurrent": int(max_concurrent),
     }
     if base_url:
         clean_url = sanitize_url_without_credentials(base_url)
-        selected = spec["selected_lm_eval_backend"]
         if selected == "openai-chat-completions" and not clean_url.endswith("/chat/completions"):
             clean_url = clean_url.rstrip("/") + "/chat/completions"
         elif selected == "openai-completions" and not clean_url.endswith("/completions"):

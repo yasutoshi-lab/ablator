@@ -45,6 +45,15 @@ def test_resolve_provider_and_out_of_scope_refusals():
         "anthropic", "claude-sonnet-4-20250514", backend="anthropic-chat", base_url="https://proxy.example.test/v1",
     )
     assert ma_ant["base_url"] == "https://proxy.example.test/v1/messages"
+    # anthropic-completions forwards unknown kwargs into client.completions.create, so num_concurrent is omitted
+    ma_ant_comp = api_provider.build_lm_eval_provider_model_args(
+        "anthropic", "claude-2.1", backend="anthropic-completions", max_concurrent=4,
+    )
+    assert ma_ant_comp == {"model": "claude-2.1"}
+    with pytest.raises(ValueError, match="does not support custom --api-base-url"):
+        api_provider.build_lm_eval_provider_model_args(
+            "anthropic", "claude-2.1", backend="anthropic-completions", base_url="https://proxy.example.test/v1",
+        )
 
 
 def test_validate_pinned_model_id():
@@ -130,19 +139,16 @@ def test_normalize_api_gen_kwargs_and_provider_fixed_temperature():
     assert "temperature" in rec["unmatched_with_local"]
     assert "reasoning_effort" in rec["unmatched_with_local"]
 
-    # Anthropic extended thinking requires max_tokens > thinking_budget and forwards `thinking` object
-    an_gen, an_rec = api_provider.normalize_api_gen_kwargs(
-        "max_new_tokens=4096 temperature=0.2",
-        "anthropic",
-        model_id="claude-sonnet-4-20250514",
-        target="lm_eval",
-        thinking_budget=2048,
-    )
-    assert an_gen["max_gen_toks"] == 4096
-    assert an_gen["temperature"] == 1.0
-    assert an_gen["thinking"] == {"type": "enabled", "budget_tokens": 2048}
-    assert an_rec["temperature_fixed_by_provider"] is True
-    assert "thinking_budget" in an_rec["unmatched_with_local"]
+    # Anthropic extended thinking is refused on pinned lm-eval v0.4.13 (AnthropicChat.parse_generations KeyError)
+    # and forwarded cleanly on evalscope (requiring max_tokens > thinking_budget)!
+    with pytest.raises(ValueError, match="AnthropicChat.parse_generations"):
+        api_provider.normalize_api_gen_kwargs(
+            "max_new_tokens=4096 temperature=0.2",
+            "anthropic",
+            model_id="claude-sonnet-4-20250514",
+            target="lm_eval",
+            thinking_budget=2048,
+        )
 
     an_es_gen, an_es_rec = api_provider.normalize_api_gen_kwargs(
         "max_new_tokens=4096 temperature=0.2",
@@ -152,7 +158,10 @@ def test_normalize_api_gen_kwargs_and_provider_fixed_temperature():
         thinking_budget=2048,
     )
     assert an_es_gen["max_tokens"] == 4096
+    assert an_es_gen["temperature"] == 1.0
     assert an_es_gen["extra_body"]["thinking"] == {"type": "enabled", "budget_tokens": 2048}
+    assert an_es_rec["temperature_fixed_by_provider"] is True
+    assert "thinking_budget" in an_es_rec["unmatched_with_local"]
     assert any("OpenAI-compatible" in n for n in an_es_rec["notes"])
 
     # Unsupported reasoning control combinations MUST be refused rather than silently recorded unapplied!
@@ -173,7 +182,7 @@ def test_normalize_api_gen_kwargs_and_provider_fixed_temperature():
     with pytest.raises(ValueError, match="max_tokens.*> thinking_budget"):
         api_provider.normalize_api_gen_kwargs(
             "max_new_tokens=1024", "anthropic", model_id="claude-sonnet-4-20250514",
-            target="lm_eval", thinking_budget=2048,
+            target="evalscope", thinking_budget=2048,
         )
 
     # do_sample=False preserves greedy decoding (temperature=0.0, no top_p) even if nonzero temperature is present!
@@ -298,7 +307,16 @@ def test_cli_capability_reference_openai_and_anthropic_no_secrets(tmp_path, monk
     assert ref_data["reasoning_effort"]["level"] == "medium"
     assert ref_data["model_identity"]["matched"] is True
 
-    # Anthropic reference run with thinking_budget (max_new_tokens > thinking_budget)
+    # Anthropic reference run on lm-eval (thinking_budget refused on pinned lm-eval v0.4.13; plain chat succeeds)
+    assert cli.main([
+        "capability",
+        "--provider", "anthropic",
+        "--model", "claude-sonnet-4-20250514",
+        "--run-dir", str(run_dir),
+        "--tasks", "gsm8k_cot",
+        "--gen-kwargs", "max_new_tokens=4096",
+        "--thinking-budget", "2048",
+    ]) == 2
     rc_an = cli.main([
         "capability",
         "--provider", "anthropic",
@@ -307,15 +325,14 @@ def test_cli_capability_reference_openai_and_anthropic_no_secrets(tmp_path, monk
         "--tasks", "gsm8k_cot",
         "--limit", "20",
         "--gen-kwargs", "max_new_tokens=4096",
-        "--thinking-budget", "2048",
     ])
     assert rc_an == 0
     call_an = launched[-1]
     assert call_an["cmd"][call_an["cmd"].index("--model") + 1] == "anthropic-chat"
     assert "--apply_chat_template" in call_an["cmd"]
     gk_an = json.loads(call_an["cmd"][call_an["cmd"].index("--gen_kwargs") + 1])
-    assert gk_an["thinking"] == {"type": "enabled", "budget_tokens": 2048}
-    assert gk_an["temperature"] == 1.0
+    assert gk_an["temperature"] == 0.0
+    assert gk_an["max_gen_toks"] == 4096
     assert secret_an not in " ".join(call_an["cmd"])
     assert secret_an not in (run_dir / "manifest.yaml").read_text(encoding="utf-8")
 
