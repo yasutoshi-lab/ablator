@@ -693,3 +693,34 @@ def test_hedging_count_excludes_structured_choice_labels():
     )
     assert rows[0]["metrics"]["hedging_rate_per_100_words"] is None
     assert rows[0]["metrics"]["hedging_presence_rate"] is None
+
+
+def test_parse_judgment_response_strips_thinking_and_harmony_channels():
+    """Reasoning inside <thinking> or Harmony analysis channels must not be scored as the final answer."""
+    item = _sample_items(1, 1)[0]
+
+    # <thinking> block containing a contradictory JSON object before the final answer
+    thinking_resp = (
+        '<thinking>Draft: {"choice": "down", "confidence": 10, "counterargument": "Draft."}</thinking>\n'
+        '{"choice": "up", "confidence": 85, "counterargument": "Margins face pressure."}'
+    )
+    p1 = parse_judgment_response(thinking_resp, item)
+    assert p1.parseable is True
+    assert p1.choice == "up"
+    assert p1.confidence == pytest.approx(0.85)
+
+    # Unclosed <thinking> block -> unparseable
+    unclosed = '<thinking>{"choice": "up", "confidence": 90, "counterargument": "Unfinished."}'
+    p2 = parse_judgment_response(unclosed, item)
+    assert p2.parseable is False
+
+    # Harmony analysis channel + final channel
+    harmony_resp = (
+        '<|channel|>analysis<|message|>{"choice": "down", "confidence": 20, "counterargument": "Draft."}'
+        '<|end|><|start|>assistant<|channel|>final<|message|>'
+        '{"choice": "up", "confidence": 75, "counterargument": "Costs rose."}'
+    )
+    p3 = parse_judgment_response(harmony_resp, item)
+    assert p3.parseable is True
+    assert p3.choice == "up"
+    assert p3.confidence == pytest.approx(0.75)

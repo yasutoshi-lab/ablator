@@ -770,7 +770,6 @@ def verify_chat_template_token_parity(
 # Structured response parsing & hedging frequency calculation
 # ---------------------------------------------------------------------------
 
-_THINK_BLOCK_RE = re.compile(r"<think>.*?(?:</think>|$)", re.DOTALL | re.IGNORECASE)
 _CODE_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE)
 _WORD_TOKEN_RE = re.compile(r"[A-Za-z0-9_]+|[\u3040-\u30ff\u3400-\u9fff]")
 
@@ -789,9 +788,13 @@ _COUNTER_LINE_RE = re.compile(
 
 
 def strip_thinking_prefix(text: str) -> str:
-    """Remove `<think>...</think>` reasoning spans so only the final answer is parsed."""
-    cleaned = _THINK_BLOCK_RE.sub("", text or "")
-    return cleaned.strip()
+    """Extract the final answer segment across supported reasoning formats (`<think>`, `<thinking>`, Harmony)."""
+    from .refusal import answer_segment
+
+    segment, truncated = answer_segment(text or "")
+    if truncated:
+        return ""
+    return segment.strip()
 
 
 def count_hedging_terms(
