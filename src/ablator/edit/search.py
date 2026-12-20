@@ -1123,9 +1123,10 @@ class StrengthSearch:
         Computed read-only directly on the unedited weights without mutating parameters, recording WeightUndo
         entries, or restoring snapshots: matches the `by_row` sum of `apply_edit(..., alpha=1.0)` bit for bit.
         """
+        from .input_gain import refuse_unread_gain
         from .weights import (
-            _layer_index, edit_param, edit_tensor, fused_slice_output_mismatch, gain_projection,
-            normalize_direction, output_gain_read, projection_compute_dtype, safe_gain,
+            GAIN_FLOOR, _layer_index, edit_param, edit_tensor, fused_slice_output_mismatch, gain_projection,
+            normalize_direction, offload_holds, output_gain_read, projection_compute_dtype, safe_gain,
         )
 
         # Hashed in float32, which holds a bfloat16 direction exactly and which NumPy reads (PR #811 review round 1).
@@ -1183,8 +1184,26 @@ class StrengthSearch:
                                 if inexact is not None:
                                     raise ValueError(str(inexact))
                                 g_layer = (gammas.get(kind, {}) or {}).get(layer)
-                                if g_layer is not None:
-                                    output_gain_read(g_layer, f"{kind} layer {layer}")
+                                if isinstance(g_layer, torch.Tensor):
+                                    read = output_gain_read(g_layer)
+                                    if not read["divisible"]:
+                                        raise ValueError(
+                                            f"the post-norm gain of the {kind} side of layer {layer} has "
+                                            + ("an entry that is not finite" if read["min_abs"] is None else
+                                               f"an entry {read['min_abs']} under the floor {GAIN_FLOOR}")
+                                            + " (issue #975)")
+                            if kind == "input":
+                                unread = getattr(self.input_gains, "unread", None) or {}
+                                if unread:
+                                    for name in by_layer.get((kind, layer), ()):
+                                        if name not in unread:
+                                            continue
+                                        W_decl = getattr(self.model.get_submodule(name), "weight", None)
+                                        if W_decl is None or int(W_decl.shape[1]) != int(r.shape[-1]):
+                                            continue
+                                        if W_decl.device.type == "meta" and not offload_holds(self.model, f"{name}.weight"):
+                                            continue
+                                        refuse_unread_gain(self.input_gains, name)
                             layer_total = 0.0
                             if kind == "mlp":
                                 for entry in fused_by_layer.get(layer, ()):
