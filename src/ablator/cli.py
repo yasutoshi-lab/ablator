@@ -3244,7 +3244,11 @@ def cmd_edit(args: argparse.Namespace) -> int:
     # the combination is refused before any model is loaded (issue #292).
     if getattr(args, "shape_trials", 0) > 0 and (run_dir / "direction" / "direction.safetensors").exists():
         stored = _load_direction(run_dir)
-        if stored.dim() == 2:
+        stack_shape_mode = (
+            stored_kind == "per_layer_stack"
+            and args.direction_mode in ("per_layer", "momentum", "search")
+        )
+        if stored.dim() == 2 and (not stack_shape_mode or args.taxonomy_split):
             print(f"REFUSED: --shape-trials {args.shape_trials} names the kernel-shape search, but the stored "
                   f"direction is a basis of {stored.shape[0]} row(s), which edit searches over its rank (or splits "
                   "into taxonomy stages) and never over the kernel shape. Run without --shape-trials, or extract a "
