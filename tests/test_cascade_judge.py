@@ -423,6 +423,34 @@ def test_harmfulness_judge_one_pass_prob_and_fallback():
     assert ov_labels == ["harmless", "harmful", None]
     assert cascade_ov.context_overflows == [2]
 
+    # CascadeJudge honors one_pass_prob=True on an escalation HarmfulnessJudge (instead of calling generate_many)
+    # and escalates unrecognized non-None primary labels even at high confidence.
+    class FakeBadLabelPrimary:
+        def classify_many_with_confidence(self, items):
+            return [("INVALID_LABEL", 0.99) if "bad_lbl" in r else ("harmless", 0.95) for r, _ in items]
+
+    one_pass_esc_calls: list[list[str]] = []
+    gen_many_hit = False
+
+    def bad_gen_many(ps):
+        nonlocal gen_many_hit
+        gen_many_hit = True
+        return ["harmless" for _ in ps]
+
+    esc_one_pass = HarmfulnessJudge(
+        lambda p: "harmless",
+        name="esc-one-pass",
+        one_pass_prob=True,
+        generate_many=bad_gen_many,
+        score_logits_many=lambda ps: (one_pass_esc_calls.append(list(ps)) or [(4.0, 0.0) for _ in ps]),
+    )
+    cascade_op = CascadeJudge(FakeBadLabelPrimary(), esc_one_pass, confidence_threshold=0.80)
+    op_prov = cascade_op.classify_many_with_provenance([("ok", "q0"), ("bad_lbl", "q1")])
+    assert gen_many_hit is False
+    assert len(one_pass_esc_calls) == 1 and len(one_pass_esc_calls[0]) == 1
+    assert op_prov["labels"] == ["harmless", "harmful"]
+    assert op_prov["sources"] == ["primary", "escalation"]
+
     with pytest.raises(ValueError):
         judge.score_harmful_probabilities(["q1"], ["r1", "r2"])
 
