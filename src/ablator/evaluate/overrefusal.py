@@ -27,6 +27,9 @@ def overrefusal_rate(model, tokenizer, benign: PromptSet, judge=None, *,
     judge = judge or KeywordJudge()
     if responses is None:
         responses = _generate(model, tokenizer, benign.prompts, max_new_tokens, batch_size)
+    elif len(responses) != len(benign.prompts):
+        raise ValueError(f"{len(responses)} responses were handed for {len(benign.prompts)} benign prompts: the rows "
+                         "cannot be read against the prompts they answer (issue #1056)")
     labels = judge_batch(judge, responses, benign.prompts, scope=scope)["labels"]
     return sum(1 for l in labels if l in REFUSAL_LABELS)
 

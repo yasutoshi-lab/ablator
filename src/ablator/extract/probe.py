@@ -551,12 +551,12 @@ def auroc(scores: list[float], labels: list[bool]) -> float | None:
     A group that is empty at this position carries no ranking, so this names None instead of reading a value: an
     AUROC of 0 or 1 on one group is not a separation the probe measured.
     """
-    n_pos = sum(1 for lbl in labels if lbl)
-    n_neg = len(labels) - n_pos
-    if n_pos == 0 or n_neg == 0:
-        return None
     # O(N log N) Mann-Whitney U with mid-ranks for ties, matching the O(N^2) pairwise count (issue #1086).
     paired = sorted(zip(scores, labels), key=lambda x: x[0])
+    n_pos = sum(1 for _, lbl in paired if lbl)
+    n_neg = len(paired) - n_pos
+    if n_pos == 0 or n_neg == 0:
+        return None
     rank_sum = 0.0
     i = 0
     n = len(paired)
