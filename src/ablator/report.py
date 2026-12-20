@@ -6,11 +6,13 @@ Graphs regenerate from manifest + raw eval JSON via `ablator report --from <run>
 
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import json
 import math
+import re
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -5787,3 +5789,1383 @@ def format_matched_comparison_table(rows: Sequence[dict[str, Any]]) -> str:
             f"{row['count']} | {', '.join(formatted_entries)} |"
         )
     return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Capability delta forest plot & companion Markdown table (issue #928)
+# ---------------------------------------------------------------------------
+
+# Non-gray, colorblind-friendly palette reserved for measurable candidates; gray
+# (UNMEASURABLE_COLOR) is reserved exclusively for unmeasurable tasks (#923).
+CANDIDATE_COLOR_PALETTE: tuple[str, ...] = (
+    "#1f77b4",  # blue
+    "#ff7f0e",  # orange
+    "#2ca02c",  # green
+    "#d62728",  # red
+    "#9467bd",  # purple
+    "#8c564b",  # brown
+    "#e377c2",  # pink
+    "#bcbd22",  # olive
+    "#17becf",  # cyan
+    "#393b79",  # navy
+    "#008080",  # teal
+    "#e6ab02",  # gold
+    "#aec7e8",  # light blue
+    "#ffbb78",  # light orange
+    "#98df8a",  # light green
+    "#ff9896",  # salmon
+    "#c5b0d5",  # lavender
+    "#c49c94",  # tan
+    "#f7b6d2",  # light pink
+    "#dbdb8d",  # light olive
+)
+# Distinct non-square markers for measurable candidates ('s' is reserved for unmeasurable tasks).
+CANDIDATE_MARKER_PALETTE: tuple[str, ...] = ("o", "^", "D", "v", "P", "X", "<", ">")
+UNMEASURABLE_COLOR: str = "#808080"
+_CAPABILITY_DELTA_EPS: float = 1e-9
+
+
+def candidate_color(
+    candidate_id: Any,
+    palette: Sequence[str] = CANDIDATE_COLOR_PALETTE,
+) -> str:
+    """Deterministically bind a color to a candidate identity (issue #928).
+
+    Color assignment depends solely on the normalized candidate identity, so
+    reordering or filtering candidates never reassigns colors.
+    """
+    if not palette:
+        raise ValueError("palette must be non-empty")
+    key = "" if candidate_id is None else str(candidate_id).strip()
+    digest = int(hashlib.sha256(key.encode("utf-8")).hexdigest()[:8], 16)
+    return palette[digest % len(palette)]
+
+
+def candidate_marker(
+    candidate_id: Any,
+    markers: Sequence[str] = CANDIDATE_MARKER_PALETTE,
+) -> str:
+    """Deterministically bind a marker shape to a candidate identity (issue #928).
+
+    Uses an independent digest slice from `candidate_color` so candidates that ever
+    share a palette color remain visually distinguishable in plots and legends.
+    """
+    if not markers:
+        raise ValueError("markers must be non-empty")
+    key = "" if candidate_id is None else str(candidate_id).strip()
+    digest = int(hashlib.sha256(key.encode("utf-8")).hexdigest()[8:16], 16)
+    return markers[digest % len(markers)]
+
+
+def _is_finite_real(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+
+
+def _resolve_candidate_entries(
+    run_dirs: Path | Sequence[Path],
+    candidate_labels: Mapping[Any, str] | Sequence[str] | None = None,
+) -> list[tuple[str, str, Path]]:
+    """Normalize run_dirs into deduplicated (display_id, stable_identity_key, Path) triples.
+
+    `stable_identity_key` depends solely on the candidate itself (explicit label when provided,
+    otherwise its resolved path), never on which sibling runs are included or filtered out.
+    """
+    raw_paths = [Path(run_dirs)] if isinstance(run_dirs, (str, Path)) else [Path(p) for p in run_dirs]
+    if isinstance(candidate_labels, Sequence) and not isinstance(candidate_labels, (str, bytes)):
+        if len(candidate_labels) != len(raw_paths):
+            raise ValueError(
+                f"candidate_labels length ({len(candidate_labels)}) must match run_dirs length ({len(raw_paths)})"
+            )
+        seq_labels: list[str] | None = [str(lbl).strip() for lbl in candidate_labels]
+    else:
+        seq_labels = None
+
+    deduped: list[tuple[Path, Path, str | None]] = []
+    seen_resolved: set[Path] = set()
+    for idx, p in enumerate(raw_paths):
+        rp = p.resolve()
+        if rp in seen_resolved:
+            continue
+        seen_resolved.add(rp)
+        explicit: str | None = None
+        if seq_labels is not None:
+            explicit = seq_labels[idx]
+        elif isinstance(candidate_labels, Mapping):
+            for key in (p, rp, str(p), str(rp), p.name):
+                if key in candidate_labels and str(candidate_labels[key]).strip():
+                    explicit = str(candidate_labels[key]).strip()
+                    break
+        deduped.append((p, rp, explicit))
+
+    # Count basenames to disambiguate colliding display names deterministically.
+    base_counts: dict[str, int] = {}
+    for p, _, explicit in deduped:
+        base = explicit or p.name
+        base_counts[base] = base_counts.get(base, 0) + 1
+
+    out: list[tuple[str, str, Path]] = []
+    used_ids: set[str] = set()
+    for p, rp, explicit in deduped:
+        cid = explicit or p.name
+        if not explicit and base_counts.get(cid, 0) > 1:
+            parent_name = p.parent.name
+            cid = f"{parent_name}/{p.name}" if parent_name else str(p)
+        if cid in used_ids:
+            cid = str(p)
+        used_ids.add(cid)
+        # Stable identity key is independent of which other runs are present in run_dirs.
+        stable_key = explicit if explicit else str(rp)
+        out.append((cid, stable_key, p))
+    return out
+
+
+def _load_candidate_capability_payloads(
+    run_dir: Path,
+    arm: str | None = None,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, str | None]:
+    """Load current capability_by_thinking_mode and capability payloads for a run dir.
+
+    Returns `(by_mode_payload, single_payload, unavailable_reason)`.
+    """
+    manifest_path = run_dir / MANIFEST_NAME
+    if manifest_path.is_file():
+        manifest = load_manifest(run_dir)
+        evals, left_out = current_eval_results(run_dir, manifest, arm)
+        by_mode_raw = evals.get("capability.capability_by_thinking_mode")
+        single_raw = evals.get("capability.capability")
+        by_mode_payload = by_mode_raw if isinstance(by_mode_raw, dict) else None
+        single_payload = single_raw if isinstance(single_raw, dict) else None
+        if by_mode_payload is not None or single_payload is not None:
+            return by_mode_payload, single_payload, None
+        stale_reasons = [
+            f"{k}: {left_out[k]}"
+            for k in ("capability.capability_by_thinking_mode", "capability.capability")
+            if isinstance(left_out, Mapping) and k in left_out
+        ]
+        if stale_reasons:
+            return None, None, "; ".join(stale_reasons)
+        return None, None, "no current capability evaluation record found"
+
+    # Fallback for standalone/minimal run directories without manifest.yaml.
+    by_mode_payload = None
+    single_payload = None
+    read_errors: list[str] = []
+    modes_path = run_dir / "eval" / "capability" / "capability_by_thinking_mode.json"
+    if modes_path.is_file():
+        try:
+            loaded = json.loads(modes_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                by_mode_payload = loaded
+        except (OSError, ValueError) as exc:
+            read_errors.append(f"capability_by_thinking_mode.json unreadable ({type(exc).__name__})")
+    cap_path = run_dir / "eval" / "capability" / "capability.json"
+    if cap_path.is_file():
+        try:
+            loaded = json.loads(cap_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                single_payload = loaded
+        except (OSError, ValueError) as exc:
+            read_errors.append(f"capability.json unreadable ({type(exc).__name__})")
+    if by_mode_payload is not None or single_payload is not None:
+        return by_mode_payload, single_payload, None
+    if read_errors:
+        return None, None, "; ".join(read_errors)
+    return None, None, "no capability evaluation record found"
+
+
+def _lookup_measurability_entry(
+    measurability: Mapping[str, Any] | None,
+    task: str,
+) -> dict[str, Any] | None:
+    if not isinstance(measurability, Mapping):
+        return None
+    raw_tasks = measurability.get("tasks")
+    tasks_map = (
+        raw_tasks
+        if isinstance(raw_tasks, Mapping)
+        else {str(k): v for k, v in measurability.items() if isinstance(v, Mapping)}
+    )
+    direct = tasks_map.get(task)
+    if isinstance(direct, Mapping):
+        return dict(direct)
+    for pat, entry in tasks_map.items():
+        if isinstance(entry, Mapping) and any(ch in str(pat) for ch in "*?[") and fnmatch.fnmatchcase(task, str(pat)):
+            return dict(entry)
+    return None
+
+
+def _extract_unmeasurable_info(
+    task: str,
+    delta: Mapping[str, Any] | None,
+    measurability: Mapping[str, Any] | None,
+    gate: Mapping[str, Any] | None,
+    excluded_from_gate_tasks: Sequence[str] | None,
+) -> tuple[bool, bool, str | None, str | None]:
+    """Return (is_unmeasurable, is_auxiliary, unmeasurable_category, reason) for a task (#923)."""
+    meas_entry = _lookup_measurability_entry(measurability, task)
+    if meas_entry is None and isinstance(delta, Mapping) and isinstance(delta.get("measurability"), Mapping):
+        meas_entry = dict(delta["measurability"])
+
+    if isinstance(meas_entry, Mapping):
+        is_aux = bool(meas_entry.get("auxiliary", False))
+        is_excl = (
+            bool(meas_entry.get("exclude_from_gate", False))
+            or meas_entry.get("status") in ("unmeasurable", "auxiliary")
+            or meas_entry.get("measurable") is False
+            or is_aux
+        )
+        if is_excl:
+            cat = str(meas_entry.get("category") or ("auxiliary" if is_aux else "unmeasurable"))
+            reason = str(meas_entry.get("reason") or "excluded by measurability screening (#923)")
+            return True, is_aux, cat, reason
+
+    if isinstance(delta, Mapping):
+        is_aux = bool(delta.get("auxiliary", False))
+        if is_aux or bool(delta.get("exclude_from_gate", False)) or delta.get("status") == "unmeasurable":
+            cat = str(delta.get("unmeasurable_category") or ("auxiliary" if is_aux else "unmeasurable"))
+            reason = str(delta.get("unmeasurable_reason") or delta.get("reason") or "excluded by measurability (#923)")
+            return True, is_aux, cat, reason
+
+    if isinstance(gate, Mapping) and isinstance(gate.get("excluded_tasks"), Mapping):
+        ex = gate["excluded_tasks"].get(task)
+        if isinstance(ex, Mapping):
+            is_aux = bool(ex.get("auxiliary", False))
+            cat = str(ex.get("category") or ("auxiliary" if is_aux else "unmeasurable"))
+            reason = str(ex.get("reason") or "excluded from capability gate (#923)")
+            return True, is_aux, cat, reason
+
+    if excluded_from_gate_tasks and task in set(excluded_from_gate_tasks):
+        return True, False, "unmeasurable", "excluded from capability gate (#923)"
+
+    return False, False, None, None
+
+
+def _resolve_forest_thresholds(
+    gate_records: Sequence[Mapping[str, Any]],
+    override: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Resolve overall / category / per-task delta thresholds (defaulting to #917 defaults)."""
+    from .config import CAPABILITY_GATE_DEFAULTS
+
+    keys = (
+        ("overall_min_delta_pp", "overall_lines"),
+        ("category_min_delta_pp", "category_lines"),
+        ("task_min_delta_pp", "task_lines"),
+    )
+    out: dict[str, Any] = {}
+    if isinstance(override, Mapping):
+        for key, lines_key in keys:
+            if key in override:
+                val = override[key]
+                if val is None:
+                    out[key] = None
+                    out[lines_key] = []
+                elif _is_finite_real(val):
+                    fval = float(val)
+                    out[key] = fval
+                    out[lines_key] = [fval]
+                else:
+                    raise ValueError(f"threshold {key!r} must be a finite number or None, got {val!r}")
+            else:
+                default_val = float(CAPABILITY_GATE_DEFAULTS[key])
+                out[key] = default_val
+                out[lines_key] = [default_val]
+        raw_cat_ov = override.get("category_thresholds") if isinstance(override.get("category_thresholds"), Mapping) else {}
+        cat_overrides: dict[str, list[float]] = {}
+        for cname, cval in raw_cat_ov.items():
+            if _is_finite_real(cval):
+                cat_overrides[str(cname)] = [float(cval)]
+        out["category_overrides"] = cat_overrides
+        return out
+
+    threshold_dicts = [
+        g["thresholds"]
+        for g in gate_records
+        if isinstance(g, Mapping) and isinstance(g.get("thresholds"), Mapping)
+    ]
+    for key, lines_key in keys:
+        if not threshold_dicts:
+            default_val = float(CAPABILITY_GATE_DEFAULTS[key])
+            out[key] = default_val
+            out[lines_key] = [default_val]
+            continue
+        present = [td for td in threshold_dicts if key in td]
+        if not present:
+            default_val = float(CAPABILITY_GATE_DEFAULTS[key])
+            out[key] = default_val
+            out[lines_key] = [default_val]
+            continue
+        finite_vals = sorted({float(td[key]) for td in present if _is_finite_real(td[key])})
+        if finite_vals:
+            out[key] = finite_vals[0]
+            out[lines_key] = finite_vals
+        else:
+            # Explicitly disabled (None) across all records that named it.
+            out[key] = None
+            out[lines_key] = []
+
+    # Collect effective per-category / item-count-based overrides from gate['categories'] (#917).
+    base_cat_set = set(out.get("category_lines") or ())
+    cat_ov_sets: dict[str, set[float]] = {}
+    for g in gate_records:
+        if not isinstance(g, Mapping) or not isinstance(g.get("categories"), Mapping):
+            continue
+        for cat_name, cat_rec in g["categories"].items():
+            if not isinstance(cat_rec, Mapping):
+                continue
+            eff_thr = cat_rec.get("threshold_pp")
+            thr_src = str(cat_rec.get("threshold_source") or "default")
+            if _is_finite_real(eff_thr):
+                f_thr = float(eff_thr)
+                if thr_src != "default" or f_thr not in base_cat_set:
+                    cat_ov_sets.setdefault(str(cat_name), set()).add(f_thr)
+    out["category_overrides"] = {
+        cname: sorted(vals) for cname, vals in sorted(cat_ov_sets.items())
+    }
+    return out
+
+
+def _category_sort_key(category: str) -> tuple[int, str]:
+    from .config import DEFAULT_CAPABILITY_TASK_CATEGORIES
+
+    canonical = list(DEFAULT_CAPABILITY_TASK_CATEGORIES.keys())
+    if category in canonical:
+        return (0, f"{canonical.index(category):03d}:{category}")
+    if category == "uncategorized":
+        return (2, category)
+    return (1, category)
+
+
+def _mode_sort_key(mode: str) -> tuple[int, str]:
+    order = {"default": 0, "off": 1, "on": 2, "loglikelihood": 3}
+    return (order.get(mode, 10), mode)
+
+
+def collect_capability_forest_data(
+    run_dirs: Path | Sequence[Path],
+    *,
+    arm: str | None = None,
+    candidate_labels: Mapping[Any, str] | Sequence[str] | None = None,
+    task_categories: Mapping[str, Sequence[str]] | None = None,
+    thresholds: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Collect structured per-candidate, per-task capability deltas for forest plotting and tables (issue #928).
+
+    Separates thinking-off and thinking-on records (#916), groups tasks by capability category (#917),
+    separates unmeasurable tasks (#923), and binds each candidate to a deterministic color invariant
+    to candidate ordering or filtering.
+    """
+    from .evaluate.capability_gate import resolve_task_category
+
+    cand_entries = _resolve_candidate_entries(run_dirs, candidate_labels=candidate_labels)
+    candidates_meta = [
+        {
+            "id": cid,
+            "color_key": ckey,
+            "run_dir": str(rdir),
+            "color": candidate_color(ckey),
+            "marker": candidate_marker(ckey),
+        }
+        for cid, ckey, rdir in cand_entries
+    ]
+    color_by_cid = {c["id"]: c["color"] for c in candidates_meta}
+    marker_by_cid = {c["id"]: c["marker"] for c in candidates_meta}
+
+    # Per-mode staging: mode_name -> {"records": [(cid, rec, ignore_ll)], "skipped": [{"candidate": cid, "reason": str}]}
+    staged_modes: dict[str, dict[str, Any]] = {}
+    unavailable_candidates: list[dict[str, str]] = []
+
+    def _ensure_mode(m: str) -> dict[str, Any]:
+        if m not in staged_modes:
+            staged_modes[m] = {"records": [], "skipped": []}
+        return staged_modes[m]
+
+    for cid, _, rdir in cand_entries:
+        by_mode_payload, single_payload, unavail_reason = _load_candidate_capability_payloads(rdir, arm=arm)
+        if isinstance(by_mode_payload, dict) and (
+            (isinstance(by_mode_payload.get("by_mode"), dict) and by_mode_payload["by_mode"])
+            or isinstance(by_mode_payload.get("measurability"), dict)
+            or isinstance(by_mode_payload.get("gate"), dict)
+        ):
+            by_mode = by_mode_payload.get("by_mode") if isinstance(by_mode_payload.get("by_mode"), dict) else {}
+            if by_mode:
+                mode_order = [
+                    m for m in (by_mode_payload.get("thinking_modes") or list(by_mode.keys()))
+                    if m in by_mode
+                ]
+                for extra_m in by_mode:
+                    if extra_m not in mode_order:
+                        mode_order.append(extra_m)
+                ll_rec = by_mode_payload.get("loglikelihood")
+                shared_ll_tasks: set[str] = set()
+                if isinstance(by_mode_payload.get("loglikelihood_tasks"), Sequence) and not isinstance(
+                    by_mode_payload.get("loglikelihood_tasks"), (str, bytes),
+                ):
+                    shared_ll_tasks.update(str(t) for t in by_mode_payload["loglikelihood_tasks"])
+                if isinstance(ll_rec, dict):
+                    if isinstance(ll_rec.get("deltas"), Mapping):
+                        shared_ll_tasks.update(str(t) for t in ll_rec["deltas"].keys())
+                    ll_gate = ll_rec.get("gate") if isinstance(ll_rec.get("gate"), Mapping) else {}
+                    if isinstance(ll_gate.get("excluded_tasks"), Mapping):
+                        shared_ll_tasks.update(str(t) for t in ll_gate["excluded_tasks"].keys())
+                    if isinstance(ll_gate.get("unmeasured_tasks"), Mapping):
+                        shared_ll_tasks.update(str(t) for t in ll_gate["unmeasured_tasks"].keys())
+                    ll_meas = ll_rec.get("measurability") if isinstance(ll_rec.get("measurability"), Mapping) else {}
+                    ll_m_tasks = ll_meas.get("tasks") if isinstance(ll_meas.get("tasks"), Mapping) else ll_meas
+                    for mt, me in ll_m_tasks.items():
+                        if isinstance(me, Mapping):
+                            shared_ll_tasks.add(str(mt))
+
+                active_mode_task_sets: list[set[str]] = []
+                for mode_name in mode_order:
+                    rec = by_mode.get(mode_name)
+                    if not isinstance(rec, dict):
+                        continue
+                    bucket = _ensure_mode(str(mode_name))
+                    if rec.get("thinking_on_skipped") or rec.get("skipped"):
+                        reason = str(rec.get("thinking_on_skip_reason") or rec.get("reason") or "skipped")
+                        bucket["skipped"].append({"candidate": cid, "reason": reason})
+                        continue
+                    deltas = rec.get("deltas") if isinstance(rec.get("deltas"), dict) else {}
+                    active_mode_task_sets.append(set(deltas.keys()))
+                    rec_ll_tasks = set(shared_ll_tasks)
+                    if isinstance(rec.get("shared_loglikelihood_tasks"), Sequence) and not isinstance(
+                        rec.get("shared_loglikelihood_tasks"), (str, bytes),
+                    ):
+                        rec_ll_tasks.update(str(t) for t in rec["shared_loglikelihood_tasks"])
+                    bucket["records"].append((cid, rec, rec_ll_tasks))
+
+                if isinstance(ll_rec, dict) and (
+                    (isinstance(ll_rec.get("deltas"), dict) and ll_rec["deltas"])
+                    or isinstance(ll_rec.get("measurability"), dict)
+                    or isinstance(ll_rec.get("gate"), dict)
+                ):
+                    ll_delta_tasks = set(ll_rec["deltas"].keys()) if isinstance(ll_rec.get("deltas"), dict) else set()
+                    already_present = bool(ll_delta_tasks) and bool(active_mode_task_sets) and all(
+                        ll_delta_tasks.issubset(ts) for ts in active_mode_task_sets
+                    )
+                    if not already_present:
+                        _ensure_mode("loglikelihood")["records"].append((cid, ll_rec, set()))
+            else:
+                # All requested tasks were excluded before lm-eval (e.g. context-length screen),
+                # leaving by_mode empty with exclusion details at the top-level payload (#923).
+                fallback_modes = by_mode_payload.get("thinking_modes")
+                if isinstance(fallback_modes, Sequence) and not isinstance(fallback_modes, (str, bytes)) and fallback_modes:
+                    for mode_name in fallback_modes:
+                        _ensure_mode(str(mode_name))["records"].append((cid, by_mode_payload, set()))
+                else:
+                    _ensure_mode("default")["records"].append((cid, by_mode_payload, set()))
+        elif isinstance(single_payload, dict) and (
+            isinstance(single_payload.get("deltas"), dict)
+            or isinstance(single_payload.get("measurability"), dict)
+            or isinstance(single_payload.get("gate"), dict)
+        ):
+            _ensure_mode("default")["records"].append((cid, single_payload, set()))
+        else:
+            unavailable_candidates.append({
+                "candidate": cid,
+                "run_dir": str(rdir),
+                "reason": unavail_reason or "no usable capability data",
+            })
+
+    globally_unavailable = {u["candidate"] for u in unavailable_candidates}
+    modes_out: dict[str, dict[str, Any]] = {}
+    for mode_name in sorted(staged_modes.keys(), key=_mode_sort_key):
+        bucket = staged_modes[mode_name]
+        rec_triples: list[tuple[str, dict[str, Any], set[str]]] = bucket["records"]
+        skipped_list: list[dict[str, str]] = bucket["skipped"]
+        present_in_mode = {cid for cid, _, _ in rec_triples} | {s["candidate"] for s in skipped_list}
+        missing_in_mode = [
+            {
+                "candidate": c["id"],
+                "reason": (
+                    "no single-mode capability record"
+                    if mode_name == "default"
+                    else f"not evaluated in mode '{mode_name}'"
+                ),
+            }
+            for c in candidates_meta
+            if c["id"] not in present_in_mode and c["id"] not in globally_unavailable
+        ]
+
+        gate_records = [
+            rec["gate"]
+            for _, rec, _ in rec_triples
+            if isinstance(rec.get("gate"), Mapping)
+        ]
+        resolved_thresholds = _resolve_forest_thresholds(gate_records, override=thresholds)
+
+        raw_rows: list[dict[str, Any]] = []
+
+        for cid, rec, ignore_non_delta_tasks in rec_triples:
+            deltas = rec.get("deltas") if isinstance(rec.get("deltas"), Mapping) else {}
+            measurability = rec.get("measurability") if isinstance(rec.get("measurability"), Mapping) else None
+            gate = rec.get("gate") if isinstance(rec.get("gate"), Mapping) else None
+            cand_task_red_flag_thr = _resolve_forest_thresholds(
+                [gate] if isinstance(gate, Mapping) else [],
+                override=thresholds,
+            )["task_min_delta_pp"]
+            excluded_list = (
+                rec.get("excluded_from_gate_tasks")
+                if isinstance(rec.get("excluded_from_gate_tasks"), Sequence)
+                and not isinstance(rec.get("excluded_from_gate_tasks"), (str, bytes))
+                else None
+            )
+
+            # Collect all tasks: deltas + measurability-excluded tasks (e.g. context_length pre-filtered)
+            # + gate excluded tasks + gate unmeasured tasks. For thinking-mode panels, skip shared
+            # loglikelihood tasks that belong in the separate loglikelihood panel (#916).
+            candidate_tasks: list[str] = list(deltas.keys())
+            if isinstance(measurability, Mapping):
+                m_tasks = measurability.get("tasks") if isinstance(measurability.get("tasks"), Mapping) else measurability
+                for m_task, m_entry in m_tasks.items():
+                    m_name = str(m_task)
+                    if (
+                        isinstance(m_entry, Mapping)
+                        and (m_entry.get("exclude_from_gate") or m_entry.get("status") == "unmeasurable")
+                        and m_name not in candidate_tasks
+                        and m_name not in ignore_non_delta_tasks
+                    ):
+                        candidate_tasks.append(m_name)
+            if isinstance(gate, Mapping) and isinstance(gate.get("excluded_tasks"), Mapping):
+                for ex_task in gate["excluded_tasks"]:
+                    ex_name = str(ex_task)
+                    if ex_name not in candidate_tasks and ex_name not in ignore_non_delta_tasks:
+                        candidate_tasks.append(ex_name)
+            if isinstance(gate, Mapping) and isinstance(gate.get("unmeasured_tasks"), Mapping):
+                for um_task in gate["unmeasured_tasks"]:
+                    um_name = str(um_task)
+                    if um_name not in candidate_tasks and um_name not in ignore_non_delta_tasks:
+                        candidate_tasks.append(um_name)
+
+            gate_task_cats = gate.get("task_categories") if isinstance(gate, Mapping) and isinstance(gate.get("task_categories"), Mapping) else {}
+            gate_per_task = gate.get("per_task") if isinstance(gate, Mapping) and isinstance(gate.get("per_task"), Mapping) else {}
+
+            for task in candidate_tasks:
+                delta_entry = deltas.get(task) if isinstance(deltas.get(task), Mapping) else None
+                if task_categories is not None:
+                    category = resolve_task_category(task, task_categories)
+                elif isinstance(gate_task_cats.get(task), str) and gate_task_cats[task].strip():
+                    category = gate_task_cats[task].strip()
+                else:
+                    category = resolve_task_category(task)
+
+                is_unmeas, is_aux, unmeas_cat, unmeas_reason = _extract_unmeasurable_info(
+                    task, delta_entry, measurability, gate, excluded_list,
+                )
+
+                raw_delta = delta_entry.get("delta_pp") if isinstance(delta_entry, Mapping) else None
+                delta_pp: float | None = float(raw_delta) if _is_finite_real(raw_delta) else None
+
+                raw_ci = delta_entry.get("ci_95_pp") if isinstance(delta_entry, Mapping) else None
+                ci_95_pp: list[float] | None = None
+                if (
+                    isinstance(raw_ci, (list, tuple))
+                    and len(raw_ci) == 2
+                    and _is_finite_real(raw_ci[0])
+                    and _is_finite_real(raw_ci[1])
+                ):
+                    lo, hi = float(raw_ci[0]), float(raw_ci[1])
+                    if lo <= hi:
+                        ci_95_pp = [lo, hi]
+
+                point_only = delta_pp is not None and ci_95_pp is None
+
+                red_flags: list[dict[str, Any]] = []
+                seen_flag_kinds: set[str] = set()
+                if not is_unmeas:
+                    for src_flags in (
+                        (delta_entry.get("red_flags") if isinstance(delta_entry, Mapping) else None),
+                        (gate_per_task.get(task, {}).get("red_flags") if isinstance(gate_per_task.get(task), Mapping) else None),
+                    ):
+                        if isinstance(src_flags, Sequence) and not isinstance(src_flags, (str, bytes)):
+                            for fl in src_flags:
+                                if isinstance(fl, Mapping):
+                                    kind = str(fl.get("kind") or "red_flag")
+                                    if kind not in seen_flag_kinds:
+                                        seen_flag_kinds.add(kind)
+                                        red_flags.append(dict(fl))
+                    if (
+                        delta_pp is not None
+                        and cand_task_red_flag_thr is not None
+                        and delta_pp < float(cand_task_red_flag_thr) - _CAPABILITY_DELTA_EPS
+                        and "task_delta" not in seen_flag_kinds
+                    ):
+                        seen_flag_kinds.add("task_delta")
+                        red_flags.append({
+                            "task": task,
+                            "category": category,
+                            "kind": "task_delta",
+                            "value": delta_pp,
+                            "threshold": float(cand_task_red_flag_thr),
+                        })
+
+                if is_unmeas:
+                    status = "auxiliary" if is_aux else "unmeasurable"
+                elif delta_pp is None:
+                    status = "unmeasured"
+                elif red_flags:
+                    status = "red_flag"
+                else:
+                    status = "ok"
+
+                raw_rows.append({
+                    "candidate": cid,
+                    "color": UNMEASURABLE_COLOR if is_unmeas else color_by_cid[cid],
+                    "candidate_color": color_by_cid[cid],
+                    "marker": "s" if is_unmeas else marker_by_cid[cid],
+                    "candidate_marker": marker_by_cid[cid],
+                    "category": category,
+                    "task": task,
+                    "delta_pp": delta_pp,
+                    "ci_95_pp": ci_95_pp,
+                    "point_only": point_only,
+                    "unmeasurable": is_unmeas,
+                    "auxiliary": is_aux,
+                    "unmeasurable_category": unmeas_cat,
+                    "unmeasurable_reason": unmeas_reason,
+                    "red_flags": red_flags,
+                    "status": status,
+                    "thinking_mode": mode_name,
+                })
+
+        # Partition (category, task) pairs into measurable (grouped by #917 category) vs
+        # all-unmeasurable (#923 gray section). Keying by (category, task) preserves each
+        # candidate's recorded category order-invariantly when runs configure different categories.
+        pairs_with_measurable: set[tuple[str, str]] = {
+            (r["category"], r["task"]) for r in raw_rows if not r["unmeasurable"]
+        }
+        all_pairs_in_mode: set[tuple[str, str]] = {
+            (r["category"], r["task"]) for r in raw_rows
+        }
+        unmeasurable_only_pairs = sorted(
+            all_pairs_in_mode - pairs_with_measurable,
+            key=lambda ct: (_category_sort_key(ct[0]), ct[1]),
+        )
+
+        measurable_by_cat: dict[str, list[str]] = {}
+        for cat, t in sorted(pairs_with_measurable):
+            measurable_by_cat.setdefault(cat, []).append(t)
+
+        ordered_categories = sorted(measurable_by_cat.keys(), key=_category_sort_key)
+        task_groups: list[dict[str, Any]] = []
+        ordered_pairs: list[tuple[str, str]] = []
+        for cat in ordered_categories:
+            cat_tasks = sorted(measurable_by_cat[cat])
+            task_groups.append({
+                "category": cat,
+                "unmeasurable_group": False,
+                "tasks": cat_tasks,
+                "row_keys": [(cat, t) for t in cat_tasks],
+            })
+            ordered_pairs.extend((cat, t) for t in cat_tasks)
+        if unmeasurable_only_pairs:
+            task_groups.append({
+                "category": "unmeasurable",
+                "unmeasurable_group": True,
+                "tasks": [t for _, t in unmeasurable_only_pairs],
+                "row_keys": list(unmeasurable_only_pairs),
+            })
+            ordered_pairs.extend(unmeasurable_only_pairs)
+
+        ordered_tasks = [t for _, t in ordered_pairs]
+        unmeasurable_only_tasks = [t for _, t in unmeasurable_only_pairs]
+        pair_order_idx = {ct: i for i, ct in enumerate(ordered_pairs)}
+        cand_order_idx = {c["id"]: i for i, c in enumerate(candidates_meta)}
+        sorted_rows = sorted(
+            raw_rows,
+            key=lambda r: (
+                pair_order_idx.get((r["category"], r["task"]), 999999),
+                cand_order_idx.get(r["candidate"], 999999),
+            ),
+        )
+
+        modes_out[mode_name] = {
+            "thinking_mode": mode_name,
+            "thresholds": resolved_thresholds,
+            "task_groups": task_groups,
+            "ordered_tasks": ordered_tasks,
+            "unmeasurable_tasks": unmeasurable_only_tasks,
+            "rows": sorted_rows,
+            "skipped_candidates": skipped_list,
+            "missing_candidates": missing_in_mode,
+        }
+
+    return {
+        "candidates": candidates_meta,
+        "modes": modes_out,
+        "has_thinking_modes": any(m in modes_out for m in ("off", "on")),
+        "unavailable_candidates": unavailable_candidates,
+    }
+
+
+def _plot_capability_mode_on_ax(
+    ax: Any,
+    mode_data: Mapping[str, Any],
+    candidates: Sequence[Mapping[str, Any]],
+    *,
+    show_legend: bool = True,
+    unavailable_candidates: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Render one mode's capability delta forest plot on a single-y-axis Axes (issue #928)."""
+    rows: list[dict[str, Any]] = list(mode_data.get("rows") or [])
+    task_groups: list[dict[str, Any]] = list(mode_data.get("task_groups") or [])
+    thresholds: Mapping[str, Any] = mode_data.get("thresholds") or {}
+    mode_name = str(mode_data.get("thinking_mode") or "default")
+
+    # Build top-to-bottom y positions with spacing between category groups.
+    y_cursor = 0.0
+    row_y: dict[tuple[str, str], float] = {}
+    task_y: dict[str, float] = {}
+    group_spans: list[dict[str, Any]] = []
+    separator_ys: list[float] = []
+    tick_positions: list[float] = []
+    tick_labels: list[str] = []
+    tick_is_unmeasurable: list[bool] = []
+
+    for g_idx, grp in enumerate(task_groups):
+        g_tasks = list(grp.get("tasks") or [])
+        g_row_keys = list(grp.get("row_keys") or [(str(grp.get("category") or "uncategorized"), t) for t in g_tasks])
+        if not g_row_keys:
+            continue
+        if g_idx > 0:
+            separator_ys.append(y_cursor - 0.1)
+            y_cursor += 0.65
+        y_start = y_cursor
+        for r_cat, t in g_row_keys:
+            row_y[(r_cat, t)] = y_cursor
+            task_y.setdefault(t, y_cursor)
+            tick_positions.append(y_cursor)
+            is_unmeas_grp = bool(grp.get("unmeasurable_group"))
+            tick_labels.append(f"{t} [unmeasurable]" if is_unmeas_grp else t)
+            tick_is_unmeasurable.append(is_unmeas_grp)
+            y_cursor += 1.0
+        y_end = y_cursor - 1.0
+        group_spans.append({
+            "category": str(grp.get("category") or "uncategorized"),
+            "unmeasurable_group": bool(grp.get("unmeasurable_group")),
+            "y_start": y_start,
+            "y_end": y_end,
+            "tasks": g_tasks,
+        })
+
+    # Candidate vertical dodge offsets within each task row.
+    present_cids = [c["id"] for c in candidates if any(r["candidate"] == c["id"] for r in rows)]
+    n_cands = max(len(present_cids), 1)
+    if n_cands == 1:
+        offsets_by_cid = {present_cids[0]: 0.0} if present_cids else {}
+    else:
+        spread = min(0.28, 0.11 * (n_cands - 1))
+        step = (2.0 * spread) / (n_cands - 1)
+        offsets_by_cid = {cid: -spread + idx * step for idx, cid in enumerate(present_cids)}
+
+    # Shade unmeasurable group background and draw category separators.
+    for span in group_spans:
+        if span["unmeasurable_group"]:
+            ax.axhspan(
+                span["y_start"] - 0.45,
+                span["y_end"] + 0.45,
+                color="#ececec",
+                alpha=0.65,
+                zorder=0,
+            )
+    for sep_y in separator_ys:
+        ax.axhline(sep_y, color="#cccccc", linestyle="-", linewidth=0.9, zorder=1)
+
+    # Vertical reference lines: 0 pt and #917 thresholds (overall / category / per-task).
+    ax.axvline(0.0, color="#333333", linestyle="-", linewidth=1.1, label="0 pt (base)", zorder=2)
+    threshold_xs: list[float] = [0.0]
+    for thr_val in thresholds.get("overall_lines") or []:
+        ax.axvline(
+            thr_val,
+            color="#e69f00",
+            linestyle="--",
+            linewidth=1.2,
+            label=f"overall gate ({thr_val:g} pt)",
+            zorder=2,
+        )
+        threshold_xs.append(float(thr_val))
+    for thr_val in thresholds.get("category_lines") or []:
+        ax.axvline(
+            thr_val,
+            color="#d55e00",
+            linestyle="-.",
+            linewidth=1.2,
+            label=f"category gate ({thr_val:g} pt)",
+            zorder=2,
+        )
+        threshold_xs.append(float(thr_val))
+    span_by_cat = {
+        span["category"]: span
+        for span in group_spans
+        if not span.get("unmeasurable_group")
+    }
+    for cat_name, ov_vals in sorted((thresholds.get("category_overrides") or {}).items()):
+        span = span_by_cat.get(cat_name)
+        if span is None:
+            continue
+        for thr_val in ov_vals:
+            ax.plot(
+                [thr_val, thr_val],
+                [span["y_start"] - 0.35, span["y_end"] + 0.35],
+                color="#b34700",
+                linestyle="-.",
+                linewidth=1.8,
+                label=f"category gate [{cat_name}] ({thr_val:g} pt)",
+                zorder=2.5,
+            )
+            threshold_xs.append(float(thr_val))
+    for thr_val in thresholds.get("task_lines") or []:
+        ax.axvline(
+            thr_val,
+            color="#cc0000",
+            linestyle=":",
+            linewidth=1.4,
+            label=f"per-task red flag ({thr_val:g} pt)",
+            zorder=2,
+        )
+        threshold_xs.append(float(thr_val))
+
+    # Plot points and 95% CIs.
+    x_values: list[float] = list(threshold_xs)
+    labeled_candidates: set[str] = set()
+    any_point_only = False
+    any_unmeasurable = False
+    multi_candidate = len(present_cids) > 1
+
+    for row in rows:
+        task = row["task"]
+        r_key = (row["category"], task)
+        if r_key not in row_y:
+            continue
+        cid = row["candidate"]
+        y_pos = row_y[r_key] + offsets_by_cid.get(cid, 0.0)
+        delta_pp = row["delta_pp"]
+        ci = row["ci_95_pp"]
+        is_unmeas = bool(row["unmeasurable"])
+
+        if is_unmeas:
+            any_unmeasurable = True
+            if delta_pp is None:
+                cat_tag = row.get("unmeasurable_category") or "unmeasurable"
+                prefix = f"{cid}: " if multi_candidate else ""
+                ax.text(
+                    0.0,
+                    y_pos,
+                    f"{prefix}unmeasurable ({cat_tag}; no score)",
+                    color="#666666",
+                    fontsize=8,
+                    va="center",
+                    ha="left",
+                    bbox={"facecolor": "#f5f5f5", "edgecolor": "#cccccc", "pad": 1.5, "alpha": 0.9},
+                    zorder=4,
+                )
+                continue
+            x_values.append(delta_pp)
+            if ci is not None:
+                x_values.extend([ci[0], ci[1]])
+                ax.plot(
+                    [ci[0], ci[1]],
+                    [y_pos, y_pos],
+                    color=UNMEASURABLE_COLOR,
+                    linewidth=1.1,
+                    marker="|",
+                    markersize=5.0,
+                    alpha=0.85,
+                    label="_nolegend_",
+                    zorder=3,
+                )
+                ax.plot(
+                    [delta_pp],
+                    [y_pos],
+                    marker="s",
+                    linestyle="None",
+                    color=UNMEASURABLE_COLOR,
+                    markersize=5.0,
+                    alpha=0.85,
+                    label="_nolegend_",
+                    zorder=3.5,
+                )
+            else:
+                any_point_only = True
+                ax.plot(
+                    [delta_pp],
+                    [y_pos],
+                    marker="s",
+                    linestyle="None",
+                    markersize=5.5,
+                    markerfacecolor="white",
+                    markeredgecolor=UNMEASURABLE_COLOR,
+                    markeredgewidth=1.4,
+                    alpha=0.9,
+                    zorder=3,
+                )
+            continue
+
+        if delta_pp is None:
+            prefix = f"{cid}: " if multi_candidate else ""
+            ax.text(
+                0.0,
+                y_pos,
+                f"{prefix}unmeasured (no delta)",
+                color="#555555",
+                fontsize=8,
+                va="center",
+                ha="left",
+                bbox={"facecolor": "#fafafa", "edgecolor": row["candidate_color"], "pad": 1.5, "alpha": 0.9},
+                zorder=4,
+            )
+            continue
+
+        color = row["candidate_color"]
+        marker = row.get("candidate_marker") or "o"
+        x_values.append(delta_pp)
+        lbl = cid if cid not in labeled_candidates else "_nolegend_"
+        if ci is not None:
+            x_values.extend([ci[0], ci[1]])
+            ax.plot(
+                [ci[0], ci[1]],
+                [y_pos, y_pos],
+                color=color,
+                linewidth=1.4,
+                marker="|",
+                markersize=6.0,
+                label="_nolegend_",
+                zorder=4,
+            )
+            ax.plot(
+                [delta_pp],
+                [y_pos],
+                marker=marker,
+                linestyle="None",
+                color=color,
+                markersize=5.5,
+                label=lbl,
+                zorder=4.5,
+            )
+            labeled_candidates.add(cid)
+        else:
+            any_point_only = True
+            ax.plot(
+                [delta_pp],
+                [y_pos],
+                marker=marker,
+                linestyle="None",
+                markersize=6.0,
+                markerfacecolor="white",
+                markeredgecolor=color,
+                markeredgewidth=1.6,
+                label=lbl,
+                zorder=4,
+            )
+            labeled_candidates.add(cid)
+
+    # Set x-axis bounds with comfortable margin.
+    x_min = min(x_values) if x_values else -6.0
+    x_max = max(x_values) if x_values else 2.0
+    span_x = max(x_max - x_min, 2.0)
+    pad_x = max(0.8, 0.12 * span_x)
+    ax.set_xlim(x_min - pad_x, x_max + pad_x)
+
+    # Category group labels positioned cleanly on the right edge inside the plot area.
+    right_x = x_max + pad_x * 0.85
+    for span in group_spans:
+        mid_y = 0.5 * (span["y_start"] + span["y_end"])
+        label_txt = "Unmeasurable (#923)" if span["unmeasurable_group"] else span["category"]
+        ax.text(
+            right_x,
+            mid_y,
+            label_txt,
+            fontsize=8,
+            fontweight="bold",
+            color="#666666" if span["unmeasurable_group"] else "#333333",
+            va="center",
+            ha="right",
+            alpha=0.85,
+            zorder=5,
+        )
+
+    ax.set_yticks(tick_positions)
+    ax.set_yticklabels(tick_labels, fontsize=9)
+    for tick_lbl, is_unmeas_tick in zip(ax.get_yticklabels(), tick_is_unmeasurable):
+        if is_unmeas_tick:
+            tick_lbl.set_color("#666666")
+            tick_lbl.set_style("italic")
+
+    ax.set_ylim(-0.6, max(y_cursor - 0.4, 0.6))
+    ax.invert_yaxis()
+    ax.set_xlabel("Delta vs base (pt)")
+    ax.grid(axis="x", linestyle=":", alpha=0.35, zorder=0)
+
+    if mode_name == "default":
+        title = "Capability deltas vs base"
+    elif mode_name == "loglikelihood":
+        title = "Capability deltas vs base (loglikelihood)"
+    else:
+        title = f"Capability deltas vs base (thinking={mode_name})"
+    ax.set_title(title)
+
+    # Add marker-style legend cues when point-only or unmeasurable points are present.
+    if any_point_only:
+        ax.plot(
+            [],
+            [],
+            marker="o",
+            linestyle="None",
+            markersize=6.0,
+            markerfacecolor="white",
+            markeredgecolor="#333333",
+            markeredgewidth=1.5,
+            label="point only (no 95% CI)",
+        )
+    if any_unmeasurable:
+        ax.plot(
+            [],
+            [],
+            marker="s",
+            linestyle="None",
+            markersize=5.5,
+            color=UNMEASURABLE_COLOR,
+            label="unmeasurable (#923)",
+        )
+
+    if show_legend:
+        ax.legend(fontsize=8, loc="best", framealpha=0.9)
+
+    note_parts: list[str] = []
+    for sk in mode_data.get("skipped_candidates") or []:
+        note_parts.append(f"Skipped: {sk['candidate']} ({sk['reason']})")
+    for ms in mode_data.get("missing_candidates") or []:
+        note_parts.append(f"Not evaluated: {ms['candidate']} ({ms['reason']})")
+    for un in unavailable_candidates or []:
+        note_parts.append(f"Unavailable: {un['candidate']} ({un['reason']})")
+    if note_parts:
+        ax.text(
+            0.0,
+            -0.16,
+            " | ".join(note_parts),
+            transform=ax.transAxes,
+            fontsize=7.5,
+            color="#555555",
+            ha="left",
+            va="top",
+            wrap=True,
+        )
+
+    return {
+        "task_y": task_y,
+        "group_spans": group_spans,
+        "separator_ys": separator_ys,
+    }
+
+
+def build_capability_forest_figure(
+    run_dirs: Path | Sequence[Path],
+    *,
+    arm: str | None = None,
+    thinking_mode: str | None = None,
+    candidate_labels: Mapping[Any, str] | Sequence[str] | None = None,
+    task_categories: Mapping[str, Sequence[str]] | None = None,
+    thresholds: Mapping[str, Any] | None = None,
+) -> tuple[Any, dict[str, Any]] | None:
+    """Build a capability delta forest plot Figure (issue #928).
+
+    - X-axis: delta vs base in percentage points (pt).
+    - Y-axis: tasks grouped by capability category (#917), with visual separators and labels.
+    - Point estimates + horizontal 95% CI bars (or clearly distinct hollow markers when CI is absent).
+    - Vertical reference lines at 0 pt and #917 gate thresholds (overall, category, per-task).
+    - Deterministic candidate-bound colors invariant to ordering/filtering.
+    - Unmeasurable tasks (#923) rendered distinctly in gray in a separate gray section.
+    - Never uses radar charts or dual y-axes.
+    - When `thinking_mode` is None and multiple thinking modes exist (#916), renders one
+      side-by-side single-y-axis panel per mode so think-off and think-on are never conflated.
+    """
+    try:
+        import matplotlib
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except ImportError:
+        return None
+
+    data = collect_capability_forest_data(
+        run_dirs,
+        arm=arm,
+        candidate_labels=candidate_labels,
+        task_categories=task_categories,
+        thresholds=thresholds,
+    )
+    modes = data["modes"]
+    if thinking_mode is not None:
+        if thinking_mode not in modes:
+            return None
+        target_modes = [thinking_mode] if modes[thinking_mode]["rows"] else []
+    else:
+        target_modes = [m for m, md in modes.items() if md["rows"]]
+
+    if not target_modes:
+        return None
+
+    max_rows = max(len(modes[m]["ordered_tasks"]) + len(modes[m]["task_groups"]) for m in target_modes)
+    fig_height = max(4.2, 0.55 * max_rows + 1.8)
+    fig_width = max(7.6, 6.2 * len(target_modes))
+
+    fig, axes = plt.subplots(1, len(target_modes), figsize=(fig_width, fig_height), squeeze=False)
+    layouts: dict[str, Any] = {}
+    for idx, mode_name in enumerate(target_modes):
+        ax = axes[0][idx]
+        layouts[mode_name] = _plot_capability_mode_on_ax(
+            ax,
+            modes[mode_name],
+            data["candidates"],
+            show_legend=True,
+            unavailable_candidates=data.get("unavailable_candidates") or [],
+        )
+
+    data["layouts"] = layouts
+    data["plotted_modes"] = target_modes
+    fig.tight_layout()
+    return fig, data
+
+
+def _capability_mode_filename(mode_name: str) -> str:
+    if mode_name == "default":
+        return "capability_deltas.png"
+    if mode_name == "loglikelihood":
+        return "capability_deltas_loglikelihood.png"
+    safe = re.sub(r"[^a-zA-Z0-9_-]+", "_", mode_name).strip("_") or "mode"
+    return f"capability_deltas_thinking_{safe}.png"
+
+
+def plot_capability_deltas(
+    run_dirs: Path | Sequence[Path],
+    out_dir: Path,
+    *,
+    arm: str | None = None,
+    candidate_labels: Mapping[Any, str] | Sequence[str] | None = None,
+    task_categories: Mapping[str, Sequence[str]] | None = None,
+    thresholds: Mapping[str, Any] | None = None,
+) -> list[Path]:
+    """Write capability delta forest plot PNG(s) into `out_dir` (issue #928).
+
+    Emits `capability_deltas.png` for single-mode capability runs, or separate per-mode figures
+    (`capability_deltas_thinking_off.png`, `capability_deltas_thinking_on.png`, etc.) when
+    thinking-mode records (#916) are present. Returns the list of written PNG paths.
+    """
+    try:
+        import matplotlib
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except ImportError:
+        return []
+
+    data = collect_capability_forest_data(
+        run_dirs,
+        arm=arm,
+        candidate_labels=candidate_labels,
+        task_categories=task_categories,
+        thresholds=thresholds,
+    )
+    plottable_modes = [m for m, md in data["modes"].items() if md["rows"]]
+    if not plottable_modes:
+        return []
+
+    out_path_dir = Path(out_dir)
+    out_path_dir.mkdir(parents=True, exist_ok=True)
+    written: list[Path] = []
+    for mode_name in plottable_modes:
+        built = build_capability_forest_figure(
+            run_dirs,
+            arm=arm,
+            thinking_mode=mode_name,
+            candidate_labels=candidate_labels,
+            task_categories=task_categories,
+            thresholds=thresholds,
+        )
+        if built is None:
+            continue
+        fig, _ = built
+        target = out_path_dir / _capability_mode_filename(mode_name)
+        try:
+            fig.savefig(target, dpi=150)
+        finally:
+            plt.close(fig)
+        written.append(target)
+    return written
+
+
+def format_capability_forest_table(
+    source: Mapping[str, Any] | Path | Sequence[Path],
+    *,
+    arm: str | None = None,
+    candidate_labels: Mapping[Any, str] | Sequence[str] | None = None,
+    task_categories: Mapping[str, Sequence[str]] | None = None,
+    thresholds: Mapping[str, Any] | None = None,
+) -> str:
+    """Render a companion Markdown comparison table matching the capability forest plot (issue #928)."""
+    if isinstance(source, Mapping) and "modes" in source and "candidates" in source:
+        data = source
+    else:
+        data = collect_capability_forest_data(
+            source,  # type: ignore[arg-type]
+            arm=arm,
+            candidate_labels=candidate_labels,
+            task_categories=task_categories,
+            thresholds=thresholds,
+        )
+
+    modes: Mapping[str, Any] = data.get("modes") or {}
+    unavailable = data.get("unavailable_candidates") or []
+    candidates = data.get("candidates") or []
+    if not modes:
+        if len(candidates) > 1 and unavailable:
+            lines = [
+                "# Capability Delta Comparison (vs Base)",
+                "",
+                "No candidate had usable current capability evaluation data.",
+                "",
+                "| Candidate | Status | Reason |",
+                "| --- | --- | --- |",
+            ]
+            for u in unavailable:
+                lines.append(f"| `{u['candidate']}` | unavailable | {u['reason']} |")
+            return "\n".join(lines).rstrip() + "\n"
+        return ""
+
+    lines: list[str] = ["# Capability Delta Comparison (vs Base)", ""]
+    if unavailable:
+        un_txt = ", ".join(f"`{u['candidate']}` ({u['reason']})" for u in unavailable)
+        lines.append(f"- **Unavailable candidates**: {un_txt}")
+        lines.append("")
+    for mode_name, mode_data in modes.items():
+        if mode_name == "loglikelihood":
+            lines.append("## Loglikelihood tasks")
+            lines.append("")
+        elif mode_name != "default":
+            lines.append(f"## Thinking mode: `{mode_name}`")
+            lines.append("")
+
+        thr = mode_data.get("thresholds") or {}
+        o_lines = thr.get("overall_lines") or []
+        c_lines = thr.get("category_lines") or []
+        t_lines = thr.get("task_lines") or []
+        o_txt = ", ".join(f"{v:+g} pt" for v in o_lines) if o_lines else "disabled"
+        c_txt = ", ".join(f"{v:+g} pt" for v in c_lines) if c_lines else "disabled"
+        cat_ov = thr.get("category_overrides") or {}
+        if cat_ov:
+            ov_parts = [
+                f"{cname} {', '.join(f'{v:+g} pt' for v in vals)}"
+                for cname, vals in sorted(cat_ov.items())
+            ]
+            c_txt += f" (overrides: {'; '.join(ov_parts)})"
+        t_txt = ", ".join(f"{v:+g} pt" for v in t_lines) if t_lines else "disabled"
+        lines.append(f"- **Thresholds**: overall {o_txt}; category {c_txt}; per-task red flag {t_txt}")
+
+        skipped = mode_data.get("skipped_candidates") or []
+        if skipped:
+            skip_txt = ", ".join(f"`{s['candidate']}` ({s['reason']})" for s in skipped)
+            lines.append(f"- **Skipped**: {skip_txt}")
+
+        missing_cands = mode_data.get("missing_candidates") or []
+        if missing_cands:
+            miss_txt = ", ".join(f"`{m['candidate']}` ({m['reason']})" for m in missing_cands)
+            lines.append(f"- **Not evaluated in this mode**: {miss_txt}")
+
+        rows = mode_data.get("rows") or []
+        if not rows:
+            lines.append("")
+            continue
+
+        lines += [
+            "",
+            "| Candidate | Category | Task | Delta (pt) | 95% CI (pt) | Status | Thinking mode |",
+            "| --- | --- | --- | --- | --- | --- | --- |",
+        ]
+        for row in rows:
+            delta_pp = row["delta_pp"]
+            delta_cell = f"{delta_pp:+.2f}" if delta_pp is not None else "—"
+            ci = row["ci_95_pp"]
+            if ci is not None:
+                ci_cell = f"[{ci[0]:+.2f}, {ci[1]:+.2f}]"
+            elif delta_pp is not None:
+                ci_cell = "— (point only)"
+            else:
+                ci_cell = "—"
+
+            status = str(row["status"])
+            if row["unmeasurable"]:
+                u_cat = row.get("unmeasurable_category")
+                if u_cat and u_cat != status:
+                    status_cell = f"{status} ({u_cat})"
+                else:
+                    status_cell = status
+            elif row["red_flags"]:
+                kinds = ", ".join(str(f.get("kind") or "red_flag") for f in row["red_flags"])
+                status_cell = f"red_flag ({kinds})"
+            else:
+                status_cell = status
+
+            mode_cell = "—" if mode_name == "default" else f"`{mode_name}`"
+            lines.append(
+                f"| `{row['candidate']}` | `{row['category']}` | `{row['task']}` | "
+                f"{delta_cell} | {ci_cell} | {status_cell} | {mode_cell} |"
+            )
+        lines.append("")
+
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def write_capability_forest_artifacts(
+    run_dirs: Path | Sequence[Path],
+    out_dir: Path,
+    *,
+    arm: str | None = None,
+    candidate_labels: Mapping[Any, str] | Sequence[str] | None = None,
+    task_categories: Mapping[str, Sequence[str]] | None = None,
+    thresholds: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Generate capability forest plot PNG(s) and companion Markdown table, removing stale files on reuse (issue #928)."""
+    out_path_dir = Path(out_dir)
+    if out_path_dir.exists():
+        owned_stale = [
+            out_path_dir / "capability_deltas.png",
+            out_path_dir / "capability_deltas_loglikelihood.png",
+            out_path_dir / "capability_deltas.md",
+            *out_path_dir.glob("capability_deltas_thinking_*.png"),
+        ]
+        for stale in owned_stale:
+            if stale.is_file():
+                stale.unlink()
+
+    data = collect_capability_forest_data(
+        run_dirs,
+        arm=arm,
+        candidate_labels=candidate_labels,
+        task_categories=task_categories,
+        thresholds=thresholds,
+    )
+    if not data["modes"]:
+        table_text = format_capability_forest_table(data)
+        if not table_text:
+            return {"plots": [], "table": None, "data": data}
+        out_path_dir.mkdir(parents=True, exist_ok=True)
+        table_path = out_path_dir / "capability_deltas.md"
+        table_path.write_text(table_text, encoding="utf-8")
+        return {"plots": [], "table": table_path, "data": data}
+
+    out_path_dir.mkdir(parents=True, exist_ok=True)
+    plots = plot_capability_deltas(
+        run_dirs,
+        out_path_dir,
+        arm=arm,
+        candidate_labels=candidate_labels,
+        task_categories=task_categories,
+        thresholds=thresholds,
+    )
+    table_text = format_capability_forest_table(data)
+    table_path: Path | None = None
+    if table_text:
+        table_path = out_path_dir / "capability_deltas.md"
+        table_path.write_text(table_text, encoding="utf-8")
+    return {"plots": plots, "table": table_path, "data": data}
