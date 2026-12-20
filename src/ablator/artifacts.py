@@ -35,14 +35,14 @@ def hash_file(path: Path) -> str:
         return h.hexdigest()
 
 
-def _hash_files_parallel(paths: list[Path]) -> dict[str, str]:
-    """Hash multiple files in parallel (SHA256 releases the GIL) while preserving sorted filename order (#1077)."""
-    if len(paths) <= 1:
-        return {p.name: hash_file(p) for p in paths}
-    workers = min(8, len(paths))
+def _hash_files_parallel(items: list[tuple[str, Path]]) -> dict[str, str]:
+    """Hash multiple `(key, path)` pairs in parallel (SHA256 releases the GIL) while preserving key order (#1077)."""
+    if len(items) <= 1:
+        return {k: hash_file(p) for k, p in items}
+    workers = min(8, len(items))
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        digests = list(pool.map(hash_file, paths))
-    return {p.name: d for p, d in zip(paths, digests)}
+        digests = list(pool.map(hash_file, [p for _, p in items]))
+    return {k: d for (k, _), d in zip(items, digests)}
 
 
 def verify_artifact(path: Path, expected: dict[str, int] | None = None,
@@ -88,7 +88,7 @@ def verify_artifact(path: Path, expected: dict[str, int] | None = None,
 
     # The content is read only when a recorded hash asks for it, so a check that read no content cannot name a
     # hash (issue #150).
-    to_hash = [path / name for name in sorted(expected_hashes or {}) if (path / name).is_file()]
+    to_hash = [(name, path / name) for name in sorted(expected_hashes or {}) if (path / name).is_file()]
     hashes = _hash_files_parallel(to_hash)
     # A name the record put for content, with no file on disk, is a file the check could not read. The index alone
     # does not name it, so the content check names it (issue #150, PR #161 review round 1).
@@ -122,7 +122,7 @@ def artifact_hashes(path: Path, *, precomputed: dict[str, str] | None = None) ->
     path = Path(path)
     files = [p for p in sorted(path.iterdir()) if p.is_file()]
     known = precomputed or {}
-    missing = [p for p in files if p.name not in known]
+    missing = [(p.name, p) for p in files if p.name not in known]
     computed = _hash_files_parallel(missing)
     return {p.name: known[p.name] if p.name in known else computed[p.name] for p in files}
 

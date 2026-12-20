@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 from pathlib import Path
 from typing import Any
@@ -923,6 +924,8 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
 
     def _copy_and_hash(src: Path, dst: Path) -> str:
         """Copy a file while computing its SHA256 in a single pass, avoiding a second full disk read (#1077)."""
+        if dst.exists() and os.path.samefile(src, dst):
+            raise shutil.SameFileError(f"{str(src)!r} and {str(dst)!r} are the same file")
         h = hashlib.sha256()
         with open(src, "rb") as fin, open(dst, "wb") as fout:
             while True:
