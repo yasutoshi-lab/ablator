@@ -129,6 +129,22 @@ import threading
 _THREAD_CONNS = threading.local()
 
 
+_STALE_CONN_ERRORS = (http.client.RemoteDisconnected, http.client.BadStatusLine,
+                      BrokenPipeError, ConnectionResetError)
+
+
+def _urllib_request(method: str, url: str, body_bytes: bytes | None, timeout: float, headers: dict) -> dict | Any:
+    import urllib.request
+
+    req_headers = dict(headers)
+    if body_bytes is not None:
+        req_headers.setdefault("Content-Type", "application/json")
+    request = urllib.request.Request(url, data=body_bytes, headers=req_headers, method=method)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(request, timeout=timeout) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
 def _keepalive_request(method: str, url: str, body_bytes: bytes | None, timeout: float, headers: dict) -> dict | Any:
     """HTTP/1.1 request reusing a thread-local keep-alive connection per (scheme, host, port) (issue #1070)."""
     import urllib.error
@@ -165,7 +181,7 @@ def _keepalive_request(method: str, url: str, body_bytes: bytes | None, timeout:
             conn.request(method, target, body=body_bytes, headers=req_headers)
             resp = conn.getresponse()
             raw = resp.read()
-        except (http.client.HTTPException, OSError):
+        except _STALE_CONN_ERRORS:
             try:
                 conn.close()
             except Exception:
@@ -174,12 +190,23 @@ def _keepalive_request(method: str, url: str, body_bytes: bytes | None, timeout:
             if reused and attempt == 0:
                 continue
             raise
+        except (http.client.HTTPException, OSError):
+            try:
+                conn.close()
+            except Exception:
+                pass
+            conns.pop(key, None)
+            raise
         if resp.will_close:
             try:
                 conn.close()
             except Exception:
                 pass
             conns.pop(key, None)
+        if 300 <= resp.status < 400 and resp.getheader("Location"):
+            # Fall back to urllib for HTTP redirects so method/credential handling matches prior behavior
+            # (PR #1091 review round 1).
+            return _urllib_request(method, url, body_bytes, timeout, headers)
         if resp.status >= 400:
             raise urllib.error.HTTPError(url, resp.status, resp.reason, resp.headers, None)
         return json.loads(raw.decode("utf-8"))
