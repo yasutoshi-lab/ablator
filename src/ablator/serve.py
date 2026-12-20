@@ -14,6 +14,7 @@ enforces the BF16 policy and guards against conflicting flags, starts ``vllm ser
 
 from __future__ import annotations
 
+import copy
 import fcntl
 import importlib.metadata
 import importlib.util
@@ -98,6 +99,7 @@ class LaunchPlan:
     endpoint: str
     engine_info: dict[str, Any]
     is_local_env: bool = True
+    eval_profile: dict[str, Any] | None = None
 
     def record(
         self,
@@ -132,6 +134,8 @@ class LaunchPlan:
         }
         if verified_model is not None:
             rec["verified_models"] = verified_model
+        if self.eval_profile is not None:
+            rec["eval_profile"] = copy.deepcopy(self.eval_profile)
         return rec
 
 
@@ -780,6 +784,42 @@ def describe_vllm_engine(*, is_local_env: bool = True, live_version: str | None 
     return {"engine": "vllm", "version": version, "commit": commit, "gpu_archs": gpu_archs}
 
 
+def _strip_flag_values(args: list[str], name: str) -> tuple[list[str], list[str]]:
+    """Remove every occurrence of ``name`` from ``args`` and return ``(remaining_args, values)``."""
+    kept: list[str] = []
+    values: list[str] = []
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        if tok == name:
+            if idx + 1 >= len(args):
+                raise ValueError(f"{name} requires a value")
+            values.append(args[idx + 1])
+            idx += 2
+        elif tok.startswith(name + "="):
+            values.append(tok.split("=", 1)[1])
+            idx += 1
+        else:
+            kept.append(tok)
+            idx += 1
+    return kept, values
+
+
+def _parse_json_object_flag(values: list[str], *, flag: str) -> dict[str, Any] | None:
+    if not values:
+        return None
+    merged: dict[str, Any] = {}
+    for raw in values:
+        try:
+            parsed = json.loads(raw)
+        except ValueError as exc:
+            raise ValueError(f"{flag} must be a JSON object: {exc}") from None
+        if not isinstance(parsed, dict):
+            raise ValueError(f"{flag} must be a JSON object, got {type(parsed).__name__}")  # noqa: TRY004
+        merged.update(parsed)
+    return merged
+
+
 def build_plan(
     run_dir: Path | str,
     side: str,
@@ -791,18 +831,89 @@ def build_plan(
     vllm_bin: str | Path | None = None,
     require_vllm: bool = True,
     verify_hashes: bool = True,
+    eval_profile: str | Path | None = None,
+    thinking_mode: str | None = None,
+    config_root: Path | str | None = None,
 ) -> LaunchPlan:
     """Resolve the side target from ``manifest.yaml``, validate all flags, and construct a ``LaunchPlan``."""
     norm_host = normalize_host(host)
     valid_port = validate_port(port)
     target = resolve_side(run_dir, side, verify_hashes=verify_hashes)
     sanitized_extra = validate_vllm_extra_args(list(extra_args or []), target)
-    if target.weights_dir is None and target.revision is not None:
-        download_dir = _extract_flag_value(sanitized_extra, "--download-dir")
-        if download_dir:
-            cached_cfg = _find_cached_hub_config(target.model, target.revision, download_dir=download_dir)
-            if cached_cfg is not None:
-                _validate_unquantized_config_file(cached_cfg)
+    download_dir = _extract_flag_value(sanitized_extra, "--download-dir")
+    if target.weights_dir is None and target.revision is not None and download_dir:
+        cached_cfg = _find_cached_hub_config(target.model, target.revision, download_dir=download_dir)
+        if cached_cfg is not None:
+            _validate_unquantized_config_file(cached_cfg)
+
+    resolved_profile_record: dict[str, Any] | None = None
+    profile_extra_args: list[str] = []
+    if eval_profile is not None or thinking_mode is not None:
+        from .chat_template import (
+            format_chat_template_kwargs,
+            parse_chat_template_kwargs,
+        )
+        from .eval_profile import SAMPLING_FIELDS, resolve_eval_profile
+
+        manifest = manifest_mod.load(target.run_dir)
+        prov = manifest.get("provenance") if isinstance(manifest.get("provenance"), dict) else {}
+        manifest_base_model = manifest.get("model") or prov.get("source")
+        explicit_max_len = _flag_int(sanitized_extra, "--max-model-len")
+
+        sanitized_extra, raw_gen_overrides = _strip_flag_values(sanitized_extra, "--override-generation-config")
+        sanitized_extra, raw_ct_defaults = _strip_flag_values(sanitized_extra, "--default-chat-template-kwargs")
+        explicit_gen_override = _parse_json_object_flag(raw_gen_overrides, flag="--override-generation-config")
+        explicit_ct_default_raw = _parse_json_object_flag(raw_ct_defaults, flag="--default-chat-template-kwargs")
+        explicit_ct_default = (
+            parse_chat_template_kwargs(explicit_ct_default_raw)
+            if explicit_ct_default_raw is not None
+            else None
+        )
+
+        explicit_max_new: int | None = None
+        explicit_sampling: dict[str, Any] = {}
+        explicit_details: dict[str, str] = {}
+        if explicit_max_len is not None:
+            explicit_details["context_length"] = "--max-model-len"
+        if explicit_gen_override:
+            if explicit_gen_override.get("max_new_tokens") is not None:
+                explicit_max_new = explicit_gen_override["max_new_tokens"]
+                explicit_details["max_new_tokens"] = "--override-generation-config"
+            for skey in SAMPLING_FIELDS:
+                if skey in explicit_gen_override and explicit_gen_override[skey] is not None:
+                    explicit_sampling[skey] = explicit_gen_override[skey]
+                    explicit_details[f"sampling.{skey}"] = "--override-generation-config"
+        if explicit_ct_default is not None:
+            explicit_details["thinking_toggle"] = "--default-chat-template-kwargs"
+
+        resolved_profile = resolve_eval_profile(
+            model=target.model,
+            revision=target.revision,
+            base_model=manifest_base_model,
+            profile=eval_profile,
+            thinking_mode=thinking_mode,
+            config_root=config_root,
+            download_dir=download_dir,
+            explicit_context_length=explicit_max_len,
+            explicit_max_new_tokens=explicit_max_new,
+            explicit_sampling=explicit_sampling or None,
+            explicit_thinking_toggle=explicit_ct_default,
+            explicit_details=explicit_details or None,
+        )
+        resolved_profile.ensure_eos_enforceable("ablator serve (vLLM)")
+        if explicit_max_len is None and resolved_profile.values.get("context_length") is not None:
+            profile_extra_args += ["--max-model-len", str(resolved_profile.values["context_length"])]
+        gen_override = resolved_profile.vllm_override_generation_config(explicit_gen_override)
+        if gen_override:
+            profile_extra_args += [
+                "--override-generation-config",
+                json.dumps(gen_override, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+            ]
+        effective_toggle = resolved_profile.values.get("thinking_toggle")
+        formatted_toggle = format_chat_template_kwargs(effective_toggle) if effective_toggle else None
+        if formatted_toggle is not None:
+            profile_extra_args += ["--default-chat-template-kwargs", formatted_toggle]
+        resolved_profile_record = resolved_profile.to_record()
 
     if served_model_name is not None:
         served_name = served_model_name.strip()
@@ -819,6 +930,7 @@ def build_plan(
         "--host", norm_host,
         "--port", str(valid_port),
         "--served-model-name", served_name,
+        *profile_extra_args,
         *sanitized_extra,
     ]
 
@@ -837,6 +949,7 @@ def build_plan(
         endpoint=endpoint,
         engine_info=engine_info,
         is_local_env=is_local_env,
+        eval_profile=resolved_profile_record,
     )
 
 

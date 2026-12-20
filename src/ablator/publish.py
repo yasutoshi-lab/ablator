@@ -972,6 +972,7 @@ def agentic_evidence(run_dir: Path, manifest: dict, base: str | None,
     calls read under the same settings. The server is started outside ablator, so the model each side names is the
     one the call was told it scored.
     """
+    from .eval_profile import canonical_eval_profile
     from .evaluate.capability import report_score
 
     events = manifest.get("events", []) or []
@@ -1056,6 +1057,13 @@ def agentic_evidence(run_dir: Path, manifest: dict, base: str | None,
                 server_settings(b_details) != server_settings(e_details) or \
                 any(reported(records["base"], key) != reported(records["edited"], key) for key in AGENTIC_REPORTED):
             read_as[runner] = "the two sides did not read under the same settings"
+        elif (canonical_eval_profile(b_details.get("eval_profile"))
+              != canonical_eval_profile(e_details.get("eval_profile"))) or \
+                (canonical_eval_profile((records["base"] or {}).get("eval_profile"))
+                 != canonical_eval_profile((records["edited"] or {}).get("eval_profile"))) or \
+                (canonical_eval_profile((served_engine(b_details) or {}).get("eval_profile"))
+                 != canonical_eval_profile((served_engine(e_details) or {}).get("eval_profile"))):
+            read_as[runner] = "the two sides did not read under the same eval_profile (issue #922)"
         elif narrowed_by_harness_args(runner, b_details) or narrowed_by_harness_args(runner, e_details):
             # A harness argument that decides the items (evalscope's `--limit`, Harbor's `--n-tasks`) reads a part of
             # the benchmark that no share names, so a row would print that part's rate as the benchmark's; `capability

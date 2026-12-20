@@ -8,6 +8,7 @@ margin on the card and started again, once.
 """
 from __future__ import annotations
 
+import copy
 import fcntl
 import json
 import os
@@ -56,6 +57,10 @@ class Plan:
     # and not one put in its place while it loaded (review round 15). Unset, it is read when the record is made.
     loaded_source: dict | None = None
     source_read: bool = False
+    # Resolved evaluation profile with per-field provenance (issue #922).
+    eval_profile: dict | None = None
+    # Default chat template kwargs passed to llama-server via --chat-template-kwargs (issue #922).
+    chat_template_kwargs: dict | None = None
 
     def request_payload(self, body: dict, *, cache_prompt: bool | None = None) -> dict:
         """Build a llama-server completion/chat payload with `cache_prompt` set from this plan's policy (issue #1113)."""
@@ -73,15 +78,18 @@ class Plan:
         # The process the server runs as, named by its pid and the clock tick it started at, so a run can tell this
         # server from another that took the port after it (review round 5).
         pid = getattr(proc, "pid", None)
-        return {**engine.describe(), "gguf": str(absolute(gguf)), "source": source,
-                "process": {"pid": pid, "start_ticks": process_start(pid)} if pid else None,
-                "server_args": shlex.join(self.server_args),
-                "prefix_caching": bool(self.prefix_caching),
-                "default_cache_prompt": bool(self.prefix_caching),
-                "speculative_decoding": self.speculative_decoding,
-                "draft_max": self.draft_max,
-                "host_memory_gib": round(self.fit.host_bytes / fit_mod.GIB, 2),
-                "ram_budget_gib": round(self.ram_budget / fit_mod.GIB, 2)}
+        rec = {**engine.describe(), "gguf": str(absolute(gguf)), "source": source,
+               "process": {"pid": pid, "start_ticks": process_start(pid)} if pid else None,
+               "server_args": shlex.join(self.server_args),
+               "prefix_caching": bool(self.prefix_caching),
+               "default_cache_prompt": bool(self.prefix_caching),
+               "speculative_decoding": self.speculative_decoding,
+               "draft_max": self.draft_max,
+               "host_memory_gib": round(self.fit.host_bytes / fit_mod.GIB, 2),
+               "ram_budget_gib": round(self.ram_budget / fit_mod.GIB, 2)}
+        if self.eval_profile is not None:
+            rec["eval_profile"] = copy.deepcopy(self.eval_profile)
+        return rec
 
 
 def request_payload(body: dict, *, cache_prompt: bool | None = None, prefix_caching: bool = True) -> dict:
@@ -154,32 +162,48 @@ def speculative_args(speculative_decoding: str | None = None, *, draft_max: int 
     return args
 
 
+def chat_template_kwargs_args(chat_template_kwargs: dict | None) -> list[str]:
+    """llama-server's ``--chat-template-kwargs <JSON>`` flag when non-empty kwargs are given (issue #922)."""
+    if not chat_template_kwargs:
+        return []
+    from ablator.chat_template import format_chat_template_kwargs
+
+    formatted = format_chat_template_kwargs(chat_template_kwargs)
+    return ["--chat-template-kwargs", formatted] if formatted is not None else []
+
+
 def server_args(placed: fit_mod.Fit, *, alias: str, slots: int, threads: int, host: str, port: int,
                 sampling: dict | None = None, prefix_caching: bool = True,
-                speculative_decoding: str | None = None, draft_max: int | None = None) -> list[str]:
+                speculative_decoding: str | None = None, draft_max: int | None = None,
+                chat_template_kwargs: dict | None = None) -> list[str]:
     if not isinstance(prefix_caching, bool):
         raise TypeError(f"prefix_caching must be a bool, got {prefix_caching!r} (issue #1113)")
     cache_flags = [] if prefix_caching else ["--no-cache-prompt", "--cache-ram", "0", "--cache-reuse", "0"]
     spec_flags = speculative_args(speculative_decoding, draft_max=draft_max)
+    ct_flags = chat_template_kwargs_args(chat_template_kwargs)
     return [*placed.args(), "--fit", "off", "-np", str(slots), "-fa", "on", "-lm", "none", "-t", str(threads),
-            "--alias", alias, "--host", host, "--port", str(port), *cache_flags, *spec_flags, *sampling_args(sampling)]
+            "--alias", alias, "--host", host, "--port", str(port), *cache_flags, *spec_flags, *ct_flags,
+            *sampling_args(sampling)]
 
 
 def plan(engine: LlamaCpp, gguf: Path, *, alias: str, ctx_per_slot: int, slots: int, ram_budget: int,
          threads: int | None = None, host: str = "127.0.0.1", port: int = 8000, fit_target_mib: int = 1024,
          unit: str | None = None, run: Callable = subprocess.run, sampling: dict | None = None,
          prefix_caching: bool = True, speculative_decoding: str | None = None,
-         draft_max: int | None = None) -> Plan:
+         draft_max: int | None = None, eval_profile: dict | None = None,
+         chat_template_kwargs: dict | None = None) -> Plan:
     if not isinstance(prefix_caching, bool):
         raise TypeError(f"prefix_caching must be a bool, got {prefix_caching!r} (issue #1113)")
-    # Validate speculative decoding options before invoking llama-fit.
+    # Validate speculative decoding and chat template kwargs before invoking llama-fit.
     speculative_args(speculative_decoding, draft_max=draft_max)
+    chat_template_kwargs_args(chat_template_kwargs)
     normalized_spec = speculative_decoding.strip().lower() if isinstance(speculative_decoding, str) else None
     placed = fit_mod.fit(engine, gguf, ctx_per_slot=ctx_per_slot, slots=slots, ram_budget=ram_budget,
                          fit_target_mib=fit_target_mib, run=run)
     args = server_args(placed, alias=alias, slots=slots, threads=threads or (os.cpu_count() or 1), host=host,
                        port=port, sampling=sampling, prefix_caching=prefix_caching,
-                       speculative_decoding=normalized_spec, draft_max=draft_max)
+                       speculative_decoding=normalized_spec, draft_max=draft_max,
+                       chat_template_kwargs=chat_template_kwargs)
     # The path the server is handed is the one the record names, absolute, so the server's /props model_path and the
     # record's gguf are one string (issue #860).
     argv = [str(engine.program("llama-server")), "-m", str(absolute(gguf)), *args]
@@ -190,7 +214,9 @@ def plan(engine: LlamaCpp, gguf: Path, *, alias: str, ctx_per_slot: int, slots: 
         argv = ["systemd-run", "--user", "--scope", "--quiet", "--collect", f"--unit={unit}",
                 "-p", f"MemoryMax={ram_budget}", "-p", "MemorySwapMax=0", *argv]
     return Plan(argv=argv, server_args=args, fit=placed, ram_budget=ram_budget, prefix_caching=prefix_caching,
-                speculative_decoding=normalized_spec, draft_max=draft_max)
+                speculative_decoding=normalized_spec, draft_max=draft_max,
+                eval_profile=copy.deepcopy(eval_profile) if eval_profile is not None else None,
+                chat_template_kwargs=copy.deepcopy(chat_template_kwargs) if chat_template_kwargs else None)
 
 
 def probe_url(host: str, port: int) -> str:
@@ -300,13 +326,15 @@ def serve(engine: LlamaCpp, gguf: Path, *, alias: str, ctx_per_slot: int, slots:
           popen: Callable = subprocess.Popen, is_healthy: Callable = healthy, sleep: Callable = time.sleep,
           is_free: Callable = port_free, lock_dir: Path | None = None, echo: Callable[[str], None] = print,
           sampling: dict | None = None, prefix_caching: bool = True,
-          speculative_decoding: str | None = None, draft_max: int | None = None):
+          speculative_decoding: str | None = None, draft_max: int | None = None,
+          eval_profile: dict | None = None, chat_template_kwargs: dict | None = None):
     """Fit, start and wait; on a start that fails, fit once more with a wider margin and start again.
 
     Starts on one port are taken one at a time (a lock per port, whatever the address: a wildcard bind and a
     loopback bind on the same port overlap; held until the server answers or the start gives up), so a start cannot
     read another start's server answering as its own."""
     speculative_args(speculative_decoding, draft_max=draft_max)
+    chat_template_kwargs_args(chat_template_kwargs)
     lock_dir = Path(lock_dir) if lock_dir is not None else Path(tempfile.gettempdir())
     with _port_lock(lock_dir / f"ablator-llama-server-{port}.lock") as lock:
         try:
@@ -322,7 +350,8 @@ def serve(engine: LlamaCpp, gguf: Path, *, alias: str, ctx_per_slot: int, slots:
             p = plan(engine, gguf, alias=alias, ctx_per_slot=ctx_per_slot, slots=slots, ram_budget=ram_budget,
                      threads=threads, host=host, port=port, fit_target_mib=margin, unit=unit, run=run,
                      sampling=sampling, prefix_caching=prefix_caching,
-                     speculative_decoding=speculative_decoding, draft_max=draft_max)
+                     speculative_decoding=speculative_decoding, draft_max=draft_max,
+                     eval_profile=eval_profile, chat_template_kwargs=chat_template_kwargs)
             echo(f"starting llama-server (attempt {attempt}): {shlex.join(p.argv)}")
             from .convert import verified_source
 
