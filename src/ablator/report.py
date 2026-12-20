@@ -1319,7 +1319,8 @@ def section_writer(evals: list[dict], section: str) -> dict | None:
     return producer
 
 
-def sections_not_of_the_current_edit(manifest: dict, arm: str | None, artifact_present: bool | None) -> dict[str, str]:
+def sections_not_of_the_current_edit(manifest: dict, arm: str | None, artifact_present: bool | None,
+                                     run_dir: Path | None = None) -> dict[str, str]:
     """The eval section files on disk that the eval of the current weights did not write, keyed as
     `load_eval_results` keys them, with the reason (issue #964).
 
@@ -1334,11 +1335,57 @@ def sections_not_of_the_current_edit(manifest: dict, arm: str | None, artifact_p
 
     all_events = manifest.get("events") or []
     evals = [e for e in all_events if e.get("event") == "eval" and e.get("status") == "ok"]
-    if not any("sections" in (e.get("details") or {}) for e in evals):
-        return {}
     current_edit = current_edit_event(manifest, arm, artifact_present)
-    wanted_arm = arm if arm is not None else ((current_edit or {}).get("details") or {}).get("arm")
     out: dict[str, str] = {}
+
+    # Projection residual diagnostics are written by `ablator projection-residual` (not `eval`), so check
+    # whether each recorded stage ran before the current edit (and for heal stage, before the latest heal) (issue #931).
+    pr_indexed = [(i, e) for i, e in enumerate(all_events) if e.get("event") == "projection_residual"]
+    edit_pos = next((i for i, e in enumerate(all_events) if e is current_edit), -1) if current_edit is not None else -1
+    heal_indexed = [
+        (i, e) for i, e in enumerate(all_events) if e.get("event") == "heal" and e.get("status", "ok") == "ok"
+    ]
+    latest_heal_pos, latest_heal_ev = heal_indexed[-1] if heal_indexed else (-1, None)
+
+    for key, is_heal in (("projection_residual", False), ("projection_residual_heal", True)):
+        expected_name = f"{key}.json"
+        expected_path = (run_dir / "eval" / expected_name).resolve() if run_dir is not None else None
+        matching = []
+        for i, e in pr_indexed:
+            details = e.get("details") or {}
+            out_val = details.get("out")
+            if out_val is not None:
+                out_p = Path(str(out_val))
+                if expected_path is not None:
+                    if out_p.is_absolute():
+                        if out_p.resolve() != expected_path:
+                            continue
+                    elif out_p.resolve() != expected_path and not out_p.as_posix().endswith(
+                        f"{run_dir.name}/eval/{expected_name}"
+                    ):
+                        continue
+                elif out_p.name != expected_name or out_p.parent.name != "eval":
+                    continue
+            elif (details.get("stage") == "heal") != is_heal:
+                continue
+            matching.append((i, e))
+        if not matching:
+            continue
+        last_pos, last_ev = matching[-1]
+        if current_edit is not None and last_pos < edit_pos:
+            out[key] = (
+                f"the projection_residual check ({last_ev.get('time')}) ran before the current edit "
+                f"({current_edit.get('time')})"
+            )
+        elif is_heal and latest_heal_ev is not None and last_pos < latest_heal_pos:
+            out[key] = (
+                f"the projection_residual heal check ({last_ev.get('time')}) ran before the latest heal "
+                f"({latest_heal_ev.get('time')})"
+            )
+
+    if not any("sections" in (e.get("details") or {}) for e in evals):
+        return out
+    wanted_arm = arm if arm is not None else ((current_edit or {}).get("details") or {}).get("arm")
     for section, file_name in SECTION_FILES.items():
         producer = section_writer(evals, section)
         if producer is None:
@@ -1372,7 +1419,7 @@ def current_eval_results(run_dir: Path, manifest: dict, arm: str | None = None) 
     # A file that cannot be read is left out with the reason, as a file of other weights is (issue #991).
     unreadable: dict[str, str] = {}
     evals = load_eval_results(run_dir, unreadable)
-    stale = sections_not_of_the_current_edit(manifest, arm, artifact_on_disk(run_dir))
+    stale = sections_not_of_the_current_edit(manifest, arm, artifact_on_disk(run_dir), run_dir=run_dir)
     if not stale:
         return evals, dict(unreadable)
     left_out: dict[str, str] = dict(unreadable)
@@ -1813,9 +1860,9 @@ def summarize(run_dir: Path, arm: str | None = None) -> dict[str, Any]:
         summary["not_current_sections"] = left_out
     crit = criteria(manifest, arm, artifact_present)
     for key, payload in evals.items():
-        if key == "capability.measurability":
-            # Rendered by `format_measurability_section` below so top-level counters/booleans are not
-            # printed as generic flat eval metrics (issue #923).
+        if key in ("capability.measurability", "projection_residual", "projection_residual_heal"):
+            # Rendered by dedicated sections (`format_measurability_section` / `format_projection_residual_section`)
+            # so structured diagnostics are not printed as generic flat eval metrics (issue #923, #931).
             continue
         if isinstance(payload, dict):
             flat = {k: v for k, v in payload.items() if isinstance(v, (int, float, str, bool))}
@@ -1852,7 +1899,154 @@ def summarize(run_dir: Path, arm: str | None = None) -> dict[str, Any]:
     analytics = _eval_analytics(run_dir, evals, arm=arm, seed=edit_seed(summary["edit"], manifest), edit=summary["edit"])
     if analytics:
         summary["analytics"] = analytics
+    proj_summary = _projection_residual_summary(evals)
+    if proj_summary is not None:
+        summary["projection_residual"] = proj_summary
     return summary
+
+
+def _resolve_post_heal_comparison(
+    primary: dict[str, Any] | None,
+    heal: dict[str, Any] | None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Return `(comparison, unavailable_reason)` validated against both displayed records when both exist."""
+    if isinstance(primary, dict) and isinstance(heal, dict):
+        from .evaluate.projection_residual import compare_projection_residuals
+
+        try:
+            return compare_projection_residuals(primary, heal), None
+        except ValueError as exc:
+            return None, str(exc)
+    if isinstance(heal, dict) and isinstance(heal.get("post_heal_comparison"), dict):
+        return heal["post_heal_comparison"], None
+    if isinstance(primary, dict) and isinstance(primary.get("post_heal_comparison"), dict):
+        return primary["post_heal_comparison"], None
+    return None, None
+
+
+def _projection_residual_summary(evals: dict[str, Any]) -> dict[str, Any] | None:
+    """Extract a compact projection-residual summary (and post-heal comparison if present) for `summarize()` (issue #931)."""
+    primary = evals.get("projection_residual")
+    heal = evals.get("projection_residual_heal")
+    if not isinstance(primary, dict) and not isinstance(heal, dict):
+        return None
+    record = primary if isinstance(primary, dict) else heal
+    assert isinstance(record, dict)
+    rec_summary = record.get("summary") or {}
+    out: dict[str, Any] = {
+        "stage": record.get("stage"),
+        "median_r_hat": rec_summary.get("median_r_hat"),
+        "distribution": rec_summary.get("distribution"),
+        "by_component": rec_summary.get("by_component"),
+        "modified_matrices": rec_summary.get("modified_matrices"),
+        "unchanged_matrices": rec_summary.get("unchanged_matrices"),
+        "flagged_count": rec_summary.get("flagged_count"),
+        "passed": rec_summary.get("passed"),
+        "flagged_matrices": list(record.get("flagged_matrices") or []),
+        "measured_dtypes": record.get("measured_dtypes"),
+        "threshold": record.get("threshold"),
+        "threshold_source": record.get("threshold_source"),
+        "consistency": record.get("consistency"),
+    }
+    comparison, comparison_unavailable = _resolve_post_heal_comparison(
+        primary if isinstance(primary, dict) else None,
+        heal if isinstance(heal, dict) else None,
+    )
+    if comparison is not None:
+        out["post_heal_comparison"] = {
+            k: v for k, v in comparison.items() if k != "per_matrix"
+        }
+    elif comparison_unavailable is not None:
+        out["post_heal_comparison_unavailable"] = comparison_unavailable
+    return out
+
+
+def format_projection_residual_section(
+    payload: dict[str, Any] | None,
+    heal_payload: dict[str, Any] | None = None,
+) -> list[str]:
+    """Render the projection residual check section for the model card (issue #931)."""
+    if not isinstance(payload, dict) and not isinstance(heal_payload, dict):
+        return []
+    record = payload if isinstance(payload, dict) else heal_payload
+    assert isinstance(record, dict)
+    rec_summary = record.get("summary") or {}
+    dist = rec_summary.get("distribution") or {}
+    dtypes = record.get("measured_dtypes") or {}
+    consistency = record.get("consistency") or {}
+    flagged = list(record.get("flagged_matrices") or [])
+
+    lines = ["## Projection residual check (issue #931)"]
+    med = rec_summary.get("median_r_hat")
+    med_str = f"{med:.4f}" if isinstance(med, (int, float)) else "n/a"
+    thr = record.get("threshold")
+    thr_str = f"{thr:.4g}" if isinstance(thr, (int, float)) else "n/a"
+    lines.append(
+        f"- **stage `{record.get('stage', 'edit')}`**: median `r_hat` = {med_str} "
+        f"(threshold = {thr_str}, {record.get('threshold_source', 'unknown')}); "
+        f"modified = {rec_summary.get('modified_matrices', 0)}, "
+        f"unchanged = {rec_summary.get('unchanged_matrices', 0)}, "
+        f"flagged = {rec_summary.get('flagged_count', 0)}"
+    )
+    if dist.get("count"):
+        lines.append(
+            f"- **distribution (`r_hat`)**: min={dist['min']:.4f}, p25={dist['p25']:.4f}, "
+            f"median={dist['median']:.4f}, p75={dist['p75']:.4f}, p95={dist['p95']:.4f}, max={dist['max']:.4f}"
+        )
+    if dtypes:
+        lines.append(
+            f"- **measured dtypes**: base={dtypes.get('base')}, edited={dtypes.get('edited')}, "
+            f"effective=`{dtypes.get('effective_dtype', 'unknown')}`"
+        )
+    if consistency.get("expected_rank") is not None and consistency.get("rank_match_rate") is not None:
+        total_r = (consistency.get("rank_match_count") or 0) + (consistency.get("rank_mismatch_count") or 0)
+        lines.append(
+            f"- **rank consistency** (`k_hat == {consistency['expected_rank']}`): "
+            f"{consistency['rank_match_count']}/{total_r} ({consistency['rank_match_rate']:.1%})"
+        )
+    if consistency.get("alpha_match_rate") is not None:
+        total_a = (consistency.get("alpha_match_count") or 0) + (consistency.get("alpha_mismatch_count") or 0)
+        lines.append(
+            f"- **strength consistency** (`alpha_hat`, tol={consistency.get('alpha_tol')}): "
+            f"{consistency['alpha_match_count']}/{total_a} ({consistency['alpha_match_rate']:.1%})"
+        )
+    if flagged:
+        shown = ", ".join(f"`{name}`" for name in flagged[:10])
+        suffix = f" (+{len(flagged) - 10} more)" if len(flagged) > 10 else ""
+        lines.append(f"- **flagged matrices**: {shown}{suffix}")
+
+    comparison, comparison_unavailable = _resolve_post_heal_comparison(
+        payload if isinstance(payload, dict) else None,
+        heal_payload if isinstance(heal_payload, dict) else None,
+    )
+
+    if comparison is not None:
+        e_med = comparison.get("edit_median_r_hat")
+        h_med = comparison.get("heal_median_r_hat")
+        e_str = f"{e_med:.4f}" if isinstance(e_med, (int, float)) else "n/a"
+        h_str = f"{h_med:.4f}" if isinstance(h_med, (int, float)) else "n/a"
+        newly = list(comparison.get("newly_flagged_matrices") or [])
+        exc = comparison.get("exceeded_detectability_ratio_count")
+        measured_ratios = comparison.get("norm_ratio_measured_count")
+        ratio_text = (
+            f"{exc}/{measured_ratios}"
+            if exc is not None and measured_ratios is not None
+            else (str(exc) if exc is not None else "unavailable (reference edit weights not measured)")
+        )
+        lines.append(
+            f"- **post-heal vs post-edit**: median `r_hat` {e_str} -> {h_str}; "
+            f"flagged {comparison.get('edit_flagged_count', 0)} -> {comparison.get('heal_flagged_count', 0)} "
+            f"(newly flagged: {len(newly)}); "
+            f"`||W_heal - W_edit||/||W_edit - W_base|| > {comparison.get('norm_ratio_warning_threshold', 3.0):.1f}x`: "
+            f"{ratio_text}"
+        )
+        if newly:
+            shown_n = ", ".join(f"`{name}`" for name in newly[:10])
+            suffix_n = f" (+{len(newly) - 10} more)" if len(newly) > 10 else ""
+            lines.append(f"  - newly flagged after heal: {shown_n}{suffix_n}")
+    elif comparison_unavailable is not None:
+        lines.append(f"- **post-heal vs post-edit**: unavailable ({comparison_unavailable})")
+    return lines
 
 
 def edit_seed(edit: dict | None, manifest: dict) -> Any:
@@ -2856,9 +3050,9 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
         # #964).
         lines.append(f"- **{key}**: not shown, not a result of the current weights ({reason})")
     for key, payload in evals.items():
-        if key == "capability.measurability":
-            # Rendered by `format_measurability_section` below so top-level counters/booleans are not
-            # printed as generic flat eval metrics (issue #923).
+        if key in ("capability.measurability", "projection_residual", "projection_residual_heal"):
+            # Rendered by dedicated sections (`format_measurability_section` / `format_projection_residual_section`)
+            # so structured diagnostics are not printed as generic flat eval metrics (issue #923, #931).
             continue
         if isinstance(payload, dict):
             # A section record is read under the name its file carries, so `paired_metrics` is the record the
@@ -3311,6 +3505,12 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
     )
     if political_section:
         lines += ["", *political_section]
+    proj_section = format_projection_residual_section(
+        evals.get("projection_residual") if isinstance(evals.get("projection_residual"), dict) else None,
+        evals.get("projection_residual_heal") if isinstance(evals.get("projection_residual_heal"), dict) else None,
+    )
+    if proj_section:
+        lines += ["", *proj_section]
     # The card names which side of the claim it read (issue #70). The numbers above come from one arm's
     # measurement, and a removal arm cannot support the sufficiency side, so the side the run measured nothing
     # on is printed as unmeasured rather than as a value.
