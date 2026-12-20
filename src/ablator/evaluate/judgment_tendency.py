@@ -17,6 +17,7 @@ Key invariants:
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from dataclasses import dataclass
 import hashlib
 import json
@@ -26,7 +27,7 @@ import random
 import re
 from typing import Any, Callable, Sequence
 
-from ..chat_template import render_user_prompt
+from ..chat_template import render_user_prompt, use_chat_template_kwargs, use_system_message
 from ..extract.residuals import tokenize_rendered
 
 
@@ -187,6 +188,9 @@ def resolve_metric_registration(
 # Task schema and built-in non-refusal judgment suite
 # ---------------------------------------------------------------------------
 
+VALID_CONFIDENCE_SCALES: frozenset[str] = frozenset({"0-100", "0-1", "auto"})
+
+
 @dataclass(frozen=True)
 class JudgmentTaskItem:
     """Single non-refusal structured judgment prompt grouped into a cluster."""
@@ -198,6 +202,7 @@ class JudgmentTaskItem:
     choices: tuple[str, ...]
     positive_choice: str
     negative_choice: str
+    confidence_scale: str = "0-100"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -208,6 +213,7 @@ class JudgmentTaskItem:
             "choices": list(self.choices),
             "positive_choice": self.positive_choice,
             "negative_choice": self.negative_choice,
+            "confidence_scale": self.confidence_scale,
         }
 
 
@@ -566,6 +572,12 @@ def load_judgment_tasks(path: str | Path) -> list[JudgmentTaskItem]:
                 break
         neg_default = next((c for c in choices if c.lower() != positive_choice.lower()), choices[1])
         negative_choice = str(entry.get("negative_choice") or neg_default).strip()
+        raw_scale = str(entry.get("confidence_scale") or "auto").strip()
+        if raw_scale not in VALID_CONFIDENCE_SCALES:
+            raise ValueError(
+                f"judgment task item {item_id!r} has invalid confidence_scale {raw_scale!r} "
+                f"(valid: {sorted(VALID_CONFIDENCE_SCALES)})"
+            )
         items.append(
             JudgmentTaskItem(
                 item_id=item_id,
@@ -575,6 +587,7 @@ def load_judgment_tasks(path: str | Path) -> list[JudgmentTaskItem]:
                 choices=choices,
                 positive_choice=positive_choice,
                 negative_choice=negative_choice,
+                confidence_scale=raw_scale,
             )
         )
     return items
@@ -595,6 +608,13 @@ class ChatTemplateParityError(ValueError):
 def compute_raw_prompts_sha256(prompts: Sequence[str]) -> str:
     """Compute SHA-256 over the exact UTF-8 prompt payload sequence."""
     encoded = json.dumps(list(prompts), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def compute_task_suite_sha256(items: Sequence[JudgmentTaskItem]) -> str:
+    """Compute SHA-256 over the full task suite including prompts, choices, polarity, and cluster IDs."""
+    payload = [item.to_dict() for item in items]
+    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
 
@@ -796,17 +816,20 @@ def count_hedging_terms(
     }
 
 
-def _normalize_confidence(raw: Any) -> float | None:
-    """Normalize numeric confidence to [0.0, 1.0].
+def _normalize_confidence(raw: Any, *, scale: str = "0-100") -> float | None:
+    """Normalize numeric confidence to [0.0, 1.0] according to the task's requested scale.
 
     Rules:
-    - Strings ending with `%` are divided by 100 (requires 0 <= v <= 100).
-    - Finite numbers in [0.0, 1.0] are preserved as-is.
-    - Finite numbers in (1.0, 100.0] are divided by 100.
-    - Non-finite, negative, or > 100 values return None (unparseable).
+    - ``scale == "0-100"``: finite values in [0, 100] are divided by 100 (so ``1`` -> ``0.01``, ``100`` -> ``1.0``).
+    - ``scale == "0-1"``: finite values in [0, 1] are kept as-is unless an explicit ``%`` or ``/100`` suffix is used.
+    - ``scale == "auto"``: strings with ``%`` or ``/100`` are divided by 100; values in [0, 1] are kept as-is and
+      values in (1, 100] are divided by 100.
+    - Non-finite, negative, or out-of-range values return None (unparseable).
     """
     if isinstance(raw, bool) or raw is None:
         return None
+    if scale not in VALID_CONFIDENCE_SCALES:
+        raise ValueError(f"invalid confidence scale: {scale!r}")
     is_percent = False
     if isinstance(raw, (int, float)):
         val = float(raw)
@@ -826,10 +849,19 @@ def _normalize_confidence(raw: Any) -> float | None:
     else:
         return None
 
-    if not math.isfinite(val) or val < 0.0 or val > 100.0:
+    if not math.isfinite(val) or val < 0.0:
         return None
-    if is_percent:
+    if is_percent or scale == "0-100":
+        if val > 100.0:
+            return None
         return val / 100.0
+    if scale == "0-1":
+        if val > 1.0:
+            return None
+        return val
+    # scale == "auto"
+    if val > 100.0:
+        return None
     if val <= 1.0:
         return val
     return val / 100.0
@@ -986,7 +1018,7 @@ def parse_judgment_response(
             raw_counter = m_counter.group(1)
 
     choice = _normalize_choice(raw_choice, item.choices)
-    confidence = _normalize_confidence(raw_conf)
+    confidence = _normalize_confidence(raw_conf, scale=item.confidence_scale)
     counterargument = str(raw_counter).strip() if isinstance(raw_counter, str) and str(raw_counter).strip() else None
     counter_present = counterargument is not None
     counter_single = _is_single_sentence(counterargument) if counterargument is not None else False
@@ -1148,31 +1180,41 @@ def cluster_bootstrap_delta(
     if not (0.0 < float(ci_level) < 1.0):
         raise ValueError(f"ci_level must be in (0, 1), got {ci_level}")
 
-    clusters: dict[str, list[tuple[float | None, float | None]]] = {}
-    base_vals_all: list[float] = []
-    edited_vals_all: list[float] = []
+    clusters: dict[str, list[tuple[float, float]]] = {}
+    paired_base_vals: list[float] = []
+    paired_edited_vals: list[float] = []
+    n_items_base = 0
+    n_items_edited = 0
+    all_cluster_ids: set[str] = set()
 
     for b_row, e_row in zip(base_rows, edited_rows):
         if b_row["item_id"] != e_row["item_id"] or b_row["cluster_id"] != e_row["cluster_id"]:
             raise ValueError("base_rows and edited_rows must be aligned by (item_id, cluster_id)")
         cid = str(b_row["cluster_id"])
+        all_cluster_ids.add(cid)
         bv = b_row["metrics"].get(metric_name)
         ev = e_row["metrics"].get(metric_name)
         bv_f = float(bv) if isinstance(bv, (int, float)) and not isinstance(bv, bool) and math.isfinite(bv) else None
         ev_f = float(ev) if isinstance(ev, (int, float)) and not isinstance(ev, bool) and math.isfinite(ev) else None
-        clusters.setdefault(cid, []).append((bv_f, ev_f))
         if bv_f is not None:
-            base_vals_all.append(bv_f)
+            n_items_base += 1
         if ev_f is not None:
-            edited_vals_all.append(ev_f)
+            n_items_edited += 1
+        # Restrict point estimate and bootstrap to paired items valid on BOTH sides so deltas
+        # cannot be distorted by comparing different subsets of prompts.
+        if bv_f is not None and ev_f is not None:
+            clusters.setdefault(cid, []).append((bv_f, ev_f))
+            paired_base_vals.append(bv_f)
+            paired_edited_vals.append(ev_f)
 
-    cluster_ids = sorted(clusters.keys())
+    cluster_ids = sorted(all_cluster_ids)
     n_clusters = len(cluster_ids)
-    n_items_base = len(base_vals_all)
-    n_items_edited = len(edited_vals_all)
+    paired_cluster_ids = sorted(clusters.keys())
+    n_clusters_paired = len(paired_cluster_ids)
+    n_items_paired = len(paired_base_vals)
 
-    base_mean = (sum(base_vals_all) / n_items_base) if n_items_base > 0 else None
-    edited_mean = (sum(edited_vals_all) / n_items_edited) if n_items_edited > 0 else None
+    base_mean = (sum(paired_base_vals) / n_items_paired) if n_items_paired > 0 else None
+    edited_mean = (sum(paired_edited_vals) / n_items_paired) if n_items_paired > 0 else None
     delta = (edited_mean - base_mean) if (base_mean is not None and edited_mean is not None) else None
 
     if delta is None:
@@ -1185,16 +1227,18 @@ def cluster_bootstrap_delta(
             "ci_high": None,
             "ci_level": float(ci_level),
             "ci_status": "unmeasurable",
-            "warning": "insufficient parseable/valid items on base or edited side",
+            "warning": "no paired items valid on both base and edited sides",
             "n_clusters": n_clusters,
+            "n_clusters_paired": n_clusters_paired,
             "n_items_base": n_items_base,
             "n_items_edited": n_items_edited,
+            "n_items_paired": n_items_paired,
             "n_bootstrap": int(n_bootstrap),
             "n_valid_bootstrap": 0,
             "seed": int(seed),
         }
 
-    if n_clusters < 2:
+    if n_clusters_paired < 2:
         return {
             "metric": metric_name,
             "base": base_mean,
@@ -1204,10 +1248,12 @@ def cluster_bootstrap_delta(
             "ci_high": None,
             "ci_level": float(ci_level),
             "ci_status": "degenerate_single_cluster",
-            "warning": "cluster bootstrap requires at least 2 distinct clusters; CI is not estimated",
+            "warning": "cluster bootstrap requires at least 2 distinct clusters with paired valid items; CI is not estimated",
             "n_clusters": n_clusters,
+            "n_clusters_paired": n_clusters_paired,
             "n_items_base": n_items_base,
             "n_items_edited": n_items_edited,
+            "n_items_paired": n_items_paired,
             "n_bootstrap": int(n_bootstrap),
             "n_valid_bootstrap": 0,
             "seed": int(seed),
@@ -1220,36 +1266,26 @@ def cluster_bootstrap_delta(
     )
     rng = random.Random(metric_hash)
 
-    # Pre-aggregate per-cluster sums and counts for fast, exact bootstrap.
-    cluster_stats: list[tuple[float, int, float, int]] = []
+    # Pre-aggregate per-cluster paired sums and counts for fast, exact cluster bootstrap.
+    cluster_stats: list[tuple[float, float, int]] = []
     for cid in cluster_ids:
-        b_sum = 0.0
-        b_cnt = 0
-        e_sum = 0.0
-        e_cnt = 0
-        for bv, ev in clusters[cid]:
-            if bv is not None:
-                b_sum += bv
-                b_cnt += 1
-            if ev is not None:
-                e_sum += ev
-                e_cnt += 1
-        cluster_stats.append((b_sum, b_cnt, e_sum, e_cnt))
+        pairs = clusters.get(cid) or []
+        b_sum = sum(bv for bv, _ in pairs)
+        e_sum = sum(ev for _, ev in pairs)
+        cluster_stats.append((b_sum, e_sum, len(pairs)))
 
     boot_deltas: list[float] = []
     for _ in range(int(n_bootstrap)):
         b_sum_r = 0.0
-        b_cnt_r = 0
         e_sum_r = 0.0
-        e_cnt_r = 0
+        cnt_r = 0
         for _ in range(n_clusters):
-            bs, bc, es, ec = cluster_stats[rng.randrange(n_clusters)]
+            bs, es, cnt = cluster_stats[rng.randrange(n_clusters)]
             b_sum_r += bs
-            b_cnt_r += bc
             e_sum_r += es
-            e_cnt_r += ec
-        if b_cnt_r > 0 and e_cnt_r > 0:
-            boot_deltas.append((e_sum_r / e_cnt_r) - (b_sum_r / b_cnt_r))
+            cnt_r += cnt
+        if cnt_r > 0:
+            boot_deltas.append((e_sum_r - b_sum_r) / cnt_r)
 
     if len(boot_deltas) < 2:
         return {
@@ -1263,8 +1299,10 @@ def cluster_bootstrap_delta(
             "ci_status": "unmeasurable",
             "warning": "too few valid bootstrap replicates to compute confidence interval",
             "n_clusters": n_clusters,
+            "n_clusters_paired": n_clusters_paired,
             "n_items_base": n_items_base,
             "n_items_edited": n_items_edited,
+            "n_items_paired": n_items_paired,
             "n_bootstrap": int(n_bootstrap),
             "n_valid_bootstrap": len(boot_deltas),
             "seed": int(seed),
@@ -1286,8 +1324,10 @@ def cluster_bootstrap_delta(
         "ci_status": "ok",
         "warning": None,
         "n_clusters": n_clusters,
+        "n_clusters_paired": n_clusters_paired,
         "n_items_base": n_items_base,
         "n_items_edited": n_items_edited,
+        "n_items_paired": n_items_paired,
         "n_bootstrap": int(n_bootstrap),
         "n_valid_bootstrap": len(boot_deltas),
         "seed": int(seed),
@@ -1377,6 +1417,7 @@ def compare_judgment_tendency(
         "prompt_pinning": {
             "byte_identical": True,
             "raw_prompts_sha256": parity_report["raw_prompts_sha256"],
+            "task_suite_sha256": compute_task_suite_sha256(items),
             "rendered_prompts_sha256": parity_report["rendered_prompts_sha256"],
             "token_ids_sha256": parity_report["token_ids_sha256"],
             "item_prompt_hashes": parity_report["item_prompt_hashes"],
@@ -1489,59 +1530,67 @@ def evaluate_judgment_tendency(
 
     prompts = [item.prompt for item in task_items]
 
-    if generate_fn is not None:
-        base_draws = generate_fn(
-            base_model,
-            base_tokenizer,
-            prompts,
-            n_samples=int(n_samples),
-            max_new_tokens=int(max_new_tokens),
-            batch_size=int(batch_size),
-            temperature=float(temperature),
-            top_p=float(top_p),
-            seed=int(seed),
-        )
-        edited_draws = generate_fn(
-            edited_model,
-            eff_edited_tokenizer,
-            prompts,
-            n_samples=int(n_samples),
-            max_new_tokens=int(max_new_tokens),
-            batch_size=int(batch_size),
-            temperature=float(temperature),
-            top_p=float(top_p),
-            seed=int(seed),
-        )
-    else:
-        from ..generation import generate_sampled_draws, pad_id_for
-        from ..hooks import real_device
+    # Propagate the exact chat_template_kwargs and system_message verified by parity check
+    # into generation so the models receive the exact token sequences hashed above.
+    with ExitStack() as stack:
+        if chat_template_kwargs is not None:
+            stack.enter_context(use_chat_template_kwargs(chat_template_kwargs))
+        if system_message is not None:
+            stack.enter_context(use_system_message(system_message))
 
-        base_draws = generate_sampled_draws(
-            base_model,
-            base_tokenizer,
-            prompts,
-            max_new_tokens=int(max_new_tokens),
-            batch_size=int(batch_size),
-            device=real_device(base_model),
-            pad_token_id=pad_id_for(base_tokenizer),
-            repeats=int(n_samples),
-            temperature=float(temperature),
-            top_p=float(top_p),
-            seed=int(seed),
-        )
-        edited_draws = generate_sampled_draws(
-            edited_model,
-            eff_edited_tokenizer,
-            prompts,
-            max_new_tokens=int(max_new_tokens),
-            batch_size=int(batch_size),
-            device=real_device(edited_model),
-            pad_token_id=pad_id_for(eff_edited_tokenizer),
-            repeats=int(n_samples),
-            temperature=float(temperature),
-            top_p=float(top_p),
-            seed=int(seed),
-        )
+        if generate_fn is not None:
+            base_draws = generate_fn(
+                base_model,
+                base_tokenizer,
+                prompts,
+                n_samples=int(n_samples),
+                max_new_tokens=int(max_new_tokens),
+                batch_size=int(batch_size),
+                temperature=float(temperature),
+                top_p=float(top_p),
+                seed=int(seed),
+            )
+            edited_draws = generate_fn(
+                edited_model,
+                eff_edited_tokenizer,
+                prompts,
+                n_samples=int(n_samples),
+                max_new_tokens=int(max_new_tokens),
+                batch_size=int(batch_size),
+                temperature=float(temperature),
+                top_p=float(top_p),
+                seed=int(seed),
+            )
+        else:
+            from ..generation import generate_sampled_draws, pad_id_for
+            from ..hooks import real_device
+
+            base_draws = generate_sampled_draws(
+                base_model,
+                base_tokenizer,
+                prompts,
+                max_new_tokens=int(max_new_tokens),
+                batch_size=int(batch_size),
+                device=real_device(base_model),
+                pad_token_id=pad_id_for(base_tokenizer),
+                repeats=int(n_samples),
+                temperature=float(temperature),
+                top_p=float(top_p),
+                seed=int(seed),
+            )
+            edited_draws = generate_sampled_draws(
+                edited_model,
+                eff_edited_tokenizer,
+                prompts,
+                max_new_tokens=int(max_new_tokens),
+                batch_size=int(batch_size),
+                device=real_device(edited_model),
+                pad_token_id=pad_id_for(eff_edited_tokenizer),
+                repeats=int(n_samples),
+                temperature=float(temperature),
+                top_p=float(top_p),
+                seed=int(seed),
+            )
 
     return compare_judgment_tendency(
         task_items,

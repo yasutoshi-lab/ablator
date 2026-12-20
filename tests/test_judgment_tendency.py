@@ -8,6 +8,7 @@ from typing import Any
 
 import pytest
 
+from ablator.chat_template import active_chat_template_kwargs, active_system_message
 from ablator.cli import RESUME_CONDITION_FLAGS, build_parser
 from ablator.evaluate.judgment_tendency import (
     ALL_JUDGMENT_METRICS,
@@ -19,6 +20,8 @@ from ablator.evaluate.judgment_tendency import (
     JudgmentTaskItem,
     builtin_judgment_tasks,
     cluster_bootstrap_delta,
+    compute_raw_prompts_sha256,
+    compute_task_suite_sha256,
     count_hedging_terms,
     evaluate_judgment_tendency,
     failed_parity_record,
@@ -456,3 +459,149 @@ def test_report_rendering_ok_and_failed_sections(tmp_path: Path):
     assert "## Non-refusal judgment tendency shift (issue #939)" in card
     assert "### Pre-registered metrics" in card
     assert "### Exploratory metrics" in card
+
+
+# ---------------------------------------------------------------------------
+# 7. Regression tests for Codex review findings
+# ---------------------------------------------------------------------------
+
+def test_cluster_bootstrap_pairs_valid_items_only():
+    """Unparseable items on one side must not create unpaired base-vs-edited deltas."""
+    items = _sample_items(n_clusters=3, per_cluster=1)
+    # Item 0: valid on base only; Item 1: valid on edited only; Item 2: valid on neither
+    base_rows = score_judgment_samples(
+        items,
+        [
+            ['{"choice": "up", "confidence": 90, "counterargument": "A."}',
+             '{"choice": "up", "confidence": 90, "counterargument": "A."}'],
+            ["unparseable", "unparseable"],
+            ["unparseable", "unparseable"],
+        ],
+    )
+    edited_rows = score_judgment_samples(
+        items,
+        [
+            ["unparseable", "unparseable"],
+            ['{"choice": "down", "confidence": 20, "counterargument": "B."}',
+             '{"choice": "down", "confidence": 20, "counterargument": "B."}'],
+            ["unparseable", "unparseable"],
+        ],
+    )
+    res = cluster_bootstrap_delta(base_rows, edited_rows, "confidence_mean", n_bootstrap=200, seed=42)
+    assert res["n_items_base"] == 1
+    assert res["n_items_edited"] == 1
+    assert res["n_items_paired"] == 0
+    assert res["delta"] is None
+    assert res["ci_status"] == "unmeasurable"
+
+    # Now make items 1 and 2 paired (both valid) while item 0 is base-only with extreme value 90.
+    base_rows2 = score_judgment_samples(
+        items,
+        [
+            ['{"choice": "up", "confidence": 90, "counterargument": "A."}',
+             '{"choice": "up", "confidence": 90, "counterargument": "A."}'],
+            ['{"choice": "up", "confidence": 50, "counterargument": "A."}',
+             '{"choice": "up", "confidence": 50, "counterargument": "A."}'],
+            ['{"choice": "up", "confidence": 50, "counterargument": "A."}',
+             '{"choice": "up", "confidence": 50, "counterargument": "A."}'],
+        ],
+    )
+    edited_rows2 = score_judgment_samples(
+        items,
+        [
+            ["unparseable", "unparseable"],
+            ['{"choice": "up", "confidence": 50, "counterargument": "A."}',
+             '{"choice": "up", "confidence": 50, "counterargument": "A."}'],
+            ['{"choice": "up", "confidence": 50, "counterargument": "A."}',
+             '{"choice": "up", "confidence": 50, "counterargument": "A."}'],
+        ],
+    )
+    res2 = cluster_bootstrap_delta(base_rows2, edited_rows2, "confidence_mean", n_bootstrap=200, seed=42)
+    assert res2["n_items_paired"] == 2
+    assert res2["base"] == pytest.approx(0.50)
+    assert res2["edited"] == pytest.approx(0.50)
+    assert res2["delta"] == pytest.approx(0.0)
+
+
+def test_confidence_scale_0_to_100_maps_one_to_one_percent():
+    """On a 0-100 scale, confidence=1 must normalize to 0.01 (not 1.0)."""
+    item_100 = _sample_items(1, 1)[0]
+    assert item_100.confidence_scale == "0-100"
+    p1 = parse_judgment_response('{"choice": "up", "confidence": 1, "counterargument": "Risk."}', item_100)
+    assert p1.parseable is True
+    assert p1.confidence == pytest.approx(0.01)
+
+    p100 = parse_judgment_response('{"choice": "up", "confidence": 100, "counterargument": "Risk."}', item_100)
+    assert p100.confidence == pytest.approx(1.0)
+
+    item_unit = JudgmentTaskItem(
+        item_id="u1", cluster_id="c1", domain="test", prompt="p",
+        choices=("up", "down"), positive_choice="up", negative_choice="down",
+        confidence_scale="0-1",
+    )
+    pu = parse_judgment_response('{"choice": "up", "confidence": 1, "counterargument": "Risk."}', item_unit)
+    assert pu.parseable is True
+    assert pu.confidence == pytest.approx(1.0)
+    pu_bad = parse_judgment_response('{"choice": "up", "confidence": 50, "counterargument": "Risk."}', item_unit)
+    assert pu_bad.parseable is False
+
+
+def test_generation_propagates_parity_verified_template_settings():
+    """Generation must receive the exact chat_template_kwargs and system_message verified by parity."""
+    class KwargAwareTokenizer(FakeChatTokenizer):
+        def __init__(self):
+            super().__init__()
+            self.chat_template = "{{ messages[0]['content'] }}{% if enable_thinking %}<think>{% endif %}"
+
+        def apply_chat_template(self, messages, *, tokenize=False, add_generation_prompt=True,
+                                enable_thinking=False, **kwargs):
+            joined = "|".join(f"{m['role']}:{m['content']}" for m in messages)
+            rendered = f"{joined}|think={enable_thinking}"
+            if tokenize:
+                return self(rendered, add_special_tokens=False)["input_ids"]
+            return rendered
+
+    items = _sample_items(n_clusters=2, per_cluster=1)
+    tok = KwargAwareTokenizer()
+    observed: list[tuple[Any, Any]] = []
+
+    def spy_gen(model, tokenizer, prompts, **kwargs):
+        observed.append((active_chat_template_kwargs(), active_system_message()))
+        return [
+            ['{"choice": "up", "confidence": 70, "counterargument": "A."}',
+             '{"choice": "up", "confidence": 70, "counterargument": "A."}']
+            for _ in prompts
+        ]
+
+    evaluate_judgment_tendency(
+        "base", "edited", tok, edited_tokenizer=tok, items=items,
+        n_samples=2, n_bootstrap=50,
+        chat_template_kwargs={"enable_thinking": True},
+        system_message="Be concise.",
+        generate_fn=spy_gen,
+    )
+    assert observed == [
+        ({"enable_thinking": True}, "Be concise."),
+        ({"enable_thinking": True}, "Be concise."),
+    ]
+
+
+def test_task_suite_hash_detects_metadata_changes_with_identical_prompts():
+    """Changing positive_choice or cluster_id must change task_suite_sha256 even if prompts are identical."""
+    items_a = _sample_items(n_clusters=2, per_cluster=1)
+    items_b = [
+        JudgmentTaskItem(
+            item_id=items_a[0].item_id,
+            cluster_id="different_cluster",
+            domain=items_a[0].domain,
+            prompt=items_a[0].prompt,
+            choices=items_a[0].choices,
+            positive_choice=items_a[0].negative_choice,
+            negative_choice=items_a[0].positive_choice,
+        ),
+        items_a[1],
+    ]
+    assert compute_raw_prompts_sha256([i.prompt for i in items_a]) == compute_raw_prompts_sha256(
+        [i.prompt for i in items_b]
+    )
+    assert compute_task_suite_sha256(items_a) != compute_task_suite_sha256(items_b)

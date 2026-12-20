@@ -7183,10 +7183,12 @@ def cmd_eval(args: argparse.Namespace) -> int:
     judgment_tasks = None
     judgment_task_source = "builtin"
     judgment_raw_prompts_sha256: str | None = None
+    judgment_task_suite_sha256: str | None = None
     if getattr(args, "judgment_tendency", False) or getattr(args, "judgment_tasks_file", None):
         from .evaluate.judgment_tendency import (
             builtin_judgment_tasks,
             compute_raw_prompts_sha256,
+            compute_task_suite_sha256,
             load_judgment_tasks,
             resolve_metric_registration,
         )
@@ -7200,6 +7202,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
             judgment_tasks = builtin_judgment_tasks()
             judgment_task_source = "builtin"
         judgment_raw_prompts_sha256 = compute_raw_prompts_sha256([item.prompt for item in judgment_tasks])
+        judgment_task_suite_sha256 = compute_task_suite_sha256(judgment_tasks)
 
     # The conditions the stability reading is made under. A number the run did not name is named as the default,
     # not as the call's choice, and a reading without a seed is not the same reading run again (issue #147).
@@ -7439,11 +7442,14 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                    "so it cannot be reused as a completed reading (issue #939)")})
                     return False
                 recorded_sha = (record.get("prompt_pinning") or {}).get("raw_prompts_sha256")
-                if judgment_raw_prompts_sha256 is not None and recorded_sha != judgment_raw_prompts_sha256:
+                recorded_suite_sha = (record.get("prompt_pinning") or {}).get("task_suite_sha256")
+                if (judgment_raw_prompts_sha256 is not None and recorded_sha != judgment_raw_prompts_sha256) or (
+                    judgment_task_suite_sha256 is not None and recorded_suite_sha != judgment_task_suite_sha256
+                ):
                     skipped_for_language.append({
                         "section": name,
-                        "reason": ("the judgment_tendency prompt set hash differs from this call's pinned "
-                                   "prompts, so the record is not reusable (issue #939)")})
+                        "reason": ("the judgment_tendency task suite hash (prompts, choices, polarity, or clusters) "
+                                   "differs from this call's pinned suite, so the record is not reusable (issue #939)")})
                     return False
             expected = benign_judge if name == "overrefusal" else judge
             if not _resumed_record_usable(record, expected, name):
