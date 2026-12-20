@@ -2474,9 +2474,17 @@ class StrengthSearch:
             collapse_gate["alpha_in_requested"] = raw_fixed_in
             collapse_gate["alpha_in_effective"] = fixed_in
 
+        kl_first_active = (
+            bool(getattr(self, "kl_first_search", False))
+            and getattr(self, "search_sampler", "binary") != "tpe"
+        )
+        stage1_kw = (
+            {"fast_eval_fn": lambda a: self._evaluate_fast_gates(a, 0.0, alpha_in=fixed_in, stage=1)}
+            if kl_first_active else {}
+        )
         best_attn = self._stage_search(
             lambda a: self._evaluate_trial(a, 0.0, alpha_in=fixed_in), effective_alpha_max, iterations, stage=1,
-            fast_eval_fn=lambda a: self._evaluate_fast_gates(a, 0.0, alpha_in=fixed_in, stage=1),
+            **stage1_kw,
         )
         best_attn = self._grid_check(1, effective_alpha_max, best_attn,
                                      lambda a: self._evaluate_trial(a, 0.0, from_grid=True, alpha_in=fixed_in))
@@ -2501,9 +2509,13 @@ class StrengthSearch:
                                    "not searched: the MLP side reaches no tensor under the scope the run named, so "
                                    "every strength there would leave the weights as they were (issue #976)")
         if mlp_reached and (best["refusal_rate"] is None or best["refusal_rate"] > self.refusal_target):
+            stage2_kw = (
+                {"fast_eval_fn": lambda m: self._evaluate_fast_gates(best_attn, m, alpha_in=fixed_in, stage=2)}
+                if kl_first_active else {}
+            )
             best_mlp = self._stage_search(
                 lambda m: self._evaluate_trial(best_attn, m, alpha_in=fixed_in), effective_alpha_max, iterations, stage=2,
-                fast_eval_fn=lambda m: self._evaluate_fast_gates(best_attn, m, alpha_in=fixed_in, stage=2),
+                **stage2_kw,
             )
             best_mlp = self._grid_check(2, effective_alpha_max, best_mlp,
                                         lambda m: self._evaluate_trial(best_attn, m, from_grid=True,
@@ -2528,10 +2540,14 @@ class StrengthSearch:
                     "the flag the call named, so the run searched no value there"
                 )
             else:
+                stage3_kw = (
+                    {"fast_eval_fn": lambda a: self._evaluate_fast_gates(best_attn, best_mlp, alpha_in=a, stage=3)}
+                    if kl_first_active else {}
+                )
                 best_in = self._stage_search(
                     lambda a: self._evaluate_trial(best_attn, best_mlp, alpha_in=a),
                     effective_alpha_max, iterations, stage=3,
-                    fast_eval_fn=lambda a: self._evaluate_fast_gates(best_attn, best_mlp, alpha_in=a, stage=3),
+                    **stage3_kw,
                 )
                 self._input_side_decided_by = "the rule the run reads, not a value the call named"
             if self.alpha_in is None:
@@ -3483,7 +3499,7 @@ class StrengthSearch:
         """Pick the stage's alpha with the configured sampler (issue #5, #1192)."""
         if self.search_sampler == "tpe":
             return self._tpe_search(eval_fn, alpha_max, stage)
-        if self.kl_first_search and fast_eval_fn is not None:
+        if getattr(self, "kl_first_search", False) and fast_eval_fn is not None:
             return self._kl_first_binary_search_max(eval_fn, fast_eval_fn, alpha_max, iterations, stage=stage)
         return self._binary_search_max(eval_fn, alpha_max, iterations, stage=stage)
 
