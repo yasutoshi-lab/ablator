@@ -373,6 +373,11 @@ def _evaluate_verdict_from_draws(
 
     kl_values = [float(d["kl"]) for d in draws if d.get("kl") is not None]
     kl_judgment: dict[str, Any] | None = None
+    if require_kl and (estimated.get("kl") is None or len(kl_values) != len(draws)):
+        raise ValueError(
+            f"require_kl=True requires KL on the estimated direction and all {len(draws)} draw(s), "
+            f"got estimated_kl={estimated.get('kl')!r} and {len(kl_values)}/{len(draws)} draw(s) with KL"
+        )
     if kl_values and estimated.get("kl") is not None:
         kl_summary = summarize_null_values(kl_values, quantile=quantile, tail=kl_tail)
         null_summary["kl"] = _strip_internal(kl_summary)
@@ -382,8 +387,6 @@ def _evaluate_verdict_from_draws(
             quantile=quantile,
             tail=kl_tail,
         )
-    elif require_kl:
-        raise ValueError("require_kl=True was specified, but KL values were not measured")
 
     refusal_exceeds = bool(refusal_judgment["exceeds_null_quantile"])
     kl_exceeds = bool(kl_judgment["exceeds_null_quantile"]) if kl_judgment is not None else None

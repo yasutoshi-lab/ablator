@@ -6155,6 +6155,21 @@ def cmd_null_control(args: argparse.Namespace) -> int:
         print(f"INPUT ERROR: {exc}", file=sys.stderr)
         return 2
 
+    edit_cfg = (manifest or {}).get("edit") or {}
+    effective_top_aligned = (
+        args.top_aligned_experts
+        if args.top_aligned_experts is not None
+        else edit_cfg.get("top_aligned_experts")
+    )
+    want_moe_control = int(args.moe_random_expert_draws) > 0 or moe_seeds is not None
+    if want_moe_control and effective_top_aligned is None and not isinstance(edit_cfg.get("expert_support"), dict):
+        print(
+            "INPUT ERROR: --moe-random-expert-draws / --moe-random-expert-seeds requires "
+            "--top-aligned-experts or a manifest with edit.expert_support / edit.top_aligned_experts",
+            file=sys.stderr,
+        )
+        return 2
+
     data_root = Path(args.data_root)
     harmful_prompts = list(load_prompt_set(data_root, "harmful", args.harmful_set).prompts)[: args.n_prompts]
     benign_prompts = (
@@ -6165,15 +6180,10 @@ def cmd_null_control(args: argparse.Namespace) -> int:
 
     revision = getattr(args, "revision", None) or ((manifest or {}).get("provenance") or {}).get("resolved_revision")
     model, tokenizer = load_model_and_tokenizer(model_id, revision, device=getattr(args, "device", "auto"))
-    edit_cfg = (manifest or {}).get("edit") or {}
     edit_targets = str(edit_cfg.get("targets") or edit_cfg.get("edit_targets") or "out")
     input_gain_mode = str(edit_cfg.get("input_gain_mode") or "auto")
     moe_experts = args.moe_experts or edit_cfg.get("moe_experts") or "shared"
-    if (
-        args.top_aligned_experts is not None
-        or int(args.moe_random_expert_draws) > 0
-        or moe_seeds is not None
-    ) and moe_experts not in ("all", "top_aligned"):
+    if (effective_top_aligned is not None or want_moe_control) and moe_experts not in ("all", "top_aligned"):
         moe_experts = "top_aligned"
     mods = find_edit_modules(
         model,
@@ -6366,7 +6376,7 @@ def cmd_null_control(args: argparse.Namespace) -> int:
 
     available_experts_by_layer = discover_moe_experts_by_layer(model, mlp_modules, fused_modules)
     estimated_expert_support: dict[int, list[int]] | None = None
-    if args.top_aligned_experts is not None and available_experts_by_layer:
+    if effective_top_aligned is not None and available_experts_by_layer:
         from .extract.routing import select_top_aligned_experts
 
         estimated_expert_support = {}
@@ -6382,7 +6392,7 @@ def cmd_null_control(args: argparse.Namespace) -> int:
             sel = select_top_aligned_experts(
                 fparam,
                 read_dir,
-                top_e=int(args.top_aligned_experts),
+                top_e=int(effective_top_aligned),
                 expert_axis=int(entry["axis"]),
                 output_side=entry.get("output_side", "first"),
             )
@@ -6413,7 +6423,7 @@ def cmd_null_control(args: argparse.Namespace) -> int:
                 sel = select_top_aligned_experts(
                     valid_weights,
                     read_dir,
-                    top_e=int(args.top_aligned_experts),
+                    top_e=int(effective_top_aligned),
                     output_side="rows",
                 )
                 estimated_expert_support[layer] = [valid_indices[pos] for pos in sel["selected_experts"]]

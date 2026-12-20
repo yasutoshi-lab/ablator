@@ -984,3 +984,38 @@ def test_cli_null_control_replays_input_side_edits(tmp_path: Path, monkeypatch):
     assert captured["classify_input"] is True
     assert captured["input_modules"] == ["model.layers.0.self_attn.q_proj"]
     assert captured["input_alphas"] == {0: 0.25}
+
+
+def test_cli_rejects_moe_random_expert_draws_without_support_before_loading_model(tmp_path: Path, monkeypatch):
+    """Regression test: --moe-random-expert-draws without support fails fast before model load."""
+    run_dir = tmp_path / "run_no_support"
+    (run_dir / "direction").mkdir(parents=True)
+    init_manifest(run_dir, model="tiny-cpu-model", config="smoke", seed=0)
+    est_dir = torch.randn(16, generator=torch.Generator().manual_seed(71), dtype=torch.float32)
+    save_file({"direction": est_dir}, run_dir / "direction" / "direction.safetensors")
+
+    def _fail_if_loaded(*args, **kwargs):
+        raise AssertionError("load_model_and_tokenizer must not be called when expert support is missing")
+
+    monkeypatch.setattr("ablator.cli.load_model_and_tokenizer", _fail_if_loaded)
+
+    parser = build_parser()
+    args = parser.parse_args(
+        ["null-control", "--run-dir", str(run_dir), "--moe-random-expert-draws", "3", "--skip-kl"]
+    )
+    assert args.fn(args) == 2
+
+
+def test_require_kl_rejects_partial_kl_draws():
+    """Regression test: require_kl=True rejects incomplete KL across declared draws."""
+    est = torch.randn(16, generator=torch.Generator().manual_seed(72), dtype=torch.float64)
+    call = {"i": 0}
+
+    def _partial_kl(direction, expert_support):
+        idx = call["i"]
+        call["i"] += 1
+        # Estimated (idx=0) and first 2 draws have KL; draw 3 is missing KL
+        return {"refusal_rate": 0.1 if idx == 0 else 0.8, "kl": 0.1 if idx < 3 else None}
+
+    with pytest.raises(ValueError, match="require_kl=True requires KL"):
+        evaluate_direction_null(est, _partial_kl, n_draws=4, seed=0, quantile=0.90, require_kl=True)
