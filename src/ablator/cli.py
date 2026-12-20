@@ -5198,7 +5198,21 @@ def cmd_projection_residual(args: argparse.Namespace) -> int:
     if compare_path is None and args.stage == "heal" and run_dir is not None:
         candidate_ref = run_dir / "eval" / "projection_residual.json"
         if candidate_ref.is_file():
-            compare_path = candidate_ref
+            from .report import artifact_on_disk, sections_not_of_the_current_edit
+
+            stale = (
+                sections_not_of_the_current_edit(manifest, None, artifact_on_disk(run_dir))
+                if manifest
+                else {}
+            )
+            if "projection_residual" in stale:
+                print(
+                    f"NOTE: skipping automatic post-edit comparison with {candidate_ref}: "
+                    f"{stale['projection_residual']}",
+                    file=sys.stderr,
+                )
+            else:
+                compare_path = candidate_ref
 
     ref_record: dict | None = None
     ref_edited_dir: str | None = None
@@ -5219,6 +5233,21 @@ def cmd_projection_residual(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 2
+        ref_base_hashes = ref_record.get("base_shard_hashes")
+        if isinstance(ref_base_hashes, dict) and ref_base_hashes:
+            from .shard_export import _hash_file_sha256
+
+            base_path_obj = Path(base_arg)
+            if not all(
+                (base_path_obj / shard).is_file() and _hash_file_sha256(base_path_obj / shard) == digest
+                for shard, digest in ref_base_hashes.items()
+            ):
+                print(
+                    f"INPUT ERROR: base checkpoint {base_arg!r} contents have changed since "
+                    f"--compare-to {compare_path} was measured",
+                    file=sys.stderr,
+                )
+                return 2
         cand_ref_ed = ref_record.get("edited_dir")
         if cand_ref_ed and Path(str(cand_ref_ed)).is_dir():
             cand_path = Path(str(cand_ref_ed))

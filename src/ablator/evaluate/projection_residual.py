@@ -501,6 +501,7 @@ def evaluate_checkpoints_projection_residual(
     skipped: list[dict[str, Any]] = []
     base_dtypes_seen: set[str] = set()
     edited_dtypes_seen: set[str] = set()
+    base_shards_read: set[str] = set()
     edited_shards_read: set[str] = set()
 
     for (b_shard, e_shard, r_shard), items in sorted(
@@ -510,6 +511,7 @@ def evaluate_checkpoints_projection_residual(
             for name, kind in items:
                 skipped.append({"name": name, "component": kind, "reason": "missing_in_edited"})
             continue
+        base_shards_read.add(b_shard)
         edited_shards_read.add(e_shard)
 
         rf_ctx = (
@@ -787,6 +789,9 @@ def evaluate_checkpoints_projection_residual(
     if threshold is None and len(thresholds_by_dtype) > 1:
         threshold_source = "per_matrix_dtype_default"
 
+    base_shard_hashes = {
+        shard: _hash_file_sha256(base_path / shard) for shard in sorted(base_shards_read)
+    }
     edited_shard_hashes = {
         shard: _hash_file_sha256(edited_path / shard) for shard in sorted(edited_shards_read)
     }
@@ -796,6 +801,7 @@ def evaluate_checkpoints_projection_residual(
         "stage": stage,
         "base_dir": str(base_path),
         "edited_dir": str(edited_path),
+        "base_shard_hashes": base_shard_hashes,
         "edited_shard_hashes": edited_shard_hashes,
         "max_k": effective_max_k,
         "moe_experts": moe_experts,
@@ -863,6 +869,18 @@ def compare_projection_residuals(
         raise ValueError(
             f"cannot compare projection residuals measured against different base checkpoints: "
             f"{edit_base!r} vs {heal_base!r}"
+        )
+    edit_base_hashes = post_edit.get("base_shard_hashes")
+    heal_base_hashes = post_heal.get("base_shard_hashes")
+    if (
+        isinstance(edit_base_hashes, Mapping)
+        and isinstance(heal_base_hashes, Mapping)
+        and edit_base_hashes
+        and heal_base_hashes
+        and dict(edit_base_hashes) != dict(heal_base_hashes)
+    ):
+        raise ValueError(
+            "cannot compare projection residuals: base checkpoint shard hashes differ between the two measurements"
         )
 
     edit_summary = post_edit.get("summary") or {}

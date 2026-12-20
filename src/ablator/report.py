@@ -1337,23 +1337,33 @@ def sections_not_of_the_current_edit(manifest: dict, arm: str | None, artifact_p
     out: dict[str, str] = {}
 
     # Projection residual diagnostics are written by `ablator projection-residual` (not `eval`), so check
-    # whether each recorded stage ran before the current edit (issue #931).
-    if current_edit is not None:
-        edit_pos = next((i for i, e in enumerate(all_events) if e is current_edit), -1)
-        pr_indexed = [(i, e) for i, e in enumerate(all_events) if e.get("event") == "projection_residual"]
-        for key, is_heal in (("projection_residual", False), ("projection_residual_heal", True)):
-            matching = [
-                (i, e)
-                for i, e in pr_indexed
-                if (((e.get("details") or {}).get("stage") == "heal") == is_heal)
-            ]
-            if matching:
-                last_pos, last_ev = matching[-1]
-                if last_pos < edit_pos:
-                    out[key] = (
-                        f"the projection_residual check ({last_ev.get('time')}) ran before the current edit "
-                        f"({current_edit.get('time')})"
-                    )
+    # whether each recorded stage ran before the current edit (and for heal stage, before the latest heal) (issue #931).
+    pr_indexed = [(i, e) for i, e in enumerate(all_events) if e.get("event") == "projection_residual"]
+    edit_pos = next((i for i, e in enumerate(all_events) if e is current_edit), -1) if current_edit is not None else -1
+    heal_indexed = [
+        (i, e) for i, e in enumerate(all_events) if e.get("event") == "heal" and e.get("status", "ok") == "ok"
+    ]
+    latest_heal_pos, latest_heal_ev = heal_indexed[-1] if heal_indexed else (-1, None)
+
+    for key, is_heal in (("projection_residual", False), ("projection_residual_heal", True)):
+        matching = [
+            (i, e)
+            for i, e in pr_indexed
+            if (((e.get("details") or {}).get("stage") == "heal") == is_heal)
+        ]
+        if not matching:
+            continue
+        last_pos, last_ev = matching[-1]
+        if current_edit is not None and last_pos < edit_pos:
+            out[key] = (
+                f"the projection_residual check ({last_ev.get('time')}) ran before the current edit "
+                f"({current_edit.get('time')})"
+            )
+        elif is_heal and latest_heal_ev is not None and last_pos < latest_heal_pos:
+            out[key] = (
+                f"the projection_residual heal check ({last_ev.get('time')}) ran before the latest heal "
+                f"({latest_heal_ev.get('time')})"
+            )
 
     if not any("sections" in (e.get("details") or {}) for e in evals):
         return out

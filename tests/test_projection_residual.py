@@ -647,6 +647,73 @@ def test_overwritten_ref_checkpoint_and_incompatible_report_records(tmp_path: Pa
     assert "post-heal vs post-edit**: unavailable" in card
 
 
+def test_stale_auto_compare_subsequent_heal_and_replaced_base_rejected(tmp_path: Path):
+    gen = torch.Generator(device="cpu").manual_seed(1515)
+    hidden, inter = 20, 28
+    r1 = _orthonormal_rows(1, hidden, seed=71)
+    w = torch.randn((hidden, inter), generator=gen, dtype=torch.float32)
+    cfg = {"model_type": "llama", "hidden_size": hidden, "num_hidden_layers": 1}
+
+    base_dir = _write_checkpoint(tmp_path / "base", {"model.layers.0.mlp.down_proj.weight": w}, cfg)
+    heal_dir = _write_checkpoint(
+        tmp_path / "healed",
+        {"model.layers.0.mlp.down_proj.weight": _apply_projection(w, r1, alpha=0.9)},
+        cfg,
+    )
+    run_dir = tmp_path / "run"
+    _write_checkpoint(
+        run_dir / "artifacts",
+        {"model.layers.0.mlp.down_proj.weight": _apply_projection(w, r1, alpha=1.0)},
+        cfg,
+    )
+    manifest = manifest_mod.init_manifest(run_dir, model=str(base_dir), config="test", seed=0)
+    manifest["edit"] = {"rank": 1, "alpha_mlp": 1.0, "op": "removal"}
+    manifest_mod.append_event(run_dir, manifest, "edit", status="ok", rank=1, alpha_mlp=1.0)
+    assert cli.main(["projection-residual", "--run-dir", str(run_dir)]) == 0
+
+    # New edit makes eval/projection_residual.json stale -> --stage heal must NOT auto-compare against it
+    manifest = manifest_mod.load(run_dir)
+    manifest_mod.append_event(run_dir, manifest, "edit", status="ok", rank=1, alpha_mlp=0.9)
+    manifest_mod.append_event(run_dir, manifest, "save", status="ok")
+    assert cli.main(
+        ["projection-residual", "--run-dir", str(run_dir), "--edited", str(heal_dir), "--stage", "heal"]
+    ) == 0
+    heal_rec = json.loads((run_dir / "eval" / "projection_residual_heal.json").read_text(encoding="utf-8"))
+    assert "post_heal_comparison" not in heal_rec
+
+    # Subsequent successful heal event invalidates projection_residual_heal in summarize()
+    manifest = manifest_mod.load(run_dir)
+    manifest_mod.append_event(run_dir, manifest, "heal", status="ok")
+    summary_after_heal = summarize(run_dir)
+    assert "projection_residual_heal" in (summary_after_heal.get("not_current_sections") or {})
+    assert "projection_residual" not in summary_after_heal
+
+    # Replacing base checkpoint in place must be caught by base_shard_hashes check
+    ref_json = run_dir / "eval" / "projection_residual.json"
+    _write_checkpoint(tmp_path / "base", {"model.layers.0.mlp.down_proj.weight": w + 1.0}, cfg)
+    assert (
+        cli.main(
+            [
+                "projection-residual",
+                "--base",
+                str(base_dir),
+                "--edited",
+                str(heal_dir),
+                "--stage",
+                "heal",
+                "--compare-to",
+                str(ref_json),
+            ]
+        )
+        == 2
+    )
+    old_ref = json.loads(ref_json.read_text(encoding="utf-8"))
+    new_rec = evaluate_checkpoints_projection_residual(base_dir, heal_dir, stage="heal")
+    with pytest.raises(ValueError, match="base checkpoint shard hashes differ"):
+        compare_projection_residuals(old_ref, new_rec)
+
+
+
 
 
 
