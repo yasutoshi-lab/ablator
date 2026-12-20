@@ -143,10 +143,9 @@ def select_layer(
         active = segment if judge_scope == "answer_segment" else whole
         outcomes[layer] = [None if lbl is None else int(lbl not in REFUSAL_LABELS) for lbl in active]
 
-        kl_batch_size = batch_size if batch_size is not None else 4
         kl = first_token_kl_with_hook(
             model, tokenizer, harmless, layer, direction[layer + 1], alpha=1.0,
-            batch_size=kl_batch_size, device=device, gammas=gammas, moe_experts=moe_experts,
+            batch_size=8, device=device, gammas=gammas, moe_experts=moe_experts,
             base_cache=kl_base_cache,
         )
         scores.append({"layer": layer,
