@@ -1238,15 +1238,14 @@ def recheck_record(source: Path | None, out_dir: Path, prompts: list[str], reque
         block["path_change"] = path_change_decision(source_entry, reference, m_tests)
     if base_reference is not None or base_levels is not None:
         block["base_reference"] = base_reference
-        # Match baseline domains: use same-path F16 `decision_ref` only when `base_reference` is also a
-        # same-path reading; otherwise compare against the edited arm's BF16 `reference` so reader changes
-        # are not mixed into the difference-in-differences quantization interaction (issue #1123).
-        edited_baseline = (
-            decision_ref
-            if (isinstance(base_reference, dict) and base_reference.get("same_path") is True
-                and decision_ref.get("same_path") is True)
-            else reference
-        )
+        # Match baseline domains: if `base_reference` is a same-path F16 reading, require the edited arm's
+        # same-path F16 `decision_ref` (leaving interaction unmeasured if the F16 read failed); otherwise
+        # compare against the edited arm's BF16 `reference` (issue #1123).
+        base_is_same_path = isinstance(base_reference, dict) and base_reference.get("same_path") is True
+        if base_is_same_path:
+            edited_baseline = decision_ref if decision_ref.get("same_path") is True else None
+        else:
+            edited_baseline = reference
         block["interaction"] = {
             lvl: quantization_interaction(
                 block["levels"][lvl],

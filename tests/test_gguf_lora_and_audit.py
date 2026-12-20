@@ -419,6 +419,15 @@ def test_llama_rope_permutation_on_q_and_k_lora_b(tmp_path: Path):
             architecture="llama",
             rank=rank,
         )
+    # GQA key projection must explicitly specify head_count_kv rather than reusing head_count
+    with pytest.raises(ValueError, match="head_count_kv"):
+        ae.export_gguf_lora_adapter(
+            tmp_path / "missing_kv_heads.gguf",
+            {"blk.0.attn_k.weight": (a_k, b_k)},
+            architecture="llama",
+            rank=rank,
+            rope_head_counts={"head_count": 2},
+        )
 
     out_path = tmp_path / "llama_qk.gguf"
     ae.export_gguf_lora_adapter(

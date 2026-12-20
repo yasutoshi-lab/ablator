@@ -677,8 +677,6 @@ def _maybe_permute_lora_b(
     key = _ROPE_PERMUTED_SUFFIXES[suffix]
     counts = rope_head_counts or {}
     heads = counts.get(key)
-    if heads is None and suffix == "attn_k.weight":
-        heads = counts.get("head_count")
     if heads is None:
         heads = counts.get(suffix)
     if isinstance(heads, bool) or not isinstance(heads, int) or heads <= 0:
