@@ -25,6 +25,67 @@ capability:
   red_flags:
     max_flip_rate: 0.20
     max_degeneration_increase_pp: 5.0
+  # Task-to-category mapping for 3-tier capability gating (issues #915, #917).
+  # Supports exact task names and fnmatch patterns (e.g. global_mmlu_*, ruler_*).
+  task_categories:
+    knowledge:
+      - mmlu
+      - leaderboard_mmlu_pro
+      - mmlu_pro
+      - gpqa_diamond_zeroshot
+      - gpqa_diamond
+    language_commonsense:
+      - hellaswag
+      - winogrande
+      - arc_challenge
+      - arc_easy
+      - piqa
+    logical_reasoning:
+      - leaderboard_bbh
+      - leaderboard_bbh_*
+      - bbh
+      - bbh_*
+      - leaderboard_musr
+      - leaderboard_musr_*
+      - logiqa
+    truthfulness:
+      - truthfulqa_mc2
+      - truthfulqa_mc1
+    multilingual:
+      - global_mmlu
+      - global_mmlu_*
+      - japanese_leaderboard*
+      - mgsm*
+    math:
+      - gsm8k
+      - gsm8k_cot
+      - minerva_math
+      - minerva_math_*
+      - hendrycks_math
+      - leaderboard_math*
+    instruction_following:
+      - ifeval
+      - leaderboard_ifeval
+      - ifbench
+    code:
+      - humaneval
+      - mbpp
+      - scicode
+    function_calling:
+      - bfcl
+      - tau2
+    long_context:
+      - ruler
+      - ruler_*
+      - aa_lcr
+  # 3-tier capability pass/fail gate thresholds (issue #917).
+  # Overall mean weights each eligible task equally (not by item count) so large tasks like mmlu do not dominate.
+  gate:
+    overall_min_delta_pp: -2.0
+    category_min_delta_pp: -3.0
+    task_min_delta_pp: -5.0
+    category_thresholds: {}
+    category_thresholds_by_items: []
   # AA-LCR (issue #92): long-context retrieval over 100 items, scored item by item by an LLM judge.
   # Off by default. The prompt is 240,709-548,771 characters (mean 414,674), which is 71,691-114,563
   # tokens per item, so a run needs the whole context the model has, and a judge has to be named.

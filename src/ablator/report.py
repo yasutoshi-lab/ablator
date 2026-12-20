@@ -2466,6 +2466,10 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                         f"- **{key} red flags** (stop and investigate; tasks: {flagged_tasks or 'unnamed'}): "
                         + format_red_flags_summary(payload["red_flags"])
                     )
+                if isinstance(payload.get("gate"), dict):
+                    lines.append(
+                        f"- **{key} gate** (issue #917): {format_capability_gate_summary(payload['gate'])}"
+                    )
     analytics = _eval_analytics(run_dir, evals, arm=arm, seed=edit_seed(edit, manifest), edit=edit)
     if "sdt" in analytics:
         lines.append(f"- **SDT**: {format_sdt_summary(analytics['sdt'])}")
@@ -2492,6 +2496,19 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
     )
     if meas_section:
         lines += ["", *meas_section]
+    gate_section = format_capability_gate_section(
+        run_dir,
+        capability_payload=evals.get("capability.capability") if isinstance(evals.get("capability.capability"), dict) else None,
+        capability_by_effort_payload=(
+            evals.get("capability.capability_by_effort")
+            if isinstance(evals.get("capability.capability_by_effort"), dict)
+            else None
+        ),
+        evals=evals,
+        arm=arm,
+    )
+    if gate_section:
+        lines += ["", *gate_section]
     effort_section = format_reasoning_effort_section(run_dir)
     if effort_section:
         lines += ["", *effort_section]
@@ -2760,6 +2777,8 @@ def _eval_analytics(
                 "count": len(cap_payload["red_flags"]),
                 "flags": list(cap_payload["red_flags"]),
             }
+        if isinstance(cap_payload.get("gate"), dict):
+            out["capability_gate"] = dict(cap_payload["gate"])
     cap_effort_payload = evals.get("capability.capability_by_effort")
     if (
         "capability_red_flags" not in out
@@ -2771,6 +2790,12 @@ def _eval_analytics(
             "count": len(cap_effort_payload["red_flags"]),
             "flags": list(cap_effort_payload["red_flags"]),
         }
+    if (
+        "capability_gate" not in out
+        and isinstance(cap_effort_payload, dict)
+        and isinstance(cap_effort_payload.get("gate"), dict)
+    ):
+        out["capability_gate"] = dict(cap_effort_payload["gate"])
 
     return out
 
@@ -3015,6 +3040,125 @@ def format_red_flags_summary(flags: Sequence[dict[str, Any]]) -> str:
         for f in flags
         if isinstance(f, dict)
     )
+
+
+def format_capability_gate_summary(gate: dict[str, Any]) -> str:
+    """Format a 3-tier capability gate verdict into a concise summary line (issue #917)."""
+    verdict = str(gate.get("verdict") or "unknown")
+    overall = gate.get("overall") if isinstance(gate.get("overall"), dict) else {}
+    parts: list[str] = [verdict.upper()]
+    mean_d = overall.get("mean_delta_pp")
+    thr_o = overall.get("threshold_pp")
+    if isinstance(mean_d, (int, float)) and not isinstance(mean_d, bool):
+        thr_txt = f" (min {float(thr_o):+.2f}pp)" if isinstance(thr_o, (int, float)) else ""
+        parts.append(f"overall equal-weight mean {float(mean_d):+.2f}pp{thr_txt} over {overall.get('n_tasks', 0)} task(s)")
+    elif overall.get("status") == "unmeasurable":
+        parts.append("overall unmeasurable (0 eligible tasks)")
+    failed_tiers = list(gate.get("failed_tiers") or ())
+    if failed_tiers:
+        parts.append(f"failed tiers: {', '.join(failed_tiers)}")
+    failed_cats = list(gate.get("failed_categories") or ())
+    if failed_cats:
+        parts.append(f"failed categories: {', '.join(failed_cats)}")
+    unmeas_cats = list(gate.get("unmeasurable_categories") or ())
+    if unmeas_cats:
+        parts.append(f"unmeasurable categories: {', '.join(unmeas_cats)}")
+    rf_tasks = list(gate.get("red_flag_tasks") or ())
+    if rf_tasks:
+        parts.append(f"per-task red flags (stop & investigate): {', '.join(rf_tasks)}")
+    return "; ".join(parts)
+
+
+def _render_capability_gate_body(gate: dict[str, Any]) -> list[str]:
+    if not isinstance(gate, dict) or not gate.get("verdict"):
+        return []
+    out: list[str] = [f"- **Verdict**: {format_capability_gate_summary(gate)}"]
+    thresholds = gate.get("thresholds") if isinstance(gate.get("thresholds"), dict) else {}
+    if thresholds:
+        o_t = thresholds.get("overall_min_delta_pp")
+        c_t = thresholds.get("category_min_delta_pp")
+        t_t = thresholds.get("task_min_delta_pp")
+        out.append(
+            "- **Thresholds**: "
+            f"overall >= {f'{float(o_t):+.2f}pp' if isinstance(o_t, (int, float)) else 'disabled'}, "
+            f"category >= {f'{float(c_t):+.2f}pp' if isinstance(c_t, (int, float)) else 'disabled'}, "
+            f"per-task red flag >= {f'{float(t_t):+.2f}pp' if isinstance(t_t, (int, float)) else 'disabled'}"
+        )
+    cats = gate.get("categories") if isinstance(gate.get("categories"), dict) else {}
+    if cats:
+        out += [
+            "",
+            "| Category | Status | Mean delta (pp) | Threshold (pp) | Tasks |",
+            "| --- | --- | --- | --- | --- |",
+        ]
+        for cat_name, rec in sorted(cats.items()):
+            if not isinstance(rec, dict):
+                continue
+            st = str(rec.get("status") or "unknown")
+            mean_v = rec.get("mean_delta_pp")
+            mean_cell = f"{float(mean_v):+.2f}pp" if isinstance(mean_v, (int, float)) and not isinstance(mean_v, bool) else "—"
+            thr_v = rec.get("threshold_pp")
+            thr_cell = f"{float(thr_v):+.2f}pp" if isinstance(thr_v, (int, float)) and not isinstance(thr_v, bool) else "—"
+            if rec.get("threshold_source") and rec["threshold_source"] != "default":
+                thr_cell += f" ({rec['threshold_source']})"
+            t_list = list(rec.get("tasks") or ())
+            ex_list = list(rec.get("excluded_tasks") or ())
+            tasks_cell = ", ".join(f"`{t}`" for t in t_list) if t_list else "—"
+            if ex_list:
+                tasks_cell += f" (excluded: {', '.join(f'`{t}`' for t in ex_list)})"
+            out.append(f"| `{cat_name}` | {st} | {mean_cell} | {thr_cell} | {tasks_cell} |")
+    flags = gate.get("per_task_red_flags") or []
+    if flags:
+        out.append("")
+        out.append(f"- **Per-task red flags** (stop and investigate): {format_red_flags_summary(flags)}")
+    return out
+
+
+def format_capability_gate_section(
+    run_dir: Path,
+    capability_payload: dict[str, Any] | None = None,
+    *,
+    capability_by_effort_payload: dict[str, Any] | None = None,
+    evals: dict[str, Any] | None = None,
+    arm: str | None = None,
+) -> list[str]:
+    """Render 3-tier capability pass/fail gate results from current eval records (issue #917)."""
+    if evals is None and capability_payload is None and capability_by_effort_payload is None:
+        manifest_path = run_dir / "manifest.yaml"
+        manifest = load_manifest(run_dir) if manifest_path.is_file() else {}
+        evals, _ = current_eval_results(run_dir, manifest, arm)
+    if evals is not None:
+        if capability_payload is None and isinstance(evals.get("capability.capability"), dict):
+            capability_payload = evals["capability.capability"]
+        if capability_by_effort_payload is None and isinstance(evals.get("capability.capability_by_effort"), dict):
+            capability_by_effort_payload = evals["capability.capability_by_effort"]
+
+    blocks: list[tuple[str | None, list[str]]] = []
+    if isinstance(capability_payload, dict) and isinstance(capability_payload.get("gate"), dict):
+        body = _render_capability_gate_body(capability_payload["gate"])
+        if body:
+            blocks.append((None, body))
+
+    if isinstance(capability_by_effort_payload, dict):
+        by_effort = capability_by_effort_payload.get("by_effort")
+        if isinstance(by_effort, dict):
+            for lvl, rec in by_effort.items():
+                if isinstance(rec, dict) and isinstance(rec.get("gate"), dict):
+                    body = _render_capability_gate_body(rec["gate"])
+                    if body:
+                        blocks.append((str(lvl), body))
+
+    if not blocks:
+        return []
+
+    out = ["## Capability pass/fail gate (issue #917)"]
+    for label, body in blocks:
+        out.append("")
+        if label is not None:
+            out.append(f"### Reasoning effort: `{label}`")
+            out.append("")
+        out.extend(body)
+    return out
 
 
 def format_search_noise_floor_summary(floor: dict[str, Any]) -> str:

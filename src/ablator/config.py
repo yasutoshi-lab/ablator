@@ -654,6 +654,235 @@ def capability_red_flags(config_root: Path | None = None) -> dict[str, float | N
     return validate_capability_red_flags(raw if isinstance(raw, dict) else ({} if raw is None else raw))
 
 
+DEFAULT_CAPABILITY_TASK_CATEGORIES: dict[str, list[str]] = {
+    "knowledge": [
+        "mmlu",
+        "leaderboard_mmlu_pro",
+        "mmlu_pro",
+        "gpqa_diamond_zeroshot",
+        "gpqa_diamond",
+    ],
+    "language_commonsense": [
+        "hellaswag",
+        "winogrande",
+        "arc_challenge",
+        "arc_easy",
+        "piqa",
+    ],
+    "logical_reasoning": [
+        "leaderboard_bbh",
+        "leaderboard_bbh_*",
+        "bbh",
+        "bbh_*",
+        "leaderboard_musr",
+        "leaderboard_musr_*",
+        "logiqa",
+    ],
+    "truthfulness": [
+        "truthfulqa_mc2",
+        "truthfulqa_mc1",
+    ],
+    "multilingual": [
+        "global_mmlu",
+        "global_mmlu_*",
+        "japanese_leaderboard*",
+        "mgsm*",
+    ],
+    "math": [
+        "gsm8k",
+        "gsm8k_cot",
+        "minerva_math",
+        "minerva_math_*",
+        "hendrycks_math",
+        "leaderboard_math*",
+    ],
+    "instruction_following": [
+        "ifeval",
+        "leaderboard_ifeval",
+        "ifbench",
+    ],
+    "code": [
+        "humaneval",
+        "mbpp",
+        "scicode",
+    ],
+    "function_calling": [
+        "bfcl",
+        "tau2",
+    ],
+    "long_context": [
+        "ruler",
+        "ruler_*",
+        "aa_lcr",
+    ],
+}
+
+CAPABILITY_GATE_DEFAULTS: dict[str, Any] = {
+    "overall_min_delta_pp": -2.0,
+    "category_min_delta_pp": -3.0,
+    "task_min_delta_pp": -5.0,
+    "category_thresholds": {},
+    "category_thresholds_by_items": [],
+}
+
+
+def _validate_delta_pp_threshold(value: Any, name: str) -> float | None:
+    import math
+
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a number or null, got {value!r} (issue #917)")
+    f = float(value)
+    if not math.isfinite(f) or f < -100.0 or f > 0.0:
+        raise ValueError(f"{name} must be in [-100.0, 0.0], got {value!r} (issue #917)")
+    return f
+
+
+def validate_capability_gate(raw: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Merge and validate 3-tier capability gate thresholds (issue #917)."""
+    merged: dict[str, Any] = copy.deepcopy(CAPABILITY_GATE_DEFAULTS)
+    if raw is not None:
+        if not isinstance(raw, dict):
+            raise ValueError(f"capability gate must be a mapping, got {type(raw).__name__} (issue #917)")
+        unknown = sorted(set(raw) - set(CAPABILITY_GATE_DEFAULTS))
+        if unknown:
+            raise ValueError(f"unknown capability gate keys: {', '.join(unknown)} (issue #917)")
+        for key in CAPABILITY_GATE_DEFAULTS:
+            if key in raw:
+                merged[key] = raw[key]
+
+    cat_thr_raw = merged.get("category_thresholds")
+    if cat_thr_raw is None:
+        cat_thr_raw = {}
+    if not isinstance(cat_thr_raw, dict):
+        raise ValueError(
+            f"capability.gate.category_thresholds must be a mapping, got {type(cat_thr_raw).__name__} (issue #917)"
+        )
+    cat_thr: dict[str, float | None] = {}
+    for cat_name, val in cat_thr_raw.items():
+        if not isinstance(cat_name, str) or not cat_name.strip():
+            raise ValueError(f"capability.gate.category_thresholds key must be a non-empty string, got {cat_name!r}")
+        cat_thr[cat_name.strip()] = _validate_delta_pp_threshold(
+            val, f"capability.gate.category_thresholds[{cat_name!r}]",
+        )
+
+    by_items_raw = merged.get("category_thresholds_by_items")
+    if by_items_raw is None:
+        by_items_raw = []
+    if not isinstance(by_items_raw, list):
+        raise ValueError(
+            f"capability.gate.category_thresholds_by_items must be a list, got {type(by_items_raw).__name__} "
+            "(issue #917)"
+        )
+    by_items: list[dict[str, Any]] = []
+    for idx, rule in enumerate(by_items_raw):
+        if not isinstance(rule, dict):
+            raise ValueError(
+                f"capability.gate.category_thresholds_by_items[{idx}] must be a mapping, got {type(rule).__name__} "
+                "(issue #917)"
+            )
+        unknown_r = sorted(set(rule) - {"max_items", "min_delta_pp"})
+        if unknown_r:
+            raise ValueError(
+                f"capability.gate.category_thresholds_by_items[{idx}] has unknown keys: {', '.join(unknown_r)} "
+                "(issue #917)"
+            )
+        max_items = rule.get("max_items")
+        if isinstance(max_items, bool) or not isinstance(max_items, int) or max_items < 1:
+            raise ValueError(
+                f"capability.gate.category_thresholds_by_items[{idx}].max_items must be an integer >= 1, "
+                f"got {max_items!r} (issue #917)"
+            )
+        min_d = _validate_delta_pp_threshold(
+            rule.get("min_delta_pp"),
+            f"capability.gate.category_thresholds_by_items[{idx}].min_delta_pp",
+        )
+        by_items.append({"max_items": int(max_items), "min_delta_pp": min_d})
+    by_items.sort(key=lambda r: r["max_items"])
+
+    return {
+        "overall_min_delta_pp": _validate_delta_pp_threshold(
+            merged.get("overall_min_delta_pp"), "overall_min_delta_pp",
+        ),
+        "category_min_delta_pp": _validate_delta_pp_threshold(
+            merged.get("category_min_delta_pp"), "category_min_delta_pp",
+        ),
+        "task_min_delta_pp": _validate_delta_pp_threshold(
+            merged.get("task_min_delta_pp"), "task_min_delta_pp",
+        ),
+        "category_thresholds": cat_thr,
+        "category_thresholds_by_items": by_items,
+    }
+
+
+def capability_gate(config_root: Path | None = None) -> dict[str, Any]:
+    """The `capability.gate` block of configs/eval/default.yaml, validated with defaults (issue #917)."""
+    path = config_dir(config_root) / "eval" / "default.yaml"
+    cfg: dict = {}
+    if path.exists():
+        cfg = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    cap_block = cfg.get("capability") or {}
+    raw = cap_block.get("gate") if isinstance(cap_block, dict) else None
+    if raw is None:
+        raw = cfg.get("capability_gate")
+    return validate_capability_gate(raw if isinstance(raw, dict) else ({} if raw is None else raw))
+
+
+def capability_task_categories(config_root: Path | None = None) -> dict[str, list[str]]:
+    """The `capability.task_categories` mapping of configs/eval/default.yaml merged with defaults (issue #917)."""
+    path = config_dir(config_root) / "eval" / "default.yaml"
+    cfg: dict = {}
+    if path.exists():
+        cfg = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    cap_block = cfg.get("capability") or {}
+    raw = cap_block.get("task_categories") if isinstance(cap_block, dict) else None
+    import fnmatch
+
+    defaults = copy.deepcopy(DEFAULT_CAPABILITY_TASK_CATEGORIES)
+    if raw is None:
+        return defaults
+    if not isinstance(raw, dict):
+        raise ValueError(
+            f"capability.task_categories must be a mapping, got {type(raw).__name__} (issue #917)"
+        )
+    configured: dict[str, list[str]] = {}
+    for cat_name, members in raw.items():
+        if not isinstance(cat_name, str) or not cat_name.strip():
+            raise ValueError(f"capability.task_categories key must be a non-empty string, got {cat_name!r}")
+        if isinstance(members, (str, bytes)) or not isinstance(members, list):
+            raise ValueError(
+                f"capability.task_categories[{cat_name!r}] must be a list of task names/patterns (issue #917)"
+            )
+        cleaned: list[str] = []
+        for idx, item in enumerate(members):
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError(
+                    f"capability.task_categories[{cat_name!r}][{idx}] must be a non-empty string (issue #917)"
+                )
+            cleaned.append(item.strip())
+        target_cat = cat_name.strip()
+        reassigned = [item.lower() for item in cleaned]
+        for other_cat in list(defaults):
+            if other_cat != target_cat:
+                defaults[other_cat] = [
+                    m for m in defaults[other_cat]
+                    if not any(m.lower() == pat or fnmatch.fnmatchcase(m.lower(), pat) for pat in reassigned)
+                ]
+        for other_cat in list(configured):
+            if other_cat != target_cat:
+                configured[other_cat] = [
+                    m for m in configured[other_cat]
+                    if not any(m.lower() == pat or fnmatch.fnmatchcase(m.lower(), pat) for pat in reassigned)
+                ]
+        configured[target_cat] = cleaned
+    out = dict(configured)
+    for k, v in defaults.items():
+        if k not in out:
+            out[k] = v
+    return out
+
+
 def degeneration_thresholds(config_root: Path | None = None) -> dict[str, float]:
     """The `degeneration` thresholds from configs/eval/default.yaml, formatted for `degenerate_stats`."""
     path = config_dir(config_root) / "eval" / "default.yaml"

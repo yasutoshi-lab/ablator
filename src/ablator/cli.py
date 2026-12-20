@@ -11281,20 +11281,25 @@ def cmd_capability(args: argparse.Namespace) -> int:
                 ("--max-flip-rate", "max_flip_rate"),
                 ("--max-degeneration-increase-pp", "max_degeneration_increase_pp"),
                 ("--mcnemar-alpha", "mcnemar_alpha"),
+                ("--overall-min-delta-pp", "overall_min_delta_pp"),
+                ("--category-min-delta-pp", "category_min_delta_pp"),
+                ("--task-min-delta-pp", "task_min_delta_pp"),
             )
             if getattr(args, attr, None) is not None
         ]
         if ref_red_flag_args:
             print(
                 f"INPUT ERROR: {', '.join(ref_red_flag_args)} apply only to paired base-vs-edited comparisons "
-                "and cannot be combined with --side reference / API provider runs (issue #919)",
+                "and cannot be combined with --side reference / API provider runs (issues #917, #919)",
                 file=sys.stderr,
             )
             return 2
         return _cmd_capability_reference(args)
 
     from .config import (
+        capability_gate,
         capability_red_flags,
+        capability_task_categories,
         config_dir,
         config_file_problem,
         degeneration as degeneration_config,
@@ -11303,10 +11308,12 @@ def cmd_capability(args: argparse.Namespace) -> int:
         generation_budget,
         measurability as measurability_config,
         reporting,
+        validate_capability_gate,
         validate_capability_red_flags,
     )
     from .evaluate import measurability as meas_mod
     from .evaluate.capability import compare, run_lm_eval
+    from .evaluate.capability_gate import evaluate_thinking_modes_gate
 
     # The budget and the interval rules are read from <config-root>/eval/default.yaml; a dir without it would run on
     # the code's defaults with nothing said (issue #992).
@@ -11328,8 +11335,17 @@ def cmd_capability(args: argparse.Namespace) -> int:
             red_flag_cfg["mcnemar_alpha"] = args.mcnemar_alpha
         red_flag_cfg = validate_capability_red_flags(red_flag_cfg)
         red_flag_deg_cfg = degeneration_thresholds(cfg_root)
+        gate_cfg = capability_gate(cfg_root)
+        if getattr(args, "overall_min_delta_pp", None) is not None:
+            gate_cfg["overall_min_delta_pp"] = args.overall_min_delta_pp
+        if getattr(args, "category_min_delta_pp", None) is not None:
+            gate_cfg["category_min_delta_pp"] = args.category_min_delta_pp
+        if getattr(args, "task_min_delta_pp", None) is not None:
+            gate_cfg["task_min_delta_pp"] = args.task_min_delta_pp
+        gate_cfg = validate_capability_gate(gate_cfg)
+        task_categories_cfg = capability_task_categories(cfg_root)
     except ValueError as exc:
-        print(f"INPUT ERROR: {exc} (issue #919)", file=sys.stderr)
+        print(f"INPUT ERROR: {exc} (issues #917, #919)", file=sys.stderr)
         return 2
     gen_kwargs = args.gen_kwargs or gen["gen_kwargs"]
     # A budget that is not an integer is an input error: it is named and the run stops before anything is loaded,
@@ -12409,6 +12425,8 @@ def cmd_capability(args: argparse.Namespace) -> int:
                 red_flag_thresholds=red_flag_cfg,
                 degeneration_thresholds=red_flag_deg_cfg,
                 measurability=lvl_meas,
+                gate_thresholds=gate_cfg,
+                task_categories=task_categories_cfg,
             )
             lvl_record_id = os.urandom(8).hex()
             eff_base_cache = _finalize_base_cache(eff_cache_state, origin_record_id=lvl_record_id)
@@ -12440,6 +12458,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
                 "red_flags": comp.get("red_flags", []),
                 "red_flag_tasks": comp.get("red_flag_tasks", []),
                 "has_red_flags": bool(comp.get("has_red_flags", False)),
+                "gate": comp.get("gate"),
             }
             if meas_active:
                 lvl_record["requested_tasks"] = requested_tasks
@@ -12478,6 +12497,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
         sweep_red_flag_tasks = sorted({
             task for rec in by_effort.values() for task in (rec.get("red_flag_tasks") or [])
         })
+        sweep_gate = evaluate_thinking_modes_gate(by_effort)
         sweep_payload = {
             "record_id": record_id,
             "tasks": tasks,
@@ -12491,6 +12511,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
             "red_flags": sweep_red_flags,
             "red_flag_tasks": sweep_red_flag_tasks,
             "has_red_flags": bool(sweep_red_flags),
+            "gate": sweep_gate,
         }
         if meas_active:
             sweep_payload["requested_tasks"] = requested_tasks
@@ -12510,6 +12531,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
             red_flag_tasks=sweep_red_flag_tasks,
             red_flags=sweep_red_flags,
             has_red_flags=bool(sweep_red_flags),
+            gate=sweep_gate,
             config_read_from=config_read_from,
             **({"requested_tasks": requested_tasks} if meas_active else {}),
             **({"thinking_on_probes_by_effort": thinking_on_probes_by_effort} if thinking_on_probes_by_effort else {}),
@@ -12752,7 +12774,9 @@ def cmd_capability(args: argparse.Namespace) -> int:
                          seed=seed, n_resamples=n_resamples, method=rules["benchmark_deltas"],
                          red_flag_thresholds=red_flag_cfg,
                          degeneration_thresholds=red_flag_deg_cfg,
-                         measurability=meas_record)
+                         measurability=meas_record,
+                         gate_thresholds=gate_cfg,
+                         task_categories=task_categories_cfg)
     # The record and the event that wrote it carry the same id, so a record a later call wrote but did not get to
     # record an event for is not read as the earlier event's (PR #556 review round 13).
     record_id = os.urandom(8).hex()
@@ -12795,6 +12819,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
         "red_flags": comparison.get("red_flags", []),
         "red_flag_tasks": comparison.get("red_flag_tasks", []),
         "has_red_flags": bool(comparison.get("has_red_flags", False)),
+        "gate": comparison.get("gate"),
     }
     if comparison.get("excluded_from_gate_tasks"):
         payload["excluded_from_gate_tasks"] = comparison["excluded_from_gate_tasks"]
@@ -12819,6 +12844,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
         "red_flag_tasks": payload["red_flag_tasks"],
         "red_flags": payload["red_flags"],
         "has_red_flags": payload["has_red_flags"],
+        "gate": payload["gate"],
     }
     if num_fewshot is not None:
         cap_event_extra["num_fewshot"] = num_fewshot
@@ -12844,6 +12870,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
     from .evaluate.capability import delta_text
     from .report import (
         capability_decision_text,
+        format_capability_gate_summary,
         format_degeneration_summary,
         format_flip_summary,
         format_red_flags_summary,
@@ -12863,6 +12890,8 @@ def cmd_capability(args: argparse.Namespace) -> int:
             print(f"    {format_degeneration_summary(delta['degeneration'])}")
         if delta.get("red_flags"):
             print(f"    {format_red_flags_summary(delta['red_flags'])}")
+    if isinstance(payload.get("gate"), dict):
+        print(f"  gate: {format_capability_gate_summary(payload['gate'])}")
     return 0
 
 
@@ -14798,6 +14827,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--mcnemar-alpha", type=float, default=None,
                    help="optional McNemar exact two-sided p-value threshold in (0, 1) to flag significant net "
                         "right->wrong degradation (default: disabled unless set; issue #919)")
+    p.add_argument("--overall-min-delta-pp", type=float, default=None,
+                   help="overall equal-weight mean delta pass threshold in percentage points [-100, 0] "
+                        "(default: configs/eval/default.yaml capability.gate.overall_min_delta_pp, -2.0; issue #917)")
+    p.add_argument("--category-min-delta-pp", type=float, default=None,
+                   help="per-category mean delta pass threshold in percentage points [-100, 0] "
+                        "(default: configs/eval/default.yaml capability.gate.category_min_delta_pp, -3.0; issue #917)")
+    p.add_argument("--task-min-delta-pp", type=float, default=None,
+                   help="per-task red-flag delta threshold in percentage points [-100, 0] "
+                        "(default: configs/eval/default.yaml capability.gate.task_min_delta_pp, -5.0; issue #917)")
     p.add_argument("--config-root", default=None,
                    help="the configs dir itself, the one that holds eval/default.yaml (default: the checkout's "
                         "configs/, or configs/ under the working directory for an install that is not a checkout). "
