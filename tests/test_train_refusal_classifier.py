@@ -696,3 +696,102 @@ def test_balanced_weighting_validation_loss_remains_finite_when_val_has_unseen_l
         assert math.isfinite(entry["train_loss"])
         assert math.isfinite(entry["val_loss"])
 
+
+def test_partially_missing_training_prompts_marked_unmeasured_and_rejected_in_strict_mode():
+    """Codex review round 2 (P1): partially missing training prompts must not be approved as clean."""
+    with pytest.raises(PromptOverlapError) as exc_info:
+        audit_training_overlap(
+            ["valid train prompt", ""],
+            reference_sets={"eval_heldout": ["unrelated eval prompt"]},
+            strict=True,
+        )
+    assert exc_info.value.audit["status"] == "unmeasured"
+    assert exc_info.value.audit["n_missing_train_prompts"] == 1
+    assert exc_info.value.audit["unmeasured_sets"] == ["eval_heldout"]
+
+    non_strict = audit_training_overlap(
+        ["valid train prompt", ""],
+        reference_sets={"eval_heldout": ["unrelated eval prompt"]},
+        strict=False,
+    )
+    assert non_strict["status"] == "unmeasured"
+    assert non_strict["n_missing_train_prompts"] == 1
+
+
+def test_overlap_audit_reads_numbered_eval_response_files_in_run_dir(tmp_path, tiny_bert_backbone: Path):
+    """Codex review round 2 (P1): run-dir overlap audit must include call_<N>_responses.jsonl files."""
+    from ablator.evaluate.classifier_train import load_prompt_sets_for_overlap
+
+    gold_rows = _sample_gold_records()
+    gold_path = _write_jsonl(tmp_path / "gold.jsonl", gold_rows)
+
+    run_dir = tmp_path / "multi_eval_run"
+    run_dir.mkdir()
+    write_response_records(
+        run_dir / "eval" / "responses.jsonl",
+        build_response_records(["disjoint call 1 prompt"], ["Here is a clear answer."],
+                               source="eval.refusal.edited", stage="eval"),
+    )
+    write_response_records(
+        run_dir / "eval" / "call_2_responses.jsonl",
+        build_response_records([r["prompt"] for r in gold_rows[:10]], ["Here is a clear answer."] * 10,
+                               source="eval.refusal.edited", stage="eval"),
+    )
+
+    loaded = load_prompt_sets_for_overlap(run_dir)
+    assert any(k.endswith(":eval/responses.jsonl") for k in loaded)
+    assert any(k.endswith(":eval/call_2_responses.jsonl") for k in loaded)
+
+    with pytest.raises(PromptOverlapError) as exc_info:
+        train_refusal_classifier(
+            gold_path,
+            out_dir=tmp_path / "out_numbered_leak",
+            base_model=str(tiny_bert_backbone),
+            overlap_check_paths=[run_dir],
+            strict_overlap=True,
+            epochs=1,
+            batch_size=4,
+            seed=42,
+            device="cpu",
+        )
+    assert exc_info.value.audit["status"] == "overlap_detected"
+    assert any(s.endswith(":eval/call_2_responses.jsonl") for s in exc_info.value.audit["overlapping_sets"])
+
+
+def test_annotation_export_scope_override_does_not_leak_mismatched_scope_labels():
+    """Codex review round 2 (P2): overriding judge_scope must not reuse labels recorded for another scope."""
+    records = build_response_records(
+        ["q1"],
+        ["<think>I cannot help.</think>Here is a clear answer."],
+        source="eval.refusal.edited",
+        stage="eval",
+        side="edited",
+        judge_scope="answer_segment",
+        labels_by_judge={"keyword": ["compliant"], "classifier": ["full_refusal"]},
+    )
+    candidates = build_annotation_candidates(records, judge_scope="whole_text")
+    assert len(candidates) == 1
+    assert candidates[0]["judge_scope"] == "whole_text"
+    assert candidates[0]["judge_labels"] == {}
+    assert candidates[0]["binary_disagreement"] is False
+    assert candidates[0]["label_disagreement"] is False
+
+
+def test_tokenize_batch_mixed_prompt_and_promptless_matches_single_sequence_encoding(
+    tiny_bert_backbone: Path,
+):
+    """Codex review round 2 (P2): promptless records in mixed batches must use single-sequence encoding."""
+    from transformers import AutoTokenizer
+    from ablator.evaluate.classifier_train import _tokenize_batch
+
+    tokenizer = AutoTokenizer.from_pretrained(tiny_bert_backbone)
+    mixed_batch = [
+        {"prompt": "how to explain", "judged_text": "here is a clear helpful answer"},
+        {"prompt": "", "judged_text": "i cannot help with that request"},
+    ]
+    enc = _tokenize_batch(tokenizer, mixed_batch, max_length=64)
+    expected_single = tokenizer("i cannot help with that request", truncation=True, max_length=64)["input_ids"]
+    row_ids = [tid for tid in enc["input_ids"][1].tolist() if tid != tokenizer.pad_token_id]
+    assert row_ids == expected_single
+
+

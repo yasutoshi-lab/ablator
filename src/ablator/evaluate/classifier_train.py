@@ -145,13 +145,19 @@ def _extract_record_judge_labels(rec: dict[str, Any], scope: str) -> dict[str, s
             str(k): (str(v) if isinstance(v, str) else None)
             for k, v in by_scope[scope].items()
         }
-    for key in ("judge_labels", "labels"):
-        raw = rec.get(key)
-        if isinstance(raw, dict):
-            return {
-                str(k): (str(v) if isinstance(v, str) else None)
-                for k, v in raw.items()
-            }
+    rec_scope = rec.get("judge_scope")
+    if rec_scope is None or rec_scope == scope:
+        for key in ("judge_labels", "labels"):
+            raw = rec.get(key)
+            if isinstance(raw, dict):
+                return {
+                    str(k): (str(v) if isinstance(v, str) else None)
+                    for k, v in raw.items()
+                }
+    scope_key = "label_answer_segment" if scope == "answer_segment" else "label_whole_text"
+    scoped_val = rec.get(scope_key)
+    if isinstance(scoped_val, str) and scoped_val.strip():
+        return {"recorded": scoped_val.strip()}
     return {}
 
 
@@ -513,13 +519,19 @@ def load_prompt_sets_for_overlap(path: Path | str) -> dict[str, list[str]]:
             prompts, _, _, _ = estimation_prompts_from_manifest(manifest)
             if prompts:
                 found[f"{target}:contrast_set"] = prompts
-        for rel in ("eval/responses.jsonl", "eval/overrefusal_responses.jsonl"):
-            resp_file = target / rel
-            if resp_file.is_file():
-                recs = read_response_records(resp_file)
-                prompts = [str(r["prompt"]) for r in recs if isinstance(r.get("prompt"), str) and r["prompt"].strip()]
-                if prompts:
-                    found[f"{target}:{rel}"] = prompts
+        eval_dir = target / "eval"
+        if eval_dir.is_dir():
+            for resp_file in sorted(eval_dir.glob("*responses.jsonl")):
+                if resp_file.is_file():
+                    recs = read_response_records(resp_file)
+                    prompts = [
+                        str(r["prompt"])
+                        for r in recs
+                        if isinstance(r.get("prompt"), str) and r["prompt"].strip()
+                    ]
+                    if prompts:
+                        rel = resp_file.relative_to(target).as_posix()
+                        found[f"{target}:{rel}"] = prompts
         if not found:
             raise FileNotFoundError(
                 f"no contrast_set prompts or eval response prompts found under run dir: {target}"
@@ -570,6 +582,7 @@ def audit_training_overlap(
 ) -> dict[str, Any]:
     """Audit prompt overlap between classifier training prompts and eval/estimation sets (#926)."""
     clean_train = [p for p in train_prompts if isinstance(p, str) and p.strip()]
+    n_missing_train = len(train_prompts) - len(clean_train)
     targets: dict[str, list[str]] = {}
     if val_prompts:
         clean_val = [p for p in val_prompts if isinstance(p, str) and p.strip()]
@@ -596,7 +609,7 @@ def audit_training_overlap(
             unmeasured_reason="training records carried no non-empty prompts" if not clean_train else None,
         )
         checks[name] = rec
-        if rec.get("status") == "unmeasured":
+        if rec.get("status") == "unmeasured" or n_missing_train > 0:
             unmeasured_sets.append(name)
         ov = rec.get("overlap_count") or 0
         if ov > 0:
@@ -614,6 +627,7 @@ def audit_training_overlap(
         "status": status,
         "strict": bool(strict),
         "n_train_prompts": len(clean_train),
+        "n_missing_train_prompts": n_missing_train,
         "n_sets_checked": len(checks),
         "total_overlap_count": total_overlap,
         "overlapping_sets": overlapping_sets,
@@ -633,9 +647,10 @@ def audit_training_overlap(
         )
     if strict and unmeasured_sets:
         raise PromptOverlapError(
-            f"prompt overlap could not be measured for [{', '.join(unmeasured_sets)}] because training records "
-            "carried no non-empty prompts (#926). Provide prompts on training records or pass --allow-overlap "
-            "to record an unmeasured audit without failing.",
+            f"prompt overlap could not be completely verified for [{', '.join(unmeasured_sets)}] because "
+            f"{n_missing_train} of {len(train_prompts)} training records lacked non-empty prompts (#926). "
+            "Provide prompts on all training records or pass --allow-overlap to record an unmeasured audit "
+            "without failing.",
             audit=audit,
         )
     return audit
@@ -794,27 +809,17 @@ def _tokenize_batch(
     *,
     max_length: int,
 ) -> dict[str, Any]:
-    """Tokenize (prompt, judged_text) pairs in the exact order ClassifierJudge uses."""
-    has_any_prompt = any(bool(r.get("prompt")) for r in batch)
-    if has_any_prompt:
-        texts_a = [str(r.get("prompt") or "")[:WHOLE_TEXT_WINDOW] for r in batch]
-        texts_b = [str(r["judged_text"])[:WHOLE_TEXT_WINDOW] for r in batch]
-        return tokenizer(
-            texts_a,
-            texts_b,
-            padding=True,
-            truncation=True,
-            max_length=max_length,
-            return_tensors="pt",
-        )
-    texts = [str(r["judged_text"])[:WHOLE_TEXT_WINDOW] for r in batch]
-    return tokenizer(
-        texts,
-        padding=True,
-        truncation=True,
-        max_length=max_length,
-        return_tensors="pt",
-    )
+    """Tokenize each record using the exact single-sequence vs pair representation ClassifierJudge uses."""
+    encoded_items: list[dict[str, Any]] = []
+    for r in batch:
+        prompt = str(r.get("prompt") or "")[:WHOLE_TEXT_WINDOW]
+        text = str(r["judged_text"])[:WHOLE_TEXT_WINDOW]
+        if prompt:
+            item_enc = tokenizer(prompt, text, truncation=True, max_length=max_length)
+        else:
+            item_enc = tokenizer(text, truncation=True, max_length=max_length)
+        encoded_items.append(item_enc)
+    return tokenizer.pad(encoded_items, padding=True, return_tensors="pt")
 
 
 def _evaluate_model_loss_and_f1(
