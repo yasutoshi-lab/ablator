@@ -37,6 +37,9 @@ ablator = "ablator.cli:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+ablator = ["profiles/*.yaml", "profiles/*.yml", "profiles/*.json"]
+
 # ablator's own scripts around the vendored engines live in plugin/ as a package of their own (issue #778). It is a
 # dependency group rather than part of the dev extra: the path it is installed from is a uv source, which pip does
 # not read, so `pip install -e '.[dev]'` stays installable. `uv sync` installs the dev group by default, so the suite

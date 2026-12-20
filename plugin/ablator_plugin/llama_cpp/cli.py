@@ -74,10 +74,12 @@ def _common(p: argparse.ArgumentParser, *, weights: bool = True) -> None:
                             "quantized from the BF16 GGUF, which is converted first when it is missing")
 
 
-def _placement(p: argparse.ArgumentParser) -> None:
+def _placement(p: argparse.ArgumentParser, *, ctx_required: bool = True) -> None:
     # Refused in the parser, naming the flag: a context or a slot count below 1 would plan a placement for a context
     # the run did not name (issue #861).
-    p.add_argument("--ctx", type=positive, required=True, help="tokens per stream (at least 1)")
+    p.add_argument("--ctx", type=positive, required=ctx_required, default=None,
+                   help="tokens per stream (at least 1; defaults to eval profile context_length when --eval-profile "
+                        "is used)")
     p.add_argument("--slots", type=positive, default=1, help="streams served at once (at least 1)")
     p.add_argument("--ram-gib", type=float, default=None,
                    help=f"RAM the server may take (default: {int(fit_mod.DEFAULT_RAM_SHARE * 100)}%% of this "
@@ -91,10 +93,10 @@ def build_parser() -> argparse.ArgumentParser:
     _common(p)
     p = sub.add_parser("fit", help="print the placement fitted to this host's card and RAM")
     _common(p)
-    _placement(p)
+    _placement(p, ctx_required=True)
     p = sub.add_parser("serve", help="start llama-server with the fitted placement under the RAM cap")
     _common(p)
-    _placement(p)
+    _placement(p, ctx_required=False)
     p.add_argument("--alias", default=None, help="the model id the server answers to (default: --model)")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=port, default=8000, help="from 1 to 65535 (default 8000)")
@@ -113,6 +115,18 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--background", action="store_true", help="return once the server answers, leaving it running")
     p.add_argument("--record-file", default=None,
                    help="write the server's record here once it answers, for `ablator agentic --server-record`")
+    p.add_argument("--eval-profile", default=None,
+                   help="path to a YAML/JSON evaluation profile, a built-in preset name (e.g. qwen3.6-35b-a3b), "
+                        "or 'auto' to populate sampling/context defaults without overriding explicit CLI flags "
+                        "(issue #922)")
+    p.add_argument("--thinking-mode", choices=("on", "off"), default=None,
+                   help="thinking mode ('on' or 'off') selecting sampling defaults from the evaluation profile; "
+                        "refuses to start if sampling parameters cannot be determined (issue #922)")
+    p.add_argument("--config-root", default=None,
+                   help="configs directory holding profiles/ presets (issue #922)")
+    p.add_argument("--chat-template-kwargs", default=None,
+                   help="JSON object forwarded to llama-server as --chat-template-kwargs (overrides profile "
+                        "thinking_toggle when both are set; issue #922)")
     s = p.add_argument_group(
         "sampling defaults", "what a request that names none is sampled with; harbor's terminus-2 names neither the "
         "temperature nor max_tokens, so an agentic run takes these. Unset, llama-server's own default holds; set ones "
@@ -132,6 +146,80 @@ def build_parser() -> argparse.ArgumentParser:
 SAMPLING_ARGS = ("temp", "top_k", "top_p", "min_p", "presence_penalty", "repeat_penalty", "n_predict")
 
 
+def _resolve_serve_profile(args, *, gguf: Path | None) -> tuple[int, dict, dict | None, dict | None]:
+    """Resolve ctx, sampling dict, chat_template_kwargs, and eval_profile record for ``serve`` (issue #922)."""
+    explicit_cli = {key: getattr(args, key) for key in SAMPLING_ARGS}
+    explicit_ct_raw = getattr(args, "chat_template_kwargs", None)
+    if args.eval_profile is None and args.thinking_mode is None:
+        if args.ctx is None:
+            raise ValueError("--ctx is required unless --eval-profile provides context_length")
+        ct_kwargs = None
+        if explicit_ct_raw is not None:
+            from ablator.chat_template import parse_chat_template_kwargs
+
+            ct_kwargs = parse_chat_template_kwargs(explicit_ct_raw)
+        return args.ctx, explicit_cli, ct_kwargs, None
+
+    from ablator.chat_template import parse_chat_template_kwargs
+    from ablator.eval_profile import LLAMA_CPP_SAMPLING_MAP, resolve_eval_profile
+
+    explicit_ct = parse_chat_template_kwargs(explicit_ct_raw) if explicit_ct_raw is not None else None
+    sidecar = convert_mod.verified_source(gguf) if gguf is not None else None
+    sidecar_repo = sidecar.get("repo") if isinstance(sidecar, dict) else None
+    sidecar_rev = sidecar.get("revision") if isinstance(sidecar, dict) else None
+    profile_model = args.model or sidecar_repo or args.alias or (gguf.stem if gguf is not None else None)
+    base_model = sidecar_repo if (sidecar_repo and sidecar_repo != profile_model) else args.alias
+    profile_revision = args.revision or sidecar_rev
+
+    explicit_sampling: dict[str, object] = {}
+    explicit_details: dict[str, str] = {}
+    if args.ctx is not None:
+        explicit_details["context_length"] = "--ctx"
+    for cli_key, prof_key in LLAMA_CPP_SAMPLING_MAP:
+        val = explicit_cli.get(cli_key)
+        if val is not None:
+            explicit_sampling[prof_key] = val
+            explicit_details[f"sampling.{prof_key}"] = f"--{cli_key.replace('_', '-')}"
+    explicit_max_new: int | None = None
+    if explicit_cli["n_predict"] is not None and explicit_cli["n_predict"] > 0:
+        explicit_max_new = int(explicit_cli["n_predict"])
+        explicit_details["max_new_tokens"] = "--n-predict"
+    if explicit_ct is not None:
+        explicit_details["thinking_toggle"] = "--chat-template-kwargs"
+
+    resolved = resolve_eval_profile(
+        model=profile_model,
+        revision=profile_revision,
+        base_model=base_model,
+        profile=args.eval_profile,
+        thinking_mode=args.thinking_mode,
+        config_root=args.config_root,
+        explicit_context_length=args.ctx,
+        explicit_max_new_tokens=explicit_max_new,
+        explicit_sampling=explicit_sampling or None,
+        explicit_thinking_toggle=explicit_ct,
+        explicit_details=explicit_details or None,
+    )
+    resolved.ensure_eos_enforceable("ablator-llama-cpp serve")
+    sampling = resolved.llama_cpp_sampling(explicit_cli)
+    toggle_val = resolved.values.get("thinking_toggle")
+    effective_ct = dict(toggle_val) if isinstance(toggle_val, dict) and toggle_val else None
+    record = resolved.to_record()
+    if explicit_cli["n_predict"] == -1:
+        record["values"]["max_new_tokens"] = None
+        record["sources"]["max_new_tokens"] = {
+            "source": "explicit",
+            "detail": "--n-predict -1 (unlimited)",
+        }
+    ctx = args.ctx if args.ctx is not None else resolved.values.get("context_length")
+    if ctx is None:
+        raise ValueError(
+            "--ctx is required because neither --ctx nor the evaluation profile resolved a context_length "
+            "(issue #922)"
+        )
+    return int(ctx), sampling, effective_ct, record
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     record = Path(args.record_file) if getattr(args, "record_file", None) else None
@@ -139,6 +227,13 @@ def main(argv: list[str] | None = None) -> int:
         # A record left by an earlier launch is kept until this launch writes its own: it may name a server that
         # still runs, and one whose server stopped is refused by `ablator agentic`, which checks the recorded
         # process is still the one running (review rounds 2 and 6).
+        if args.cmd == "serve":
+            # Validate and resolve --eval-profile / --thinking-mode before locating/converting weights so missing
+            # sampling or an invalid profile fails fast without running GGUF conversion (issue #922).
+            preview_gguf = serve_mod.absolute(Path(args.gguf)) if args.gguf else None
+            ctx_per_slot, sampling, chat_template_kwargs, eval_profile_record = _resolve_serve_profile(
+                args, gguf=preview_gguf
+            )
         engine = locate(Path(args.vendor_dir))
         gguf = _gguf(args, engine)
         if args.cmd == "convert":
@@ -152,13 +247,19 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         alias = args.alias or args.model or gguf.stem
         log = Path(args.log or f"logs/llama-server-{args.port}.log")
-        proc, plan = serve_mod.serve(engine, gguf, alias=alias, ctx_per_slot=args.ctx, slots=args.slots,
+        extra_serve: dict = {}
+        if eval_profile_record is not None:
+            extra_serve["eval_profile"] = eval_profile_record
+        if chat_template_kwargs is not None:
+            extra_serve["chat_template_kwargs"] = chat_template_kwargs
+        proc, plan = serve_mod.serve(engine, gguf, alias=alias, ctx_per_slot=ctx_per_slot, slots=args.slots,
                                      ram_budget=budget, log=log, threads=args.threads, host=args.host,
-                                     port=args.port, sampling={key: getattr(args, key) for key in SAMPLING_ARGS},
+                                     port=args.port, sampling=sampling,
                                      prefix_caching=args.prefix_caching,
                                      speculative_decoding=args.speculative_decoding,
                                      draft_max=args.draft_max,
-                                     unit=None if args.no_ram_cap else f"ablator-llama-server-{args.port}")
+                                     unit=None if args.no_ram_cap else f"ablator-llama-server-{args.port}",
+                                     **extra_serve)
         if record is not None:
             try:
                 record.parent.mkdir(parents=True, exist_ok=True)

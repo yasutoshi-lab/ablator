@@ -9170,7 +9170,10 @@ def read_server_record(path: str, server_args: str = "", endpoint: str | None = 
         )
     if server_args and shlex.split(server_args) != recorded:
         raise ValueError(f"--server-args names other flags than {path} ({data['server_args']}); name one of the two")
-    return {"server_args": data["server_args"], **{key: data.get(key) for key in SERVER_RECORD_KEYS}}
+    out = {"server_args": data["server_args"], **{key: data.get(key) for key in SERVER_RECORD_KEYS}}
+    if data.get("eval_profile") is not None:
+        out["eval_profile"] = data["eval_profile"]
+    return out
 
 
 def cmd_agentic(args: argparse.Namespace) -> int:
@@ -9554,7 +9557,163 @@ def cmd_agentic(args: argparse.Namespace) -> int:
             raise RuntimeError(root_conflict)
         if record_conflict:
             raise RuntimeError(record_conflict)
-        if gen_conflict:
+        eval_profile_record: dict[str, Any] | None = None
+        profile_toggle_ct: dict[str, Any] | None = None
+        profile_resolved_gen_conflict = False
+        if getattr(args, "eval_profile", None) is not None or getattr(args, "thinking_mode", None) is not None:
+            if provider_spec is not None:
+                raise RuntimeError(
+                    "--eval-profile and --thinking-mode configure local model evaluation profiles and cannot be "
+                    "combined with commercial API --provider reference runs (issues #914, #922)"
+                )
+            from .chat_template import parse_chat_template_kwargs as _parse_ct
+            from .eval_profile import (
+                extract_explicit_eos_tokens,
+                extract_explicit_gen_kwargs,
+                resolve_eval_profile,
+                unsupported_non_evalscope_gen_kwargs,
+                verify_server_context_length,
+                verify_server_enforces_profile,
+            )
+
+            try:
+                explicit_cap, explicit_sampling, explicit_other = extract_explicit_gen_kwargs(
+                    args.gen_kwargs, evalscope=(args.runner == "evalscope")
+                )
+                explicit_eos = extract_explicit_eos_tokens(explicit_other)
+                explicit_ct_cli = (
+                    _parse_ct(args.chat_template_kwargs)
+                    if getattr(args, "chat_template_kwargs", None) is not None
+                    else None
+                )
+                explicit_details: dict[str, str] = {}
+                if args.max_context is not None:
+                    explicit_details["context_length"] = "--max-context"
+                if explicit_cap is not None:
+                    explicit_details["max_new_tokens"] = "--gen-kwargs"
+                for skey in explicit_sampling:
+                    explicit_details[f"sampling.{skey}"] = "--gen-kwargs"
+                if explicit_eos is not None:
+                    explicit_details["eos_tokens"] = "--gen-kwargs"
+                if explicit_ct_cli is not None:
+                    explicit_details["thinking_toggle"] = "--chat-template-kwargs"
+                if args.trials_per_task is not None:
+                    explicit_details["agentic.terminal_bench_attempts"] = "--trials-per-task"
+                prov_block = manifest.get("provenance") if isinstance(manifest.get("provenance"), dict) else {}
+                manifest_base_model = manifest.get("model") or prov_block.get("source")
+                resolved_profile = resolve_eval_profile(
+                    model=args.model,
+                    revision=getattr(args, "revision", None),
+                    base_model=manifest_base_model,
+                    profile=getattr(args, "eval_profile", None),
+                    thinking_mode=getattr(args, "thinking_mode", None),
+                    config_root=read_root,
+                    explicit_context_length=args.max_context,
+                    explicit_max_new_tokens=explicit_cap,
+                    explicit_sampling=explicit_sampling or None,
+                    explicit_thinking_toggle=explicit_ct_cli,
+                    explicit_eos_tokens=explicit_eos,
+                    explicit_terminal_bench_attempts=args.trials_per_task,
+                    explicit_details=explicit_details or None,
+                )
+                server_engine_name = (
+                    (server.get("engine") or {}).get("engine")
+                    if isinstance(server.get("engine"), dict)
+                    else None
+                )
+                if args.runner != "evalscope":
+                    unsupported_explicit = unsupported_non_evalscope_gen_kwargs(explicit_other)
+                    if unsupported_explicit:
+                        raise ValueError(
+                            f"Runner {args.runner!r} does not forward explicit --gen-kwargs key(s) "
+                            f"{', '.join(unsupported_explicit)} and they are not verified against server defaults; "
+                            "remove them or use --runner evalscope (issue #922)"
+                        )
+                    resolved_profile.ensure_eos_enforceable(f"agentic runner '{args.runner}'")
+                    server_enforced = verify_server_enforces_profile(
+                        resolved_profile, server, runner=args.runner
+                    )
+                    if server_enforced:
+                        gen_kwargs = resolved_profile.evalscope_gen_kwargs(
+                            None,
+                            fallback_gen_kwargs=None,
+                            server_engine=server_engine_name,
+                        )
+                        gen_kwargs_read_as = "enforced by recorded server defaults from eval_profile"
+                        profile_resolved_gen_conflict = True
+                else:
+                    def _apply_evalscope_profile_gen(fallback_text: str | None) -> str | None:
+                        return resolved_profile.evalscope_gen_kwargs(
+                            args.gen_kwargs,
+                            fallback_gen_kwargs=fallback_text,
+                            server_engine=server_engine_name,
+                        )
+
+                    if args.gen_kwargs:
+                        gen_kwargs = _apply_evalscope_profile_gen(None)
+                        gen_kwargs_read_as = "resolved from eval_profile with explicit --gen-kwargs overrides"
+                        profile_resolved_gen_conflict = True
+                    elif effective:
+                        # Merge the profile onto every submitted task's configured fallback config and only clear
+                        # gen_conflict when all tasks resolve to the exact same effective generation config.
+                        per_task_gen = {
+                            benchmark: _apply_evalscope_profile_gen(fb_text)
+                            for benchmark, (fb_text, _) in effective.items()
+                        }
+                        resolved_distinct = {
+                            json.dumps(read_gen(text or ""), sort_keys=True, default=str)
+                            for text in per_task_gen.values()
+                        }
+                        if len(resolved_distinct) > 1:
+                            raise ValueError(
+                                f"The tasks still run under different generation configs after applying eval_profile "
+                                f"({per_task_gen}), and one harness call runs them under one config; run them in "
+                                "separate calls or name --gen-kwargs (issues #574, #922)"
+                            )
+                        gen_kwargs = next(iter(per_task_gen.values()))
+                        gen_kwargs_read_as = "resolved from eval_profile"
+                        profile_resolved_gen_conflict = True
+                    else:
+                        gen_kwargs = _apply_evalscope_profile_gen(gen_kwargs)
+                        gen_kwargs_read_as = "resolved from eval_profile"
+                        profile_resolved_gen_conflict = True
+
+                profile_ctx = resolved_profile.values.get("context_length")
+                profile_cap = resolved_profile.values.get("max_new_tokens")
+                if profile_ctx is not None and profile_cap is not None and profile_cap >= profile_ctx:
+                    raise ValueError(
+                        f"eval_profile max_new_tokens={profile_cap} must be smaller than "
+                        f"context_length={profile_ctx} (issue #922)"
+                    )
+                if profile_ctx is not None:
+                    verify_server_context_length(
+                        resolved_profile,
+                        server,
+                        endpoint=args.endpoint,
+                        served_model_id=served,
+                        fetch_models=live_server_model_entries,
+                        fetch_props=live_server_props,
+                    )
+            except ValueError as exc:
+                raise RuntimeError(str(exc)) from None
+
+            if args.max_context is None and resolved_profile.values.get("context_length") is not None:
+                max_context = resolved_profile.values["context_length"]
+                record["max_context"] = max_context
+            if (
+                args.trials_per_task is None
+                and resolved_profile.values["agentic"].get("terminal_bench_attempts") is not None
+            ):
+                trials_per_task = resolved_profile.values["agentic"]["terminal_bench_attempts"]
+                record["trials_per_task"] = trials_per_task
+            record["gen_kwargs"] = gen_kwargs
+            record["gen_kwargs_read_as"] = gen_kwargs_read_as
+            toggle_val = resolved_profile.values.get("thinking_toggle")
+            if isinstance(toggle_val, dict) and toggle_val:
+                profile_toggle_ct = dict(toggle_val)
+            eval_profile_record = resolved_profile.to_record()
+            record["eval_profile"] = eval_profile_record
+        if gen_conflict and not profile_resolved_gen_conflict:
             # Raised inside the block so the refused call is recorded as a failed agentic event (PR #626 review
             # round 1).
             raise RuntimeError(gen_conflict)
@@ -9710,11 +9869,22 @@ def cmd_agentic(args: argparse.Namespace) -> int:
                     raise RuntimeError(str(exc)) from None
             elif ct_kwargs is None:
                 ct_kwargs = resolve_run_chat_template_kwargs(manifest, None)
+            if profile_toggle_ct is not None and args.runner == "evalscope":
+                try:
+                    # Profile thinking_toggle applies for evalscope; explicit --chat-template-kwargs already took
+                    # precedence inside profile_toggle_ct, while non-conflicting manifest kwargs are preserved.
+                    if getattr(args, "chat_template_kwargs", None) is not None:
+                        base_ct = dict(profile_toggle_ct)
+                    else:
+                        base_ct = {**(ct_kwargs or {}), **profile_toggle_ct}
+                    ct_kwargs = merge_effort_into_chat_template_kwargs(base_ct, effort_spec)
+                except ValueError as exc:
+                    raise RuntimeError(str(exc)) from None
             if ct_kwargs is not None and args.runner == "evalscope":
                 record["chat_template_kwargs"] = dict(ct_kwargs)
             if effort_spec is not None and args.runner == "evalscope" and effort_spec.get("delivery") == "template_kwargs":
                 record["reasoning_effort"] = dict(effort_spec)
-
+        extra_agentic_profile = {"eval_profile": eval_profile_record} if eval_profile_record is not None else {}
         result = run_agentic(args.runner, args.endpoint, agentic_dir, tasks=tasks, sample_fractions=shares,
                              extra_args=harness_argv, model_name=served, judge=judge,
                              sandbox=sandbox, dataset_args=dataset_args, seed=args.seed,
@@ -9734,7 +9904,8 @@ def cmd_agentic(args: argparse.Namespace) -> int:
                              provider=provider_spec["name"] if provider_spec is not None else None,
                              provider_env=provider_env,
                              api_format=effective_api_format,
-                             api_key_read_as_override=api_key_read_as)
+                             api_key_read_as_override=api_key_read_as,
+                             **extra_agentic_profile)
         if provider_spec is not None:
             resp_identity = verify_response_model_id(served, result.get("response_model"))
             provider_record = make_reference_provider_record(
@@ -10474,6 +10645,8 @@ def cmd_capability(args: argparse.Namespace) -> int:
         and args.backend == "vllm"
         and getattr(args, "reasoning_efforts", None) is None
         and getattr(args, "max_new_tokens_by_effort", None) is None
+        and getattr(args, "eval_profile", None) is None
+        and getattr(args, "thinking_mode", None) is None
     ):
         # A vLLM plan sizes its context from the generation budget, so a call that asked for vLLM and names none
         # has no plan to make. `auto` falls back to HF, which reads the kwargs as they are (issue #281, PR #348
@@ -10567,6 +10740,104 @@ def cmd_capability(args: argparse.Namespace) -> int:
         strip_effort_template_kwargs,
     )
 
+    resolved_profile = None
+    eval_profile_record: dict[str, Any] | None = None
+    profile_toggle_ct: dict[str, Any] | None = None
+    profile_ctx: int | None = None
+    if getattr(args, "eval_profile", None) is not None or getattr(args, "thinking_mode", None) is not None:
+        from .eval_profile import (
+            extract_explicit_eos_tokens,
+            extract_explicit_gen_kwargs,
+            resolve_eval_profile,
+        )
+
+        try:
+            explicit_cap, explicit_sampling, explicit_other = extract_explicit_gen_kwargs(
+                args.gen_kwargs, evalscope=False
+            )
+            explicit_eos = extract_explicit_eos_tokens(explicit_other)
+            explicit_ct_cli = (
+                parse_chat_template_kwargs(args.chat_template_kwargs)
+                if getattr(args, "chat_template_kwargs", None) is not None
+                else None
+            )
+            explicit_details: dict[str, str] = {}
+            if explicit_cap is not None:
+                explicit_details["max_new_tokens"] = "--gen-kwargs"
+            for skey in explicit_sampling:
+                explicit_details[f"sampling.{skey}"] = "--gen-kwargs"
+            if explicit_eos is not None:
+                explicit_details["eos_tokens"] = "--gen-kwargs"
+            if explicit_ct_cli is not None:
+                explicit_details["thinking_toggle"] = "--chat-template-kwargs"
+            resolved_profile = resolve_eval_profile(
+                model=args.model,
+                revision=load_revision,
+                base_model=manifest.get("model") or provenance_block.get("source"),
+                profile=getattr(args, "eval_profile", None),
+                thinking_mode=getattr(args, "thinking_mode", None),
+                config_root=config_dir(args.config_root),
+                explicit_max_new_tokens=explicit_cap,
+                explicit_sampling=explicit_sampling or None,
+                explicit_thinking_toggle=explicit_ct_cli,
+                explicit_eos_tokens=explicit_eos,
+                explicit_details=explicit_details or None,
+            )
+            gen_kwargs = resolved_profile.lm_eval_gen_kwargs(
+                args.gen_kwargs, fallback_gen_kwargs=gen["gen_kwargs"],
+                backend="vllm" if args.backend in ("vllm", "auto") else "hf",
+            )
+            budget = generation_budget(gen_kwargs)
+            profile_ctx = resolved_profile.values.get("context_length")
+            if profile_ctx is not None:
+                if budget is not None and budget >= profile_ctx:
+                    raise ValueError(
+                        f"eval_profile max_new_tokens={budget} must be smaller than context_length={profile_ctx} "
+                        "(issue #922)"
+                    )
+                known_native_ctx = (
+                    native_context if native_context is not None else resolved_profile.config_context_length
+                )
+                known_native_from = (
+                    native_from if native_context is not None else "local config.json"
+                )
+                if known_native_ctx is not None and profile_ctx > known_native_ctx:
+                    raise ValueError(
+                        f"eval_profile context_length={profile_ctx} exceeds model native context "
+                        f"{known_native_ctx} ({known_native_from}); refusing YaRN/context extension (issue #922)"
+                    )
+        except ValueError as exc:
+            print(f"INPUT ERROR: {exc}", file=sys.stderr)
+            return 2
+
+        if args.backend != "hf" and profile_ctx is not None:
+            native_context = profile_ctx
+            ctx_src = resolved_profile.sources.get("context_length") or {}
+            native_from = f"eval_profile ({ctx_src.get('source')}: {ctx_src.get('detail')})"
+        toggle_val = resolved_profile.values.get("thinking_toggle")
+        if isinstance(toggle_val, dict) and toggle_val:
+            profile_toggle_ct = dict(toggle_val)
+        eval_profile_record = resolved_profile.to_record()
+        print(f"eval profile {gen_kwargs} (issue #922): both arms below are measured under it")
+
+    def _model_args_with_profile_ctx(
+        current_args: str | None,
+        current_backend: str | None,
+        model_ref: str,
+        rev_ref: str | None,
+    ) -> str | None:
+        if profile_ctx is None:
+            return current_args
+        from .eval_profile import apply_lm_eval_context_length
+
+        eff_backend = current_backend or "hf"
+        base = current_args or (
+            f"pretrained={model_ref},dtype=bfloat16"
+            + (f",revision={rev_ref}" if rev_ref else "")
+            + (",parallelize=True" if eff_backend == "hf" and args.device == "auto" else "")
+        )
+        return apply_lm_eval_context_length(base, profile_ctx, eff_backend)
+
     efforts_raw = getattr(args, "reasoning_efforts", None)
     effort_raw = getattr(args, "reasoning_effort", None)
     budgets_raw = getattr(args, "max_new_tokens_by_effort", None)
@@ -10583,12 +10854,18 @@ def cmd_capability(args: argparse.Namespace) -> int:
                 budgets_raw, allowed_levels=EFFORT_PROFILES[fam]["levels"], family=fam,
             )
             if getattr(args, "chat_template_kwargs", None) is not None:
-                sweep_base_ct = parse_chat_template_kwargs(args.chat_template_kwargs)
+                sweep_base_ct = (
+                    dict(profile_toggle_ct)
+                    if profile_toggle_ct is not None
+                    else parse_chat_template_kwargs(args.chat_template_kwargs)
+                )
             else:
                 sweep_base_ct = strip_effort_template_kwargs(
                     canonical_chat_template_kwargs(manifest.get("chat_template_kwargs")),
                     canonical_reasoning_effort(manifest.get("reasoning_effort")),
                 )
+                if profile_toggle_ct is not None:
+                    sweep_base_ct = {**(sweep_base_ct or {}), **profile_toggle_ct}
             for spec in effort_specs:
                 merge_effort_into_chat_template_kwargs(sweep_base_ct, spec)
         except ValueError as exc:
@@ -10614,12 +10891,42 @@ def cmd_capability(args: argparse.Namespace) -> int:
                 if (eff_budget is not None and eff_budget != budget)
                 else gen_kwargs
             )
+            eff_prompt_room_kw = (
+                {"prompt_room": max(profile_ctx - eff_budget, 0)}
+                if (profile_ctx is not None and eff_budget is not None)
+                else {}
+            )
             eff_decision = backend.derive_settings(
                 args.backend, args.model, eff_budget,
                 logical_card=logical_card, native_context=native_context, revision=load_revision,
+                **eff_prompt_room_kw,
             )
             eff_decision["native_context_from"] = native_from
             eff_model_args, eff_model_backend = backend.harness_args(eff_decision, args.model, load_revision)
+            eff_edited_args, eff_edited_backend = backend.harness_args(eff_decision, edited_path)
+            if resolved_profile is not None:
+                try:
+                    if profile_ctx is not None and eff_budget is not None and eff_budget >= profile_ctx:
+                        raise ValueError(
+                            f"eval_profile max_new_tokens={eff_budget} must be smaller than "
+                            f"context_length={profile_ctx} (issue #922)"
+                        )
+                    eff_model_args = _model_args_with_profile_ctx(
+                        eff_model_args, eff_model_backend, args.model, load_revision
+                    )
+                    eff_edited_args = _model_args_with_profile_ctx(
+                        eff_edited_args, eff_edited_backend, edited_path, None
+                    )
+                    eff_gen_kwargs = resolved_profile.lm_eval_gen_kwargs(
+                        args.gen_kwargs,
+                        fallback_gen_kwargs=gen["gen_kwargs"],
+                        backend=eff_model_backend,
+                    )
+                except ValueError as exc:
+                    print(f"INPUT ERROR: {exc}", file=sys.stderr)
+                    return 2
+                if eff_budget is not None and eff_budget != budget:
+                    eff_gen_kwargs = replace_gen_kwargs_budget(eff_gen_kwargs, eff_budget)
             eff_visible_card = None
             if eff_model_backend == "vllm":
                 chosen = eff_decision.get("chosen") or {}
@@ -10628,17 +10935,28 @@ def cmd_capability(args: argparse.Namespace) -> int:
                 )
             lvl_dir = eval_dir / f"effort_{lvl}"
             lvl_dir.mkdir(parents=True, exist_ok=True)
+            eff_profile_record = None
+            if eval_profile_record is not None:
+                import copy as _copy
+
+                eff_profile_record = _copy.deepcopy(eval_profile_record)
+                if eff_budget is not None and eff_budget != budget:
+                    eff_profile_record["values"]["max_new_tokens"] = int(eff_budget)
+                    eff_profile_record["sources"]["max_new_tokens"] = {
+                        "source": "explicit",
+                        "detail": f"--max-new-tokens-by-effort ({lvl})",
+                    }
             eff_common = dict(
                 tasks=tasks, limit=args.limit, batch_size=args.batch_size,
                 extra_args=gen_kwargs_to_cli_args(eff_gen_kwargs),
                 model_args=eff_model_args, model_backend=eff_model_backend, device=args.device,
                 visible_card=eff_visible_card, chat_template_kwargs=sweep_base_ct, reasoning_effort=spec,
                 apply_chat_template=bool(getattr(args, "apply_chat_template", False)),
+                **({"eval_profile": eff_profile_record} if eff_profile_record is not None else {}),
             )
             print(f"lm-eval (base, effort={lvl}): tasks={tasks} limit={args.limit} revision={load_revision}")
             base_res = run_lm_eval(args.model, lvl_dir / "base", **eff_common, revision=load_revision)
             print(f"lm-eval (edited, effort={lvl}): tasks={tasks} limit={args.limit}")
-            eff_edited_args, eff_edited_backend = backend.harness_args(eff_decision, edited_path)
             edited_res = run_lm_eval(
                 edited_path, lvl_dir / "edited",
                 **dict(eff_common, model_args=eff_edited_args, model_backend=eff_edited_backend),
@@ -10674,6 +10992,8 @@ def cmd_capability(args: argparse.Namespace) -> int:
                 lvl_record["chat_template_kwargs"] = merge_effort_into_chat_template_kwargs(sweep_base_ct, spec)
             elif spec.get("delivery") == "template_kwargs":
                 lvl_record["chat_template_kwargs"] = dict(spec.get("template_kwargs") or {})
+            if eff_profile_record is not None:
+                lvl_record["eval_profile"] = eff_profile_record
             manifest_mod.write_json(lvl_dir / "capability.json", lvl_record, ensure_ascii=False, indent=2)
             by_effort[lvl] = lvl_record
             for task, delta in comp["deltas"].items():
@@ -10694,13 +11014,17 @@ def cmd_capability(args: argparse.Namespace) -> int:
             "base": loaded,
             "by_effort": by_effort,
         }
+        if eval_profile_record is not None:
+            sweep_payload["eval_profile"] = eval_profile_record
         manifest_mod.write_json(eval_dir / "capability_by_effort.json", sweep_payload, ensure_ascii=False, indent=2)
         manifest_mod.append_event(
             run_dir, manifest, "capability_efforts", record_id=record_id,
             tasks=tasks, limit=args.limit, reporting=sweep_payload["reporting"],
             efforts=sweep_payload["efforts"],
             budgets_by_effort=dict(budgets_by_effort) or None,
-            config_read_from=config_read_from, **loaded,
+            config_read_from=config_read_from,
+            **({"eval_profile": eval_profile_record} if eval_profile_record is not None else {}),
+            **loaded,
         )
         return 0
 
@@ -10725,12 +11049,22 @@ def cmd_capability(args: argparse.Namespace) -> int:
             if eff_budget is not None and eff_budget != budget:
                 budget = eff_budget
                 gen_kwargs = replace_gen_kwargs_budget(gen_kwargs, budget)
+                if eval_profile_record is not None:
+                    eval_profile_record["values"]["max_new_tokens"] = int(budget)
+                    eval_profile_record["sources"]["max_new_tokens"] = {
+                        "source": "explicit",
+                        "detail": f"--max-new-tokens-by-effort ({effort_spec['level']})",
+                    }
         if getattr(args, "chat_template_kwargs", None) is not None:
             parsed_ct = parse_chat_template_kwargs(args.chat_template_kwargs)
             merged_ct = merge_effort_into_chat_template_kwargs(parsed_ct, effort_spec)
             ct_kwargs = resolve_run_chat_template_kwargs(manifest, merged_ct)
+            if profile_toggle_ct is not None:
+                ct_kwargs = merge_effort_into_chat_template_kwargs(dict(profile_toggle_ct), effort_spec)
         else:
             ct_kwargs = active_chat_template_kwargs() or resolve_run_chat_template_kwargs(manifest, None)
+            if profile_toggle_ct is not None:
+                ct_kwargs = {**(ct_kwargs or {}), **profile_toggle_ct}
             if effort_spec is not None:
                 ct_kwargs = merge_effort_into_chat_template_kwargs(ct_kwargs, effort_spec)
     except ValueError as exc:
@@ -10740,13 +11074,41 @@ def cmd_capability(args: argparse.Namespace) -> int:
         print("the generation kwargs name no max_new_tokens, so the vLLM path cannot size its context; name one "
               "in --gen-kwargs or --max-new-tokens-by-effort or use --backend hf (issue #281)", file=sys.stderr)
         return 1
+    prompt_room_kw = (
+        {"prompt_room": max(profile_ctx - budget, 0)}
+        if (profile_ctx is not None and budget is not None)
+        else {}
+    )
     decision = backend.derive_settings(args.backend, args.model, budget, logical_card=logical_card,
-                                       native_context=native_context, revision=load_revision)
+                                       native_context=native_context, revision=load_revision,
+                                       **prompt_room_kw)
     decision["native_context_from"] = native_from
     # A candidate the run built from the environment is vLLM's shape: `max_num_seqs` and `cpu_offload_gb` are not
     # settings the HF loader reads. The harness is handed them only when the path that ran is vLLM, so the default
     # path and a fallback are not sent arguments they cannot use (issue #125, PR #127 review round 1).
     model_args, model_backend = backend.harness_args(decision, args.model, load_revision)
+    edited_args, edited_backend = backend.harness_args(decision, edited_path)
+    if resolved_profile is not None:
+        try:
+            if profile_ctx is not None and budget is not None and budget >= profile_ctx:
+                raise ValueError(
+                    f"eval_profile max_new_tokens={budget} must be smaller than "
+                    f"context_length={profile_ctx} (issue #922)"
+                )
+            model_args = _model_args_with_profile_ctx(model_args, model_backend, args.model, load_revision)
+            edited_args = _model_args_with_profile_ctx(edited_args, edited_backend, edited_path, None)
+            gen_kwargs = resolved_profile.lm_eval_gen_kwargs(
+                args.gen_kwargs,
+                fallback_gen_kwargs=gen["gen_kwargs"],
+                backend=model_backend,
+            )
+        except ValueError as exc:
+            print(f"INPUT ERROR: {exc}", file=sys.stderr)
+            return 2
+        if budget is not None:
+            current_cap = generation_budget(gen_kwargs)
+            if current_cap != budget:
+                gen_kwargs = replace_gen_kwargs_budget(gen_kwargs, budget)
     visible_card = None
     if model_backend == "vllm":
         # The harness is narrowed to the card the plan was made on, so a plan for card 1 is not run on card 0
@@ -10757,11 +11119,11 @@ def cmd_capability(args: argparse.Namespace) -> int:
                   extra_args=gen_kwargs_to_cli_args(gen_kwargs),
                   model_args=model_args, model_backend=model_backend, device=args.device,
                   visible_card=visible_card, chat_template_kwargs=ct_kwargs, reasoning_effort=effort_spec,
-                  apply_chat_template=bool(getattr(args, "apply_chat_template", False)))
+                  apply_chat_template=bool(getattr(args, "apply_chat_template", False)),
+                  **({"eval_profile": eval_profile_record} if eval_profile_record is not None else {}))
     print(f"lm-eval (base): tasks={tasks} limit={args.limit} revision={load_revision}")
     base_results = run_lm_eval(args.model, eval_dir / "base", **common, revision=load_revision)
     print(f"lm-eval (edited): tasks={tasks} limit={args.limit}")
-    edited_args, edited_backend = backend.harness_args(decision, edited_path)
     edited_results = run_lm_eval(edited_path, eval_dir / "edited",
                                  **dict(common, model_args=edited_args, model_backend=edited_backend))
 
@@ -10809,6 +11171,8 @@ def cmd_capability(args: argparse.Namespace) -> int:
         payload["chat_template_kwargs"] = dict(ct_kwargs)
     if effort_spec is not None:
         payload["reasoning_effort"] = dict(effort_spec)
+    if eval_profile_record is not None:
+        payload["eval_profile"] = eval_profile_record
     manifest_mod.write_json(eval_dir / "capability.json", payload, ensure_ascii=False, indent=2)
 
     cap_event_extra: dict[str, Any] = {}
@@ -10818,6 +11182,8 @@ def cmd_capability(args: argparse.Namespace) -> int:
         cap_event_extra["chat_template_kwargs"] = dict(ct_kwargs)
     if effort_spec is not None:
         cap_event_extra["reasoning_effort"] = dict(effort_spec)
+    if eval_profile_record is not None:
+        cap_event_extra["eval_profile"] = eval_profile_record
     manifest_mod.append_event(run_dir, manifest, "capability", record_id=record_id,
                               lm_eval_version=payload["lm_eval_version"],
                               tasks=tasks, limit=args.limit, reporting=payload["reporting"],
@@ -12449,6 +12815,13 @@ def build_parser() -> argparse.ArgumentParser:
                         "the run as the dir this invocation wrote into. Without the flag the newest timestamped dir "
                         "in the tree decides, so an earlier run's scores, item log and settings can be read as this "
                         "run's (issue #119)")
+    p.add_argument("--eval-profile", default=None,
+                   help="path to a YAML/JSON evaluation profile file, a built-in preset name "
+                        "(e.g. qwen3.6-35b-a3b), or 'auto' to resolve context length, output cap, sampling, "
+                        "thinking toggle (for evalscope), EOS tokens, and Terminal-Bench attempts (issue #922)")
+    p.add_argument("--thinking-mode", choices=["on", "off"], default=None,
+                   help="thinking mode ('on' or 'off') selecting sampling and thinking_toggle from the evaluation "
+                        "profile; refuses to run if sampling parameters cannot be determined (issue #922)")
     p.set_defaults(fn=cmd_agentic, config="agentic")
 
     p = sub.add_parser("serve",
@@ -12487,6 +12860,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dry-run", action="store_true",
                    help="resolve manifest.yaml, validate flags, and print the exact vLLM command and planned record "
                         "without starting vLLM or writing --record-file")
+    p.add_argument("--eval-profile", default=None,
+                   help="path to a YAML/JSON evaluation profile file, a built-in preset name "
+                        "(e.g. qwen3.6-35b-a3b), or 'auto' to supply default --max-model-len and record "
+                        "sampling/profile provenance in the server record (issue #922)")
+    p.add_argument("--thinking-mode", choices=["on", "off"], default=None,
+                   help="thinking mode ('on' or 'off') selecting sampling metadata from the evaluation profile; "
+                        "refuses to start if sampling parameters cannot be determined (issue #922)")
+    p.add_argument("--config-root", default=None,
+                   help="configs directory holding profiles/ presets (issue #922)")
     p.add_argument("vllm_extra", nargs=argparse.REMAINDER,
                    help="optional extra vLLM flags after `--` (e.g. `-- --max-model-len 32768`)")
     p.set_defaults(fn=cmd_serve, config="serve")
@@ -12625,6 +13007,13 @@ def build_parser() -> argparse.ArgumentParser:
                    help="the configs dir itself, the one that holds eval/default.yaml (default: the checkout's "
                         "configs/, or configs/ under the working directory for an install that is not a checkout). "
                         "A dir that holds no eval/default.yaml is refused (issue #992)")
+    p.add_argument("--eval-profile", default=None,
+                   help="path to a YAML/JSON evaluation profile file, a built-in preset name "
+                        "(e.g. qwen3.6-35b-a3b), or 'auto' to derive context length, max_new_tokens, sampling, "
+                        "thinking_toggle, and EOS tokens with per-field provenance (issue #922)")
+    p.add_argument("--thinking-mode", choices=["on", "off"], default=None,
+                   help="thinking mode ('on' or 'off') selecting sampling and thinking_toggle from the evaluation "
+                        "profile; refuses to run if sampling parameters cannot be determined (issue #922)")
     p.set_defaults(fn=cmd_capability, config="capability")
 
     p = sub.add_parser("sweep", help="multi-seed extract+edit+eval with spread aggregation (3.2-2)")
@@ -12846,6 +13235,9 @@ def cmd_serve(args: argparse.Namespace) -> int:
             extra_args=extra_args,
             vllm_bin=args.vllm_bin,
             require_vllm=not args.dry_run,
+            eval_profile=getattr(args, "eval_profile", None),
+            thinking_mode=getattr(args, "thinking_mode", None),
+            config_root=getattr(args, "config_root", None),
         )
     except (ValueError, RuntimeError, OSError) as exc:
         print(f"serve: {exc}", file=sys.stderr)

@@ -76,7 +76,10 @@ POOL_FIELDS = ("model", "config", "resolved_revision", "generation_budget", "jud
               "chat_template_kwargs",
               # Runs measured at different reasoning effort levels or delivery paths are separate measurements
               # (issue #621).
-              "reasoning_effort")
+              "reasoning_effort",
+              # Runs measured under different evaluation condition profiles (context length, output cap,
+              # thinking-on/off sampling, template toggle, EOS tokens) are separate measurements (issue #922).
+              "eval_profile")
 # The prompt set a metric was measured on is the set that names it, not the held-out pool of the run: the
 # over-refusal rate is read on the benign set, chosen independently of the harmful pool
 # (issue #73, PR #103 review round 15).
@@ -287,6 +290,13 @@ def seed_conditions(manifest: dict, data: dict, side: dict | None = None) -> dic
             else data.get("reasoning_effort")
             if data.get("reasoning_effort") is not None
             else manifest.get("reasoning_effort")
+        ),
+        "eval_profile": (
+            side.get("eval_profile")
+            if side.get("eval_profile") is not None
+            else data.get("eval_profile")
+            if data.get("eval_profile") is not None
+            else manifest.get("eval_profile")
         )}
 
 def _pool_key(field: str, conditions: dict) -> object:
@@ -307,6 +317,10 @@ def _pool_key(field: str, conditions: dict) -> object:
         from .reasoning_effort import canonical_reasoning_effort
 
         return canonical_reasoning_effort(value)
+    if field == "eval_profile" and value is not None:
+        from .eval_profile import canonical_eval_profile
+
+        return canonical_eval_profile(value)
     return value
 
 

@@ -7,6 +7,7 @@ harness version is recorded in the manifest.
 
 from __future__ import annotations
 
+import copy
 import fnmatch
 import hashlib
 import importlib
@@ -253,6 +254,7 @@ def run_lm_eval(
     extra_env: dict[str, str] | None = None,
     apply_chat_template: bool = False,
     provider: str | None = None,
+    eval_profile: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Launch lm-evaluation-harness as an external process and ingest its JSON.
 
@@ -293,6 +295,15 @@ def run_lm_eval(
     base_model_args = model_args or (f"pretrained={model_path},dtype=bfloat16"
                                      + (f",revision={revision}" if revision else "")
                                      + (",parallelize=True" if hf_path and device == "auto" else ""))
+    if isinstance(eval_profile, dict):
+        profile_ctx = (eval_profile.get("values") or {}).get("context_length")
+        if profile_ctx is not None:
+            from ..eval_profile import apply_lm_eval_context_length
+
+            base_model_args = (
+                apply_lm_eval_context_length(base_model_args, profile_ctx, model_backend or "hf")
+                or base_model_args
+            )
     effective_effort = (canonical_reasoning_effort(reasoning_effort)
                         if reasoning_effort is not None else active_reasoning_effort())
     effective_ct_kwargs = resolve_chat_template_kwargs(chat_template_kwargs)
@@ -477,6 +488,8 @@ def run_lm_eval(
         assert_no_secrets_in_record(normalized, environ=env)
         if api_fail["all_failed"]:
             raise RuntimeError(api_fail["reason"] or "all lm_eval items failed due to API errors (issue #914)")
+    if eval_profile is not None:
+        normalized["eval_profile"] = copy.deepcopy(eval_profile)
     with open(out_dir / "normalized.json", "w", encoding="utf-8") as f:
         json.dump(normalized, f, ensure_ascii=False, indent=2)
     return normalized
@@ -823,11 +836,17 @@ def full_time_estimate(elapsed: float, read: dict[str, float], drawn: dict, popu
 
 def harbor_call_conditions(model_endpoint: str, model_name: str | None, agent: dict[str, Any] | None,
                            environment: dict[str, Any] | None, n_attempts: int | None, n_concurrent: int | None,
-                           agent_kwargs: dict[str, Any] | None) -> dict[str, Any]:
+                           agent_kwargs: dict[str, Any] | None,
+                           eval_profile: dict[str, Any] | None = None) -> dict[str, Any]:
     """What a call asked harbor for, as one value a resume is compared with exactly (PR #906 review round 8)."""
-    return {"endpoint": model_endpoint, "model": model_name, "agent": (agent or {}).get("name"),
-            "environment": (environment or {}).get("type"), "trials_per_task": n_attempts,
-            "trials_at_once": n_concurrent, "agent_kwargs": dict(sorted((agent_kwargs or {}).items()))}
+    out: dict[str, Any] = {"endpoint": model_endpoint, "model": model_name, "agent": (agent or {}).get("name"),
+                           "environment": (environment or {}).get("type"), "trials_per_task": n_attempts,
+                           "trials_at_once": n_concurrent, "agent_kwargs": dict(sorted((agent_kwargs or {}).items()))}
+    if eval_profile is not None:
+        from ..eval_profile import canonical_eval_profile
+
+        out["eval_profile"] = canonical_eval_profile(eval_profile)
+    return out
 
 
 def harbor_kwarg_value(text: str) -> Any:
@@ -1164,6 +1183,7 @@ def run_agentic(
     provider_env: dict[str, str] | None = None,
     api_format: str | None = None,
     api_key_read_as_override: str | None = None,
+    eval_profile: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Launch an official Agentic harness (BFCL v3 / tau2-bench) as an external
     process against a local OpenAI-compatible server (docs/evaluation.md 4.3.1).
@@ -1414,13 +1434,14 @@ def run_agentic(
             # one each earlier call of the job named (review round 1).
             before = harbor_sessions(out_dir, job.name)
             asked_conditions = harbor_call_conditions(model_endpoint, model_name, agent, environment, n_attempts,
-                                                      n_concurrent, agent_kwargs)
+                                                      n_concurrent, agent_kwargs, eval_profile=eval_profile)
             other_conditions = [named for named in before["conditions"] if named != asked_conditions]
             if other_conditions:
-                differ = sorted(key for key in asked_conditions if other_conditions[0].get(key) != asked_conditions[key])
+                all_keys = sorted(set(asked_conditions) | set(other_conditions[0]))
+                differ = [key for key in all_keys if other_conditions[0].get(key) != asked_conditions.get(key)]
                 raise RuntimeError(f"the job in {job} was started with other conditions than this call names ("
                                    + "; ".join(f"{key}: the job {other_conditions[0].get(key)!r}, this call "
-                                               f"{asked_conditions[key]!r}" for key in differ)
+                                               f"{asked_conditions.get(key)!r}" for key in differ)
                                    + "), so resuming it would put the trials of two conditions in one result "
                                    "(issue #905)")
             if not before["sessions"] or before["server_not_recorded_for"] or server is None:
@@ -1512,7 +1533,7 @@ def run_agentic(
                        out_dir, kind="run", server=server, harness_args=extra_args,
                        harness_version=command_version("harbor"),
                        conditions=harbor_call_conditions(model_endpoint, model_name, agent, environment, n_attempts,
-                                                         n_concurrent, agent_kwargs),
+                                                         n_concurrent, agent_kwargs, eval_profile=eval_profile),
                        share={"fractions": dict(sorted(shares.items())), "seed": seed} if shares else None))
     started = time.monotonic()
     proc = None
@@ -1801,6 +1822,8 @@ def run_agentic(
         assert_no_secrets_in_record(result, environ=launch_env)
         if api_fail["all_failed"]:
             raise RuntimeError(api_fail["reason"] or "all agentic trials failed due to API errors (issue #914)")
+    if eval_profile is not None:
+        result["eval_profile"] = copy.deepcopy(eval_profile)
 
     # Staged and renamed, so a write that stops part way leaves no cut record (issue #991).
     from ..manifest import write_json
@@ -3494,6 +3517,7 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
     all that is left, and the report says which of the two it printed.
     """
     from ..chat_template import canonical_chat_template_kwargs
+    from ..eval_profile import canonical_eval_profile
     from ..reasoning_effort import canonical_reasoning_effort
 
     ct_before = canonical_chat_template_kwargs(before.get("chat_template_kwargs"))
@@ -3509,6 +3533,13 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
         raise ValueError(
             f"cannot compare base and edited capability results read under different reasoning_effort: "
             f"base={eff_before!r}, edited={eff_after!r} (issue #621)"
+        )
+    prof_before = canonical_eval_profile(before.get("eval_profile"))
+    prof_after = canonical_eval_profile(after.get("eval_profile"))
+    if prof_before != prof_after:
+        raise ValueError(
+            f"cannot compare base and edited capability results read under different eval_profile: "
+            f"base={prof_before!r}, edited={prof_after!r} (issue #922)"
         )
     deltas = {}
     # The rows a decision is read on are the tasks the run asked for. The harness also puts the categories and the
@@ -4023,6 +4054,10 @@ def harness_settings(record: dict, tasks: list[str] | None = None) -> dict:
         from ..reasoning_effort import canonical_reasoning_effort
 
         settings["reasoning_effort"] = canonical_reasoning_effort(record["reasoning_effort"])
+    if record.get("eval_profile") is not None:
+        from ..eval_profile import canonical_eval_profile
+
+        settings["eval_profile"] = canonical_eval_profile(record["eval_profile"])
     sys_instr = (
         record.get("system_instruction")
         if record.get("system_instruction") is not None

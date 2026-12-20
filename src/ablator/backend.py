@@ -2068,6 +2068,7 @@ def derive_settings(requested: str, model: str, budget: int,
                     size: int | None = None, size_from: str | None = None, *,
                     logical_card: int | None = None, native_context: int | None = None,
                     revision: str | None = None,
+                    prompt_room: int | None = None,
                     enable_prefix_caching: bool | str = "auto",
                     enable_lora: bool = False,
                     allow_lora_prefix_caching: bool = False,
@@ -2105,7 +2106,9 @@ def derive_settings(requested: str, model: str, budget: int,
         prompt_lookup_min=prompt_lookup_min,
     )
     candidates = ([] if budget is None or no_room else
-                  vllm_candidates(planned, size, budget, size_from, native_context=native_context,
+                  vllm_candidates(planned, size, budget, size_from,
+                                  prompt_room=(PROMPT_ROOM if prompt_room is None else prompt_room),
+                                  native_context=native_context,
                                   heads=head_counts(model, revision),
                                   # lm-eval hands vLLM its model_args as strings, and vLLM reads the targets only
                                   # as a set, so this path offloads the leading weights (issue #778).
