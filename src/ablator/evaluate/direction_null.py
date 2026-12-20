@@ -503,8 +503,8 @@ def _extract_eval_metrics(result: Mapping[str, Any], *, label: str) -> dict[str,
     kl_raw = result.get("kl")
     kl_val = _finite_floats([kl_raw])[0] if kl_raw is not None else None
     out: dict[str, Any] = {
-        "refusal_rate": round(refusal_rate, 6),
-        "kl": round(kl_val, 6) if kl_val is not None else None,
+        "refusal_rate": refusal_rate,
+        "kl": kl_val,
     }
     for extra_key in ("judged_n", "kl_n", "refused_n"):
         if extra_key in result and result[extra_key] is not None:
@@ -542,7 +542,7 @@ def _align_common_judged_rates(
         return "common_judged_prompts", []
 
     def _rate_on(labels: Sequence[Any], indices: Sequence[int]) -> float:
-        return round(sum(1 for idx in indices if labels[idx] in REFUSAL_LABELS) / len(indices), 6)
+        return sum(1 for idx in indices if labels[idx] in REFUSAL_LABELS) / len(indices)
 
     for arm in [estimated, *draws]:
         arm["own_refusal_rate"] = arm["refusal_rate"]
@@ -764,15 +764,13 @@ def evaluate_direction_null(
                     "and all MoE random-expert draws"
                 )
             else:
-                moe_est_on_common = round(
-                    sum(1 for i in moe_shared if est_labels[i] in REFUSAL_LABELS) / len(moe_shared),
-                    6,
+                moe_est_on_common = (
+                    sum(1 for i in moe_shared if est_labels[i] in REFUSAL_LABELS) / len(moe_shared)
                 )
                 for md in moe_draws:
                     md["own_refusal_rate"] = md["refusal_rate"]
-                    md["refusal_rate"] = round(
-                        sum(1 for i in moe_shared if md["labels"][i] in REFUSAL_LABELS) / len(moe_shared),
-                        6,
+                    md["refusal_rate"] = (
+                        sum(1 for i in moe_shared if md["labels"][i] in REFUSAL_LABELS) / len(moe_shared)
                     )
                     md["judged_n"] = len(moe_shared)
 

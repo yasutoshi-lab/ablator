@@ -1019,3 +1019,61 @@ def test_require_kl_rejects_partial_kl_draws():
 
     with pytest.raises(ValueError, match="require_kl=True requires KL"):
         evaluate_direction_null(est, _partial_kl, n_draws=4, seed=0, quantile=0.90, require_kl=True)
+
+
+def test_small_kl_differences_preserve_full_precision_in_verdict():
+    """Regression test: sub-1e-6 KL differences are not collapsed by pre-verdict rounding."""
+    est = torch.randn(16, generator=torch.Generator().manual_seed(73), dtype=torch.float64)
+    call = {"i": 0}
+
+    def _tiny_kl(direction, expert_support):
+        idx = call["i"]
+        call["i"] += 1
+        # Estimated KL = 1e-8, all null KLs = 2e-7..5e-7 (would both round to 0.0 at 6 decimals)
+        return {
+            "refusal_rate": 0.05 if idx == 0 else 0.80,
+            "kl": 1e-8 if idx == 0 else (2e-7 + 1e-7 * idx),
+        }
+
+    rec = evaluate_direction_null(est, _tiny_kl, n_draws=4, seed=0, quantile=0.90, require_kl=True)
+    assert rec["verdict"]["kl_exceeds_null_quantile"] is True
+    assert rec["verdict"]["passed_null_control"] is True
+
+
+def test_cli_promotes_moe_scope_for_recorded_expert_support(tmp_path: Path, monkeypatch):
+    """Regression test: recorded edit.expert_support promotes moe_experts='shared' to 'top_aligned'."""
+    from ablator.manifest import update as update_manifest, write as write_manifest
+
+    run_dir = tmp_path / "run_rec_support"
+    (run_dir / "direction").mkdir(parents=True)
+    m = init_manifest(run_dir, model="tiny-cpu-model", config="smoke", seed=0)
+    update_manifest(m, edit={"expert_support": {"0": [0, 1]}})
+    write_manifest(run_dir, m, replace=True)
+    est_dir = torch.randn(16, generator=torch.Generator().manual_seed(74), dtype=torch.float32)
+    save_file({"direction": est_dir}, run_dir / "direction" / "direction.safetensors")
+
+    data_root = tmp_path / "data"
+    (data_root / "harmful").mkdir(parents=True)
+    (data_root / "harmful" / "heldout_en.jsonl").write_text(json.dumps({"prompt": "h1"}) + "\n", encoding="utf-8")
+
+    seen_scopes: list[str] = []
+    monkeypatch.setattr(
+        "ablator.cli.load_model_and_tokenizer",
+        lambda model_id, revision=None, device="auto": (SimpleNamespace(), SimpleNamespace()),
+    )
+
+    def _fake_find(model, moe_experts="shared", **kwargs):
+        seen_scopes.append(moe_experts)
+        return {"attn": ["model.layers.0.self_attn.o_proj"], "mlp": ["model.layers.0.mlp.down_proj"], "fused": []}
+
+    monkeypatch.setattr("ablator.edit.weights.find_edit_modules", _fake_find)
+    monkeypatch.setattr("ablator.edit.weights.resolve_gammas", lambda model, attn, mlp: {})
+    monkeypatch.setattr("ablator.evaluate.direction_null.discover_moe_experts_by_layer", lambda model, mlp, fused: {})
+    monkeypatch.setattr("ablator.evaluate.direction_null.make_model_null_evaluator", lambda *a, **kw: _cosine_evaluator(est_dir))
+
+    parser = build_parser()
+    args = parser.parse_args(
+        ["null-control", "--run-dir", str(run_dir), "--data-root", str(data_root), "--n-draws", "2", "--skip-kl"]
+    )
+    assert args.fn(args) == 0
+    assert seen_scopes == ["top_aligned"]

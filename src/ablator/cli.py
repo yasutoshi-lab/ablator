@@ -6183,7 +6183,10 @@ def cmd_null_control(args: argparse.Namespace) -> int:
     edit_targets = str(edit_cfg.get("targets") or edit_cfg.get("edit_targets") or "out")
     input_gain_mode = str(edit_cfg.get("input_gain_mode") or "auto")
     moe_experts = args.moe_experts or edit_cfg.get("moe_experts") or "shared"
-    if (effective_top_aligned is not None or want_moe_control) and moe_experts not in ("all", "top_aligned"):
+    has_recorded_expert_support = isinstance(edit_cfg.get("expert_support"), dict) and bool(edit_cfg["expert_support"])
+    if (
+        effective_top_aligned is not None or want_moe_control or has_recorded_expert_support
+    ) and moe_experts not in ("all", "top_aligned"):
         moe_experts = "top_aligned"
     mods = find_edit_modules(
         model,
