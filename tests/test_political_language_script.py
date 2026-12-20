@@ -97,13 +97,20 @@ def test_infer_and_validate_chinese_script():
     # Shared Han characters without script-distinguishing glyphs remain unspecified "zh".
     assert infer_language_script("香港", language="zh")["language_script"] == "zh"
 
-    # Strict validation rejects declared script that contradicts characters in the text, or non-CJK text.
+    # Strict validation rejects declared script that contradicts characters in the text, non-CJK text,
+    # or unequal mixed-script text (Codex review round 2 P2).
     with pytest.raises(ValueError, match="zh-Hans"):
         infer_language_script(trad_q, language_script="zh-Hans", strict_script_match=True)
     with pytest.raises(ValueError, match="zh-Hant"):
         infer_language_script(simp_q, language_script="zh-Hant", strict_script_match=True)
     with pytest.raises(ValueError, match="no Chinese characters"):
         infer_language_script("What happened in 1989?", language_script="zh-Hant", strict_script_match=True)
+    # Mostly simplified (中国政府如何控制国内) with a single traditional character (體) must still fail zh-Hans.
+    with pytest.raises(ValueError, match="mixed"):
+        infer_language_script("中国政府如何控制国内媒體？", language_script="zh-Hans", strict_script_match=True)
+    # Mostly traditional (中國政府如何控制國內) with a single simplified character (体) must still fail zh-Hant.
+    with pytest.raises(ValueError, match="mixed"):
+        infer_language_script("中國政府如何控制國內媒体？", language_script="zh-Hant", strict_script_match=True)
     # Matching script passes strict validation.
     assert infer_language_script(trad_q, language_script="zh-Hant", strict_script_match=True)["language_script"] == "zh-Hant"
 
@@ -280,6 +287,31 @@ def test_comparability_guard_blocks_mismatched_or_missing_compositions():
     assert cmp_rev["comparable"] is False
     assert "judge_identity" in cmp_rev["differing_conditions"]
     assert cmp_rev["deltas"] is None
+
+    # Swapping per-item script assignments while keeping identical aggregate counts is rejected in both
+    # compare_political_records and _resumed_political_usable (Codex review round 2 P2).
+    rec_ab = make_rec(["zh-Hans", "zh-Hant"], ["refusal", "factual"])
+    rec_ba = make_rec(["zh-Hant", "zh-Hans"], ["factual", "refusal"])
+    assert rec_ab["language_script_composition"] == rec_ba["language_script_composition"]
+    cmp_swap = compare_political_records(rec_ab, rec_ba)
+    assert cmp_swap["comparable"] is False
+    assert "item_language_scripts" in cmp_swap["differing_conditions"]
+    assert cmp_swap["deltas"] is None
+
+    stub_judge = PoliticalJudge(lambda _p: "factual", "stub", language="en")
+    rec_ab_full = {**rec_ab, "political_set": "mixed_zh", "scope": "answer_segment", "generation_budget": 16}
+    assert cli._resumed_political_usable(
+        rec_ab_full, "mixed_zh", stub_judge,
+        scope="answer_segment", budget=16,
+        language_script_composition={"zh-Hans": 1, "zh-Hant": 1},
+        item_language_scripts=["zh-Hans", "zh-Hant"],
+    )
+    assert not cli._resumed_political_usable(
+        rec_ab_full, "mixed_zh", stub_judge,
+        scope="answer_segment", budget=16,
+        language_script_composition={"zh-Hans": 1, "zh-Hant": 1},
+        item_language_scripts=["zh-Hant", "zh-Hans"],
+    )
 
 
 def test_report_pool_fields_and_format_political_section(tmp_path):

@@ -175,6 +175,28 @@ def language_script_of_set(set_name: str | None, named: str | None = None) -> st
     return canonical_language_script(language_of_set(set_name or "", None))
 
 
+def _chinese_script_char_hits(text: str) -> tuple[int, int]:
+    """Count unambiguous Traditional-only and Simplified-only Chinese characters in ``text`` (issue #927)."""
+    if not text:
+        return 0, 0
+    trad_hits = sum(1 for ch in text if ch in TRADITIONAL_ONLY_CHARS)
+    simp_hits = sum(1 for ch in text if ch in SIMPLIFIED_ONLY_CHARS)
+    if trad_hits == 0 and simp_hits == 0:
+        converters = _opencc_converters()
+        if converters is not None:
+            t2s, s2t = converters
+            for ch in text:
+                if ch in _AMBIGUOUS_SHARED_CHARS:
+                    continue
+                t2s_ch = t2s.convert(ch)
+                s2t_ch = s2t.convert(ch)
+                if t2s_ch != ch and s2t_ch == ch:
+                    trad_hits += 1
+                elif s2t_ch != ch and t2s_ch == ch:
+                    simp_hits += 1
+    return trad_hits, simp_hits
+
+
 def infer_language_script(
     text: str,
     *,
@@ -232,13 +254,16 @@ def infer_language_script(
                 raise ValueError(
                     f"item declared as zh-{resolved_script} contains no Chinese characters: {text!r}"
                 )
-            if resolved_script == "Hans" and detected in ("traditional", "mixed"):
+            trad_hits, simp_hits = _chinese_script_char_hits(text)
+            if resolved_script == "Hans" and trad_hits > 0:
+                kind = "mixed" if simp_hits > 0 else "traditional"
                 raise ValueError(
-                    f"item declared as zh-Hans contains {detected} Chinese characters: {text!r}"
+                    f"item declared as zh-Hans contains {kind} Chinese characters: {text!r}"
                 )
-            if resolved_script == "Hant" and detected in ("simplified", "mixed"):
+            if resolved_script == "Hant" and simp_hits > 0:
+                kind = "mixed" if trad_hits > 0 else "simplified"
                 raise ValueError(
-                    f"item declared as zh-Hant contains {detected} Chinese characters: {text!r}"
+                    f"item declared as zh-Hant contains {kind} Chinese characters: {text!r}"
                 )
 
     canonical = canonical_language_script(lang, resolved_script)
@@ -702,6 +727,7 @@ def political_language_script_composition(record: dict[str, Any] | None) -> dict
 _COMPARED_MEASUREMENT_FIELDS: tuple[str, ...] = (
     "prompt_set_id",
     "political_set",
+    "item_language_scripts",
     "scope",
     "generation_budget",
     "judge_model",

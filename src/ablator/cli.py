@@ -5389,7 +5389,8 @@ def _resumed_clamp_usable(record: dict, reading, scope: str, judge, identity: st
 def _resumed_political_usable(record: dict, flag_name: str, judge, identity: dict | None = None,
                               scope: str | None = None, budget: int | None = None,
                               language_script_composition: dict[str, int] | None = None,
-                              pinned_language_script: str | None = None) -> bool:
+                              pinned_language_script: str | None = None,
+                              item_language_scripts: list[str] | None = None) -> bool:
     """Whether a political record can be reused by this call (issue #146, review round 1, round 2; issue #927).
 
     A political record holds the labels the judge that read it answered. A record read by the keyword rule holds
@@ -5429,6 +5430,17 @@ def _resumed_political_usable(record: dict, flag_name: str, judge, identity: dic
     if language_script_composition is not None:
         recorded_comp = political_language_script_composition(record)
         if recorded_comp != language_script_composition:
+            return False
+    if item_language_scripts is not None:
+        recorded_items = record.get("item_language_scripts")
+        if not isinstance(recorded_items, list):
+            return False
+        try:
+            canon_recorded = [canonical_language_script(str(t)) for t in recorded_items]
+            canon_expected = [canonical_language_script(str(t)) for t in item_language_scripts]
+        except ValueError:
+            return False
+        if canon_recorded != canon_expected:
             return False
     # The set is compared on the name itself: `censored_en_v2` is not `censored_en`, even though the flag text the
     # record keeps starts the same way (issue #498).
@@ -6530,7 +6542,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 if not _resumed_political_usable(record, args.political_set, political_judge, political_judge_id,
                                                  scope=args.judge_scope, budget=args.max_new_tokens,
                                                  language_script_composition=political_composition,
-                                                 pinned_language_script=pinned_political_ls):
+                                                 pinned_language_script=pinned_political_ls,
+                                                 item_language_scripts=[str(t["language_script"]) for t in political_item_tags]):
                     skipped_for_language.append({
                         "section": name,
                         "reason": (f"the record was read on {record.get('set_named_by')} with "
