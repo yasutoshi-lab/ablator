@@ -54,11 +54,16 @@ def test_pruned_trial_skips_benign_generation_and_capability_nll(tiny_model_and_
     def fail_capability(*a, **k):
         raise AssertionError("_capability_nll must not run on a KL-pruned trial")
 
+    def fail_capability_values(*a, **k):
+        raise AssertionError("_capability_values must not run when every trial is KL-pruned")
+
     monkeypatch.setattr(search_mod, "overrefusal_rate_full", fail_overrefusal)
     search._trial_generate = fail_trial_generate
     search._capability_nll = fail_capability
+    search._capability_values = fail_capability_values
 
     result = search.run(direction, base, alpha_max=0.5, iterations=1)
+    assert result["capability_reference_nll"] is None
     trial = result["trace"][0]
     assert trial["pruned_from_generation"] is not None
     assert trial["over_ok"] is False

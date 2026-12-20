@@ -1545,6 +1545,10 @@ class StrengthSearch:
         }
         if self.capability_gate is None or self.capability is None:
             return out
+        if self._base_capability_nll is None and not candidates:
+            # Every trial was pruned from generation before any capability reading was taken, so skip
+            # generating and scoring the base reference continuations here too (issue #1064).
+            return out
 
         from ..evaluate.stats import mean_se, weighted_mean_se
 
