@@ -144,21 +144,6 @@ def write_adapter(directory: Path, factors: dict[str, tuple[torch.Tensor, torch.
     return {"rank": int(rank), "modules": len(factors), "target_modules": leaves}
 
 
-def _default_adapter_root() -> Path:
-    """Private temporary directory for per-trial adapters: prefer `/dev/shm` when writable with >= 2 GiB free
-    so large MoE LoRA files avoid disk I/O (issue #1072)."""
-    import os
-
-    shm = Path("/dev/shm")
-    if shm.is_dir() and os.access(shm, os.W_OK | os.X_OK):
-        try:
-            if shutil.disk_usage(shm).free >= 2 * 1024 ** 3:
-                return Path(tempfile.mkdtemp(prefix="ablator-trial-", dir=str(shm)))
-        except OSError:
-            pass
-    return Path(tempfile.mkdtemp(prefix="ablator-trial-"))
-
-
 class TrialServer:
     """The generation server a run's trials are generated on, one adapter per trial (issue #1058).
 
@@ -185,9 +170,9 @@ class TrialServer:
             self.adapter_root = Path(adapter_root).expanduser().resolve()
         else:
             # mkdtemp makes the directory for its owner alone (0700), and the adapters stay that private: they are
-            # read from the weights, which may not be public (PR #1061 review round 11). Prefer `/dev/shm` when
-            # writable with >= 2 GiB free to avoid disk I/O for large MoE adapters (issue #1072).
-            self.adapter_root = _default_adapter_root()
+            # read from the weights, which may not be public (PR #1061 review round 11). A server run as another
+            # user reads them from a directory the call names, with the access that directory grants.
+            self.adapter_root = Path(tempfile.mkdtemp(prefix="ablator-trial-"))
         self.loaded = 0
         self.records: list[dict] = []
         # Adapter names unique to this search, so two searches on one server never load, read or unload each
