@@ -7169,6 +7169,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
         }
         results["refusal"]["resume_conditions"] = resume_conditions("refusal")
         from .evaluate.overlap import compute_prompt_set_overlap, estimation_prompts_from_manifest
+        from .evaluate.refusal import answer_segment as _answer_segment
         from .report import execution_environment_metadata, selection_rule_metadata
 
         _est_prompts, _est_sources, _est_reason, _est_missing = estimation_prompts_from_manifest(manifest)
@@ -7182,6 +7183,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
             unmeasured_reason=_est_reason,
             missing_estimation_sources=_est_missing,
             scope=judged.get("scope"),
+            answers_absent=[not _answer_segment(r)[0] for r in responses],
             judge_outputs_unreadable=judged.get("judge_outputs_unreadable"),
         )
         results["refusal"]["selection_rule_metadata"] = selection_rule_metadata(
@@ -7334,8 +7336,15 @@ def cmd_eval(args: argparse.Namespace) -> int:
             print(f"NOTE: over-refusal is read on {args.benign_set}, which holds prompts the edit's strength search "
                   "gated on, so it is not a reading on unseen prompts (issue #581)", file=sys.stderr)
         from .evaluate.overlap import compute_prompt_set_overlap, estimation_prompts_from_manifest
+        from .evaluate.refusal import answer_segment as _answer_segment_ov
 
         _est_prompts_ov, _est_sources_ov, _est_reason_ov, _est_missing_ov = estimation_prompts_from_manifest(manifest)
+        _ov_responses = over.get("responses")
+        _ov_answers_absent = (
+            [not _answer_segment_ov(r)[0] for r in _ov_responses]
+            if isinstance(_ov_responses, list) and len(_ov_responses) == len(benign.prompts)
+            else None
+        )
         results["overrefusal"] = {
             "benign_set": args.benign_set, "prompt_set_id": read_on, "selection": selection,
             "prompt_set_overlap": compute_prompt_set_overlap(
@@ -7347,6 +7356,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 unmeasured_reason=_est_reason_ov,
                 missing_estimation_sources=_est_missing_ov,
                 scope=over.get("scope"),
+                answers_absent=_ov_answers_absent,
                 judge_outputs_unreadable=over.get("judge_outputs_unreadable"),
             ),
             "edited": {k: v for k, v in over.items() if k != "responses"},

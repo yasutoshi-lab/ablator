@@ -947,6 +947,9 @@ def test_prompt_set_overlap_distinguishes_unreadable_judge_outputs_from_missing_
     )
     assert "excluded_overlap_refusal_rate_withheld" not in rec_dict
     assert rec_dict["missing_answer_withholding_status"] == "unmeasured"
+    dict_summary = format_prompt_set_overlap_summary(rec_dict)
+    assert "refusal_rate: unverified (" in dict_summary
+    assert "overlap-excluded=1.0000" not in dict_summary
 
     # With explicit per-item answers_absent=[False, False, False], None label is judge-unreadable, not missing answer.
     rec_exact = compute_prompt_set_overlap(

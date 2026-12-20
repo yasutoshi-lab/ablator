@@ -326,7 +326,10 @@ def format_prompt_set_overlap_summary(overlap: dict[str, Any]) -> str:
         excl_rate = overlap.get("excluded_overlap_refusal_rate")
         excl_n = overlap.get("excluded_overlap_judged_n")
         excl_withheld = overlap.get("excluded_overlap_refusal_rate_withheld")
-        if full_rate is not None and excl_rate is not None:
+        if overlap.get("missing_answer_withholding_status") == "unmeasured":
+            why = overlap.get("missing_answer_withholding_reason") or "missing-answer withholding status is unmeasured"
+            base += f"; refusal_rate: unverified ({why})"
+        elif full_rate is not None and excl_rate is not None:
             full_txt = (
                 f"full=withheld ({full_withheld})"
                 if full_withheld
