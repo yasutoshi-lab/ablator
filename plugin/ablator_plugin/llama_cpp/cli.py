@@ -105,10 +105,11 @@ def build_parser() -> argparse.ArgumentParser:
                    help="enable or disable llama-server prefix caching (`--no-prefix-caching` passes --no-cache-prompt "
                         "--cache-ram 0 --cache-reuse 0 and defaults cache_prompt=False; issue #1113)")
     p.add_argument("--speculative-decoding", choices=("ngram",), default=None,
-                   help="opt-in training-free speculative decoding (`ngram` passes --lookup; off by default because "
-                        "speculative decoding can degrade high-concurrency workloads; issue #1116)")
+                   help="opt-in training-free speculative decoding (`ngram` passes --spec-type ngram-mod; off by "
+                        "default because speculative decoding can degrade high-concurrency workloads; issue #1116)")
     p.add_argument("--draft-max", type=positive, default=None,
-                   help="max drafted tokens per step for --speculative-decoding ngram (--draft-max; issue #1116)")
+                   help="max drafted tokens per step for --speculative-decoding ngram (--spec-ngram-mod-n-max, "
+                        "1..1024; issue #1116)")
     p.add_argument("--background", action="store_true", help="return once the server answers, leaving it running")
     p.add_argument("--record-file", default=None,
                    help="write the server's record here once it answers, for `ablator agentic --server-record`")

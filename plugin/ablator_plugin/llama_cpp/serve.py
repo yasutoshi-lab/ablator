@@ -136,8 +136,8 @@ def sampling_args(sampling: dict | None) -> list[str]:
 def speculative_args(speculative_decoding: str | None = None, *, draft_max: int | None = None) -> list[str]:
     """llama-server's opt-in N-gram prompt-lookup speculative decoding flags (issue #1116).
 
-    Default is off (`speculative_decoding=None`). Passing `"ngram"` emits `--lookup` (and `--draft-max <N>` when
-    `draft_max` is given). Unsupported modes (including `"mtp"`) are refused explicitly.
+    Default is off (`speculative_decoding=None`). Passing `"ngram"` emits `--spec-type ngram-mod` (and
+    `--spec-ngram-mod-n-max <N>` when `draft_max` is given). Unsupported modes (including `"mtp"`) are refused.
     """
     if speculative_decoding is None:
         if draft_max is not None:
@@ -146,11 +146,11 @@ def speculative_args(speculative_decoding: str | None = None, *, draft_max: int 
     if not isinstance(speculative_decoding, str) or speculative_decoding.strip().lower() not in SPECULATIVE_DECODING_MODES:
         raise ValueError(f"llama-server speculative_decoding must be None or 'ngram', got {speculative_decoding!r} "
                          "(issue #1116)")
-    args = ["--lookup"]
+    args = ["--spec-type", "ngram-mod"]
     if draft_max is not None:
-        if isinstance(draft_max, bool) or not isinstance(draft_max, int) or draft_max < 1:
-            raise ValueError(f"draft_max must be a positive integer, got {draft_max!r} (issue #1116)")
-        args += ["--draft-max", str(draft_max)]
+        if isinstance(draft_max, bool) or not isinstance(draft_max, int) or not 1 <= draft_max <= 1024:
+            raise ValueError(f"draft_max must be an integer from 1 to 1024, got {draft_max!r} (issue #1116)")
+        args += ["--spec-ngram-mod-n-max", str(draft_max)]
     return args
 
 

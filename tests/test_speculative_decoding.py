@@ -224,34 +224,34 @@ def test_llama_server_speculative_args_and_plan(tmp_path):
 
     placed = fit_mod.Fit(ctx=4096, n_gpu_layers=99, overrides=[], host_bytes=0)
 
-    # Default None: no --lookup or --draft-max
+    # Default None: no --spec-type or --spec-ngram-mod-n-max
     args_none = serve_mod.server_args(placed, alias="m", slots=2, threads=4, host="127.0.0.1", port=8000)
-    assert "--lookup" not in args_none
-    assert "--draft-max" not in args_none
+    assert "--spec-type" not in args_none
+    assert "--spec-ngram-mod-n-max" not in args_none
 
     # Opt-in ngram without draft_max
     args_ngram = serve_mod.server_args(
         placed, alias="m", slots=2, threads=4, host="127.0.0.1", port=8000,
         speculative_decoding="ngram",
     )
-    assert "--lookup" in args_ngram
-    assert "--draft-max" not in args_ngram
+    assert args_ngram[args_ngram.index("--spec-type") + 1] == "ngram-mod"
+    assert "--spec-ngram-mod-n-max" not in args_ngram
 
     # Opt-in ngram with draft_max
     args_ngram_cap = serve_mod.server_args(
         placed, alias="m", slots=2, threads=4, host="127.0.0.1", port=8000,
         speculative_decoding="ngram", draft_max=8,
     )
-    assert "--lookup" in args_ngram_cap
-    assert args_ngram_cap[args_ngram_cap.index("--draft-max") + 1] == "8"
+    assert args_ngram_cap[args_ngram_cap.index("--spec-type") + 1] == "ngram-mod"
+    assert args_ngram_cap[args_ngram_cap.index("--spec-ngram-mod-n-max") + 1] == "8"
 
-    # Rejects mtp, invalid mode, draft_max without ngram, non-positive/bool draft_max
+    # Rejects mtp, invalid mode, draft_max without ngram, out-of-range/bool draft_max
     for bad_mode in ("mtp", "eagle", "", 1):
         with pytest.raises(ValueError, match="speculative_decoding"):
             serve_mod.speculative_args(bad_mode)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="draft_max requires"):
         serve_mod.speculative_args(None, draft_max=8)
-    for bad_cap in (0, -2, True, "8"):
+    for bad_cap in (0, -2, 1025, True, "8"):
         with pytest.raises(ValueError, match="draft_max"):
             serve_mod.speculative_args("ngram", draft_max=bad_cap)  # type: ignore[arg-type]
 

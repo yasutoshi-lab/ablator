@@ -122,8 +122,9 @@ def write_control_vector_gguf(
     normalized_dirs: list[tuple[int, list[float]]] = []
     expected_dim: int | None = None
     for layer in sorted(directions):
-        if isinstance(layer, bool) or not isinstance(layer, int) or layer < 0:
-            raise ValueError(f"layer index must be a non-negative int, got {layer!r} (issue #1116)")
+        if isinstance(layer, bool) or not isinstance(layer, int) or layer < 1:
+            raise ValueError("layer index must be a positive int (>= 1; Strata controlvector hooks start at "
+                             f"direction.1 and ignore direction.0), got {layer!r} (issue #1116)")
         vec = _coerce_vector(layer, directions[layer], normalize=normalize)
         if expected_dim is None:
             expected_dim = len(vec)
@@ -270,6 +271,8 @@ def read_control_vector_gguf(path: Path | str) -> tuple[dict[str, Any], dict[int
         if not name.startswith("direction.") or not name[len("direction."):].isdigit():
             raise ValueError(f"unexpected controlvector tensor name {name!r}")
         layer = int(name[len("direction."):])
+        if layer < 1:
+            raise ValueError(f"unexpected controlvector layer {layer} in {name!r}; Strata hooks start at direction.1")
         start = data_start + rel_offset
         raw_vec, _ = _read_exact(data, start, dim * 4)
         directions[layer] = list(struct.unpack(f"<{dim}f", raw_vec))

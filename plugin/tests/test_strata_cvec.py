@@ -117,23 +117,24 @@ def test_write_and_read_control_vector_gguf_roundtrip_and_alignment(tmp_path):
 
 def test_write_control_vector_gguf_without_normalization(tmp_path):
     out = tmp_path / "raw.gguf"
-    cvec_mod.write_control_vector_gguf(out, {0: [2.0, -4.0]}, model_hint="qwen3", normalize=False)
+    cvec_mod.write_control_vector_gguf(out, {1: [2.0, -4.0]}, model_hint="qwen3", normalize=False)
     meta, parsed = cvec_mod.read_control_vector_gguf(out)
     assert meta["controlvector.model_hint"] == "qwen3"
-    assert parsed[0] == pytest.approx([2.0, -4.0], rel=1e-6)
+    assert parsed[1] == pytest.approx([2.0, -4.0], rel=1e-6)
 
 
 @pytest.mark.parametrize("directions,kwargs,match", [
     ({}, {}, "non-empty mapping"),
-    ({-1: [1.0, 0.0]}, {}, "non-negative int"),
-    ({True: [1.0, 0.0]}, {}, "non-negative int"),
-    ({0: []}, {}, "non-empty 1D"),
-    ({0: [0.0, 0.0]}, {"normalize": True}, "zero norm"),
-    ({0: [1.0, float("nan")]}, {}, "non-finite"),
-    ({0: [1.0, float("inf")]}, {}, "non-finite"),
-    ({0: [1.0, 2.0], 1: [1.0, 2.0, 3.0]}, {}, "expected 2"),
-    ({0: [1.0, 2.0]}, {"model_hint": ""}, "model_hint"),
-    ({0: [1.0, 2.0]}, {"alignment": 30}, "power of two"),
+    ({0: [1.0, 0.0]}, {}, "positive int"),
+    ({-1: [1.0, 0.0]}, {}, "positive int"),
+    ({True: [1.0, 0.0]}, {}, "positive int"),
+    ({1: []}, {}, "non-empty 1D"),
+    ({1: [0.0, 0.0]}, {"normalize": True}, "zero norm"),
+    ({1: [1.0, float("nan")]}, {}, "non-finite"),
+    ({1: [1.0, float("inf")]}, {}, "non-finite"),
+    ({1: [1.0, 2.0], 2: [1.0, 2.0, 3.0]}, {}, "expected 2"),
+    ({1: [1.0, 2.0]}, {"model_hint": ""}, "model_hint"),
+    ({1: [1.0, 2.0]}, {"alignment": 30}, "power of two"),
 ])
 def test_write_control_vector_gguf_validation(tmp_path, directions, kwargs, match):
     with pytest.raises(ValueError, match=match):
@@ -253,7 +254,7 @@ def test_strata_serve_rejects_unsupported_family_and_warns_once_on_override(made
     gguf = tmp_path / "model.gguf"
     gguf.write_bytes(b"GGUF")
     cv = tmp_path / "dir.gguf"
-    cvec_mod.write_control_vector_gguf(cv, {0: [1.0, 0.0]}, model_hint="llama")
+    cvec_mod.write_control_vector_gguf(cv, {1: [1.0, 0.0]}, model_hint="llama")
     monkeypatch.setattr(serve_mod.llama_serve, "process_start", lambda pid: 77)
 
     with pytest.raises(ValueError, match="Flash-Next / qwen / coder"):
