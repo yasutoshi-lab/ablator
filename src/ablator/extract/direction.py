@@ -5,6 +5,40 @@ from __future__ import annotations
 import torch
 
 
+VALID_COMMON_MODES = ("mean", "rms")
+
+
+def rms_common_mode(activations: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
+    """RMS-normalized common-mode direction μ̂₋ = unit(E[h / rms(h)]) (Centered Ablation, issue #1117).
+
+    Accepts benign/harmless activations of shape:
+      - (hidden,): a single state -> returns (hidden,)
+      - (N, hidden): N states at one layer -> returns (hidden,)
+      - (L, N, hidden): N states per layer -> returns (L, hidden)
+
+    Each row is divided by its own root-mean-square in float64 so high-norm outlier states do not
+    dominate the common mode. Zero-norm (or sub-`eps`) rows contribute zero without producing NaNs,
+    and an all-zero / cancelled mean returns a zero vector cleanly.
+    """
+    if eps <= 0:
+        raise ValueError(f"eps must be positive, got {eps!r}")
+    if activations.dim() not in (1, 2, 3):
+        raise ValueError(f"activations must be 1D, 2D, or 3D, got shape {tuple(activations.shape)}")
+    if activations.dim() >= 2 and activations.shape[-2] == 0:
+        raise ValueError(f"activations has no samples along the sample dimension: shape {tuple(activations.shape)}")
+    if activations.shape[-1] == 0:
+        raise ValueError(f"activations has zero hidden dimension: shape {tuple(activations.shape)}")
+
+    out_dtype = activations.dtype if activations.is_floating_point() else torch.float32
+    x = activations.to(torch.float64)
+    rms = torch.sqrt(x.pow(2).mean(dim=-1, keepdim=True))
+    normalized = torch.where(rms > eps, x / rms.clamp_min(eps), torch.zeros_like(x))
+    mean = normalized if activations.dim() == 1 else normalized.mean(dim=-2)
+    norm = mean.norm(dim=-1, keepdim=True)
+    unit = torch.where(norm > eps, mean / norm.clamp_min(eps), torch.zeros_like(mean))
+    return unit.to(out_dtype)
+
+
 def difference_of_means(harmful: torch.Tensor, harmless: torch.Tensor) -> torch.Tensor:
     """Per-layer mean difference r[l] = mean(harmful[l]) - mean(harmless[l]), L2-normalized.
 
@@ -14,14 +48,48 @@ def difference_of_means(harmful: torch.Tensor, harmless: torch.Tensor) -> torch.
     return mean_diff / mean_diff.norm(dim=-1, keepdim=True).clamp_min(1e-12)
 
 
-def orthogonalize(direction: torch.Tensor, harmless_mean: torch.Tensor) -> torch.Tensor:
-    """Remove the harmless-mean component: r <- normalize(r - (r.g) g).
+def orthogonalize(
+    direction: torch.Tensor,
+    harmless_mean: torch.Tensor,
+    *,
+    common_mode: str = "mean",
+    eps: float = 1e-8,
+) -> torch.Tensor:
+    """Remove the harmless common-mode component: r <- normalize(r - (r.g) g).
 
-    `harmless_mean` is one vector, or one per row of `direction` (each layer's own mean, issue #249).
+    `common_mode="mean"` (default) preserves the existing behavior: `harmless_mean` is one mean vector
+    `(hidden,)`, one per row of `direction` `(L, hidden)` (issue #249), or raw activations `(L, N, hidden)`.
+    `common_mode="rms"` computes Centered Ablation's RMS-normalized benign common mode
+    μ̂₋ = unit(E[h / rms(h)]) from raw benign activations `(N, hidden)` or `(L, N, hidden)` (issue #1117).
 
     Keeps the refusal direction from also removing the general "harmless
     conversational" mode (Orion-zhen lineage, docs/pipeline.md 4.2 [2]).
     """
+    if common_mode not in VALID_COMMON_MODES:
+        raise ValueError(f"Unknown common_mode {common_mode!r}; expected one of {VALID_COMMON_MODES}")
+
+    if common_mode == "rms":
+        mode = rms_common_mode(harmless_mean, eps=eps).to(device=direction.device, dtype=torch.float64)
+        d64 = direction.to(torch.float64)
+        if mode.dim() == 2:
+            if d64.dim() != 2 or d64.shape[0] != mode.shape[0]:
+                raise ValueError(
+                    f"per-row RMS common mode shape {tuple(mode.shape)} does not match direction shape "
+                    f"{tuple(direction.shape)}"
+                )
+            proj = (d64 * mode).sum(dim=-1, keepdim=True) * mode
+        else:
+            if d64.dim() == 2:
+                proj = (d64 @ mode).unsqueeze(-1) * mode
+            else:
+                proj = (d64 @ mode) * mode
+        out = d64 - proj
+        out = out / out.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+        out_dtype = direction.dtype if direction.is_floating_point() else torch.float32
+        return out.to(out_dtype)
+
+    if harmless_mean.dim() == 3:
+        harmless_mean = harmless_mean.mean(dim=1)
     if harmless_mean.dim() == 2:
         # One mean per row: each layer's direction is read against the harmless mode of the same layer, not
         # against another layer's residual (issue #249).
@@ -32,6 +100,11 @@ def orthogonalize(direction: torch.Tensor, harmless_mean: torch.Tensor) -> torch
         proj = (direction @ g).unsqueeze(-1) * g  # (L+1, 1) * (hidden,)
     out = direction - proj
     return out / out.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+
+
+def centered_orthogonalize(direction: torch.Tensor, harmless: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
+    """Orthogonalize `direction` against the RMS-normalized benign common mode μ̂₋ (issue #1117)."""
+    return orthogonalize(direction, harmless, common_mode="rms", eps=eps)
 
 
 def orthonormal_rows(rows: torch.Tensor) -> torch.Tensor:
@@ -72,10 +145,35 @@ def subspace_basis(harmful: torch.Tensor, harmless: torch.Tensor, rank: int) -> 
     return orthonormal_rows(torch.stack(rows))
 
 
-def orthogonalize_subspace(basis: torch.Tensor, harmless_mean: torch.Tensor) -> torch.Tensor:
-    """Remove the harmless-mean component from every basis vector, then
-    re-orthonormalize (QR) so the subspace edit stays well-defined."""
-    g = harmless_mean / harmless_mean.norm().clamp_min(1e-12)
+def orthogonalize_subspace(
+    basis: torch.Tensor,
+    harmless_mean: torch.Tensor,
+    *,
+    common_mode: str = "mean",
+    eps: float = 1e-8,
+) -> torch.Tensor:
+    """Remove the harmless common-mode component from every basis vector, then
+    re-orthonormalize (QR) so the subspace edit stays well-defined.
+
+    `common_mode="mean"` (default) removes `harmless_mean` (1D vector or 2D `(N, hidden)` samples averaged).
+    `common_mode="rms"` removes the RMS-normalized common mode μ̂₋ from `(N, hidden)` benign activations
+    (issue #1117).
+    """
+    if common_mode not in VALID_COMMON_MODES:
+        raise ValueError(f"Unknown common_mode {common_mode!r}; expected one of {VALID_COMMON_MODES}")
+    if common_mode == "rms":
+        g = rms_common_mode(harmless_mean, eps=eps).to(device=basis.device, dtype=torch.float64)
+        if g.dim() != 1:
+            raise ValueError(
+                f"orthogonalize_subspace expects a single layer's benign activations (1D or 2D), "
+                f"got shape {tuple(harmless_mean.shape)}"
+            )
+        b64 = basis.to(torch.float64)
+        proj = b64 @ g
+        out = (b64 - proj.unsqueeze(-1) * g).to(basis.dtype if basis.is_floating_point() else torch.float32)
+        return orthonormal_rows(out)
+    mode = harmless_mean.mean(dim=0) if harmless_mean.dim() == 2 else harmless_mean
+    g = mode / mode.norm().clamp_min(1e-12)
     proj = basis @ g
     out = basis - proj.unsqueeze(-1) * g
     return orthonormal_rows(out)

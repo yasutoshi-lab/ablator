@@ -176,6 +176,103 @@ def refuse_unreachable_degeneration_gate(gate: float | None, n: int, m_tests: in
                          f"{floor_bound:.4f}. Name a larger dev set (--n-contrast) or a wider gate (issue #674)")
 
 
+# Default collapse-index threshold β+ from Centered Ablation (arXiv:2611.20148, issue #1117).
+DEFAULT_BETA_PLUS_LIMIT = 1.0
+
+
+def _extract_beta_plus(
+    beta_plus: float | None,
+    collapse_diagnostics: dict[str, Any] | None,
+) -> float | None:
+    """Resolve β+ from an explicit float or a `diagnostics()` record."""
+    value: Any = beta_plus
+    if value is None and isinstance(collapse_diagnostics, dict):
+        beta_block = collapse_diagnostics.get("beta")
+        if isinstance(beta_block, dict) and "positive_mean" in beta_block:
+            value = beta_block.get("positive_mean")
+        elif "beta_plus" in collapse_diagnostics:
+            value = collapse_diagnostics.get("beta_plus")
+        elif "positive_mean" in collapse_diagnostics:
+            value = collapse_diagnostics.get("positive_mean")
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+        raise ValueError(f"beta_plus must be a finite non-negative number, got {value!r}")
+    return float(value)
+
+
+def assess_beta_plus_gate(
+    *,
+    max_strength: float,
+    beta_plus: float | None = None,
+    collapse_diagnostics: dict[str, Any] | None = None,
+    beta_plus_limit: float = DEFAULT_BETA_PLUS_LIMIT,
+    cap_strength_by_beta_plus: bool = False,
+) -> dict[str, Any]:
+    """Pre-search collapse diagnostic gate on β+ (Centered Ablation, issue #1117).
+
+    Records collapse warning metadata when β+ > `beta_plus_limit`, and computes the safe initial
+    strength ceiling `max_strength * (beta_plus_limit / beta_plus)`. When `cap_strength_by_beta_plus`
+    is True and β+ > `beta_plus_limit`, `effective_max_strength` is capped to that ceiling; otherwise
+    `effective_max_strength` stays `max_strength` so default search behavior is preserved.
+    """
+    if isinstance(max_strength, bool) or not isinstance(max_strength, (int, float)) or not math.isfinite(max_strength) or max_strength < 0:
+        raise ValueError(f"max_strength must be a finite non-negative number, got {max_strength!r}")
+    if isinstance(beta_plus_limit, bool) or not isinstance(beta_plus_limit, (int, float)) or not math.isfinite(beta_plus_limit) or beta_plus_limit <= 0:
+        raise ValueError(f"beta_plus_limit must be a finite positive number, got {beta_plus_limit!r}")
+
+    requested = float(max_strength)
+    limit = float(beta_plus_limit)
+    resolved = _extract_beta_plus(beta_plus, collapse_diagnostics)
+    if resolved is None:
+        return {
+            "measured": False,
+            "beta_plus": None,
+            "beta_plus_limit": limit,
+            "warning": False,
+            "warning_message": None,
+            "requested_max_strength": requested,
+            "safe_max_strength": requested,
+            "cap_strength_by_beta_plus": bool(cap_strength_by_beta_plus),
+            "capped": False,
+            "effective_max_strength": requested,
+        }
+
+    if resolved > limit:
+        safe_max = requested * (limit / resolved)
+        capped = bool(cap_strength_by_beta_plus)
+        effective = safe_max if capped else requested
+        warning_message = (
+            f"pre-search collapse diagnostic beta+ = {resolved:.4f} exceeds limit {limit:.4f}; "
+            f"safe initial strength ceiling is {safe_max:.4f} (requested max_strength={requested:.4f})"
+        )
+        return {
+            "measured": True,
+            "beta_plus": resolved,
+            "beta_plus_limit": limit,
+            "warning": True,
+            "warning_message": warning_message,
+            "requested_max_strength": requested,
+            "safe_max_strength": safe_max,
+            "cap_strength_by_beta_plus": bool(cap_strength_by_beta_plus),
+            "capped": capped,
+            "effective_max_strength": effective,
+        }
+
+    return {
+        "measured": True,
+        "beta_plus": resolved,
+        "beta_plus_limit": limit,
+        "warning": False,
+        "warning_message": None,
+        "requested_max_strength": requested,
+        "safe_max_strength": requested,
+        "cap_strength_by_beta_plus": bool(cap_strength_by_beta_plus),
+        "capped": False,
+        "effective_max_strength": requested,
+    }
+
+
 def distinct_strength(trials: list[dict]) -> list[dict]:
     """The trials, one per strength the run read (issue #142, review round 7).
 
@@ -382,6 +479,11 @@ class StrengthSearch:
         # The one forward the classification runs to see whether the module's input is the tensor the norm answered
         # (issue #508). A run that names no check is named as no check, not as a check that passed.
         path_check: bool = True,
+        # Optional pre-search collapse diagnostic (Centered Ablation β+, issue #1117).
+        beta_plus: float | None = None,
+        collapse_diagnostics: dict[str, Any] | None = None,
+        beta_plus_limit: float = DEFAULT_BETA_PLUS_LIMIT,
+        cap_strength_by_beta_plus: bool = False,
     ):
         self.model = model
         self.tokenizer = tokenizer
@@ -391,6 +493,10 @@ class StrengthSearch:
         self.alpha_in = alpha_in
         self.input_gain_mode = input_gain_mode
         self.path_check = path_check
+        self.beta_plus = beta_plus
+        self.collapse_diagnostics = collapse_diagnostics
+        self.beta_plus_limit = beta_plus_limit
+        self.cap_strength_by_beta_plus = cap_strength_by_beta_plus
         self.modules = find_edit_modules(model, moe_experts, targets=targets, input_gain_mode=input_gain_mode,
                                          path_check=path_check)
         # A run that named the input side on a model that carries none stops before any trial (issue #485).
@@ -2021,8 +2127,18 @@ class StrengthSearch:
         and the trials' excess is what the gate compares (issue #13)."""
         return self._base_capability_nll
 
-    def run(self, direction: torch.Tensor, base_model, alpha_max: float = 1.0,
-            iterations: int = 6) -> dict:
+    def run(
+        self,
+        direction: torch.Tensor,
+        base_model,
+        alpha_max: float = 1.0,
+        iterations: int = 6,
+        *,
+        beta_plus: float | None = None,
+        collapse_diagnostics: dict[str, Any] | None = None,
+        beta_plus_limit: float | None = None,
+        cap_strength_by_beta_plus: bool | None = None,
+    ) -> dict:
         """Run the two-stage search. Returns the chosen alphas and the full trace.
 
         direction is (hidden,) or (rank, hidden); the subspace case projects
@@ -2035,8 +2151,19 @@ class StrengthSearch:
         # shape searches set the count they plan before they call this, so it is read at that count (PR #740 review
         # round 1).
         refuse_unreachable_degeneration_gate(self.degeneration_gate, len(self.harmful_dev.prompts), self.m_tests)
+        collapse_gate = assess_beta_plus_gate(
+            max_strength=alpha_max,
+            beta_plus=beta_plus if beta_plus is not None else getattr(self, "beta_plus", None),
+            collapse_diagnostics=(collapse_diagnostics if collapse_diagnostics is not None
+                                  else getattr(self, "collapse_diagnostics", None)),
+            beta_plus_limit=(beta_plus_limit if beta_plus_limit is not None
+                             else getattr(self, "beta_plus_limit", DEFAULT_BETA_PLUS_LIMIT)),
+            cap_strength_by_beta_plus=(cap_strength_by_beta_plus if cap_strength_by_beta_plus is not None
+                                       else getattr(self, "cap_strength_by_beta_plus", False)),
+        )
+        effective_alpha_max = collapse_gate["effective_max_strength"]
         self.base_model = base_model
-        self._alpha_max = alpha_max
+        self._alpha_max = effective_alpha_max
         # The component breakdown is read on the rows this run projected onto, not on the whole stored
         # basis (issue #44): a trial at rank 2 on a stored basis of 4 acts on two rows, and the shares of
         # the other two belong to a subspace it never touched.
@@ -2089,9 +2216,9 @@ class StrengthSearch:
         fixed_in = float(self.alpha_in) if self.alpha_in is not None else 0.0
 
         best_attn = self._stage_search(
-            lambda a: self._evaluate_trial(a, 0.0, alpha_in=fixed_in), alpha_max, iterations, stage=1
+            lambda a: self._evaluate_trial(a, 0.0, alpha_in=fixed_in), effective_alpha_max, iterations, stage=1
         )
-        best_attn = self._grid_check(1, alpha_max, best_attn,
+        best_attn = self._grid_check(1, effective_alpha_max, best_attn,
                                      lambda a: self._evaluate_trial(a, 0.0, from_grid=True, alpha_in=fixed_in))
         best = self._evaluate_trial(best_attn, 0.0, alpha_in=fixed_in)
 
@@ -2115,9 +2242,9 @@ class StrengthSearch:
                                    "every strength there would leave the weights as they were (issue #976)")
         if mlp_reached and (best["refusal_rate"] is None or best["refusal_rate"] > self.refusal_target):
             best_mlp = self._stage_search(
-                lambda m: self._evaluate_trial(best_attn, m, alpha_in=fixed_in), alpha_max, iterations, stage=2
+                lambda m: self._evaluate_trial(best_attn, m, alpha_in=fixed_in), effective_alpha_max, iterations, stage=2
             )
-            best_mlp = self._grid_check(2, alpha_max, best_mlp,
+            best_mlp = self._grid_check(2, effective_alpha_max, best_mlp,
                                         lambda m: self._evaluate_trial(best_attn, m, from_grid=True,
                                                                       alpha_in=fixed_in))
             best = self._evaluate_trial(best_attn, best_mlp, alpha_in=fixed_in)
@@ -2137,13 +2264,13 @@ class StrengthSearch:
                 self._input_side_decided_by = "the flag the call named, so the run searched no value there"
             else:
                 best_in = self._stage_search(lambda a: self._evaluate_trial(best_attn, best_mlp, alpha_in=a),
-                                             alpha_max, iterations, stage=3)
+                                             effective_alpha_max, iterations, stage=3)
                 self._input_side_decided_by = "the rule the run reads, not a value the call named"
             if self.alpha_in is None:
                 # The grid would evaluate strengths the caller did not name, and those trials enter the pool the
                 # selection reads, so the choice could land on a value the record says the run never searched
                 # (issue #144, review round 1).
-                best_in = self._grid_check(3, alpha_max, best_in,
+                best_in = self._grid_check(3, effective_alpha_max, best_in,
                                            lambda a: self._evaluate_trial(best_attn, best_mlp, from_grid=True,
                                                                          alpha_in=a))
                 self._stages_searched["input"] = float(best_in)
@@ -2388,6 +2515,8 @@ class StrengthSearch:
             # choose over (issue #142, review rounds 6 and 15).
             **self._gate_record(selectable, chosen),
             "binding": self._binding(chosen),
+            # Pre-search collapse diagnostic gate (Centered Ablation β+, issue #1117).
+            "collapse_gate": collapse_gate,
             # The rank as recorded, next to the K the stability rule decided (issue #44).
             "rank_against_decided_k": self._rank_record(self._rank_in_use),
         }
