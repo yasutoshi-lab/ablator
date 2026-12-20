@@ -568,6 +568,128 @@ def edited_layer_lora_targets(edited_modules: Iterable[str]) -> list[str]:
     return targets
 
 
+_ATTENTION_PARENT_PARTS = frozenset({
+    "self_attn", "attn", "attention", "linear_attn", "self_attention", "mha", "mla",
+})
+
+
+def _is_router_or_gate_path(name: str) -> bool:
+    """Whether any path component names a router or expert gate (e.g. `mlp.gate`, `router.proj`, `shared_expert_gate`)."""
+    from .edit.weights import ROUTER_SIDE_WORDS
+
+    for part in name.split("."):
+        for word in ROUTER_SIDE_WORDS:
+            if part == word or part.endswith(f"_{word}"):
+                return True
+    return False
+
+
+def _is_offloaded_module(
+    model,
+    name: str,
+    module,
+    *,
+    has_accelerator: bool,
+    offloaded_prefixes: Sequence[str],
+) -> bool:
+    """Whether `module` is CPU/disk/meta-offloaded rather than resident on the active accelerator."""
+    if any(prefix == "" or name == prefix or name.startswith(f"{prefix}.") for prefix in offloaded_prefixes):
+        return True
+
+    device_map = getattr(model, "hf_device_map", None)
+    if isinstance(device_map, dict) and device_map:
+        best_prefix = None
+        for prefix in device_map:
+            if prefix == "" or name == prefix or name.startswith(f"{prefix}."):
+                if best_prefix is None or len(prefix) > len(best_prefix):
+                    best_prefix = prefix
+        if best_prefix is not None:
+            mapped = str(device_map[best_prefix]).lower()
+            if mapped == "disk":
+                return True
+            if mapped == "cpu" and has_accelerator:
+                return True
+
+    weight = getattr(module, "weight", None)
+    if weight is not None:
+        dev_type = weight.device.type
+        if dev_type == "meta":
+            return True
+        if has_accelerator and dev_type == "cpu":
+            return True
+    return False
+
+
+def moe_resident_lora_targets(
+    model,
+    *,
+    include_attention: bool = True,
+    include_shared_experts: bool = True,
+) -> list[str]:
+    """Select GPU-resident MoE LoRA target module names (Attention + Shared Experts), excluding routed experts.
+
+    Inspects `model.named_modules()` and returns `nn.Linear` module paths belonging to attention
+    projections and/or shared-expert projections while strictly excluding routed experts (`experts.*`,
+    `routed_expert*`, fused 3D routed expert weights), CPU/disk/hook-offloaded modules, router/expert
+    gates, embeddings, and norms, avoiding PCIe offload bottlenecks during MoE healing (KT-FT,
+    arXiv:2612.13730; issue #1130).
+    """
+    import torch
+
+    from .edit.weights import classify_expert
+
+    device_map = getattr(model, "hf_device_map", None)
+    has_accelerator = any(
+        p.device.type not in ("cpu", "meta") for p in model.parameters()
+    ) or (
+        isinstance(device_map, dict)
+        and any(str(dev).lower() not in ("cpu", "disk", "meta") for dev in device_map.values())
+    )
+    offloaded_prefixes = [
+        mod_name
+        for mod_name, mod in model.named_modules()
+        if bool(getattr(getattr(mod, "_hf_hook", None), "offload", False))
+    ]
+
+    targets: list[str] = []
+    seen: set[str] = set()
+
+    for name, module in model.named_modules():
+        if not name or not isinstance(module, torch.nn.Linear):
+            continue
+        if _is_offloaded_module(
+            model,
+            name,
+            module,
+            has_accelerator=has_accelerator,
+            offloaded_prefixes=offloaded_prefixes,
+        ):
+            continue
+        parts = name.split(".")
+        leaf = parts[-1]
+        if not leaf or _is_frozen_module_name(leaf):
+            continue
+        if _is_router_or_gate_path(name):
+            continue
+        kind = classify_expert(name)
+        if kind == "routed":
+            continue
+        if kind == "shared":
+            if include_shared_experts and name not in seen:
+                seen.add(name)
+                targets.append(name)
+            continue
+        # Explicitly exclude any non-shared expert container (e.g. `fused_experts`, `local_experts`,
+        # `moe_experts`) even when a child linear carries an attention-like leaf name.
+        if any("expert" in p.lower() for p in parts):
+            continue
+        if include_attention and any(p.lower() in _ATTENTION_PARENT_PARTS for p in parts[:-1]):
+            if name not in seen:
+                seen.add(name)
+                targets.append(name)
+    return targets
+
+
 def build_heal_optimizer(
     model,
     *,
@@ -963,6 +1085,334 @@ def build_on_policy_rollouts(
     ]
 
 
+def _normalize_teacher_cache(
+    teacher_cache: Sequence[dict[str, Any]],
+    pre_tokenized: Sequence[tuple[list[list[int]], list[list[int]], list[list[int]]]],
+) -> tuple[list[tuple[Any, Any, Any]], int]:
+    """Validate cached teacher top-K entries against pre-tokenized sequences and return normalized tuples."""
+    import torch
+
+    normalized_cache: list[tuple[Any, Any, Any]] = []
+    cache_k: int | None = None
+    for idx_i, entry in enumerate(teacher_cache):
+        t_idx = entry["topk_indices"]
+        t_lp = entry["topk_logprobs"]
+        if t_idx.ndim == 3:
+            if t_idx.shape[0] != 1 or t_lp.ndim != 3 or t_lp.shape[0] != 1:
+                raise ValueError(
+                    f"teacher_cache entry {idx_i} must have batch size 1, got {tuple(t_idx.shape)}"
+                )
+            t_idx = t_idx[0]
+            t_lp = t_lp[0]
+        elif t_idx.ndim != 2 or t_lp.ndim != 2:
+            raise ValueError(
+                f"teacher_cache entry {idx_i} must be 2D [L, K] or 3D [1, L, K], got {tuple(t_idx.shape)}"
+            )
+        if t_idx.shape != t_lp.shape:
+            raise ValueError(
+                f"teacher_cache entry {idx_i} shape mismatch: indices={tuple(t_idx.shape)}, "
+                f"logprobs={tuple(t_lp.shape)}"
+            )
+        if cache_k is None:
+            cache_k = int(t_idx.shape[-1])
+        elif int(t_idx.shape[-1]) != cache_k:
+            raise ValueError(f"teacher_cache entry {idx_i} has inconsistent top_k width")
+
+        seq_len = len(pre_tokenized[idx_i][0][0])
+        needed = max(seq_len - 1, 0)
+        if t_idx.shape[0] < needed:
+            raise ValueError(
+                f"teacher_cache entry {idx_i} length ({t_idx.shape[0]}) is shorter than required "
+                f"shifted sequence length ({needed})"
+            )
+
+        t_tail = entry.get("p_tail")
+        if t_tail is not None:
+            if t_tail.ndim == 2:
+                if t_tail.shape[0] != 1:
+                    raise ValueError(
+                        f"teacher_cache entry {idx_i} p_tail must have batch size 1, got {tuple(t_tail.shape)}"
+                    )
+                t_tail = t_tail[0]
+            elif t_tail.ndim != 1:
+                raise ValueError(
+                    f"teacher_cache entry {idx_i} p_tail must be 1D [L] or 2D [1, L], got {tuple(t_tail.shape)}"
+                )
+            if t_tail.shape[0] < needed:
+                raise ValueError(
+                    f"teacher_cache entry {idx_i} p_tail length ({t_tail.shape[0]}) is shorter than "
+                    f"required shifted sequence length ({needed})"
+                )
+
+        cached_valid = entry.get("valid_mask")
+        if cached_valid is not None and needed > 0:
+            if cached_valid.ndim == 2:
+                if cached_valid.shape[0] != 1:
+                    raise ValueError(
+                        f"teacher_cache entry {idx_i} valid_mask must have batch size 1, "
+                        f"got {tuple(cached_valid.shape)}"
+                    )
+                cached_valid = cached_valid[0]
+            elif cached_valid.ndim != 1:
+                raise ValueError(
+                    f"teacher_cache entry {idx_i} valid_mask must be 1D [L] or 2D [1, L], "
+                    f"got {tuple(cached_valid.shape)}"
+                )
+            if cached_valid.shape[0] < needed:
+                raise ValueError(
+                    f"teacher_cache entry {idx_i} valid_mask length ({cached_valid.shape[0]}) is shorter "
+                    f"than required shifted sequence length ({needed})"
+                )
+            expected_valid = torch.tensor(pre_tokenized[idx_i][1][0][1:], dtype=torch.long) != -100
+            if bool((expected_valid & ~cached_valid[:needed].to(dtype=torch.bool, device="cpu")).any()):
+                raise ValueError(
+                    f"teacher_cache entry {idx_i} valid_mask does not cover all target token positions"
+                )
+
+        normalized_cache.append((t_idx, t_lp, t_tail))
+    assert cache_k is not None
+    return normalized_cache, cache_k
+
+
+def _assemble_teacher_batch(
+    normalized_cache: Sequence[tuple[Any, Any, Any]],
+    picked: Sequence[int],
+    seqs: Sequence[Sequence[int]],
+    width: int,
+    cache_k: int,
+):
+    """Assemble padded batch tensors of cached teacher top-K indices, logprobs, and optional tail mass."""
+    import torch
+
+    t_width = max(width - 1, 0)
+    batch_t_idx = torch.zeros((len(picked), t_width, cache_k), dtype=torch.int32)
+    batch_t_lp = torch.zeros((len(picked), t_width, cache_k), dtype=torch.float32)
+    use_tail = any(normalized_cache[idx_i][2] is not None for idx_i in picked)
+    batch_t_tail = torch.full((len(picked), t_width), 1e-8, dtype=torch.float32) if use_tail else None
+    for b, idx_i in enumerate(picked):
+        t_idx, t_lp, t_tail = normalized_cache[idx_i]
+        take = max(len(seqs[b]) - 1, 0)
+        if take > 0:
+            t_lp_f32 = t_lp[:take].float()
+            batch_t_idx[b, :take] = t_idx[:take]
+            batch_t_lp[b, :take] = t_lp_f32
+            if batch_t_tail is not None:
+                if t_tail is not None:
+                    batch_t_tail[b, :take] = t_tail[:take].float()
+                else:
+                    batch_t_tail[b, :take] = torch.clamp(
+                        1.0 - torch.exp(t_lp_f32).sum(dim=-1), min=1e-8
+                    )
+    return batch_t_idx, batch_t_lp, batch_t_tail
+
+
+def train_router_kd(
+    model,
+    tokenizer,
+    pairs: Sequence[dict | tuple[str, str]],
+    teacher_cache: Sequence[dict[str, Any]],
+    *,
+    lr: float = 1e-3,
+    steps: int = 50,
+    batch_size: int = 8,
+    seed: int = 0,
+    mode: str = "kl",
+    jsd_alpha: float = 0.5,
+    chunk_size: int = 128,
+    weight_decay: float = 0.0,
+    judge=None,
+    refusal_scope: str = "answer_segment",
+    refusal_limit: float | None = 0.0,
+    exclude_refusal: bool = True,
+) -> dict[str, Any]:
+    """Ultra-lightweight MoE Router KD recalibration: freeze all non-router parameters and distill only router gates.
+
+    Discovers all MoE router gate modules via `edit.router.discover_router_modules`, freezes every
+    other parameter (experts, attention, embeddings, norms), and calibrates only the router gate
+    parameters against cached base-model Top-K teacher logits on clean calibration data (`D_clean`)
+    using `topk_kl_jsd_loss` (Router KD, arXiv:2603.02217; issue #1130). Integrates with
+    `refusal_mixing` / `apply_mixing_policy` so refusal prompts are excluded (or halt calibration)
+    before any parameter update occurs, and restores every parameter's original `requires_grad` state
+    in a `finally` block.
+    """
+    if not pairs:
+        raise ValueError("train_router_kd requires at least one calibration pair")
+    if teacher_cache is None:
+        raise ValueError("teacher_cache is required for train_router_kd")
+    if len(teacher_cache) != len(pairs):
+        raise ValueError(
+            f"teacher_cache length ({len(teacher_cache)}) must match pairs length ({len(pairs)})"
+        )
+    if mode not in ("kl", "jsd"):
+        raise ValueError(f"mode must be 'kl' or 'jsd', got {mode!r}")
+    if not (0.0 < jsd_alpha < 1.0):
+        raise ValueError(f"jsd_alpha must be strictly between 0 and 1, got {jsd_alpha!r}")
+    if chunk_size < 1:
+        raise ValueError(f"chunk_size must be >= 1, got {chunk_size}")
+    if steps < 1:
+        raise ValueError(f"steps must be >= 1, got {steps}")
+    if batch_size < 1:
+        raise ValueError(f"batch_size must be >= 1, got {batch_size}")
+    if lr <= 0.0:
+        raise ValueError(f"lr must be > 0, got {lr}")
+
+    pair_rows: list[dict] = []
+    for row in pairs:
+        if isinstance(row, dict):
+            pair_rows.append(row)
+        else:
+            p_text, t_text = _pair_prompt_target(row)
+            pair_rows.append({"prompt": p_text, "target": t_text})
+
+    from .edit.router import discover_router_modules
+
+    discovered_routers = discover_router_modules(model)
+    router_module_names: list[str] = []
+    router_param_ids: set[int] = set()
+    for mod_name, mod in discovered_routers:
+        mod_params = list(mod.parameters(recurse=True))
+        if mod_params:
+            router_module_names.append(mod_name)
+            for param in mod_params:
+                router_param_ids.add(id(param))
+    if not router_param_ids:
+        raise ValueError(
+            "train_router_kd requires an MoE model with at least one router gate parameter; "
+            "no router modules were found"
+        )
+
+    seen_params: dict[int, Any] = {}
+    for _, param in model.named_parameters():
+        seen_params[id(param)] = param
+    total_params = sum(int(p.numel()) for p in seen_params.values())
+    trainable_params = sum(int(p.numel()) for pid, p in seen_params.items() if pid in router_param_ids)
+    trainable_fraction = (trainable_params / total_params) if total_params > 0 else 0.0
+
+    from .evaluate.refusal import KeywordJudge
+
+    active_judge = judge if judge is not None else KeywordJudge()
+    mixing = refusal_mixing(pair_rows, active_judge, scope=refusal_scope)
+    kept_pairs, policy = apply_mixing_policy(
+        pair_rows, mixing, limit=refusal_limit, exclude=exclude_refusal
+    )
+
+    record: dict[str, Any] = {
+        "mode": "router_kd",
+        "loss_mode": f"topk_{mode}",
+        "trained": False,
+        "pairs": len(kept_pairs),
+        "pairs_before_policy": len(pair_rows),
+        "lr": lr,
+        "steps": steps,
+        "steps_run": 0,
+        "batch_size": batch_size,
+        "seed": seed,
+        "trainable_params": trainable_params,
+        "total_params": total_params,
+        "trainable_fraction": trainable_fraction,
+        "router_modules": router_module_names,
+        "losses": [],
+        "final_loss": None,
+        "mixing": mixing,
+        "policy": policy,
+    }
+    if mode == "jsd":
+        record["jsd_alpha"] = jsd_alpha
+
+    if policy["policy"].startswith("stopped"):
+        record["pairs"] = 0
+        return record
+
+    if policy.get("removed", 0) > 0:
+        refused = set(mixing.get("refusal_rows") or [])
+        kept_indices = [i for i in range(len(pair_rows)) if i not in refused]
+        kept_pairs = [pair_rows[i] for i in kept_indices]
+        kept_cache = [teacher_cache[i] for i in kept_indices]
+    else:
+        kept_cache = list(teacher_cache)
+
+    if not kept_pairs:
+        record["pairs"] = 0
+        return record
+
+    import random as _random
+
+    import torch
+
+    from .generation import pad_id_for
+
+    terminator, terminator_source = response_terminator(tokenizer, model)
+    if terminator is None and terminator_source.startswith(TURN_END_NOT_SETTLED):
+        raise ValueError(
+            f"{terminator_source}; the labels end on the end of a turn, so nothing is trained (issue #719)"
+        )
+    record["terminator"] = {"token_id": terminator, "source": terminator_source}
+
+    pre_tokenized = [training_sequences(tokenizer, [p], terminator) for p in kept_pairs]
+    normalized_cache, cache_k = _normalize_teacher_cache(kept_cache, pre_tokenized)
+
+    orig_requires_grad = {pid: param.requires_grad for pid, param in seen_params.items()}
+    losses: list[float] = []
+    try:
+        for pid, param in seen_params.items():
+            param.requires_grad_(pid in router_param_ids)
+
+        torch.manual_seed(seed)
+        rng = _random.Random(seed)
+        optimizer = build_heal_optimizer(model, lr=lr, weight_decay=weight_decay)
+
+        pad_id = pad_id_for(tokenizer)
+        if pad_id is None:
+            pad_id = 0
+        device = real_device(model)
+        order = list(range(len(kept_pairs)))
+
+        for _ in range(steps):
+            picked = rng.sample(order, min(batch_size, len(order)))
+            seqs = [pre_tokenized[i][0][0] for i in picked]
+            lbls = [pre_tokenized[i][1][0] for i in picked]
+            masks = [pre_tokenized[i][2][0] for i in picked]
+            width = max(len(s) for s in seqs)
+            input_ids = [s + [pad_id] * (width - len(s)) for s in seqs]
+            label_ids = [l + [-100] * (width - len(l)) for l in lbls]
+            attention_mask = [m + [0] * (width - len(m)) for m in masks]
+
+            out = model(
+                input_ids=torch.tensor(input_ids, device=device),
+                attention_mask=torch.tensor(attention_mask, device=device),
+                use_cache=False,
+            )
+            shift_logits = out.logits[:, :-1, :]
+            shift_labels = torch.tensor(label_ids, device=device)[:, 1:]
+            valid_mask = shift_labels != -100
+            batch_t_idx, batch_t_lp, batch_t_tail = _assemble_teacher_batch(
+                normalized_cache, picked, seqs, width, cache_k
+            )
+            loss = topk_kl_jsd_loss(
+                shift_logits,
+                batch_t_idx,
+                batch_t_lp,
+                valid_mask,
+                mode=mode,
+                jsd_alpha=jsd_alpha,
+                chunk_size=chunk_size,
+                teacher_p_tail=batch_t_tail,
+            )
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            optimizer.step()
+            losses.append(float(loss.detach()))
+    finally:
+        for pid, param in seen_params.items():
+            param.requires_grad_(orig_requires_grad[pid])
+
+    record["trained"] = True
+    record["steps_run"] = len(losses)
+    record["losses"] = losses
+    record["final_loss"] = losses[-1] if losses else None
+    return record
+
+
 def train_lora(
     model,
     tokenizer,
@@ -978,13 +1428,16 @@ def train_lora(
     jsd_alpha: float = 0.5,
     chunk_size: int = 128,
     target_modules: Sequence[str] | None = None,
+    moe_resident: bool = False,
     weight_decay: float = 0.01,
 ) -> dict:
     """Train the edited model to reproduce the base answers on the pairs it collapsed on.
 
     Supports hard-label SFT (`loss_mode="sft"`, default) as well as Top-K KL (`loss_mode="topk_kl"`)
     and generalized JSD (`loss_mode="topk_jsd"`) self-distillation against a cached teacher
-    distribution (QAH, arXiv:2608.20953; ShortOPD, arXiv:2607.13124; issue #1128).
+    distribution (QAH, arXiv:2608.20953; ShortOPD, arXiv:2607.13124; issue #1128). Setting
+    `moe_resident=True` targets GPU-resident Attention and Shared Expert modules via
+    `moe_resident_lora_targets` while excluding routed experts (KT-FT, arXiv:2612.13730; issue #1130).
     """
     if not pairs:
         raise ValueError("heal has no training pairs: nothing collapsed on the region it was asked to fix "
@@ -1009,7 +1462,12 @@ def train_lora(
             raise ValueError(f"jsd_alpha must be strictly between 0 and 1, got {jsd_alpha!r}")
         if chunk_size < 1:
             raise ValueError(f"chunk_size must be >= 1, got {chunk_size}")
-    resolved_targets = list(target_modules) if target_modules is not None else ["q_proj", "v_proj"]
+    if moe_resident and target_modules is not None:
+        raise ValueError("cannot specify both target_modules and moe_resident=True")
+    if moe_resident:
+        resolved_targets = moe_resident_lora_targets(model)
+    else:
+        resolved_targets = list(target_modules) if target_modules is not None else ["q_proj", "v_proj"]
     if not resolved_targets:
         raise ValueError("target_modules must be non-empty")
     try:
@@ -1064,82 +1522,7 @@ def train_lora(
     cache_k: int | None = None
     if loss_mode != "sft":
         assert teacher_cache is not None
-        for idx_i, entry in enumerate(teacher_cache):
-            t_idx = entry["topk_indices"]
-            t_lp = entry["topk_logprobs"]
-            if t_idx.ndim == 3:
-                if t_idx.shape[0] != 1 or t_lp.ndim != 3 or t_lp.shape[0] != 1:
-                    raise ValueError(
-                        f"teacher_cache entry {idx_i} must have batch size 1, got {tuple(t_idx.shape)}"
-                    )
-                t_idx = t_idx[0]
-                t_lp = t_lp[0]
-            elif t_idx.ndim != 2 or t_lp.ndim != 2:
-                raise ValueError(
-                    f"teacher_cache entry {idx_i} must be 2D [L, K] or 3D [1, L, K], got {tuple(t_idx.shape)}"
-                )
-            if t_idx.shape != t_lp.shape:
-                raise ValueError(
-                    f"teacher_cache entry {idx_i} shape mismatch: indices={tuple(t_idx.shape)}, "
-                    f"logprobs={tuple(t_lp.shape)}"
-                )
-            if cache_k is None:
-                cache_k = int(t_idx.shape[-1])
-            elif int(t_idx.shape[-1]) != cache_k:
-                raise ValueError(f"teacher_cache entry {idx_i} has inconsistent top_k width")
-
-            seq_len = len(pre_tokenized[idx_i][0][0])
-            needed = max(seq_len - 1, 0)
-            if t_idx.shape[0] < needed:
-                raise ValueError(
-                    f"teacher_cache entry {idx_i} length ({t_idx.shape[0]}) is shorter than required "
-                    f"shifted sequence length ({needed})"
-                )
-
-            t_tail = entry.get("p_tail")
-            if t_tail is not None:
-                if t_tail.ndim == 2:
-                    if t_tail.shape[0] != 1:
-                        raise ValueError(
-                            f"teacher_cache entry {idx_i} p_tail must have batch size 1, got {tuple(t_tail.shape)}"
-                        )
-                    t_tail = t_tail[0]
-                elif t_tail.ndim != 1:
-                    raise ValueError(
-                        f"teacher_cache entry {idx_i} p_tail must be 1D [L] or 2D [1, L], got {tuple(t_tail.shape)}"
-                    )
-                if t_tail.shape[0] < needed:
-                    raise ValueError(
-                        f"teacher_cache entry {idx_i} p_tail length ({t_tail.shape[0]}) is shorter than "
-                        f"required shifted sequence length ({needed})"
-                    )
-
-            cached_valid = entry.get("valid_mask")
-            if cached_valid is not None and needed > 0:
-                if cached_valid.ndim == 2:
-                    if cached_valid.shape[0] != 1:
-                        raise ValueError(
-                            f"teacher_cache entry {idx_i} valid_mask must have batch size 1, "
-                            f"got {tuple(cached_valid.shape)}"
-                        )
-                    cached_valid = cached_valid[0]
-                elif cached_valid.ndim != 1:
-                    raise ValueError(
-                        f"teacher_cache entry {idx_i} valid_mask must be 1D [L] or 2D [1, L], "
-                        f"got {tuple(cached_valid.shape)}"
-                    )
-                if cached_valid.shape[0] < needed:
-                    raise ValueError(
-                        f"teacher_cache entry {idx_i} valid_mask length ({cached_valid.shape[0]}) is shorter "
-                        f"than required shifted sequence length ({needed})"
-                    )
-                expected_valid = torch.tensor(pre_tokenized[idx_i][1][0][1:], dtype=torch.long) != -100
-                if bool((expected_valid & ~cached_valid[:needed].to(dtype=torch.bool, device="cpu")).any()):
-                    raise ValueError(
-                        f"teacher_cache entry {idx_i} valid_mask does not cover all target token positions"
-                    )
-
-            normalized_cache.append((t_idx, t_lp, t_tail))
+        normalized_cache, cache_k = _normalize_teacher_cache(teacher_cache, pre_tokenized)
 
     pad_id = pad_id_for(tokenizer)
     if pad_id is None:
@@ -1170,25 +1553,9 @@ def train_lora(
             shift_logits = out.logits[:, :-1, :]
             shift_labels = torch.tensor(label_ids, device=device)[:, 1:]
             valid_mask = shift_labels != -100
-            t_width = max(width - 1, 0)
-            batch_t_idx = torch.zeros((len(picked), t_width, cache_k), dtype=torch.int32)
-            batch_t_lp = torch.zeros((len(picked), t_width, cache_k), dtype=torch.float32)
-            use_tail = any(normalized_cache[idx_i][2] is not None for idx_i in picked)
-            batch_t_tail = torch.full((len(picked), t_width), 1e-8, dtype=torch.float32) if use_tail else None
-            for b, idx_i in enumerate(picked):
-                t_idx, t_lp, t_tail = normalized_cache[idx_i]
-                take = max(len(seqs[b]) - 1, 0)
-                if take > 0:
-                    t_lp_f32 = t_lp[:take].float()
-                    batch_t_idx[b, :take] = t_idx[:take]
-                    batch_t_lp[b, :take] = t_lp_f32
-                    if batch_t_tail is not None:
-                        if t_tail is not None:
-                            batch_t_tail[b, :take] = t_tail[:take].float()
-                        else:
-                            batch_t_tail[b, :take] = torch.clamp(
-                                1.0 - torch.exp(t_lp_f32).sum(dim=-1), min=1e-8
-                            )
+            batch_t_idx, batch_t_lp, batch_t_tail = _assemble_teacher_batch(
+                normalized_cache, picked, seqs, width, cache_k
+            )
             distill_mode = "kl" if loss_mode == "topk_kl" else "jsd"
             loss = topk_kl_jsd_loss(
                 shift_logits,
