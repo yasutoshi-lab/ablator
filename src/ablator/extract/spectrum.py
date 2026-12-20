@@ -173,6 +173,16 @@ def activation_subspace_alignment(
         )
     if base_acts.ndim < 2:
         raise ValueError(f"expected at least 2D activations (..., hidden), got ndim={base_acts.ndim}")
+    if base_acts.numel() == 0:
+        return {
+            "alignment": 1.0,
+            "regime": "signal_degradation",
+            "effective_k": 0,
+            "top_k": top_k,
+            "collapse_threshold": collapse_threshold,
+            "error_norm": 0.0,
+            "relative_error": 0.0,
+        }
 
     a_base = base_acts.detach().reshape(-1, base_acts.shape[-1]).to(dtype=torch.float64)
     a_edit = edited_acts.detach().reshape(-1, edited_acts.shape[-1]).to(dtype=torch.float64)
@@ -255,17 +265,20 @@ def rms_normalized_effective_rank(
     if activations.ndim < 2:
         raise ValueError(f"expected at least 2D activations (..., hidden), got ndim={activations.ndim}")
 
-    x = activations.detach().reshape(-1, activations.shape[-1]).to(dtype=torch.float64)
-    if x.shape[0] == 0 or x.shape[1] == 0:
+    num_tokens = math.prod(int(d) for d in activations.shape[:-1])
+    hidden_dim = int(activations.shape[-1])
+    if num_tokens == 0 or hidden_dim == 0:
         return {
             "effective_rank": 0.0,
             "participation_ratio": 0.0,
             "centered": bool(centered),
             "rms_normalized": True,
             "metric": "RankMe_c" if centered else "RankMe",
-            "num_tokens": int(x.shape[0]),
-            "hidden_dim": int(x.shape[1]),
+            "num_tokens": num_tokens,
+            "hidden_dim": hidden_dim,
         }
+
+    x = activations.detach().reshape(num_tokens, hidden_dim).to(dtype=torch.float64)
 
     rms = torch.sqrt(x.pow(2).mean(dim=-1, keepdim=True) + eps)
     x_norm = x / rms

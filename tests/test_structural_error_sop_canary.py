@@ -239,6 +239,13 @@ class TestCollapseDiagnosticsAndRmsRank:
         assert norm_res["rms_normalized"] is True
         assert norm_res["effective_rank"] == pytest.approx(clean_centered["effective_rank"], rel=0.05)
 
+        # Zero-width hidden dim and zero-token tensors are handled without reshape errors
+        zero_width = rms_normalized_effective_rank(torch.empty(4, 0), centered=True)
+        assert zero_width["effective_rank"] == 0.0
+        assert zero_width["num_tokens"] == 4
+        assert zero_width["hidden_dim"] == 0
+        assert activation_subspace_alignment(torch.empty(4, 0), torch.empty(4, 0))["alignment"] == 1.0
+
 
 class TestSyntheticSopCanary:
     def test_prompt_generation_is_deterministic_and_structured(self) -> None:
@@ -369,3 +376,9 @@ class TestSyntheticSopCanary:
         assert rep_score["duplicate_steps"] == 1
         assert rep_score["order_correct"] is False
         assert rep_score["exact_adherence"] is False
+
+        # 6. Multiple expected codes in reverse order on a single line fail order_correct
+        single_line_rev = "1. " + " ".join(f"[{step['code']}]" for step in reversed(spec["expected_steps"]))
+        single_rev_score = score_sop_response(single_line_rev, spec)
+        assert single_rev_score["order_correct"] is False
+        assert single_rev_score["exact_adherence"] is False

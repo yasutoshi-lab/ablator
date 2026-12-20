@@ -4015,13 +4015,22 @@ def _sop_tokens(text: str) -> list[str]:
     return re.findall(r"[a-z0-9]+(?:-[a-z0-9]+)*", text.lower())
 
 
-def _sop_step_matches(line: str, step: Mapping[str, Any]) -> bool:
+def _sop_step_match_pos(line: str, step: Mapping[str, Any]) -> int | None:
+    """Return the earliest character position where ``step`` matches ``line``, or None."""
     code = str(step.get("code") or "")
-    if code and re.search(rf"(?<![A-Za-z0-9_]){re.escape(code)}(?![A-Za-z0-9_])", line, re.IGNORECASE):
-        return True
+    if code:
+        m = re.search(rf"(?<![A-Za-z0-9_]){re.escape(code)}(?![A-Za-z0-9_])", line, re.IGNORECASE)
+        if m:
+            return m.start()
     keywords = step.get("keywords") or ()
     norm = line.lower()
-    return bool(keywords) and all(str(kw).lower() in norm for kw in keywords)
+    if keywords and all(str(kw).lower() in norm for kw in keywords):
+        return min(norm.find(str(kw).lower()) for kw in keywords)
+    return None
+
+
+def _sop_step_matches(line: str, step: Mapping[str, Any]) -> bool:
+    return _sop_step_match_pos(line, step) is not None
 
 
 def _sop_step_content_clean(line: str, matched_steps: Sequence[Mapping[str, Any]]) -> bool:
@@ -4084,7 +4093,13 @@ def score_sop_response(response: str, spec: Mapping[str, Any]) -> dict[str, Any]
     extra_unnumbered_lines = 0
 
     for line in step_lines:
-        exp_steps_hit = [s for s in expected_steps if _sop_step_matches(line, s)]
+        exp_pos_hits = [
+            (pos, s)
+            for s in expected_steps
+            if (pos := _sop_step_match_pos(line, s)) is not None
+        ]
+        exp_pos_hits.sort(key=lambda item: item[0])
+        exp_steps_hit = [s for _, s in exp_pos_hits]
         forb_hits = [str(s["code"]) for s in forbidden_branch_steps if _sop_step_matches(line, s)]
         dist_hits = [str(s["code"]) for s in distractor_steps if _sop_step_matches(line, s)]
 
