@@ -10394,6 +10394,10 @@ def _cmd_capability_reference(args: argparse.Namespace) -> int:
         print("INPUT ERROR: --chat-template-kwargs cannot be used with commercial API --provider / reference runs "
               "(the provider applies its own chat template; issue #914)", file=sys.stderr)
         return 2
+    if getattr(args, "eval_profile", None) is not None or getattr(args, "thinking_mode", None) is not None:
+        print("INPUT ERROR: --eval-profile and --thinking-mode configure local model evaluation profiles and "
+              "cannot be combined with commercial API --provider reference runs (issues #914, #922)", file=sys.stderr)
+        return 2
     try:
         spec = resolve_provider(getattr(args, "provider", None), backend=args.backend)
         if spec is None:

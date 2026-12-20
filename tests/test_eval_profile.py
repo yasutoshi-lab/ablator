@@ -2247,3 +2247,30 @@ def test_non_evalscope_agentic_rejects_unforwarded_explicit_gen_kwargs(tmp_path,
     assert len(seen) == 1
     ev_ok = manifest_mod.load(run_dir)["events"][-1]
     assert json.loads(ev_ok["details"]["gen_kwargs"])["max_tokens"] == 32768
+
+
+def test_eval_profile_flags_refused_on_commercial_api_provider_reference_runs(tmp_path):
+    run_dir = tmp_path / "run_api"
+    manifest_mod.init_manifest(run_dir, model="Qwen/Qwen3.6-35B-A3B", config="eval", seed=0)
+    cfg_root = tmp_path / "configs"
+    (cfg_root / "eval").mkdir(parents=True)
+    (cfg_root / "eval" / "default.yaml").write_text(
+        "generation:\n  gen_kwargs: max_new_tokens=1024\n"
+        "capability:\n  instruction_following:\n    enabled: true\n",
+        encoding="utf-8",
+    )
+
+    rc_cap = cli.main([
+        "capability", "--model", "gpt-4o-2024-11-20", "--provider", "openai",
+        "--run-dir", str(run_dir), "--config-root", str(cfg_root),
+        "--tasks", "gsm8k_cot", "--thinking-mode", "on",
+    ])
+    assert rc_cap == 2
+
+    rc_ag = cli.main([
+        "agentic", "--runner", "evalscope", "--provider", "openai",
+        "--model", "gpt-4o-2024-11-20", "--run-dir", str(run_dir),
+        "--config-root", str(cfg_root), "--tasks", "ifbench", "--thinking-mode", "on",
+    ])
+    assert rc_ag == 1
+    assert "--eval-profile" in manifest_mod.load(run_dir)["events"][-1]["details"]["error"]
