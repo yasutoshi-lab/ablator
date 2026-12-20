@@ -3097,10 +3097,13 @@ def format_judgment_tendency_section(payload: dict[str, Any] | None) -> list[str
         ]
         for metric_name, entry in group.items():
             row = entry if isinstance(entry, dict) else {}
+            clusters_used = row.get("n_clusters_paired")
+            if clusters_used is None:
+                clusters_used = row.get("n_clusters", "-")
             block.append(
                 f"| `{metric_name}` | {_fmt_num(row.get('base'))} | {_fmt_num(row.get('edited'))} | "
                 f"{_fmt_num(row.get('delta'), signed=True)} | {_fmt_ci(row)} | "
-                f"{row.get('n_clusters', '-')} |"
+                f"{clusters_used} |"
             )
         return block
 
