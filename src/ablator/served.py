@@ -279,7 +279,8 @@ class ServedGeneration:
     concurrency: int = 8
     timeout: float = 3600.0
     # Explicit prefix caching control for llama-server (`cache_prompt` request field, issue #1113).
-    # None defaults to True when talking to llama-server (/props) and is omitted for vLLM / strict OpenAI endpoints.
+    # None defers to llama-server's own default (or /props default_generation_settings.params.cache_prompt) so a server
+    # started with `--no-cache-prompt` is never overridden; always omitted for vLLM / strict OpenAI endpoints.
     cache_prompt: bool | None = None
     post: Callable[[str, dict, float, dict], dict] = _default_post
     get: Callable[[str, float, dict], Any] = _default_get
@@ -318,11 +319,12 @@ class ServedGeneration:
         return isinstance(reported, dict) and "/props" in reported
 
     def _effective_cache_prompt(self) -> bool | None:
-        """The `cache_prompt` value to attach to llama-server requests, or None for non-llama-server endpoints.
+        """The `cache_prompt` value to attach to llama-server requests, or None when omitted.
 
         vLLM controls prefix caching at server launch (`--enable-prefix-caching` / `--no-enable-prefix-caching`) and
         strict OpenAI-compatible endpoints reject unknown fields, so `cache_prompt` is only sent to llama-server.
-        When `self.cache_prompt` is None, honors `/props` default `cache_prompt` if reported, otherwise True.
+        When `self.cache_prompt` is None, honors `/props` default `cache_prompt` if reported, and otherwise omits
+        the field so a llama-server launched with `--no-cache-prompt` is not overridden back to True.
         """
         if not self.is_llama_server():
             return None
@@ -334,7 +336,7 @@ class ServedGeneration:
             params = gen.get("params") if isinstance(gen, dict) else None
             if isinstance(params, dict) and isinstance(params.get("cache_prompt"), bool):
                 return params["cache_prompt"]
-        return True
+        return None
 
     def request_body(self, base: dict[str, Any]) -> dict[str, Any]:
         """Build a completion or chat-completion payload, attaching `cache_prompt` only for llama-server (issue #1113)."""

@@ -128,7 +128,7 @@ def server_args(placed: fit_mod.Fit, *, alias: str, slots: int, threads: int, ho
                 sampling: dict | None = None, prefix_caching: bool = True) -> list[str]:
     if not isinstance(prefix_caching, bool):
         raise TypeError(f"prefix_caching must be a bool, got {prefix_caching!r} (issue #1113)")
-    cache_flags = [] if prefix_caching else ["--cache-ram", "0", "--cache-reuse", "0"]
+    cache_flags = [] if prefix_caching else ["--no-cache-prompt", "--cache-ram", "0", "--cache-reuse", "0"]
     return [*placed.args(), "--fit", "off", "-np", str(slots), "-fa", "on", "-lm", "none", "-t", str(threads),
             "--alias", alias, "--host", host, "--port", str(port), *cache_flags, *sampling_args(sampling)]
 

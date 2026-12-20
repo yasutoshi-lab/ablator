@@ -10500,7 +10500,7 @@ def build_parser() -> argparse.ArgumentParser:
                        help="seconds one request may take before the run fails (default 3600)")
         p.add_argument("--generation-server-cache-prompt", action=argparse.BooleanOptionalAction, default=None,
                        help="explicitly enable or disable llama-server `cache_prompt` per request (ignored for "
-                            "vLLM/OpenAI servers; default: honor server /props or True on llama-server, issue #1113)")
+                            "vLLM/OpenAI servers; default: defer to llama-server's own setting, issue #1113)")
         p.add_argument("--generation-server-release", default=None,
                        help="a shell command that stops the generation server (for example `systemctl --user stop "
                             "<unit>`). With it, only the model's config is read until the B-1 filter and the budget "

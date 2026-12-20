@@ -102,8 +102,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--log", default=None, help="server log (default: logs/llama-server-<port>.log)")
     p.add_argument("--no-ram-cap", action="store_true", help="start without the systemd scope that caps the RAM")
     p.add_argument("--prefix-caching", action=argparse.BooleanOptionalAction, default=True,
-                   help="enable or disable llama-server prefix caching (`--no-prefix-caching` passes --cache-ram 0 "
-                        "--cache-reuse 0 and defaults cache_prompt=False; issue #1113)")
+                   help="enable or disable llama-server prefix caching (`--no-prefix-caching` passes --no-cache-prompt "
+                        "--cache-ram 0 --cache-reuse 0 and defaults cache_prompt=False; issue #1113)")
     p.add_argument("--background", action="store_true", help="return once the server answers, leaving it running")
     p.add_argument("--record-file", default=None,
                    help="write the server's record here once it answers, for `ablator agentic --server-record`")

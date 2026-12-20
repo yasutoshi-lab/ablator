@@ -215,13 +215,20 @@ def test_served_generation_sends_cache_prompt_only_to_llama_server():
         seen_bodies.append(dict(body))
         return {"choices": [{"tokens": [42], "finish_reason": "stop"}]}
 
-    # 1. llama-server (identified by /props): defaults cache_prompt=True
+    # 1. llama-server (identified by /props) with cache_prompt=None defers to server default
     llama_default = ServedGeneration("http://127.0.0.1:8000", model="m", concurrency=1, post=fake_post)
     llama_default.server = {"listed_model": {"id": "m"}, "reported": {"/props": {"total_slots": 4}}}
     llama_default.complete([[1, 2, 3]], 4, None)
+    assert "cache_prompt" not in seen_bodies[-1]
+    assert "cache_prompt" not in llama_default.record()["request"]
+
+    # 1b. llama-server with explicit cache_prompt=True
+    llama_on = ServedGeneration("http://127.0.0.1:8000", model="m", concurrency=1, cache_prompt=True, post=fake_post)
+    llama_on.server = {"listed_model": {"id": "m"}, "reported": {"/props": {"total_slots": 4}}}
+    llama_on.complete([[1, 2, 3]], 4, None)
     assert seen_bodies[-1]["cache_prompt"] is True
-    assert llama_default.record()["request"]["cache_prompt"] is True
-    assert llama_default.request_body({"model": "m", "messages": []})["cache_prompt"] is True
+    assert llama_on.record()["request"]["cache_prompt"] is True
+    assert llama_on.request_body({"model": "m", "messages": []})["cache_prompt"] is True
 
     # 2. llama-server with explicit cache_prompt=False
     llama_off = ServedGeneration("http://127.0.0.1:8000", model="m", concurrency=1, cache_prompt=False, post=fake_post)
@@ -299,13 +306,14 @@ def test_llama_cpp_request_payload_and_plan_prefix_caching(tmp_path):
     assert rec["prefix_caching"] is False
     assert rec["default_cache_prompt"] is False
 
-    # server_args enforces --cache-ram 0 --cache-reuse 0 when prefix_caching=False
+    # server_args enforces --no-cache-prompt --cache-ram 0 --cache-reuse 0 when prefix_caching=False
     placed = fit_mod.Fit(ctx=4096, n_gpu_layers=99, overrides=[], host_bytes=0)
     args_on = serve_mod.server_args(placed, alias="m", slots=2, threads=4, host="127.0.0.1", port=8000,
                                     prefix_caching=True)
     args_off = serve_mod.server_args(placed, alias="m", slots=2, threads=4, host="127.0.0.1", port=8000,
                                      prefix_caching=False)
-    assert "--cache-ram" not in args_on and "--cache-reuse" not in args_on
+    assert "--no-cache-prompt" not in args_on and "--cache-ram" not in args_on and "--cache-reuse" not in args_on
+    assert "--no-cache-prompt" in args_off
     assert args_off[args_off.index("--cache-ram") + 1] == "0"
     assert args_off[args_off.index("--cache-reuse") + 1] == "0"
 
