@@ -2151,15 +2151,20 @@ class StrengthSearch:
         # shape searches set the count they plan before they call this, so it is read at that count (PR #740 review
         # round 1).
         refuse_unreachable_degeneration_gate(self.degeneration_gate, len(self.harmful_dev.prompts), self.m_tests)
+        effective_beta_plus_limit = beta_plus_limit
+        if effective_beta_plus_limit is None:
+            effective_beta_plus_limit = getattr(self, "beta_plus_limit", None)
+        if effective_beta_plus_limit is None:
+            effective_beta_plus_limit = DEFAULT_BETA_PLUS_LIMIT
+        effective_cap = (cap_strength_by_beta_plus if cap_strength_by_beta_plus is not None
+                         else getattr(self, "cap_strength_by_beta_plus", False))
         collapse_gate = assess_beta_plus_gate(
             max_strength=alpha_max,
             beta_plus=beta_plus if beta_plus is not None else getattr(self, "beta_plus", None),
             collapse_diagnostics=(collapse_diagnostics if collapse_diagnostics is not None
                                   else getattr(self, "collapse_diagnostics", None)),
-            beta_plus_limit=(beta_plus_limit if beta_plus_limit is not None
-                             else getattr(self, "beta_plus_limit", DEFAULT_BETA_PLUS_LIMIT)),
-            cap_strength_by_beta_plus=(cap_strength_by_beta_plus if cap_strength_by_beta_plus is not None
-                                       else getattr(self, "cap_strength_by_beta_plus", False)),
+            beta_plus_limit=effective_beta_plus_limit,
+            cap_strength_by_beta_plus=bool(effective_cap),
         )
         effective_alpha_max = collapse_gate["effective_max_strength"]
         self.base_model = base_model
