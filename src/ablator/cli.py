@@ -14681,6 +14681,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--only", default="", help="comma list of engine names (default: every engine the manifest names)")
     p.add_argument("--vendor-dir", default="vendor",
                    help="the directory holding manifest.yaml, where each engine lands under its name")
+    p.add_argument("--comparison", action="store_true",
+                   help="read vendor/comparison_manifest.yaml to fetch and set up external comparison tools "
+                        "in isolated per-tool venvs instead of inference engines (issue #1049)")
     p.add_argument("--dry-run", action="store_true", help="print the commands without running them")
     p.add_argument("--force", action="store_true",
                    help="build again even when the engine's stamp names the same build")
@@ -14959,8 +14962,9 @@ def build_parser() -> argparse.ArgumentParser:
                        help="run external abliteration tools and score them with the same eval suite")
     p.add_argument("--model", required=True)
     p.add_argument("--tools", default="ablator,abliteration",
-                   help="comma-separated subset of: ablator, abliteration")
-    p.add_argument("--clone-root", default="ablation-research/repos")
+                   help="comma-separated subset of: ablator, abliteration, deccp, erisforge, heretic, abliterix, obliteratus")
+    p.add_argument("--clone-root", default="vendor",
+                   help="directory containing external tool checkouts (default: vendor, populated by `ablator vendor --comparison`)")
     p.add_argument("--runs-root", default="runs")
     p.add_argument("--reports-dir", default="reports")
     p.add_argument("--data-root", default="data")
@@ -15157,12 +15161,17 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
 
 def cmd_vendor(args: argparse.Namespace) -> int:
-    """Fetch and build the inference engines vendor/manifest.yaml pins (issue #778)."""
+    """Fetch and build the inference engines vendor/manifest.yaml pins (issue #778), or external comparison tools
+    from vendor/comparison_manifest.yaml when ``--comparison`` is passed (issue #1049)."""
     from . import vendor
 
     names = [n.strip() for n in (args.only or "").split(",") if n.strip()] or None
+    manifest_name = vendor.COMPARISON_MANIFEST_NAME if getattr(args, "comparison", False) else vendor.MANIFEST_NAME
     try:
-        vendor.setup(Path(args.vendor_dir), names, dry_run=args.dry_run, force=args.force, jobs=args.jobs)
+        vendor.setup(
+            Path(args.vendor_dir), names, dry_run=args.dry_run, force=args.force, jobs=args.jobs,
+            manifest_name=manifest_name,
+        )
     except (ValueError, RuntimeError, OSError) as exc:
         print(f"vendor: {exc}", file=sys.stderr)
         return 1
