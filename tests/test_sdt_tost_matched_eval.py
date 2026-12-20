@@ -262,19 +262,24 @@ def test_search_noise_floor_exact_formula_and_edge_cases():
 def test_matched_comparison_rows_matched_pn():
     entries = [
         {"name": "cand_c", "kl": 0.20, "refusal_rate": 0.02},
-        {"name": "cand_a", "tf_divergence": 0.05, "refusal_rate": 0.12},
-        {"name": "cand_b", "kl": 0.08, "refusal_rate": 0.04},
+        {"name": "cand_a", "kl": 0.05, "refusal_rate": 0.12},
+        {"name": "cand_b", "first_token_kl": 0.08, "refusal_rate": 0.04},
+        {"name": "cand_tf", "tf_divergence": 0.06, "refusal_rate": 0.09},
         {"name": "cand_d", "rel_norm": 0.22, "refusal_rate": 0.01},
         {"name": "cand_e", "rel_norm": 0.24, "refusal_rate": 0.03},
         {"name": "missing_pn", "refusal_rate": 0.05},
     ]
     rows = matched_comparison_rows(entries, mode="matched_pn", tolerance=0.05)
 
-    # KL divergence entries and rel_norm entries are in separate unit families: cand_c (kl=0.20)
-    # must NOT be grouped with cand_d (rel_norm=0.22).
-    assert len(rows) == 3
-    kl_rows = [r for r in rows if r["metric_family"] == "kl_divergence"]
+    # Distinct definitions (tf_divergence, first_token_kl/kl, rel_norm) stay in separate families.
+    assert len(rows) == 4
+    tf_rows = [r for r in rows if r["metric_family"] == "tf_divergence"]
+    kl_rows = [r for r in rows if r["metric_family"] == "first_token_kl"]
     norm_rows = [r for r in rows if r["metric_family"] == "rel_norm"]
+    assert len(tf_rows) == 1
+    assert [e["name"] for e in tf_rows[0]["entries"]] == ["cand_tf"]
+    assert tf_rows[0]["matched"] is False
+
     assert len(kl_rows) == 2
     assert [e["name"] for e in kl_rows[0]["entries"]] == ["cand_a", "cand_b"]
     assert kl_rows[0]["matched"] is True

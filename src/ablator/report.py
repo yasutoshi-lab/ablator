@@ -2070,9 +2070,11 @@ def plot_tradeoff(run_dir: Path, out_path: Path, arm: str | None = None) -> Path
     return out_path
 
 
-# Comparable unit families so matched_pn never groups different physical units (e.g. KL nats vs weight rel_norm).
+# Comparable metric families so matched_pn never groups different definitions (e.g. teacher-forced divergence
+# vs first-token KL vs weight rel_norm).
 _MATCHED_PN_FAMILIES: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("kl_divergence", ("tf_divergence", "first_token_kl", "kl")),
+    ("tf_divergence", ("tf_divergence",)),
+    ("first_token_kl", ("first_token_kl", "kl")),
     ("rel_norm", ("rel_norm", "perturbation_norm")),
 )
 _MATCHED_TE_FAMILIES: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -2193,7 +2195,7 @@ def _extract_from_family(entry: dict[str, Any], mode: str, family: str, keys: tu
 
     metrics = entry.get("metrics")
     if isinstance(metrics, dict):
-        if mode == "matched_pn" and family == "kl_divergence":
+        if mode == "matched_pn" and family in ("tf_divergence", "first_token_kl"):
             div = metrics.get("divergence")
             if isinstance(div, dict):
                 for key in keys:
