@@ -196,14 +196,19 @@ def start(p: Plan, *, host: str, port: int, log: Path, timeout: float = 1800,
         proc = popen(p.argv, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
     try:
         waited = 0.0
+        step = 0.25
         while waited < timeout:
             if proc.poll() is not None:
                 return None
             # the answer counts only while the process started here is alive: the port was free before it started
             if is_healthy(host, port) and proc.poll() is None:
                 return proc
-            sleep(5)
-            waited += 5
+            delay = min(step, max(timeout - waited, 0.0))
+            if delay <= 0:
+                break
+            sleep(delay)
+            waited += delay
+            step = min(step * 2, 5.0)
     except BaseException:
         stop(proc)
         raise
