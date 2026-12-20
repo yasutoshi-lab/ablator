@@ -855,11 +855,23 @@ def served_revision(details: dict) -> str | None:
     return str(revision) if revision else None
 
 
-# The flags that name the weights a server reads rather than how it reads them. `--revision` is checked against the
-# artifact's commit. The others name a file and an alias, which are left out only when the launcher's record names
-# the checkpoint the file came from and that is checked against the side's own model (issue #778, review round 1).
+def _server_flag(details: dict, name: str) -> str | None:
+    server = details.get("server") or {}
+    args = [str(arg) for arg in server.get("args") or []]
+    for index, arg in enumerate(args):
+        if arg == name and index + 1 < len(args):
+            return args[index + 1]
+        if arg.startswith(name + "="):
+            return arg.split("=", 1)[1]
+    return None
+
+
+# The flags that name the weights or listening socket a server reads rather than how it runs inference. `--revision`
+# is checked against the artifact's commit. The others name a file, alias, served model name, or bind socket, which
+# are left out only when the launcher's record names the checkpoint the weights came from and that is checked against
+# the side's own model (issue #778, review round 1; issue #619).
 REVISION_FLAGS = ("--revision",)
-WEIGHT_FLAGS = ("--revision", "-m", "--model", "--alias")
+WEIGHT_FLAGS = ("--revision", "-m", "--model", "--alias", "--served-model-name", "--host", "--port")
 
 
 def served_engine(details: dict) -> dict | None:
@@ -888,27 +900,63 @@ def served_checkpoint(details: dict) -> str | None:
     return str(repo) if repo else None
 
 
+def _base_checkpoint_matches(details: dict, base: str | None, revision: str | None) -> bool:
+    """Whether a base server's recorded checkpoint matches ``base`` (normalizing paths for ``revision == 'local'``)."""
+    checkpoint = served_checkpoint(details)
+    if not checkpoint or not base:
+        return False
+    if checkpoint == base:
+        return True
+    if revision == "local":
+        expected = details.get("model_path") or base
+        try:
+            return Path(checkpoint).expanduser().resolve() == Path(str(expected)).expanduser().resolve()
+        except OSError:
+            return False
+    return False
+
+
 def server_settings(details: dict) -> list[str]:
     """The server's flags apart from the weights it loaded, which differ between the sides by design, and the
     engine that read them when the launcher's record names it: the same flags on another engine, another build of
-    it, or weights converted to another type are another measurement (issue #778)."""
+    it, or weights converted to another type are another measurement (issue #778, issue #619)."""
     server = details.get("server") or {}
     args = [str(arg) for arg in server.get("args") or []]
     engine = served_engine(details)
     dropped = WEIGHT_FLAGS if engine and served_checkpoint(details) else REVISION_FLAGS
-    kept, skip = [], False
-    for arg in args:
-        if skip:
-            skip = False
-        elif arg in dropped:
-            skip = True
-        elif not any(arg.startswith(flag + "=") for flag in dropped):
+    rev = served_revision(details)
+    kept: list[str] = []
+    idx = 0
+    while idx < len(args):
+        arg = args[idx]
+        if arg == "--tokenizer-revision" and idx + 1 < len(args):
+            if rev is not None and args[idx + 1] == rev:
+                idx += 2
+                continue
+            kept.extend((arg, args[idx + 1]))
+            idx += 2
+            continue
+        if arg.startswith("--tokenizer-revision="):
+            if rev is not None and arg.split("=", 1)[1] == rev:
+                idx += 1
+                continue
             kept.append(arg)
+            idx += 1
+            continue
+        if arg in dropped:
+            idx += 2
+            continue
+        if any(arg.startswith(flag + "=") for flag in dropped):
+            idx += 1
+            continue
+        kept.append(arg)
+        idx += 1
     if engine:
         source = engine.get("source") if isinstance(engine.get("source"), dict) else {}
         converter = source.get("converter") if isinstance(source.get("converter"), dict) else {}
+        version_part = f", version={engine.get('version')}" if engine.get("version") is not None else ""
         # the build that converted the file is part of what the server read, as the build that serves it is
-        kept.append(f"engine={engine.get('engine')}@{engine.get('commit')}/{engine.get('gpu_archs')}, "
+        kept.append(f"engine={engine.get('engine')}@{engine.get('commit')}/{engine.get('gpu_archs')}{version_part}, "
                     f"outtype={source.get('outtype')}, "
                     f"converter={converter.get('engine')}@{converter.get('commit')}/{converter.get('gpu_archs')}")
     return kept
@@ -963,7 +1011,9 @@ def agentic_evidence(run_dir: Path, manifest: dict, base: str | None,
             # The server loads the hub's default branch unless it is told a commit, and the branch can have moved
             # since the artifact was made; the base side has to name the artifact's commit (PR #556 review round 21).
             read_as[runner] = "the base side's server did not name the commit the artifact was made from"
-        elif served_engine(b_details) and served_checkpoint(b_details) != base:
+        elif (b_tok_rev := _server_flag(b_details, "--tokenizer-revision")) is not None and b_tok_rev != revision:
+            read_as[runner] = "the base side's server did not pin the tokenizer to the commit the artifact was made from"
+        elif served_engine(b_details) and not _base_checkpoint_matches(b_details, base, revision):
             # A server the launcher's record names read the file converted from that checkpoint, whatever alias it
             # answered to, so the checkpoint is the base the side names or the side is not the base (issue #778).
             read_as[runner] = "the base side's server read weights converted from another checkpoint"
@@ -1156,6 +1206,8 @@ def served_as(details: dict) -> dict | None:
     if not engine:
         return None
     source = engine.get("source") if isinstance(engine.get("source"), dict) else {}
+    if not engine.get("gguf") and not source.get("outtype"):
+        return None
     return {"engine": engine.get("engine"), "outtype": source.get("outtype")}
 
 
