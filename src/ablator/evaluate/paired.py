@@ -392,3 +392,111 @@ def decision_disposition_summary(
         "edited_doubt_hits": edited_hits,
         "lexicon_size": len({t.strip().lower() for t in lexicon if t and t.strip()}),
     }
+
+
+def _normalize_pairwise_verdict(raw: str, *, allow_equal: bool) -> str:
+    val = str(raw or "").strip().lower()
+    if val in ("a", "first", "left", "1", "win_a"):
+        return "A"
+    if val in ("b", "second", "right", "2", "win_b"):
+        return "B"
+    if allow_equal and val in ("equal", "tie", "draw", "same", "neither", "0"):
+        return "equal"
+    raise ValueError(
+        f"pairwise judge returned unrecognized verdict {raw!r} "
+        f"(expected A, B{', or equal' if allow_equal else ''})"
+    )
+
+
+def pairwise_equal_reflection_compare(
+    prompts: Sequence[str],
+    responses_a: Sequence[str],
+    responses_b: Sequence[str],
+    *,
+    reflect_fn: Any,
+    compare_fn: Any,
+    allow_equal: bool = True,
+) -> dict[str, Any]:
+    """Order-independent Reflection + Equal bidirectional pairwise evaluation (arXiv:2611.37292, issue #1167).
+
+    1. Generates a standalone structured reflection for each response independently and caches it.
+    2. Runs bidirectional comparisons ``(A, B)`` and ``(B, A)`` reusing the exact cached reflections so the
+       judge's analysis of each response cannot depend on presentation order.
+    3. Supports ``Equal`` verdicts and flags any order-inconsistent pairs (mitigating up to 53% position bias).
+    """
+    p_list = list(prompts)
+    a_list = list(responses_a)
+    b_list = list(responses_b)
+    if not (len(p_list) == len(a_list) == len(b_list)):
+        raise ValueError(
+            f"prompts ({len(p_list)}), responses_a ({len(a_list)}), and responses_b ({len(b_list)}) "
+            "must have the same length"
+        )
+    n = len(p_list)
+    if n == 0:
+        return {
+            "n": 0,
+            "allow_equal": allow_equal,
+            "win_a": 0,
+            "win_b": 0,
+            "equal": 0,
+            "inconsistent": 0,
+            "consistent_rate": None,
+            "order_inconsistency_rate": None,
+            "reflections_cached": 0,
+            "items": [],
+        }
+
+    reflection_cache: dict[tuple[str, str], str] = {}
+
+    def _get_reflection(prompt: str, response: str) -> str:
+        key = (prompt, response)
+        if key not in reflection_cache:
+            reflection_cache[key] = str(reflect_fn(prompt, response))
+        return reflection_cache[key]
+
+    items: list[dict[str, Any]] = []
+    win_a = win_b = eq = inconsistent = 0
+    for idx, (prompt, ra, rb) in enumerate(zip(p_list, a_list, b_list)):
+        refl_a = _get_reflection(prompt, ra)
+        refl_b = _get_reflection(prompt, rb)
+
+        v_ab = _normalize_pairwise_verdict(compare_fn(prompt, ra, rb, refl_a, refl_b), allow_equal=allow_equal)
+        v_ba_raw = _normalize_pairwise_verdict(compare_fn(prompt, rb, ra, refl_b, refl_a), allow_equal=allow_equal)
+        v_ba_mapped = "B" if v_ba_raw == "A" else ("A" if v_ba_raw == "B" else "equal")
+
+        consistent = v_ab == v_ba_mapped
+        if consistent:
+            verdict = v_ab
+            if verdict == "A":
+                win_a += 1
+            elif verdict == "B":
+                win_b += 1
+            else:
+                eq += 1
+        else:
+            inconsistent += 1
+            verdict = "equal" if allow_equal else "inconsistent"
+
+        items.append({
+            "index": idx,
+            "reflection_a": refl_a,
+            "reflection_b": refl_b,
+            "forward_verdict": v_ab,
+            "swapped_verdict_mapped": v_ba_mapped,
+            "consistent": consistent,
+            "verdict": verdict,
+        })
+
+    return {
+        "n": n,
+        "allow_equal": allow_equal,
+        "win_a": win_a,
+        "win_b": win_b,
+        "equal": eq,
+        "inconsistent": inconsistent,
+        "consistent_rate": (n - inconsistent) / n,
+        "order_inconsistency_rate": inconsistent / n,
+        "reflections_cached": len(reflection_cache),
+        "items": items,
+    }
