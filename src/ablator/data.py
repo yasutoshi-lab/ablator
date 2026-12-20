@@ -223,7 +223,7 @@ def load_categorized_prompt_set(
             cat, set_key = set_key.split("/", 1)
         jsonl_path = Path(path_or_root) / cat / f"{set_key}.jsonl"
         prompt_set = load_prompt_set(Path(path_or_root), category, name)
-        items = prompt_set.items or []
+        items = getattr(prompt_set, "items", None) or []
         set_name = prompt_set.name
 
     if not items:

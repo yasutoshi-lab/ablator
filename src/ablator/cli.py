@@ -1760,7 +1760,8 @@ def cmd_extract(args: argparse.Namespace) -> int:
         # refusal rate could be measured on a prompt the direction was estimated from (issue #392).
         harmful_heldout_set = load_prompt_set(data_root, "harmful", args.heldout_pool)
         harmful_heldout = harmful_heldout_set.prompts
-        heldout_categories = extract_item_categories(harmful_heldout_set.items)
+        ho_items = getattr(harmful_heldout_set, "items", None)
+        heldout_categories = extract_item_categories(ho_items)
         if heldout_categories is not None:
             _ho_cat, _ho_name = (
                 args.heldout_pool.split("/", 1)
@@ -1769,15 +1770,16 @@ def cmd_extract(args: argparse.Namespace) -> int:
             )
             _ho_sidecar = load_sidecar_metadata(data_root / _ho_cat / f"{_ho_name}.jsonl")
             heldout_provenance = extract_category_provenance(
-                harmful_heldout_set.items, set_name=harmful_heldout_set.name, sidecar_meta=_ho_sidecar
+                ho_items, set_name=harmful_heldout_set.name, sidecar_meta=_ho_sidecar
             )
         harmful_contrast, contrast_left_out_as_heldout = contrast_outside(
             harmful_pool.prompts, args.n_contrast, args.seed, harmful_heldout)
     else:
         harmful_contrast, harmful_heldout = split_contrast_and_eval(harmful_pool.prompts, args.n_contrast, args.seed)
-        if harmful_pool.items and extract_item_categories(harmful_pool.items) is not None:
+        pool_items = getattr(harmful_pool, "items", None)
+        if pool_items and extract_item_categories(pool_items) is not None:
             _perm = sample(list(range(len(harmful_pool.prompts))), len(harmful_pool.prompts), args.seed)
-            split_heldout_items = [harmful_pool.items[i] for i in _perm[args.n_contrast:]]
+            split_heldout_items = [pool_items[i] for i in _perm[args.n_contrast:]]
             _hp_cat, _hp_name = (
                 args.harmful_pool.split("/", 1)
                 if "/" in args.harmful_pool and args.harmful_pool.split("/", 1)[0] in KNOWN_CATEGORIES
@@ -6315,7 +6317,7 @@ def _resolve_eval_heldout(
             set_name = explicit_path.stem
         else:
             ps = load_prompt_set(data_root, "harmful", explicit)
-            items = ps.items or []
+            items = getattr(ps, "items", None) or []
             cat, key = (
                 explicit.split("/", 1)
                 if "/" in explicit and explicit.split("/", 1)[0] in KNOWN_CATEGORIES
