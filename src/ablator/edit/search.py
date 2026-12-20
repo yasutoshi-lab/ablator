@@ -1955,12 +1955,23 @@ class StrengthSearch:
         # another run. The points the run measured belong to the direction this run read: the same strengths on
         # another direction put other rows, so a later run cannot answer a point from an earlier direction's
         # measurement (issue #194, review round 1).
-        # Reuse base logits across `run()` calls (e.g. rank / shape searches) when the base model object is
-        # unchanged and distinct from the edited model (issue #1082).
+        # Reuse base logits across `run()` calls (e.g. rank / shape searches) when the base model object and its
+        # parameter versions/storage pointers are unchanged and distinct from the edited model (issue #1082, PR #1107 r1).
         if not hasattr(self, "_base_logits_by_model"):
-            self._base_logits_by_model: dict[int, dict] = {}
-        if base_model is not None and base_model is not self.model:
-            self._base_logits_cache = self._base_logits_by_model.setdefault(id(base_model), {})
+            self._base_logits_by_model: dict[tuple, dict] = {}
+        base_key = None
+        if base_model is not None and base_model is not self.model and hasattr(base_model, "parameters"):
+            try:
+                sig = tuple(
+                    (p.data_ptr(), int(p._version))
+                    for p in base_model.parameters()
+                    if isinstance(p, torch.Tensor) and p.device.type != "meta"
+                )
+                base_key = (id(base_model), sig)
+            except RuntimeError:
+                base_key = None
+        if base_key is not None:
+            self._base_logits_cache = self._base_logits_by_model.setdefault(base_key, {})
         else:
             self._base_logits_cache = {}
         self._base_cache_reads = {"batches_forwarded": 0, "batches_read_from_cache": 0}

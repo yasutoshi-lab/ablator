@@ -438,6 +438,8 @@ def collect_position_states(model, tokenizer, prompts: list[str], *, batch_size:
                 (start + r) in no_answer_set or (start + r) in merged_set or not rows_by_ids[start + r]
                 for r in range(len(batch))
             ):
+                if progress is not None:
+                    progress(min(start + len(batch), len(texts)), len(texts))
                 continue
             cpu_inputs = _left_padded(tokenizer, rows_by_ids[start:start + batch_size], "cpu")
         else:
