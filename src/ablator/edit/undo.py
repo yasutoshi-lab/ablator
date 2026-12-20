@@ -119,7 +119,7 @@ class WeightUndo:
         self.bytes_whole = 0
         self.peak_bytes_held = 0
         self.peak_bytes_whole = 0
-        self._qr_cache: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
+        self._last_qr: tuple[tuple, torch.Tensor, torch.Tensor] | None = None
 
     def __len__(self) -> int:
         return len(self._entries)
@@ -190,9 +190,13 @@ class WeightUndo:
 
     def _qr_basis(self, tensor: torch.Tensor, *, transpose: bool, device: torch.device,
                   dtype: torch.dtype) -> torch.Tensor:
-        """Orthonormal column basis of `tensor` (or `tensor.T`), cached across slices sharing the same storage
-        (e.g., all experts in one MoE layer, issue #1067)."""
-        if tensor.is_inference():
+        """Orthonormal column basis of `tensor` (or `tensor.T`), caching the single most recent CPU basis across
+        consecutive slices that share the same storage (e.g., offloaded experts in one MoE layer, issue #1067).
+
+        Only CPU bases are cached (and at most one entry) so accelerator memory is never retained across layers
+        (PR #1090 review round 2).
+        """
+        if device.type != "cpu" or tensor.is_inference():
             src = tensor.to(device=device, dtype=dtype)
             if transpose:
                 src = src.T
@@ -208,17 +212,14 @@ class WeightUndo:
             return basis
         key = (tensor.untyped_storage().data_ptr(), int(tensor.storage_offset()), tuple(tensor.shape),
                tuple(tensor.stride()), version, bool(transpose), str(device), dtype)
-        cached = self._qr_cache.get(key)
-        if cached is not None:
-            return cached[1]
+        if self._last_qr is not None and self._last_qr[0] == key:
+            return self._last_qr[2]
         src = tensor.to(device=device, dtype=dtype)
         if transpose:
             src = src.T
         basis, _ = torch.linalg.qr(src)
-        if len(self._qr_cache) >= 64:
-            self._qr_cache.clear()
-        # Hold `tensor` alongside `basis` so its storage address cannot be reused while cached.
-        self._qr_cache[key] = (tensor, basis)
+        # Hold `tensor` alongside `basis` so its storage address cannot be reused while it is the active entry.
+        self._last_qr = (key, tensor, basis)
         return basis
 
     def _factors(self, old: torch.Tensor, new: torch.Tensor, left: torch.Tensor | None,
@@ -383,7 +384,7 @@ class WeightUndo:
                     back[index[lo:hi] - a * cols] = values[lo:hi]
                     target[a:b].copy_(back.view(b - a, cols))
         self._entries.clear()
-        self._qr_cache.clear()
+        self._last_qr = None
         self.bytes_held = 0
         self.bytes_whole = 0
 
