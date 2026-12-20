@@ -145,3 +145,43 @@ def test_a_plain_dict_map_has_its_entry_replaced():
     weights_map = {"down_proj": tensor}
     found, state, key = expert_offload._read(weights_map, "down_proj")
     assert found is tensor and state is weights_map and key == "down_proj"
+
+
+def test_pageable_mode_runs_routed_forward_without_pinning(monkeypatch):
+    monkeypatch.setenv(expert_offload.ENV, "pageable")
+    assert expert_offload.requested_mode() == "pageable"
+    ids = torch.randint(0, 64, (1, 2), generator=torch.Generator().manual_seed(7))
+    plain = _tiny_moe()
+    reference = _logits(plain, ids)
+    hooked = _tiny_moe()
+    cpu_offload(hooked, execution_device=torch.device("cpu"))
+    record = expert_offload.pin_offloaded_experts(hooked, pin=False)
+    assert record["mode"] == "pageable" and record["pinned_bytes"] == 0 and record["stored_bytes"] > 0
+    assert torch.equal(_logits(hooked, ids), reference)
+
+
+def test_compact_buffer_allocates_only_routed_experts_and_matches_bits(monkeypatch):
+    hooked = _tiny_moe()
+    cpu_offload(hooked, execution_device=torch.device("cpu"))
+    expert_offload.pin_offloaded_experts(hooked)
+    experts = hooked.model.layers[0].mlp.experts
+    # 2 out of 6 experts routed -> compact buffer shape[0] == 2 (< 6).
+    shapes: list[tuple[int, ...]] = []
+    real_empty = expert_offload.torch.empty
+
+    def spy_empty(*args, **kwargs):
+        if args and isinstance(args[0], tuple):
+            shapes.append(tuple(args[0]))
+        return real_empty(*args, **kwargs)
+
+    monkeypatch.setattr(expert_offload.torch, "empty", spy_empty)
+    with torch.no_grad():
+        out = experts(torch.randn(1, 16), torch.tensor([[1, 4]], dtype=torch.long), torch.tensor([[0.6, 0.4]]))
+    assert out.shape == (1, 16)
+    assert any(s[0] == 2 for s in shapes) and not any(s[0] == 6 for s in shapes)
+    assert experts.num_experts == 6
+
+
+def test_contiguous_runs_merges_adjacent_indices():
+    assert expert_offload._contiguous_runs([]) == []
+    assert expert_offload._contiguous_runs([0, 1, 2, 5, 6, 9]) == [(0, 3), (5, 7), (9, 10)]

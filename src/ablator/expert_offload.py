@@ -22,11 +22,12 @@ from typing import Any
 import torch
 
 ENV = "ABULATOR_EXPERT_OFFLOAD"
-MODES = ("hook", "pinned")
+MODES = ("hook", "pinned", "pageable")
 
 
 def requested_mode() -> str:
-    """The mode the environment names: `hook` (accelerate's, the default) or `pinned`."""
+    """The mode the environment names: `hook` (accelerate's, the default), `pinned` (page-locked CPU weights,
+    routed experts copied), or `pageable` (same routed-expert path without `pin_memory()`, issue #1071)."""
     mode = (os.environ.get(ENV) or "hook").strip().lower()
     if mode not in MODES:
         raise SystemExit(f"{ENV}={mode!r}: name one of {', '.join(MODES)} (issue #763)")
@@ -86,14 +87,19 @@ def _read(weights_map, key: str) -> tuple[torch.Tensor, dict | None, str]:
     return weights_map[key], None, full
 
 
-def pin_offloaded_experts(model) -> dict[str, Any]:
-    """Move the offloaded fused experts to pinned memory and read only the routed ones (issue #763).
+def pin_offloaded_experts(model, *, pin: bool = True) -> dict[str, Any]:
+    """Move the offloaded fused experts off accelerate's hook and read only the routed ones (issue #763, #1071).
+
+    When `pin` is True (default, `ABULATOR_EXPERT_OFFLOAD=pinned`), CPU weights are placed in page-locked memory on
+    CUDA hosts; when `pin` is False (`ABULATOR_EXPERT_OFFLOAD=pageable`), the same routed-expert forward runs from
+    pageable RAM so pinning can be weighed apart from hook removal and selective copy.
 
     Returns the record of what was moved. A model with no offloaded fused experts is left as it was.
     """
     from accelerate.hooks import remove_hook_from_module
 
     modules = _offloaded_experts(model)
+    mode = "pinned" if pin else "pageable"
     pinned_bytes = 0
     for name, module in modules:
         hook = module._hf_hook
@@ -103,35 +109,54 @@ def pin_offloaded_experts(model) -> dict[str, Any]:
         held = {}
         for pname, _ in list(module.named_parameters(recurse=False)):
             tensor, state, full = _read(weights_map, pname)
-            pinned = tensor.detach().to("cpu").contiguous()
-            # Pinning needs a CUDA driver; a host without one reads the same path from pageable memory.
-            if torch.cuda.is_available():
-                pinned = pinned.pin_memory()
+            stored = tensor.detach().to("cpu").contiguous()
+            # Pinning needs a CUDA driver; `pageable` skips `pin_memory()` intentionally (issue #1071).
+            if pin and torch.cuda.is_available():
+                stored = stored.pin_memory()
             if state is not None:
-                # The map holds the pinned tensor from now on: one storage for the map and the parameter.
-                state[full] = pinned
-            held[pname] = torch.nn.Parameter(pinned, requires_grad=False)
-            pinned_bytes += pinned.numel() * pinned.element_size()
+                # The map holds the stored tensor from now on: one storage for the map and the parameter.
+                state[full] = stored
+            held[pname] = torch.nn.Parameter(stored, requires_grad=False)
+            pinned_bytes += stored.numel() * stored.element_size()
         remove_hook_from_module(module)
         for pname, param in held.items():
             module._parameters[pname] = param
         module._ablator_pinned = {"device": device, "names": list(held)}
         module._ablator_forward = module.forward
         module.forward = types.MethodType(_routed_forward, module)
-    return {"mode": "pinned", "modules": len(modules), "pinned_bytes": int(pinned_bytes),
+    return {"mode": mode, "modules": len(modules), "pinned_bytes": int(pinned_bytes) if pin else 0,
+            "stored_bytes": int(pinned_bytes),
             # The most one forward holds on the GPU at once: the largest expert module's tensors, made for the forward.
             "gpu_bytes_per_forward": int(max((sum(t.numel() * t.element_size() for t in m.parameters(recurse=False))
                                                for _, m in modules), default=0)),
-            "named_by": (f"{ENV}=pinned: the offloaded fused experts are held pinned on the CPU and only the experts "
-                         "the router picked are copied to the GPU before each forward (issue #763)")}
+            "named_by": (f"{ENV}={mode}: the offloaded fused experts are held in "
+                         f"{'pinned' if pin else 'pageable'} CPU memory and only the experts the router picked are "
+                         "copied to the GPU before each forward (issue #763, #1071)")}
+
+
+def _contiguous_runs(indices: list[int]) -> list[tuple[int, int]]:
+    """Merge sorted expert indices into contiguous `[start, stop)` slices to reduce copy calls (issue #1071)."""
+    if not indices:
+        return []
+    runs: list[tuple[int, int]] = []
+    start = prev = indices[0]
+    for idx in indices[1:]:
+        if idx == prev + 1:
+            prev = idx
+        else:
+            runs.append((start, prev + 1))
+            start = prev = idx
+    runs.append((start, prev + 1))
+    return runs
 
 
 def _routed_forward(self, hidden_states, top_k_index, *args, **kwargs):
     """Copy the routed experts' rows into GPU buffers made for this forward and run the module's own forward on them.
 
-    One buffer per parameter, given back after the forward as the hook's own copy is: a buffer kept for the whole run
-    would hold memory the other offloaded modules load into (PR #1062 review round 2). The caching allocator hands
-    the same block back on the next forward.
+    - When nearly all experts are routed (`len(picked) * 4 >= count * 3`), copy the full tensor in one contiguous
+      DMA transfer instead of issuing per-expert `copy_` calls (issue #1071).
+    - Otherwise, allocate a compact `(len(picked), ...)` buffer, copy contiguous index runs, and remap
+      `top_k_index` to `0..len(picked)-1` so GPU buffer VRAM scales with the routed experts rather than all experts.
     """
     state = self._ablator_pinned
     device = state["device"]
@@ -142,22 +167,51 @@ def _routed_forward(self, hidden_states, top_k_index, *args, **kwargs):
                         "go, so the routed rows cannot be read (issue #763)")
     args = tuple(a.to(device) if torch.is_tensor(a) else a for a in args)
     count = self._parameters[state["names"][0]].shape[0]
-    picked = torch.unique(top_k_index)
-    picked = picked[(picked >= 0) & (picked < count)].tolist()
+    picked_t = torch.unique(top_k_index)
+    picked_t = picked_t[(picked_t >= 0) & (picked_t < count)]
+    n_picked = int(picked_t.numel())
+    use_bulk = n_picked * 4 >= count * 3
+    use_compact = (not use_bulk) and n_picked > 0
+    if use_compact:
+        runs = _contiguous_runs(picked_t.tolist())
+        remap = torch.empty(count, dtype=top_k_index.dtype, device=device)
+        remap[picked_t] = torch.arange(n_picked, dtype=top_k_index.dtype, device=device)
+        in_range = (top_k_index >= 0) & (top_k_index < count)
+        # Also remap the skipped-expert sentinel (`count`) to `n_picked` so experts using
+        # `one_hot(..., num_classes=self.num_experts + 1)` stay in range (PR #1092 review round 1).
+        forward_index = torch.where(in_range, remap[top_k_index.clamp(0, count - 1)],
+                                    torch.where(top_k_index == count,
+                                                torch.full_like(top_k_index, n_picked), top_k_index))
+    else:
+        runs = []
+        forward_index = top_k_index
     held = {}
+    had_num_experts = hasattr(self, "num_experts")
+    saved_num_experts = getattr(self, "num_experts", None)
     try:
         # The preparation is inside the restore's scope: a buffer that fails to allocate (out of memory) after an
         # earlier one was put in place still leaves the module holding its CPU weights (PR #1062 review round 3).
         for pname in state["names"]:
             source = self._parameters[pname]
             held[pname] = source
-            buffer = torch.empty(source.shape, dtype=source.dtype, device=device)
-            for e in picked:
-                buffer[e].copy_(source.data[e], non_blocking=True)
-            # The forward reads the buffer; rows of experts not picked hold whatever the block held before, and are
-            # not read.
+            if use_bulk:
+                buffer = torch.empty(source.shape, dtype=source.dtype, device=device)
+                buffer.copy_(source.data, non_blocking=True)
+            elif use_compact:
+                buffer = torch.empty((n_picked, *source.shape[1:]), dtype=source.dtype, device=device)
+                dst = 0
+                for lo, hi in runs:
+                    width = hi - lo
+                    buffer[dst:dst + width].copy_(source.data[lo:hi], non_blocking=True)
+                    dst += width
+            else:
+                buffer = torch.empty(source.shape, dtype=source.dtype, device=device)
             self._parameters[pname] = torch.nn.Parameter(buffer, requires_grad=False)
-        return self._ablator_forward(hidden_states, top_k_index, *args, **kwargs)
+        if use_compact and had_num_experts:
+            self.num_experts = n_picked
+        return self._ablator_forward(hidden_states, forward_index, *args, **kwargs)
     finally:
+        if had_num_experts:
+            self.num_experts = saved_num_experts
         for pname, source in held.items():
             self._parameters[pname] = source
