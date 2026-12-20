@@ -37,7 +37,7 @@ from ..config import (
 )
 from statistics import NormalDist
 
-from .stats import bootstrap_ci, bootstrap_ci_by_counts
+from .stats import bootstrap_ci, bootstrap_ci_by_counts, tost_equivalence
 from ..jsonl import read_lines
 
 
@@ -3380,6 +3380,8 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
             entry["n_resamples"] = n_resamples
             entry["paired_delta_pp"] = sum(diffs) / len(diffs) * 100
             entry["ci_95_pp"] = [round(ci[0] * 100, 4), round(ci[1] * 100, 4)] if ci else None
+            # Paired TOST equivalence test and 80%-power MDE on the per-item deltas (issue #1125).
+            entry["tost"] = tost_equivalence(diffs)
             # Drawn as counts over the distinct differences, so the resamples the corrected tails need cost what the
             # distinct values cost, not what the items cost (PR #761 review round 3).
             # One task decided on is the 95% interval itself, so it is read on the same draws as the one printed and

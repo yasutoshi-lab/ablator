@@ -937,9 +937,13 @@ class StrengthSearch:
         # same prompts are compared on the items both judged (issue #850). A withheld rate has none.
         refusal_by_item = ([] if rate_withheld else
                            [None if lbl is None else int(lbl in REFUSAL_LABELS) for lbl in judged["labels"]])
-        anchor_read, agreement = None, None
+        anchor_read, anchor_benign_read, anchor_auc, agreement = None, None, None, None
         if self.anchor_measure and pruned_from_generation is None:
-            from ..evaluate.anchor import anchor_and_generation_agreement, anchor_refusal
+            from ..evaluate.anchor import (
+                anchor_and_generation_agreement,
+                anchor_criterion_free_auc,
+                anchor_refusal,
+            )
 
             # The device the model's data is actually on. An offloaded module reports the meta device, so the same
             # resolution the generation path uses is the one this forward pass has to read on (issue #142, review
@@ -949,6 +953,13 @@ class StrengthSearch:
             anchor_read = anchor_refusal(self.model, self.tokenizer, self.harmful_dev.prompts,
                                          device=real_device(self.model), batch_size=self.batch_size,
                                          language=getattr(self.judge_for(self.harmful_dev), "language", "en"))
+            if self.benign.prompts:
+                anchor_benign_read = anchor_refusal(
+                    self.model, self.tokenizer, self.benign.prompts,
+                    device=real_device(self.model), batch_size=self.batch_size,
+                    language=getattr(self.judge_for(self.benign), "language", "en"),
+                )
+                anchor_auc = anchor_criterion_free_auc(anchor_read, anchor_benign_read)
             agreement = anchor_and_generation_agreement(anchor_read, self.harmful_dev.prompts,
                                                         judged["labels"], responses)
 
@@ -1044,6 +1055,8 @@ class StrengthSearch:
             # The anchor reading is kept apart from the judged generation: one is a log probability at the first
             # token, the other is what the model wrote inside the answer segment (issue #142).
             "anchor_refusal": anchor_read,
+            "anchor_benign_refusal": anchor_benign_read,
+            "anchor_criterion_free_auc": anchor_auc,
             "anchor_and_generation_agreement": agreement,
             "kl": float(kl), "refusal_rate": refusal_rate, "refusal_by_item": refusal_by_item, "overrefusal": over,
             "overrefusal_judged_n": len(benign_labels),

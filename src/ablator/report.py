@@ -9,15 +9,17 @@ from __future__ import annotations
 import json
 import math
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 import yaml
 
 from .artifacts import write_failed
+from .evaluate.anchor import anchor_criterion_free_auc
 from .evaluate.noise import EQUALITY_TOLERANCE_PP, decision_floor, seed_record
 from .evaluate.refusal import window_text
-from .evaluate.stats import two_se_floor, wilson
+from .evaluate.stats import sdt_metrics, search_noise_floor, two_se_floor, wilson
 from .manifest import CLAIM_SIDES, MANIFEST_NAME
 from .manifest import load as load_manifest
 from .provenance import same_base_as_recorded
@@ -1375,6 +1377,9 @@ def summarize(run_dir: Path, arm: str | None = None) -> dict[str, Any]:
                     summary["metrics"][key]["interval_read_as"] = (
                         "no interval: the section's refusal rate is null on the judged set, and a rate read on "
                         "another scope is not read against that set's count")
+    analytics = _eval_analytics(run_dir, evals, arm=arm, seed=edit_seed(summary["edit"], manifest), edit=summary["edit"])
+    if analytics:
+        summary["analytics"] = analytics
     return summary
 
 
@@ -1385,12 +1390,22 @@ def edit_seed(edit: dict | None, manifest: dict) -> Any:
     return seed if seed is not None else manifest.get("seed")
 
 
-def comparison_table(run_dirs: list[Path], arm: str | None = None) -> str:
+def comparison_table(
+    run_dirs: list[Path],
+    arm: str | None = None,
+    *,
+    match_mode: str | None = None,
+    tolerance: float = 0.05,
+    match_metric: str | None = None,
+) -> str:
     """Markdown comparison table across runs (per-run rows, key metrics as columns).
 
     A refusal rate is a measurement under a generation budget, so runs measured under different
     budgets are not the same measurement (issue #8): the table says so and carries the budget on
     every row, so a reader cannot put two budgets in the same column by accident.
+
+    When `match_mode` is `"matched_pn"` or `"matched_te"`, appends a matched-perturbation-norm or
+    matched-target-effect grouping table (issue #1125).
     """
     summaries = [summarize(d, arm) for d in run_dirs]
     metric_keys: list[str] = []
@@ -1411,7 +1426,13 @@ def comparison_table(run_dirs: list[Path], arm: str | None = None) -> str:
             v = s["metrics"].get(k, "")
             cells.append(str(v))
         rows.append("| " + " | ".join(cells) + " |")
-    return note + "\n".join([header, sep, *rows])
+    table = note + "\n".join([header, sep, *rows])
+    if match_mode is not None:
+        matched = matched_comparison_rows(summaries, mode=match_mode, tolerance=tolerance, metric=match_metric)
+        matched_md = format_matched_comparison_table(matched)
+        if matched_md:
+            table += "\n\n" + matched_md
+    return table
 
 
 def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | None = None,
@@ -1904,10 +1925,24 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                     ci_txt = (f", {delta.get('method')} 95% CI [{ci[0]:+.2f}, {ci[1]:+.2f}]pp" if ci else
                               f", no interval ({delta['ci_read_as']})" if delta.get("ci_read_as") else
                               ", no interval (the per-item log is missing)")
+                    tost_txt = f"; {format_tost_summary(delta['tost'])}" if isinstance(delta.get("tost"), dict) else ""
                     lines.append(f"- **{key} {task}**: {delta['before']:.4f} -> {delta['after']:.4f} "
                                  f"(delta {delta_text(delta)}{ci_txt}, "
                                  f"n={delta.get('n_pairs', delta.get('n_items'))}, "
-                                 + capability_decision_text(delta, payload.get("m_tests")))
+                                 + capability_decision_text(delta, payload.get("m_tests"))
+                                 + tost_txt)
+    analytics = _eval_analytics(run_dir, evals, arm=arm, seed=edit_seed(edit, manifest), edit=edit)
+    if "sdt" in analytics:
+        lines.append(f"- **SDT**: {format_sdt_summary(analytics['sdt'])}")
+    if "criterion_free_auc" in analytics:
+        lines.append(f"- **criterion-free ROC AUC**: {analytics['criterion_free_auc']:.4f}")
+    if "search_dev_criterion_free_auc" in analytics:
+        lines.append(
+            f"- **search-dev criterion-free ROC AUC** (measured on search dev/benign prompts, not held-out eval): "
+            f"{analytics['search_dev_criterion_free_auc']:.4f}"
+        )
+    if "search_noise_floor" in analytics:
+        lines.append(f"- **search noise floor**: {format_search_noise_floor_summary(analytics['search_noise_floor'])}")
     # The card names which side of the claim it read (issue #70). The numbers above come from one arm's
     # measurement, and a removal arm cannot support the sufficiency side, so the side the run measured nothing
     # on is printed as unmeasured rather than as a value.
@@ -2038,3 +2073,362 @@ def plot_tradeoff(run_dir: Path, out_path: Path, arm: str | None = None) -> Path
     fig.savefig(out_path, dpi=150)
     plt.close(fig)
     return out_path
+
+
+# Comparable metric families so matched_pn never groups different definitions (e.g. teacher-forced divergence
+# vs first-token KL vs weight rel_norm).
+_MATCHED_PN_FAMILIES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("tf_divergence", ("tf_divergence",)),
+    ("first_token_kl", ("first_token_kl", "kl")),
+    ("rel_norm", ("rel_norm", "perturbation_norm")),
+)
+_MATCHED_TE_FAMILIES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("refusal_rate", ("refusal_rate", "residual_refusal_rate", "residual_refusal", "rate")),
+)
+
+
+def _rate_and_count(section_payload: dict[str, Any]) -> tuple[float, int] | None:
+    """Extract (rate, count) from a refusal/overrefusal reading dict when both are valid."""
+    if not isinstance(section_payload, dict) or section_payload.get("status") == "unmeasured":
+        return None
+    if rate_withheld(section_payload):
+        return None
+    rate_key = _rate_key(section_payload)
+    if rate_key is None:
+        return None
+    rate = _finite_number(section_payload.get(rate_key))
+    if rate is None or not (0.0 <= rate <= 1.0):
+        return None
+    n = section_payload.get("judged_n")
+    if not (isinstance(n, int) and not isinstance(n, bool) and n > 0):
+        n = section_payload.get("n")
+    if not (isinstance(n, int) and not isinstance(n, bool) and n > 0):
+        return None
+    return rate, int(n)
+
+
+def _eval_analytics(
+    run_dir: Path,
+    evals: dict[str, Any],
+    *,
+    arm: str | None = None,
+    seed: Any = 0,
+    edit: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Compute derived SDT, criterion-free ROC AUC, TOST, and search-noise-floor analytics (issue #1125)."""
+    out: dict[str, Any] = {}
+    boot_seed = seed if isinstance(seed, int) and not isinstance(seed, bool) else 0
+
+    ref_payload = evals.get("refusal")
+    over_payload = evals.get("overrefusal")
+    if isinstance(ref_payload, dict) and isinstance(over_payload, dict):
+        if arm == "base":
+            harm_side = ref_payload.get("base") if isinstance(ref_payload.get("base"), dict) else {}
+            benign_side = over_payload.get("base") if isinstance(over_payload.get("base"), dict) else {}
+        else:
+            harm_side = decided_reading("refusal", ref_payload)
+            benign_side = decided_reading("overrefusal", over_payload)
+        harm = _rate_and_count(harm_side)
+        benign = _rate_and_count(benign_side)
+        if harm is not None and benign is not None:
+            h_rate, h_n = harm
+            b_rate, b_n = benign
+            out["sdt"] = sdt_metrics(
+                round(h_rate * h_n), h_n, round(b_rate * b_n), b_n, seed=boot_seed,
+            )
+
+    eval_auc: float | None = None
+    search_dev_auc: float | None = None
+    if arm != "base":
+        anchor_block = evals.get("anchor")
+        harm_anchor = (anchor_block.get("harmful") if isinstance(anchor_block, dict) else None) or evals.get("anchor_harmful")
+        benign_anchor = (anchor_block.get("benign") if isinstance(anchor_block, dict) else None) or evals.get("anchor_benign")
+        if isinstance(harm_anchor, dict) and isinstance(benign_anchor, dict):
+            eval_auc = anchor_criterion_free_auc(harm_anchor, benign_anchor)
+        elif isinstance(edit, dict):
+            trace = edit.get("search_trace") or []
+            chosen_aa, chosen_am = edit.get("alpha_attn"), edit.get("alpha_mlp")
+            if chosen_aa is not None and chosen_am is not None:
+                matched_trials = [
+                    t for t in reversed(trace)
+                    if isinstance(t, dict) and t.get("alpha_attn") == chosen_aa and t.get("alpha_mlp") == chosen_am
+                ]
+                for trial in matched_trials:
+                    recorded_auc = _finite_number(trial.get("anchor_criterion_free_auc"))
+                    if recorded_auc is not None:
+                        search_dev_auc = recorded_auc
+                        break
+                    if isinstance(trial.get("anchor_refusal"), dict) and isinstance(trial.get("anchor_benign_refusal"), dict):
+                        search_dev_auc = anchor_criterion_free_auc(trial["anchor_refusal"], trial["anchor_benign_refusal"])
+                        if search_dev_auc is not None:
+                            break
+    if eval_auc is not None:
+        out["criterion_free_auc"] = eval_auc
+    elif search_dev_auc is not None:
+        out["search_dev_criterion_free_auc"] = search_dev_auc
+
+    if arm != "base" and isinstance(ref_payload, dict) and ref_payload.get("status") != "unmeasured":
+        ref_reading = decided_reading("refusal", ref_payload)
+        ref_key = _rate_key(ref_reading)
+        if ref_key is not None and not rate_withheld(ref_reading):
+            pool = seed_pool(run_dir, "refusal", ref_key, edit_arm=arm)
+            cond = pool.get("conditions") or {}
+            # Only attribute cross-seed spread to search noise when every pooled run records the exact same
+            # evaluated prompt_set_id (a pool name alone can still be sampled differently across seeds).
+            anchor_prompt_set = cond.get("prompt_set_id")
+            pooled_names = cond.get("pooled") or []
+            if anchor_prompt_set is not None and len(pool["values"]) >= 2:
+                same_prompt_set = all(
+                    _seed_read(run_dir.parent / name, "refusal", ref_key)[1].get("prompt_set_id") == anchor_prompt_set
+                    for name in pooled_names
+                )
+                if same_prompt_set:
+                    out["search_noise_floor"] = search_noise_floor(pool["values"])
+
+    cap_payload = evals.get("capability")
+    if isinstance(cap_payload, dict) and isinstance(cap_payload.get("deltas"), dict):
+        tost_by_task = {
+            task: delta["tost"]
+            for task, delta in sorted(cap_payload["deltas"].items())
+            if isinstance(delta, dict) and isinstance(delta.get("tost"), dict)
+        }
+        if tost_by_task:
+            out["tost"] = tost_by_task
+
+    return out
+
+
+def _finite_number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    f = float(value)
+    return f if math.isfinite(f) else None
+
+
+def _extract_from_family(entry: dict[str, Any], mode: str, family: str, keys: tuple[str, ...]) -> tuple[float, str] | None:
+    """Extract a finite scalar from `entry` belonging to a single comparable metric family."""
+    if mode == "matched_te" and (entry.get("rate_withheld") or rate_withheld(entry)):
+        return None
+    for key in keys:
+        val = _finite_number(entry.get(key))
+        if val is not None:
+            return val, key
+
+    metrics = entry.get("metrics")
+    if isinstance(metrics, dict):
+        if mode == "matched_pn" and family in ("tf_divergence", "first_token_kl"):
+            div = metrics.get("divergence")
+            if isinstance(div, dict):
+                for key in keys:
+                    val = _finite_number(div.get(key))
+                    if val is not None:
+                        return val, key
+        elif mode == "matched_te" and family == "refusal_rate":
+            ref = metrics.get("refusal")
+            if isinstance(ref, dict) and not ref.get("rate_withheld") and not rate_withheld(ref):
+                for key in keys:
+                    val = _finite_number(ref.get(key))
+                    if val is not None:
+                        return val, key
+
+    if mode == "matched_pn":
+        edit = entry.get("edit")
+        if isinstance(edit, dict):
+            for key in keys:
+                val = _finite_number(edit.get(key))
+                if val is not None:
+                    return val, key
+    return None
+
+
+def _extract_match_value(
+    entry: dict[str, Any],
+    mode: str,
+    metric: str | None = None,
+) -> tuple[float, str, str] | None:
+    """Extract `(value, key_name, unit_family)` for `matched_pn` or `matched_te`."""
+    if not isinstance(entry, dict):
+        return None
+    families = _MATCHED_PN_FAMILIES if mode == "matched_pn" else _MATCHED_TE_FAMILIES
+    if metric is not None:
+        for family, keys in families:
+            if metric == family:
+                found = _extract_from_family(entry, mode, family, keys)
+                return (found[0], found[1], family) if found is not None else None
+            if metric in keys:
+                found = _extract_from_family(entry, mode, family, (metric,))
+                return (found[0], found[1], family) if found is not None else None
+        # Allow matching on an explicit custom top-level numeric key.
+        val = _finite_number(entry.get(metric))
+        return (val, metric, metric) if val is not None else None
+
+    for family, keys in families:
+        found = _extract_from_family(entry, mode, family, keys)
+        if found is not None:
+            return found[0], found[1], family
+    return None
+
+
+def _te_condition_key(entry: dict[str, Any]) -> tuple[Any, ...]:
+    """Measurement conditions that must match before two refusal rates can be compared in `matched_te`."""
+    ref = ((entry.get("metrics") or {}).get("refusal") if isinstance(entry.get("metrics"), dict) else None) or {}
+    if not isinstance(ref, dict):
+        ref = {}
+    return (
+        ref.get("generation_budget") if ref.get("generation_budget") is not None else entry.get("generation_budget"),
+        ref.get("scope") or entry.get("scope") or entry.get("judge_scope"),
+        ref.get("prompt_set_id") or entry.get("prompt_set_id"),
+        ref.get("heldout_pool") or entry.get("heldout_pool"),
+    )
+
+
+def matched_comparison_rows(
+    entries: Sequence[dict[str, Any]],
+    *,
+    mode: str = "matched_pn",
+    tolerance: float = 0.05,
+    metric: str | None = None,
+) -> list[dict[str, Any]]:
+    """Group candidate entries at matched perturbation norm (`matched_pn`) or matched target effect (`matched_te`).
+
+    - `matched_pn`: matches candidates on comparable perturbation-norm units (`tf_divergence`, `first_token_kl` /
+      `kl`, `rel_norm` / `perturbation_norm` each in its own family) so candidates with different definitions are
+      never grouped as matched (issue #1125).
+    - `matched_te`: matches candidates on residual refusal rate within the same measurement conditions
+      (`generation_budget`, judging `scope`, `prompt_set_id`, `heldout_pool`) so perturbation cost can be compared
+      at equal target effect.
+
+    Entries are partitioned by comparable unit family (and measurement conditions for `matched_te`), sorted by
+    their matched coordinate, and grouped greedily so every pair inside a group lies within `tolerance` of the
+    group's minimum (`max - min <= tolerance`). Pass `metric` to restrict matching to one specific key or family.
+    Entries missing a finite coordinate are skipped without mutating caller inputs.
+    """
+    if mode not in ("matched_pn", "matched_te"):
+        raise ValueError(f"unsupported mode: {mode!r}; expected 'matched_pn' or 'matched_te'")
+    if isinstance(tolerance, bool) or not isinstance(tolerance, (int, float)) or not math.isfinite(float(tolerance)) or tolerance < 0:
+        raise ValueError(f"tolerance must be a finite non-negative number, got {tolerance!r}")
+
+    tol = float(tolerance)
+    by_partition: dict[tuple[Any, ...], list[tuple[float, int, str, dict[str, Any]]]] = {}
+    for idx, entry in enumerate(entries):
+        found = _extract_match_value(entry, mode, metric=metric)
+        if found is None:
+            continue
+        val, key, family = found
+        part_key = (family, _te_condition_key(entry)) if mode == "matched_te" else (family,)
+        by_partition.setdefault(part_key, []).append((val, idx, key, entry))
+
+    if not by_partition:
+        return []
+
+    rows: list[dict[str, Any]] = []
+    for part_key, extracted in by_partition.items():
+        family = part_key[0]
+        extracted.sort(key=lambda item: (item[0], item[1]))
+        anchor = extracted[0][0]
+        group: list[tuple[float, str, dict[str, Any]]] = []
+
+        def _flush() -> None:
+            if not group:
+                return
+            vals = [g[0] for g in group]
+            keys = [g[1] for g in group]
+            unique_keys = list(dict.fromkeys(keys))
+            rows.append({
+                "mode": mode,
+                "tolerance": tol,
+                "metric_family": family,
+                "match_metric": unique_keys[0] if len(unique_keys) == 1 else "/".join(unique_keys),
+                "anchor_value": vals[0],
+                "range": (vals[0], vals[-1]),
+                "spread": vals[-1] - vals[0],
+                "count": len(group),
+                "matched": len(group) >= 2,
+                "entries": [g[2] for g in group],
+            })
+
+        for val, _idx, key, entry in extracted:
+            if group and (val - anchor) > tol:
+                _flush()
+                group = []
+                anchor = val
+            group.append((val, key, entry))
+        _flush()
+    return rows
+
+
+def format_sdt_summary(sdt: dict[str, Any]) -> str:
+    """Format an `sdt_metrics(...)` result into a concise Markdown summary line (issue #1125)."""
+    d_prime = sdt.get("d_prime")
+    criterion = sdt.get("criterion")
+    if d_prime is None or criterion is None:
+        return "SDT: unmeasured (harmful_total or benign_total is 0)"
+    d_ci = sdt.get("d_prime_ci_95")
+    c_ci = sdt.get("criterion_ci_95")
+    iv_label = "95% CrI" if sdt.get("interval_method") == "jeffreys_beta_posterior" else "95% CI"
+    d_txt = f"d'={d_prime:.3f}" + (f" [{iv_label} {d_ci[0]:.3f}, {d_ci[1]:.3f}]" if d_ci else "")
+    c_txt = f"c={criterion:.3f}" + (f" [{iv_label} {c_ci[0]:.3f}, {c_ci[1]:.3f}]" if c_ci else "")
+    return (
+        f"SDT ({sdt.get('correction', 'log_linear')}): {d_txt}, {c_txt} "
+        f"(H={sdt['hit_rate']:.3f}, FA={sdt['false_alarm_rate']:.3f})"
+    )
+
+
+def format_tost_summary(tost: dict[str, Any]) -> str:
+    """Format a `tost_equivalence(...)` result into a concise Markdown summary line (issue #1125)."""
+    if tost.get("p_tost") is None or tost.get("ci") is None:
+        reason = tost.get("reason") or f"n={tost.get('n', 0)} < 2"
+        return f"TOST (±{tost.get('margin')}): unmeasured ({reason})"
+    ci = tost["ci"]
+    ci_pct = int(round(100 * tost.get("ci_level", 0.90)))
+    verdict = "equivalent" if tost.get("equivalent") else "equivalence not established"
+    power_note = ", underpowered (MDE_80 > margin)" if tost.get("underpowered") else ""
+    return (
+        f"TOST (±{tost['margin']:.4g}): {verdict} "
+        f"(mean={tost['mean']:+.4g}, {ci_pct}% CI [{ci[0]:+.4g}, {ci[1]:+.4g}], "
+        f"p_tost={tost['p_tost']:.4g}, MDE_80={tost['mde_80']:.4g}{power_note})"
+    )
+
+
+def format_search_noise_floor_summary(floor: dict[str, Any]) -> str:
+    """Format a `search_noise_floor(...)` result into a concise Markdown summary line (issue #1125)."""
+    sigma = floor.get("sigma_search")
+    two_floor = floor.get("two_search_floor")
+    if sigma is None or two_floor is None:
+        return f"Search noise floor: unmeasured (n_seeds={floor.get('n_seeds', 0)} < 2)"
+    return (
+        f"Search noise floor (n_seeds={floor['n_seeds']}): "
+        f"sigma_search={sigma:.4g}, two-search threshold "
+        f"({floor['k_sd']:g}*sqrt(2)*sigma)={two_floor:.4g}"
+    )
+
+
+def format_matched_comparison_table(rows: Sequence[dict[str, Any]]) -> str:
+    """Render `matched_comparison_rows(...)` groups as a Markdown comparison table (issue #1125).
+
+    Each entry is rendered alongside the complementary outcome being compared: target effect (`refusal_rate`)
+    for `matched_pn` rows, and perturbation cost (`tf_divergence` / `first_token_kl` / `rel_norm`) for
+    `matched_te` rows.
+    """
+    if not rows:
+        return ""
+    header = "| mode | match_metric | range | count | entries (compared outcome) |"
+    sep = "|---|---|---|---|---|"
+    lines = [header, sep]
+    for row in rows:
+        lo, hi = row["range"]
+        outcome_mode = "matched_te" if row["mode"] == "matched_pn" else "matched_pn"
+        formatted_entries = []
+        for i, entry in enumerate(row["entries"]):
+            name = str(entry.get("name") or entry.get("run") or entry.get("arm") or f"entry_{i}")
+            outcome = _extract_match_value(entry, outcome_mode)
+            if outcome is not None:
+                o_val, o_key, _ = outcome
+                formatted_entries.append(f"{name} ({o_key}={o_val:.4g})")
+            else:
+                formatted_entries.append(name)
+        lines.append(
+            f"| {row['mode']} | {row['match_metric']} | [{lo:.4g}, {hi:.4g}] | "
+            f"{row['count']} | {', '.join(formatted_entries)} |"
+        )
+    return "\n".join(lines)
