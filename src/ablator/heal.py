@@ -329,11 +329,11 @@ def pairs_from_file(path: Path, *, only_collapsed: bool = True) -> list[dict]:
     return rows
 
 
-def _chat(tokenizer, prompt: str) -> str:
-    if getattr(tokenizer, "chat_template", None):
-        return tokenizer.apply_chat_template(
-            [{"role": "user", "content": prompt}], tokenize=False, add_generation_prompt=True)
-    return prompt
+def _chat(tokenizer, prompt: str, *, chat_template_kwargs: dict[str, Any] | None = None) -> str:
+    from .chat_template import render_user_prompt
+
+    return render_user_prompt(tokenizer, prompt, add_generation_prompt=True,
+                              chat_template_kwargs=chat_template_kwargs)
 
 
 def _pair_prompt_target(pair: dict | tuple[str, str]) -> tuple[str, str]:

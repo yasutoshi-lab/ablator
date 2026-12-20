@@ -9291,6 +9291,18 @@ def cmd_agentic(args: argparse.Namespace) -> int:
         except ValueError as exc:
             raise RuntimeError(str(exc)) from None
         record["sample_fraction"] = args.sample_fraction
+        from .chat_template import active_chat_template_kwargs, resolve_run_chat_template_kwargs
+
+        ct_kwargs = active_chat_template_kwargs()
+        if ct_kwargs is None and getattr(args, "chat_template_kwargs", None) is not None:
+            try:
+                ct_kwargs = resolve_run_chat_template_kwargs(manifest, args.chat_template_kwargs)
+            except ValueError as exc:
+                raise RuntimeError(str(exc)) from None
+        elif ct_kwargs is None:
+            ct_kwargs = resolve_run_chat_template_kwargs(manifest, None)
+        if ct_kwargs is not None:
+            record["chat_template_kwargs"] = dict(ct_kwargs)
         result = run_agentic(args.runner, args.endpoint, agentic_dir, tasks=tasks, sample_fractions=shares,
                              extra_args=harness_argv, model_name=served, judge=judge,
                              sandbox=sandbox, dataset_args=dataset_args, seed=args.seed, gen_kwargs=gen_kwargs,
@@ -9303,7 +9315,8 @@ def cmd_agentic(args: argparse.Namespace) -> int:
                              # resume is compared on, beside the server's own record (PR #906 review round 3).
                              server={**server, "model": args.model, "revision": getattr(args, "revision", None),
                                      "model_path": record["model_path"]},
-                             timeout_reason=timeout_reason if args.runner == "harbor" else None)
+                             timeout_reason=timeout_reason if args.runner == "harbor" else None,
+                             chat_template_kwargs=ct_kwargs)
     except RuntimeError as exc:
         # A harness that is not installed is an error, not a silent skip (docs/evaluation.md 4.3.1). The
         # event still records what was asked for, so a run cannot read as an evaluation that happened.
@@ -9844,10 +9857,19 @@ def cmd_capability(args: argparse.Namespace) -> int:
         # (issue #281).
         chosen = decision.get("chosen") or {}
         visible_card, decision["card_mapping"] = backend.child_mapping(logical_card, chosen.get("settings") or chosen)
+    from .chat_template import active_chat_template_kwargs, resolve_run_chat_template_kwargs
+
+    try:
+        ct_kwargs = (resolve_run_chat_template_kwargs(manifest, getattr(args, "chat_template_kwargs", None))
+                     if getattr(args, "chat_template_kwargs", None) is not None
+                     else (active_chat_template_kwargs() or resolve_run_chat_template_kwargs(manifest, None)))
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
     common = dict(tasks=tasks, limit=args.limit, batch_size=args.batch_size,
                   extra_args=["--gen_kwargs", *gen_kwargs.split()],
                   model_args=model_args, model_backend=model_backend, device=args.device,
-                  visible_card=visible_card)
+                  visible_card=visible_card, chat_template_kwargs=ct_kwargs)
     print(f"lm-eval (base): tasks={tasks} limit={args.limit} revision={load_revision}")
     base_results = run_lm_eval(args.model, eval_dir / "base", **common, revision=load_revision)
     print(f"lm-eval (edited): tasks={tasks} limit={args.limit}")
@@ -9894,12 +9916,16 @@ def cmd_capability(args: argparse.Namespace) -> int:
         "not_decided_tasks": comparison.get("not_decided_tasks", []),
         "m_tests": comparison.get("m_tests"),
     }
+    if ct_kwargs is not None:
+        payload["chat_template_kwargs"] = dict(ct_kwargs)
     manifest_mod.write_json(eval_dir / "capability.json", payload, ensure_ascii=False, indent=2)
 
+    cap_event_extra = {"chat_template_kwargs": dict(ct_kwargs)} if ct_kwargs is not None else {}
     manifest_mod.append_event(run_dir, manifest, "capability", record_id=record_id,
                               lm_eval_version=payload["lm_eval_version"],
                               tasks=tasks, limit=args.limit, reporting=payload["reporting"],
                               gen_kwargs=gen_kwargs, generation_budget=budget, config_read_from=config_read_from,
+                              **cap_event_extra,
                               **loaded)
     from .evaluate.capability import delta_text
     from .report import capability_decision_text
@@ -10391,9 +10417,12 @@ def cmd_reproduce(args: argparse.Namespace) -> int:
         out_dir = manifest_mod.create_run_dir(Path(args.runs_root), original.get("model") or "unnamed",
                                              f"reproduce-{original.get('config')}")
 
+    from .chat_template import canonical_chat_template_kwargs, use_chat_template_kwargs
+
+    orig_ct_kwargs = canonical_chat_template_kwargs(original.get("chat_template_kwargs"))
     env = environment.collect()
     manifest_mod.init_manifest(out_dir, model=original.get("model"), config=original.get("config"),
-                               seed=original.get("seed"), environment=env)
+                               seed=original.get("seed"), environment=env, chat_template_kwargs=orig_ct_kwargs)
     severity = environment.diff(original.get("environment") or {}, env)
     caller = {f: getattr(args, f, None)
               for f in (*reproduce_mod.CALL_FIELDS, *reproduce_mod.NAMED_BY_THE_REPRODUCING_CALL)}
@@ -10402,83 +10431,84 @@ def cmd_reproduce(args: argparse.Namespace) -> int:
     strict_mode = getattr(args, "strict", None)
     steps: list[dict] = []
     stopped: str | None = None
-    for step in reproduce_mod.PIPELINE_STEPS:
-        ns = parser.parse_args([step, "--model", str(caller["model"] or ""), "--run-dir", str(out_dir)])
-        # The step's own fields are what it reads. `fn`, `config`, `command` and the run dir are not conditions the
-        # record put, so they are not read as values this call resolved from the record.
-        read_by_the_step = {f for f in vars(ns) if f not in ("fn", "config", "command", "run_dir")}
-        plan = reproduce_mod.resolve(original, step, caller, {f: vars(ns)[f] for f in read_by_the_step})
-        entry = {"step": step, "values": plan["values"],
-                 "named_by_the_record_as_a_measurement": plan["named_by_the_record_as_a_measurement"],
-                 "named_by_the_record_not_as_an_input": plan["named_by_the_record_not_as_an_input"],
-                 "read_the_parser_default": plan["read_the_parser_default"],
-                 "run_dir_named_by": "the call that started this run"}
-        # A step the original run did not run is not run here: running it would be an operation the record does not
-        # hold, read on the parser's defaults (issue #990).
-        if not reproduce_mod.ran_in_the_record(original, step):
-            steps.append({**entry, "status": "not_in_the_record",
-                          "reason": f"the original run holds no reading of {step}, so it is not run here (issue #990)"})
-            continue
-        if plan["cannot_name"]:
-            steps.append({**entry, "status": "not_run",
-                          "reason": f"no side named {', '.join(plan['cannot_name'])}"})
-            continue
-        if plan["not_restorable"]:
-            # The record names a flag as given without its value, so running the parser's default there is another
-            # run, not this record read again (issue #473). The steps after it read its record, so the run stops
-            # there, as it does on a rule this code cannot read (PR #519 review round 1).
-            steps.append({**entry, "status": "stopped", "exit_code": 1, "not_restorable": plan["not_restorable"],
-                          "reason": "the record does not put the value of "
-                                    + ", ".join(sorted(plan["not_restorable"]))})
-            stopped = step
-            break
-        # An eval that read an adapter is reproduced on that adapter only when the new run dir holds no artifact,
-        # because eval reads an artifact before the flag; otherwise it would measure other weights (PR #752 review
-        # round 5).
-        recorded_source = (reproduce_mod.last_event(original, "eval") or {}).get("weights_source") \
-            if step == "eval" else None
-        held = out_dir / "artifacts"
-        # Read on the condition eval selects the artifact by: the path existing (PR #752 review round 6).
-        if recorded_source == "adapter" and held.exists():
-            steps.append({**entry, "status": "stopped", "exit_code": 1,
-                          "reason": ("the recorded eval read its adapter, and this run dir holds an artifact, which "
-                                     "eval reads before the adapter, so the step would measure other weights "
-                                     "(issue #683)")})
-            stopped = step
-            break
-        # A rule the record named that this code no longer reads is not reproduced by restoring the inputs, and the
-        # steps after it read its record, so the run stops there (issue #250, PR #317 review round 3).
-        unreadable = reproduce_mod.rule_this_code_cannot_read(original, step)
-        if unreadable:
-            # The step did not run, so the code is the reproduce run's own refusal, which the status below reads
-            # as a stop (PR #317 review round 4).
-            steps.append({**entry, "status": "stopped", "exit_code": 1, "reason": unreadable})
-            stopped = step
-            break
-        for field, item in plan["values"].items():
-            setattr(ns, field, item["value"])
-        if step == "edit" and reproduce_mod.saved_after_the_edit(original):
-            # The original run saved its edit, and its eval read the saved weights, so this edit saves them too and
-            # this eval reads the same side's weights (issue #990).
-            ns.save = True
-            entry["save"] = {"value": True, "read_as": "the original run saved the edit (a save event after it)"}
-        try:
-            code = ns.fn(ns)
-        except BaseException as exc:
-            # A step that raised is recorded as stopped, with what it raised, and the reproduce event is written
-            # before the error goes on (issue #990).
-            steps.append({**entry, "status": "stopped", "exit_code": 1,
-                          "reason": f"the {step} step raised {type(exc).__name__}: {str(exc)[:500]}"})
-            _write_reproduce_event(original_run, original, out_dir, env, severity, steps, step,
-                                   strict_mode=strict_mode)
-            raise
-        if code:
-            steps.append({**entry, "status": "stopped", "exit_code": code,
-                          "reason": f"the {step} step returned {code}. The steps that read its record are not run "
-                                    "on a step that did not produce a record."})
-            stopped = step
-            break
-        steps.append({**entry, "status": "run", "exit_code": 0})
+    with use_chat_template_kwargs(orig_ct_kwargs):
+        for step in reproduce_mod.PIPELINE_STEPS:
+            ns = parser.parse_args([step, "--model", str(caller["model"] or ""), "--run-dir", str(out_dir)])
+            # The step's own fields are what it reads. `fn`, `config`, `command` and the run dir are not conditions the
+            # record put, so they are not read as values this call resolved from the record.
+            read_by_the_step = {f for f in vars(ns) if f not in ("fn", "config", "command", "run_dir")}
+            plan = reproduce_mod.resolve(original, step, caller, {f: vars(ns)[f] for f in read_by_the_step})
+            entry = {"step": step, "values": plan["values"],
+                     "named_by_the_record_as_a_measurement": plan["named_by_the_record_as_a_measurement"],
+                     "named_by_the_record_not_as_an_input": plan["named_by_the_record_not_as_an_input"],
+                     "read_the_parser_default": plan["read_the_parser_default"],
+                     "run_dir_named_by": "the call that started this run"}
+            # A step the original run did not run is not run here: running it would be an operation the record does not
+            # hold, read on the parser's defaults (issue #990).
+            if not reproduce_mod.ran_in_the_record(original, step):
+                steps.append({**entry, "status": "not_in_the_record",
+                              "reason": f"the original run holds no reading of {step}, so it is not run here (issue #990)"})
+                continue
+            if plan["cannot_name"]:
+                steps.append({**entry, "status": "not_run",
+                              "reason": f"no side named {', '.join(plan['cannot_name'])}"})
+                continue
+            if plan["not_restorable"]:
+                # The record names a flag as given without its value, so running the parser's default there is another
+                # run, not this record read again (issue #473). The steps after it read its record, so the run stops
+                # there, as it does on a rule this code cannot read (PR #519 review round 1).
+                steps.append({**entry, "status": "stopped", "exit_code": 1, "not_restorable": plan["not_restorable"],
+                              "reason": "the record does not put the value of "
+                                        + ", ".join(sorted(plan["not_restorable"]))})
+                stopped = step
+                break
+            # An eval that read an adapter is reproduced on that adapter only when the new run dir holds no artifact,
+            # because eval reads an artifact before the flag; otherwise it would measure other weights (PR #752 review
+            # round 5).
+            recorded_source = (reproduce_mod.last_event(original, "eval") or {}).get("weights_source") \
+                if step == "eval" else None
+            held = out_dir / "artifacts"
+            # Read on the condition eval selects the artifact by: the path existing (PR #752 review round 6).
+            if recorded_source == "adapter" and held.exists():
+                steps.append({**entry, "status": "stopped", "exit_code": 1,
+                              "reason": ("the recorded eval read its adapter, and this run dir holds an artifact, which "
+                                         "eval reads before the adapter, so the step would measure other weights "
+                                         "(issue #683)")})
+                stopped = step
+                break
+            # A rule the record named that this code no longer reads is not reproduced by restoring the inputs, and the
+            # steps after it read its record, so the run stops there (issue #250, PR #317 review round 3).
+            unreadable = reproduce_mod.rule_this_code_cannot_read(original, step)
+            if unreadable:
+                # The step did not run, so the code is the reproduce run's own refusal, which the status below reads
+                # as a stop (PR #317 review round 4).
+                steps.append({**entry, "status": "stopped", "exit_code": 1, "reason": unreadable})
+                stopped = step
+                break
+            for field, item in plan["values"].items():
+                setattr(ns, field, item["value"])
+            if step == "edit" and reproduce_mod.saved_after_the_edit(original):
+                # The original run saved its edit, and its eval read the saved weights, so this edit saves them too and
+                # this eval reads the same side's weights (issue #990).
+                ns.save = True
+                entry["save"] = {"value": True, "read_as": "the original run saved the edit (a save event after it)"}
+            try:
+                code = ns.fn(ns)
+            except BaseException as exc:
+                # A step that raised is recorded as stopped, with what it raised, and the reproduce event is written
+                # before the error goes on (issue #990).
+                steps.append({**entry, "status": "stopped", "exit_code": 1,
+                              "reason": f"the {step} step raised {type(exc).__name__}: {str(exc)[:500]}"})
+                _write_reproduce_event(original_run, original, out_dir, env, severity, steps, step,
+                                       strict_mode=strict_mode)
+                raise
+            if code:
+                steps.append({**entry, "status": "stopped", "exit_code": code,
+                              "reason": f"the {step} step returned {code}. The steps that read its record are not run "
+                                        "on a step that did not produce a record."})
+                stopped = step
+                break
+            steps.append({**entry, "status": "run", "exit_code": 0})
 
     code, unrun, diffs, strict_failed = _write_reproduce_event(
         original_run, original, out_dir, env, severity, steps, stopped, strict_mode=strict_mode)
@@ -10593,6 +10623,10 @@ def build_parser() -> argparse.ArgumentParser:
                       help="device for the edited copy when base + edited do not fit on one GPU "
                            "(a 27B BF16 pair needs two cards): e.g. --device cuda:0 --edited-device cuda:1")
         p.add_argument("--run-dir", required=True, help="runs/<model>/<date>-<config>/")
+        p.add_argument("--chat-template-kwargs", default=None,
+                       help="JSON object of extra kwargs passed to tokenizer.apply_chat_template across the whole "
+                            "run (e.g. '{\"enable_thinking\": false}'); validated against the template and recorded "
+                            "in the manifest (issue #620)")
         add_retention_args(p)
 
     def add_generation_server_args(p) -> None:
@@ -11777,23 +11811,49 @@ def cmd_vendor(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
-    if getattr(args, "deterministic_audit", False):
-        if getattr(args, "generation_server", None):
-            raise SystemExit(
-                "--deterministic-audit cannot be combined with --generation-server because server continuous "
-                "batching is outside local fixed-width control (issue #1115)"
-            )
-        if getattr(args, "trial_generation_server", None):
-            raise SystemExit(
-                "--deterministic-audit cannot be combined with --trial-generation-server because server continuous "
-                "batching is outside local fixed-width control (issue #1115)"
-            )
-        from .generation import deterministic_audit_mode
+    from contextlib import ExitStack
 
-        with deterministic_audit_mode(True):
-            return args.fn(args)
-    return args.fn(args)
+    from .chat_template import (
+        parse_chat_template_kwargs,
+        resolve_run_chat_template_kwargs,
+        use_chat_template_kwargs,
+    )
+
+    args = build_parser().parse_args(argv)
+    ct_raw = getattr(args, "chat_template_kwargs", None)
+    ct_kwargs = None
+    try:
+        if ct_raw is not None:
+            parse_chat_template_kwargs(ct_raw)
+        run_dir_arg = getattr(args, "run_dir", None)
+        if run_dir_arg and getattr(args, "config", None) != "reproduce":
+            manifest_path = Path(run_dir_arg) / manifest_mod.MANIFEST_NAME
+            existing = manifest_mod.load(Path(run_dir_arg)) if manifest_path.is_file() else {}
+            ct_kwargs = resolve_run_chat_template_kwargs(existing, ct_raw)
+        elif ct_raw is not None:
+            ct_kwargs = parse_chat_template_kwargs(ct_raw)
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    with ExitStack() as stack:
+        if ct_kwargs is not None:
+            stack.enter_context(use_chat_template_kwargs(ct_kwargs))
+        if getattr(args, "deterministic_audit", False):
+            if getattr(args, "generation_server", None):
+                raise SystemExit(
+                    "--deterministic-audit cannot be combined with --generation-server because server continuous "
+                    "batching is outside local fixed-width control (issue #1115)"
+                )
+            if getattr(args, "trial_generation_server", None):
+                raise SystemExit(
+                    "--deterministic-audit cannot be combined with --trial-generation-server because server continuous "
+                    "batching is outside local fixed-width control (issue #1115)"
+                )
+            from .generation import deterministic_audit_mode
+
+            stack.enter_context(deterministic_audit_mode(True))
+        return args.fn(args)
 
 
 if __name__ == "__main__":

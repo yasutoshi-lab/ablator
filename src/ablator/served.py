@@ -717,7 +717,10 @@ class ServedGeneration:
                 "server still running")
 
     def record(self) -> dict:
-        return {
+        from .chat_template import active_chat_template_kwargs
+
+        ct_kwargs = active_chat_template_kwargs()
+        out = {
             "read_on": "an OpenAI-compatible server (/v1/completions), not transformers (issue #957)",
             "server": dict(self.server),
             "request": self.request_body(GREEDY_REQUEST),
@@ -732,3 +735,6 @@ class ServedGeneration:
             "api_key_read_from": (f"the environment ({API_KEY_ENV})" if os.environ.get(API_KEY_ENV)
                                   else "no key was sent"),
         }
+        if ct_kwargs is not None:
+            out["chat_template_kwargs"] = dict(ct_kwargs)
+        return out

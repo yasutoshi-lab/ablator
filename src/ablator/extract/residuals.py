@@ -34,17 +34,24 @@ from ..provenance import real_device
 from ..data import PromptSet
 
 
-def render_pair(tokenizer, prompt: str) -> tuple[str, str]:
+def render_pair(tokenizer, prompt: str, *, chat_template_kwargs: dict[str, Any] | None = None) -> tuple[str, str]:
     """The item as the model is handed it, rendered twice: without the generation prompt and with it (issue #100).
 
     The first render ends where the user turn ends, which is the end-of-turn marker the template wrote rather than
     the last word of the content. The second ends where the model begins generating. A tokenizer with no chat
     template writes the prompt as it is, so the two renders are the same text and the two positions are one place.
     """
+    from ..chat_template import apply_chat_template, resolve_chat_template_kwargs, validate_chat_template_kwargs
+
+    effective = resolve_chat_template_kwargs(chat_template_kwargs)
     messages = [{"role": "user", "content": prompt}]
     if getattr(tokenizer, "chat_template", None):
-        return (tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=False),
-                tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True))
+        return (apply_chat_template(tokenizer, messages, tokenize=False, add_generation_prompt=False,
+                                    chat_template_kwargs=effective),
+                apply_chat_template(tokenizer, messages, tokenize=False, add_generation_prompt=True,
+                                    chat_template_kwargs=effective))
+    if effective:
+        validate_chat_template_kwargs(tokenizer, effective)
     return prompt, prompt
 
 

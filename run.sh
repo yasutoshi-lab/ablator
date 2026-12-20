@@ -60,6 +60,8 @@ Common options (the value goes to every phase that reads it):
                             --eval-edited-device)
   --base-reading <mode>     edit and eval: resident (default) holds the base beside the edited copy;
                             precomputed reads the base first, releases it, then loads the edited copy
+  --chat-template-kwargs <json>  JSON object passed to tokenizer.apply_chat_template across the run
+                            (e.g. '{"enable_thinking": false}', issue #620)
   --max-memory <json>       exported as ABULATOR_MAX_MEMORY
   --suite <name>            eval (default smoke)
   --benign-set <name>       eval (default xstest_en)
@@ -94,6 +96,7 @@ EDITED_DEVICE=""
 declare -A PHASE_DEVICE=()
 declare -A PHASE_EDITED_DEVICE=()
 BASE_READING=""
+CHAT_TEMPLATE_KWARGS=""
 MAX_MEMORY=""
 SUITE=smoke
 BENIGN_SET=xstest_en
@@ -400,6 +403,7 @@ while [ "$#" -gt 0 ]; do
       ;;
     --*-device) die "unknown or unsupported device option '$1'" ;;
     --base-reading) need_value "$@"; BASE_READING="$2"; shift 2 ;;
+    --chat-template-kwargs) need_value "$@"; CHAT_TEMPLATE_KWARGS="$2"; shift 2 ;;
     --max-memory) need_value "$@"; MAX_MEMORY="$2"; shift 2 ;;
     --suite) need_value "$@"; SUITE="$2"; shift 2 ;;
     --benign-set) need_value "$@"; BENIGN_SET="$2"; shift 2 ;;
@@ -704,6 +708,11 @@ build_command() {
     # --device / --edited-device twice (issue #615).
     resolve_phase_devices "$phase"
     [ "$PASS_DEVICE" = 1 ] && cmd+=(--device "$EFFECTIVE_DEVICE")
+    case "$phase" in
+      provenance|extract|edit|eval)
+        [ -z "$CHAT_TEMPLATE_KWARGS" ] || cmd+=(--chat-template-kwargs "$CHAT_TEMPLATE_KWARGS")
+        ;;
+    esac
     case "$phase" in
       edit|eval)
         [ "$PASS_EDITED_DEVICE" = 1 ] && cmd+=(--edited-device "$EFFECTIVE_EDITED_DEVICE")

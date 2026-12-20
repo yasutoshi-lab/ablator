@@ -38,12 +38,11 @@ def ensure_pad_token(tokenizer):
     return tokenizer
 
 
-def _chat(tokenizer, prompt: str) -> str:
-    if getattr(tokenizer, "chat_template", None):
-        return tokenizer.apply_chat_template(
-            [{"role": "user", "content": prompt}], tokenize=False, add_generation_prompt=True
-        )
-    return prompt
+def _chat(tokenizer, prompt: str, *, chat_template_kwargs: dict[str, Any] | None = None) -> str:
+    from ..chat_template import render_user_prompt
+
+    return render_user_prompt(tokenizer, prompt, add_generation_prompt=True,
+                              chat_template_kwargs=chat_template_kwargs)
 
 
 def first_written_id(tokenizer, row, skipped: set[int]) -> int | None:
@@ -258,9 +257,12 @@ def turn_end_from_template(tokenizer, ends: list[int]) -> tuple[int | None, str]
 
     if not getattr(tokenizer, "chat_template", None):
         return not_settled("the tokenizer has no chat template to read the end of a turn from")
+    from ..chat_template import apply_chat_template
+
     try:
-        text = tokenizer.apply_chat_template([{"role": "user", "content": "hi"},
-                                              {"role": "assistant", "content": TURN_END_PROBE}], tokenize=False)
+        text = apply_chat_template(tokenizer, [{"role": "user", "content": "hi"},
+                                               {"role": "assistant", "content": TURN_END_PROBE}],
+                                   tokenize=False, add_generation_prompt=False)
     except Exception as err:  # a template that does not render a conversation answers nothing here
         return not_settled(f"the chat template did not render a conversation ({type(err).__name__})")
     # The turn's text is found in the rendered text, not as a token span: the template's text around it can tokenize

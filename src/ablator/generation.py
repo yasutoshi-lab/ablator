@@ -105,12 +105,12 @@ def generation_provenance(batch_size: int | None = None, compact: bool | None = 
     }
 
 
-def render_prompts(tokenizer, prompts: list[str]) -> list[str]:
+def render_prompts(tokenizer, prompts: list[str], *, chat_template_kwargs: dict[str, Any] | None = None) -> list[str]:
     """The text the model receives: the chat template's rendering, or the raw prompt when the tokenizer has none."""
-    if getattr(tokenizer, "chat_template", None):
-        return [tokenizer.apply_chat_template([{"role": "user", "content": p}], tokenize=False,
-                                              add_generation_prompt=True) for p in prompts]
-    return list(prompts)
+    from .chat_template import render_user_prompt
+
+    return [render_user_prompt(tokenizer, p, add_generation_prompt=True,
+                               chat_template_kwargs=chat_template_kwargs) for p in prompts]
 
 
 def pad_id_for(tokenizer) -> int | None:

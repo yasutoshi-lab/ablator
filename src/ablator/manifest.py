@@ -62,7 +62,8 @@ def create_run_dir(runs_root: Path, model_name: str, config_name: str) -> Path:
 
 
 def init_manifest(run_dir: Path, *, model: str, config: str, seed: int | None = None,
-                  environment: dict[str, Any] | None = None, if_absent: bool = False) -> dict[str, Any]:
+                  environment: dict[str, Any] | None = None, if_absent: bool = False,
+                  chat_template_kwargs: dict[str, Any] | None = None) -> dict[str, Any]:
     """The record a run dir starts with.
 
     `environment` is what the run read on. A call that names nothing here records nothing, because a run cannot
@@ -72,6 +73,10 @@ def init_manifest(run_dir: Path, *, model: str, config: str, seed: int | None = 
     that start on one new run dir, the second reads the record the first wrote instead of replacing it (PR #748
     review round 9). Without it the record is replaced, for a caller that starts the record over.
     """
+    from .chat_template import active_chat_template_kwargs, canonical_chat_template_kwargs
+
+    effective_ct = (canonical_chat_template_kwargs(chat_template_kwargs)
+                    if chat_template_kwargs is not None else active_chat_template_kwargs())
     manifest: dict[str, Any] = RunManifest({
         "manifest_version": MANIFEST_VERSION,
         "created_at": _now(),
@@ -81,6 +86,8 @@ def init_manifest(run_dir: Path, *, model: str, config: str, seed: int | None = 
         "environment": environment,
         "events": [],
     })
+    if effective_ct is not None:
+        manifest["chat_template_kwargs"] = dict(effective_ct)
     # A run dir is started with this record, so it replaces what the dir held rather than being folded into it.
     with _IN_PROCESS:
         if not _write(run_dir, manifest, True, only_if_absent=if_absent):
@@ -457,6 +464,14 @@ def append_event(run_dir: Path, manifest: dict[str, Any], event: str, *, status:
     An event the write could not persist is taken back out of the manifest in memory, so a value YAML cannot
     represent does not stay behind and fail every later append of the same process (issue #400).
     """
+    from .chat_template import active_chat_template_kwargs
+
+    active_ct = active_chat_template_kwargs()
+    if active_ct is not None and event != "reproduce":
+        if "chat_template_kwargs" not in manifest:
+            manifest["chat_template_kwargs"] = dict(active_ct)
+        if "chat_template_kwargs" not in details:
+            details = {**details, "chat_template_kwargs": dict(active_ct)}
     entry: dict[str, Any] = {"time": _now(), "event": event, "status": status}
     if details:
         entry["details"] = details
