@@ -11663,6 +11663,11 @@ def main(argv: list[str] | None = None) -> int:
                 "--deterministic-audit cannot be combined with --generation-server because server continuous "
                 "batching is outside local fixed-width control (issue #1115)"
             )
+        if getattr(args, "trial_generation_server", None):
+            raise SystemExit(
+                "--deterministic-audit cannot be combined with --trial-generation-server because server continuous "
+                "batching is outside local fixed-width control (issue #1115)"
+            )
         from .generation import deterministic_audit_mode
 
         with deterministic_audit_mode(True):

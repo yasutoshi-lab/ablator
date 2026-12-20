@@ -206,10 +206,13 @@ def test_cli_deterministic_audit_flag_and_batch_provenance(monkeypatch):
         "env_compact_generate": "1",
     }
 
-    # CLI refuses --deterministic-audit combined with --generation-server.
+    # CLI refuses --deterministic-audit combined with --generation-server or --trial-generation-server.
     with pytest.raises(SystemExit, match="cannot be combined with --generation-server"):
         cli.main(["extract", "--model", "m", "--run-dir", "/tmp/r",
                   "--generation-server", "http://127.0.0.1:8000", "--deterministic-audit"])
+    with pytest.raises(SystemExit, match="cannot be combined with --trial-generation-server"):
+        cli.main(["edit", "--model", "m", "--run-dir", "/tmp/r",
+                  "--trial-generation-server", "http://127.0.0.1:8000", "--deterministic-audit"])
 
 
 def test_served_generation_distinguishes_provenance_and_rejects_deterministic_audit(monkeypatch):
