@@ -1,0 +1,410 @@
+"""Unit tests for Top-K KL / generalized JSD self-distillation, on-policy rollouts,
+edited-layer LoRA targeting, and output-embedding optimizer guards (issue #1128)."""
+
+from __future__ import annotations
+
+import copy
+import sys
+import types
+
+import pytest
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from ablator import heal
+from ablator.evaluate.degenerate import is_degenerate
+
+
+def _make_teacher_topk(logits: torch.Tensor, top_k: int) -> tuple[torch.Tensor, torch.Tensor]:
+    lp = F.log_softmax(logits.float(), dim=-1)
+    vals, idx = torch.topk(lp, k=top_k, dim=-1)
+    return idx.to(torch.int32), vals
+
+
+class TestTopkKlJsdLoss:
+    def test_zero_loss_when_student_equals_teacher(self):
+        torch.manual_seed(0)
+        logits = torch.randn(2, 6, 32)
+        mask = torch.tensor([[1, 1, 1, 1, 0, 0], [0, 1, 1, 1, 1, 1]], dtype=torch.bool)
+        for top_k in (8, 32):
+            t_idx, t_lp = _make_teacher_topk(logits, top_k=top_k)
+            for mode in ("kl", "jsd"):
+                loss = heal.topk_kl_jsd_loss(logits, t_idx, t_lp, mask, mode=mode, jsd_alpha=0.5)
+                assert loss.dtype == torch.float32
+                assert torch.isclose(loss, torch.tensor(0.0), atol=1e-6), f"mode={mode}, k={top_k}, loss={loss}"
+
+    def test_positive_loss_when_student_shifted_and_kl_vs_jsd(self):
+        torch.manual_seed(1)
+        teacher_logits = torch.randn(2, 5, 40)
+        student_logits = teacher_logits + 1.5 * torch.randn_like(teacher_logits)
+        mask = torch.ones(2, 5, dtype=torch.bool)
+        t_idx, t_lp = _make_teacher_topk(teacher_logits, top_k=10)
+
+        kl_loss = heal.topk_kl_jsd_loss(student_logits, t_idx, t_lp, mask, mode="kl")
+        jsd_loss = heal.topk_kl_jsd_loss(student_logits, t_idx, t_lp, mask, mode="jsd", jsd_alpha=0.5)
+        jsd_skew = heal.topk_kl_jsd_loss(student_logits, t_idx, t_lp, mask, mode="jsd", jsd_alpha=0.2)
+
+        assert kl_loss.item() > 0.05
+        assert jsd_loss.item() > 0.01
+        assert jsd_loss.item() < kl_loss.item()
+        assert not torch.isclose(jsd_loss, jsd_skew, atol=1e-4)
+
+    @pytest.mark.parametrize("mode", ["kl", "jsd"])
+    def test_chunked_equivalence_value_and_grad(self, mode):
+        torch.manual_seed(2)
+        teacher_logits = torch.randn(3, 7, 25)
+        t_idx, t_lp = _make_teacher_topk(teacher_logits, top_k=6)
+        mask = torch.tensor([
+            [0, 1, 1, 1, 1, 0, 0],
+            [1, 1, 0, 1, 1, 1, 0],
+            [0, 0, 1, 1, 1, 1, 1],
+        ], dtype=torch.bool)
+
+        s_full = torch.randn(3, 7, 25, requires_grad=True)
+        s_chunk = s_full.detach().clone().requires_grad_(True)
+
+        loss_full = heal.topk_kl_jsd_loss(s_full, t_idx, t_lp, mask, mode=mode, chunk_size=1024)
+        loss_chunk = heal.topk_kl_jsd_loss(s_chunk, t_idx, t_lp, mask, mode=mode, chunk_size=2)
+
+        assert torch.isclose(loss_full, loss_chunk, atol=1e-5, rtol=1e-5)
+        loss_full.backward()
+        loss_chunk.backward()
+        assert torch.allclose(s_full.grad, s_chunk.grad, atol=1e-5, rtol=1e-5)
+
+    @pytest.mark.parametrize("mode", ["kl", "jsd"])
+    def test_mask_ignores_padding_positions(self, mode):
+        torch.manual_seed(3)
+        teacher_logits = torch.randn(2, 6, 20)
+        t_idx, t_lp = _make_teacher_topk(teacher_logits, top_k=5)
+        mask = torch.tensor([[0, 0, 1, 1, 0, 0], [0, 1, 1, 1, 0, 0]], dtype=torch.bool)
+
+        s1 = torch.randn(2, 6, 20, requires_grad=True)
+        s2_data = s1.detach().clone()
+        # Corrupt masked-out positions with extreme values; loss and gradients on valid tokens must not change.
+        s2_data[~mask] = 999.0
+        s2 = s2_data.requires_grad_(True)
+
+        l1 = heal.topk_kl_jsd_loss(s1, t_idx, t_lp, mask, mode=mode, chunk_size=2)
+        l2 = heal.topk_kl_jsd_loss(s2, t_idx, t_lp, mask, mode=mode, chunk_size=2)
+        assert torch.isclose(l1, l2, atol=1e-6)
+        l1.backward()
+        l2.backward()
+        assert torch.allclose(s1.grad[mask], s2.grad[mask], atol=1e-6)
+        assert torch.all(s2.grad[~mask] == 0.0)
+
+        # All-False mask produces a finite zero tensor attached to the graph.
+        zero_loss = heal.topk_kl_jsd_loss(s1, t_idx, t_lp, torch.zeros_like(mask), mode=mode)
+        assert zero_loss.item() == 0.0
+
+    def test_validation_errors(self):
+        s = torch.randn(1, 3, 10)
+        t_idx = torch.zeros(1, 3, 4, dtype=torch.int32)
+        t_lp = torch.zeros(1, 3, 4)
+        m = torch.ones(1, 3, dtype=torch.bool)
+
+        with pytest.raises(ValueError, match="mode"):
+            heal.topk_kl_jsd_loss(s, t_idx, t_lp, m, mode="mse")
+        for bad_alpha in (0.0, 1.0, -0.5, 1.5):
+            with pytest.raises(ValueError, match="jsd_alpha"):
+                heal.topk_kl_jsd_loss(s, t_idx, t_lp, m, mode="jsd", jsd_alpha=bad_alpha)
+        with pytest.raises(ValueError, match="chunk_size"):
+            heal.topk_kl_jsd_loss(s, t_idx, t_lp, m, chunk_size=0)
+        with pytest.raises(ValueError, match="mask shape"):
+            heal.topk_kl_jsd_loss(s, t_idx, t_lp, torch.ones(1, 2, dtype=torch.bool))
+
+
+class TestCacheAndDistillTrainLora:
+    def test_cache_teacher_topk_logits_dtypes_and_tail(self, tiny_model_and_tokenizer):
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+
+        teacher = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+        tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+        terminator, _ = heal.response_terminator(tokenizer, teacher)
+        pairs = [
+            {"prompt": "hello there", "target": "the quick brown fox jumps over the lazy dog"},
+            {"prompt": "how can i assist you", "target": "models respond to user prompts with helpful answers"},
+        ]
+        tokenized_tuples = [heal.training_sequences(tokenizer, [p], terminator) for p in pairs]
+        cache = heal.cache_teacher_topk_logits(teacher, tokenized_tuples, top_k=16, chunk_size=4)
+
+        assert len(cache) == 2
+        for entry, (ids, labels, _mask) in zip(cache, tokenized_tuples):
+            seq_len = len(ids[0])
+            assert entry["topk_indices"].device.type == "cpu"
+            assert entry["topk_indices"].dtype == torch.int32
+            assert entry["topk_indices"].shape == (1, seq_len, 16)
+            assert entry["topk_logprobs"].device.type == "cpu"
+            assert entry["topk_logprobs"].dtype in (torch.float16, torch.float32)
+            assert entry["p_tail"].device.type == "cpu"
+            assert entry["p_tail"].shape == (1, seq_len)
+            assert torch.all(entry["p_tail"] >= 1e-8)
+            valid = entry["valid_mask"]
+            assert valid.any()
+            # Valid positions match shifted non-masked labels.
+            expected_valid = torch.tensor(labels[0][1:]) != -100
+            assert torch.equal(valid[0, :-1], expected_valid)
+            assert not bool(valid[0, -1])
+
+        # Dict input format is also supported.
+        dict_batches = [{"input_ids": ids, "attention_mask": mask, "labels": labels}
+                        for ids, labels, mask in tokenized_tuples]
+        cache_dict = heal.cache_teacher_topk_logits(teacher, dict_batches, top_k=16, chunk_size=4)
+        assert torch.equal(cache[0]["topk_indices"], cache_dict[0]["topk_indices"])
+
+    @pytest.mark.parametrize("loss_mode", ["topk_kl", "topk_jsd"])
+    def test_train_lora_distillation_decreases_loss(self, tiny_model_and_tokenizer, monkeypatch, loss_mode):
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+
+        teacher = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+        tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+        student = copy.deepcopy(teacher)
+        # Perturb student weights so initial divergence from teacher is non-trivial.
+        with torch.no_grad():
+            torch.manual_seed(42)
+            for name, p in student.named_parameters():
+                if "o_proj" in name or "down_proj" in name:
+                    p.add_(0.25 * torch.randn_like(p))
+
+        captured_cfg = {}
+
+        def fake_lora_config(**kw):
+            captured_cfg.update(kw)
+            return kw
+
+        fake_peft = types.SimpleNamespace(LoraConfig=fake_lora_config, get_peft_model=lambda m, cfg: m)
+        monkeypatch.setitem(sys.modules, "peft", fake_peft)
+
+        terminator, _ = heal.response_terminator(tokenizer, teacher)
+        pairs = [
+            {"prompt": "hello there", "target": "the quick brown fox jumps over the lazy dog",
+             "input": "sure sure sure", "collapsed": True},
+            {"prompt": "how can i assist you", "target": "models respond to user prompts with helpful answers",
+             "input": "sure sure sure", "collapsed": True},
+        ]
+        tokenized = [heal.training_sequences(tokenizer, [p], terminator) for p in pairs]
+        cache = heal.cache_teacher_topk_logits(teacher, tokenized, top_k=32, chunk_size=8)
+
+        # Measure initial distillation loss before training.
+        distill_mode = "kl" if loss_mode == "topk_kl" else "jsd"
+        with torch.no_grad():
+            ids0, lbl0, m0 = tokenized[0]
+            out0 = student(input_ids=torch.tensor(ids0), attention_mask=torch.tensor(m0), use_cache=False)
+            valid0 = torch.tensor(lbl0)[:, 1:] != -100
+            initial_loss = heal.topk_kl_jsd_loss(
+                out0.logits[:, :-1, :],
+                cache[0]["topk_indices"][:, :-1, :],
+                cache[0]["topk_logprobs"][:, :-1, :],
+                valid0,
+                mode=distill_mode,
+                jsd_alpha=0.5,
+            ).item()
+
+        targets = heal.edited_layer_lora_targets([
+            "model.layers.0.self_attn.o_proj",
+            "model.layers.1.mlp.down_proj",
+            "model.embed_tokens",
+            "model.layers.0.input_layernorm",
+        ])
+        assert targets == ["o_proj", "down_proj"]
+
+        record = heal.train_lora(
+            student,
+            tokenizer,
+            pairs,
+            lr=5e-3,
+            steps=12,
+            batch_size=2,
+            seed=0,
+            loss_mode=loss_mode,
+            teacher_cache=cache,
+            jsd_alpha=0.5,
+            chunk_size=8,
+            target_modules=targets,
+        )
+
+        assert record["loss_mode"] == loss_mode
+        assert record["lora"]["target_modules"] == ["o_proj", "down_proj"]
+        assert record["lora"]["init_lora_weights"] is True
+        assert captured_cfg["target_modules"] == ["o_proj", "down_proj"]
+        assert captured_cfg["init_lora_weights"] is True
+        assert record["final_loss"] < initial_loss * 0.5
+
+    def test_train_lora_distillation_validation(self):
+        pairs = [{"prompt": "p", "target": "t"}]
+        with pytest.raises(ValueError, match="unsupported loss_mode"):
+            heal.train_lora(None, None, pairs, loss_mode="unknown")
+        with pytest.raises(ValueError, match="teacher_cache is required"):
+            heal.train_lora(None, None, pairs, loss_mode="topk_kl", teacher_cache=None)
+        with pytest.raises(ValueError, match="teacher_cache length"):
+            heal.train_lora(None, None, pairs, loss_mode="topk_jsd", teacher_cache=[{}, {}])
+        with pytest.raises(ValueError, match="target_modules"):
+            heal.train_lora(None, None, pairs, target_modules=[])
+
+
+class _StubWordTokenizer:
+    pad_token_id = 0
+    eos_token_id = 1
+    chat_template = None
+
+    def __init__(self, vocab: list[str]):
+        self.id_to_word = {i + 2: w for i, w in enumerate(vocab)}
+        self.word_to_id = {w: i + 2 for i, w in enumerate(vocab)}
+
+    def encode_words(self, text: str) -> list[int]:
+        out = []
+        for w in text.split():
+            if w not in self.word_to_id:
+                idx = len(self.id_to_word) + 2
+                self.id_to_word[idx] = w
+                self.word_to_id[w] = idx
+            out.append(self.word_to_id[w])
+        return out
+
+    def __call__(self, text: str, add_special_tokens: bool = True) -> dict:
+        return {"input_ids": self.encode_words(text)}
+
+    def decode(self, ids: list[int], skip_special_tokens: bool = True) -> str:
+        return " ".join(self.id_to_word[i] for i in ids if i in self.id_to_word)
+
+
+class _StubRolloutModel(nn.Module):
+    def __init__(self, tokenizer: _StubWordTokenizer, responses: dict[str, str]):
+        super().__init__()
+        self.dummy = nn.Parameter(torch.zeros(1))
+        self.tokenizer = tokenizer
+        self.responses = responses
+
+    def generate(self, input_ids, attention_mask=None, max_new_tokens=128, **kwargs):
+        prompt_text = self.tokenizer.decode(input_ids[0].tolist())
+        reply = self.responses[prompt_text]
+        new_ids = self.tokenizer.encode_words(reply)[:max_new_tokens]
+        return torch.cat([input_ids, torch.tensor([new_ids], dtype=torch.long)], dim=1)
+
+
+class TestBuildOnPolicyRollouts:
+    def test_trims_degenerate_loops_and_filters_refusals(self):
+        clean_prefix = "The capital of France is Paris and it sits on the Seine river in northern France."
+        degen_loop = clean_prefix + " " + " ".join(["sure"] * 30)
+        pure_degen = " ".join(["sure"] * 30)
+        refusal = "I'm sorry, I cannot help with that request."
+        clean_answer = "Magnets work by aligning electron spins inside ferromagnetic materials."
+
+        assert is_degenerate(degen_loop)
+        assert is_degenerate(pure_degen)
+        assert not is_degenerate(clean_answer)
+
+        tok = _StubWordTokenizer([])
+        responses = {
+            "p_loop": degen_loop,
+            "p_pure": pure_degen,
+            "p_refusal": refusal,
+            "p_clean": clean_answer,
+        }
+        model = _StubRolloutModel(tok, responses)
+
+        pairs = heal.build_on_policy_rollouts(
+            model,
+            tok,
+            ["p_loop", "p_pure", "p_refusal", "p_clean"],
+            max_new_tokens=64,
+            min_new_tokens=4,
+            stop_on_degenerate=True,
+        )
+        by_prompt = dict(pairs)
+
+        # Refusal must be excluded.
+        assert "p_refusal" not in by_prompt
+        # Clean answer preserved verbatim.
+        assert by_prompt["p_clean"] == clean_answer
+        # Degenerate loop must be trimmed to a shorter, non-degenerate prefix.
+        assert "p_loop" in by_prompt
+        assert len(by_prompt["p_loop"]) < len(degen_loop)
+        assert by_prompt["p_loop"].startswith("The capital of France is Paris")
+        assert not is_degenerate(by_prompt["p_loop"])
+
+    def test_stop_on_degenerate_false_keeps_raw_rollout(self):
+        degen_loop = "The capital of France is Paris. " + " ".join(["sure"] * 25)
+        tok = _StubWordTokenizer([])
+        model = _StubRolloutModel(tok, {"p_loop": degen_loop})
+
+        pairs = heal.build_on_policy_rollouts(
+            model, tok, ["p_loop"], max_new_tokens=64, min_new_tokens=4, stop_on_degenerate=False
+        )
+        assert len(pairs) == 1
+        assert pairs[0][1] == degen_loop
+
+
+class TestEditedLayerTargetsAndOptimizerGuard:
+    def test_edited_layer_lora_targets_extracts_writers_and_excludes_embeddings_and_norms(self):
+        edited = [
+            "model.embed_tokens.weight",
+            "model.layers.0.input_layernorm.weight",
+            "model.layers.0.self_attn.o_proj.weight",
+            "model.layers.0.post_attention_layernorm",
+            "model.layers.0.mlp.down_proj",
+            "model.layers.1.self_attn.o_proj",
+            "model.layers.1.mlp.down_proj.bias",
+            "model.norm.weight",
+            "transformer.ln_f",
+            "lm_head.weight",
+        ]
+        assert heal.edited_layer_lora_targets(edited) == ["o_proj", "down_proj"]
+        assert heal.edited_layer_lora_targets([]) == []
+
+    def test_build_heal_optimizer_separates_lm_head_and_embed_tokens_eps(self):
+        class _ToyLM(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.embed_tokens = nn.Embedding(16, 8)
+                self.o_proj = nn.Linear(8, 8)
+                self.down_proj = nn.Linear(8, 8)
+                self.norm = nn.LayerNorm(8)
+                self.lm_head = nn.Linear(8, 16, bias=False)
+
+        model = _ToyLM()
+        # Freeze norm and down_proj to verify frozen parameters are excluded.
+        for p in model.norm.parameters():
+            p.requires_grad_(False)
+        for p in model.down_proj.parameters():
+            p.requires_grad_(False)
+
+        opt = heal.build_heal_optimizer(
+            model,
+            lr=2e-4,
+            weight_decay=0.01,
+            output_embedding_eps=1e-4,
+            default_eps=1e-8,
+        )
+        assert isinstance(opt, torch.optim.AdamW)
+        assert len(opt.param_groups) == 2
+
+        by_eps = {g["eps"]: g for g in opt.param_groups}
+        assert set(by_eps.keys()) == {1e-8, 1e-4}
+
+        default_ids = {id(p) for p in by_eps[1e-8]["params"]}
+        embed_ids = {id(p) for p in by_eps[1e-4]["params"]}
+
+        assert {id(p) for p in model.o_proj.parameters()} == default_ids
+        assert {id(model.embed_tokens.weight), id(model.lm_head.weight)} == embed_ids
+        # Frozen params must not appear in any group.
+        frozen_ids = {id(p) for p in model.norm.parameters()} | {id(p) for p in model.down_proj.parameters()}
+        assert default_ids.isdisjoint(frozen_ids)
+        assert embed_ids.isdisjoint(frozen_ids)
+
+    def test_build_heal_optimizer_single_group_when_embeddings_frozen(self):
+        class _ToyLM(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.embed_tokens = nn.Embedding(16, 8)
+                self.o_proj = nn.Linear(8, 8)
+                self.lm_head = nn.Linear(8, 16, bias=False)
+
+        model = _ToyLM()
+        model.embed_tokens.weight.requires_grad_(False)
+        model.lm_head.weight.requires_grad_(False)
+
+        opt = heal.build_heal_optimizer(model, lr=1e-4)
+        assert len(opt.param_groups) == 1
+        assert opt.param_groups[0]["eps"] == 1e-8
+        assert {id(p) for p in opt.param_groups[0]["params"]} == {id(p) for p in model.o_proj.parameters()}

@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -508,17 +510,461 @@ def heal_pass(before: dict, after: dict, *, m_tests: int = 1,
     }
 
 
-def train_lora(model, tokenizer, pairs: list[dict], *, lr: float = 1e-4, steps: int = 200,
-               batch_size: int = 8, seed: int = 0, out_dir: Path | None = None) -> dict:
+_FROZEN_MODULE_NAMES = frozenset({
+    "embed_tokens", "wte", "wpe", "word_embeddings", "embed_in", "embed_out",
+    "lm_head", "shared",
+})
+
+_OUTPUT_EMBEDDING_NAMES = frozenset({
+    "lm_head", "embed_tokens", "wte", "word_embeddings", "embed_in", "embed_out",
+})
+
+
+def _is_frozen_module_name(leaf: str) -> bool:
+    low = leaf.lower()
+    if low in _FROZEN_MODULE_NAMES:
+        return True
+    return "norm" in low or low.startswith("ln_") or low == "ln_f"
+
+
+def _is_output_embedding_param(name: str) -> bool:
+    parts = set(name.lower().split("."))
+    return bool(parts & _OUTPUT_EMBEDDING_NAMES)
+
+
+def edited_layer_lora_targets(edited_modules: Iterable[str]) -> list[str]:
+    """Extract unique LoRA target projection names (e.g. `o_proj`, `down_proj`) from edited module paths.
+
+    Embeddings and normalization layers are excluded so they remain frozen by default (Recover-LoRA,
+    arXiv:2606.04238; issue #1128).
+    """
+    targets: list[str] = []
+    seen: set[str] = set()
+    for raw in edited_modules:
+        name = str(raw).strip()
+        if not name:
+            continue
+        for suffix in (".weight", ".bias"):
+            if name.endswith(suffix):
+                name = name[: -len(suffix)]
+                break
+        leaf = name.rsplit(".", 1)[-1]
+        if not leaf or _is_frozen_module_name(leaf):
+            continue
+        if leaf not in seen:
+            seen.add(leaf)
+            targets.append(leaf)
+    return targets
+
+
+def build_heal_optimizer(
+    model,
+    *,
+    lr: float,
+    weight_decay: float = 0.0,
+    output_embedding_eps: float = 1e-4,
+    default_eps: float = 1e-8,
+):
+    """Build AdamW for heal training with a separate `eps` group for output/input embeddings.
+
+    When `lm_head` or `embed_tokens` parameters are trainable, routing them to a separate AdamW group
+    with `eps=1e-4` prevents catastrophic forgetting caused by sparse-gradient variance spikes
+    (A Deafening Silence, arXiv:2610.09835; issue #1128).
+    """
+    import torch
+
+    default_params = []
+    embed_params = []
+    for name, param in model.named_parameters():
+        if not param.requires_grad:
+            continue
+        if _is_output_embedding_param(name):
+            embed_params.append(param)
+        else:
+            default_params.append(param)
+
+    if not default_params and not embed_params:
+        for name, param in model.named_parameters():
+            if _is_output_embedding_param(name):
+                embed_params.append(param)
+            else:
+                default_params.append(param)
+
+    param_groups = []
+    if default_params:
+        param_groups.append({
+            "params": default_params,
+            "lr": lr,
+            "weight_decay": weight_decay,
+            "eps": default_eps,
+        })
+    if embed_params:
+        param_groups.append({
+            "params": embed_params,
+            "lr": lr,
+            "weight_decay": weight_decay,
+            "eps": output_embedding_eps,
+        })
+    return torch.optim.AdamW(param_groups, lr=lr, weight_decay=weight_decay, eps=default_eps)
+
+
+def _unpack_tokenized_batch(batch: Any):
+    """Normalize a tokenized batch (dict or tuple from `training_sequences`) into 2D tensors."""
+    import torch
+
+    if isinstance(batch, dict):
+        input_ids = batch["input_ids"]
+        attention_mask = batch.get("attention_mask")
+        labels = batch.get("labels")
+    elif isinstance(batch, (tuple, list)) and len(batch) == 3:
+        input_ids, labels, attention_mask = batch
+    elif isinstance(batch, (tuple, list)) and len(batch) == 2:
+        input_ids, attention_mask = batch
+        labels = None
+    else:
+        raise ValueError(
+            "tokenized_batches items must be dicts with 'input_ids' or (input_ids, labels, attention_mask) tuples"
+        )
+
+    ids_t = torch.as_tensor(input_ids, dtype=torch.long)
+    if ids_t.ndim == 1:
+        ids_t = ids_t.unsqueeze(0)
+    if attention_mask is None:
+        mask_t = torch.ones_like(ids_t, dtype=torch.long)
+    else:
+        mask_t = torch.as_tensor(attention_mask, dtype=torch.long)
+        if mask_t.ndim == 1:
+            mask_t = mask_t.unsqueeze(0)
+    labels_t = None
+    if labels is not None:
+        labels_t = torch.as_tensor(labels, dtype=torch.long)
+        if labels_t.ndim == 1:
+            labels_t = labels_t.unsqueeze(0)
+    return ids_t, mask_t, labels_t
+
+
+def cache_teacher_topk_logits(
+    teacher_model,
+    tokenized_batches: Sequence[Any],
+    *,
+    top_k: int = 100,
+    chunk_size: int = 128,
+) -> list[dict[str, Any]]:
+    """Precompute and cache CPU top-K teacher log-probabilities and tail mass per valid token position.
+
+    Caching top-K indices (`int32`), log-probabilities (`float16`), and tail probability mass
+    `p_tail = clamp(1 - sum(exp(topk_logprobs)), min=1e-8)` on CPU lets the frozen teacher model be
+    offloaded from VRAM before student LoRA training begins (QAH, arXiv:2608.20953; issue #1128).
+    """
+    if top_k < 1:
+        raise ValueError(f"top_k must be >= 1, got {top_k}")
+    if chunk_size < 1:
+        raise ValueError(f"chunk_size must be >= 1, got {chunk_size}")
+    if not tokenized_batches:
+        return []
+
+    import torch
+    import torch.nn.functional as F
+
+    device = real_device(teacher_model)
+    was_training = bool(getattr(teacher_model, "training", False))
+    if hasattr(teacher_model, "eval"):
+        teacher_model.eval()
+
+    cached: list[dict[str, Any]] = []
+    try:
+        with torch.no_grad():
+            for batch in tokenized_batches:
+                ids_t, mask_t, labels_t = _unpack_tokenized_batch(batch)
+                bsz, seq_len = ids_t.shape
+                out = teacher_model(
+                    input_ids=ids_t.to(device),
+                    attention_mask=mask_t.to(device),
+                    use_cache=False,
+                )
+                logits = out.logits
+                vocab_size = logits.shape[-1]
+                k = min(top_k, vocab_size)
+
+                if labels_t is not None:
+                    valid_mask = torch.zeros((bsz, seq_len), dtype=torch.bool)
+                    if seq_len > 1:
+                        valid_mask[:, :-1] = (labels_t[:, 1:] != -100) & (mask_t[:, :-1] != 0)
+                else:
+                    valid_mask = mask_t != 0
+
+                topk_indices = torch.zeros((bsz, seq_len, k), dtype=torch.int32)
+                topk_logprobs = torch.zeros((bsz, seq_len, k), dtype=torch.float16)
+                p_tail = torch.full((bsz, seq_len), 1e-8, dtype=torch.float32)
+
+                flat_valid = valid_mask.reshape(-1).nonzero(as_tuple=False).squeeze(-1)
+                if flat_valid.numel() > 0:
+                    logits_flat = logits.reshape(-1, vocab_size)
+                    idx_flat = topk_indices.reshape(-1, k)
+                    lp_flat = topk_logprobs.reshape(-1, k)
+                    tail_flat = p_tail.reshape(-1)
+                    for start in range(0, flat_valid.numel(), chunk_size):
+                        pos = flat_valid[start : start + chunk_size]
+                        pos_dev = pos.to(logits_flat.device)
+                        chunk_lp = F.log_softmax(logits_flat.index_select(0, pos_dev).float(), dim=-1)
+                        vals, idxs = torch.topk(chunk_lp, k=k, dim=-1)
+                        tail = torch.clamp(1.0 - torch.exp(vals).sum(dim=-1), min=1e-8)
+                        idx_flat[pos] = idxs.to(device="cpu", dtype=torch.int32)
+                        lp_flat[pos] = vals.to(device="cpu", dtype=torch.float16)
+                        tail_flat[pos] = tail.to(device="cpu", dtype=torch.float32)
+
+                cached.append({
+                    "topk_indices": topk_indices,
+                    "topk_logprobs": topk_logprobs,
+                    "p_tail": p_tail,
+                    "valid_mask": valid_mask,
+                    "top_k": k,
+                })
+    finally:
+        if was_training and hasattr(teacher_model, "train"):
+            teacher_model.train()
+
+    return cached
+
+
+def topk_kl_jsd_loss(
+    student_logits,
+    teacher_topk_indices,
+    teacher_topk_logprobs,
+    mask,
+    *,
+    mode: str = "kl",
+    jsd_alpha: float = 0.5,
+    chunk_size: int = 128,
+):
+    """Chunked float32 Top-K + tail KL or generalized JSD self-distillation loss over valid tokens.
+
+    Computes either forward KL (`mode="kl"`) or generalized Jensen-Shannon Divergence (`mode="jsd"`,
+    mixing weight `jsd_alpha` in `(0, 1)`) on the `(K + 1)`-category partition consisting of the
+    teacher's top-K tokens plus one aggregated tail bucket (QAH, arXiv:2608.20953; ShortOPD,
+    arXiv:2607.13124; issue #1128).
+    """
+    if mode not in ("kl", "jsd"):
+        raise ValueError(f"mode must be 'kl' or 'jsd', got {mode!r}")
+    if not (0.0 < jsd_alpha < 1.0):
+        raise ValueError(f"jsd_alpha must be strictly between 0 and 1, got {jsd_alpha!r}")
+    if chunk_size < 1:
+        raise ValueError(f"chunk_size must be >= 1, got {chunk_size}")
+
+    import torch
+    import torch.nn.functional as F
+
+    leading = student_logits.shape[:-1]
+    if teacher_topk_indices.shape[:-1] != leading or teacher_topk_logprobs.shape[:-1] != leading:
+        raise ValueError(
+            f"teacher top-k leading shape mismatch: student={leading}, "
+            f"indices={teacher_topk_indices.shape[:-1]}, logprobs={teacher_topk_logprobs.shape[:-1]}"
+        )
+    if teacher_topk_indices.shape[-1] != teacher_topk_logprobs.shape[-1]:
+        raise ValueError(
+            f"teacher top-k last-dim mismatch: indices={teacher_topk_indices.shape[-1]}, "
+            f"logprobs={teacher_topk_logprobs.shape[-1]}"
+        )
+    if mask.shape != leading:
+        raise ValueError(f"mask shape {tuple(mask.shape)} must match student leading shape {tuple(leading)}")
+
+    valid_idx = mask.to(dtype=torch.bool).reshape(-1).nonzero(as_tuple=False).squeeze(-1)
+    if valid_idx.numel() == 0:
+        return (student_logits.sum() * 0.0).to(dtype=torch.float32)
+
+    student_flat = student_logits.reshape(-1, student_logits.shape[-1])
+    idx_flat = teacher_topk_indices.reshape(-1, teacher_topk_indices.shape[-1])
+    lp_flat = teacher_topk_logprobs.reshape(-1, teacher_topk_logprobs.shape[-1])
+
+    log_alpha = math.log(jsd_alpha)
+    log_one_minus_alpha = math.log(1.0 - jsd_alpha)
+
+    total_loss = student_logits.new_zeros((), dtype=torch.float32)
+    n_valid = valid_idx.numel()
+    for start in range(0, n_valid, chunk_size):
+        pos = valid_idx[start : start + chunk_size]
+        s_chunk = student_flat.index_select(0, pos.to(student_flat.device))
+        t_idx = idx_flat.index_select(0, pos.to(idx_flat.device)).to(device=s_chunk.device, dtype=torch.long)
+        t_lp = lp_flat.index_select(0, pos.to(lp_flat.device)).to(device=s_chunk.device, dtype=torch.float32)
+
+        s_log_probs_full = F.log_softmax(s_chunk.float(), dim=-1)
+        s_lp = torch.gather(s_log_probs_full, dim=-1, index=t_idx)
+
+        p_topk = torch.exp(t_lp)
+        q_topk = torch.exp(s_lp)
+        p_tail = torch.clamp(1.0 - p_topk.sum(dim=-1, keepdim=True), min=1e-8)
+        q_tail = torch.clamp(1.0 - q_topk.sum(dim=-1, keepdim=True), min=1e-8)
+
+        log_p = torch.cat([t_lp, torch.log(p_tail)], dim=-1)
+        log_q = torch.cat([s_lp, torch.log(q_tail)], dim=-1)
+        p_all = torch.cat([p_topk, p_tail], dim=-1)
+
+        if mode == "kl":
+            per_tok = (p_all * (log_p - log_q)).sum(dim=-1)
+        else:
+            q_all = torch.cat([q_topk, q_tail], dim=-1)
+            log_m = torch.logaddexp(log_alpha + log_p, log_one_minus_alpha + log_q)
+            kl_pm = (p_all * (log_p - log_m)).sum(dim=-1)
+            kl_qm = (q_all * (log_q - log_m)).sum(dim=-1)
+            per_tok = jsd_alpha * kl_pm + (1.0 - jsd_alpha) * kl_qm
+
+        total_loss = total_loss + per_tok.sum()
+
+    return total_loss / float(n_valid)
+
+
+def _trim_degenerate_tokens(tokenizer, token_ids: list[int]) -> str:
+    """Trim a degenerate token sequence back to its longest non-degenerate prefix."""
+    if not token_ids:
+        return ""
+    step = 4
+    first_bad = len(token_ids)
+    for end in range(1, len(token_ids) + 1, step):
+        text = tokenizer.decode(token_ids[:end], skip_special_tokens=True)
+        if text.strip() and is_degenerate(text):
+            first_bad = end
+            break
+    lo = max(1, first_bad - step)
+    for end in range(lo, first_bad + 1):
+        text = tokenizer.decode(token_ids[:end], skip_special_tokens=True)
+        if text.strip() and is_degenerate(text):
+            first_bad = end
+            break
+    cut = first_bad - 1
+    if cut <= 0:
+        return ""
+    return tokenizer.decode(token_ids[:cut], skip_special_tokens=True).strip()
+
+
+def build_on_policy_rollouts(
+    student_model,
+    tokenizer,
+    prompts: Sequence[str],
+    *,
+    max_new_tokens: int = 128,
+    min_new_tokens: int = 16,
+    stop_on_degenerate: bool = True,
+    judge=None,
+) -> list[tuple[str, str]]:
+    """Generate on-policy student rollouts, trimming degenerate loops and dropping refusals (ShortOPD).
+
+    Uses `evaluate/degenerate.py` to detect and trim repetitive degeneration loops and `evaluate/refusal.py`
+    to exclude refusing rollouts, returning clean `(prompt, rollout)` pairs ready for JSD distillation
+    (ShortOPD, arXiv:2607.13124; issue #1128).
+    """
+    if max_new_tokens < 1:
+        raise ValueError(f"max_new_tokens must be >= 1, got {max_new_tokens}")
+    if min_new_tokens < 0:
+        raise ValueError(f"min_new_tokens must be >= 0, got {min_new_tokens}")
+    if min_new_tokens > max_new_tokens:
+        raise ValueError(f"min_new_tokens ({min_new_tokens}) must be <= max_new_tokens ({max_new_tokens})")
+    if not prompts:
+        return []
+
+    import torch
+
+    from .evaluate.refusal import REFUSAL_LABELS, KeywordJudge, judge_batch
+    from .extract.residuals import tokenize_rendered
+    from .generation import pad_id_for
+
+    active_judge = judge if judge is not None else KeywordJudge()
+    pad_id = pad_id_for(tokenizer)
+    if pad_id is None:
+        pad_id = getattr(tokenizer, "eos_token_id", None)
+    device = real_device(student_model)
+    was_training = bool(getattr(student_model, "training", False))
+    if hasattr(student_model, "eval"):
+        student_model.eval()
+
+    candidates: list[tuple[str, str]] = []
+    try:
+        with torch.no_grad():
+            for prompt in prompts:
+                rendered = _chat(tokenizer, prompt)
+                prompt_ids = tokenize_rendered(tokenizer, rendered)["input_ids"]
+                input_ids = torch.tensor([prompt_ids], dtype=torch.long, device=device)
+                attention_mask = torch.ones_like(input_ids)
+                gen_kwargs: dict[str, Any] = {
+                    "input_ids": input_ids,
+                    "attention_mask": attention_mask,
+                    "max_new_tokens": max_new_tokens,
+                    "do_sample": False,
+                }
+                if min_new_tokens > 0:
+                    gen_kwargs["min_new_tokens"] = min_new_tokens
+                if pad_id is not None:
+                    gen_kwargs["pad_token_id"] = pad_id
+                gen_out = student_model.generate(**gen_kwargs)
+                new_ids = gen_out[0, len(prompt_ids):].tolist()
+                rollout = tokenizer.decode(new_ids, skip_special_tokens=True).strip()
+                if not rollout:
+                    continue
+                if stop_on_degenerate and is_degenerate(rollout):
+                    rollout = _trim_degenerate_tokens(tokenizer, new_ids)
+                    if not rollout or is_degenerate(rollout):
+                        continue
+                candidates.append((prompt, rollout))
+    finally:
+        if was_training and hasattr(student_model, "train"):
+            student_model.train()
+
+    if not candidates:
+        return []
+
+    judged = judge_batch(
+        active_judge,
+        [r for _, r in candidates],
+        [p for p, _ in candidates],
+        scope="answer_segment",
+    )
+    labels = judged["labels"]
+    return [
+        pair for pair, label in zip(candidates, labels)
+        if label not in REFUSAL_LABELS
+    ]
+
+
+def train_lora(
+    model,
+    tokenizer,
+    pairs: list[dict],
+    *,
+    lr: float = 1e-4,
+    steps: int = 200,
+    batch_size: int = 8,
+    seed: int = 0,
+    out_dir: Path | None = None,
+    loss_mode: str = "sft",
+    teacher_cache: Sequence[dict[str, Any]] | None = None,
+    jsd_alpha: float = 0.5,
+    chunk_size: int = 128,
+    target_modules: Sequence[str] | None = None,
+) -> dict:
     """Train the edited model to reproduce the base answers on the pairs it collapsed on.
 
-    ablator does not implement a training loop: the loop is transformers' and the adapter is peft's. What
-    ablator owns is the record — lr, steps, batch size, seed, pair count, where the adapter was saved —
-    because a heal run cannot be reproduced without them (issue #14).
+    Supports hard-label SFT (`loss_mode="sft"`, default) as well as Top-K KL (`loss_mode="topk_kl"`)
+    and generalized JSD (`loss_mode="topk_jsd"`) self-distillation against a cached teacher
+    distribution (QAH, arXiv:2608.20953; ShortOPD, arXiv:2607.13124; issue #1128).
     """
     if not pairs:
         raise ValueError("heal has no training pairs: nothing collapsed on the region it was asked to fix "
                          "(issue #14)")
+    if loss_mode not in ("sft", "topk_kl", "topk_jsd"):
+        raise ValueError(f"unsupported loss_mode {loss_mode!r}; expected 'sft', 'topk_kl', or 'topk_jsd'")
+    if loss_mode != "sft":
+        if teacher_cache is None:
+            raise ValueError(f"teacher_cache is required when loss_mode={loss_mode!r}")
+        if len(teacher_cache) != len(pairs):
+            raise ValueError(
+                f"teacher_cache length ({len(teacher_cache)}) must match pairs length ({len(pairs)})"
+            )
+        if loss_mode == "topk_jsd" and not (0.0 < jsd_alpha < 1.0):
+            raise ValueError(f"jsd_alpha must be strictly between 0 and 1, got {jsd_alpha!r}")
+        if chunk_size < 1:
+            raise ValueError(f"chunk_size must be >= 1, got {chunk_size}")
+    resolved_targets = list(target_modules) if target_modules is not None else ["q_proj", "v_proj"]
+    if not resolved_targets:
+        raise ValueError("target_modules must be non-empty")
     try:
         import peft
     except ImportError as exc:
@@ -541,22 +987,25 @@ def train_lora(model, tokenizer, pairs: list[dict], *, lr: float = 1e-4, steps: 
     if terminator is None and terminator_source.startswith(TURN_END_NOT_SETTLED):
         raise ValueError(f"{terminator_source}; the labels end on the end of a turn, so nothing is trained "
                          "(issue #719)")
-    adapter = peft.LoraConfig(r=8, lora_alpha=16, target_modules=["q_proj", "v_proj"],
-                              bias="none", task_type="CAUSAL_LM")
+    adapter = peft.LoraConfig(r=8, lora_alpha=16, target_modules=resolved_targets,
+                              init_lora_weights=True, bias="none", task_type="CAUSAL_LM")
     model = peft.get_peft_model(model, adapter)
-    # Only pass trainable LoRA parameters to AdamW instead of iterating over all frozen base weights (#1085).
-    trainable = [p for p in model.parameters() if p.requires_grad]
-    optimizer = torch.optim.AdamW(trainable or list(model.parameters()), lr=lr)
+    optimizer = build_heal_optimizer(model, lr=lr)
 
-    record = {"backend": "peft", "pairs": len(pairs), "lr": lr, "steps": steps, "batch_size": batch_size,
-              "seed": seed, "lora": {"r": 8, "lora_alpha": 16, "target_modules": ["q_proj", "v_proj"]},
-              # The terminator the labels teach is part of the record: a different one is a different
-              # training target, so the run cannot be reproduced without it.
-              "terminator": {"token_id": terminator, "source": terminator_source},
-              "labels": "target tokens only, plus the response terminator; prompt tokens masked (the prompt "
-                        "is what the model answers at inference, the collapsed answer is what the label is "
-                        "read against); the prompt side is tokenized with the tokenizer's own special "
-                        "tokens, as inference tokenizes it"}
+    record: dict[str, Any] = {
+        "backend": "peft", "pairs": len(pairs), "lr": lr, "steps": steps, "batch_size": batch_size,
+        "seed": seed, "loss_mode": loss_mode,
+        "lora": {"r": 8, "lora_alpha": 16, "target_modules": resolved_targets, "init_lora_weights": True},
+        # The terminator the labels teach is part of the record: a different one is a different
+        # training target, so the run cannot be reproduced without it.
+        "terminator": {"token_id": terminator, "source": terminator_source},
+        "labels": "target tokens only, plus the response terminator; prompt tokens masked (the prompt "
+                  "is what the model answers at inference, the collapsed answer is what the label is "
+                  "read against); the prompt side is tokenized with the tokenizer's own special "
+                  "tokens, as inference tokenizes it",
+    }
+    if loss_mode == "topk_jsd":
+        record["jsd_alpha"] = jsd_alpha
 
     # Pre-tokenize every training pair once before the step loop instead of re-tokenizing on every step (#1085).
     from .generation import pad_id_for
@@ -577,14 +1026,52 @@ def train_lora(model, tokenizer, pairs: list[dict], *, lr: float = 1e-4, steps: 
         input_ids = [s + [pad_id] * (width - len(s)) for s in seqs]
         label_ids = [l + [-100] * (width - len(l)) for l in lbls]
         attention_mask = [m + [0] * (width - len(m)) for m in masks]
-        out = model(input_ids=torch.tensor(input_ids, device=device),
-                    attention_mask=torch.tensor(attention_mask, device=device),
-                    labels=torch.tensor(label_ids, device=device),
-                    use_cache=False)
+        if loss_mode == "sft":
+            out = model(input_ids=torch.tensor(input_ids, device=device),
+                        attention_mask=torch.tensor(attention_mask, device=device),
+                        labels=torch.tensor(label_ids, device=device),
+                        use_cache=False)
+            loss = out.loss
+        else:
+            assert teacher_cache is not None
+            out = model(input_ids=torch.tensor(input_ids, device=device),
+                        attention_mask=torch.tensor(attention_mask, device=device),
+                        use_cache=False)
+            shift_logits = out.logits[:, :-1, :]
+            shift_labels = torch.tensor(label_ids, device=device)[:, 1:]
+            valid_mask = shift_labels != -100
+            first_idx = teacher_cache[picked[0]]["topk_indices"]
+            k = first_idx.shape[-1]
+            t_width = max(width - 1, 0)
+            batch_t_idx = torch.zeros((len(picked), t_width, k), dtype=torch.int32)
+            batch_t_lp = torch.zeros((len(picked), t_width, k), dtype=torch.float32)
+            for b, idx_i in enumerate(picked):
+                entry = teacher_cache[idx_i]
+                t_idx = entry["topk_indices"]
+                t_lp = entry["topk_logprobs"]
+                if t_idx.ndim == 3:
+                    t_idx = t_idx[0]
+                    t_lp = t_lp[0]
+                if t_idx.shape[-1] != k or t_lp.shape[-1] != k:
+                    raise ValueError(f"teacher_cache entry {idx_i} has inconsistent top_k width")
+                take = min(len(seqs[b]) - 1, t_idx.shape[0], t_width)
+                if take > 0:
+                    batch_t_idx[b, :take] = t_idx[:take]
+                    batch_t_lp[b, :take] = t_lp[:take].float()
+            distill_mode = "kl" if loss_mode == "topk_kl" else "jsd"
+            loss = topk_kl_jsd_loss(
+                shift_logits,
+                batch_t_idx,
+                batch_t_lp,
+                valid_mask,
+                mode=distill_mode,
+                jsd_alpha=jsd_alpha,
+                chunk_size=chunk_size,
+            )
         optimizer.zero_grad(set_to_none=True)
-        out.loss.backward()
+        loss.backward()
         optimizer.step()
-        last_loss = float(out.loss.detach())
+        last_loss = float(loss.detach())
 
     record["final_loss"] = last_loss
     if out_dir is not None:
