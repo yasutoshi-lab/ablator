@@ -420,15 +420,12 @@ class ServedGeneration:
             if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
                 raise ValueError(f"The generation server on {self.root} returned {reply!r:.300} for one completion "
                                  "(issue #957)")
-            return read_choice(choices[0], tokenizer)
-
-        with ThreadPoolExecutor(max_workers=int(self.concurrency)) as pool:
-            out = list(pool.map(one, prompt_ids))
-        for completion in out:
+            completion = read_choice(choices[0], tokenizer)
             if len(completion.ids) > int(max_new_tokens) and completion.ids_from != RETOKENIZED:
                 # A server that ignored `max_tokens` read a different budget than the run named. Text tokenized again
                 # need not come back as the count the server generated, so its count is not read as the server's
-                # (PR #958 review round 1).
+                # (PR #958 review round 1). Validate per completion so a misconfigured server stops immediately
+                # without submitting the rest of the prompt set (PR #1091 review round 4).
                 raise ValueError(f"The generation server returned {len(completion.ids)} ids for a budget of "
                                  f"{max_new_tokens} (issue #957)")
             if (completion.finish_reason == "length" and completion.ids_from != RETOKENIZED
@@ -441,6 +438,41 @@ class ServedGeneration:
                                  f"{len(completion.ids)} ids, short of the budget of {max_new_tokens}, so it read a "
                                  "budget other than the one the run named; start the server with a longer context "
                                  "(issue #962)")
+            return completion
+
+        from concurrent.futures import FIRST_COMPLETED, wait
+
+        max_workers = max(1, int(self.concurrency))
+        out: list[Completion | None] = [None] * len(prompt_ids)
+        # Bounded submission window: keep at most `max_workers` requests in flight and stop submitting immediately
+        # on the first failure instead of queuing all prompts up front (PR #1091 review round 2).
+        pool = ThreadPoolExecutor(max_workers=max_workers)
+        in_flight: dict = {}
+        next_idx = 0
+        try:
+            while next_idx < len(prompt_ids) and len(in_flight) < max_workers:
+                in_flight[pool.submit(one, prompt_ids[next_idx])] = next_idx
+                next_idx += 1
+            while in_flight:
+                done_futs, _ = wait(in_flight, return_when=FIRST_COMPLETED)
+                # Inspect every completed future for errors before submitting more prompts (PR #1091 review round 3).
+                results = [(in_flight.pop(fut), fut.result()) for fut in done_futs]
+                for idx, value in results:
+                    out[idx] = value
+                while next_idx < len(prompt_ids) and len(in_flight) < max_workers:
+                    in_flight[pool.submit(one, prompt_ids[next_idx])] = next_idx
+                    next_idx += 1
+        except BaseException:
+            for fut in in_flight:
+                fut.cancel()
+            # Drain already-running requests before returning so callers (e.g. LoRA adapter unload) never race
+            # with in-flight server inference (PR #1091 review round 5).
+            pool.shutdown(wait=True, cancel_futures=True)
+            raise
+        else:
+            pool.shutdown(wait=True)
+        out = [c for c in out if c is not None]
+        for completion in out:
             self.ids_from[completion.ids_from] = self.ids_from.get(completion.ids_from, 0) + 1
             reason = str(completion.finish_reason)
             self.finish_reasons[reason] = self.finish_reasons.get(reason, 0) + 1
