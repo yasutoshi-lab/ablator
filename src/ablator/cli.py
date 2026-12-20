@@ -3250,6 +3250,10 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         print(f"REFUSED: --kl-first-search only applies to --search-sampler binary, got {args.search_sampler!r} "
               "(issue #1192)", file=sys.stderr)
         return 2
+    if getattr(args, "early_stop_generation", False) and getattr(args, "deterministic_audit", False):
+        print("REFUSED: --early-stop-generation cannot be combined with --deterministic-audit (issue #1194)",
+              file=sys.stderr)
+        return 2
     if getattr(args, "seed_from_study", None) and getattr(args, "search_sampler", "binary") != "tpe":
         print(f"REFUSED: --seed-from-study names initial points for the sampler, but this run reads the "
               f"{getattr(args, 'search_sampler', 'binary')} search, which puts no density on a sample and draws "
@@ -3806,6 +3810,9 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             explore_budget=args.explore_budget, anchor_measure=args.anchor_measure, seed_from=seeded,
             gate_cascade=(False if getattr(args, "no_gate_cascade", False) else None),
             kl_first_search=bool(getattr(args, "kl_first_search", False)),
+            early_stop_generation=bool(getattr(args, "early_stop_generation", False)),
+            early_stop_interval=int(getattr(args, "early_stop_interval", 16) or 16),
+            early_stop_non_refusal_tokens=int(getattr(args, "early_stop_non_refusal_tokens", 128) or 128),
             # The pattern set the trials are judged on, as the call named it (issue #145, review round 2).
             judge_language=getattr(args, "judge_language", None) or "en",
         )
@@ -14044,6 +14051,16 @@ def build_parser() -> argparse.ArgumentParser:
                    help="two-phase search: bisect on fast gates (energy/KL/capability) without generation first, "
                         "then verify the boundary point once with generation and fall back only if over_ok fails "
                         "(issue #1192)")
+    p.add_argument("--early-stop-generation", action="store_true",
+                   help="enable per-row early stopping inside active-row compaction during search trials once "
+                        "refusal/non-refusal is confirmed or a repetition loop is detected (off in final eval "
+                        "and --deterministic-audit; issue #1194)")
+    p.add_argument("--early-stop-interval", type=int, default=16,
+                   help="token step interval between per-row early-stop checks during search generation (default 16; "
+                        "issue #1194)")
+    p.add_argument("--early-stop-non-refusal-tokens", type=int, default=128,
+                   help="answer-segment non-refusal token length after which a KeywordJudge row stops early during "
+                        "search generation (default 128; issue #1194)")
     p.add_argument("--prune-kl-factor", type=float, default=None,
                    help="a trial whose KL is past this multiple of the budget skips the refusal generation. The "
                         "skip is recorded with the KL, and a pruned trial is not read as a trial that refused "

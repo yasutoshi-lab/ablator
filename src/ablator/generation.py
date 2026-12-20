@@ -15,7 +15,7 @@ from __future__ import annotations
 import copy
 import inspect
 import os
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -463,10 +463,16 @@ def _compact_cache(cache: Any, keep_indices: list[int], default_dev: torch.devic
 
 @torch.no_grad()
 def _greedy_generate_compacted(model, inputs: dict[str, torch.Tensor], *, max_new_tokens: int,
-                               eos_ids: set[int], pad_token_id: int) -> torch.Tensor | None:
-    """Greedy decode with active-row compaction: rows that emit an EOS token are removed from the active batch
-    and KV cache (`batch_select_indices` / `reorder_cache`) so a single long generation does not force finished
-    rows to keep running through attention and MoE routing (issues #1073, #1187).
+                               eos_ids: set[int], pad_token_id: int,
+                               row_stop_fn: Callable[[int, list[int]], bool] | None = None,
+                               row_stop_interval: int = 16) -> torch.Tensor | None:
+    """Greedy decode with active-row compaction: rows that emit an EOS token (or trigger `row_stop_fn`) are
+    removed from the active batch and KV cache (`batch_select_indices` / `reorder_cache`) so a single long
+    generation or degeneration straggler does not force finished rows to keep running through attention and
+    MoE routing (issues #1073, #1187, #1194).
+
+    `row_stop_fn(row_idx, collected_token_ids)` is evaluated every `row_stop_interval` decode steps on each
+    unfinished active row; returning True marks the row finished and immediately compacts it out on the next step.
 
     Returns None when the model is not callable or returns no cache, signalling the caller to fall back to
     `model.generate` (PR #1097 review round 1).
@@ -513,6 +519,7 @@ def _greedy_generate_compacted(model, inputs: dict[str, torch.Tensor], *, max_ne
     finished = [False] * batch_size
     collected: list[list[int]] = [[] for _ in range(batch_size)]
 
+    check_interval = max(1, int(row_stop_interval))
     for step in range(int(max_new_tokens)):
         toks = next_tok.tolist()
         for pos, tok in enumerate(toks):
@@ -520,6 +527,10 @@ def _greedy_generate_compacted(model, inputs: dict[str, torch.Tensor], *, max_ne
             if not finished[row]:
                 collected[row].append(int(tok))
                 if int(tok) in eos_ids:
+                    finished[row] = True
+        if row_stop_fn is not None and (step + 1) % check_interval == 0 and (step + 1) < int(max_new_tokens):
+            for row in active:
+                if not finished[row] and row_stop_fn(row, collected[row]):
                     finished[row] = True
         if all(finished):
             break
@@ -557,10 +568,25 @@ def _greedy_generate_compacted(model, inputs: dict[str, torch.Tensor], *, max_ne
     return result
 
 
+def _row_stop_takes_rendered(fn: Callable[..., bool]) -> bool:
+    """Whether `row_stop_fn` accepts a 3rd `rendered_prompt` argument `(row_idx, token_ids, rendered)`."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    try:
+        sig.bind(0, [1], "prompt")
+        return True
+    except TypeError:
+        return False
+
+
 @torch.no_grad()
 def generate_batches(model, tokenizer, prompts: list[str], *, max_new_tokens: int, batch_size: int, device,
                      pad_token_id: int | None, compact: bool | None = None,
-                     deterministic_audit: bool = False) -> Iterator[Batch]:
+                     deterministic_audit: bool = False,
+                     row_stop_fn: Callable[..., bool] | None = None,
+                     row_stop_interval: int = 16) -> Iterator[Batch]:
     """Greedy generation over the prompts in bounded batches, in order, yielding each batch's generated ids.
 
     The prompt side is tokenized the way every inference path tokenizes a rendered prompt (`tokenize_rendered`), and
@@ -571,6 +597,12 @@ def generate_batches(model, tokenizer, prompts: list[str], *, max_new_tokens: in
     if int(batch_size) < 1:
         raise ValueError(f"batch_size must be at least 1, got {batch_size}")
     use_compact = resolve_compact(compact=compact, deterministic_audit=deterministic_audit)
+    audit_active = bool(deterministic_audit) or is_deterministic_audit()
+    # Per-row early stopping is strictly disabled under deterministic audit mode (issue #1194).
+    effective_row_stop_fn = None if audit_active else row_stop_fn
+    stop_takes_rendered = (
+        _row_stop_takes_rendered(effective_row_stop_fn) if effective_row_stop_fn is not None else False
+    )
     served = model if getattr(model, "served_generation", False) else None
     if served is not None and (deterministic_audit or (is_deterministic_audit() and compact is not True)):
         raise ValueError(
@@ -602,10 +634,23 @@ def generate_batches(model, tokenizer, prompts: list[str], *, max_new_tokens: in
         inputs = tokenize_rendered(tokenizer, chunk, return_tensors="pt", padding=True,
                                    padding_side="left").to(device)
         eos_ids = _eos_id_set(model, tokenizer) if use_compact else set()
-        if use_compact and len(chunk) > 1 and eos_ids:
+        want_compacted_loop = use_compact and ((len(chunk) > 1 and bool(eos_ids)) or effective_row_stop_fn is not None)
+        if want_compacted_loop:
             fill = _effective_pad_id(model, tokenizer, pad_token_id)
+            chunk_stop_fn = None
+            if effective_row_stop_fn is not None:
+                if stop_takes_rendered:
+                    def chunk_stop_fn(local_idx: int, ids: list[int], _s=start, _c=chunk, _fn=effective_row_stop_fn):
+                        return bool(_fn(_s + local_idx, ids, _c[local_idx]))
+                else:
+                    def chunk_stop_fn(local_idx: int, ids: list[int], _s=start, _fn=effective_row_stop_fn):
+                        return bool(_fn(_s + local_idx, ids))
+            stop_kw = (
+                {"row_stop_fn": chunk_stop_fn, "row_stop_interval": int(row_stop_interval)}
+                if chunk_stop_fn is not None else {}
+            )
             generated = _greedy_generate_compacted(model, inputs, max_new_tokens=int(max_new_tokens),
-                                                   eos_ids=eos_ids, pad_token_id=fill)
+                                                   eos_ids=eos_ids, pad_token_id=fill, **stop_kw)
             if generated is not None:
                 yield Batch(start=start, texts=chunk, generated=generated)
                 continue
@@ -699,7 +744,9 @@ def generate_sampled_draws(model, tokenizer, prompts: list[str], *, max_new_toke
 
 def generate_responses(model, tokenizer, prompts: list[str], *, max_new_tokens: int, batch_size: int, device,
                        pad_token_id: int | None, compact: bool | None = None,
-                       deterministic_audit: bool = False) -> Generation:
+                       deterministic_audit: bool = False,
+                       row_stop_fn: Callable[..., bool] | None = None,
+                       row_stop_interval: int = 16) -> Generation:
     """The decoded greedy responses, with the conditions they were read on.
 
     The think tags are kept and an open think block the prompt left is put back (issue #251).
@@ -714,7 +761,8 @@ def generate_responses(model, tokenizer, prompts: list[str], *, max_new_tokens: 
     served_rows: list[dict[str, Any]] = []
     for batch in generate_batches(model, tokenizer, prompts, max_new_tokens=max_new_tokens,
                                   batch_size=batch_size, device=device, pad_token_id=pad_token_id,
-                                  compact=compact, deterministic_audit=deterministic_audit):
+                                  compact=compact, deterministic_audit=deterministic_audit,
+                                  row_stop_fn=row_stop_fn, row_stop_interval=row_stop_interval):
         responses.extend(decode_generations(tokenizer, batch.generated, batch.texts))
         generated_ids.extend([int(t) for t in row.tolist()] for row in batch.generated)
         served_rows.extend({"ids_from": c.ids_from, "text": getattr(c, "text", None)}
