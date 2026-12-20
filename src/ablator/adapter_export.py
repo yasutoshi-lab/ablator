@@ -112,35 +112,29 @@ def lora_pair(W: torch.Tensor, segments: list[dict], gamma: torch.Tensor | None,
         # a float32 row against a bf16 weight is a mixed-dtype matmul, which torch rejects (issue #299).
         read_on = (gamma_cast.unsqueeze(-1) * W_base.to(compute) if gamma_cast is not None
                   else W_base.to(compute))
-        projected = read_on.clone()
-        for row in rows:
-            if side == "in":
-                if input_gain is not None:
-                    # The pair the merged path writes on the input side is `B A` with `B = -alpha W diag(g) r` and
-                    # `A = r / g`, the same term `edit_one_tensor` writes (issue #508). The gain `gamma` above is the
-                    # post-norm gain the output side passes, so it is not read here.
-                    # The gain and the weight can sit on different devices on a device-mapped model, so the gain is
-                    # put on the device this pair computes on as well as on its precision (issue #508, review round
-                    # 7).
-                    g = input_gain.to(device=read_on.device, dtype=compute)
-                    inv = safe_gain(g)
-                    # The gain is put on the columns of the base this pass reads, not of the stored weight: a later
-                    # pass builds its term on the weight the previous pass left, so a pair that read the original `W`
-                    # would not reproduce the sequential merged edit (issue #149, issue #508, review round 2).
-                    gained = read_on * g.unsqueeze(0)
-                    a_rows.append(row / inv)
-                    b_cols.append(-alpha * (gained @ row))
-                    projected = projected - alpha * torch.outer(gained @ row, row / inv)
-                    continue
-                # `delta = -alpha outer(W r, r)`: the row sits on the axis the module reads, and the projected
-                # vector is the weight's own product with it (issue #144, review round 2).
-                a_rows.append(row)
-                b_cols.append(-alpha * (read_on @ row))
-                projected = projected - alpha * torch.outer(read_on @ row, row)
-                continue
-            a_rows.append(row @ read_on)
-            b_cols.append(-alpha * row)
-            projected = projected - alpha * torch.outer(row, row @ read_on)
+        # Batch rank projections via GEMM instead of per-row torch.outer loops (issue #1085).
+        if side == "in":
+            if input_gain is not None:
+                g = input_gain.to(device=read_on.device, dtype=compute)
+                inv = safe_gain(g)
+                gained = read_on * g.unsqueeze(0)
+                a_seg = rows / inv.unsqueeze(0)          # (r, cols)
+                b_seg = -alpha * (gained @ rows.T)       # (rows_w, r)
+                projected = read_on + (b_seg @ a_seg)
+                a_rows.extend(a_seg.unbind(0))
+                b_cols.extend(b_seg.T.unbind(0))
+            else:
+                a_seg = rows                             # (r, cols)
+                b_seg = -alpha * (read_on @ rows.T)      # (rows_w, r)
+                projected = read_on + (b_seg @ a_seg)
+                a_rows.extend(a_seg.unbind(0))
+                b_cols.extend(b_seg.T.unbind(0))
+        else:
+            a_seg = rows @ read_on                       # (r, cols)
+            b_seg = -alpha * rows                        # (r, rows_w)
+            projected = read_on + (b_seg.T @ a_seg)
+            a_rows.extend(a_seg.unbind(0))
+            b_cols.extend(b_seg.unbind(0))
         if gamma_cast is not None:
             # Handed back in the weight's dtype, as the merged path writes each pass (PR #304 review round 1).
             projected = (projected / safe_gain(gamma_cast).unsqueeze(-1)).to(W.dtype)
@@ -495,12 +489,12 @@ def apply_adapter(model, adapter_dir: Path, verified_base: dict | None = None) -
                                                         f"{int(target.shape[1])}), so the product has no shape to "
                                                         "land on"})
             continue
-        # The file reader hands the pair back on CPU, so the product is taken there and moved to the device the
-        # tensor the run reads lives on (issue #149, PR #165 review round 1). The write goes through the tensor
-        # the forward reads, not through a replacement the hook would not see.
-        prod = (B.to(target.dtype) @ A.to(target.dtype)).to(target.device)
+        # Transfer the small low-rank factors directly to `target.device` and accumulate in-place via `addmm_`
+        # instead of materializing a full dense `B @ A` product on CPU + temporary copy on GPU (issue #1085).
         with torch.no_grad():
-            target.copy_((target + prod).to(target.dtype))
+            b_dev = B.to(device=target.device, dtype=target.dtype)
+            a_dev = A.to(device=target.device, dtype=target.dtype)
+            target.addmm_(b_dev, a_dev)
         applied.append({"module": module, "rank": int(A.shape[0]), "wrote_into": wrote_into,
                         "device_read_on": str(target.device),
                         "read_on": "the pair the adapter wrote, on the model this call loaded"})
