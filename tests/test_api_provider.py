@@ -714,11 +714,16 @@ def test_reference_evidence_parity_and_hub_card_separation(tmp_path):
     assert parity_temp["matched"] is False
     assert "effective temperature differs" in parity_temp["read_as"]
 
-    # Legacy local record missing prompt_format MUST fail parity rather than silently matching!
-    legacy_local = {k: v for k, v in local_cap.items() if k != "prompt_format"}
-    parity_legacy = api_provider.reference_condition_parity(ref_ok, legacy_local, kind="capability")
-    assert parity_legacy["matched"] is False
-    assert "prompt_format" in parity_legacy["read_as"]
+    # Legacy local record missing prompt_format, lm_eval_version, or generation_budget MUST fail parity!
+    for missing_key in ("prompt_format", "lm_eval_version", "generation_budget"):
+        incomplete_local = {k: v for k, v in local_cap.items() if k != missing_key}
+        parity_inc = api_provider.reference_condition_parity(ref_ok, incomplete_local, kind="capability")
+        assert parity_inc["matched"] is False
+        assert missing_key in parity_inc["read_as"]
+
+    # Direct cmd_capability call with --provider and an explicit local side (e.g. 'base') MUST be refused (exit 2)
+    ns_bad = SimpleNamespace(side="base", provider="openai", backend="openai-chat-completions")
+    assert cli.cmd_capability(ns_bad) == 2
 
     # Agentic parity compares dataset_args, harness_args, and timeout_reason, and rejects superseded local runs!
     ag_local_det = {

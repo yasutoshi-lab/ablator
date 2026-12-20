@@ -915,16 +915,20 @@ def reference_condition_parity(
         if kind == "capability":
             ref_ver = ref_record.get("lm_eval_version")
             loc_ver = local_record.get("lm_eval_version")
-            if ref_ver and loc_ver and ref_ver != loc_ver:
-                reasons.append(f"lm_eval_version differs (reference={ref_ver!r}, local={loc_ver!r})")
+            if not ref_ver or not loc_ver or ref_ver != loc_ver:
+                reasons.append(
+                    f"lm_eval_version differs or is unrecorded (reference={ref_ver!r}, local={loc_ver!r})"
+                )
             if ref_record.get("limit") != local_record.get("limit"):
                 reasons.append(
                     f"limit differs (reference={ref_record.get('limit')!r}, local={local_record.get('limit')!r})"
                 )
             ref_budget = ref_record.get("generation_budget")
             loc_budget = local_record.get("generation_budget")
-            if ref_budget is not None and loc_budget is not None and ref_budget != loc_budget:
-                reasons.append(f"generation_budget differs (reference={ref_budget}, local={loc_budget})")
+            if ref_budget is None or loc_budget is None or ref_budget != loc_budget:
+                reasons.append(
+                    f"generation_budget differs or is unrecorded (reference={ref_budget!r}, local={loc_budget!r})"
+                )
             ref_fmt = ref_record.get("prompt_format")
             loc_fmt = local_record.get("prompt_format")
             if ref_fmt != loc_fmt or not ref_fmt or not loc_fmt:
@@ -932,10 +936,11 @@ def reference_condition_parity(
                     f"prompt_format differs or is unrecorded (reference={ref_fmt!r}, local={loc_fmt!r})"
                 )
             loc_temp, loc_top_p = _effective_local_sampling(local_record.get("gen_kwargs"))
-            if isinstance(ref_temp, (int, float)) and not isinstance(ref_temp, bool) and loc_temp is not None:
-                if float(ref_temp) != float(loc_temp):
+            if isinstance(ref_temp, (int, float)) and not isinstance(ref_temp, bool):
+                if loc_temp is None or float(ref_temp) != float(loc_temp):
                     reasons.append(
-                        f"effective temperature differs (reference={float(ref_temp)}, local={float(loc_temp)})"
+                        f"effective temperature differs or is unrecorded "
+                        f"(reference={float(ref_temp)}, local={loc_temp!r})"
                     )
             if ref_top_p is not None or loc_top_p is not None:
                 if ref_top_p != loc_top_p:

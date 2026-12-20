@@ -10414,8 +10414,8 @@ def cmd_capability(args: argparse.Namespace) -> int:
         or args.backend in ALL_PROVIDER_LM_EVAL_BACKENDS
     )
     if req_side == "reference" or has_provider:
-        if req_side == "compare" and has_provider:
-            print("INPUT ERROR: --provider / API --backend cannot be combined with --side compare; "
+        if req_side is not None and req_side != "reference" and has_provider:
+            print(f"INPUT ERROR: --provider / API --backend cannot be combined with --side {req_side!r}; "
                   "use --side reference (issue #914)", file=sys.stderr)
             return 2
         return _cmd_capability_reference(args)
