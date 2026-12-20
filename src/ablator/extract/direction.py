@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import math
+from typing import Any
 
 import torch
 
@@ -198,12 +200,236 @@ def capability_subspace(states: torch.Tensor, components: int) -> torch.Tensor:
     return vh[:components]
 
 
-def anchor_direction(direction: torch.Tensor, capability: torch.Tensor) -> tuple[torch.Tensor, dict]:
+def build_concept_atoms(
+    atom_pairs: Mapping[str, tuple[torch.Tensor, torch.Tensor]],
+    *,
+    eps: float = 1e-12,
+) -> torch.Tensor:
+    """Build the concept-atom matrix A_SC in R^{d x m} from named (pos, neg) activation contrast pairs.
+
+    Implements Surgical Refusal Ablation's Shield (logic/math/coding/curiosity) and Confound
+    (negation/affirmative/style) atom construction (arXiv:2601.08489; issue #1121). Each pair's
+    difference-in-means is computed in float64 and L2-normalized into a unit column vector.
+    Pairs whose difference-in-means has norm <= `eps` are skipped cleanly without producing NaNs.
+    """
+    if (
+        isinstance(eps, bool)
+        or not isinstance(eps, (int, float))
+        or not math.isfinite(eps)
+        or float(eps) < 0.0
+    ):
+        raise ValueError(f"eps must be finite and >= 0.0, got {eps!r}")
+    if not atom_pairs:
+        raise ValueError("atom_pairs must be non-empty")
+
+    eps_f = float(eps)
+    atoms: list[torch.Tensor] = []
+    hidden_dim: int | None = None
+    out_dtype: torch.dtype | None = None
+    out_device: torch.device | None = None
+
+    for name, pair in atom_pairs.items():
+        if not isinstance(pair, tuple) or len(pair) != 2:
+            raise ValueError(f"atom_pairs[{name!r}] must be a (pos, neg) tuple of tensors")
+        pos, neg = pair
+        for side, tensor in (("pos", pos), ("neg", neg)):
+            if not isinstance(tensor, torch.Tensor):
+                raise ValueError(f"atom_pairs[{name!r}].{side} must be a torch.Tensor")
+            if tensor.dim() not in (1, 2):
+                raise ValueError(
+                    f"atom_pairs[{name!r}].{side} must be 1D or 2D, got shape {tuple(tensor.shape)}"
+                )
+            if tensor.dim() == 2 and tensor.shape[0] == 0:
+                raise ValueError(
+                    f"atom_pairs[{name!r}].{side} has no samples: shape {tuple(tensor.shape)}"
+                )
+            if tensor.shape[-1] == 0:
+                raise ValueError(
+                    f"atom_pairs[{name!r}].{side} has zero hidden dimension: shape {tuple(tensor.shape)}"
+                )
+
+        if pos.shape[-1] != neg.shape[-1]:
+            raise ValueError(
+                f"atom_pairs[{name!r}] hidden dimension mismatch: pos={pos.shape[-1]} vs neg={neg.shape[-1]}"
+            )
+        if hidden_dim is None:
+            hidden_dim = int(pos.shape[-1])
+            out_dtype = pos.dtype if pos.is_floating_point() else torch.float32
+            out_device = pos.device
+        elif int(pos.shape[-1]) != hidden_dim:
+            raise ValueError(
+                f"atom_pairs[{name!r}] hidden dimension {pos.shape[-1]} does not match expected {hidden_dim}"
+            )
+
+        pos64 = pos.to(device=out_device, dtype=torch.float64)
+        neg64 = neg.to(device=out_device, dtype=torch.float64)
+        pos_mean = pos64 if pos64.dim() == 1 else pos64.mean(dim=0)
+        neg_mean = neg64 if neg64.dim() == 1 else neg64.mean(dim=0)
+        diff = pos_mean - neg_mean
+        norm = float(diff.norm().item())
+        if norm <= eps_f:
+            continue
+        atoms.append(diff / norm)
+
+    assert hidden_dim is not None and out_dtype is not None and out_device is not None
+    if not atoms:
+        return torch.empty((hidden_dim, 0), dtype=out_dtype, device=out_device)
+    return torch.stack(atoms, dim=1).to(dtype=out_dtype, device=out_device)
+
+
+def _orthonormalize_rows_f64(
+    rows: torch.Tensor,
+    *,
+    row_tols: list[float] | None = None,
+) -> torch.Tensor:
+    """Rank-revealing row orthonormalization in float64 via two-pass modified Gram-Schmidt.
+
+    Preserves row order and sign (matching sign-preserving QR when full rank) and discards
+    zero or linearly dependent rows whose orthogonal residual norm is at or below tolerance,
+    so the returned `(r, d)` basis (`0 <= r <= k`) is always strictly orthonormal.
+    """
+    k, d = rows.shape
+    eps64 = torch.finfo(torch.float64).eps
+    kept: list[torch.Tensor] = []
+    for i in range(k):
+        v = rows[i].clone()
+        base_scale = float(v.norm().item())
+        tol = row_tols[i] if row_tols is not None else max(d, k, 1) * 16.0 * eps64 * max(base_scale, 1.0)
+        for _ in range(2):
+            for u in kept:
+                v = v - (v @ u) * u
+        norm = float(v.norm().item())
+        if norm > tol:
+            kept.append(v / norm)
+    if not kept:
+        return torch.empty((0, d), dtype=torch.float64, device=rows.device)
+    return torch.stack(kept, dim=0)
+
+
+def ridge_residualize(
+    direction: torch.Tensor,
+    concept_atoms: torch.Tensor,
+    *,
+    ridge: float = 1.0,
+    renormalize: bool = True,
+) -> tuple[torch.Tensor, dict[str, Any]]:
+    """Soft ridge residualization against concept atoms A_SC in R^{d x m} (arXiv:2601.08489; issue #1121).
+
+    Solves w_hat = (A^T A + ridge * I_m)^{-1} A^T r in float64 and returns
+    r_tilde = r - A w_hat (optionally renormalized / re-orthonormalized) alongside metadata
+    `{"removed_fraction", "weights", "ridge"}`.
+
+    Accepts 1D `direction` of shape `(d,)` or 2D basis `(k, d)`. When `ridge == 0.0`,
+    reduces to exact orthogonal projection onto the complement of col(A_SC). When `renormalize=True`,
+    residuals below numerical projection tolerance are treated as zero (1D) or discarded to keep
+    the returned 2D basis strictly orthonormal.
+    """
+    if (
+        isinstance(ridge, bool)
+        or not isinstance(ridge, (int, float))
+        or not math.isfinite(ridge)
+        or float(ridge) < 0.0
+    ):
+        raise ValueError(f"ridge must be finite and >= 0.0, got {ridge!r}")
+    if direction.dim() not in (1, 2):
+        raise ValueError(f"direction must be 1D or 2D, got shape {tuple(direction.shape)}")
+    if direction.shape[-1] == 0 or (direction.dim() == 2 and direction.shape[0] == 0):
+        raise ValueError(f"direction must be non-empty, got shape {tuple(direction.shape)}")
+    if concept_atoms.dim() != 2:
+        raise ValueError(
+            f"concept_atoms must be 2D (hidden, num_atoms), got shape {tuple(concept_atoms.shape)}"
+        )
+    if concept_atoms.shape[0] != direction.shape[-1]:
+        raise ValueError(
+            f"concept_atoms hidden dim {concept_atoms.shape[0]} does not match direction dim {direction.shape[-1]}"
+        )
+
+    ridge_f = float(ridge)
+    out_dtype = direction.dtype if direction.is_floating_point() else torch.float32
+    device = direction.device
+    is_1d = direction.dim() == 1
+    r64 = direction.to(torch.float64)
+    r_mat = r64.unsqueeze(1) if is_1d else r64.T  # (d, k)
+    a64 = concept_atoms.to(device=device, dtype=torch.float64)  # (d, m)
+    d, m = int(a64.shape[0]), int(a64.shape[1])
+    eps64 = torch.finfo(torch.float64).eps
+    tol_factor = max(d, m, int(r_mat.shape[1]), 1) * 16.0 * eps64
+
+    if m == 0:
+        resid_mat = r_mat
+        w_mat = torch.zeros((0, r_mat.shape[1]), dtype=torch.float64, device=device)
+        removed_fraction = 0.0
+    else:
+        if ridge_f == 0.0:
+            w_mat = torch.linalg.pinv(a64) @ r_mat  # (m, k); SVD-based, rank-revealing on CPU and CUDA
+        else:
+            gram = a64.T @ a64 + ridge_f * torch.eye(m, dtype=torch.float64, device=device)
+            rhs = a64.T @ r_mat
+            w_mat = torch.linalg.solve(gram, rhs)  # (m, k)
+        resid_mat = r_mat - a64 @ w_mat
+        orig_energy = float(r_mat.pow(2).sum().item())
+        if orig_energy > 0.0:
+            resid_energy = float(resid_mat.pow(2).sum().item())
+            removed_fraction = max(0.0, min(1.0, 1.0 - resid_energy / orig_energy))
+        else:
+            removed_fraction = 0.0
+
+    if is_1d:
+        out64 = resid_mat.squeeze(1)
+        if renormalize:
+            orig_norm = float(r64.norm().item())
+            tol = tol_factor * orig_norm
+            norm = float(out64.norm().item())
+            if norm > tol:
+                out64 = out64 / norm
+            else:
+                out64 = torch.zeros_like(out64)
+        weights_out = w_mat.squeeze(1).to(out_dtype)
+    else:
+        out64 = resid_mat.T  # (k, d)
+        if renormalize:
+            row_tols = [tol_factor * float(r64[i].norm().item()) for i in range(r64.shape[0])]
+            out64 = _orthonormalize_rows_f64(out64, row_tols=row_tols)
+        weights_out = w_mat.T.to(out_dtype)  # (k, m)
+
+    return out64.to(out_dtype), {
+        "removed_fraction": removed_fraction,
+        "weights": weights_out,
+        "ridge": ridge_f,
+    }
+
+
+def anchor_direction(
+    direction: torch.Tensor,
+    capability: torch.Tensor,
+    *,
+    ridge: float | None = None,
+) -> tuple[torch.Tensor, dict]:
     """Capability anchor (案C): remove the edit directions' components inside
     the capability subspace, so the ablation only removes refusal signal that
     lives outside it. Accepts (hidden,) or (rank, hidden); returns the
     anchored directions (re-orthonormalized for rank > 1) and overlap stats.
+
+    When `ridge=None` (default), performs exact hard orthogonal projection.
+    When `ridge` is a non-negative float, applies soft ridge residualization
+    via `ridge_residualize` against the capability rows as concept atoms (issue #1121).
     """
+    if ridge is not None:
+        out, ridge_meta = ridge_residualize(direction, capability.T, ridge=ridge, renormalize=True)
+        d64 = direction.to(torch.float64)
+        c64 = capability.to(device=direction.device, dtype=torch.float64)
+        out64 = out.to(torch.float64)
+        coef = d64 @ c64.T
+        after = out64 @ c64.T
+        stats = {
+            "components": int(capability.shape[0]),
+            "energy_before": round(float((coef ** 2).sum()), 4),
+            "energy_after": round(float((after ** 2).sum()), 6),
+            "ridge": ridge_meta["ridge"],
+            "removed_fraction": round(float(ridge_meta["removed_fraction"]), 6),
+        }
+        return out, stats
+
     coef = direction @ capability.T  # (K,) or (rank, K)
     out = direction - coef @ capability
     if direction.dim() > 1:

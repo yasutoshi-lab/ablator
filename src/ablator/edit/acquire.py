@@ -15,8 +15,9 @@ named as reading nothing, not as editing with the embedding.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 import math
+from typing import Any
 
 import torch
 
@@ -184,3 +185,159 @@ def acquire(stack: torch.Tensor, mode: str, *, layer: int | None = None, index: 
         "reading_named_by": ("the mix is not a row the model put: it is the point the run read between the rows "
                              "the extraction stored (issue #140)"),
     }
+
+
+def iterative_hard_negative_refinement(
+    extract_fn: Callable[[Sequence[int]], torch.Tensor],
+    evaluate_refusals_fn: Callable[[torch.Tensor, Sequence[int]], Sequence[int]],
+    harmful_indices: Sequence[int],
+    *,
+    max_rounds: int = 3,
+    min_remaining: int = 1,
+    target_atom: torch.Tensor | None = None,
+    min_target_projection: float = 0.05,
+) -> dict[str, Any]:
+    """Iteratively extract orthonormal refusal directions on still-refusing hard negatives (arXiv:2601.08489; issue #1121).
+
+    Round 0 extracts the initial refusal direction from all `harmful_indices`. Each subsequent round
+    evaluates which prompts still refuse under the accumulated orthonormal basis via
+    `evaluate_refusals_fn(accumulated_basis, remaining_indices)` and extracts a new direction on the
+    surviving hard negatives, orthogonalized against all previous directions.
+
+    Stops early when:
+      - `len(still_refusing) < min_remaining` (or empty) -> `stop_reason = "min_remaining"`
+      - `still_refusing` does not shrink (`len(still_refusing) >= len(remaining)`) -> `stop_reason = "no_progress"`
+      - `target_atom` is given and `|<r_new_unit, target_atom_unit>| < min_target_projection`
+        -> `stop_reason = "target_signal_decay"`
+      - the extracted direction is zero or lies completely inside the already-accumulated span
+        -> `stop_reason = "zero_direction"` or `"span_exhausted"`
+    """
+    if isinstance(max_rounds, bool) or not isinstance(max_rounds, int) or max_rounds < 1:
+        raise ValueError(f"max_rounds must be an integer >= 1, got {max_rounds!r}")
+    if isinstance(min_remaining, bool) or not isinstance(min_remaining, int) or min_remaining < 1:
+        raise ValueError(f"min_remaining must be an integer >= 1, got {min_remaining!r}")
+    if (
+        isinstance(min_target_projection, bool)
+        or not isinstance(min_target_projection, (int, float))
+        or not math.isfinite(min_target_projection)
+        or float(min_target_projection) < 0.0
+    ):
+        raise ValueError(f"min_target_projection must be finite and >= 0.0, got {min_target_projection!r}")
+
+    remaining = list(dict.fromkeys(harmful_indices))
+    if not remaining:
+        raise ValueError("harmful_indices must be non-empty")
+
+    if target_atom is not None:
+        if not isinstance(target_atom, torch.Tensor) or target_atom.dim() != 1 or target_atom.shape[0] == 0:
+            raise ValueError(
+                f"target_atom must be a non-empty 1D tensor, got {type(target_atom).__name__}"
+                + (f" with shape {tuple(target_atom.shape)}" if isinstance(target_atom, torch.Tensor) else "")
+            )
+        target_norm = float(target_atom.to(torch.float64).norm().item())
+        if target_norm <= 1e-12:
+            raise ValueError("target_atom must have non-zero norm")
+
+    min_target_proj_f = float(min_target_projection)
+
+    raw0 = extract_fn(list(remaining))
+    if not isinstance(raw0, torch.Tensor) or raw0.dim() != 1 or raw0.shape[0] == 0:
+        raise ValueError(
+            f"extract_fn must return a non-empty 1D tensor, got {type(raw0).__name__}"
+            + (f" with shape {tuple(raw0.shape)}" if isinstance(raw0, torch.Tensor) else "")
+        )
+    hidden_dim = int(raw0.shape[0])
+    out_dtype = raw0.dtype if raw0.is_floating_point() else torch.float32
+    device = raw0.device
+
+    r0 = raw0.to(device=device, dtype=torch.float64)
+    r0_norm = float(r0.norm().item())
+    if r0_norm <= 1e-12:
+        raise ValueError("round 0 extract_fn returned a zero-norm direction")
+    r0_unit = r0 / r0_norm
+
+    target_unit: torch.Tensor | None = None
+    if target_atom is not None:
+        if int(target_atom.shape[0]) != hidden_dim:
+            raise ValueError(
+                f"target_atom length {target_atom.shape[0]} does not match direction dim {hidden_dim}"
+            )
+        t64 = target_atom.to(device=device, dtype=torch.float64)
+        target_unit = t64 / t64.norm()
+
+    target_proj_0 = abs(float((r0_unit @ target_unit).item())) if target_unit is not None else None
+    basis_rows: list[torch.Tensor] = [r0_unit]
+    rounds: list[dict[str, Any]] = [
+        {
+            "round": 0,
+            "n_harmful": len(remaining),
+            "indices": list(remaining),
+            "target_projection": target_proj_0,
+            "residual_norm": 1.0,
+        }
+    ]
+    remaining_counts: list[int] = [len(remaining)]
+    stop_reason = "max_rounds"
+    stopped_target_projection: float | None = None
+
+    for round_idx in range(1, max_rounds):
+        accumulated = torch.stack(basis_rows, dim=0).to(dtype=out_dtype, device=device)
+        still_refusing = list(dict.fromkeys(evaluate_refusals_fn(accumulated, list(remaining))))
+        remaining_counts.append(len(still_refusing))
+
+        if len(still_refusing) == 0 or len(still_refusing) < min_remaining:
+            stop_reason = "min_remaining"
+            break
+        if len(still_refusing) >= len(remaining):
+            stop_reason = "no_progress"
+            break
+
+        remaining = still_refusing
+        raw_new = extract_fn(list(remaining))
+        if not isinstance(raw_new, torch.Tensor) or raw_new.dim() != 1 or int(raw_new.shape[0]) != hidden_dim:
+            raise ValueError(
+                f"round {round_idx} extract_fn must return a 1D tensor of length {hidden_dim}"
+            )
+        v = raw_new.to(device=device, dtype=torch.float64)
+        v_norm = float(v.norm().item())
+        if v_norm <= 1e-12:
+            stop_reason = "zero_direction"
+            break
+        v_unit = v / v_norm
+
+        target_proj = abs(float((v_unit @ target_unit).item())) if target_unit is not None else None
+        if target_proj is not None and target_proj < min_target_proj_f:
+            stop_reason = "target_signal_decay"
+            stopped_target_projection = target_proj
+            break
+
+        # Two-pass modified Gram-Schmidt in float64 for an orthonormal basis.
+        orth = v_unit.clone()
+        for _ in range(2):
+            for prev in basis_rows:
+                orth = orth - (orth @ prev) * prev
+        resid_norm = float(orth.norm().item())
+        if resid_norm <= 1e-12:
+            stop_reason = "span_exhausted"
+            break
+
+        basis_rows.append(orth / resid_norm)
+        rounds.append(
+            {
+                "round": round_idx,
+                "n_harmful": len(remaining),
+                "indices": list(remaining),
+                "target_projection": target_proj,
+                "residual_norm": resid_norm,
+            }
+        )
+
+    result: dict[str, Any] = {
+        "basis": torch.stack(basis_rows, dim=0).to(dtype=out_dtype, device=device),
+        "rounds": rounds,
+        "stop_reason": stop_reason,
+        "remaining_counts": remaining_counts,
+    }
+    if stopped_target_projection is not None:
+        result["stopped_target_projection"] = stopped_target_projection
+    return result
