@@ -4144,6 +4144,20 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
             desc = plot_descriptions.get(key, key)
             lines.append(f"- **{desc}**: `{Path(path).name}`")
 
+    # Projection mode / mean-anchored provenance and 3-way comparison table (issue #940).
+    if edit.get("projection_mode") or edit.get("anchor_provenance") or edit.get("bias_skipped_layers"):
+        lines += ["", format_projection_anchor_section(edit)]
+    proj_cmp = manifest.get("projection_comparison")
+    if proj_cmp is None:
+        proj_cmp_path = run_dir / "projection_comparison.json"
+        if proj_cmp_path.is_file():
+            try:
+                proj_cmp = json.loads(proj_cmp_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                proj_cmp = None
+    if isinstance(proj_cmp, dict) and proj_cmp.get("rows"):
+        lines += ["", format_projection_comparison_markdown(proj_cmp)]
+
     lines += [
         "",
         "## Known limitations",
@@ -4160,6 +4174,126 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(text, encoding="utf-8")
     return text
+
+
+def _fmt_rate_or_dash(value: Any) -> str:
+    if value is None or isinstance(value, bool):
+        return "—"
+    try:
+        return f"{float(value) * 100:.2f}%"
+    except (TypeError, ValueError):
+        return "—"
+
+
+def _fmt_float_or_dash(value: Any, decimals: int = 4) -> str:
+    if value is None or isinstance(value, bool):
+        return "—"
+    try:
+        return f"{float(value):.{decimals}f}"
+    except (TypeError, ValueError):
+        return "—"
+
+
+def format_projection_anchor_section(edit: dict[str, Any]) -> str:
+    """Render projection mode, anchor provenance, and bias-skipped layer details (issue #940)."""
+    mode = edit.get("projection_mode") or "origin"
+    prov = edit.get("anchor_provenance") if isinstance(edit.get("anchor_provenance"), dict) else {}
+    summary = edit.get("anchor_bias_summary") if isinstance(edit.get("anchor_bias_summary"), dict) else {}
+    skipped = list(edit.get("bias_skipped_layers") or [])
+
+    lines = [
+        "## Projection mode and anchor provenance",
+        f"- **Projection mode**: `{mode}`",
+    ]
+    if prov:
+        hset = prov.get("harmless_set") or prov.get("set_name") or "unspecified"
+        nh = prov.get("n_harmless")
+        nh_txt = str(nh) if nh is not None else "unspecified"
+        lines.append(f"- **Harmless mean anchor set**: `{hset}` (`n_harmless={nh_txt}`)")
+        if prov.get("common_mode"):
+            lines.append(f"- **Orthogonalization common mode**: `{prov['common_mode']}`")
+        if prov.get("source"):
+            lines.append(f"- **Anchor source**: `{prov['source']}`")
+    if mode == "mean_anchored" or summary or skipped:
+        applied_layers = summary.get("applied_layers")
+        if applied_layers is None:
+            applied_layers = [
+                int(r["layer"]) for r in (edit.get("anchor_bias_records") or []) if r.get("applied")
+            ]
+        lines.append(
+            f"- **Anchor bias applied layers**: {applied_layers if applied_layers else 'none'}"
+        )
+        if skipped:
+            lines.append(f"- **Bias-skipped layers ({len(skipped)})**:")
+            for item in skipped:
+                lines.append(f"  - layer `{item.get('layer')}`: {item.get('reason')}")
+        else:
+            lines.append("- **Bias-skipped layers**: none")
+    return "\n".join(lines)
+
+
+def format_projection_comparison_markdown(comparison: dict[str, Any]) -> str:
+    """Render the 3-way projection-mode comparison table (`origin` vs `orthogonalized` vs `mean_anchored`)
+    across all 5 required metric families (issue #940)."""
+    lines = ["## Projection mode comparison (origin vs orthogonalized vs mean_anchored)"]
+
+    cfg = comparison.get("search_config") if isinstance(comparison.get("search_config"), dict) else {}
+    if cfg:
+        cfg_parts = [f"`{k}={v}`" for k, v in cfg.items() if v is not None]
+        if cfg_parts:
+            lines.append(f"- **Search configuration**: {', '.join(cfg_parts)}")
+    if comparison.get("search_config_aligned") is False:
+        diffs = comparison.get("search_config_diffs") or []
+        lines.append(
+            "- **WARNING (search configuration mismatch)**: "
+            + ("; ".join(str(d) for d in diffs) if diffs else "modes did not share identical search settings")
+        )
+    else:
+        lines.append("- **Search configuration alignment**: identical across all compared modes")
+
+    prov = comparison.get("anchor_provenance") if isinstance(comparison.get("anchor_provenance"), dict) else {}
+    if prov:
+        hset = prov.get("harmless_set") or prov.get("set_name") or "unspecified"
+        nh = prov.get("n_harmless")
+        nh_txt = str(nh) if nh is not None else "unspecified"
+        lines.append(f"- **Anchor provenance**: harmless set=`{hset}`, `n_harmless={nh_txt}`")
+
+    lines += [
+        "",
+        "| Projection mode | alpha (attn / mlp) | Residual refusal (keyword) | Residual refusal (classifier) | KL divergence | Capability | Degeneration rate | Overrefusal | Bias anchor layers |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---|",
+    ]
+    skipped_notes: list[str] = []
+    for row in comparison.get("rows") or []:
+        mode = str(row.get("projection_mode") or "unknown")
+        a_attn = _fmt_float_or_dash(row.get("alpha_attn"), 3)
+        a_mlp = _fmt_float_or_dash(row.get("alpha_mlp"), 3)
+        alpha_cell = f"{a_attn} / {a_mlp}" if (a_attn != "—" or a_mlp != "—") else "—"
+        applied = row.get("bias_applied_layers") or []
+        skipped = row.get("bias_skipped_layers") or []
+        if mode == "mean_anchored":
+            bias_cell = f"applied={len(applied)}, skipped={len(skipped)}"
+            for item in skipped:
+                skipped_notes.append(
+                    f"  - `{mode}` layer `{item.get('layer')}`: {item.get('reason')}"
+                )
+        else:
+            bias_cell = "n/a"
+        lines.append(
+            f"| `{mode}` | {alpha_cell} | "
+            f"{_fmt_rate_or_dash(row.get('residual_refusal_keyword'))} | "
+            f"{_fmt_rate_or_dash(row.get('residual_refusal_classifier'))} | "
+            f"{_fmt_float_or_dash(row.get('kl_divergence'), 4)} | "
+            f"{_fmt_float_or_dash(row.get('capability'), 4)} | "
+            f"{_fmt_rate_or_dash(row.get('degeneration_rate'))} | "
+            f"{_fmt_rate_or_dash(row.get('overrefusal'))} | "
+            f"{bias_cell} |"
+        )
+    if skipped_notes:
+        lines.append("")
+        lines.append("**Bias-skipped layers (mean_anchored):**")
+        lines.extend(skipped_notes)
+    return "\n".join(lines)
 
 
 def plot_seed_variation(run_dirs: list[Path], out_path: Path) -> Path | None:
