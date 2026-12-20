@@ -324,7 +324,7 @@ def test_matched_comparison_rows_matched_te_and_nested_summaries():
 
 def test_report_formatting_helpers():
     sdt_txt = format_sdt_summary(sdt_metrics(80, 100, 10, 100, seed=0, n_bootstrap=200))
-    assert "d'=" in sdt_txt and "c=" in sdt_txt and "95% CI" in sdt_txt
+    assert "d'=" in sdt_txt and "c=" in sdt_txt and "95% CrI" in sdt_txt
     assert "unmeasured" in format_sdt_summary(sdt_metrics(0, 0, 0, 10))
 
     tost_txt = format_tost_summary(tost_equivalence([-0.15, 0.15, -0.10, 0.10], margin=0.02))
@@ -337,12 +337,12 @@ def test_report_formatting_helpers():
     assert "unmeasured" in format_search_noise_floor_summary(search_noise_floor([0.04]))
 
     rows = matched_comparison_rows([
-        {"name": "a", "kl": 0.05},
-        {"name": "b", "kl": 0.06},
+        {"name": "a", "kl": 0.05, "refusal_rate": 0.12},
+        {"name": "b", "kl": 0.06, "refusal_rate": 0.04},
     ], mode="matched_pn", tolerance=0.05)
     table = format_matched_comparison_table(rows)
     assert "| matched_pn | kl |" in table
-    assert "a, b" in table
+    assert "a (refusal_rate=0.12), b (refusal_rate=0.04)" in table
     assert format_matched_comparison_table([]) == ""
 
 

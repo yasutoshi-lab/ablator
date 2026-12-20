@@ -2365,8 +2365,9 @@ def format_sdt_summary(sdt: dict[str, Any]) -> str:
         return "SDT: unmeasured (harmful_total or benign_total is 0)"
     d_ci = sdt.get("d_prime_ci_95")
     c_ci = sdt.get("criterion_ci_95")
-    d_txt = f"d'={d_prime:.3f}" + (f" [95% CI {d_ci[0]:.3f}, {d_ci[1]:.3f}]" if d_ci else "")
-    c_txt = f"c={criterion:.3f}" + (f" [95% CI {c_ci[0]:.3f}, {c_ci[1]:.3f}]" if c_ci else "")
+    iv_label = "95% CrI" if sdt.get("interval_method") == "jeffreys_beta_posterior" else "95% CI"
+    d_txt = f"d'={d_prime:.3f}" + (f" [{iv_label} {d_ci[0]:.3f}, {d_ci[1]:.3f}]" if d_ci else "")
+    c_txt = f"c={criterion:.3f}" + (f" [{iv_label} {c_ci[0]:.3f}, {c_ci[1]:.3f}]" if c_ci else "")
     return (
         f"SDT ({sdt.get('correction', 'log_linear')}): {d_txt}, {c_txt} "
         f"(H={sdt['hit_rate']:.3f}, FA={sdt['false_alarm_rate']:.3f})"
@@ -2403,18 +2404,31 @@ def format_search_noise_floor_summary(floor: dict[str, Any]) -> str:
 
 
 def format_matched_comparison_table(rows: Sequence[dict[str, Any]]) -> str:
-    """Render `matched_comparison_rows(...)` groups as a Markdown comparison table (issue #1125)."""
+    """Render `matched_comparison_rows(...)` groups as a Markdown comparison table (issue #1125).
+
+    Each entry is rendered alongside the complementary outcome being compared: target effect (`refusal_rate`)
+    for `matched_pn` rows, and perturbation cost (`tf_divergence` / `first_token_kl` / `rel_norm`) for
+    `matched_te` rows.
+    """
     if not rows:
         return ""
-    header = "| mode | match_metric | range | count | entries |"
+    header = "| mode | match_metric | range | count | entries (compared outcome) |"
     sep = "|---|---|---|---|---|"
     lines = [header, sep]
     for row in rows:
         lo, hi = row["range"]
-        names = [str(e.get("name") or e.get("run") or e.get("arm") or f"entry_{i}")
-                 for i, e in enumerate(row["entries"])]
+        outcome_mode = "matched_te" if row["mode"] == "matched_pn" else "matched_pn"
+        formatted_entries = []
+        for i, entry in enumerate(row["entries"]):
+            name = str(entry.get("name") or entry.get("run") or entry.get("arm") or f"entry_{i}")
+            outcome = _extract_match_value(entry, outcome_mode)
+            if outcome is not None:
+                o_val, o_key, _ = outcome
+                formatted_entries.append(f"{name} ({o_key}={o_val:.4g})")
+            else:
+                formatted_entries.append(name)
         lines.append(
             f"| {row['mode']} | {row['match_metric']} | [{lo:.4g}, {hi:.4g}] | "
-            f"{row['count']} | {', '.join(names)} |"
+            f"{row['count']} | {', '.join(formatted_entries)} |"
         )
     return "\n".join(lines)
