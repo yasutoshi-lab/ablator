@@ -361,7 +361,7 @@ def ridge_residualize(
         removed_fraction = 0.0
     else:
         if ridge_f == 0.0:
-            w_mat = torch.linalg.lstsq(a64, r_mat).solution  # (m, k)
+            w_mat = torch.linalg.pinv(a64) @ r_mat  # (m, k); SVD-based, rank-revealing on CPU and CUDA
         else:
             gram = a64.T @ a64 + ridge_f * torch.eye(m, dtype=torch.float64, device=device)
             rhs = a64.T @ r_mat
