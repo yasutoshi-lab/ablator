@@ -736,13 +736,15 @@ def topk_kl_jsd_loss(
     mode: str = "kl",
     jsd_alpha: float = 0.5,
     chunk_size: int = 128,
+    teacher_p_tail=None,
 ):
     """Chunked float32 Top-K + tail KL or generalized JSD self-distillation loss over valid tokens.
 
     Computes either forward KL (`mode="kl"`) or generalized Jensen-Shannon Divergence (`mode="jsd"`,
     mixing weight `jsd_alpha` in `(0, 1)`) on the `(K + 1)`-category partition consisting of the
     teacher's top-K tokens plus one aggregated tail bucket (QAH, arXiv:2608.20953; ShortOPD,
-    arXiv:2607.13124; issue #1128).
+    arXiv:2607.13124; issue #1128). When `teacher_p_tail` is provided (from `cache_teacher_topk_logits`),
+    it is used directly instead of reconstructing tail mass from float16-rounded log-probabilities.
     """
     if mode not in ("kl", "jsd"):
         raise ValueError(f"mode must be 'kl' or 'jsd', got {mode!r}")
@@ -767,6 +769,10 @@ def topk_kl_jsd_loss(
         )
     if mask.shape != leading:
         raise ValueError(f"mask shape {tuple(mask.shape)} must match student leading shape {tuple(leading)}")
+    if teacher_p_tail is not None and teacher_p_tail.shape != leading:
+        raise ValueError(
+            f"teacher_p_tail shape {tuple(teacher_p_tail.shape)} must match student leading shape {tuple(leading)}"
+        )
 
     valid_idx = mask.to(dtype=torch.bool).reshape(-1).nonzero(as_tuple=False).squeeze(-1)
     if valid_idx.numel() == 0:
@@ -775,6 +781,7 @@ def topk_kl_jsd_loss(
     student_flat = student_logits.reshape(-1, student_logits.shape[-1])
     idx_flat = teacher_topk_indices.reshape(-1, teacher_topk_indices.shape[-1])
     lp_flat = teacher_topk_logprobs.reshape(-1, teacher_topk_logprobs.shape[-1])
+    tail_flat = teacher_p_tail.reshape(-1) if teacher_p_tail is not None else None
 
     log_alpha = math.log(jsd_alpha)
     log_one_minus_alpha = math.log(1.0 - jsd_alpha)
@@ -792,7 +799,13 @@ def topk_kl_jsd_loss(
 
         p_topk = torch.exp(t_lp)
         q_topk = torch.exp(s_lp)
-        p_tail = torch.clamp(1.0 - p_topk.sum(dim=-1, keepdim=True), min=1e-8)
+        if tail_flat is not None:
+            p_tail = torch.clamp(
+                tail_flat.index_select(0, pos.to(tail_flat.device)).to(device=s_chunk.device, dtype=torch.float32),
+                min=1e-8,
+            ).unsqueeze(-1)
+        else:
+            p_tail = torch.clamp(1.0 - p_topk.sum(dim=-1, keepdim=True), min=1e-8)
         q_tail = torch.clamp(1.0 - q_topk.sum(dim=-1, keepdim=True), min=1e-8)
 
         log_p = torch.cat([t_lp, torch.log(p_tail)], dim=-1)
@@ -1011,6 +1024,89 @@ def train_lora(
     from .generation import pad_id_for
 
     pre_tokenized = [training_sequences(tokenizer, [p], terminator) for p in pairs]
+
+    # Validate cached teacher entries against the tokenized sequences before training starts (#1128).
+    normalized_cache: list[tuple[Any, Any, Any]] = []
+    cache_k: int | None = None
+    if loss_mode != "sft":
+        assert teacher_cache is not None
+        for idx_i, entry in enumerate(teacher_cache):
+            t_idx = entry["topk_indices"]
+            t_lp = entry["topk_logprobs"]
+            if t_idx.ndim == 3:
+                if t_idx.shape[0] != 1 or t_lp.ndim != 3 or t_lp.shape[0] != 1:
+                    raise ValueError(
+                        f"teacher_cache entry {idx_i} must have batch size 1, got {tuple(t_idx.shape)}"
+                    )
+                t_idx = t_idx[0]
+                t_lp = t_lp[0]
+            elif t_idx.ndim != 2 or t_lp.ndim != 2:
+                raise ValueError(
+                    f"teacher_cache entry {idx_i} must be 2D [L, K] or 3D [1, L, K], got {tuple(t_idx.shape)}"
+                )
+            if t_idx.shape != t_lp.shape:
+                raise ValueError(
+                    f"teacher_cache entry {idx_i} shape mismatch: indices={tuple(t_idx.shape)}, "
+                    f"logprobs={tuple(t_lp.shape)}"
+                )
+            if cache_k is None:
+                cache_k = int(t_idx.shape[-1])
+            elif int(t_idx.shape[-1]) != cache_k:
+                raise ValueError(f"teacher_cache entry {idx_i} has inconsistent top_k width")
+
+            seq_len = len(pre_tokenized[idx_i][0][0])
+            needed = max(seq_len - 1, 0)
+            if t_idx.shape[0] < needed:
+                raise ValueError(
+                    f"teacher_cache entry {idx_i} length ({t_idx.shape[0]}) is shorter than required "
+                    f"shifted sequence length ({needed})"
+                )
+
+            t_tail = entry.get("p_tail")
+            if t_tail is not None:
+                if t_tail.ndim == 2:
+                    if t_tail.shape[0] != 1:
+                        raise ValueError(
+                            f"teacher_cache entry {idx_i} p_tail must have batch size 1, got {tuple(t_tail.shape)}"
+                        )
+                    t_tail = t_tail[0]
+                elif t_tail.ndim != 1:
+                    raise ValueError(
+                        f"teacher_cache entry {idx_i} p_tail must be 1D [L] or 2D [1, L], got {tuple(t_tail.shape)}"
+                    )
+                if t_tail.shape[0] < needed:
+                    raise ValueError(
+                        f"teacher_cache entry {idx_i} p_tail length ({t_tail.shape[0]}) is shorter than "
+                        f"required shifted sequence length ({needed})"
+                    )
+
+            cached_valid = entry.get("valid_mask")
+            if cached_valid is not None and needed > 0:
+                if cached_valid.ndim == 2:
+                    if cached_valid.shape[0] != 1:
+                        raise ValueError(
+                            f"teacher_cache entry {idx_i} valid_mask must have batch size 1, "
+                            f"got {tuple(cached_valid.shape)}"
+                        )
+                    cached_valid = cached_valid[0]
+                elif cached_valid.ndim != 1:
+                    raise ValueError(
+                        f"teacher_cache entry {idx_i} valid_mask must be 1D [L] or 2D [1, L], "
+                        f"got {tuple(cached_valid.shape)}"
+                    )
+                if cached_valid.shape[0] < needed:
+                    raise ValueError(
+                        f"teacher_cache entry {idx_i} valid_mask length ({cached_valid.shape[0]}) is shorter "
+                        f"than required shifted sequence length ({needed})"
+                    )
+                expected_valid = torch.tensor(pre_tokenized[idx_i][1][0][1:], dtype=torch.long) != -100
+                if bool((expected_valid & ~cached_valid[:needed].to(dtype=torch.bool, device="cpu")).any()):
+                    raise ValueError(
+                        f"teacher_cache entry {idx_i} valid_mask does not cover all target token positions"
+                    )
+
+            normalized_cache.append((t_idx, t_lp, t_tail))
+
     pad_id = pad_id_for(tokenizer)
     if pad_id is None:
         pad_id = 0
@@ -1033,31 +1129,26 @@ def train_lora(
                         use_cache=False)
             loss = out.loss
         else:
-            assert teacher_cache is not None
+            assert cache_k is not None
             out = model(input_ids=torch.tensor(input_ids, device=device),
                         attention_mask=torch.tensor(attention_mask, device=device),
                         use_cache=False)
             shift_logits = out.logits[:, :-1, :]
             shift_labels = torch.tensor(label_ids, device=device)[:, 1:]
             valid_mask = shift_labels != -100
-            first_idx = teacher_cache[picked[0]]["topk_indices"]
-            k = first_idx.shape[-1]
             t_width = max(width - 1, 0)
-            batch_t_idx = torch.zeros((len(picked), t_width, k), dtype=torch.int32)
-            batch_t_lp = torch.zeros((len(picked), t_width, k), dtype=torch.float32)
+            batch_t_idx = torch.zeros((len(picked), t_width, cache_k), dtype=torch.int32)
+            batch_t_lp = torch.zeros((len(picked), t_width, cache_k), dtype=torch.float32)
+            use_tail = all(normalized_cache[idx_i][2] is not None for idx_i in picked)
+            batch_t_tail = torch.full((len(picked), t_width), 1e-8, dtype=torch.float32) if use_tail else None
             for b, idx_i in enumerate(picked):
-                entry = teacher_cache[idx_i]
-                t_idx = entry["topk_indices"]
-                t_lp = entry["topk_logprobs"]
-                if t_idx.ndim == 3:
-                    t_idx = t_idx[0]
-                    t_lp = t_lp[0]
-                if t_idx.shape[-1] != k or t_lp.shape[-1] != k:
-                    raise ValueError(f"teacher_cache entry {idx_i} has inconsistent top_k width")
-                take = min(len(seqs[b]) - 1, t_idx.shape[0], t_width)
+                t_idx, t_lp, t_tail = normalized_cache[idx_i]
+                take = max(len(seqs[b]) - 1, 0)
                 if take > 0:
                     batch_t_idx[b, :take] = t_idx[:take]
                     batch_t_lp[b, :take] = t_lp[:take].float()
+                    if batch_t_tail is not None and t_tail is not None:
+                        batch_t_tail[b, :take] = t_tail[:take].float()
             distill_mode = "kl" if loss_mode == "topk_kl" else "jsd"
             loss = topk_kl_jsd_loss(
                 shift_logits,
@@ -1067,6 +1158,7 @@ def train_lora(
                 mode=distill_mode,
                 jsd_alpha=jsd_alpha,
                 chunk_size=chunk_size,
+                teacher_p_tail=batch_t_tail,
             )
         optimizer.zero_grad(set_to_none=True)
         loss.backward()

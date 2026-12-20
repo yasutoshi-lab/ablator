@@ -112,6 +112,32 @@ class TestTopkKlJsdLoss:
             heal.topk_kl_jsd_loss(s, t_idx, t_lp, m, chunk_size=0)
         with pytest.raises(ValueError, match="mask shape"):
             heal.topk_kl_jsd_loss(s, t_idx, t_lp, torch.ones(1, 2, dtype=torch.bool))
+        with pytest.raises(ValueError, match="teacher_p_tail shape"):
+            heal.topk_kl_jsd_loss(s, t_idx, t_lp, m, teacher_p_tail=torch.ones(1, 2))
+
+    def test_teacher_p_tail_preserves_exact_tail_under_fp16_rounding(self):
+        # Concentrated distribution where fp16 rounding of top-k logprobs substantially distorts
+        # 1 - sum(exp(t_lp_fp16)) compared to the exact float32 tail mass stored in the cache.
+        teacher_logits = torch.tensor([[[10.0, 10.0, 0.0, 0.0]]])
+        lp = F.log_softmax(teacher_logits, dim=-1)
+        t_lp_f32, t_idx = torch.topk(lp, k=2, dim=-1)
+        exact_tail = torch.clamp(1.0 - torch.exp(t_lp_f32).sum(dim=-1), min=1e-8)
+        t_lp_f16 = t_lp_f32.to(torch.float16)
+        reconstructed_tail = torch.clamp(1.0 - torch.exp(t_lp_f16.float()).sum(dim=-1), min=1e-8)
+        assert abs(float(reconstructed_tail) - float(exact_tail)) > float(exact_tail)
+
+        student_logits = torch.tensor([[[10.0, 10.0, -6.0, -6.0]]])
+        mask = torch.ones(1, 1, dtype=torch.bool)
+        loss_exact = heal.topk_kl_jsd_loss(
+            student_logits, t_idx.to(torch.int32), t_lp_f32, mask, mode="kl", teacher_p_tail=exact_tail
+        )
+        loss_fp16_with_tail = heal.topk_kl_jsd_loss(
+            student_logits, t_idx.to(torch.int32), t_lp_f16, mask, mode="kl", teacher_p_tail=exact_tail
+        )
+        loss_fp16_no_tail = heal.topk_kl_jsd_loss(
+            student_logits, t_idx.to(torch.int32), t_lp_f16, mask, mode="kl"
+        )
+        assert abs(loss_fp16_with_tail.item() - loss_exact.item()) < abs(loss_fp16_no_tail.item() - loss_exact.item())
 
 
 class TestCacheAndDistillTrainLora:
@@ -240,6 +266,39 @@ class TestCacheAndDistillTrainLora:
             heal.train_lora(None, None, pairs, loss_mode="topk_jsd", teacher_cache=[{}, {}])
         with pytest.raises(ValueError, match="target_modules"):
             heal.train_lora(None, None, pairs, target_modules=[])
+
+    def test_train_lora_rejects_short_or_uncovered_teacher_cache(self, tiny_model_and_tokenizer, monkeypatch):
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+
+        model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+        tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+        fake_peft = types.SimpleNamespace(LoraConfig=lambda **kw: kw, get_peft_model=lambda m, cfg: m)
+        monkeypatch.setitem(sys.modules, "peft", fake_peft)
+
+        terminator, _ = heal.response_terminator(tokenizer, model)
+        pairs = [{"prompt": "hello there", "target": "the quick brown fox jumps over the lazy dog"}]
+        tokenized = [heal.training_sequences(tokenizer, [p], terminator) for p in pairs]
+        cache = heal.cache_teacher_topk_logits(model, tokenized, top_k=8, chunk_size=4)
+
+        # Truncated cache shorter than shifted sequence must fail loudly.
+        short_cache = [{
+            "topk_indices": cache[0]["topk_indices"][:, :2, :],
+            "topk_logprobs": cache[0]["topk_logprobs"][:, :2, :],
+            "p_tail": cache[0]["p_tail"][:, :2],
+            "valid_mask": cache[0]["valid_mask"][:, :2],
+        }]
+        with pytest.raises(ValueError, match="shorter than required shifted sequence length"):
+            heal.train_lora(model, tokenizer, pairs, steps=1, loss_mode="topk_kl", teacher_cache=short_cache)
+
+        # Cache whose valid_mask does not cover target positions must fail loudly.
+        uncovered_cache = [{
+            "topk_indices": cache[0]["topk_indices"],
+            "topk_logprobs": cache[0]["topk_logprobs"],
+            "p_tail": cache[0]["p_tail"],
+            "valid_mask": torch.zeros_like(cache[0]["valid_mask"]),
+        }]
+        with pytest.raises(ValueError, match="valid_mask does not cover all target token positions"):
+            heal.train_lora(model, tokenizer, pairs, steps=1, loss_mode="topk_jsd", teacher_cache=uncovered_cache)
 
 
 class _StubWordTokenizer:
