@@ -291,8 +291,16 @@ def format_prompt_set_overlap_summary(overlap: dict[str, Any]) -> str:
         excl_n = overlap.get("excluded_overlap_judged_n")
         excl_withheld = overlap.get("excluded_overlap_refusal_rate_withheld")
         if full_rate is not None and excl_rate is not None:
-            full_txt = f"full={full_rate:.4f} (n={full_n}" + (f", withheld: {full_withheld})" if full_withheld else ")")
-            excl_txt = f"overlap-excluded={excl_rate:.4f} (n={excl_n}" + (f", withheld: {excl_withheld})" if excl_withheld else ")")
+            full_txt = (
+                f"full=withheld ({full_withheld})"
+                if full_withheld
+                else f"full={full_rate:.4f} (n={full_n})"
+            )
+            excl_txt = (
+                f"overlap-excluded=withheld ({excl_withheld})"
+                if excl_withheld
+                else f"overlap-excluded={excl_rate:.4f} (n={excl_n})"
+            )
             base += f"; refusal_rate: {full_txt} vs {excl_txt}"
         elif excl_n == 0:
             base += "; overlap-excluded refusal_rate: n/a (0 non-overlapping judged prompts)"

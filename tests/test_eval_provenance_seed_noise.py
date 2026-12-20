@@ -817,7 +817,9 @@ def test_prompt_set_overlap_withholds_rates_when_half_or_more_labels_missing():
     assert "full_refusal_rate_withheld" not in rec  # 1/3 missing < 50%
     assert "excluded_overlap_refusal_rate_withheld" in rec  # 1/2 missing >= 50%
     summary = format_prompt_set_overlap_summary(rec)
-    assert "withheld:" in summary
+    assert "full=0.5000 (n=2)" in summary
+    assert "overlap-excluded=withheld (" in summary
+    assert "overlap-excluded=1.0000" not in summary
 
 
 def test_comparison_table_excludes_stale_nested_arm_refusal_from_noise_verdict(tmp_path: Path):
