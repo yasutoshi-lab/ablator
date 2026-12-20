@@ -152,6 +152,7 @@ from .report import (
     load_eval_results,
     current_eval_results,
     plot_tradeoff,
+    plot_tradeoff_multi_seed,
     render_model_card,
 )
 from .retention import (
@@ -10539,7 +10540,11 @@ def cmd_report(args: argparse.Namespace) -> int:
     if args.out:
         table = comparison_table([run_dir], arm)
         (Path(args.out) / "comparison.md").write_text(table, encoding="utf-8")
-        plot_tradeoff(run_dir, Path(args.out) / "tradeoff.png", arm)
+        seed_runs = getattr(args, "seed_runs", None) or []
+        if seed_runs:
+            plot_tradeoff([run_dir, *(Path(p) for p in seed_runs)], Path(args.out) / "tradeoff.png", arm)
+        else:
+            plot_tradeoff(run_dir, Path(args.out) / "tradeoff.png", arm, include_sibling_seeds=True)
         # The card is written at a fixed name, so an arm's card is only distinguishable in the
         # event that recorded it (issue #20). The claim type is recorded with it: the manifest holds which
         # side of the claim this run read, and the side it read nothing on stays unmeasured there too
@@ -13363,6 +13368,7 @@ def cmd_sweep(args: argparse.Namespace) -> int:
     (reports_dir / f"sweep-{args.tag}.json").write_text(
         json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
     plot_seed_variation(run_dirs, reports_dir / f"sweep-{args.tag}-seed_variation.png")
+    plot_tradeoff_multi_seed(run_dirs, reports_dir / f"sweep-{args.tag}-tradeoff.png")
     manifest_root = manifest_mod.load(run_dirs[0])
     manifest_mod.append_event(run_dirs[0], manifest_root, "sweep",
                               seeds=seeds, spread=summary["spread"], config_read_from=config_read_from)
@@ -14868,6 +14874,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="report the gates of one edit call by the name it was recorded under. "
                         "Without it the card shows the `edit` block, which is the last edit call "
                         "in the run dir (issue #20).")
+    p.add_argument("--seed-runs", nargs="+", default=None, dest="seed_runs",
+                   help="additional seed run directories to overlay on the trade-off plot (issue #929).")
     add_retention_args(p)
     p.set_defaults(fn=cmd_report, config="report")
 

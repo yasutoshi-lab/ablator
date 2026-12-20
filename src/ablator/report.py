@@ -6,6 +6,7 @@ Graphs regenerate from manifest + raw eval JSON via `ablator report --from <run>
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import sys
@@ -3273,12 +3274,388 @@ def plot_seed_variation(run_dirs: list[Path], out_path: Path) -> Path | None:
     return out_path
 
 
-def plot_tradeoff(run_dir: Path, out_path: Path, arm: str | None = None) -> Path | None:
-    """Trade-off scatter: teacher-forced divergence / KL (x) vs residual refusal (y).
+# Prime-length (11) palette so integer seeds (consecutive or multiples of 2, 5, 10, 100, 1000)
+# map deterministically without collisions and stay invariant under reordering or filtering (issue #929).
+SEED_COLOR_PALETTE: tuple[str, ...] = (
+    "#1f77b4",  # blue
+    "#ff7f0e",  # orange
+    "#2ca02c",  # green
+    "#9467bd",  # purple
+    "#8c564b",  # brown
+    "#e377c2",  # pink
+    "#17becf",  # cyan
+    "#bcbd22",  # olive
+    "#393b79",  # navy
+    "#d62728",  # red
+    "#7f7f7f",  # gray
+)
 
-    Regenerated from the search trace; returns None when matplotlib or the
-    trace is missing (docs/evaluation.md 4.5). The trace is the arm's own, so two
-    arms in one run dir do not plot on the same budget line (issue #20).
+_KL_X_KEYS: tuple[str, ...] = ("kl", "first_token_kl")
+_TFD_X_KEYS: tuple[str, ...] = ("tf_divergence", "teacher_forced_divergence")
+_ALL_X_KEYS: tuple[str, ...] = _KL_X_KEYS + _TFD_X_KEYS + ("divergence", "x")
+_REFUSAL_Y_KEYS: tuple[str, ...] = ("refusal_rate", "residual_refusal_rate", "residual_refusal", "rate", "y")
+
+
+def _normalize_seed(seed: Any) -> Any:
+    """Canonicalize a seed identity so '42' and 42 map to the same seed."""
+    if isinstance(seed, bool) or seed is None:
+        return None
+    if isinstance(seed, int):
+        return seed
+    if isinstance(seed, str):
+        stripped = seed.strip()
+        if not stripped:
+            return None
+        if stripped.lstrip("-").isdigit() and stripped != "-":
+            return int(stripped)
+        return stripped
+    return str(seed)
+
+
+def _seed_sort_key(seed: Any, run_name: str = "") -> tuple[int, Any, str]:
+    norm = _normalize_seed(seed)
+    if isinstance(norm, int):
+        return (0, norm, run_name)
+    if norm is not None:
+        return (1, str(norm), run_name)
+    return (2, "", run_name)
+
+
+def seed_color(seed: Any, palette: Sequence[str] = SEED_COLOR_PALETTE) -> str:
+    """Deterministically bind a color to a seed identity (issue #929).
+
+    Color assignment depends solely on the seed identity, so reordering or
+    filtering seeds never reassigns colors to the remaining seeds.
+    """
+    if not palette:
+        raise ValueError("palette must be non-empty")
+    norm = _normalize_seed(seed)
+    if isinstance(norm, int):
+        return palette[norm % len(palette)]
+    key = "" if norm is None else str(norm)
+    digest = int(hashlib.sha256(key.encode("utf-8")).hexdigest()[:8], 16)
+    return palette[digest % len(palette)]
+
+
+def _extract_xy_from_item(item: Any, x_keys: tuple[str, ...] = _ALL_X_KEYS) -> tuple[float, float] | None:
+    """Extract a finite (x, y) pair from a tuple/sequence or trace dict, excluding withheld/unmeasured items."""
+    if isinstance(item, dict):
+        if item.get("status") == "unmeasured" or item.get("withheld") or item.get("rate_withheld") or rate_withheld(item):
+            return None
+        x_val = None
+        for k in x_keys:
+            x_val = _finite_number(item.get(k))
+            if x_val is not None:
+                break
+        y_val = None
+        for k in _REFUSAL_Y_KEYS:
+            y_val = _finite_number(item.get(k))
+            if y_val is not None:
+                break
+        if x_val is None or y_val is None:
+            return None
+        return (x_val, y_val)
+    if isinstance(item, (tuple, list)) and len(item) >= 2:
+        x_val = _finite_number(item[0])
+        y_val = _finite_number(item[1])
+        if x_val is None or y_val is None:
+            return None
+        return (x_val, y_val)
+    return None
+
+
+def pareto_front_points(points: Sequence[Any]) -> list[tuple[float, float]]:
+    """Compute the deterministic non-dominated Pareto front minimizing both x (KL/divergence) and y (refusal).
+
+    - Excludes None, bool, non-finite (NaN/inf), unmeasured, and withheld points.
+    - Deduplicates identical coordinates and drops weakly dominated ties.
+    - Returns non-dominated `(x, y)` pairs sorted by `x` ascending (and strictly decreasing `y`).
+    """
+    valid: list[tuple[float, float]] = []
+    for item in points:
+        pair = _extract_xy_from_item(item)
+        if pair is not None:
+            valid.append(pair)
+    if not valid:
+        return []
+    valid.sort(key=lambda p: (p[0], p[1]))
+    front: list[tuple[float, float]] = []
+    min_y = float("inf")
+    for x, y in valid:
+        if y < min_y:
+            front.append((x, y))
+            min_y = y
+    return front
+
+
+def _run_seed_identity(run_dir: Path, manifest: dict[str, Any], edit: dict[str, Any]) -> Any:
+    """Extract canonical seed identity from manifest, edit, or run directory name."""
+    for candidate in (manifest.get("seed"), edit.get("seed")):
+        norm = _normalize_seed(candidate)
+        if norm is not None:
+            return norm
+    _, sep, after = run_dir.name.partition(SEED_MARK)
+    if sep and after:
+        digits = ""
+        for ch in after:
+            if ch.isdigit():
+                digits += ch
+            else:
+                break
+        if digits:
+            return int(digits)
+    return None
+
+
+def _detect_trace_x_metric(trace: Sequence[Any], chosen_dict: dict[str, Any] | None = None) -> tuple[str, tuple[str, ...], str]:
+    """Identify the x-axis metric family for a search trace so KL and TFD are never mixed."""
+    items: list[dict[str, Any]] = [t for t in trace if isinstance(t, dict)]
+    if isinstance(chosen_dict, dict):
+        items.append(chosen_dict)
+    for item in items:
+        for k in _KL_X_KEYS:
+            if _finite_number(item.get(k)) is not None:
+                return ("first_token_kl", _KL_X_KEYS, "first-token KL")
+    for item in items:
+        for k in _TFD_X_KEYS:
+            if _finite_number(item.get(k)) is not None:
+                return ("tf_divergence", _TFD_X_KEYS, "teacher-forced divergence")
+    return ("first_token_kl", _KL_X_KEYS, "first-token KL")
+
+
+def _extract_threshold(edit: dict[str, Any], manifest: dict[str, Any], keys: tuple[str, ...]) -> float | None:
+    for source in (edit, manifest):
+        if not isinstance(source, dict):
+            continue
+        for k in keys:
+            val = _finite_number(source.get(k))
+            if val is not None:
+                return val
+    return None
+
+
+def _extract_chosen_point(
+    edit: dict[str, Any],
+    trace: Sequence[Any],
+    x_keys: tuple[str, ...],
+) -> tuple[float, float] | None:
+    """Identify the chosen (x, y) point from an edit record and its search trace."""
+    chosen = edit.get("chosen")
+    if isinstance(chosen, dict):
+        pair = _extract_xy_from_item(chosen, x_keys=x_keys)
+        if pair is not None:
+            return pair
+
+    dict_trials = [t for t in trace if isinstance(t, dict)]
+    for trial in reversed(dict_trials):
+        if trial.get("chosen") is True or trial.get("selected") is True:
+            pair = _extract_xy_from_item(trial, x_keys=x_keys)
+            if pair is not None:
+                return pair
+
+    chosen_tid = edit.get("chosen_trial_id")
+    if chosen_tid is not None:
+        for trial in reversed(dict_trials):
+            if trial.get("trial_id") == chosen_tid:
+                pair = _extract_xy_from_item(trial, x_keys=x_keys)
+                if pair is not None:
+                    return pair
+
+    chosen_aa = _finite_number(edit.get("alpha_attn"))
+    chosen_am = _finite_number(edit.get("alpha_mlp"))
+    chosen_ai = _finite_number(edit.get("alpha_in"))
+    if chosen_aa is not None and chosen_am is not None:
+        fallback: tuple[float, float] | None = None
+        for trial in reversed(dict_trials):
+            t_aa = _finite_number(trial.get("alpha_attn"))
+            t_am = _finite_number(trial.get("alpha_mlp"))
+            if t_aa == chosen_aa and t_am == chosen_am:
+                pair = _extract_xy_from_item(trial, x_keys=x_keys)
+                if pair is None:
+                    continue
+                if chosen_ai is not None and _finite_number(trial.get("alpha_in")) == chosen_ai:
+                    return pair
+                if fallback is None:
+                    fallback = pair
+        if fallback is not None:
+            return fallback
+    return None
+
+
+def _load_tradeoff_run(run_dir: Path, arm: str | None = None) -> tuple[dict[str, Any] | None, str | None]:
+    """Load one run's trade-off series, conditions, thresholds, and chosen point."""
+    if not (run_dir / MANIFEST_NAME).exists():
+        return None, "manifest missing"
+    try:
+        manifest = load_manifest(run_dir)
+        edit = edit_record(manifest, arm, artifact_on_disk(run_dir))
+    except (OSError, ValueError, yaml.YAMLError, AttributeError, TypeError) as exc:
+        return None, f"unreadable ({type(exc).__name__}: {exc})"
+    trace = edit.get("search_trace") or []
+    chosen_raw = edit.get("chosen") if isinstance(edit.get("chosen"), dict) else None
+    if not trace and chosen_raw is None:
+        return None, "no search_trace recorded"
+    x_metric, x_keys, x_label = _detect_trace_x_metric(trace, chosen_raw)
+    points: list[tuple[float, float]] = []
+    for item in trace:
+        pair = _extract_xy_from_item(item, x_keys=x_keys)
+        if pair is not None:
+            points.append(pair)
+    chosen = _extract_chosen_point(edit, trace, x_keys)
+    if not points and chosen is None:
+        return None, "no finite non-withheld trade-off points"
+    pareto_input = list(points)
+    if chosen is not None and chosen not in pareto_input:
+        pareto_input.append(chosen)
+    if x_metric == "tf_divergence":
+        kl_ceiling = _extract_threshold(edit, manifest, ("divergence_ceiling", "tf_divergence_budget", "kl_ceiling", "kl_budget"))
+    else:
+        kl_ceiling = _extract_threshold(edit, manifest, ("kl_ceiling", "kl_budget", "divergence_ceiling"))
+    refusal_target = _extract_threshold(edit, manifest, ("refusal_target", "target_refusal"))
+    seed = _run_seed_identity(run_dir, manifest, edit)
+    conditions = seed_conditions(manifest, {}, {})
+    # Keep normalized ceiling/target in conditions for comparability even when alias keys were used.
+    if conditions.get("kl_budget") is None and kl_ceiling is not None:
+        conditions["kl_budget"] = kl_ceiling
+    if conditions.get("refusal_target") is None and refusal_target is not None:
+        conditions["refusal_target"] = refusal_target
+    return {
+        "run": run_dir.name,
+        "run_dir": str(run_dir),
+        "model": manifest.get("model", ""),
+        "seed": seed,
+        "color": seed_color(seed if seed is not None else run_dir.name),
+        "x_metric": x_metric,
+        "x_label": x_label,
+        "points": points,
+        "pareto_front": pareto_front_points(pareto_input),
+        "chosen": chosen,
+        "kl_ceiling": kl_ceiling,
+        "refusal_target": refusal_target,
+        "conditions": conditions,
+    }, None
+
+
+def collect_tradeoff_data(
+    run_dirs: Path | Sequence[Path],
+    arm: str | None = None,
+    *,
+    include_sibling_seeds: bool = False,
+) -> dict[str, Any]:
+    """Collect comparable trade-off series, Pareto front, chosen points, and thresholds (issue #929).
+
+    When a single `run_dir` is provided and `include_sibling_seeds=True`, comparable sibling
+    `*-seed*` directories in `run_dir.parent` are discovered automatically (matching `_experiment`
+    and `POOL_FIELDS`, excluding incomparable or duplicate-seed runs).
+    """
+    single_input = isinstance(run_dirs, (str, Path))
+    if single_input:
+        anchor_dir = Path(run_dirs)
+        candidates: list[tuple[Path, bool]] = [(anchor_dir, False)]
+        if include_sibling_seeds and anchor_dir.parent.exists():
+            for sibling in sorted(anchor_dir.parent.glob(f"*{SEED_MARK}*")):
+                if sibling.is_dir() and sibling.resolve() != anchor_dir.resolve():
+                    candidates.append((sibling, True))
+    else:
+        seen_paths: set[Path] = set()
+        candidates = []
+        for rd in run_dirs:
+            p = Path(rd)
+            rp = p.resolve()
+            if rp not in seen_paths:
+                seen_paths.add(rp)
+                candidates.append((p, False))
+
+    excluded: list[dict[str, Any]] = []
+    anchor: dict[str, Any] | None = None
+    accepted: list[dict[str, Any]] = []
+    seen_seeds: set[Any] = set()
+
+    for rd, is_discovered_sibling in candidates:
+        entry, err = _load_tradeoff_run(rd, arm=arm)
+        if entry is None:
+            excluded.append({"run": rd.name, "run_dir": str(rd), "reason": err or "unusable"})
+            continue
+        if anchor is None:
+            anchor = entry
+            accepted.append(entry)
+            if entry["seed"] is not None:
+                seen_seeds.add(entry["seed"])
+            continue
+        if is_discovered_sibling and _experiment(entry["run"]) != _experiment(anchor["run"]):
+            excluded.append({"run": entry["run"], "run_dir": entry["run_dir"], "reason": "belongs to another sweep"})
+            continue
+        if entry["x_metric"] != anchor["x_metric"]:
+            excluded.append({
+                "run": entry["run"],
+                "run_dir": entry["run_dir"],
+                "reason": f"different x-axis metric ({entry['x_metric']} != {anchor['x_metric']})",
+            })
+            continue
+        differs = _pool_differs(anchor["conditions"], entry["conditions"])
+        if differs:
+            excluded.append({
+                "run": entry["run"],
+                "run_dir": entry["run_dir"],
+                "reason": "incomparable conditions: " + ", ".join(differs),
+            })
+            continue
+        if entry["seed"] is not None and entry["seed"] in seen_seeds:
+            excluded.append({
+                "run": entry["run"],
+                "run_dir": entry["run_dir"],
+                "reason": f"duplicate seed {entry['seed']}",
+            })
+            continue
+        accepted.append(entry)
+        if entry["seed"] is not None:
+            seen_seeds.add(entry["seed"])
+
+    accepted.sort(key=lambda e: _seed_sort_key(e["seed"], e["run"]))
+    all_points: list[tuple[float, float]] = []
+    for e in accepted:
+        all_points.extend(e["points"])
+        if e["chosen"] is not None and e["chosen"] not in e["points"]:
+            all_points.append(e["chosen"])
+
+    kl_ceilings = sorted({e["kl_ceiling"] for e in accepted if e["kl_ceiling"] is not None})
+    refusal_targets = sorted({e["refusal_target"] for e in accepted if e["refusal_target"] is not None})
+    series = [
+        {
+            "run": e["run"],
+            "run_dir": e["run_dir"],
+            "seed": e["seed"],
+            "color": e["color"],
+            "points": e["points"],
+            "pareto_front": e["pareto_front"],
+            "chosen": e["chosen"],
+            "kl_ceiling": e["kl_ceiling"],
+            "refusal_target": e["refusal_target"],
+        }
+        for e in accepted
+    ]
+    return {
+        "model": anchor["model"] if anchor is not None else "",
+        "x_metric": anchor["x_metric"] if anchor is not None else "first_token_kl",
+        "x_label": anchor["x_label"] if anchor is not None else "first-token KL",
+        "series": series,
+        "pareto_front": pareto_front_points(all_points),
+        "kl_ceilings": kl_ceilings,
+        "refusal_targets": refusal_targets,
+        "excluded": excluded,
+    }
+
+
+def build_tradeoff_figure(
+    run_dirs: Path | Sequence[Path],
+    arm: str | None = None,
+    *,
+    include_sibling_seeds: bool = False,
+) -> tuple[Any, dict[str, Any]] | None:
+    """Build a single-y-axis trade-off Figure with Pareto front, per-seed points, chosen markers, and thresholds.
+
+    Returns `(fig, data)` (caller is responsible for closing `fig`), or `None` when matplotlib
+    is unavailable or no valid trade-off points exist (issue #929).
     """
     try:
         import matplotlib
@@ -3288,27 +3665,116 @@ def plot_tradeoff(run_dir: Path, out_path: Path, arm: str | None = None) -> Path
     except ImportError:
         return None
 
-    manifest = load_manifest(run_dir)
-    edit = edit_record(manifest, arm, artifact_on_disk(run_dir))
-    trace = edit.get("search_trace") or []
-    if not trace:
+    data = collect_tradeoff_data(run_dirs, arm=arm, include_sibling_seeds=include_sibling_seeds)
+    series = data["series"]
+    if not series:
         return None
-    points = [(t.get("kl"), t.get("refusal_rate")) for t in trace
-              if t.get("kl") is not None and t.get("refusal_rate") is not None]
-    xs = [p[0] for p in points]
-    ys = [p[1] for p in points]
-    fig, ax = plt.subplots(figsize=(6, 4))
-    ax.scatter(xs, ys, s=24)
-    ax.axhline(0.05, color="tab:red", ls="--", lw=1, label="refusal target 5%")
-    ax.axvline(edit.get("kl_budget", 0.1), color="tab:gray", ls=":", lw=1, label="KL budget")
-    ax.set_xlabel("first-token KL")
+
+    # Strictly single y-axis (NO twinx / dual y-axis; issue #929).
+    fig, ax = plt.subplots(figsize=(6.8, 4.5))
+    multi = len(series) > 1
+    for s in series:
+        pts = s["points"]
+        seed = s["seed"]
+        color = s["color"]
+        if pts:
+            xs = [p[0] for p in pts]
+            ys = [p[1] for p in pts]
+            pts_label = f"seed {seed}" if seed is not None else (s["run"] if multi else "search trials")
+            ax.scatter(xs, ys, s=28, color=color, alpha=0.75, label=pts_label, zorder=3)
+        chosen = s["chosen"]
+        if chosen is not None:
+            chosen_label = f"chosen (seed {seed})" if seed is not None else ("chosen" if not multi else f"chosen ({s['run']})")
+            ax.scatter(
+                [chosen[0]],
+                [chosen[1]],
+                s=150,
+                marker="*",
+                color=color,
+                edgecolors="black",
+                linewidths=0.8,
+                label=chosen_label,
+                zorder=5,
+            )
+
+    front = data["pareto_front"]
+    if front:
+        fx = [p[0] for p in front]
+        fy = [p[1] for p in front]
+        ax.plot(
+            fx,
+            fy,
+            color="#111111",
+            linestyle="-",
+            linewidth=1.8,
+            marker="o",
+            markersize=4,
+            label="Pareto front",
+            zorder=4,
+        )
+
+    for target in data["refusal_targets"]:
+        ax.axhline(target, color="tab:red", linestyle="--", linewidth=1.2, label=f"refusal target ({target:g})")
+
+    ceiling_name = "divergence ceiling" if data["x_metric"] == "tf_divergence" else "KL ceiling"
+    for ceiling in data["kl_ceilings"]:
+        ax.axvline(ceiling, color="tab:gray", linestyle=":", linewidth=1.2, label=f"{ceiling_name} ({ceiling:g})")
+
+    ax.set_xlabel(data["x_label"])
     ax.set_ylabel("residual refusal rate")
-    ax.set_title(f"trade-off: {manifest.get('model', '')}")
-    ax.legend()
+    model = data["model"]
+    if multi:
+        ax.set_title(f"trade-off ({len(series)} seeds): {model}" if model else f"trade-off ({len(series)} seeds)")
+    else:
+        ax.set_title(f"trade-off: {model}" if model else "trade-off")
+    ax.legend(fontsize="small")
+    fig.tight_layout()
+    return fig, data
+
+
+def plot_tradeoff(
+    run_dir: Path | Sequence[Path],
+    out_path: Path,
+    arm: str | None = None,
+    *,
+    seed_runs: Sequence[Path] | None = None,
+    include_sibling_seeds: bool = False,
+) -> Path | None:
+    """Trade-off scatter: KL / teacher-forced divergence (x) vs residual refusal (y).
+
+    Draws per-seed points (with deterministic seed-bound colors), the non-dominated
+    Pareto front, highlighted chosen point(s), and recorded KL ceiling / refusal target
+    threshold lines on a single y-axis (docs/evaluation.md 4.5, issue #929).
+    Returns None when matplotlib or valid trace points are missing.
+    """
+    targets: Path | list[Path]
+    if seed_runs is not None:
+        base = [Path(run_dir)] if isinstance(run_dir, (str, Path)) else [Path(p) for p in run_dir]
+        targets = base + [Path(p) for p in seed_runs]
+    elif isinstance(run_dir, (str, Path)):
+        targets = Path(run_dir)
+    else:
+        targets = [Path(p) for p in run_dir]
+
+    built = build_tradeoff_figure(targets, arm=arm, include_sibling_seeds=include_sibling_seeds)
+    if built is None:
+        return None
+    fig, _ = built
+    import matplotlib.pyplot as plt
+
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_path, dpi=150)
     plt.close(fig)
     return out_path
+
+
+def plot_tradeoff_multi_seed(
+    run_dirs: Sequence[Path],
+    out_path: Path,
+    arm: str | None = None,
+) -> Path | None:
+    """Multi-seed trade-off overlay with Pareto front and deterministic seed colors (issue #929)."""
+    return plot_tradeoff([Path(p) for p in run_dirs], out_path, arm=arm)
 
 
 # Comparable metric families so matched_pn never groups different definitions (e.g. teacher-forced divergence
