@@ -4475,7 +4475,9 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
            no_timestamp: bool = False,
            red_flag_thresholds: Mapping[str, Any] | None = None,
            degeneration_thresholds: Mapping[str, Any] | None = None,
-           measurability: Mapping[str, Any] | None = None) -> dict[str, Any]:
+           measurability: Mapping[str, Any] | None = None,
+           gate_thresholds: Mapping[str, Any] | None = None,
+           task_categories: Mapping[str, Sequence[str]] | None = None) -> dict[str, Any]:
     """Before/after score deltas (pp) keyed by task; the reporting format for 4.3.
 
     A delta is never a bare number (issue #12). With the per-item logs of both arms the interval
@@ -4928,8 +4930,18 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
     # The rows the correction counted, and the rows the run asked for that had no difference to decide (issue #852).
     # A row the correction counted but that read no interval decided nothing, so it is listed with the rows not
     # decided (issue #981, review round 1); `m_tests` still counts it, as the correction did.
+    from .capability_gate import evaluate_capability_gate
+
     undecided = sorted(set(unpaired) | set(gate_excluded) | {task for task in judged if task in deltas
                                                              and deltas[task].get("decidable") is None})
+    gate_result = evaluate_capability_gate(
+        deltas,
+        judged_tasks=judged,
+        measurability=measurability,
+        gate_thresholds=gate_thresholds,
+        task_categories=task_categories,
+        mode=(prof_before.get("thinking_mode") if isinstance(prof_before, dict) else None),
+    )
     return {"tasks": before.get("tasks"), "deltas": deltas, "m_tests": m_tests,
             "decided_tasks": [task for task in judged if task not in undecided],
             **({"not_decided_tasks": undecided} if undecided else {}),
@@ -4937,6 +4949,7 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
             "red_flags": top_red_flags,
             "red_flag_tasks": red_flag_tasks,
             "has_red_flags": bool(red_flag_tasks),
+            "gate": gate_result,
             **({"excluded_from_gate_tasks": sorted(gate_excluded)} if gate_excluded else {})}
 
 

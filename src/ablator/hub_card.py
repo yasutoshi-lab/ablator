@@ -170,6 +170,10 @@ TEXT = {
                             "する重みそのものの値ではありません）。"),
         "bench_red_flags": ("注意（赤信号）: {tasks} で問題ごとの正誤入れ替わり率または生成出力の崩れの増加が基準を"
                             "超えました。詳細は [`records/report.md`](records/report.md) を参照してください。"),
+        "bench_gate_fail": ("能力評価ゲート（不合格）: 基準を下回った判定={tiers}。詳細は "
+                            "[`records/report.md`](records/report.md) を参照してください。"),
+        "bench_gate_investigate": ("能力評価ゲート（赤信号・要調査）: {tasks} でタスク別の基準または赤信号が発火しました。"
+                                   "詳細は [`records/report.md`](records/report.md) を参照してください。"),
         "benchmark": "ベンチマーク", "delta": "差（pt）",
         "reference_heading": "参考値（外部 API モデル）",
         "reference_lead": "同じハーネスと条件で測った外部 API モデルの参考値です。元モデルとこのモデルの比較および差の検定には含みません。",
@@ -245,6 +249,10 @@ TEXT = {
         "bench_red_flags": ("Red flag (stop and investigate): item-level flip rate or generation degeneration increase "
                             "exceeded the configured threshold on {tasks}. See [`records/report.md`](records/report.md) "
                             "for details."),
+        "bench_gate_fail": ("Capability gate (FAIL): failed tier(s)={tiers}. See "
+                            "[`records/report.md`](records/report.md) for details."),
+        "bench_gate_investigate": ("Capability gate (stop and investigate): per-task red flag triggered on {tasks}. "
+                                   "See [`records/report.md`](records/report.md) for details."),
         "benchmark": "Benchmark", "delta": "Delta (pt)",
         "reference_heading": "Reference scores (external API models)",
         "reference_lead": "Reference baselines measured through external commercial APIs under matched harness settings; kept separate from base-vs-edited comparisons and delta tests.",
@@ -703,6 +711,18 @@ def render_parts(lang: str, *, title: str, metadata: str, manifest: dict, arm: s
             joiner = "、" if lang == "ja" else ", "
             flagged_names = joiner.join(benchmark_name(task) for task in cap_red_flag_tasks)
             out += [t["bench_red_flags"].format(tasks=flagged_names), ""]
+        cap_gate = (capability or {}).get("gate")
+        if rows and isinstance(cap_gate, dict):
+            joiner = "、" if lang == "ja" else ", "
+            if cap_gate.get("passed") is False:
+                tiers_txt = joiner.join(str(x) for x in (cap_gate.get("failed_tiers") or ["gate"]))
+                failed_cats = cap_gate.get("failed_categories") or []
+                if failed_cats:
+                    tiers_txt += f" ({joiner.join(str(c) for c in failed_cats)})"
+                out += [t["bench_gate_fail"].format(tiers=tiers_txt), ""]
+            elif cap_gate.get("verdict") == "stop_and_investigate" and cap_gate.get("red_flag_tasks"):
+                rf_names = joiner.join(benchmark_name(task) for task in cap_gate["red_flag_tasks"])
+                out += [t["bench_gate_investigate"].format(tasks=rf_names), ""]
         if left_off:
             out += [("" if lang == "ja" else " ").join(left_off), ""]
     if references:
