@@ -422,6 +422,68 @@ def test_populate_hot_experts_handles_oom_gracefully_and_validates_env(monkeypat
     assert mod0._ablator_hot is not None and mod1._ablator_hot is None
 
 
+def test_dynamic_cuda_budget_includes_reusable_cached_memory_and_sync_orders_streams(monkeypatch):
+    # 1) Verify dynamic budget includes PyTorch caching allocator's unallocated reserved bytes.
+    monkeypatch.delenv(expert_offload.HOT_MB_ENV, raising=False)
+    monkeypatch.setattr(expert_offload.torch.cuda, "is_available", lambda: True)
+    # Driver reports 600 MiB free, PyTorch holds 1000 MiB reserved with 200 MiB allocated -> 800 MiB reusable cached.
+    mib = 1024 * 1024
+    monkeypatch.setattr(expert_offload.torch.cuda, "mem_get_info", lambda dev: (600 * mib, 4096 * mib))
+    monkeypatch.setattr(expert_offload.torch.cuda, "memory_reserved", lambda dev: 1000 * mib)
+    monkeypatch.setattr(expert_offload.torch.cuda, "memory_allocated", lambda dev: 200 * mib)
+    budget = expert_offload._resolve_hot_budget_bytes(
+        torch.device("cuda:0"), None, free_vram_fraction=0.5, reserve_bytes=400 * mib
+    )
+    # (600 + 800 - 400) * 0.5 = 500 MiB
+    assert budget == 500 * mib
+
+    # 2) Verify sync_from waits on copy_stream BEFORE copying and makes copy_stream wait AFTER copying.
+    events: list[tuple] = []
+
+    class FakeStream:
+        def __init__(self, name: str):
+            self.name = name
+
+        def wait_stream(self, other):
+            events.append(("wait_stream", self.name, other.name))
+
+    compute_stream = FakeStream("compute")
+    copy_stream = FakeStream("copy")
+    monkeypatch.setattr(expert_offload.torch.cuda, "current_stream", lambda dev=None: compute_stream)
+
+    orig_copy_ = torch.Tensor.copy_
+
+    def spy_copy_(self, src, non_blocking=False):
+        events.append(("copy",))
+        return orig_copy_(self, src, non_blocking=non_blocking)
+
+    monkeypatch.setattr(torch.Tensor, "copy_", spy_copy_)
+
+    class DummyMod(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w = torch.nn.Parameter(torch.arange(12, dtype=torch.float32).view(3, 4), requires_grad=False)
+
+    mod = DummyMod()
+    hot = object.__new__(expert_offload._ModuleHotExperts)
+    hot.device = torch.device("cuda:0")
+    hot.hot_ids = [0, 2]
+    hot.n_hot = 2
+    hot.hot_slot_map = {0: 0, 2: 1}
+    hot.cpu_copy_runs = [(0, 0, 1), (1, 2, 3)]
+    hot.resident = {"w": torch.zeros(2, 4, dtype=torch.float32)}
+
+    hot.sync_from(mod, copy_stream=copy_stream)
+    assert events == [
+        ("wait_stream", "compute", "copy"),
+        ("copy",),
+        ("copy",),
+        ("wait_stream", "copy", "compute"),
+    ]
+    assert torch.equal(hot.resident["w"][0], mod.w[0])
+    assert torch.equal(hot.resident["w"][1], mod.w[2])
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")
 def test_real_cuda_hot_pool_and_edit_sync_matches_bits():
     ids = torch.randint(0, 64, (2, 6), generator=torch.Generator().manual_seed(23)).to("cuda:0")

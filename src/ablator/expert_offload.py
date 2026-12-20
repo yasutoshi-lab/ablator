@@ -97,7 +97,10 @@ def _resolve_hot_budget_bytes(
         return mb * 1024 * 1024
     if device.type == "cuda" and torch.cuda.is_available():
         free_bytes, _ = torch.cuda.mem_get_info(device)
-        return max(0, int((free_bytes - reserve_bytes) * free_vram_fraction))
+        # Include unallocated blocks held by PyTorch's caching allocator (e.g. just released by clear_hot_experts)
+        # since `mem_get_info` only reports driver-level free memory (issue #1112).
+        cached_free = max(0, int(torch.cuda.memory_reserved(device)) - int(torch.cuda.memory_allocated(device)))
+        return max(0, int((free_bytes + cached_free - reserve_bytes) * free_vram_fraction))
     return 0
 
 
@@ -163,14 +166,22 @@ class _ModuleHotExperts:
         """Write-through refresh of resident GPU slices from the module's authoritative CPU parameters."""
         if not self.resident:
             return 0
+        current_stream = (
+            torch.cuda.current_stream(self.device)
+            if (copy_stream is not None and self.device.type == "cuda")
+            else None
+        )
+        if current_stream is not None:
+            # Ensure any in-flight D2D reads on `copy_stream` complete before overwriting resident buffers.
+            current_stream.wait_stream(copy_stream)
         with torch.no_grad():
             for pname, res in self.resident.items():
                 source = module._parameters[pname]
                 for dst_start, lo, hi in self.cpu_copy_runs:
                     width = hi - lo
                     res[dst_start:dst_start + width].copy_(source.data[lo:hi], non_blocking=False)
-        if copy_stream is not None and self.device.type == "cuda":
-            copy_stream.wait_stream(torch.cuda.current_stream(self.device))
+        if current_stream is not None:
+            copy_stream.wait_stream(current_stream)
             for res in self.resident.values():
                 if res.is_cuda:
                     res.record_stream(copy_stream)
