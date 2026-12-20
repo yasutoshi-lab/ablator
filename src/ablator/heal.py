@@ -584,6 +584,42 @@ def _is_router_or_gate_path(name: str) -> bool:
     return False
 
 
+def _is_offloaded_module(
+    model,
+    name: str,
+    module,
+    *,
+    has_accelerator: bool,
+    offloaded_prefixes: Sequence[str],
+) -> bool:
+    """Whether `module` is CPU/disk/meta-offloaded rather than resident on the active accelerator."""
+    if any(prefix == "" or name == prefix or name.startswith(f"{prefix}.") for prefix in offloaded_prefixes):
+        return True
+
+    device_map = getattr(model, "hf_device_map", None)
+    if isinstance(device_map, dict) and device_map:
+        best_prefix = None
+        for prefix in device_map:
+            if prefix == "" or name == prefix or name.startswith(f"{prefix}."):
+                if best_prefix is None or len(prefix) > len(best_prefix):
+                    best_prefix = prefix
+        if best_prefix is not None:
+            mapped = str(device_map[best_prefix]).lower()
+            if mapped == "disk":
+                return True
+            if mapped == "cpu" and has_accelerator:
+                return True
+
+    weight = getattr(module, "weight", None)
+    if weight is not None:
+        dev_type = weight.device.type
+        if dev_type == "meta":
+            return True
+        if has_accelerator and dev_type == "cpu":
+            return True
+    return False
+
+
 def moe_resident_lora_targets(
     model,
     *,
@@ -594,18 +630,40 @@ def moe_resident_lora_targets(
 
     Inspects `model.named_modules()` and returns `nn.Linear` module paths belonging to attention
     projections and/or shared-expert projections while strictly excluding routed experts (`experts.*`,
-    `routed_expert*`, fused 3D routed expert weights), router/expert gates, embeddings, and norms,
-    avoiding PCIe offload bottlenecks during MoE healing (KT-FT, arXiv:2612.13730; issue #1130).
+    `routed_expert*`, fused 3D routed expert weights), CPU/disk/hook-offloaded modules, router/expert
+    gates, embeddings, and norms, avoiding PCIe offload bottlenecks during MoE healing (KT-FT,
+    arXiv:2612.13730; issue #1130).
     """
     import torch
 
     from .edit.weights import classify_expert
+
+    device_map = getattr(model, "hf_device_map", None)
+    has_accelerator = any(
+        p.device.type not in ("cpu", "meta") for p in model.parameters()
+    ) or (
+        isinstance(device_map, dict)
+        and any(str(dev).lower() not in ("cpu", "disk", "meta") for dev in device_map.values())
+    )
+    offloaded_prefixes = [
+        mod_name
+        for mod_name, mod in model.named_modules()
+        if bool(getattr(getattr(mod, "_hf_hook", None), "offload", False))
+    ]
 
     targets: list[str] = []
     seen: set[str] = set()
 
     for name, module in model.named_modules():
         if not name or not isinstance(module, torch.nn.Linear):
+            continue
+        if _is_offloaded_module(
+            model,
+            name,
+            module,
+            has_accelerator=has_accelerator,
+            offloaded_prefixes=offloaded_prefixes,
+        ):
             continue
         parts = name.split(".")
         leaf = parts[-1]

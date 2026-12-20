@@ -474,6 +474,45 @@ class TestMoeResidentLoraTargets:
         assert set(attn_only) | set(shared_only) == set(heal.moe_resident_lora_targets(model))
         assert neither == []
 
+    def test_excludes_offloaded_modules_via_device_map_and_hf_hook(self):
+        model = self._build_rich_moe()
+        # Simulate layer 0 attention GPU-resident (0), layer 0 shared_expert CPU-offloaded,
+        # layer 1 disk-offloaded, and layer 0 self_attn.v_proj hook-offloaded.
+        model.hf_device_map = {
+            "model.layers.0.self_attn": 0,
+            "model.layers.0.mlp.shared_expert": "cpu",
+            "model.layers.1": "disk",
+        }
+        model.model.layers[0].self_attn.v_proj._hf_hook = types.SimpleNamespace(offload=True)
+        # Put layer 0 self_attn weights on a fake non-cpu check via device_map only, and test meta weight.
+        model.model.layers[0].self_attn.k_proj.weight = nn.Parameter(
+            torch.empty((16, 16), device="meta"), requires_grad=False
+        )
+
+        # Even with hf_device_map indicating GPU residency for layer 0 self_attn, CPU weights on
+        # a mixed model are only allowed when matching the non-offloaded placement; test hook &
+        # device_map filtering on a CPU model where only disk/hook/meta are offloaded:
+        cpu_model = self._build_rich_moe()
+        cpu_model.hf_device_map = {
+            "model.layers.0": "cpu",
+            "model.layers.1": "disk",
+        }
+        cpu_model.model.layers[0].self_attn.v_proj._hf_hook = types.SimpleNamespace(offload=True)
+        cpu_model.model.layers[0].self_attn.k_proj.weight = nn.Parameter(
+            torch.empty((16, 16), device="meta"), requires_grad=False
+        )
+        targets = heal.moe_resident_lora_targets(cpu_model)
+        assert "model.layers.0.self_attn.q_proj" in targets
+        assert "model.layers.0.mlp.shared_expert.down_proj" in targets
+        assert "model.layers.0.self_attn.v_proj" not in targets
+        assert "model.layers.0.self_attn.k_proj" not in targets
+        assert not any(t.startswith("model.layers.1.") for t in targets)
+
+        # On a model with an accelerator entry in hf_device_map, CPU-mapped modules are excluded too.
+        accel_targets = heal.moe_resident_lora_targets(model)
+        assert not any("shared_expert" in t for t in accel_targets)
+        assert not any(t.startswith("model.layers.1.") for t in accel_targets)
+
     def test_train_lora_moe_resident_option_wires_targets(self, monkeypatch):
         model = self._build_rich_moe()
         tok = _ToyWordTokenizer(vocab_size=32)
