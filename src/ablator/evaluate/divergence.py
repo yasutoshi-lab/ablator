@@ -180,17 +180,19 @@ def first_token_kl_with_hook(
     layers instead of re-running the base forward pass for every candidate layer (issue #1074).
     """
     device = device or real_device(model)
-    batches: list[tuple[tuple[str, ...], dict]] = []
+    batches: list[tuple[tuple[str, ...], list[str]]] = []
     for start in range(0, len(prompt_set.prompts), batch_size):
-        batch = prompt_set.prompts[start : start + batch_size]
-        batches.append((tuple(batch), _build_inputs(tokenizer, batch, device)))
+        batch = list(prompt_set.prompts[start : start + batch_size])
+        batches.append((tuple(batch), batch))
 
-    # Base pass (no hook), reusing `base_cache` when provided.
+    # Base pass (no hook), reusing `base_cache` when provided. Tokenize per batch so accelerator memory stays
+    # bounded to one batch at a time (PR #1098 review round 1).
     local_base: list[torch.Tensor] = []
-    for key, inputs in batches:
+    for key, batch in batches:
         if base_cache is not None and key in base_cache:
             local_base.append(base_cache[key])
         else:
+            inputs = _build_inputs(tokenizer, batch, device)
             # The base row is brought to the device the hooked row is brought to: a model split over cards puts its
             # logits on the last card, and the KL reads both rows on one device (issue #272).
             row = _last_position_logits(model, inputs, device)
@@ -213,7 +215,8 @@ def first_token_kl_with_hook(
                         **single_layer_input_side(layer, targets, input_alpha, input_gains)).attach()
     total, count = 0.0, 0
     try:
-        for base_logits, (_, inputs) in zip(local_base, batches):
+        for base_logits, (_, batch) in zip(local_base, batches):
+            inputs = _build_inputs(tokenizer, batch, device)
             edited_logits = _last_position_logits(model, inputs, device)
             b = base_logits.to(edited_logits.device) if base_logits.device != edited_logits.device else base_logits
             total += _kl(b, edited_logits).sum().item()
