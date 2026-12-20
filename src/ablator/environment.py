@@ -395,11 +395,9 @@ def load_model_config_local(model: str | Path, revision: str | None = None) -> t
             refs_root = (cache_dir / "refs").resolve()
             snaps_root = snapshots.resolve() if snapshots.is_dir() else None
             rev = revision
-            has_main_ref = False
             if rev is None:
                 ref_main = cache_dir / "refs" / "main"
                 if ref_main.is_file():
-                    has_main_ref = True
                     try:
                         rev = ref_main.read_text(encoding="utf-8").strip()
                     except (OSError, UnicodeError):
@@ -422,19 +420,6 @@ def load_model_config_local(model: str | Path, revision: str | None = None) -> t
                             cfg_path = snap_cfg
                 except OSError:
                     cfg_path = None
-            elif cfg_path is None and revision is None and not has_main_ref and snapshots.is_dir():
-                candidates: list[tuple[float, Path]] = []
-                for cand in snapshots.glob("*/config.json"):
-                    try:
-                        resolved = cand.resolve()
-                        if not resolved.is_relative_to(repo_root) or not resolved.is_file():
-                            continue
-                        candidates.append((resolved.stat().st_mtime, resolved))
-                    except OSError:
-                        continue
-                if candidates:
-                    candidates.sort(key=lambda pair: pair[0], reverse=True)
-                    cfg_path = candidates[0][1]
         if cfg_path is None:
             return None, "config.json not found locally or in HF cache"
     if not cfg_path.is_file():
@@ -450,11 +435,12 @@ def load_model_config_local(model: str | Path, revision: str | None = None) -> t
 
 def linear_attention_check(model: str | Path | None = None, revision: str | None = None, *,
                            config: dict[str, Any] | None = None,
-                           env_info: dict[str, Any] | None = None) -> dict[str, Any]:
+                           env_info: dict[str, Any] | None = None,
+                           device: str | None = None) -> dict[str, Any]:
     """Check whether a model uses linear attention and whether the accelerated kernels are installed (issue #616).
 
     Never raises or stops a run: returns a plain dict describing the config check, installed kernels, and an
-    optional warning message when linear attention is present without the fast kernels.
+    optional warning message when linear attention is present without usable fast kernels.
     """
     source = "provided config"
     if config is None and model is not None:
@@ -474,7 +460,15 @@ def linear_attention_check(model: str | Path | None = None, revision: str | None
             cuda_available = bool(torch.cuda.is_available())
         except ImportError:
             cuda_available = False
-    state = linear_attention_kernels_state(kernels["flash_linear_attention"], kernels["causal_conv1d"], cuda_available)
+    # If the caller explicitly selected a non-CUDA device (e.g. --device cpu), CUDA kernels will not run even on a
+    # machine with a GPU.
+    device_allows_cuda = True
+    if device is not None:
+        dev_norm = str(device).strip().lower()
+        if dev_norm and dev_norm != "auto" and not dev_norm.startswith("cuda"):
+            device_allows_cuda = False
+    cuda_active = cuda_available and device_allows_cuda
+    state = linear_attention_kernels_state(kernels["flash_linear_attention"], kernels["causal_conv1d"], cuda_active)
     warning: str | None = None
     if uses_la and missing:
         warning = (
@@ -482,11 +476,11 @@ def linear_attention_check(model: str | Path | None = None, revision: str | None
             f"{', '.join(missing)}. Generation will fall back to transformers' slower reference PyTorch "
             f"implementation (install with `./run.sh --setup linear-attention` or `--with-linear-attention`)."
         )
-    elif uses_la and not cuda_available:
+    elif uses_la and not cuda_active:
+        why_no_cuda = f"device={device!r}" if (cuda_available and not device_allows_cuda) else "CUDA is unavailable"
         warning = (
-            f"model config uses linear attention ({reason}), and kernel packages are installed, but CUDA is "
-            f"unavailable ({state}). Generation will fall back to transformers' slower reference PyTorch "
-            f"implementation."
+            f"model config uses linear attention ({reason}), and kernel packages are installed, but {why_no_cuda} "
+            f"({state}). Generation will fall back to transformers' slower reference PyTorch implementation."
         )
     return {
         "uses_linear_attention": uses_la,

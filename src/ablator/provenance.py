@@ -1020,7 +1020,7 @@ def verify(model_source: str, revision: str | None = None, *, device: str | None
     from . import environment as environment_mod
 
     cfg_dict = model.config.to_dict() if callable(getattr(model.config, "to_dict", None)) else None
-    info["linear_attention"] = environment_mod.linear_attention_check(config=cfg_dict)
+    info["linear_attention"] = environment_mod.linear_attention_check(config=cfg_dict, device=device_used)
     # Release model weights before hashing multi-shard snapshots on disk so peak RAM stays low (issue #1077).
     del model
     if hub:

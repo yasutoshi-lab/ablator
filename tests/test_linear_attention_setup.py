@@ -152,12 +152,12 @@ def test_load_model_config_local_reads_local_and_hf_cache_safely(tmp_path, monke
     cfg_main_missing, _ = environment.load_model_config_local("org/qwen-la")
     assert cfg_main_missing is None
 
-    # When no refs/main exists and a snapshot has a dangling config.json symlink, diagnostics do not crash.
+    # When no refs/main exists (even with other cached snapshots or dangling symlinks), do not guess a revision.
     (repo_cache / "refs" / "main").unlink()
     (repo_cache / "snapshots" / "rev_dangling").mkdir(parents=True)
     (repo_cache / "snapshots" / "rev_dangling" / "config.json").symlink_to("../../blobs/does_not_exist")
-    cfg_fallback, _ = environment.load_model_config_local("org/qwen-la")
-    assert cfg_fallback in ({"model_type": "qwen3_5"}, {"model_type": "llama"})
+    cfg_no_ref, _ = environment.load_model_config_local("org/qwen-la")
+    assert cfg_no_ref is None
 
     # Invalid UTF-8 in config.json or refs/main is handled non-fatally.
     bad_utf8_dir = tmp_path / "bad-utf8-model"
@@ -212,6 +212,12 @@ def test_linear_attention_check_and_cli_env_warn_without_stopping(tmp_path, monk
     assert res_cpu["kernels_state"] == "not-used-on-cpu"
     assert res_cpu["warning"] is not None
     assert "CUDA is unavailable" in res_cpu["warning"]
+
+    # Explicit --device cpu on a CUDA-capable host also reports not-used-on-cpu with warning.
+    res_dev_cpu = environment.linear_attention_check(model_dir, env_info=installed_env, device="cpu")
+    assert res_dev_cpu["kernels_state"] == "not-used-on-cpu"
+    assert res_dev_cpu["warning"] is not None
+    assert "device='cpu'" in res_dev_cpu["warning"]
 
     # `ablator env --model <dir>` prints environment keys and warning, and exits 0.
     monkeypatch.setattr(
