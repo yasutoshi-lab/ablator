@@ -83,19 +83,32 @@ def _try_reflink(src: Path, dst: Path) -> bool:
         return False
 
 
+def _hash_file_sha256(path: Path) -> str:
+    """Compute SHA-256 of a file using `hashlib.file_digest` on Python 3.11+ with a 3.10-compatible fallback."""
+    with open(path, "rb") as f:
+        if hasattr(hashlib, "file_digest"):
+            return hashlib.file_digest(f, "sha256").hexdigest()
+        h = hashlib.sha256()
+        while True:
+            chunk = f.read(4 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+        return h.hexdigest()
+
+
 def _copy_and_hash(src: Path, dst: Path, *, reflink: bool = False) -> str:
     """Copy a file while computing its SHA-256 (#1077, #1114).
 
-    When `reflink=True`, attempts Linux CoW `FICLONE` first and computes SHA-256 strictly via `hashlib.file_digest`
-    so manifest provenance stays exact; transparently falls back to single-pass streaming copy+hash on `OSError`.
+    When `reflink=True`, attempts Linux CoW `FICLONE` first and computes SHA-256 strictly so manifest provenance
+    stays exact; transparently falls back to single-pass streaming copy+hash on `OSError`.
     """
     src, dst = Path(src), Path(dst)
     if dst.exists() and os.path.samefile(src, dst):
         raise shutil.SameFileError(f"{str(src)!r} and {str(dst)!r} are the same file")
     if reflink and _try_reflink(src, dst):
         shutil.copystat(src, dst)
-        with open(dst, "rb") as f:
-            return hashlib.file_digest(f, "sha256").hexdigest()
+        return _hash_file_sha256(dst)
     h = hashlib.sha256()
     with open(src, "rb") as fin, open(dst, "wb") as fout:
         while True:

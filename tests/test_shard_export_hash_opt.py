@@ -169,6 +169,13 @@ def test_copy_and_hash_reflink_success_still_computes_strict_sha256(tmp_path: Pa
     assert digest == hash_file(dst)
     assert digest == hash_file(src)
 
+    # Python 3.10 compatibility: fallback streaming hash matches when hashlib.file_digest is unavailable.
+    monkeypatch.delattr(se.hashlib, "file_digest", raising=False)
+    dst2 = tmp_path / "dst2.safetensors"
+    digest2 = se._copy_and_hash(src, dst2, reflink=True)
+    assert dst2.read_bytes() == payload
+    assert digest2 == digest
+
 
 def test_export_by_shard_parallel_unchanged_shards_with_reflink_fallback(tmp_path: Path, monkeypatch):
     import errno

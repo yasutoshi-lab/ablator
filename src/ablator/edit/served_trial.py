@@ -13,6 +13,7 @@ with the adapter, not as the process's generations.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
@@ -179,22 +180,48 @@ def _save_adapter_tensors(tensors: dict[str, torch.Tensor], path: Path) -> None:
     save_file(unique, str(path))
 
 
+def _create_temp_adapter_root() -> Path:
+    """Create a private (`0700`) temp directory in the system temporary directory."""
+    root = Path(tempfile.mkdtemp(prefix="ablator-trial-"))
+    os.chmod(root, 0o700)
+    return root
+
+
 def _create_adapter_root(*, shm_dir: Path | None = None,
-                         min_free_bytes: int = DEFAULT_SHM_MIN_FREE_BYTES) -> Path:
+                         min_free_bytes: int = DEFAULT_SHM_MIN_FREE_BYTES) -> tuple[Path, bool]:
     """Create a private (`0700`) temp directory for trial adapters, preferring `/dev/shm` when writable with
-    sufficient free space and falling back cleanly to the system temp directory otherwise (issue #1114)."""
+    sufficient free space and falling back cleanly to the system temp directory otherwise (issue #1114).
+
+    Returns `(path, using_shm)`.
+    """
     target_shm = DEV_SHM_DIR if shm_dir is None else Path(shm_dir)
     try:
         if target_shm.is_dir() and os.access(target_shm, os.W_OK | os.X_OK):
             if shutil.disk_usage(target_shm).free >= min_free_bytes:
                 root = Path(tempfile.mkdtemp(prefix="ablator-trial-", dir=str(target_shm)))
                 os.chmod(root, 0o700)
-                return root
+                return root, True
     except OSError:
         pass
-    root = Path(tempfile.mkdtemp(prefix="ablator-trial-"))
-    os.chmod(root, 0o700)
-    return root
+    return _create_temp_adapter_root(), False
+
+
+def _estimated_adapter_bytes(factors: dict[str, tuple[torch.Tensor, torch.Tensor]],
+                             dtype: torch.dtype = torch.bfloat16) -> int:
+    """Conservative upper bound on serialized adapter size in bytes (tensors + header/config margin)."""
+    if not factors:
+        return 0
+    rank = max(a.shape[0] for a, _ in factors.values())
+    elem_size = torch.empty((), dtype=dtype).element_size()
+    total = sum((rank * a.shape[1] + b.shape[0] * rank) * elem_size for a, b in factors.values())
+    return total + (1 << 20)
+
+
+def _is_enospc(exc: BaseException) -> bool:
+    """Whether an exception represents an out-of-space error (including Rust safetensors errors)."""
+    if isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
+        return True
+    return "no space left on device" in str(exc).lower()
 
 
 def write_adapter(directory: Path, factors: dict[str, tuple[torch.Tensor, torch.Tensor]], *,
@@ -257,17 +284,25 @@ class TrialServer:
             # Sent to the server as an absolute path: a relative one would be read from the server's own working
             # directory (PR #1061 review round 7).
             self.adapter_root = Path(adapter_root).expanduser().resolve()
+            self._adapter_root_is_shm = False
         else:
             # Prefer `/dev/shm` when writable with sufficient free space, falling back to system temp dir (issue #1114).
             # mkdtemp makes the directory for its owner alone (0700), and the adapters stay that private: they are
             # read from the weights, which may not be public (PR #1061 review round 11). A server run as another
             # user reads them from a directory the call names, with the access that directory grants.
-            self.adapter_root = _create_adapter_root(min_free_bytes=shm_min_free_bytes)
+            self.adapter_root, self._adapter_root_is_shm = _create_adapter_root(min_free_bytes=shm_min_free_bytes)
         self.loaded = 0
         self.records: list[dict] = []
         # Adapter names unique to this search, so two searches on one server never load, read or unload each
         # other's adapter (PR #1061 review round 1).
         self.namespace = uuid.uuid4().hex[:12]
+
+    def _fallback_to_temp_root(self) -> None:
+        """Switch from `/dev/shm` to a private system temp directory when an adapter does not fit in shm."""
+        old_root = self.adapter_root
+        self.adapter_root = _create_temp_adapter_root()
+        self._adapter_root_is_shm = False
+        shutil.rmtree(old_root, ignore_errors=True)
 
     def _post(self, path: str, body: dict) -> None:
         """Call an adapter endpoint. vLLM answers these in plain text, not JSON, so the answer is not parsed: a
@@ -313,11 +348,31 @@ class TrialServer:
         if self.experts:
             factors = pad_experts(factors, model_type=self.model_type, zero_cache=self._zero_cache, **self.experts)
         name = f"trial-{self.namespace}-{trial_key}"
+        if self._adapter_root_is_shm:
+            needed = _estimated_adapter_bytes(factors)
+            try:
+                has_room = shutil.disk_usage(self.adapter_root).free >= needed
+            except OSError:
+                has_room = False
+            if not has_room:
+                self._fallback_to_temp_root()
         directory = self.adapter_root / name
         try:
             written = write_adapter(directory, factors, base_model=self.base_model)
-        except BaseException:
+        except Exception as exc:
             # A write that failed part way (a full disk) leaves no file behind (PR #1061 review round 7).
+            shutil.rmtree(directory, ignore_errors=True)
+            if self._adapter_root_is_shm and _is_enospc(exc):
+                self._fallback_to_temp_root()
+                directory = self.adapter_root / name
+                try:
+                    written = write_adapter(directory, factors, base_model=self.base_model)
+                except BaseException:
+                    shutil.rmtree(directory, ignore_errors=True)
+                    raise
+            else:
+                raise
+        except BaseException:
             shutil.rmtree(directory, ignore_errors=True)
             raise
         self.loaded += 1
