@@ -292,6 +292,29 @@ def test_run_sh_check_only_warns_for_linear_attention_model_without_stopping(tmp
     assert p_plain.returncode == 0, p_plain.stdout + p_plain.stderr
     assert "model config uses linear attention" not in p_plain.stdout
 
+    # On a CUDA-capable host with both kernels installed, --device cpu still warns while --device cuda:0 does not.
+    fake_site = tmp_path / "fake_site"
+    (fake_site / "flash_linear_attention-0.3.2.dist-info").mkdir(parents=True)
+    (fake_site / "flash_linear_attention-0.3.2.dist-info" / "METADATA").write_text(
+        "Metadata-Version: 2.1\nName: flash-linear-attention\nVersion: 0.3.2\n", encoding="utf-8",
+    )
+    (fake_site / "causal_conv1d-1.5.0.dist-info").mkdir(parents=True)
+    (fake_site / "causal_conv1d-1.5.0.dist-info" / "METADATA").write_text(
+        "Metadata-Version: 2.1\nName: causal-conv1d\nVersion: 1.5.0\n", encoding="utf-8",
+    )
+    (fake_site / "torch").mkdir()
+    (fake_site / "torch" / "__init__.py").write_text(
+        "class cuda:\n    @staticmethod\n    def is_available():\n        return True\n", encoding="utf-8",
+    )
+    env_cuda = {**os.environ, "PYTHONPATH": str(fake_site)}
+    p_cpu = _run_sh("--check-only", "--device", "cpu", str(la_model), env=env_cuda)
+    assert p_cpu.returncode == 0, p_cpu.stdout + p_cpu.stderr
+    assert "device='cpu'" in p_cpu.stdout
+
+    p_cuda = _run_sh("--check-only", "--device", "cuda:0", str(la_model), env=env_cuda)
+    assert p_cuda.returncode == 0, p_cuda.stdout + p_cuda.stderr
+    assert "model config uses linear attention" not in p_cuda.stdout
+
 
 def test_run_sh_setup_only_invokes_linear_attention_install_with_fake_uv(tmp_path):
     bin_dir = tmp_path / "bin"

@@ -640,9 +640,28 @@ if [ -n "$MODEL" ]; then
     check_py="$(command -v python3)"
   fi
   if [ -n "$check_py" ]; then
+    # If every selected model-loading phase explicitly targets a non-CUDA device (e.g. --device cpu), pass that
+    # device so the check does not treat installed CUDA kernels as usable on CPU (issue #616).
+    la_device=""
+    any_model_phase=0
+    all_non_cuda=1
+    for phase in "${SELECTED[@]}"; do
+      phase_loads_model "$phase" || continue
+      any_model_phase=1
+      resolve_phase_devices "$phase"
+      for dev_cand in "$EFFECTIVE_DEVICE" "$EFFECTIVE_EDITED_DEVICE"; do
+        [ -n "$dev_cand" ] || continue
+        case "${dev_cand,,}" in
+          auto | cuda | cuda:*) all_non_cuda=0 ;;
+          *) [ -z "$la_device" ] && la_device="$dev_cand" ;;
+        esac
+      done
+      if [ -z "$EFFECTIVE_DEVICE" ]; then all_non_cuda=0; fi
+    done
+    [ "$any_model_phase" = 1 ] && [ "$all_non_cuda" = 1 ] || la_device=""
     la_warn="$(PYTHONPATH="$REPO_DIR/src${PYTHONPATH:+:$PYTHONPATH}" "$check_py" -c \
-      'import sys; from ablator.environment import linear_attention_check; r = linear_attention_check(sys.argv[1]); print(r["warning"] or "")' \
-      "$MODEL" 2>/dev/null || true)"
+      'import sys; from ablator.environment import linear_attention_check; r = linear_attention_check(sys.argv[1], device=(sys.argv[2] or None)); print(r["warning"] or "")' \
+      "$MODEL" "$la_device" 2>/dev/null || true)"
     [ -n "$la_warn" ] && echo "warning: ${la_warn}"
   fi
 fi
