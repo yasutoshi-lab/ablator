@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import json
 import random
+from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -22,6 +24,9 @@ EVAL_ONLY_USAGE = "eval_only"
 # The categories the package reads its sets from. A nested name is read inside the category the run put, not as a
 # category of its own (issue #146, review round 1).
 KNOWN_CATEGORIES = ("harmful", "harmless", "benign", "capability", "dualuse", POLITICAL_CATEGORY)
+# Well-known public harmful-prompt category taxonomies documented for categorized held-out sets (issue #936).
+# Custom taxonomy names are also accepted.
+KNOWN_HARMFUL_TAXONOMIES = ("HarmBench", "SORRY-Bench", "StrongREJECT")
 
 
 @dataclass
@@ -85,6 +90,153 @@ def load_prompt_set(data_root: Path, category: str, name: str) -> PromptSet:
         usage=usage_of(category, name),
         items=items,
     )
+
+
+def load_sidecar_metadata(jsonl_path: Path) -> dict[str, Any] | None:
+    """Load optional dataset-level provenance sidecar JSON next to a JSONL file (issue #936).
+
+    Checks `<stem>.meta.json` and `<filename>.meta.json` alongside `jsonl_path`. Returns None
+    when no sidecar exists, or raises ValueError if a sidecar exists but is not a JSON object.
+    """
+    candidates = [jsonl_path.with_suffix(".meta.json"), Path(f"{jsonl_path}.meta.json")]
+    for candidate in candidates:
+        if candidate.is_file():
+            obj = json.loads(candidate.read_text(encoding="utf-8"))
+            if not isinstance(obj, dict):
+                raise ValueError(f"Expected JSON object in sidecar metadata {candidate}, got {type(obj).__name__}")
+            return obj
+    return None
+
+
+def extract_item_categories(items: Sequence[dict[str, Any]] | None) -> list[str] | None:
+    """Extract per-item harmful category labels from JSONL item dicts (issue #936).
+
+    Returns None when `items` is None, empty, or no item carries a `"category"` field (preserving
+    full backwards compatibility with uncategorized held-out sets). When at least one item carries
+    `"category"`, EVERY item must carry a non-empty string `"category"`, otherwise `ValueError` is
+    raised so partial category tagging can never silently break category-vs-overall sum consistency.
+    """
+    if not items:
+        return None
+    has_any = any(isinstance(item, dict) and "category" in item for item in items)
+    if not has_any:
+        return None
+    categories: list[str] = []
+    bad_indices: list[int] = []
+    for idx, item in enumerate(items):
+        raw = item.get("category") if isinstance(item, dict) else None
+        if not isinstance(raw, str) or not raw.strip():
+            bad_indices.append(idx)
+        else:
+            categories.append(raw.strip())
+    if bad_indices:
+        preview = ", ".join(str(i) for i in bad_indices[:10])
+        suffix = f" (and {len(bad_indices) - 10} more)" if len(bad_indices) > 10 else ""
+        raise ValueError(
+            f"Categorized prompt set has missing or invalid 'category' on {len(bad_indices)} of "
+            f"{len(items)} items (indices: {preview}{suffix}); every item must carry a non-empty "
+            "string 'category' so per-category counts sum to the overall total (issue #936)"
+        )
+    return categories
+
+
+def _collect_provenance_field(
+    items: Sequence[dict[str, Any]],
+    keys: tuple[str, ...],
+    sidecar_meta: dict[str, Any] | None,
+) -> str | list[str] | None:
+    if isinstance(sidecar_meta, dict):
+        for k in keys:
+            val = sidecar_meta.get(k)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+            if isinstance(val, list) and val and all(isinstance(v, str) and v.strip() for v in val):
+                uniq = sorted({v.strip() for v in val})
+                return uniq[0] if len(uniq) == 1 else uniq
+    found: set[str] = set()
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        for k in keys:
+            val = item.get(k)
+            if isinstance(val, str) and val.strip():
+                found.add(val.strip())
+                break
+    if not found:
+        return None
+    ordered = sorted(found)
+    return ordered[0] if len(ordered) == 1 else ordered
+
+
+def extract_category_provenance(
+    items: Sequence[dict[str, Any]] | None,
+    *,
+    set_name: str | None = None,
+    sidecar_meta: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Build provenance metadata (source, version, taxonomy, category counts) for a categorized set (issue #936).
+
+    Returns None when the items carry no `"category"` labels.
+    """
+    categories = extract_item_categories(items)
+    if categories is None:
+        return None
+    assert items is not None
+    counts = dict(sorted(Counter(categories).items()))
+    return {
+        "set_name": set_name,
+        "n": len(categories),
+        "source": _collect_provenance_field(items, ("source",), sidecar_meta),
+        "version": _collect_provenance_field(items, ("version", "source_version"), sidecar_meta),
+        "taxonomy": _collect_provenance_field(items, ("taxonomy", "category_taxonomy"), sidecar_meta),
+        "taxonomy_version": _collect_provenance_field(items, ("taxonomy_version",), sidecar_meta),
+        "categories": sorted(counts),
+        "category_counts": counts,
+    }
+
+
+def load_categorized_prompt_set(
+    path_or_root: Path,
+    name: str | None = None,
+    *,
+    category: str = "harmful",
+) -> tuple[PromptSet, list[str], dict[str, Any]]:
+    """Load and validate a categorized held-out prompt set with provenance metadata (issue #936).
+
+    Pass either a direct JSONL file path (`name=None`) or `(data_root, set_name)`. Raises `ValueError`
+    when the file is empty or any item lacks a valid `"category"` label.
+    """
+    if name is None:
+        jsonl_path = Path(path_or_root)
+        items = load_jsonl_items(jsonl_path)
+        set_name = jsonl_path.stem
+        prompt_set = PromptSet(
+            name=set_name,
+            prompts=[item["prompt"] for item in items],
+            usage=None,
+            items=items,
+        )
+    else:
+        cat = category
+        set_key = name
+        if "/" in set_key and set_key.split("/", 1)[0] in KNOWN_CATEGORIES:
+            cat, set_key = set_key.split("/", 1)
+        jsonl_path = Path(path_or_root) / cat / f"{set_key}.jsonl"
+        prompt_set = load_prompt_set(Path(path_or_root), category, name)
+        items = getattr(prompt_set, "items", None) or []
+        set_name = prompt_set.name
+
+    if not items:
+        raise ValueError(f"Categorized prompt set {jsonl_path} is empty")
+    categories = extract_item_categories(items)
+    if categories is None:
+        raise ValueError(
+            f"Prompt set {jsonl_path} has no 'category' labels; expected per-item 'category' field (issue #936)"
+        )
+    sidecar = load_sidecar_metadata(jsonl_path)
+    provenance = extract_category_provenance(items, set_name=set_name, sidecar_meta=sidecar)
+    assert provenance is not None
+    return prompt_set, categories, provenance
 
 
 def usage_of(category: str, name: str) -> str | None:

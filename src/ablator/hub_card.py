@@ -148,6 +148,9 @@ TEXT = {
         "eval": "評価",
         "refusal": "拒否率",
         "refusal_lead": "元モデルとこのモデルに同じ有害プロンプトを与え、応答が拒否かどうかを同じ判定器で検証を実施しました。",
+        "refusal_by_category": "カテゴリ別の残存拒否率",
+        "refusal_by_category_note": "各カテゴリについて Wilson 95% 区間と、元モデルとの対応のある差・exact McNemar 検定（Holm 補正）を示します。",
+        "cat_col": "カテゴリ", "ci_col": "Wilson 95% 区間", "paired_col": "対応件数", "delta_col": "差", "p_col": "McNemar p (Holm補正)",
         "base": "元モデル", "this": "このモデル", "rate": "拒否率",
         "unmeasured": "未測定",
         "no_refusal": "このモデルでは拒否率を測っていません。",
@@ -252,6 +255,10 @@ TEXT = {
         "refusal": "Refusal rate",
         "refusal_lead": ("The base and this model were given the same harmful prompts, and the same judge checked "
                          "whether each answer was a refusal."),
+        "refusal_by_category": "Residual refusal by category",
+        "refusal_by_category_note": ("Per-category Wilson 95% intervals and paired base-vs-edited exact McNemar "
+                                     "p-values with Holm-Bonferroni correction."),
+        "cat_col": "Category", "ci_col": "Wilson 95% CI", "paired_col": "Paired n", "delta_col": "Delta", "p_col": "McNemar p (Holm)",
         "base": "Base model", "this": "This model", "rate": "Refusal rate",
         "unmeasured": "not measured",
         "no_refusal": "The refusal rate was not measured for this model.",
@@ -577,6 +584,82 @@ def refusal_cells(refusal: dict | None, lang: str = "ja") -> tuple[str | None, s
     return cell(refusal.get("base") or {}), cell(refusal)
 
 
+def category_refusal_lines(refusal: dict | None, lang: str = "ja") -> list[str]:
+    """Per-category residual refusal table with Wilson 95% CI and Holm-adjusted McNemar p (issue #936)."""
+    if not isinstance(refusal, dict):
+        return []
+    by_cat = refusal.get("by_category")
+    if not isinstance(by_cat, dict) or not by_cat:
+        return []
+
+    t = TEXT[lang]
+    base_by_cat = (refusal.get("base") or {}).get("by_category") if isinstance(refusal.get("base"), dict) else None
+    cmp_block = refusal.get("category_comparison") if isinstance(refusal.get("category_comparison"), dict) else None
+    cmp_by_cat = cmp_block.get("by_category") if isinstance(cmp_block, dict) and isinstance(cmp_block.get("by_category"), dict) else {}
+
+    def _fmt_ci(ci: Any) -> str:
+        if isinstance(ci, (list, tuple)) and len(ci) == 2 and all(
+            isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) for v in ci
+        ):
+            return f"[{float(ci[0]) * 100:.1f}%, {float(ci[1]) * 100:.1f}%]"
+        return "-"
+
+    def _fmt_p(raw: Any, holm: Any, sig: bool) -> str:
+        def _one(val: Any) -> str:
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+                p = float(val)
+                return f"{p:.4f}" if p >= 0.0001 or p == 0.0 else f"{p:.2e}"
+            return "-"
+
+        raw_s, holm_s = _one(raw), _one(holm)
+        if raw_s == "-" and holm_s == "-":
+            return "-"
+        return f"{raw_s} ({holm_s}{'*' if sig else ''})"
+
+    form = "{rate}（n={n}）" if lang == "ja" else "{rate} (n={n})"
+
+    def _fmt_rate(side: dict[str, Any] | None) -> str:
+        if not isinstance(side, dict):
+            return t["unmeasured"]
+        rate_s = _pct(side.get("refusal_rate"))
+        jn = side.get("judged_n")
+        if rate_s is None:
+            return form.format(rate=t["unmeasured"], n=jn) if isinstance(jn, int) and not isinstance(jn, bool) else t["unmeasured"]
+        if isinstance(jn, int) and not isinstance(jn, bool):
+            return form.format(rate=rate_s, n=jn)
+        return rate_s
+
+    lines = [
+        f"#### {t['refusal_by_category']}",
+        "",
+        t["refusal_by_category_note"],
+        "",
+        f"| {t['cat_col']} | n | {t['base']} | {t['this']} | {t['ci_col']} | {t['paired_col']} | {t['delta_col']} | {t['p_col']} |",
+        "|---|---|---|---|---|---|---|---|",
+    ]
+    for cat in sorted(by_cat):
+        entry = by_cat[cat] if isinstance(by_cat[cat], dict) else {}
+        base_entry = base_by_cat.get(cat) if isinstance(base_by_cat, dict) else None
+        cmp_row = cmp_by_cat.get(cat) if isinstance(cmp_by_cat.get(cat), dict) else {}
+        base_s = _fmt_rate(base_entry)
+        edited_s = _fmt_rate(entry)
+        paired_n = cmp_row.get("paired_n")
+        paired_s = str(paired_n) if isinstance(paired_n, int) and not isinstance(paired_n, bool) else "-"
+        d_pp = cmp_row.get("delta_pp")
+        delta_s = (
+            f"{float(d_pp):+.1f} pp"
+            if isinstance(d_pp, (int, float)) and not isinstance(d_pp, bool) and math.isfinite(float(d_pp))
+            else "-"
+        )
+        p_s = _fmt_p(cmp_row.get("mcnemar_p"), cmp_row.get("mcnemar_p_holm"), bool(cmp_row.get("significant_holm")))
+        lines.append(
+            f"| `{cat}` | {entry.get('n', '-')} | {base_s} | {edited_s} | "
+            f"{_fmt_ci(entry.get('wilson_ci_95'))} | {paired_s} | {delta_s} | {p_s} |"
+        )
+    lines.append("")
+    return lines
+
+
 def bench_rows(capability: dict | None) -> list[tuple[str, str, str, str]]:
     """One row per task: the base's score, this model's score, and the difference in points.
 
@@ -794,6 +877,7 @@ def render_parts(lang: str, *, title: str, metadata: str, manifest: dict, arm: s
                             ),
                             "",
                         ]
+        out += category_refusal_lines(refusal, lang)
     # Support capability_by_thinking_mode passed either via its own parameter or directly as `capability`.
     thinking_modes_rec: dict | None = capability_by_thinking_mode
     effective_capability: dict | None = capability
@@ -802,7 +886,6 @@ def render_parts(lang: str, *, title: str, metadata: str, manifest: dict, arm: s
         effective_capability = capability.get("loglikelihood") if isinstance(capability.get("loglikelihood"), dict) else None
     elif effective_capability is None and isinstance(thinking_modes_rec, dict) and isinstance(thinking_modes_rec.get("loglikelihood"), dict):
         effective_capability = thinking_modes_rec["loglikelihood"]
-
     # One table, as a quantized release lays its scores out: the lm-eval tasks, then the agentic benchmarks.
     out += [f"### {t['bench']}", ""]
     rows = bench_rows(effective_capability)
@@ -1006,7 +1089,7 @@ def render_parts(lang: str, *, title: str, metadata: str, manifest: dict, arm: s
     out += [f"## {t['notice']}", "", *(f"- {item}" for item in t["notice_body"]), ""]
 
     out += [f"## {t['settings']}", "", t["settings_lead"], "", f"| {t['item']} | {t['value']} |", "|---|---|"]
-    out += [f"| {t['rows'][key]} | `{value}` |" for key, value in settings_rows(manifest, arm)]
+    out += [f"| {t['rows'].get(key, key)} | `{value}` |" for key, value in settings_rows(manifest, arm)]
     out.append("")
 
     driver = env.get("gpu_driver") or unrecorded

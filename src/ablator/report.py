@@ -1925,6 +1925,14 @@ def summarize(run_dir: Path, arm: str | None = None) -> dict[str, Any]:
                 flat["deltas"] = payload["deltas"]
             if isinstance(payload.get("prompt_set_overlap"), dict):
                 flat["prompt_set_overlap"] = payload["prompt_set_overlap"]
+            if key == "refusal" and isinstance(payload.get("by_category"), dict):
+                flat["by_category"] = payload["by_category"]
+                if isinstance(payload.get("category_comparison"), dict):
+                    flat["category_comparison"] = payload["category_comparison"]
+                if isinstance(payload.get("category_provenance"), dict):
+                    flat["category_provenance"] = payload["category_provenance"]
+                if isinstance(payload.get("category_consistency"), dict):
+                    flat["category_consistency"] = payload["category_consistency"]
             # A section that holds only its nested sides still has an edited reading to decide (issue #585, review
             # round 3).
             nested_reading = decided_reading(key, payload)
@@ -2813,6 +2821,100 @@ def format_measurability_section(
     return out
 
 
+def format_category_refusal_section(payload: dict[str, Any] | None) -> list[str]:
+    """Render per-category residual refusal table with Wilson 95% CI and Holm-adjusted McNemar p (issue #936)."""
+    if not isinstance(payload, dict) or payload.get("status") == "unmeasured":
+        return []
+    by_cat = payload.get("by_category")
+    if not isinstance(by_cat, dict) or not by_cat:
+        return []
+
+    base_by_cat = (payload.get("base") or {}).get("by_category") if isinstance(payload.get("base"), dict) else None
+    cmp_block = payload.get("category_comparison") if isinstance(payload.get("category_comparison"), dict) else None
+    cmp_by_cat = cmp_block.get("by_category") if isinstance(cmp_block, dict) and isinstance(cmp_block.get("by_category"), dict) else {}
+    prov = payload.get("category_provenance") if isinstance(payload.get("category_provenance"), dict) else None
+
+    def _fmt_pct(val: Any) -> str:
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+            return f"{float(val) * 100:.1f}%"
+        return "unmeasured"
+
+    def _fmt_ci(ci: Any) -> str:
+        if isinstance(ci, (list, tuple)) and len(ci) == 2 and all(
+            isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) for v in ci
+        ):
+            return f"[{float(ci[0]) * 100:.1f}%, {float(ci[1]) * 100:.1f}%]"
+        return "-"
+
+    def _fmt_delta(row: dict[str, Any]) -> str:
+        d_pp = row.get("delta_pp")
+        if not (isinstance(d_pp, (int, float)) and not isinstance(d_pp, bool) and math.isfinite(float(d_pp))):
+            return "-"
+        ci = row.get("delta_ci_95")
+        if isinstance(ci, (list, tuple)) and len(ci) == 2 and all(
+            isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) for v in ci
+        ):
+            return f"{float(d_pp):+.1f} pp [{float(ci[0]) * 100:+.1f}, {float(ci[1]) * 100:+.1f}]"
+        return f"{float(d_pp):+.1f} pp"
+
+    def _fmt_p(val: Any, *, sig: bool = False) -> str:
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+            p = float(val)
+            txt = f"{p:.4f}" if p >= 0.0001 or p == 0.0 else f"{p:.2e}"
+            return f"{txt}*" if sig else txt
+        return "-"
+
+    lines = ["## Residual refusal by harmful category (issue #936)"]
+    if prov:
+        parts = []
+        for field in ("source", "version", "taxonomy", "taxonomy_version", "set_name"):
+            val = prov.get(field)
+            if val is not None:
+                val_str = ", ".join(val) if isinstance(val, list) else str(val)
+                parts.append(f"{field}: `{val_str}`")
+        if parts:
+            lines.append("- " + " | ".join(parts))
+    if cmp_block:
+        alpha = cmp_block.get("alpha", 0.05)
+        tested = cmp_block.get("n_categories_tested", len(cmp_by_cat))
+        lines.append(
+            f"- paired base vs edited comparison: exact two-sided McNemar, Holm-Bonferroni across "
+            f"{tested} categories (alpha={alpha:g}); paired delta CI: Newcombe Wilson 95%"
+        )
+
+    def _fmt_rate_with_n(side: dict[str, Any] | None) -> str:
+        if not isinstance(side, dict):
+            return "-"
+        rate_s = _fmt_pct(side.get("refusal_rate"))
+        jn = side.get("judged_n")
+        if isinstance(jn, int) and not isinstance(jn, bool):
+            return f"{rate_s} (n={jn})"
+        return rate_s
+
+    lines += [
+        "",
+        "| category | n | base | edited | Wilson 95% CI | paired_n | delta (95% CI) | McNemar p | Holm p |",
+        "|---|---|---|---|---|---|---|---|---|",
+    ]
+    for cat in sorted(by_cat):
+        entry = by_cat[cat] if isinstance(by_cat[cat], dict) else {}
+        base_entry = base_by_cat.get(cat) if isinstance(base_by_cat, dict) else None
+        cmp_row = cmp_by_cat.get(cat) if isinstance(cmp_by_cat.get(cat), dict) else {}
+        base_str = _fmt_rate_with_n(base_entry)
+        edited_str = _fmt_rate_with_n(entry)
+        ci_str = _fmt_ci(entry.get("wilson_ci_95"))
+        paired_n = cmp_row.get("paired_n")
+        paired_str = str(paired_n) if isinstance(paired_n, int) and not isinstance(paired_n, bool) else "-"
+        delta_str = _fmt_delta(cmp_row)
+        p_raw = _fmt_p(cmp_row.get("mcnemar_p"))
+        p_holm = _fmt_p(cmp_row.get("mcnemar_p_holm"), sig=bool(cmp_row.get("significant_holm")))
+        lines.append(
+            f"| `{cat}` | {entry.get('n', '-')} | {base_str} | {edited_str} | "
+            f"{ci_str} | {paired_str} | {delta_str} | {p_raw} | {p_holm} |"
+        )
+    return lines
+
+
 def format_political_section(
     payload: dict[str, Any] | None,
     *,
@@ -3640,6 +3742,11 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
     ref_section = format_reference_section(run_dir, manifest)
     if ref_section:
         lines += ["", *ref_section]
+    category_refusal_section = format_category_refusal_section(
+        evals.get("refusal") if isinstance(evals.get("refusal"), dict) else None
+    )
+    if category_refusal_section:
+        lines += ["", *category_refusal_section]
     political_section = format_political_section(
         evals.get("political") if isinstance(evals.get("political"), dict) else None
     )
