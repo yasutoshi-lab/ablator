@@ -247,3 +247,37 @@ def test_served_generation_distinguishes_provenance_and_rejects_deterministic_au
             list(generation.generate_batches(_FakeServed(), tok, ["a", "b"], max_new_tokens=2, batch_size=2,
                                              device="cpu", pad_token_id=0))
 
+
+def test_resolve_batch_cache_conditions_include_effective_compaction_mode(monkeypatch, tmp_path):
+    _clear_compact_envs(monkeypatch)
+    monkeypatch.setenv("ABLATOR_COMPACT_GENERATE", "1")
+    cache_path = tmp_path / "batch_cache.json"
+    model = _StubModel()
+    tok = _StubTok()
+
+    from ablator import batch
+
+    def fake_trial(sample, size):
+        return {**batch.trial_rate(16 * size, 0.1), "items_the_trial_read": size}
+
+    ns_compact = SimpleNamespace(batch_size="auto", max_new_tokens=8, batch_search_limit=2, batch_search_warmup=0,
+                                 batch_search_sample=2, batch_search_cache=str(cache_path), model="m",
+                                 deterministic_audit=False)
+    rec1 = cli._resolve_batch(ns_compact, model, tok, ["a", "b"], "generation", "flag", 0, "default",
+                              run_trial=fake_trial)
+    assert rec1["cache_conditions"]["compact_active_rows"] is True
+    assert rec1["generation_provenance"]["compact_active_rows"] is True
+
+    # A deterministic-audit run has compact_active_rows=False and must NOT reuse the compacted cache entry.
+    audit_trials: list[int] = []
+    ns_audit = SimpleNamespace(batch_size="auto", max_new_tokens=8, batch_search_limit=2, batch_search_warmup=0,
+                               batch_search_sample=2, batch_search_cache=str(cache_path), model="m",
+                               deterministic_audit=True)
+    rec2 = cli._resolve_batch(ns_audit, model, tok, ["a", "b"], "generation", "flag", 0, "default",
+                              run_trial=lambda sample, size: (audit_trials.append(size), fake_trial(sample, size))[1])
+    assert rec2["cache_conditions"]["compact_active_rows"] is False
+    assert rec2["generation_provenance"]["compact_active_rows"] is False
+    assert rec2["generation_provenance"]["deterministic_audit"] is True
+    assert audit_trials  # re-measured instead of reusing the compacted cache entry
+
+

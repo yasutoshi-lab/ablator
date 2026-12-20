@@ -959,6 +959,12 @@ def _resolve_batch(args, model, tokenizer, prompts, kind: str, named_by: str, se
     conditions = batch.cache_conditions(limit=args.batch_search_limit, trial_model=model,
                                         resident_models=resident_models or (model,),
                                         max_memory=os.environ.get("ABULATOR_MAX_MEMORY"))
+    if kind == "generation":
+        from .generation import resolve_compact
+
+        conditions["compact_active_rows"] = resolve_compact(
+            deterministic_audit=bool(getattr(args, "deterministic_audit", False))
+        )
     cache = None
     if args.batch_search_cache:
         cache = batch.read_cache(Path(args.batch_search_cache), args.model, host, kind, args.max_new_tokens,
