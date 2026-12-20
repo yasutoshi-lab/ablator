@@ -769,7 +769,8 @@ def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Te
               # The path the input side reads through, as the record put it (issue #508). A record with no rule
               # version reads nothing here, so the hook runs the formula issue #144 wrote.
               input_gains: dict | None = None, input_gain_by_name: dict | None = None,
-              stop_ids: list[int] | None = None, row_orientation: str | None = None) -> dict:
+              stop_ids: list[int] | None = None, row_orientation: str | None = None,
+              oracle_gate_by_set: dict[str, bool] | None = None) -> dict:
     """The clamp reading: the level, the firing share per set, and the answers the hook wrote (issue #152).
 
     `generate(model, tokenizer, prompts)` is the path the run reads the answers through, so the same items and the
@@ -790,6 +791,12 @@ def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Te
                          "component on. The rows a stage names are cut from the whole stored basis, so an empty "
                          "slice means the rows were cut twice or the record names rows the file does not hold "
                          "(issue #482)")
+    if oracle_gate_by_set is not None:
+        for set_key, gate_val in oracle_gate_by_set.items():
+            if not isinstance(gate_val, bool):
+                raise TypeError(
+                    f"oracle_gate_by_set[{set_key!r}] must be bool, got {type(gate_val).__name__}"
+                )
     layers = [int(layer) for layer in layers]
     if hook is None:
         # The strength the record names for each module is put on the hook, so the reading runs the intervention
@@ -816,7 +823,10 @@ def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Te
     # the tokens the set put and not on a left pad or a stopped row's pad steps (issue #479).
     position_handle = watch_positions(model, clamp)
     per_set: dict[str, dict] = {}
+    saved_oracle_gate = clamp.oracle_gate
     try:
+        # Level measurement always runs without an oracle override so percentiles read base components.
+        clamp.oracle_gate = None
         clamp.reset(f"the level reading, on the {level_set} set the run put", sets[level_set])
         clamp.measuring = True
         # The reference pass reads the components the level is answered from; the batch it reads on is named the same
@@ -861,6 +871,10 @@ def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Te
             # The hook was attached at strength 0, where no side is refused, so the check that a post-norm side can
             # be corrected exactly is run again at the strengths this pass applies (issue #472).
             hook.refuse_inexact_sides()
+            if oracle_gate_by_set is not None and set_name in oracle_gate_by_set:
+                clamp.oracle_gate = oracle_gate_by_set[set_name]
+            else:
+                clamp.oracle_gate = saved_oracle_gate
             clamp.reset(set_name, items)
             # The batch is named before the forward runs, so a batch that put one position still names its own
             # prompt. `batch_size` is the size the run put for the generation; a set larger than it is read in the
@@ -905,6 +919,7 @@ def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Te
                                                "could not label is not counted as a refusal it answered (issue #152)")
             per_set[set_name] = entry
     finally:
+        clamp.oracle_gate = saved_oracle_gate
         hook.remove()
         if position_handle is not None:
             position_handle.remove()
@@ -928,6 +943,9 @@ def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Te
             "lookahead_tokens": clamp.lookahead_tokens,
             "window_named_by": clamp.named_by["lookahead_tokens"],
             "gate_named_by": clamp.named_by["gate"],
+            "oracle_gate": saved_oracle_gate,
+            "oracle_gate_by_set": dict(oracle_gate_by_set) if oracle_gate_by_set is not None else None,
+            "diagnostic_only": (saved_oracle_gate is not None) or bool(oracle_gate_by_set),
         },
         "level": level,
         "level_positions": clamp.positions_record(),

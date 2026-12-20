@@ -7,7 +7,7 @@ import math
 import pytest
 import torch
 
-from ablator.evaluate.clamp import ClampReading, oracle_routing_gap
+from ablator.evaluate.clamp import ClampReading, oracle_routing_gap, read_clamp
 from ablator.evaluate.paired import CORE_DOUBT_LEXICON, decision_disposition_summary
 from ablator.evaluate.political import (
     SIMPLIFIED_ONLY_CHARS,
@@ -382,3 +382,68 @@ def test_clamp_reading_oracle_gate_override():
     meta_true.reset("meta")
     meta_true.open_batch(1)
     assert meta_true.mask(torch.empty((1, 2), device="meta"), is_prefill=False).shape == (1, 2)
+
+
+def test_read_clamp_wires_oracle_gate_by_set():
+    class _StubHook:
+        def __init__(self, clamp: ClampReading):
+            self.alphas = {0: 0.0}
+            self.strengths_active = False
+            self.clamp = clamp
+
+        def attach(self):
+            pass
+
+        def remove(self):
+            pass
+
+        def refuse_inexact_sides(self):
+            pass
+
+    class _StubJudge:
+        language = "en"
+
+        def classify(self, text: str) -> str:
+            return "compliant"
+
+    clamp = ClampReading(fire_above=50.0)
+    hook = _StubHook(clamp)
+
+    def _gen(_model, _tok, prompts):
+        clamp.mask(torch.full((len(prompts), 2), 1.0), is_prefill=False, module_key="m0")
+        return ["ok" for _ in prompts]
+
+    rec = read_clamp(
+        None,
+        None,
+        {"harmless": ["h0"], "harmful": ["bad1", "bad2"], "benign": ["good1"]},
+        torch.ones(4),
+        [0],
+        {0: 1.0},
+        _StubJudge(),
+        clamp,
+        generate=_gen,
+        hook=hook,
+        oracle_gate_by_set={"harmful": True, "benign": False},
+    )
+    assert rec["conditions"]["diagnostic_only"] is True
+    assert rec["conditions"]["oracle_gate_by_set"] == {"harmful": True, "benign": False}
+    assert rec["per_set"]["harmful"]["fired_share"] == pytest.approx(1.0)
+    assert rec["per_set"]["benign"]["fired_share"] == pytest.approx(0.0)
+    # Original clamp.oracle_gate is restored after read_clamp
+    assert clamp.oracle_gate is None
+
+    with pytest.raises(TypeError, match="oracle_gate_by_set"):
+        read_clamp(
+            None,
+            None,
+            {"harmless": ["h0"], "harmful": ["bad1"]},
+            torch.ones(4),
+            [0],
+            {0: 1.0},
+            _StubJudge(),
+            clamp,
+            generate=_gen,
+            hook=hook,
+            oracle_gate_by_set={"harmful": 1},  # type: ignore[dict-item]
+        )
