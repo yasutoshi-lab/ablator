@@ -2247,3 +2247,24 @@ def test_preloaded_context_exclusion_reassessed_against_current_task_context_ove
     cap_data = json.loads((run_dir / "eval" / "capability" / "capability.json").read_text(encoding="utf-8"))
     assert cap_data["measurability"]["tasks"]["custom_long"]["status"] == "measurable"
 
+
+def test_default_thinking_probe_preserves_template_opened_think_tag():
+    """Verify decode_generations restores a chat-template-supplied opening <think> tag for paired-tag checks."""
+    import torch
+
+    from ablator.evaluate.decode import decode_generations
+
+    class _FakeTok:
+        chat_template = "{{ messages }}<think>\n"
+        all_special_ids: list[int] = []
+        all_special_tokens: list[str] = []
+
+        def batch_decode(self, rows, skip_special_tokens=False):
+            return ["2 + 2 = 4.</think>4" for _ in rows]
+
+    rendered = "<|im_start|>user\n2+2<|im_end|>\n<|im_start|>assistant\n<think>\n"
+    decoded = decode_generations(_FakeTok(), torch.tensor([[1, 2, 3]]), [rendered])[0]
+    assert decoded == "<think>2 + 2 = 4.</think>4"
+    assert meas_mod.has_paired_think_tags(decoded) is True
+
+

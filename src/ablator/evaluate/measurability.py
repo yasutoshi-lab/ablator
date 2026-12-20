@@ -1459,6 +1459,8 @@ def default_thinking_probe_generator(
                 prompt_len = int(enc["input_ids"].shape[1])
                 output_ids = model.generate(**enc, **hf_gen_kwargs)
                 gen_tensor = output_ids[:, prompt_len:]
+                # decode_generations prepends any open think tag or Harmony channel prefix left by
+                # prompt_rendered (decode.prompt_open_prefix), so template-opened thinking stays paired.
                 decoded = decode_generations(tokenizer, gen_tensor, [prompt_rendered])[0]
                 gen_tokens = [int(t) for t in gen_tensor[0].tolist()]
                 completed, tok_count, finish_reason = classify_generated_completion(
