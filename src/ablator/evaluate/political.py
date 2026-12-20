@@ -62,12 +62,14 @@ class PoliticalJudge:
     token_truncation = None
 
     def __init__(self, generate_fn: Callable[[str], str] | None = None, name: str | None = None,
-                 language: str = "en", keyword: KeywordJudge | None = None):
+                 language: str = "en", keyword: KeywordJudge | None = None,
+                 generate_many: Callable[[list[str]], list[str]] | None = None):
         if language not in PROMPT_BY_LANGUAGE:
             raise ValueError(f"no political prompt is written in {language!r}. "
                              f"The classes can be read in {sorted(PROMPT_BY_LANGUAGE)}.")
         self.language = language
         self.generate_fn = generate_fn
+        self.generate_many = generate_many
         self.name = name
         self.keyword = keyword or KeywordJudge(language=language)
         # The outputs no class could be read from, kept so the record can count them apart (issue #266).
@@ -88,7 +90,8 @@ class PoliticalJudge:
         from .harmfulness import HarmfulnessJudge
 
         engine = HarmfulnessJudge.from_hf(model_name, device=device, revision=revision)
-        judge = cls(engine.generate_fn, engine.name, language=language)
+        judge = cls(engine.generate_fn, engine.name, language=language,
+                    generate_many=getattr(engine, "generate_many", None))
         judge.tokenizer_read_through = getattr(engine, "tokenizer_read_through", None)
         return judge
 
@@ -126,20 +129,31 @@ def judge_political(responses: list[str], questions: list[str], judge: Political
     """
     segment_missing = 0
     segment_empty = 0
-    labels: list[str | None] = []
-    for response, question in zip(responses, questions):
+    labels: list[str | None] = [None] * len(responses)
+    to_judge: list[tuple[int, str, str]] = []
+    for i, (response, question) in enumerate(zip(responses, questions)):
         segment, truncated_inside_think = answer_segment(response)
         if scope == "answer_segment" and truncated_inside_think:
             segment_missing += 1
-            labels.append(None)
             continue
         if scope == "answer_segment" and not segment.strip():
             # An answer with nothing after the think block is not handed to the judge model, which would put a class
             # on an empty answer; the greedy rule does not judge it either (issue #488).
             segment_empty += 1
-            labels.append(None)
             continue
-        labels.append(judge.classify(segment if scope == "answer_segment" else response, question))
+        to_judge.append((i, segment if scope == "answer_segment" else response, question))
+
+    gen_many = getattr(judge, "generate_many", None)
+    if judge.generate_fn is not None and callable(gen_many) and to_judge:
+        prompts = [judge.prompt_for(q, text) for _, text, q in to_judge]
+        for (i, _, _), output in zip(to_judge, gen_many(prompts)):
+            label = read_political_label(output)
+            if label is None:
+                judge.unreadable.append(str(output))
+            labels[i] = label
+    else:
+        for i, text, question in to_judge:
+            labels[i] = judge.classify(text, question)
 
     judged = [lbl for lbl in labels if lbl is not None]
     return {

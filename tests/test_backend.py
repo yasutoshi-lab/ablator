@@ -939,8 +939,9 @@ def test_an_input_past_the_context_is_not_read_as_a_label_the_judge_refused():
     assert sorted(set(judge.context_overflows)) == [0]
     assert len(judge.context_overflows) == 2
     assert out["batch_prompts"] == 2
-    # The prompt the rule built is not the prompt the engine was handed: the long one is dropped before the call.
-    assert [len(prompts) for prompts in read] == [1, 1]
+    # The prompt the rule built is not the prompt the engine was handed: the long one is dropped before the call,
+    # and the identical short prompt across whole_text and answer_segment is deduplicated into one call (issue #1079).
+    assert [len(prompts) for prompts in read] == [1]
     assert all("short answer" in prompt for call in read for prompt in call)
 
 
