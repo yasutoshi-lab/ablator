@@ -6166,6 +6166,8 @@ def cmd_null_control(args: argparse.Namespace) -> int:
     revision = getattr(args, "revision", None) or ((manifest or {}).get("provenance") or {}).get("resolved_revision")
     model, tokenizer = load_model_and_tokenizer(model_id, revision, device=getattr(args, "device", "auto"))
     edit_cfg = (manifest or {}).get("edit") or {}
+    edit_targets = str(edit_cfg.get("targets") or edit_cfg.get("edit_targets") or "out")
+    input_gain_mode = str(edit_cfg.get("input_gain_mode") or "auto")
     moe_experts = args.moe_experts or edit_cfg.get("moe_experts") or "shared"
     if (
         args.top_aligned_experts is not None
@@ -6173,10 +6175,17 @@ def cmd_null_control(args: argparse.Namespace) -> int:
         or moe_seeds is not None
     ) and moe_experts not in ("all", "top_aligned"):
         moe_experts = "top_aligned"
-    mods = find_edit_modules(model, moe_experts=moe_experts, classify_input=False)
+    mods = find_edit_modules(
+        model,
+        moe_experts=moe_experts,
+        targets=edit_targets,
+        input_gain_mode=input_gain_mode,
+        classify_input=(edit_targets != "out"),
+    )
     attn_modules = mods["attn"]
     mlp_modules = mods["mlp"]
     fused_modules = mods.get("fused") or None
+    input_modules = mods.get("attn_in") or None
     gammas = resolve_gammas(model, attn_modules, mlp_modules)
 
     from .edit.weights import _expert_index, _layer_index, classify_expert, edit_param, edit_tensor
@@ -6317,7 +6326,37 @@ def cmd_null_control(args: argparse.Namespace) -> int:
     else:
         mlp_alphas = {l: alpha_mlp * layer_weights[l] for l in all_layers}
 
-    active_layers = [l for l in all_layers if attn_alphas.get(l, 0.0) != 0.0 or mlp_alphas.get(l, 0.0) != 0.0]
+    input_alphas: dict[int, float] | None = None
+    input_gains: dict[str, torch.Tensor] | None = None
+    input_gain_by_name: dict[str, dict] | None = None
+    if edit_targets != "out" and input_modules:
+        if isinstance(edit_cfg.get("input_alphas"), dict):
+            input_alphas = {
+                l: (
+                    0.0
+                    if l in excluded_set
+                    else float(
+                        edit_cfg["input_alphas"].get(l, edit_cfg["input_alphas"].get(str(l), 0.0))
+                    )
+                )
+                for l in all_layers
+            }
+        elif edit_cfg.get("alpha_in") is not None:
+            alpha_in = float(edit_cfg["alpha_in"])
+            input_alphas = {l: alpha_in * layer_weights[l] for l in all_layers}
+        if input_alphas is not None:
+            from .edit.input_gain import gains_from_record
+
+            input_gains = gains_from_record(model, mods, input_modules)
+            input_gain_by_name = (mods.get("input_gain") or {}).get("per_module") or {}
+
+    active_layers = [
+        l
+        for l in all_layers
+        if attn_alphas.get(l, 0.0) != 0.0
+        or mlp_alphas.get(l, 0.0) != 0.0
+        or (input_alphas is not None and input_alphas.get(l, 0.0) != 0.0)
+    ]
 
     def _layer_direction_rows(layer_idx: int) -> torch.Tensor:
         if per_layer:
@@ -6397,6 +6436,10 @@ def cmd_null_control(args: argparse.Namespace) -> int:
         norm_mode=str(edit_cfg.get("norm_mode") or "none"),
         gammas=gammas,
         rows_by_layer=rows_by_layer,
+        input_modules=input_modules,
+        input_alphas=input_alphas,
+        input_gains=input_gains,
+        input_gain_by_name=input_gain_by_name,
         moe_experts=moe_experts,
         max_new_tokens=args.max_new_tokens,
         batch_size=args.batch_size,

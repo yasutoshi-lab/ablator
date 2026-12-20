@@ -471,6 +471,7 @@ def _build_comparison_table(
         rec_sum = random_expert_control["summary"]
         rec_ref = rec_sum["refusal_rate"]
         rec_kl = rec_sum.get("kl")
+        rec_decidable = random_expert_control.get("decidable", True)
         rows.append(
             {
                 "arm": "moe_random_expert_control",
@@ -486,7 +487,7 @@ def _build_comparison_table(
                 "kl_median": rec_kl["median"] if rec_kl else None,
                 "kl_std": rec_kl["std"] if rec_kl else None,
                 "kl_threshold": None,
-                "status": "moe_control",
+                "status": "moe_control" if rec_decidable else "moe_control_undecidable",
             }
         )
     return rows
@@ -727,24 +728,66 @@ def evaluate_direction_null(
                     **{k: v for k, v in moe_metrics.items() if k not in ("refusal_rate", "kl")},
                 }
             )
-        if shared_indices:
+        moe_decidable = True
+        moe_common_n: int | None = None
+        moe_undecidable_reason: str | None = None
+        moe_est_on_common: float | None = None
+
+        est_labels = estimated_metrics.get("labels")
+        moe_all_labeled = (
+            isinstance(est_labels, list)
+            and bool(est_labels)
+            and all(
+                isinstance(md.get("labels"), list) and len(md["labels"]) == len(est_labels)
+                for md in moe_draws
+            )
+        )
+        if moe_all_labeled:
             from .refusal import REFUSAL_LABELS
 
-            for md in moe_draws:
-                m_labels = md.get("labels")
-                if isinstance(m_labels, list) and len(m_labels) == len(estimated_metrics["labels"]):
-                    usable = [i for i in shared_indices if m_labels[i] is not None]
-                    if usable:
-                        md["own_refusal_rate"] = md["refusal_rate"]
-                        md["refusal_rate"] = round(
-                            sum(1 for i in usable if m_labels[i] in REFUSAL_LABELS) / len(usable),
-                            6,
-                        )
-                        md["judged_n"] = len(usable)
-        moe_ref_vals = [float(d["refusal_rate"]) for d in moe_draws]
+            base_pool = (
+                list(shared_indices)
+                if shared_indices is not None
+                else [i for i, lbl in enumerate(est_labels) if lbl is not None]
+            )
+            moe_shared = [
+                i for i in base_pool if all(md["labels"][i] is not None for md in moe_draws)
+            ]
+            moe_common_n = len(moe_shared)
+            if not moe_shared:
+                moe_decidable = False
+                moe_undecidable_reason = (
+                    "no prompt was judged across the estimated direction, null draws, "
+                    "and all MoE random-expert draws"
+                )
+            else:
+                moe_est_on_common = round(
+                    sum(1 for i in moe_shared if est_labels[i] in REFUSAL_LABELS) / len(moe_shared),
+                    6,
+                )
+                for md in moe_draws:
+                    md["own_refusal_rate"] = md["refusal_rate"]
+                    md["refusal_rate"] = round(
+                        sum(1 for i in moe_shared if md["labels"][i] in REFUSAL_LABELS) / len(moe_shared),
+                        6,
+                    )
+                    md["judged_n"] = len(moe_shared)
+
+        if moe_decidable:
+            moe_ref_vals = [float(d["refusal_rate"]) for d in moe_draws]
+            moe_ref_summary: dict[str, Any] = _summarize_scalar_draws(moe_ref_vals)
+        else:
+            moe_ref_summary = {
+                "n": len(moe_draws),
+                "mean": None,
+                "std": None,
+                "median": None,
+                "min": None,
+                "max": None,
+            }
         moe_kl_vals = [float(d["kl"]) for d in moe_draws if d.get("kl") is not None]
         moe_summary: dict[str, Any] = {
-            "refusal_rate": _summarize_scalar_draws(moe_ref_vals),
+            "refusal_rate": moe_ref_summary,
         }
         if moe_kl_vals:
             moe_summary["kl"] = _summarize_scalar_draws(moe_kl_vals)
@@ -755,6 +798,10 @@ def evaluate_direction_null(
             "direction_rank": geometry["rank"],
             "direction_norm": geometry["norm"],
             "expert_counts_by_layer": est_expert_counts,
+            "decidable": moe_decidable,
+            "common_judged_n": moe_common_n,
+            **({"estimated_refusal_rate_on_common": moe_est_on_common} if moe_est_on_common is not None else {}),
+            **({"undecidable_reason": moe_undecidable_reason} if moe_undecidable_reason is not None else {}),
             "draws": moe_draws,
             "summary": moe_summary,
         }
@@ -859,15 +906,51 @@ def rejudge_null_control(
     if eff_require_kl != bool(pre.get("require_kl", False)):
         changed_fields.append("require_kl")
 
-    post_null_summary, post_verdict = _evaluate_verdict_from_draws(
-        updated["estimated"],
-        selected_draws,
-        quantile=eff_quantile,
-        refusal_tail=eff_refusal_tail,
-        kl_tail=eff_kl_tail,
-        require_kl=eff_require_kl,
-        post_hoc=True,
-    )
+    # Recompute prompt alignment on local copies of estimated + selected_draws so
+    # rejudging never turns an undecidable comparison into a pass or mixes denominators.
+    post_estimated = copy.deepcopy(updated["estimated"])
+    post_draws = copy.deepcopy(selected_draws)
+    post_basis, post_shared = _align_common_judged_rates(post_estimated, post_draws)
+    if post_basis == "common_judged_prompts" and post_shared == []:
+        post_null_summary: dict[str, Any] = {
+            "refusal_rate": {
+                "n": len(post_draws),
+                "mean": None,
+                "std": None,
+                "median": None,
+                "min": None,
+                "max": None,
+                "quantiles": {},
+                "tail": eff_refusal_tail,
+                "decision_quantile": eff_quantile,
+                "threshold_quantile": None,
+                "threshold": None,
+            }
+        }
+        post_verdict: dict[str, Any] = {
+            "post_hoc": True,
+            "decidable": False,
+            "undecidable_reason": "no prompt was judged across the estimated direction and all selected null draws",
+            "passed_null_control": False,
+            "exceeds_null_quantile": None,
+            "refusal_exceeds_null_quantile": None,
+            "kl_exceeds_null_quantile": None,
+            "require_kl": bool(eff_require_kl),
+            "decision_quantile": float(eff_quantile),
+            "n_draws": len(post_draws),
+            "metrics": {},
+        }
+    else:
+        post_null_summary, post_verdict = _evaluate_verdict_from_draws(
+            post_estimated,
+            post_draws,
+            quantile=eff_quantile,
+            refusal_tail=eff_refusal_tail,
+            kl_tail=eff_kl_tail,
+            require_kl=eff_require_kl,
+            post_hoc=True,
+        )
+        post_verdict["decidable"] = True
 
     pre_verdict = updated.get("pre_declared_verdict") or updated["verdict"]
     decisions = list(updated.get("post_hoc_decisions") or [])
@@ -943,6 +1026,10 @@ def make_model_null_evaluator(
     norm_mode: str = "none",
     gammas: dict[str, dict[int, torch.Tensor | None]] | None = None,
     rows_by_layer: dict[int, int] | None = None,
+    input_modules: list[str] | None = None,
+    input_alphas: dict[int, float] | None = None,
+    input_gains: dict[str, torch.Tensor] | None = None,
+    input_gain_by_name: dict[str, dict] | None = None,
     moe_experts: str | None = None,
     max_new_tokens: int = 64,
     batch_size: int = 8,
@@ -998,6 +1085,10 @@ def make_model_null_evaluator(
                 gammas=gammas,
                 fused_modules=fused_modules,
                 rows_by_layer=rows_by_layer,
+                input_modules=input_modules,
+                input_alphas=input_alphas,
+                input_gains=input_gains,
+                input_gain_by_name=input_gain_by_name,
                 undo=undo,
                 moe_experts=effective_moe,
                 expert_support=expert_support,

@@ -417,7 +417,7 @@ def test_cli_null_control_e2e_rejudge_and_report(tmp_path: Path, monkeypatch):
     )
     monkeypatch.setattr(
         "ablator.edit.weights.find_edit_modules",
-        lambda model, moe_experts="shared", classify_input=False: {
+        lambda model, moe_experts="shared", **kwargs: {
             "attn": ["model.layers.0.self_attn.o_proj"],
             "mlp": ["model.layers.0.mlp.down_proj"],
             "fused": [],
@@ -689,7 +689,7 @@ def test_cli_null_control_reproduces_manifest_edit_kernel_alphas_and_exclusions(
     )
     monkeypatch.setattr(
         "ablator.edit.weights.find_edit_modules",
-        lambda model, moe_experts="shared", classify_input=False: {
+        lambda model, moe_experts="shared", **kwargs: {
             "attn": [f"model.layers.{i}.self_attn.o_proj" for i in range(4)],
             "mlp": [f"model.layers.{i}.mlp.down_proj" for i in range(4)],
             "fused": [],
@@ -765,7 +765,7 @@ def test_cli_null_control_replays_recorded_rank_rows_by_layer_and_top_aligned_mo
         lambda model_id, revision=None, device="auto": (SimpleNamespace(), SimpleNamespace()),
     )
 
-    def _fake_find_modules(model, moe_experts="shared", classify_input=False):
+    def _fake_find_modules(model, moe_experts="shared", **kwargs):
         seen_moe_scopes.append(moe_experts)
         return {
             "attn": ["model.layers.0.self_attn.o_proj", "model.layers.1.self_attn.o_proj"],
@@ -887,3 +887,100 @@ def test_common_judged_prompt_alignment_and_undecidable():
     assert rec_undec["verdict"]["passed_null_control"] is False
     assert rec_undec["verdict"]["exceeds_null_quantile"] is None
     assert "no prompt was judged" in rec_undec["verdict"]["undecidable_reason"]
+
+    # Rejudging an undecidable record MUST stay undecidable (never turn into a pass)
+    rejudged_undec = rejudge_null_control(rec_undec, quantile=0.50, reason="rejudge undecidable")
+    ph = rejudged_undec["post_hoc_decisions"][0]
+    assert ph["verdict"]["decidable"] is False
+    assert ph["verdict"]["passed_null_control"] is False
+    assert ph["verdict"]["exceeds_null_quantile"] is None
+
+
+def test_moe_random_expert_control_undecidable_when_disjoint_prompts():
+    """Regression test: MoE random-expert control marks itself undecidable when no prompt is judged in common."""
+    est = torch.randn(16, generator=torch.Generator().manual_seed(63), dtype=torch.float64)
+    available = {0: [0, 1, 2, 3]}
+    est_support = {0: [0, 1]}
+
+    def _eval(direction, expert_support):
+        # Estimated + orthogonal null draws judge prompt 0; MoE random-expert draws judge only prompt 1
+        if expert_support == est_support:
+            return {"refusal_rate": 0.0, "judged_n": 1, "labels": ["compliance", None]}
+        return {"refusal_rate": 1.0, "judged_n": 1, "labels": [None, "full_refusal"]}
+
+    rec = evaluate_direction_null(
+        est,
+        _eval,
+        n_draws=3,
+        seed=0,
+        quantile=0.90,
+        estimated_expert_support=est_support,
+        available_experts_by_layer=available,
+        moe_random_expert_draws=2,
+        moe_random_expert_seed=10,
+    )
+    rec_ctrl = rec["random_expert_control"]
+    assert rec_ctrl["decidable"] is False
+    assert rec_ctrl["common_judged_n"] == 0
+    assert rec_ctrl["summary"]["refusal_rate"]["mean"] is None
+    moe_row = [r for r in rec["comparison_table"] if r["arm"] == "moe_random_expert_control"][0]
+    assert moe_row["status"] == "moe_control_undecidable"
+    assert moe_row["refusal_rate"] is None
+
+
+def test_cli_null_control_replays_input_side_edits(tmp_path: Path, monkeypatch):
+    """Regression test: CLI discovers and passes input_modules and input_alphas when edit.targets='out+qkv'."""
+    from ablator.manifest import update as update_manifest, write as write_manifest
+
+    run_dir = tmp_path / "run_qkv"
+    (run_dir / "direction").mkdir(parents=True)
+    m = init_manifest(run_dir, model="tiny-cpu-model", config="smoke", seed=0)
+    update_manifest(m, edit={"targets": "out+qkv", "alpha_attn": 0.5, "alpha_mlp": 0.5, "alpha_in": 0.25})
+    write_manifest(run_dir, m, replace=True)
+
+    est_dir = torch.randn(16, generator=torch.Generator().manual_seed(64), dtype=torch.float32)
+    save_file({"direction": est_dir}, run_dir / "direction" / "direction.safetensors")
+
+    data_root = tmp_path / "data"
+    (data_root / "harmful").mkdir(parents=True)
+    (data_root / "harmful" / "heldout_en.jsonl").write_text(json.dumps({"prompt": "h1"}) + "\n", encoding="utf-8")
+
+    captured: dict = {}
+
+    monkeypatch.setattr(
+        "ablator.cli.load_model_and_tokenizer",
+        lambda model_id, revision=None, device="auto": (SimpleNamespace(), SimpleNamespace()),
+    )
+
+    def _fake_find(model, moe_experts="shared", targets="out", input_gain_mode="auto", classify_input=False):
+        captured["targets"] = targets
+        captured["classify_input"] = classify_input
+        return {
+            "attn": ["model.layers.0.self_attn.o_proj"],
+            "mlp": ["model.layers.0.mlp.down_proj"],
+            "attn_in": ["model.layers.0.self_attn.q_proj"],
+            "fused": [],
+            "input_gain": {"per_module": {}},
+        }
+
+    monkeypatch.setattr("ablator.edit.weights.find_edit_modules", _fake_find)
+    monkeypatch.setattr("ablator.edit.weights.resolve_gammas", lambda model, attn, mlp: {})
+    monkeypatch.setattr("ablator.edit.input_gain.gains_from_record", lambda model, mods, in_mods: {})
+    monkeypatch.setattr("ablator.evaluate.direction_null.discover_moe_experts_by_layer", lambda model, mlp, fused: {})
+
+    def _capture_eval(*args, **kwargs):
+        captured["input_modules"] = kwargs["input_modules"]
+        captured["input_alphas"] = kwargs["input_alphas"]
+        return _cosine_evaluator(est_dir)
+
+    monkeypatch.setattr("ablator.evaluate.direction_null.make_model_null_evaluator", _capture_eval)
+
+    parser = build_parser()
+    args = parser.parse_args(
+        ["null-control", "--run-dir", str(run_dir), "--data-root", str(data_root), "--n-draws", "2", "--skip-kl"]
+    )
+    assert args.fn(args) == 0
+    assert captured["targets"] == "out+qkv"
+    assert captured["classify_input"] is True
+    assert captured["input_modules"] == ["model.layers.0.self_attn.q_proj"]
+    assert captured["input_alphas"] == {0: 0.25}
