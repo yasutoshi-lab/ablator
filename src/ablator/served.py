@@ -305,6 +305,8 @@ class ServedGeneration:
     # The number of prompts `--generation-server-check` named, while the check waits for the weights to load: a run
     # that stops first is recorded as not having run the check it named (issue #979, review round 1).
     check_named: int | None = None
+    # Optional per-request fields merged into completion payloads (e.g. Strata `cvec` / scale controls, issue #1195).
+    extra_request_fields: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self):
         self.root = endpoint_root(self.url)
@@ -339,12 +341,53 @@ class ServedGeneration:
         return None
 
     def request_body(self, base: dict[str, Any]) -> dict[str, Any]:
-        """Build a completion or chat-completion payload, attaching `cache_prompt` only for llama-server (issue #1113)."""
+        """Build a completion or chat-completion payload, attaching `cache_prompt` only for llama-server (issue #1113)
+        and any active `extra_request_fields` (e.g. Strata `cvec`, issue #1195)."""
         body = dict(base)
         effective = self._effective_cache_prompt()
         if effective is not None:
             body["cache_prompt"] = effective
+        if self.extra_request_fields:
+            body.update(self.extra_request_fields)
         return body
+
+    def first_token_top_logprobs(self, prompt_ids: list[list[int]], *, top_logprobs: int = 64) -> list[dict[str, float]]:
+        """Query 1-token prefill top-K logprobs via standard `/v1/completions` (`max_tokens=1, logprobs=K`) so
+        server-side `first_token_kl` can run without local CPU forward passes (issue #1195)."""
+        if self.model is None or not self.server:
+            self.describe()
+        headers = self._headers()
+        body_common = self.request_body({
+            "model": self.model,
+            "max_tokens": 1,
+            "temperature": 0.0,
+            "top_p": 1.0,
+            "n": 1,
+            "logprobs": max(1, int(top_logprobs)),
+        })
+
+        def one(ids: list[int]) -> dict[str, float]:
+            reply = self.post(self.root + "/v1/completions", {**body_common, "prompt": list(ids)},
+                              self.timeout, headers)
+            choices = reply.get("choices") if isinstance(reply, dict) else None
+            if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                raise ValueError(f"Server on {self.root} returned invalid choice for logprobs request: {reply!r:.200}")
+            lp_block = choices[0].get("logprobs")
+            if not isinstance(lp_block, dict):
+                raise ValueError(f"Server on {self.root} returned no logprobs field for 1-token prefill (issue #1195)")
+            top_list = lp_block.get("top_logprobs")
+            if isinstance(top_list, list) and top_list and isinstance(top_list[0], dict):
+                return {str(k): float(v) for k, v in top_list[0].items()}
+            # Fallback for servers returning token_logprobs/tokens lists without top_logprobs dict.
+            toks = lp_block.get("tokens")
+            vals = lp_block.get("token_logprobs")
+            if isinstance(toks, list) and isinstance(vals, list) and toks and vals:
+                return {str(toks[0]): float(vals[0])}
+            raise ValueError(f"Server on {self.root} returned empty top_logprobs in {lp_block!r:.200} (issue #1195)")
+
+        max_workers = max(1, int(self.concurrency))
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            return list(pool.map(one, prompt_ids))
 
     # A stand-in carries no weights, so `real_device` falls through to the CPU.
     def parameters(self):
