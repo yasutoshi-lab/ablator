@@ -930,6 +930,9 @@ class StrengthSearch:
                 cache_reads=getattr(self, "_base_cache_reads",
                                     {"batches_forwarded": 0, "batches_read_from_cache": 0}),
             ))
+            # Populate GPU-resident hot experts once from routing frequencies gathered during the first KL pass
+            # so subsequent benign/harmful generations benefit immediately (issue #1190).
+            self._maybe_populate_hot_experts()
             kl_ok = bool(kl <= self.kl_budget)
             # Explicit --prune-kl-factor check preserves issue #142 / #1064 semantics first.
             if (self.prune_kl_factor is not None and self.prune_kl_factor >= 1.0
@@ -2028,6 +2031,22 @@ class StrengthSearch:
             return "energy"
         return "budget"
 
+    def _maybe_populate_hot_experts(self) -> dict[str, Any] | None:
+        """Populate GPU-resident hot experts once after initial routing forwards (issue #1190)."""
+        from ..expert_offload import maybe_populate_hot_experts
+
+        eff_batch = int(getattr(self, "batch_size", 1) or 1)
+        tb = getattr(self, "trial_batch", None)
+        if tb == "all":
+            n_h = len(getattr(getattr(self, "harmful_dev", None), "prompts", ()) or ())
+            n_b = len(getattr(getattr(self, "benign", None), "prompts", ()) or ())
+            eff_batch = max(eff_batch, n_h + n_b)
+        elif isinstance(tb, int) and not isinstance(tb, bool):
+            eff_batch = max(eff_batch, tb)
+        # Estimate worst-case total sequence length (prompt + max_new_tokens) to reserve KV headroom.
+        max_seq_est = 512 + int(getattr(self, "max_new_tokens", 0) or 0)
+        return maybe_populate_hot_experts(self.model, batch_size=eff_batch, max_seq_len=max_seq_est)
+
     def _trial_generate(self, prompts: list[str]) -> list[str]:
         """Generate a trial's prompts in the trial batch, halving it when the card runs out of memory (issue #1056).
 
@@ -2053,6 +2072,7 @@ class StrengthSearch:
             return out
         wanted = len(prompts) if self.trial_batch == "all" else int(self.trial_batch)
         size = max(1, min(wanted, self._trial_batch_fit or wanted, len(prompts) or 1))
+        self._maybe_populate_hot_experts()
         with compact_generate_default(True):
             while True:
                 try:
@@ -2095,6 +2115,7 @@ class StrengthSearch:
         # The one generation path, with each condition named at the call (issue #196).
         from ..generation import compact_generate_default, generate_responses, pad_id_for
 
+        self._maybe_populate_hot_experts()
         with compact_generate_default(True):
             return generate_responses(self.model, self.tokenizer, prompts, max_new_tokens=self.max_new_tokens,
                                       batch_size=self.batch_size, device=real_device(self.model),
@@ -2163,6 +2184,9 @@ class StrengthSearch:
             for start in range(0, len(self.harmless.prompts), self.batch_size):
                 batch = self.harmless.prompts[start:start + self.batch_size]
                 _last_position_logits(base, _build_inputs(self.tokenizer, batch, device), device)
+            # Populate hot experts from the routing frequencies observed during the harmless prefill pass
+            # before any base capability / degeneration generation begins (issue #1190).
+            self._maybe_populate_hot_experts()
             # A two-stage run reads its trials at the short budget first and its top set at the full one, and each
             # budget asks the base for its own continuations, so both are read here (issue #686). The short budget is
             # read first, so the references cached when this returns are the full budget's, as before.
