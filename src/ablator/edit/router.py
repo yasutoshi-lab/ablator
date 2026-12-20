@@ -805,6 +805,36 @@ def _offloaded_rms_gain(norm, held: torch.Tensor) -> torch.Tensor | None:
     return out.reshape(-1).to(device=held.device, dtype=torch.float32) * (1.0 + float(eps)) ** 0.5
 
 
+def discover_router_modules(model) -> list[tuple[str, Any]]:
+    """Discover MoE router/gate modules that own trainable parameters (issue #1130).
+
+    Reuses the router naming rules from `edit.weights` (`router_side_word` and `classify_expert`),
+    supporting standard router names such as `.mlp.gate`, `.block_sparse_mlp.gate`, and `.router`
+    (including container routers whose projection lives on a child like `.router.proj`), while
+    excluding shared-expert scaling gates (`shared_expert_gate`), routed-expert internals, and
+    parameterless container modules. Nested router modules under an already-discovered router are
+    skipped so each router block is returned once.
+    """
+    from .weights import classify_expert, router_side_word
+
+    discovered: list[tuple[str, Any]] = []
+    seen_prefixes: list[str] = []
+    for name, module in model.named_modules():
+        if not name:
+            continue
+        if router_side_word(name) is None:
+            continue
+        if classify_expert(name) in ("shared", "routed"):
+            continue
+        if any(name.startswith(f"{prefix}.") for prefix in seen_prefixes):
+            continue
+        if not any(True for _ in module.parameters(recurse=True)):
+            continue
+        discovered.append((name, module))
+        seen_prefixes.append(name)
+    return discovered
+
+
 def apply_router_arm(model, mode: str, n: int, strength: float, direction: torch.Tensor | None = None,
                      clamp_multiple: float | None = None, bias_read: str = "follow_the_row",
                      scale_record: dict | None = None, write_weights: bool = True,
