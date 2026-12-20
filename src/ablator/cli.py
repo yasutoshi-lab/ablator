@@ -7037,6 +7037,11 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                           prompt_lookup_max=getattr(args, "prompt_lookup_max", None),
                                           prompt_lookup_min=getattr(args, "prompt_lookup_min", None))
         chosen = decision.get("chosen")
+        if getattr(args, "speculative_decoding", None) is not None and not chosen:
+            reason = decision.get("fallback_reason") or "no vLLM candidate succeeded"
+            print(f"ERROR: --speculative-decoding {args.speculative_decoding!r} was explicitly requested, "
+                  f"so falling back to HF is refused ({reason}; issue #1116)", file=sys.stderr)
+            return 2
         # The counter belongs to the path that measured, not to the branch that built the engine: a run that fell
         # back to HF measured no prompt length, so the record cannot claim a counting behaviour for it (issue
         # #125, PR #127 review round 17).
