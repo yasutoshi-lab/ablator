@@ -1649,6 +1649,7 @@ def _refusal_overlap_from_run(
         eval_source=eval_source,
         missing_estimation_sources=missing_sources,
         scope=ref_payload.get("scope"),
+        judge_outputs_unreadable=ref_payload.get("judge_outputs_unreadable"),
     )
 
 
@@ -2082,8 +2083,13 @@ def render_sweep_report(
             or _finite_number(stored_cmp.get("delta")) != delta
         )
         if need_recompute:
-            pooled_names = set(((entry.get("seed_spread") or {}).get("conditions") or {}).get("pooled") or [])
-            if pooled_names:
+            conds = (entry.get("seed_spread") or {}).get("conditions")
+            if not isinstance(conds, dict):
+                conds = entry.get("conditions")
+            if entry.get("n") == 0:
+                seed_vals = []
+            elif isinstance(conds, dict) and isinstance(conds.get("pooled"), list):
+                pooled_names = set(conds["pooled"])
                 seed_vals = [
                     fv for r in runs
                     if isinstance(r, dict)

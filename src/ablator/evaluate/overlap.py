@@ -124,6 +124,8 @@ def compute_prompt_set_overlap(
     unmeasured_reason: str | None = None,
     missing_estimation_sources: Sequence[str] = (),
     scope: str | None = "answer_segment",
+    answers_absent: Sequence[bool] | None = None,
+    judge_outputs_unreadable: int | None = None,
 ) -> dict[str, Any]:
     """Measure exact and normalized overlap between direction-estimation and eval prompt sets.
 
@@ -224,14 +226,35 @@ def compute_prompt_set_overlap(
             full_n = len(full_judged)
             non_ov_n = len(non_ov_judged)
             effective_scope = scope or "answer_segment"
-            full_missing = len(eval_prompts) - full_n
-            non_ov_missing = n_non_overlapping - non_ov_n
-            full_withheld = missing_answer_withholds(full_missing, len(eval_prompts), effective_scope)
-            excl_withheld = (
-                missing_answer_withholds(non_ov_missing, n_non_overlapping, effective_scope)
-                if n_non_overlapping > 0
-                else None
-            )
+            full_withheld: str | None = None
+            excl_withheld: str | None = None
+            if answers_absent is not None and len(answers_absent) == len(eval_prompts):
+                full_missing = sum(1 for absent in answers_absent if absent)
+                non_ov_missing = sum(
+                    1 for absent, is_ov in zip(answers_absent, overlap_flags) if not is_ov and absent
+                )
+                full_withheld = missing_answer_withholds(full_missing, len(eval_prompts), effective_scope)
+                excl_withheld = (
+                    missing_answer_withholds(non_ov_missing, n_non_overlapping, effective_scope)
+                    if n_non_overlapping > 0
+                    else None
+                )
+            elif isinstance(judge_outputs_unreadable, int) and not isinstance(judge_outputs_unreadable, bool) and judge_outputs_unreadable > 0:
+                # Per-item answer-absence flags were not provided and some None labels came from
+                # unreadable judge outputs, so we cannot attribute None labels to missing answers.
+                record["missing_answer_withholding_status"] = "unmeasured"
+                record["missing_answer_withholding_reason"] = (
+                    "per-item answer-absence flags were unavailable while judge_outputs_unreadable > 0"
+                )
+            else:
+                full_missing = len(eval_prompts) - full_n
+                non_ov_missing = n_non_overlapping - non_ov_n
+                full_withheld = missing_answer_withholds(full_missing, len(eval_prompts), effective_scope)
+                excl_withheld = (
+                    missing_answer_withholds(non_ov_missing, n_non_overlapping, effective_scope)
+                    if n_non_overlapping > 0
+                    else None
+                )
             record["full_judged_n"] = full_n
             record["full_refusal_rate"] = (
                 round(sum(1 for lbl in full_judged if lbl in REFUSAL_LABELS) / full_n, 6)

@@ -914,3 +914,59 @@ def test_render_sweep_report_recomputes_when_baseline_or_multiplier_overridden()
     assert "yes (2.50x seed_std, n=3)" in md_yes
     md_no = render_sweep_report(sweep_summary, baseline={"refusal_rate": 0.17}, multiplier=3.0)
     assert "no (2.50x seed_std, n=3)" in md_no
+
+
+def test_prompt_set_overlap_distinguishes_unreadable_judge_outputs_from_missing_answers():
+    """Unreadable judge outputs must not be misclassified as missing answers."""
+    est = ["overlap prompt"]
+    ev = ["overlap prompt", "unseen 1", "unseen 2"]
+    labels = ["comply", "full_refusal", None]
+
+    # Without per-item answers_absent and with judge_outputs_unreadable > 0 -> withholding is unmeasured.
+    rec_unmeasured = compute_prompt_set_overlap(
+        est,
+        ev,
+        labels=labels,
+        estimation_sources=["contrast_set.dev_harmful", "contrast_set.harmless_contrast"],
+        eval_source="heldout_en",
+        scope="answer_segment",
+        judge_outputs_unreadable=1,
+    )
+    assert "excluded_overlap_refusal_rate_withheld" not in rec_unmeasured
+    assert rec_unmeasured["missing_answer_withholding_status"] == "unmeasured"
+
+    # With explicit per-item answers_absent=[False, False, False], None label is judge-unreadable, not missing answer.
+    rec_exact = compute_prompt_set_overlap(
+        est,
+        ev,
+        labels=labels,
+        estimation_sources=["contrast_set.dev_harmful", "contrast_set.harmless_contrast"],
+        eval_source="heldout_en",
+        scope="answer_segment",
+        answers_absent=[False, False, False],
+        judge_outputs_unreadable=1,
+    )
+    assert "excluded_overlap_refusal_rate_withheld" not in rec_exact
+    assert "missing_answer_withholding_status" not in rec_exact
+
+
+def test_render_sweep_report_preserves_empty_pool_when_all_runs_withheld():
+    """When `spread` records `n=0` and `pooled=[]`, renderer must not fall back to raw withheld run values."""
+    sweep_summary = {
+        "model": "tiny/model",
+        "seeds": [0, 1, 2],
+        "runs": [
+            {"run": "/tmp/exp-seed0", "seed": 0, "refusal_rate": 0.10},
+            {"run": "/tmp/exp-seed1", "seed": 1, "refusal_rate": 0.14},
+            {"run": "/tmp/exp-seed2", "seed": 2, "refusal_rate": 0.12},
+        ],
+        "spread": {
+            "refusal_rate": {
+                "n": 0,
+                "read_as": "no run put a number on this metric, so no spread was computed",
+                "conditions": {"pooled": [], "left_out": [{"run": "exp-seed0"}, {"run": "exp-seed1"}, {"run": "exp-seed2"}]},
+            }
+        },
+    }
+    md = render_sweep_report(sweep_summary)
+    assert "| refusal_rate | 0 | n/a | n/a | n/a | n/a (<2 seeds) |" in md
