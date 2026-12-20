@@ -391,6 +391,7 @@ def load_model_config_local(model: str | Path, revision: str | None = None) -> t
         cfg_path = None
         if cache_dir.is_dir():
             snapshots = cache_dir / "snapshots"
+            repo_root = cache_dir.resolve()
             refs_root = (cache_dir / "refs").resolve()
             snaps_root = snapshots.resolve() if snapshots.is_dir() else None
             rev = revision
@@ -409,9 +410,14 @@ def load_model_config_local(model: str | Path, revision: str | None = None) -> t
                     except OSError:
                         pass
             if rev and snaps_root is not None:
-                snap_cfg = (snapshots / rev / "config.json").resolve()
-                if snap_cfg.is_relative_to(snaps_root) and snap_cfg.is_file():
-                    cfg_path = snap_cfg
+                snap_dir = (snapshots / rev).resolve()
+                if snap_dir.is_relative_to(snaps_root) and snap_dir != snaps_root and snap_dir.is_dir():
+                    snap_cfg_link = snap_dir / "config.json"
+                    snap_cfg = snap_cfg_link.resolve()
+                    # Standard HF hub snapshots symlink config.json into the repo's own `blobs/` directory,
+                    # so allow targets anywhere inside `repo_root` while still rejecting external traversal.
+                    if snap_cfg.is_relative_to(repo_root) and snap_cfg.is_file():
+                        cfg_path = snap_cfg
             if cfg_path is None and revision is None and snapshots.is_dir():
                 found = sorted(snapshots.glob("*/config.json"),
                                key=lambda p: p.stat().st_mtime, reverse=True)

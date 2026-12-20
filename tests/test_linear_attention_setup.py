@@ -114,19 +114,30 @@ def test_load_model_config_local_reads_local_and_hf_cache_safely(tmp_path, monke
     cfg, _ = environment.load_model_config_local(local_dir)
     assert cfg == {"model_type": "qwen3_next"}
 
-    # HF hub cache with refs/main and explicit revision
+    # HF hub cache with standard blobs/ symlink layout, refs/main, and explicit revision
     hub = tmp_path / "hf_hub"
     repo_cache = hub / "models--org--qwen-la"
     (repo_cache / "refs").mkdir(parents=True)
+    (repo_cache / "blobs").mkdir(parents=True)
+    blob_main = repo_cache / "blobs" / "blob_main_sha"
+    blob_main.write_text(json.dumps({"model_type": "qwen3_5"}), encoding="utf-8")
+    blob_alt = repo_cache / "blobs" / "blob_alt_sha"
+    blob_alt.write_text(json.dumps({"model_type": "llama"}), encoding="utf-8")
+
     (repo_cache / "refs" / "main").write_text("rev_main\n", encoding="utf-8")
     (repo_cache / "snapshots" / "rev_main").mkdir(parents=True)
-    (repo_cache / "snapshots" / "rev_main" / "config.json").write_text(
-        json.dumps({"model_type": "qwen3_5"}), encoding="utf-8",
-    )
+    (repo_cache / "snapshots" / "rev_main" / "config.json").symlink_to("../../blobs/blob_main_sha")
+    (repo_cache / "snapshots" / "rev_alt").mkdir(parents=True)
+    (repo_cache / "snapshots" / "rev_alt" / "config.json").symlink_to("../../blobs/blob_alt_sha")
     monkeypatch.setenv("HF_HUB_CACHE", str(hub))
 
+    # Default resolves refs/main even when config.json is a symlink into blobs/.
     cfg_cached, _ = environment.load_model_config_local("org/qwen-la")
     assert cfg_cached == {"model_type": "qwen3_5"}
+
+    # Explicit revision selects its own symlinked snapshot.
+    cfg_alt, _ = environment.load_model_config_local("org/qwen-la", revision="rev_alt")
+    assert cfg_alt == {"model_type": "llama"}
 
     # Explicit revision not present in cache does not silently fall back to another snapshot.
     cfg_missing, _ = environment.load_model_config_local("org/qwen-la", revision="rev_other")
@@ -191,12 +202,14 @@ def test_linear_attention_check_and_cli_env_warn_without_stopping(tmp_path, monk
 
 
 def test_run_sh_setup_supports_linear_attention_modes_and_rejects_invalid(tmp_path):
-    # --setup linear-attention implies core + linear-attention kernels
+    # --setup linear-attention implies core + build prereqs + linear-attention kernels
     p1 = _run_sh("--dry-run", "--setup-only", "--setup", "linear-attention")
     assert p1.returncode == 0, p1.stdout + p1.stderr
     assert "mode core,linear-attention" in p1.stdout
     assert "would run: uv pip install --python .venv -e ." in p1.stdout
+    assert "would run: uv pip install --python .venv setuptools wheel packaging ninja" in p1.stdout
     assert "would run: uv pip install --python .venv --no-build-isolation flash-linear-attention causal-conv1d" in p1.stdout
+    assert p1.stdout.index("setuptools wheel packaging ninja") < p1.stdout.index("--no-build-isolation")
 
     # --setup dev,linear-attention installs dev extras + plugin + linear-attention kernels
     p2 = _run_sh("--dry-run", "--setup-only", "--setup", "dev,linear-attention")
@@ -262,8 +275,11 @@ def test_run_sh_setup_only_invokes_linear_attention_install_with_fake_uv(tmp_pat
     proc = _run_sh("--setup-only", "--setup", "dev,linear-attention", env=env)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     lines = log.read_text(encoding="utf-8").splitlines()
-    assert any("pip install --python .venv --no-build-isolation flash-linear-attention causal-conv1d" in line
-               for line in lines), lines
+    prereq_idx = next(i for i, l in enumerate(lines)
+                      if "pip install --python .venv setuptools wheel packaging ninja" in l)
+    kernel_idx = next(i for i, l in enumerate(lines)
+                      if "pip install --python .venv --no-build-isolation flash-linear-attention causal-conv1d" in l)
+    assert prereq_idx < kernel_idx, lines
 
 
 def test_cmd_provenance_records_and_warns_linear_attention(tmp_path, monkeypatch, capsys):

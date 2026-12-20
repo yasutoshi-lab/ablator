@@ -676,7 +676,9 @@ install_for_dev="uv pip install --python .venv -e \".[dev,report]\" && uv pip in
 torch_install="uv pip install --python .venv torch --torch-backend ${TORCH_BACKEND}"
 # Linear-attention kernels (flash-linear-attention, causal-conv1d) are installed after torch with
 # --no-build-isolation rather than as a locked pyproject extra: causal-conv1d compiles against the venv's torch
-# and CUDA toolkit, which breaks uv's universal lock/sync on CPU-only CI runners (issue #616).
+# and CUDA toolkit, which breaks uv's universal lock/sync on CPU-only CI runners (issue #616). A fresh `uv venv`
+# omits setuptools/wheel/packaging/ninja, so install those build prerequisites before disabling isolation.
+linear_attention_prereqs=(uv pip install --python .venv setuptools wheel packaging ninja)
 linear_attention_install=(uv pip install --python .venv --no-build-isolation flash-linear-attention causal-conv1d)
 # lm-eval runs as `python -m lm_eval` from this venv, so it goes in the venv. It is installed from the checkout
 # vendor/manifest.yaml pins, with the transformers checkout it is read with, not as a locked extra: one resolution
@@ -698,7 +700,10 @@ if [ "$DRY_RUN" = 1 ]; then
   echo "would run: [ -d .venv ] || uv venv .venv"
   echo "would run: ${torch_install}"
   echo "would run: $([ "$SETUP_BASE" = dev ] && echo "$install_for_dev" || echo "$install_for_core")"
-  [ "$WITH_LINEAR_ATTENTION" = 1 ] && echo "would run: ${linear_attention_install[*]}"
+  if [ "$WITH_LINEAR_ATTENTION" = 1 ]; then
+    echo "would run: ${linear_attention_prereqs[*]}"
+    echo "would run: ${linear_attention_install[*]}"
+  fi
   if [ "$WITH_CAPABILITY" = 1 ]; then
     for c in "${capability_installs[@]}"; do echo "would run: $c"; done
   fi
@@ -719,6 +724,8 @@ else
     (cd "$REPO_DIR" && uv pip install --python .venv -e .) || die "setup failed: the tool alone"
   fi
   if [ "$WITH_LINEAR_ATTENTION" = 1 ]; then
+    (cd "$REPO_DIR" && "${linear_attention_prereqs[@]}") \
+      || die "setup failed: build prerequisites for linear attention kernels (setuptools, wheel, packaging, ninja)"
     (cd "$REPO_DIR" && "${linear_attention_install[@]}") \
       || die "setup failed: linear attention kernels (flash-linear-attention, causal-conv1d)"
   fi
