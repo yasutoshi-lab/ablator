@@ -526,18 +526,21 @@ def _load_prompt_sets_with_coverage(
             if missing_sources:
                 missing_sources_by_set[key] = list(missing_sources)
         eval_dir = target / "eval"
-        if eval_dir.is_dir():
-            for resp_file in sorted(eval_dir.glob("*responses.jsonl")):
-                if resp_file.is_file():
-                    recs = read_response_records(resp_file)
-                    prompts = [
-                        str(r["prompt"])
-                        if isinstance(r.get("prompt"), str) and r["prompt"].strip()
-                        else ""
-                        for r in recs
-                    ]
-                    rel = resp_file.relative_to(target).as_posix()
-                    found[f"{target}:{rel}"] = prompts
+        eval_resp_files = sorted(eval_dir.glob("*responses.jsonl")) if eval_dir.is_dir() else []
+        for resp_file in eval_resp_files:
+            if resp_file.is_file():
+                recs = read_response_records(resp_file)
+                prompts = [
+                    str(r["prompt"])
+                    if isinstance(r.get("prompt"), str) and r["prompt"].strip()
+                    else ""
+                    for r in recs
+                ]
+                rel = resp_file.relative_to(target).as_posix()
+                found[f"{target}:{rel}"] = prompts
+        if manifest_path.is_file() and not eval_resp_files:
+            # A run directory without saved eval response files cannot prove non-overlap with eval prompts.
+            found[f"{target}:eval/responses.jsonl"] = []
         if not found:
             raise FileNotFoundError(
                 f"no manifest.yaml or eval response files found under run dir: {target}"

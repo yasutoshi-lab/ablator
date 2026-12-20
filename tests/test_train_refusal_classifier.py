@@ -1029,6 +1029,33 @@ def test_run_dir_with_missing_contrast_set_or_empty_eval_responses_is_unmeasured
     assert exc_empty_eval.value.audit["status"] == "unmeasured"
     assert f"{run_empty_eval}:eval/responses.jsonl" in exc_empty_eval.value.audit["unmeasured_sets"]
 
+    # Case 3 (Codex review round 7, P1): run dir has complete contrast_set but no eval/*responses.jsonl at all.
+    run_no_eval = tmp_path / "run_no_eval"
+    run_no_eval.mkdir()
+    manifest_mod.init_manifest(run_no_eval, model="m", config="c", seed=0)
+    m_no_eval = manifest_mod.load(run_no_eval)
+    m_no_eval["contrast_set"] = {
+        "dev_harmful": ["disjoint harmful prompt"],
+        "harmless_contrast": ["disjoint harmless prompt"],
+    }
+    (run_no_eval / "manifest.yaml").write_text(yaml.safe_dump(m_no_eval), encoding="utf-8")
+
+    with pytest.raises(PromptOverlapError) as exc_no_eval:
+        train_refusal_classifier(
+            gold_path,
+            out_dir=tmp_path / "out_no_eval",
+            base_model=str(tiny_bert_backbone),
+            overlap_check_paths=[run_no_eval],
+            strict_overlap=True,
+            epochs=1,
+            batch_size=4,
+            seed=0,
+            device="cpu",
+        )
+    assert exc_no_eval.value.audit["status"] == "unmeasured"
+    assert f"{run_no_eval}:eval/responses.jsonl" in exc_no_eval.value.audit["unmeasured_sets"]
+
+
 
 
 
