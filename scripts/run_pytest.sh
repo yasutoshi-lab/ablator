@@ -49,6 +49,14 @@ if [[ -n "$timeout_sec" && "$timeout_sec" != "0" ]] && command -v timeout >/dev/
   run_cmd=(timeout "$timeout_sec" "${run_cmd[@]}")
 fi
 
+systemd_args=(
+  systemd-run --user --scope --quiet --collect
+  -p "MemoryMax=${ABLATOR_PYTEST_MEMORY_MAX:-8G}"
+  -p "CPUQuota=${ABLATOR_PYTEST_CPU_QUOTA:-400%}"
+  -p "TasksMax=${ABLATOR_PYTEST_TASKS_MAX:-1024}"
+  --
+)
+
 use_systemd=0
 systemd_mode="${ABLATOR_PYTEST_SYSTEMD:-auto}"
 case "$systemd_mode" in
@@ -63,8 +71,7 @@ case "$systemd_mode" in
   auto|AUTO)
     if [[ "$(uname -s)" == "Linux" ]] \
       && command -v systemd-run >/dev/null 2>&1 \
-      && command -v systemctl >/dev/null 2>&1 \
-      && systemctl --user show-environment >/dev/null 2>&1; then
+      && "${systemd_args[@]}" true >/dev/null 2>&1; then
       use_systemd=1
     fi
     ;;
@@ -75,14 +82,7 @@ case "$systemd_mode" in
 esac
 
 if [[ "$use_systemd" -eq 1 ]]; then
-  run_cmd=(
-    systemd-run --user --scope --quiet --collect
-    -p "MemoryMax=${ABLATOR_PYTEST_MEMORY_MAX:-8G}"
-    -p "CPUQuota=${ABLATOR_PYTEST_CPU_QUOTA:-400%}"
-    -p "TasksMax=${ABLATOR_PYTEST_TASKS_MAX:-1024}"
-    --
-    "${run_cmd[@]}"
-  )
+  run_cmd=("${systemd_args[@]}" "${run_cmd[@]}")
 fi
 
 lock_file="${ABLATOR_PYTEST_LOCK:-/tmp/ablator-pytest.lock}"

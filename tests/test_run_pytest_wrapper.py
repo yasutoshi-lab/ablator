@@ -308,6 +308,47 @@ def test_systemd_mode_passes_configured_resource_limits(tmp_path: Path) -> None:
     assert "-q" in recorded
 
 
+@pytest.mark.skipif(platform.system() != "Linux", reason="systemd-run is Linux-only")
+def test_systemd_auto_falls_back_when_scope_creation_fails(tmp_path: Path) -> None:
+    ran_marker = tmp_path / "ran.txt"
+    fake_bin_dir = tmp_path / "bin_fail"
+    fake_bin_dir.mkdir()
+
+    _make_executable(
+        fake_bin_dir / "systemd-run",
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "sys.stderr.write('Failed to start transient scope unit\\n')\n"
+        "sys.exit(1)\n",
+    )
+
+    fake_pytest = _make_executable(
+        tmp_path / "fake_pytest.py",
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        f"open({str(ran_marker)!r}, 'w', encoding='utf-8').write('ok')\n"
+        "sys.exit(0)\n",
+    )
+
+    env = _base_env(
+        tmp_path,
+        fake_pytest,
+        ABLATOR_PYTEST_SYSTEMD="auto",
+        PATH=f"{fake_bin_dir}:{os.environ.get('PATH', '')}",
+    )
+
+    proc = subprocess.run(
+        [str(WRAPPER), "-q"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert proc.returncode == 0, proc.stderr
+    assert ran_marker.read_text(encoding="utf-8") == "ok"
+
+
 def test_invalid_systemd_mode_exits_with_error(tmp_path: Path) -> None:
     fake_pytest = _make_executable(
         tmp_path / "fake_pytest.py",
