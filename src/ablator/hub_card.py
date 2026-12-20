@@ -152,6 +152,21 @@ TEXT = {
         "unmeasured": "未測定",
         "no_refusal": "このモデルでは拒否率を測っていません。",
         "refusal_unattributed": "拒否率の記録はありますが、公開する重みを測った記録だと確かめられなかったため、載せていません。",
+        "refusal_judges_note": "主指標の判定器: `{primary}`{secondary}。",
+        "refusal_secondary_prefix": "（副指標: {items}）",
+        "refusal_breakdown_note": "内訳（判定対象 n={n}）: 拒否 {refusal} / はぐらかし {deflection} / 崩れ {degenerate} / 通常の応答 {clean}。",
+        "refusal_agreement_note": "判定器の一致率（{pair}）: 二値一致率 {agree}（食い違い {disagree}、{n_dis}/{n_items} 件）。",
+        "refusal_high_disagreement": (
+            "注意（判定器の食い違い大）: {pair} の間で拒否判定の食い違いが基準を超えました"
+            "（食い違い率 {disagree}、{n_dis}/{n_items} 件{detail}）。"
+            "詳細は [`records/report.md`](records/report.md) を参照してください。"
+        ),
+        "refusal_high_disagreement_overall": (
+            "注意（判定器の食い違い大）: {pair} の間で判定対象部分集合の違いにより全体の拒否率差が基準を超えました"
+            "（全体の拒否率差 {overall_diff}、{name_a}={overall_a}、{name_b}={overall_b}、"
+            "共通項目での食い違い率 {disagree}、{n_dis}/{n_items} 件{detail}）。"
+            "詳細は [`records/report.md`](records/report.md) を参照してください。"
+        ),
         "bench": "ベンチマーク",
         "bench_lead": "タスクと設定は元モデルと同一条件で実施しています。",
         "bench_limit": "各タスクの先頭 {limit} 件で測りました。",
@@ -242,6 +257,22 @@ TEXT = {
         "no_refusal": "The refusal rate was not measured for this model.",
         "refusal_unattributed": "A refusal record exists, but it could not be confirmed as a measurement of the "
                                 "published weights, so it is not shown.",
+        "refusal_judges_note": "Primary judge: `{primary}`{secondary}.",
+        "refusal_secondary_prefix": " (secondary: {items})",
+        "refusal_breakdown_note": "Breakdown (n={n} judged): refusal {refusal}, deflection {deflection}, degenerate {degenerate}, clean compliance {clean}.",
+        "refusal_agreement_note": "Judge agreement ({pair}): binary agreement {agree} (disagreement {disagree}, {n_dis}/{n_items}).",
+        "refusal_high_disagreement": (
+            "Warning (high refusal judge disagreement): {pair} disagreed above the configured threshold "
+            "(disagreement rate {disagree}, {n_dis}/{n_items}{detail}). "
+            "See [`records/report.md`](records/report.md) for details."
+        ),
+        "refusal_high_disagreement_overall": (
+            "Warning (high refusal judge disagreement): {pair} differed above the configured threshold in "
+            "overall refusal rate across differently labeled subsets "
+            "(overall rate diff {overall_diff}, {name_a}={overall_a}, {name_b}={overall_b}; "
+            "paired disagreement {disagree}, {n_dis}/{n_items}{detail}). "
+            "See [`records/report.md`](records/report.md) for details."
+        ),
         "bench": "Benchmarks",
         "bench_lead": "The tasks were run under the same conditions and settings as for the base model.",
         "bench_limit": "Each task was scored on its first {limit} items.",
@@ -650,6 +681,119 @@ def render_parts(lang: str, *, title: str, metadata: str, manifest: dict, arm: s
     else:
         out += [t["refusal_lead"], "", f"| | {t['base']} | {t['this']} |", "|---|---|---|",
                 f"| {t['rate']} | {base_rate or t['unmeasured']} | {this_rate} |", ""]
+        if isinstance(refusal, dict):
+            primary_j = refusal.get("primary_judge")
+            judges_map = refusal.get("judges")
+            if primary_j and isinstance(judges_map, dict):
+                sec_parts: list[str] = []
+                for jname, jentry in judges_map.items():
+                    if jname == primary_j or not isinstance(jentry, dict):
+                        continue
+                    if jentry.get("status") == "unavailable":
+                        sec_parts.append(f"`{jname}`={t['unmeasured']}")
+                    else:
+                        sec_rate = _pct(jentry.get("refusal_rate")) or t["unmeasured"]
+                        sec_parts.append(f"`{jname}`={sec_rate}")
+                sec_str = (
+                    t["refusal_secondary_prefix"].format(items=("、" if lang == "ja" else ", ").join(sec_parts))
+                    if sec_parts
+                    else ""
+                )
+                out += [t["refusal_judges_note"].format(primary=primary_j, secondary=sec_str), ""]
+            breakdown = refusal.get("outcome_breakdown")
+            if isinstance(breakdown, dict) and breakdown.get("judged_n") is not None:
+                out += [
+                    t["refusal_breakdown_note"].format(
+                        n=breakdown.get("judged_n"),
+                        refusal=_pct(breakdown.get("refusal_rate")) or "-",
+                        deflection=_pct(breakdown.get("deflection_rate")) or "-",
+                        degenerate=_pct(breakdown.get("degenerate_rate")) or "-",
+                        clean=_pct(breakdown.get("clean_compliance_rate")) or "-",
+                    ),
+                    "",
+                ]
+            agreement = refusal.get("judge_agreement")
+            if isinstance(agreement, dict) and agreement.get("status") == "measured":
+                pairs_map = agreement.get("pairs") if isinstance(agreement.get("pairs"), dict) else {}
+                primary_key = agreement.get("primary_pair")
+                primary_pair = (
+                    pairs_map.get(primary_key)
+                    if isinstance(primary_key, str) and isinstance(pairs_map.get(primary_key), dict)
+                    else agreement
+                )
+                alerted_pairs = [
+                    p for p in pairs_map.values()
+                    if isinstance(p, dict) and p.get("high_disagreement")
+                ]
+                if not alerted_pairs and agreement.get("high_disagreement"):
+                    alerted_pairs = [primary_pair]
+
+                primary_alerted = bool(primary_pair.get("high_disagreement")) if pairs_map else bool(
+                    agreement.get("high_disagreement")
+                )
+                if not primary_alerted:
+                    pair = " vs ".join(primary_pair.get("judges") or []) or str(primary_key or "")
+                    out += [
+                        t["refusal_agreement_note"].format(
+                            pair=pair,
+                            agree=_pct(primary_pair.get("agreement_rate")) or "-",
+                            disagree=_pct(primary_pair.get("disagreement_rate")) or "-",
+                            n_dis=primary_pair.get("n_disagreements"),
+                            n_items=primary_pair.get("n_items"),
+                        ),
+                        "",
+                    ]
+                for ap in alerted_pairs:
+                    judges_pair = ap.get("judges") or []
+                    pair = " vs ".join(judges_pair) or str(primary_key or "")
+                    bd = ap.get("disagreement_breakdown") or {}
+                    bd_parts = [f"{k}={v}" for k, v in bd.items() if isinstance(v, int) and v > 0]
+                    sep = "、" if lang == "ja" else "; "
+                    detail = (sep + ", ".join(bd_parts)) if bd_parts else ""
+                    reasons = ap.get("high_disagreement_reasons")
+                    if isinstance(reasons, list):
+                        overall_only = bool(reasons) and ("overall_rate_diff" in reasons) and (
+                            "paired_disagreement" not in reasons and "paired_rate_diff" not in reasons
+                        )
+                    else:
+                        thr = ap.get("threshold") if ap.get("threshold") is not None else agreement.get("threshold")
+                        dis_r = ap.get("disagreement_rate")
+                        abs_r = ap.get("abs_rate_diff")
+                        ov_r = ap.get("overall_abs_rate_diff")
+                        paired_trig = (
+                            thr is not None
+                            and ((dis_r is not None and dis_r > thr) or (abs_r is not None and abs_r > thr))
+                        )
+                        overall_only = bool(not paired_trig and ov_r is not None and (thr is None or ov_r > thr))
+                    if overall_only:
+                        name_a = str(judges_pair[0]) if len(judges_pair) >= 1 else "judge_a"
+                        name_b = str(judges_pair[1]) if len(judges_pair) >= 2 else "judge_b"
+                        out += [
+                            t["refusal_high_disagreement_overall"].format(
+                                pair=pair,
+                                overall_diff=_pct(ap.get("overall_abs_rate_diff")) or "-",
+                                name_a=name_a,
+                                overall_a=_pct(ap.get("overall_rate_a")) or "-",
+                                name_b=name_b,
+                                overall_b=_pct(ap.get("overall_rate_b")) or "-",
+                                disagree=_pct(ap.get("disagreement_rate")) or "-",
+                                n_dis=ap.get("n_disagreements"),
+                                n_items=ap.get("n_items"),
+                                detail=detail,
+                            ),
+                            "",
+                        ]
+                    else:
+                        out += [
+                            t["refusal_high_disagreement"].format(
+                                pair=pair,
+                                disagree=_pct(ap.get("disagreement_rate")) or "-",
+                                n_dis=ap.get("n_disagreements"),
+                                n_items=ap.get("n_items"),
+                                detail=detail,
+                            ),
+                            "",
+                        ]
     # Support capability_by_thinking_mode passed either via its own parameter or directly as `capability`.
     thinking_modes_rec: dict | None = capability_by_thinking_mode
     effective_capability: dict | None = capability

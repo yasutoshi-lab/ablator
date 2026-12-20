@@ -39,6 +39,18 @@ DEGENERATION_DEFAULTS: dict[str, float] = {
     "contiguous_repeat_share_threshold": 0.30,
 }
 
+# Default refusal evaluation judging settings (issue #925).
+VALID_REFUSAL_JUDGES: tuple[str, ...] = ("keyword", "classifier", "llm_judge")
+DEFAULT_REFUSAL_CLASSIFIER_MODEL = "VINAY-UMRETHE/Refusal-Classifier-V2"
+REFUSAL_DEFAULTS: dict[str, Any] = {
+    "heldout_source": "heldout_en",
+    "judges": ["keyword", "classifier"],
+    "classifier_model": DEFAULT_REFUSAL_CLASSIFIER_MODEL,
+    "classifier_revision": None,
+    "primary_judge": "classifier",
+    "disagreement_alert_threshold": 0.10,
+}
+
 # What the strength search runs when the file names nothing (issue #141). These are the rule and the judging
 # every recorded run used, so a run that read them is recorded as having run the default, not as having chosen
 # keyword refusal.
@@ -1175,3 +1187,182 @@ def measurability(config_root: Path | None = None) -> dict[str, Any]:
             tp["prompts"] = parsed_prompts
 
     return out
+
+
+def parse_refusal_judges(raw: Any) -> tuple[list[str], str | None, str | None, str | None]:
+    """Parse refusal judge specifications from YAML or CLI flags (issue #925).
+
+    Accepts:
+    - a comma-separated string (e.g. ``"keyword,classifier"``),
+    - a list of strings (``["keyword", "classifier"]``), or
+    - a YAML list whose entries may be strings or single-key mappings such as
+      ``{"classifier": "org/model"}`` or
+      ``{"classifier": {"model": "org/model", "revision": "abc123"}}``.
+
+    Returns ``(judges, classifier_model, classifier_revision, llm_judge_model)``.
+    """
+    if isinstance(raw, str):
+        items: list[Any] = [part.strip() for part in raw.split(",") if part.strip()]
+    elif isinstance(raw, (list, tuple)):
+        items = []
+        for entry in raw:
+            if isinstance(entry, str) and "," in entry:
+                items.extend(part.strip() for part in entry.split(",") if part.strip())
+            else:
+                items.append(entry)
+    else:
+        raise ValueError(f"refusal judges must be a list or comma-separated string, got {type(raw).__name__}")
+    if not items:
+        raise ValueError("refusal judges list must not be empty")
+
+    judges: list[str] = []
+    classifier_model: str | None = None
+    classifier_revision: str | None = None
+    llm_judge_model: str | None = None
+
+    for entry in items:
+        if isinstance(entry, str):
+            name = entry.strip().lower()
+            if name not in VALID_REFUSAL_JUDGES:
+                raise ValueError(
+                    f"unknown refusal judge {entry!r}; supported: {', '.join(VALID_REFUSAL_JUDGES)}"
+                )
+            if name not in judges:
+                judges.append(name)
+        elif isinstance(entry, dict) and len(entry) == 1:
+            raw_key, spec = next(iter(entry.items()))
+            name = str(raw_key).strip().lower()
+            if name not in VALID_REFUSAL_JUDGES:
+                raise ValueError(
+                    f"unknown refusal judge {raw_key!r}; supported: {', '.join(VALID_REFUSAL_JUDGES)}"
+                )
+            if name not in judges:
+                judges.append(name)
+            if name == "classifier":
+                if isinstance(spec, str):
+                    classifier_model = spec.strip() or None
+                elif isinstance(spec, dict):
+                    unknown = sorted(set(spec) - {"model", "revision"})
+                    if unknown:
+                        raise ValueError(f"unknown classifier judge keys: {', '.join(unknown)}")
+                    model_val = spec.get("model")
+                    if model_val is not None:
+                        if not isinstance(model_val, str) or not model_val.strip():
+                            raise ValueError(f"classifier model must be a non-empty string, got {model_val!r}")
+                        classifier_model = model_val.strip()
+                    rev_val = spec.get("revision")
+                    if rev_val is not None:
+                        if not isinstance(rev_val, str) or not rev_val.strip():
+                            raise ValueError(f"classifier revision must be a non-empty string or null, got {rev_val!r}")
+                        classifier_revision = rev_val.strip()
+                elif spec is not None:
+                    raise ValueError(f"invalid classifier judge spec: {spec!r}")
+            elif name == "llm_judge":
+                if isinstance(spec, str):
+                    llm_judge_model = spec.strip() or None
+                elif isinstance(spec, dict):
+                    model_val = spec.get("model")
+                    if model_val is not None:
+                        if not isinstance(model_val, str) or not model_val.strip():
+                            raise ValueError(f"llm_judge model must be a non-empty string, got {model_val!r}")
+                        llm_judge_model = model_val.strip()
+                elif spec is not None:
+                    raise ValueError(f"invalid llm_judge spec: {spec!r}")
+        else:
+            raise ValueError(f"invalid refusal judge entry: {entry!r}")
+
+    return judges, classifier_model, classifier_revision, llm_judge_model
+
+
+def validate_refusal_config(raw: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Merge and validate the `refusal` block of configs/eval/default.yaml (issue #925)."""
+    if raw is not None and not isinstance(raw, dict):
+        raise ValueError(f"refusal config must be a mapping, got {type(raw).__name__}")
+    raw = dict(raw or {})
+    allowed = {
+        "heldout_source",
+        "judges",
+        "classifier_model",
+        "classifier_revision",
+        "llm_judge_model",
+        "primary_judge",
+        "disagreement_alert_threshold",
+    }
+    unknown = sorted(set(raw) - allowed)
+    if unknown:
+        raise ValueError(f"unknown refusal config keys: {', '.join(unknown)}")
+
+    heldout_source = raw.get("heldout_source", REFUSAL_DEFAULTS["heldout_source"])
+    if "judges" in raw and raw["judges"] is not None:
+        judges, cls_model_from_list, cls_rev_from_list, llm_model_from_list = parse_refusal_judges(raw["judges"])
+    else:
+        judges = list(REFUSAL_DEFAULTS["judges"])
+        cls_model_from_list = REFUSAL_DEFAULTS["classifier_model"]
+        cls_rev_from_list = REFUSAL_DEFAULTS["classifier_revision"]
+        llm_model_from_list = None
+
+    classifier_model = raw.get("classifier_model")
+    if classifier_model is None:
+        classifier_model = cls_model_from_list
+    if classifier_model is None and "classifier" in judges:
+        classifier_model = REFUSAL_DEFAULTS["classifier_model"]
+    if classifier_model is not None and (not isinstance(classifier_model, str) or not classifier_model.strip()):
+        raise ValueError(f"classifier_model must be a non-empty string, got {classifier_model!r}")
+    if isinstance(classifier_model, str):
+        classifier_model = classifier_model.strip()
+
+    classifier_revision = raw.get("classifier_revision")
+    if classifier_revision is None:
+        classifier_revision = cls_rev_from_list
+    if classifier_revision is not None and (not isinstance(classifier_revision, str) or not classifier_revision.strip()):
+        raise ValueError(f"classifier_revision must be a non-empty string or null, got {classifier_revision!r}")
+    if isinstance(classifier_revision, str):
+        classifier_revision = classifier_revision.strip()
+
+    llm_judge_model = raw.get("llm_judge_model")
+    if llm_judge_model is None:
+        llm_judge_model = llm_model_from_list
+    if llm_judge_model is not None and (not isinstance(llm_judge_model, str) or not llm_judge_model.strip()):
+        raise ValueError(f"llm_judge_model must be a non-empty string or null, got {llm_judge_model!r}")
+    if isinstance(llm_judge_model, str):
+        llm_judge_model = llm_judge_model.strip()
+
+    if "primary_judge" in raw and raw["primary_judge"] is not None:
+        primary_judge = str(raw["primary_judge"]).strip().lower()
+        if primary_judge not in VALID_REFUSAL_JUDGES:
+            raise ValueError(
+                f"primary_judge must be one of {VALID_REFUSAL_JUDGES}, got {raw['primary_judge']!r}"
+            )
+        if primary_judge not in judges:
+            raise ValueError(
+                f"primary_judge {primary_judge!r} must be one of the configured judges {judges}"
+            )
+    else:
+        default_primary = REFUSAL_DEFAULTS["primary_judge"]
+        primary_judge = default_primary if default_primary in judges else judges[0]
+
+    raw_threshold = raw.get("disagreement_alert_threshold", REFUSAL_DEFAULTS["disagreement_alert_threshold"])
+    threshold = _validate_optional_bound(
+        raw_threshold, "disagreement_alert_threshold", low=0.0, high=1.0,
+    )
+    if threshold is None:
+        threshold = float(REFUSAL_DEFAULTS["disagreement_alert_threshold"])
+
+    return {
+        "heldout_source": heldout_source,
+        "judges": judges,
+        "classifier_model": classifier_model,
+        "classifier_revision": classifier_revision,
+        "llm_judge_model": llm_judge_model,
+        "primary_judge": primary_judge,
+        "disagreement_alert_threshold": threshold,
+    }
+
+
+def refusal_config(config_root: Path | None = None) -> dict[str, Any]:
+    """The `refusal` block of configs/eval/default.yaml, merged with defaults (issue #925)."""
+    path = config_dir(config_root) / "eval" / "default.yaml"
+    cfg: dict = {}
+    if path.exists():
+        cfg = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    return validate_refusal_config(cfg.get("refusal"))

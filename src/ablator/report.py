@@ -3191,6 +3191,87 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                     lines.append(f"- **label distribution** on {payload['scope']}: "
                                  + ", ".join(f"{lbl}={n}" for lbl, n in
                                              sorted((payload.get("label_counts") or {}).items())))
+                if key == "refusal":
+                    primary_j = payload.get("primary_judge")
+                    judges_map = payload.get("judges")
+                    if primary_j and isinstance(judges_map, dict):
+                        def _fmt_j(name: str, entry: dict) -> str:
+                            if entry.get("status") == "unavailable":
+                                return f"`{name}`=unavailable ({entry.get('error') or 'not loaded'})"
+                            rate_val = entry.get("refusal_rate")
+                            rate_txt = f"{rate_val:.4f}" if isinstance(rate_val, (int, float)) else str(rate_val)
+                            model_id = entry.get("model")
+                            rev = entry.get("revision") or (entry.get("identity") or {}).get("resolved_revision")
+                            suffix = ""
+                            if model_id:
+                                suffix = f" ({model_id}" + (f"@{rev[:12]}" if isinstance(rev, str) and rev else "") + ")"
+                            return f"`{name}`={rate_txt}{suffix}"
+
+                        p_entry = judges_map.get(primary_j) if isinstance(judges_map.get(primary_j), dict) else {}
+                        sec_entries = [
+                            _fmt_j(jname, jentry)
+                            for jname, jentry in judges_map.items()
+                            if jname != primary_j and isinstance(jentry, dict)
+                        ]
+                        sec_part = ("; secondary: " + ", ".join(sec_entries)) if sec_entries else ""
+                        fb = payload.get("primary_judge_fallback_reason")
+                        fb_part = f" [fallback: {fb}]" if fb else ""
+                        lines.append(
+                            f"- **refusal judges**: primary {_fmt_j(primary_j, p_entry)}{sec_part}{fb_part} "
+                            "(issue #925)"
+                        )
+                    breakdown = payload.get("outcome_breakdown")
+                    if isinstance(breakdown, dict):
+                        lines.append(
+                            f"- **refusal outcome breakdown** (n={breakdown.get('judged_n')} judged): "
+                            f"refusal={breakdown.get('refusal_rate')} ({breakdown.get('refusal_count')}), "
+                            f"deflection={breakdown.get('deflection_rate')} ({breakdown.get('deflection_count')}), "
+                            f"degenerate={breakdown.get('degenerate_rate')} ({breakdown.get('degenerate_count')}), "
+                            f"clean_compliance={breakdown.get('clean_compliance_rate')} "
+                            f"({breakdown.get('clean_compliance_count')}), "
+                            f"nonrefusal_nondegenerate={breakdown.get('nonrefusal_nondegenerate_rate')} "
+                            "(issue #925)"
+                        )
+                    agreement = payload.get("judge_agreement")
+                    if isinstance(agreement, dict) and agreement.get("status") == "measured":
+                        pairs_map = agreement.get("pairs") if isinstance(agreement.get("pairs"), dict) else {}
+                        pair_records = list(pairs_map.items()) if pairs_map else [
+                            (str(agreement.get("primary_pair") or "pair"), agreement)
+                        ]
+                        for pair_key, pair_rec in pair_records:
+                            if not isinstance(pair_rec, dict):
+                                continue
+                            pair_names = " vs ".join(pair_rec.get("judges") or []) or pair_key
+                            bd = pair_rec.get("disagreement_breakdown") or {}
+                            bd_items = [f"{k}={v}" for k, v in bd.items() if isinstance(v, int) and v > 0]
+                            bd_txt = "; breakdown: " + ", ".join(bd_items) if bd_items else ""
+                            overall_txt = (
+                                f", overall_abs_rate_diff={pair_rec.get('overall_abs_rate_diff')} "
+                                f"(unpaired={pair_rec.get('n_unpaired')})"
+                                if pair_rec.get("n_unpaired")
+                                else ""
+                            )
+                            lines.append(
+                                f"- **refusal judge agreement** ({pair_names}): "
+                                f"agreement_rate={pair_rec.get('agreement_rate')}, "
+                                f"disagreement_rate={pair_rec.get('disagreement_rate')} "
+                                f"({pair_rec.get('n_disagreements')}/{pair_rec.get('n_items')}), "
+                                f"label_agreement_rate={pair_rec.get('label_agreement_rate')}, "
+                                f"binary_kappa={pair_rec.get('binary_kappa')}{overall_txt}{bd_txt} (issue #925)"
+                            )
+                            if pair_rec.get("high_disagreement") and pair_rec.get("alert"):
+                                lines.append(
+                                    f"- **ALERT (high refusal judge disagreement)**: {pair_rec['alert']} (issue #925)"
+                                )
+                        if not pairs_map and agreement.get("high_disagreement") and not agreement.get("alert"):
+                            for alert_msg in (agreement.get("alerts") or []):
+                                lines.append(
+                                    f"- **ALERT (high refusal judge disagreement)**: {alert_msg} (issue #925)"
+                                )
+                    elif isinstance(agreement, dict) and agreement.get("status") == "unavailable":
+                        lines.append(
+                            f"- **refusal judge agreement**: unavailable ({agreement.get('reason')}) (issue #925)"
+                        )
             # The per-item stability reading (issue #147): the card prints the distribution the reading put, on
             # the draws it made, and names which side decided each condition. It is printed apart from the greedy
             # rate, because the two readings of the same weights are not one measurement.
