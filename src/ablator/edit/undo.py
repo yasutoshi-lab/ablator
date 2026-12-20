@@ -192,8 +192,22 @@ class WeightUndo:
                   dtype: torch.dtype) -> torch.Tensor:
         """Orthonormal column basis of `tensor` (or `tensor.T`), cached across slices sharing the same storage
         (e.g., all experts in one MoE layer, issue #1067)."""
+        if tensor.is_inference():
+            src = tensor.to(device=device, dtype=dtype)
+            if transpose:
+                src = src.T
+            basis, _ = torch.linalg.qr(src)
+            return basis
+        try:
+            version = int(tensor._version)
+        except RuntimeError:
+            src = tensor.to(device=device, dtype=dtype)
+            if transpose:
+                src = src.T
+            basis, _ = torch.linalg.qr(src)
+            return basis
         key = (tensor.untyped_storage().data_ptr(), int(tensor.storage_offset()), tuple(tensor.shape),
-               tuple(tensor.stride()), int(tensor._version), bool(transpose), str(device), dtype)
+               tuple(tensor.stride()), version, bool(transpose), str(device), dtype)
         cached = self._qr_cache.get(key)
         if cached is not None:
             return cached[1]

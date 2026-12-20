@@ -67,3 +67,17 @@ def test_qr_is_cached_across_slices_sharing_basis_storage():
     undo.restore()
     for t, orig in zip(targets, originals):
         assert torch.equal(t, orig)
+
+
+def test_inference_mode_basis_tensor_does_not_fail():
+    torch.manual_seed(2)
+    old = torch.randn(32, 24, dtype=torch.bfloat16)
+    with torch.inference_mode():
+        basis = torch.randn(32, 2, dtype=torch.float32)
+        basis = basis / basis.norm(dim=0, keepdim=True)
+    new = (old.float() - 0.5 * basis @ (basis.T @ old.float())).to(torch.bfloat16)
+    undo = WeightUndo()
+    target = old.clone()
+    target.copy_(undo.record(target, new, left=basis))
+    undo.restore()
+    assert torch.equal(target, old)
