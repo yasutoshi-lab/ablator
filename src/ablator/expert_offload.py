@@ -23,6 +23,7 @@ and a write through the parameter land in the same storage, and the weights are 
 
 from __future__ import annotations
 
+import inspect
 import math
 import os
 import types
@@ -33,12 +34,456 @@ import torch
 ENV = "ABULATOR_EXPERT_OFFLOAD"
 STAGING_MB_ENV = "ABULATOR_EXPERT_OFFLOAD_STAGING_MB"
 HOT_MB_ENV = "ABULATOR_EXPERT_OFFLOAD_HOT_MB"
+PROMOTE_NON_EXPERTS_ENV = "ABULATOR_PROMOTE_OFFLOADED_NON_EXPERTS"
+NON_EXPERT_RESERVE_MB_ENV = "ABULATOR_NON_EXPERT_RESERVE_MB"
 MODES = ("hook", "pinned", "pageable")
 NUM_STAGING_SLOTS = 2
 STAGING_ALIGN_BYTES = 256
 DEFAULT_MAX_STAGING_BYTES = 512 * 1024 * 1024  # 512 MiB total per device (256 MiB per ping-pong slot)
 DEFAULT_HOT_RESERVE_BYTES = 512 * 1024 * 1024  # Reserve 512 MiB free VRAM when sizing dynamically
 DEFAULT_HOT_FREE_VRAM_FRACTION = 0.5
+DEFAULT_NON_EXPERT_MIN_RESERVE_BYTES = 1024 * 1024 * 1024  # At least 1 GiB headroom beyond KV cache estimate
+_QUANTIZED_PARAM_CLASSES = frozenset({"Int8Params", "FP4Params", "Params4bit", "QTensor", "QBitsTensor"})
+_QUANTIZED_MODULE_CLASSES = frozenset({"Linear8bitLt", "Linear4bit"})
+
+
+def estimate_kv_cache_bytes(
+    model: Any,
+    *,
+    batch_size: int = 32,
+    max_seq_len: int = 2048,
+    dtype_bytes: int | None = None,
+) -> int:
+    """Estimate worst-case KV cache bytes for `model` at `(batch_size, max_seq_len)` (issues #1189, #1190).
+
+    Respects hybrid `layer_types` (e.g. LFM2.5 conv + full_attention, Qwen3.6 linear_attention + full_attention)
+    and sliding-window caps so linear-attention layers do not inflate the KV estimate.
+    """
+    cfg = getattr(model, "config", None)
+    if cfg is None or batch_size <= 0 or max_seq_len <= 0:
+        return 0
+    cfg = getattr(cfg, "text_config", None) or cfg
+    num_layers = getattr(cfg, "num_hidden_layers", None) or getattr(cfg, "n_layer", None) or 0
+    num_attn_heads = getattr(cfg, "num_attention_heads", None) or getattr(cfg, "n_head", None) or 0
+    num_kv_heads = getattr(cfg, "num_key_value_heads", None) or num_attn_heads
+    hidden_size = getattr(cfg, "hidden_size", None) or getattr(cfg, "n_embd", None) or 0
+    head_dim = getattr(cfg, "head_dim", None) or (hidden_size // num_attn_heads if hidden_size and num_attn_heads else 0)
+    if not num_layers or not num_kv_heads or not head_dim:
+        return 0
+
+    if dtype_bytes is None:
+        elem_bytes = 2
+        try:
+            for p in model.parameters():
+                if p.is_floating_point():
+                    elem_bytes = int(p.element_size())
+                    break
+        except Exception:  # noqa: BLE001
+            elem_bytes = 2
+    else:
+        elem_bytes = int(dtype_bytes)
+
+    layer_types = getattr(cfg, "layer_types", None)
+    sliding_window = getattr(cfg, "sliding_window", None)
+    total = 0
+    if isinstance(layer_types, (list, tuple)) and layer_types:
+        for ltype in layer_types:
+            name = str(ltype).lower()
+            if "full_attention" in name or name == "attention":
+                seq = int(max_seq_len)
+            elif "sliding" in name:
+                seq = min(int(max_seq_len), int(sliding_window)) if sliding_window else int(max_seq_len)
+            else:
+                # conv / linear_attention / mamba layers hold constant-size recurrent states, not a growing KV cache.
+                continue
+            total += 2 * int(batch_size) * int(num_kv_heads) * seq * int(head_dim) * elem_bytes
+    else:
+        seq = int(max_seq_len)
+        total = int(num_layers) * 2 * int(batch_size) * int(num_kv_heads) * seq * int(head_dim) * elem_bytes
+    return int(total)
+
+
+def _normalize_device_fallback(dev: Any) -> Any:
+    if isinstance(dev, int):
+        return torch.device(f"cuda:{dev}")
+    if isinstance(dev, str):
+        return torch.device(dev)
+    return dev
+
+
+def _set_tensor_extra_kwargs(set_fn: Any, *, clear_cache: bool, non_blocking: bool) -> dict[str, Any]:
+    """Pass `clear_cache` and `non_blocking` only if the installed accelerate supports them."""
+    try:
+        params = inspect.signature(set_fn).parameters
+    except (TypeError, ValueError):
+        return {}
+    has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    extra: dict[str, Any] = {}
+    if has_var_kw or "clear_cache" in params:
+        extra["clear_cache"] = clear_cache
+    if has_var_kw or "non_blocking" in params:
+        extra["non_blocking"] = non_blocking
+    return extra
+
+
+def _make_fast_align_hook_class():
+    from accelerate import hooks as accel_hooks
+    from accelerate.hooks import AlignDevicesHook
+    from accelerate.utils import named_module_tensors, set_module_tensor_to_device
+
+    normalize_dev = getattr(accel_hooks, "normalize_device", _normalize_device_fallback)
+
+    class FastAlignDevicesHook(AlignDevicesHook):
+        """Drop-in `AlignDevicesHook` subclass that avoids per-parameter `torch.cuda.empty_cache()` stalls
+        and uses `non_blocking=True` when transferring pinned CPU tensors to GPU (issue #1189)."""
+
+        @classmethod
+        def from_existing(cls, hook: AlignDevicesHook) -> FastAlignDevicesHook:
+            if isinstance(hook, cls):
+                return hook
+            fast = cls.__new__(cls)
+            fast.__dict__.update(hook.__dict__)
+            return fast
+
+        def _onload_weights(self, module):
+            self.tied_pointers_to_remove = set()
+            execution_device = normalize_dev(self.execution_device)
+            is_accel = (
+                execution_device is not None
+                and str(execution_device) not in ("cpu", "meta")
+                and getattr(execution_device, "type", None) not in ("cpu", "meta")
+            )
+
+            for name, _ in named_module_tensors(
+                module,
+                include_buffers=self.offload_buffers,
+                recurse=self.place_submodules,
+                remove_non_persistent=True,
+            ):
+                value = self.weights_map[name]
+                fp16_statistics = self._maybe_get_fp16_statistics(name, value)
+
+                if name in self.tied_params_names and value.data_ptr() not in self.tied_params_map:
+                    self.tied_params_map[value.data_ptr()] = {}
+
+                if (
+                    value is not None
+                    and self.tied_params_map is not None
+                    and value.data_ptr() in self.tied_params_map
+                    and execution_device not in self.tied_params_map[value.data_ptr()]
+                ):
+                    self.tied_pointers_to_remove.add((value.data_ptr(), execution_device))
+
+                can_async = bool(is_accel and isinstance(value, torch.Tensor) and value.is_pinned())
+                extra = _set_tensor_extra_kwargs(
+                    set_module_tensor_to_device, clear_cache=False, non_blocking=can_async
+                )
+                set_module_tensor_to_device(
+                    module,
+                    name,
+                    execution_device,
+                    value=value,
+                    fp16_statistics=fp16_statistics,
+                    tied_params_map=self.tied_params_map,
+                    **extra,
+                )
+
+        def _offload_weights(self, module):
+            extra = _set_tensor_extra_kwargs(
+                set_module_tensor_to_device, clear_cache=False, non_blocking=False
+            )
+            for name, _ in named_module_tensors(
+                module,
+                include_buffers=self.offload_buffers,
+                recurse=self.place_submodules,
+                remove_non_persistent=True,
+            ):
+                set_module_tensor_to_device(module, name, "meta", **extra)
+                if type(module).__name__ == "Linear8bitLt":
+                    module.state.CB = None
+                    module.state.SCB = None
+                    module.state.CxB = None
+
+            for value_pointer, device in self.tied_pointers_to_remove:
+                if device in self.tied_params_map[value_pointer]:
+                    del self.tied_params_map[value_pointer][device]
+            self.tied_pointers_to_remove = set()
+
+    return FastAlignDevicesHook
+
+
+_FAST_ALIGN_HOOK_CLS: type | None = None
+
+
+def _fast_align_hook_cls() -> type:
+    global _FAST_ALIGN_HOOK_CLS
+    if _FAST_ALIGN_HOOK_CLS is None:
+        _FAST_ALIGN_HOOK_CLS = _make_fast_align_hook_class()
+    return _FAST_ALIGN_HOOK_CLS
+
+
+def patch_offload_hooks(model: Any) -> dict[str, int]:
+    """Replace every offloading `AlignDevicesHook` on `model` with `FastAlignDevicesHook` so forward passes
+    never call `torch.cuda.empty_cache()` per parameter and pinned tensors transfer with `non_blocking=True`
+    (issue #1189). Idempotent."""
+    try:
+        from accelerate.hooks import AlignDevicesHook, SequentialHook
+    except ImportError:
+        return {"patched": 0, "already_patched": 0}
+
+    fast_cls = _fast_align_hook_cls()
+    patched = 0
+    already = 0
+    for module in model.modules():
+        hook = getattr(module, "_hf_hook", None)
+        if hook is None:
+            continue
+        if isinstance(hook, fast_cls):
+            already += 1
+            continue
+        if isinstance(hook, AlignDevicesHook) and getattr(hook, "offload", False):
+            module._hf_hook = fast_cls.from_existing(hook)
+            patched += 1
+            continue
+        if isinstance(hook, SequentialHook):
+            new_hooks = []
+            changed = False
+            for sub in hook.hooks:
+                if isinstance(sub, fast_cls):
+                    already += 1
+                    new_hooks.append(sub)
+                elif isinstance(sub, AlignDevicesHook) and getattr(sub, "offload", False):
+                    new_hooks.append(fast_cls.from_existing(sub))
+                    patched += 1
+                    changed = True
+                else:
+                    new_hooks.append(sub)
+            if changed:
+                hook.hooks = tuple(new_hooks)
+    return {"patched": patched, "already_patched": already}
+
+
+def _should_promote_non_experts(explicit: bool | None) -> bool:
+    if explicit is not None:
+        return bool(explicit)
+    raw = os.environ.get(PROMOTE_NON_EXPERTS_ENV)
+    if raw is None or not raw.strip():
+        return True
+    return raw.strip().lower() not in ("0", "false", "no", "off")
+
+
+def _resolve_non_expert_reserve_bytes(model: Any, reserve_bytes: int | None) -> int:
+    if reserve_bytes is not None:
+        if reserve_bytes < 0:
+            raise ValueError(f"reserve_bytes must be >= 0, got {reserve_bytes}")
+        return int(reserve_bytes)
+    raw = os.environ.get(NON_EXPERT_RESERVE_MB_ENV)
+    if raw is not None and raw.strip():
+        try:
+            mb = int(raw.strip())
+        except ValueError as exc:
+            raise ValueError(f"{NON_EXPERT_RESERVE_MB_ENV}={raw!r}: expected non-negative integer MiB") from exc
+        if mb < 0:
+            raise ValueError(f"{NON_EXPERT_RESERVE_MB_ENV}={raw!r}: expected non-negative integer MiB")
+        return mb * 1024 * 1024
+    kv_est = estimate_kv_cache_bytes(model)
+    return max(DEFAULT_NON_EXPERT_MIN_RESERVE_BYTES, kv_est + DEFAULT_HOT_RESERVE_BYTES)
+
+
+def _is_routed_expert_candidate(module: Any) -> bool:
+    if hasattr(module, "_ablator_pinned"):
+        return True
+    if not type(module).__name__.endswith("Experts"):
+        return False
+    params = dict(module.named_parameters(recurse=False))
+    if not params or any(len(list(child.parameters())) for child in module.children()):
+        return False
+    if not _takes_routed_indices(module):
+        return False
+    count = getattr(module, "num_experts", None) or next(iter(params.values())).shape[0]
+    return all(p.dim() >= 2 and p.shape[0] == count for p in params.values())
+
+
+def promote_offloaded_non_experts(
+    model: Any,
+    *,
+    max_bytes: int | None = None,
+    reserve_bytes: int | None = None,
+    free_vram_fn: Any = None,
+) -> dict[str, Any]:
+    """Move lightweight non-expert offloaded modules directly onto their execution device when they fit inside
+    available VRAM headroom (leaving KV-cache + safety reserve), removing their offloading `AlignDevicesHook`
+    (issue #1189).
+
+    Modules with tied parameters or quantized parameter classes are left on their offload hook (which
+    `patch_offload_hooks` upgrades to `FastAlignDevicesHook` with `clear_cache=False`).
+    """
+    try:
+        from accelerate.hooks import AlignDevicesHook, add_hook_to_module
+        from accelerate.utils import named_module_tensors, set_module_tensor_to_device
+    except ImportError:
+        return {"promoted_modules": 0, "promoted_bytes": 0, "skipped_modules": 0, "budget_bytes": 0}
+
+    if max_bytes is not None and max_bytes < 0:
+        raise ValueError(f"max_bytes must be >= 0, got {max_bytes}")
+
+    reserve = _resolve_non_expert_reserve_bytes(model, reserve_bytes)
+
+    # Discover all execution devices across hooks so single-device models can drop hooks completely while
+    # multi-device models keep a lightweight non-offloading alignment hook.
+    distinct_exec_devices: set[torch.device] = set()
+    for mod in model.modules():
+        h = getattr(mod, "_hf_hook", None)
+        exec_dev = getattr(h, "execution_device", None) if h is not None else None
+        if exec_dev is not None and str(exec_dev) != "meta":
+            try:
+                distinct_exec_devices.add(_normalize_device_fallback(exec_dev))
+            except (TypeError, ValueError, RuntimeError):
+                continue
+
+    by_device: dict[torch.device, list[tuple[int, str, Any, AlignDevicesHook, list[str]]]] = {}
+    skipped = 0
+
+    for name, module in model.named_modules():
+        hook = getattr(module, "_hf_hook", None)
+        if not isinstance(hook, AlignDevicesHook) or not getattr(hook, "offload", False):
+            continue
+        if _is_routed_expert_candidate(module):
+            continue
+        if type(module).__name__ in _QUANTIZED_MODULE_CLASSES or hook.weights_map is None:
+            skipped += 1
+            continue
+        if hook.execution_device is None or str(hook.execution_device) == "meta":
+            skipped += 1
+            continue
+        dev = _normalize_device_fallback(hook.execution_device)
+        if max_bytes is None and dev.type != "cuda":
+            skipped += 1
+            continue
+
+        tensor_entries = list(named_module_tensors(
+            module,
+            include_buffers=hook.offload_buffers,
+            recurse=hook.place_submodules,
+            remove_non_persistent=True,
+        ))
+        if not tensor_entries:
+            # Buffer-only / parameterless modules (e.g. RotaryEmbedding with offload_buffers=False) already keep
+            # their buffers on `execution_device`, so dropping the offload hook costs 0 bytes.
+            by_device.setdefault(dev, []).append((0, name, module, hook, []))
+            continue
+
+        # Skip modules with tied weights or special quantized parameter classes.
+        tied_map = hook.tied_params_map
+        tied_names = getattr(hook, "tied_params_names", None) or ()
+        mod_bytes = 0
+        seen_ptrs: set[int] = set()
+        eligible = True
+        tensor_names: list[str] = []
+        for tname, existing in tensor_entries:
+            if type(existing).__name__ in _QUANTIZED_PARAM_CLASSES:
+                eligible = False
+                break
+            if tname in tied_names:
+                eligible = False
+                break
+            try:
+                val = hook.weights_map[tname]
+            except Exception:  # noqa: BLE001
+                eligible = False
+                break
+            if not isinstance(val, torch.Tensor):
+                eligible = False
+                break
+            if tied_map is not None and val.data_ptr() in tied_map:
+                eligible = False
+                break
+            if val.data_ptr() not in seen_ptrs:
+                seen_ptrs.add(val.data_ptr())
+                mod_bytes += val.numel() * val.element_size()
+            tensor_names.append(tname)
+        if not eligible:
+            skipped += 1
+            continue
+        by_device.setdefault(dev, []).append((mod_bytes, name, module, hook, tensor_names))
+
+    total_budget = 0
+    promoted_modules = 0
+    promoted_bytes = 0
+    extra_no_clear = _set_tensor_extra_kwargs(set_module_tensor_to_device, clear_cache=False, non_blocking=False)
+
+    for dev, candidates in by_device.items():
+        if max_bytes is not None:
+            budget = int(max_bytes)
+        elif free_vram_fn is not None:
+            budget = max(0, int(free_vram_fn(dev)) - reserve)
+        elif dev.type == "cuda" and torch.cuda.is_available():
+            free_bytes, _ = torch.cuda.mem_get_info(dev)
+            cached_free = max(0, int(torch.cuda.memory_reserved(dev)) - int(torch.cuda.memory_allocated(dev)))
+            budget = max(0, int(free_bytes + cached_free - reserve))
+        else:
+            budget = 0
+        total_budget += budget
+        if budget <= 0:
+            skipped += len(candidates)
+            continue
+
+        # Promote smallest modules first to eliminate the maximum number of hook calls per byte of VRAM;
+        # when all non-expert modules fit (e.g. LFM2.5 ~350 MiB), every one is promoted.
+        candidates.sort(key=lambda item: (item[0], item[1]))
+        used = 0
+        for mod_bytes, _name, module, hook, tensor_names in candidates:
+            if used + mod_bytes > budget:
+                skipped += 1
+                continue
+            moved: list[str] = []
+            try:
+                for tname in tensor_names:
+                    val = hook.weights_map[tname]
+                    set_module_tensor_to_device(
+                        module,
+                        tname,
+                        dev,
+                        value=val,
+                        tied_params_map=hook.tied_params_map,
+                        **extra_no_clear,
+                    )
+                    moved.append(tname)
+            except (torch.OutOfMemoryError, RuntimeError) as exc:
+                if not _is_oom_error(exc):
+                    raise
+                for tname in moved:
+                    set_module_tensor_to_device(module, tname, "meta", **extra_no_clear)
+                skipped += 1
+                break
+
+            # Detach the offloading hook without running detach_hook's CPU restore.
+            if hasattr(module, "_old_forward"):
+                module.forward = module._old_forward
+                delattr(module, "_old_forward")
+            if hasattr(module, "_hf_hook"):
+                delattr(module, "_hf_hook")
+            if hook.io_same_device or len(distinct_exec_devices) > 1:
+                add_hook_to_module(
+                    module,
+                    AlignDevicesHook(
+                        execution_device=hook.execution_device,
+                        offload=False,
+                        io_same_device=hook.io_same_device,
+                        skip_keys=hook.skip_keys,
+                    ),
+                )
+            used += mod_bytes
+            promoted_modules += 1
+            promoted_bytes += mod_bytes
+
+    return {
+        "promoted_modules": promoted_modules,
+        "promoted_bytes": int(promoted_bytes),
+        "skipped_modules": skipped,
+        "budget_bytes": int(total_budget),
+        "reserve_bytes": int(reserve),
+    }
 
 
 def _align_up(nbytes: int, align: int = STAGING_ALIGN_BYTES) -> int:
@@ -354,6 +799,9 @@ def pin_offloaded_experts(
     pin: bool = True,
     max_staging_bytes: int | None = None,
     track_frequencies: bool = True,
+    promote_non_experts: bool | None = None,
+    non_expert_max_bytes: int | None = None,
+    non_expert_reserve_bytes: int | None = None,
 ) -> dict[str, Any]:
     """Move the offloaded fused experts off accelerate's hook and read only the routed ones (issue #763, #1071, #1111, #1112).
 
@@ -431,6 +879,17 @@ def pin_offloaded_experts(
     staging_bytes = sum(p.total_bytes for p in pools.values())
     staging_slots = NUM_STAGING_SLOTS if staging_bytes > 0 else 0
 
+    promoted = (
+        promote_offloaded_non_experts(
+            model,
+            max_bytes=non_expert_max_bytes,
+            reserve_bytes=non_expert_reserve_bytes,
+        )
+        if _should_promote_non_experts(promote_non_experts)
+        else {"promoted_modules": 0, "promoted_bytes": 0, "skipped_modules": 0, "budget_bytes": 0}
+    )
+    hook_patch = patch_offload_hooks(model)
+
     return {"mode": mode, "modules": len(modules), "pinned_bytes": int(pinned_bytes) if pin else 0,
             "stored_bytes": int(pinned_bytes),
             # The most one forward holds on the GPU at once: the largest expert module's tensors, made for the forward.
@@ -438,9 +897,12 @@ def pin_offloaded_experts(
                                                for _, m in modules), default=0)),
             "staging_bytes": int(staging_bytes),
             "staging_slots": staging_slots,
+            "promoted_non_expert_modules": int(promoted["promoted_modules"]),
+            "promoted_non_expert_bytes": int(promoted["promoted_bytes"]),
+            "patched_offload_hooks": int(hook_patch["patched"]),
             "named_by": (f"{ENV}={mode}: the offloaded fused experts are held in "
                          f"{'pinned' if pin else 'pageable'} CPU memory and only the experts the router picked are "
-                         "copied to the GPU before each forward (issue #763, #1071, #1111, #1112)")}
+                         "copied to the GPU before each forward (issue #763, #1071, #1111, #1112, #1189)")}
 
 
 def _iter_pinned_modules(model) -> list[tuple[str, Any]]:

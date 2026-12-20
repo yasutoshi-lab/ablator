@@ -667,6 +667,10 @@ def pin_offloaded_weights(model, *, environ=None, cuda_available=None, pin=None,
     elif error:
         record["reason"] = ("the host refused more page-locked memory part way; the tensors not reached stay "
                             "pageable and are read the way an unpinned run reads them")
+    if tensors > 0 or bool(already):
+        from .expert_offload import patch_offload_hooks
+
+        patch_offload_hooks(model)
     model._ablator_offload_pin = record
     return record
 
@@ -798,15 +802,25 @@ def load_model_and_tokenizer(
     if named_by:
         refuse_quantized(source, named_by)
     # The offloaded fused experts are read from pinned memory, the routed ones only, when the environment asks for
-    # it (issue #763). The forward is the model's own, so the numbers are the ones the offload hook gives.
-    from .expert_offload import pin_offloaded_experts, requested_mode
+    # it (issue #763). Remaining offloaded AlignDevicesHooks are patched to avoid per-parameter empty_cache() stalls
+    # (issue #1189).
+    from .expert_offload import patch_offload_hooks, pin_offloaded_experts, requested_mode
 
     offload_mode = requested_mode()
     if offload_mode in ("pinned", "pageable"):
         model._ablator_expert_offload = pin_offloaded_experts(model, pin=(offload_mode == "pinned"))
         offload = model._ablator_expert_offload
+        promoted_note = (
+            f", promoted {offload['promoted_non_expert_modules']} non-expert modules "
+            f"({offload['promoted_non_expert_bytes'] / 2**20:.1f} MiB) to resident"
+            if offload.get("promoted_non_expert_modules")
+            else ""
+        )
         print(f"expert offload: {offload['modules']} fused expert modules ({offload['mode']}, "
-              f"{offload['stored_bytes'] / 2**30:.2f} GiB), routed experts copied per forward (issue #763, #1071)")
+              f"{offload['stored_bytes'] / 2**30:.2f} GiB), routed experts copied per forward"
+              f"{promoted_note} (issue #763, #1071, #1189)")
+    else:
+        patch_offload_hooks(model)
     return model, tokenizer
 
 
