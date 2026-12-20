@@ -68,8 +68,11 @@ def test_eval_precomputed_reconstruction_loads_base_once_and_pins(
     assert len(loads) == 1
     assert len(pins) == 1
 
-    # Numbers match the resident evaluation.
+    # Numbers match the resident evaluation, and the record explicitly notes in-place reuse.
     a, b = _events(resident, "eval")[-1], _events(reused, "eval")[-1]
+    assert b["base_reading"]["base_released_before_the_edited_side"] is False
+    assert b["base_reading"]["base_reused_in_place"] is True
+    assert "in place" in b["base_reading"]["read_as"]
     assert a["refusal_rate"] == b["refusal_rate"]
     assert a["first_token_kl"] == b["first_token_kl"]
     assert a["teacher_forced_divergence"] == b["teacher_forced_divergence"]

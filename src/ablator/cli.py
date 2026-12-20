@@ -5621,7 +5621,9 @@ def _read_eval_base_first(args, base, tokenizer, *, manifest: dict, run_dir: Pat
     replay = BaseReplay(readings, config=getattr(base, "config", None),
                         generation_config=getattr(base, "generation_config", None),
                         name_or_path=getattr(base, "name_or_path", None))
-    if not keep_base:
+    if keep_base:
+        readings.reused_in_place = True
+    else:
         release(base)
         readings.released = True
     return {"replay": replay, "gen_record": gen_record, "fwd_record": fwd_record}
