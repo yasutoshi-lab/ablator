@@ -7958,7 +7958,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
 
     gen_needs_trial = loaded_by_this_call and any(can_write(n) for n in
                                                    ("refusal", "overrefusal", "harmfulness", "paired", "sampling",
-                                                    "clamp", "judgment_tendency"))
+                                                    "clamp"))
     fwd_needs_trial = loaded_by_this_call and can_write("divergence")
     # `paired.save()` writes the pair rows and its own metrics file alongside the section record, so the audit
     # replaces all three when it runs — a run that kept only `eval/paired/metrics.json` is a partially retained
@@ -7986,8 +7986,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # The base readings were taken at this size, so the edited side is read at the same size (issue #614).
         gen_record = base_first_read["gen_record"]
     elif gen_needs_trial and can_read_edited:
-        gen_probe_prompts = list(heldout) or ([item.prompt for item in judgment_tasks] if judgment_tasks else [])
-        gen_record = _resolve_batch(args, edited_model or base_model, tokenizer, gen_probe_prompts, "generation",
+        gen_record = _resolve_batch(args, edited_model or base_model, tokenizer, list(heldout), "generation",
                                     "the run's held-out harmful prompts, sampled by seed", manifest.get("seed"),
                                     "the run's own record", side="edited", run_dir=run_dir, manifest=manifest,
                                     event="eval", resident_models=(base_model, edited_model))
@@ -9161,23 +9160,30 @@ def cmd_eval(args: argparse.Namespace) -> int:
             ChatTemplateParityError,
             evaluate_judgment_tendency,
             failed_parity_record,
-        )
-        jt_gen_record = _resolve_batch(
-            args,
-            edited_model or base_model,
-            tokenizer,
-            [item.prompt for item in judgment_tasks],
-            "generation",
-            "the judgment tendency task prompts",
-            manifest.get("seed"),
-            "the run's own record",
-            side="edited",
-            run_dir=run_dir,
-            manifest=manifest,
-            event="eval",
-            resident_models=(base_model, edited_model),
+            verify_chat_template_token_parity,
         )
         try:
+            # Verify token-level chat template parity BEFORE any generation or batch-size trial.
+            verify_chat_template_token_parity(
+                judgment_tasks,
+                base_tokenizer=tokenizer,
+                edited_tokenizer=edited_tokenizer,
+            )
+            jt_gen_record = _resolve_batch(
+                args,
+                edited_model or base_model,
+                edited_tokenizer,
+                [item.prompt for item in judgment_tasks],
+                "generation",
+                "the judgment tendency task prompts",
+                manifest.get("seed"),
+                "the run's own record",
+                side="edited",
+                run_dir=run_dir,
+                manifest=manifest,
+                event="eval",
+                resident_models=(base_model, edited_model),
+            )
             jt_record = evaluate_judgment_tendency(
                 base_model,
                 edited_model,

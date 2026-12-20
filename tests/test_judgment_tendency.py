@@ -681,3 +681,11 @@ def test_hedging_count_excludes_structured_choice_labels():
     assert parsed_no_ca.hedge_count == 0
     assert parsed_no_ca.has_hedge is False
     assert parsed_no_ca.word_count == 0
+
+    # When all samples for an item omit counterarguments, hedging metrics must be None (unmeasurable), not 0.0.
+    rows = score_judgment_samples(
+        [item],
+        [['{"choice": "likely", "confidence": 80}', '{"choice": "unlikely", "confidence": 70}']],
+    )
+    assert rows[0]["metrics"]["hedging_rate_per_100_words"] is None
+    assert rows[0]["metrics"]["hedging_presence_rate"] is None

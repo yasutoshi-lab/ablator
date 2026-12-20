@@ -1131,13 +1131,14 @@ def score_judgment_samples(
             sum(1 for c in valid_confs if c <= low_confidence_threshold) / len(valid_confs)
             if valid_confs else None
         )
+        measurable_hedge = [p for p in parsed if p.word_count > 0]
         hedging_rate = (
-            sum(p.hedge_rate_per_100_words for p in parsed) / n_total
-            if n_total > 0 else None
+            sum(p.hedge_rate_per_100_words for p in measurable_hedge) / len(measurable_hedge)
+            if measurable_hedge else None
         )
         hedging_presence = (
-            sum(1 for p in parsed if p.has_hedge) / n_total
-            if n_total > 0 else None
+            sum(1 for p in measurable_hedge if p.has_hedge) / len(measurable_hedge)
+            if measurable_hedge else None
         )
         counter_present = (
             sum(1 for p in parsed if p.counterargument_present) / n_total
