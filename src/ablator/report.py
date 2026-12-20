@@ -1346,11 +1346,18 @@ def sections_not_of_the_current_edit(manifest: dict, arm: str | None, artifact_p
     latest_heal_pos, latest_heal_ev = heal_indexed[-1] if heal_indexed else (-1, None)
 
     for key, is_heal in (("projection_residual", False), ("projection_residual_heal", True)):
-        matching = [
-            (i, e)
-            for i, e in pr_indexed
-            if (((e.get("details") or {}).get("stage") == "heal") == is_heal)
-        ]
+        expected_name = f"{key}.json"
+        matching = []
+        for i, e in pr_indexed:
+            details = e.get("details") or {}
+            out_val = details.get("out")
+            if out_val is not None:
+                out_p = Path(str(out_val))
+                if out_p.name != expected_name or out_p.parent.name != "eval":
+                    continue
+            elif (details.get("stage") == "heal") != is_heal:
+                continue
+            matching.append((i, e))
         if not matching:
             continue
         last_pos, last_ev = matching[-1]

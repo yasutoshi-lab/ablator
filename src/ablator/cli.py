@@ -5288,7 +5288,11 @@ def cmd_projection_residual(args: argparse.Namespace) -> int:
         return 2
 
     if ref_record is not None and compare_path is not None:
-        record["post_heal_comparison"] = compare_projection_residuals(ref_record, record)
+        try:
+            record["post_heal_comparison"] = compare_projection_residuals(ref_record, record)
+        except ValueError as exc:
+            print(f"INPUT ERROR: {exc}", file=sys.stderr)
+            return 2
         record["compared_to"] = str(compare_path)
 
     out_path: Path | None = Path(args.out) if args.out else None

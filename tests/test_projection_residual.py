@@ -713,6 +713,45 @@ def test_stale_auto_compare_subsequent_heal_and_replaced_base_rejected(tmp_path:
         compare_projection_residuals(old_ref, new_rec)
 
 
+def test_custom_out_does_not_refresh_default_eval_file_and_subset_base_hashes_compare(tmp_path: Path):
+    gen = torch.Generator(device="cpu").manual_seed(1616)
+    hidden = 16
+    r1 = _orthonormal_rows(1, hidden, seed=73)
+    w = torch.randn((hidden, hidden), generator=gen, dtype=torch.float32)
+    cfg = {"model_type": "llama", "hidden_size": hidden, "num_hidden_layers": 1}
+
+    base_dir = _write_checkpoint(tmp_path / "base", {"model.layers.0.self_attn.o_proj.weight": w}, cfg)
+    run_dir = tmp_path / "run"
+    _write_checkpoint(
+        run_dir / "artifacts",
+        {"model.layers.0.self_attn.o_proj.weight": _apply_projection(w, r1, alpha=1.0)},
+        cfg,
+    )
+    manifest = manifest_mod.init_manifest(run_dir, model=str(base_dir), config="test", seed=0)
+    manifest["edit"] = {"rank": 1, "alpha_attn": 1.0, "op": "removal"}
+    manifest_mod.append_event(run_dir, manifest, "edit", status="ok", rank=1, alpha_attn=1.0)
+    assert cli.main(["projection-residual", "--run-dir", str(run_dir)]) == 0
+
+    # New edit makes eval/projection_residual.json stale
+    manifest = manifest_mod.load(run_dir)
+    manifest_mod.append_event(run_dir, manifest, "edit", status="ok", rank=1, alpha_attn=0.8)
+    manifest_mod.append_event(run_dir, manifest, "save", status="ok")
+
+    # Running with --out outside eval/ must NOT mark eval/projection_residual.json as fresh
+    other_out = tmp_path / "other.json"
+    assert cli.main(["projection-residual", "--run-dir", str(run_dir), "--out", str(other_out)]) == 0
+    summary = summarize(run_dir)
+    assert "projection_residual" in (summary.get("not_current_sections") or {})
+    assert "projection_residual" not in summary
+
+    # Subset base_shard_hashes on unchanged base compares cleanly
+    rec1 = json.loads(other_out.read_text(encoding="utf-8"))
+    rec2 = dict(rec1, base_shard_hashes={**rec1["base_shard_hashes"], "model-00002-of-00002.safetensors": "abc"})
+    cmp_ok = compare_projection_residuals(rec1, rec2)
+    assert cmp_ok["shared_matrices"] == 1
+
+
+
 
 
 

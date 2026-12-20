@@ -877,11 +877,12 @@ def compare_projection_residuals(
         and isinstance(heal_base_hashes, Mapping)
         and edit_base_hashes
         and heal_base_hashes
-        and dict(edit_base_hashes) != dict(heal_base_hashes)
     ):
-        raise ValueError(
-            "cannot compare projection residuals: base checkpoint shard hashes differ between the two measurements"
-        )
+        shared_shards = set(edit_base_hashes) & set(heal_base_hashes)
+        if any(edit_base_hashes[s] != heal_base_hashes[s] for s in shared_shards):
+            raise ValueError(
+                "cannot compare projection residuals: base checkpoint shard hashes differ between the two measurements"
+            )
 
     edit_summary = post_edit.get("summary") or {}
     heal_summary = post_heal.get("summary") or {}
