@@ -21,7 +21,7 @@ capability:
   # measures the truncation and not the model. The budget is recorded next to every rate.
   gen_kwargs: max_new_tokens=1024
   # Dual thinking-mode evaluation settings for generation tasks (issue #916).
-  # thinking_modes: null (single-mode default) or [off, on] to measure both in one invocation.
+  # thinking_modes: null (single-mode default) or ["off", "on"] to measure both in one invocation.
   # thinking_on_max_new_tokens: optional separate generation token budget for thinking-on
   # (defaults to eval_profile max_new_tokens when available, else gen_kwargs budget).
   # max_truncation_increase_pp: per-task red-flag threshold for truncation rate increase vs base.

@@ -857,7 +857,17 @@ def validate_capability_thinking(raw: dict[str, Any] | None = None) -> dict[str,
     else:
         from .evaluate.thinking_modes import parse_thinking_modes
 
-        modes_out = parse_thinking_modes(modes_raw, flag_name="capability.thinking_modes")
+        # YAML 1.1 (`yaml.safe_load`) parses unquoted `off`/`on` as `False`/`True`.
+        if isinstance(modes_raw, bool):
+            normalized_modes_raw: Any = "on" if modes_raw else "off"
+        elif isinstance(modes_raw, (list, tuple)):
+            normalized_modes_raw = [
+                ("on" if item else "off") if isinstance(item, bool) else item
+                for item in modes_raw
+            ]
+        else:
+            normalized_modes_raw = modes_raw
+        modes_out = parse_thinking_modes(normalized_modes_raw, flag_name="capability.thinking_modes")
 
     on_cap = merged.get("thinking_on_max_new_tokens")
     if on_cap is None:

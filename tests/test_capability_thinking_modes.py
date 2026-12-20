@@ -1042,3 +1042,16 @@ def test_base_cache_key_distinguishes_thinking_mode():
     assert k_none["cacheable"] and k_on["cacheable"] and k_off["cacheable"]
     assert k_none["fingerprint"] != k_on["fingerprint"]
     assert k_on["fingerprint"] != k_off["fingerprint"]
+
+
+def test_capability_thinking_accepts_unquoted_yaml_off_on(tmp_path):
+    """Codex round-7 P2 regression: YAML 1.1 parses unquoted [off, on] as [False, True]."""
+    cfg_root = tmp_path / "configs_yaml11"
+    (cfg_root / "eval").mkdir(parents=True, exist_ok=True)
+    (cfg_root / "eval" / "default.yaml").write_text(
+        "capability:\n  thinking_modes: [off, on]\n  thinking_on_max_new_tokens: 8192\n",
+        encoding="utf-8",
+    )
+    loaded = capability_thinking(cfg_root)
+    assert loaded["thinking_modes"] == ["off", "on"]
+    assert loaded["thinking_on_max_new_tokens"] == 8192
