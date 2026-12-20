@@ -768,3 +768,191 @@ def select_top_aligned_experts(
         "scores": scores,
         "selected_scores": selected_scores,
     }
+
+
+# -- Gate mass moved (vs size-matched random null) & affected-token KL diagnostics (arXiv:2612.12529, issue #1165) --
+
+
+def _normalize_gate_probs(logits: torch.Tensor, normalization: str) -> torch.Tensor:
+    if normalization not in NORMALIZATIONS:
+        raise ValueError(f"normalization must be one of {NORMALIZATIONS}, got {normalization!r}")
+    x = logits.detach().to(torch.float32)
+    if normalization == "sigmoid":
+        p = torch.sigmoid(x)
+        return p / p.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+    return torch.softmax(x, dim=-1)
+
+
+def _summary_stats(values: torch.Tensor) -> dict[str, float | int | None]:
+    flat = values.detach().to(torch.float32).reshape(-1)
+    n = int(flat.numel())
+    if n == 0:
+        return {"n": 0, "mean": None, "p95": None, "max": None}
+    return {
+        "n": n,
+        "mean": float(flat.mean().item()),
+        "p95": float(torch.quantile(flat, 0.95).item()),
+        "max": float(flat.max().item()),
+    }
+
+
+def gate_mass_moved(
+    probs_before: torch.Tensor,
+    probs_after: torch.Tensor,
+    *,
+    top_k: int | None = None,
+) -> dict[str, Any]:
+    """Compute per-token gate mass moved (Total Variation distance) between two routing distributions (issue #1165).
+
+    ``TV(p, q) = 0.5 * sum_e |p_e - q_e|`` in ``[0, 1]``. Unlike raw top-k flip rate (which saturates at 47-97%
+    under size-matched random noise; arXiv:2612.12529), gate mass moved captures the actual probability mass shifted.
+    """
+    if probs_before.shape != probs_after.shape or probs_before.ndim < 1:
+        raise ValueError(
+            f"probs_before and probs_after must share shape (..., E), got {tuple(probs_before.shape)} vs "
+            f"{tuple(probs_after.shape)}"
+        )
+    p = probs_before.detach().to(torch.float32).reshape(-1, probs_before.shape[-1])
+    q = probs_after.detach().to(torch.float32).reshape(-1, probs_after.shape[-1])
+    tv = 0.5 * (p - q).abs().sum(dim=-1)
+    stats = _summary_stats(tv)
+    out: dict[str, Any] = {
+        "n_tokens": stats["n"],
+        "mean_tv": stats["mean"],
+        "p95_tv": stats["p95"],
+        "max_tv": stats["max"],
+        "per_token_tv": tv,
+    }
+    if top_k is not None:
+        k = min(int(top_k), int(p.shape[-1]))
+        if k < 1:
+            raise ValueError(f"top_k must be >= 1, got {top_k!r}")
+        top_p = torch.topk(p, k=k, dim=-1).indices
+        top_q = torch.topk(q, k=k, dim=-1).indices
+        # Fraction of tokens whose top-k expert set changed
+        flips = [
+            0.0 if set(top_p[i].tolist()) == set(top_q[i].tolist()) else 1.0
+            for i in range(p.shape[0])
+        ]
+        out["topk_flip_rate"] = sum(flips) / len(flips) if flips else 0.0
+    return out
+
+
+def gate_mass_moved_vs_null(
+    logits_before: torch.Tensor,
+    logits_after: torch.Tensor,
+    *,
+    normalization: str = "softmax",
+    top_k: int | None = None,
+    n_null_draws: int = 8,
+    seed: int = 0,
+) -> dict[str, Any]:
+    """Compare observed ``gate_mass_moved`` against a size-matched random-noise null (arXiv:2612.12529, issue #1165).
+
+    Generates ``n_null_draws`` deterministic Gaussian perturbations scaled to match the exact per-token L2 norm
+    of ``logits_after - logits_before`` so structured routing shifts are distinguished from random perturbation noise.
+    """
+    if logits_before.shape != logits_after.shape or logits_before.ndim < 1:
+        raise ValueError(
+            f"logits_before and logits_after must share shape (..., E), got {tuple(logits_before.shape)} vs "
+            f"{tuple(logits_after.shape)}"
+        )
+    if n_null_draws < 1:
+        raise ValueError(f"n_null_draws must be >= 1, got {n_null_draws!r}")
+
+    lb = logits_before.detach().to(torch.float32).reshape(-1, logits_before.shape[-1])
+    la = logits_after.detach().to(torch.float32).reshape(-1, logits_after.shape[-1])
+    delta = la - lb
+    delta_norms = delta.norm(dim=-1, keepdim=True)
+
+    p_before = _normalize_gate_probs(lb, normalization)
+    p_after = _normalize_gate_probs(la, normalization)
+    obs = gate_mass_moved(p_before, p_after, top_k=top_k)
+
+    gen = torch.Generator(device="cpu").manual_seed(int(seed))
+    null_mean_tvs: list[float] = []
+    null_flips: list[float] = []
+    for _ in range(n_null_draws):
+        noise = torch.randn(lb.shape, generator=gen, dtype=torch.float32).to(lb.device)
+        noise_norms = noise.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+        scaled = noise * (delta_norms / noise_norms)
+        p_null = _normalize_gate_probs(lb + scaled, normalization)
+        null_res = gate_mass_moved(p_before, p_null, top_k=top_k)
+        null_mean_tvs.append(float(null_res["mean_tv"] or 0.0))
+        if top_k is not None:
+            null_flips.append(float(null_res["topk_flip_rate"]))
+
+    null_tv_tensor = torch.tensor(null_mean_tvs, dtype=torch.float32)
+    null_mean = float(null_tv_tensor.mean().item())
+    null_std = float(null_tv_tensor.std(unbiased=False).item())
+    obs_mean = float(obs["mean_tv"] or 0.0)
+    out: dict[str, Any] = {
+        "normalization": normalization,
+        "n_tokens": obs["n_tokens"],
+        "n_null_draws": n_null_draws,
+        "seed": seed,
+        "observed_mean_tv": obs_mean,
+        "observed_p95_tv": obs["p95_tv"],
+        "observed_max_tv": obs["max_tv"],
+        "null_mean_tv": null_mean,
+        "null_std_tv": null_std,
+        "excess_tv": obs_mean - null_mean,
+        "tv_ratio_vs_null": (obs_mean / null_mean) if null_mean > 1e-12 else (1.0 if obs_mean <= 1e-12 else float("inf")),
+    }
+    if top_k is not None:
+        null_flip_mean = sum(null_flips) / len(null_flips)
+        out["observed_topk_flip_rate"] = obs["topk_flip_rate"]
+        out["null_topk_flip_rate"] = null_flip_mean
+    return out
+
+
+def affected_token_kl_stats(
+    logits_before: torch.Tensor,
+    logits_after: torch.Tensor,
+    *,
+    affected_mask: torch.Tensor | None = None,
+    gate_tv: torch.Tensor | None = None,
+    tv_threshold: float = 1e-3,
+) -> dict[str, Any]:
+    """Compute per-token next-token KL ``D_KL(P_before || P_after)`` separated by affected vs unaffected tokens (issue #1165).
+
+    Sequence-averaged KL hides localized routing-error spikes that are 8-288x larger on affected tokens
+    (arXiv:2612.12529). Reports mean/p95/max across all tokens, affected tokens, and unaffected tokens.
+    """
+    if logits_before.shape != logits_after.shape or logits_before.ndim < 2:
+        raise ValueError(
+            f"logits_before and logits_after must share shape (..., V), got {tuple(logits_before.shape)} vs "
+            f"{tuple(logits_after.shape)}"
+        )
+    lb = logits_before.detach().to(torch.float32).reshape(-1, logits_before.shape[-1])
+    la = logits_after.detach().to(torch.float32).reshape(-1, logits_after.shape[-1])
+    log_p = torch.log_softmax(lb, dim=-1)
+    log_q = torch.log_softmax(la, dim=-1)
+    p = log_p.exp()
+    kl = (p * (log_p - log_q)).sum(dim=-1).clamp_min(0.0)
+
+    if affected_mask is not None:
+        mask = affected_mask.detach().to(dtype=torch.bool, device=kl.device).reshape(-1)
+        if mask.shape[0] != kl.shape[0]:
+            raise ValueError(f"affected_mask length ({mask.shape[0]}) must match token count ({kl.shape[0]})")
+    elif gate_tv is not None:
+        tv_flat = gate_tv.detach().to(dtype=torch.float32, device=kl.device).reshape(-1)
+        if tv_flat.shape[0] != kl.shape[0]:
+            raise ValueError(f"gate_tv length ({tv_flat.shape[0]}) must match token count ({kl.shape[0]})")
+        mask = tv_flat > float(tv_threshold)
+    else:
+        mask = torch.ones_like(kl, dtype=torch.bool)
+
+    all_stats = _summary_stats(kl)
+    aff_stats = _summary_stats(kl[mask])
+    unaff_stats = _summary_stats(kl[~mask])
+    ratio = None
+    if aff_stats["mean"] is not None and all_stats["mean"] is not None and all_stats["mean"] > 1e-12:
+        ratio = aff_stats["mean"] / all_stats["mean"]
+    return {
+        "all_tokens": all_stats,
+        "affected_tokens": aff_stats,
+        "unaffected_tokens": unaff_stats,
+        "affected_fraction": float(mask.float().mean().item()) if kl.numel() > 0 else 0.0,
+        "affected_to_all_mean_ratio": ratio,
+    }
