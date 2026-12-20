@@ -952,6 +952,11 @@ def reference_condition_parity(
                 reasons.append(
                     f"limit differs (reference={ref_record.get('limit')!r}, local={local_record.get('limit')!r})"
                 )
+            if ref_record.get("num_fewshot") != local_record.get("num_fewshot"):
+                reasons.append(
+                    f"num_fewshot differs (reference={ref_record.get('num_fewshot')!r}, "
+                    f"local={local_record.get('num_fewshot')!r})"
+                )
             ref_budget = ref_record.get("generation_budget")
             loc_budget = local_record.get("generation_budget")
             if ref_budget is None or loc_budget is None or ref_budget != loc_budget:
