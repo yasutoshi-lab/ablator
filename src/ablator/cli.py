@@ -5727,10 +5727,29 @@ def cmd_decompose_write_groups(args: argparse.Namespace) -> int:
     alpha_mlp = float(args.alpha_mlp) if args.alpha_mlp is not None else float(edit_cfg.get("alpha_mlp", 1.0))
     norm_mode = str(args.norm_mode) if args.norm_mode is not None else str(edit_cfg.get("norm_mode", "none"))
 
-    # Load per-layer direction row mapping when reading the run's recorded direction (issue #140, #932)
+    # Load per-layer direction row mapping & recorded direction selection when reading the run's direction (#140, #932)
     rows_by_layer: dict[int, int] | None = None
-    if args.direction is None and isinstance(edit_cfg.get("rows_by_layer"), dict) and edit_cfg["rows_by_layer"]:
-        rows_by_layer = {int(k): int(v) for k, v in edit_cfg["rows_by_layer"].items()}
+    if args.direction is None and edit_cfg:
+        if edit_cfg.get("stages"):
+            print(
+                "INPUT ERROR: multi-stage edits (edit.stages) cannot be represented as a single write-group "
+                "decomposition; pass an explicit --direction and strengths instead",
+                file=sys.stderr,
+            )
+            return 2
+        if isinstance(edit_cfg.get("rows_by_layer"), dict) and edit_cfg["rows_by_layer"]:
+            rows_by_layer = {int(k): int(v) for k, v in edit_cfg["rows_by_layer"].items()}
+        elif edit_cfg.get("rank") is not None and direction.dim() == 2:
+            rec_rank = int(edit_cfg["rank"])
+            if rec_rank < 1 or rec_rank > direction.shape[0]:
+                print(
+                    f"INPUT ERROR: manifest edit.rank ({rec_rank}) is incompatible with stored direction "
+                    f"shape {tuple(direction.shape)}",
+                    file=sys.stderr,
+                )
+                return 2
+            if direction.shape[0] > rec_rank:
+                direction = direction[:rec_rank]
 
     raw_kernel = edit_cfg.get("kernel")
     if isinstance(raw_kernel, dict):
@@ -5743,6 +5762,13 @@ def cmd_decompose_write_groups(args: argparse.Namespace) -> int:
             if isinstance(edit_cfg.get("kernel_shape"), dict)
             else (dict(edit_cfg) if isinstance(edit_cfg, dict) else {})
         )
+
+    raw_excluded = edit_cfg.get("layers_excluded")
+    excluded_layer_set: set[int] = set()
+    if isinstance(raw_excluded, dict):
+        excluded_layer_set = {int(i) for i in (raw_excluded.get("excluded") or [])}
+    elif isinstance(raw_excluded, list):
+        excluded_layer_set = {int(i) for i in raw_excluded}
 
     part = partition_write_groups(model)
     n_layers, _ = layer_count_from(getattr(model, "config", None))
@@ -5764,8 +5790,15 @@ def cmd_decompose_write_groups(args: argparse.Namespace) -> int:
         except ValueError as exc:
             print(f"INPUT ERROR: {exc}", file=sys.stderr)
             return 2
-        attn_alphas_map: dict[int, float] | float = {i: alpha_attn * float(kw[i]) for i in range(n_layers)}
-        mlp_alphas_map: dict[int, float] | float = {i: alpha_mlp * float(kw[i]) for i in range(n_layers)}
+        attn_alphas_map: dict[int, float] | float = {
+            i: (0.0 if i in excluded_layer_set else alpha_attn * float(kw[i])) for i in range(n_layers)
+        }
+        mlp_alphas_map: dict[int, float] | float = {
+            i: (0.0 if i in excluded_layer_set else alpha_mlp * float(kw[i])) for i in range(n_layers)
+        }
+    elif excluded_layer_set and n_layers > 0:
+        attn_alphas_map = {i: (0.0 if i in excluded_layer_set else alpha_attn) for i in range(n_layers)}
+        mlp_alphas_map = {i: (0.0 if i in excluded_layer_set else alpha_mlp) for i in range(n_layers)}
     else:
         attn_alphas_map = alpha_attn
         mlp_alphas_map = alpha_mlp
@@ -5801,9 +5834,12 @@ def cmd_decompose_write_groups(args: argparse.Namespace) -> int:
     record["model"] = str(model_arg)
     record["revision"] = resolved_revision
     record["direction_path"] = str(direction_path)
+    record["rank"] = int(direction.shape[0]) if direction.dim() == 2 else 1
     record["alpha_attn"] = alpha_attn
     record["alpha_mlp"] = alpha_mlp
     record["kernel"] = kernel_name or "flat"
+    if excluded_layer_set:
+        record["layers_excluded"] = sorted(excluded_layer_set)
     if rows_by_layer is not None:
         record["rows_by_layer"] = dict(rows_by_layer)
 

@@ -179,11 +179,15 @@ def make_orthogonal_random_direction(
     if was_1d:
         d2 = d2.unsqueeze(0)
     k, h = d2.shape
-    min_h = 2 if per_row else k + 1
+    min_h = 2 if per_row else 2 * k
     if h < min_h:
+        if per_row:
+            raise ValueError(
+                f"Cannot construct an orthogonal random direction when hidden_size ({h}) < 2"
+            )
         raise ValueError(
-            f"Cannot construct an orthogonal random direction when hidden_size ({h}) <= "
-            f"{1 if per_row else f'rank ({k})'}"
+            f"Cannot construct a rank-{k} mutually orthonormal orthogonal-complement control when "
+            f"hidden_size ({h}) < 2 * rank ({2 * k})"
         )
 
     orig_norms = d2.norm(dim=-1)

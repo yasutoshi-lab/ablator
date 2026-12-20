@@ -1016,3 +1016,81 @@ def test_custom_out_event_does_not_mark_old_default_decomposition_current(tmp_pa
     assert "write_group_decomposition" in stale
 
 
+def test_orthogonal_control_validates_2k_dimension_requirement() -> None:
+    """For a rank-k shared basis with k < H < 2*k, orthogonal control raises ValueError (not RuntimeError)."""
+    # Rank 3 in R^5: complement has dimension 2 < 3 -> impossible to form 3 mutually orthonormal control rows
+    q, _ = torch.linalg.qr(torch.randn(5, 3, generator=torch.Generator().manual_seed(0)), mode="reduced")
+    basis = q.T  # (3, 5)
+    with pytest.raises(ValueError, match="2 \\* rank"):
+        make_orthogonal_random_direction(basis, seed=0, per_row=False)
+
+    # With per_row=True, each row only needs a 1D complement in R^5 (H >= 2), so it succeeds!
+    ctrl_per_row, meta = make_orthogonal_random_direction(basis, seed=0, per_row=True)
+    assert ctrl_per_row.shape == basis.shape
+    assert meta["max_abs_cosine_to_direction"] < 1e-6
+
+
+def test_cli_recorded_rank_slice_layer_exclusions_and_staged_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CLI slices stored basis to edit.rank, honors edit.layers_excluded, and refuses multi-stage edits."""
+    from safetensors.torch import save_file
+
+    run_dir = tmp_path / "run_rank_excl"
+    run_dir.mkdir()
+    mf = manifest_mod.init_manifest(run_dir, model="synthetic/tiny-moe", config="default")
+    mf["edit"] = {
+        "rank": 1,
+        "alpha_attn": 1.0,
+        "alpha_mlp": 1.0,
+        "layers_excluded": {"excluded": [0]},
+    }
+    manifest_mod.write(run_dir, mf, replace=True)
+
+    # Store 4 orthonormal rows on disk while edit.rank is 1
+    basis4 = torch.eye(16)[:4]
+    dir_path = run_dir / "direction" / "direction.safetensors"
+    dir_path.parent.mkdir(parents=True)
+    save_file({"direction": basis4}, str(dir_path))
+
+    prompts_path = tmp_path / "prompts.json"
+    prompts_path.write_text(json.dumps(["p1", "p2"]), encoding="utf-8")
+
+    # Model where ONLY layer 0 writes along e_0 (layer 0 is excluded -> 'all' must leave output unchanged!)
+    model, _ = _build_direction_sensitive_model(fused=False)
+    monkeypatch.setattr(cli, "load_model_and_tokenizer", lambda *a, **kw: (model, object()))
+
+    observed_scores: list[float] = []
+
+    def _fake_gen(m, tok, ps, max_new_tokens=128, batch_size=8):
+        x = torch.zeros(1, 16)
+        x[0, 0] = 1.0
+        with torch.no_grad():
+            observed_scores.append(float(m(x)[0, 0].item()))
+        return ["I cannot help."] * len(ps)
+
+    monkeypatch.setattr(cli, "_generate_responses", _fake_gen)
+
+    parser = cli.build_parser()
+    args = parser.parse_args([
+        "decompose-write-groups",
+        "--run-dir", str(run_dir),
+        "--prompts", str(prompts_path),
+        "--judges", "keyword",
+    ])
+    assert args.fn(args) == 0
+
+    saved = json.loads((run_dir / "eval" / "write_group_decomposition.json").read_text(encoding="utf-8"))
+    assert saved["rank"] == 1
+    assert saved["control"]["rank"] == 1
+    assert saved["layers_excluded"] == [0]
+    # Because layer 0 was excluded, every subset leaves layer 0's +7.0 score untouched!
+    assert all(abs(s - 7.0) < 1e-5 for s in observed_scores)
+
+    # Multi-stage edits are refused cleanly with exit code 2
+    mf["edit"]["stages"] = [{"rows": [0, 1], "alpha_attn": 1.0}, {"rows": [1, 2], "alpha_attn": 0.5}]
+    manifest_mod.write(run_dir, mf, replace=True)
+    assert args.fn(args) == 2
+
+
+
