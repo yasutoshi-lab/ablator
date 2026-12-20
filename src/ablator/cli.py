@@ -5208,7 +5208,18 @@ def cmd_projection_residual(args: argparse.Namespace) -> int:
         except (OSError, ValueError) as exc:
             print(f"INPUT ERROR: could not read --compare-to {compare_path}: {exc}", file=sys.stderr)
             return 2
-        cand_ref_ed = ref_record.get("edited_dir") if isinstance(ref_record, dict) else None
+        if not isinstance(ref_record, dict):
+            print(f"INPUT ERROR: --compare-to {compare_path} is not a JSON object", file=sys.stderr)
+            return 2
+        ref_base = ref_record.get("base_dir")
+        if ref_base and Path(str(ref_base)).resolve() != Path(base_arg).resolve():
+            print(
+                f"INPUT ERROR: --compare-to {compare_path} was measured against base {ref_base!r}, "
+                f"which does not match --base {base_arg!r}",
+                file=sys.stderr,
+            )
+            return 2
+        cand_ref_ed = ref_record.get("edited_dir")
         if cand_ref_ed and Path(str(cand_ref_ed)).is_dir():
             ref_edited_dir = str(cand_ref_ed)
 

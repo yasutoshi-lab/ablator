@@ -479,6 +479,8 @@ def evaluate_checkpoints_projection_residual(
     prefix = decoder_prefix(base_map.keys())
     target_names: list[tuple[str, str]] = []
     for name in sorted(base_map):
+        if prefix is not None and decoder_layer_of(name, prefix) is None:
+            continue
         kind = _is_target_weight_tensor(name, moe_experts=moe_experts, model_type=model_type)
         if kind is not None:
             target_names.append((name, kind))
@@ -840,9 +842,17 @@ def compare_projection_residuals(
     """Compare post-edit and post-heal projection residual records side by side (issue #931).
 
     Tracks how median ``r_hat`` shifts after LoRA healing/merging, which matrices become
-    newly flagged, and which matrices have ``||Delta_heal||_F / ||Delta_edit||_F`` exceeding
-    the ~3x detectability threshold (arXiv 2612.02704).
+    newly flagged, and which matrices have ``||W_heal - W_edit||_F / ||W_edit - W_base||_F``
+    exceeding the ~3x detectability threshold (arXiv 2612.02704).
     """
+    edit_base = post_edit.get("base_dir")
+    heal_base = post_heal.get("base_dir")
+    if edit_base and heal_base and Path(str(edit_base)).resolve() != Path(str(heal_base)).resolve():
+        raise ValueError(
+            f"cannot compare projection residuals measured against different base checkpoints: "
+            f"{edit_base!r} vs {heal_base!r}"
+        )
+
     edit_summary = post_edit.get("summary") or {}
     heal_summary = post_heal.get("summary") or {}
 

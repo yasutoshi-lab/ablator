@@ -500,3 +500,65 @@ def test_mixed_dtype_per_matrix_threshold_and_unavailable_heal_ratio(tmp_path: P
     assert any("unavailable" in line for line in lines)
 
 
+def test_multimodal_excludes_non_decoder_and_compare_rejects_different_base(tmp_path: Path):
+    gen = torch.Generator(device="cpu").manual_seed(1212)
+    hidden = 16
+    r1 = _orthonormal_rows(1, hidden, seed=59)
+
+    w_dec = torch.randn((hidden, hidden), generator=gen, dtype=torch.float32)
+    w_vis = torch.randn((hidden, hidden), generator=gen, dtype=torch.float32)
+    cfg = {"model_type": "qwen2_vl", "text_config": {"hidden_size": hidden, "num_hidden_layers": 1}}
+
+    base_a = _write_checkpoint(
+        tmp_path / "base_a",
+        {
+            "model.layers.0.self_attn.o_proj.weight": w_dec,
+            "vision_tower.encoder.layers.0.self_attn.out_proj.weight": w_vis,
+        },
+        cfg,
+    )
+    base_b = _write_checkpoint(
+        tmp_path / "base_b",
+        {
+            "model.layers.0.self_attn.o_proj.weight": w_dec.clone(),
+            "vision_tower.encoder.layers.0.self_attn.out_proj.weight": w_vis.clone(),
+        },
+        cfg,
+    )
+    ed_dir = _write_checkpoint(
+        tmp_path / "ed",
+        {
+            "model.layers.0.self_attn.o_proj.weight": _apply_projection(w_dec, r1, alpha=1.0),
+            # Perturb vision tower tensor heavily; must be ignored because it is outside the text decoder
+            "vision_tower.encoder.layers.0.self_attn.out_proj.weight": w_vis + 5.0,
+        },
+        cfg,
+    )
+
+    res_a = evaluate_checkpoints_projection_residual(base_a, ed_dir)
+    assert [m["name"] for m in res_a["matrices"]] == ["model.layers.0.self_attn.o_proj.weight"]
+    assert res_a["summary"]["passed"] is True
+
+    res_b = evaluate_checkpoints_projection_residual(base_b, ed_dir)
+    with pytest.raises(ValueError, match="different base checkpoints"):
+        compare_projection_residuals(res_a, res_b)
+
+    ref_json = tmp_path / "ref_a.json"
+    ref_json.write_text(json.dumps(res_a), encoding="utf-8")
+    rc = cli.main(
+        [
+            "projection-residual",
+            "--base",
+            str(base_b),
+            "--edited",
+            str(ed_dir),
+            "--stage",
+            "heal",
+            "--compare-to",
+            str(ref_json),
+        ]
+    )
+    assert rc == 2
+
+
+
