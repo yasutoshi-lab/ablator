@@ -96,6 +96,13 @@ class _DeviceStagingPool:
 
         if device.type == "cuda":
             self.copy_stream = torch.cuda.Stream(device=device)
+            if self.slots:
+                # Slots were allocated on the current stream; establish a cross-stream dependency before
+                # copy_stream's first write in case the caching allocator reused memory with pending work.
+                self.copy_stream.wait_stream(torch.cuda.current_stream(device))
+                for slot in self.slots:
+                    if slot.is_cuda:
+                        slot.record_stream(self.copy_stream)
             self.ready_events = [torch.cuda.Event() for _ in range(NUM_STAGING_SLOTS)]
             self.done_events = [torch.cuda.Event() for _ in range(NUM_STAGING_SLOTS)]
 
@@ -247,6 +254,7 @@ def pin_offloaded_experts(model, *, pin: bool = True, max_staging_bytes: int | N
         remove_hook_from_module(module)
         for pname, param in held.items():
             module._parameters[pname] = param
+        module._ablator_orig_hook = hook
         module._ablator_pinned = {"device": device, "names": list(held)}
         module._ablator_forward = module.forward
         module.forward = types.MethodType(_routed_forward, module)
@@ -280,7 +288,9 @@ def pin_offloaded_experts(model, *, pin: bool = True, max_staging_bytes: int | N
 
 
 def unpin_offloaded_experts(model) -> dict[str, int]:
-    """Restore patched expert forwards and release all staging buffers and CUDA stream/event references (issue #1111)."""
+    """Restore patched expert forwards/offload hooks and release all staging buffers and CUDA streams/events (issue #1111)."""
+    from accelerate.hooks import add_hook_to_module
+
     released_bytes = 0
     seen_pools: set[int] = set()
     unpinned_modules = 0
@@ -297,7 +307,12 @@ def unpin_offloaded_experts(model) -> dict[str, int]:
             if original_forward is not None:
                 module.forward = original_forward
                 delattr(module, "_ablator_forward")
+            orig_hook = getattr(module, "_ablator_orig_hook", None)
+            if hasattr(module, "_ablator_orig_hook"):
+                delattr(module, "_ablator_orig_hook")
             delattr(module, "_ablator_pinned")
+            if orig_hook is not None:
+                add_hook_to_module(module, orig_hook)
             unpinned_modules += 1
 
     model_pools = getattr(model, "_ablator_staging_pools", None)
@@ -429,6 +444,8 @@ def _routed_forward(self, hidden_states, top_k_index, *args, **kwargs):
                     pool.slots[slot_idx].record_stream(copy_stream)
                 ready_event.record(copy_stream)
             compute_stream.wait_event(ready_event)
+            if used_slot and pool.slots[slot_idx].is_cuda:
+                pool.slots[slot_idx].record_stream(compute_stream)
             slot_dispatched = used_slot
         else:
             _prepare_buffers()

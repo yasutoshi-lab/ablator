@@ -135,8 +135,12 @@ def test_preallocation_oom_falls_back_cleanly_to_dynamic_empty(monkeypatch):
 
 
 def test_unpin_offloaded_experts_releases_staging_buffers_and_is_idempotent():
+    ids = torch.randint(0, 64, (2, 4), generator=torch.Generator().manual_seed(13))
+    reference = _logits(_tiny_moe(), ids)
+
     hooked = _tiny_moe()
     cpu_offload(hooked, execution_device=torch.device("cpu"))
+    orig_hooks = [layer.mlp.experts._hf_hook for layer in hooked.model.layers]
     record = expert_offload.pin_offloaded_experts(hooked)
     pool = hooked._ablator_staging_pools[torch.device("cpu")]
     assert pool.total_bytes == record["staging_bytes"] and record["staging_bytes"] > 0
@@ -146,11 +150,16 @@ def test_unpin_offloaded_experts_releases_staging_buffers_and_is_idempotent():
     assert pool.slots == [] and pool.slot_bytes == 0 and pool.total_bytes == 0
     assert pool.copy_stream is None and pool.ready_events == [] and pool.done_events == []
     assert not hasattr(hooked, "_ablator_staging_pools")
-    for layer in hooked.model.layers:
+    for layer, orig_hook in zip(hooked.model.layers, orig_hooks):
         experts = layer.mlp.experts
         assert not hasattr(experts, "_ablator_pinned")
         assert not hasattr(experts, "_ablator_forward")
         assert not hasattr(experts, "_ablator_staging")
+        assert not hasattr(experts, "_ablator_orig_hook")
+        assert getattr(experts, "_hf_hook", None) is orig_hook
+
+    # After unpinning, the restored offload hook runs and produces identical logits.
+    assert torch.equal(_logits(hooked, ids), reference)
 
     # Second call is a clean no-op.
     assert expert_offload.unpin_offloaded_experts(hooked) == {"modules": 0, "released_bytes": 0}
@@ -212,6 +221,9 @@ def test_mocked_cuda_stream_and_event_synchronization_order(monkeypatch):
 
         def wait_event(self, event):
             timeline.append(("wait_event", self.name, event.label))
+
+        def wait_stream(self, other):
+            timeline.append(("wait_stream", self.name, other.name))
 
     compute_stream = FakeStream(name="compute")
 
@@ -279,6 +291,9 @@ def test_mocked_cuda_stream_and_event_synchronization_order(monkeypatch):
     mod = DummyExperts()
     fake_cuda = torch.device("cuda:0")
     pool = expert_offload._DeviceStagingPool(fake_cuda, slot_bytes=1024)
+    # Pool initialization must make copy_stream wait on the allocation (compute) stream before first write.
+    assert timeline == [("wait_stream", "copy", "compute")]
+    timeline.clear()
     # Give readable labels to the pool's events for clear assertions.
     pool.ready_events[0].label = "ready_0"
     pool.ready_events[1].label = "ready_1"
