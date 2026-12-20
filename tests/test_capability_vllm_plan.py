@@ -79,7 +79,8 @@ def test_the_harness_sees_only_the_card_it_was_planned_on(tmp_path, monkeypatch)
         return Proc()
 
     monkeypatch.setattr(capability.subprocess, "run", fake_run)
-    record = capability.run_lm_eval("org/model", tmp_path / "out", model_args="pretrained=org/model",
+    record = capability.run_lm_eval("org/model", tmp_path / "out",
+                                    model_args="pretrained=org/model,enable_prefix_caching=False",
                                     model_backend="vllm", visible_card=1)
     assert envs[-1]["CUDA_VISIBLE_DEVICES"] == "1" and record["visible_card"] == 1
     capability.run_lm_eval("org/model", tmp_path / "out2")

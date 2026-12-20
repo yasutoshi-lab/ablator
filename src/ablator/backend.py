@@ -133,6 +133,22 @@ def vllm_takes_offload_params() -> bool:
     return any(f.name == "cpu_offload_params" for f in dataclasses.fields(EngineArgs))
 
 
+def vllm_takes_flashinfer_autotune() -> bool | None:
+    """Whether the installed vLLM exposes ``enable_flashinfer_autotune`` on ``EngineArgs`` (issue #921).
+
+    Returns ``True`` when vLLM is importable and supports ``enable_flashinfer_autotune``, ``False`` when an older
+    installed vLLM lacks the field (so callers must not pass the unsupported keyword/CLI flag), and ``None`` when
+    vLLM is not importable in the current environment (e.g. dry-run or external ``--vllm-bin``).
+    """
+    try:
+        import dataclasses
+
+        from vllm.engine.arg_utils import EngineArgs
+    except (ImportError, RuntimeError, OSError):
+        return None
+    return any(f.name == "enable_flashinfer_autotune" for f in dataclasses.fields(EngineArgs))
+
+
 def headroom_bytes(total: int) -> int:
     return max(total // HEADROOM_DIVISOR, 0)
 
@@ -1054,8 +1070,51 @@ def vllm_prefix_caching_args(enabled: bool) -> list[str]:
     return ["--enable-prefix-caching"] if enabled else ["--no-enable-prefix-caching"]
 
 
+def resolve_flashinfer_autotune(
+    enable_flashinfer_autotune: bool | None = None,
+    *,
+    supported: bool | None = None,
+) -> tuple[bool | None, str]:
+    """Resolve FlashInfer autotune policy for ablator-managed vLLM launches (issue #921).
+
+    Defaults to ``False`` (disabled) when vLLM support for ``enable_flashinfer_autotune`` is verified (``supported``
+    is ``True``) so runtime kernel autotuning cannot vary logits across repeated or paired evaluations. When
+    ``supported is False`` (an older installed vLLM lacking the field), an unspecified default omits the option
+    (returning ``None``) while an explicit ``True``/``False`` raises ``ValueError``. When ``supported is None``
+    (support cannot be verified in the current environment), an unspecified default omits the flag to avoid breaking
+    unverified older vLLM versions, while an explicit ``True``/``False`` is honored.
+    """
+    if enable_flashinfer_autotune is not None and not isinstance(enable_flashinfer_autotune, bool):
+        raise ValueError(
+            f"enable_flashinfer_autotune must be True, False, or None, got {enable_flashinfer_autotune!r} (issue #921)"
+        )
+    is_supported = vllm_takes_flashinfer_autotune() if supported is None else supported
+    if is_supported is False:
+        if enable_flashinfer_autotune is not None:
+            raise ValueError(
+                "installed vLLM EngineArgs does not expose enable_flashinfer_autotune; upgrade vLLM or omit the "
+                "explicit FlashInfer autotune flag (issue #921)"
+            )
+        return None, "omitted: installed vLLM EngineArgs does not expose enable_flashinfer_autotune (issue #921)"
+    if is_supported is None and enable_flashinfer_autotune is None:
+        return None, "omitted: could not verify enable_flashinfer_autotune support in target vLLM (issue #921)"
+    if enable_flashinfer_autotune is None:
+        return False, "disabled by default to avoid runtime autotune logit drift (issue #921)"
+    if enable_flashinfer_autotune:
+        return True, "explicitly enabled (enable_flashinfer_autotune=True; issue #921)"
+    return False, "disabled to avoid runtime autotune logit drift (enable_flashinfer_autotune=False; issue #921)"
+
+
+def vllm_flashinfer_autotune_args(enabled: bool | None) -> list[str]:
+    """Explicit CLI flag for vLLM FlashInfer autotune (empty when omitted on older vLLM; issue #921)."""
+    if enabled is None:
+        return []
+    return ["--enable-flashinfer-autotune"] if enabled else ["--no-enable-flashinfer-autotune"]
+
+
 def vllm_serve_args(settings: dict[str, Any], model: str, revision: str | None = None, *,
                     enable_prefix_caching: bool | str | None = None,
+                    enable_flashinfer_autotune: bool | None = None,
                     enable_lora: bool = False,
                     allow_lora_prefix_caching: bool = False,
                     config: dict[str, Any] | None = None,
@@ -1064,8 +1123,8 @@ def vllm_serve_args(settings: dict[str, Any], model: str, revision: str | None =
                     num_speculative_tokens: int | None = None,
                     prompt_lookup_max: int | None = None,
                     prompt_lookup_min: int | None = None) -> list[str]:
-    """Build explicit `vllm serve` CLI arguments from candidate settings, prefix-caching, and speculative-decoding
-    policies (issues #1113, #1116)."""
+    """Build explicit `vllm serve` CLI arguments from candidate settings, prefix-caching, determinism, and
+    speculative-decoding policies (issues #921, #1113, #1116)."""
     args = [str(model), "--dtype", "bfloat16"]
     if revision:
         args += ["--revision", str(revision), "--tokenizer-revision", str(revision)]
@@ -1091,6 +1150,10 @@ def vllm_serve_args(settings: dict[str, Any], model: str, revision: str | None =
         shared_prefix_tokens=shared_prefix_tokens,
     )
     args += vllm_prefix_caching_args(pc_enabled)
+    fi_policy = (settings.get("enable_flashinfer_autotune")
+                 if enable_flashinfer_autotune is None else enable_flashinfer_autotune)
+    fi_enabled, _ = resolve_flashinfer_autotune(fi_policy)
+    args += vllm_flashinfer_autotune_args(fi_enabled)
     if (speculative_decoding is not None or num_speculative_tokens is not None
             or prompt_lookup_max is not None or prompt_lookup_min is not None):
         spec_cfg, _ = resolve_speculative_config(
@@ -1112,6 +1175,7 @@ def vllm_candidates(snapshot: dict[str, Any], model_bytes: int | None, budget: i
                     heads: dict[str, Any] | None = None,
                     experts: tuple[int | None, int | None, str] | None = None,
                     prefix_caching: tuple[bool, str] | None = None,
+                    flashinfer_autotune: tuple[bool | None, str] | None = None,
                     speculative_config: tuple[dict[str, Any] | None, str] | None = None) -> list[dict[str, Any]]:
     """The settings the tuner can weigh, built from what the environment has rather than from a fixed default.
 
@@ -1183,6 +1247,10 @@ def vllm_candidates(snapshot: dict[str, Any], model_bytes: int | None, budget: i
         if prefix_caching is not None:
             entry["enable_prefix_caching"] = bool(prefix_caching[0])
             entry["enable_prefix_caching_named_by"] = prefix_caching[1]
+        if flashinfer_autotune is not None:
+            if flashinfer_autotune[0] is not None:
+                entry["enable_flashinfer_autotune"] = bool(flashinfer_autotune[0])
+            entry["enable_flashinfer_autotune_named_by"] = flashinfer_autotune[1]
         if speculative_config is not None and speculative_config[0] is not None:
             entry["speculative_config"] = dict(speculative_config[0])
             entry["speculative_config_named_by"] = speculative_config[1]
@@ -1548,7 +1616,7 @@ def build_vllm_engine(settings: dict[str, Any], model: str, revision: str | None
         kwargs["tokenizer_revision"] = revision
     for key in ("tensor_parallel_size", "pipeline_parallel_size", "cpu_offload_gb",
                 "gpu_memory_utilization", "max_model_len", "max_num_seqs", "max_num_batched_tokens",
-                "enable_prefix_caching", "speculative_config"):
+                "enable_prefix_caching", "enable_flashinfer_autotune", "speculative_config"):
         value = settings.get(key)
         if value is not None:
             kwargs[key] = value
@@ -1578,7 +1646,7 @@ def model_args_for(settings: dict[str, Any], model: str, revision: str | None = 
         parts.append(f"tokenizer_revision={revision}")
     for key in ("tensor_parallel_size", "pipeline_parallel_size", "cpu_offload_gb",
                 "gpu_memory_utilization", "max_model_len", "max_num_seqs", "max_num_batched_tokens",
-                "enable_prefix_caching"):
+                "enable_prefix_caching", "enable_flashinfer_autotune"):
         value = settings.get(key)
         if value is not None:
             parts.append(f"{key}={value}")
@@ -1969,6 +2037,7 @@ def decide_backend(requested: str, model: str, budget: int, run_trial: Callable[
                    logical_card: int | None = None, prompt_room: int = PROMPT_ROOM,
                    native_context: int | None = None, revision: str | None = None,
                    enable_prefix_caching: bool | str = "auto",
+                   enable_flashinfer_autotune: bool | None = None,
                    enable_lora: bool = False,
                    allow_lora_prefix_caching: bool = False,
                    shared_prefix_tokens: int | None = None,
@@ -2009,6 +2078,7 @@ def decide_backend(requested: str, model: str, budget: int, run_trial: Callable[
         enable_lora=enable_lora, allow_lora_prefix_caching=allow_lora_prefix_caching,
         shared_prefix_tokens=shared_prefix_tokens,
     )
+    flashinfer_autotune = resolve_flashinfer_autotune(enable_flashinfer_autotune)
     speculative_config = resolve_speculative_config(
         speculative_decoding,
         num_speculative_tokens=num_speculative_tokens,
@@ -2017,7 +2087,8 @@ def decide_backend(requested: str, model: str, budget: int, run_trial: Callable[
     )
     candidates = vllm_candidates(planned, size, budget, size_from, prompt_room, native_context,
                                  heads=head_counts(model, revision), experts=experts,
-                                 prefix_caching=prefix_caching, speculative_config=speculative_config)
+                                 prefix_caching=prefix_caching, flashinfer_autotune=flashinfer_autotune,
+                                 speculative_config=speculative_config)
     candidates = candidates if any(c.get("cpu_offload_params") for c in candidates) else candidates[:max(trials_limit, 0)]
     if not candidates:
         reason = (f"the card the run named ({logical_card}) is not in the snapshot, so no candidate could be "
@@ -2070,6 +2141,7 @@ def derive_settings(requested: str, model: str, budget: int,
                     revision: str | None = None,
                     prompt_room: int | None = None,
                     enable_prefix_caching: bool | str = "auto",
+                    enable_flashinfer_autotune: bool | None = None,
                     enable_lora: bool = False,
                     allow_lora_prefix_caching: bool = False,
                     shared_prefix_tokens: int | None = None,
@@ -2099,6 +2171,7 @@ def derive_settings(requested: str, model: str, budget: int,
         enable_lora=enable_lora, allow_lora_prefix_caching=allow_lora_prefix_caching,
         shared_prefix_tokens=shared_prefix_tokens,
     )
+    flashinfer_autotune = resolve_flashinfer_autotune(enable_flashinfer_autotune)
     speculative_config = resolve_speculative_config(
         speculative_decoding,
         num_speculative_tokens=num_speculative_tokens,
@@ -2114,7 +2187,8 @@ def derive_settings(requested: str, model: str, budget: int,
                                   # as a set, so this path offloads the leading weights (issue #778).
                                   experts=(None, None,
                                            "lm-eval's model_args cannot name a set of offload targets"),
-                                  prefix_caching=prefix_caching, speculative_config=speculative_config))
+                                  prefix_caching=prefix_caching, flashinfer_autotune=flashinfer_autotune,
+                                  speculative_config=speculative_config))
     # No trial ranks the concurrency steps here, and the first step is one sequence at a time, so taking it handed
     # the harness the slowest setting. The concurrency is left to vLLM, which sizes it from the KV cache it
     # allocates, and the record says the run named none (issue #399).
@@ -2208,8 +2282,9 @@ def backend_record(decision: dict[str, Any]) -> dict[str, Any]:
     loading = {key: value for key, value in sorted(chosen.items())
                if key in ("tensor_parallel_size", "pipeline_parallel_size", "cpu_offload_gb",
                           "cpu_offload_params", "gpu_memory_utilization", "max_model_len", "max_num_seqs",
-                          "max_num_batched_tokens", "enable_prefix_caching", "speculative_config")} or None
-    return {
+                          "max_num_batched_tokens", "enable_prefix_caching", "enable_flashinfer_autotune",
+                          "speculative_config")} or None
+    rec: dict[str, Any] = {
         "model_backend": decision.get("backend"),
         "model_loading": loading,
         "requested": decision.get("requested"),
@@ -2225,6 +2300,11 @@ def backend_record(decision: dict[str, Any]) -> dict[str, Any]:
         "concurrency_named_as": "max_num_seqs is vLLM's concurrency; it is not the HF generation batch size "
                                 "(issue #124 reads that on the HF path)",
     }
+    if decision.get("backend") == "vllm":
+        from .vllm_determinism import inspect_vllm_model_args
+
+        rec["vllm_determinism"] = inspect_vllm_model_args(loading)
+    return rec
 
 
 VLLM_NEEDED = ("config.json", "tokenizer_config.json", "tokenizer.json")

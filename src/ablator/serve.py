@@ -43,6 +43,7 @@ from . import artifacts as artifacts_mod
 from . import backend as backend_mod
 from . import manifest as manifest_mod
 from . import vendor as vendor_mod
+from . import vllm_determinism as vllm_det_mod
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8000
@@ -131,6 +132,7 @@ class LaunchPlan:
             "process": {"pid": pid, "start_ticks": start_ticks} if pid is not None else None,
             "endpoint": self.endpoint,
             "server_args": shlex.join(self.server_args),
+            "determinism": vllm_det_mod.inspect_vllm_cli_args(self.server_args),
         }
         if verified_model is not None:
             rec["verified_models"] = verified_model
@@ -690,8 +692,65 @@ def validate_vllm_extra_args(extra_args: list[str], target: SideTarget) -> list[
             idx += step
             continue
 
+        norm_name = name.replace("_", "-")
+        if norm_name in (
+            "--enable-flashinfer-autotune",
+            "--no-enable-flashinfer-autotune",
+            "--disable-flashinfer-autotune",
+            "--enable-prefix-caching",
+            "--no-enable-prefix-caching",
+            "--disable-prefix-caching",
+            "--kernel-config.no-enable-flashinfer-autotune",
+        ):
+            if has_attached:
+                raise ValueError(
+                    f"vLLM boolean flag {name} does not accept an attached value ({tok!r}); "
+                    "pass the --enable-* or --no-enable-* form without '=value'"
+                )
+            kept.append(tok)
+            idx += 1
+            continue
+
+        if norm_name == "--kernel-config.enable-flashinfer-autotune":
+            if has_attached and vllm_det_mod._parse_bool_value(attached) is None:
+                raise ValueError(f"{name} requires a boolean value (true/false), got {attached!r}")
+            kept.append(tok)
+            idx += 1
+            continue
+
+        if norm_name == "--kernel-config":
+            if has_attached:
+                kc_val = attached
+                kc_tokens = [tok]
+                step = 1
+            else:
+                if idx + 1 >= len(tokens):
+                    raise ValueError("--kernel-config requires a JSON object value")
+                kc_val = tokens[idx + 1]
+                kc_tokens = [tok, kc_val]
+                step = 2
+            try:
+                kc_parsed = json.loads(str(kc_val))
+            except ValueError as exc:
+                raise ValueError(f"vLLM args has invalid JSON for --kernel-config: {exc}") from None
+            if not isinstance(kc_parsed, dict):
+                raise ValueError("vLLM args --kernel-config must be a JSON object")
+            if "enable_flashinfer_autotune" in kc_parsed and kc_parsed["enable_flashinfer_autotune"] is not None:
+                if vllm_det_mod._parse_bool_value(kc_parsed["enable_flashinfer_autotune"]) is None:
+                    raise ValueError(
+                        f"vLLM args --kernel-config enable_flashinfer_autotune must be boolean, "
+                        f"got {kc_parsed['enable_flashinfer_autotune']!r}"
+                    )
+            kept.extend(kc_tokens)
+            idx += step
+            continue
+
         kept.append(tok)
         idx += 1
+
+    det = vllm_det_mod.inspect_vllm_cli_args(kept)
+    if det["flashinfer_autotune"].get("conflict"):
+        raise ValueError(det["flashinfer_autotune"]["conflict"])
 
     return kept
 
@@ -820,6 +879,76 @@ def _parse_json_object_flag(values: list[str], *, flag: str) -> dict[str, Any] |
     return merged
 
 
+def _python_interpreter_for_vllm_cmd(vllm_cmd: list[str]) -> str | None:
+    """Return the Python interpreter backing an external ``vllm`` console script, or None if not inspectable."""
+    if not vllm_cmd:
+        return None
+    exe = Path(vllm_cmd[0])
+    if Path(exe.name).name.startswith("python"):
+        return str(exe)
+    if not exe.is_file():
+        return None
+    try:
+        with open(exe, "rb") as fh:
+            first_line = fh.readline(512)
+    except OSError:
+        return None
+    if not first_line.startswith(b"#!"):
+        return None
+    try:
+        shebang_parts = shlex.split(first_line[2:].decode("utf-8", errors="ignore").strip())
+    except ValueError:
+        return None
+    if not shebang_parts:
+        return None
+    prog = Path(shebang_parts[0]).name
+    if prog == "env":
+        idx = 1
+        while idx < len(shebang_parts) and shebang_parts[idx].startswith("-"):
+            idx += 1
+        if idx >= len(shebang_parts):
+            return None
+        candidate = shutil.which(shebang_parts[idx])
+        if not candidate:
+            return None
+        return candidate if Path(candidate).name.startswith("python") else None
+    if prog.startswith("python") and Path(shebang_parts[0]).is_file():
+        return shebang_parts[0]
+    return None
+
+
+def vllm_command_supports_flashinfer_autotune(vllm_cmd: list[str], *, is_local_env: bool) -> bool | None:
+    """Detect whether the target ``vllm`` executable's ``EngineArgs`` exposes ``enable_flashinfer_autotune``."""
+    if is_local_env:
+        return backend_mod.vllm_takes_flashinfer_autotune()
+    interp = _python_interpreter_for_vllm_cmd(vllm_cmd)
+    if not interp:
+        return None
+    probe = (
+        "import dataclasses; "
+        "from vllm.engine.arg_utils import EngineArgs; "
+        "print('1' if any(f.name == 'enable_flashinfer_autotune' for f in dataclasses.fields(EngineArgs)) else '0')"
+    )
+    try:
+        proc = subprocess.run(
+            [interp, "-c", probe],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    out = proc.stdout.strip()
+    if out == "1":
+        return True
+    if out == "0":
+        return False
+    return None
+
+
 def build_plan(
     run_dir: Path | str,
     side: str,
@@ -922,6 +1051,26 @@ def build_plan(
     else:
         served_name = target.model
 
+    vllm_cmd, is_local_env = resolve_vllm_command(vllm_bin, require_present=require_vllm)
+
+    # Default to disabling FlashInfer autotune on ablator-launched vLLM servers when the target vLLM executable is
+    # confirmed to support `enable_flashinfer_autotune`, unless the caller explicitly configured it. Older vLLM
+    # versions (supports=False) refuse explicit autotune flags and omit the default; uninspectable external wrappers
+    # (supports=None) omit the unverified default so older external executables do not fail to start (issue #921).
+    extra_det = vllm_det_mod.inspect_vllm_cli_args(sanitized_extra)
+    supports_autotune = vllm_command_supports_flashinfer_autotune(vllm_cmd, is_local_env=is_local_env)
+    if supports_autotune is False:
+        if extra_det["flashinfer_autotune"]["explicit"]:
+            raise ValueError(
+                "target vLLM EngineArgs does not expose enable_flashinfer_autotune; upgrade vLLM or omit "
+                "the FlashInfer autotune flag (issue #921)"
+            )
+        default_determinism_args: list[str] = []
+    elif supports_autotune is True and not extra_det["flashinfer_autotune"]["explicit"]:
+        default_determinism_args = ["--no-enable-flashinfer-autotune"]
+    else:
+        default_determinism_args = []
+
     server_args: list[str] = []
     if target.revision is not None:
         server_args += ["--revision", target.revision, "--tokenizer-revision", target.revision]
@@ -931,10 +1080,10 @@ def build_plan(
         "--port", str(valid_port),
         "--served-model-name", served_name,
         *profile_extra_args,
+        *default_determinism_args,
         *sanitized_extra,
     ]
 
-    vllm_cmd, is_local_env = resolve_vllm_command(vllm_bin, require_present=require_vllm)
     argv = [*vllm_cmd, target.model, *server_args]
     endpoint = f"{probe_base_url(norm_host, valid_port)}/v1"
     engine_info = describe_vllm_engine(is_local_env=is_local_env)
@@ -1721,6 +1870,10 @@ def verify_vllm_record_fields(data: dict[str, Any], recorded: list[str], *, path
             )
     for ov_val in _collect_flag_values(recorded, ("--hf-overrides",)):
         _validate_hf_overrides(ov_val, context=path)
+
+    det = vllm_det_mod.inspect_vllm_cli_args(recorded)
+    if det["flashinfer_autotune"].get("conflict"):
+        raise ValueError(f"{path}: {det['flashinfer_autotune']['conflict']}")
 
     if recorded_dtype is not None and recorded_dtype.strip().lower() not in ALLOWED_BF16_VALUES:
         raise ValueError(f"{path} names non-BF16 --dtype {recorded_dtype!r} in server_args")
