@@ -678,8 +678,10 @@ def judge_labels(judge, responses: list[str], requests: list[str], excluded: lis
         prov = judge.classify_many_with_provenance(unique_pairs) if unique_pairs else {
             "labels": [],
             "context_overflow_indices": [],
+            "unusable_answers": {},
         }
         overflow_unique = set(prov.get("context_overflow_indices", []))
+        unusable_unique = prov.get("unusable_answers") or {}
         cascade_overflows = getattr(judge, "context_overflows", None)
         if isinstance(cascade_overflows, list):
             cascade_overflows.clear()
@@ -687,7 +689,10 @@ def judge_labels(judge, responses: list[str], requests: list[str], excluded: lis
             u_idx = pair_index[(text, request)]
             if u_idx in overflow_unique and isinstance(cascade_overflows, list):
                 cascade_overflows.append(i)
-            labels[i] = prov["labels"][u_idx]
+            lbl = prov["labels"][u_idx]
+            labels[i] = lbl
+            if lbl is None and u_idx in unusable_unique and hasattr(judge, "record_unusable"):
+                judge.record_unusable(i, unusable_unique[u_idx])
         return labels
     if getattr(judge, "one_pass_prob", False) and getattr(judge, "score_logits_many", None) is not None:
         # 1-pass logit readout path for ASR evaluation when one_pass_prob=True (#1124).

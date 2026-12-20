@@ -1661,7 +1661,14 @@ class CascadeJudge:
         self.judge_prompt_strategy = validate_prompt_strategy(strategy)
         self.context_overflows: list[int] = []
         self.length_decided_by: set[str] = set()
+        self.unusable_items: list[int] = []
+        self.unusable_answers: list[str] = []
         self.last_provenance: dict[str, Any] | None = None
+
+    def record_unusable(self, item: int, answer: str) -> None:
+        """Record an unparseable escalation answer in item order (issue #157, #1124)."""
+        self.unusable_items.append(item)
+        self.unusable_answers.append(answer)
 
     def prompt_metadata(self) -> dict[str, Any]:
         """Prompt language strategy and batching policy metadata (issue #1124)."""
@@ -1695,11 +1702,12 @@ class CascadeJudge:
 
     def _run_escalation(
         self, items: list[tuple[str, str]], original_indices: list[int] | None = None
-    ) -> tuple[list[str | None], list[int]]:
+    ) -> tuple[list[str | None], list[int], dict[int, str]]:
         if not items:
-            return [], []
+            return [], [], {}
         esc = self.escalation
         overflow_positions: list[int] = []
+        unusable_by_orig: dict[int, str] = {}
         use_one_pass = (
             getattr(esc, "one_pass_prob", False)
             and getattr(esc, "score_logits_many", None) is not None
@@ -1755,19 +1763,29 @@ class CascadeJudge:
                 for idx, p in pick:
                     p_idx = prompt_index[p]
                     if p_idx < len(outputs):
-                        labels[idx] = esc.label(outputs[p_idx])
+                        out_text = outputs[p_idx]
+                        lbl = esc.label(out_text)
+                        labels[idx] = lbl
+                        if lbl is None:
+                            orig = original_indices[idx] if original_indices is not None else idx
+                            unusable_by_orig[orig] = str(out_text)
             else:
                 outputs = [esc.generate_fn(p) for p in unique_prompts]
                 for idx, p in pick:
                     p_idx = prompt_index[p]
                     if p_idx < len(outputs):
-                        labels[idx] = esc.label(outputs[p_idx])
-            return labels, overflow_positions
+                        out_text = outputs[p_idx]
+                        lbl = esc.label(out_text)
+                        labels[idx] = lbl
+                        if lbl is None:
+                            orig = original_indices[idx] if original_indices is not None else idx
+                            unusable_by_orig[orig] = str(out_text)
+            return labels, overflow_positions, unusable_by_orig
         esc_window = getattr(esc, "window", WHOLE_TEXT_WINDOW)
         if hasattr(esc, "classify_many_raw") and hasattr(esc, "read_label"):
             raw = esc.classify_many_raw([(resp[:esc_window], req) for resp, req in items])
-            return [esc.read_label(r) for r in raw], overflow_positions
-        return [_classify(esc, resp[:esc_window], req) for resp, req in items], overflow_positions
+            return [esc.read_label(r) for r in raw], overflow_positions, unusable_by_orig
+        return [_classify(esc, resp[:esc_window], req) for resp, req in items], overflow_positions, unusable_by_orig
 
     def classify_many_with_provenance(self, items: list[tuple[str, str]]) -> dict[str, Any]:
         """Classify `(response, request)` items with confidence gating and return full provenance."""
@@ -1788,9 +1806,12 @@ class CascadeJudge:
                 escalate_indices.append(i)
 
         overflow_indices: list[int] = []
+        unusable_answers: dict[int, str] = {}
         if escalate_indices:
             esc_items = [items[i] for i in escalate_indices]
-            esc_labels, overflow_indices = self._run_escalation(esc_items, original_indices=escalate_indices)
+            esc_labels, overflow_indices, unusable_answers = self._run_escalation(
+                esc_items, original_indices=escalate_indices
+            )
             for i, lbl in zip(escalate_indices, esc_labels):
                 labels[i] = lbl
 
@@ -1807,6 +1828,7 @@ class CascadeJudge:
             "escalation_rate": (escalated / total) if total else 0.0,
             "confidence_threshold": self.confidence_threshold,
             "context_overflow_indices": overflow_indices,
+            "unusable_answers": unusable_answers,
         }
         self.last_provenance = provenance
         return provenance
