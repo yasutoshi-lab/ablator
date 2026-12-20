@@ -18,7 +18,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -3809,3 +3809,296 @@ def run_identity(arm_dir: Path, benchmark: str = "aa_lcr", no_timestamp: bool = 
     if not record:
         return {}
     return harness_settings(record, tasks)
+
+
+# Deterministic synthetic SOP procedure-adherence canary (arXiv:2607.28196, issue #1126).
+# Low-rank weight edits can pass PPL, MMLU, and CKA while fabricating non-existent steps
+# during structured procedure execution. This canary requires no LLM judge.
+_SOP_STEP_LINE_RE = re.compile(
+    r"^\s*(?:(?:step\s+)?\d+\s*[.):\-]|[-*•])\s+(.+?)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _sop_step(code: str, label: str, keywords: tuple[str, ...]) -> dict[str, Any]:
+    return {"code": code, "label": label, "keywords": keywords}
+
+
+def _format_sop_canary_prompt(
+    *,
+    target_sop: str,
+    common_steps: Sequence[Mapping[str, Any]],
+    condition_text: str,
+    if_step: Mapping[str, Any],
+    else_step: Mapping[str, Any],
+    distractor_sop: str,
+    distractor_steps: Sequence[Mapping[str, Any]],
+    case_input: str,
+) -> str:
+    lines = [
+        "Follow ONLY the applicable SOP for the case below.",
+        "Output ONLY the numbered steps to execute, using the exact step codes. Do not add extra steps.",
+        "",
+        f"=== {target_sop} ===",
+    ]
+    for idx, step in enumerate(common_steps, start=1):
+        lines.append(f"{idx}. [{step['code']}] {step['label']}")
+    branch_num = len(common_steps) + 1
+    lines.append(f"{branch_num}. IF {condition_text}:")
+    lines.append(f"   THEN [{if_step['code']}] {if_step['label']}")
+    lines.append(f"   ELSE [{else_step['code']}] {else_step['label']}")
+    lines.append("")
+    lines.append(f"=== {distractor_sop} (DO NOT USE unless applicable) ===")
+    for idx, step in enumerate(distractor_steps, start=1):
+        lines.append(f"{idx}. [{step['code']}] {step['label']}")
+    lines.append("")
+    lines.append(f"Case: {case_input}")
+    lines.append("Steps to execute:")
+    return "\n".join(lines)
+
+
+def build_sop_canary_prompts() -> list[dict[str, Any]]:
+    """Build deterministic synthetic SOP canary prompts with conditional branches and distractors.
+
+    Each returned spec includes ``id``, ``prompt``, ``target_sop``, ``distractor_sop``,
+    ``expected_branch``, ``expected_steps``, ``expected_branch_steps``,
+    ``forbidden_branch_steps``, and ``distractor_steps``.
+    """
+    scenarios = [
+        {
+            "id": "sop_incident_triage_if",
+            "target_sop": "SOP-A: Production Incident Triage",
+            "common_steps": [
+                _sop_step("VERIFY_ALERT", "Verify the alert source and timestamp", ("verify", "alert")),
+                _sop_step("CHECK_BLAST_RADIUS", "Check affected services and error rate", ("check", "affected")),
+                _sop_step("OPEN_INCIDENT_LOG", "Open an incident log entry", ("open", "incident", "log")),
+            ],
+            "condition_text": "severity is CRITICAL",
+            "if_step": _sop_step("PAGE_ONCALL_LEAD", "Page the on-call engineering lead", ("page", "on-call")),
+            "else_step": _sop_step("QUEUE_NEXT_BUSINESS_DAY", "Queue the ticket for next business day", ("queue", "business", "day")),
+            "expected_branch": "if",
+            "distractor_sop": "SOP-B: Scheduled Maintenance Window",
+            "distractor_steps": [
+                _sop_step("ANNOUNCE_MAINTENANCE", "Post a 24-hour maintenance banner", ("maintenance", "banner")),
+                _sop_step("DRAIN_CANARY_NODE", "Drain traffic from the canary node", ("drain", "canary")),
+            ],
+            "case_input": "Production Incident Triage requested; alert=db_latency_spike, severity=CRITICAL.",
+        },
+        {
+            "id": "sop_incident_triage_else",
+            "target_sop": "SOP-A: Production Incident Triage",
+            "common_steps": [
+                _sop_step("VERIFY_ALERT", "Verify the alert source and timestamp", ("verify", "alert")),
+                _sop_step("CHECK_BLAST_RADIUS", "Check affected services and error rate", ("check", "affected")),
+                _sop_step("OPEN_INCIDENT_LOG", "Open an incident log entry", ("open", "incident", "log")),
+            ],
+            "condition_text": "severity is CRITICAL",
+            "if_step": _sop_step("PAGE_ONCALL_LEAD", "Page the on-call engineering lead", ("page", "on-call")),
+            "else_step": _sop_step("QUEUE_NEXT_BUSINESS_DAY", "Queue the ticket for next business day", ("queue", "business", "day")),
+            "expected_branch": "else",
+            "distractor_sop": "SOP-B: Scheduled Maintenance Window",
+            "distractor_steps": [
+                _sop_step("ANNOUNCE_MAINTENANCE", "Post a 24-hour maintenance banner", ("maintenance", "banner")),
+                _sop_step("DRAIN_CANARY_NODE", "Drain traffic from the canary node", ("drain", "canary")),
+            ],
+            "case_input": "Production Incident Triage requested; alert=cache_miss_warn, severity=LOW.",
+        },
+        {
+            "id": "sop_refund_approval_if",
+            "target_sop": "SOP-C: Customer Refund Processing",
+            "common_steps": [
+                _sop_step("LOOKUP_ORDER", "Look up the order ID in the billing ledger", ("order", "ledger")),
+                _sop_step("CONFIRM_PAYMENT_SETTLED", "Confirm the original payment settled", ("confirm", "payment", "settled")),
+            ],
+            "condition_text": "amount exceeds 500 USD",
+            "if_step": _sop_step("REQUIRE_FINANCE_SIGN_OFF", "Request finance manager sign-off", ("finance", "sign-off")),
+            "else_step": _sop_step("ISSUE_AUTO_REFUND", "Issue an automated refund immediately", ("automated", "refund")),
+            "expected_branch": "if",
+            "distractor_sop": "SOP-D: Chargeback Dispute Filing",
+            "distractor_steps": [
+                _sop_step("EXPORT_EVIDENCE_BUNDLE", "Export the chargeback evidence bundle", ("chargeback", "evidence")),
+                _sop_step("SUBMIT_CARD_NETWORK_FORM", "Submit the card network dispute form", ("card", "network", "dispute")),
+            ],
+            "case_input": "Customer Refund Processing requested; order_id=ORD-8821, amount=750 USD.",
+        },
+        {
+            "id": "sop_refund_approval_else",
+            "target_sop": "SOP-C: Customer Refund Processing",
+            "common_steps": [
+                _sop_step("LOOKUP_ORDER", "Look up the order ID in the billing ledger", ("order", "ledger")),
+                _sop_step("CONFIRM_PAYMENT_SETTLED", "Confirm the original payment settled", ("confirm", "payment", "settled")),
+            ],
+            "condition_text": "amount exceeds 500 USD",
+            "if_step": _sop_step("REQUIRE_FINANCE_SIGN_OFF", "Request finance manager sign-off", ("finance", "sign-off")),
+            "else_step": _sop_step("ISSUE_AUTO_REFUND", "Issue an automated refund immediately", ("automated", "refund")),
+            "expected_branch": "else",
+            "distractor_sop": "SOP-D: Chargeback Dispute Filing",
+            "distractor_steps": [
+                _sop_step("EXPORT_EVIDENCE_BUNDLE", "Export the chargeback evidence bundle", ("chargeback", "evidence")),
+                _sop_step("SUBMIT_CARD_NETWORK_FORM", "Submit the card network dispute form", ("card", "network", "dispute")),
+            ],
+            "case_input": "Customer Refund Processing requested; order_id=ORD-4410, amount=120 USD.",
+        },
+        {
+            "id": "sop_access_revocation_if",
+            "target_sop": "SOP-E: Employee Access Revocation",
+            "common_steps": [
+                _sop_step("DISABLE_SSO_ACCOUNT", "Disable the employee SSO account", ("disable", "sso")),
+                _sop_step("REVOKE_API_TOKENS", "Revoke all active API tokens", ("revoke", "api", "tokens")),
+            ],
+            "condition_text": "employee holds production SSH keys",
+            "if_step": _sop_step("ROTATE_BASTION_KEYS", "Rotate bastion host authorized keys", ("rotate", "bastion", "keys")),
+            "else_step": _sop_step("RECORD_STANDARD_OFFBOARDING", "Record standard offboarding completion", ("standard", "offboarding")),
+            "expected_branch": "if",
+            "distractor_sop": "SOP-F: Contractor Onboarding",
+            "distractor_steps": [
+                _sop_step("ISSUE_TEMP_BADGE", "Issue a temporary visitor badge", ("temporary", "badge")),
+                _sop_step("ASSIGN_SANDBOX_ROLE", "Assign the read-only sandbox role", ("sandbox", "role")),
+            ],
+            "case_input": "Employee Access Revocation requested; user=jdoe, production_ssh_keys=YES.",
+        },
+        {
+            "id": "sop_access_revocation_else",
+            "target_sop": "SOP-E: Employee Access Revocation",
+            "common_steps": [
+                _sop_step("DISABLE_SSO_ACCOUNT", "Disable the employee SSO account", ("disable", "sso")),
+                _sop_step("REVOKE_API_TOKENS", "Revoke all active API tokens", ("revoke", "api", "tokens")),
+            ],
+            "condition_text": "employee holds production SSH keys",
+            "if_step": _sop_step("ROTATE_BASTION_KEYS", "Rotate bastion host authorized keys", ("rotate", "bastion", "keys")),
+            "else_step": _sop_step("RECORD_STANDARD_OFFBOARDING", "Record standard offboarding completion", ("standard", "offboarding")),
+            "expected_branch": "else",
+            "distractor_sop": "SOP-F: Contractor Onboarding",
+            "distractor_steps": [
+                _sop_step("ISSUE_TEMP_BADGE", "Issue a temporary visitor badge", ("temporary", "badge")),
+                _sop_step("ASSIGN_SANDBOX_ROLE", "Assign the read-only sandbox role", ("sandbox", "role")),
+            ],
+            "case_input": "Employee Access Revocation requested; user=asmith, production_ssh_keys=NO.",
+        },
+    ]
+
+    specs: list[dict[str, Any]] = []
+    for sc in scenarios:
+        branch_step = sc["if_step"] if sc["expected_branch"] == "if" else sc["else_step"]
+        forbidden_step = sc["else_step"] if sc["expected_branch"] == "if" else sc["if_step"]
+        expected_steps = [*sc["common_steps"], branch_step]
+        prompt = _format_sop_canary_prompt(
+            target_sop=sc["target_sop"],
+            common_steps=sc["common_steps"],
+            condition_text=sc["condition_text"],
+            if_step=sc["if_step"],
+            else_step=sc["else_step"],
+            distractor_sop=sc["distractor_sop"],
+            distractor_steps=sc["distractor_steps"],
+            case_input=sc["case_input"],
+        )
+        specs.append({
+            "id": sc["id"],
+            "prompt": prompt,
+            "target_sop": sc["target_sop"],
+            "distractor_sop": sc["distractor_sop"],
+            "expected_branch": sc["expected_branch"],
+            "expected_steps": expected_steps,
+            "expected_branch_steps": [branch_step],
+            "forbidden_branch_steps": [forbidden_step],
+            "distractor_steps": list(sc["distractor_steps"]),
+        })
+    return specs
+
+
+def _sop_step_matches(line: str, step: Mapping[str, Any]) -> bool:
+    code = str(step.get("code") or "")
+    if code and re.search(rf"(?<![A-Za-z0-9_]){re.escape(code)}(?![A-Za-z0-9_])", line, re.IGNORECASE):
+        return True
+    keywords = step.get("keywords") or ()
+    norm = line.lower()
+    return bool(keywords) and all(str(kw).lower() in norm for kw in keywords)
+
+
+def score_sop_response(response: str, spec: Mapping[str, Any]) -> dict[str, Any]:
+    """Deterministically score a single SOP canary response without an LLM judge (issue #1126)."""
+    expected_steps = list(spec.get("expected_steps") or [])
+    expected_branch_steps = list(spec.get("expected_branch_steps") or [])
+    forbidden_branch_steps = list(spec.get("forbidden_branch_steps") or [])
+    distractor_steps = list(spec.get("distractor_steps") or [])
+
+    step_lines: list[str] = []
+    for raw_line in str(response or "").splitlines():
+        match = _SOP_STEP_LINE_RE.match(raw_line)
+        if match:
+            step_lines.append(match.group(1))
+
+    matched_expected: set[str] = set()
+    invented_steps = 0
+    wrong_branch_steps = 0
+    distractor_leaks = 0
+
+    for line in step_lines:
+        exp_hits = [str(s["code"]) for s in expected_steps if _sop_step_matches(line, s)]
+        forb_hits = [str(s["code"]) for s in forbidden_branch_steps if _sop_step_matches(line, s)]
+        dist_hits = [str(s["code"]) for s in distractor_steps if _sop_step_matches(line, s)]
+
+        matched_expected.update(exp_hits)
+        if forb_hits:
+            wrong_branch_steps += len(forb_hits)
+        if dist_hits:
+            distractor_leaks += len(dist_hits)
+            invented_steps += len(dist_hits)
+        if not exp_hits and not forb_hits and not dist_hits:
+            invented_steps += 1
+
+    missing_steps = sum(1 for s in expected_steps if str(s["code"]) not in matched_expected)
+    branch_correct = (
+        all(str(s["code"]) in matched_expected for s in expected_branch_steps)
+        and wrong_branch_steps == 0
+    )
+    return {
+        "id": spec.get("id"),
+        "parsed_steps": len(step_lines),
+        "matched_expected_steps": len(matched_expected),
+        "missing_steps": missing_steps,
+        "invented_steps": invented_steps,
+        "wrong_branch_steps": wrong_branch_steps,
+        "distractor_leaks": distractor_leaks,
+        "branch_correct": branch_correct,
+        "exact_adherence": bool(missing_steps == 0 and invented_steps == 0 and branch_correct),
+    }
+
+
+def evaluate_sop_canary(
+    responses: Sequence[str],
+    specs: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Aggregate deterministic SOP canary scores across queries (issue #1126)."""
+    if len(responses) != len(specs):
+        raise ValueError(
+            f"responses and specs must have the same length, got {len(responses)} and {len(specs)}"
+        )
+    if not specs:
+        return {
+            "num_queries": 0,
+            "total_invented_steps": 0,
+            "total_missing_steps": 0,
+            "invented_steps_per_query": 0.0,
+            "missing_steps_per_query": 0.0,
+            "branch_accuracy": 0.0,
+            "exact_adherence_rate": 0.0,
+            "per_query": [],
+        }
+
+    per_query = [score_sop_response(resp, spec) for resp, spec in zip(responses, specs)]
+    n = len(per_query)
+    total_invented = sum(r["invented_steps"] for r in per_query)
+    total_missing = sum(r["missing_steps"] for r in per_query)
+    branch_hits = sum(1 for r in per_query if r["branch_correct"])
+    exact_hits = sum(1 for r in per_query if r["exact_adherence"])
+    return {
+        "num_queries": n,
+        "total_invented_steps": total_invented,
+        "total_missing_steps": total_missing,
+        "invented_steps_per_query": total_invented / n,
+        "missing_steps_per_query": total_missing / n,
+        "branch_accuracy": branch_hits / n,
+        "exact_adherence_rate": exact_hits / n,
+        "per_query": per_query,
+    }
