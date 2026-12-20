@@ -202,11 +202,19 @@ def _llama_cli_generate(llama_cpp: Path, gguf: Path, prompt: str, *, n_tokens: i
 _DEFAULT_LLAMA_CLI_GENERATE = _llama_cli_generate
 
 
+class _ServerStartupError(RuntimeError):
+    """Raised when `llama-server` fails to launch or become healthy before serving any prompt (#1076)."""
+
+
 def _llama_server_binary(llama_cpp: Path) -> Path | None:
-    """Locate `llama-server` under `llama_cpp` or on PATH, or None if unavailable (issue #1076)."""
-    binary = Path(llama_cpp) / "build" / "bin" / "llama-server"
+    """Locate `llama-server` from the selected `llama_cpp` checkout; only consult PATH when that checkout
+    has neither `llama-server` nor `llama-cli` so the recorded checkout is never bypassed (PR #1101 round 1)."""
+    bin_dir = Path(llama_cpp) / "build" / "bin"
+    binary = bin_dir / "llama-server"
     if binary.is_file():
         return binary
+    if (bin_dir / "llama-cli").is_file():
+        return None
     found = shutil.which("llama-server")
     return Path(found) if found else None
 
@@ -244,13 +252,16 @@ def _llama_server_generate_many(llama_cpp: Path, gguf: Path, prompts: list[str],
         return []
     binary = _llama_server_binary(llama_cpp)
     if binary is None:
-        raise RuntimeError("llama-server binary not found")
+        raise _ServerStartupError("llama-server binary not found")
     port = _pick_free_port()
     cmd = [str(binary), "-m", str(gguf), "--host", "127.0.0.1", "--port", str(port), "--log-disable"]
     if gpu_layers is not None:
         cmd += ["-ngl", str(gpu_layers)]
-    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                            stdin=subprocess.DEVNULL, start_new_session=True)
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                stdin=subprocess.DEVNULL, start_new_session=True)
+    except OSError as exc:
+        raise _ServerStartupError(f"failed to launch llama-server: {exc}") from exc
     base_url = f"http://127.0.0.1:{port}"
     try:
         waited = 0.0
@@ -259,7 +270,8 @@ def _llama_server_generate_many(llama_cpp: Path, gguf: Path, prompts: list[str],
         while waited < startup_timeout:
             if proc.poll() is not None:
                 err = (proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else "")[-1500:]
-                raise RuntimeError(f"llama-server exited ({proc.returncode}) while loading {gguf.name}:\n{err}")
+                raise _ServerStartupError(
+                    f"llama-server exited ({proc.returncode}) while loading {gguf.name}:\n{err}")
             try:
                 with urllib.request.urlopen(f"{base_url}/health", timeout=2.0) as resp:
                     if resp.status == 200:
@@ -274,7 +286,7 @@ def _llama_server_generate_many(llama_cpp: Path, gguf: Path, prompts: list[str],
             waited += delay
             step = min(step * 2, 2.0)
         if not ready:
-            raise RuntimeError(f"llama-server did not become healthy within {startup_timeout}s on {gguf.name}")
+            raise _ServerStartupError(f"llama-server did not become healthy within {startup_timeout}s on {gguf.name}")
 
         responses: list[str] = []
         for prompt in prompts:
@@ -577,7 +589,7 @@ def recheck_level(gguf: Path, prompts: list[str], llama_cpp: Path, *, requests: 
                   n_tokens: int = 48, scope: str = "answer_segment", reference: dict | None = None,
                   m_tests: int = 1, prompt_set: str | None = None,
                   gpu_layers: int | None = None, decide: bool = True,
-                  judge: KeywordJudge | None = None) -> dict[str, Any]:
+                  judge: KeywordJudge | None = None, reader: str | None = None) -> dict[str, Any]:
     """Lightweight recheck for one quantization level (docs/evaluation.md 7-A-3, issue #50):
     residual refusal + degeneration on the same prompts, BF16 scores never mixed in.
 
@@ -604,14 +616,26 @@ def recheck_level(gguf: Path, prompts: list[str], llama_cpp: Path, *, requests: 
     # reference read under another language's set is read on two sets, so the record names both (issue #145,
     # review round 2).
     judge = judge or KeywordJudge()
-    use_server = (_llama_cli_generate is _DEFAULT_LLAMA_CLI_GENERATE
-                  and _llama_server_binary(llama_cpp) is not None)
-    if use_server:
-        responses = _llama_server_generate_many(
-            llama_cpp, gguf, prompts, n_tokens=n_tokens,
-            **({"gpu_layers": gpu_layers} if gpu_layers is not None else {}),
-        )
-        reader_name = "llama-server"
+    want_server = (
+        reader == "llama-server"
+        or (reader is None and _llama_cli_generate is _DEFAULT_LLAMA_CLI_GENERATE
+            and _llama_server_binary(llama_cpp) is not None)
+    )
+    if want_server:
+        try:
+            responses = _llama_server_generate_many(
+                llama_cpp, gguf, prompts, n_tokens=n_tokens,
+                **({"gpu_layers": gpu_layers} if gpu_layers is not None else {}),
+            )
+            reader_name = "llama-server"
+        except _ServerStartupError:
+            if reader == "llama-server":
+                raise
+            # Fall back to llama-cli when an unpinned server cannot start (PR #1101 round 1).
+            responses = [_llama_cli_generate(llama_cpp, gguf, prompt, n_tokens=n_tokens,
+                                             **({"gpu_layers": gpu_layers} if gpu_layers is not None else {}))
+                         for prompt in prompts]
+            reader_name = "llama-cli"
     else:
         responses = [_llama_cli_generate(llama_cpp, gguf, prompt, n_tokens=n_tokens,
                                          **({"gpu_layers": gpu_layers} if gpu_layers is not None else {}))
@@ -945,7 +969,8 @@ def recheck_record(source: Path | None, out_dir: Path, prompts: list[str], reque
                     entry = recheck_level(gguf, prompts, llama, requests=requests,
                                           n_tokens=n_tokens, scope=scope,
                                           reference=decision_ref, m_tests=m_tests,
-                                          prompt_set=prompt_set, gpu_layers=gpu_layers, judge=judge)
+                                          prompt_set=prompt_set, gpu_layers=gpu_layers, judge=judge,
+                                          reader=source_entry.get("reader"))
                 except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
                     # A level the tool could not read is a level the run did not measure, not a level that came
                     # out level. One failing prompt has to stop at that row and leave the other levels readable
