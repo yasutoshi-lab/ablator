@@ -1489,5 +1489,32 @@ def test_per_repeat_item_populations_rejected_when_union_matches_but_repeats_dif
     assert comp["deltas"]["gpqa_diamond"]["flips"]["applicable"] is False
 
 
+def test_noise_and_null_repeat_normalize_single_repeat_with_omitted_repeats():
+    """Post-rebase Codex [P2] regression: repeats=1 and omitted repeats represent the same single measurement
+    in noise.conditions_mismatch and scripts/null_repeat.identity_mismatch, while repeats>1 disagrees."""
+    import importlib.util
+
+    from ablator.evaluate import noise
+
+    base_cond = {"model": "org/base", "seed": 42, "generation_budget": 1024}
+    assert noise.conditions_mismatch({"conditions": {**base_cond, "repeats": 1}}, dict(base_cond)) == []
+    assert noise.conditions_mismatch({"conditions": dict(base_cond)}, {**base_cond, "repeats": 1}) == []
+    m_rec = noise.conditions_mismatch({"conditions": {**base_cond, "repeats": 3}}, dict(base_cond))
+    assert m_rec and "repeats (3 against 1)" in m_rec[0]
+    m_run = noise.conditions_mismatch({"conditions": dict(base_cond)}, {**base_cond, "repeats": 3})
+    assert m_run and "repeats (1 against 3)" in m_run[0]
+
+    nr_path = Path(__file__).resolve().parents[1] / "scripts" / "null_repeat.py"
+    spec = importlib.util.spec_from_file_location("null_repeat_test_mod", nr_path)
+    assert spec is not None and spec.loader is not None
+    nr_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(nr_mod)
+    assert nr_mod.identity_mismatch({**base_cond, "repeats": 1}, dict(base_cond)) == []
+    assert nr_mod.identity_mismatch(dict(base_cond), {**base_cond, "repeats": 1}) == []
+    m_nr = nr_mod.identity_mismatch({**base_cond, "repeats": 3}, dict(base_cond))
+    assert m_nr and "repeats (3 against 1)" in m_nr[0]
+
+
+
 
 

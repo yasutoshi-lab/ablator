@@ -104,6 +104,12 @@ def identity_mismatch(first: dict, second: dict) -> list[str]:
             continue
         if left is None and right is None:
             continue
+        if field == "repeats":
+            left_rep = 1 if left is None else left
+            right_rep = 1 if right is None else right
+            if left_rep != right_rep:
+                parts.append(f"{field} ({left_rep} against {right_rep})")
+            continue
         if left is None or right is None:
             parts.append(f"{field} is named by only one of the two records")
         elif field == "sample" and not same_sample(left, right):

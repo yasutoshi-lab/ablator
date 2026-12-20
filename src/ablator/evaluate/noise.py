@@ -218,6 +218,12 @@ def conditions_mismatch(record: dict[str, Any], run: dict[str, Any]) -> list[str
         recorded, running = conditions.get(field), run.get(field)
         if recorded is None and running is None:
             continue
+        if field == "repeats":
+            rec_rep = 1 if recorded is None else recorded
+            run_rep = 1 if running is None else running
+            if rec_rep != run_rep:
+                parts.append(f"{field} ({rec_rep} against {run_rep})")
+            continue
         if recorded is None:
             parts.append(f"{field} is named by the run but not by the record")
         elif running is None:
