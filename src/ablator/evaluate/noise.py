@@ -32,6 +32,8 @@ applicable there instead of reading a mean of trials as one draw (issue #91, iss
 from __future__ import annotations
 
 import json
+import math
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -524,3 +526,131 @@ def sample_mismatch(record: dict[str, Any], run: dict[str, Any]) -> list[str]:
                  f"{len(set(running))} items, which are not the same items")]
 
     return []
+
+
+def _finite_float(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    f = float(value)
+    return f if math.isfinite(f) else None
+
+
+def compare_delta_to_seed_noise(
+    delta: float | None,
+    seed_values: Sequence[float] | None,
+    *,
+    multiplier: float = 1.0,
+    tolerance: float = 1e-12,
+) -> dict[str, Any]:
+    """Compare an observed delta against single-run seed variability (issue #926).
+
+    Computes `seed_std` (sample standard deviation with `ddof=1`) across `seed_values` when
+    at least 2 finite seed measurements are available, and checks whether `abs(delta)` exceeds
+    `multiplier * seed_std` (default `multiplier=1.0`, consistent with `difference_decision`).
+
+    When fewer than 2 seeds are available, returns `status="unmeasured"` and
+    `label="n/a (<2 seeds)"` rather than claiming zero noise.
+    """
+    mult = _finite_float(multiplier)
+    if mult is None or mult <= 0.0:
+        raise ValueError(f"multiplier must be a finite positive number, got {multiplier!r}")
+    tol = _finite_float(tolerance)
+    if tol is None or tol < 0.0:
+        raise ValueError(f"tolerance must be a finite non-negative number, got {tolerance!r}")
+
+    values: list[float] = []
+    if seed_values is not None:
+        for v in seed_values:
+            fv = _finite_float(v)
+            if fv is not None:
+                values.append(fv)
+
+    n_seeds = len(values)
+    delta_f = _finite_float(delta)
+
+    if n_seeds < 2:
+        return {
+            "status": "unmeasured",
+            "n_seeds": n_seeds,
+            "seed_std": None,
+            "multiplier": mult,
+            "seed_noise_threshold": None,
+            "delta": delta_f,
+            "exceeds_seed_noise": None,
+            "delta_to_seed_std_ratio": None,
+            "reference_only": False,
+            "zero_variance": False,
+            "label": "n/a (<2 seeds)",
+            "reason": f"fewer than 2 seeds available (n_seeds={n_seeds}), so seed variability was not measured",
+        }
+
+    constant = all(v == values[0] for v in values)
+    seed_std = 0.0 if constant else sample_sd(values)
+    assert seed_std is not None
+    threshold = mult * seed_std
+    reference_only = n_seeds == 2
+
+    if delta_f is None:
+        return {
+            "status": "unmeasured",
+            "n_seeds": n_seeds,
+            "seed_std": seed_std,
+            "multiplier": mult,
+            "seed_noise_threshold": threshold,
+            "delta": None,
+            "exceeds_seed_noise": None,
+            "delta_to_seed_std_ratio": None,
+            "reference_only": reference_only,
+            "zero_variance": seed_std == 0.0,
+            "label": "n/a (no delta)",
+            "reason": "no finite delta was available to compare against seed variability",
+        }
+
+    abs_delta = abs(delta_f)
+    ref_suffix = ", reference only" if reference_only else ""
+    if seed_std == 0.0:
+        exceeds = bool(abs_delta > tol)
+        ratio = None
+        label = f"{'yes' if exceeds else 'no'} (seed_std=0, n={n_seeds}{ref_suffix})"
+        reason = (
+            f"seed_std is 0.0 across {n_seeds} seeds; |delta|={abs_delta:.4g} "
+            + ("exceeds 0" if exceeds else "is 0")
+        )
+    else:
+        exceeds = bool(abs_delta > threshold + tol)
+        ratio = abs_delta / seed_std
+        label = f"{'yes' if exceeds else 'no'} ({ratio:.2f}x seed_std, n={n_seeds}{ref_suffix})"
+        reason = (
+            f"|delta|={abs_delta:.4g} "
+            + (">" if exceeds else "<=")
+            + f" {mult:g} * seed_std ({threshold:.4g}, n={n_seeds})"
+        )
+    if reference_only:
+        reason += " (reference only: n_seeds=2 has 1 df)"
+
+    return {
+        "status": "measured",
+        "n_seeds": n_seeds,
+        "seed_std": seed_std,
+        "multiplier": mult,
+        "seed_noise_threshold": threshold,
+        "delta": delta_f,
+        "exceeds_seed_noise": exceeds,
+        "delta_to_seed_std_ratio": ratio,
+        "reference_only": reference_only,
+        "zero_variance": seed_std == 0.0,
+        "label": label,
+        "reason": reason,
+    }
+
+
+def format_exceeds_seed_noise(comparison: dict[str, Any] | None) -> str:
+    """Format a `compare_delta_to_seed_noise(...)` result for a Markdown table cell (issue #926)."""
+    if not isinstance(comparison, dict):
+        return "n/a (<2 seeds)"
+    label = comparison.get("label")
+    if isinstance(label, str) and label:
+        return label
+    if comparison.get("status") != "measured":
+        return "n/a (<2 seeds)"
+    return "yes" if comparison.get("exceeds_seed_noise") else "no"

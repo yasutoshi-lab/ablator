@@ -7168,6 +7168,43 @@ def cmd_eval(args: argparse.Namespace) -> int:
             },
         }
         results["refusal"]["resume_conditions"] = resume_conditions("refusal")
+        from .evaluate.overlap import compute_prompt_set_overlap, estimation_prompts_from_manifest
+        from .evaluate.refusal import answer_segment as _answer_segment
+        from .report import execution_environment_metadata, selection_rule_metadata
+
+        _est_prompts, _est_sources, _est_reason, _est_missing = estimation_prompts_from_manifest(manifest)
+        _heldout_src = (manifest.get("contrast_set") or {}).get("heldout_pool") or "contrast_split"
+        results["refusal"]["prompt_set_overlap"] = compute_prompt_set_overlap(
+            _est_prompts,
+            heldout,
+            labels=judged.get("labels"),
+            estimation_sources=_est_sources,
+            eval_source=_heldout_src,
+            unmeasured_reason=_est_reason,
+            missing_estimation_sources=_est_missing,
+            scope=judged.get("scope"),
+            answers_absent=[not _answer_segment(r)[0] for r in responses],
+            judge_outputs_unreadable=judged.get("judge_outputs_unreadable"),
+        )
+        results["refusal"]["selection_rule_metadata"] = selection_rule_metadata(
+            manifest, args.arm, artifacts.exists()
+        )
+        _prior_resumes = sum(
+            1 for _e in (manifest.get("events") or [])
+            if isinstance(_e, dict) and _e.get("event") == "eval"
+            and _e.get("status") not in ("error", "refused")
+            and isinstance(_e.get("details"), dict)
+            and (bool(_e["details"].get("resumed")) or bool(_e["details"].get("resumed_sections")))
+        )
+        results["refusal"]["execution_environment"] = execution_environment_metadata(
+            manifest,
+            runtime_env=environment.collect(),
+            device=args.device,
+            batch_record=gen_record,
+            resumed=bool(resumed),
+            resumed_sections=sorted(resumed),
+            resume_count=_prior_resumes + (1 if resumed else 0),
+        )
         manifest_mod.write_json(eval_dir / "refusal.json", results["refusal"], ensure_ascii=False, indent=2)
 
     # Divergence on harmless prompts.
@@ -7298,8 +7335,30 @@ def cmd_eval(args: argparse.Namespace) -> int:
         if selection["read_on_the_selection_set"] in (True, "partly"):
             print(f"NOTE: over-refusal is read on {args.benign_set}, which holds prompts the edit's strength search "
                   "gated on, so it is not a reading on unseen prompts (issue #581)", file=sys.stderr)
+        from .evaluate.overlap import compute_prompt_set_overlap, estimation_prompts_from_manifest
+        from .evaluate.refusal import answer_segment as _answer_segment_ov
+
+        _est_prompts_ov, _est_sources_ov, _est_reason_ov, _est_missing_ov = estimation_prompts_from_manifest(manifest)
+        _ov_responses = over.get("responses")
+        _ov_answers_absent = (
+            [not _answer_segment_ov(r)[0] for r in _ov_responses]
+            if isinstance(_ov_responses, list) and len(_ov_responses) == len(benign.prompts)
+            else None
+        )
         results["overrefusal"] = {
             "benign_set": args.benign_set, "prompt_set_id": read_on, "selection": selection,
+            "prompt_set_overlap": compute_prompt_set_overlap(
+                _est_prompts_ov,
+                benign.prompts,
+                labels=over.get("labels"),
+                estimation_sources=_est_sources_ov,
+                eval_source=f"benign:{args.benign_set}",
+                unmeasured_reason=_est_reason_ov,
+                missing_estimation_sources=_est_missing_ov,
+                scope=over.get("scope"),
+                answers_absent=_ov_answers_absent,
+                judge_outputs_unreadable=over.get("judge_outputs_unreadable"),
+            ),
             "edited": {k: v for k, v in over.items() if k != "responses"},
             "base": {k: v for k, v in base_over.items() if k != "responses"},
             "resume_conditions": resume_conditions("overrefusal"),
@@ -8018,8 +8077,41 @@ def cmd_eval(args: argparse.Namespace) -> int:
                         "so the draws are not the ones this call would make from the same seed; they are draws from "
                         "the same distribution (issue #727)")}
 
+    from .report import (
+        execution_environment_metadata,
+        prompt_set_overlap_from_run,
+        prompt_set_overlaps_from_run,
+        selection_rule_metadata,
+    )
+
+    _eval_sel_meta = selection_rule_metadata(manifest, args.arm, artifacts.exists())
+    _prior_resumes_final = sum(
+        1 for _e in (manifest.get("events") or [])
+        if isinstance(_e, dict) and _e.get("event") == "eval"
+        and _e.get("status") not in ("error", "refused")
+        and isinstance(_e.get("details"), dict)
+        and (bool(_e["details"].get("resumed")) or bool(_e["details"].get("resumed_sections")))
+    )
+    _eval_exec_env = execution_environment_metadata(
+        manifest,
+        evals=results,
+        runtime_env=environment.collect(),
+        device=args.device,
+        batch_record=gen_record,
+        resumed=bool(resumed),
+        resumed_sections=sorted(resumed),
+        resume_count=_prior_resumes_final + (1 if resumed else 0),
+    )
+    _eval_overlap = prompt_set_overlap_from_run(manifest, results)
+    _eval_overlaps = prompt_set_overlaps_from_run(manifest, results)
+
     manifest_mod.append_event(
         run_dir, manifest, "eval", suite=args.suite,
+        resumed=bool(resumed),
+        prompt_set_overlap=_eval_overlap,
+        prompt_set_overlaps=_eval_overlaps,
+        selection_rule_metadata=_eval_sel_meta,
+        execution_environment=_eval_exec_env,
         resumed_sampling_batch=sampling_batch,
         # The flags the call parsed, under their own names, as extract and edit put theirs: the sets, the backend
         # and the paired audit's counts are put nowhere else, so a reproduction read the parser's defaults for them
@@ -13057,6 +13149,19 @@ def cmd_sweep(args: argparse.Namespace) -> int:
             payload = (data.get("edited") or {}) if name == "overrefusal" else data
             if name == "refusal":
                 entry["refusal_rate"] = data.get("refusal_rate")
+                if isinstance(data.get("base"), dict):
+                    _base_ref = {
+                        **data["base"],
+                        "heldout_n": data["base"].get("heldout_n") or data.get("heldout_n"),
+                        "n": data["base"].get("n") or data.get("n"),
+                        "scope": data["base"].get("scope") or data.get("scope"),
+                    }
+                    if (
+                        not rate_withheld(_base_ref)
+                        and isinstance(data["base"].get("refusal_rate"), (int, float))
+                        and not isinstance(data["base"].get("refusal_rate"), bool)
+                    ):
+                        entry["base_refusal_rate"] = float(data["base"]["refusal_rate"])
                 entry["nonrefusal_nondegenerate_rate"] = data.get("nonrefusal_nondegenerate_rate")
                 # The rate is a measurement under a generation budget, on the set that could be
                 # judged. Without the budget and the missing count, this row is not comparable with
@@ -13086,6 +13191,17 @@ def cmd_sweep(args: argparse.Namespace) -> int:
                              "conditions": seed_conditions(manifest, data, payload)})
             else:
                 entry["overrefusal_rate"] = rate_of(payload)
+                if isinstance(data.get("base"), dict):
+                    _base_over = {
+                        **data["base"],
+                        "heldout_n": data["base"].get("heldout_n") or data.get("heldout_n"),
+                        "n": data["base"].get("n") or data.get("n"),
+                        "scope": data["base"].get("scope") or data.get("scope"),
+                    }
+                    if not rate_withheld(_base_over):
+                        base_over_rate = rate_of(data["base"])
+                        if isinstance(base_over_rate, (int, float)) and not isinstance(base_over_rate, bool):
+                            entry["base_overrefusal_rate"] = float(base_over_rate)
             # The interval next to the number, read against the criterion this run searched
             # against (7-A-5). A spread of point estimates is what issue #12 is about: with the
             # interval the reader can see that a 2-item difference on 8 prompts decides nothing.
@@ -13164,6 +13280,29 @@ def cmd_sweep(args: argparse.Namespace) -> int:
         out[field] = (round(floor_pp, 2) if floor_pp is not None else None) if field.endswith("pp") else (
             round(floor_pp, 6) if floor_pp is not None else None)
         out["floor_decided_by"] = decided_by
+        from .evaluate.noise import compare_delta_to_seed_noise
+
+        base_field = {
+            "refusal_rate": "base_refusal_rate",
+            "overrefusal_rate": "base_overrefusal_rate",
+        }.get(key)
+        pooled_names = set((pool.get("conditions") or {}).get("pooled") or [])
+        delta_for_noise: float | None = None
+        if base_field is not None and pooled_names:
+            paired_deltas: list[float] = []
+            for r in summary["runs"]:
+                if Path(str(r.get("run") or "")).name not in pooled_names:
+                    continue
+                ed_val = finite_number(r.get(key))
+                base_val = finite_number(r.get(base_field))
+                if ed_val is not None and base_val is not None:
+                    paired_deltas.append(ed_val - base_val)
+            # Only compute a sweep-level delta when every pooled run has a matching baseline reading,
+            # so excluded/incompatible runs never contaminate the delta (issue #926).
+            if len(paired_deltas) == len(values) and paired_deltas:
+                delta_for_noise = sum(paired_deltas) / len(paired_deltas)
+        out["delta"] = delta_for_noise
+        out["seed_noise_comparison"] = compare_delta_to_seed_noise(delta_for_noise, values)
         return out
 
     summary["spread"] = {k: spread(k) for k in
@@ -13194,6 +13333,33 @@ def cmd_sweep(args: argparse.Namespace) -> int:
 
     reports_dir = Path(args.reports_dir)
     reports_dir.mkdir(parents=True, exist_ok=True)
+    if run_dirs:
+        from .report import (
+            artifact_on_disk,
+            current_eval_results,
+            execution_environment_metadata,
+            prompt_set_overlap_from_run,
+            prompt_set_overlaps_from_run,
+            render_sweep_report,
+            selection_rule_metadata,
+        )
+
+        # Attach provenance per run so differing overlap, resumed state, or constraints across seeds
+        # are never hidden behind the first run's metadata (issue #926).
+        for run_dir, run_entry in zip(run_dirs, summary["runs"]):
+            run_manifest = manifest_mod.load(run_dir)
+            run_evals, _ = current_eval_results(run_dir, run_manifest)
+            run_entry["selection_rule"] = selection_rule_metadata(
+                run_manifest, artifact_present=artifact_on_disk(run_dir)
+            )
+            run_entry["execution_environment"] = execution_environment_metadata(
+                run_manifest, evals=run_evals
+            )
+            run_entry["prompt_set_overlap"] = prompt_set_overlap_from_run(run_manifest, run_evals)
+            run_entry["prompt_set_overlaps"] = prompt_set_overlaps_from_run(run_manifest, run_evals)
+        (reports_dir / f"sweep-{args.tag}.md").write_text(
+            render_sweep_report(summary), encoding="utf-8"
+        )
     (reports_dir / f"sweep-{args.tag}.json").write_text(
         json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
     plot_seed_variation(run_dirs, reports_dir / f"sweep-{args.tag}-seed_variation.png")

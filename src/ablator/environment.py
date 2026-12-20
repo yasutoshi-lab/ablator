@@ -169,8 +169,13 @@ def collect() -> dict[str, Any]:
     cuda_build = getattr(getattr(torch, "version", None), "cuda", None) if torch is not None else None
     info["torch_cuda"] = str(cuda_build) if cuda_build else "not-built-with-cuda"
     if torch is not None and torch.cuda.is_available():
-        info["gpu"] = str(torch.cuda.get_device_name(0))
-        info["gpu_count"] = int(torch.cuda.device_count())
+        try:
+            count = int(torch.cuda.device_count())
+            if count > 0:
+                info["gpu"] = str(torch.cuda.get_device_name(0))
+                info["gpu_count"] = count
+        except RuntimeError:
+            pass
     for module in ("transformers", "lm_eval"):
         try:
             info[module] = str(__import__(module).__version__)
