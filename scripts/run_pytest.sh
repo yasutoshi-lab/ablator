@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Serialized, resource-capped pytest wrapper for parallel worktree and agent runs.
+#
+# Environment variables:
+#   ABLATOR_PYTEST_LOCK        Path to flock file (default: /tmp/ablator-pytest.lock)
+#   ABLATOR_PYTEST_BIN         Override pytest executable (e.g., path to pytest or fake wrapper)
+#   ABLATOR_PYTEST_SYSTEMD     "auto" (default), "1", or "0" to control systemd-run --user --scope
+#   ABLATOR_PYTEST_MEMORY_MAX  systemd MemoryMax limit (default: 8G)
+#   ABLATOR_PYTEST_CPU_QUOTA   systemd CPUQuota limit (default: 400%)
+#   ABLATOR_PYTEST_TASKS_MAX   systemd TasksMax limit (default: 1024)
+#   ABLATOR_PYTEST_TIMEOUT     Timeout in seconds; 0 disables timeout (default: 1200)
+#   OMP_NUM_THREADS            Default: 4
+#   OPENBLAS_NUM_THREADS       Default: 4
+#   MKL_NUM_THREADS            Default: 4
+#   NUMEXPR_NUM_THREADS        Default: 4
+
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
+export OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-4}"
+export MKL_NUM_THREADS="${MKL_NUM_THREADS:-4}"
+export NUMEXPR_NUM_THREADS="${NUMEXPR_NUM_THREADS:-4}"
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+if [[ -n "${ABLATOR_PYTEST_BIN:-}" ]]; then
+  pytest_cmd=("$ABLATOR_PYTEST_BIN")
+elif [[ -x "$repo_root/.venv/bin/python" ]]; then
+  pytest_cmd=("$repo_root/.venv/bin/python" -m pytest)
+elif command -v python3 >/dev/null 2>&1; then
+  pytest_cmd=(python3 -m pytest)
+else
+  echo "run_pytest.sh: unable to locate pytest or python3" >&2
+  exit 127
+fi
+
+if [[ $# -gt 0 ]]; then
+  run_cmd=("${pytest_cmd[@]}" "$@")
+else
+  run_cmd=("${pytest_cmd[@]}")
+fi
+
+if command -v nice >/dev/null 2>&1; then
+  run_cmd=(nice -n 10 "${run_cmd[@]}")
+fi
+
+timeout_sec="${ABLATOR_PYTEST_TIMEOUT:-1200}"
+if [[ -n "$timeout_sec" && "$timeout_sec" != "0" ]] && command -v timeout >/dev/null 2>&1; then
+  run_cmd=(timeout "$timeout_sec" "${run_cmd[@]}")
+fi
+
+systemd_args=(
+  systemd-run --user --scope --quiet --collect
+  -p "MemoryMax=${ABLATOR_PYTEST_MEMORY_MAX:-8G}"
+  -p "CPUQuota=${ABLATOR_PYTEST_CPU_QUOTA:-400%}"
+  -p "TasksMax=${ABLATOR_PYTEST_TASKS_MAX:-1024}"
+  --
+)
+
+use_systemd=0
+systemd_mode="${ABLATOR_PYTEST_SYSTEMD:-auto}"
+case "$systemd_mode" in
+  0|false|FALSE|no|NO)
+    use_systemd=0
+    ;;
+  1|true|TRUE|yes|YES)
+    if [[ "$(uname -s)" == "Linux" ]] && command -v systemd-run >/dev/null 2>&1; then
+      use_systemd=1
+    fi
+    ;;
+  auto|AUTO)
+    if [[ "$(uname -s)" == "Linux" ]] \
+      && command -v systemd-run >/dev/null 2>&1 \
+      && "${systemd_args[@]}" true >/dev/null 2>&1; then
+      use_systemd=1
+    fi
+    ;;
+  *)
+    echo "run_pytest.sh: invalid ABLATOR_PYTEST_SYSTEMD value: $systemd_mode (expected auto, 1, or 0)" >&2
+    exit 2
+    ;;
+esac
+
+if [[ "$use_systemd" -eq 1 ]]; then
+  run_cmd=("${systemd_args[@]}" "${run_cmd[@]}")
+fi
+
+lock_file="${ABLATOR_PYTEST_LOCK:-/tmp/ablator-pytest.lock}"
+mkdir -p "$(dirname "$lock_file")"
+if command -v flock >/dev/null 2>&1; then
+  exec flock "$lock_file" "${run_cmd[@]}"
+elif command -v python3 >/dev/null 2>&1; then
+  exec python3 -c '
+import fcntl, os, sys
+lock_path = sys.argv[1]
+cmd = sys.argv[2:]
+fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o666)
+fcntl.flock(fd, fcntl.LOCK_EX)
+os.set_inheritable(fd, True)
+os.execvp(cmd[0], cmd)
+' "$lock_file" "${run_cmd[@]}"
+else
+  echo "run_pytest.sh: neither flock nor python3 is available for locking" >&2
+  exit 1
+fi
