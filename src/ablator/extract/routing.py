@@ -316,39 +316,68 @@ class RouterCounters:
             row_as_it_came = self.row_sum.setdefault(layer, [0.0] * experts)
             if len(row_as_it_came) < experts:
                 row_as_it_came.extend([0.0] * (experts - len(row_as_it_came)))
+        # Vectorize per-token accumulation on-device to avoid O(B*T) CUDA syncs (issue #1081).
+        sel_rows: list[int] = []
+        sel_pos: list[int] = []
         for row in range(batch):
             places = self.positions_read(row, mask)
             if not places:
                 continue
             self.rows_read[layer] = self.rows_read.get(layer, 0) + 1
             self.tokens_read[layer] = self.tokens_read.get(layer, 0) + len(places)
-            for pos in places:
-                indexes = [int(x) for x in picked[row, pos].tolist()]
-                for index in indexes:
-                    if index >= len(row_counts):
-                        row_counts.append(0)
-                    row_counts[index] += 1
-                    self.max_index_seen[layer] = max(self.max_index_seen.get(layer, -1), index)
-                if read["probability_row"] is not None:
-                    values, reading = self.probability_reading(read["probability_row"][row, pos])
-                    if values is None:
-                        # Nothing named the function, so the row the router put cannot be read as the probability
-                        # the model applies. The sum is named as nothing read, not as zeros a mapping could divide
-                        # by (issue #192, PR #207 review round 1).
-                        self.probability_not_read[layer] = reading
-                    else:
-                        self.name_reading(layer, reading)
-                        for i, p in enumerate(values.tolist()):
-                            row_sums[i] += float(p)
-                        for i, p in enumerate(read["probability_row"][row, pos].float().tolist()):
-                            row_as_it_came[i] += float(p)
-                # The weights travel in the order the router put its selection, so the two sides of the tuple are
-                # read together on the row the router answered with (issue #192).
+            sel_rows.extend([row] * len(places))
+            sel_pos.extend(places)
+
+        if sel_rows:
+            row_t = torch.tensor(sel_rows, dtype=torch.long, device=picked.device)
+            pos_t = torch.tensor(sel_pos, dtype=torch.long, device=picked.device)
+            sel_picked = picked[row_t, pos_t]  # (N, top_k)
+            flat_idx = sel_picked.reshape(-1).long()
+            if flat_idx.numel() > 0:
+                max_idx = int(flat_idx.max().item())
+                self.max_index_seen[layer] = max(self.max_index_seen.get(layer, -1), max_idx)
+                if max_idx >= len(row_counts):
+                    row_counts.extend([0] * (max_idx + 1 - len(row_counts)))
+                idx_for_count = flat_idx.cpu() if flat_idx.device.type == "mps" else flat_idx
+                counts_delta = torch.bincount(idx_for_count, minlength=len(row_counts)).cpu().tolist()
+                for i, c in enumerate(counts_delta):
+                    if c:
+                        row_counts[i] += int(c)
                 if row_weights is not None:
-                    for j, index in enumerate(indexes):
-                        if index >= len(row_weights):
-                            row_weights.append(0.0)
-                        row_weights[index] += float(weights[row, pos][j])
+                    if max_idx >= len(row_weights):
+                        row_weights.extend([0.0] * (max_idx + 1 - len(row_weights)))
+                    w_row_t = row_t.to(weights.device) if weights.device != row_t.device else row_t
+                    w_pos_t = pos_t.to(weights.device) if weights.device != pos_t.device else pos_t
+                    flat_w = weights[w_row_t, w_pos_t].reshape(-1)
+                    w_idx = flat_idx.to(flat_w.device) if flat_idx.device != flat_w.device else flat_idx
+                    if flat_w.device.type == "mps":
+                        flat_w = flat_w.cpu()
+                        w_idx = w_idx.cpu()
+                    flat_w = flat_w.to(torch.float64)
+                    w_acc = torch.zeros(len(row_weights), dtype=torch.float64, device=flat_w.device)
+                    w_acc.scatter_add_(0, w_idx, flat_w)
+                    for i, v in enumerate(w_acc.cpu().tolist()):
+                        if v:
+                            row_weights[i] += v
+            if read["probability_row"] is not None:
+                prob_tensor = read["probability_row"]
+                p_row_t = row_t.to(prob_tensor.device) if prob_tensor.device != row_t.device else row_t
+                p_pos_t = pos_t.to(prob_tensor.device) if prob_tensor.device != pos_t.device else pos_t
+                sel_prob = prob_tensor[p_row_t, p_pos_t]  # (N, E)
+                values, reading = self.probability_reading(sel_prob)
+                if values is None:
+                    # Nothing named the function, so the row the router put cannot be read as the probability
+                    # the model applies. The sum is named as nothing read, not as zeros a mapping could divide
+                    # by (issue #192, PR #207 review round 1).
+                    self.probability_not_read[layer] = reading
+                else:
+                    self.name_reading(layer, reading)
+                    vals_for_sum = values.cpu() if values.device.type == "mps" else values
+                    raw_for_sum = sel_prob.cpu().float() if sel_prob.device.type == "mps" else sel_prob.float()
+                    for i, p in enumerate(vals_for_sum.sum(dim=0, dtype=torch.float64).cpu().tolist()):
+                        row_sums[i] += p
+                    for i, p in enumerate(raw_for_sum.sum(dim=0, dtype=torch.float64).cpu().tolist()):
+                        row_as_it_came[i] += p
         return {"position": self.position, "top_k": self.top_k, "experts": experts, "counted": True,
                 "counted_from": source, "experts_named_by": experts_named_by,
                 "probability_read_as": (self.probability_not_read.get(layer) or self.probability_read_from.get(layer)),
