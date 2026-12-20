@@ -1025,6 +1025,11 @@ def verify(model_source: str, revision: str | None = None, *, device: str | None
         loader_slot.update(info["loader"])
     info.update(check_tokenizer_and_template(model, tokenizer))
     info["config_architectures"] = model.config.architectures
+    # Record whether this model uses linear attention and whether accelerated kernels are available (issue #616).
+    from . import environment as environment_mod
+
+    cfg_dict = model.config.to_dict() if callable(getattr(model.config, "to_dict", None)) else None
+    info["linear_attention"] = environment_mod.linear_attention_check(config=cfg_dict, device=device_used)
     # Release model weights before hashing multi-shard snapshots on disk so peak RAM stays low (issue #1077).
     del model
     if hub:

@@ -14,7 +14,7 @@ READMEの使い方をより詳細にしたものです。
 依存として必要なのは `uv` だけです。venv の作成、torch のインストール、本体のインストールは run.sh が実施します。
 実施済のインストール作業等はスキップする仕様になっています。
 
-- `--setup`: `core`（既定）は本体だけを入れる。`dev` は pytest と matplotlib もインストールする。
+- `--setup`: `core`（既定）は本体だけを入れる。`dev` は pytest と matplotlib もインストールする。`linear-attention`（例: `--setup linear-attention`、`--setup dev,linear-attention`、または `--with-linear-attention`）を加えると、linear attention を使うモデル向けの高速 kernel（`flash-linear-attention`・`causal-conv1d`）も `.venv` へインストールする（[#616](https://github.com/yasutoshi-lab/ablator/issues/616)）。
 - `--with-capability`: 能力評価のハーネスも入れる。lm-eval は、`vendor/manifest.yaml` で commit を固定した clone を、transformers の clone と一緒に `.venv` へ editable で入れる（#817）。evalscope と harbor は依存がぶつからないよう `uv tool install` で別の環境に入れる。record に残すバージョンは、起動したコマンドから読む。
 - `--torch-backend`: torch のビルドを選ぶ。既定の `auto` は GPU とドライバを見て選択します。`cpu`・`cu128`・`rocm6.4` などで上書きが可能です。
 - `--dry-run`: 環境確認だけ行い、実行するコマンド行を表示します。
