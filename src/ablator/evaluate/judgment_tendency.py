@@ -27,7 +27,13 @@ import random
 import re
 from typing import Any, Callable, Sequence
 
-from ..chat_template import render_user_prompt, use_chat_template_kwargs, use_system_message
+from ..chat_template import (
+    active_system_message,
+    render_user_prompt,
+    resolve_chat_template_kwargs,
+    use_chat_template_kwargs,
+    use_system_message,
+)
 from ..extract.residuals import tokenize_rendered
 
 
@@ -729,11 +735,16 @@ def verify_chat_template_token_parity(
         json.dumps(edited_ids_list, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
 
+    effective_kwargs = resolve_chat_template_kwargs(chat_template_kwargs)
+    effective_sys = system_message if system_message is not None else active_system_message()
+
     report = {
         "status": "passed" if not mismatches else "failed",
         "passed": len(mismatches) == 0,
         "checked_count": len(items),
         "mismatch_count": len(mismatches),
+        "effective_chat_template_kwargs": effective_kwargs,
+        "effective_system_message": effective_sys,
         "raw_prompts_sha256": raw_prompts_sha256,
         "base_rendered_prompts_sha256": base_rendered_sha,
         "edited_rendered_prompts_sha256": edited_rendered_sha,

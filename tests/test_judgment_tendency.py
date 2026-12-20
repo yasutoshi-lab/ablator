@@ -8,8 +8,13 @@ from typing import Any
 
 import pytest
 
-from ablator.chat_template import active_chat_template_kwargs, active_system_message
-from ablator.cli import RESUME_CONDITION_FLAGS, build_parser
+from ablator.chat_template import (
+    active_chat_template_kwargs,
+    active_system_message,
+    use_chat_template_kwargs,
+    use_system_message,
+)
+from ablator.cli import RESUME_CONDITION_FLAGS, build_parser, eval_resume_conditions
 from ablator.evaluate.judgment_tendency import (
     ALL_JUDGMENT_METRICS,
     DEFAULT_EXPLORATORY_METRICS,
@@ -605,3 +610,26 @@ def test_task_suite_hash_detects_metadata_changes_with_identical_prompts():
         [i.prompt for i in items_b]
     )
     assert compute_task_suite_sha256(items_a) != compute_task_suite_sha256(items_b)
+
+
+def test_judgment_resume_conditions_include_effective_template_settings(tmp_path: Path):
+    """Resume conditions for judgment_tendency must vary with chat_template_kwargs, system_message, and reasoning_effort."""
+    parser = build_parser()
+    args = parser.parse_args([
+        "eval", "--model", "dummy/model", "--run-dir", str(tmp_path),
+        "--judgment-tendency",
+    ])
+    manifest = {"model": "dummy/model", "edit": {"op": "remove", "arm": "main"}, "events": []}
+    base_id = {"resolved_revision": "abc123", "unverified": False}
+
+    with use_chat_template_kwargs({"enable_thinking": False}), use_system_message("Effort: low"):
+        cond_a = eval_resume_conditions(args, tmp_path, manifest, base=base_id, judges=(None, None))["judgment_tendency"]
+
+    with use_chat_template_kwargs({"enable_thinking": True}), use_system_message("Effort: high"):
+        cond_b = eval_resume_conditions(args, tmp_path, manifest, base=base_id, judges=(None, None))["judgment_tendency"]
+
+    assert cond_a["effective_chat_template_kwargs"] == {"enable_thinking": False}
+    assert cond_b["effective_chat_template_kwargs"] == {"enable_thinking": True}
+    assert cond_a["effective_system_message"] == "Effort: low"
+    assert cond_b["effective_system_message"] == "Effort: high"
+    assert cond_a != cond_b

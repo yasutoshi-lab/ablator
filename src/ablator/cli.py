@@ -6445,6 +6445,11 @@ def eval_resume_conditions(args: argparse.Namespace, run_dir: Path, manifest: di
             # none compares the budget it reads and not the absent flag (issue #611).
             conditions["max_new_tokens"] = generation_budget.step_budget(
                 getattr(args, "max_new_tokens", None), manifest, "eval")[0]
+        if name == "judgment_tendency":
+            from .chat_template import active_chat_template_kwargs, active_system_message
+            conditions["effective_chat_template_kwargs"] = active_chat_template_kwargs()
+            conditions["effective_system_message"] = active_system_message()
+            conditions["reasoning_effort"] = getattr(args, "reasoning_effort", None)
         if name == "refusal":
             refusal_plan = _resolve_refusal_judges_plan(args)
             conditions["refusal_judges"] = list(refusal_plan["judges"])
@@ -7720,7 +7725,9 @@ def cmd_eval(args: argparse.Namespace) -> int:
             edited_cap, edited_parts = max_memory_parts()
             edited_model, edited_cap = load_artifact_model(artifacts, device=args.edited_device or args.device,
                                                            max_memory=edited_cap)
-            if (artifacts / "tokenizer_config.json").is_file() or (artifacts / "tokenizer.json").is_file():
+            if (judgment_tasks and "judgment_tendency" not in skip
+                    and ((artifacts / "tokenizer_config.json").is_file()
+                         or (artifacts / "tokenizer.json").is_file())):
                 from transformers import AutoTokenizer
                 edited_tokenizer = AutoTokenizer.from_pretrained(str(artifacts))
             if hasattr(edited_model, "named_modules"):
