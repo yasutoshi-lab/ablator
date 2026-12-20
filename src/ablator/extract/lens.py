@@ -590,7 +590,7 @@ def reader_token_sensitivity(
 
         for pos in range(min(top_k_singular, int(s_vals.numel()))):
             s = float(s_vals[pos])
-            if s <= NUMERICAL_ZERO_SHARE * max(1.0, float(s_vals[0])):
+            if s <= NUMERICAL_ZERO_SHARE * float(s_vals[0]):
                 break
             v = vh[pos]
             cos = emb_unit @ v

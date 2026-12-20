@@ -290,6 +290,12 @@ def test_reader_token_sensitivity():
     assert "zero" not in {t["token"] for t in d0["positive_tokens"]}
     assert "zero" not in {t["token"] for t in d0["negative_tokens"]}
 
+    # Tiny-scale nonzero delta preserves singular vectors and rankings (scale-relative cutoff)
+    tiny_res = reader_token_sensitivity(delta_w * 1e-14, embeddings, top_k_singular=2, top_n_tokens=2, vocab=vocab)
+    assert len(tiny_res["directions"]) == 1
+    assert {tiny_res["directions"][0]["positive_tokens"][0]["token"],
+            tiny_res["directions"][0]["negative_tokens"][0]["token"]} == {"trigger_pos", "trigger_neg"}
+
     # Zero delta yields empty directions
     zero_res = reader_token_sensitivity(torch.zeros(3, 5), embeddings)
     assert zero_res["directions"] == []
