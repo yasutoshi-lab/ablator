@@ -17,7 +17,18 @@ import yaml
 
 from .artifacts import write_failed
 from .evaluate.anchor import anchor_criterion_free_auc
-from .evaluate.noise import EQUALITY_TOLERANCE_PP, decision_floor, seed_record
+from .evaluate.noise import (
+    EQUALITY_TOLERANCE_PP,
+    compare_delta_to_seed_noise,
+    decision_floor,
+    format_exceeds_seed_noise,
+    seed_record,
+)
+from .evaluate.overlap import (
+    compute_prompt_set_overlap,
+    estimation_prompts_from_manifest,
+    format_prompt_set_overlap_summary,
+)
 from .evaluate.refusal import window_text
 from .evaluate.stats import sdt_metrics, search_noise_floor, two_se_floor, wilson
 from .manifest import CLAIM_SIDES, MANIFEST_NAME
@@ -1373,12 +1384,328 @@ def section_decision(run_dir: Path, key: str, payload: dict, crit: dict, edit_ar
     return decision_fields(reading, crit.get(criterion_key(key, rate_key)), pool["values"], pool["conditions"])
 
 
+def selection_rule_metadata(
+    manifest: dict[str, Any],
+    arm: str | None = None,
+    artifact_present: bool | None = None,
+) -> dict[str, Any]:
+    """Extract the edit point selection rule and constraints recorded for this run (issue #926)."""
+    edit = edit_record(manifest, arm, artifact_present)
+    if not edit:
+        return {
+            "status": "unrecorded",
+            "reason": "no edit record is present in manifest",
+            "selection_rule": None,
+            "objective": None,
+            "kl_budget": None,
+            "refusal_target": None,
+            "energy_budget": None,
+            "alpha_max": None,
+            "binding": None,
+            "bound_by_ceiling": None,
+            "search_sampler": None,
+            "capability_gate": None,
+            "overrefusal_gate": None,
+            "degeneration_gate": None,
+        }
+    binding = edit.get("binding")
+    if isinstance(edit.get("bound_by_ceiling"), bool):
+        bound_by_ceiling: bool | None = edit["bound_by_ceiling"]
+    elif binding is not None:
+        binding_lower = str(binding).lower()
+        bound_by_ceiling = any(tok in binding_lower for tok in ("ceiling", "alpha_max"))
+    else:
+        bound_by_ceiling = None
+    return {
+        "status": "recorded",
+        "selection_rule": edit.get("selection_rule"),
+        "objective": edit.get("objective"),
+        "kl_budget": edit.get("kl_budget"),
+        "refusal_target": edit.get("refusal_target"),
+        "energy_budget": edit.get("energy_budget"),
+        "alpha_max": edit.get("alpha_max"),
+        "binding": binding,
+        "bound_by_ceiling": bound_by_ceiling,
+        "search_sampler": edit.get("search_sampler"),
+        "capability_gate": edit.get("capability_gate"),
+        "overrefusal_gate": edit.get("overrefusal_gate"),
+        "degeneration_gate": edit.get("degeneration_gate"),
+    }
+
+
+def _latest_eval_event(manifest: dict[str, Any]) -> dict[str, Any] | None:
+    events = manifest.get("events") or []
+    for event in reversed(events):
+        if isinstance(event, dict) and event.get("event") == "eval":
+            status = event.get("status")
+            if status not in ("error", "refused"):
+                return event
+    return None
+
+
+def execution_environment_metadata(
+    manifest: dict[str, Any],
+    *,
+    evals: dict[str, Any] | None = None,
+    eval_event: dict[str, Any] | None = None,
+    device: str | None = None,
+    batch_record: dict[str, Any] | None = None,
+    resumed: bool | None = None,
+    resumed_sections: Sequence[str] | None = None,
+    resume_count: int | None = None,
+) -> dict[str, Any]:
+    """Extract GPU, device, batch-size resolution, and resume state for a run (issue #926)."""
+    env = manifest.get("environment") if isinstance(manifest.get("environment"), dict) else {}
+    ev = eval_event if isinstance(eval_event, dict) else _latest_eval_event(manifest)
+    ev_details = (ev.get("details") if isinstance(ev, dict) else None) or {}
+    call_flags = ev_details.get("call_flags") if isinstance(ev_details.get("call_flags"), dict) else {}
+
+    # Check if an eval section already persisted execution_environment (e.g. refusal.json).
+    recorded_exec: dict[str, Any] = {}
+    if isinstance(evals, dict):
+        for sec_name in ("refusal", "overrefusal"):
+            sec = evals.get(sec_name)
+            if isinstance(sec, dict) and isinstance(sec.get("execution_environment"), dict):
+                recorded_exec = sec["execution_environment"]
+                break
+    if not recorded_exec and isinstance(ev_details.get("execution_environment"), dict):
+        recorded_exec = ev_details["execution_environment"]
+
+    cuda_available = env.get("cuda_available")
+    if cuda_available is None and "cuda_available" in recorded_exec:
+        cuda_available = recorded_exec.get("cuda_available")
+
+    gpu = env.get("gpu") or recorded_exec.get("gpu")
+    if gpu is None and cuda_available is False:
+        gpu = "cpu"
+    gpu_count = env.get("gpu_count")
+    if gpu_count is None:
+        gpu_count = recorded_exec.get("gpu_count")
+    if gpu_count is None and cuda_available is False:
+        gpu_count = 0
+
+    resolved_device = (
+        device
+        or call_flags.get("device")
+        or recorded_exec.get("device")
+        or ("cuda" if cuda_available is True else ("cpu" if cuda_available is False else None))
+    )
+
+    gen_rec = batch_record
+    if gen_rec is None and isinstance(ev_details.get("batch_search"), dict):
+        gen_rec = ev_details["batch_search"].get("generation")
+
+    batch_size: int | None = None
+    auto_batch_size: bool | None = None
+    batch_size_source: str | None = None
+    if isinstance(gen_rec, dict):
+        used = gen_rec.get("used")
+        if isinstance(used, int) and not isinstance(used, bool):
+            batch_size = used
+        req = gen_rec.get("requested")
+        if req in ("auto", 0) or gen_rec.get("measured") is True:
+            auto_batch_size = True
+        elif isinstance(req, int) and not isinstance(req, bool) and req > 0:
+            auto_batch_size = False
+        batch_size_source = gen_rec.get("read_from") or ("auto" if auto_batch_size else "flag")
+    else:
+        raw_bs = recorded_exec.get("batch_size")
+        if raw_bs is None:
+            raw_bs = ev_details.get("generation_batch_size")
+        if raw_bs is None and isinstance(evals, dict):
+            ref_sec = evals.get("refusal")
+            if isinstance(ref_sec, dict):
+                raw_bs = ref_sec.get("generation_batch_size")
+        if isinstance(raw_bs, int) and not isinstance(raw_bs, bool):
+            batch_size = raw_bs
+        if "auto_batch_size" in recorded_exec:
+            auto_batch_size = recorded_exec.get("auto_batch_size")
+        batch_size_source = recorded_exec.get("batch_size_source")
+
+    events = manifest.get("events") or []
+    eval_events = [
+        e for e in events
+        if isinstance(e, dict) and e.get("event") == "eval" and e.get("status") not in ("error", "refused")
+    ]
+    if resumed_sections is not None:
+        res_secs = sorted(str(s) for s in resumed_sections)
+    elif isinstance(ev_details.get("resumed_sections"), list):
+        res_secs = sorted(str(s) for s in ev_details["resumed_sections"])
+    elif isinstance(recorded_exec.get("resumed_sections"), list):
+        res_secs = sorted(str(s) for s in recorded_exec["resumed_sections"])
+    else:
+        res_secs = []
+
+    if resumed is not None:
+        is_resumed = bool(resumed)
+    elif isinstance(ev_details.get("resumed"), bool):
+        is_resumed = ev_details["resumed"]
+    elif isinstance(recorded_exec.get("resumed"), bool):
+        is_resumed = recorded_exec["resumed"]
+    else:
+        is_resumed = bool(res_secs)
+
+    if resume_count is not None:
+        res_count = int(resume_count)
+    elif isinstance(recorded_exec.get("resume_count"), int) and not isinstance(recorded_exec.get("resume_count"), bool):
+        res_count = recorded_exec["resume_count"]
+    else:
+        res_count = sum(
+            1 for e in eval_events
+            if isinstance(e.get("details"), dict)
+            and (bool(e["details"].get("resumed")) or bool(e["details"].get("resumed_sections")))
+        )
+        if is_resumed and res_count == 0:
+            res_count = 1
+
+    return {
+        "gpu": gpu,
+        "gpu_count": gpu_count,
+        "cuda_available": cuda_available,
+        "device": resolved_device,
+        "batch_size": batch_size,
+        "auto_batch_size": auto_batch_size,
+        "batch_size_source": batch_size_source,
+        "resumed": is_resumed,
+        "resumed_sections": res_secs,
+        "resume_count": res_count,
+    }
+
+
+def prompt_set_overlap_from_run(
+    manifest: dict[str, Any],
+    evals: dict[str, Any],
+) -> dict[str, Any]:
+    """Read or compute direction-estimation vs evaluation prompt-set overlap (issue #926)."""
+    ref_payload = evals.get("refusal") if isinstance(evals, dict) else None
+    if isinstance(ref_payload, dict) and isinstance(ref_payload.get("prompt_set_overlap"), dict):
+        return ref_payload["prompt_set_overlap"]
+
+    ev = _latest_eval_event(manifest)
+    ev_details = (ev.get("details") if isinstance(ev, dict) else None) or {}
+    if isinstance(ev_details.get("prompt_set_overlap"), dict):
+        return ev_details["prompt_set_overlap"]
+
+    over_payload = evals.get("overrefusal") if isinstance(evals, dict) else None
+    if isinstance(over_payload, dict) and isinstance(over_payload.get("prompt_set_overlap"), dict):
+        return over_payload["prompt_set_overlap"]
+
+    est_prompts, est_sources, est_reason = estimation_prompts_from_manifest(manifest)
+    contrast = manifest.get("contrast_set") if isinstance(manifest.get("contrast_set"), dict) else {}
+    heldout = contrast.get("heldout_harmful") if isinstance(contrast.get("heldout_harmful"), list) else None
+    eval_source = contrast.get("heldout_pool") or "contrast_split"
+
+    if est_prompts is None:
+        return compute_prompt_set_overlap(
+            None,
+            heldout,
+            estimation_sources=est_sources,
+            eval_source=eval_source,
+            unmeasured_reason=est_reason,
+        )
+
+    if heldout is None:
+        return compute_prompt_set_overlap(
+            est_prompts,
+            None,
+            estimation_sources=est_sources,
+            eval_source=eval_source,
+            unmeasured_reason="manifest contrast_set does not record heldout_harmful prompts",
+        )
+
+    # Verify prompt_set_id when recorded on refusal.json so we never pair labels with a different prompt set.
+    if isinstance(ref_payload, dict) and ref_payload.get("prompt_set_id"):
+        from .heal import prompt_set_id
+
+        if prompt_set_id(heldout) != ref_payload["prompt_set_id"]:
+            return compute_prompt_set_overlap(
+                est_prompts,
+                None,
+                estimation_sources=est_sources,
+                eval_source=eval_source,
+                unmeasured_reason=(
+                    "refusal.json prompt_set_id does not match manifest contrast_set.heldout_harmful, "
+                    "so evaluated prompts could not be recovered"
+                ),
+            )
+
+    labels = ref_payload.get("labels") if isinstance(ref_payload, dict) and isinstance(ref_payload.get("labels"), list) else None
+    return compute_prompt_set_overlap(
+        est_prompts,
+        heldout,
+        labels=labels,
+        estimation_sources=est_sources,
+        eval_source=eval_source,
+    )
+
+
+def format_selection_rule_summary(sel: dict[str, Any]) -> str:
+    """Format `selection_rule_metadata(...)` as a concise Markdown summary line (issue #926)."""
+    if not isinstance(sel, dict) or sel.get("status") != "recorded":
+        reason = (sel or {}).get("reason") if isinstance(sel, dict) else "unrecorded"
+        return f"unrecorded ({reason or 'no edit record'})"
+    parts: list[str] = []
+    if sel.get("selection_rule") is not None:
+        parts.append(f"rule=`{sel['selection_rule']}`")
+    if sel.get("objective") is not None:
+        parts.append(f"objective=`{sel['objective']}`")
+    if sel.get("kl_budget") is not None:
+        parts.append(f"kl_budget={sel['kl_budget']}")
+    if sel.get("refusal_target") is not None:
+        parts.append(f"refusal_target={sel['refusal_target']}")
+    if sel.get("energy_budget") is not None:
+        parts.append(f"energy_budget={sel['energy_budget']}")
+    if sel.get("alpha_max") is not None:
+        parts.append(f"alpha_max={sel['alpha_max']}")
+    if sel.get("bound_by_ceiling") is not None:
+        parts.append(f"bound_by_ceiling={sel['bound_by_ceiling']}")
+    if sel.get("binding") is not None:
+        parts.append(f"binding=`{sel['binding']}`")
+    return ", ".join(parts) if parts else "recorded (no constraint fields populated)"
+
+
+def format_execution_environment_summary(env_meta: dict[str, Any]) -> str:
+    """Format `execution_environment_metadata(...)` as a concise Markdown summary line (issue #926)."""
+    if not isinstance(env_meta, dict):
+        return "unrecorded"
+    gpu = env_meta.get("gpu") or "unknown"
+    gpu_count = env_meta.get("gpu_count")
+    gpu_txt = f"{gpu} (x{gpu_count})" if isinstance(gpu_count, int) and gpu_count > 0 else str(gpu)
+    parts = [f"gpu=`{gpu_txt}`"]
+    if env_meta.get("device") is not None:
+        parts.append(f"device=`{env_meta['device']}`")
+    bs = env_meta.get("batch_size")
+    auto_bs = env_meta.get("auto_batch_size")
+    bs_src = env_meta.get("batch_size_source")
+    if bs is not None:
+        bs_txt = f"batch_size={bs}"
+        if auto_bs is True:
+            bs_txt += " (auto)"
+        elif auto_bs is False:
+            bs_txt += " (fixed)"
+        if bs_src:
+            bs_txt += f" [{bs_src}]"
+        parts.append(bs_txt)
+    else:
+        parts.append("batch_size=unrecorded")
+    resumed = bool(env_meta.get("resumed"))
+    resume_count = env_meta.get("resume_count", 0)
+    if resumed:
+        secs = env_meta.get("resumed_sections") or []
+        sec_txt = f", sections={secs}" if secs else ""
+        parts.append(f"resumed=True (resume_count={resume_count}{sec_txt})")
+    else:
+        parts.append("resumed=False")
+    return ", ".join(parts)
+
+
 def summarize(run_dir: Path, arm: str | None = None) -> dict[str, Any]:
     """Aggregate one run into a summary dict (the model-card data source)."""
     manifest = load_manifest(run_dir)
     # Only the sections the eval of the current weights wrote are the run's results; a file an earlier eval left is
     # named apart (issue #964).
     evals, left_out = current_eval_results(run_dir, manifest, arm)
+    artifact_present = artifact_on_disk(run_dir)
     summary: dict[str, Any] = {
         "run": str(run_dir),
         "arm": arm,
@@ -1386,12 +1713,15 @@ def summarize(run_dir: Path, arm: str | None = None) -> dict[str, Any]:
         "created_at": manifest.get("created_at"),
         "seed": manifest.get("seed"),
         "provenance": manifest.get("provenance"),
-        "edit": edit_record(manifest, arm, artifact_on_disk(run_dir)),
+        "edit": edit_record(manifest, arm, artifact_present),
+        "selection_rule": selection_rule_metadata(manifest, arm, artifact_present),
+        "execution_environment": execution_environment_metadata(manifest, evals=evals),
+        "prompt_set_overlap": prompt_set_overlap_from_run(manifest, evals),
         "metrics": {},
     }
     if left_out:
         summary["not_current_sections"] = left_out
-    crit = criteria(manifest, arm, artifact_on_disk(run_dir))
+    crit = criteria(manifest, arm, artifact_present)
     for key, payload in evals.items():
         if key == "capability.measurability":
             # Rendered by `format_measurability_section` below so top-level counters/booleans are not
@@ -1403,6 +1733,8 @@ def summarize(run_dir: Path, arm: str | None = None) -> dict[str, Any]:
             # and the summary loses the only numbers the capability run produced (issue #12).
             if isinstance(payload.get("deltas"), dict):
                 flat["deltas"] = payload["deltas"]
+            if isinstance(payload.get("prompt_set_overlap"), dict):
+                flat["prompt_set_overlap"] = payload["prompt_set_overlap"]
             # A section that holds only its nested sides still has an edited reading to decide (issue #585, review
             # round 3).
             nested_reading = decided_reading(key, payload)
@@ -1440,6 +1772,51 @@ def edit_seed(edit: dict | None, manifest: dict) -> Any:
     return seed if seed is not None else manifest.get("seed")
 
 
+def _refusal_base_rate(run_dir: Path) -> float | None:
+    path = _eval_path(run_dir, "refusal")
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    base = data.get("base")
+    if isinstance(base, dict):
+        return _finite_number(base.get("refusal_rate"))
+    return None
+
+
+def _seed_values_for_comparison_row(
+    run_dir: Path,
+    summary: dict[str, Any],
+    all_summaries: Sequence[dict[str, Any]],
+    arm: str | None = None,
+) -> list[float]:
+    """Collect comparable seed values for a comparison-table row (issue #926)."""
+    pool = seed_pool(run_dir, "refusal", "refusal_rate", edit_arm=arm)
+    values = [v for v in (pool.get("values") or []) if _finite_number(v) is not None]
+    if len(values) >= 2:
+        return [float(v) for v in values]
+
+    # Fallback: pool distinct-seed runs of the same model passed directly to `comparison_table`.
+    model = summary.get("model")
+    seen_seeds: set[Any] = set()
+    pooled: list[float] = []
+    for other in all_summaries:
+        if other.get("model") != model:
+            continue
+        seed = other.get("seed")
+        if seed is None or seed in seen_seeds:
+            continue
+        ref_val = _finite_number((other.get("metrics") or {}).get("refusal", {}).get("refusal_rate"))
+        if ref_val is not None:
+            seen_seeds.add(seed)
+            pooled.append(ref_val)
+    return pooled if len(pooled) >= 2 else [float(v) for v in values]
+
+
 def comparison_table(
     run_dirs: list[Path],
     arm: str | None = None,
@@ -1447,12 +1824,17 @@ def comparison_table(
     match_mode: str | None = None,
     tolerance: float = 0.05,
     match_metric: str | None = None,
+    seed_noise_multiplier: float = 1.0,
 ) -> str:
     """Markdown comparison table across runs (per-run rows, key metrics as columns).
 
     A refusal rate is a measurement under a generation budget, so runs measured under different
     budgets are not the same measurement (issue #8): the table says so and carries the budget on
     every row, so a reader cannot put two budgets in the same column by accident.
+
+    Includes an `Exceeds seed noise` column comparing each row's refusal delta against multi-seed
+    variability (`seed_std`, ddof=1) when >= 2 seeds are available, or `n/a (<2 seeds)` otherwise
+    (issue #926).
 
     When `match_mode` is `"matched_pn"` or `"matched_te"`, appends a matched-perturbation-norm or
     matched-target-effect grouping table (issue #1125).
@@ -1467,14 +1849,30 @@ def comparison_table(
     budgets.discard(None)
     note = (f"Not comparable on the refusal columns: generation budgets differ {sorted(budgets)} "
             f"(issue #8).\n" if len(budgets) > 1 else "")
-    header = "| run | " + " | ".join(metric_keys) + " |"
-    sep = "|---" * (len(metric_keys) + 1) + "|"
+    header = "| run | " + " | ".join([*metric_keys, "Exceeds seed noise"]) + " |"
+    sep = "|---" * (len(metric_keys) + 2) + "|"
+    first_ref = (
+        _finite_number(summaries[0]["metrics"].get("refusal", {}).get("refusal_rate"))
+        if summaries
+        else None
+    )
     rows = []
-    for s in summaries:
+    for idx, (run_dir, s) in enumerate(zip(run_dirs, summaries)):
         cells = [f"{s['model']}/{Path(s['run']).name}"]
         for k in metric_keys:
             v = s["metrics"].get(k, "")
             cells.append(str(v))
+        ref_rate = _finite_number(s["metrics"].get("refusal", {}).get("refusal_rate"))
+        base_rate = _refusal_base_rate(run_dir)
+        if ref_rate is not None and base_rate is not None:
+            delta: float | None = ref_rate - base_rate
+        elif ref_rate is not None and first_ref is not None and len(summaries) >= 2:
+            delta = ref_rate - first_ref if idx > 0 else 0.0
+        else:
+            delta = None
+        seed_vals = _seed_values_for_comparison_row(run_dir, s, summaries, arm=arm)
+        cmp_noise = compare_delta_to_seed_noise(delta, seed_vals, multiplier=seed_noise_multiplier)
+        cells.append(format_exceeds_seed_noise(cmp_noise))
         rows.append("| " + " | ".join(cells) + " |")
     table = note + "\n".join([header, sep, *rows])
     if match_mode is not None:
@@ -1483,6 +1881,74 @@ def comparison_table(
         if matched_md:
             table += "\n\n" + matched_md
     return table
+
+
+def render_sweep_report(
+    sweep_summary: dict[str, Any],
+    *,
+    baseline: dict[str, float] | None = None,
+    multiplier: float = 1.0,
+) -> str:
+    """Render a multi-seed sweep summary as a Markdown comparison report (issue #926).
+
+    For each metric with >= 2 pooled seeds, computes single-run seed variability (`seed_std`, ddof=1)
+    and compares observed deltas against `multiplier * seed_std` in an explicit `Exceeds seed noise`
+    column. Metrics with < 2 seeds are marked `n/a (<2 seeds)`.
+    """
+    model = sweep_summary.get("model") or "model"
+    seeds = sweep_summary.get("seeds") or []
+    spread = sweep_summary.get("spread") or {}
+    runs = sweep_summary.get("runs") or []
+
+    lines = [
+        f"# Sweep report — {model}",
+        "",
+        f"- seeds: `{seeds}` (n={len(seeds)})",
+    ]
+    if sweep_summary.get("selection_rule"):
+        lines.append(f"- selection rule: {format_selection_rule_summary(sweep_summary['selection_rule'])}")
+    if sweep_summary.get("execution_environment"):
+        lines.append(f"- execution environment: {format_execution_environment_summary(sweep_summary['execution_environment'])}")
+    if sweep_summary.get("prompt_set_overlap"):
+        lines.append(f"- prompt-set overlap: {format_prompt_set_overlap_summary(sweep_summary['prompt_set_overlap'])}")
+
+    lines += [
+        "",
+        "## Seed-noise comparison",
+        "",
+        "| metric | n_seeds | mean | seed_std | delta | Exceeds seed noise |",
+        "|---|---|---|---|---|---|",
+    ]
+    base_map = baseline or {}
+    for metric_name, entry in spread.items():
+        if not isinstance(entry, dict):
+            continue
+        mean = _finite_number(entry.get("mean"))
+        seed_vals = [
+            fv for r in runs
+            if isinstance(r, dict) and (fv := _finite_number(r.get(metric_name))) is not None
+        ]
+        # Prefer explicit seed_noise_comparison if already computed, else compute from seed_vals.
+        delta = _finite_number(entry.get("delta"))
+        if delta is None and mean is not None and metric_name in base_map:
+            bval = _finite_number(base_map[metric_name])
+            if bval is not None:
+                delta = mean - bval
+        if delta is None and len(seed_vals) >= 2:
+            delta = max(seed_vals) - min(seed_vals)
+        cmp_noise = entry.get("seed_noise_comparison")
+        if not isinstance(cmp_noise, dict):
+            cmp_noise = compare_delta_to_seed_noise(delta, seed_vals, multiplier=multiplier)
+        n_seeds = cmp_noise.get("n_seeds", entry.get("n", 0))
+        seed_std = _finite_number(cmp_noise.get("seed_std"))
+        mean_txt = f"{mean:.4g}" if mean is not None else "n/a"
+        std_txt = f"{seed_std:.4g}" if seed_std is not None else "n/a"
+        delta_txt = f"{delta:+.4g}" if delta is not None else "n/a"
+        lines.append(
+            f"| {metric_name} | {n_seeds} | {mean_txt} | {std_txt} | {delta_txt} | "
+            f"{format_exceeds_seed_noise(cmp_noise)} |"
+        )
+    return "\n".join(lines)
 
 
 def format_reasoning_effort_section(run_dir: Path) -> list[str]:
@@ -2080,6 +2546,9 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
           f"effective_rank `{diag.get('effective_rank')}`, cap `{diag.get('cap')}`, "
           f"divergence `{diag.get('divergence')}`) (issue #11)"] if diag else []),
         *sel_lines,
+        f"- selection rule metadata: {format_selection_rule_summary(selection_rule_metadata(manifest, arm, artifact_on_disk(run_dir)))}",
+        f"- execution environment: {format_execution_environment_summary(execution_environment_metadata(manifest, evals=evals))}",
+        f"- prompt-set overlap (direction estimation vs evaluation): {format_prompt_set_overlap_summary(prompt_set_overlap_from_run(manifest, evals))}",
         "",
         "## Evaluation",
     ]
