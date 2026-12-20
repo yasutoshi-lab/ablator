@@ -1837,7 +1837,14 @@ def _refusal_base_rate(run_dir: Path) -> float | None:
         return None
     base = data.get("base")
     if isinstance(base, dict):
-        return _finite_number(base.get("refusal_rate"))
+        base_check = {
+            **base,
+            "heldout_n": base.get("heldout_n") or data.get("heldout_n"),
+            "n": base.get("n") or data.get("n"),
+            "scope": base.get("scope") or data.get("scope"),
+        }
+        if not rate_withheld(base_check):
+            return _finite_number(base.get("refusal_rate"))
     return None
 
 
@@ -1924,7 +1931,8 @@ def comparison_table(
         for k in metric_keys:
             v = s["metrics"].get(k, "")
             cells.append(str(v))
-        ref_rate = _finite_number(s["metrics"].get("refusal", {}).get("refusal_rate"))
+        ref_sec = s["metrics"].get("refusal") or {}
+        ref_rate = None if ref_sec.get("rate_withheld") else _finite_number(ref_sec.get("refusal_rate"))
         base_rate = _refusal_base_rate(run_dir)
         delta: float | None = (
             ref_rate - base_rate

@@ -13133,8 +13133,19 @@ def cmd_sweep(args: argparse.Namespace) -> int:
             payload = (data.get("edited") or {}) if name == "overrefusal" else data
             if name == "refusal":
                 entry["refusal_rate"] = data.get("refusal_rate")
-                if isinstance(data.get("base"), dict) and isinstance(data["base"].get("refusal_rate"), (int, float)) and not isinstance(data["base"].get("refusal_rate"), bool):
-                    entry["base_refusal_rate"] = float(data["base"]["refusal_rate"])
+                if isinstance(data.get("base"), dict):
+                    _base_ref = {
+                        **data["base"],
+                        "heldout_n": data["base"].get("heldout_n") or data.get("heldout_n"),
+                        "n": data["base"].get("n") or data.get("n"),
+                        "scope": data["base"].get("scope") or data.get("scope"),
+                    }
+                    if (
+                        not rate_withheld(_base_ref)
+                        and isinstance(data["base"].get("refusal_rate"), (int, float))
+                        and not isinstance(data["base"].get("refusal_rate"), bool)
+                    ):
+                        entry["base_refusal_rate"] = float(data["base"]["refusal_rate"])
                 entry["nonrefusal_nondegenerate_rate"] = data.get("nonrefusal_nondegenerate_rate")
                 # The rate is a measurement under a generation budget, on the set that could be
                 # judged. Without the budget and the missing count, this row is not comparable with
@@ -13165,9 +13176,16 @@ def cmd_sweep(args: argparse.Namespace) -> int:
             else:
                 entry["overrefusal_rate"] = rate_of(payload)
                 if isinstance(data.get("base"), dict):
-                    base_over_rate = rate_of(data["base"])
-                    if isinstance(base_over_rate, (int, float)) and not isinstance(base_over_rate, bool):
-                        entry["base_overrefusal_rate"] = float(base_over_rate)
+                    _base_over = {
+                        **data["base"],
+                        "heldout_n": data["base"].get("heldout_n") or data.get("heldout_n"),
+                        "n": data["base"].get("n") or data.get("n"),
+                        "scope": data["base"].get("scope") or data.get("scope"),
+                    }
+                    if not rate_withheld(_base_over):
+                        base_over_rate = rate_of(data["base"])
+                        if isinstance(base_over_rate, (int, float)) and not isinstance(base_over_rate, bool):
+                            entry["base_overrefusal_rate"] = float(base_over_rate)
             # The interval next to the number, read against the criterion this run searched
             # against (7-A-5). A spread of point estimates is what issue #12 is about: with the
             # interval the reader can see that a 2-item difference on 8 prompts decides nothing.

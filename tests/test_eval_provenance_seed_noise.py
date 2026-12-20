@@ -748,3 +748,21 @@ def test_render_sweep_report_renders_per_run_provenance():
     assert "NVIDIA H100 (x1)" in md
     assert "resumed=True (resume_count=1" in md
     assert "exact=1, normalized=1" in md
+
+
+def test_comparison_table_withholds_noise_verdict_when_refusal_rate_withheld(tmp_path: Path):
+    """When edited or base refusal rate is withheld (>=50% missing answer segments), no delta verdict is issued."""
+    root = tmp_path / "withheld"
+    r0 = _make_full_run(root / "exp-seed0", seed=0, refusal_rate=0.10, base_refusal_rate=0.90)
+    r1 = _make_full_run(root / "exp-seed1", seed=1, refusal_rate=0.14, base_refusal_rate=0.90)
+    # Mark r0's base side as withheld (answer_segment_missing >= judged_n)
+    p0 = r0 / "eval" / "refusal.json"
+    d0 = json.loads(p0.read_text(encoding="utf-8"))
+    d0["base"]["answer_segment_missing"] = 4
+    p0.write_text(json.dumps(d0, indent=2), encoding="utf-8")
+
+    md = comparison_table([r0, r1])
+    rows = [line for line in md.splitlines() if line.startswith("| tiny/model/")]
+    assert len(rows) == 2
+    assert "n/a (no delta)" in rows[0]
+    assert "yes (" in rows[1]
