@@ -60,8 +60,9 @@ def _apply_post_norm_jacobian(
     Supported `post_norm_jacobian` forms:
       - `None`: identity (no extra scaling).
       - Scalar (0D tensor or float): uniform scale on benign writes.
-      - 2D `(out_features, out_features)`: full Jacobian `J` applied to the projected edit as `(R @ J @ R.T) @ (R @ W)`.
-      - 1D `(out_features,)`: diagonal Jacobian `diag(g)` applied as `((R * g) @ R.T) @ (R @ W)`.
+      - 2D `(out_features, out_features)`: full Jacobian `J` applied to the projected edit `J @ R.T @ (R @ W)`
+        (reduced via thin QR of `J @ R.T` to preserve exact Euclidean norms in `(rank, in_features)`).
+      - 1D `(out_features,)`: diagonal Jacobian `diag(g)` applied to the projected edit `diag(g) @ R.T @ (R @ W)`.
       - 1D `(n_benign,)` (when distinct from `out_features`): per-benign-prompt scalar scale.
       - 1D `(in_features,)` (when distinct from `out_features` and `n_benign`): per-column scale.
     """
@@ -80,12 +81,14 @@ def _apply_post_norm_jacobian(
             raise ValueError(
                 f"2D post_norm_jacobian must have shape ({out_features}, {out_features}), got {tuple(J.shape)}"
             )
-        # The sparse edit removes R^T (R W), so its post-norm effect along R is (R J R^T) (R W).
-        return (R_cpu @ J @ R_cpu.T) @ W_proj, None
+        # The sparse edit removes R^T (R W), so its full post-norm output perturbation is J R^T (R W).
+        # Thin QR of U = J R^T gives an isometric (rank, rank) factor L with ||L v||_2 == ||U v||_2.
+        _, L = torch.linalg.qr(J @ R_cpu.T, mode="reduced")
+        return L @ W_proj, None
     if J.dim() == 1:
         if J.shape[0] == out_features:
-            # Diagonal Jacobian J = diag(g): (R diag(g) R^T) (R W).
-            return ((R_cpu * J.unsqueeze(0)) @ R_cpu.T) @ W_proj, None
+            _, L = torch.linalg.qr(J.unsqueeze(1) * R_cpu.T, mode="reduced")
+            return L @ W_proj, None
         if J.shape[0] == n_benign:
             return W_proj, J
         if J.shape[0] == in_features:
@@ -319,6 +322,17 @@ def collect_writer_inputs(
     device = device or real_device(model)
     collected: dict[str, list[torch.Tensor]] = {name: [] for name in module_names}
     current_mask: list[torch.Tensor | None] = [None]
+    current_shape: list[tuple[int, int] | None] = [None]
+
+    def _pool_3d(x3: torch.Tensor) -> torch.Tensor:
+        if position == "last":
+            return x3[:, -1, :]
+        mask = current_mask[0]
+        if mask is not None and mask.shape[:2] == x3.shape[:2]:
+            m = mask.to(device=x3.device, dtype=torch.float32).unsqueeze(-1)
+            denom = m.sum(dim=1).clamp_min(1.0)
+            return (x3.to(torch.float32) * m).sum(dim=1) / denom
+        return x3.to(torch.float32).mean(dim=1)
 
     def _make_hook(mod_name: str):
         def _hook(_module, args):
@@ -326,18 +340,17 @@ def collect_writer_inputs(
                 return
             x = args[0].detach()
             if x.dim() == 3:
-                if position == "last":
-                    pooled = x[:, -1, :]
-                else:
-                    mask = current_mask[0]
-                    if mask is not None and mask.shape[:2] == x.shape[:2]:
-                        m = mask.to(device=x.device, dtype=torch.float32).unsqueeze(-1)
-                        denom = m.sum(dim=1).clamp_min(1.0)
-                        pooled = (x.to(torch.float32) * m).sum(dim=1) / denom
-                    else:
-                        pooled = x.to(torch.float32).mean(dim=1)
+                pooled = _pool_3d(x)
             elif x.dim() == 2:
-                pooled = x
+                shape = current_shape[0]
+                if shape is not None and x.shape[0] == shape[0]:
+                    pooled = x
+                elif shape is not None and x.shape[0] == shape[0] * shape[1]:
+                    pooled = _pool_3d(x.reshape(shape[0], shape[1], x.shape[-1]))
+                else:
+                    raise ValueError(
+                        f"cannot map 2D writer input of shape {tuple(x.shape)} to batch/seq {shape} for {mod_name}"
+                    )
             else:
                 raise ValueError(f"unexpected writer input shape {tuple(x.shape)} for {mod_name}")
             collected[mod_name].append(pooled.to(torch.float32).cpu())
@@ -350,6 +363,10 @@ def collect_writer_inputs(
         for start in range(0, len(prompt_list), batch_size):
             batch = prompt_list[start : start + batch_size]
             inputs = _build_inputs(tokenizer, batch, device)
+            input_ids = inputs.get("input_ids") if isinstance(inputs, dict) else getattr(inputs, "input_ids", None)
+            current_shape[0] = (int(input_ids.shape[0]), int(input_ids.shape[1])) if (
+                isinstance(input_ids, torch.Tensor) and input_ids.dim() == 2
+            ) else (len(batch), 1)
             current_mask[0] = inputs.get("attention_mask") if isinstance(inputs, dict) else getattr(
                 inputs, "attention_mask", None
             )

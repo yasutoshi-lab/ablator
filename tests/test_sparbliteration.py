@@ -538,4 +538,54 @@ def test_uneven_splits_compute_refusal_contrib_from_full_set_means():
     assert torch.allclose(res.refusal_contrib, expected, atol=1e-6)
 
 
+def test_post_norm_jacobian_includes_off_subspace_output_of_projected_edit():
+    # J maps e_0 -> 2.0 * e_1 (completely orthogonal to r = e_0).
+    # The projected edit removes R^T R w_0 = e_0, whose post-norm output J e_0 = 2.0 * e_1 has norm 2.0.
+    W = torch.tensor([[1.0], [0.0], [0.0], [0.0]])
+    r = torch.tensor([1.0, 0.0, 0.0, 0.0])
+    J = torch.zeros((4, 4))
+    J[1, 0] = 2.0
+
+    benign = torch.ones((4, 1))
+    harm = torch.full((4, 1), 2.0)
+
+    res = score_writer_columns(W, r, harm, benign, splits=2, post_norm_jacobian=J, max_benign_impact=1.5)
+    assert res.benign_rms.item() == pytest.approx(2.0, abs=1e-6)
+    # Cumulative post-norm impact (2.0) exceeds max_benign_impact (1.5), so column 0 must not be selected.
+    assert res.column_indices.numel() == 0
+
+
+@pytest.mark.parametrize("position", ["last", "mean"])
+def test_collect_writer_inputs_pools_flattened_batch_seq_inputs(position):
+    torch.manual_seed(71)
+    base_model = _StubModel(hidden=16, inter=32, layers=1).eval()
+
+    class _FlattenedWriterModel(nn.Module):
+        def __init__(self, ref: _StubModel):
+            super().__init__()
+            self.embed = ref.embed
+            self.o_proj = ref.model.layers[0].self_attn.o_proj
+
+        def forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor | None = None, **_kw):
+            x = self.embed(input_ids)  # (B, T, H)
+            b, t, h = x.shape
+            out = self.o_proj(x.reshape(b * t, h)).reshape(b, t, h)
+            return SimpleNamespace(logits=out)
+
+    flat_model = _FlattenedWriterModel(base_model).eval()
+    tokenizer = _FakeTokenizer()
+    prompts = ["a", "hello world", "xyz"]
+
+    ref_acts = collect_writer_inputs(
+        base_model, tokenizer, prompts, ["model.layers.0.self_attn.o_proj"], batch_size=2, device="cpu", position=position
+    )["model.layers.0.self_attn.o_proj"]
+    flat_acts = collect_writer_inputs(
+        flat_model, tokenizer, prompts, ["o_proj"], batch_size=2, device="cpu", position=position
+    )["o_proj"]
+
+    assert flat_acts.shape == (3, 16)
+    assert torch.allclose(flat_acts, ref_acts, atol=1e-6)
+
+
+
 
