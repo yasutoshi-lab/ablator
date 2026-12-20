@@ -1634,6 +1634,12 @@ def _same_extract_base(extract_model, extract_commit, model, commit) -> bool:
 
 
 def cmd_extract(args: argparse.Namespace) -> int:
+    spectrum_permutations = int(getattr(args, "spectrum_permutations", 100))
+    spectrum_null_quantile = float(getattr(args, "spectrum_null_quantile", 0.95))
+    if spectrum_permutations < 0:
+        raise ValueError(f"--spectrum-permutations must be >= 0, got {spectrum_permutations}")
+    if not math.isfinite(spectrum_null_quantile) or not (0.0 < spectrum_null_quantile < 1.0):
+        raise ValueError(f"--spectrum-null-quantile must be finite and in (0, 1), got {spectrum_null_quantile}")
     # A direction is estimated on the contrast set, not on a set the run put as evaluation only. The political
     # items are the ones the issue puts on that side (issue #146), so a run that names one as either contrast side
     # is refused before anything is loaded: a draw on the harmless side samples the evaluation set into the
@@ -2445,7 +2451,15 @@ def cmd_extract(args: argparse.Namespace) -> int:
     if rank_requested == "auto":
         from .extract.spectrum import difference_spectrum, summarize_spectrum
 
-        spectrum = difference_spectrum(harmful_states, harmless_states)
+        # Only run permutation null SVDs during `--rank auto` when `--spectrum` is also requested;
+        # rank selection itself only reads `rank_energy_90` (issue #933).
+        spectrum = difference_spectrum(
+            harmful_states,
+            harmless_states,
+            n_permutations=(spectrum_permutations if args.spectrum else 0),
+            null_seed=args.seed,
+            null_quantile=spectrum_null_quantile,
+        )
         rank_diagnostic = summarize_spectrum(spectrum, direction_layer_used + 1)
         if rank_diagnostic["rank_energy_90"] is None:
             # The spectrum answers no rank at this layer, so `auto` has nothing to take (issue #193).
@@ -2617,6 +2631,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
         geometry["disclaimer_split"] = disclaimer_split
 
     # Subspace spectrum diagnosis: is rank-1 enough, and if not, what rank?
+    spectrum_summary = None
     if args.spectrum:
         from .extract.spectrum import plot_spectrum, save_spectrum, summarize_spectrum
 
@@ -2626,8 +2641,15 @@ def cmd_extract(args: argparse.Namespace) -> int:
         if spectrum is None:
             from .extract.spectrum import difference_spectrum
 
-            spectrum = difference_spectrum(harmful_states, harmless_states)
+            spectrum = difference_spectrum(
+                harmful_states,
+                harmless_states,
+                n_permutations=spectrum_permutations,
+                null_seed=args.seed,
+                null_quantile=spectrum_null_quantile,
+            )
         summary = rank_diagnostic or summarize_spectrum(spectrum, direction_layer_used + 1)
+        spectrum_summary = summary
         plot_spectrum(spectrum, run_dir / "diagnostics" / "spectrum.png",
                       layer=direction_layer_used + 1)
         save_spectrum(spectrum, summary, run_dir)
@@ -2639,6 +2661,8 @@ def cmd_extract(args: argparse.Namespace) -> int:
         verdict = spectrum_verdict(summary)
         print(f"spectrum: effective_rank={summary['effective_rank']}, "
               f"sigma2/sigma1={summary['sigma2_over_sigma1']} -> {verdict}")
+        if summary.get("small_sample_warning") and summary.get("small_sample_note"):
+            print(f"WARNING: spectrum {summary['small_sample_note']}", file=sys.stderr)
 
     _save_direction(run_dir, direction.cpu(), geometry)
 
@@ -2713,6 +2737,8 @@ def cmd_extract(args: argparse.Namespace) -> int:
         # What the diagnosis recommended and what was stored (issue #11): the run is only readable
         # after the fact if the gap between r90 and the stored rank is recorded next to both.
         rank_requested=rank_requested, rank_used=rank_used, rank_diagnostic=rank_diagnostic,
+        # Spectrum diagnosis summary including permutation null rank_above_null and sample-size provenance (issue #933).
+        spectrum=spectrum_summary,
         # The conditions the direction was read on: the method, the percentile the clip was decided under, and the
         # position the collector read. A run that estimated on a different method edited a different direction, so
         # the card cannot read its rate as the same intervention at another seed (issue #143).
@@ -15076,6 +15102,11 @@ def build_parser() -> argparse.ArgumentParser:
                         "0.6L layer is kept (issue #19)")
     p.add_argument("--spectrum", action="store_true",
                    help="diagnose the refusal-subspace spectrum (rank-1 sufficiency) and plot it")
+    p.add_argument("--spectrum-permutations", type=int, default=100,
+                   help="number of label permutations for the spectrum null distribution (0 to disable; issue #933)")
+    p.add_argument("--spectrum-null-quantile", type=float, default=0.95,
+                   help="upper quantile of the permutation null singular values used for rank_above_null "
+                        "(default: 0.95; issue #933)")
     p.add_argument("--sequential-da", action="store_true",
                    help="opt-in causal sequential Directional Ablation + Momentum extraction (arXiv:2612.08673; "
                         "Sequential ActAdd is disallowed; issue #1169)")
