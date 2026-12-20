@@ -6192,20 +6192,32 @@ def cmd_null_control(args: argparse.Namespace) -> int:
         if args.alpha_mlp is not None
         else (float(edit_cfg["alpha_mlp"]) if edit_cfg.get("alpha_mlp") is not None else 1.0)
     )
-    raw_excluded = edit_cfg.get("excluded_layers")
+    raw_excluded = edit_cfg.get("layers_excluded")
+    if raw_excluded is None:
+        raw_excluded = edit_cfg.get("excluded_layers")
     if isinstance(raw_excluded, dict):
-        excluded_set = {int(l) for l in (raw_excluded.get("layers") or [])}
+        excluded_list = raw_excluded.get("excluded")
+        if excluded_list is None:
+            excluded_list = raw_excluded.get("layers")
+        excluded_set = {int(l) for l in (excluded_list or [])}
     elif isinstance(raw_excluded, (list, tuple, set)):
         excluded_set = {int(l) for l in raw_excluded}
     else:
         excluded_set = set()
 
-    kernel_name = getattr(args, "kernel", None) or edit_cfg.get("kernel")
+    raw_kernel = edit_cfg.get("kernel")
+    if isinstance(raw_kernel, dict):
+        kernel_cfg = raw_kernel
+        recorded_kernel_name = raw_kernel.get("kernel")
+    else:
+        kernel_cfg = edit_cfg.get("shape") if isinstance(edit_cfg.get("shape"), dict) else edit_cfg
+        recorded_kernel_name = raw_kernel if isinstance(raw_kernel, str) else None
+    kernel_name = getattr(args, "kernel", None) or recorded_kernel_name
+
     layer_weights: dict[int, float] = {l: 1.0 for l in all_layers}
     if kernel_name and all_layers:
         from .edit.kernel import kernel_weights
 
-        kernel_cfg = edit_cfg.get("shape") if isinstance(edit_cfg.get("shape"), dict) else edit_cfg
         w_arr = kernel_weights(max(all_layers) + 1, kernel_cfg, kernel=str(kernel_name))
         layer_weights = {l: float(w_arr[l]) for l in all_layers}
     for l in excluded_set:

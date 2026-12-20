@@ -650,7 +650,8 @@ def test_make_model_null_evaluator_refuses_unjudged_answer_segment(monkeypatch):
 
 
 def test_cli_null_control_reproduces_manifest_edit_kernel_alphas_and_exclusions(tmp_path: Path, monkeypatch):
-    """Regression test: CLI reproduces manifest edit alphas, kernel, and excluded_layers."""
+    """Regression test: CLI reproduces manifest edit alphas, shape_reading kernel dict, and layers_excluded."""
+    from ablator.edit.kernel import excluded_layers, shape_reading
     from ablator.manifest import update as update_manifest, write as write_manifest
 
     run_dir = tmp_path / "run_kernel"
@@ -661,9 +662,11 @@ def test_cli_null_control_reproduces_manifest_edit_kernel_alphas_and_exclusions(
         edit={
             "alpha_attn": 0.4,
             "alpha_mlp": 0.8,
-            "kernel": "trapezoid",
-            "shape": {"position": 0.5, "half_width": 0.8, "min_weight": 0.2, "max_weight": 1.0},
-            "excluded_layers": {"layers": [0]},
+            "kernel": shape_reading(
+                "trapezoid",
+                {"position": 0.5, "half_width": 0.8, "min_weight": 0.2, "max_weight": 1.0},
+            ),
+            "layers_excluded": excluded_layers(4, [0]),
         },
     )
     write_manifest(run_dir, m, replace=True)
