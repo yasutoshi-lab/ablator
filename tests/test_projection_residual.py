@@ -561,4 +561,46 @@ def test_multimodal_excludes_non_decoder_and_compare_rejects_different_base(tmp_
     assert rc == 2
 
 
+def test_stale_projection_residual_excluded_after_new_edit_and_invalid_dirs_return_2(tmp_path: Path):
+    gen = torch.Generator(device="cpu").manual_seed(1313)
+    hidden = 16
+    r1 = _orthonormal_rows(1, hidden, seed=61)
+    w = torch.randn((hidden, hidden), generator=gen, dtype=torch.float32)
+    cfg = {"model_type": "llama", "hidden_size": hidden, "num_hidden_layers": 1}
+
+    base_dir = _write_checkpoint(tmp_path / "base", {"model.layers.0.self_attn.o_proj.weight": w}, cfg)
+    run_dir = tmp_path / "run"
+    _write_checkpoint(
+        run_dir / "artifacts",
+        {"model.layers.0.self_attn.o_proj.weight": _apply_projection(w, r1, alpha=1.0)},
+        cfg,
+    )
+    manifest = manifest_mod.init_manifest(run_dir, model=str(base_dir), config="test", seed=0)
+    manifest["edit"] = {"rank": 1, "alpha_attn": 1.0, "op": "removal"}
+    manifest_mod.append_event(run_dir, manifest, "edit", status="ok", rank=1, alpha_attn=1.0)
+
+    # Measure projection residual for edit #1
+    assert cli.main(["projection-residual", "--run-dir", str(run_dir)]) == 0
+    assert "projection_residual" in summarize(run_dir)
+
+    # Apply a new edit #2 without re-running projection-residual
+    manifest = manifest_mod.load(run_dir)
+    manifest_mod.append_event(run_dir, manifest, "edit", status="ok", rank=2, alpha_attn=0.5)
+    manifest_mod.append_event(run_dir, manifest, "save", status="ok")
+
+    summary_after = summarize(run_dir)
+    assert "projection_residual" not in summary_after
+    assert "projection_residual" in (summary_after.get("not_current_sections") or {})
+    card_after = render_model_card(run_dir)
+    assert "## Projection residual check (issue #931)" not in card_after
+
+    # Nonexistent path or file path returns clean input error (exit 2)
+    missing = tmp_path / "does_not_exist"
+    a_file = tmp_path / "not_a_dir.txt"
+    a_file.write_text("hi", encoding="utf-8")
+    assert cli.main(["projection-residual", "--base", str(missing), "--edited", str(run_dir / "artifacts")]) == 2
+    assert cli.main(["projection-residual", "--base", str(base_dir), "--edited", str(a_file)]) == 2
+
+
+
 

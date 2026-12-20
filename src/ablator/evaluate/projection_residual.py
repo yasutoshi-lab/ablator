@@ -429,6 +429,10 @@ def evaluate_checkpoints_projection_residual(
     """
     base_path = Path(base_dir)
     edited_path = Path(edited_dir)
+    if not base_path.is_dir():
+        raise ValueError(f"base directory does not exist or is not a directory: {base_path}")
+    if not edited_path.is_dir():
+        raise ValueError(f"edited directory does not exist or is not a directory: {edited_path}")
 
     base_map, _, base_pickled = shard_map(base_path)
     edited_map, _, edited_pickled = shard_map(edited_path)

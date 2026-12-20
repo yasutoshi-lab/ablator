@@ -1333,11 +1333,31 @@ def sections_not_of_the_current_edit(manifest: dict, arm: str | None, artifact_p
 
     all_events = manifest.get("events") or []
     evals = [e for e in all_events if e.get("event") == "eval" and e.get("status") == "ok"]
-    if not any("sections" in (e.get("details") or {}) for e in evals):
-        return {}
     current_edit = current_edit_event(manifest, arm, artifact_present)
-    wanted_arm = arm if arm is not None else ((current_edit or {}).get("details") or {}).get("arm")
     out: dict[str, str] = {}
+
+    # Projection residual diagnostics are written by `ablator projection-residual` (not `eval`), so check
+    # whether each recorded stage ran before the current edit (issue #931).
+    if current_edit is not None:
+        edit_pos = next((i for i, e in enumerate(all_events) if e is current_edit), -1)
+        pr_indexed = [(i, e) for i, e in enumerate(all_events) if e.get("event") == "projection_residual"]
+        for key, is_heal in (("projection_residual", False), ("projection_residual_heal", True)):
+            matching = [
+                (i, e)
+                for i, e in pr_indexed
+                if (((e.get("details") or {}).get("stage") == "heal") == is_heal)
+            ]
+            if matching:
+                last_pos, last_ev = matching[-1]
+                if last_pos < edit_pos:
+                    out[key] = (
+                        f"the projection_residual check ({last_ev.get('time')}) ran before the current edit "
+                        f"({current_edit.get('time')})"
+                    )
+
+    if not any("sections" in (e.get("details") or {}) for e in evals):
+        return out
+    wanted_arm = arm if arm is not None else ((current_edit or {}).get("details") or {}).get("arm")
     for section, file_name in SECTION_FILES.items():
         producer = section_writer(evals, section)
         if producer is None:
