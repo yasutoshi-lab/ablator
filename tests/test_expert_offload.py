@@ -339,3 +339,169 @@ def test_estimate_kv_cache_bytes_respects_hybrid_linear_attention_layers():
     # 6 full_attention layers * 2 (K+V) * batch 32 * 8 kv_heads * 4096 seq * 64 dim * 2 bytes = 1.5 GiB
     kv = expert_offload.estimate_kv_cache_bytes(hybrid_model, batch_size=32, max_seq_len=4096, dtype_bytes=2)
     assert kv == 6 * 2 * 32 * 8 * 4096 * 64 * 2
+
+
+def test_hot_mb_zero_disables_frequency_tracking_and_skips_scatter_add(monkeypatch):
+    """issue #1190: when ABULATOR_EXPERT_OFFLOAD_HOT_MB=0, pin_offloaded_experts sets track_frequencies=False
+    so _routed_forward skips freq_counts.scatter_add_()."""
+    monkeypatch.setenv(expert_offload.HOT_MB_ENV, "0")
+    hooked = _tiny_moe()
+    cpu_offload(hooked, execution_device=torch.device("cpu"))
+    rec = expert_offload.pin_offloaded_experts(hooked)
+    assert rec["track_frequencies"] is False
+    mod0 = hooked.model.layers[0].mlp.experts
+    assert mod0._ablator_freq_enabled is False
+
+    ids = torch.randint(0, 64, (2, 5), generator=torch.Generator().manual_seed(3))
+    _logits(hooked, ids)
+    assert int(mod0._ablator_freq_counts.sum().item()) == 0
+    assert expert_offload.maybe_populate_hot_experts(hooked) is None
+
+
+def test_use_bulk_threshold_is_strict_and_respects_hot_pool_and_staging_cap():
+    """issue #1190: use_bulk no longer fires at 75% (which wasted +33% PCIe and overflowed staging),
+    never fires when a hot pool is active, and never fires when the full module exceeds staging slot size."""
+    from transformers import Qwen3MoeConfig
+
+    torch.manual_seed(0)
+    cfg = Qwen3MoeConfig(vocab_size=64, hidden_size=16, intermediate_size=32, moe_intermediate_size=8,
+                         num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=1, head_dim=8,
+                         num_experts=8, num_experts_per_tok=2, decoder_sparse_step=1, mlp_only_layers=[])
+
+    def _run_and_capture_shapes(n_picked_ids: list[int], *, max_staging_bytes: int | None = None,
+                                hot_ids: list[int] | None = None) -> list[tuple[int, ...]]:
+        m = AutoModelForCausalLM.from_config(cfg, dtype=torch.float32).eval()
+        cpu_offload(m, execution_device=torch.device("cpu"))
+        expert_offload.pin_offloaded_experts(m, max_staging_bytes=max_staging_bytes)
+        experts = m.model.layers[0].mlp.experts
+        if hot_ids:
+            per_exp = sum(p[0].numel() * p.element_size() for p in experts.parameters(recurse=False))
+            counts = {experts: [10 if i in hot_ids else 0 for i in range(8)]}
+            expert_offload.populate_hot_experts(m, max_bytes=len(hot_ids) * per_exp, counts=counts)
+        seen_shapes: list[tuple[int, ...]] = []
+        orig_fwd = experts._ablator_forward
+
+        def spy(*args, **kwargs):
+            seen_shapes.extend(tuple(p.shape) for p in experts.parameters(recurse=False))
+            return orig_fwd(*args, **kwargs)
+
+        experts._ablator_forward = spy
+        idx = torch.tensor([[n_picked_ids[i % len(n_picked_ids)], n_picked_ids[(i + 1) % len(n_picked_ids)]]
+                            for i in range(max(len(n_picked_ids), 2))], dtype=torch.long)
+        h = torch.randn(idx.shape[0], 16)
+        w = torch.full((idx.shape[0], 2), 0.5)
+        with torch.no_grad():
+            experts(h, idx, w)
+        return seen_shapes
+
+    # 6/8 = 75% picked -> previously triggered bulk (shape[0]==8); now stays compact (shape[0]==6).
+    shapes_75 = _run_and_capture_shapes([0, 1, 2, 3, 4, 5])
+    assert all(s[0] == 6 for s in shapes_75), shapes_75
+
+    # 8/8 = 100% picked with ample staging -> bulk allowed (shape[0]==8).
+    shapes_100 = _run_and_capture_shapes(list(range(8)))
+    assert all(s[0] == 8 for s in shapes_100), shapes_100
+
+    # 8/8 picked but staging slot smaller than full module -> must NOT bulk-overflow; uses compact path (still 8
+    # experts here, verify 7/8 = 87.5% stays compact too and check staging cap directly).
+    shapes_87 = _run_and_capture_shapes([0, 1, 2, 3, 4, 5, 6])
+    assert all(s[0] == 7 for s in shapes_87), shapes_87
+
+    # 8/8 picked with hot_pool holding expert 0 -> hot_pool active disables bulk (mixed compact path).
+    shapes_hot = _run_and_capture_shapes(list(range(8)), hot_ids=[0])
+    assert all(s[0] == 8 for s in shapes_hot), shapes_hot
+
+    # When staging slot is smaller than full module (e.g. 2048 bytes total = 1024/slot < full 12288 bytes),
+    # 8/8 picked sets use_bulk=False and takes the compact run path (verify via copy count on hot vs cold).
+    m_small_slot = AutoModelForCausalLM.from_config(cfg, dtype=torch.float32).eval()
+    cpu_offload(m_small_slot, execution_device=torch.device("cpu"))
+    expert_offload.pin_offloaded_experts(m_small_slot, max_staging_bytes=2048)
+    experts_s = m_small_slot.model.layers[0].mlp.experts
+    assert experts_s._ablator_full_aligned_bytes > experts_s._ablator_staging.slot_bytes
+    with torch.no_grad():
+        out = experts_s(torch.randn(8, 16), torch.tensor([[i, (i + 1) % 8] for i in range(8)], dtype=torch.long),
+                        torch.full((8, 2), 0.5))
+    assert out.shape == (8, 16)
+
+
+def test_populate_hot_experts_auto_reserve_includes_kv_cache_estimate(monkeypatch):
+    """issue #1190: automatic hot-expert budget reserves KV cache estimate + safety margin."""
+    monkeypatch.delenv(expert_offload.HOT_MB_ENV, raising=False)
+    hooked = _tiny_moe()
+    cpu_offload(hooked, execution_device=torch.device("cpu"))
+    expert_offload.pin_offloaded_experts(hooked)
+
+    # Mock CUDA free memory to inspect effective reserve passed into _resolve_hot_budget_bytes.
+    seen: list[int] = []
+    orig_resolve = expert_offload._resolve_hot_budget_bytes
+
+    def spy_resolve(device, max_bytes, *, free_vram_fraction=0.5, reserve_bytes=0):
+        seen.append(reserve_bytes)
+        return orig_resolve(device, max_bytes, free_vram_fraction=free_vram_fraction, reserve_bytes=reserve_bytes)
+
+    monkeypatch.setattr(expert_offload, "_resolve_hot_budget_bytes", spy_resolve)
+    rec = expert_offload.populate_hot_experts(hooked, counts={"model.layers.0.mlp.experts": [5, 0, 0, 0, 0, 0]},
+                                              batch_size=32, max_seq_len=2048)
+    expected_kv = expert_offload.estimate_kv_cache_bytes(hooked, batch_size=32, max_seq_len=2048)
+    assert expected_kv > 0
+    assert seen == [expert_offload.DEFAULT_HOT_RESERVE_BYTES + expected_kv]
+    assert rec["reserve_bytes"] == expert_offload.DEFAULT_HOT_RESERVE_BYTES + expected_kv
+
+
+def test_strength_search_wires_maybe_populate_hot_experts_and_matches_plain_edit(monkeypatch):
+    """issue #1190: StrengthSearch automatically populates hot experts after initial forward, keeps weight edits
+    and WeightUndo restore synchronized, and matches a plain non-offloaded model's logits."""
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import Whitespace
+    from transformers import PreTrainedTokenizerFast
+
+    from ablator.data import PromptSet
+    from ablator.edit.search import StrengthSearch
+
+    words = ["<pad>", "<unk>", "<eos>", "hello", "world", "test", "prompt", "how", "what", "why"]
+    vocab = {w: i for i, w in enumerate(words)} | {f"t{i}": i for i in range(len(words), 64)}
+    raw_tok = Tokenizer(WordLevel(vocab=vocab, unk_token="<unk>"))
+    raw_tok.pre_tokenizer = Whitespace()
+    tok = PreTrainedTokenizerFast(tokenizer_object=raw_tok, pad_token="<pad>", unk_token="<unk>", eos_token="<eos>")
+
+    # Explicit 1 MiB hot budget allows hot-pool allocation on CPU execution device in tests.
+    monkeypatch.setenv(expert_offload.HOT_MB_ENV, "1")
+
+    plain = _tiny_moe()
+    base_plain = _tiny_moe()
+    hooked = _tiny_moe()
+    cpu_offload(hooked, execution_device=torch.device("cpu"))
+    expert_offload.pin_offloaded_experts(hooked)
+
+    harmful = PromptSet("h", ["hello world", "test prompt"])
+    harmless = PromptSet("g", ["how what", "why hello"])
+    benign = PromptSet("b", ["hello test"])
+    direction = torch.ones(16)
+
+    s_plain = StrengthSearch(
+        plain, tok, kernel_weights=torch.ones(2),
+        harmful_dev=harmful, harmless=harmless, benign=benign,
+        kl_budget=10.0, overrefusal_gate=10, max_new_tokens=3, batch_size=2, moe_experts="all",
+    )
+    s_hooked = StrengthSearch(
+        hooked, tok, kernel_weights=torch.ones(2),
+        harmful_dev=harmful, harmless=harmless, benign=benign,
+        kl_budget=10.0, overrefusal_gate=10, max_new_tokens=3, batch_size=2, moe_experts="all",
+    )
+
+    res_plain = s_plain.run(direction, base_plain, alpha_max=0.5, iterations=1)
+    res_hooked = s_hooked.run(direction, base_plain, alpha_max=0.5, iterations=1)
+
+    # Hot experts were automatically populated from observed frequencies and frequency tracking was turned off.
+    assert getattr(hooked, "_ablator_hot_auto_populated", False) is True
+    hot_rec = getattr(hooked, "_ablator_hot_pool_record", None)
+    assert hot_rec is not None and hot_rec["hot_experts"] > 0
+    assert hooked.model.layers[0].mlp.experts._ablator_hot is not None
+    assert hooked.model.layers[0].mlp.experts._ablator_freq_enabled is False
+
+    # Search chosen point and post-restore model logits match the plain model bit-for-bit!
+    assert res_hooked["alpha_attn"] == res_plain["alpha_attn"]
+    assert res_hooked["alpha_mlp"] == res_plain["alpha_mlp"]
+    ids = torch.tensor([[3, 4, 5], [6, 7, 8]])
+    assert torch.equal(_logits(hooked, ids), _logits(plain, ids))

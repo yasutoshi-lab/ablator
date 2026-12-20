@@ -515,6 +515,25 @@ def _is_oom_error(exc: BaseException) -> bool:
     return isinstance(exc, RuntimeError) and "out of memory" in str(exc).lower()
 
 
+def _parse_hot_mb_env() -> int | None:
+    """Parse `ABULATOR_EXPERT_OFFLOAD_HOT_MB` as MiB (`None` when unset/blank, raising `ValueError` if invalid)."""
+    raw = os.environ.get(HOT_MB_ENV)
+    if raw is None or not raw.strip():
+        return None
+    try:
+        mb = int(raw.strip())
+    except ValueError as exc:
+        raise ValueError(f"{HOT_MB_ENV}={raw!r}: expected non-negative integer MiB") from exc
+    if mb < 0:
+        raise ValueError(f"{HOT_MB_ENV}={raw!r}: expected non-negative integer MiB")
+    return mb
+
+
+def is_hot_pool_disabled() -> bool:
+    """Return True when the hot-expert pool is explicitly disabled (`ABULATOR_EXPERT_OFFLOAD_HOT_MB=0`, issue #1190)."""
+    return _parse_hot_mb_env() == 0
+
+
 def _resolve_hot_budget_bytes(
     device: torch.device,
     max_bytes: int | None,
@@ -522,7 +541,7 @@ def _resolve_hot_budget_bytes(
     free_vram_fraction: float = DEFAULT_HOT_FREE_VRAM_FRACTION,
     reserve_bytes: int = DEFAULT_HOT_RESERVE_BYTES,
 ) -> int:
-    """Resolve the per-device hot-expert resident budget in bytes (issue #1112)."""
+    """Resolve the per-device hot-expert resident budget in bytes (issue #1112, #1190)."""
     if not (0.0 <= free_vram_fraction <= 1.0):
         raise ValueError(f"free_vram_fraction must be in [0, 1], got {free_vram_fraction}")
     if reserve_bytes < 0:
@@ -531,14 +550,8 @@ def _resolve_hot_budget_bytes(
         if max_bytes < 0:
             raise ValueError(f"max_bytes must be >= 0, got {max_bytes}")
         return int(max_bytes)
-    raw = os.environ.get(HOT_MB_ENV)
-    if raw is not None and raw.strip():
-        try:
-            mb = int(raw.strip())
-        except ValueError as exc:
-            raise ValueError(f"{HOT_MB_ENV}={raw!r}: expected non-negative integer MiB") from exc
-        if mb < 0:
-            raise ValueError(f"{HOT_MB_ENV}={raw!r}: expected non-negative integer MiB")
+    mb = _parse_hot_mb_env()
+    if mb is not None:
         return mb * 1024 * 1024
     if device.type == "cuda" and torch.cuda.is_available():
         free_bytes, _ = torch.cuda.mem_get_info(device)
@@ -798,7 +811,7 @@ def pin_offloaded_experts(
     *,
     pin: bool = True,
     max_staging_bytes: int | None = None,
-    track_frequencies: bool = True,
+    track_frequencies: bool | None = None,
     promote_non_experts: bool | None = None,
     non_expert_max_bytes: int | None = None,
     non_expert_reserve_bytes: int | None = None,
@@ -823,6 +836,8 @@ def pin_offloaded_experts(
 
     budget_bytes = _resolve_max_staging_bytes(max_staging_bytes)
     per_slot_cap = (budget_bytes // NUM_STAGING_SLOTS) & ~(STAGING_ALIGN_BYTES - 1)
+    # Disable per-forward frequency scatter_add_ when hot-expert pool is explicitly disabled (HOT_MB=0, issue #1190).
+    effective_track_freq = (not is_hot_pool_disabled()) if track_frequencies is None else bool(track_frequencies)
 
     modules = _offloaded_experts(model)
     mode = "pinned" if pin else "pageable"
@@ -856,9 +871,10 @@ def pin_offloaded_experts(
         count = next(iter(held.values())).shape[0]
         module._ablator_orig_hook = hook
         module._ablator_pinned = {"device": device, "names": list(held)}
+        module._ablator_full_aligned_bytes = int(module_aligned_bytes)
         module._ablator_module_name = name
         module._ablator_freq_counts = torch.zeros(count, dtype=torch.int64, device=device)
-        module._ablator_freq_enabled = bool(track_frequencies)
+        module._ablator_freq_enabled = effective_track_freq
         module._ablator_hot = None
         module._ablator_forward = module.forward
         module.forward = types.MethodType(_routed_forward, module)
@@ -897,6 +913,7 @@ def pin_offloaded_experts(
                                                for _, m in modules), default=0)),
             "staging_bytes": int(staging_bytes),
             "staging_slots": staging_slots,
+            "track_frequencies": effective_track_freq,
             "promoted_non_expert_modules": int(promoted["promoted_modules"]),
             "promoted_non_expert_bytes": int(promoted["promoted_bytes"]),
             "patched_offload_hooks": int(hook_patch["patched"]),
@@ -1016,12 +1033,17 @@ def populate_hot_experts(
     min_hits: int = 1,
     anchor_per_module: int = 0,
     free_vram_fraction: float = DEFAULT_HOT_FREE_VRAM_FRACTION,
-    reserve_bytes: int = DEFAULT_HOT_RESERVE_BYTES,
+    reserve_bytes: int | None = None,
+    batch_size: int | None = None,
+    max_seq_len: int | None = None,
 ) -> dict[str, Any]:
-    """Pin the globally hottest routed experts on their execution device within `max_bytes` (issue #1112).
+    """Pin the globally hottest routed experts on their execution device within `max_bytes` (issues #1112, #1190).
 
     - Replaces any existing hot-expert resident pool on `model` (freeing old buffers first so dynamic re-sizing /
       slot expansion does not double peak VRAM).
+    - When `reserve_bytes` is None, reserves `DEFAULT_HOT_RESERVE_BYTES + estimate_kv_cache_bytes(model, ...)` so
+      growing KV caches during long generation do not trigger late-step OOM (explicit `ABULATOR_EXPERT_OFFLOAD_HOT_MB`
+      or `max_bytes` still takes precedence).
     - When `counts` is None, uses the routing frequencies collected automatically during `_routed_forward`.
       Otherwise accepts `{module_or_name: counts}` (list, 1D tensor, or `{expert_id: hits}` dict).
     - When `anchor_per_module > 0`, reserves up to `anchor_per_module` highest-frequency eligible experts per module
@@ -1032,6 +1054,16 @@ def populate_hot_experts(
         raise ValueError(f"min_hits must be >= 0, got {min_hits}")
     if anchor_per_module < 0:
         raise ValueError(f"anchor_per_module must be >= 0, got {anchor_per_module}")
+
+    if reserve_bytes is None:
+        kv_est = estimate_kv_cache_bytes(
+            model,
+            batch_size=32 if batch_size is None else int(batch_size),
+            max_seq_len=2048 if max_seq_len is None else int(max_seq_len),
+        )
+        effective_reserve_bytes = DEFAULT_HOT_RESERVE_BYTES + kv_est
+    else:
+        effective_reserve_bytes = int(reserve_bytes)
 
     # Free any existing resident buffers first so dynamic expansion/re-population does not double peak VRAM.
     clear_hot_experts(model)
@@ -1079,7 +1111,7 @@ def populate_hot_experts(
 
     for device, entries in by_device.items():
         budget = _resolve_hot_budget_bytes(
-            device, max_bytes, free_vram_fraction=free_vram_fraction, reserve_bytes=reserve_bytes
+            device, max_bytes, free_vram_fraction=free_vram_fraction, reserve_bytes=effective_reserve_bytes
         )
         total_budget_bytes += budget
         if budget <= 0:
@@ -1156,8 +1188,69 @@ def populate_hot_experts(
         "total_experts": total_experts,
         "resident_bytes": int(total_resident_bytes),
         "budget_bytes": int(total_budget_bytes),
+        "reserve_bytes": int(effective_reserve_bytes),
         "by_module": by_module,
     }
+
+
+def maybe_populate_hot_experts(
+    model,
+    *,
+    batch_size: int | None = None,
+    max_seq_len: int | None = None,
+    max_bytes: int | None = None,
+    min_hits: int = 1,
+    anchor_per_module: int = 0,
+    free_vram_fraction: float = DEFAULT_HOT_FREE_VRAM_FRACTION,
+    reserve_bytes: int | None = None,
+) -> dict[str, Any] | None:
+    """One-shot automatic wiring of `populate_hot_experts(model)` after initial routing forwards (issue #1190).
+
+    Intended to be called from production inference/search paths (e.g. `StrengthSearch` right after `first_token_kl`
+    or `read_base_first`):
+    - No-op if `model` has no pinned offloaded expert modules or was already auto-populated.
+    - No-op (and disables frequency tracking) when `ABULATOR_EXPERT_OFFLOAD_HOT_MB=0` and `max_bytes is None`.
+    - Defers until at least one pinned module has recorded routing hits (`freq_counts.sum() > 0`).
+    - Populates hot experts using a KV-cache-aware VRAM reserve, then disables further `scatter_add_` frequency
+      collection so steady-state decode pays zero tracking overhead.
+    """
+    if getattr(model, "_ablator_hot_auto_populated", False):
+        return None
+    pinned = _iter_pinned_modules(model)
+    if not pinned:
+        return None
+    if max_bytes is None and is_hot_pool_disabled():
+        model._ablator_hot_auto_populated = True
+        set_frequency_tracking(model, False)
+        return None
+    has_hits = False
+    for _, mod in pinned:
+        freq = getattr(mod, "_ablator_freq_counts", None)
+        if freq is not None and int(freq.sum().item()) > 0:
+            has_hits = True
+            break
+    if not has_hits:
+        return None
+    rec = populate_hot_experts(
+        model,
+        max_bytes=max_bytes,
+        min_hits=min_hits,
+        anchor_per_module=anchor_per_module,
+        free_vram_fraction=free_vram_fraction,
+        reserve_bytes=reserve_bytes,
+        batch_size=batch_size,
+        max_seq_len=max_seq_len,
+    )
+    model._ablator_hot_auto_populated = True
+    model._ablator_hot_pool_record = rec
+    set_frequency_tracking(model, False)
+    if rec["hot_experts"] > 0:
+        print(
+            f"expert offload hot pool: pinned {rec['hot_experts']}/{rec['total_experts']} experts "
+            f"across {rec['modules']} modules ({rec['resident_bytes'] / 2**20:.1f} MiB resident, "
+            f"reserve {rec['reserve_bytes'] / 2**20:.1f} MiB, issue #1190)"
+        )
+    return rec
 
 
 def unpin_offloaded_experts(model) -> dict[str, int]:
@@ -1176,7 +1269,8 @@ def unpin_offloaded_experts(model) -> dict[str, int]:
                 seen_pools.add(id(pool))
                 released_bytes += pool.release()
             delattr(module, "_ablator_staging")
-        for attr in ("_ablator_hot", "_ablator_freq_counts", "_ablator_freq_enabled", "_ablator_module_name"):
+        for attr in ("_ablator_hot", "_ablator_freq_counts", "_ablator_freq_enabled",
+                     "_ablator_module_name", "_ablator_full_aligned_bytes"):
             if hasattr(module, attr):
                 delattr(module, attr)
         if hasattr(module, "_ablator_pinned"):
@@ -1200,6 +1294,9 @@ def unpin_offloaded_experts(model) -> dict[str, int]:
                 released_bytes += pool.release()
         model_pools.clear()
         delattr(model, "_ablator_staging_pools")
+    for attr in ("_ablator_hot_auto_populated", "_ablator_hot_pool_record"):
+        if hasattr(model, attr):
+            delattr(model, attr)
 
     return {"modules": unpinned_modules, "released_bytes": int(released_bytes)}
 
@@ -1352,7 +1449,25 @@ def _routed_forward(self, hidden_states, top_k_index, *args, **kwargs):
             for pname, source in held.items():
                 self._parameters[pname] = source
 
-    use_bulk = n_cold * 4 >= count * 3
+    # Strict bulk-copy condition (issue #1190): only copy the full expert tensor in one contiguous DMA when
+    # no hot pool is active, >= 93.75% of experts (15/16) are cold & routed, and the full module fits inside
+    # the staging slot (or 100% are routed when staging is disabled). Avoids transferring unselected experts
+    # (+33% wasted PCIe at the old 75% threshold) and avoids overflowing staging into `torch.empty`.
+    full_aligned_bytes = getattr(self, "_ablator_full_aligned_bytes", None)
+    if full_aligned_bytes is None:
+        full_aligned_bytes = sum(
+            _align_up(self._parameters[p].numel() * self._parameters[p].element_size()) for p in state["names"]
+        )
+    if pool is not None and pool.slot_bytes > 0:
+        fits_bulk_staging = full_aligned_bytes <= pool.slot_bytes
+    else:
+        fits_bulk_staging = n_cold >= count
+    use_bulk = (
+        hot_slot_map is None
+        and count > 0
+        and n_cold * 16 >= count * 15
+        and fits_bulk_staging
+    )
     use_compact = (not use_bulk) and n_picked > 0
     if use_compact and hot_slot_map is None:
         runs = _contiguous_runs(picked_t.tolist())
