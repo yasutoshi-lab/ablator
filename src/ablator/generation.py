@@ -645,10 +645,12 @@ def generate_batches(model, tokenizer, prompts: list[str], *, max_new_tokens: in
                 else:
                     def chunk_stop_fn(local_idx: int, ids: list[int], _s=start, _fn=effective_row_stop_fn):
                         return bool(_fn(_s + local_idx, ids))
+            stop_kw = (
+                {"row_stop_fn": chunk_stop_fn, "row_stop_interval": int(row_stop_interval)}
+                if chunk_stop_fn is not None else {}
+            )
             generated = _greedy_generate_compacted(model, inputs, max_new_tokens=int(max_new_tokens),
-                                                   eos_ids=eos_ids, pad_token_id=fill,
-                                                   row_stop_fn=chunk_stop_fn,
-                                                   row_stop_interval=int(row_stop_interval))
+                                                   eos_ids=eos_ids, pad_token_id=fill, **stop_kw)
             if generated is not None:
                 yield Batch(start=start, texts=chunk, generated=generated)
                 continue
