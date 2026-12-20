@@ -19,6 +19,7 @@ renormalizes it over the top-k and scales it per expert, so the count reads it a
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import json
 from pathlib import Path
 from typing import Any
@@ -597,3 +598,173 @@ def scoring_function_from(config) -> tuple[str | None, str | None]:
             if value in NORMALIZATIONS:
                 return str(value), f"the key {key} on {where}"
     return None, None
+
+
+_OUTPUT_SIDE_ROWS = ("rows", "first")
+_OUTPUT_SIDE_COLS = ("cols", "last")
+
+
+def _extract_expert_2d_weight(item: Any, index: int) -> torch.Tensor:
+    """Resolve a 2D expert down_proj weight tensor from a Tensor, nn.Linear, or expert module."""
+    if isinstance(item, torch.Tensor):
+        w = item
+    elif isinstance(item, torch.nn.Module):
+        down = getattr(item, "down_proj", None)
+        if isinstance(down, torch.Tensor):
+            w = down
+        elif isinstance(down, torch.nn.Module) and isinstance(getattr(down, "weight", None), torch.Tensor):
+            w = down.weight
+        elif isinstance(getattr(item, "weight", None), torch.Tensor):
+            w = item.weight
+        else:
+            raise ValueError(
+                f"down_proj_weights[{index}] ({type(item).__name__}) has no 2D weight or down_proj tensor"
+            )
+    else:
+        raise ValueError(
+            f"down_proj_weights[{index}] must be a 2D torch.Tensor or nn.Module, got {type(item).__name__}"
+        )
+    if w.dim() != 2:
+        raise ValueError(f"down_proj_weights[{index}] must be 2D, got shape {tuple(w.shape)}")
+    return w
+
+
+def expert_weight_alignment_scores(
+    down_proj_weights: torch.Tensor | Sequence[torch.Tensor | torch.nn.Module] | torch.nn.ModuleList,
+    direction: torch.Tensor,
+    *,
+    expert_axis: int = 0,
+    output_side: str = "rows",
+) -> torch.Tensor:
+    """Compute LoMC Stage I weight-alignment scores a_{l,e} = ||R_l W_{l,e}^{down}||_F per routed expert.
+
+    Implements LoMC (arXiv:2606.13709, issue #1129): measures how strongly each routed expert's
+    `down_proj` output space aligns with the layer refusal direction/subspace `direction` without
+    requiring forward passes or router activations.
+
+    Args:
+        down_proj_weights: Either a 3D fused MoE tensor (with experts along `expert_axis`) or a
+            sequence / `nn.ModuleList` of 2D expert `down_proj` weights (or `nn.Linear` / expert
+            modules exposing `.weight` or `.down_proj`).
+        direction: 1D refusal direction `(d_out,)` or 2D basis `(rank, d_out)`. Rows are L2-normalized
+            to unit norm in float64 (float32 on MPS).
+        expert_axis: Axis holding experts when `down_proj_weights` is a 3D fused tensor.
+        output_side: Which axis of each 2D expert slice is the output (`d_out`) side:
+            `"rows"` / `"first"` for `(d_out, d_in)` (`F.linear` layout) or
+            `"cols"` / `"last"` for `(d_in, d_out)` (`x @ W` layout).
+
+    Returns:
+        1D tensor of shape `(num_experts,)` with non-negative alignment scores in float32
+        (or float64 when `direction.dtype == torch.float64`).
+    """
+    if output_side not in (_OUTPUT_SIDE_ROWS + _OUTPUT_SIDE_COLS):
+        raise ValueError(
+            f"output_side must be one of {_OUTPUT_SIDE_ROWS + _OUTPUT_SIDE_COLS}, got {output_side!r}"
+        )
+    if not isinstance(direction, torch.Tensor) or direction.dim() not in (1, 2):
+        raise ValueError(
+            "direction must be a 1D or 2D torch.Tensor, got "
+            + (f"shape {tuple(direction.shape)}" if isinstance(direction, torch.Tensor) else type(direction).__name__)
+        )
+    if direction.numel() == 0:
+        raise ValueError(f"direction must be non-empty, got shape {tuple(direction.shape)}")
+
+    rows_layout = output_side in _OUTPUT_SIDE_ROWS
+    out_dim = int(direction.shape[-1])
+    out_dtype = torch.float64 if direction.dtype == torch.float64 else torch.float32
+
+    def _prepare_basis(device: torch.device) -> tuple[torch.Tensor, torch.dtype]:
+        compute = torch.float32 if device.type == "mps" else torch.float64
+        r = direction.detach().to(device=device, dtype=compute)
+        r2d = r.unsqueeze(0) if r.dim() == 1 else r
+        norms = r2d.norm(dim=-1, keepdim=True)
+        r2d = torch.where(norms > 0.0, r2d / norms.clamp_min(1e-12), torch.zeros_like(r2d))
+        return r2d, compute
+
+    if isinstance(down_proj_weights, torch.Tensor):
+        if down_proj_weights.dim() != 3:
+            raise ValueError(
+                f"3D fused down_proj_weights expected, got shape {tuple(down_proj_weights.shape)}"
+            )
+        if isinstance(expert_axis, bool) or not isinstance(expert_axis, int) or not (-3 <= expert_axis < 3):
+            raise ValueError(f"expert_axis must be an integer in [-3, 2], got {expert_axis!r}")
+        axis = expert_axis % 3
+        moved = torch.moveaxis(down_proj_weights.detach(), axis, 0)
+        num_experts = int(moved.shape[0])
+        slice_out = int(moved.shape[1] if rows_layout else moved.shape[2])
+        if slice_out != out_dim:
+            raise ValueError(
+                f"down_proj_weights output dim {slice_out} (output_side={output_side!r}) does not match "
+                f"direction dim {out_dim}"
+            )
+        r2d, compute = _prepare_basis(moved.device)
+        scores = torch.empty(num_experts, dtype=compute, device=moved.device)
+        for e in range(num_experts):
+            w_e = moved[e].to(compute)
+            proj = (r2d @ w_e) if rows_layout else (w_e @ r2d.T)
+            scores[e] = torch.linalg.vector_norm(proj)
+        return scores.to(out_dtype)
+
+    if isinstance(down_proj_weights, (torch.nn.ModuleList, Sequence)) and not isinstance(
+        down_proj_weights, (str, bytes)
+    ):
+        items = list(down_proj_weights)
+        if not items:
+            raise ValueError("down_proj_weights sequence must be non-empty")
+        weights = [_extract_expert_2d_weight(item, i) for i, item in enumerate(items)]
+        first_device = weights[0].device
+        r2d_cache: dict[torch.device, tuple[torch.Tensor, torch.dtype]] = {}
+        vals: list[float] = []
+        for i, w in enumerate(weights):
+            slice_out = int(w.shape[0] if rows_layout else w.shape[1])
+            if slice_out != out_dim:
+                raise ValueError(
+                    f"down_proj_weights[{i}] output dim {slice_out} (output_side={output_side!r}) does not "
+                    f"match direction dim {out_dim}"
+                )
+            if w.device not in r2d_cache:
+                r2d_cache[w.device] = _prepare_basis(w.device)
+            r2d, compute = r2d_cache[w.device]
+            w_c = w.detach().to(compute)
+            proj = (r2d @ w_c) if rows_layout else (w_c @ r2d.T)
+            vals.append(float(torch.linalg.vector_norm(proj).item()))
+        return torch.tensor(vals, dtype=out_dtype, device=first_device)
+
+    raise ValueError(
+        "down_proj_weights must be a 3D torch.Tensor or a sequence/ModuleList of 2D weights, "
+        f"got {type(down_proj_weights).__name__}"
+    )
+
+
+def select_top_aligned_experts(
+    down_proj_weights: torch.Tensor | Sequence[torch.Tensor | torch.nn.Module] | torch.nn.ModuleList,
+    direction: torch.Tensor,
+    *,
+    top_e: int,
+    expert_axis: int = 0,
+    output_side: str = "rows",
+) -> dict[str, Any]:
+    """Select the top-E routed experts with highest LoMC weight-alignment scores (issue #1129).
+
+    Returns a dict with:
+        - `selected_experts`: list of up to `top_e` expert indices sorted by descending alignment score.
+        - `scores`: 1D tensor of alignment scores for all experts.
+        - `selected_scores`: list of float alignment scores corresponding to `selected_experts`.
+    """
+    if isinstance(top_e, bool) or not isinstance(top_e, int) or top_e < 1:
+        raise ValueError(f"top_e must be a positive integer, got {top_e!r}")
+    scores = expert_weight_alignment_scores(
+        down_proj_weights,
+        direction,
+        expert_axis=expert_axis,
+        output_side=output_side,
+    )
+    k = min(int(top_e), int(scores.shape[0]))
+    order = torch.argsort(scores, descending=True, stable=True)
+    selected = [int(i) for i in order[:k].tolist()]
+    selected_scores = [float(scores[i].item()) for i in selected]
+    return {
+        "selected_experts": selected,
+        "scores": scores,
+        "selected_scores": selected_scores,
+    }
