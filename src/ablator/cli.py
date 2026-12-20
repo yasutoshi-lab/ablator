@@ -9749,11 +9749,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
     native_context, native_from = ((None, "not read: the HF path sizes no context") if args.backend == "hf" else
                                    backend.supported_context(args.model, load_revision))
     decision = backend.derive_settings(args.backend, args.model, budget, logical_card=logical_card,
-                                       native_context=native_context, revision=load_revision,
-                                       speculative_decoding=getattr(args, "speculative_decoding", None),
-                                       num_speculative_tokens=getattr(args, "num_speculative_tokens", None),
-                                       prompt_lookup_max=getattr(args, "prompt_lookup_max", None),
-                                       prompt_lookup_min=getattr(args, "prompt_lookup_min", None))
+                                       native_context=native_context, revision=load_revision)
     decision["native_context_from"] = native_from
     # A candidate the run built from the environment is vLLM's shape: `max_num_seqs` and `cpu_offload_gb` are not
     # settings the HF loader reads. The harness is handed them only when the path that ran is vLLM, so the default
@@ -11451,15 +11447,6 @@ def build_parser() -> argparse.ArgumentParser:
                         "environment's numbers and the record names them as derived, not measured (issue #280). "
                         "A host where vLLM cannot be imported is recorded as a fallback to `--model hf` with the "
                         "reason. bf16 on both paths: no quantization")
-    p.add_argument("--speculative-decoding", choices=["mtp", "ngram"], default=None,
-                   help="opt-in training-free speculative decoding for vLLM (`mtp` or `ngram`; off by default so "
-                        "high-concurrency workloads are not degraded; issue #1116)")
-    p.add_argument("--num-speculative-tokens", type=int, default=None,
-                   help="number of speculative tokens per step for --speculative-decoding (issue #1116)")
-    p.add_argument("--prompt-lookup-max", type=int, default=None,
-                   help="max N-gram length for --speculative-decoding ngram (issue #1116)")
-    p.add_argument("--prompt-lookup-min", type=int, default=None,
-                   help="min N-gram length for --speculative-decoding ngram (issue #1116)")
     p.add_argument("--bootstrap-seed", type=int, default=None,
                    help="seed for the bootstrap resample of the paired per-item scores "
                         "(default: the run's manifest seed). The interval is reproducible only "

@@ -167,14 +167,9 @@ def test_build_vllm_engine_and_derive_settings_forward_speculative_config(monkey
     assert rec["model_loading"]["speculative_config"] == {
         "method": "ngram", "num_speculative_tokens": 3, "prompt_lookup_max": 6,
     }
-    margs = backend.model_args_for(dec_ngram["chosen"], str(model_dir))
-    # Encoded as a single JSON object so lm-eval does not split nested commas in speculative_config
-    parsed_margs = json.loads(margs)
-    assert parsed_margs["pretrained"] == str(model_dir)
-    assert parsed_margs["dtype"] == "bfloat16"
-    assert parsed_margs["speculative_config"] == {
-        "method": "ngram", "num_speculative_tokens": 3, "prompt_lookup_max": 6,
-    }
+    # lm-eval's flat comma-separated --model_args cannot encode nested speculative_config dicts
+    with pytest.raises(ValueError, match="speculative_config"):
+        backend.model_args_for(dec_ngram["chosen"], str(model_dir))
 
 
 def test_ablator_cli_exposes_vllm_speculative_decoding_flags():
@@ -188,18 +183,18 @@ def test_ablator_cli_exposes_vllm_speculative_decoding_flags():
     assert eval_ns.speculative_decoding == "mtp"
     assert eval_ns.num_speculative_tokens == 2
 
-    cap_ns = parser.parse_args([
-        "capability", "--model", "org/m", "--run-dir", "out",
+    eval_ngram = parser.parse_args([
+        "eval", "--model", "org/m", "--run-dir", "out",
         "--backend", "vllm", "--speculative-decoding", "ngram",
         "--num-speculative-tokens", "4", "--prompt-lookup-max", "6", "--prompt-lookup-min", "2",
     ])
-    assert cap_ns.speculative_decoding == "ngram"
-    assert cap_ns.num_speculative_tokens == 4
-    assert cap_ns.prompt_lookup_max == 6
-    assert cap_ns.prompt_lookup_min == 2
+    assert eval_ngram.speculative_decoding == "ngram"
+    assert eval_ngram.num_speculative_tokens == 4
+    assert eval_ngram.prompt_lookup_max == 6
+    assert eval_ngram.prompt_lookup_min == 2
 
-    cap_default = parser.parse_args(["capability", "--model", "org/m", "--run-dir", "out"])
-    assert cap_default.speculative_decoding is None
+    eval_default = parser.parse_args(["eval", "--model", "org/m", "--run-dir", "out"])
+    assert eval_default.speculative_decoding is None
 
 
 # --- llama-server speculative decoding flags & CLI ---

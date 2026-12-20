@@ -1561,30 +1561,28 @@ def build_vllm_engine(settings: dict[str, Any], model: str, revision: str | None
 def model_args_for(settings: dict[str, Any], model: str, revision: str | None = None) -> str:
     """The `model_args` string lm-eval reads for the vLLM backend (issue #125).
 
-    lm-eval takes `--model vllm` with these settings as one comma-separated string, or as a JSON object string when a
-    structured dict setting (`speculative_config`, issue #1116) is present so commas inside the JSON are never split
-    by lm-eval's `simple_parse_args_string`. A setting the run did not adopt is not put in the string, because the
-    string is what the harness actually loaded with.
+    lm-eval takes `--model vllm` with these settings as one comma-separated string, so the candidate the tuner
+    adopted has to be written the same way the record names it. A setting the run did not adopt is not put in the
+    string, because the string is what the harness actually loaded with.
     """
-    mapping: dict[str, Any] = {"pretrained": str(model), "dtype": "bfloat16"}
+    if settings.get("speculative_config"):
+        raise ValueError("lm-eval's comma-separated --model_args cannot encode vLLM's nested speculative_config dict; "
+                         "use vllm_serve_args() or build_vllm_engine() instead (issue #1116)")
+    parts = [f"pretrained={model}", "dtype=bfloat16"]
     # The commit the base is loaded at is part of what the harness reads (issue #280). lm-eval's vLLM backend reads
     # the tokenizer by its own revision argument, so pinning only the weights pairs the pinned snapshot with a
     # tokenizer and chat template from the head of the branch; the judge's engine pins both the same way (issue
     # #157, issue #398).
     if revision:
-        mapping["revision"] = str(revision)
-        mapping["tokenizer_revision"] = str(revision)
+        parts.append(f"revision={revision}")
+        parts.append(f"tokenizer_revision={revision}")
     for key in ("tensor_parallel_size", "pipeline_parallel_size", "cpu_offload_gb",
                 "gpu_memory_utilization", "max_model_len", "max_num_seqs", "max_num_batched_tokens",
                 "enable_prefix_caching"):
         value = settings.get(key)
         if value is not None:
-            mapping[key] = value
-    spec_cfg = settings.get("speculative_config")
-    if isinstance(spec_cfg, dict) and spec_cfg:
-        mapping["speculative_config"] = dict(spec_cfg)
-        return json.dumps(mapping, sort_keys=True)
-    return ",".join(f"{key}={value}" for key, value in mapping.items())
+            parts.append(f"{key}={value}")
+    return ",".join(parts)
 
 
 def cards_spanned(settings: dict[str, Any]) -> int:
