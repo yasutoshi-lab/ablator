@@ -1967,12 +1967,19 @@ def format_projection_residual_section(
         e_str = f"{e_med:.4f}" if isinstance(e_med, (int, float)) else "n/a"
         h_str = f"{h_med:.4f}" if isinstance(h_med, (int, float)) else "n/a"
         newly = list(comparison.get("newly_flagged_matrices") or [])
+        exc = comparison.get("exceeded_detectability_ratio_count")
+        measured_ratios = comparison.get("norm_ratio_measured_count")
+        ratio_text = (
+            f"{exc}/{measured_ratios}"
+            if exc is not None and measured_ratios is not None
+            else (str(exc) if exc is not None else "unavailable (reference edit weights not measured)")
+        )
         lines.append(
             f"- **post-heal vs post-edit**: median `r_hat` {e_str} -> {h_str}; "
             f"flagged {comparison.get('edit_flagged_count', 0)} -> {comparison.get('heal_flagged_count', 0)} "
             f"(newly flagged: {len(newly)}); "
-            f"`||Delta_heal||/||Delta_edit|| > {comparison.get('norm_ratio_warning_threshold', 3.0):.1f}x`: "
-            f"{comparison.get('exceeded_detectability_ratio_count', 0)}"
+            f"`||W_heal - W_edit||/||W_edit - W_base|| > {comparison.get('norm_ratio_warning_threshold', 3.0):.1f}x`: "
+            f"{ratio_text}"
         )
         if newly:
             shown_n = ", ".join(f"`{name}`" for name in newly[:10])

@@ -424,3 +424,79 @@ def test_post_heal_norm_ratio_measures_heal_minus_edit_not_heal_minus_base(tmp_p
     assert row["total_delta_norm_ratio"] == pytest.approx(0.0, abs=1e-6)
     assert row["heal_to_edit_norm_ratio"] == pytest.approx(1.0, abs=1e-5)
 
+
+def test_heal_stage_requires_edited_and_dict_kernel_in_manifest(tmp_path: Path):
+    gen = torch.Generator(device="cpu").manual_seed(1010)
+    hidden, inter = 20, 28
+    r1 = _orthonormal_rows(1, hidden, seed=47)
+    from ablator.edit.kernel import kernel_weights, shape_reading
+
+    k_shape = shape_reading("trapezoid", {"position": 0.5, "half_width": 0.8, "min_weight": 0.2, "max_weight": 1.0})
+    weights = [float(x) for x in kernel_weights(2, k_shape, kernel="trapezoid")]
+    base_tensors = {}
+    ed_tensors = {}
+    for layer in range(2):
+        w = torch.randn((hidden, inter), generator=gen, dtype=torch.float32)
+        base_tensors[f"model.layers.{layer}.mlp.down_proj.weight"] = w
+        ed_tensors[f"model.layers.{layer}.mlp.down_proj.weight"] = _apply_projection(w, r1, alpha=1.0 * weights[layer])
+
+    cfg = {"model_type": "llama", "hidden_size": hidden, "num_hidden_layers": 2}
+    base_dir = _write_checkpoint(tmp_path / "base", base_tensors, cfg)
+    run_dir = tmp_path / "run"
+    _write_checkpoint(run_dir / "artifacts", ed_tensors, cfg)
+    manifest = manifest_mod.init_manifest(run_dir, model=str(base_dir), config="test", seed=0)
+    manifest["edit"] = {"rank": 1, "alpha_mlp": 1.0, "op": "removal", "kernel": k_shape}
+    manifest_mod.write(run_dir, manifest)
+
+    # Dict-valued edit.kernel in manifest must be parsed cleanly -> 100% alpha match
+    assert cli.main(["projection-residual", "--run-dir", str(run_dir), "--strict"]) == 0
+    rec = json.loads((run_dir / "eval" / "projection_residual.json").read_text(encoding="utf-8"))
+    assert rec["consistency"]["kernel"] == "trapezoid"
+    assert rec["consistency"]["alpha_match_rate"] == 1.0
+
+    # --stage heal without --edited must fail with input error (exit 2) rather than re-measuring artifacts/
+    assert cli.main(["projection-residual", "--run-dir", str(run_dir), "--stage", "heal"]) == 2
+
+
+def test_mixed_dtype_per_matrix_threshold_and_unavailable_heal_ratio(tmp_path: Path):
+    gen = torch.Generator(device="cpu").manual_seed(1111)
+    hidden, inter = 24, 32
+    r1 = _orthonormal_rows(1, hidden, seed=53)
+
+    # Mixed dtypes: o_proj in float32 (threshold 1e-3), down_proj in bfloat16 (threshold 0.20)
+    w_o = torch.randn((hidden, hidden), generator=gen, dtype=torch.float32)
+    w_d = torch.randn((hidden, inter), generator=gen, dtype=torch.bfloat16)
+
+    # Add a small non-projection perturbation to float32 o_proj so r_hat ~ 0.05 (above 1e-3, below 0.20)
+    w_o_proj = _apply_projection(w_o, r1, alpha=1.0)
+    noise = torch.randn((hidden, hidden), generator=gen, dtype=torch.float32)
+    delta_proj_norm = float(torch.linalg.norm(w_o_proj - w_o, ord="fro").item())
+    w_o_noisy = w_o_proj + noise * (0.05 * delta_proj_norm / float(torch.linalg.norm(noise, ord="fro").item()))
+    w_d_ed = _apply_projection(w_d, r1, alpha=1.0)
+
+    cfg = {"model_type": "llama", "hidden_size": hidden, "num_hidden_layers": 1}
+    base_dir = _write_checkpoint(
+        tmp_path / "base",
+        {"model.layers.0.self_attn.o_proj.weight": w_o, "model.layers.0.mlp.down_proj.weight": w_d},
+        cfg,
+    )
+    ed_dir = _write_checkpoint(
+        tmp_path / "ed",
+        {"model.layers.0.self_attn.o_proj.weight": w_o_noisy, "model.layers.0.mlp.down_proj.weight": w_d_ed},
+        cfg,
+    )
+
+    res = evaluate_checkpoints_projection_residual(base_dir, ed_dir)
+    assert res["threshold_source"] == "per_matrix_dtype_default"
+    # float32 o_proj MUST be flagged despite bfloat16 down_proj being present in the same checkpoint
+    assert res["flagged_matrices"] == ["model.layers.0.self_attn.o_proj.weight"]
+
+    # Comparing two standalone records without heal_update_norm reports unavailable (None), not 0
+    cmp_unavail = compare_projection_residuals(res, res)
+    assert cmp_unavail["norm_ratio_measured_count"] == 0
+    assert cmp_unavail["exceeded_detectability_ratio_count"] is None
+    assert cmp_unavail["exceeded_detectability_ratio_matrices"] is None
+    lines = format_projection_residual_section(res, {**res, "post_heal_comparison": cmp_unavail})
+    assert any("unavailable" in line for line in lines)
+
+

@@ -5162,7 +5162,7 @@ def cmd_projection_residual(args: argparse.Namespace) -> int:
                 base_arg = str(candidate)
                 break
     edited_arg = args.edited
-    if not edited_arg and run_dir is not None and (run_dir / "artifacts").is_dir():
+    if not edited_arg and args.stage != "heal" and run_dir is not None and (run_dir / "artifacts").is_dir():
         edited_arg = str(run_dir / "artifacts")
 
     if not base_arg:
@@ -5170,8 +5170,12 @@ def cmd_projection_residual(args: argparse.Namespace) -> int:
               file=sys.stderr)
         return 2
     if not edited_arg:
-        print("INPUT ERROR: --edited is required (or --run-dir must contain an artifacts/ directory)",
-              file=sys.stderr)
+        if args.stage == "heal":
+            print("INPUT ERROR: --edited is required for --stage heal (will not default to post-edit artifacts/)",
+                  file=sys.stderr)
+        else:
+            print("INPUT ERROR: --edited is required (or --run-dir must contain an artifacts/ directory)",
+                  file=sys.stderr)
         return 2
 
     expected_rank = args.expected_rank if args.expected_rank is not None else edit_cfg.get("rank")
@@ -5182,8 +5186,13 @@ def cmd_projection_residual(args: argparse.Namespace) -> int:
         args.expected_alpha_mlp if args.expected_alpha_mlp is not None else edit_cfg.get("alpha_mlp")
     )
     expected_op = args.expected_op if args.expected_op is not None else edit_cfg.get("op", "removal")
-    kernel = args.kernel if args.kernel is not None else edit_cfg.get("kernel")
-    kernel_config = edit_cfg.get("kernel_shape") if isinstance(edit_cfg.get("kernel_shape"), dict) else edit_cfg
+    raw_kernel = edit_cfg.get("kernel")
+    if isinstance(raw_kernel, dict):
+        kernel = args.kernel if args.kernel is not None else raw_kernel.get("kernel")
+        kernel_config = raw_kernel
+    else:
+        kernel = args.kernel if args.kernel is not None else raw_kernel
+        kernel_config = edit_cfg.get("kernel_shape") if isinstance(edit_cfg.get("kernel_shape"), dict) else edit_cfg
 
     compare_path: Path | None = Path(args.compare_to) if args.compare_to else None
     if compare_path is None and args.stage == "heal" and run_dir is not None:
@@ -5302,11 +5311,16 @@ def cmd_projection_residual(args: argparse.Namespace) -> int:
         cmp_rec = record["post_heal_comparison"]
         e_med = f"{cmp_rec['edit_median_r_hat']:.4f}" if cmp_rec["edit_median_r_hat"] is not None else "n/a"
         h_med = f"{cmp_rec['heal_median_r_hat']:.4f}" if cmp_rec["heal_median_r_hat"] is not None else "n/a"
+        exc = cmp_rec["exceeded_detectability_ratio_count"]
+        ratio_str = (
+            f"{exc}/{cmp_rec['norm_ratio_measured_count']}"
+            if exc is not None
+            else "unavailable"
+        )
         print(
             f"  post-heal vs post-edit: median r_hat {e_med} -> {h_med}; "
             f"newly flagged={len(cmp_rec['newly_flagged_matrices'])}, "
-            f"norm_ratio>{cmp_rec['norm_ratio_warning_threshold']:.1f}x="
-            f"{cmp_rec['exceeded_detectability_ratio_count']}"
+            f"norm_ratio>{cmp_rec['norm_ratio_warning_threshold']:.1f}x={ratio_str}"
         )
     if out_path is not None:
         print(f"  wrote {out_path}")

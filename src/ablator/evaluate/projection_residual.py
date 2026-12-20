@@ -452,10 +452,16 @@ def evaluate_checkpoints_projection_residual(
     fused_side, fused_side_named_by = fused_output_side(model_types)
 
     layer_weights: list[float] | None = None
-    if kernel and kernel != "uniform" and num_layers:
+    kernel_name: str | None = None
+    k_cfg: dict[str, Any] = dict(kernel_config) if isinstance(kernel_config, Mapping) else {}
+    if isinstance(kernel, Mapping):
+        k_cfg = {**dict(kernel), **k_cfg}
+        kernel_name = str(kernel.get("kernel")) if kernel.get("kernel") is not None else None
+    elif kernel is not None:
+        kernel_name = str(kernel)
+    if kernel_name and kernel_name != "uniform" and num_layers:
         try:
-            k_cfg = dict(kernel_config) if isinstance(kernel_config, Mapping) else {}
-            layer_weights = [float(x) for x in kernel_weights(int(num_layers), k_cfg, kernel=kernel)]
+            layer_weights = [float(x) for x in kernel_weights(int(num_layers), k_cfg, kernel=kernel_name)]
         except (ValueError, KeyError, TypeError):
             layer_weights = None
 
@@ -659,6 +665,7 @@ def evaluate_checkpoints_projection_residual(
     all_dtypes = sorted(base_dtypes_seen | edited_dtypes_seen)
     eff_dtype = coarsest_dtype(all_dtypes) if all_dtypes else "unknown"
     rounding = dtype_rounding_info(eff_dtype)
+    thresholds_by_dtype: dict[str, float] = {}
     if threshold is not None:
         eff_threshold = float(threshold)
         threshold_source = "explicit"
@@ -681,6 +688,16 @@ def evaluate_checkpoints_projection_residual(
     unchanged_count = 0
 
     for rec in matrices:
+        pair_dtype = coarsest_dtype([rec["base_dtype"], rec["edited_dtype"]])
+        pair_threshold = (
+            float(threshold)
+            if threshold is not None
+            else float(dtype_rounding_info(pair_dtype)["default_threshold"])
+        )
+        thresholds_by_dtype[pair_dtype] = pair_threshold
+        rec["effective_dtype"] = pair_dtype
+        rec["threshold"] = pair_threshold
+
         if not rec["modified"]:
             unchanged_count += 1
             rec["flagged"] = False
@@ -703,9 +720,9 @@ def evaluate_checkpoints_projection_residual(
                 routed_r_hats.append(r_hat)
 
         reasons: list[str] = []
-        residual_ok = r_hat <= eff_threshold
+        residual_ok = r_hat <= pair_threshold
         if not residual_ok:
-            reasons.append(f"r_hat={r_hat:.4f}>{eff_threshold:.4g}")
+            reasons.append(f"r_hat={r_hat:.4f}>{pair_threshold:.4g}({pair_dtype})")
 
         if expected_op == "removal" and alpha_hat < 0.0:
             reasons.append(f"sign_mismatch(alpha_hat={alpha_hat:.4f}<0)")
@@ -758,6 +775,9 @@ def evaluate_checkpoints_projection_residual(
     rank_total = rank_matches + rank_mismatches
     alpha_total = alpha_matches + alpha_mismatches
 
+    if threshold is None and len(thresholds_by_dtype) > 1:
+        threshold_source = "per_matrix_dtype_default"
+
     return {
         "schema_version": 1,
         "stage": stage,
@@ -772,6 +792,7 @@ def evaluate_checkpoints_projection_residual(
             "unit_roundoff": rounding["unit_roundoff"],
         },
         "threshold": eff_threshold,
+        "thresholds_by_dtype": thresholds_by_dtype,
         "threshold_source": threshold_source,
         "summary": {
             "total_matrices": len(matrices),
@@ -797,7 +818,7 @@ def evaluate_checkpoints_projection_residual(
             "rank_mismatched_matrices": rank_mismatched_names,
             "expected_alpha_attn": expected_alpha_attn,
             "expected_alpha_mlp": expected_alpha_mlp,
-            "kernel": kernel,
+            "kernel": kernel_name,
             "alpha_tol": float(alpha_tol),
             "alpha_match_count": alpha_matches,
             "alpha_mismatch_count": alpha_mismatches,
@@ -901,9 +922,11 @@ def compare_projection_residuals(
         "newly_flagged_matrices": newly_flagged,
         "resolved_flagged_matrices": resolved_flagged,
         "norm_ratio_warning_threshold": norm_ratio_warning,
+        "norm_ratio_measured_count": len(norm_ratios),
+        "norm_ratio_unavailable_count": len(shared_names) - len(norm_ratios),
         "norm_ratio_distribution": summarize_distribution(norm_ratios),
-        "exceeded_detectability_ratio_count": len(exceeded_norm_ratio_matrices),
-        "exceeded_detectability_ratio_matrices": exceeded_norm_ratio_matrices,
+        "exceeded_detectability_ratio_count": len(exceeded_norm_ratio_matrices) if norm_ratios else None,
+        "exceeded_detectability_ratio_matrices": exceeded_norm_ratio_matrices if norm_ratios else None,
         "shared_matrices": len(shared_names),
         "per_matrix": per_matrix,
     }
