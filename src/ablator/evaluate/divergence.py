@@ -421,23 +421,29 @@ def per_prompt_nll(model, tokenizer, prompt_set: PromptSet,
         keep = max_len - min_pred_pos
         fwd_kw = _nll_forward_kwargs(model, keep if keep < max_len else None)
         out = None
+        oom = False
         try:
             out = model(input_ids=input_ids.to(device), attention_mask=attention_mask.to(device), **fwd_kw)
         except torch.cuda.OutOfMemoryError:
+            oom = True
+        except TypeError:
+            out = None
+        if oom:
+            # Retry outside the except block so the traceback releases GPU tensors before empty_cache (PR #1104 r3).
+            out = None
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
             mid = len(chunk) // 2
             _score_chunk(chunk[:mid])
             _score_chunk(chunk[mid:])
             return
-        except TypeError:
-            out = None
         logits = getattr(out, "logits", None) if out is not None else None
         if isinstance(logits, torch.Tensor):
             labels_dev = labels.to(logits.device)
             kept_len = int(logits.shape[1])
             shift_logits = logits[:, :-1, :]
             shift_labels = labels_dev[:, max_len - kept_len + 1 :]
+            per_tok = None
             try:
                 per_tok = F.cross_entropy(
                     shift_logits.float().reshape(-1, shift_logits.shape[-1]),
@@ -446,7 +452,9 @@ def per_prompt_nll(model, tokenizer, prompt_set: PromptSet,
                     reduction="none",
                 ).reshape(len(chunk), -1)
             except torch.cuda.OutOfMemoryError:
-                del logits, shift_logits, out
+                oom = True
+            if oom or per_tok is None:
+                del logits, shift_logits, labels_dev, out
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
                 mid = len(chunk) // 2
