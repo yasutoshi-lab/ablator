@@ -5984,7 +5984,7 @@ RESUME_CONDITION_FLAGS = {
         "judgment_temperature", "judgment_top_p", "judgment_seed",
         "judgment_low_confidence_threshold", "judgment_bootstrap_n",
         "judgment_bootstrap_seed", "judgment_preregistered_metrics",
-        "max_new_tokens",
+        "max_new_tokens", "batch_size", "batch_search_limit", "batch_search_warmup",
     ),
 }
 # The sections that check their own flags in a reader of their own (`_resumed_sampling_usable`,
@@ -9192,6 +9192,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
             manifest_mod.write_json(eval_dir / SECTION_FILES["judgment_tendency"], failed,
                                     ensure_ascii=False, indent=2)
             raise
+        jt_record["generation_batch_size"] = gen_record["used"]
         jt_record["resume_conditions"] = resume_conditions("judgment_tendency")
         results["judgment_tendency"] = jt_record
         manifest_mod.write_json(eval_dir / SECTION_FILES["judgment_tendency"], jt_record,

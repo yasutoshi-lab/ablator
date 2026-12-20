@@ -380,7 +380,7 @@ def test_cli_flags_resume_conditions_and_section_files():
         "judgment_temperature", "judgment_top_p", "judgment_seed",
         "judgment_low_confidence_threshold", "judgment_bootstrap_n",
         "judgment_bootstrap_seed", "judgment_preregistered_metrics",
-        "max_new_tokens",
+        "max_new_tokens", "batch_size", "batch_search_limit", "batch_search_warmup",
     }
     assert expected_flags.issubset(set(RESUME_CONDITION_FLAGS["judgment_tendency"]))
 
@@ -633,3 +633,17 @@ def test_judgment_resume_conditions_include_effective_template_settings(tmp_path
     assert cond_a["effective_system_message"] == "Effort: low"
     assert cond_b["effective_system_message"] == "Effort: high"
     assert cond_a != cond_b
+
+    args_bs4 = parser.parse_args([
+        "eval", "--model", "dummy/model", "--run-dir", str(tmp_path),
+        "--judgment-tendency", "--batch-size", "4",
+    ])
+    args_bs8 = parser.parse_args([
+        "eval", "--model", "dummy/model", "--run-dir", str(tmp_path),
+        "--judgment-tendency", "--batch-size", "8",
+    ])
+    c4 = eval_resume_conditions(args_bs4, tmp_path, manifest, base=base_id, judges=(None, None))["judgment_tendency"]
+    c8 = eval_resume_conditions(args_bs8, tmp_path, manifest, base=base_id, judges=(None, None))["judgment_tendency"]
+    assert c4["batch_size"] == "4"
+    assert c8["batch_size"] == "8"
+    assert c4 != c8
