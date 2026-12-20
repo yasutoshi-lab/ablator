@@ -17474,7 +17474,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--edited-path", default=None,
                    help="edited weights dir (default: <run-dir>/artifacts)")
     p.add_argument("--tasks", default=None,
-                   help="comma-separated lm-eval task names (default: gsm8k,ifeval when --suite is omitted)")
+                   help="comma-separated lm-eval task names (default: gsm8k,ifeval when --suite is omitted; "
+                        "full set: mmlu_pro,gsm8k_cot,gpqa_diamond_zeroshot,mmlu,ifeval)")
     p.add_argument("--suite", choices=["likelihood", "generation"], default=None,
                    help="run a configured capability suite from configs/eval/default.yaml in a single invocation "
                         "(`likelihood` for Stage 1 or `generation` for Stage 2; issue #915)")
