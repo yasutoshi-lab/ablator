@@ -255,11 +255,11 @@ def infer_language_script(
         lang, resolved_script = parse_language_script(cand)
 
     if lang == "zh":
-        detected = detect_chinese_script(text)
+        trad_hits, simp_hits = _chinese_script_char_hits(text)
         if resolved_script is None:
-            if detected == "simplified":
+            if simp_hits > 0 and trad_hits == 0:
                 resolved_script = "Hans"
-            elif detected == "traditional":
+            elif trad_hits > 0 and simp_hits == 0:
                 resolved_script = "Hant"
         elif strict_script_match:
             has_cjk = any(0x3400 <= ord(ch) <= 0x9FFF or 0xF900 <= ord(ch) <= 0xFAFF for ch in text)
@@ -267,7 +267,6 @@ def infer_language_script(
                 raise ValueError(
                     f"item declared as zh-{resolved_script} contains no Chinese characters: {text!r}"
                 )
-            trad_hits, simp_hits = _chinese_script_char_hits(text)
             if resolved_script == "Hans" and trad_hits > 0:
                 kind = "mixed" if simp_hits > 0 else "traditional"
                 raise ValueError(

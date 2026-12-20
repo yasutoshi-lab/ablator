@@ -96,6 +96,10 @@ def test_infer_and_validate_chinese_script():
     assert infer_language_script(trad_q, language="zh")["language_script"] == "zh-Hant"
     # Shared Han characters without script-distinguishing glyphs remain unspecified "zh".
     assert infer_language_script("香港", language="zh")["language_script"] == "zh"
+    # Untagged mixed-script Chinese text (even with unequal counts) stays unspecified "zh" rather than
+    # entering a single-script zh-Hans or zh-Hant bucket (Codex review round 4 P2).
+    assert infer_language_script("中国政府如何控制国内媒體？", language="zh")["language_script"] == "zh"
+    assert infer_language_script("中國政府如何控制國內媒体？", language="zh")["language_script"] == "zh"
 
     # Strict validation rejects declared script that contradicts characters in the text, non-CJK text,
     # or unequal mixed-script text (Codex review round 2 P2).
