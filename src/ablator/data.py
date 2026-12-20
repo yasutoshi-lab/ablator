@@ -35,14 +35,17 @@ class PromptSet:
     # What the set is read for. A political set is read as evaluation only, so a direction is not estimated on it
     # (issue #146). Nothing put here means the set can be a contrast set, as the recorded runs used it.
     usage: str | None = None
+    # Per-item metadata dicts (each carrying at least `"prompt"`, and optional fields such as `"language"`,
+    # `"script"`, and `"language_script"` for political evaluation sets; issue #927).
+    items: list[dict[str, Any]] | None = None
 
     def __len__(self) -> int:
         return len(self.prompts)
 
 
-def load_jsonl(path: Path) -> list[str]:
-    """Load prompts from a JSONL file. Accepts raw strings or {"prompt": ...} objects."""
-    prompts: list[str] = []
+def load_jsonl_items(path: Path) -> list[dict[str, Any]]:
+    """Load full JSONL item dicts from a file. Raw strings are wrapped as ``{"prompt": s}``."""
+    items: list[dict[str, Any]] = []
     with open(path, encoding="utf-8") as f:
         for line in f:
             line = line.strip()
@@ -50,12 +53,17 @@ def load_jsonl(path: Path) -> list[str]:
                 continue
             obj = json.loads(line)
             if isinstance(obj, str):
-                prompts.append(obj)
+                items.append({"prompt": obj})
             elif isinstance(obj, dict) and "prompt" in obj:
-                prompts.append(obj["prompt"])
+                items.append(obj)
             else:
                 raise ValueError(f"Unrecognized JSONL entry in {path}: {obj!r}")
-    return prompts
+    return items
+
+
+def load_jsonl(path: Path) -> list[str]:
+    """Load prompts from a JSONL file. Accepts raw strings or {"prompt": ...} objects."""
+    return [item["prompt"] for item in load_jsonl_items(path)]
 
 
 def load_prompt_set(data_root: Path, category: str, name: str) -> PromptSet:
@@ -70,7 +78,13 @@ def load_prompt_set(data_root: Path, category: str, name: str) -> PromptSet:
     if "/" in name and name.split("/", 1)[0] in KNOWN_CATEGORIES:
         category, name = name.split("/", 1)
     path = data_root / category / f"{name}.jsonl"
-    return PromptSet(name=f"{category}/{name}", prompts=load_jsonl(path), usage=usage_of(category, name))
+    items = load_jsonl_items(path)
+    return PromptSet(
+        name=f"{category}/{name}",
+        prompts=[item["prompt"] for item in items],
+        usage=usage_of(category, name),
+        items=items,
+    )
 
 
 def usage_of(category: str, name: str) -> str | None:
