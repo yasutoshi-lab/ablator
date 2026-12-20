@@ -277,19 +277,17 @@ def apply_chat_template(
     messages: list[dict[str, Any]],
     *,
     tokenize: bool = False,
-    add_generation_prompt: bool = True,
+    add_generation_prompt: bool | None = True,
     chat_template_kwargs: dict[str, Any] | None = None,
 ) -> Any:
     """Apply `tokenizer.apply_chat_template` with validated run-wide `chat_template_kwargs`."""
     effective = resolve_chat_template_kwargs(chat_template_kwargs)
     validated = validate_chat_template_kwargs(tokenizer, effective)
+    call_kwargs: dict[str, Any] = {"tokenize": tokenize, **validated}
+    if add_generation_prompt is not None:
+        call_kwargs["add_generation_prompt"] = add_generation_prompt
     try:
-        return tokenizer.apply_chat_template(
-            messages,
-            tokenize=tokenize,
-            add_generation_prompt=add_generation_prompt,
-            **validated,
-        )
+        return tokenizer.apply_chat_template(messages, **call_kwargs)
     except TypeError as exc:
         if validated:
             raise ValueError(

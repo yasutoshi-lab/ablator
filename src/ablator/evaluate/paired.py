@@ -262,7 +262,7 @@ def turn_end_from_template(tokenizer, ends: list[int]) -> tuple[int | None, str]
     try:
         text = apply_chat_template(tokenizer, [{"role": "user", "content": "hi"},
                                                {"role": "assistant", "content": TURN_END_PROBE}],
-                                   tokenize=False, add_generation_prompt=False)
+                                   tokenize=False, add_generation_prompt=None)
     except Exception as err:  # a template that does not render a conversation answers nothing here
         return not_settled(f"the chat template did not render a conversation ({type(err).__name__})")
     # The turn's text is found in the rendered text, not as a token span: the template's text around it can tokenize
