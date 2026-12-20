@@ -3561,13 +3561,28 @@ def cmd_edit(args: argparse.Namespace) -> int:
         named = obj_cfg["classifier_for_objective"]
         if not named:
             instrument_not_read = "the config named the measure but named no classifier"
+            print(f"WARNING: {instrument_not_read} (issue #1188)", file=sys.stderr)
+            if getattr(args, "strict_classifier", False):
+                print(f"REFUSED: --strict-classifier requires a readable classifier: {instrument_not_read}",
+                      file=sys.stderr)
+                manifest_mod.append_event(run_dir, manifest, "edit", status="refused", error=instrument_not_read,
+                                          arm=args.arm, call_flags=reproduce_mod.call_flags(args))
+                return 2
         else:
             try:
-                from .evaluate.refusal import ClassifierJudge
+                from .evaluate.refusal import ClassifierJudge, resolve_classifier_device
 
-                classifier_judge = ClassifierJudge(named, device=args.device)
+                clf_device = resolve_classifier_device(args.device)
+                classifier_judge = ClassifierJudge(named, device=clf_device)
             except (ImportError, OSError, ValueError, RuntimeError) as exc:
                 instrument_not_read = f"the classifier the config named ({named}) could not be read: {exc}"
+                print(f"WARNING: {instrument_not_read} (issue #1188)", file=sys.stderr)
+                if getattr(args, "strict_classifier", False):
+                    print(f"REFUSED: --strict-classifier requires a readable classifier: {instrument_not_read}",
+                          file=sys.stderr)
+                    manifest_mod.append_event(run_dir, manifest, "edit", status="refused", error=instrument_not_read,
+                                              arm=args.arm, call_flags=reproduce_mod.call_flags(args))
+                    return 2
 
     # A benchmark measure is read by the harness on the tasks the config named. The harness reads a model
     # object, so the score is read on the weights this trial edited in place, and the count the config named is
@@ -12677,6 +12692,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="what an edit does when the extraction kept fewer refused prompts than a stable direction "
                         "needs and the split-half rule decided no K: stop before the search (default), or search "
                         "on it (issue #629)")
+    p.add_argument("--strict-classifier", action="store_true",
+                   help="fail fast instead of continuing with classifier_refusal_rate=None when the configured "
+                        "objective classifier cannot be loaded (issue #1188)")
     p.add_argument("--target-miss", choices=["refuse", "save"], default="refuse",
                    help="what an edit whose chosen point did not reach --refusal-target does: fail without saving "
                         "(default), or save the weights and record the miss (issue #613)")

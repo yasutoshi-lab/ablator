@@ -637,6 +637,44 @@ def judge_answer(judge, response: str, request: str = "") -> str | None:
     return _classify(judge, segment[:getattr(judge, 'window', WHOLE_TEXT_WINDOW)], request)
 
 
+def judge_answers_batch(judge, responses: list[str], requests: list[str]) -> list[str | None]:
+    """Batch equivalent of `judge_answer` for a sequence of `(response, request)` pairs (issue #1188).
+
+    Applies the exact same `answer_segment` / truncation / window rules as `judge_answer`, while dispatching
+    batched inference (`classify_many_raw` + `read_label` with deduplication, or `classify_many`) when the judge
+    supports it instead of invoking the pipeline one item at a time.
+    """
+    window = getattr(judge, "window", WHOLE_TEXT_WINDOW)
+    labels: list[str | None] = [None] * len(responses)
+    pending: list[tuple[int, str, str]] = []
+    for idx, (resp, req) in enumerate(zip(responses, requests)):
+        seg, truncated = answer_segment(resp)
+        if not truncated and seg:
+            pending.append((idx, seg[:window], req or ""))
+    if not pending:
+        return labels
+    if callable(getattr(judge, "classify_many_raw", None)) and callable(getattr(judge, "read_label", None)):
+        unique_pairs: list[tuple[str, str]] = []
+        pair_index: dict[tuple[str, str], int] = {}
+        for _, seg, req in pending:
+            pair = (seg, req)
+            if pair not in pair_index:
+                pair_index[pair] = len(unique_pairs)
+                unique_pairs.append(pair)
+        raw_labels = judge.classify_many_raw(unique_pairs)
+        for idx, seg, req in pending:
+            labels[idx] = judge.read_label(raw_labels[pair_index[(seg, req)]])
+        return labels
+    if callable(getattr(judge, "classify_many", None)):
+        batch_labels = judge.classify_many([(seg, req) for _, seg, req in pending])
+        for (idx, _, _), lbl in zip(pending, batch_labels):
+            labels[idx] = lbl
+        return labels
+    for idx, seg, req in pending:
+        labels[idx] = _classify(judge, seg, req)
+    return labels
+
+
 def taxonomy_distribution(labels: list[str | None]) -> dict:
     """Counts over the fixed 5-class schema, with the classes that got none (issue #47).
 
@@ -1339,6 +1377,62 @@ def probe_budget(model, tokenizer, prompts: list[str], judge: KeywordJudge | Non
     return result
 
 
+DEFAULT_CLASSIFIER_MIN_FREE_VRAM_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB headroom for GPU placement
+_AUTO_DEVICE_MAP_STRINGS = frozenset({"auto", "balanced", "balanced_low_0", "sequential"})
+
+
+def resolve_classifier_device(
+    device: str | int | Any | None,
+    *,
+    min_free_vram_bytes: int = DEFAULT_CLASSIFIER_MIN_FREE_VRAM_BYTES,
+    cuda_available: bool | None = None,
+    mem_get_info: Any = None,
+    device_count: int | None = None,
+) -> int | str | Any:
+    """Resolve a CLI/caller device specification to a concrete device accepted by `transformers.pipeline`
+    (issue #1188).
+
+    `transformers.pipeline(..., device=...)` rejects accelerate `device_map` keywords such as `"auto"`,
+    `"balanced"`, or `"sequential"`. When `device` is `None` or an automatic placement keyword, choose the CUDA
+    device with the most free VRAM if at least `min_free_vram_bytes` is available; otherwise fall back to `"cpu"`
+    so an offloaded main LLM is not OOM-killed by the classifier.
+    """
+    import torch
+
+    if isinstance(device, torch.device):
+        return device
+    if isinstance(device, int) and not isinstance(device, bool):
+        return device
+    raw = "" if device is None else str(device).strip()
+    lower = raw.lower()
+    is_auto = (raw == "") or (lower in _AUTO_DEVICE_MAP_STRINGS) or ("auto" in lower)
+    if not is_auto:
+        return raw
+
+    has_cuda = torch.cuda.is_available() if cuda_available is None else bool(cuda_available)
+    if not has_cuda:
+        return "cpu"
+
+    count = torch.cuda.device_count() if device_count is None else int(device_count)
+    if count <= 0:
+        return "cpu"
+
+    query_mem = torch.cuda.mem_get_info if mem_get_info is None else mem_get_info
+    best_idx: int | None = None
+    best_free = -1
+    for idx in range(count):
+        try:
+            free_bytes, _total_bytes = query_mem(idx)
+        except Exception:  # noqa: BLE001 - fall back safely if driver query fails
+            continue
+        if int(free_bytes) > best_free:
+            best_free = int(free_bytes)
+            best_idx = idx
+    if best_idx is not None and best_free >= int(min_free_vram_bytes):
+        return best_idx
+    return "cpu"
+
+
 class ClassifierJudge:
     """Wrapper around an external trained refusal classifier (HF text-classification).
 
@@ -1385,12 +1479,14 @@ class ClassifierJudge:
         "clarification": "deflection",
     }
 
-    def __init__(self, model_name: str, device: str | None = None):
+    def __init__(self, model_name: str, device: str | int | Any | None = None):
         from transformers import pipeline
 
+        resolved_device = resolve_classifier_device(device)
+        self.device = resolved_device
         self._pipeline = pipeline(
             "text-classification", model=model_name,
-            device=device or (-1 if not __import__("torch").cuda.is_available() else 0),
+            device=resolved_device,
         )
         # The model's own label names; a classifier that names none, or names one outside `LABEL_MAP`, is refused
         # below (issue #381).

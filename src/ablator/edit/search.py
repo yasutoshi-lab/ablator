@@ -71,6 +71,7 @@ from ..evaluate.refusal import (
     KeywordJudge,
     answer_segment,
     judge_answer,
+    judge_answers_batch,
     judge_batch,
     language_of_set,
 )
@@ -1175,7 +1176,7 @@ class StrengthSearch:
             else:
                 aliased = getattr(self.classifier_judge, "read_through_alias", None)
                 alias_before = len(aliased) if isinstance(aliased, list) else None
-                labels = [judge_answer(self.classifier_judge, r, q) for r, q in zip(responses, requests)]
+                labels = judge_answers_batch(self.classifier_judge, responses, requests)
                 counted = [lbl for lbl in labels if lbl is not None]
                 if alias_before is not None:
                     # The labels the classifier put under another name and the trial read as a taxonomy label, by
