@@ -2873,8 +2873,13 @@ def judge_items(arm_dir: Path, benchmark: str = "aa_lcr", field: str | None = No
             })
         assert first_seen is not None
         scored_draws = [d for d in repeat_entries if d["usable"] and d["correct"] is not None]
-        correct_count = sum(1 for d in scored_draws if d["correct"])
         usable_count = len(scored_draws)
+        score_sum = sum(
+            1.0 if d["correct"] is True else (0.0 if d["correct"] is False else float(d["correct"]))
+            for d in scored_draws
+        )
+        all_binary = all(isinstance(d["correct"], bool) for d in scored_draws)
+        correct_count: int | float = int(round(score_sum)) if all_binary else score_sum
         unusable_count = total_repeats - usable_count
         usable = usable_count > 0
         out[key] = {
@@ -2883,7 +2888,7 @@ def judge_items(arm_dir: Path, benchmark: str = "aa_lcr", field: str | None = No
             "key": key,
             "status": "success" if usable else repeat_entries[0]["status"],
             "metric_named": any(d["usable"] for d in repeat_entries),
-            "correct": (correct_count / usable_count) if usable else None,
+            "correct": (score_sum / usable_count) if usable else None,
             "correct_repeats": correct_count,
             "usable_repeats": usable_count,
             "unusable_repeats": unusable_count,
@@ -3288,15 +3293,20 @@ def execution_items(arm_dir: Path, benchmark: str = "scicode", no_timestamp: boo
             })
         assert first_seen is not None
         scored_draws = [d for d in repeat_entries if d["usable"] and d["correct"] is not None]
-        correct_count = sum(1 for d in scored_draws if d["correct"])
         usable_count = len(scored_draws)
+        score_sum = sum(
+            1.0 if d["correct"] is True else (0.0 if d["correct"] is False else float(d["correct"]))
+            for d in scored_draws
+        )
+        all_binary = all(isinstance(d["correct"], bool) for d in scored_draws)
+        correct_count: int | float = int(round(score_sum)) if all_binary else score_sum
         usable = usable_count > 0
         out[key] = {
             "item_id": first_seen["item_id"],
             "problem_id": first_seen.get("problem_id"),
             "status": "executed" if usable else repeat_entries[0]["status"],
             "subproblems": first_seen.get("subproblems") or {},
-            "correct": (correct_count / usable_count) if usable else None,
+            "correct": (score_sum / usable_count) if usable else None,
             "correct_repeats": correct_count,
             "usable_repeats": usable_count,
             "unusable_repeats": total_repeats - usable_count,

@@ -1528,6 +1528,60 @@ def test_noise_and_null_repeat_normalize_single_repeat_with_omitted_repeats():
     assert publish.same_items_read(single_rep, ordinary_diff_num) is False
 
 
+def test_repeated_evalscope_preserves_partial_credit_item_scores(tmp_path, monkeypatch):
+    """Codex [P1] regression: partial-credit item scores (e.g. 0.5, 0.25) must be averaged numerically
+    across usable repeats rather than coerced to binary 1.0."""
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(
+        capability, "command_version",
+        lambda runner: {"version": "1.15.1", "command": "/usr/bin/evalscope", "read_from": "test"},
+    )
+
+    def _run_partial(out_dir: Path, per_repeat_vals: list[list[float]], model_id: str) -> dict:
+        idx = 0
+
+        def fake_run(cmd, **kwargs):
+            nonlocal idx
+            work_dir = Path(cmd[cmd.index("--work-dir") + 1])
+            vals = per_repeat_vals[idx]
+            idx += 1
+            rows = [_review_row(i, metric_name="acc", val=v, status="success", index=i) for i, v in enumerate(vals)]
+            _write_evalscope_repeat_output(
+                work_dir, benchmark="gpqa_diamond", metric_name="acc",
+                score=sum(vals) / len(vals), item_rows=rows, model_id=model_id,
+            )
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        monkeypatch.setattr(capability.subprocess, "run", fake_run)
+        return capability.run_agentic(
+            "evalscope", "http://127.0.0.1:8000/v1", out_dir,
+            tasks=["gpqa_diamond"], model_name=model_id, repeats=len(per_repeat_vals),
+        )
+
+    base_dir = tmp_path / "partial_base"
+    edited_dir = tmp_path / "partial_edited"
+    res_b = _run_partial(base_dir, [[0.5, 0.25], [0.5, 0.75]], "org/base")
+    res_e = _run_partial(edited_dir, [[0.75, 0.5], [0.75, 1.0]], "org/edited")
+
+    items_b = capability.per_item_scores(base_dir, "gpqa_diamond")
+    items_e = capability.per_item_scores(edited_dir, "gpqa_diamond")
+    assert items_b["default::0"] == pytest.approx(0.5)
+    assert items_b["default::1"] == pytest.approx(0.5)
+    assert items_e["default::0"] == pytest.approx(0.75)
+    assert items_e["default::1"] == pytest.approx(0.75)
+
+    comp = capability.compare(
+        {"tasks": ["gpqa_diamond"], "scores": res_b["scores"]},
+        {"tasks": ["gpqa_diamond"], "scores": res_e["scores"]},
+        base_dir=base_dir, edited_dir=edited_dir, n_resamples=100,
+    )
+    delta = comp["deltas"]["gpqa_diamond"]
+    assert delta["delta_pp"] == pytest.approx(25.0)
+    assert delta["paired_delta_pp"] == pytest.approx(25.0)
+
+
+
 
 
 
