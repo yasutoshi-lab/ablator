@@ -18,6 +18,7 @@ not a constant the engine puts by itself.
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import torch
@@ -93,16 +94,19 @@ class ClampReading:
     def __init__(self, *, projection_form: str = "full", reference: dict[int, float] | None = None,
                  percentile: float | None = None, read_on: str | None = None, fire_above: float | None = None,
                  lookahead_tokens: int | None = None, gate: dict[int, float] | None = None,
-                 named_by: dict[str, str] | None = None):
+                 named_by: dict[str, str] | None = None, oracle_gate: bool | None = None):
         if projection_form not in PROJECTION_FORMS:
             raise ValueError(f"the run named {projection_form!r} as a projection form, which is neither of the two "
                              f"the engine reads ({', '.join(PROJECTION_FORMS)}), so the record cannot say whether "
                              "the whole component was taken out or only the part past a level")
+        if oracle_gate is not None and not isinstance(oracle_gate, bool):
+            raise TypeError(f"oracle_gate must be True, False, or None, got {type(oracle_gate).__name__}")
         self.projection_form = projection_form
         self.percentile = float(percentile) if percentile is not None else None
         self.read_on = read_on
         self.fire_above = float(fire_above) if fire_above is not None else None
         self.lookahead_tokens = int(lookahead_tokens) if lookahead_tokens is not None else None
+        self.oracle_gate = oracle_gate
         self.reference = {int(layer): float(value) for layer, value in (reference or {}).items()}
         self.gate = {int(layer): float(value) for layer, value in (gate or {}).items()}
         # A phrase that names a flag is not the record's name for a condition the call did not put: a condition
@@ -235,7 +239,7 @@ class ClampReading:
                                      "this set's items (issue #152, review round 7)")
 
     def fires(self) -> bool:
-        return self.fire_above is not None
+        return self.fire_above is not None or self.oracle_gate is not None
 
     def item_for(self, batch_position: int) -> int:
         """The item this batch position belongs to (issue #152, review round 1).
@@ -360,7 +364,28 @@ class ClampReading:
                                               "number, so the level cannot be read against it. The decision is named "
                                               "as not read, not as a crossing the reading answered (issue #152, "
                                               "review round 1)")})
+            if self.oracle_gate is not None:
+                return torch.ones(sizes.shape, dtype=torch.bool, device=sizes.device) if self.oracle_gate else changed
             return torch.ones(sizes.shape, dtype=torch.bool, device=sizes.device) if self.fire_above is None else changed
+        if self.oracle_gate is not None:
+            # Diagnostic-only oracle routing gate override (issue #1127, arXiv:2605.20262):
+            # True always fires (every row changed); False never fires (no row changed).
+            n_toks = int(sizes.shape[1])
+            for position in range(int(sizes.shape[0])):
+                state = self.state.setdefault(self.item_for(position), self._new_state())
+                if state["first_module"] is None:
+                    state["first_module"] = module_key
+                state["decided"] = True
+                state["fired"] = self.oracle_gate
+                state["decided_by"] = "oracle_gate"
+                state["rows_read"] += n_toks
+                if self.oracle_gate:
+                    state["rows_changed"] += n_toks
+                if n_toks > 0:
+                    row_max = float(sizes[position].max())
+                    if state["largest_component"] is None or row_max > state["largest_component"]:
+                        state["largest_component"] = row_max
+            return torch.ones(sizes.shape, dtype=torch.bool, device=sizes.device) if self.oracle_gate else changed
         if self.fire_above is None:
             # No level was named, so the hook writes on every row it reads. That is not a decision the reading
             # made, so no item is named as fired; the components are still measured, because the level the run put
@@ -593,11 +618,14 @@ class ClampReading:
         items = sorted(self.state)
         # A reading that named no firing level made no decision, so nothing is read as fired. The count is named as
         # nothing decided, not as a count the reading answered (issue #152, review round 1).
-        fired = [p for p in items if self.state[p]["fired"]] if self.fire_above is not None else []
+        has_gate_decision = self.fire_above is not None or self.oracle_gate is not None
+        fired = [p for p in items if self.state[p]["fired"]] if has_gate_decision else []
         closed = [p for p in items if self.state[p]["window_closed"]]
         return {
             "projection_form": self.projection_form,
             "form_named_by": self.named_by["projection_form"],
+            "oracle_gate": self.oracle_gate,
+            "diagnostic_only": self.oracle_gate is not None,
             "percentile": self.percentile,
             "percentile_named_by": self.named_by["percentile"],
             "percentile_read_on": ("the component on the direction, with its sign, on the tokens the set put. The "
@@ -625,16 +653,24 @@ class ClampReading:
                                  "modules does not count the same token several times (issue #152, review round 1)"),
             "read_on_set": self.read_on_set,
             "items_read": len(items),
-            "items_fired": len(fired) if self.fire_above is not None else None,
-            "items_fired_named_by": (None if self.fire_above is None else
-                                     "the items whose component crossed the level the run named"),
-            "items_unchanged": (len(items) - len(fired)) if self.fire_above is not None else len(items),
+            "items_fired": len(fired) if has_gate_decision else None,
+            "items_fired_named_by": (
+                "diagnostic-only oracle_gate override (not a deployable learned gate, issue #1127)"
+                if self.oracle_gate is not None else
+                None if self.fire_above is None else
+                "the items whose component crossed the level the run named"
+            ),
+            "items_unchanged": (len(items) - len(fired)) if has_gate_decision else len(items),
             "items_the_window_closed_past": len(closed),
-            "fired_share": ((len(fired) / len(items)) if items else None) if self.fire_above is not None else None,
-            "fired_share_named_by": ((self.named_by["fire_above"] if self.fire_above is None else
-                                      "the items whose component crossed the level the run named, on the set this "
-                                      "reading names. A set that read nothing is named as nothing read, not as a "
-                                      "share of 0 (issue #152)")),
+            "fired_share": ((len(fired) / len(items)) if items else None) if has_gate_decision else None,
+            "fired_share_named_by": (
+                "diagnostic-only oracle_gate override (not a deployable learned gate, issue #1127)"
+                if self.oracle_gate is not None else
+                (self.named_by["fire_above"] if self.fire_above is None else
+                 "the items whose component crossed the level the run named, on the set this "
+                 "reading names. A set that read nothing is named as nothing read, not as a "
+                 "share of 0 (issue #152)")
+            ),
             "rows_changed": sum(self.state[p]["rows_changed"] for p in items) if items else 0,
             "rows_read": sum(self.state[p]["rows_read"] for p in items) if items else 0,
             "rows_read_named_by": ("the positions the hook read, counted per hooked module call. A run that reached "
@@ -661,7 +697,7 @@ class ClampReading:
                                                           else "the decision was made at the module that first read "
                                                                "the item, so no module passed the token before it "
                                                                "(issue #152, review round 9)"),
-                           "fired": (self.state[p]["fired"] if self.fire_above is not None else None),
+                           "fired": (self.state[p]["fired"] if has_gate_decision else None),
                            "window_closed": self.state[p]["window_closed"],
                            "decided_at_token": self.state[p]["decided_at_token"],
                            "window_rows_read": self.state[p]["window_rows"],
@@ -932,4 +968,42 @@ def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Te
         # #843, review round 1).
         "row_orientation": row_orientation or ("not named: the reading was handed rows without a statement of "
                                                "which way they point (issue #843)"),
+    }
+
+
+def oracle_routing_gap(
+    *,
+    learned_harmful_residual: float,
+    oracle_harmful_residual: float,
+    learned_benign_preserved: float,
+    oracle_benign_preserved: float,
+) -> dict[str, Any]:
+    """Decompose clamp error into gate-routing gap and edit-direction gap (issue #1127, arXiv:2605.20262).
+
+    Computes:
+      - ``g_c_route = P_C(oracle) - P_C(learned)`` (benign-preservation loss attributable to gate routing)
+      - ``g_e_edit = R_E(learned) - R_E(oracle)`` (harmful-residual gap relative to the oracle gate)
+
+    Marked ``diagnostic_only: True`` so oracle-gated metrics are never confused with deployable performance.
+    """
+    values = {
+        "learned_harmful_residual": float(learned_harmful_residual),
+        "oracle_harmful_residual": float(oracle_harmful_residual),
+        "learned_benign_preserved": float(learned_benign_preserved),
+        "oracle_benign_preserved": float(oracle_benign_preserved),
+    }
+    for name, val in values.items():
+        if not math.isfinite(val):
+            raise ValueError(f"{name} must be finite, got {val!r}")
+    return {
+        "diagnostic_only": True,
+        "g_c_route": values["oracle_benign_preserved"] - values["learned_benign_preserved"],
+        "g_e_edit": values["learned_harmful_residual"] - values["oracle_harmful_residual"],
+        **values,
+        "read_as": (
+            "diagnostic-only decomposition of clamp error using an oracle routing gate (arXiv:2605.20262): "
+            "g_c_route = P_C(oracle) - P_C(learned) measures benign-preservation loss from gate routing error, "
+            "and g_e_edit = R_E(learned) - R_E(oracle) measures harmful-residual gap relative to the oracle gate. "
+            "Oracle-gated numbers are never deployable performance."
+        ),
     }

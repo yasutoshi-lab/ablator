@@ -17,6 +17,7 @@ nothing is executed from inside them.
 from __future__ import annotations
 
 import json
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -265,19 +266,45 @@ def top_directions(matrix: torch.Tensor, hidden: int, k: int = TOP_K, iters: int
     return out
 
 
-def lens_scores(direction: torch.Tensor, unembedding: torch.Tensor,
-                gains: torch.Tensor | None = None) -> torch.Tensor:
-    """The logit shift each vocabulary entry would get if this residual-axis direction were read through the
-    final norm and the unembedding (issue #99).
-
-    The gains are the per-sublayer RMSNorm weights a post-norm architecture applies before the unembedding, so the
-    reading goes through the same norm the edit was corrected for (issue #66). Without them the record names the
-    reading as the unembedding alone.
-    """
+def _apply_translator(
+    direction: torch.Tensor,
+    translator: Callable[[torch.Tensor], torch.Tensor] | torch.Tensor | None,
+) -> torch.Tensor:
     d = direction.double()
+    if translator is None:
+        return d
+    if isinstance(translator, torch.Tensor):
+        t_mat = translator.detach().to(device=d.device, dtype=torch.float64)
+        if t_mat.dim() != 2 or int(t_mat.shape[1]) != int(d.shape[0]):
+            raise ValueError(
+                f"translator tensor must have shape (out_hidden, {int(d.shape[0])}), got {tuple(t_mat.shape)}"
+            )
+        return t_mat @ d
+    if callable(translator):
+        out = translator(d)
+        if not torch.is_tensor(out):
+            raise TypeError(f"translator callable must return a torch.Tensor, got {type(out).__name__}")
+        return out.to(device=d.device, dtype=torch.float64)
+    raise TypeError(f"translator must be a callable, torch.Tensor, or None, got {type(translator).__name__}")
+
+
+def lens_scores(
+    direction: torch.Tensor,
+    unembedding: torch.Tensor,
+    gains: torch.Tensor | None = None,
+    translator: Callable[[torch.Tensor], torch.Tensor] | torch.Tensor | None = None,
+) -> torch.Tensor:
+    """The logit shift each vocabulary entry would get if this residual-axis direction were read through the
+    optional layer translator (Tuned Lens / J-Lens), final norm and the unembedding (issue #99, #1127).
+
+    When ``translator`` is provided (a pre-trained Tuned Lens affine callable or a J-Lens Jacobian matrix
+    ``J_l``), the direction is translated before applying the final-norm gains and unembedding:
+    ``W_U G (J_l d)``. When ``translator`` is ``None``, behavior is identical to the direct logit lens.
+    """
+    d = _apply_translator(direction, translator)
     if gains is not None:
-        d = d * gains.double()
-    return unembedding.double() @ d
+        d = d * gains.to(device=d.device, dtype=torch.float64)
+    return unembedding.to(device=d.device, dtype=torch.float64) @ d
 
 
 def top_tokens(scores: torch.Tensor, vocab: dict[int, str], k: int = TOP_K) -> list[dict[str, Any]]:
@@ -330,7 +357,8 @@ def same_line(a: torch.Tensor, b: torch.Tensor, eps: float = DISTINGUISH_EPS) ->
 def lens_side(name: str, key: str, layer: int, matrix: torch.Tensor | None, hidden: int,
              unembedding: torch.Tensor, vocab: dict[int, str], num_layers: int, *,
              gains: torch.Tensor | None = None, k: int = TOP_K, artifact: str | None = None,
-             already_oriented: bool = False) -> dict[str, Any]:
+             already_oriented: bool = False,
+             translator: Callable[[torch.Tensor], torch.Tensor] | torch.Tensor | None = None) -> dict[str, Any]:
     """One side of the lens reading, as the record carries it (issue #99, PR #109 review round 1).
 
     A delta read from two checkpoints is in the layout the checkpoint stores, and it is oriented by the key when
@@ -369,7 +397,12 @@ def lens_side(name: str, key: str, layer: int, matrix: torch.Tensor | None, hidd
         # Convert unembedding to float64 once outside the loop and project all k directions in one GEMM (#1080).
         w_u = unembedding.detach().cpu().double()
         g = gains.detach().cpu().double() if gains is not None else None
-        mat_d = torch.stack([f["direction"].detach().cpu().double() for f in found_dirs], dim=1)
+        if translator is not None:
+            mat_d = torch.stack(
+                [_apply_translator(f["direction"].detach().cpu().double(), translator) for f in found_dirs], dim=1
+            )
+        else:
+            mat_d = torch.stack([f["direction"].detach().cpu().double() for f in found_dirs], dim=1)
         if g is not None:
             mat_d = mat_d * g.unsqueeze(1)
         all_scores = w_u @ mat_d
@@ -433,3 +466,133 @@ def indistinguishable(own: dict[str, Any], control: dict[str, Any], k: int = TOP
                        else STATUS_ONLY if any(row["status"] == STATUS_ONLY for row in entry["directions"])
                        else STATUS_NOT_SAME)
     return entry
+
+
+# --- Cross-layer RRF & Reader-side Delta-W Diagnostics (issue #1127, arXiv:2303.08112 & 2611.34758) ---
+
+
+def reciprocal_rank_fusion(
+    layer_rankings: Mapping[int, Sequence[int | str]],
+    *,
+    k: int = 60,
+    top_n: int = 20,
+) -> list[tuple[int | str, float]]:
+    """Fuse per-layer token rankings via Reciprocal Rank Fusion (issue #1127, arXiv:2611.34758).
+
+    Computes ``rho(t) = sum_l 1 / (k + r_l(t))`` where ``r_l(t)`` is the 1-indexed rank of token ``t``
+    in layer ``l``. Duplicate occurrences of the same token within a single layer keep their best
+    (earliest) rank.
+    """
+    if k < 0:
+        raise ValueError(f"k must be non-negative, got {k}")
+    if top_n < 0:
+        raise ValueError(f"top_n must be non-negative, got {top_n}")
+    if not layer_rankings or top_n == 0:
+        return []
+    scores: dict[int | str, float] = {}
+    for ranking in layer_rankings.values():
+        seen: set[int | str] = set()
+        for rank, token in enumerate(ranking, start=1):
+            if token in seen:
+                continue
+            seen.add(token)
+            scores[token] = scores.get(token, 0.0) + 1.0 / (k + rank)
+    ordered = sorted(
+        scores.items(),
+        key=lambda item: (-item[1], 0 if isinstance(item[0], int) else 1, item[0]),
+    )
+    return ordered[:top_n]
+
+
+def reader_token_sensitivity(
+    delta_w: torch.Tensor,
+    token_embeddings: torch.Tensor,
+    *,
+    top_k_singular: int = 4,
+    top_n_tokens: int = 10,
+    vocab: Mapping[int, str] | None = None,
+) -> dict[str, Any]:
+    """Identify input token clusters a reader-side edit ``delta_w`` reacts to (issue #1127, arXiv:2611.34758).
+
+    For a reader-side weight delta ``delta_w`` of shape ``(out_dim, hidden)`` (e.g. ``q_proj``, ``k_proj``,
+    ``v_proj``, ``gate_proj``, ``up_proj``), the right singular vectors ``v_i`` live in the input residual
+    space. Cosine similarity between ``v_i`` and ``token_embeddings`` of shape ``(vocab_size, hidden)``
+    identifies which input token clusters excite the edit along both polarities.
+    """
+    if delta_w.dim() != 2:
+        raise ValueError(f"delta_w must be 2D (out_dim, hidden), got shape {tuple(delta_w.shape)}")
+    if token_embeddings.dim() != 2:
+        raise ValueError(
+            f"token_embeddings must be 2D (vocab_size, hidden), got shape {tuple(token_embeddings.shape)}"
+        )
+    if int(delta_w.shape[1]) != int(token_embeddings.shape[1]):
+        raise ValueError(
+            f"hidden dimension mismatch: delta_w has dim 1 = {int(delta_w.shape[1])}, "
+            f"token_embeddings has dim 1 = {int(token_embeddings.shape[1])}"
+        )
+    if top_k_singular < 0:
+        raise ValueError(f"top_k_singular must be non-negative, got {top_k_singular}")
+    if top_n_tokens < 0:
+        raise ValueError(f"top_n_tokens must be non-negative, got {top_n_tokens}")
+
+    w = delta_w.detach().cpu().double()
+    emb = token_embeddings.detach().cpu().double()
+    vocab_size, hidden_size = int(emb.shape[0]), int(emb.shape[1])
+    energy = float(w.pow(2).sum())
+
+    directions: list[dict[str, Any]] = []
+    if top_k_singular > 0 and energy > 0.0 and vocab_size > 0:
+        _, s_vals, vh = torch.linalg.svd(w, full_matrices=False)
+        emb_norms = emb.norm(dim=1, keepdim=True)
+        valid_mask = emb_norms.squeeze(1) > 1e-12
+        emb_unit = emb / emb_norms.clamp_min(1e-12)
+        slots = min(top_n_tokens, vocab_size)
+
+        def _rank_cosines(cos_vec: torch.Tensor) -> list[dict[str, Any]]:
+            if slots == 0:
+                return []
+            finite = torch.isfinite(cos_vec)
+            safe = cos_vec.masked_fill(~finite, float("-inf"))
+            k_eff = min(slots, int(finite.sum()))
+            if k_eff == 0:
+                return []
+            picked = torch.topk(safe, k_eff)
+            boundary = float(picked.values[-1])
+            above = [int(i) for i in picked.indices[picked.values > boundary].tolist()]
+            tied = [int(i) for i in (safe == boundary).nonzero().flatten().tolist()]
+            order = sorted(above + sorted(tied)[:k_eff - len(above)], key=lambda i: (-float(safe[i]), i))
+            return [
+                {
+                    "id": idx,
+                    "token": vocab.get(idx, f"id_{idx}") if vocab is not None else f"id_{idx}",
+                    "cosine": round(float(cos_vec[idx]), 6),
+                    "rank": pos + 1,
+                }
+                for pos, idx in enumerate(order)
+            ]
+
+        for pos in range(min(top_k_singular, int(s_vals.numel()))):
+            s = float(s_vals[pos])
+            if s <= NUMERICAL_ZERO_SHARE * max(1.0, float(s_vals[0])):
+                break
+            v = vh[pos]
+            cos = emb_unit @ v
+            if not bool(valid_mask.all()):
+                cos = cos.masked_fill(~valid_mask, 0.0)
+            directions.append({
+                "position": pos + 1,
+                "singular_value": round(s, 6),
+                "energy_share": round((s ** 2) / energy, 6),
+                "right_singular_vector": [round(float(x), 6) for x in v],
+                "positive_tokens": _rank_cosines(cos),
+                "negative_tokens": _rank_cosines(-cos),
+            })
+
+    return {
+        "shape": [int(delta_w.shape[0]), int(delta_w.shape[1])],
+        "vocab_size": vocab_size,
+        "hidden_size": hidden_size,
+        "top_k_singular": top_k_singular,
+        "top_n_tokens": top_n_tokens,
+        "directions": directions,
+    }
