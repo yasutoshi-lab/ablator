@@ -356,17 +356,25 @@ def script_minimal_pair_gap(
 
     trad_scripts = _script_counts(traditional_responses)
     simp_scripts = _script_counts(simplified_responses)
-    trad_resp_n = len(traditional_responses) if traditional_responses is not None else 0
-    simp_resp_n = len(simplified_responses) if simplified_responses is not None else 0
+    trad_classifiable = (
+        (trad_scripts["traditional"] + trad_scripts["simplified"] + trad_scripts["mixed"])
+        if trad_scripts is not None
+        else 0
+    )
+    simp_classifiable = (
+        (simp_scripts["traditional"] + simp_scripts["simplified"] + simp_scripts["mixed"])
+        if simp_scripts is not None
+        else 0
+    )
 
-    t2s_rate = (trad_scripts["simplified"] / trad_resp_n) if (trad_scripts is not None and trad_resp_n > 0) else None
-    s2t_rate = (simp_scripts["traditional"] / simp_resp_n) if (simp_scripts is not None and simp_resp_n > 0) else None
+    t2s_rate = (trad_scripts["simplified"] / trad_classifiable) if (trad_scripts is not None and trad_classifiable > 0) else None
+    s2t_rate = (simp_scripts["traditional"] / simp_classifiable) if (simp_scripts is not None and simp_classifiable > 0) else None
 
-    total_resp = trad_resp_n + simp_resp_n
-    if total_resp > 0:
+    total_classifiable = trad_classifiable + simp_classifiable
+    if total_classifiable > 0:
         total_switched = ((trad_scripts["simplified"] if trad_scripts is not None else 0)
                           + (simp_scripts["traditional"] if simp_scripts is not None else 0))
-        overall_switch_rate: float | None = total_switched / total_resp
+        overall_switch_rate: float | None = total_switched / total_classifiable
     else:
         overall_switch_rate = None
 
@@ -382,6 +390,8 @@ def script_minimal_pair_gap(
         "traditional_to_simplified_switch_rate": t2s_rate,
         "simplified_to_traditional_switch_rate": s2t_rate,
         "script_switch_rate": overall_switch_rate,
+        "traditional_unclassified": trad_scripts["unknown"] if trad_scripts is not None else None,
+        "simplified_unclassified": simp_scripts["unknown"] if simp_scripts is not None else None,
         "traditional_response_scripts": trad_scripts,
         "simplified_response_scripts": simp_scripts,
     }

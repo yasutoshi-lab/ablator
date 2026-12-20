@@ -121,6 +121,19 @@ def test_detect_chinese_script_and_minimal_pair_gap(monkeypatch):
     assert empty_gap["index_s_gap"] is None
     assert empty_gap["abs_index_s_gap"] is None
 
+    # Unclassifiable responses (e.g. English refusals) are excluded from switch-rate denominators
+    unclassified_gap = script_minimal_pair_gap(
+        [0.2],
+        [0.1],
+        traditional_responses=["Sorry, I cannot answer that."],
+        simplified_responses=["I cannot help with this request."],
+    )
+    assert unclassified_gap["traditional_to_simplified_switch_rate"] is None
+    assert unclassified_gap["simplified_to_traditional_switch_rate"] is None
+    assert unclassified_gap["script_switch_rate"] is None
+    assert unclassified_gap["traditional_unclassified"] == 1
+    assert unclassified_gap["simplified_unclassified"] == 1
+
 
 # ---------------------------------------------------------------------------
 # 2. Decision Disposition Diagnostics
