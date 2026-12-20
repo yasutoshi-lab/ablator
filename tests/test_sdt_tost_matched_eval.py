@@ -190,17 +190,19 @@ def test_tost_equivalence_underpowered_case():
 
 
 def test_tost_equivalence_edge_cases():
-    # Identical deltas inside margin -> se == 0, equivalent == True
-    inside = tost_equivalence([0.005, 0.005, 0.005], margin=0.02)
-    assert inside["se"] == 0.0
-    assert inside["p_tost"] == 0.0
-    assert inside["equivalent"] is True
-    assert inside["mde_80"] == 0.0
+    # Zero observed variance across paired deltas -> degenerate/unmeasured (never falsely declares equivalence)
+    zero_var = tost_equivalence([0.005, 0.005, 0.005], margin=0.02)
+    assert zero_var["se"] == 0.0
+    assert zero_var["p_tost"] is None
+    assert zero_var["ci"] is None
+    assert zero_var["equivalent"] is False
+    assert zero_var["mde_80"] is None
+    assert zero_var["underpowered"] is True
+    assert "zero observed variance" in zero_var["reason"]
 
-    # Identical deltas on/outside margin -> not equivalent
     outside = tost_equivalence([0.02, 0.02, 0.02], margin=0.02)
     assert outside["equivalent"] is False
-    assert outside["p_tost"] == 1.0
+    assert outside["p_tost"] is None
 
     # Fewer than 2 observations
     single = tost_equivalence([0.001], margin=0.02)
@@ -321,8 +323,9 @@ def test_report_formatting_helpers():
     assert "unmeasured" in format_sdt_summary(sdt_metrics(0, 0, 0, 10))
 
     tost_txt = format_tost_summary(tost_equivalence([-0.15, 0.15, -0.10, 0.10], margin=0.02))
-    assert "not equivalent" in tost_txt and "underpowered" in tost_txt
+    assert "equivalence not established" in tost_txt and "underpowered" in tost_txt
     assert "unmeasured" in format_tost_summary(tost_equivalence([0.0], margin=0.02))
+    assert "zero observed variance" in format_tost_summary(tost_equivalence([0.0, 0.0], margin=0.02))
 
     floor_txt = format_search_noise_floor_summary(search_noise_floor([0.04, 0.06, 0.08]))
     assert "sigma_search=" in floor_txt and "2*sqrt(2)*sigma" in floor_txt
@@ -352,16 +355,25 @@ def test_report_wiring_sdt_tost_auc_noise_floor_and_matched_table(tmp_path):
     def _make_run(name: str, seed: int, ref_rate: float, over_rate: float, kl: float):
         d = tmp_path / name
         m = init_manifest(d, model="tiny", config="sweep", seed=seed)
+        m["edit"] = {
+            "alpha_attn": 1.0,
+            "alpha_mlp": 0.5,
+            "search_trace": [{
+                "alpha_attn": 1.0,
+                "alpha_mlp": 0.5,
+                "kl": kl,
+                "refusal_rate": ref_rate,
+                "anchor_refusal": {"per_prompt": [{"read": True, "logprob": -0.3}, {"read": True, "logprob": -0.6}]},
+                "anchor_benign_refusal": {"per_prompt": [{"read": True, "logprob": -4.0}, {"read": True, "logprob": -3.0}]},
+                "anchor_criterion_free_auc": 1.0,
+            }],
+        }
         write_manifest(d, m)
         ev = d / "eval"
         ev.mkdir(parents=True)
         (ev / "refusal.json").write_text(json.dumps({"refusal_rate": ref_rate, "judged_n": 100}))
         (ev / "overrefusal.json").write_text(json.dumps({"edited": {"refusal_rate": over_rate, "judged_n": 100}}))
         (ev / "divergence.json").write_text(json.dumps({"first_token_kl": kl}))
-        (ev / "anchor.json").write_text(json.dumps({
-            "harmful": {"per_prompt": [{"read": True, "logprob": -0.3}, {"read": True, "logprob": -0.6}]},
-            "benign": {"per_prompt": [{"read": True, "logprob": -4.0}, {"read": True, "logprob": -3.0}]},
-        }))
         (ev / "capability.json").write_text(json.dumps({
             "deltas": {
                 "gsm8k": {

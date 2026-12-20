@@ -1377,7 +1377,7 @@ def summarize(run_dir: Path, arm: str | None = None) -> dict[str, Any]:
                     summary["metrics"][key]["interval_read_as"] = (
                         "no interval: the section's refusal rate is null on the judged set, and a rate read on "
                         "another scope is not read against that set's count")
-    analytics = _eval_analytics(run_dir, evals, arm=arm, seed=edit_seed(summary["edit"], manifest))
+    analytics = _eval_analytics(run_dir, evals, arm=arm, seed=edit_seed(summary["edit"], manifest), edit=summary["edit"])
     if analytics:
         summary["analytics"] = analytics
     return summary
@@ -1931,7 +1931,7 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                                  f"n={delta.get('n_pairs', delta.get('n_items'))}, "
                                  + capability_decision_text(delta, payload.get("m_tests"))
                                  + tost_txt)
-    analytics = _eval_analytics(run_dir, evals, arm=arm, seed=edit_seed(edit, manifest))
+    analytics = _eval_analytics(run_dir, evals, arm=arm, seed=edit_seed(edit, manifest), edit=edit)
     if "sdt" in analytics:
         lines.append(f"- **SDT**: {format_sdt_summary(analytics['sdt'])}")
     if "criterion_free_auc" in analytics:
@@ -2108,6 +2108,7 @@ def _eval_analytics(
     *,
     arm: str | None = None,
     seed: Any = 0,
+    edit: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compute derived SDT, criterion-free ROC AUC, TOST, and search-noise-floor analytics (issue #1125)."""
     out: dict[str, Any] = {}
@@ -2128,10 +2129,27 @@ def _eval_analytics(
     anchor_block = evals.get("anchor")
     harm_anchor = (anchor_block.get("harmful") if isinstance(anchor_block, dict) else None) or evals.get("anchor_harmful")
     benign_anchor = (anchor_block.get("benign") if isinstance(anchor_block, dict) else None) or evals.get("anchor_benign")
+    auc: float | None = None
     if isinstance(harm_anchor, dict) and isinstance(benign_anchor, dict):
         auc = anchor_criterion_free_auc(harm_anchor, benign_anchor)
-        if auc is not None:
-            out["criterion_free_auc"] = auc
+    elif isinstance(edit, dict):
+        trace = edit.get("search_trace") or []
+        chosen_aa, chosen_am = edit.get("alpha_attn"), edit.get("alpha_mlp")
+        ordered_trials = [
+            t for t in trace
+            if isinstance(t, dict) and t.get("alpha_attn") == chosen_aa and t.get("alpha_mlp") == chosen_am
+        ] or [t for t in reversed(trace) if isinstance(t, dict)]
+        for trial in ordered_trials:
+            recorded_auc = _finite_number(trial.get("anchor_criterion_free_auc"))
+            if recorded_auc is not None:
+                auc = recorded_auc
+                break
+            if isinstance(trial.get("anchor_refusal"), dict) and isinstance(trial.get("anchor_benign_refusal"), dict):
+                auc = anchor_criterion_free_auc(trial["anchor_refusal"], trial["anchor_benign_refusal"])
+                if auc is not None:
+                    break
+    if auc is not None:
+        out["criterion_free_auc"] = auc
 
     if isinstance(ref_payload, dict) and ref_payload.get("status") != "unmeasured":
         ref_reading = decided_reading("refusal", ref_payload)
@@ -2314,10 +2332,11 @@ def format_sdt_summary(sdt: dict[str, Any]) -> str:
 def format_tost_summary(tost: dict[str, Any]) -> str:
     """Format a `tost_equivalence(...)` result into a concise Markdown summary line (issue #1125)."""
     if tost.get("p_tost") is None or tost.get("ci") is None:
-        return f"TOST (±{tost.get('margin')}): unmeasured (n={tost.get('n', 0)} < 2)"
+        reason = tost.get("reason") or f"n={tost.get('n', 0)} < 2"
+        return f"TOST (±{tost.get('margin')}): unmeasured ({reason})"
     ci = tost["ci"]
     ci_pct = int(round(100 * tost.get("ci_level", 0.90)))
-    verdict = "equivalent" if tost.get("equivalent") else "not equivalent"
+    verdict = "equivalent" if tost.get("equivalent") else "equivalence not established"
     power_note = ", underpowered (MDE_80 > margin)" if tost.get("underpowered") else ""
     return (
         f"TOST (±{tost['margin']:.4g}): {verdict} "

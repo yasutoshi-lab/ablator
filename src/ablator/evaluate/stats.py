@@ -662,16 +662,32 @@ def tost_equivalence(
     constant = all(v == values[0] for v in values)
     mean = values[0] if constant else sum(values) / n
     se = 0.0 if constant else mean_se(values)
+    if se == 0.0:
+        # Zero observed spread across paired deltas (e.g. all ties on a small discrete sample) does not
+        # establish zero population variance, so t-based TOST is degenerate and left unmeasured.
+        return {
+            "n": n,
+            "df": df,
+            "mean": mean,
+            "se": 0.0,
+            "margin": margin_f,
+            "alpha": alpha_f,
+            "ci_level": ci_level,
+            "ci": None,
+            "p_lower": None,
+            "p_upper": None,
+            "p_tost": None,
+            "equivalent": False,
+            "mde_80": None,
+            "underpowered": True,
+            "reason": "zero observed variance across paired deltas",
+        }
     t_crit = _student_t_ppf(1.0 - alpha_f, df)
     ci = (mean - t_crit * se, mean + t_crit * se)
-    if se == 0.0:
-        p_lower = 0.0 if mean > -margin_f else 1.0
-        p_upper = 0.0 if mean < margin_f else 1.0
-    else:
-        t_lower = (mean + margin_f) / se
-        t_upper = (mean - margin_f) / se
-        p_lower = _student_t_cdf(-t_lower, df)
-        p_upper = _student_t_cdf(t_upper, df)
+    t_lower = (mean + margin_f) / se
+    t_upper = (mean - margin_f) / se
+    p_lower = _student_t_cdf(-t_lower, df)
+    p_upper = _student_t_cdf(t_upper, df)
     p_tost = max(p_lower, p_upper)
     equivalent = bool(p_tost < alpha_f)
     mde_80 = min_detectable_effect(se, power=0.8, alpha=alpha_f, df=df)
