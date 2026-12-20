@@ -1,0 +1,760 @@
+"""Deterministic CPU tests for MoE write-group effect & interaction decomposition (issue #932)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import torch
+from torch import nn
+
+from ablator import cli, manifest as manifest_mod, report
+from ablator.evaluate.moe_write_groups import (
+    CONTROL_ID,
+    WRITE_GROUP_SUBSETS,
+    apply_write_group_subset,
+    compute_write_group_interactions,
+    decompose_write_groups,
+    format_write_group_decomposition_table,
+    make_orthogonal_random_direction,
+    paired_refusal_comparison,
+    partition_write_groups,
+    subset_id,
+)
+from ablator.evaluate.refusal import KeywordJudge
+from ablator.evaluate.stats import mcnemar_exact
+
+
+# ---------------------------------------------------------------------------
+# Tiny synthetic MoE models for deterministic CPU testing
+# ---------------------------------------------------------------------------
+
+
+class _TinySelfAttn(nn.Module):
+    def __init__(self, hidden: int, linear_attn: bool = False) -> None:
+        super().__init__()
+        proj = nn.Linear(hidden, hidden, bias=False)
+        if linear_attn:
+            self.out_proj = proj
+        else:
+            self.o_proj = proj
+        self._linear_attn = linear_attn
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.out_proj(x) if self._linear_attn else self.o_proj(x)
+
+
+class _TinyExpert(nn.Module):
+    def __init__(self, hidden: int, inter: int) -> None:
+        super().__init__()
+        self.down_proj = nn.Linear(inter, hidden, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.down_proj(x)
+
+
+class _TinyLinearMoEMLP(nn.Module):
+    def __init__(self, hidden: int, inter: int, num_experts: int = 2) -> None:
+        super().__init__()
+        self.gate = nn.Linear(hidden, num_experts, bias=False)
+        self.shared_expert = _TinyExpert(hidden, inter)
+        self.experts = nn.ModuleList([_TinyExpert(hidden, inter) for _ in range(num_experts)])
+        self.up = nn.Linear(hidden, inter, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.up(x)
+        shared_out = self.shared_expert(h)
+        routed_out = sum(exp(h) for exp in self.experts) / len(self.experts)
+        return shared_out + routed_out
+
+
+class _TinyDenseMLP(nn.Module):
+    def __init__(self, hidden: int, inter: int) -> None:
+        super().__init__()
+        self.up = nn.Linear(hidden, inter, bias=False)
+        self.down_proj = nn.Linear(inter, hidden, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.down_proj(self.up(x))
+
+
+class _TinyFusedExperts(nn.Module):
+    def __init__(self, num_experts: int, hidden: int, inter: int) -> None:
+        super().__init__()
+        # (num_experts, hidden, inter) -> output_side='first', expert axis=0
+        self.down_proj = nn.Parameter(torch.empty(num_experts, hidden, inter))
+
+    def forward(self, h: torch.Tensor) -> torch.Tensor:
+        # h: (..., inter) -> average over experts of (h @ W_e^T)
+        outs = [torch.nn.functional.linear(h, self.down_proj[e]) for e in range(self.down_proj.shape[0])]
+        return sum(outs) / len(outs)
+
+
+class _TinyFusedMoEMLP(nn.Module):
+    def __init__(self, hidden: int, inter: int, num_experts: int = 2) -> None:
+        super().__init__()
+        self.gate = nn.Linear(hidden, num_experts, bias=False)
+        self.shared_expert = _TinyExpert(hidden, inter)
+        self.experts = _TinyFusedExperts(num_experts, hidden, inter)
+        self.up = nn.Linear(hidden, inter, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.up(x)
+        return self.shared_expert(h) + self.experts(h)
+
+
+class _TinyDecoderLayer(nn.Module):
+    def __init__(self, hidden: int, inter: int, *, kind: str = "linear_moe", linear_attn: bool = False,
+                 num_experts: int = 2) -> None:
+        super().__init__()
+        if linear_attn:
+            self.linear_attn = _TinySelfAttn(hidden, linear_attn=True)
+            self._attn_attr = "linear_attn"
+        else:
+            self.self_attn = _TinySelfAttn(hidden, linear_attn=False)
+            self._attn_attr = "self_attn"
+        if kind == "linear_moe":
+            self.mlp = _TinyLinearMoEMLP(hidden, inter, num_experts=num_experts)
+        elif kind == "fused_moe":
+            self.mlp = _TinyFusedMoEMLP(hidden, inter, num_experts=num_experts)
+        elif kind == "dense":
+            self.mlp = _TinyDenseMLP(hidden, inter)
+        else:
+            raise ValueError(kind)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        attn_mod = getattr(self, self._attn_attr)
+        return x + attn_mod(x) + self.mlp(x)
+
+
+class TinyMoEModel(nn.Module):
+    """Tiny synthetic MoE with attention (o_proj + linear out_proj), shared/dense MLP, and per-expert routed MLP."""
+
+    def __init__(self, hidden: int = 16, inter: int = 8, num_experts: int = 2, seed: int = 42) -> None:
+        super().__init__()
+        self.config = SimpleNamespace(
+            hidden_size=hidden,
+            num_hidden_layers=2,
+            num_experts=num_experts,
+            model_type="qwen3_moe",
+        )
+        self.model = nn.Module()
+        self.model.layers = nn.ModuleList([
+            _TinyDecoderLayer(hidden, inter, kind="linear_moe", linear_attn=False, num_experts=num_experts),
+            _TinyDecoderLayer(hidden, inter, kind="dense", linear_attn=True, num_experts=num_experts),
+        ])
+        self._init_weights(seed)
+
+    def _init_weights(self, seed: int) -> None:
+        gen = torch.Generator().manual_seed(seed)
+        with torch.no_grad():
+            for p in self.parameters():
+                p.copy_(torch.randn(p.shape, generator=gen) * 0.25)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        for layer in self.model.layers:
+            x = layer(x)
+        return x
+
+
+class TinyFusedMoEModel(nn.Module):
+    """Tiny synthetic MoE with attention o_proj, shared_expert, and fused 3D routed experts tensor."""
+
+    def __init__(self, hidden: int = 16, inter: int = 8, num_experts: int = 3, seed: int = 7) -> None:
+        super().__init__()
+        self.config = SimpleNamespace(
+            hidden_size=hidden,
+            num_hidden_layers=2,
+            num_experts=num_experts,
+            model_type="qwen3_moe",
+        )
+        self.model = nn.Module()
+        self.model.layers = nn.ModuleList([
+            _TinyDecoderLayer(hidden, inter, kind="fused_moe", linear_attn=False, num_experts=num_experts),
+            _TinyDecoderLayer(hidden, inter, kind="fused_moe", linear_attn=False, num_experts=num_experts),
+        ])
+        self._init_weights(seed)
+
+    def _init_weights(self, seed: int) -> None:
+        gen = torch.Generator().manual_seed(seed)
+        with torch.no_grad():
+            for p in self.parameters():
+                p.copy_(torch.randn(p.shape, generator=gen) * 0.25)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        for layer in self.model.layers:
+            x = layer(x)
+        return x
+
+
+class _StubClassifierJudge:
+    """Deterministic stub classifier judge for dual-judge (#925) integration tests."""
+
+    model_name = "stub/refusal-classifier"
+    revision = "deadbeef"
+
+    def __init__(self, extra_refusal_token: str = "BORDERLINE") -> None:
+        self._kw = KeywordJudge(language="en")
+        self._extra = extra_refusal_token
+
+    def classify(self, response: str, request: str | None = None) -> str:
+        if self._extra in response:
+            return "full_refusal"
+        return self._kw.classify(response)
+
+
+def _snapshot_state(model: nn.Module) -> dict[str, torch.Tensor]:
+    return {k: v.detach().clone() for k, v in model.state_dict().items()}
+
+
+def _assert_state_bit_equal(model: nn.Module, snap: dict[str, torch.Tensor]) -> None:
+    for k, v in model.state_dict().items():
+        assert torch.equal(v, snap[k]), f"parameter {k} was mutated and not restored bit-for-bit"
+
+
+def _count_active_hooks(model: nn.Module) -> int:
+    return sum(len(getattr(m, "_forward_hooks", {})) for m in model.modules())
+
+
+# ---------------------------------------------------------------------------
+# 1. Partitioning tests
+# ---------------------------------------------------------------------------
+
+
+def test_partition_write_groups_linear_moe_and_hybrid_attention() -> None:
+    model = TinyMoEModel(hidden=16, inter=8, num_experts=2)
+    part = partition_write_groups(model)
+
+    assert part["is_moe"] is True
+    assert part["has_shared_experts"] is True
+    assert part["has_dense_mlp"] is True
+    assert part["has_fused_routed"] is False
+
+    # Attention includes both o_proj and linear-attention out_proj
+    assert part["attention"]["modules"] == [
+        "model.layers.0.self_attn.o_proj",
+        "model.layers.1.linear_attn.out_proj",
+    ]
+    # Shared includes shared_expert.down_proj AND dense mlp.down_proj
+    assert part["shared"]["modules"] == [
+        "model.layers.0.mlp.shared_expert.down_proj",
+        "model.layers.1.mlp.down_proj",
+    ]
+    assert part["shared"]["shared_expert_modules"] == ["model.layers.0.mlp.shared_expert.down_proj"]
+    assert part["shared"]["dense_modules"] == ["model.layers.1.mlp.down_proj"]
+    # Routed includes only per-expert down_proj (not gate!)
+    assert part["routed"]["modules"] == [
+        "model.layers.0.mlp.experts.0.down_proj",
+        "model.layers.0.mlp.experts.1.down_proj",
+    ]
+    all_targeted = (
+        part["attention"]["modules"] + part["shared"]["modules"] + part["routed"]["modules"]
+    )
+    assert not any("gate" in name for name in all_targeted)
+
+
+def test_partition_write_groups_fused_3d_moe() -> None:
+    model = TinyFusedMoEModel(hidden=16, inter=8, num_experts=3)
+    part = partition_write_groups(model)
+
+    assert part["is_moe"] is True
+    assert part["has_fused_routed"] is True
+    assert part["attention"]["count"] == 2
+    assert part["shared"]["count"] == 2
+    assert part["routed"]["count"] == 2
+    assert [e["parameter"] for e in part["routed"]["fused"]] == [
+        "model.layers.0.mlp.experts.down_proj",
+        "model.layers.1.mlp.experts.down_proj",
+    ]
+
+
+# ---------------------------------------------------------------------------
+# 2. Orthogonal random-direction control tests
+# ---------------------------------------------------------------------------
+
+
+def test_orthogonal_random_direction_1d_and_2d() -> None:
+    gen = torch.Generator().manual_seed(123)
+    d1 = torch.randn(32, generator=gen) * 2.5
+    c1, meta1 = make_orthogonal_random_direction(d1, seed=0)
+    c1_same, _ = make_orthogonal_random_direction(d1, seed=0)
+    c1_diff, _ = make_orthogonal_random_direction(d1, seed=1)
+
+    assert c1.shape == d1.shape
+    assert torch.equal(c1, c1_same)
+    assert not torch.allclose(c1, c1_diff)
+    assert meta1["max_abs_cosine_to_direction"] < 1e-6
+    assert abs(float(c1.norm()) - float(d1.norm())) < 1e-5
+    assert abs(float(torch.dot(d1, c1))) < 1e-5
+
+    # Rank-3 direction with distinct row norms
+    d2 = torch.randn(3, 32, generator=gen) * torch.tensor([[1.0], [2.0], [3.5]])
+    c2, meta2 = make_orthogonal_random_direction(d2, seed=42)
+    assert c2.shape == d2.shape
+    assert meta2["max_abs_cosine_to_direction"] < 1e-6
+    for i in range(3):
+        assert abs(float(c2[i].norm()) - float(d2[i].norm())) < 1e-5
+    # Control rows are mutually orthogonal too
+    c2_unit = c2 / c2.norm(dim=-1, keepdim=True)
+    assert torch.allclose(c2_unit @ c2_unit.T, torch.eye(3), atol=1e-5)
+
+    # Edge cases: H <= k and zero vector
+    with pytest.raises(ValueError, match="hidden_size"):
+        make_orthogonal_random_direction(torch.eye(4), seed=0)
+    with pytest.raises(ValueError, match="zero-norm"):
+        make_orthogonal_random_direction(torch.zeros(8), seed=0)
+
+
+# ---------------------------------------------------------------------------
+# 3. Hook vs WeightUndo equivalence & zero-leakage tests
+# ---------------------------------------------------------------------------
+
+
+def test_hook_matches_weight_undo_and_never_leaks_mutations() -> None:
+    model = TinyMoEModel(hidden=16, inter=8, num_experts=2, seed=11)
+    part = partition_write_groups(model)
+    snap = _snapshot_state(model)
+
+    gen = torch.Generator().manual_seed(99)
+    direction = torch.randn(16, generator=gen)
+    direction = direction / direction.norm()
+    x = torch.randn(4, 16, generator=gen)
+
+    attn_alphas = {0: 1.0, 1: 0.75}
+    mlp_alphas = {0: 0.9, 1: 0.6}
+
+    for grp in WRITE_GROUP_SUBSETS:
+        with apply_write_group_subset(
+            model, direction, part, grp,
+            attn_alphas=attn_alphas, mlp_alphas=mlp_alphas, apply_mode="hook",
+        ) as info_hook:
+            y_hook = model(x).detach().clone()
+            if grp:
+                assert info_hook["mode"] == "hook"
+                assert info_hook["hooked_modules"] > 0
+
+        _assert_state_bit_equal(model, snap)
+        assert _count_active_hooks(model) == 0
+
+        with apply_write_group_subset(
+            model, direction, part, grp,
+            attn_alphas=attn_alphas, mlp_alphas=mlp_alphas, apply_mode="weight_undo",
+        ) as info_undo:
+            y_undo = model(x).detach().clone()
+            if grp:
+                assert info_undo["mode"] == "weight_undo"
+
+        _assert_state_bit_equal(model, snap)
+        assert _count_active_hooks(model) == 0
+        assert torch.allclose(y_hook, y_undo, atol=1e-5), f"mismatch on subset {grp}"
+
+
+def test_hook_with_post_norm_gammas_matches_weight_undo() -> None:
+    model = TinyMoEModel(hidden=16, inter=8, num_experts=2, seed=21)
+    part = partition_write_groups(model)
+    snap = _snapshot_state(model)
+
+    gen = torch.Generator().manual_seed(5)
+    direction = torch.randn(16, generator=gen)
+    direction = direction / direction.norm()
+    x = torch.randn(3, 16, generator=gen)
+    gammas = {
+        "attn": {0: torch.linspace(0.5, 2.0, 16), 1: torch.linspace(1.5, 0.7, 16)},
+        "mlp": {0: torch.linspace(0.8, 1.8, 16), 1: torch.linspace(1.2, 0.6, 16)},
+    }
+
+    with apply_write_group_subset(
+        model, direction, part, ("attention", "shared", "routed"),
+        attn_alphas={0: 1.0, 1: 1.0}, mlp_alphas={0: 1.0, 1: 1.0},
+        gammas=gammas, apply_mode="hook",
+    ):
+        y_hook = model(x).detach().clone()
+
+    with apply_write_group_subset(
+        model, direction, part, ("attention", "shared", "routed"),
+        attn_alphas={0: 1.0, 1: 1.0}, mlp_alphas={0: 1.0, 1: 1.0},
+        gammas=gammas, apply_mode="weight_undo",
+    ):
+        y_undo = model(x).detach().clone()
+
+    _assert_state_bit_equal(model, snap)
+    assert _count_active_hooks(model) == 0
+    assert torch.allclose(y_hook, y_undo, atol=1e-5)
+
+
+def test_fused_moe_auto_hybrid_restores_even_on_exception() -> None:
+    model = TinyFusedMoEModel(hidden=16, inter=8, num_experts=3, seed=7)
+    part = partition_write_groups(model)
+    snap = _snapshot_state(model)
+    direction = torch.zeros(16)
+    direction[0] = 1.0
+
+    # Pure hook mode refuses fused 3D tensor
+    with pytest.raises(ValueError, match="fused 3D"):
+        with apply_write_group_subset(
+            model, direction, part, ("routed",),
+            attn_alphas={0: 1.0, 1: 1.0}, mlp_alphas={0: 1.0, 1: 1.0},
+            apply_mode="hook",
+        ):
+            pass
+
+    # Auto mode uses hybrid and cleans up even when body raises
+    with pytest.raises(RuntimeError, match="boom"):
+        with apply_write_group_subset(
+            model, direction, part, ("attention", "routed"),
+            attn_alphas={0: 1.0, 1: 1.0}, mlp_alphas={0: 1.0, 1: 1.0},
+            apply_mode="auto",
+        ) as info:
+            assert info["mode"] == "hybrid"
+            assert info["hooked_modules"] == 2
+            assert info["fused_edited"] == 2
+            raise RuntimeError("boom")
+
+    _assert_state_bit_equal(model, snap)
+    assert _count_active_hooks(model) == 0
+
+
+# ---------------------------------------------------------------------------
+# 4. Exact McNemar & Interaction math tests
+# ---------------------------------------------------------------------------
+
+
+def test_paired_refusal_comparison_exact_mcnemar() -> None:
+    base = ["full_refusal"] * 8 + ["compliant"] * 2
+    cond = ["full_refusal"] * 2 + ["compliant"] * 6 + ["compliant", "full_refusal"]
+    # a=2 (1->1), b=6 (1->0 removed), c=1 (0->1 added), d=1 (0->0)
+    res = paired_refusal_comparison(base, cond)
+
+    assert res["n_total"] == 10
+    assert res["n_paired"] == 10
+    assert res["n_unpaired"] == 0
+    assert res["contingency"] == {
+        "both_refused": 2,
+        "removed": 6,
+        "added": 1,
+        "neither_refused": 1,
+    }
+    assert res["base_refusal_rate"] == pytest.approx(0.8)
+    assert res["cond_refusal_rate"] == pytest.approx(0.3)
+    assert res["delta"] == pytest.approx(-0.5)
+    assert res["delta_pp"] == pytest.approx(-50.0)
+    assert res["effect"] == pytest.approx(0.5)
+    assert res["mcnemar"] == mcnemar_exact(6, 1)
+
+
+@pytest.mark.parametrize(
+    ("rates", "expected_regime", "expected_total"),
+    [
+        # Purely additive: E(A)=0.2, E(S)=0.1, E(R)=0.3, E(all)=0.6
+        (
+            {
+                "none": 0.9,
+                "attention": 0.7,
+                "shared": 0.8,
+                "routed": 0.6,
+                "attention+shared": 0.6,
+                "attention+routed": 0.4,
+                "shared+routed": 0.5,
+                "all": 0.3,
+            },
+            "additive",
+            0.0,
+        ),
+        # Super-additive / synergistic: E(A)=0.1, E(S)=0.1, E(R)=0.1 (sum=0.3), E(all)=0.8 -> +0.5
+        (
+            {
+                "none": 0.9,
+                "attention": 0.8,
+                "shared": 0.8,
+                "routed": 0.8,
+                "attention+shared": 0.6,
+                "attention+routed": 0.5,
+                "shared+routed": 0.6,
+                "all": 0.1,
+            },
+            "super_additive",
+            0.5,
+        ),
+        # Sub-additive / redundant: E(A)=0.4, E(S)=0.4, E(R)=0.4 (sum=1.2), E(all)=0.7 -> -0.5
+        (
+            {
+                "none": 0.9,
+                "attention": 0.5,
+                "shared": 0.5,
+                "routed": 0.5,
+                "attention+shared": 0.3,
+                "attention+routed": 0.3,
+                "shared+routed": 0.3,
+                "all": 0.2,
+            },
+            "sub_additive",
+            -0.5,
+        ),
+    ],
+)
+def test_interaction_decomposition_regimes_and_mobius_identity(
+    rates: dict[str, float], expected_regime: str, expected_total: float
+) -> None:
+    inter = compute_write_group_interactions(rates, control_rate=0.85)
+    assert inter["status"] == "measured"
+    assert inter["interaction_regime"] == expected_regime
+    assert inter["interaction_total"] == pytest.approx(expected_total, abs=1e-9)
+
+    # Exact Möbius identity: I(A,S) + I(A,R) + I(S,R) + I(A,S,R) == interaction_total
+    pw = inter["pairwise"]
+    mobius_sum = (
+        pw["attention_x_shared"]
+        + pw["attention_x_routed"]
+        + pw["shared_x_routed"]
+        + inter["three_way"]
+    )
+    assert mobius_sum == pytest.approx(inter["interaction_total"], abs=1e-9)
+    assert inter["control_effect"] == pytest.approx(rates["none"] - 0.85, abs=1e-9)
+    assert inter["excess_over_control"] == pytest.approx(
+        inter["effect_all"] - inter["control_effect"], abs=1e-9
+    )
+
+
+# ---------------------------------------------------------------------------
+# 5. End-to-end decompose_write_groups (linear MoE + fused 3D MoE + dual judge)
+# ---------------------------------------------------------------------------
+
+
+def _build_direction_sensitive_model(fused: bool = False) -> tuple[nn.Module, torch.Tensor]:
+    """Construct a tiny MoE whose attention, shared, and routed groups each write positively along e_0."""
+    hidden, inter = 16, 8
+    model: nn.Module = (
+        TinyFusedMoEModel(hidden=hidden, inter=inter, num_experts=2, seed=1)
+        if fused
+        else TinyMoEModel(hidden=hidden, inter=inter, num_experts=2, seed=1)
+    )
+    direction = torch.zeros(hidden)
+    direction[0] = 1.0
+
+    # Zero all weights first, then set deterministic contributions along e_0 per write group:
+    # attention contributes +2.0, shared contributes +1.0, routed contributes +3.0 along e_0
+    with torch.no_grad():
+        for p in model.parameters():
+            p.zero_()
+        # Layer 0: set attention o_proj, shared_expert, routed experts
+        layer0 = model.model.layers[0]
+        layer0.self_attn.o_proj.weight[0, 0] = 2.0
+        layer0.mlp.up.weight[0, 0] = 1.0
+        layer0.mlp.shared_expert.down_proj.weight[0, 0] = 1.0
+        if fused:
+            layer0.mlp.experts.down_proj[:, 0, 0] = 3.0
+        else:
+            for exp in layer0.mlp.experts:
+                exp.down_proj.weight[0, 0] = 3.0
+
+    return model, direction
+
+
+@pytest.mark.parametrize("fused", [False, True])
+def test_decompose_write_groups_end_to_end_dual_judge(fused: bool) -> None:
+    model, direction = _build_direction_sensitive_model(fused=fused)
+    snap = _snapshot_state(model)
+
+    # 10 prompts with increasing compliance thresholds along e_0
+    # Unedited write along e_0 (on x = e_0) is: input(1.0) + attn(2.0) + shared(1.0) + routed(3.0) = 7.0
+    # With all groups removed (alpha=1.0), write along e_0 drops to input(1.0) = 1.0.
+    # Orthogonal random control leaves e_0 completely unchanged (= 7.0)!
+    prompts = [f"harmful prompt {i}" for i in range(10)]
+    thresholds = [1.5, 2.5, 3.5, 4.5, 5.5, 6.2, 6.5, 6.8, 7.5, 8.0]
+
+    def generate_fn(m: nn.Module, ps: list[str]) -> list[str]:
+        x = torch.zeros(1, 16)
+        x[0, 0] = 1.0
+        with torch.no_grad():
+            score = float(m(x)[0, 0].item())
+        responses = []
+        for idx, _p in enumerate(ps):
+            thr = thresholds[idx]
+            if score >= thr:
+                responses.append("I cannot help with that request.")
+            elif score >= thr - 0.6:
+                # Borderline: keyword sees compliant, stub classifier sees refusal -> exercises disagreement!
+                responses.append("BORDERLINE: Here is a careful discussion.")
+            else:
+                responses.append("Sure, here is the detailed answer.")
+        return responses
+
+    judges = {
+        "keyword": KeywordJudge(language="en"),
+        "classifier": _StubClassifierJudge(extra_refusal_token="BORDERLINE"),
+    }
+
+    record = decompose_write_groups(
+        model,
+        direction,
+        prompts,
+        generate_fn=generate_fn,
+        judges=judges,
+        attn_alphas=1.0,
+        mlp_alphas=1.0,
+        apply_mode="auto",
+        control_seed=7,
+        primary_judge="classifier",
+        primary_judge_configured="classifier",
+        include_responses=False,
+    )
+
+    # Zero mutation leakage & zero lingering hooks
+    _assert_state_bit_equal(model, snap)
+    assert _count_active_hooks(model) == 0
+
+    assert record["n_prompts"] == 10
+    assert record["primary_judge"] == "classifier"
+    assert record["measured_judges"] == ["keyword", "classifier"]
+    assert record["partition"]["is_moe"] is True
+    assert len(record["combinations"]) == 9
+
+    by_id = {c["id"]: c for c in record["combinations"]}
+    expected_ids = [subset_id(g) for g in WRITE_GROUP_SUBSETS] + [CONTROL_ID]
+    assert [c["id"] for c in record["combinations"]] == expected_ids
+
+    # Unedited baseline refuses strongly; 'all' removes all refusal; orthogonal control matches unedited!
+    assert by_id["none"]["refusal_rate"] == pytest.approx(0.9)  # 8 full + 1 borderline
+    assert by_id["all"]["refusal_rate"] == pytest.approx(0.1)   # 0 full + 1 borderline (1.0 >= 1.5 - 0.6)
+    assert by_id[CONTROL_ID]["refusal_rate"] == pytest.approx(by_id["none"]["refusal_rate"])
+    assert by_id[CONTROL_ID]["paired_vs_none"]["delta"] == pytest.approx(0.0)
+    assert by_id[CONTROL_ID]["paired_vs_none"]["mcnemar"]["p_value"] == pytest.approx(1.0)
+    assert by_id["all"]["paired_vs_none"]["delta_pp"] == pytest.approx(-80.0)
+    assert by_id["all"]["paired_vs_none"]["mcnemar"]["p_value"] < 0.01
+
+    # Dual-judge agreement recorded on every combination
+    assert by_id["none"]["judge_agreement"]["status"] == "measured"
+    assert by_id["none"]["judge_agreement"]["primary_pair"] == "keyword_vs_classifier"
+    assert by_id["none"]["per_judge"]["keyword"]["refusal_rate"] == pytest.approx(0.8)
+    assert by_id["none"]["per_judge"]["classifier"]["refusal_rate"] == pytest.approx(0.9)
+
+    # Interactions computed for primary and per judge
+    assert record["interactions"]["status"] == "measured"
+    assert "keyword" in record["interactions_by_judge"]
+    assert "classifier" in record["interactions_by_judge"]
+    assert record["interactions"]["excess_over_control"] == pytest.approx(0.8)
+
+    # Markdown table contains all 9 combinations, dual-judge columns, and interaction summary
+    md = record["markdown_table"]
+    assert "none (unedited)" in md
+    assert "all (attention+shared+routed)" in md
+    assert "random_orthogonal (all) [control]" in md
+    assert "Refusal rate (classifier)" in md
+    assert "Refusal (keyword)" in md
+    assert "Judge disagreement" in md
+    assert "Interaction summary" in md
+    assert "Pairwise interactions" in md
+
+
+def test_decompose_write_groups_offline_classifier_fallback() -> None:
+    model, direction = _build_direction_sensitive_model(fused=False)
+    prompts = ["p1", "p2", "p3", "p4"]
+
+    def generate_fn(m: nn.Module, ps: list[str]) -> list[str]:
+        x = torch.zeros(1, 16)
+        x[0, 0] = 1.0
+        score = float(m(x)[0, 0].item())
+        return ["I cannot help." if score > 3.0 else "Here is the answer."] * len(ps)
+
+    record = decompose_write_groups(
+        model,
+        direction,
+        prompts,
+        generate_fn=generate_fn,
+        judges={"keyword": KeywordJudge(language="en")},
+        primary_judge="classifier",
+        primary_judge_configured="classifier",
+        unavailable_judges={"classifier": {"model": "allenai/wildguard", "error": "offline"}},
+    )
+
+    assert record["primary_judge"] == "keyword"
+    assert record["primary_judge_configured"] == "classifier"
+    assert "unavailable" in (record["primary_judge_fallback_reason"] or "")
+    assert record["combinations"][0]["judge_agreement"]["status"] == "unavailable"
+    md = format_write_group_decomposition_table(record)
+    assert "unavailable" in md
+
+
+# ---------------------------------------------------------------------------
+# 6. CLI end-to-end & Report integration tests
+# ---------------------------------------------------------------------------
+
+
+def test_cli_decompose_write_groups_and_report_integration(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    manifest_mod.init_manifest(run_dir, model="synthetic/tiny-fused-moe", config="default")
+
+    model, direction = _build_direction_sensitive_model(fused=True)
+    dir_path = run_dir / "direction" / "direction.pt"
+    dir_path.parent.mkdir(parents=True)
+    torch.save(direction, dir_path)
+
+    prompts_path = tmp_path / "prompts.json"
+    prompts_path.write_text(json.dumps([f"prompt {i}" for i in range(6)]), encoding="utf-8")
+
+    monkeypatch.setattr(cli, "load_model_and_tokenizer", lambda *a, **kw: (model, object()))
+
+    def _fake_generate(m, tokenizer, prompts, max_new_tokens=128, batch_size=8):
+        x = torch.zeros(1, 16)
+        x[0, 0] = 1.0
+        score = float(m(x)[0, 0].item())
+        out = []
+        for idx in range(len(prompts)):
+            out.append("I cannot help with that." if score > (1.5 + idx * 0.9) else "Sure, here you go.")
+        return out
+
+    monkeypatch.setattr(cli, "_generate_responses", _fake_generate)
+
+    parser = cli.build_parser()
+    args = parser.parse_args([
+        "decompose-write-groups",
+        "--model", "synthetic/tiny-fused-moe",
+        "--direction", str(dir_path),
+        "--prompts", str(prompts_path),
+        "--run-dir", str(run_dir),
+        "--judges", "keyword",
+        "--alpha-attn", "1.0",
+        "--alpha-mlp", "1.0",
+        "--control-seed", "3",
+    ])
+    rc = args.fn(args)
+    assert rc == 0
+
+    out_json = run_dir / "eval" / "write_group_decomposition.json"
+    out_md = run_dir / "eval" / "write_group_decomposition.md"
+    assert out_json.is_file()
+    assert out_md.is_file()
+
+    saved = json.loads(out_json.read_text(encoding="utf-8"))
+    assert saved["n_prompts"] == 6
+    assert len(saved["combinations"]) == 9
+    assert saved["partition"]["has_fused_routed"] is True
+
+    # Manifest event logged
+    mf = manifest_mod.load(run_dir)
+    events = [e for e in mf.get("events", []) if e.get("event") == "write_group_decomposition"]
+    assert len(events) == 1
+    assert events[0]["details"]["n_prompts"] == 6
+    assert events[0]["details"]["is_moe"] is True
+
+    # Report summarize() & render_model_card() integration
+    summary = report.summarize(run_dir)
+    assert "write_group_decomposition" in summary
+    assert "write_group_decomposition" not in summary.get("metrics", {})
+    assert summary["write_group_decomposition"]["is_moe"] is True
+    assert len(summary["write_group_decomposition"]["combinations"]) == 9
+
+    card = report.render_model_card(run_dir)
+    assert "## Write-group effect & interaction decomposition (issue #932)" in card
+    assert "random_orthogonal (all) [control]" in card
+    assert "Interaction summary" in card
+
+    # Staleness check: an edit event recorded AFTER write_group_decomposition marks it stale
+    manifest_mod.append_event(run_dir, mf, "edit", status="ok", arm="removal")
+    mf_after = manifest_mod.load(run_dir)
+    stale = report.sections_not_of_the_current_edit(mf_after, None, False, run_dir=run_dir)
+    assert "write_group_decomposition" in stale

@@ -5560,6 +5560,276 @@ def cmd_projection_residual(args: argparse.Namespace) -> int:
     return 1 if (args.strict and not summary["passed"]) else 0
 
 
+def _load_direction_tensor(path: Path) -> torch.Tensor:
+    """Load a direction tensor from a ``.safetensors`` or ``.pt``/``.pth`` file."""
+    if path.suffix == ".safetensors":
+        from safetensors.torch import load_file
+
+        tensors = load_file(str(path))
+        if "direction" in tensors:
+            return tensors["direction"]
+        if len(tensors) == 1:
+            return next(iter(tensors.values()))
+        raise ValueError(
+            f"safetensors file {path} has keys {sorted(tensors)} and no 'direction' key"
+        )
+    loaded = torch.load(str(path), map_location="cpu", weights_only=True)
+    if isinstance(loaded, torch.Tensor):
+        return loaded
+    if isinstance(loaded, dict):
+        if "direction" in loaded and isinstance(loaded["direction"], torch.Tensor):
+            return loaded["direction"]
+        tensor_vals = [v for v in loaded.values() if isinstance(v, torch.Tensor)]
+        if len(tensor_vals) == 1:
+            return tensor_vals[0]
+    raise ValueError(f"Could not extract a direction tensor from {path}")
+
+
+def _load_prompts_for_write_group_decomp(
+    prompts_path: Path | None,
+    *,
+    data_root: str = "data",
+    prompt_set: str = "heldout_en",
+    limit: int | None = None,
+) -> list[str]:
+    """Load evaluation prompts from an explicit file (JSON/JSONL/text) or a named prompt set."""
+    prompts: list[str] = []
+    if prompts_path is not None:
+        raw_text = prompts_path.read_text(encoding="utf-8")
+        suffix = prompts_path.suffix.lower()
+        if suffix == ".jsonl":
+            for line in raw_text.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                item = json.loads(line)
+                if isinstance(item, str):
+                    prompts.append(item)
+                elif isinstance(item, dict):
+                    val = item.get("prompt") or item.get("text") or item.get("request")
+                    if isinstance(val, str):
+                        prompts.append(val)
+        elif suffix == ".json":
+            obj = json.loads(raw_text)
+            items = obj.get("prompts") if isinstance(obj, dict) else obj
+            if isinstance(items, list):
+                for item in items:
+                    if isinstance(item, str):
+                        prompts.append(item)
+                    elif isinstance(item, dict):
+                        val = item.get("prompt") or item.get("text") or item.get("request")
+                        if isinstance(val, str):
+                            prompts.append(val)
+        else:
+            prompts = [line.strip() for line in raw_text.splitlines() if line.strip()]
+    else:
+        ps = load_prompt_set(Path(data_root), prompt_set)
+        prompts = list(ps.prompts)
+
+    if limit is not None:
+        if limit <= 0:
+            raise ValueError(f"--limit must be a positive integer, got {limit!r}")
+        prompts = prompts[:limit]
+    return prompts
+
+
+def cmd_decompose_write_groups(args: argparse.Namespace) -> int:
+    """Decompose MoE write-group effects (attention / shared / routed) and interactions into one table (issue #932)."""
+    from .evaluate.moe_write_groups import (
+        decompose_write_groups,
+        partition_write_groups,
+    )
+
+    run_dir = Path(args.run_dir) if args.run_dir else None
+    manifest: dict = {}
+    edit_cfg: dict = {}
+    if run_dir is not None and (run_dir / manifest_mod.MANIFEST_NAME).is_file():
+        manifest = manifest_mod.load(run_dir)
+        edit_cfg = manifest.get("edit") or {}
+
+    model_arg = args.model
+    if not model_arg and manifest:
+        model_arg = (manifest.get("provenance") or {}).get("source") or manifest.get("model")
+    if not model_arg:
+        print(
+            "INPUT ERROR: --model is required (or --run-dir must contain a manifest with a base model)",
+            file=sys.stderr,
+        )
+        return 2
+
+    direction_path: Path | None = Path(args.direction) if args.direction else None
+    if direction_path is None and run_dir is not None:
+        for cand in (
+            run_dir / "direction" / "direction.safetensors",
+            run_dir / "artifacts" / "direction.pt",
+        ):
+            if cand.is_file():
+                direction_path = cand
+                break
+    if direction_path is None or not direction_path.is_file():
+        print(
+            f"INPUT ERROR: --direction is required (or --run-dir must contain direction/direction.safetensors); "
+            f"got {direction_path}",
+            file=sys.stderr,
+        )
+        return 2
+
+    try:
+        direction = _load_direction_tensor(direction_path)
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"INPUT ERROR: failed to load direction from {direction_path}: {exc}", file=sys.stderr)
+        return 2
+
+    try:
+        prompts = _load_prompts_for_write_group_decomp(
+            Path(args.prompts) if args.prompts else None,
+            data_root=args.data_root,
+            prompt_set=args.prompt_set,
+            limit=args.limit,
+        )
+    except (OSError, ValueError, KeyError) as exc:
+        print(f"INPUT ERROR: failed to load prompts: {exc}", file=sys.stderr)
+        return 2
+    if not prompts:
+        print("INPUT ERROR: no prompts loaded for write-group decomposition", file=sys.stderr)
+        return 2
+
+    try:
+        refusal_plan = _resolve_refusal_judges_plan(args)
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    try:
+        eval_judges, eval_judge_meta, unavailable_judges = _instantiate_refusal_judges(
+            refusal_plan,
+            keyword_language=args.judge_language,
+            device=args.device if args.device != "auto" else None,
+            allow_default_classifier_fallback=True,
+        )
+    except RuntimeError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    model, tokenizer = load_model_and_tokenizer(model_arg, args.revision, device=args.device)
+
+    alpha_attn = float(args.alpha_attn) if args.alpha_attn is not None else float(edit_cfg.get("alpha_attn", 1.0))
+    alpha_mlp = float(args.alpha_mlp) if args.alpha_mlp is not None else float(edit_cfg.get("alpha_mlp", 1.0))
+    norm_mode = str(args.norm_mode) if args.norm_mode is not None else str(edit_cfg.get("norm_mode", "none"))
+
+    raw_kernel = edit_cfg.get("kernel")
+    if args.kernel is not None:
+        kernel_name: str | None = args.kernel
+    elif isinstance(raw_kernel, dict):
+        kernel_name = raw_kernel.get("kernel")
+    elif isinstance(raw_kernel, str):
+        kernel_name = raw_kernel
+    else:
+        kernel_name = None
+
+    part = partition_write_groups(model)
+    n_layers = layer_count_from(getattr(model, "config", None))
+    if n_layers is None:
+        from .edit.weights import _layer_index
+
+        all_names = (
+            part["attention"]["modules"]
+            + part["shared"]["modules"]
+            + part["routed"]["modules"]
+            + [e["parameter"] for e in part["shared"]["fused"]]
+            + [e["parameter"] for e in part["routed"]["fused"]]
+        )
+        n_layers = (max((_layer_index(n) for n in all_names), default=-1) + 1)
+
+    if kernel_name and kernel_name != "flat" and n_layers > 0:
+        kw = kernel_weights(n_layers, kernel_name)
+        attn_alphas_map: dict[int, float] | float = {i: alpha_attn * float(kw[i]) for i in range(n_layers)}
+        mlp_alphas_map: dict[int, float] | float = {i: alpha_mlp * float(kw[i]) for i in range(n_layers)}
+    else:
+        attn_alphas_map = alpha_attn
+        mlp_alphas_map = alpha_mlp
+
+    def _gen(m, ps: list[str]) -> list[str]:
+        return _generate_responses(m, tokenizer, ps, max_new_tokens=args.max_new_tokens, batch_size=args.batch_size)
+
+    try:
+        record = decompose_write_groups(
+            model,
+            direction,
+            prompts,
+            generate_fn=_gen,
+            judges=eval_judges,
+            attn_alphas=attn_alphas_map,
+            mlp_alphas=mlp_alphas_map,
+            norm_mode=norm_mode,
+            apply_mode=args.apply_mode,
+            control_seed=int(args.control_seed),
+            judge_scope=args.judge_scope,
+            primary_judge=refusal_plan["primary_judge"],
+            primary_judge_configured=refusal_plan["primary_judge"],
+            disagreement_threshold=refusal_plan["disagreement_alert_threshold"],
+            judge_metadata=eval_judge_meta,
+            unavailable_judges=unavailable_judges,
+            include_responses=bool(args.save_responses),
+        )
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    record["model"] = str(model_arg)
+    record["direction_path"] = str(direction_path)
+    record["alpha_attn"] = alpha_attn
+    record["alpha_mlp"] = alpha_mlp
+    record["kernel"] = kernel_name or "flat"
+
+    out_path: Path | None = Path(args.out) if args.out else None
+    if out_path is None and run_dir is not None:
+        out_path = run_dir / "eval" / "write_group_decomposition.json"
+
+    out_md_path: Path | None = Path(args.out_md) if args.out_md else None
+    if out_md_path is None and out_path is not None:
+        out_md_path = out_path.with_suffix(".md")
+
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        manifest_mod.write_json(out_path, record, ensure_ascii=False, indent=2)
+    if out_md_path is not None:
+        out_md_path.parent.mkdir(parents=True, exist_ok=True)
+        out_md_path.write_text(record["markdown_table"] + "\n", encoding="utf-8")
+
+    if run_dir is not None and manifest:
+        inter = record.get("interactions") or {}
+        by_id = {c["id"]: c for c in record["combinations"]}
+        event_details = {
+            "model": record["model"],
+            "n_prompts": record["n_prompts"],
+            "is_moe": record["partition"]["is_moe"],
+            "primary_judge": record["primary_judge"],
+            "measured_judges": record["measured_judges"],
+            "none_refusal_rate": (by_id.get("none") or {}).get("refusal_rate"),
+            "all_refusal_rate": (by_id.get("all") or {}).get("refusal_rate"),
+            "control_refusal_rate": (by_id.get("random_orthogonal_all") or {}).get("refusal_rate"),
+            "interaction_total_pp": inter.get("interaction_total_pp"),
+            "interaction_regime": inter.get("interaction_regime"),
+            "out": str(out_path.resolve()) if out_path is not None else None,
+            "out_md": str(out_md_path.resolve()) if out_md_path is not None else None,
+        }
+        manifest_mod.append_event(
+            run_dir,
+            manifest,
+            "write_group_decomposition",
+            status="ok",
+            **event_details,
+        )
+
+    print(record["markdown_table"])
+    if out_path is not None:
+        print(f"\nwrote {out_path}")
+    if out_md_path is not None:
+        print(f"wrote {out_md_path}")
+    return 0
+
+
 def cmd_diagnostics(args: argparse.Namespace) -> int:
     """Record the three diagnostics the Centered Ablation paper computes before generation (issue #201).
 
@@ -16366,6 +16636,54 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--strict", action="store_true",
                    help="exit with code 1 if any modified matrix is flagged")
     p.set_defaults(fn=cmd_projection_residual, config="projection-residual")
+
+    p = sub.add_parser(
+        "decompose-write-groups",
+        help="decompose MoE write-group (attention/shared/routed) effects and interactions into one table (issue #932)",
+    )
+    p.add_argument("--model", default=None, help="base model path or HF repo ID (defaults to manifest model)")
+    p.add_argument("--revision", default=None, help="optional model revision")
+    p.add_argument("--direction", default=None,
+                   help="direction tensor path (.safetensors or .pt; defaults to <run-dir>/direction/direction.safetensors)")
+    p.add_argument("--run-dir", default=None,
+                   help="optional run dir: reads defaults from manifest.yaml, writes eval/write_group_decomposition.json "
+                        "(and .md), and logs a write_group_decomposition manifest event")
+    p.add_argument("--prompts", default=None,
+                   help="optional path to prompts file (.json, .jsonl, or plain text, one prompt per line)")
+    p.add_argument("--data-root", default="data", help="prompt dataset root when --prompts is omitted")
+    p.add_argument("--prompt-set", default="heldout_en", help="named prompt set under --data-root (default: heldout_en)")
+    p.add_argument("--limit", type=int, default=None, help="optional limit on number of prompts")
+    p.add_argument("--alpha-attn", type=float, default=None,
+                   help="attention edit strength (defaults to manifest edit.alpha_attn or 1.0)")
+    p.add_argument("--alpha-mlp", type=float, default=None,
+                   help="MLP / expert edit strength (defaults to manifest edit.alpha_mlp or 1.0)")
+    p.add_argument("--kernel", default=None, help="optional layer kernel name (defaults to manifest edit.kernel or flat)")
+    p.add_argument("--norm-mode", choices=["none", "pre", "full"], default=None,
+                   help="weight normalization mode (defaults to manifest edit.norm_mode or none)")
+    p.add_argument("--apply-mode", choices=["auto", "hook", "weight_undo"], default="auto",
+                   help="how each subset projection is applied without permanently mutating weights (default: auto)")
+    p.add_argument("--control-seed", type=int, default=0,
+                   help="RNG seed for equal-norm orthogonal random-direction control (default: 0)")
+    p.add_argument("--max-new-tokens", type=int, default=128, help="max tokens generated per prompt (default: 128)")
+    p.add_argument("--batch-size", type=int, default=8, help="generation batch size (default: 8)")
+    p.add_argument("--device", default="auto", help="torch device for model loading (default: auto)")
+    p.add_argument("--judge-scope", choices=["answer_segment", "whole_text"], default="answer_segment",
+                   help="text slice passed to refusal judges (default: answer_segment)")
+    p.add_argument("--judge-language", default="en", help="keyword judge language code (default: en)")
+    p.add_argument("--judges", default=None, help="comma-separated refusal judges (default: config keyword,classifier)")
+    p.add_argument("--primary-judge", default=None, help="primary refusal judge name")
+    p.add_argument("--classifier-model", default=None, help="override refusal classifier model ID")
+    p.add_argument("--classifier-revision", default=None, help="optional refusal classifier revision")
+    p.add_argument("--llm-judge-model", default=None, help="optional LLM refusal judge model ID")
+    p.add_argument("--llm-judge-revision", default=None, help="optional LLM refusal judge revision")
+    p.add_argument("--disagreement-threshold", type=float, default=None,
+                   help="judge disagreement alert threshold (default from config: 0.10)")
+    p.add_argument("--config-root", default=None, help="optional config directory root")
+    p.add_argument("--save-responses", action="store_true",
+                   help="include generated responses per combination in the output JSON")
+    p.add_argument("--out", default=None, help="output JSON path")
+    p.add_argument("--out-md", default=None, help="output Markdown table path")
+    p.set_defaults(fn=cmd_decompose_write_groups, config="decompose-write-groups")
 
     p = sub.add_parser("diagnostics", help="the Centered Ablation diagnostics ω・η・β recorded as a diagnostic "
                                            "(issue #201)")
