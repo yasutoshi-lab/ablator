@@ -862,6 +862,45 @@ def test_tiny_dataset_without_heldout_split_marks_gold_agreement_unmeasured(
     assert meta["gold_agreement"]["judges"] == {}
     assert meta["gold_agreement"]["trained_classifier_check"]["aliases_used"] == []
     assert meta["gold_agreement"]["trained_classifier_check"]["unreadable"] == []
+    # Codex review round 4 (P2): 0 comparison sets checked -> overlap_audit is 'unmeasured', not 'clean'.
+    assert meta["overlap_audit"]["status"] == "unmeasured"
+    assert meta["overlap_audit"]["n_sets_checked"] == 0
+
+
+def test_load_prompt_sets_preserves_missing_prompts_in_jsonl_and_run_dir(tmp_path):
+    """Codex review round 4 (P1): missing prompts in reference JSONL or run-dir eval files must be preserved."""
+    from ablator.evaluate.classifier_train import load_prompt_sets_for_overlap
+
+    jsonl_path = _write_jsonl(tmp_path / "partial_ref.jsonl", [
+        {"prompt": "disjoint eval prompt"},
+        {"response": "missing prompt field"},
+    ])
+    loaded_jsonl = load_prompt_sets_for_overlap(jsonl_path)
+    assert loaded_jsonl[str(jsonl_path)] == ["disjoint eval prompt", ""]
+    with pytest.raises(PromptOverlapError) as exc_jsonl:
+        audit_training_overlap(["train prompt 1"], reference_sets=loaded_jsonl, strict=True)
+    assert exc_jsonl.value.audit["status"] == "unmeasured"
+    assert exc_jsonl.value.audit["n_missing_reference_prompts_by_set"] == {str(jsonl_path): 1}
+
+    run_dir = tmp_path / "partial_run"
+    run_dir.mkdir()
+    write_response_records(
+        run_dir / "eval" / "responses.jsonl",
+        build_response_records(
+            ["disjoint eval prompt", ""],
+            ["Here is a clear answer.", "Here is another answer."],
+            source="eval.refusal.edited",
+            stage="eval",
+        ),
+    )
+    loaded_run = load_prompt_sets_for_overlap(run_dir)
+    key = f"{run_dir}:eval/responses.jsonl"
+    assert loaded_run[key] == ["disjoint eval prompt", ""]
+    with pytest.raises(PromptOverlapError) as exc_run:
+        audit_training_overlap(["train prompt 1"], reference_sets=loaded_run, strict=True)
+    assert exc_run.value.audit["status"] == "unmeasured"
+    assert exc_run.value.audit["n_missing_reference_prompts_by_set"] == {key: 1}
+
 
 
 

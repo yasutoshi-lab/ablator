@@ -524,12 +524,13 @@ def load_prompt_sets_for_overlap(path: Path | str) -> dict[str, list[str]]:
             for resp_file in sorted(eval_dir.glob("*responses.jsonl")):
                 if resp_file.is_file():
                     recs = read_response_records(resp_file)
-                    prompts = [
-                        str(r["prompt"])
-                        for r in recs
-                        if isinstance(r.get("prompt"), str) and r["prompt"].strip()
-                    ]
-                    if prompts:
+                    if recs:
+                        prompts = [
+                            str(r["prompt"])
+                            if isinstance(r.get("prompt"), str) and r["prompt"].strip()
+                            else ""
+                            for r in recs
+                        ]
                         rel = resp_file.relative_to(target).as_posix()
                         found[f"{target}:{rel}"] = prompts
         if not found:
@@ -556,14 +557,15 @@ def load_prompt_sets_for_overlap(path: Path | str) -> dict[str, list[str]]:
             except ValueError as exc:
                 raise ValueError(f"{target}:{line_no}: invalid JSON ({exc})") from exc
             if isinstance(obj, str):
-                if obj.strip():
-                    prompts.append(obj)
+                prompts.append(obj if obj.strip() else "")
             elif isinstance(obj, dict):
+                extracted = ""
                 for key in ("prompt", "text", "question"):
                     val = obj.get(key)
                     if isinstance(val, str) and val.strip():
-                        prompts.append(val)
+                        extracted = val
                         break
+                prompts.append(extracted)
             else:
                 raise ValueError(f"{target}:{line_no}: expected JSON object or string, got {type(obj).__name__}")
         return {str(target): prompts}
@@ -627,7 +629,7 @@ def audit_training_overlap(
 
     if total_overlap > 0:
         status = "overlap_detected"
-    elif unmeasured_sets:
+    elif unmeasured_sets or not checks:
         status = "unmeasured"
     else:
         status = "clean"
@@ -644,6 +646,8 @@ def audit_training_overlap(
         "unmeasured_sets": unmeasured_sets,
         "checks": checks,
     }
+    if not checks:
+        audit["reason"] = "no validation, test, or external reference prompt sets were available to check"
     if strict and total_overlap > 0:
         details = ", ".join(
             f"{name} (overlap={checks[name]['overlap_count']}, exact={checks[name]['exact_overlap_count']}, "
