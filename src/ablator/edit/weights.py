@@ -1589,6 +1589,11 @@ def edit_one_tensor(W: torch.Tensor, r: torch.Tensor, alpha: float, gamma: torch
         return W_new.to(W.dtype), W_base, None, None
     if column_indices is not None and nullspace_basis is not None:
         raise ValueError("edit_one_tensor does not accept both column_indices and nullspace_basis (issue #1120)")
+    if nullspace_basis is not None and norm_mode == "full":
+        raise ValueError(
+            "norm_mode='full' is incompatible with nullspace_basis: per-column rescaling perturbs "
+            "benign keys orthogonal to the null-space basis (issue #1120)"
+        )
     if column_indices is not None:
         idx = _resolve_column_indices(column_indices, W_orig.shape[1], W_orig.device)
         if idx.numel() == 0:
@@ -1879,6 +1884,11 @@ def apply_edit(
                     raise ValueError(
                         f"cannot specify both column_masks and nullspace_bases for module {name!r} (issue #1120)"
                     )
+                if norm_mode == "full":
+                    raise ValueError(
+                        f"norm_mode='full' is incompatible with nullspace_bases (module {name!r}): "
+                        "per-column rescaling perturbs benign keys orthogonal to the null-space basis (issue #1120)"
+                    )
                 W_decl = getattr(model.get_submodule(name), "weight", None)
                 if W_decl is not None:
                     _resolve_nullspace_basis(
@@ -1911,6 +1921,11 @@ def apply_edit(
                 if fmask is not None:
                     raise ValueError(
                         f"cannot specify both column_masks and nullspace_bases for fused expert {key!r} (issue #1120)"
+                    )
+                if norm_mode == "full":
+                    raise ValueError(
+                        f"norm_mode='full' is incompatible with nullspace_bases (fused expert {key!r}): "
+                        "per-column rescaling perturbs benign keys orthogonal to the null-space basis (issue #1120)"
                     )
                 _resolve_nullspace_basis(fns, in_cols, where=f"apply_edit({key})")
 

@@ -215,7 +215,7 @@ def test_project_out_rows_nullspace_validation():
         project_out_rows(W, r, 1.0, column_indices=torch.tensor([0, 1]), nullspace_basis=q_good)
 
 
-@pytest.mark.parametrize("norm_mode", ["none", "full"])
+@pytest.mark.parametrize("norm_mode", ["none", "pre"])
 @pytest.mark.parametrize("with_gamma", [False, True])
 def test_apply_edit_and_weight_undo_round_trip_with_nullspace_bases(norm_mode, with_gamma):
     torch.manual_seed(131)
@@ -385,6 +385,21 @@ def test_apply_edit_preflight_refuses_conflicts_and_invalid_nullspace_atomically
             attn_modules=modules["attn"],
             mlp_modules=modules["mlp"],
             nullspace_bases={"model.layers.0.mlp.down_proj": torch.eye(10, 5)},
+        )
+    for n, p in model.named_parameters():
+        assert torch.equal(p, held[n]), n
+
+    # 4. norm_mode="full" with nullspace_bases rejected before any mutation.
+    with pytest.raises(ValueError, match="norm_mode='full' is incompatible with nullspace_bases"):
+        apply_edit(
+            model,
+            r,
+            attn_alphas={0: 1.0},
+            mlp_alphas={0: 1.0},
+            attn_modules=modules["attn"],
+            mlp_modules=modules["mlp"],
+            norm_mode="full",
+            nullspace_bases={"model.layers.0.mlp.down_proj": ns_good},
         )
     for n, p in model.named_parameters():
         assert torch.equal(p, held[n]), n
