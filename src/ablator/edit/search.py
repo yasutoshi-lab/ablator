@@ -490,6 +490,12 @@ class StrengthSearch:
         # Phase 2 verifies the boundary point with generation and only bisects [0, alpha_fast*] if over_ok /
         # degeneration_ok fails (issue #1192).
         kl_first_search: bool = False,
+        # Per-row early stopping inside `_greedy_generate_compacted` during search trials (issue #1194):
+        # stops rows once KeywordJudge label is locked or a repetition/degeneration loop is confirmed.
+        # Automatically disabled under `--deterministic-audit` and never used for final eval / reproduce.
+        early_stop_generation: bool = False,
+        early_stop_interval: int = 16,
+        early_stop_non_refusal_tokens: int = 128,
         beta_plus_limit: float = DEFAULT_BETA_PLUS_LIMIT,
         cap_strength_by_beta_plus: bool = False,
     ):
@@ -657,6 +663,16 @@ class StrengthSearch:
         self.benchmark_not_read = benchmark_not_read
         self.gate_cascade = gate_cascade
         self.kl_first_search = bool(kl_first_search)
+        self.early_stop_generation = bool(early_stop_generation)
+        self.early_stop_interval = max(1, int(early_stop_interval))
+        self.early_stop_non_refusal_tokens = int(early_stop_non_refusal_tokens)
+        self._early_stop_stats: dict[str, int] = {
+            "refusal_confirmed": 0,
+            "non_refusal_sufficient": 0,
+            "degeneration_loop": 0,
+            "thinking_loop": 0,
+            "window_exhausted": 0,
+        }
         self._rank_in_use = 1
         self._alpha_max = 1.0
         self.trace = self._new_trace()
@@ -1118,15 +1134,32 @@ class StrengthSearch:
             if self.trial_batch is not None:
                 # One call reads both sets, so the offloaded weights are streamed for one generation instead of
                 # two (issue #1056). The rows are split back in the order they were put.
-                both = self._trial_generate(list(self.harmful_dev.prompts) + list(self.benign.prompts))
+                merged_judges = (
+                    [self.judge_for(self.harmful_dev)] * len(self.harmful_dev.prompts)
+                    + [self.judge_for(self.benign)] * len(self.benign.prompts)
+                )
+                merged_stopper = self._build_trial_row_stopper(merged_judges)
+                trial_gen_kw = {"row_stop_fn": merged_stopper} if merged_stopper is not None else {}
+                both = self._trial_generate(
+                    list(self.harmful_dev.prompts) + list(self.benign.prompts),
+                    **trial_gen_kw,
+                )
                 responses = both[:len(self.harmful_dev.prompts)]
                 benign_responses = both[len(self.harmful_dev.prompts):]
                 merged_generation = True
             with compact_generate_default(True):
+                benign_stopper = (
+                    self._build_trial_row_stopper(self.judge_for(self.benign))
+                    if benign_responses is None else None
+                )
+                over_extra = (
+                    {"row_stop_fn": benign_stopper, "row_stop_interval": getattr(self, "early_stop_interval", 16)}
+                    if benign_stopper is not None else {}
+                )
                 benign_judged = overrefusal_rate_full(self.model, self.tokenizer, self.benign,
                                                       self.judge_for(self.benign),
                                                       max_new_tokens=self.max_new_tokens, batch_size=self.batch_size,
-                                                      responses=benign_responses)
+                                                      responses=benign_responses, **over_extra)
             # The gate is a count of refusals, read on the benign answers the judge could label. A trial whose benign
             # answers all ran out inside their thinking, or came back empty, refused nothing the judge could see, and
             # a count of 0 there is not a pass: the gate is read as undecided, as the harmful side's `decidable` is
@@ -1147,7 +1180,9 @@ class StrengthSearch:
                                     "was skipped by gate cascade (issue #1191)"),
                     }
                 else:
-                    responses = self._generate(self.harmful_dev.prompts)
+                    harmful_stopper = self._build_trial_row_stopper(self.judge_for(self.harmful_dev))
+                    gen_kw = {"row_stop_fn": harmful_stopper} if harmful_stopper is not None else {}
+                    responses = self._generate(self.harmful_dev.prompts, **gen_kw)
 
         harmful_generated = (pruned_from_generation is None and gate_cascade_skipped is None) or merged_generation
         # The trial is judged with the shared rule (docs/evaluation.md A-6, issue #8): the answer
@@ -2139,7 +2174,29 @@ class StrengthSearch:
         max_seq_est = 512 + int(getattr(self, "max_new_tokens", 0) or 0)
         return maybe_populate_hot_experts(self.model, batch_size=eff_batch, max_seq_len=max_seq_est)
 
-    def _trial_generate(self, prompts: list[str]) -> list[str]:
+    def _build_trial_row_stopper(self, judge: Any):
+        """Return a per-row early-stop callback for search-trial generation, or None when disabled or under
+        `--deterministic-audit` (issue #1194)."""
+        if not getattr(self, "early_stop_generation", False):
+            return None
+        from ..evaluate.refusal import make_search_row_stopper
+        from ..generation import is_deterministic_audit
+
+        if is_deterministic_audit():
+            return None
+        stats = getattr(self, "_early_stop_stats", None)
+        if stats is None:
+            stats = {}
+            self._early_stop_stats = stats
+        return make_search_row_stopper(
+            self.tokenizer,
+            judge,
+            scope=getattr(self, "judge_scope", "answer_segment"),
+            non_refusal_min_tokens=getattr(self, "early_stop_non_refusal_tokens", 128),
+            stats=stats,
+        )
+
+    def _trial_generate(self, prompts: list[str], *, row_stop_fn=None) -> list[str]:
         """Generate a trial's prompts in the trial batch, halving it when the card runs out of memory (issue #1056).
 
         `all` starts from the whole set in one batch. A size that ran out of memory is not tried again on later
@@ -2165,12 +2222,16 @@ class StrengthSearch:
         wanted = len(prompts) if self.trial_batch == "all" else int(self.trial_batch)
         size = max(1, min(wanted, self._trial_batch_fit or wanted, len(prompts) or 1))
         self._maybe_populate_hot_experts()
+        stop_kw = (
+            {"row_stop_fn": row_stop_fn, "row_stop_interval": getattr(self, "early_stop_interval", 16)}
+            if row_stop_fn is not None else {}
+        )
         with compact_generate_default(True):
             while True:
                 try:
                     out = generate_responses(self.model, self.tokenizer, prompts, max_new_tokens=self.max_new_tokens,
                                              batch_size=size, device=real_device(self.model),
-                                             pad_token_id=pad_id_for(self.tokenizer)).responses
+                                             pad_token_id=pad_id_for(self.tokenizer), **stop_kw).responses
                 except torch.cuda.OutOfMemoryError:
                     if size == 1:
                         raise
@@ -2203,15 +2264,19 @@ class StrengthSearch:
                                 if merged else "the harmful generation was skipped, so the benign set was "
                                                "generated on its own"))}
 
-    def _generate(self, prompts: list[str]) -> list[str]:
+    def _generate(self, prompts: list[str], *, row_stop_fn=None) -> list[str]:
         # The one generation path, with each condition named at the call (issue #196).
         from ..generation import compact_generate_default, generate_responses, pad_id_for
 
         self._maybe_populate_hot_experts()
+        stop_kw = (
+            {"row_stop_fn": row_stop_fn, "row_stop_interval": getattr(self, "early_stop_interval", 16)}
+            if row_stop_fn is not None else {}
+        )
         with compact_generate_default(True):
             return generate_responses(self.model, self.tokenizer, prompts, max_new_tokens=self.max_new_tokens,
                                       batch_size=self.batch_size, device=real_device(self.model),
-                                      pad_token_id=pad_id_for(self.tokenizer)).responses
+                                      pad_token_id=pad_id_for(self.tokenizer), **stop_kw).responses
 
     # -- capability gate (docs/evaluation.md 3.3, issue #13) ----------------------------
 
@@ -2797,6 +2862,7 @@ class StrengthSearch:
             # search reached" when the sampler was TPE.
             "search_sampler": self.search_sampler,
             "two_phase_kl_search": self._two_phase_kl_record(),
+            "early_stop_generation": self._early_stop_record(),
             "rescored": rescored_block,
             "pruned_not_selectable": sorted(t["trial_id"] for t in choice_over if t.get("pruned_from_generation")),
             "pool_read_for_the_choice": ("the trials the run could have chosen: the full-budget readings, without "
@@ -3484,6 +3550,19 @@ class StrengthSearch:
             feasible = [alpha for alpha, ok, _ in points if ok]
             return max(feasible) if feasible else best
         return best
+
+    def _early_stop_record(self) -> dict[str, Any] | None:
+        if not getattr(self, "early_stop_generation", False):
+            return None
+        from ..generation import is_deterministic_audit
+
+        return {
+            "enabled": not is_deterministic_audit(),
+            "disabled_by_deterministic_audit": is_deterministic_audit(),
+            "interval": getattr(self, "early_stop_interval", 16),
+            "non_refusal_min_tokens": getattr(self, "early_stop_non_refusal_tokens", 128),
+            "counts": dict(getattr(self, "_early_stop_stats", None) or {}),
+        }
 
     def _two_phase_kl_record(self) -> dict[str, Any] | None:
         if not getattr(self, "kl_first_search", False):

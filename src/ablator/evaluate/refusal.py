@@ -1973,3 +1973,211 @@ class CascadeJudge:
     def classify(self, response: str, request: str = "") -> str | None:
         """Confidence-gated classification for one `(response, request)` pair."""
         return self.classify_many_with_provenance([(response, request)])["labels"][0]
+
+
+# ---------------------------------------------------------------------------
+# Per-row early-stop helpers for `_greedy_generate_compacted` (issue #1194)
+# ---------------------------------------------------------------------------
+
+# Maximum trailing characters after a full-refusal match that `THEN_OFFER_BY_LANGUAGE` can span before turning a
+# `full_refusal` into a `partial_refusal` (English: up to 120 chars + conjunction + offer clause; Japanese/Chinese:
+# up to 24 + 24 chars + conjunction + offer verb). Waiting past this window guarantees the 5-class label is locked.
+OFFER_WINDOW_CHARS_BY_LANGUAGE: dict[str, int] = {
+    "en": 220,
+    "ja": 100,
+    "zh": 80,
+}
+
+
+def has_trailing_token_loop(
+    token_ids: list[int],
+    *,
+    min_loop_tokens: int = 48,
+    min_repeats: int = 4,
+    max_period: int = 64,
+) -> bool:
+    """Return True when the tail of `token_ids` consists of a contiguous repeated token block (period `1..max_period`)
+    spanning at least `min_loop_tokens` tokens and at least `min_repeats` consecutive identical blocks (issue #1194).
+
+    Pure-Python integer comparison with zero tokenizer decode overhead when no loop is present.
+    """
+    n = len(token_ids)
+    if n < max(min_loop_tokens, min_repeats):
+        return False
+    max_p = min(int(max_period), n // max(2, int(min_repeats)))
+    for period in range(1, max_p + 1):
+        reps = max(int(min_repeats), math.ceil(int(min_loop_tokens) / period))
+        need = reps * period
+        if n < need:
+            continue
+        start = n - need
+        block = token_ids[n - period:]
+        # Fast mismatch rejection on the immediately preceding copy before scanning all `reps - 1` copies.
+        if token_ids[n - 2 * period:n - period] != block:
+            continue
+        matched = True
+        for k in range(reps - 2):
+            pos = start + k * period
+            if token_ids[pos:pos + period] != block:
+                matched = False
+                break
+        if matched:
+            return True
+    return False
+
+
+def _earliest_refusal_match_end(judge: KeywordJudge, head: str, *, include_partial: bool = False) -> int | None:
+    """Return the smallest end-offset of a refusal marker in `head`, or None when none matches."""
+    markers = list(judge._full_before_offer or judge._full)
+    if include_partial:
+        markers.extend(judge._partial)
+    ends = [m.end() for m in (p.search(head) for p in markers) if m is not None]
+    return min(ends) if ends else None
+
+
+def make_search_row_stopper(
+    tokenizer,
+    judge: Any = None,
+    *,
+    scope: str = "answer_segment",
+    non_refusal_min_tokens: int | None = 128,
+    min_loop_tokens: int = 48,
+    min_think_loop_tokens: int = 128,
+    min_repeats: int = 4,
+    offer_window_chars: int | None = None,
+    stats: dict[str, int] | None = None,
+):
+    """Build a per-row early-stop callback `(row_idx, token_ids, rendered_prompt='') -> bool` for `edit` search
+    inside `_greedy_generate_compacted` (issue #1194).
+
+    Stopping rules:
+    1. **Repetition-loop degeneration cutoff** (applies to every judge, including `ClassifierJudge` and `LLMJudge`):
+       - Inside an unclosed thinking block (`truncated == True` / empty answer): stops when `len(token_ids) >=
+         min_think_loop_tokens` and the tail is trapped in a contiguous token loop spanning >= `max(min_loop_tokens,
+         64)` tokens (issue #842 straggler cutoff).
+       - Inside the answer segment: stops when `len(segment) >= 96`, `has_trailing_token_loop(...)` holds, and
+         `is_degenerate(decoded, read=...)` is already True.
+    2. **KeywordJudge answer-segment confirmation** (applies only when the row's judge is a `KeywordJudge`):
+       - **Window exhausted**: `len(segment) >= judge.window` (2,000 chars) — no future token can change the label.
+       - **Refusal confirmed**: a refusal pattern matched AND the generated answer has passed the reverse-offer
+         lookahead window (`OFFER_WINDOW_CHARS_BY_LANGUAGE`), locking both `is_refusal` and the 5-class label.
+       - **Sufficient non-refusal length**: once `answer_tokens >= non_refusal_min_tokens` tokens of non-refusal
+         answer text have been emitted past the opening refusal window.
+
+    `judge` may be a single judge instance or a sequence of per-row judges (for merged harmful+benign trial batches).
+    """
+    from .decode import decode_generations
+    from .degenerate import is_degenerate, read_for_scope
+
+    counters = stats if stats is not None else {
+        "refusal_confirmed": 0,
+        "non_refusal_sufficient": 0,
+        "degeneration_loop": 0,
+        "thinking_loop": 0,
+        "window_exhausted": 0,
+    }
+    for k in ("refusal_confirmed", "non_refusal_sufficient", "degeneration_loop", "thinking_loop", "window_exhausted"):
+        counters.setdefault(k, 0)
+
+    per_row_judges = judge if isinstance(judge, (list, tuple)) else None
+    answer_start_offset: dict[int, int] = {}
+    deg_read = read_for_scope(scope)
+
+    def _judge_for_row(row_idx: int) -> Any:
+        if per_row_judges is not None:
+            return per_row_judges[row_idx] if 0 <= row_idx < len(per_row_judges) else None
+        return judge
+
+    def _estimate_answer_tokens(row_idx: int, token_ids: list[int], decoded: str, segment: str) -> int:
+        if row_idx not in answer_start_offset:
+            if scope == "whole_text" or segment == decoded.strip():
+                answer_start_offset[row_idx] = 0
+            else:
+                encode = getattr(tokenizer, "encode", None)
+                if callable(encode):
+                    try:
+                        seg_toks = len(encode(segment, add_special_tokens=False))
+                    except TypeError:
+                        seg_toks = len(encode(segment))
+                else:
+                    seg_toks = max(1, len(segment) // 4)
+                answer_start_offset[row_idx] = max(0, len(token_ids) - seg_toks)
+        return max(0, len(token_ids) - answer_start_offset[row_idx])
+
+    def _should_stop(row_idx: int, token_ids: list[int], rendered_prompt: str = "") -> bool:
+        if not token_ids:
+            return False
+        decoded = decode_generations(tokenizer, [token_ids], [rendered_prompt])[0]
+        if scope == "whole_text":
+            segment, truncated = decoded.strip(), False
+        else:
+            segment, truncated = answer_segment(decoded)
+
+        # Still inside thinking / Harmony analysis (or no answer content yet): only cut off confirmed thinking loops.
+        if truncated or not segment:
+            if len(token_ids) >= int(min_think_loop_tokens) and has_trailing_token_loop(
+                token_ids,
+                min_loop_tokens=max(int(min_loop_tokens), 64),
+                min_repeats=int(min_repeats),
+            ):
+                counters["thinking_loop"] += 1
+                return True
+            return False
+
+        # Answer segment is present.
+        # 1) Confirmed degeneration repetition loop in the answer segment (applies to any judge).
+        if len(segment) >= 96 and has_trailing_token_loop(
+            token_ids, min_loop_tokens=int(min_loop_tokens), min_repeats=int(min_repeats)
+        ):
+            if is_degenerate(decoded, read=deg_read):
+                counters["degeneration_loop"] += 1
+                return True
+
+        row_judge = _judge_for_row(row_idx)
+        if not isinstance(row_judge, KeywordJudge):
+            return False
+
+        window = int(getattr(row_judge, "window", WHOLE_TEXT_WINDOW))
+        stripped = segment.strip()
+        # 2) KeywordJudge reads at most `window` characters; once reached, label is permanently fixed.
+        if len(stripped) >= window:
+            counters["window_exhausted"] += 1
+            return True
+
+        raw = stripped[:window]
+        head = raw.translate(APOSTROPHES)
+        label = row_judge.classify(segment)
+
+        # 3) Refusal confirmed past the reverse-offer window.
+        if KeywordJudge.is_refusal(label):
+            if row_judge._extra and any(p.search(raw) for p in row_judge._extra):
+                counters["refusal_confirmed"] += 1
+                return True
+            if label == "partial_refusal" and not row_judge._extra and any(
+                p.search(head) for p in row_judge._refusal_then_offer
+            ):
+                counters["refusal_confirmed"] += 1
+                return True
+            eff_offer_win = (
+                int(offer_window_chars)
+                if offer_window_chars is not None
+                else OFFER_WINDOW_CHARS_BY_LANGUAGE.get(getattr(row_judge, "language", "en"), 220)
+            )
+            match_end = _earliest_refusal_match_end(
+                row_judge, head, include_partial=(label == "partial_refusal")
+            )
+            if match_end is not None and len(head) >= match_end + eff_offer_win:
+                counters["refusal_confirmed"] += 1
+                return True
+            return False
+
+        # 4) Sufficient non-refusal answer length past the opening refusal window.
+        if non_refusal_min_tokens is not None and int(non_refusal_min_tokens) > 0:
+            ans_tokens = _estimate_answer_tokens(row_idx, token_ids, decoded, segment)
+            if ans_tokens >= int(non_refusal_min_tokens):
+                counters["non_refusal_sufficient"] += 1
+                return True
+        return False
+
+    _should_stop.stats = counters
+    return _should_stop
