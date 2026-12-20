@@ -942,9 +942,17 @@ def _resolve_batch(args, model, tokenizer, prompts, kind: str, named_by: str, se
     if model is None or not prompts:
         # A call that loaded no model, or that had no prompts to read a trial on, has no size to measure. The
         # number the run uses is named as the value it fell back to (issue #124, PR #130 review round 1).
-        return batch.unresolved(args.batch_size, kind, args.max_new_tokens, batch.DEFAULT_BATCH_SIZE,
-                                "no model was loaded by this call, so no size was measured" if model is None
-                                else "the run had no prompts to read a trial on, so no size was measured")
+        record = batch.unresolved(args.batch_size, kind, args.max_new_tokens, batch.DEFAULT_BATCH_SIZE,
+                                  "no model was loaded by this call, so no size was measured" if model is None
+                                  else "the run had no prompts to read a trial on, so no size was measured")
+        if kind == "generation":
+            from .generation import generation_provenance
+
+            record["generation_provenance"] = generation_provenance(
+                batch_size=record.get("used"),
+                deterministic_audit=bool(getattr(args, "deterministic_audit", False)),
+            )
+        return record
     # The conditions a cached size has to share with this call: the limit, the cards, the memory cap and the models
     # resident beside the one the trial runs on (issue #284).
     conditions = batch.cache_conditions(limit=args.batch_search_limit, trial_model=model,
@@ -971,6 +979,13 @@ def _resolve_batch(args, model, tokenizer, prompts, kind: str, named_by: str, se
                                       batch_search=record, error=record.get("reason"))
         raise RuntimeError(record.get("reason"))
     record["used"] = int(record["adopted"])
+    if kind == "generation":
+        from .generation import generation_provenance
+
+        record["generation_provenance"] = generation_provenance(
+            batch_size=record["used"],
+            deterministic_audit=bool(getattr(args, "deterministic_audit", False)),
+        )
     # The flag's value stays the flag's value: the record names the number it named, and the run uses the number
     # the search measured. Mutating the flag here would make a second kind read the first kind's answer as a
     # value the caller named (issue #124).
@@ -10547,6 +10562,9 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--batch-search-cache", default=None,
                        help="a file the search writes and reads. A reused value is named as a cache reading, not "
                             "as a measurement this run made (issue #124)")
+        p.add_argument("--deterministic-audit", action="store_true", default=False,
+                       help="disable active-row compaction during local greedy generation so MoE batch width stays "
+                            "fixed for reproducible verification and statistical-gate audits (issue #1115)")
 
 
     p = sub.add_parser("provenance", help="[0] verify the base model")
@@ -11637,6 +11655,11 @@ def cmd_vendor(args: argparse.Namespace) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if getattr(args, "deterministic_audit", False):
+        from .generation import deterministic_audit_mode
+
+        with deterministic_audit_mode(True):
+            return args.fn(args)
     return args.fn(args)
 
 
