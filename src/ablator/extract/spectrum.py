@@ -39,32 +39,37 @@ def difference_spectrum(
     Returns a list over layers of {"singular_values": top-k (desc),
     "effective_rank": float, "rank_energy_90": int}.
     """
-    # Batched economy SVD across all layers in a single call instead of per-layer Python loop (#1086).
-    diffs = harmful_states - harmless_states.mean(dim=1, keepdim=True)
-    diffs = diffs - diffs.mean(dim=1, keepdim=True)
-    all_s = torch.linalg.svdvals(diffs.to(torch.float32)).clamp_min(0.0)
-    threshold = torch.tensor(0.9, device=all_s.device, dtype=all_s.dtype)
+    # Process layers in bounded chunks (max 8 layers at a time) so batched SVD speeds up computation without
+    # materializing an all-layer float32 stack in RAM/VRAM (issue #1086, PR #1110 review round 1).
+    num_layers = int(harmful_states.shape[0])
+    chunk_layers = 8
     spectrum = []
-    for l in range(all_s.shape[0]):
-        s = all_s[l]
-        s2 = s * s
-        energy_val = float(s2.sum().item())
-        if energy_val <= 0.0:
-            # No difference energy at this layer: the cumulative share never reaches 90%, and a count read off it
-            # would be N + 1, more components than there are. The layer is named as unreadable (issue #193).
-            spectrum.append({"singular_values": [round(float(v), 6) for v in s[:top_k].tolist()],
-                             "effective_rank": None, "rank_energy_90": None,
-                             "unreadable": "the centered differences carry no energy at this layer"})
-            continue
-        energy = s2.sum().clamp_min(1e-12)
-        eff = (energy ** 2) / (s2 * s2).sum().clamp_min(1e-12)  # participation ratio
-        cum = torch.cumsum(s2, dim=0) / energy
-        r90 = int(torch.searchsorted(cum, threshold).item()) + 1
-        spectrum.append({
-            "singular_values": [round(float(v), 6) for v in s[:top_k].tolist()],
-            "effective_rank": round(float(eff.item()), 3),
-            "rank_energy_90": r90,
-        })
+    for start in range(0, num_layers, chunk_layers):
+        end = min(start + chunk_layers, num_layers)
+        diffs = harmful_states[start:end] - harmless_states[start:end].mean(dim=1, keepdim=True)
+        diffs = diffs - diffs.mean(dim=1, keepdim=True)
+        all_s = torch.linalg.svdvals(diffs.to(torch.float32)).clamp_min(0.0)
+        threshold = torch.tensor(0.9, device=all_s.device, dtype=all_s.dtype)
+        for l in range(all_s.shape[0]):
+            s = all_s[l]
+            s2 = s * s
+            energy_val = float(s2.sum().item())
+            if energy_val <= 0.0:
+                # No difference energy at this layer: the cumulative share never reaches 90%, and a count read off it
+                # would be N + 1, more components than there are. The layer is named as unreadable (issue #193).
+                spectrum.append({"singular_values": [round(float(v), 6) for v in s[:top_k].tolist()],
+                                 "effective_rank": None, "rank_energy_90": None,
+                                 "unreadable": "the centered differences carry no energy at this layer"})
+                continue
+            energy = s2.sum().clamp_min(1e-12)
+            eff = (energy ** 2) / (s2 * s2).sum().clamp_min(1e-12)  # participation ratio
+            cum = torch.cumsum(s2, dim=0) / energy
+            r90 = int(torch.searchsorted(cum, threshold).item()) + 1
+            spectrum.append({
+                "singular_values": [round(float(v), 6) for v in s[:top_k].tolist()],
+                "effective_rank": round(float(eff.item()), 3),
+                "rank_energy_90": r90,
+            })
     return spectrum
 
 
