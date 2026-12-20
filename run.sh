@@ -35,7 +35,10 @@ Phase selection (names or numbers; --only cannot be combined with --until or --f
   --from <phase>            run from that phase to the end (also a range with --until)
 
 Setup and environment check:
-  --setup <core|dev>        core (default): the tool alone. dev: dev + graph output extras
+  --setup <mode>            core (default): the tool alone. dev: dev + graph output extras. Add
+                            linear-attention (e.g. linear-attention or dev,linear-attention) to also install
+                            flash-linear-attention and causal-conv1d kernels (issue #616)
+  --with-linear-attention   also install linear-attention kernels (flash-linear-attention, causal-conv1d) into .venv
   --with-capability         also install the capability harnesses: lm-eval (with transformers) from the checkouts
                             vendor/manifest.yaml pins into .venv (issue #817), evalscope and harbor as uv tools of
                             their own (issue #617)
@@ -84,6 +87,9 @@ EOF
 
 MODEL=""
 SETUP=core
+SETUP_BASE=core
+SETUP_LINEAR_ATTENTION=0
+WITH_LINEAR_ATTENTION=0
 TORCH_BACKEND=auto
 RUN_DIR=""
 RUN_DIR_GIVEN=0
@@ -368,11 +374,43 @@ phase_device_summary() {
   fi
 }
 
+parse_setup_spec() {
+  local val="$1" base="" want_la=0
+  [ -n "$val" ] || die "--setup needs a non-empty value"
+  if [[ "$val" == *, ]] || [[ "$val" == ,* ]] || [[ "$val" == *,,* ]]; then
+    die "--setup: empty entry in '${val}'"
+  fi
+  local -a parts=()
+  local item
+  IFS=, read -r -a parts <<< "$val"
+  for item in "${parts[@]}"; do
+    case "$item" in
+      core)
+        [ "$base" != dev ] || die "--setup: cannot combine core and dev in '${val}'"
+        base=core
+        ;;
+      dev)
+        [ "$base" != core ] || die "--setup: cannot combine core and dev in '${val}'"
+        base=dev
+        ;;
+      linear-attention)
+        want_la=1
+        ;;
+      *)
+        die "--setup: unknown mode '${item}' (expected core, dev, or linear-attention)"
+        ;;
+    esac
+  done
+  SETUP_BASE="${base:-core}"
+  SETUP_LINEAR_ATTENTION="$want_la"
+}
+
 positional=()
 while [ "$#" -gt 0 ]; do
   case "$1" in
     -h | --help) usage; exit 0 ;;
-    --setup) need_value "$@"; SETUP="$2"; shift 2 ;;
+    --setup) need_value "$@"; parse_setup_spec "$2"; shift 2 ;;
+    --with-linear-attention) WITH_LINEAR_ATTENTION=1; shift ;;
     --torch-backend) need_value "$@"; TORCH_BACKEND="$2"; shift 2 ;;
     --check-only) CHECK_ONLY=1; shift ;;
     --setup-only) SETUP_ONLY=1; shift ;;
@@ -414,6 +452,12 @@ while [ "$#" -gt 0 ]; do
 done
 
 if [ "${#positional[@]}" -gt 1 ]; then die "one <MODEL> at most"; fi
+if [ "$SETUP_LINEAR_ATTENTION" = 1 ]; then WITH_LINEAR_ATTENTION=1; fi
+if [ "$WITH_LINEAR_ATTENTION" = 1 ]; then
+  SETUP="${SETUP_BASE},linear-attention"
+else
+  SETUP="$SETUP_BASE"
+fi
 # The code a failed eval ends with has to stay apart from the codes the runner already uses: 0 a run that ran, 1 a
 # phase that failed, 2 a call that was wrong. Above 125 the shell's own codes begin (issue #733).
 if [ "$EVAL_FAIL_EXIT_CODE_GIVEN" = 1 ]; then
@@ -509,6 +553,7 @@ record_present() {
 
 echo "== environment check =="
 FAILED=0
+py=""
 # The uv installer puts uv in ~/.local/bin (or ~/.cargo/bin for an older one) and adds that to PATH only in an
 # interactive shell's profile, so a run started from ssh or tmux does not see it. Those places are read before the
 # check fails, and the one used is named (issue #618).
@@ -582,6 +627,25 @@ if [ "$GPU" = 0 ]; then
     echo "warning: --device says cuda (${joined}) but no GPU was found"
   fi
 fi
+if [ "$WITH_LINEAR_ATTENTION" = 1 ] && { [ "$GPU" = 0 ] || [ "$TORCH_BACKEND" = cpu ]; }; then
+  echo "warning: linear-attention kernels (flash-linear-attention, causal-conv1d) require a CUDA GPU build of torch"
+fi
+if [ -n "$MODEL" ]; then
+  check_py=""
+  if [ -x "$REPO_DIR/.venv/bin/python" ]; then
+    check_py="$REPO_DIR/.venv/bin/python"
+  elif [ -n "$py" ]; then
+    check_py="$py"
+  elif command -v python3 > /dev/null; then
+    check_py="$(command -v python3)"
+  fi
+  if [ -n "$check_py" ]; then
+    la_warn="$(PYTHONPATH="$REPO_DIR/src${PYTHONPATH:+:$PYTHONPATH}" "$check_py" -c \
+      'import sys; from ablator.environment import linear_attention_check; r = linear_attention_check(sys.argv[1]); print(r["warning"] or "")' \
+      "$MODEL" 2>/dev/null || true)"
+    [ -n "$la_warn" ] && echo "warning: ${la_warn}"
+  fi
+fi
 if [ -n "${HF_TOKEN:-}" ]; then
   echo "HF_TOKEN: set"
 elif command -v huggingface-cli > /dev/null && huggingface-cli whoami > /dev/null 2>&1; then
@@ -610,6 +674,10 @@ fi
 install_for_core="uv pip install --python .venv -e ."
 install_for_dev="uv pip install --python .venv -e \".[dev,report]\" && uv pip install --python .venv -e plugin"
 torch_install="uv pip install --python .venv torch --torch-backend ${TORCH_BACKEND}"
+# Linear-attention kernels (flash-linear-attention, causal-conv1d) are installed after torch with
+# --no-build-isolation rather than as a locked pyproject extra: causal-conv1d compiles against the venv's torch
+# and CUDA toolkit, which breaks uv's universal lock/sync on CPU-only CI runners (issue #616).
+linear_attention_install=(uv pip install --python .venv --no-build-isolation flash-linear-attention causal-conv1d)
 # lm-eval runs as `python -m lm_eval` from this venv, so it goes in the venv. It is installed from the checkout
 # vendor/manifest.yaml pins, with the transformers checkout it is read with, not as a locked extra: one resolution
 # for every extra would move the pins the report and dev extras read (issues #617 and #817). evalscope and
@@ -629,7 +697,8 @@ echo "== setup (mode ${SETUP}, torch backend ${TORCH_BACKEND}) =="
 if [ "$DRY_RUN" = 1 ]; then
   echo "would run: [ -d .venv ] || uv venv .venv"
   echo "would run: ${torch_install}"
-  echo "would run: $([ "$SETUP" = dev ] && echo "$install_for_dev" || echo "$install_for_core")"
+  echo "would run: $([ "$SETUP_BASE" = dev ] && echo "$install_for_dev" || echo "$install_for_core")"
+  [ "$WITH_LINEAR_ATTENTION" = 1 ] && echo "would run: ${linear_attention_install[*]}"
   if [ "$WITH_CAPABILITY" = 1 ]; then
     for c in "${capability_installs[@]}"; do echo "would run: $c"; done
   fi
@@ -643,11 +712,15 @@ else
     echo "venv already there"
   fi
   (cd "$REPO_DIR" && uv pip install --python .venv torch --torch-backend "$TORCH_BACKEND") || die "setup failed: torch"
-  if [ "$SETUP" = dev ]; then
+  if [ "$SETUP_BASE" = dev ]; then
     (cd "$REPO_DIR" && uv pip install --python .venv -e ".[dev,report]") || die "setup failed: dev + report extras"
     (cd "$REPO_DIR" && uv pip install --python .venv -e plugin) || die "setup failed: the plugin package"
   else
     (cd "$REPO_DIR" && uv pip install --python .venv -e .) || die "setup failed: the tool alone"
+  fi
+  if [ "$WITH_LINEAR_ATTENTION" = 1 ]; then
+    (cd "$REPO_DIR" && "${linear_attention_install[@]}") \
+      || die "setup failed: linear attention kernels (flash-linear-attention, causal-conv1d)"
   fi
   if [ "$WITH_CAPABILITY" = 1 ]; then
     (cd "$REPO_DIR" && "${capability_vendor[@]}") || die "setup failed: lm-eval and transformers from vendor/"

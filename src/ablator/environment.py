@@ -23,14 +23,58 @@ from . import __version__
 # difference there is two readings (issue #291).
 # A package installed from a checkout (issue #817) is named by the commit too: two checkouts of one version are
 # two codes.
+# Linear-attention kernels (flash-linear-attention, causal-conv1d) replace transformers' reference PyTorch
+# fallback and can introduce numerical differences, so they also change the reading (issue #616).
 CHANGES_THE_READING = ("torch", "torch_cuda", "cuda_available", "gpu", "gpu_count", "transformers", "vllm",
-                       "transformers_source", "vllm_source")
+                       "transformers_source", "vllm_source",
+                       "flash_linear_attention", "causal_conv1d", "linear_attention_kernels")
 # The commit, the OS, the CPU and the driver name the machine a card reports, and a difference there does not by
 # itself make two readings different (issue #547).
 NAMES_ONLY = ("python", "ablator", "lm_eval", "lm_eval_source", "ablator_commit", "os", "cpu", "gpu_driver")
 # The packages `ablator vendor` installs from a pinned checkout, by the name the record gives them
 SOURCED = {"transformers": "transformers", "lm_eval": "lm_eval", "vllm": "vllm"}
+LINEAR_ATTENTION_PACKAGES = (
+    ("flash_linear_attention", "flash-linear-attention"),
+    ("causal_conv1d", "causal-conv1d"),
+)
+LINEAR_ATTENTION_MODEL_TYPES = (
+    "qwen3_next", "qwen3next", "qwen3_5", "qwen3_5_moe", "qwen3_5_text", "qwen3_6",
+    "gla", "gdn", "gated_delta", "gated_deltanet", "deltanet", "delta_net",
+    "linear_attention", "linear_attn",
+)
+LINEAR_ATTENTION_ARCH_TOKENS = (
+    "qwen3next", "qwen3_5", "qwen3_6", "deltanet", "gateddelta", "gdn",
+)
+LINEAR_ATTENTION_LAYER_TOKENS = (
+    "linear_attention", "linear_attn", "gated_delta", "gdn", "deltanet", "delta_net", "gla",
+)
+LINEAR_ATTENTION_CONFIG_KEYS = (
+    "linear_num_key_heads", "linear_num_value_heads", "linear_key_head_dim",
+    "linear_value_head_dim", "linear_conv_kernel_dim", "linear_attn_type",
+)
 SEVERITIES = ("changes_the_reading", "names_only", "same", "not_judged")
+
+
+def _package_version(distribution: str) -> str:
+    from importlib import metadata
+
+    try:
+        return str(metadata.version(distribution))
+    except metadata.PackageNotFoundError:
+        return "not-installed"
+
+
+def linear_attention_kernels_state(flash_linear_attention: str, causal_conv1d: str,
+                                   cuda_available: bool) -> str:
+    """Summarize whether fast linear-attention kernels can be used in this environment (issue #616)."""
+    installed = [v != "not-installed" for v in (flash_linear_attention, causal_conv1d)]
+    if not cuda_available:
+        return "not-used-on-cpu"
+    if all(installed):
+        return "available"
+    if any(installed):
+        return "partial"
+    return "not-installed"
 
 
 def collect() -> dict[str, Any]:
@@ -63,14 +107,14 @@ def collect() -> dict[str, Any]:
             info[module] = str(__import__(module).__version__)
         except (ImportError, AttributeError):
             info[module] = "not-installed"
-    # vLLM is read from its installed metadata: importing it starts its own setup, and the version is all the record
-    # needs (issue #291).
-    from importlib import metadata
-
-    try:
-        info["vllm"] = str(metadata.version("vllm"))
-    except metadata.PackageNotFoundError:
-        info["vllm"] = "not-installed"
+    # vLLM and linear-attention kernels are read from installed metadata: importing them can initialize CUDA or
+    # heavy native extensions, and the version is all the record needs (issues #291, #616).
+    info["vllm"] = _package_version("vllm")
+    for key, distribution in LINEAR_ATTENTION_PACKAGES:
+        info[key] = _package_version(distribution)
+    info["linear_attention_kernels"] = linear_attention_kernels_state(
+        info["flash_linear_attention"], info["causal_conv1d"], info["cuda_available"],
+    )
     for key, distribution in SOURCED.items():
         info[f"{key}_source"] = package_source(distribution)
     info["ablator_commit"] = ablator_commit()
@@ -260,3 +304,172 @@ def diff(original: dict[str, Any], reproduced: dict[str, Any]) -> dict[str, Any]
             "not_classified": sorted(f for f in changed if f not in CHANGES_THE_READING and f not in NAMES_ONLY),
             "not_compared": not_compared,
             "values": {f: [original[f], reproduced[f]] for f in changed}}
+
+
+def _iter_config_blocks(config: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    """Walk top-level and nested text/language config dicts using stdlib only."""
+    blocks: list[tuple[str, dict[str, Any]]] = []
+    seen: set[int] = set()
+    stack: list[tuple[str, Any]] = [("root", config)]
+    while stack:
+        where, node = stack.pop()
+        if not isinstance(node, dict) or id(node) in seen:
+            continue
+        seen.add(id(node))
+        blocks.append((where, node))
+        for subkey in ("text_config", "language_config", "llm_config"):
+            child = node.get(subkey)
+            if isinstance(child, dict):
+                stack.append((f"{where}.{subkey}", child))
+    return blocks
+
+
+def has_linear_attention_config(config: dict[str, Any] | None) -> tuple[bool, str]:
+    """Whether a Hugging Face model config includes linear-attention layers (issue #616)."""
+    if not isinstance(config, dict) or not config:
+        return False, "no model config provided"
+    for where, block in _iter_config_blocks(config):
+        model_type = block.get("model_type")
+        if isinstance(model_type, str):
+            norm = model_type.strip().lower().replace("-", "_")
+            if norm in LINEAR_ATTENTION_MODEL_TYPES or any(
+                tok in norm for tok in ("linear_attn", "linear_attention", "gated_delta", "deltanet", "qwen3_next",
+                                        "qwen3next", "qwen3_5", "qwen3_6")
+            ):
+                return True, f"model_type={model_type!r} on {where}"
+        archs = block.get("architectures")
+        if isinstance(archs, list):
+            for arch in archs:
+                if not isinstance(arch, str):
+                    continue
+                lowered = arch.lower()
+                matched = next((tok for tok in LINEAR_ATTENTION_ARCH_TOKENS if tok in lowered), None)
+                if matched:
+                    return True, f"architecture={arch!r} on {where}"
+        layer_types = block.get("layer_types")
+        if isinstance(layer_types, list):
+            for entry in layer_types:
+                if not isinstance(entry, str):
+                    continue
+                lowered = entry.strip().lower().replace("-", "_")
+                if any(tok in lowered for tok in LINEAR_ATTENTION_LAYER_TOKENS):
+                    return True, f"layer_types contains {entry!r} on {where}"
+        for key in LINEAR_ATTENTION_CONFIG_KEYS:
+            value = block.get(key)
+            if value is not None and value is not False and value != "" and value != [] and value != {}:
+                return True, f"config key {key!r} is set on {where}"
+    return False, "no linear-attention markers in config"
+
+
+def _hf_hub_cache_root() -> Path:
+    import os
+
+    if os.environ.get("HF_HUB_CACHE"):
+        return Path(os.environ["HF_HUB_CACHE"])
+    if os.environ.get("HF_HOME"):
+        return Path(os.environ["HF_HOME"]) / "hub"
+    if os.environ.get("XDG_CACHE_HOME"):
+        return Path(os.environ["XDG_CACHE_HOME"]) / "huggingface" / "hub"
+    return Path.home() / ".cache" / "huggingface" / "hub"
+
+
+def load_model_config_local(model: str | Path, revision: str | None = None) -> tuple[dict[str, Any] | None, str]:
+    """Read a model's `config.json` from a local path or the local Hugging Face hub cache without network calls
+    (issue #616)."""
+    import json
+
+    text = str(model).strip()
+    if not text:
+        return None, "no model given"
+    candidate = Path(text)
+    if candidate.is_file() and candidate.name == "config.json":
+        cfg_path = candidate
+    elif candidate.is_dir():
+        cfg_path = candidate / "config.json"
+    else:
+        cache_dir = _hf_hub_cache_root() / ("models--" + text.replace("/", "--"))
+        cfg_path = None
+        if cache_dir.is_dir():
+            snapshots = cache_dir / "snapshots"
+            refs_root = (cache_dir / "refs").resolve()
+            snaps_root = snapshots.resolve() if snapshots.is_dir() else None
+            rev = revision
+            if rev is None:
+                ref_main = cache_dir / "refs" / "main"
+                if ref_main.is_file():
+                    try:
+                        rev = ref_main.read_text(encoding="utf-8").strip()
+                    except OSError:
+                        rev = None
+            else:
+                ref_cand = (cache_dir / "refs" / rev).resolve()
+                if ref_cand.is_relative_to(refs_root) and ref_cand.is_file():
+                    try:
+                        rev = ref_cand.read_text(encoding="utf-8").strip()
+                    except OSError:
+                        pass
+            if rev and snaps_root is not None:
+                snap_cfg = (snapshots / rev / "config.json").resolve()
+                if snap_cfg.is_relative_to(snaps_root) and snap_cfg.is_file():
+                    cfg_path = snap_cfg
+            if cfg_path is None and revision is None and snapshots.is_dir():
+                found = sorted(snapshots.glob("*/config.json"),
+                               key=lambda p: p.stat().st_mtime, reverse=True)
+                if found:
+                    cfg_path = found[0]
+        if cfg_path is None:
+            return None, "config.json not found locally or in HF cache"
+    if not cfg_path.is_file():
+        return None, f"{cfg_path} does not exist"
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return None, f"could not parse {cfg_path}: {exc}"
+    if not isinstance(data, dict):
+        return None, f"{cfg_path} is not a JSON object"
+    return data, str(cfg_path)
+
+
+def linear_attention_check(model: str | Path | None = None, revision: str | None = None, *,
+                           config: dict[str, Any] | None = None,
+                           env_info: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Check whether a model uses linear attention and whether the accelerated kernels are installed (issue #616).
+
+    Never raises or stops a run: returns a plain dict describing the config check, installed kernels, and an
+    optional warning message when linear attention is present without the fast kernels.
+    """
+    source = "provided config"
+    if config is None and model is not None:
+        config, source = load_model_config_local(model, revision)
+    uses_la, reason = has_linear_attention_config(config)
+    kernels = {
+        key: (str(env_info[key]) if env_info is not None and key in env_info else _package_version(dist))
+        for key, dist in LINEAR_ATTENTION_PACKAGES
+    }
+    missing = [dist for key, dist in LINEAR_ATTENTION_PACKAGES if kernels[key] == "not-installed"]
+    if env_info is not None and "cuda_available" in env_info:
+        cuda_available = bool(env_info["cuda_available"])
+    else:
+        try:
+            import torch
+
+            cuda_available = bool(torch.cuda.is_available())
+        except ImportError:
+            cuda_available = False
+    state = linear_attention_kernels_state(kernels["flash_linear_attention"], kernels["causal_conv1d"], cuda_available)
+    warning: str | None = None
+    if uses_la and missing:
+        warning = (
+            f"model config uses linear attention ({reason}), but kernel packages are not installed: "
+            f"{', '.join(missing)}. Generation will fall back to transformers' slower reference PyTorch "
+            f"implementation (install with `./run.sh --setup linear-attention` or `--with-linear-attention`)."
+        )
+    return {
+        "uses_linear_attention": uses_la,
+        "reason": reason,
+        "config_source": source,
+        "kernels": kernels,
+        "kernels_state": state,
+        "missing_kernels": missing,
+        "warning": warning,
+    }

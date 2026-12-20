@@ -1039,6 +1039,9 @@ def cmd_provenance(args: argparse.Namespace) -> int:
                                   read_under=slot)
         print(f"revision: {info.get('revision')}")
         print(f"chat template: {'ok' if info.get('has_chat_template') else 'none (raw prompts)'}")
+        la_info = info.get("linear_attention") if isinstance(info.get("linear_attention"), dict) else None
+        if la_info and la_info.get("warning"):
+            print(f"warning: {la_info['warning']}")
         return 0
     except Exception as exc:
         # A load that raised resolved no class, so the event cannot name a class the run loaded. The class the
@@ -10322,14 +10325,21 @@ def cmd_cross_compare(args: argparse.Namespace) -> int:
 # -- env: diagnostic summary for bug reports ----------------------------------------
 
 
-def cmd_env(_args: argparse.Namespace) -> int:
+def cmd_env(args: argparse.Namespace) -> int:
     """Print environment info for bug reports (the collect_env.py analog).
 
     The same block a run writes into its record, so the printed values and the recorded values are one reading
-    rather than two that can disagree (issue #150).
+    rather than two that can disagree (issue #150). When `--model` is given, also checks whether the model config
+    uses linear attention without the fast kernels installed (issue #616; warns without stopping).
     """
-    for key, value in environment.collect().items():
+    info = environment.collect()
+    for key, value in info.items():
         print(f"{key}: {value}")
+    model = getattr(args, "model", None)
+    if model:
+        la = environment.linear_attention_check(model, getattr(args, "revision", None), env_info=info)
+        if la.get("warning"):
+            print(f"warning: {la['warning']}")
     return 0
 
 
@@ -11673,6 +11683,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(fn=cmd_cross_compare, config="cross-compare")
 
     p = sub.add_parser("env", help="print environment info for bug reports")
+    p.add_argument("--model", default=None,
+                   help="optional local model path or cached HF model id to check for linear-attention kernels "
+                        "(issue #616)")
+    p.add_argument("--revision", default=None, help="optional revision for --model")
     p.set_defaults(fn=cmd_env, config="env")
 
     p = sub.add_parser("reproduce", help="rerun the steps a record describes and compare the two readings "
