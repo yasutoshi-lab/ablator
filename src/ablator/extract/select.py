@@ -346,22 +346,30 @@ def discriminative_layers(
         )
 
     per_layer_dirs: dict[int, torch.Tensor] = {}
+    nonzero_layers: list[int] = []
     for k in layers:
         diff = pos_means[k] - neg_means[k]
         norm = diff.norm()
-        per_layer_dirs[k] = diff / norm if float(norm.item()) > 0.0 else torch.zeros_like(diff)
+        if float(norm.item()) > 0.0:
+            per_layer_dirs[k] = diff / norm
+            nonzero_layers.append(k)
+        else:
+            per_layer_dirs[k] = torch.zeros_like(diff)
 
     global_layer: int | None
     if global_direction is None:
-        if len(layers) == 1:
-            global_layer = layers[0]
+        if not nonzero_layers:
+            global_layer = None
+            d_feat = torch.zeros(hidden_dim, dtype=torch.float64, device=pos_means[layers[0]].device)
+        elif len(nonzero_layers) == 1:
+            global_layer = nonzero_layers[0]
             d_feat = per_layer_dirs[global_layer]
         else:
-            stacked = torch.stack([per_layer_dirs[k] for k in layers], dim=0)  # (L, d)
-            sim = stacked @ stacked.T  # (L, L)
-            mean_cos = (sim.sum(dim=1) - torch.diagonal(sim)) / (len(layers) - 1)
+            stacked = torch.stack([per_layer_dirs[k] for k in nonzero_layers], dim=0)  # (L_nz, d)
+            sim = stacked @ stacked.T  # (L_nz, L_nz)
+            mean_cos = (sim.sum(dim=1) - torch.diagonal(sim)) / (len(nonzero_layers) - 1)
             best_idx = int(torch.argmax(mean_cos).item())
-            global_layer = layers[best_idx]
+            global_layer = nonzero_layers[best_idx]
             d_feat = per_layer_dirs[global_layer]
     else:
         if global_direction.dim() != 1 or int(global_direction.shape[0]) != hidden_dim:

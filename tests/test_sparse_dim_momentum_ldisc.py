@@ -78,6 +78,23 @@ def test_sparsify_direction_2d_keep_count_smaller_than_rank_no_leakage():
     assert torch.allclose(sparse[:, 0], torch.tensor([1.0, -1.0], dtype=torch.float64))
 
 
+def test_sparsify_direction_2d_rank_deficient_after_masking_preserves_span():
+    # After masking out tiny coordinates 2 and 3, both rows become proportional to [1, 1, 0, 0]
+    # even though keep_count == 2 == k. Must NOT invent an orthogonal direction [1, -1, 0, 0].
+    basis = torch.tensor(
+        [
+            [5.0, 5.0, 0.01, 0.0],
+            [5.0, 5.0, 0.0, 0.01],
+        ],
+        dtype=torch.float64,
+    )
+    sparse, mask = sparsify_direction(basis, norm_threshold=0.95, renormalize=True)
+    assert torch.equal(mask, torch.tensor([True, True, False, False]))
+    expected_row = torch.tensor([1.0 / math.sqrt(2.0), 1.0 / math.sqrt(2.0), 0.0, 0.0], dtype=torch.float64)
+    assert torch.allclose(sparse[0], expected_row, atol=1e-12)
+    assert torch.allclose(sparse[1], expected_row, atol=1e-12)
+
+
 def test_sparsify_direction_edge_cases_and_validation():
     # norm_threshold=1.0 retains all non-zero coordinates and 100% of energy.
     vec = torch.tensor([3.0, 0.0, 4.0, 0.0], dtype=torch.float32)
@@ -339,3 +356,72 @@ def test_discriminative_layers_validation():
 
     with pytest.raises(ValueError, match="1D of length 4"):
         discriminative_layers({0: torch.ones(4)}, {0: torch.zeros(4)}, global_direction=torch.ones(3))
+
+
+def test_discriminative_layers_excludes_zero_directions_and_handles_all_zero():
+    # Layer 0 has identical pos/neg means (zero diff). Layers 1 and 2 have opposing unit diffs (+e0 vs -e0,
+    # cosine = -1.0). Layer 0's zero vector must NOT beat nonzero layers.
+    harmful = {
+        0: torch.tensor([1.0, 0.0], dtype=torch.float64),
+        1: torch.tensor([2.0, 0.0], dtype=torch.float64),
+        2: torch.tensor([-2.0, 0.0], dtype=torch.float64),
+    }
+    harmless = {
+        0: torch.tensor([1.0, 0.0], dtype=torch.float64),
+        1: torch.tensor([-1.0, 0.0], dtype=torch.float64),
+        2: torch.tensor([1.0, 0.0], dtype=torch.float64),
+    }
+    diag = discriminative_layers(harmful, harmless)
+    assert diag["global_layer"] in (1, 2)
+    assert math.isclose(float(diag["global_direction"].norm().item()), 1.0, rel_tol=1e-12)
+    assert diag["layers"] == [1, 2]
+
+    # All-zero differences return global_layer=None and empty L_disc cleanly.
+    all_zero = discriminative_layers(
+        {0: torch.ones(3), 1: torch.ones(3)},
+        {0: torch.ones(3), 1: torch.ones(3)},
+    )
+    assert all_zero["global_layer"] is None
+    assert all_zero["layers"] == []
+    assert torch.equal(all_zero["global_direction"], torch.zeros(3))
+
+
+def test_cli_fixed_momentum_sets_rows_by_layer(tiny_model_and_tokenizer, tmp_path, monkeypatch):
+    import json
+    from safetensors.torch import save_file
+    from ablator import cli
+    from ablator.edit import search as search_mod
+    from ablator.edit.weights import layer_count_from
+    from transformers import AutoConfig
+
+    model_dir = str(tiny_model_and_tokenizer)
+    cfg = AutoConfig.from_pretrained(model_dir)
+    num_layers, _ = layer_count_from(cfg)
+    hidden = cfg.hidden_size
+
+    run_dir = tmp_path / "run"
+    run_dir.mkdir(parents=True)
+    cli.main(["provenance", "--model", model_dir, "--run-dir", str(run_dir), "--device", "cpu"])
+    (run_dir / "direction").mkdir(parents=True, exist_ok=True)
+    stack = torch.randn(num_layers + 1, hidden, dtype=torch.float32)
+    save_file({"direction": stack}, str(run_dir / "direction" / "direction.safetensors"))
+    (run_dir / "direction" / "geometry.json").write_text(
+        json.dumps({"stored_as": "per_layer_stack"}), encoding="utf-8"
+    )
+
+    seen_rows = []
+    original_run = search_mod.StrengthSearch.run
+
+    def spy_run(self, direction, base_model, **kwargs):
+        seen_rows.append(dict(self.rows_by_layer or {}))
+        return original_run(self, direction, base_model, **kwargs)
+
+    monkeypatch.setattr(search_mod.StrengthSearch, "run", spy_run)
+    code = cli.main([
+        "edit", "--model", model_dir, "--run-dir", str(run_dir), "--device", "cpu",
+        "--seed", "0", "--n-harmless-kl", "8", "--max-new-tokens", "8", "--overrefusal-gate", "20",
+        "--iterations", "1", "--direction-mode", "momentum",
+    ])
+    assert code == 0
+    expected = {layer: layer + 1 for layer in range(num_layers)}
+    assert seen_rows == [expected]

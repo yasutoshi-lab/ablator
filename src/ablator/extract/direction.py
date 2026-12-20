@@ -290,10 +290,16 @@ def sparsify_direction(
 
     keep_count = int(mask.sum().item())
     if keep_count >= masked.shape[0]:
-        sub = orthonormal_rows(masked[:, mask]).to(out_dtype)
-        out = torch.zeros_like(masked)
-        out[:, mask] = sub
-        return out, mask
+        sub64 = masked[:, mask].to(torch.float64)
+        q, r = torch.linalg.qr(sub64.T)  # (keep_count, k), (k, k)
+        diag = torch.diagonal(r)
+        max_diag = float(diag.abs().max().item()) if diag.numel() > 0 else 0.0
+        tol = max(sub64.shape) * torch.finfo(torch.float64).eps * max_diag
+        if max_diag > 0.0 and bool((diag.abs() > tol).all().item()):
+            signs = torch.where(diag < 0.0, -torch.ones_like(diag), torch.ones_like(diag))
+            out = torch.zeros_like(masked)
+            out[:, mask] = (q * signs).T.to(out_dtype)
+            return out, mask
 
     m64 = masked.to(torch.float64)
     norms = m64.norm(dim=-1, keepdim=True)
