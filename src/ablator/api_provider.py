@@ -644,11 +644,12 @@ def build_lm_eval_provider_model_args(
     provider: str,
     model_id: str,
     *,
+    backend: str | None = None,
     base_url: str | None = None,
     max_concurrent: int = DEFAULT_API_MAX_CONCURRENT,
 ) -> dict[str, Any]:
     """Construct lm-eval `--model_args` mapping for an OpenAI or Anthropic API backend (no API keys included)."""
-    spec = resolve_provider(provider)
+    spec = resolve_provider(provider, backend=backend)
     if spec is None:
         raise ValueError(f"unknown provider {provider!r} (issue #914)")
     if not isinstance(max_concurrent, int) or isinstance(max_concurrent, bool) or max_concurrent < 1:
@@ -659,12 +660,12 @@ def build_lm_eval_provider_model_args(
     }
     if base_url:
         clean_url = sanitize_url_without_credentials(base_url)
-        backend = spec["selected_lm_eval_backend"]
-        if backend == "openai-chat-completions" and not clean_url.endswith("/chat/completions"):
+        selected = spec["selected_lm_eval_backend"]
+        if selected == "openai-chat-completions" and not clean_url.endswith("/chat/completions"):
             clean_url = clean_url.rstrip("/") + "/chat/completions"
-        elif backend == "openai-completions" and not clean_url.endswith("/completions"):
+        elif selected == "openai-completions" and not clean_url.endswith("/completions"):
             clean_url = clean_url.rstrip("/") + "/completions"
-        elif backend in ("anthropic-chat", "anthropic-chat-completions") and not clean_url.endswith("/messages"):
+        elif selected in ("anthropic-chat", "anthropic-chat-completions") and not clean_url.endswith("/messages"):
             clean_url = clean_url.rstrip("/") + "/messages"
         args["base_url"] = clean_url
     return args

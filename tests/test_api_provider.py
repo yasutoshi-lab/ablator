@@ -32,6 +32,20 @@ def test_resolve_provider_and_out_of_scope_refusals():
         with pytest.raises(ValueError, match="out of scope"):
             api_provider.resolve_provider(unsupported)
 
+    # Custom base_url appends the path matching the selected backend (not always /chat/completions!)
+    ma_comp = api_provider.build_lm_eval_provider_model_args(
+        "openai", "babbage-002", backend="openai-completions", base_url="https://proxy.example.test/v1",
+    )
+    assert ma_comp["base_url"] == "https://proxy.example.test/v1/completions"
+    ma_chat = api_provider.build_lm_eval_provider_model_args(
+        "openai", "gpt-4o-2024-11-20", backend="openai-chat-completions", base_url="https://proxy.example.test/v1",
+    )
+    assert ma_chat["base_url"] == "https://proxy.example.test/v1/chat/completions"
+    ma_ant = api_provider.build_lm_eval_provider_model_args(
+        "anthropic", "claude-sonnet-4-20250514", backend="anthropic-chat", base_url="https://proxy.example.test/v1",
+    )
+    assert ma_ant["base_url"] == "https://proxy.example.test/v1/messages"
+
 
 def test_validate_pinned_model_id():
     assert api_provider.validate_pinned_model_id("gpt-4o-2024-11-20")["pinned"] is True

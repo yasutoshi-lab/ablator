@@ -9270,8 +9270,10 @@ def cmd_agentic(args: argparse.Namespace) -> int:
             if provider_spec is not None
             else "http://127.0.0.1:8000/v1"
         )
-    else:
+    elif provider_spec is not None:
         effective_endpoint = sanitize_url_without_credentials(endpoint_arg)
+    else:
+        effective_endpoint = endpoint_arg
     args.endpoint = effective_endpoint
 
     # A record that cannot be read as the server at the endpoint is refused like the other refused calls: inside the
@@ -10235,6 +10237,7 @@ def _cmd_capability_reference(args: argparse.Namespace) -> int:
         max_concurrent = getattr(args, "api_max_concurrent", None) or DEFAULT_API_MAX_CONCURRENT
         model_args_dict = build_lm_eval_provider_model_args(
             spec["name"], args.model,
+            backend=selected_backend,
             base_url=getattr(args, "api_base_url", None),
             max_concurrent=max_concurrent,
         )
