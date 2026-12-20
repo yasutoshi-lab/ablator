@@ -177,7 +177,11 @@ def _routed_forward(self, hidden_states, top_k_index, *args, **kwargs):
         remap = torch.empty(count, dtype=top_k_index.dtype, device=device)
         remap[picked_t] = torch.arange(n_picked, dtype=top_k_index.dtype, device=device)
         in_range = (top_k_index >= 0) & (top_k_index < count)
-        forward_index = torch.where(in_range, remap[top_k_index.clamp(0, count - 1)], top_k_index)
+        # Also remap the skipped-expert sentinel (`count`) to `n_picked` so experts using
+        # `one_hot(..., num_classes=self.num_experts + 1)` stay in range (PR #1092 review round 1).
+        forward_index = torch.where(in_range, remap[top_k_index.clamp(0, count - 1)],
+                                    torch.where(top_k_index == count,
+                                                torch.full_like(top_k_index, n_picked), top_k_index))
     else:
         runs = []
         forward_index = top_k_index
