@@ -369,7 +369,13 @@ class ClampReading:
             return torch.ones(sizes.shape, dtype=torch.bool, device=sizes.device) if self.fire_above is None else changed
         if self.oracle_gate is not None:
             # Diagnostic-only oracle routing gate override (issue #1127, arXiv:2605.20262):
-            # True always fires (every row changed); False never fires (no row changed).
+            # True always fires on valid (non-padded, active) positions; False never fires.
+            valid = self.valid_positions
+            valid_mask = (
+                valid.to(device=sizes.device, dtype=torch.bool)
+                if valid is not None and tuple(valid.shape) == tuple(sizes.shape[:2])
+                else None
+            )
             n_toks = int(sizes.shape[1])
             for position in range(int(sizes.shape[0])):
                 state = self.state.setdefault(self.item_for(position), self._new_state())
@@ -379,13 +385,20 @@ class ClampReading:
                 state["fired"] = self.oracle_gate
                 state["decided_by"] = "oracle_gate"
                 state["rows_read"] += n_toks
-                if self.oracle_gate:
+                if valid_mask is not None:
+                    n_valid = int(valid_mask[position].sum().item())
+                    state["rows_after_answer"] += n_toks - n_valid
+                    if self.oracle_gate:
+                        state["rows_changed"] += n_valid
+                elif self.oracle_gate:
                     state["rows_changed"] += n_toks
                 if n_toks > 0:
-                    row_max = float(sizes[position].max())
+                    row_max = float(sizes[position].detach().max())
                     if state["largest_component"] is None or row_max > state["largest_component"]:
                         state["largest_component"] = row_max
-            return torch.ones(sizes.shape, dtype=torch.bool, device=sizes.device) if self.oracle_gate else changed
+            if not self.oracle_gate:
+                return changed
+            return valid_mask if valid_mask is not None else torch.ones(sizes.shape, dtype=torch.bool, device=sizes.device)
         if self.fire_above is None:
             # No level was named, so the hook writes on every row it reads. That is not a decision the reading
             # made, so no item is named as fired; the components are still measured, because the level the run put

@@ -565,11 +565,11 @@ def reader_token_sensitivity(
         emb_unit = emb / emb_norms.clamp_min(1e-12)
         slots = min(top_n_tokens, vocab_size)
 
-        def _rank_cosines(cos_vec: torch.Tensor) -> list[dict[str, Any]]:
+        def _rank_cosines(rank_vec: torch.Tensor, signed_cos: torch.Tensor) -> list[dict[str, Any]]:
             if slots == 0:
                 return []
-            finite = torch.isfinite(cos_vec)
-            safe = cos_vec.masked_fill(~finite, float("-inf"))
+            finite = torch.isfinite(rank_vec)
+            safe = rank_vec.masked_fill(~finite, float("-inf"))
             k_eff = min(slots, int(finite.sum()))
             if k_eff == 0:
                 return []
@@ -582,7 +582,7 @@ def reader_token_sensitivity(
                 {
                     "id": idx,
                     "token": vocab.get(idx, f"id_{idx}") if vocab is not None else f"id_{idx}",
-                    "cosine": round(float(cos_vec[idx]), 6),
+                    "cosine": round(float(signed_cos[idx]), 6),
                     "rank": pos + 1,
                 }
                 for pos, idx in enumerate(order)
@@ -602,8 +602,8 @@ def reader_token_sensitivity(
                 "singular_value": round(s, 6),
                 "energy_share": round((s ** 2) / energy, 6),
                 "right_singular_vector": [round(float(x), 6) for x in v],
-                "positive_tokens": _rank_cosines(cos),
-                "negative_tokens": _rank_cosines(-cos),
+                "positive_tokens": _rank_cosines(cos, cos),
+                "negative_tokens": _rank_cosines(-cos, cos),
             })
 
     return {

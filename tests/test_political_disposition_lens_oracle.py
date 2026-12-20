@@ -280,10 +280,10 @@ def test_reader_token_sensitivity():
     assert d0["energy_share"] == pytest.approx(1.0)
     top_pos = d0["positive_tokens"][0]
     top_neg = d0["negative_tokens"][0]
-    # Singular vector sign is arbitrary; one polarity gets id 0, the other gets id 1
+    # Singular vector sign is arbitrary; one polarity gets id 0 (+1.0), the other gets id 1 (-1.0)
     assert {top_pos["token"], top_neg["token"]} == {"trigger_pos", "trigger_neg"}
     assert top_pos["cosine"] == pytest.approx(1.0)
-    assert top_neg["cosine"] == pytest.approx(1.0)
+    assert top_neg["cosine"] == pytest.approx(-1.0)
     # Zero-norm embedding (id 3) must be excluded from both rankings
     assert len(d0["positive_tokens"]) == 3
     assert len(d0["negative_tokens"]) == 3
@@ -346,6 +346,15 @@ def test_clamp_reading_oracle_gate_override():
     assert rec_true["items_fired"] == 2
     assert rec_true["fired_share"] == pytest.approx(1.0)
     assert rec_true["rows_changed"] == 6
+
+    # oracle_gate=True respects valid_positions (skips padded/stopped positions)
+    padded = ClampReading(oracle_gate=True)
+    padded.reset("padded")
+    padded.open_batch(2)
+    padded.valid_positions = torch.tensor([[False, True, True], [True, True, False]])
+    mask_pad = padded.mask(torch.zeros(2, 3), is_prefill=True, module_key="m0")
+    assert mask_pad.tolist() == [[False, True, True], [True, True, False]]
+    assert padded.record()["rows_changed"] == 4
 
     # oracle_gate=False never fires even when sizes exceed fire_above
     never = ClampReading(fire_above=0.1, oracle_gate=False)
