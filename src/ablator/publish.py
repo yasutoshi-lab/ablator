@@ -1185,14 +1185,25 @@ def reference_evidence(
             return None
         return hub_card.read_json(path)
 
-    # Latest local agentic event per runner (prefer edited, then base) for condition parity checks.
-    local_agentic_by_runner: dict[str, dict[str, Any]] = {}
+    # Latest local agentic event per (runner, side) across ALL statuses so a later failed/refused run
+    # supersedes an earlier successful one (issue #914).
+    latest_local_by_runner_side: dict[tuple[str, str], dict] = {}
     for ev in events:
-        if ev.get("event") != "agentic" or ev.get("status") != "ok":
+        if ev.get("event") != "agentic":
             continue
         det = ev.get("details") or {}
         if det.get("side") in ("base", "edited") and det.get("runner"):
-            local_agentic_by_runner[det["runner"]] = det
+            latest_local_by_runner_side[(str(det["runner"]), str(det["side"]))] = ev
+    local_agentic_by_runner: dict[str, dict[str, Any]] = {}
+    local_runners = {runner for runner, _ in latest_local_by_runner_side}
+    for runner in local_runners:
+        edited_ev = latest_local_by_runner_side.get((runner, "edited"))
+        base_ev = latest_local_by_runner_side.get((runner, "base"))
+        chosen_ev = edited_ev if edited_ev is not None else base_ev
+        if chosen_ev is not None and chosen_ev.get("status") == "ok":
+            # If both sides ran locally, both latest events must have succeeded.
+            if edited_ev is None or base_ev is None or base_ev.get("status") == "ok":
+                local_agentic_by_runner[runner] = chosen_ev.get("details") or {}
 
     # 1) Reference capability events (lm-eval)
     cap_refs: dict[tuple[str, str], dict] = {}

@@ -941,8 +941,14 @@ def reference_condition_parity(
                 if ref_top_p != loc_top_p:
                     reasons.append(f"effective top_p differs (reference={ref_top_p!r}, local={loc_top_p!r})")
         elif kind == "agentic":
-            for field in ("runner", "harness", "harness_version", "agent", "environment", "trials_per_task",
-                          "judge", "sandbox", "max_context", "seed", "agent_kwargs"):
+            agentic_fields = [
+                "runner", "harness", "harness_version", "agent", "environment", "trials_per_task",
+                "judge", "sandbox", "dataset_args", "harness_args", "max_context", "seed",
+                "agent_kwargs", "timeout_reason",
+            ]
+            if ref_record.get("runner") == "harbor":
+                agentic_fields.append("n_concurrent")
+            for field in agentic_fields:
                 rv = ref_record.get(field)
                 lv = local_record.get(field)
                 if rv != lv:

@@ -720,6 +720,37 @@ def test_reference_evidence_parity_and_hub_card_separation(tmp_path):
     assert parity_legacy["matched"] is False
     assert "prompt_format" in parity_legacy["read_as"]
 
+    # Agentic parity compares dataset_args, harness_args, and timeout_reason, and rejects superseded local runs!
+    ag_local_det = {
+        "runner": "evalscope", "harness": "evalscope", "harness_version": "1.0.0",
+        "tasks": ["aa_lcr"], "dataset_args": {"aa_lcr": {"extra_params": {"dataset_format": "a"}}},
+        "harness_args": ["--foo"], "judge": {"models": [{"model_id": "j"}]}, "max_context": 65536,
+        "seed": 0, "gen_kwargs": '{"max_tokens": 1024, "temperature": 0.0}',
+    }
+    ag_ref_det = {
+        **ag_local_det,
+        "dataset_args": {"aa_lcr": {"extra_params": {"dataset_format": "b"}}},
+        "sampling": {"sent_per_request": {"max_tokens": 1024, "temperature": 0.0}, "notes": []},
+    }
+    ag_parity = api_provider.reference_condition_parity(ag_ref_det, ag_local_det, kind="agentic")
+    assert ag_parity["matched"] is False and "dataset_args differs" in ag_parity["read_as"]
+
+    # Superseded local agentic run (later error event) must NOT leave earlier ok run eligible for parity
+    sup_dir = tmp_path / "run_superseded"
+    sm = manifest_mod.init_manifest(sup_dir, model="Qwen/Qwen3-8B", config="edit", seed=0)
+    manifest_mod.append_event(sup_dir, sm, "agentic", status="ok", side="edited", **ag_local_det)
+    manifest_mod.append_event(sup_dir, sm, "agentic", status="error", side="edited", runner="evalscope", error="failed")
+    ref_rec_path = sup_dir / "agentic" / "reference" / "agentic_evalscope.json"
+    ref_rec_path.parent.mkdir(parents=True, exist_ok=True)
+    manifest_mod.write_json(ref_rec_path, {"record_id": "r1", "scores": {"aa_lcr": {"score": 0.8, "metrics": [{"name": "acc", "score": 0.8}]}}})
+    manifest_mod.append_event(
+        sup_dir, sm, "agentic", status="ok", side="reference", record_id="r1",
+        provider="openai", model="gpt-4o-2024-11-20", **{**ag_local_det, "sampling": {"sent_per_request": {"max_tokens": 1024, "temperature": 0.0}}},
+    )
+    sup_ev = publish.reference_evidence(sup_dir, manifest_mod.load(sup_dir), None)
+    assert sup_ev["rows"] == []
+    assert any("no attributable local agentic" in ex["reason"] for ex in sup_ev["excluded"])
+
     # Local report card also renders reference table + excluded reasons
     local_report = report.render_model_card(run_dir)
     assert "## External API reference scores (issue #914)" in local_report
