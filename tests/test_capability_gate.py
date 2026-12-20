@@ -350,3 +350,44 @@ def test_incomplete_gate_when_requested_task_missing_or_incomparable_and_categor
     assert gate_reassigned["passed"] is False
     assert gate_reassigned["failed_categories"] == ["custom_core"]
 
+
+def test_wildcard_missing_expanded_task_and_cli_thinking_on_skipped():
+    # 1. Wildcard matches two tasks in base, only one in edited -> incomplete gate (never silent pass)
+    comp_wc = capability.compare(
+        {
+            "tasks": ["ruler_*"],
+            "scores": {
+                "ruler_niah_4k": {"acc,none": 0.90},
+                "ruler_cwe_4k": {"acc,none": 0.85},
+            },
+        },
+        {
+            "tasks": ["ruler_*"],
+            "scores": {
+                "ruler_niah_4k": {"acc,none": 0.91},
+            },
+        },
+    )
+    assert comp_wc["gate"]["verdict"] == "incomplete"
+    assert comp_wc["gate"]["passed"] is None
+    assert "ruler_cwe_4k" in comp_wc["gate"]["unmeasured_tasks"]
+
+    # 2. CLI-format thinking_on_skipped record is recognized as skipped
+    off_gate = evaluate_capability_gate({"gsm8k": _delta(-0.5)}, mode="off")
+    combined = evaluate_thinking_modes_gate(
+        {
+            "off": off_gate,
+            "on": {
+                "thinking_on_skipped": True,
+                "thinking_on_skip_reason": "base think-on unstable (truncation 40%)",
+            },
+        }
+    )
+    assert combined["verdict"] == "pass"
+    assert combined["passed"] is True
+    assert combined["evaluated_modes"] == ["off"]
+    assert combined["skipped_modes"] == ["on"]
+    assert combined["by_mode"]["on"]["verdict"] == "skipped"
+    assert "unstable" in combined["by_mode"]["on"]["reason"]
+
+

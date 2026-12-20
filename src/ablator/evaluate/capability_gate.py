@@ -448,12 +448,18 @@ def evaluate_thinking_modes_gate(
         rec = by_mode[mode_name]
         if not isinstance(rec, Mapping):
             continue
-        if rec.get("skipped"):
+        if rec.get("skipped") or rec.get("thinking_on_skipped"):
             skipped_modes.append(mode_name)
+            reason = (
+                rec.get("reason")
+                or rec.get("thinking_on_skip_reason")
+                or rec.get("skip_reason")
+                or "skipped"
+            )
             modes_out[mode_name] = {
                 "verdict": "skipped",
                 "passed": None,
-                "reason": str(rec.get("reason") or "skipped"),
+                "reason": str(reason),
             }
             continue
         gate_rec = rec.get("gate") if isinstance(rec.get("gate"), Mapping) else rec

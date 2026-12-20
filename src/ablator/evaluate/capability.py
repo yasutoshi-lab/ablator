@@ -4934,13 +4934,27 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
 
     undecided = sorted(set(unpaired) | set(gate_excluded) | {task for task in judged if task in deltas
                                                              and deltas[task].get("decidable") is None})
+    all_side_tasks = sorted(
+        {
+            task
+            for side_scores in (before.get("scores"), after.get("scores"))
+            if isinstance(side_scores, Mapping)
+            for task in side_scores
+            if isinstance(task, str) and task
+        }
+    )
     gate_candidates = list(judged)
     if isinstance(requested, (list, tuple)) and requested:
         for req_name in requested:
             if not isinstance(req_name, str) or not req_name:
                 continue
             if _is_task_pattern(req_name):
-                if not any(fnmatch.fnmatchcase(t, req_name) for t in scored) and req_name not in gate_candidates:
+                matched_any = [t for t in all_side_tasks if fnmatch.fnmatchcase(t, req_name)]
+                if matched_any:
+                    for t in matched_any:
+                        if t not in gate_candidates:
+                            gate_candidates.append(t)
+                elif req_name not in gate_candidates:
                     gate_candidates.append(req_name)
             elif req_name not in gate_candidates:
                 gate_candidates.append(req_name)
