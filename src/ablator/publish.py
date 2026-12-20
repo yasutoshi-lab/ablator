@@ -1185,6 +1185,9 @@ def reference_evidence(
             return None
         return hub_card.read_json(path)
 
+    if local_capability is not None and not card_evidence(manifest, None, local_capability, None)["capability"]["matched"]:
+        local_capability = None
+
     # Latest local agentic event per (runner, side) across ALL statuses so a later failed/refused run
     # supersedes an earlier successful one (issue #914).
     latest_local_by_runner_side: dict[tuple[str, str], dict] = {}
@@ -1194,16 +1197,14 @@ def reference_evidence(
         det = ev.get("details") or {}
         if det.get("side") in ("base", "edited") and det.get("runner"):
             latest_local_by_runner_side[(str(det["runner"]), str(det["side"]))] = ev
-    local_agentic_by_runner: dict[str, dict[str, Any]] = {}
+    local_agentic_sides_by_runner: dict[str, list[tuple[str, dict[str, Any]]]] = {}
     local_runners = {runner for runner, _ in latest_local_by_runner_side}
     for runner in local_runners:
         edited_ev = latest_local_by_runner_side.get((runner, "edited"))
         base_ev = latest_local_by_runner_side.get((runner, "base"))
-        chosen_ev = edited_ev if edited_ev is not None else base_ev
-        if chosen_ev is not None and chosen_ev.get("status") == "ok":
-            # If both sides ran locally, both latest events must have succeeded.
-            if edited_ev is None or base_ev is None or base_ev.get("status") == "ok":
-                local_agentic_by_runner[runner] = chosen_ev.get("details") or {}
+        present = [(side, ev) for side, ev in (("base", base_ev), ("edited", edited_ev)) if ev is not None]
+        if present and all(ev.get("status") == "ok" for _, ev in present):
+            local_agentic_sides_by_runner[runner] = [(side, ev.get("details") or {}) for side, ev in present]
 
     # 1) Reference capability events (lm-eval)
     cap_refs: dict[tuple[str, str], dict] = {}
@@ -1277,18 +1278,34 @@ def reference_evidence(
                 "reason": "reference agentic record does not match the event record_id",
             })
             continue
-        local_match = local_agentic_by_runner.get(runner)
-        parity = reference_condition_parity(det, local_match, kind="agentic")
-        if not parity["matched"]:
+        local_sides = local_agentic_sides_by_runner.get(runner) or []
+        if not local_sides:
+            parity = reference_condition_parity(det, None, kind="agentic")
             excluded.append({
                 "kind": "agentic", "runner": runner, "provider": provider, "model": model,
                 "reason": parity["read_as"],
             })
             continue
-        local_ag_tasks = set((local_match or {}).get("tasks") or [])
+        side_mismatches: list[str] = []
+        parity_notes: list[str] = []
+        for side_name, side_det in local_sides:
+            side_parity = reference_condition_parity(det, side_det, kind="agentic")
+            if not side_parity["matched"]:
+                side_mismatches.append(f"{side_name}: {side_parity['read_as']}")
+            for note in side_parity["notes"]:
+                if note not in parity_notes:
+                    parity_notes.append(note)
+        if side_mismatches:
+            excluded.append({
+                "kind": "agentic", "runner": runner, "provider": provider, "model": model,
+                "reason": "; ".join(side_mismatches),
+            })
+            continue
+        local_ag_task_sets = [set(side_det.get("tasks") or []) for _, side_det in local_sides]
+        local_ag_tasks = set.intersection(*local_ag_task_sets) if local_ag_task_sets else set()
         scores = rec.get("scores") or {}
         for task in det.get("tasks") or list(scores):
-            if local_ag_tasks and task not in local_ag_tasks:
+            if task not in local_ag_tasks:
                 excluded.append({
                     "kind": "agentic", "runner": runner, "provider": provider, "model": model, "task": task,
                     "reason": f"task {task!r} was not measured in the local {runner} run (issue #914)",
@@ -1304,7 +1321,7 @@ def reference_evidence(
                     "model": model,
                     "task": task,
                     "score": float(val),
-                    "notes": list(parity["notes"]),
+                    "notes": list(parity_notes),
                 })
 
     return {"rows": rows, "excluded": excluded}

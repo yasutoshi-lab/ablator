@@ -1560,6 +1560,8 @@ def format_reference_section(run_dir: Path, manifest: dict[str, Any]) -> list[st
     from . import publish as _publish
 
     local_cap = _hub_card.read_json(run_dir / "eval" / "capability" / "capability.json")
+    if local_cap is not None and not _publish.card_evidence(manifest, None, local_cap, None)["capability"]["matched"]:
+        local_cap = None
     ref = _publish.reference_evidence(run_dir, manifest, local_cap)
     rows = ref["rows"]
     excluded = ref["excluded"]

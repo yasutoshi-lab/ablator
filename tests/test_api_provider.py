@@ -832,3 +832,41 @@ def test_reference_evidence_parity_and_hub_card_separation(tmp_path):
     assert "## External API reference scores (issue #914)" in local_report
     assert "`openai/o3-mini-2025-01-31`" in local_report
     assert "limit differs" in local_report
+
+    # When both local base and edited agentic sides succeeded with DIFFERENT settings, a reference matching
+    # only edited MUST be excluded because parity is required with BOTH sides (issue #914).
+    mismatch_dir = tmp_path / "run_both_sides_mismatch"
+    mm = manifest_mod.init_manifest(mismatch_dir, model="Qwen/Qwen3-8B", config="edit", seed=0)
+    manifest_mod.append_event(
+        mismatch_dir, mm, "agentic", status="ok", side="base",
+        **{**ag_local_det, "judge": {"models": [{"model_id": "judge-base"}]}},
+    )
+    manifest_mod.append_event(
+        mismatch_dir, mm, "agentic", status="ok", side="edited",
+        **{**ag_local_det, "judge": {"models": [{"model_id": "judge-edited"}]}},
+    )
+    mm_ref_path = mismatch_dir / "agentic" / "reference" / "agentic_evalscope.json"
+    mm_ref_path.parent.mkdir(parents=True, exist_ok=True)
+    manifest_mod.write_json(
+        mm_ref_path,
+        {"record_id": "rm1", "scores": {"aa_lcr": {"score": 0.8, "metrics": [{"name": "acc", "score": 0.8}]}}},
+    )
+    manifest_mod.append_event(
+        mismatch_dir, mm, "agentic", status="ok", side="reference", record_id="rm1",
+        provider="openai", model="gpt-4o-2024-11-20",
+        **{
+            **ag_local_det,
+            "judge": {"models": [{"model_id": "judge-edited"}]},
+            "sampling": {"sent_per_request": {"max_tokens": 1024, "temperature": 0.0}},
+        },
+    )
+    mm_ev = publish.reference_evidence(mismatch_dir, manifest_mod.load(mismatch_dir), None)
+    assert mm_ev["rows"] == []
+    assert any("base:" in ex["reason"] and "judge differs" in ex["reason"] for ex in mm_ev["excluded"])
+
+    # Stale/unattributable capability.json (e.g. a newer save wrote different weights) MUST NOT establish
+    # parity in report.render_model_card!
+    manifest_mod.append_event(run_dir, manifest_mod.load(run_dir), "save", status="ok", model="Qwen/Qwen3-8B", resolved_revision="deadbeef")
+    stale_report = report.render_model_card(run_dir)
+    assert "| Benchmark | Provider / Model | Score | Notes |" not in stale_report
+    assert "no attributable local capability run" in stale_report

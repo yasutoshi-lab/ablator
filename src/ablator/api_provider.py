@@ -978,7 +978,7 @@ def reference_condition_parity(
             agentic_fields = [
                 "runner", "harness", "harness_version", "agent", "environment", "trials_per_task",
                 "judge", "sandbox", "dataset_args", "harness_args", "max_context", "seed",
-                "agent_kwargs", "timeout_reason",
+                "agent_kwargs", "timeout_reason", "sample_fraction",
             ]
             if ref_record.get("runner") == "harbor":
                 agentic_fields.append("n_concurrent")
