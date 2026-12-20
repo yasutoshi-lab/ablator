@@ -267,7 +267,9 @@ def _greedy_generate_compacted(model, inputs: dict[str, torch.Tensor], *, max_ne
     next_tok = out.logits[:, -1, :].argmax(dim=-1)
     def _can_compact_cache(cache) -> bool:
         if isinstance(cache, tuple) and cache and all(
-            isinstance(layer, tuple) and layer and all(isinstance(t, torch.Tensor) and t.ndim >= 1 for t in layer)
+            isinstance(layer, tuple) and layer and all(
+                isinstance(t, torch.Tensor) and t.ndim >= 1 and t.shape[0] == batch_size for t in layer
+            )
             for layer in cache
         ):
             return True
