@@ -347,3 +347,37 @@ def test_strength_search_run_beta_plus_gate_warning_and_capping():
     assert gate_safe["capped"] is False
     assert gate_safe["effective_max_strength"] == pytest.approx(1.0)
     assert max(a for a, _ in alphas_safe) > 0.5
+
+    # 4. Fixed alpha_in above the capped ceiling is also capped so no trial exceeds effective_max_strength
+    s_in, _ = _stub_searcher(beta_plus=2.0, cap_strength_by_beta_plus=True)
+    s_in.targets = "out+qkv"
+    s_in.alpha_in = 0.9
+    res_in = s_in.run(direction, base, alpha_max=1.0, iterations=3)
+    gate_in = res_in["collapse_gate"]
+    assert gate_in["capped"] is True
+    assert gate_in["alpha_in_requested"] == pytest.approx(0.9)
+    assert gate_in["alpha_in_effective"] == pytest.approx(0.5)
+    assert all(t["alpha_in"] <= 0.5 + 1e-12 for t in res_in["trace"])
+    assert res_in["alpha_in"] <= 0.5 + 1e-12
+
+
+def test_orthogonalize_rms_keeps_precision_for_nearly_parallel_low_precision_inputs():
+    # Float16 activations with a direction nearly parallel to μ̂₋: avoiding intermediate rounding
+    # keeps the residual orthogonal to the true float64 μ̂₋.
+    benign_f16 = torch.tensor(
+        [
+            [1.0, 0.3, 0.2, 0.1],
+            [1.1, 0.25, 0.15, 0.05],
+            [0.9, 0.35, 0.25, 0.15],
+        ],
+        dtype=torch.float16,
+    )
+    mu_hat, _ = diagnostics_mod.mean_centered_benign([row for row in benign_f16])
+    assert mu_hat is not None
+    # Direction almost parallel to mu_hat
+    perturb = torch.tensor([0.0, 1e-3, -1e-3, 0.0], dtype=torch.float64)
+    nearly_parallel = (mu_hat + perturb).to(torch.float32)
+
+    out = orthogonalize(nearly_parallel, benign_f16, common_mode="rms")
+    assert diagnostics_mod.overlap(out, mu_hat) == pytest.approx(0.0, abs=1e-6)
+

@@ -2212,8 +2212,16 @@ class StrengthSearch:
         # Stage 1: attention only (search alpha_attn with alpha_mlp = 0). Its grid runs before stage 2, so a
         # strength the grid recovers is the one stage 2 is searched at (PR #324 review round 2).
         # When the caller fixed the input side's strength, every trial runs at it: a choice read on trials that
-        # ran the input side at zero cannot be attributed to the strength the call named (issue #144).
-        fixed_in = float(self.alpha_in) if self.alpha_in is not None else 0.0
+        # ran the input side at zero cannot be attributed to the strength the call named (issue #144). When the
+        # pre-search β+ collapse gate caps the ceiling, a fixed input strength above that ceiling is capped to
+        # `effective_alpha_max` as well so no trial exceeds the safe regime (issue #1117).
+        raw_fixed_in = float(self.alpha_in) if self.alpha_in is not None else 0.0
+        fixed_in = (min(raw_fixed_in, effective_alpha_max)
+                    if (self.alpha_in is not None and collapse_gate["capped"])
+                    else raw_fixed_in)
+        if self.alpha_in is not None and fixed_in < raw_fixed_in:
+            collapse_gate["alpha_in_requested"] = raw_fixed_in
+            collapse_gate["alpha_in_effective"] = fixed_in
 
         best_attn = self._stage_search(
             lambda a: self._evaluate_trial(a, 0.0, alpha_in=fixed_in), effective_alpha_max, iterations, stage=1
@@ -2260,8 +2268,12 @@ class StrengthSearch:
         best_in = 0.0
         if self.targets == "out+qkv":
             if self.alpha_in is not None:
-                best_in = float(self.alpha_in)
-                self._input_side_decided_by = "the flag the call named, so the run searched no value there"
+                best_in = fixed_in
+                self._input_side_decided_by = (
+                    "the flag the call named, capped by the pre-search beta+ collapse ceiling (issue #1117)"
+                    if fixed_in < raw_fixed_in else
+                    "the flag the call named, so the run searched no value there"
+                )
             else:
                 best_in = self._stage_search(lambda a: self._evaluate_trial(best_attn, best_mlp, alpha_in=a),
                                              effective_alpha_max, iterations, stage=3)

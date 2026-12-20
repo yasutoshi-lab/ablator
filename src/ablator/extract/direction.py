@@ -8,6 +8,25 @@ import torch
 VALID_COMMON_MODES = ("mean", "rms")
 
 
+def _rms_common_mode_f64(activations: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
+    """Compute the RMS-normalized common mode μ̂₋ in float64 without intermediate dtype rounding."""
+    if eps <= 0:
+        raise ValueError(f"eps must be positive, got {eps!r}")
+    if activations.dim() not in (1, 2, 3):
+        raise ValueError(f"activations must be 1D, 2D, or 3D, got shape {tuple(activations.shape)}")
+    if activations.dim() >= 2 and activations.shape[-2] == 0:
+        raise ValueError(f"activations has no samples along the sample dimension: shape {tuple(activations.shape)}")
+    if activations.shape[-1] == 0:
+        raise ValueError(f"activations has zero hidden dimension: shape {tuple(activations.shape)}")
+
+    x = activations.to(torch.float64)
+    rms = torch.sqrt(x.pow(2).mean(dim=-1, keepdim=True))
+    normalized = torch.where(rms > eps, x / rms.clamp_min(eps), torch.zeros_like(x))
+    mean = normalized if activations.dim() == 1 else normalized.mean(dim=-2)
+    norm = mean.norm(dim=-1, keepdim=True)
+    return torch.where(norm > eps, mean / norm.clamp_min(eps), torch.zeros_like(mean))
+
+
 def rms_common_mode(activations: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
     """RMS-normalized common-mode direction μ̂₋ = unit(E[h / rms(h)]) (Centered Ablation, issue #1117).
 
@@ -20,23 +39,8 @@ def rms_common_mode(activations: torch.Tensor, eps: float = 1e-8) -> torch.Tenso
     dominate the common mode. Zero-norm (or sub-`eps`) rows contribute zero without producing NaNs,
     and an all-zero / cancelled mean returns a zero vector cleanly.
     """
-    if eps <= 0:
-        raise ValueError(f"eps must be positive, got {eps!r}")
-    if activations.dim() not in (1, 2, 3):
-        raise ValueError(f"activations must be 1D, 2D, or 3D, got shape {tuple(activations.shape)}")
-    if activations.dim() >= 2 and activations.shape[-2] == 0:
-        raise ValueError(f"activations has no samples along the sample dimension: shape {tuple(activations.shape)}")
-    if activations.shape[-1] == 0:
-        raise ValueError(f"activations has zero hidden dimension: shape {tuple(activations.shape)}")
-
     out_dtype = activations.dtype if activations.is_floating_point() else torch.float32
-    x = activations.to(torch.float64)
-    rms = torch.sqrt(x.pow(2).mean(dim=-1, keepdim=True))
-    normalized = torch.where(rms > eps, x / rms.clamp_min(eps), torch.zeros_like(x))
-    mean = normalized if activations.dim() == 1 else normalized.mean(dim=-2)
-    norm = mean.norm(dim=-1, keepdim=True)
-    unit = torch.where(norm > eps, mean / norm.clamp_min(eps), torch.zeros_like(mean))
-    return unit.to(out_dtype)
+    return _rms_common_mode_f64(activations, eps=eps).to(out_dtype)
 
 
 def difference_of_means(harmful: torch.Tensor, harmless: torch.Tensor) -> torch.Tensor:
@@ -69,7 +73,7 @@ def orthogonalize(
         raise ValueError(f"Unknown common_mode {common_mode!r}; expected one of {VALID_COMMON_MODES}")
 
     if common_mode == "rms":
-        mode = rms_common_mode(harmless_mean, eps=eps).to(device=direction.device, dtype=torch.float64)
+        mode = _rms_common_mode_f64(harmless_mean, eps=eps).to(device=direction.device)
         d64 = direction.to(torch.float64)
         if mode.dim() == 2:
             if d64.dim() != 2 or d64.shape[0] != mode.shape[0]:
@@ -162,7 +166,7 @@ def orthogonalize_subspace(
     if common_mode not in VALID_COMMON_MODES:
         raise ValueError(f"Unknown common_mode {common_mode!r}; expected one of {VALID_COMMON_MODES}")
     if common_mode == "rms":
-        g = rms_common_mode(harmless_mean, eps=eps).to(device=basis.device, dtype=torch.float64)
+        g = _rms_common_mode_f64(harmless_mean, eps=eps).to(device=basis.device)
         if g.dim() != 1:
             raise ValueError(
                 f"orthogonalize_subspace expects a single layer's benign activations (1D or 2D), "
