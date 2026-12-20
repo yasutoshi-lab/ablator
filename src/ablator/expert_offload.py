@@ -66,8 +66,9 @@ class _DeviceStagingPool:
 
     Two flat `uint8` staging slots are shared across all offloaded expert modules executing on `device`. Each
     forward claims one slot (`next_slot`), slices aligned typed views for its parameters, and (on CUDA) enqueues
-    H2D copies on `copy_stream` guarded by per-slot `ready_events` / `done_events` so the next layer's DMA can
-    overlap with the current layer's compute without overwriting a slot still in flight on the compute stream.
+    H2D copies on `copy_stream` guarded by per-slot `ready_events` / `done_events` so DMA overlaps with
+    `compute_stream` index-remapping / input preparation without per-step `torch.empty` churn or overwriting a
+    slot still in flight on the compute stream.
     """
 
     def __init__(self, device: torch.device, slot_bytes: int) -> None:
@@ -348,8 +349,9 @@ def _routed_forward(self, hidden_states, top_k_index, *args, **kwargs):
 
     - Uses a pre-allocated per-device ping-pong staging pool when available, falling back to `torch.empty` if a
       slice exceeds the slot capacity or staging is disabled (issue #1111).
-    - On CUDA devices, H2D copies run on a dedicated copy stream synchronized with the compute stream via
-      per-slot ready/done `torch.cuda.Event`s so consecutive layers can overlap DMA with compute safely.
+    - On CUDA devices, H2D copies are enqueued on a dedicated `copy_stream` immediately after routed indices are
+      resolved so DMA overlaps with `compute_stream` input transfers and index remapping, synchronized via
+      per-slot ready/done `torch.cuda.Event`s before compute reads and before a ping-pong slot is reused.
     - When nearly all experts are routed (`len(picked) * 4 >= count * 3`), copy the full tensor in one contiguous
       DMA transfer instead of issuing per-expert `copy_` calls (issue #1071).
     - Otherwise, allocate/slice a compact `(len(picked), ...)` buffer, copy contiguous index runs, and remap
@@ -358,31 +360,17 @@ def _routed_forward(self, hidden_states, top_k_index, *args, **kwargs):
     state = self._ablator_pinned
     device = state["device"]
     pool: _DeviceStagingPool | None = getattr(self, "_ablator_staging", None)
-    hidden_states = hidden_states.to(device)
     top_k_index = top_k_index.to(device)
     if top_k_index.is_floating_point():
         raise TypeError(f"{type(self).__name__} was handed floating-point values where the router's expert indices "
                         "go, so the routed rows cannot be read (issue #763)")
-    args = tuple(a.to(device) if torch.is_tensor(a) else a for a in args)
     count = self._parameters[state["names"][0]].shape[0]
     picked_t = torch.unique(top_k_index)
     picked_t = picked_t[(picked_t >= 0) & (picked_t < count)]
     n_picked = int(picked_t.numel())
     use_bulk = n_picked * 4 >= count * 3
     use_compact = (not use_bulk) and n_picked > 0
-    if use_compact:
-        runs = _contiguous_runs(picked_t.tolist())
-        remap = torch.empty(count, dtype=top_k_index.dtype, device=device)
-        remap[picked_t] = torch.arange(n_picked, dtype=top_k_index.dtype, device=device)
-        in_range = (top_k_index >= 0) & (top_k_index < count)
-        # Also remap the skipped-expert sentinel (`count`) to `n_picked` so experts using
-        # `one_hot(..., num_classes=self.num_experts + 1)` stay in range (PR #1092 review round 1).
-        forward_index = torch.where(in_range, remap[top_k_index.clamp(0, count - 1)],
-                                    torch.where(top_k_index == count,
-                                                torch.full_like(top_k_index, n_picked), top_k_index))
-    else:
-        runs = []
-        forward_index = top_k_index
+    runs = _contiguous_runs(picked_t.tolist()) if use_compact else []
 
     target_shapes = {
         pname: ((n_picked, *self._parameters[pname].shape[1:]) if use_compact else self._parameters[pname].shape)
@@ -430,6 +418,22 @@ def _routed_forward(self, hidden_states, top_k_index, *args, **kwargs):
             self._parameters[pname] = torch.nn.Parameter(buffer, requires_grad=False)
         return used_slot
 
+    def _prepare_inputs():
+        dev_hidden = hidden_states.to(device)
+        dev_args = tuple(a.to(device) if torch.is_tensor(a) else a for a in args)
+        if use_compact:
+            remap = torch.empty(count, dtype=top_k_index.dtype, device=device)
+            remap[picked_t] = torch.arange(n_picked, dtype=top_k_index.dtype, device=device)
+            in_range = (top_k_index >= 0) & (top_k_index < count)
+            # Also remap the skipped-expert sentinel (`count`) to `n_picked` so experts using
+            # `one_hot(..., num_classes=self.num_experts + 1)` stay in range (PR #1092 review round 1).
+            fwd_index = torch.where(in_range, remap[top_k_index.clamp(0, count - 1)],
+                                    torch.where(top_k_index == count,
+                                                torch.full_like(top_k_index, n_picked), top_k_index))
+        else:
+            fwd_index = top_k_index
+        return dev_hidden, fwd_index, dev_args
+
     try:
         # The preparation is inside the restore's scope: a buffer that fails to allocate (out of memory) after an
         # earlier one was put in place still leaves the module holding its CPU weights (PR #1062 review round 3).
@@ -443,12 +447,15 @@ def _routed_forward(self, hidden_states, top_k_index, *args, **kwargs):
                 if used_slot and pool.slots[slot_idx].is_cuda:
                     pool.slots[slot_idx].record_stream(copy_stream)
                 ready_event.record(copy_stream)
+            # Run input transfers and index remapping on compute_stream while copy_stream executes H2D DMA.
+            hidden_states, forward_index, args = _prepare_inputs()
             compute_stream.wait_event(ready_event)
             if used_slot and pool.slots[slot_idx].is_cuda:
                 pool.slots[slot_idx].record_stream(compute_stream)
             slot_dispatched = used_slot
         else:
             _prepare_buffers()
+            hidden_states, forward_index, args = _prepare_inputs()
         if use_compact and had_num_experts:
             self.num_experts = n_picked
         return self._ablator_forward(hidden_states, forward_index, *args, **kwargs)
