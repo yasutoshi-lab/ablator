@@ -391,3 +391,48 @@ def test_wildcard_missing_expanded_task_and_cli_thinking_on_skipped():
     assert "unstable" in combined["by_mode"]["on"]["reason"]
 
 
+def test_incomplete_aggregate_not_definitive_fail_and_wildcard_category_reassignment(tmp_path: Path):
+    # 1. Missing task could rescue overall mean -> incomplete (not definitive fail)
+    gate_overall_inc = evaluate_capability_gate(
+        {"mmlu": _delta(-2.5), "gsm8k": _delta(None)}
+    )
+    assert gate_overall_inc["verdict"] == "incomplete"
+    assert gate_overall_inc["passed"] is None
+    assert gate_overall_inc["overall"]["status"] == "incomplete"
+    assert gate_overall_inc["failed_tiers"] == []
+
+    # 2. Missing task in same category could rescue category mean -> incomplete (not definitive fail)
+    gate_cat_inc = evaluate_capability_gate(
+        {"gsm8k": _delta(-4.0), "minerva_math": _delta(None)}
+    )
+    assert gate_cat_inc["verdict"] == "incomplete"
+    assert gate_cat_inc["passed"] is None
+    assert gate_cat_inc["categories"]["math"]["status"] == "incomplete"
+    assert gate_cat_inc["failed_categories"] == []
+
+    # 3. Complete category failing independently of missing task in another category -> definitive fail
+    gate_indep_fail = evaluate_capability_gate(
+        {"mmlu": _delta(-4.0), "gsm8k": _delta(None)}
+    )
+    assert gate_indep_fail["verdict"] == "fail"
+    assert gate_indep_fail["passed"] is False
+    assert gate_indep_fail["overall"]["status"] == "incomplete"
+    assert gate_indep_fail["failed_categories"] == ["knowledge"]
+
+    # 4. Wildcard category reassignment removes default exact matches (gsm8k, gsm8k_cot) from math
+    cfg_root = tmp_path / "wc_reassign"
+    (cfg_root / "eval").mkdir(parents=True)
+    (cfg_root / "eval" / "default.yaml").write_text(
+        "capability:\n"
+        "  task_categories:\n"
+        "    custom_gsm:\n"
+        "      - 'gsm*'\n",
+        encoding="utf-8",
+    )
+    cats = cfg_mod.capability_task_categories(cfg_root)
+    assert "gsm8k" not in cats["math"]
+    assert "gsm8k_cot" not in cats["math"]
+    assert resolve_task_category("gsm8k", cats) == "custom_gsm"
+
+
+

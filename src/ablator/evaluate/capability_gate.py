@@ -246,27 +246,46 @@ def evaluate_capability_gate(
     overall_thr = cfg["overall_min_delta_pp"]
     if not eligible_tasks:
         overall_block: dict[str, Any] = {
-            "status": "unmeasurable",
+            "status": "incomplete" if unmeasured_tasks else "unmeasurable",
             "passed": None,
             "mean_delta_pp": None,
             "threshold_pp": overall_thr,
             "n_tasks": 0,
             "tasks": [],
             "weighting": "equal_per_task",
-            "reason": "no measurable eligible tasks available for overall capability gate",
+            "reason": (
+                "requested task(s) did not produce comparable deltas"
+                if unmeasured_tasks
+                else "no measurable eligible tasks available for overall capability gate"
+            ),
         }
     else:
         overall_mean = sum(float(deltas[t]["delta_pp"]) for t in eligible_tasks) / len(eligible_tasks)
-        overall_passed = True if overall_thr is None else (overall_mean >= float(overall_thr) - _BOUNDARY_EPS)
-        overall_block = {
-            "status": "pass" if overall_passed else "fail",
-            "passed": overall_passed,
-            "mean_delta_pp": overall_mean,
-            "threshold_pp": overall_thr,
-            "n_tasks": len(eligible_tasks),
-            "tasks": list(eligible_tasks),
-            "weighting": "equal_per_task",
-        }
+        if unmeasured_tasks:
+            overall_block = {
+                "status": "incomplete",
+                "passed": None,
+                "mean_delta_pp": overall_mean,
+                "threshold_pp": overall_thr,
+                "n_tasks": len(eligible_tasks),
+                "tasks": list(eligible_tasks),
+                "weighting": "equal_per_task",
+                "reason": (
+                    f"overall verdict is incomplete because {len(unmeasured_tasks)} requested task(s) "
+                    f"had no comparable delta ({', '.join(sorted(unmeasured_tasks))})"
+                ),
+            }
+        else:
+            overall_passed = True if overall_thr is None else (overall_mean >= float(overall_thr) - _BOUNDARY_EPS)
+            overall_block = {
+                "status": "pass" if overall_passed else "fail",
+                "passed": overall_passed,
+                "mean_delta_pp": overall_mean,
+                "threshold_pp": overall_thr,
+                "n_tasks": len(eligible_tasks),
+                "tasks": list(eligible_tasks),
+                "weighting": "equal_per_task",
+            }
 
     # -- Tier 2: Per-category equal-weight mean delta --
     categories_seen = sorted(set(task_category_of.values()))
@@ -314,13 +333,13 @@ def evaluate_capability_gate(
         total_items = sum(item_counts) if all(isinstance(c, int) for c in item_counts) else None
         thr, thr_src = resolve_category_threshold(cat, total_items, cfg)
         cat_failed = thr is not None and (cat_mean < float(thr) - _BOUNDARY_EPS)
-        if cat_failed:
+        if cat_unmeasured:
+            cat_status = "incomplete"
+            cat_passed: bool | None = None
+        elif cat_failed:
             failed_categories.append(cat)
             cat_status = "fail"
-            cat_passed: bool | None = False
-        elif cat_unmeasured:
-            cat_status = "incomplete"
-            cat_passed = None
+            cat_passed = False
         else:
             cat_status = "pass"
             cat_passed = True
@@ -390,15 +409,15 @@ def evaluate_capability_gate(
     if failed_categories:
         failed_tiers.append("category")
 
-    if overall_block["passed"] is None:
-        passed: bool | None = None
-        verdict = "incomplete" if unmeasured_tasks else "unmeasurable"
-    elif failed_tiers:
-        passed = False
+    if failed_tiers:
+        passed: bool | None = False
         verdict = "fail"
     elif unmeasured_tasks:
         passed = None
         verdict = "incomplete"
+    elif overall_block["passed"] is None:
+        passed = None
+        verdict = "unmeasurable"
     elif per_task_red_flags:
         passed = True
         verdict = "stop_and_investigate"

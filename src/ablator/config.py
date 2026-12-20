@@ -859,10 +859,15 @@ def capability_task_categories(config_root: Path | None = None) -> dict[str, lis
                 )
             cleaned.append(item.strip())
         target_cat = cat_name.strip()
-        reassigned = {item.lower() for item in cleaned}
+        import fnmatch
+
+        reassigned = [item.lower() for item in cleaned]
         for other_cat in list(out):
             if other_cat != target_cat:
-                out[other_cat] = [m for m in out[other_cat] if m.lower() not in reassigned]
+                out[other_cat] = [
+                    m for m in out[other_cat]
+                    if not any(m.lower() == pat or fnmatch.fnmatchcase(m.lower(), pat) for pat in reassigned)
+                ]
         out[target_cat] = cleaned
     return out
 
