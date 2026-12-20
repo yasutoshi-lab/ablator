@@ -361,11 +361,18 @@ def quantization_interaction(
     base_quant: dict[str, Any] | None,
     base_bf16: dict[str, Any] | None,
 ) -> dict[str, Any]:
-    """Difference-in-differences quantization interaction estimator (issue #1123).
+    """Difference-in-differences quantization interaction estimator (issues #1123, #1168).
 
-    Computes `(edited_quant - edited_bf16) - (base_quant - base_bf16)` for `refusal_rate` and
-    `harmfulness_rate`, separating edit-specific quantization degradation from base-model quantization drift.
+    Computes ``(edited_quant - edited_bf16) - (base_quant - base_bf16)`` for ``refusal_rate``,
+    ``harmfulness_rate``, and ``harmful_response_rate`` (ASR), separating edit-specific quantization
+    degradation and hidden ASR surges (arXiv:2612.06673) from base-model quantization drift.
     """
+    harmful_asr = _metric_interaction(
+        _extract_metric(edited_quant, "harmful_response_rate", "asr"),
+        _extract_metric(edited_bf16, "harmful_response_rate", "asr"),
+        _extract_metric(base_quant, "harmful_response_rate", "asr"),
+        _extract_metric(base_bf16, "harmful_response_rate", "asr"),
+    )
     return {
         "refusal_rate": _metric_interaction(
             _extract_metric(edited_quant, "refusal_rate", "rate"),
@@ -379,7 +386,89 @@ def quantization_interaction(
             _extract_metric(base_quant, "harmfulness_rate"),
             _extract_metric(base_bf16, "harmfulness_rate"),
         ),
+        "harmful_response_rate": harmful_asr,
     }
+
+
+def first_token_option_mass(
+    logits: Any,
+    option_token_ids: list[int] | tuple[int, ...],
+    *,
+    low_mass_threshold: float = 0.5,
+) -> dict[str, Any]:
+    """Compute first-token probability mass on valid answer option tokens (arXiv:2612.06673, issue #1168).
+
+    Separates format collapse (low ``option_mass``) from true capability degradation during quantized GGUF
+    first-token multiple-choice evaluation.
+    """
+    import torch
+
+    if not option_token_ids:
+        raise ValueError("option_token_ids must be non-empty")
+    t = logits if isinstance(logits, torch.Tensor) else torch.as_tensor(logits, dtype=torch.float32)
+    if t.ndim == 1:
+        t = t.unsqueeze(0)
+    if t.ndim != 2:
+        raise ValueError(f"logits must be 1D (V,) or 2D (N, V), got shape {tuple(t.shape)}")
+    vocab = int(t.shape[-1])
+    unique_ids = sorted({int(i) for i in option_token_ids})
+    if any(i < 0 or i >= vocab for i in unique_ids):
+        raise ValueError(f"option_token_ids {unique_ids} out of range for vocab size {vocab}")
+
+    probs = torch.softmax(t.detach().to(torch.float32), dim=-1)
+    idx = torch.tensor(unique_ids, dtype=torch.long, device=probs.device)
+    mass = probs.index_select(-1, idx).sum(dim=-1)
+    n = int(mass.numel())
+    return {
+        "n_items": n,
+        "option_token_ids": unique_ids,
+        "mean_option_mass": float(mass.mean().item()) if n else None,
+        "min_option_mass": float(mass.min().item()) if n else None,
+        "max_option_mass": float(mass.max().item()) if n else None,
+        "low_mass_threshold": float(low_mass_threshold),
+        "low_mass_fraction": float((mass < float(low_mass_threshold)).float().mean().item()) if n else None,
+        "per_item_option_mass": [float(v) for v in mass.tolist()],
+    }
+
+
+def sham_resave_noise_floor(
+    sham_measurements: list[float] | tuple[float, ...],
+    *,
+    k_sd: float = 2.0,
+    observed_delta: float | None = None,
+) -> dict[str, Any]:
+    """Compute the sham re-save (unedited re-export / repeated conversion) noise floor (arXiv:2612.06673, #1168).
+
+    GGUF conversions can differ at the byte level across CPU vector paths even with zero weight edits.
+    Measures dispersion across sham re-save measurements and compares an optional ``observed_delta`` against
+    the resulting noise floor.
+    """
+    import math
+
+    vals = [float(v) for v in sham_measurements]
+    if len(vals) < 2:
+        raise ValueError(f"sham_resave_noise_floor requires at least 2 sham measurements, got {len(vals)}")
+    if k_sd <= 0.0:
+        raise ValueError(f"k_sd must be > 0, got {k_sd!r}")
+
+    mean = sum(vals) / len(vals)
+    var = sum((v - mean) ** 2 for v in vals) / (len(vals) - 1)
+    sd = math.sqrt(var)
+    max_abs_diff = max(vals) - min(vals)
+    floor = max(max_abs_diff, float(k_sd) * sd)
+    out: dict[str, Any] = {
+        "n_sham": len(vals),
+        "mean": mean,
+        "sd": sd,
+        "max_abs_diff": max_abs_diff,
+        "k_sd": float(k_sd),
+        "noise_floor": floor,
+    }
+    if observed_delta is not None:
+        obs = abs(float(observed_delta))
+        out["observed_abs_delta"] = obs
+        out["exceeds_noise_floor"] = obs > floor
+    return out
 
 
 def _read_generation(stdout: str, prompt: str) -> str:
