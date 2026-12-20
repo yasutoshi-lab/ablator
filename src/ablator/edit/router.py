@@ -805,31 +805,71 @@ def _offloaded_rms_gain(norm, held: torch.Tensor) -> torch.Tensor | None:
     return out.reshape(-1).to(device=held.device, dtype=torch.float32) * (1.0 + float(eps)) ** 0.5
 
 
+_NON_MOE_GATE_PARENTS = frozenset({
+    "self_attn", "attn", "attention", "linear_attn", "self_attention", "cross_attn", "mha", "mla",
+})
+
+_MOE_BLOCK_MARKERS = ("moe", "block_sparse", "sparse_mlp", "switch_mlp")
+
+
+def _has_routed_expert_sibling(parent_module) -> bool:
+    """Whether `parent_module` owns a routed-expert child (e.g. `experts`, `routed_experts`, `fused_experts`)."""
+    if parent_module is None:
+        return False
+    for child_name, _ in parent_module.named_children():
+        low = child_name.lower()
+        if low.startswith("shared_expert") or low == "shared_mlp":
+            continue
+        if "expert" in low:
+            return True
+    return False
+
+
 def discover_router_modules(model) -> list[tuple[str, Any]]:
     """Discover MoE router/gate modules that own trainable parameters (issue #1130).
 
     Reuses the router naming rules from `edit.weights` (`router_side_word` and `classify_expert`),
     supporting standard router names such as `.mlp.gate`, `.block_sparse_mlp.gate`, and `.router`
     (including container routers whose projection lives on a child like `.router.proj`), while
-    excluding shared-expert scaling gates (`shared_expert_gate`), routed-expert internals, and
+    excluding non-MoE gates (such as attention output gates or dense-MLP gates without expert
+    siblings), shared-expert scaling gates (`shared_expert_gate`), routed-expert internals, and
     parameterless container modules. Nested router modules under an already-discovered router are
     skipped so each router block is returned once.
     """
-    from .weights import classify_expert, router_side_word
+    from .weights import classify_expert, expert_count_from, router_side_word
+
+    modules_by_name = dict(model.named_modules())
+    expert_count, _ = expert_count_from(getattr(model, "config", None))
 
     discovered: list[tuple[str, Any]] = []
     seen_prefixes: list[str] = []
-    for name, module in model.named_modules():
+    for name, module in modules_by_name.items():
         if not name:
             continue
-        if router_side_word(name) is None:
+        word = router_side_word(name)
+        if word is None:
             continue
         if classify_expert(name) in ("shared", "routed"):
             continue
+        parts = name.split(".")
+        parent_parts = [p.lower() for p in parts[:-1]]
+        if any(p in _NON_MOE_GATE_PARENTS for p in parent_parts):
+            continue
+        if word == "gate":
+            parent_name = ".".join(parts[:-1])
+            parent_module = modules_by_name.get(parent_name)
+            in_moe_block = any(marker in p for p in parent_parts for marker in _MOE_BLOCK_MARKERS)
+            if not in_moe_block and not _has_routed_expert_sibling(parent_module):
+                continue
         if any(name.startswith(f"{prefix}.") for prefix in seen_prefixes):
             continue
-        if not any(True for _ in module.parameters(recurse=True)):
+        params = list(module.parameters(recurse=True))
+        if not params:
             continue
+        if expert_count is not None:
+            has_expert_rows = any(p.dim() >= 2 and int(p.shape[0]) == int(expert_count) for p in params)
+            if not has_expert_rows:
+                continue
         discovered.append((name, module))
         seen_prefixes.append(name)
     return discovered

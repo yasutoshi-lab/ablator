@@ -622,6 +622,10 @@ def moe_resident_lora_targets(
                 seen.add(name)
                 targets.append(name)
             continue
+        # Explicitly exclude any non-shared expert container (e.g. `fused_experts`, `local_experts`,
+        # `moe_experts`) even when a child linear carries an attention-like leaf name.
+        if any("expert" in p.lower() for p in parts):
+            continue
         if include_attention and (
             leaf in attn_leaves or any(p.lower() in _ATTENTION_PARENT_PARTS for p in parts[:-1])
         ):

@@ -192,6 +192,9 @@ class TestDiscoverRouterModules:
 
     def test_dense_model_returns_empty(self):
         dense = _ToyDenseLM()
+        # Non-MoE gates (attention output gate and dense-MLP gate without routed experts) must not be discovered.
+        dense.model.layers[0].self_attn.output_gate = nn.Linear(16, 16, bias=False)
+        dense.model.layers[0].mlp.gate = nn.Linear(16, 16, bias=False)
         assert discover_router_modules(dense) == []
 
 
@@ -403,9 +406,11 @@ class TestMoeResidentLoraTargets:
     def _build_rich_moe(self) -> nn.Module:
         model = _ToyMoELM(vocab_size=32, hidden=16, intermediate=24, num_experts=2,
                           gate_styles=("mlp", "router"))
-        # Add fused 3D routed expert weights, routed_experts alias, linear_attn, and shared_mlp.
+        # Add fused 3D routed expert weights, linear inside fused_experts with attention-like leaf,
+        # routed_experts alias, linear_attn, and shared_mlp.
         layer0 = model.model.layers[0]
         layer0.mlp.fused_experts = _ToyFusedRoutedExperts(4, 16)
+        layer0.mlp.fused_experts.o_proj = nn.Linear(16, 16, bias=False)
         layer0.mlp.routed_experts = nn.ModuleList([_ToyExpert(16, 24)])
         layer1 = model.model.layers[1]
         layer1.linear_attn = nn.Module()
