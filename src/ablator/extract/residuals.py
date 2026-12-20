@@ -13,17 +13,9 @@ from typing import Callable
 
 import torch
 
-_FORWARD_KW_CACHE: dict[tuple[type, bool], dict] = {}
-
-
 def forward_no_cache_kwargs(model, *, keep_last_logit: bool = True) -> dict:
     """Extra kwargs for forward-only calls: disable KV cache and keep only the final-position logit when the
-    model's `forward` explicitly accepts those parameters (issue #1069)."""
-    cls = type(model)
-    key = (cls, bool(keep_last_logit))
-    cached = _FORWARD_KW_CACHE.get(key)
-    if cached is not None:
-        return dict(cached)
+    model's `forward` explicitly accepts those parameters (issue #1069, PR #1093 review round 1)."""
     out: dict = {}
     try:
         params = inspect.signature(model.forward).parameters
@@ -36,8 +28,7 @@ def forward_no_cache_kwargs(model, *, keep_last_logit: bool = True) -> dict:
             out["logits_to_keep"] = 1
         elif "num_logits_to_keep" in params:
             out["num_logits_to_keep"] = 1
-    _FORWARD_KW_CACHE[key] = out
-    return dict(out)
+    return out
 
 from ..provenance import real_device
 from ..data import PromptSet
@@ -151,9 +142,14 @@ def collect_hidden_states(
             inputs = _build_inputs(tokenizer, batch, device)
             captured.clear()
             outputs = model(**inputs, output_hidden_states=True, **fwd_kw)
-            # hidden_states: tuple of (L+1) tensors [batch, seq, hidden]. Stack on device first so only one
-            # host transfer runs per batch instead of L+1 individual `.cpu()` syncs (issue #1069).
-            stacked = torch.stack([h[:, -1, :] for h in outputs.hidden_states]).to(torch.float32).cpu()
+            # hidden_states: tuple of (L+1) tensors [batch, seq, hidden]. When every layer sits on the same device,
+            # stack on device first so only one host transfer runs per batch; across multi-GPU splits move each slice
+            # to CPU before stacking (issue #1069, PR #1093 review round 1).
+            slices = [h[:, -1, :] for h in outputs.hidden_states]
+            if len({s.device for s in slices}) == 1:
+                stacked = torch.stack(slices).to(torch.float32).cpu()
+            else:
+                stacked = torch.stack([s.to(torch.float32).cpu() for s in slices])
             if last_row_before_norm:
                 if len(captured) != 1:
                     raise ValueError(f"the final norm ran {len(captured)} times in one forward, so its input "

@@ -5,6 +5,8 @@ CPU only, on the tiny fixture model.
 """
 from __future__ import annotations
 
+import functools
+
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
@@ -34,6 +36,7 @@ def test_collect_hidden_states_and_raw_last_logits_pass_use_cache_false(tiny_mod
     seen: list[dict] = []
     real_forward = model.forward
 
+    @functools.wraps(real_forward)
     def spy_forward(*args, **kwargs):
         seen.append(dict(kwargs))
         return real_forward(*args, **kwargs)
