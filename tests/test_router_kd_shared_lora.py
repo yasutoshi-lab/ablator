@@ -411,6 +411,7 @@ class TestMoeResidentLoraTargets:
         layer0 = model.model.layers[0]
         layer0.mlp.fused_experts = _ToyFusedRoutedExperts(4, 16)
         layer0.mlp.fused_experts.o_proj = nn.Linear(16, 16, bias=False)
+        layer0.mlp.out_proj = nn.Linear(16, 16, bias=False)
         layer0.mlp.routed_experts = nn.ModuleList([_ToyExpert(16, 24)])
         layer1 = model.model.layers[1]
         layer1.linear_attn = nn.Module()
@@ -438,10 +439,11 @@ class TestMoeResidentLoraTargets:
         assert "model.layers.0.mlp.shared_expert.down_proj" in targets
         assert "model.layers.1.shared_mlp.output_linear" in targets
 
-        # Routed experts strictly excluded (both ModuleList and fused 3D).
+        # Routed experts and non-attention MLP projections strictly excluded.
         assert not any(".experts." in t for t in targets)
         assert not any("routed_experts" in t for t in targets)
         assert not any("fused_experts" in t for t in targets)
+        assert "model.layers.0.mlp.out_proj" not in targets
 
         # Router gates and shared_expert_gate strictly excluded.
         assert "model.layers.0.mlp.gate" not in targets

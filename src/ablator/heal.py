@@ -599,9 +599,8 @@ def moe_resident_lora_targets(
     """
     import torch
 
-    from .edit.weights import ATTENTION_SUFFIXES, INPUT_ATTENTION_SUFFIXES, classify_expert
+    from .edit.weights import classify_expert
 
-    attn_leaves = frozenset(ATTENTION_SUFFIXES) | frozenset(INPUT_ATTENTION_SUFFIXES) | frozenset({"c_attn"})
     targets: list[str] = []
     seen: set[str] = set()
 
@@ -626,9 +625,7 @@ def moe_resident_lora_targets(
         # `moe_experts`) even when a child linear carries an attention-like leaf name.
         if any("expert" in p.lower() for p in parts):
             continue
-        if include_attention and (
-            leaf in attn_leaves or any(p.lower() in _ATTENTION_PARENT_PARTS for p in parts[:-1])
-        ):
+        if include_attention and any(p.lower() in _ATTENTION_PARENT_PARTS for p in parts[:-1]):
             if name not in seen:
                 seen.add(name)
                 targets.append(name)
