@@ -782,8 +782,8 @@ class ResidualStreamHook:
         self.input_alphas = input_alphas or {}
         self.normalize = normalize
         # The floor the run named is a level, so it is read through the clamp path; a run that named neither a
-        # clamp nor a floor keeps the fast path and measures nothing (issue #152, review round 1).
-        self.clamp = clamp if clamp is not None else (ClampReading() if self.floor is None else None)
+        # clamp nor a floor keeps the fast path and measures nothing (issue #152, review round 1; issue #1063).
+        self.clamp = clamp
         # Whether the level the clamp reads is the floor. A clamp the caller put takes precedence over the floor, so
         # the record names the floor only when the clamp was built from it (issue #504, review round 1).
         self.clamp_from_floor = clamp is None and self.floor is not None
@@ -850,6 +850,7 @@ class ResidualStreamHook:
         if self.normalize and d.dim() == 1:
             d = d / d.norm().clamp_min(1e-12)
         r = d.to(torch.float32)
+        cached_r: dict[torch.device, torch.Tensor] = {}
 
         # The residual hook reads the layer's output only; an input-side closure that was never registered, and that
         # read an `alpha` it never defined, was removed (issue #504).
@@ -876,7 +877,11 @@ class ResidualStreamHook:
                 return output
             self.fired[layer] = self.fired.get(layer, 0) + 1
             self.rows_read.setdefault(layer, []).append(int(first.shape[-2]))
-            r_local = r.to(first.device)
+            dev = first.device
+            r_local = cached_r.get(dev)
+            if r_local is None:
+                r_local = r.to(dev)
+                cached_r[dev] = r_local
             y = first.float()
             # A multi-row basis is read on its rows, not as one long vector: the projection is the sum the basis
             # spans, and the width that has to match is the basis's last dim (issue #137, #143, review round 2).
@@ -884,16 +889,16 @@ class ResidualStreamHook:
                                               if r_local.dim() == 2 else
                                               "the component on the direction the vector was read on"))
             component = (y @ r_local.T) if r_local.dim() == 2 else (y @ r_local)
-            # The basis axis is reduced before the decision is read, so a multi-row basis is not read as positions
-            # (issue #152, review round 4).
-            sizes = component_rows(component.abs(),
-                                   basis_rows=int(r_local.shape[0]) if r_local.dim() == 2 else 1,
-                                   has_batch=y.dim() >= 2)
             if self.clamp is not None:
                 # One residual per layer, read under its own key (issue #479).
                 self.clamp.observe_components(int(layer), component, module_key=f"residual layer {int(layer)}")
                 taken = self.clamp.take(int(layer), component, module_key=f"residual layer {int(layer)}")
                 if self.clamp.fires():
+                    # The basis axis is reduced before the decision is read, so a multi-row basis is not read as
+                    # positions (issue #152, review round 4).
+                    sizes = component_rows(component.abs(),
+                                           basis_rows=int(r_local.shape[0]) if r_local.dim() == 2 else 1,
+                                           has_batch=y.dim() >= 2)
                     # A row the hook decided not to change wrote nothing, so it is named as unchanged, not as a
                     # removal of 0 the reading answered (issue #152).
                     taken = apply_change(taken, self.clamp.mask(sizes,
