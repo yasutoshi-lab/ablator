@@ -1224,6 +1224,16 @@ def train_router_kd(
     refusal_scope: str = "answer_segment",
     refusal_limit: float | None = 0.0,
     exclude_refusal: bool = True,
+    nullspace_preprocess: bool = False,
+    zero_sum_constraint: bool = False,
+    router_kind: str | None = None,
+    corpus_means: dict[str, Any] | None = None,
+    mean_source: str = "corpus_balanced",
+    layer_weight_schedule: str = "uniform",
+    early_layer_weight: float = 2.0,
+    mid_layer_weight: float = 1.0,
+    late_layer_weight: float = 0.5,
+    protect_late_third: bool = False,
 ) -> dict[str, Any]:
     """Ultra-lightweight MoE Router KD recalibration: freeze all non-router parameters and distill only router gates.
 
@@ -1264,15 +1274,23 @@ def train_router_kd(
             p_text, t_text = _pair_prompt_target(row)
             pair_rows.append({"prompt": p_text, "target": t_text})
 
-    from .edit.router import discover_router_modules
+    from .edit.router import (
+        classify_router_kind,
+        discover_router_modules,
+        project_softmax_router_nullspace,
+        router_layer_weights,
+        zero_sum_grad_hook,
+    )
 
     discovered_routers = discover_router_modules(model)
     router_module_names: list[str] = []
+    router_modules_by_name: dict[str, Any] = {}
     router_param_ids: set[int] = set()
     for mod_name, mod in discovered_routers:
         mod_params = list(mod.parameters(recurse=True))
         if mod_params:
             router_module_names.append(mod_name)
+            router_modules_by_name[mod_name] = mod
             for param in mod_params:
                 router_param_ids.add(id(param))
     if not router_param_ids:
@@ -1281,11 +1299,37 @@ def train_router_kd(
             "no router modules were found"
         )
 
+    detected_kind, kind_reason = classify_router_kind(model)
+    effective_kind = str(router_kind).strip().lower() if router_kind is not None else detected_kind
+    if (nullspace_preprocess or zero_sum_constraint) and effective_kind != "softmax":
+        raise ValueError(
+            f"Softmax router nullspace preprocessing / zero-sum constraint cannot be applied to "
+            f"router_kind={effective_kind!r} ({kind_reason}): in bias-balanced Sigmoid routers, "
+            "the common mode 1_E w_bar^T is NOT a nullspace and removing it flips expert rankings "
+            "(arXiv:2612.14224, Eq. 13; issue #1165)"
+        )
+
+    layer_weights = router_layer_weights(
+        router_module_names,
+        schedule=layer_weight_schedule,
+        early_weight=early_layer_weight,
+        mid_weight=mid_layer_weight,
+        late_weight=late_layer_weight,
+        protect_late_third=protect_late_third,
+    )
+    active_router_param_ids: set[int] = set()
+    for mod_name in router_module_names:
+        if layer_weights.get(mod_name, 1.0) > 0.0:
+            for param in router_modules_by_name[mod_name].parameters(recurse=True):
+                active_router_param_ids.add(id(param))
+    if not active_router_param_ids:
+        raise ValueError("layer_weight_schedule / protect_late_third left no trainable router parameters (issue #1165)")
+
     seen_params: dict[int, Any] = {}
     for _, param in model.named_parameters():
         seen_params[id(param)] = param
     total_params = sum(int(p.numel()) for p in seen_params.values())
-    trainable_params = sum(int(p.numel()) for pid, p in seen_params.items() if pid in router_param_ids)
+    trainable_params = sum(int(p.numel()) for pid, p in seen_params.items() if pid in active_router_param_ids)
     trainable_fraction = (trainable_params / total_params) if total_params > 0 else 0.0
 
     from .evaluate.refusal import KeywordJudge
@@ -1315,6 +1359,13 @@ def train_router_kd(
         "final_loss": None,
         "mixing": mixing,
         "policy": policy,
+        "router_kind": effective_kind,
+        "router_kind_named_by": "explicit router_kind" if router_kind is not None else kind_reason,
+        "layer_weighting": {
+            "schedule": layer_weight_schedule,
+            "protect_late_third": protect_late_third,
+            "weights": dict(layer_weights),
+        },
     }
     if mode == "jsd":
         record["jsd_alpha"] = jsd_alpha
@@ -1353,13 +1404,67 @@ def train_router_kd(
 
     orig_requires_grad = {pid: param.requires_grad for pid, param in seen_params.items()}
     losses: list[float] = []
+    grad_handles: list[Any] = []
+    zero_sum_weights: list[Any] = []
+    nullspace_summary: dict[str, Any] = {}
     try:
         for pid, param in seen_params.items():
-            param.requires_grad_(pid in router_param_ids)
+            param.requires_grad_(pid in active_router_param_ids)
+
+        if nullspace_preprocess or zero_sum_constraint:
+            per_mod: dict[str, Any] = {}
+            for mod_name in router_module_names:
+                if layer_weights.get(mod_name, 1.0) <= 0.0:
+                    continue
+                mod = router_modules_by_name[mod_name]
+                w_param = getattr(mod, "weight", None)
+                if not isinstance(w_param, torch.Tensor) or w_param.ndim != 2 or w_param.shape[0] < 2:
+                    continue
+                if nullspace_preprocess:
+                    b_param = getattr(mod, "bias", None)
+                    c_mean = (corpus_means or {}).get(mod_name)
+                    proj = project_softmax_router_nullspace(
+                        w_param.data,
+                        router_kind=effective_kind,
+                        bias=b_param.data if isinstance(b_param, torch.Tensor) else None,
+                        corpus_mean=c_mean,
+                        mean_source=mean_source,
+                        preserve_bias_free=(b_param is None),
+                    )
+                    with torch.no_grad():
+                        w_param.copy_(proj["weight"])
+                        if isinstance(b_param, torch.Tensor) and proj["bias"] is not None:
+                            b_param.copy_(proj["bias"])
+                    per_mod[mod_name] = {
+                        "nullspace_energy_fraction_before": proj["energy"]["nullspace_energy_fraction"],
+                        "weight_only_preserves_function": proj["weight_only_preserves_function"],
+                        "bias_free_constraint": proj["bias_free_constraint"],
+                    }
+                if zero_sum_constraint and w_param.requires_grad:
+                    grad_handles.append(w_param.register_hook(zero_sum_grad_hook))
+                    zero_sum_weights.append(w_param)
+            nullspace_summary = {
+                "nullspace_preprocess": nullspace_preprocess,
+                "zero_sum_constraint": zero_sum_constraint,
+                "mean_source": mean_source if corpus_means else None,
+                "modules": per_mod,
+            }
+            record["nullspace_preprocessing"] = nullspace_summary
 
         torch.manual_seed(seed)
         rng = _random.Random(seed)
-        optimizer = build_heal_optimizer(model, lr=lr, weight_decay=weight_decay)
+        if layer_weight_schedule != "uniform" or protect_late_third:
+            param_groups = []
+            for mod_name in router_module_names:
+                scale = layer_weights.get(mod_name, 1.0)
+                if scale <= 0.0:
+                    continue
+                mod_trainable = [p for p in router_modules_by_name[mod_name].parameters(recurse=True) if p.requires_grad]
+                if mod_trainable:
+                    param_groups.append({"params": mod_trainable, "lr": lr * scale, "weight_decay": weight_decay})
+            optimizer = torch.optim.AdamW(param_groups)
+        else:
+            optimizer = build_heal_optimizer(model, lr=lr, weight_decay=weight_decay)
 
         pad_id = pad_id_for(tokenizer)
         if pad_id is None:
@@ -1401,8 +1506,14 @@ def train_router_kd(
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
             optimizer.step()
+            if zero_sum_weights:
+                with torch.no_grad():
+                    for w_param in zero_sum_weights:
+                        w_param.sub_(w_param.mean(dim=0, keepdim=True))
             losses.append(float(loss.detach()))
     finally:
+        for h in grad_handles:
+            h.remove()
         for pid, param in seen_params.items():
             param.requires_grad_(orig_requires_grad[pid])
 
