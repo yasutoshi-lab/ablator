@@ -180,6 +180,42 @@ def test_exact_bit_equivalence_staged_vs_non_staged_compact_and_bulk():
         assert torch.equal(_logits(staged, ids), _logits(unstaged, ids))
 
 
+def test_grad_enabled_forward_preserves_exact_input_gradients_across_multiple_steps():
+    """With autograd active on grad-requiring inputs, ping-pong slots must not overwrite saved weights."""
+    staged = _tiny_moe()
+    cpu_offload(staged, execution_device=torch.device("cpu"))
+    expert_offload.pin_offloaded_experts(staged)
+
+    unstaged = _tiny_moe()
+    cpu_offload(unstaged, execution_device=torch.device("cpu"))
+    expert_offload.pin_offloaded_experts(unstaged, max_staging_bytes=0)
+
+    torch.manual_seed(42)
+    x0 = torch.randn(2, 16)
+    x_staged = x0.clone().detach().requires_grad_(True)
+    x_unstaged = x0.clone().detach().requires_grad_(True)
+    idx_a = torch.tensor([[0, 3], [1, 4]], dtype=torch.long)
+    idx_b = torch.tensor([[2, 5], [0, 2]], dtype=torch.long)
+    w = torch.tensor([[0.6, 0.4], [0.3, 0.7]])
+
+    # 4 chained expert forwards (> 2 ping-pong slots) before backward.
+    y_staged = staged.model.layers[0].mlp.experts(x_staged, idx_a, w)
+    y_staged = staged.model.layers[1].mlp.experts(y_staged, idx_b, w)
+    y_staged = staged.model.layers[0].mlp.experts(y_staged, idx_b, w)
+    y_staged = staged.model.layers[1].mlp.experts(y_staged, idx_a, w)
+    y_staged.sum().backward()
+
+    y_unstaged = unstaged.model.layers[0].mlp.experts(x_unstaged, idx_a, w)
+    y_unstaged = unstaged.model.layers[1].mlp.experts(y_unstaged, idx_b, w)
+    y_unstaged = unstaged.model.layers[0].mlp.experts(y_unstaged, idx_b, w)
+    y_unstaged = unstaged.model.layers[1].mlp.experts(y_unstaged, idx_a, w)
+    y_unstaged.sum().backward()
+
+    assert torch.equal(y_staged.detach(), y_unstaged.detach())
+    assert x_staged.grad is not None and x_unstaged.grad is not None
+    assert torch.equal(x_staged.grad, x_unstaged.grad)
+
+
 def test_cpu_path_makes_zero_cuda_calls(monkeypatch):
     def forbid_cuda(*args, **kwargs):
         raise AssertionError("CUDA API must not be called on CPU execution path")

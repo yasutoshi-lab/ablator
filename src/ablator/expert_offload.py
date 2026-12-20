@@ -378,8 +378,16 @@ def _routed_forward(self, hidden_states, top_k_index, *args, **kwargs):
     }
     use_cuda_stream = device.type == "cuda" and pool is not None and pool.copy_stream is not None
     compute_stream = torch.cuda.current_stream(device) if use_cuda_stream else None
+    # When autograd is active on grad-requiring inputs, ops may save weight buffers for backward; fall back to
+    # dedicated per-forward allocations so subsequent ping-pong forwards cannot overwrite saved weights.
+    needs_autograd_lifetime = torch.is_grad_enabled() and (
+        hidden_states.requires_grad
+        or any(torch.is_tensor(a) and a.requires_grad for a in args)
+        or any(torch.is_tensor(v) and v.requires_grad for v in kwargs.values())
+    )
     can_use_slot = (
-        pool is not None
+        not needs_autograd_lifetime
+        and pool is not None
         and pool.slot_bytes > 0
         and any(math.prod(target_shapes[pname]) * self._parameters[pname].element_size() <= pool.slot_bytes
                 for pname in state["names"])
