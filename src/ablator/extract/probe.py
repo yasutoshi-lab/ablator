@@ -433,15 +433,27 @@ def collect_position_states(model, tokenizer, prompts: list[str], *, batch_size:
     for start in range(0, len(texts), batch_size):
         batch = texts[start:start + batch_size]
         if rows_by_ids is not None:
-            # Skip forward entirely for single-item batches whose only requested positions are excluded (#1082).
+            cpu_inputs = _left_padded(tokenizer, rows_by_ids[start:start + batch_size], "cpu")
+            # Skip the expensive model forward when every item in this batch is excluded for all requested
+            # generation positions, while still populating CPU-only mapping diagnostics (PR #1107 review round 2).
             if only_gen_positions and all(
                 (start + r) in no_answer_set or (start + r) in merged_set or not rows_by_ids[start + r]
                 for r in range(len(batch))
             ):
+                for row in range(len(batch)):
+                    item = start + row
+                    ids_row = _row_values(cpu_inputs["input_ids"][row])
+                    real_positions = _real_positions(ids_row, _mask_for(cpu_inputs, row))
+                    real_ids = [ids_row[position] for position in real_positions]
+                    own = text_ids[item]
+                    span, ambiguous = _contiguous_start(real_ids, own)
+                    if span is None:
+                        (ambiguous_matches if ambiguous else unmapped).append(item)
+                    else:
+                        added[item] = (span, len(real_ids) - len(own) - span)
                 if progress is not None:
                     progress(min(start + len(batch), len(texts)), len(texts))
                 continue
-            cpu_inputs = _left_padded(tokenizer, rows_by_ids[start:start + batch_size], "cpu")
         else:
             cpu_inputs = tokenize_rendered(tokenizer, batch, return_tensors="pt", padding=True,
                                            padding_side="left")

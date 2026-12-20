@@ -1967,8 +1967,11 @@ class StrengthSearch:
                 if hasattr(base_model, "buffers"):
                     tensors.extend(base_model.buffers())
                 if tensors and all(isinstance(t, torch.Tensor) and t.device.type != "meta" for t in tensors):
-                    sig = tuple((t.data_ptr(), int(t._version)) for t in tensors)
-                    base_key = (id(base_model), sig)
+                    modes = tuple(bool(getattr(m, "training", False)) for m in base_model.modules()) \
+                        if hasattr(base_model, "modules") else (bool(getattr(base_model, "training", False)),)
+                    if not any(modes):
+                        sig = tuple((t.data_ptr(), int(t._version)) for t in tensors)
+                        base_key = (id(base_model), sig, modes)
             except RuntimeError:
                 base_key = None
         if base_key is not None:
