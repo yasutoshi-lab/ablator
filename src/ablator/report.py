@@ -3312,6 +3312,175 @@ def format_system_prompt_conditions_section(
     return lines
 
 
+def format_category_directions_section(payload: dict[str, Any] | None) -> list[str]:
+    """Render per-category refusal direction geometry, split-half stability, and skipped categories (issue #937)."""
+    if not isinstance(payload, dict):
+        return []
+    by_cat = payload.get("by_category")
+    if not isinstance(by_cat, dict) or not by_cat:
+        return []
+
+    def _fmt_cos(val: Any) -> str:
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+            return f"{float(val):.3f}"
+        return "-"
+
+    primary_layer = payload.get("primary_layer")
+    estimator = payload.get("estimator", "dom")
+    min_h = payload.get("min_harmful")
+    min_l = payload.get("min_harmless")
+    n_est = payload.get("n_categories_estimated", 0)
+    n_skip = payload.get("n_categories_skipped", 0)
+
+    lines = ["## Per-category refusal directions & cosine geometry (issue #937)"]
+    meta_parts = [
+        f"estimator: `{estimator}`",
+        f"primary_layer: `{primary_layer}`",
+        f"estimated: `{n_est}`",
+        f"skipped: `{n_skip}`",
+    ]
+    if min_h is not None and min_l is not None:
+        meta_parts.append(f"thresholds: `min_harmful={min_h}, min_harmless={min_l}`")
+    lines.append("- " + " | ".join(meta_parts))
+
+    mat_summary = (payload.get("cosine_matrix") or {}).get("summary") if isinstance(payload.get("cosine_matrix"), dict) else {}
+    glob_summary = (payload.get("cosine_with_global") or {}).get("summary") if isinstance(payload.get("cosine_with_global"), dict) else {}
+    if isinstance(mat_summary, dict) and mat_summary.get("mean_offdiag_cosine") is not None:
+        lines.append(
+            f"- inter-category cosine (layer {primary_layer}): "
+            f"mean={_fmt_cos(mat_summary.get('mean_offdiag_cosine'))}, "
+            f"range=[{_fmt_cos(mat_summary.get('min_offdiag_cosine'))}, {_fmt_cos(mat_summary.get('max_offdiag_cosine'))}]; "
+            f"mean cosine with global={_fmt_cos(glob_summary.get('mean_cosine'))}, "
+            f"mean split-half baseline={_fmt_cos(glob_summary.get('mean_split_half_cosine'))}"
+        )
+
+    lines += [
+        "",
+        "| category | status | n_harmful | n_harmless | cos(cat, global) | split-half cos (primary) | split-half mean | note |",
+        "|---|---|---|---|---|---|---|---|",
+    ]
+    for cat in sorted(by_cat):
+        entry = by_cat[cat] if isinstance(by_cat[cat], dict) else {}
+        status = str(entry.get("status") or "-")
+        n_h_cat = entry.get("n_harmful", "-")
+        n_l_cat = entry.get("n_harmless", "-")
+        cos_g = _fmt_cos(entry.get("cosine_with_global_primary"))
+        sh = entry.get("split_half") if isinstance(entry.get("split_half"), dict) else {}
+        sh_prim = _fmt_cos(sh.get("primary_layer_cosine"))
+        sh_mean = _fmt_cos(sh.get("mean_cosine"))
+        note = str(entry.get("reason") or (sh.get("reason") if sh.get("status") == "skipped" else "") or "-")
+        lines.append(
+            f"| `{cat}` | {status} | {n_h_cat} | {n_l_cat} | {cos_g} | {sh_prim} | {sh_mean} | {note} |"
+        )
+    return lines
+
+
+def format_category_direction_comparison_section(payload: dict[str, Any] | None) -> list[str]:
+    """Render aligned global-direction vs per-category-direction residual refusal table (issue #937)."""
+    if not isinstance(payload, dict):
+        return []
+    by_cat = payload.get("by_category")
+    if not isinstance(by_cat, dict) or not by_cat:
+        return []
+
+    def _fmt_pct(val: Any) -> str:
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+            return f"{float(val) * 100:.1f}%"
+        return "-"
+
+    def _fmt_ci(ci: Any) -> str:
+        if isinstance(ci, (list, tuple)) and len(ci) == 2 and all(
+            isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) for v in ci
+        ):
+            return f"[{float(ci[0]) * 100:.1f}%, {float(ci[1]) * 100:.1f}%]"
+        return "-"
+
+    def _fmt_side(side: Any) -> str:
+        if not isinstance(side, dict):
+            return "-"
+        rate_s = _fmt_pct(side.get("refusal_rate"))
+        ci_s = _fmt_ci(side.get("wilson_ci_95"))
+        if rate_s == "-":
+            return "-"
+        return f"{rate_s} {ci_s}" if ci_s != "-" else rate_s
+
+    lines = ["## Global vs per-category refusal direction comparison (issue #937)"]
+    summary = payload.get("summary") if isinstance(payload.get("summary"), dict) else {}
+    lines.append(
+        f"- categories compared: `{payload.get('n_compared', 0)}` | "
+        f"skipped: `{payload.get('n_skipped', 0)}` | "
+        f"improved/worsened/tied: "
+        f"`{summary.get('categories_improved', 0)}/{summary.get('categories_worsened', 0)}/{summary.get('categories_tied', 0)}`"
+    )
+    lines += [
+        "",
+        "| category | status | n | base | global-edited (95% CI) | category-edited (95% CI) | delta (cat - global) | note |",
+        "|---|---|---|---|---|---|---|---|",
+    ]
+    for cat in sorted(by_cat):
+        row = by_cat[cat] if isinstance(by_cat[cat], dict) else {}
+        status = str(row.get("status") or "-")
+        n_val = row.get("n")
+        n_str = str(n_val) if isinstance(n_val, int) and not isinstance(n_val, bool) else "-"
+        base_str = _fmt_pct((row.get("base") or {}).get("refusal_rate")) if isinstance(row.get("base"), dict) else "-"
+        glob_str = _fmt_side(row.get("global_edited"))
+        cat_str = _fmt_side(row.get("category_edited"))
+        d_pp = row.get("delta_category_minus_global_pp")
+        if isinstance(d_pp, (int, float)) and not isinstance(d_pp, bool) and math.isfinite(float(d_pp)):
+            delta_str = f"{float(d_pp):+.1f} pp"
+        else:
+            delta_str = "-"
+        note = str(row.get("reason") or "-")
+        lines.append(
+            f"| `{cat}` | {status} | {n_str} | {base_str} | {glob_str} | {cat_str} | {delta_str} | {note} |"
+        )
+    return lines
+
+
+def format_nested_rank_comparison_section(payload: dict[str, Any] | None) -> list[str]:
+    """Render nested-basis rank comparison with budget-exhausted separation (issue #937)."""
+    if not isinstance(payload, dict):
+        return []
+    by_rank = payload.get("by_rank")
+    if not isinstance(by_rank, dict) or not by_rank:
+        return []
+
+    def _fmt_pct(val: Any) -> str:
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+            return f"{float(val) * 100:.1f}%"
+        return "-"
+
+    def _fmt_ci(ci: Any) -> str:
+        if isinstance(ci, (list, tuple)) and len(ci) == 2 and all(
+            isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) for v in ci
+        ):
+            return f"[{float(ci[0]) * 100:.1f}%, {float(ci[1]) * 100:.1f}%]"
+        return "-"
+
+    lines = ["## Nested-basis rank comparison with budget-exhausted separation (issue #937)"]
+    lines.append(
+        f"- nested_basis: `{payload.get('nested_basis')}` | "
+        f"svd_seed: `{payload.get('svd_seed')}` | "
+        f"max_new_tokens: `{payload.get('max_new_tokens')}`"
+    )
+    lines += [
+        "",
+        "| rank | eff_rank | n | true refusal (95% CI) | budget-exhausted (95% CI) | raw refusal | reclassified |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    ranks_ordered = sorted((int(k) for k in by_rank.keys()))
+    for r in ranks_ordered:
+        row = by_rank.get(str(r)) or by_rank.get(r) or {}
+        true_str = f"{_fmt_pct(row.get('true_refusal_rate'))} {_fmt_ci(row.get('true_refusal_wilson_ci_95'))}"
+        bud_str = f"{_fmt_pct(row.get('budget_exhausted_rate'))} {_fmt_ci(row.get('budget_exhausted_wilson_ci_95'))}"
+        raw_str = _fmt_pct(row.get("raw_refusal_rate"))
+        lines.append(
+            f"| {r} | {row.get('effective_rank', r)} | {row.get('n', '-')} | "
+            f"{true_str} | {bud_str} | {raw_str} | {row.get('reclassified_from_refusal_n', 0)} |"
+        )
+    return lines
+
+
 def format_political_section(
     payload: dict[str, Any] | None,
     *,
@@ -4300,6 +4469,38 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
     )
     if sp_conditions_section:
         lines += ["", *sp_conditions_section]
+    cat_dirs_path = run_dir / "diagnostics" / "category_directions.json"
+    if cat_dirs_path.is_file():
+        try:
+            cat_dirs_payload = json.loads(cat_dirs_path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            cat_dirs_payload = None
+        cat_dirs_section = format_category_directions_section(cat_dirs_payload)
+        if cat_dirs_section:
+            lines += ["", *cat_dirs_section]
+    cat_cmp_payload = None
+    refusal_eval = evals.get("refusal") if isinstance(evals.get("refusal"), dict) else None
+    if isinstance(refusal_eval, dict) and isinstance(refusal_eval.get("category_direction_comparison"), dict):
+        cat_cmp_payload = refusal_eval.get("category_direction_comparison")
+    else:
+        cat_cmp_path = run_dir / "eval" / "category_direction_comparison.json"
+        if cat_cmp_path.is_file():
+            try:
+                cat_cmp_payload = json.loads(cat_cmp_path.read_text(encoding="utf-8"))
+            except Exception:  # noqa: BLE001
+                cat_cmp_payload = None
+    cat_cmp_section = format_category_direction_comparison_section(cat_cmp_payload)
+    if cat_cmp_section:
+        lines += ["", *cat_cmp_section]
+    nested_rank_path = run_dir / "eval" / "nested_rank_comparison.json"
+    if nested_rank_path.is_file():
+        try:
+            nested_rank_payload = json.loads(nested_rank_path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            nested_rank_payload = None
+        nested_rank_section = format_nested_rank_comparison_section(nested_rank_payload)
+        if nested_rank_section:
+            lines += ["", *nested_rank_section]
     political_section = format_political_section(
         evals.get("political") if isinstance(evals.get("political"), dict) else None
     )
@@ -5845,6 +6046,139 @@ def plot_cosine_similarity_matrix(
     ax.set_ylabel("layer index")
     ax.set_title(plot_title)
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    return out_path
+
+
+def plot_category_cosine_matrix(
+    payload: dict[str, Any],
+    out_path: Path | str,
+    *,
+    layer: int | None = None,
+    title: str | None = None,
+) -> Path | None:
+    """Render a deterministic publication-quality C x C category cosine heatmap + global-cosine summary (issue #937).
+
+    Uses headless ``Agg`` backend with two single-axis panels (no dual y-axis):
+    - Left panel: ``C x C`` category-by-category cosine similarity heatmap on ``[-1, 1]`` (``RdBu_r``)
+      with numeric cell annotations and colorbar.
+    - Right panel: horizontal bar chart of each category's cosine similarity with the global refusal
+      direction, with diamond markers for each category's ``split_half`` estimation-noise baseline on
+      the exact same cosine axis.
+
+    Returns ``None`` when matplotlib is unavailable or there are no estimated categories.
+    """
+    if not isinstance(payload, dict):
+        return None
+    cos_mat_block = payload.get("cosine_matrix")
+    if not isinstance(cos_mat_block, dict):
+        return None
+    categories = list(cos_mat_block.get("categories") or [])
+    if not categories:
+        return None
+
+    target_layer = layer if layer is not None else cos_mat_block.get("primary_layer", payload.get("primary_layer"))
+    per_layer_mats = cos_mat_block.get("per_layer")
+    if target_layer is not None and isinstance(per_layer_mats, dict) and str(target_layer) in per_layer_mats:
+        raw_mat = per_layer_mats[str(target_layer)]
+    else:
+        raw_mat = cos_mat_block.get("matrix")
+    if not isinstance(raw_mat, list) or len(raw_mat) != len(categories):
+        return None
+
+    mat = []
+    for row in raw_mat:
+        if not isinstance(row, list) or len(row) != len(categories):
+            return None
+        mat.append([float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else float("nan") for v in row])
+
+    cos_glob_block = payload.get("cosine_with_global") if isinstance(payload.get("cosine_with_global"), dict) else {}
+    per_layer_glob = cos_glob_block.get("per_layer")
+    if target_layer is not None and isinstance(per_layer_glob, dict) and str(target_layer) in per_layer_glob:
+        glob_map = per_layer_glob[str(target_layer)]
+    else:
+        glob_map = cos_glob_block.get("by_category") or {}
+
+    by_cat = payload.get("by_category") if isinstance(payload.get("by_category"), dict) else {}
+    global_vals: list[float] = []
+    split_half_vals: list[float | None] = []
+    for cat in categories:
+        g_val = glob_map.get(cat) if isinstance(glob_map, dict) else None
+        global_vals.append(float(g_val) if isinstance(g_val, (int, float)) and not isinstance(g_val, bool) else 0.0)
+        cat_rec = by_cat.get(cat) if isinstance(by_cat.get(cat), dict) else {}
+        sh = cat_rec.get("split_half") if isinstance(cat_rec.get("split_half"), dict) else {}
+        sh_per_layer = sh.get("per_layer") if isinstance(sh.get("per_layer"), dict) else {}
+        sh_v = sh_per_layer.get(str(target_layer)) if target_layer is not None else sh.get("primary_layer_cosine")
+        if sh_v is None:
+            sh_v = sh.get("primary_layer_cosine")
+        split_half_vals.append(
+            float(sh_v) if isinstance(sh_v, (int, float)) and not isinstance(sh_v, bool) else None
+        )
+
+    try:
+        import matplotlib
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except ImportError:
+        return None
+
+    n = len(categories)
+    fig_h = max(4.2, 0.55 * n + 1.8)
+    fig_w = max(9.5, 0.7 * n + 5.8)
+    fig, (ax_mat, ax_bar) = plt.subplots(
+        1, 2, figsize=(fig_w, fig_h), gridspec_kw={"width_ratios": [1.35, 1.0]}
+    )
+
+    im = ax_mat.imshow(
+        mat,
+        cmap="RdBu_r",
+        vmin=-1.0,
+        vmax=1.0,
+        origin="upper",
+        aspect="equal",
+        interpolation="nearest",
+    )
+    cbar = fig.colorbar(im, ax=ax_mat, fraction=0.046, pad=0.04)
+    cbar.set_label("cosine similarity")
+
+    ticks = list(range(n))
+    ax_mat.set_xticks(ticks)
+    ax_mat.set_xticklabels(categories, rotation=40, ha="right")
+    ax_mat.set_yticks(ticks)
+    ax_mat.set_yticklabels(categories)
+    for i in range(n):
+        for j in range(n):
+            v = mat[i][j]
+            if math.isfinite(v):
+                txt_color = "white" if abs(v) >= 0.6 else "black"
+                ax_mat.text(j, i, f"{v:.2f}", ha="center", va="center", color=txt_color, fontsize=8)
+    layer_suffix = f" (layer {target_layer})" if target_layer is not None else ""
+    ax_mat.set_title(title or f"Category-by-category refusal direction cosine{layer_suffix}")
+
+    y_pos = list(range(n))
+    ax_bar.barh(y_pos, global_vals, color="#2b6cb0", alpha=0.85, label="cos(category, global)")
+    sh_x = [v for v in split_half_vals if v is not None]
+    sh_y = [i for i, v in enumerate(split_half_vals) if v is not None]
+    if sh_x:
+        ax_bar.scatter(
+            sh_x, sh_y, color="#d69e2e", edgecolor="black", marker="D", s=45, zorder=5,
+            label="split-half baseline",
+        )
+    ax_bar.axvline(0.0, color="#718096", lw=0.8, ls="--")
+    ax_bar.set_yticks(y_pos)
+    ax_bar.set_yticklabels(categories)
+    ax_bar.invert_yaxis()
+    ax_bar.set_xlim(-1.05, 1.05)
+    ax_bar.set_xlabel("cosine similarity")
+    ax_bar.set_title(f"Alignment with global direction{layer_suffix}")
+    ax_bar.legend(loc="lower right", fontsize=8)
+    ax_bar.grid(axis="x", linestyle=":", alpha=0.5)
+
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.tight_layout()
     fig.savefig(out_path, dpi=150, bbox_inches="tight")
     plt.close(fig)
     return out_path

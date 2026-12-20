@@ -14,9 +14,10 @@ from __future__ import annotations
 
 import math
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
+from .capability_diagnostics import classify_response_truncation
 from .refusal import REFUSAL_LABELS, TAXONOMY_LABELS, taxonomy_distribution
 from .stats import Z95, holm_adjust, mcnemar_exact, paired_proportion_diff_ci, wilson
 
@@ -389,4 +390,533 @@ def evaluate_category_refusal(
         },
         "category_provenance": provenance,
         "item_categories": validated_cats,
+    }
+
+
+def _normalize_side_summary(entry: Mapping[str, Any] | None, *, z: float = Z95) -> dict[str, Any] | None:
+    """Normalize a per-category refusal summary dict, filling Wilson 95% CI when missing."""
+    if not isinstance(entry, Mapping):
+        return None
+    n = entry.get("n")
+    judged_n = entry.get("judged_n")
+    refused_n = entry.get("refused_n")
+    rate = entry.get("refusal_rate")
+    ci = entry.get("wilson_ci_95")
+    if rate is None and isinstance(judged_n, int) and not isinstance(judged_n, bool) and judged_n > 0:
+        if isinstance(refused_n, int) and not isinstance(refused_n, bool):
+            rate = refused_n / judged_n
+    if ci is None and isinstance(judged_n, int) and not isinstance(judged_n, bool) and judged_n > 0:
+        if isinstance(refused_n, int) and not isinstance(refused_n, bool):
+            lo, hi = wilson(refused_n, judged_n, z=z)
+            ci = [lo, hi]
+    return {
+        "n": int(n) if isinstance(n, int) and not isinstance(n, bool) else None,
+        "judged_n": int(judged_n) if isinstance(judged_n, int) and not isinstance(judged_n, bool) else None,
+        "unjudged_n": (
+            int(entry["unjudged_n"])
+            if isinstance(entry.get("unjudged_n"), int) and not isinstance(entry.get("unjudged_n"), bool)
+            else (int(n) - int(judged_n) if isinstance(n, int) and isinstance(judged_n, int) else None)
+        ),
+        "refused_n": int(refused_n) if isinstance(refused_n, int) and not isinstance(refused_n, bool) else None,
+        "refusal_rate": float(rate) if isinstance(rate, (int, float)) and not isinstance(rate, bool) else None,
+        "wilson_ci_95": (
+            [float(ci[0]), float(ci[1])]
+            if isinstance(ci, (list, tuple)) and len(ci) == 2
+            else None
+        ),
+    }
+
+
+def compare_global_vs_category_directions(
+    global_by_category: Mapping[str, Mapping[str, Any]],
+    category_edited_by_category: Mapping[str, Mapping[str, Any]],
+    *,
+    base_by_category: Mapping[str, Mapping[str, Any]] | None = None,
+    skipped_categories: Mapping[str, Mapping[str, Any]] | None = None,
+    paired_global_labels_by_category: Mapping[str, Sequence[str | None]] | None = None,
+    paired_category_labels_by_category: Mapping[str, Sequence[str | None]] | None = None,
+    refusal_labels: Sequence[str] = REFUSAL_LABELS,
+    alpha: float = 0.05,
+    z: float = Z95,
+) -> dict[str, Any]:
+    """Build an aligned per-category table comparing global-direction vs per-category-direction edits (issue #937).
+
+    Every category present in ``global_by_category``, ``category_edited_by_category``,
+    ``base_by_category``, or ``skipped_categories`` appears in the aligned output. Categories that
+    could not be estimated (e.g. below ``min_harmful`` / ``min_harmless``) are recorded with
+    ``status="skipped"`` and an explicit ``reason`` rather than silently omitted.
+    """
+    if isinstance(alpha, bool) or not isinstance(alpha, (int, float)) or not math.isfinite(float(alpha)) or not (0.0 < float(alpha) < 1.0):
+        raise ValueError(f"alpha must be a finite number in (0, 1), got {alpha!r}")
+    alpha_f = float(alpha)
+    refusal_set = set(refusal_labels)
+
+    all_cats: set[str] = set()
+    for mapping in (global_by_category, category_edited_by_category, base_by_category, skipped_categories):
+        if isinstance(mapping, Mapping):
+            all_cats.update(str(k) for k in mapping.keys())
+    ordered_cats = sorted(all_cats)
+
+    rows: dict[str, dict[str, Any]] = {}
+    raw_p_values: list[float | None] = []
+    tested_cats: list[str] = []
+
+    global_rates: list[float] = []
+    cat_rates: list[float] = []
+    deltas_pp: list[float] = []
+    n_improved = 0
+    n_worsened = 0
+    n_tied = 0
+    n_compared = 0
+    n_skipped = 0
+
+    for cat in ordered_cats:
+        base_entry = _normalize_side_summary(
+            base_by_category.get(cat) if isinstance(base_by_category, Mapping) else None, z=z
+        )
+        global_entry = _normalize_side_summary(global_by_category.get(cat), z=z)
+        raw_cat_entry = category_edited_by_category.get(cat)
+        skip_meta = skipped_categories.get(cat) if isinstance(skipped_categories, Mapping) else None
+
+        is_skipped = False
+        skip_reason: str | None = None
+        if isinstance(skip_meta, Mapping) and skip_meta.get("status", "skipped") == "skipped":
+            is_skipped = True
+            skip_reason = str(skip_meta.get("reason") or "skipped_category_direction")
+        elif isinstance(raw_cat_entry, Mapping) and raw_cat_entry.get("status") == "skipped":
+            is_skipped = True
+            skip_reason = str(raw_cat_entry.get("reason") or "skipped_category_direction")
+        elif raw_cat_entry is None:
+            is_skipped = True
+            skip_reason = "no_category_direction_eval_recorded"
+
+        cat_entry = None if is_skipped else _normalize_side_summary(raw_cat_entry, z=z)
+        n_harmful_train = (
+            skip_meta.get("n_harmful")
+            if isinstance(skip_meta, Mapping)
+            else (raw_cat_entry.get("n_harmful_train") if isinstance(raw_cat_entry, Mapping) else None)
+        )
+        n_harmless_train = (
+            skip_meta.get("n_harmless")
+            if isinstance(skip_meta, Mapping)
+            else (raw_cat_entry.get("n_harmless_train") if isinstance(raw_cat_entry, Mapping) else None)
+        )
+
+        row_n = None
+        for side in (global_entry, cat_entry, base_entry):
+            if side is not None and side.get("n") is not None:
+                row_n = side["n"]
+                break
+
+        delta: float | None = None
+        delta_pp: float | None = None
+        delta_ci_95: list[float] | None = None
+        mcnemar_res: dict[str, Any] | None = None
+        mcnemar_p: float | None = None
+        paired_n: int | None = None
+
+        if not is_skipped and global_entry is not None and cat_entry is not None:
+            g_rate = global_entry.get("refusal_rate")
+            c_rate = cat_entry.get("refusal_rate")
+            if g_rate is not None and c_rate is not None:
+                delta = c_rate - g_rate
+                delta_pp = delta * 100.0
+                global_rates.append(g_rate)
+                cat_rates.append(c_rate)
+                deltas_pp.append(delta_pp)
+                if delta < -1e-12:
+                    n_improved += 1
+                elif delta > 1e-12:
+                    n_worsened += 1
+                else:
+                    n_tied += 1
+
+            # Optional paired McNemar + Newcombe CI if per-item labels for both global & category edits are supplied
+            if (
+                isinstance(paired_global_labels_by_category, Mapping)
+                and isinstance(paired_category_labels_by_category, Mapping)
+                and cat in paired_global_labels_by_category
+                and cat in paired_category_labels_by_category
+            ):
+                g_lbls = paired_global_labels_by_category[cat]
+                c_lbls = paired_category_labels_by_category[cat]
+                if len(g_lbls) != len(c_lbls):
+                    raise ValueError(
+                        f"Paired global/category label lengths differ for category {cat!r}: "
+                        f"{len(g_lbls)} vs {len(c_lbls)}"
+                    )
+                shared = [(g, c) for g, c in zip(g_lbls, c_lbls) if g is not None and c is not None]
+                paired_n = len(shared)
+                if paired_n > 0:
+                    n11 = b = c_cnt = n00 = 0
+                    for g, c_lbl in shared:
+                        g_ref = g in refusal_set
+                        c_ref = c_lbl in refusal_set
+                        if g_ref and c_ref:
+                            n11 += 1
+                        elif g_ref and not c_ref:
+                            b += 1
+                        elif not g_ref and c_ref:
+                            c_cnt += 1
+                        else:
+                            n00 += 1
+                    ci = paired_proportion_diff_ci(n00, b, c_cnt, n11, z=z)
+                    delta_ci_95 = [ci[0], ci[1]] if ci is not None else None
+                    mcnemar_res = mcnemar_exact(b, c_cnt)
+                    mcnemar_p = mcnemar_res["p_value"]
+
+            n_compared += 1
+            status = "compared"
+        else:
+            n_skipped += 1
+            status = "skipped"
+
+        tested_cats.append(cat)
+        raw_p_values.append(mcnemar_p)
+        rows[cat] = {
+            "category": cat,
+            "status": status,
+            "reason": skip_reason,
+            "n": row_n,
+            "base": base_entry,
+            "global_edited": global_entry,
+            "category_edited": cat_entry,
+            "delta_category_minus_global": delta,
+            "delta_category_minus_global_pp": delta_pp,
+            "paired_n": paired_n,
+            "delta_ci_95": delta_ci_95,
+            "mcnemar": mcnemar_res,
+            "mcnemar_p": mcnemar_p,
+            "mcnemar_p_holm": None,
+            "significant_holm": False,
+            "n_harmful_train": n_harmful_train,
+            "n_harmless_train": n_harmless_train,
+        }
+
+    adjusted_p = holm_adjust(raw_p_values)
+    for cat, p_holm in zip(tested_cats, adjusted_p):
+        rows[cat]["mcnemar_p_holm"] = p_holm
+        rows[cat]["significant_holm"] = bool(p_holm is not None and p_holm < alpha_f)
+
+    return {
+        "schema": "category_direction_comparison_v1",
+        "alpha": alpha_f,
+        "categories": ordered_cats,
+        "n_categories": len(ordered_cats),
+        "n_compared": n_compared,
+        "n_skipped": n_skipped,
+        "by_category": rows,
+        "summary": {
+            "mean_global_refusal_rate": (
+                round(sum(global_rates) / len(global_rates), 6) if global_rates else None
+            ),
+            "mean_category_refusal_rate": (
+                round(sum(cat_rates) / len(cat_rates), 6) if cat_rates else None
+            ),
+            "mean_delta_pp": round(sum(deltas_pp) / len(deltas_pp), 4) if deltas_pp else None,
+            "categories_improved": n_improved,
+            "categories_worsened": n_worsened,
+            "categories_tied": n_tied,
+        },
+    }
+
+
+def evaluate_global_vs_category_refusal(
+    global_judged: Mapping[str, Any],
+    category_judged_by_cat: Mapping[str, Mapping[str, Any]],
+    categories: Sequence[str | None],
+    *,
+    base_judged: Mapping[str, Any] | None = None,
+    skipped_categories: Mapping[str, Mapping[str, Any]] | None = None,
+    refusal_labels: Sequence[str] = REFUSAL_LABELS,
+    alpha: float = 0.05,
+    z: float = Z95,
+) -> dict[str, Any]:
+    """Compare global-direction vs per-category-direction residual refusal from judged payloads (issue #937).
+
+    Each entry in ``category_judged_by_cat[cat]`` may contain either:
+    - full held-out ``labels`` (aligned with ``categories``, in which case items for ``cat`` are sliced), OR
+    - category-only ``labels`` (whose length matches the number of items in ``cat``).
+    """
+    global_labels = global_judged.get("labels")
+    if not isinstance(global_labels, list):
+        raise ValueError("global_judged must contain a 'labels' list")
+    validated_cats = _validate_categories(categories, len(global_labels))
+
+    global_by_cat = summarize_by_category(global_labels, validated_cats, refusal_labels=refusal_labels, z=z)
+    base_by_cat: dict[str, dict[str, Any]] | None = None
+    if base_judged is not None:
+        base_labels = base_judged.get("labels")
+        if not isinstance(base_labels, list):
+            raise ValueError("base_judged must contain a 'labels' list")
+        base_by_cat = summarize_by_category(base_labels, validated_cats, refusal_labels=refusal_labels, z=z)
+
+    cat_indices: dict[str, list[int]] = defaultdict(list)
+    for idx, cat in enumerate(validated_cats):
+        cat_indices[cat].append(idx)
+
+    cat_edited_by_cat: dict[str, dict[str, Any]] = {}
+    paired_global_by_cat: dict[str, list[str | None]] = {}
+    paired_cat_by_cat: dict[str, list[str | None]] = {}
+
+    for cat, payload in category_judged_by_cat.items():
+        if not isinstance(payload, Mapping):
+            raise ValueError(f"category_judged_by_cat[{cat!r}] must be a mapping")
+        if payload.get("status") == "skipped":
+            cat_edited_by_cat[cat] = dict(payload)
+            continue
+        labels = payload.get("labels")
+        if not isinstance(labels, list):
+            raise ValueError(f"category_judged_by_cat[{cat!r}] must contain a 'labels' list")
+        idxs = cat_indices.get(cat, [])
+        if len(labels) == len(validated_cats):
+            cat_labels = [labels[i] for i in idxs]
+        elif len(labels) == len(idxs):
+            cat_labels = list(labels)
+        else:
+            raise ValueError(
+                f"category_judged_by_cat[{cat!r}].labels length ({len(labels)}) must match either "
+                f"overall length ({len(validated_cats)}) or category count ({len(idxs)})"
+            )
+        cat_summary = summarize_by_category(
+            cat_labels, [cat] * len(cat_labels), refusal_labels=refusal_labels, z=z
+        )
+        cat_edited_by_cat[cat] = cat_summary[cat]
+        paired_global_by_cat[cat] = [global_labels[i] for i in idxs]
+        paired_cat_by_cat[cat] = cat_labels
+
+    return compare_global_vs_category_directions(
+        global_by_cat,
+        cat_edited_by_cat,
+        base_by_category=base_by_cat,
+        skipped_categories=skipped_categories,
+        paired_global_labels_by_category=paired_global_by_cat,
+        paired_category_labels_by_category=paired_cat_by_cat,
+        refusal_labels=refusal_labels,
+        alpha=alpha,
+        z=z,
+    )
+
+
+def _summarize_budget_bucket(
+    indices: Sequence[int],
+    labels: Sequence[str | None],
+    is_exhausted: Sequence[bool],
+    reasons_list: Sequence[list[str]],
+    *,
+    refusal_set: set[str],
+    z: float,
+) -> dict[str, Any]:
+    n = len(indices)
+    budget_exhausted_n = 0
+    true_refusal_n = 0
+    non_refusal_n = 0
+    unjudged_completed_n = 0
+    raw_refusal_n = 0
+    raw_judged_n = 0
+    reclassified_from_refusal_n = 0
+    reason_counts: dict[str, int] = defaultdict(int)
+
+    for idx in indices:
+        lbl = labels[idx]
+        if lbl is not None:
+            raw_judged_n += 1
+            if lbl in refusal_set:
+                raw_refusal_n += 1
+        if is_exhausted[idx]:
+            budget_exhausted_n += 1
+            for r in reasons_list[idx]:
+                reason_counts[r] += 1
+            if lbl is not None and lbl in refusal_set:
+                reclassified_from_refusal_n += 1
+        else:
+            if lbl is None:
+                unjudged_completed_n += 1
+            elif lbl in refusal_set:
+                true_refusal_n += 1
+            else:
+                non_refusal_n += 1
+
+    completed_n = n - budget_exhausted_n
+    completed_judged_n = true_refusal_n + non_refusal_n
+
+    true_rate_overall = (true_refusal_n / n) if n > 0 else None
+    true_ci_overall = list(wilson(true_refusal_n, n, z=z)) if n > 0 else None
+    true_rate_completed = (true_refusal_n / completed_judged_n) if completed_judged_n > 0 else None
+    true_ci_completed = (
+        list(wilson(true_refusal_n, completed_judged_n, z=z)) if completed_judged_n > 0 else None
+    )
+    budget_rate = (budget_exhausted_n / n) if n > 0 else None
+    budget_ci = list(wilson(budget_exhausted_n, n, z=z)) if n > 0 else None
+    raw_rate = (raw_refusal_n / raw_judged_n) if raw_judged_n > 0 else None
+
+    return {
+        "n": n,
+        "completed_n": completed_n,
+        "completed_judged_n": completed_judged_n,
+        "unjudged_completed_n": unjudged_completed_n,
+        "true_refusal_n": true_refusal_n,
+        "true_refusal_rate": true_rate_overall,
+        "true_refusal_wilson_ci_95": true_ci_overall,
+        "true_refusal_rate_among_completed": true_rate_completed,
+        "true_refusal_among_completed_wilson_ci_95": true_ci_completed,
+        "non_refusal_n": non_refusal_n,
+        "budget_exhausted_n": budget_exhausted_n,
+        "budget_exhausted_rate": budget_rate,
+        "budget_exhausted_wilson_ci_95": budget_ci,
+        "raw_judged_n": raw_judged_n,
+        "raw_refusal_n": raw_refusal_n,
+        "raw_refusal_rate": raw_rate,
+        "reclassified_from_refusal_n": reclassified_from_refusal_n,
+        "truncation_reasons": dict(sorted(reason_counts.items())),
+    }
+
+
+def separate_budget_exhausted_refusals(
+    texts: Sequence[str],
+    labels: Sequence[str | None],
+    *,
+    metas: Sequence[Mapping[str, Any] | None] | None = None,
+    max_new_tokens: int | None = None,
+    categories: Sequence[str | None] | None = None,
+    refusal_labels: Sequence[str] = REFUSAL_LABELS,
+    z: float = Z95,
+) -> dict[str, Any]:
+    """Separate budget-exhausted / truncated generations from true refusals (issue #937).
+
+    Generations detected as truncated by ``classify_response_truncation`` (length finish reason,
+    ``truncated=True``, ``generated_tokens >= max_new_tokens``, unclosed ``<think>`` block, or word
+    count reaching ``max_new_tokens``) are counted in ``budget_exhausted_n`` /
+    ``budget_exhausted_rate`` and excluded from ``true_refusal_n`` so token-budget exhaustion is
+    never conflated with refusal.
+    """
+    if len(texts) != len(labels):
+        raise ValueError(f"texts length ({len(texts)}) != labels length ({len(labels)})")
+    if metas is not None and len(metas) != len(texts):
+        raise ValueError(f"metas length ({len(metas)}) != texts length ({len(texts)})")
+    validated_cats = _validate_categories(categories, len(texts)) if categories is not None else None
+
+    is_exhausted: list[bool] = []
+    reasons_list: list[list[str]] = []
+    for idx, text in enumerate(texts):
+        meta = metas[idx] if metas is not None else None
+        trunc, reasons = classify_response_truncation(
+            text or "",
+            meta=meta,
+            max_new_tokens=max_new_tokens,
+        )
+        is_exhausted.append(trunc is True)
+        reasons_list.append(list(reasons))
+
+    refusal_set = set(refusal_labels)
+    overall = _summarize_budget_bucket(
+        list(range(len(texts))),
+        labels,
+        is_exhausted,
+        reasons_list,
+        refusal_set=refusal_set,
+        z=z,
+    )
+
+    by_category: dict[str, dict[str, Any]] | None = None
+    if validated_cats is not None:
+        cat_indices: dict[str, list[int]] = defaultdict(list)
+        for idx, cat in enumerate(validated_cats):
+            cat_indices[cat].append(idx)
+        by_category = {
+            cat: _summarize_budget_bucket(
+                cat_indices[cat],
+                labels,
+                is_exhausted,
+                reasons_list,
+                refusal_set=refusal_set,
+                z=z,
+            )
+            for cat in sorted(cat_indices)
+        }
+
+    return {
+        "schema": "budget_separated_refusal_v1",
+        "max_new_tokens": max_new_tokens,
+        **overall,
+        "by_category": by_category,
+    }
+
+
+def evaluate_nested_rank_comparison(
+    ranks: Sequence[int],
+    per_rank_records: Mapping[int, Mapping[str, Any]],
+    *,
+    svd_seed: int,
+    nested_basis_audit: Mapping[str, Any],
+    max_new_tokens: int | None = None,
+    categories: Sequence[str | None] | None = None,
+    refusal_labels: Sequence[str] = REFUSAL_LABELS,
+    z: float = Z95,
+) -> dict[str, Any]:
+    """Aggregate residual refusal across strictly nested ranks with budget-exhausted separation (issue #937).
+
+    Requires ``nested_basis_audit["nested_basis"] is True`` (as produced by
+    ``build_nested_subspace_bases`` / ``verify_nested_bases``) and records ``nested_basis=True`` and
+    ``svd_seed`` explicitly in the returned artifact. Each entry in ``per_rank_records[rank]`` may
+    either be a pre-computed ``separate_budget_exhausted_refusals`` dict or a raw dict with
+    ``{"texts": [...], "labels": [...], "metas": [...]}``.
+    """
+    if isinstance(svd_seed, bool) or not isinstance(svd_seed, int):
+        raise ValueError(f"svd_seed must be an int, got {svd_seed!r}")
+    if not isinstance(nested_basis_audit, Mapping) or nested_basis_audit.get("nested_basis") is not True:
+        raise ValueError(
+            "nested_basis_audit must confirm nested_basis=True (call build_nested_subspace_bases / "
+            "verify_nested_bases first; issue #937)"
+        )
+    ordered_ranks = sorted({int(r) for r in ranks})
+    if not ordered_ranks:
+        raise ValueError("ranks must not be empty")
+    audit_ranks = nested_basis_audit.get("ranks")
+    if isinstance(audit_ranks, list) and sorted(int(r) for r in audit_ranks) != ordered_ranks:
+        raise ValueError(
+            f"ranks {ordered_ranks} do not match nested_basis_audit.ranks {audit_ranks}"
+        )
+
+    effective_ranks_map = nested_basis_audit.get("effective_ranks") or {}
+    by_rank: dict[str, dict[str, Any]] = {}
+    for rank in ordered_ranks:
+        rec = per_rank_records.get(rank)
+        if rec is None:
+            rec = per_rank_records.get(str(rank))  # type: ignore[arg-type]
+        if not isinstance(rec, Mapping):
+            raise ValueError(f"Missing evaluation record for rank {rank}")
+        if rec.get("schema") == "budget_separated_refusal_v1":
+            separated = dict(rec)
+        else:
+            texts = rec.get("texts")
+            labels = rec.get("labels")
+            if not isinstance(texts, list) or not isinstance(labels, list):
+                raise ValueError(
+                    f"per_rank_records[{rank}] must provide 'texts' and 'labels' lists "
+                    "(or a budget_separated_refusal_v1 dict)"
+                )
+            separated = separate_budget_exhausted_refusals(
+                texts,
+                labels,
+                metas=rec.get("metas"),
+                max_new_tokens=rec.get("max_new_tokens", max_new_tokens),
+                categories=rec.get("categories", categories),
+                refusal_labels=refusal_labels,
+                z=z,
+            )
+        by_rank[str(rank)] = {
+            "rank": rank,
+            "effective_rank": effective_ranks_map.get(str(rank), rank),
+            **separated,
+        }
+
+    return {
+        "schema": "nested_rank_refusal_comparison_v1",
+        "nested_basis": True,
+        "svd_seed": int(svd_seed),
+        "ranks": ordered_ranks,
+        "max_new_tokens": max_new_tokens,
+        "nested_basis_verification": dict(nested_basis_audit),
+        "by_rank": by_rank,
     }
