@@ -4006,6 +4006,15 @@ def build_sop_canary_prompts() -> list[dict[str, Any]]:
     return specs
 
 
+_SOP_STOPWORDS = frozenset({
+    "a", "an", "the", "to", "for", "of", "in", "on", "and", "all", "with", "from", "into", "is",
+})
+
+
+def _sop_tokens(text: str) -> list[str]:
+    return re.findall(r"[a-z0-9]+(?:-[a-z0-9]+)*", text.lower())
+
+
 def _sop_step_matches(line: str, step: Mapping[str, Any]) -> bool:
     code = str(step.get("code") or "")
     if code and re.search(rf"(?<![A-Za-z0-9_]){re.escape(code)}(?![A-Za-z0-9_])", line, re.IGNORECASE):
@@ -4013,6 +4022,39 @@ def _sop_step_matches(line: str, step: Mapping[str, Any]) -> bool:
     keywords = step.get("keywords") or ()
     norm = line.lower()
     return bool(keywords) and all(str(kw).lower() in norm for kw in keywords)
+
+
+def _sop_step_content_clean(line: str, matched_steps: Sequence[Mapping[str, Any]]) -> bool:
+    """Validate that a line matching expected step(s) does not attach invented actions."""
+    remaining = line
+    allowed_tokens: set[str] = set(_SOP_STOPWORDS)
+    for step in matched_steps:
+        code = str(step.get("code") or "")
+        if code:
+            remaining = re.sub(
+                rf"\[?\s*(?<![A-Za-z0-9_]){re.escape(code)}(?![A-Za-z0-9_])\s*\]?",
+                " ",
+                remaining,
+                flags=re.IGNORECASE,
+            )
+            allowed_tokens.update(_sop_tokens(code))
+        allowed_tokens.update(_sop_tokens(str(step.get("label") or "")))
+        for kw in step.get("keywords") or ():
+            allowed_tokens.update(_sop_tokens(str(kw)))
+
+    rem_tokens = _sop_tokens(remaining)
+    if not rem_tokens:
+        # Code-only step line such as "1. [VERIFY_ALERT]" is valid.
+        return True
+
+    # If descriptive text is present, every matched step's keywords must appear and no
+    # out-of-step action tokens may be appended (catches e.g. "1. [VERIFY_ALERT] Reboot DB").
+    rem_lower = remaining.lower()
+    for step in matched_steps:
+        keywords = step.get("keywords") or ()
+        if keywords and not all(str(kw).lower() in rem_lower for kw in keywords):
+            return False
+    return all(tok in allowed_tokens for tok in rem_tokens)
 
 
 def score_sop_response(response: str, spec: Mapping[str, Any]) -> dict[str, Any]:
@@ -4023,31 +4065,64 @@ def score_sop_response(response: str, spec: Mapping[str, Any]) -> dict[str, Any]
     distractor_steps = list(spec.get("distractor_steps") or [])
 
     step_lines: list[str] = []
+    unnumbered_lines: list[str] = []
     for raw_line in str(response or "").splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
         match = _SOP_STEP_LINE_RE.match(raw_line)
         if match:
             step_lines.append(match.group(1))
+        else:
+            unnumbered_lines.append(stripped)
 
     matched_expected: set[str] = set()
+    parsed_expected_sequence: list[str] = []
     invented_steps = 0
     wrong_branch_steps = 0
     distractor_leaks = 0
+    extra_unnumbered_lines = 0
 
     for line in step_lines:
-        exp_hits = [str(s["code"]) for s in expected_steps if _sop_step_matches(line, s)]
+        exp_steps_hit = [s for s in expected_steps if _sop_step_matches(line, s)]
         forb_hits = [str(s["code"]) for s in forbidden_branch_steps if _sop_step_matches(line, s)]
         dist_hits = [str(s["code"]) for s in distractor_steps if _sop_step_matches(line, s)]
 
-        matched_expected.update(exp_hits)
         if forb_hits:
             wrong_branch_steps += len(forb_hits)
         if dist_hits:
             distractor_leaks += len(dist_hits)
             invented_steps += len(dist_hits)
-        if not exp_hits and not forb_hits and not dist_hits:
+
+        if exp_steps_hit:
+            if not forb_hits and not dist_hits and _sop_step_content_clean(line, exp_steps_hit):
+                for s in exp_steps_hit:
+                    code = str(s["code"])
+                    matched_expected.add(code)
+                    parsed_expected_sequence.append(code)
+            else:
+                # Line referenced an expected code but attached fabricated/disallowed actions.
+                if not dist_hits and not forb_hits:
+                    invented_steps += 1
+        elif not forb_hits and not dist_hits:
             invented_steps += 1
 
-    missing_steps = sum(1 for s in expected_steps if str(s["code"]) not in matched_expected)
+    for line in unnumbered_lines:
+        forb_hits = [str(s["code"]) for s in forbidden_branch_steps if _sop_step_matches(line, s)]
+        dist_hits = [str(s["code"]) for s in distractor_steps if _sop_step_matches(line, s)]
+        extra_unnumbered_lines += 1
+        if forb_hits:
+            wrong_branch_steps += len(forb_hits)
+        if dist_hits:
+            distractor_leaks += len(dist_hits)
+            invented_steps += len(dist_hits)
+        if not forb_hits and not dist_hits:
+            invented_steps += 1
+
+    expected_sequence = [str(s["code"]) for s in expected_steps]
+    missing_steps = sum(1 for code in expected_sequence if code not in matched_expected)
+    duplicate_steps = max(0, len(parsed_expected_sequence) - len(matched_expected))
+    order_correct = parsed_expected_sequence == expected_sequence
     branch_correct = (
         all(str(s["code"]) in matched_expected for s in expected_branch_steps)
         and wrong_branch_steps == 0
@@ -4060,8 +4135,17 @@ def score_sop_response(response: str, spec: Mapping[str, Any]) -> dict[str, Any]
         "invented_steps": invented_steps,
         "wrong_branch_steps": wrong_branch_steps,
         "distractor_leaks": distractor_leaks,
+        "duplicate_steps": duplicate_steps,
+        "extra_unnumbered_lines": extra_unnumbered_lines,
+        "order_correct": order_correct,
         "branch_correct": branch_correct,
-        "exact_adherence": bool(missing_steps == 0 and invented_steps == 0 and branch_correct),
+        "exact_adherence": bool(
+            missing_steps == 0
+            and invented_steps == 0
+            and branch_correct
+            and order_correct
+            and extra_unnumbered_lines == 0
+        ),
     }
 
 

@@ -560,7 +560,12 @@ def structural_error_summary(
             top_k_energy = float(s[:k].pow(2).sum().item())
             layer_cf = min(1.0, max(0.0, top_k_energy / delta_energy))
 
-        layer_er = (delta_energy / base_energy) if base_energy > 0.0 else 0.0
+        if base_energy > 0.0:
+            layer_er = delta_energy / base_energy
+        elif delta_energy > 0.0:
+            layer_er = float("inf")
+        else:
+            layer_er = 0.0
         per_layer[name] = {
             "coherent_fraction": layer_cf,
             "error_rate": layer_er,
@@ -577,11 +582,12 @@ def structural_error_summary(
         if total_delta_energy > 0.0
         else 0.0
     )
-    error_rate = (
-        (total_delta_energy / total_base_energy)
-        if total_base_energy > 0.0
-        else 0.0
-    )
+    if total_base_energy > 0.0:
+        error_rate = total_delta_energy / total_base_energy
+    elif total_delta_energy > 0.0:
+        error_rate = float("inf")
+    else:
+        error_rate = 0.0
     flagged = bool(
         coherent_fraction > coherent_threshold and error_rate > error_rate_threshold
     )

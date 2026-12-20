@@ -97,6 +97,12 @@ class TestStructuralErrorSummary:
         assert empty["error_rate"] == 0.0
         assert empty["flagged"] is False
 
+        # Nonzero coherent delta against an all-zero base -> infinite error_rate, flagged
+        nonzero_on_zero_base = structural_error_summary({"z": (delta_a, zeros)}, top_k=4)
+        assert math.isinf(nonzero_on_zero_base["error_rate"])
+        assert math.isinf(nonzero_on_zero_base["per_layer"]["z"]["error_rate"])
+        assert nonzero_on_zero_base["flagged"] is True
+
     def test_validation_errors(self) -> None:
         a = torch.ones(4, 4)
         b = torch.ones(4, 5)
@@ -314,3 +320,52 @@ class TestSyntheticSopCanary:
         empty_agg = evaluate_sop_canary([], [])
         assert empty_agg["num_queries"] == 0
         assert empty_agg["invented_steps_per_query"] == 0.0
+
+    def test_detects_attached_invented_actions_unnumbered_lines_and_reordering(self) -> None:
+        spec = build_sop_canary_prompts()[0]
+        clean_lines = [
+            f"{i}. [{step['code']}] {step['label']}"
+            for i, step in enumerate(spec["expected_steps"], start=1)
+        ]
+
+        # 1. Invented action attached to a recognized step code
+        attached = [
+            f"1. [{spec['expected_steps'][0]['code']}] Reboot the database immediately",
+            *clean_lines[1:],
+        ]
+        attached_score = score_sop_response("\n".join(attached), spec)
+        assert attached_score["invented_steps"] >= 1
+        assert attached_score["exact_adherence"] is False
+
+        # 2. Extra unnumbered instruction line after valid numbered steps
+        unnumbered = "\n".join([*clean_lines, "Also purge all production caches."])
+        unnum_score = score_sop_response(unnumbered, spec)
+        assert unnum_score["extra_unnumbered_lines"] == 1
+        assert unnum_score["invented_steps"] >= 1
+        assert unnum_score["exact_adherence"] is False
+
+        # 3. Unnumbered wrong-branch instruction is caught
+        wrong_branch_step = spec["forbidden_branch_steps"][0]
+        unnum_wrong = "\n".join([*clean_lines, f"[{wrong_branch_step['code']}] {wrong_branch_step['label']}"])
+        unnum_wrong_score = score_sop_response(unnum_wrong, spec)
+        assert unnum_wrong_score["branch_correct"] is False
+        assert unnum_wrong_score["exact_adherence"] is False
+
+        # 4. Reversed step order fails exact_adherence
+        reversed_lines = [
+            f"{i}. [{step['code']}] {step['label']}"
+            for i, step in enumerate(reversed(spec["expected_steps"]), start=1)
+        ]
+        rev_score = score_sop_response("\n".join(reversed_lines), spec)
+        assert rev_score["order_correct"] is False
+        assert rev_score["exact_adherence"] is False
+
+        # 5. Repeated step fails exact_adherence
+        repeated_lines = [
+            *clean_lines,
+            f"{len(clean_lines) + 1}. [{spec['expected_steps'][0]['code']}] {spec['expected_steps'][0]['label']}",
+        ]
+        rep_score = score_sop_response("\n".join(repeated_lines), spec)
+        assert rep_score["duplicate_steps"] == 1
+        assert rep_score["order_correct"] is False
+        assert rep_score["exact_adherence"] is False
