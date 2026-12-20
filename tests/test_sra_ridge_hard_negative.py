@@ -175,6 +175,41 @@ def test_ridge_residualize_2d_basis_empty_atoms_and_validation():
         ridge_residualize(vec, torch.ones(6, 2))
 
 
+def test_ridge_residualize_zero_does_not_amplify_rounding_noise_and_drops_rank_loss():
+    torch.manual_seed(19)
+    # Construct a non-trivial rotated 2D atom span so lstsq leaves ~1e-16 rounding residue.
+    q_full, _ = torch.linalg.qr(torch.randn(8, 8, dtype=torch.float64))
+    atoms = q_full[:, :2]  # (8, 2)
+
+    # 1D direction lying entirely inside col(atoms) -> must return exact zero vector, not amplified noise.
+    in_span = 0.6 * atoms[:, 0] - 0.8 * atoms[:, 1]
+    out_1d, meta_1d = ridge_residualize(in_span, atoms, ridge=0.0, renormalize=True)
+    assert torch.equal(out_1d, torch.zeros(8, dtype=torch.float64))
+    assert math.isclose(meta_1d["removed_fraction"], 1.0, rel_tol=1e-12, abs_tol=1e-12)
+
+    # 2D basis where row 0 and row 1 become collinear after removing col(atoms), and row 2 is in col(atoms):
+    # only 1 independent residual direction remains -> returned basis must be orthonormal (1, 8).
+    u_out = q_full[:, 2]
+    basis_rank_loss = torch.stack(
+        [
+            0.5 * atoms[:, 0] + 0.5 * u_out,
+            -0.7 * atoms[:, 1] + 0.3 * u_out,
+            0.4 * atoms[:, 0] + 0.9 * atoms[:, 1],
+        ],
+        dim=0,
+    )
+    out_2d, _ = ridge_residualize(basis_rank_loss, atoms, ridge=0.0, renormalize=True)
+    assert out_2d.shape == (1, 8)
+    assert torch.allclose(out_2d @ out_2d.T, torch.eye(1, dtype=torch.float64), atol=1e-12)
+    assert torch.allclose(out_2d @ atoms, torch.zeros(1, 2, dtype=torch.float64), atol=1e-12)
+    assert abs(float((out_2d[0] @ u_out).item())) == pytest.approx(1.0, abs=1e-12)
+
+    # All rows inside col(atoms) -> empty orthonormal basis (0, 8)
+    all_in_span = torch.stack([atoms[:, 0], atoms[:, 1]], dim=0)
+    out_empty, _ = ridge_residualize(all_in_span, atoms, ridge=0.0, renormalize=True)
+    assert out_empty.shape == (0, 8)
+
+
 # ---------------------------------------------------------------------------
 # 3. anchor_direction(..., ridge=...)
 # ---------------------------------------------------------------------------

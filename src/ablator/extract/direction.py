@@ -277,20 +277,33 @@ def build_concept_atoms(
     return torch.stack(atoms, dim=1).to(dtype=out_dtype, device=out_device)
 
 
-def _orthonormalize_rows_f64(rows: torch.Tensor) -> torch.Tensor:
-    """Re-orthonormalize 2D rows (k, d) in float64 via sign-preserving QR when full rank,
-    falling back to row-wise L2 normalization when rank-deficient."""
+def _orthonormalize_rows_f64(
+    rows: torch.Tensor,
+    *,
+    row_tols: list[float] | None = None,
+) -> torch.Tensor:
+    """Rank-revealing row orthonormalization in float64 via two-pass modified Gram-Schmidt.
+
+    Preserves row order and sign (matching sign-preserving QR when full rank) and discards
+    zero or linearly dependent rows whose orthogonal residual norm is at or below tolerance,
+    so the returned `(r, d)` basis (`0 <= r <= k`) is always strictly orthonormal.
+    """
     k, d = rows.shape
-    if k <= d:
-        q, r = torch.linalg.qr(rows.T)  # (d, k), (k, k)
-        diag = torch.diagonal(r)
-        max_diag = float(diag.abs().max().item()) if diag.numel() > 0 else 0.0
-        tol = max(d, k) * torch.finfo(torch.float64).eps * max_diag
-        if max_diag > 0.0 and bool((diag.abs() > tol).all().item()):
-            signs = torch.where(diag < 0.0, -torch.ones_like(diag), torch.ones_like(diag))
-            return (q * signs).T
-    norms = rows.norm(dim=-1, keepdim=True)
-    return torch.where(norms > 0.0, rows / norms.clamp_min(1e-12), torch.zeros_like(rows))
+    eps64 = torch.finfo(torch.float64).eps
+    kept: list[torch.Tensor] = []
+    for i in range(k):
+        v = rows[i].clone()
+        base_scale = float(v.norm().item())
+        tol = row_tols[i] if row_tols is not None else max(d, k, 1) * 16.0 * eps64 * max(base_scale, 1.0)
+        for _ in range(2):
+            for u in kept:
+                v = v - (v @ u) * u
+        norm = float(v.norm().item())
+        if norm > tol:
+            kept.append(v / norm)
+    if not kept:
+        return torch.empty((0, d), dtype=torch.float64, device=rows.device)
+    return torch.stack(kept, dim=0)
 
 
 def ridge_residualize(
@@ -307,7 +320,9 @@ def ridge_residualize(
     `{"removed_fraction", "weights", "ridge"}`.
 
     Accepts 1D `direction` of shape `(d,)` or 2D basis `(k, d)`. When `ridge == 0.0`,
-    reduces to exact orthogonal projection onto the complement of col(A_SC).
+    reduces to exact orthogonal projection onto the complement of col(A_SC). When `renormalize=True`,
+    residuals below numerical projection tolerance are treated as zero (1D) or discarded to keep
+    the returned 2D basis strictly orthonormal.
     """
     if (
         isinstance(ridge, bool)
@@ -336,7 +351,9 @@ def ridge_residualize(
     r64 = direction.to(torch.float64)
     r_mat = r64.unsqueeze(1) if is_1d else r64.T  # (d, k)
     a64 = concept_atoms.to(device=device, dtype=torch.float64)  # (d, m)
-    m = int(a64.shape[1])
+    d, m = int(a64.shape[0]), int(a64.shape[1])
+    eps64 = torch.finfo(torch.float64).eps
+    tol_factor = max(d, m, int(r_mat.shape[1]), 1) * 16.0 * eps64
 
     if m == 0:
         resid_mat = r_mat
@@ -360,14 +377,19 @@ def ridge_residualize(
     if is_1d:
         out64 = resid_mat.squeeze(1)
         if renormalize:
+            orig_norm = float(r64.norm().item())
+            tol = tol_factor * orig_norm
             norm = float(out64.norm().item())
-            if norm > 0.0:
+            if norm > tol:
                 out64 = out64 / norm
+            else:
+                out64 = torch.zeros_like(out64)
         weights_out = w_mat.squeeze(1).to(out_dtype)
     else:
         out64 = resid_mat.T  # (k, d)
         if renormalize:
-            out64 = _orthonormalize_rows_f64(out64)
+            row_tols = [tol_factor * float(r64[i].norm().item()) for i in range(r64.shape[0])]
+            out64 = _orthonormalize_rows_f64(out64, row_tols=row_tols)
         weights_out = w_mat.T.to(out_dtype)  # (k, m)
 
     return out64.to(out_dtype), {
