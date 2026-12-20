@@ -478,6 +478,17 @@ def test_wildcard_measurability_exclusion_and_unmeasurable_active_mode():
     assert combined["verdict"] == "incomplete"
     assert combined["passed"] is None
 
+    # 3. Category with both an excluded task and a missing task is unmeasured (not all-unmeasurable)
+    mixed_cat = evaluate_capability_gate(
+        {"winogrande": _delta(-5.0), "hellaswag": _delta(None)},
+        measurability={"tasks": {"winogrande": {"exclude_from_gate": True, "category": "chance_floor"}}},
+    )
+    assert mixed_cat["verdict"] == "incomplete"
+    assert mixed_cat["passed"] is None
+    assert mixed_cat["categories"]["language_commonsense"]["status"] == "unmeasured"
+    assert "language_commonsense" not in mixed_cat["unmeasurable_categories"]
+
+
 
 
 

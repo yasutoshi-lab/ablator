@@ -308,7 +308,7 @@ def evaluate_capability_gate(
         cat_unmeasured = [t for t in unmeasured_tasks if task_category_of.get(t) == cat]
 
         if not cat_eligible:
-            if cat_excluded:
+            if cat_excluded and not cat_unmeasured:
                 status = "unmeasurable"
                 reason = (
                     f"all {len(cat_excluded)} task(s) in category {cat!r} were excluded as unmeasurable "
@@ -319,7 +319,9 @@ def evaluate_capability_gate(
                 status = "unmeasured"
                 reason = (
                     f"no task in category {cat!r} produced a comparable delta_pp "
-                    f"({', '.join(cat_unmeasured)})"
+                    f"(unmeasured: {', '.join(cat_unmeasured)}"
+                    + (f"; excluded: {', '.join(cat_excluded)}" if cat_excluded else "")
+                    + ")"
                 )
             thr, thr_src = resolve_category_threshold(cat, None, cfg)
             categories_block[cat] = {
