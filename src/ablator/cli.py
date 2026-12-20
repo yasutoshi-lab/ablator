@@ -8756,8 +8756,8 @@ def cmd_export(args: argparse.Namespace) -> int:
 # -- agentic harness (docs/evaluation.md 4.3.1, issue #15) ---------------------------
 
 
-SERVER_RECORD_KEYS = ("engine", "commit", "gpu_archs", "gguf", "source", "process", "host_memory_gib",
-                      "ram_budget_gib", "patches", "tokenizer", "instance_id")
+SERVER_RECORD_KEYS = ("engine", "version", "commit", "gpu_archs", "gguf", "model", "served_model_name", "side",
+                      "source", "process", "host_memory_gib", "ram_budget_gib", "patches", "tokenizer", "instance_id")
 
 
 def _flag(args: list[str], name: str) -> str | None:
@@ -8771,8 +8771,13 @@ def _flag(args: list[str], name: str) -> str | None:
 
 def process_started_at(pid: int, proc_root: Path = Path("/proc")) -> int | None:
     """The clock tick process ``pid`` started at, or None when no such process runs on this machine."""
+    if isinstance(pid, bool):
+        return None
     try:
-        stat = (proc_root / str(int(pid)) / "stat").read_text()
+        pid_int = int(pid)
+        if pid_int <= 0:
+            return None
+        stat = (proc_root / str(pid_int) / "stat").read_text()
         return int(stat[stat.rindex(")") + 2:].split()[19])
     except (OSError, ValueError, IndexError, TypeError):
         return None
@@ -8792,6 +8797,13 @@ def live_server_props(endpoint: str, timeout: float = 5) -> dict | None:
     except (OSError, ValueError):
         return None
     return data if isinstance(data, dict) else None
+
+
+def live_server_model_entries(endpoint: str, timeout: float = 5) -> list[dict] | None:
+    """The raw model entry dicts the server at the endpoint lists on /v1/models, or None."""
+    from . import serve as serve_mod
+
+    return serve_mod.fetch_vllm_models(endpoint, timeout=timeout)
 
 
 def live_server_models(endpoint: str, timeout: float = 5) -> list[str] | None:
@@ -8848,24 +8860,28 @@ def is_local_address(name: str) -> bool:
 
 
 def read_server_record(path: str, server_args: str = "", endpoint: str | None = None) -> dict:
-    """The server a launcher started, as the record it wrote names it (`ablator-llama-cpp serve --record-file`,
-    issue #778): the engine, its commit and the cards it was built for, the weights it read and the checkpoint
-    they were converted from, and the flags it was started with.
+    """The server a launcher started, as the record it wrote names it (`ablator serve --record-file`, issue #619;
+    `ablator-llama-cpp serve --record-file`, issue #778): the engine, its build/version, the weights or Hub
+    revision it loaded, and the flags it was started with.
 
     The flags are the record's. A call that names `--server-args` as well has to name the same flags, since the
     record would otherwise hold two descriptions of one server.
     """
+    from . import serve as serve_mod
+
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise ValueError(f"{path} could not be read as a server record: {exc}") from None
     if not isinstance(data, dict) or not isinstance(data.get("server_args"), str) or not data.get("engine"):
-        raise ValueError(f"{path} names no engine and no server_args; write it with `ablator-llama-cpp serve "
-                         "--record-file`")
+        raise ValueError(f"{path} names no engine and no server_args; write it with `ablator serve --record-file` "
+                         "or `ablator-llama-cpp serve --record-file`")
     try:
         recorded = shlex.split(data["server_args"])
     except ValueError as exc:
         raise ValueError(f"{path} names server_args the shell cannot split: {exc}") from None
+    vllm_parsed = (serve_mod.verify_vllm_record_fields(data, recorded, path=path)
+                   if data.get("engine") == "vllm" else None)
     if endpoint:
         # The harness talks to the endpoint, so the record names the server there or another server's numbers would
         # be put on this record's engine and weights. A wildcard bind answers on any address (review round 2).
@@ -8900,13 +8916,14 @@ def read_server_record(path: str, server_args: str = "", endpoint: str | None = 
         if port is None or str(at) != port or not same_host:
             raise ValueError(f"{path} names a server on {host}:{port}, not the endpoint {endpoint} the harness "
                              "reads; name the endpoint that server answers on")
-    if endpoint and data.get("engine") in ("llama.cpp", "strata"):
+    if endpoint and data.get("engine") in ("llama.cpp", "strata", "vllm"):
         # The process is read on this machine, so the record is one of a server this machine runs.
         # A record outlives its server, and another server can take the port after it, so the server answering at
         # the endpoint has to be the one the record names: llama-server reports the file it read and its alias on
-        # /props (review round 4).
+        # /props (review round 4), Strata reports /v1/models and /v1/telemetry, and vLLM reports /v1/models (#619).
         process = data.get("process") if isinstance(data.get("process"), dict) else {}
-        started = process_started_at(process["pid"]) if process.get("pid") else None
+        pid = process.get("pid")
+        started = process_started_at(pid) if pid and not isinstance(pid, bool) else None
         # a start the launcher could not read names no process, and a missing process matches nothing (round 7)
         if process.get("start_ticks") is None or started is None or started != process["start_ticks"]:
             raise ValueError(f"the server process {path} names (pid {process.get('pid')}) is not running, so the "
@@ -8932,6 +8949,13 @@ def read_server_record(path: str, server_args: str = "", endpoint: str | None = 
                 _flag(recorded, "--alias") is not None and props.get("model_alias") != _flag(recorded, "--alias")):
             raise ValueError(f"the server at {endpoint} reads {props.get('model_path')} as "
                              f"{props.get('model_alias')}, not the {data.get('gguf')} {path} names")
+    elif endpoint and data.get("engine") == "vllm":
+        serve_mod.verify_vllm_live(
+            vllm_parsed or {},
+            path=path,
+            endpoint=endpoint,
+            fetch_models=live_server_model_entries,
+        )
     if server_args and shlex.split(server_args) != recorded:
         raise ValueError(f"--server-args names other flags than {path} ({data['server_args']}); name one of the two")
     return {"server_args": data["server_args"], **{key: data.get(key) for key in SERVER_RECORD_KEYS}}
@@ -8992,6 +9016,15 @@ def cmd_agentic(args: argparse.Namespace) -> int:
             engine = read_server_record(args.server_record, args.server_args, args.endpoint)
         except ValueError as exc:
             record_conflict = f"--server-record: {exc}"
+        else:
+            req_side = getattr(args, "side", None)
+            rec_side = engine.get("side")
+            if req_side and rec_side and rec_side != req_side:
+                record_conflict = (
+                    f"--server-record: {args.server_record} was started for --side {rec_side}, "
+                    f"not --side {req_side}"
+                )
+                engine = None
     manifest = manifest_mod.load(run_dir)
     from .config import config_dir
 
@@ -11421,10 +11454,10 @@ def build_parser() -> argparse.ArgumentParser:
                         "a differently configured server is a different measurement, so these are part "
                         "of the record")
     p.add_argument("--server-record", default=None,
-                   help="the record the server's launcher wrote (`ablator-llama-cpp serve --record-file`): the "
-                        "engine, its commit, the weights and the checkpoint they came from, and the flags. The "
-                        "record keeps them beside --server-args, and the flags are read from it when "
-                        "--server-args is not named (issue #778)")
+                   help="the record the server's launcher wrote (`ablator serve --record-file` or "
+                        "`ablator-llama-cpp serve --record-file`): the engine, its build/commit, the weights or "
+                        "pinned Hub revision it loaded, and the flags. The record keeps them beside --server-args, "
+                        "and the flags are read from it when --server-args is not named (issues #619, #778)")
     p.add_argument("--tasks", default="", help="comma list of task ids or categories for the harness")
     p.add_argument("--harness-args", default="",
                    help="extra flags passed to the harness unchanged, as one quoted string")
@@ -11451,6 +11484,44 @@ def build_parser() -> argparse.ArgumentParser:
                         "in the tree decides, so an earlier run's scores, item log and settings can be read as this "
                         "run's (issue #119)")
     p.set_defaults(fn=cmd_agentic, config="agentic")
+
+    p = sub.add_parser("serve",
+                       help="launch a vLLM server from a run's recorded base revision or edited weights (issue #619)")
+    p.add_argument("--run-dir", required=True,
+                   help="run directory containing manifest.yaml whose base revision or edited weights are served")
+    p.add_argument("--side", required=True, choices=["base", "edited"],
+                   help="which side of the run to serve: `base` pins the base model and commit from manifest.yaml; "
+                        "`edited` serves the verified saved/exported BF16 weights directory")
+    p.add_argument("--host", default="127.0.0.1",
+                   help="bind address for vLLM (default: 127.0.0.1; wildcard binds 0.0.0.0 and :: are supported)")
+    p.add_argument("--port", type=int, default=8000,
+                   help="TCP port for vLLM, 1..65535 (default: 8000)")
+    p.add_argument("--served-model-name", default=None,
+                   help="OpenAI model id answered on /v1/models (default: the base model id for --side base, or "
+                        "the resolved edited weights path for --side edited)")
+    p.add_argument("--vllm-args", default="",
+                   help="extra flags passed to `vllm serve` as one quoted string "
+                        "(e.g. --vllm-args \"--max-model-len 32768 --gpu-memory-utilization 0.9\"). Managed flags "
+                        "(--model, -m, --host, --port, --served-model-name, --quantization, -q, conflicting "
+                        "--revision/--tokenizer-revision, non-BF16 --dtype) are refused")
+    p.add_argument("--vllm-bin", default=None,
+                   help="path to the `vllm` executable (default: current Python env's `vllm`, PATH, or "
+                        "`python -m vllm.entrypoints.cli.main`)")
+    p.add_argument("--record-file", default=None,
+                   help="write the verified server record JSON here once /v1/models passes checks, for "
+                        "`ablator agentic --server-record`")
+    p.add_argument("--log", default=None,
+                   help="server log file path (default: <run-dir>/logs/vllm-<side>-<port>.log)")
+    p.add_argument("--ready-timeout", type=float, default=1800.0,
+                   help="seconds to wait for /v1/models to answer and verify before stopping vLLM (default: 1800)")
+    p.add_argument("--background", action="store_true",
+                   help="return 0 once the server is verified and the record file is written, leaving vLLM running")
+    p.add_argument("--dry-run", action="store_true",
+                   help="resolve manifest.yaml, validate flags, and print the exact vLLM command and planned record "
+                        "without starting vLLM or writing --record-file")
+    p.add_argument("vllm_extra", nargs=argparse.REMAINDER,
+                   help="optional extra vLLM flags after `--` (e.g. `-- --max-model-len 32768`)")
+    p.set_defaults(fn=cmd_serve, config="serve")
 
     p = sub.add_parser("heal", help="the heal decision: trigger, training set, pass condition (4.4, issue #14)")
     add_common(p)
@@ -11729,6 +11800,99 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(fn=cmd_publish, config="publish")
 
     return parser
+
+
+def cmd_serve(args: argparse.Namespace) -> int:
+    """Launch a vLLM OpenAI-compatible server from a run's recorded base revision or edited weights (issue #619)."""
+    import signal
+    import threading
+
+    from . import serve as serve_mod
+
+    extra_args: list[str] = []
+    if args.vllm_args:
+        try:
+            extra_args.extend(shlex.split(args.vllm_args))
+        except ValueError as exc:
+            print(f"serve: --vllm-args could not be split by the shell: {exc}", file=sys.stderr)
+            return 1
+    trailing = list(getattr(args, "vllm_extra", None) or [])
+    if trailing:
+        if trailing[0] != "--":
+            print(
+                f"serve: unexpected positional argument {trailing[0]!r}; pass extra vLLM flags via "
+                "--vllm-args \"...\" or after `--`",
+                file=sys.stderr,
+            )
+            return 1
+        extra_args.extend(trailing[1:])
+
+    try:
+        plan = serve_mod.build_plan(
+            args.run_dir,
+            args.side,
+            host=args.host,
+            port=args.port,
+            served_model_name=args.served_model_name,
+            extra_args=extra_args,
+            vllm_bin=args.vllm_bin,
+            require_vllm=not args.dry_run,
+        )
+    except (ValueError, RuntimeError, OSError) as exc:
+        print(f"serve: {exc}", file=sys.stderr)
+        return 1
+
+    if args.dry_run:
+        print(f"command: {shlex.join(plan.argv)}")
+        print(f"record: {json.dumps(plan.record(), sort_keys=True)}")
+        return 0
+
+    log_path = (
+        Path(args.log)
+        if args.log
+        else plan.target.run_dir / "logs" / f"vllm-{plan.target.side}-{plan.port}.log"
+    )
+    proc = None
+    try:
+        proc, record = serve_mod.launch_and_verify(
+            plan,
+            log=log_path,
+            ready_timeout=args.ready_timeout,
+        )
+        if args.record_file:
+            try:
+                serve_mod.write_record_atomic(args.record_file, record)
+            except OSError:
+                serve_mod.stop_process(proc)
+                raise
+    except (ValueError, RuntimeError, OSError) as exc:
+        print(f"serve: {exc}", file=sys.stderr)
+        return 1
+
+    print(f"server: {json.dumps(record, sort_keys=True)}")
+    if args.background:
+        return 0
+
+    terminated = False
+    prev_sigterm = None
+    in_main = threading.current_thread() is threading.main_thread()
+
+    def _on_sigterm(_signum, _frame):
+        nonlocal terminated
+        terminated = True
+        serve_mod.stop_process(proc)
+
+    if in_main:
+        prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
+    try:
+        code = proc.wait()
+        return 143 if terminated else int(code)
+    except KeyboardInterrupt:
+        serve_mod.stop_process(proc)
+        return 130
+    finally:
+        if in_main and prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm)
 
 
 def cmd_vendor(args: argparse.Namespace) -> int:

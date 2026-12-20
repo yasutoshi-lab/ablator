@@ -1,0 +1,1171 @@
+"""Launch and verify a vLLM OpenAI-compatible server from a run's recorded provenance and weights (issue #619).
+
+``ablator agentic`` runs an evaluation harness against an external OpenAI-compatible endpoint. To pair ``--side base``
+and ``--side edited`` cleanly on the model card, both sides must run with matching server flags, ``--side base`` must
+pin the exact base commit that produced the edited artifact, and the recorded ``server_args`` must match the arguments
+actually passed to vLLM.
+
+``ablator serve --run-dir <RUN_DIR> --side base|edited`` reads the pinned base model + commit (for ``base``) or the
+verified saved/exported BF16 weights directory + content digest (for ``edited``) directly from ``manifest.yaml``,
+enforces the BF16 policy and guards against conflicting flags, starts ``vllm serve``, verifies the live server via
+``/v1/models`` (plus process identity), and writes a server record JSON compatible with
+``ablator agentic --server-record``.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import importlib.metadata
+import importlib.util
+import ipaddress
+import json
+import os
+import shlex
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit, urlunsplit
+
+from . import artifacts as artifacts_mod
+from . import backend as backend_mod
+from . import manifest as manifest_mod
+from . import vendor as vendor_mod
+
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = 8000
+DEFAULT_READY_TIMEOUT = 1800.0
+BF16_DTYPE = "bfloat16"
+ALLOWED_BF16_VALUES = frozenset({"bfloat16", "bf16"})
+VALID_SIDES = ("base", "edited")
+
+# Flags owned by `ablator serve` rather than arbitrary user passthrough args, so the recorded flags, the live endpoint
+# probe, and the weights loaded by vLLM cannot silently diverge.
+FORBIDDEN_EXTRA_FLAGS = frozenset({"--model", "-m", "--host", "--port", "--served-model-name"})
+QUANTIZATION_FLAGS = frozenset({"--quantization", "-q"})
+REVISION_EXTRA_FLAGS = frozenset({"--revision", "--tokenizer-revision"})
+UNPINNED_REVISIONS = frozenset({"", "unknown"})
+
+# Direct HTTP opener bypassing proxy environment variables when probing a local vLLM server.
+_DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+@dataclass(frozen=True)
+class SideTarget:
+    """What ``manifest.yaml`` resolves for ``--side base`` or ``--side edited``."""
+
+    side: str
+    run_dir: Path
+    model: str
+    revision: str | None
+    is_local: bool
+    source_repo: str
+    source_revision: str | None
+    weights_dir: Path | None
+    resolved_from: str
+
+
+@dataclass
+class LaunchPlan:
+    """The fully validated vLLM launch command, recorded flags, and engine metadata."""
+
+    target: SideTarget
+    argv: list[str]
+    server_args: list[str]
+    host: str
+    port: int
+    served_model_name: str
+    endpoint: str
+    engine_info: dict[str, Any]
+    is_local_env: bool = True
+
+    def record(
+        self,
+        proc: Any = None,
+        *,
+        verified_model: dict[str, Any] | None = None,
+        live_version: str | None = None,
+        start_ticks: int | None = None,
+    ) -> dict[str, Any]:
+        """Build the server record JSON read by ``ablator agentic --server-record``."""
+        pid = getattr(proc, "pid", None)
+        if pid is not None and start_ticks is None:
+            start_ticks = process_started_at(pid)
+        version = live_version or self.engine_info.get("version")
+        rec: dict[str, Any] = {
+            "engine": "vllm",
+            "version": version,
+            "commit": self.engine_info.get("commit"),
+            "gpu_archs": self.engine_info.get("gpu_archs"),
+            "gguf": None,
+            "model": self.target.model,
+            "served_model_name": self.served_model_name,
+            "side": self.target.side,
+            "run_dir": str(self.target.run_dir),
+            "source": {
+                "repo": self.target.source_repo,
+                "revision": self.target.source_revision,
+            },
+            "process": {"pid": pid, "start_ticks": start_ticks} if pid is not None else None,
+            "endpoint": self.endpoint,
+            "server_args": shlex.join(self.server_args),
+        }
+        if verified_model is not None:
+            rec["verified_models"] = verified_model
+        return rec
+
+
+def normalize_host(host: str) -> str:
+    """Normalize a bind host (stripping optional IPv6 brackets and surrounding whitespace)."""
+    if not isinstance(host, str):
+        raise ValueError(f"--host must be a string, got {host!r}")  # noqa: TRY004
+    text = host.strip()
+    if text.startswith("[") and text.endswith("]"):
+        text = text[1:-1].strip()
+    if not text or any(ch.isspace() for ch in text):
+        raise ValueError(f"--host must be a non-empty host address without whitespace, got {host!r}")
+    return text
+
+
+def validate_port(port: int) -> int:
+    """Validate a TCP port number in 1..65535."""
+    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+        raise ValueError(f"--port must be an integer from 1 to 65535, got {port!r}")
+    return port
+
+
+def probe_base_url(host: str, port: int) -> str:
+    """Local HTTP origin reaching a server bound to ``host:port`` (loopback for wildcard binds, brackets for IPv6)."""
+    norm = normalize_host(host)
+    if norm in ("", "0.0.0.0"):
+        target = "127.0.0.1"
+    elif norm == "::":
+        target = "::1"
+    else:
+        target = norm
+    if ":" in target and not target.startswith("["):
+        target = f"[{target}]"
+    return f"http://{target}:{port}"
+
+
+def process_started_at(pid: int | None, proc_root: Path = Path("/proc")) -> int | None:
+    """Clock tick process ``pid`` started at (field 22 of ``/proc/<pid>/stat``), or None if unavailable."""
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return None
+    try:
+        stat = (proc_root / str(pid) / "stat").read_text(encoding="utf-8")
+        return int(stat[stat.rindex(")") + 2:].split()[19])
+    except (OSError, ValueError, IndexError, TypeError):
+        return None
+
+
+def dir_fingerprint(path: Path) -> dict[str, tuple[int, int, int, int]]:
+    """Fast filesystem fingerprint of every regular file in ``path`` (for TOCTOU detection during load)."""
+    out: dict[str, tuple[int, int, int, int]] = {}
+    for entry in sorted(Path(path).iterdir()):
+        if entry.is_file():
+            st = entry.stat()
+            out[entry.name] = (st.st_size, st.st_ino, st.st_dev, st.st_mtime_ns)
+    return out
+
+
+def _latest_merged_write(manifest: dict[str, Any]) -> dict[str, Any] | None:
+    """Latest successful non-adapter ``save`` or ``export`` event in ``manifest``."""
+    for event in reversed(manifest.get("events") or []):
+        details = event.get("details") or {}
+        if (
+            event.get("event") in ("save", "export")
+            and event.get("status") == "ok"
+            and details.get("format") != "adapter"
+        ):
+            return event
+    return None
+
+
+def _resolve_edited_dir(run_dir: Path, writer_details: dict[str, Any]) -> Path:
+    """Resolve the saved/exported edited weights directory for ``run_dir``."""
+    default_dir = run_dir / "artifacts"
+    recorded_raw = writer_details.get("path")
+    if isinstance(recorded_raw, str) and recorded_raw.strip():
+        recorded = Path(recorded_raw)
+        if recorded.is_dir():
+            return recorded.resolve()
+        # Handle a run dir moved or invoked from a different working directory when the write targeted `artifacts/`.
+        if recorded.name == "artifacts" and default_dir.is_dir():
+            return default_dir.resolve()
+        raise ValueError(
+            f"edited weights directory recorded by manifest ({recorded}) does not exist; "
+            "re-export or check the run directory"
+        )
+    if default_dir.is_dir():
+        return default_dir.resolve()
+    raise ValueError(
+        f"edited weights directory {default_dir} does not exist; save or export the edited model first"
+    )
+
+
+def resolve_side(run_dir: Path | str, side: str, *, verify_hashes: bool = True) -> SideTarget:
+    """Resolve the model, pinned revision, or edited weights directory from ``<run_dir>/manifest.yaml``."""
+    if side not in VALID_SIDES:
+        raise ValueError(f"--side must be one of {VALID_SIDES}, got {side!r}")
+    resolved_run = Path(run_dir).resolve()
+    manifest_path = resolved_run / manifest_mod.MANIFEST_NAME
+    if not manifest_path.is_file():
+        raise ValueError(
+            f"{resolved_run} has no {manifest_mod.MANIFEST_NAME}; record the model first with "
+            f"`ablator provenance --model <model> --run-dir {resolved_run}`"
+        )
+    manifest = manifest_mod.load(resolved_run)
+    if not isinstance(manifest, dict):
+        raise ValueError(f"{manifest_path} is not a valid YAML mapping")  # noqa: TRY004
+
+    if side == "base":
+        return _resolve_base_side(resolved_run, manifest)
+    return _resolve_edited_side(resolved_run, manifest, verify_hashes=verify_hashes)
+
+
+def _resolve_base_side(run_dir: Path, manifest: dict[str, Any]) -> SideTarget:
+    writer = _latest_merged_write(manifest)
+    writer_details = (writer.get("details") or {}) if writer is not None else {}
+    provenance = manifest.get("provenance") if isinstance(manifest.get("provenance"), dict) else {}
+    edit_block = manifest.get("edit") if isinstance(manifest.get("edit"), dict) else {}
+
+    if writer_details.get("model"):
+        model = str(writer_details["model"])
+        raw_rev = writer_details.get("resolved_revision")
+        resolved_from = f"{writer.get('event')} event"
+    elif writer_details.get("read_from"):
+        raise ValueError(
+            f"{run_dir / manifest_mod.MANIFEST_NAME} recorded only read_from ({writer_details['read_from']!r}) "
+            "without a verified base model/revision on the artifact writer; cannot pin --side base safely"
+        )
+    else:
+        if edit_block.get("model"):
+            model = str(edit_block["model"])
+            raw_rev = edit_block.get("resolved_revision")
+            resolved_from = "manifest edit block"
+        else:
+            raw_model = manifest.get("model") or provenance.get("source")
+            model = str(raw_model) if raw_model else ""
+            raw_rev = provenance.get("resolved_revision") or provenance.get("revision")
+            resolved_from = "manifest provenance"
+
+    model = model.strip()
+    if not model:
+        raise ValueError(
+            f"{run_dir / manifest_mod.MANIFEST_NAME} names no base model; run "
+            f"`ablator provenance --model <model> --run-dir {run_dir}` first"
+        )
+
+    rev_str = str(raw_rev).strip() if raw_rev is not None else ""
+    if rev_str == "local":
+        local_dir = Path(model).expanduser()
+        if not local_dir.is_dir():
+            raise ValueError(
+                f"manifest.yaml names local base model {model!r} (resolved_revision='local'), "
+                "but that directory does not exist"
+            )
+        resolved_dir = local_dir.resolve()
+        return SideTarget(
+            side="base",
+            run_dir=run_dir,
+            model=str(resolved_dir),
+            revision=None,
+            is_local=True,
+            source_repo=str(resolved_dir),
+            source_revision="local",
+            weights_dir=resolved_dir,
+            resolved_from=resolved_from,
+        )
+
+    if rev_str.lower() in UNPINNED_REVISIONS:
+        raise ValueError(
+            f"{run_dir / manifest_mod.MANIFEST_NAME} names no pinned base revision for {model!r}; run "
+            f"`ablator provenance --model {model} --run-dir {run_dir}` so --side base pins the exact commit"
+        )
+
+    return SideTarget(
+        side="base",
+        run_dir=run_dir,
+        model=model,
+        revision=rev_str,
+        is_local=False,
+        source_repo=model,
+        source_revision=rev_str,
+        weights_dir=None,
+        resolved_from=resolved_from,
+    )
+
+
+def _resolve_edited_side(run_dir: Path, manifest: dict[str, Any], *, verify_hashes: bool = True) -> SideTarget:
+    failed_after = artifacts_mod.failed_write_after_record(manifest)
+    if failed_after:
+        raise ValueError(
+            f"a {failed_after.get('event')} failed at {failed_after.get('time')} after the last recorded artifact, "
+            "so the edited weights directory cannot be served as a finished artifact"
+        )
+    stale = artifacts_mod.stale_artifact_reason(manifest)
+    if stale:
+        raise ValueError(f"edited weights are stale: {stale}")
+
+    writer = _latest_merged_write(manifest)
+    if writer is None:
+        raise ValueError(
+            f"{run_dir / manifest_mod.MANIFEST_NAME} has no successful merged save or export event; "
+            "save or export the edited BF16 weights before serving --side edited"
+        )
+    details = writer.get("details") or {}
+    weights_dir = _resolve_edited_dir(run_dir, details)
+
+    recorded_sizes = dict(details.get("sizes") or {})
+    recorded_hashes = dict(details.get("hashes") or {})
+    check = artifacts_mod.verify_artifact(
+        weights_dir,
+        expected=recorded_sizes or None,
+        expected_hashes=(recorded_hashes if (verify_hashes and recorded_hashes) else None),
+    )
+    if not check["ok"]:
+        raise ValueError(_format_artifact_failure(check))
+    if recorded_hashes:
+        unnamed = sorted(p.name for p in weights_dir.iterdir() if p.is_file() and p.name not in recorded_hashes)
+        if unnamed:
+            raise ValueError(
+                f"edited weights directory {weights_dir} contains files not recorded by the "
+                f"{writer.get('event')} event: {', '.join(unnamed)}"
+            )
+        digest = artifacts_mod.content_digest(recorded_hashes)
+    else:
+        digest = None
+
+    return SideTarget(
+        side="edited",
+        run_dir=run_dir,
+        model=str(weights_dir),
+        revision=None,
+        is_local=True,
+        source_repo=str(weights_dir),
+        source_revision=digest,
+        weights_dir=weights_dir,
+        resolved_from=f"{writer.get('event')} event",
+    )
+
+
+def _split_flag(token: str) -> tuple[str, str | None, bool]:
+    """Return ``(flag_name, attached_value, has_attached_value)`` for a CLI token."""
+    if token.startswith("--") and "=" in token:
+        name, value = token.split("=", 1)
+        return name, value, True
+    if token.startswith("-") and not token.startswith("--") and len(token) > 2:
+        # Short attached form like `-mfoo`, `-m=foo`, `-qfp8`, `-q=fp8`.
+        short = token[:2]
+        if short in ("-m", "-q"):
+            rest = token[2:].removeprefix("=")
+            return short, rest, True
+    return token, None, False
+
+
+def validate_vllm_extra_args(extra_args: list[str], target: SideTarget) -> list[str]:
+    """Validate user-supplied vLLM flags against managed flags and the BF16 policy.
+
+    Returns the sanitized extra flags in their original order, deduplicating matching ``--dtype bfloat16`` and
+    (for Hub base) matching ``--revision`` / ``--tokenizer-revision`` while refusing any conflicting, shadowed,
+    quantization, or non-BF16 flag.
+    """
+    tokens = [str(t) for t in extra_args]
+    if not tokens:
+        return []
+    if tokens[0] == "--" or not tokens[0].startswith("-"):
+        raise ValueError(
+            f"unexpected positional argument {tokens[0]!r} in vLLM args; the model is chosen from "
+            "--run-dir and --side"
+        )
+
+    kept: list[str] = []
+    seen_max_model_len: str | None = None
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok == "--":
+            raise ValueError("unexpected '--' inside vLLM args; pass only option flags after '--'")
+        name, attached, has_attached = _split_flag(tok)
+
+        if name in FORBIDDEN_EXTRA_FLAGS:
+            if name in ("--model", "-m"):
+                raise ValueError(
+                    f"conflicting {name} in vLLM args; `ablator serve` chooses the model ({target.model!r}) "
+                    "from --run-dir and --side"
+                )
+            raise ValueError(
+                f"conflicting {name} in vLLM args; pass {name} directly to `ablator serve` instead"
+            )
+
+        if name in QUANTIZATION_FLAGS:
+            raise ValueError(
+                f"{name} is refused by `ablator serve`: quantization violates the BF16 policy and measures a "
+                "different model than the saved weights"
+            )
+
+        if name == "--dtype":
+            if has_attached:
+                value = attached
+                step = 1
+            else:
+                if idx + 1 >= len(tokens):
+                    raise ValueError("--dtype requires a value (only bfloat16 is allowed)")
+                value = tokens[idx + 1]
+                step = 2
+            if value is None or value.strip().lower() not in ALLOWED_BF16_VALUES:
+                raise ValueError(
+                    f"non-BF16 --dtype {value!r} is refused; `ablator serve` enforces --dtype {BF16_DTYPE}"
+                )
+            # Deduplicate matching BF16 request since `ablator serve` always passes `--dtype bfloat16`.
+            idx += step
+            continue
+
+        if name in REVISION_EXTRA_FLAGS:
+            if has_attached:
+                value = attached
+                step = 1
+            else:
+                if idx + 1 >= len(tokens):
+                    raise ValueError(f"{name} requires a value")
+                value = tokens[idx + 1]
+                step = 2
+            if target.revision is None:
+                raise ValueError(
+                    f"{name} cannot be passed for --side {target.side} (local weights have no git revision)"
+                )
+            if value != target.revision:
+                raise ValueError(
+                    f"conflicting {name} {value!r}; manifest.yaml pins {target.revision!r} for {target.model!r}"
+                )
+            # Deduplicate matching revision since `ablator serve` emits both `--revision` and `--tokenizer-revision`.
+            idx += step
+            continue
+
+        if name == "--max-model-len":
+            if has_attached:
+                ml_val = attached
+                ml_tokens = [tok]
+                step = 1
+            else:
+                if idx + 1 >= len(tokens):
+                    raise ValueError("--max-model-len requires a positive integer value")
+                ml_val = tokens[idx + 1]
+                ml_tokens = [tok, ml_val]
+                step = 2
+            try:
+                parsed_ml = int(str(ml_val))
+            except ValueError:
+                raise ValueError(f"--max-model-len must be a positive integer, got {ml_val!r}") from None
+            if parsed_ml <= 0:
+                raise ValueError(f"--max-model-len must be a positive integer, got {ml_val!r}")
+            if seen_max_model_len is not None and seen_max_model_len != str(parsed_ml):
+                raise ValueError(
+                    f"conflicting duplicate --max-model-len values ({seen_max_model_len} vs {parsed_ml})"
+                )
+            seen_max_model_len = str(parsed_ml)
+            kept.extend(ml_tokens)
+            idx += step
+            continue
+
+        kept.append(tok)
+        idx += 1
+
+    return kept
+
+
+def _in_same_env(executable: Path) -> bool:
+    try:
+        return executable.parent.resolve() == Path(sys.executable).parent.resolve()
+    except OSError:
+        return False
+
+
+def _has_vllm_cli_module() -> bool:
+    if importlib.util.find_spec("vllm") is None:
+        return False
+    try:
+        return importlib.util.find_spec("vllm.entrypoints.cli.main") is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def resolve_vllm_command(
+    vllm_bin: str | Path | None = None,
+    *,
+    require_present: bool = True,
+) -> tuple[list[str], bool]:
+    """Resolve the argv prefix for ``vllm serve`` and whether it belongs to the current Python environment."""
+    if vllm_bin is not None:
+        candidate = Path(vllm_bin).expanduser()
+        if require_present:
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                resolved = candidate.resolve()
+                return [str(resolved), "serve"], _in_same_env(resolved)
+            found = shutil.which(str(vllm_bin))
+            if found:
+                resolved = Path(found).resolve()
+                return [str(resolved), "serve"], _in_same_env(resolved)
+            raise RuntimeError(f"--vllm-bin {vllm_bin!r} is not an executable file or on PATH")
+        return [str(vllm_bin), "serve"], _in_same_env(candidate)
+
+    sibling = Path(sys.executable).parent / "vllm"
+    if sibling.is_file() and os.access(sibling, os.X_OK):
+        cmd = [str(sibling), "serve"]
+        is_local_env = True
+    else:
+        on_path = shutil.which("vllm")
+        if on_path:
+            resolved = Path(on_path).resolve()
+            cmd = [str(resolved), "serve"]
+            is_local_env = _in_same_env(resolved)
+        elif _has_vllm_cli_module():
+            cmd = [sys.executable, "-m", "vllm.entrypoints.cli.main", "serve"]
+            is_local_env = True
+        elif not require_present:
+            return ["vllm", "serve"], False
+        else:
+            why = backend_mod.vllm_unusable() or "vllm executable is not on PATH and vllm is not importable"
+            raise RuntimeError(
+                f"cannot launch vLLM: {why}. Install vLLM or build the vendored checkout with "
+                "`ablator vendor --only vllm`, or pass --vllm-bin <path>"
+            )
+
+    if require_present and is_local_env:
+        why = backend_mod.vllm_unusable()
+        if why is not None:
+            raise RuntimeError(f"cannot launch vLLM in this environment: {why}")
+    return cmd, is_local_env
+
+
+def describe_vllm_engine(*, is_local_env: bool = True, live_version: str | None = None) -> dict[str, Any]:
+    """Read vLLM version, vendored commit, and built GPU archs when available in the active environment."""
+    version: str | None = live_version or None
+    commit: str | None = None
+    gpu_archs: str | None = None
+
+    if is_local_env:
+        if version is None:
+            try:
+                version = importlib.metadata.version("vllm")
+            except importlib.metadata.PackageNotFoundError:
+                version = None
+        checkout = backend_mod.vllm_checkout()
+        if checkout is not None:
+            stamp = vendor_mod.read_stamp(checkout)
+            if isinstance(stamp, dict):
+                pin = stamp.get("pin") if isinstance(stamp.get("pin"), dict) else {}
+                commit = pin.get("commit") if isinstance(pin.get("commit"), str) else None
+                archs = stamp.get("gpu_archs")
+                gpu_archs = str(archs) if archs is not None else None
+
+    return {"engine": "vllm", "version": version, "commit": commit, "gpu_archs": gpu_archs}
+
+
+def build_plan(
+    run_dir: Path | str,
+    side: str,
+    *,
+    host: str = DEFAULT_HOST,
+    port: int = DEFAULT_PORT,
+    served_model_name: str | None = None,
+    extra_args: list[str] | None = None,
+    vllm_bin: str | Path | None = None,
+    require_vllm: bool = True,
+    verify_hashes: bool = True,
+) -> LaunchPlan:
+    """Resolve the side target from ``manifest.yaml``, validate all flags, and construct a ``LaunchPlan``."""
+    norm_host = normalize_host(host)
+    valid_port = validate_port(port)
+    target = resolve_side(run_dir, side, verify_hashes=verify_hashes)
+    sanitized_extra = validate_vllm_extra_args(list(extra_args or []), target)
+
+    if served_model_name is not None:
+        served_name = served_model_name.strip()
+        if not served_name:
+            raise ValueError("--served-model-name must not be empty")
+    else:
+        served_name = target.model
+
+    server_args: list[str] = []
+    if target.revision is not None:
+        server_args += ["--revision", target.revision, "--tokenizer-revision", target.revision]
+    server_args += [
+        "--dtype", BF16_DTYPE,
+        "--host", norm_host,
+        "--port", str(valid_port),
+        "--served-model-name", served_name,
+        *sanitized_extra,
+    ]
+
+    vllm_cmd, is_local_env = resolve_vllm_command(vllm_bin, require_present=require_vllm)
+    argv = [*vllm_cmd, target.model, *server_args]
+    endpoint = f"{probe_base_url(norm_host, valid_port)}/v1"
+    engine_info = describe_vllm_engine(is_local_env=is_local_env)
+
+    return LaunchPlan(
+        target=target,
+        argv=argv,
+        server_args=server_args,
+        host=norm_host,
+        port=valid_port,
+        served_model_name=served_name,
+        endpoint=endpoint,
+        engine_info=engine_info,
+        is_local_env=is_local_env,
+    )
+
+
+def _origin_path(endpoint: str, path: str) -> str:
+    parsed = urlsplit(endpoint)
+    return urlunsplit((parsed.scheme, parsed.netloc, path, "", ""))
+
+
+def fetch_vllm_models(endpoint: str, timeout: float = 5.0) -> list[dict[str, Any]] | None:
+    """Fetch raw model entry dicts from ``/v1/models``, or None if unreachable or malformed."""
+    url = _origin_path(endpoint, "/v1/models")
+    try:
+        with _DIRECT_OPENER.open(url, timeout=timeout) as response:
+            if getattr(response, "status", 200) != 200:
+                return None
+            data = json.loads(response.read().decode("utf-8"))
+    except (urllib.error.URLError, OSError, ValueError):
+        return None
+    entries = data.get("data") if isinstance(data, dict) else None
+    if not isinstance(entries, list):
+        return None
+    return [entry for entry in entries if isinstance(entry, dict)]
+
+
+def fetch_vllm_version(endpoint: str, timeout: float = 5.0) -> str | None:
+    """Fetch vLLM's ``/version`` string if exposed, else None."""
+    url = _origin_path(endpoint, "/version")
+    try:
+        with _DIRECT_OPENER.open(url, timeout=timeout) as response:
+            if getattr(response, "status", 200) != 200:
+                return None
+            data = json.loads(response.read().decode("utf-8"))
+    except (urllib.error.URLError, OSError, ValueError):
+        return None
+    version = data.get("version") if isinstance(data, dict) else None
+    return str(version) if isinstance(version, str) and version.strip() else None
+
+
+def _root_matches_model(
+    root: str,
+    expected_model: str,
+    *,
+    expected_revision: str | None = None,
+    is_local: bool | None = None,
+) -> tuple[bool, str]:
+    """Check whether vLLM's ``/v1/models`` ``root`` field matches the expected model (and snapshot revision)."""
+    root_clean = root.rstrip("/")
+    expected_clean = expected_model.rstrip("/")
+    expected_path = Path(expected_model).expanduser()
+    treat_local = is_local if is_local is not None else expected_path.is_absolute()
+
+    if treat_local:
+        if root_clean == expected_clean:
+            return True, "exact local path match"
+        root_path = Path(root).expanduser()
+        if (
+            expected_path.exists()
+            and root_path.is_absolute()
+            and root_path.exists()
+            and root_path.resolve() == expected_path.resolve()
+        ):
+            return True, "resolved local path match"
+        return False, f"root {root!r} does not match expected local weights {expected_model!r}"
+
+    if root_clean == expected_clean:
+        return True, "exact Hub repo match"
+
+    cache_name = "models--" + expected_model.strip("/").replace("/", "--")
+    parts = Path(root).parts
+    if len(parts) >= 3 and parts[-2] == "snapshots" and parts[-3] == cache_name:
+        snap_commit = parts[-1]
+        if expected_revision and snap_commit != expected_revision:
+            return False, (
+                f"root {root!r} is Hub snapshot {snap_commit!r}, not the pinned revision {expected_revision!r}"
+            )
+        return True, f"Hub cache snapshot match ({snap_commit})"
+
+    return False, f"root {root!r} does not match expected model {expected_model!r}"
+
+
+def verify_vllm_models(
+    entries: list[dict[str, Any]] | None,
+    *,
+    expected_id: str,
+    expected_model: str | None = None,
+    expected_revision: str | None = None,
+    is_local: bool | None = None,
+    expected_max_model_len: int | None = None,
+    endpoint: str = "",
+    source_label: str = "the server record",
+) -> dict[str, Any]:
+    """Verify a live vLLM ``/v1/models`` list against the expected model id, weights root, revision, and context."""
+    where = f" at {endpoint}" if endpoint else ""
+    if entries is None:
+        raise ValueError(
+            f"no vLLM server answers /v1/models{where}, so the server there cannot be read as the one "
+            f"{source_label} names"
+        )
+    if not entries:
+        raise ValueError(f"the vLLM server{where} returned an empty model list on /v1/models")
+
+    ids = [str(m.get("id")) for m in entries if m.get("id") is not None]
+    matched = next((m for m in entries if m.get("id") is not None and str(m.get("id")) == str(expected_id)), None)
+    if matched is None:
+        raise ValueError(
+            f"the server{where} lists {ids or 'no models'} on /v1/models, not the {expected_id!r} "
+            f"{source_label} names"
+        )
+
+    if "root" in matched and matched["root"] is not None:
+        root_val = matched["root"]
+        if not isinstance(root_val, str) or not root_val.strip():
+            raise ValueError(f"the server{where} reported an invalid root {root_val!r} for {expected_id!r}")
+        if expected_model is not None:
+            ok, why = _root_matches_model(
+                root_val,
+                expected_model,
+                expected_revision=expected_revision,
+                is_local=is_local,
+            )
+            if not ok:
+                raise ValueError(f"the server{where} disagrees with {source_label}: {why}")
+
+    live_rev = matched.get("revision") if matched.get("revision") is not None else matched.get("model_revision")
+    if live_rev is not None and str(live_rev).strip() != "":
+        live_rev_str = str(live_rev).strip()
+        if expected_revision is not None:
+            if live_rev_str != str(expected_revision):
+                raise ValueError(
+                    f"the server{where} reports revision {live_rev_str!r} on /v1/models, "
+                    f"not the {expected_revision!r} {source_label} names"
+                )
+        elif live_rev_str != "local":
+            raise ValueError(
+                f"the server{where} reports Hub revision {live_rev_str!r} on /v1/models, "
+                f"but {source_label} names local weights with no git revision"
+            )
+
+    if expected_max_model_len is not None and matched.get("max_model_len") is not None:
+        try:
+            live_max_len = int(matched["max_model_len"])
+        except (TypeError, ValueError):
+            raise ValueError(
+                f"the server{where} reported non-integer max_model_len {matched['max_model_len']!r}"
+            ) from None
+        if live_max_len != int(expected_max_model_len):
+            raise ValueError(
+                f"the server{where} reports max_model_len={live_max_len}, "
+                f"not the --max-model-len {expected_max_model_len} {source_label} names"
+            )
+
+    summary = {
+        key: matched[key]
+        for key in ("id", "root", "owned_by", "max_model_len", "revision", "model_revision")
+        if key in matched and matched[key] is not None
+    }
+    return summary
+
+
+def port_free(host: str, port: int) -> bool:
+    """Whether ``host:port`` can currently be bound (rejecting ports already held by another server)."""
+    bind = "0.0.0.0" if host == "" else normalize_host(host)
+    try:
+        ip = ipaddress.ip_address(bind)
+    except ValueError:
+        ip = None
+
+    if ip is not None:
+        family = socket.AF_INET6 if ip.version == 6 else socket.AF_INET
+        with socket.socket(family, socket.SOCK_STREAM) as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                sock.bind((bind, port))
+            except OSError:
+                return False
+        return True
+
+    try:
+        infos = socket.getaddrinfo(bind, port, type=socket.SOCK_STREAM)
+    except OSError:
+        return False
+    if not infos:
+        return False
+    for family, socktype, proto, _, sockaddr in infos:
+        with socket.socket(family, socktype, proto) as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                sock.bind(sockaddr)
+            except OSError:
+                return False
+    return True
+
+
+def _signal_process(proc: Any, sig: int, fallback: Callable[[], Any]) -> None:
+    try:
+        os.killpg(proc.pid, sig)
+    except (ProcessLookupError, PermissionError, AttributeError, TypeError, OSError):
+        fallback()
+
+
+def stop_process(proc: Any, grace: float = 60.0) -> None:
+    """Stop a spawned vLLM process group cleanly and wait until it exits."""
+    if proc is None or proc.poll() is not None:
+        return
+    _signal_process(proc, signal.SIGTERM, proc.terminate)
+    try:
+        proc.wait(timeout=grace)
+    except subprocess.TimeoutExpired:
+        _signal_process(proc, signal.SIGKILL, proc.kill)
+        proc.wait()
+
+
+def _port_lock(path: Path):
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except FileNotFoundError:
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        except FileExistsError:
+            fd = os.open(path, os.O_RDONLY)
+    return os.fdopen(fd, "rb")
+
+
+def _flag_int(args: list[str], name: str) -> int | None:
+    for idx, arg in enumerate(args):
+        val: str | None = None
+        if arg == name and idx + 1 < len(args):
+            val = args[idx + 1]
+        elif arg.startswith(name + "="):
+            val = arg.split("=", 1)[1]
+        if val is not None:
+            try:
+                return int(val)
+            except ValueError:
+                return None
+    return None
+
+
+def launch_and_verify(
+    plan: LaunchPlan,
+    *,
+    log: Path,
+    ready_timeout: float = DEFAULT_READY_TIMEOUT,
+    popen: Callable[..., Any] = subprocess.Popen,
+    fetch_models: Callable[[str], list[dict[str, Any]] | None] = fetch_vllm_models,
+    fetch_version: Callable[[str], str | None] = fetch_vllm_version,
+    sleep: Callable[[float], Any] = time.sleep,
+    is_free: Callable[[str, int], bool] = port_free,
+    lock_dir: Path | None = None,
+    started_at: Callable[[int | None], int | None] = process_started_at,
+    echo: Callable[[str], Any] = print,
+) -> tuple[Any, dict[str, Any]]:
+    """Start vLLM, wait until ``/v1/models`` answers, verify model/root/revision, and return ``(proc, record)``.
+
+    Any startup failure, timeout, verification mismatch, or on-disk weight change terminates the spawned process
+    before raising ``RuntimeError``.
+    """
+    if isinstance(ready_timeout, bool) or not isinstance(ready_timeout, (int, float)) or ready_timeout <= 0:
+        raise ValueError(f"--ready-timeout must be a positive number of seconds, got {ready_timeout!r}")
+
+    lock_root = Path(lock_dir) if lock_dir is not None else Path(tempfile.gettempdir())
+    lock_root.mkdir(parents=True, exist_ok=True)
+    with _port_lock(lock_root / f"ablator-vllm-server-{plan.port}.lock") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError(
+                f"another `ablator serve` is starting a server on {plan.host}:{plan.port}; "
+                "wait for it or pick another --port"
+            ) from None
+
+        if not is_free(plan.host, plan.port):
+            raise RuntimeError(
+                f"{plan.host}:{plan.port} is already taken (a server is listening there, ready or still loading); "
+                "stop it or pick another --port"
+            )
+
+        before_fp = dir_fingerprint(plan.target.weights_dir) if plan.target.weights_dir is not None else None
+        log_path = Path(log)
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        echo(f"starting vLLM ({plan.target.side}): {shlex.join(plan.argv)}")
+        with open(log_path, "ab") as out:
+            proc = popen(
+                plan.argv,
+                stdout=out,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+
+        try:
+            entries: list[dict[str, Any]] | None = None
+            waited = 0.0
+            step = 0.25
+            while waited < ready_timeout:
+                if proc.poll() is not None:
+                    raise RuntimeError(
+                        f"vLLM exited early with code {proc.returncode} before /v1/models answered; see {log_path}"
+                    )
+                t0 = time.monotonic()
+                probe = fetch_models(plan.endpoint)
+                if proc.poll() is not None:
+                    raise RuntimeError(
+                        f"vLLM exited with code {proc.returncode} while waiting for /v1/models; see {log_path}"
+                    )
+                if probe:
+                    entries = probe
+                    break
+                delay = min(step, max(ready_timeout - waited, 0.0))
+                if delay <= 0:
+                    break
+                sleep(delay)
+                elapsed = time.monotonic() - t0
+                waited += max(delay, elapsed)
+                step = min(step * 2, 5.0)
+
+            if entries is None:
+                stop_process(proc)
+                raise RuntimeError(
+                    f"vLLM did not become ready on {plan.endpoint}/models within {ready_timeout:g}s; see {log_path}"
+                )
+
+            expected_max_len = _flag_int(plan.server_args, "--max-model-len")
+            try:
+                verified = verify_vllm_models(
+                    entries,
+                    expected_id=plan.served_model_name,
+                    expected_model=plan.target.model,
+                    expected_revision=plan.target.revision,
+                    is_local=plan.target.is_local,
+                    expected_max_model_len=expected_max_len,
+                    endpoint=plan.endpoint,
+                    source_label=f"ablator serve --side {plan.target.side}",
+                )
+            except ValueError as exc:
+                stop_process(proc)
+                raise RuntimeError(f"live server verification failed: {exc}") from None
+
+            if (
+                before_fp is not None
+                and plan.target.weights_dir is not None
+                and dir_fingerprint(plan.target.weights_dir) != before_fp
+            ):
+                stop_process(proc)
+                raise RuntimeError(
+                    f"{plan.target.weights_dir} changed while vLLM was loading it; restart the server"
+                )
+
+            if proc.poll() is not None:
+                raise RuntimeError(f"vLLM exited with code {proc.returncode} right after verification; see {log_path}")
+
+            live_version = fetch_version(plan.endpoint)
+            ticks = started_at(getattr(proc, "pid", None))
+            record = plan.record(proc, verified_model=verified, live_version=live_version, start_ticks=ticks)
+            return proc, record
+        except BaseException:
+            stop_process(proc)
+            raise
+
+
+def write_record_atomic(path: Path | str, record: dict[str, Any]) -> None:
+    """Write a server record JSON atomically via a per-PID temporary file."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    partial = target.with_name(f"{target.name}.{os.getpid()}.partial")
+    try:
+        partial.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        partial.replace(target)
+    except OSError:
+        partial.unlink(missing_ok=True)
+        raise
+
+
+def _format_artifact_failure(info: dict[str, Any]) -> str:
+    parts = []
+    for label, names in (
+        ("empty", info.get("empty")),
+        ("missing", info.get("missing")),
+        ("unparseable", info.get("malformed")),
+        ("shorter than saved", info.get("short")),
+        ("content differs from the hash the save recorded", info.get("hash_mismatch")),
+    ):
+        if names:
+            parts.append(f"{label}: {', '.join(names)}")
+    if not parts:
+        sizes = info.get("sizes") or {}
+        if not any(name.endswith(artifacts_mod.WEIGHT_SUFFIXES) for name in sizes):
+            parts.append("no weight files (.safetensors or .bin)")
+        if "config.json" not in sizes:
+            parts.append("missing: config.json")
+    detail = "; ".join(parts) if parts else "verification failed"
+    return f"edited weights artifact incomplete ({detail}) — {info.get('path')}"
+
+
+def _collect_flag_values(args: list[str], names: tuple[str, ...]) -> list[str]:
+    """Return every value given to any flag in ``names`` (raising on a trailing flag with no value)."""
+    values: list[str] = []
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        name, attached, has_attached = _split_flag(tok)
+        if name in names:
+            if has_attached:
+                values.append(attached or "")
+                idx += 1
+            elif idx + 1 < len(args):
+                values.append(args[idx + 1])
+                idx += 2
+            else:
+                raise ValueError(f"server_args has {name} with no value")
+        else:
+            idx += 1
+    return values
+
+
+def _unique_flag_value(args: list[str], names: tuple[str, ...], path: str) -> str | None:
+    values = _collect_flag_values(args, names)
+    if not values:
+        return None
+    if len(set(values)) > 1:
+        raise ValueError(f"{path} names conflicting values for {'/'.join(names)}: {values}")
+    return values[0]
+
+
+def verify_vllm_record_fields(data: dict[str, Any], recorded: list[str], *, path: str) -> dict[str, Any]:
+    """Validate internal consistency of a vLLM server record and return parsed expectations for live probing."""
+    _unique_flag_value(recorded, ("--host",), path)
+    _unique_flag_value(recorded, ("--port",), path)
+    recorded_served = _unique_flag_value(recorded, ("--served-model-name",), path)
+    recorded_rev = _unique_flag_value(recorded, ("--revision",), path)
+    recorded_tok_rev = _unique_flag_value(recorded, ("--tokenizer-revision",), path)
+    recorded_dtype = _unique_flag_value(recorded, ("--dtype",), path)
+    recorded_max_len_raw = _unique_flag_value(recorded, ("--max-model-len",), path)
+    recorded_model_flag = _unique_flag_value(recorded, ("--model", "-m"), path)
+    if _collect_flag_values(recorded, ("--quantization", "-q")):
+        raise ValueError(f"{path} names --quantization/-q in server_args, which violates the BF16 policy")
+
+    if recorded_dtype is not None and recorded_dtype.strip().lower() not in ALLOWED_BF16_VALUES:
+        raise ValueError(f"{path} names non-BF16 --dtype {recorded_dtype!r} in server_args")
+
+    if recorded_tok_rev is not None:
+        if recorded_rev is None:
+            raise ValueError(f"{path} names --tokenizer-revision {recorded_tok_rev!r} without --revision")
+        if recorded_tok_rev != recorded_rev:
+            raise ValueError(
+                f"{path} names --tokenizer-revision {recorded_tok_rev!r}, which disagrees with "
+                f"--revision {recorded_rev!r}"
+            )
+
+    source = data.get("source") if isinstance(data.get("source"), dict) else {}
+    source_repo = source.get("repo") if isinstance(source.get("repo"), str) and source.get("repo") else None
+    source_rev = source.get("revision") if isinstance(source.get("revision"), str) and source.get("revision") else None
+    record_model = data.get("model") if isinstance(data.get("model"), str) and data.get("model") else None
+    record_served = (
+        data.get("served_model_name")
+        if isinstance(data.get("served_model_name"), str) and data.get("served_model_name")
+        else None
+    )
+
+    if record_model and source_repo and record_model != source_repo:
+        raise ValueError(f"{path} names model {record_model!r} but source.repo {source_repo!r}")
+    if recorded_model_flag and (record_model or source_repo) and recorded_model_flag != (record_model or source_repo):
+        raise ValueError(
+            f"{path} names --model {recorded_model_flag!r} in server_args, which disagrees with "
+            f"{(record_model or source_repo)!r}"
+        )
+    if recorded_rev and source_rev and recorded_rev != source_rev:
+        raise ValueError(f"{path} names --revision {recorded_rev!r} but source.revision {source_rev!r}")
+    if recorded_served and record_served and recorded_served != record_served:
+        raise ValueError(
+            f"{path} names --served-model-name {recorded_served!r} but served_model_name {record_served!r}"
+        )
+
+    expected_max_len: int | None = None
+    if recorded_max_len_raw is not None:
+        try:
+            expected_max_len = int(recorded_max_len_raw)
+        except ValueError:
+            raise ValueError(f"{path} names non-integer --max-model-len {recorded_max_len_raw!r}") from None
+        if expected_max_len <= 0:
+            raise ValueError(f"{path} names non-positive --max-model-len {recorded_max_len_raw!r}")
+
+    expected_model = record_model or source_repo or recorded_model_flag
+    expected_id = recorded_served or record_served or expected_model
+    if recorded_rev:
+        expected_git_rev: str | None = recorded_rev
+    elif source_rev and source_rev != "local" and not source_rev.startswith("sha256:"):
+        expected_git_rev = source_rev
+    else:
+        expected_git_rev = None
+
+    if data.get("side") == "edited" or source_rev == "local" or (source_rev and source_rev.startswith("sha256:")):
+        is_local: bool | None = True
+    elif expected_git_rev is not None:
+        is_local = False
+    elif expected_model is not None and Path(expected_model).is_absolute():
+        is_local = True
+    else:
+        is_local = None
+
+    return {
+        "expected_id": expected_id,
+        "expected_model": expected_model,
+        "expected_revision": expected_git_rev,
+        "is_local": is_local,
+        "expected_max_model_len": expected_max_len,
+    }
+
+
+def verify_vllm_live(
+    parsed: dict[str, Any],
+    *,
+    path: str,
+    endpoint: str,
+    fetch_models: Callable[[str], list[dict[str, Any]] | None] = fetch_vllm_models,
+) -> dict[str, Any]:
+    """Verify the live vLLM server at ``endpoint`` against expectations parsed by ``verify_vllm_record_fields``."""
+    expected_id = parsed.get("expected_id")
+    if not expected_id:
+        raise ValueError(f"{path} names no served model id to check against {endpoint}")
+    entries = fetch_models(endpoint)
+    return verify_vllm_models(
+        entries,
+        expected_id=str(expected_id),
+        expected_model=parsed.get("expected_model"),
+        expected_revision=parsed.get("expected_revision"),
+        is_local=parsed.get("is_local"),
+        expected_max_model_len=parsed.get("expected_max_model_len"),
+        endpoint=endpoint,
+        source_label=path,
+    )
+
+
+def verify_vllm_record(
+    data: dict[str, Any],
+    recorded: list[str],
+    *,
+    path: str,
+    endpoint: str | None = None,
+    fetch_models: Callable[[str], list[dict[str, Any]] | None] = fetch_vllm_models,
+) -> dict[str, Any] | None:
+    """Validate internal consistency of a vLLM server record and (when ``endpoint`` is set) verify live ``/v1/models``."""
+    parsed = verify_vllm_record_fields(data, recorded, path=path)
+    if not endpoint:
+        return None
+    return verify_vllm_live(parsed, path=path, endpoint=endpoint, fetch_models=fetch_models)

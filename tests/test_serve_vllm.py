@@ -1,0 +1,1098 @@
+"""Tests for `ablator serve` (issue #619): vLLM launcher, live `/v1/models` verification,
+`ablator agentic --server-record` integration, and `ablator publish` pairing."""
+
+from __future__ import annotations
+
+import json
+import os
+import shlex
+import socket
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+import yaml
+
+from ablator import backend, cli, hub_card, publish, serve
+from ablator import manifest as manifest_mod
+from ablator.artifacts import artifact_hashes, content_digest
+from ablator.manifest import append_event, init_manifest, update
+
+REV_A = "a" * 40
+REV_B = "b" * 40
+
+
+def _write_fake_weights(weights_dir: Path, content: bytes = b"fake-bf16-weights") -> tuple[dict[str, int], dict[str, str]]:
+    weights_dir.mkdir(parents=True, exist_ok=True)
+    cfg = weights_dir / "config.json"
+    shard = weights_dir / "model.safetensors"
+    cfg.write_text(json.dumps({"model_type": "qwen2", "torch_dtype": "bfloat16"}), encoding="utf-8")
+    shard.write_bytes(content)
+    sizes = {p.name: p.stat().st_size for p in sorted(weights_dir.iterdir()) if p.is_file()}
+    hashes = artifact_hashes(weights_dir)
+    return sizes, hashes
+
+
+def _make_run_dir(
+    tmp_path: Path,
+    *,
+    model: str = "org/base-model",
+    revision: str | None = REV_A,
+    with_save: bool = True,
+    save_event: str = "save",
+    save_model_on_event: bool = True,
+) -> tuple[Path, Path, dict[str, str]]:
+    run_dir = tmp_path / "run"
+    m = init_manifest(run_dir, model=model, config="edit", seed=0)
+    if revision is not None:
+        update(m, provenance={"source": model, "revision": revision})
+        manifest_mod.write(run_dir, m)
+    artifacts = run_dir / "artifacts"
+    hashes: dict[str, str] = {}
+    if with_save:
+        sizes, hashes = _write_fake_weights(artifacts)
+        extra = {"model": model, "resolved_revision": revision} if save_model_on_event else {}
+        append_event(
+            run_dir,
+            m,
+            save_event,
+            status="ok",
+            path=str(artifacts),
+            sizes=sizes,
+            hashes=hashes,
+            **extra,
+        )
+    return run_dir, artifacts, hashes
+
+
+def _free_port(host: str = "127.0.0.1") -> int:
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    with socket.socket(family, socket.SOCK_STREAM) as s:
+        s.bind((host, 0))
+        return int(s.getsockname()[1])
+
+
+class _FakeProc:
+    def __init__(self, *, pid: int = 55555, exit_after: int | None = None, returncode: int = 1):
+        self.pid = pid
+        self._exit_after = exit_after
+        self._polls = 0
+        self._terminated = False
+        self._killed = False
+        self._exit_code = returncode
+        self.returncode: int | None = None
+
+    def poll(self):
+        self._polls += 1
+        if self._terminated:
+            return self.returncode
+        if self._exit_after is not None and self._polls >= self._exit_after:
+            self.returncode = self._exit_code
+            return self.returncode
+        return None
+
+    def terminate(self):
+        self._terminated = True
+        self.returncode = -15
+
+    def kill(self):
+        self._terminated = True
+        self._killed = True
+        self.returncode = -9
+
+    def wait(self, timeout=None):
+        if self.returncode is None:
+            self.returncode = 0
+        return self.returncode
+
+
+# ---------------------------------------------------------------------------
+# 1. resolve_side tests
+# ---------------------------------------------------------------------------
+
+
+def test_resolve_base_from_provenance_before_save(tmp_path):
+    run_dir, _, _ = _make_run_dir(tmp_path, with_save=False)
+    target = serve.resolve_side(run_dir, "base")
+    assert target.side == "base"
+    assert target.model == "org/base-model"
+    assert target.revision == REV_A
+    assert target.is_local is False
+    assert target.source_repo == "org/base-model"
+    assert target.source_revision == REV_A
+    assert target.weights_dir is None
+
+
+def test_resolve_base_from_save_event_takes_precedence(tmp_path):
+    run_dir, _, _ = _make_run_dir(tmp_path, model="org/base-model", revision=REV_A, with_save=False)
+    m = manifest_mod.load(run_dir)
+    sizes, hashes = _write_fake_weights(run_dir / "artifacts")
+    append_event(
+        run_dir,
+        m,
+        "export",
+        status="ok",
+        path=str(run_dir / "artifacts"),
+        sizes=sizes,
+        hashes=hashes,
+        model="org/base-model",
+        resolved_revision=REV_B,
+    )
+    target = serve.resolve_side(run_dir, "base")
+    assert target.revision == REV_B
+    assert target.resolved_from == "export event"
+
+
+def test_resolve_base_local_directory_omits_revision(tmp_path):
+    local_base = tmp_path / "local-base"
+    _write_fake_weights(local_base)
+    run_dir, _, _ = _make_run_dir(tmp_path, model=str(local_base), revision="local", with_save=False)
+    target = serve.resolve_side(run_dir, "base")
+    assert target.is_local is True
+    assert target.revision is None
+    assert target.model == str(local_base.resolve())
+    assert target.source_revision == "local"
+    assert target.weights_dir == local_base.resolve()
+
+
+def test_resolve_base_errors(tmp_path):
+    # Missing manifest.yaml
+    with pytest.raises(ValueError, match="ablator provenance"):
+        serve.resolve_side(tmp_path / "missing-run", "base")
+
+    # Missing revision
+    run_no_rev = tmp_path / "no-rev"
+    init_manifest(run_no_rev, model="org/base-model", config="edit")
+    with pytest.raises(ValueError, match="pinned base revision"):
+        serve.resolve_side(run_no_rev, "base")
+
+    # Unknown revision
+    run_unknown = tmp_path / "unknown-rev"
+    m = init_manifest(run_unknown, model="org/base-model", config="edit")
+    update(m, provenance={"source": "org/base-model", "revision": "unknown"})
+    manifest_mod.write(run_unknown, m)
+    with pytest.raises(ValueError, match="pinned base revision"):
+        serve.resolve_side(run_unknown, "base")
+
+    # Missing local base dir
+    run_missing_local = tmp_path / "missing-local"
+    m = init_manifest(run_missing_local, model=str(tmp_path / "nonexistent"), config="edit")
+    update(m, provenance={"source": str(tmp_path / "nonexistent"), "revision": "local"})
+    manifest_mod.write(run_missing_local, m)
+    with pytest.raises(ValueError, match="does not exist"):
+        serve.resolve_side(run_missing_local, "base")
+
+    # read_from-only export without verified base model
+    run_read_from = tmp_path / "read-from-only"
+    m = init_manifest(run_read_from, model="org/base-model", config="edit")
+    update(m, provenance={"source": "org/base-model", "revision": REV_A})
+    manifest_mod.write(run_read_from, m)
+    append_event(run_read_from, m, "export", status="ok", read_from="/some/dir")
+    with pytest.raises(ValueError, match="read_from"):
+        serve.resolve_side(run_read_from, "base")
+
+    # Invalid side
+    with pytest.raises(ValueError, match="--side"):
+        serve.resolve_side(run_unknown, "other")
+
+
+def test_resolve_edited_from_save_and_ignores_adapter_export(tmp_path):
+    run_dir, artifacts, hashes = _make_run_dir(tmp_path, with_save=True)
+    m = manifest_mod.load(run_dir)
+    # A subsequent adapter export must NOT shadow the merged weights save.
+    append_event(run_dir, m, "export", status="ok", format="adapter", path=str(run_dir / "adapter"))
+    target = serve.resolve_side(run_dir, "edited")
+    assert target.side == "edited"
+    assert target.model == str(artifacts.resolve())
+    assert target.revision is None
+    assert target.is_local is True
+    assert target.source_repo == str(artifacts.resolve())
+    assert target.source_revision == content_digest(hashes)
+
+
+def test_resolve_edited_handles_moved_run_dir_artifacts(tmp_path):
+    run_dir, artifacts, hashes = _make_run_dir(tmp_path, with_save=False)
+    sizes, hashes = _write_fake_weights(artifacts)
+    m = manifest_mod.load(run_dir)
+    append_event(
+        run_dir,
+        m,
+        "save",
+        status="ok",
+        path="/old/machine/path/run/artifacts",
+        sizes=sizes,
+        hashes=hashes,
+        model="org/base-model",
+        resolved_revision=REV_A,
+    )
+    target = serve.resolve_side(run_dir, "edited")
+    assert target.weights_dir == artifacts.resolve()
+    assert target.source_revision == content_digest(hashes)
+
+
+def test_resolve_edited_refuses_missing_failed_stale_corrupt_or_unnamed(tmp_path):
+    # No save/export event
+    run_nosave, _, _ = _make_run_dir(tmp_path / "nosave", with_save=False)
+    with pytest.raises(ValueError, match="no successful merged save or export"):
+        serve.resolve_side(run_nosave, "edited")
+
+    # Failed write after save
+    run_failed, _, _ = _make_run_dir(tmp_path / "failed", with_save=True)
+    m = manifest_mod.load(run_failed)
+    append_event(run_failed, m, "export", status="error", sizes={"model.safetensors": 0})
+    with pytest.raises(ValueError, match="failed"):
+        serve.resolve_side(run_failed, "edited")
+
+    # Stale edit after save without saving
+    run_stale, _, _ = _make_run_dir(tmp_path / "stale", with_save=True)
+    m = manifest_mod.load(run_stale)
+    append_event(run_stale, m, "edit", status="ok", arm="arm2")
+    with pytest.raises(ValueError, match="stale"):
+        serve.resolve_side(run_stale, "edited")
+
+    # Hash mismatch (tampered weights after save)
+    run_tampered, artifacts, _ = _make_run_dir(tmp_path / "tampered", with_save=True)
+    (artifacts / "model.safetensors").write_bytes(b"TAMPERED-WEIGHTS!")
+    with pytest.raises(ValueError, match="hash"):
+        serve.resolve_side(run_tampered, "edited")
+
+    # Untracked extra file in artifacts
+    run_extra, artifacts_extra, _ = _make_run_dir(tmp_path / "extra", with_save=True)
+    (artifacts_extra / "leftover.bin").write_bytes(b"abc")
+    with pytest.raises(ValueError, match="not recorded"):
+        serve.resolve_side(run_extra, "edited")
+
+
+# ---------------------------------------------------------------------------
+# 2. Argument building & conflict guards
+# ---------------------------------------------------------------------------
+
+
+def test_build_plan_base_and_edited_argv_and_server_args(tmp_path):
+    run_dir, artifacts, _ = _make_run_dir(tmp_path, with_save=True)
+    base_plan = serve.build_plan(
+        run_dir,
+        "base",
+        host="127.0.0.1",
+        port=8100,
+        extra_args=["--max-model-len", "32768", "--gpu-memory-utilization", "0.9"],
+        require_vllm=False,
+    )
+    assert base_plan.argv[0:3] == ["vllm", "serve", "org/base-model"]
+    assert base_plan.server_args == [
+        "--revision", REV_A,
+        "--tokenizer-revision", REV_A,
+        "--dtype", "bfloat16",
+        "--host", "127.0.0.1",
+        "--port", "8100",
+        "--served-model-name", "org/base-model",
+        "--max-model-len", "32768",
+        "--gpu-memory-utilization", "0.9",
+    ]
+    assert base_plan.argv[3:] == base_plan.server_args
+
+    edited_plan = serve.build_plan(
+        run_dir,
+        "edited",
+        host="127.0.0.1",
+        port=8101,
+        served_model_name="edited-alias",
+        extra_args=["--max-model-len", "32768", "--gpu-memory-utilization", "0.9"],
+        require_vllm=False,
+    )
+    assert edited_plan.argv[2] == str(artifacts.resolve())
+    assert "--revision" not in edited_plan.server_args
+    assert "--tokenizer-revision" not in edited_plan.server_args
+    assert edited_plan.server_args == [
+        "--dtype", "bfloat16",
+        "--host", "127.0.0.1",
+        "--port", "8101",
+        "--served-model-name", "edited-alias",
+        "--max-model-len", "32768",
+        "--gpu-memory-utilization", "0.9",
+    ]
+
+
+@pytest.mark.parametrize(
+    "side,extra,match",
+    [
+        ("base", ["--model", "other/model"], "conflicting --model"),
+        ("base", ["--model=other/model"], "conflicting --model"),
+        ("base", ["-m", "other/model"], "conflicting -m"),
+        ("base", ["-mother/model"], "conflicting -m"),
+        ("base", ["other/model", "--max-model-len", "4096"], "positional argument"),
+        ("base", ["--host", "0.0.0.0"], "conflicting --host"),
+        ("base", ["--host=0.0.0.0"], "conflicting --host"),
+        ("base", ["--port", "9000"], "conflicting --port"),
+        ("base", ["--port=9000"], "conflicting --port"),
+        ("base", ["--served-model-name", "x"], "conflicting --served-model-name"),
+        ("base", ["--revision", REV_B], "conflicting --revision"),
+        ("base", [f"--revision={REV_B}"], "conflicting --revision"),
+        ("base", ["--tokenizer-revision", REV_B], "conflicting --tokenizer-revision"),
+        ("base", ["--revision", REV_A, "--revision", REV_B], "conflicting --revision"),
+        ("base", ["--revision"], "requires a value"),
+        ("edited", ["--revision", REV_A], "cannot be passed"),
+        ("edited", ["--tokenizer-revision", REV_A], "cannot be passed"),
+        ("base", ["--dtype", "float16"], "non-BF16"),
+        ("base", ["--dtype=half"], "non-BF16"),
+        ("base", ["--dtype", "auto"], "non-BF16"),
+        ("base", ["--dtype", "float32"], "non-BF16"),
+        ("base", ["--dtype"], "requires a value"),
+        ("base", ["--quantization", "fp8"], "quantization"),
+        ("base", ["--quantization=awq"], "quantization"),
+        ("base", ["-q", "bitsandbytes"], "quantization"),
+        ("base", ["-qfp8"], "quantization"),
+        ("base", ["--max-model-len", "4096", "--max-model-len", "8192"], "conflicting duplicate"),
+        ("base", ["--max-model-len", "0"], "positive integer"),
+        ("base", ["--max-model-len", "notanint"], "positive integer"),
+    ],
+)
+def test_validate_extra_args_conflicting_and_guarded_flags_refused(tmp_path, side, extra, match):
+    run_dir, _, _ = _make_run_dir(tmp_path, with_save=True)
+    with pytest.raises(ValueError, match=match):
+        serve.build_plan(run_dir, side, extra_args=extra, require_vllm=False)
+
+
+def test_validate_extra_args_deduplicates_matching_bf16_and_revision(tmp_path):
+    run_dir, _, _ = _make_run_dir(tmp_path, with_save=True)
+    plan = serve.build_plan(
+        run_dir,
+        "base",
+        extra_args=["--dtype", "bfloat16", "--dtype=bf16", "--revision", REV_A, f"--tokenizer-revision={REV_A}",
+                    "--tensor-parallel-size", "2"],
+        require_vllm=False,
+    )
+    assert plan.server_args.count("--dtype") == 1
+    assert plan.server_args.count("--revision") == 1
+    assert plan.server_args.count("--tokenizer-revision") == 1
+    assert plan.server_args[-2:] == ["--tensor-parallel-size", "2"]
+
+
+def test_ipv6_and_wildcard_host_normalization_and_probe_urls(tmp_path):
+    assert serve.normalize_host("[::1]") == "::1"
+    assert serve.probe_base_url("0.0.0.0", 8000) == "http://127.0.0.1:8000"
+    assert serve.probe_base_url("::", 8000) == "http://[::1]:8000"
+    assert serve.probe_base_url("[::1]", 8000) == "http://[::1]:8000"
+    assert serve.probe_base_url("192.0.2.5", 8080) == "http://192.0.2.5:8080"
+
+    run_dir, _, _ = _make_run_dir(tmp_path, with_save=False)
+    plan = serve.build_plan(run_dir, "base", host="[::1]", port=8050, require_vllm=False)
+    assert plan.host == "::1"
+    assert plan.endpoint == "http://[::1]:8050/v1"
+    assert "--host" in plan.server_args and plan.server_args[plan.server_args.index("--host") + 1] == "::1"
+
+    with pytest.raises(ValueError, match="--port"):
+        serve.validate_port(0)
+    with pytest.raises(ValueError, match="--port"):
+        serve.validate_port(65536)
+    with pytest.raises(ValueError, match="--host"):
+        serve.normalize_host("   ")
+
+
+def test_dry_run_works_without_vllm_and_never_writes_record_file(tmp_path, monkeypatch, capsys):
+    run_dir, _, _ = _make_run_dir(tmp_path, with_save=False)
+    rec = tmp_path / "record.json"
+    monkeypatch.setattr(serve.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(serve.importlib.util, "find_spec", lambda _name: None)
+
+    code = cli.main([
+        "serve", "--run-dir", str(run_dir), "--side", "base",
+        "--port", "8123", "--record-file", str(rec),
+        "--vllm-args", "--max-model-len 16384",
+        "--dry-run", "--", "--tensor-parallel-size", "2",
+    ])
+    assert code == 0
+    assert not rec.exists()
+    out = capsys.readouterr().out
+    assert "command: vllm serve org/base-model --revision " in out
+    assert "--max-model-len 16384 --tensor-parallel-size 2" in out
+    record_line = next(line for line in out.splitlines() if line.startswith("record: "))
+    parsed = json.loads(record_line[len("record: "):])
+    assert parsed["engine"] == "vllm"
+    assert parsed["process"] is None
+    assert parsed["source"] == {"repo": "org/base-model", "revision": REV_A}
+
+
+def test_cli_serve_rejects_bad_shell_quoting_and_stray_positionals(tmp_path, capsys):
+    run_dir, _, _ = _make_run_dir(tmp_path, with_save=False)
+    assert cli.main(["serve", "--run-dir", str(run_dir), "--side", "base", "--vllm-args", "--max-model-len '8"]) == 1
+    assert "could not be split" in capsys.readouterr().err
+
+    assert cli.main(["serve", "--run-dir", str(run_dir), "--side", "base", "stray-model"]) == 1
+    assert "unexpected positional argument" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# 3. launch_and_verify tests (mocked subprocess & /v1/models)
+# ---------------------------------------------------------------------------
+
+
+def test_launch_and_verify_success_and_atomic_record_write(tmp_path):
+    run_dir, _, _ = _make_run_dir(tmp_path, with_save=True)
+    plan = serve.build_plan(
+        run_dir,
+        "base",
+        port=8200,
+        extra_args=["--max-model-len", "32768"],
+        require_vllm=False,
+    )
+    proc = _FakeProc(pid=42420)
+    calls = {"n": 0}
+
+    def fake_models(_endpoint):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return None  # still loading
+        if calls["n"] == 2:
+            return []  # empty before ready
+        return [{"id": "org/base-model", "root": "org/base-model", "owned_by": "vllm", "max_model_len": 32768}]
+
+    launched_proc, record = serve.launch_and_verify(
+        plan,
+        log=tmp_path / "vllm.log",
+        ready_timeout=30.0,
+        popen=lambda argv, **kw: proc,
+        fetch_models=fake_models,
+        fetch_version=lambda _ep: "0.35.0",
+        sleep=lambda _s: None,
+        is_free=lambda _h, _p: True,
+        lock_dir=tmp_path / "locks",
+        started_at=lambda pid: 999111 if pid == 42420 else None,
+        echo=lambda _msg: None,
+    )
+    assert launched_proc is proc
+    assert record["engine"] == "vllm"
+    assert record["version"] == "0.35.0"
+    assert record["process"] == {"pid": 42420, "start_ticks": 999111}
+    assert record["source"] == {"repo": "org/base-model", "revision": REV_A}
+    assert record["verified_models"]["max_model_len"] == 32768
+    assert shlex.split(record["server_args"]) == plan.server_args
+
+    rec_path = tmp_path / "records" / "base.json"
+    serve.write_record_atomic(rec_path, record)
+    assert json.loads(rec_path.read_text(encoding="utf-8")) == record
+
+
+def test_launch_and_verify_accepts_hub_snapshot_root_and_minimal_models_response(tmp_path):
+    run_dir, _, _ = _make_run_dir(tmp_path, with_save=False)
+    plan = serve.build_plan(run_dir, "base", port=8201, require_vllm=False)
+
+    # Hub cache snapshot matching pinned revision
+    snap_root = f"/cache/huggingface/hub/models--org--base-model/snapshots/{REV_A}"
+    _, rec_snap = serve.launch_and_verify(
+        plan,
+        log=tmp_path / "a.log",
+        popen=lambda argv, **kw: _FakeProc(pid=101),
+        fetch_models=lambda _ep: [{"id": "org/base-model", "root": snap_root}],
+        fetch_version=lambda _ep: None,
+        sleep=lambda _s: None,
+        is_free=lambda _h, _p: True,
+        lock_dir=tmp_path / "locks",
+        started_at=lambda _pid: 123,
+        echo=lambda _msg: None,
+    )
+    assert rec_snap["verified_models"]["root"] == snap_root
+
+    # Minimal OpenAI /v1/models without `root`
+    _, rec_min = serve.launch_and_verify(
+        plan,
+        log=tmp_path / "b.log",
+        popen=lambda argv, **kw: _FakeProc(pid=102),
+        fetch_models=lambda _ep: [{"id": "org/base-model"}],
+        fetch_version=lambda _ep: None,
+        sleep=lambda _s: None,
+        is_free=lambda _h, _p: True,
+        lock_dir=tmp_path / "locks",
+        started_at=lambda _pid: 124,
+        echo=lambda _msg: None,
+    )
+    assert rec_min["verified_models"] == {"id": "org/base-model"}
+
+
+@pytest.mark.parametrize(
+    "models_payload,match",
+    [
+        ([{"id": "wrong/model", "root": "org/base-model"}], "not the 'org/base-model'"),
+        ([{"id": "org/base-model", "root": "other/model"}], "does not match expected model"),
+        (
+            [{"id": "org/base-model", "root": f"/cache/models--org--base-model/snapshots/{REV_B}"}],
+            "not the pinned revision",
+        ),
+        ([{"id": "org/base-model", "root": "org/base-model", "revision": REV_B}], "reports revision"),
+        ([{"id": "org/base-model", "root": "org/base-model", "model_revision": REV_B}], "reports revision"),
+        ([{"id": "org/base-model", "root": "org/base-model", "max_model_len": 8192}], "max_model_len=8192"),
+        ([{"id": "org/base-model", "root": ""}], "invalid root"),
+    ],
+)
+def test_launch_and_verify_stops_process_on_mismatch(tmp_path, models_payload, match):
+    run_dir, _, _ = _make_run_dir(tmp_path, with_save=False)
+    plan = serve.build_plan(
+        run_dir,
+        "base",
+        port=8202,
+        extra_args=["--max-model-len", "32768"],
+        require_vllm=False,
+    )
+    proc = _FakeProc(pid=777)
+    with pytest.raises(RuntimeError, match=match):
+        serve.launch_and_verify(
+            plan,
+            log=tmp_path / "vllm.log",
+            popen=lambda argv, **kw: proc,
+            fetch_models=lambda _ep: models_payload,
+            fetch_version=lambda _ep: None,
+            sleep=lambda _s: None,
+            is_free=lambda _h, _p: True,
+            lock_dir=tmp_path / "locks",
+            started_at=lambda _pid: 123,
+            echo=lambda _msg: None,
+        )
+    assert proc._terminated is True
+
+
+def test_launch_and_verify_stops_process_on_timeout_early_exit_and_toctou(tmp_path):
+    run_dir, artifacts, _ = _make_run_dir(tmp_path, with_save=True)
+    base_plan = serve.build_plan(run_dir, "base", port=8203, require_vllm=False)
+
+    # Timeout stops process
+    proc_timeout = _FakeProc(pid=801)
+    with pytest.raises(RuntimeError, match="did not become ready"):
+        serve.launch_and_verify(
+            base_plan,
+            log=tmp_path / "timeout.log",
+            ready_timeout=2.0,
+            popen=lambda argv, **kw: proc_timeout,
+            fetch_models=lambda _ep: None,
+            sleep=lambda _s: None,
+            is_free=lambda _h, _p: True,
+            lock_dir=tmp_path / "locks",
+            echo=lambda _msg: None,
+        )
+    assert proc_timeout._terminated is True
+
+    # Early exit
+    proc_early = _FakeProc(pid=802, exit_after=1, returncode=2)
+    with pytest.raises(RuntimeError, match="exited early with code 2"):
+        serve.launch_and_verify(
+            base_plan,
+            log=tmp_path / "early.log",
+            ready_timeout=10.0,
+            popen=lambda argv, **kw: proc_early,
+            fetch_models=lambda _ep: None,
+            sleep=lambda _s: None,
+            is_free=lambda _h, _p: True,
+            lock_dir=tmp_path / "locks",
+            echo=lambda _msg: None,
+        )
+
+    # TOCTOU: edited weights modified while vLLM loads
+    edited_plan = serve.build_plan(run_dir, "edited", port=8204, require_vllm=False)
+    proc_toctou = _FakeProc(pid=803)
+
+    def mutating_models(_ep):
+        (artifacts / "model.safetensors").write_bytes(b"changed-during-load!")
+        return [{"id": str(artifacts.resolve()), "root": str(artifacts.resolve())}]
+
+    with pytest.raises(RuntimeError, match="changed while vLLM was loading"):
+        serve.launch_and_verify(
+            edited_plan,
+            log=tmp_path / "toctou.log",
+            ready_timeout=10.0,
+            popen=lambda argv, **kw: proc_toctou,
+            fetch_models=mutating_models,
+            fetch_version=lambda _ep: None,
+            sleep=lambda _s: None,
+            is_free=lambda _h, _p: True,
+            lock_dir=tmp_path / "locks",
+            echo=lambda _msg: None,
+        )
+    assert proc_toctou._terminated is True
+
+
+def test_launch_and_verify_refuses_busy_port_and_lock_contention(tmp_path):
+    run_dir, _, _ = _make_run_dir(tmp_path, with_save=False)
+    plan = serve.build_plan(run_dir, "base", port=8205, require_vllm=False)
+    spawned = []
+
+    with pytest.raises(RuntimeError, match="already taken"):
+        serve.launch_and_verify(
+            plan,
+            log=tmp_path / "busy.log",
+            popen=lambda argv, **kw: spawned.append(argv),
+            is_free=lambda _h, _p: False,
+            lock_dir=tmp_path / "locks",
+            echo=lambda _msg: None,
+        )
+    assert spawned == []
+
+    # Active port lock blocks concurrent launcher
+    import fcntl
+
+    lock_dir = tmp_path / "locks"
+    lock_dir.mkdir(exist_ok=True)
+    lock_path = lock_dir / f"ablator-vllm-server-{plan.port}.lock"
+    lock_path.touch()
+    with open(lock_path, "rb") as held:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(RuntimeError, match="another `ablator serve`"):
+            serve.launch_and_verify(
+                plan,
+                log=tmp_path / "locked.log",
+                popen=lambda argv, **kw: spawned.append(argv),
+                is_free=lambda _h, _p: True,
+                lock_dir=lock_dir,
+                echo=lambda _msg: None,
+            )
+    assert spawned == []
+
+
+def test_cli_serve_stops_process_if_record_write_fails(tmp_path, monkeypatch, capsys):
+    run_dir, _, _ = _make_run_dir(tmp_path, with_save=False)
+    proc = _FakeProc(pid=9999)
+    plan = serve.build_plan(run_dir, "base", port=8206, require_vllm=False)
+    monkeypatch.setattr(serve, "build_plan", lambda *a, **kw: plan)
+    monkeypatch.setattr(serve, "launch_and_verify", lambda *a, **kw: (proc, plan.record(proc, start_ticks=55)))
+
+    def fail_write(_path, _rec):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(serve, "write_record_atomic", fail_write)
+    code = cli.main(["serve", "--run-dir", str(run_dir), "--side", "base", "--record-file", str(tmp_path / "rec.json")])
+    assert code == 1
+    assert proc._terminated is True
+    assert "disk full" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# 4. read_server_record & `ablator agentic --server-record` with engine=vllm
+# ---------------------------------------------------------------------------
+
+
+def test_agentic_reads_vllm_server_record_and_verifies_live_models_and_process(monkeypatch, tmp_path):
+    run_dir = tmp_path / "run"
+    init_manifest(run_dir, model="org/base-model", config="agentic")
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "", ""))
+
+    rec_data = {
+        "engine": "vllm",
+        "version": "0.35.0",
+        "commit": "c" * 40,
+        "gpu_archs": "86",
+        "gguf": None,
+        "model": "org/base-model",
+        "served_model_name": "org/base-model",
+        "side": "base",
+        "source": {"repo": "org/base-model", "revision": REV_A},
+        "process": {"pid": 4321, "start_ticks": 888},
+        "server_args": (
+            f"--revision {REV_A} --tokenizer-revision {REV_A} --dtype bfloat16 "
+            "--host 0.0.0.0 --port 8000 --served-model-name org/base-model --max-model-len 32768"
+        ),
+    }
+    rec = tmp_path / "vllm.json"
+    rec.write_text(json.dumps(rec_data), encoding="utf-8")
+
+    live_entries = [{"id": "org/base-model", "root": "org/base-model", "owned_by": "vllm", "max_model_len": 32768}]
+    started = {4321: 888}
+    monkeypatch.setattr(cli, "live_server_model_entries", lambda endpoint: live_entries)
+    monkeypatch.setattr(cli, "process_started_at", lambda pid: started.get(pid))
+    # vLLM must never probe llama.cpp's /props or Strata's /v1/telemetry
+    monkeypatch.setattr(cli, "live_server_props", lambda _ep: pytest.fail("/props read for vLLM"))
+    monkeypatch.setattr(cli, "live_server_instance", lambda _ep: pytest.fail("/v1/telemetry read for vLLM"))
+
+    base_cmd = ["agentic", "--model", "org/base-model", "--run-dir", str(run_dir), "--runner", "bfcl", "--tasks", "logic"]
+    assert cli.main([*base_cmd, "--server-record", str(rec)]) == 0
+    server = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))["events"][-1]["details"]["server"]
+    assert server["engine"]["engine"] == "vllm"
+    assert server["engine"]["version"] == "0.35.0"
+    assert server["engine"]["source"] == {"repo": "org/base-model", "revision": REV_A}
+    assert server["args"] == shlex.split(rec_data["server_args"])
+
+    # Wildcard 0.0.0.0 checks: local IPv4 allowed, IPv6 / remote / localhost refused
+    monkeypatch.setattr(cli, "is_local_address", lambda name: name in {"127.0.0.1", "192.0.2.5"})
+    assert cli.main([*base_cmd, "--server-record", str(rec), "--endpoint", "http://192.0.2.5:8000/v1"]) == 0
+    assert cli.main([*base_cmd, "--server-record", str(rec), "--endpoint", "http://192.0.2.7:8000/v1"]) == 1
+    assert cli.main([*base_cmd, "--server-record", str(rec), "--endpoint", "http://[::1]:8000/v1"]) == 1
+    assert cli.main([*base_cmd, "--server-record", str(rec), "--endpoint", "http://localhost:8000/v1"]) == 1
+
+    # Wildcard :: allows local IPv6 too
+    rec.write_text(json.dumps({**rec_data, "server_args": rec_data["server_args"].replace("0.0.0.0", "::")}))
+    monkeypatch.setattr(cli, "is_local_address", lambda name: name in {"127.0.0.1", "::1"})
+    assert cli.main([*base_cmd, "--server-record", str(rec), "--endpoint", "http://[::1]:8000/v1"]) == 0
+    rec.write_text(json.dumps(rec_data))
+
+    # Conflicting --server-args refused
+    assert cli.main([*base_cmd, "--server-record", str(rec), "--server-args", "--max-model-len 16384"]) == 1
+
+    # Dead / recycled PID refused
+    started[4321] = 999
+    assert cli.main([*base_cmd, "--server-record", str(rec)]) == 1
+    started[4321] = 888
+
+    # Live model mismatch refused (wrong id, wrong root, wrong revision, wrong max_model_len, unreachable)
+    for bad in (
+        [{"id": "other/model", "root": "org/base-model"}],
+        [{"id": "org/base-model", "root": "other/model"}],
+        [{"id": "org/base-model", "root": "org/base-model", "revision": REV_B}],
+        [{"id": "org/base-model", "root": "org/base-model", "max_model_len": 16384}],
+        None,
+    ):
+        monkeypatch.setattr(cli, "live_server_model_entries", lambda _ep, b=bad: b)
+        assert cli.main([*base_cmd, "--server-record", str(rec)]) == 1
+    monkeypatch.setattr(cli, "live_server_model_entries", lambda _ep: live_entries)
+
+    # Tampered record inconsistencies refused (non-BF16 dtype, mismatched tokenizer-revision, mismatched revision)
+    for bad_record in (
+        {**rec_data, "server_args": rec_data["server_args"].replace("bfloat16", "float16")},
+        {**rec_data, "server_args": rec_data["server_args"].replace(f"--tokenizer-revision {REV_A}", f"--tokenizer-revision {REV_B}")},
+        {**rec_data, "source": {"repo": "org/base-model", "revision": REV_B}},
+        {**rec_data, "server_args": rec_data["server_args"] + " --port 9999"},
+    ):
+        rec.write_text(json.dumps(bad_record), encoding="utf-8")
+        assert cli.main([*base_cmd, "--server-record", str(rec)]) == 1
+
+
+def test_agentic_refuses_side_mismatch_with_vllm_server_record(monkeypatch, tmp_path):
+    run_dir = tmp_path / "run"
+    init_manifest(run_dir, model="org/base-model", config="agentic")
+    configs = tmp_path / "configs"
+    (configs / "eval").mkdir(parents=True)
+    (configs / "eval" / "default.yaml").write_text(
+        yaml.safe_dump({"capability": {"agent_environment": {"enabled": True, "agent": "terminus-2", "environment": "docker"}}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: pytest.fail("harness should not run on side mismatch"))
+    rec = tmp_path / "base.json"
+    rec.write_text(json.dumps({
+        "engine": "vllm",
+        "model": "org/base-model",
+        "served_model_name": "org/base-model",
+        "side": "base",
+        "source": {"repo": "org/base-model", "revision": REV_A},
+        "process": {"pid": 4321, "start_ticks": 888},
+        "server_args": f"--revision {REV_A} --tokenizer-revision {REV_A} --dtype bfloat16 --host 127.0.0.1 --port 8000 --served-model-name org/base-model",
+    }), encoding="utf-8")
+    monkeypatch.setattr(cli, "process_started_at", lambda pid: 888 if pid == 4321 else None)
+    monkeypatch.setattr(cli, "live_server_model_entries", lambda _ep: [{"id": "org/base-model", "root": "org/base-model"}])
+
+    code = cli.main([
+        "agentic", "--model", str(run_dir / "artifacts"), "--run-dir", str(run_dir),
+        "--runner", "harbor", "--side", "edited", "--config-root", str(configs),
+        "--server-record", str(rec),
+    ])
+    assert code == 1
+    last = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))["events"][-1]
+    assert last["status"] == "error"
+    assert "--side base" in last["details"]["error"] and "--side edited" in last["details"]["error"]
+
+
+# ---------------------------------------------------------------------------
+# 5. publish.py integration tests for vLLM server records
+# ---------------------------------------------------------------------------
+
+
+def test_publish_server_settings_and_served_as_for_vllm():
+    base_engine = {
+        "engine": "vllm",
+        "version": "0.35.0",
+        "commit": "c" * 40,
+        "gpu_archs": "86",
+        "gguf": None,
+        "source": {"repo": "org/base", "revision": REV_A},
+    }
+    edited_engine = {
+        **base_engine,
+        "source": {"repo": "/run/artifacts", "revision": "sha256:deadbeef"},
+    }
+    base_side = {
+        "server": {
+            "model_id": "org/base",
+            "engine": base_engine,
+            "args": [
+                "--revision", REV_A,
+                "--tokenizer-revision", REV_A,
+                "--dtype", "bfloat16",
+                "--host", "127.0.0.1",
+                "--port", "8000",
+                "--served-model-name", "org/base",
+                "--max-model-len", "32768",
+            ],
+        }
+    }
+    edited_side = {
+        "server": {
+            "model_id": "/run/artifacts",
+            "engine": edited_engine,
+            "args": [
+                "--dtype", "bfloat16",
+                "--host", "127.0.0.1",
+                "--port", "8001",
+                "--served-model-name", "/run/artifacts",
+                "--max-model-len", "32768",
+            ],
+        }
+    }
+    assert publish.server_settings(base_side) == publish.server_settings(edited_side)
+    # Direct weights (no GGUF conversion): served_as returns None so card does not claim converted files.
+    assert publish.served_as(edited_side) is None
+    # Different vLLM wheel version fails comparison even when commit is None.
+    wheel_v1 = {**base_side, "server": {**base_side["server"], "engine": {**base_engine, "commit": None, "version": "0.35.0"}}}
+    wheel_v2 = {**edited_side, "server": {**edited_side["server"], "engine": {**edited_engine, "commit": None, "version": "0.36.0"}}}
+    assert publish.server_settings(wheel_v1) != publish.server_settings(wheel_v2)
+    # Different max-model-len fails comparison.
+    shorter = {**edited_side, "server": {**edited_side["server"], "args": [*edited_side["server"]["args"][:-1], "16384"]}}
+    assert publish.server_settings(base_side) != publish.server_settings(shorter)
+    # Mismatched tokenizer-revision is NOT dropped and fails comparison.
+    bad_tok = {
+        **base_side,
+        "server": {
+            **base_side["server"],
+            "args": [
+                "--revision", REV_A,
+                "--tokenizer-revision", REV_B,
+                "--dtype", "bfloat16",
+                "--host", "127.0.0.1",
+                "--port", "8000",
+                "--served-model-name", "org/base",
+                "--max-model-len", "32768",
+            ],
+        },
+    }
+    assert publish.server_settings(bad_tok) != publish.server_settings(edited_side)
+
+
+# ---------------------------------------------------------------------------
+# 6. End-to-end live mock HTTP vLLM server -> ablator serve -> agentic -> publish
+# ---------------------------------------------------------------------------
+
+
+MOCK_VLLM_SCRIPT = """#!{python}
+import http.server
+import json
+import signal
+import sys
+
+
+def main():
+    args = sys.argv[1:]
+    if not args or args[0] != "serve":
+        sys.exit(2)
+    model = args[1]
+    flags = args[2:]
+
+    def get_flag(name, default=None):
+        for i, tok in enumerate(flags):
+            if tok == name and i + 1 < len(flags):
+                return flags[i + 1]
+            if tok.startswith(name + "="):
+                return tok.split("=", 1)[1]
+        return default
+
+    host = get_flag("--host", "127.0.0.1")
+    port = int(get_flag("--port", "8000"))
+    served_name = get_flag("--served-model-name", model)
+    revision = get_flag("--revision")
+    max_len = get_flag("--max-model-len")
+
+    entry = {{"id": served_name, "object": "model", "owned_by": "vllm", "root": model}}
+    if revision is not None:
+        entry["revision"] = revision
+    if max_len is not None:
+        entry["max_model_len"] = int(max_len)
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/v1/models":
+                body = json.dumps({{"object": "list", "data": [entry]}}).encode("utf-8")
+            elif self.path == "/version":
+                body = json.dumps({{"version": "0.35.0-mock"}}).encode("utf-8")
+            elif self.path == "/health":
+                body = b""
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer((host, port), Handler)
+
+    def handle_term(_sig, _frame):
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, handle_term)
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+def test_end_to_end_live_mock_vllm_server_through_agentic_and_publish(tmp_path, monkeypatch):
+    """Real subprocess + real HTTP `/v1/models` + real `/proc/<pid>/stat` end-to-end across base & edited."""
+    run_dir, artifacts, _ = _make_run_dir(tmp_path, model="org/base-model", revision=REV_A, with_save=True)
+    mock_bin = tmp_path / "mock-vllm"
+    mock_bin.write_text(MOCK_VLLM_SCRIPT.format(python=sys.executable), encoding="utf-8")
+    mock_bin.chmod(mock_bin.stat().st_mode | stat.S_IXUSR)
+
+    port_base = _free_port()
+    port_edited = _free_port()
+    if port_edited == port_base:
+        port_edited = _free_port()
+    base_rec = tmp_path / "base-record.json"
+    edited_rec = tmp_path / "edited-record.json"
+
+    pids: list[int] = []
+    try:
+        assert cli.main([
+            "serve", "--run-dir", str(run_dir), "--side", "base",
+            "--host", "127.0.0.1", "--port", str(port_base),
+            "--vllm-bin", str(mock_bin),
+            "--vllm-args", "--max-model-len 32768",
+            "--record-file", str(base_rec),
+            "--ready-timeout", "30",
+            "--background",
+        ]) == 0
+        base_data = json.loads(base_rec.read_text(encoding="utf-8"))
+        pids.append(base_data["process"]["pid"])
+
+        assert cli.main([
+            "serve", "--run-dir", str(run_dir), "--side", "edited",
+            "--host", "127.0.0.1", "--port", str(port_edited),
+            "--served-model-name", "edited-live",
+            "--vllm-bin", str(mock_bin),
+            "--vllm-args", "--max-model-len 32768",
+            "--record-file", str(edited_rec),
+            "--ready-timeout", "30",
+            "--background",
+        ]) == 0
+        edited_data = json.loads(edited_rec.read_text(encoding="utf-8"))
+        pids.append(edited_data["process"]["pid"])
+
+        assert base_data["engine"] == "vllm" and base_data["version"] == "0.35.0-mock"
+        assert base_data["process"]["start_ticks"] == serve.process_started_at(base_data["process"]["pid"])
+        assert edited_data["engine"] == "vllm" and edited_data["version"] == "0.35.0-mock"
+        assert edited_data["process"]["start_ticks"] == serve.process_started_at(edited_data["process"]["pid"])
+
+        # Now run `ablator agentic` against both live servers with real `/v1/models` and `/proc/<pid>/stat` checks.
+        configs = tmp_path / "configs"
+        (configs / "eval").mkdir(parents=True)
+        (configs / "eval" / "default.yaml").write_text(
+            yaml.safe_dump({
+                "capability": {
+                    "gen_kwargs": "max_new_tokens=1024",
+                    "long_context": {
+                        "enabled": True,
+                        "harness": "evalscope",
+                        "benchmark": "aa_lcr",
+                        "judge_model": "judge/m",
+                        "gen_kwargs": "max_tokens=1024",
+                    },
+                },
+            }),
+            encoding="utf-8",
+        )
+
+        # Fake evalscope execution writing a valid report json into the work-dir.
+        scores_by_model = {"org/base-model": 0.42, "edited-live": 0.45}
+
+        def fake_evalscope(cmd, **kw):
+            work_dir = Path(cmd[cmd.index("--work-dir") + 1])
+            model_arg = cmd[cmd.index("--model") + 1]
+            report_dir = work_dir / "reports" / "m"
+            report_dir.mkdir(parents=True, exist_ok=True)
+            (report_dir / "aa_lcr.json").write_text(
+                json.dumps({
+                    "name": "aa_lcr",
+                    "metrics": [{"name": "acc", "score": scores_by_model[model_arg], "num": 100}],
+                }),
+                encoding="utf-8",
+            )
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        monkeypatch.setattr(subprocess, "run", fake_evalscope)
+
+        assert cli.main([
+            "agentic", "--run-dir", str(run_dir), "--side", "base", "--runner", "evalscope",
+            "--model", "org/base-model", "--tasks", "aa_lcr", "--no-timestamp",
+            "--config-root", str(configs),
+            "--judge-api-url", "http://127.0.0.1:9999/v1",
+            "--endpoint", f"http://127.0.0.1:{port_base}/v1",
+            "--server-record", str(base_rec),
+        ]) == 0
+        assert cli.main([
+            "agentic", "--run-dir", str(run_dir), "--side", "edited", "--runner", "evalscope",
+            "--model", str(artifacts), "--server-model", "edited-live", "--tasks", "aa_lcr", "--no-timestamp",
+            "--config-root", str(configs),
+            "--judge-api-url", "http://127.0.0.1:9999/v1",
+            "--endpoint", f"http://127.0.0.1:{port_edited}/v1",
+            "--server-record", str(edited_rec),
+        ]) == 0
+
+        # Verify publish.agentic_evidence pairs both sides cleanly and omits any GGUF "converted file" mark.
+        m = manifest_mod.load(run_dir)
+        evidence = publish.agentic_evidence(run_dir, m, "org/base-model", REV_A)
+        assert evidence["read_as"] == {"evalscope": "shown"}
+        assert len(evidence["rows"]) == 1
+        task, before, after, sample, served_as, scaled = evidence["rows"][0]
+        assert (task, before, after, sample, served_as, scaled) == ("aa_lcr", 0.42, 0.45, None, None, None)
+
+        en_card = hub_card.render_parts(
+            "en", title="t", metadata="", manifest=m, arm=None, refusal=None, capability=None,
+            weights={}, records=[], license={}, base_card=None, agentic=evidence["rows"],
+        )[0]
+        assert "| AA-LCR | 42.0% | 45.0% | +3.0 |" in en_card
+        assert "converted to" not in en_card
+
+        # Stopping the base mock server makes `ablator agentic --server-record` refuse immediately.
+        os.killpg(pids[0], 15)
+        for _ in range(50):
+            if serve.process_started_at(pids[0]) != base_data["process"]["start_ticks"]:
+                break
+            import time
+            time.sleep(0.05)
+        assert cli.main([
+            "agentic", "--run-dir", str(run_dir), "--side", "base", "--runner", "evalscope",
+            "--model", "org/base-model", "--tasks", "aa_lcr", "--no-timestamp",
+            "--config-root", str(configs),
+            "--endpoint", f"http://127.0.0.1:{port_base}/v1",
+            "--server-record", str(base_rec),
+        ]) == 1
+    finally:
+        for pid in pids:
+            try:
+                os.killpg(pid, 15)
+            except OSError:
+                pass
+            try:
+                os.waitpid(pid, 0)
+            except ChildProcessError:
+                pass
+
+
+def test_describe_vllm_engine_reads_vendor_stamp(tmp_path, monkeypatch):
+    checkout = tmp_path / "vendor" / "vllm"
+    checkout.mkdir(parents=True)
+    (checkout / ".ablator-vendor.json").write_text(
+        json.dumps({"pin": {"commit": "d" * 40}, "gpu_archs": "86;89"}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(backend, "vllm_checkout", lambda: checkout)
+    monkeypatch.setattr(serve.importlib.metadata, "version", lambda _name: "0.35.0")
+    info = serve.describe_vllm_engine(is_local_env=True)
+    assert info == {"engine": "vllm", "version": "0.35.0", "commit": "d" * 40, "gpu_archs": "86;89"}
+    # External `--vllm-bin` outside local venv does not claim local checkout's commit/archs.
+    ext = serve.describe_vllm_engine(is_local_env=False, live_version="0.36.0")
+    assert ext == {"engine": "vllm", "version": "0.36.0", "commit": None, "gpu_archs": None}
