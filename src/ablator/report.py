@@ -1848,13 +1848,30 @@ def _refusal_base_rate(run_dir: Path) -> float | None:
     return None
 
 
+def _nested_arm_for(run_dir: Path, key: str, arm: str | None) -> str | None:
+    if arm is None:
+        return None
+    if arm == "base" or arm == EDITED_READING_KEY.get(key):
+        return arm
+    path = _eval_path(run_dir, key)
+    if path.is_file():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get(arm), dict):
+                return arm
+        except (OSError, ValueError):
+            pass
+    return None
+
+
 def _seed_values_for_comparison_row(
     run_dir: Path,
     run_dirs: Sequence[Path],
     arm: str | None = None,
 ) -> list[float]:
     """Collect comparable seed values for a comparison-table row using full `pool_runs` checks (issue #926)."""
-    pool = seed_pool(run_dir, "refusal", "refusal_rate", edit_arm=arm)
+    nested_arm = _nested_arm_for(run_dir, "refusal", arm)
+    pool = seed_pool(run_dir, "refusal", "refusal_rate", arm=nested_arm, edit_arm=arm)
     values = [float(v) for v in (pool.get("values") or []) if _finite_number(v) is not None]
     if len(values) >= 2:
         return values
@@ -1871,7 +1888,8 @@ def _seed_values_for_comparison_row(
         seen_dirs.add(resolved)
         try:
             manifest = load_manifest(d) if (d / MANIFEST_NAME).exists() else {}
-            val, conds = _seed_read(d, "refusal", "refusal_rate", manifest=manifest)
+            d_nested_arm = _nested_arm_for(d, "refusal", arm)
+            val, conds = _seed_read(d, "refusal", "refusal_rate", arm=d_nested_arm, manifest=manifest)
             stale = _not_current_reason(
                 sections_not_of_the_current_edit(manifest, arm, artifact_on_disk(d)), "refusal"
             )
@@ -1886,7 +1904,7 @@ def _seed_values_for_comparison_row(
         if d == run_dir and own_entry is None:
             own_entry = entry
 
-    pooled = pool_runs(entries, "refusal", reference=own_entry)
+    pooled = pool_runs(entries, "refusal", reference=own_entry, arm=nested_arm)
     pooled_vals = [float(v) for v in (pooled.get("values") or []) if _finite_number(v) is not None]
     return pooled_vals if len(pooled_vals) >= 2 else values
 

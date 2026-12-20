@@ -607,10 +607,11 @@ def compare_delta_to_seed_noise(
         }
 
     abs_delta = abs(delta_f)
+    ref_suffix = ", reference only" if reference_only else ""
     if seed_std == 0.0:
         exceeds = bool(abs_delta > tol)
         ratio = None
-        label = f"{'yes' if exceeds else 'no'} (seed_std=0, n={n_seeds})"
+        label = f"{'yes' if exceeds else 'no'} (seed_std=0, n={n_seeds}{ref_suffix})"
         reason = (
             f"seed_std is 0.0 across {n_seeds} seeds; |delta|={abs_delta:.4g} "
             + ("exceeds 0" if exceeds else "is 0")
@@ -618,7 +619,7 @@ def compare_delta_to_seed_noise(
     else:
         exceeds = bool(abs_delta > threshold + tol)
         ratio = abs_delta / seed_std
-        label = f"{'yes' if exceeds else 'no'} ({ratio:.2f}x seed_std, n={n_seeds})"
+        label = f"{'yes' if exceeds else 'no'} ({ratio:.2f}x seed_std, n={n_seeds}{ref_suffix})"
         reason = (
             f"|delta|={abs_delta:.4g} "
             + (">" if exceeds else "<=")

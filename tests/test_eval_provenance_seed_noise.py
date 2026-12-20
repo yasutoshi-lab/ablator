@@ -457,11 +457,12 @@ def test_compare_delta_to_seed_noise_multi_seed_and_multiplier():
     assert strict["exceeds_seed_noise"] is False
     assert strict["label"].startswith("no (2.50x seed_std")
 
-    # Two seeds -> reference_only=True
+    # Two seeds -> reference_only=True and label carries reference-only qualification
     two = compare_delta_to_seed_noise(0.10, [0.10, 0.12])
     assert two["reference_only"] is True
     assert two["seed_std"] == pytest.approx(math.sqrt(2) * 0.01)
     assert two["exceeds_seed_noise"] is True
+    assert "reference only" in two["label"]
 
 
 def test_compare_delta_to_seed_noise_zero_variance_edge_case():
@@ -612,7 +613,7 @@ def test_render_sweep_report_respects_pooled_run_subset():
         },
     }
     md = render_sweep_report(sweep_summary)
-    assert "| refusal_rate | 2 | 0.1 | 0 | -0.8 | yes (seed_std=0, n=2) |" in md
+    assert "| refusal_rate | 2 | 0.1 | 0 | -0.8 | yes (seed_std=0, n=2, reference only) |" in md
 
 
 def test_comparison_table_without_base_rate_does_not_invent_baseline_from_row_zero(tmp_path: Path):
@@ -766,3 +767,28 @@ def test_comparison_table_withholds_noise_verdict_when_refusal_rate_withheld(tmp
     assert len(rows) == 2
     assert "n/a (no delta)" in rows[0]
     assert "yes (" in rows[1]
+    assert "reference only" in rows[1]
+
+
+def test_comparison_table_explicit_nested_arm_pools_requested_arm(tmp_path: Path):
+    """When `comparison_table` requests a nested arm, fallback pooling reads that arm's values."""
+    # Separate parent dirs so `seed_pool` finds only 1 run and fallback pooling over `run_dirs` runs.
+    r0 = _make_full_run(tmp_path / "dir0" / "exp-seed0", seed=0, refusal_rate=0.10, base_refusal_rate=0.90)
+    r1 = _make_full_run(tmp_path / "dir1" / "exp-seed1", seed=1, refusal_rate=0.10, base_refusal_rate=0.90)
+    for d, custom_rate in ((r0, 0.20), (r1, 0.40)):
+        p = d / "eval" / "refusal.json"
+        data = json.loads(p.read_text(encoding="utf-8"))
+        data["custom_arm"] = {"refusal_rate": custom_rate, "judged_n": 4}
+        p.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        from ablator.manifest import load as load_manifest
+
+        m = load_manifest(d)
+        m["events"][-1]["details"]["arm"] = "custom_arm"
+        write_manifest(d, m)
+
+    # Top-level edited refusal rates are identical (0.10, 0.10 -> seed_std=0),
+    # whereas `custom_arm` has spread (0.20, 0.40 -> seed_std > 0).
+    from ablator.report import _seed_values_for_comparison_row
+
+    custom_vals = _seed_values_for_comparison_row(r0, [r0, r1], arm="custom_arm")
+    assert custom_vals == pytest.approx([0.20, 0.40])
