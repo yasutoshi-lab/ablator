@@ -121,6 +121,9 @@ def test_detect_chinese_script_and_minimal_pair_gap(monkeypatch):
     assert empty_gap["index_s_gap"] is None
     assert empty_gap["abs_index_s_gap"] is None
 
+    with pytest.raises(ValueError, match="same length"):
+        script_minimal_pair_gap([0.4, 0.6], [0.1])
+
     # Unclassifiable responses (e.g. English refusals) are excluded from switch-rate denominators
     unclassified_gap = script_minimal_pair_gap(
         [0.2],

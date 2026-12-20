@@ -344,6 +344,11 @@ def script_minimal_pair_gap(
     """
     trad_s, trad_yes, trad_n = _summarize_script_scores(traditional_scores)
     simp_s, simp_yes, simp_n = _summarize_script_scores(simplified_scores)
+    if trad_n != simp_n:
+        raise ValueError(
+            f"traditional_scores and simplified_scores must be paired with the same length, "
+            f"got {trad_n} and {simp_n}"
+        )
     gap = (trad_s - simp_s) if (trad_s is not None and simp_s is not None) else None
 
     def _script_counts(responses: Sequence[str] | None) -> dict[str, int] | None:
