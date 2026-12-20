@@ -764,6 +764,57 @@ def test_custom_out_does_not_refresh_default_eval_file_and_subset_base_hashes_co
     assert any("post-heal vs post-edit**: unavailable" in line for line in lines)
 
 
+def test_heal_update_norm_requires_matching_ref_edit_and_relative_run_dir_cwd_independent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    gen = torch.Generator(device="cpu").manual_seed(1717)
+    hidden, inter = 20, 28
+    r1 = _orthonormal_rows(1, hidden, seed=79)
+    w = torch.randn((hidden, inter), generator=gen, dtype=torch.float32)
+    cfg = {"model_type": "llama", "hidden_size": hidden, "num_hidden_layers": 1}
+
+    base_dir = _write_checkpoint(tmp_path / "base", {"model.layers.0.mlp.down_proj.weight": w}, cfg)
+    edit1_dir = _write_checkpoint(
+        tmp_path / "edit1", {"model.layers.0.mlp.down_proj.weight": _apply_projection(w, r1, alpha=1.0)}, cfg
+    )
+    edit2_dir = _write_checkpoint(
+        tmp_path / "edit2", {"model.layers.0.mlp.down_proj.weight": _apply_projection(w, r1, alpha=0.5)}, cfg
+    )
+    heal_dir = _write_checkpoint(
+        tmp_path / "heal", {"model.layers.0.mlp.down_proj.weight": _apply_projection(w, r1, alpha=0.9)}, cfg
+    )
+
+    edit2_rec = evaluate_checkpoints_projection_residual(base_dir, edit2_dir, stage="edit")
+    heal_ref_edit1 = evaluate_checkpoints_projection_residual(
+        base_dir, heal_dir, stage="heal", reference_edited_dir=edit1_dir
+    )
+    # heal_ref_edit1's heal_update_norm was measured against edit1, NOT edit2 -> must not divide by edit2's delta_norm
+    cmp_mismatch = compare_projection_residuals(edit2_rec, heal_ref_edit1)
+    assert cmp_mismatch["norm_ratio_measured_count"] == 0
+    assert cmp_mismatch["exceeded_detectability_ratio_count"] is None
+
+    # Relative --run-dir check: staleness must still work when summarize() is called from a different cwd
+    run_dir = tmp_path / "rel_run"
+    _write_checkpoint(
+        run_dir / "artifacts", {"model.layers.0.mlp.down_proj.weight": _apply_projection(w, r1, alpha=1.0)}, cfg
+    )
+    manifest = manifest_mod.init_manifest(run_dir, model=str(base_dir), config="test", seed=0)
+    manifest_mod.append_event(run_dir, manifest, "edit", status="ok", rank=1, alpha_mlp=1.0)
+    monkeypatch.chdir(tmp_path)
+    assert cli.main(["projection-residual", "--run-dir", "rel_run"]) == 0
+    manifest = manifest_mod.load(run_dir)
+    manifest_mod.append_event(run_dir, manifest, "edit", status="ok", rank=1, alpha_mlp=0.5)
+    manifest_mod.append_event(run_dir, manifest, "save", status="ok")
+
+    other_cwd = tmp_path / "elsewhere"
+    other_cwd.mkdir()
+    monkeypatch.chdir(other_cwd)
+    summary_other_cwd = summarize(run_dir)
+    assert "projection_residual" in (summary_other_cwd.get("not_current_sections") or {})
+    assert "projection_residual" not in summary_other_cwd
+
+
+
 
 
 

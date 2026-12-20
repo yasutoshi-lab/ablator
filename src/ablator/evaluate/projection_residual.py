@@ -503,6 +503,7 @@ def evaluate_checkpoints_projection_residual(
     edited_dtypes_seen: set[str] = set()
     base_shards_read: set[str] = set()
     edited_shards_read: set[str] = set()
+    ref_edited_shards_read: set[str] = set()
 
     for (b_shard, e_shard, r_shard), items in sorted(
         grouped.items(), key=lambda kv: (kv[0][0], kv[0][1] or "", kv[0][2] or "")
@@ -513,6 +514,8 @@ def evaluate_checkpoints_projection_residual(
             continue
         base_shards_read.add(b_shard)
         edited_shards_read.add(e_shard)
+        if ref_edited_path is not None and r_shard is not None:
+            ref_edited_shards_read.add(r_shard)
 
         rf_ctx = (
             safe_open(ref_edited_path / r_shard, framework="pt", device="cpu")
@@ -795,6 +798,11 @@ def evaluate_checkpoints_projection_residual(
     edited_shard_hashes = {
         shard: _hash_file_sha256(edited_path / shard) for shard in sorted(edited_shards_read)
     }
+    ref_edited_shard_hashes = (
+        {shard: _hash_file_sha256(ref_edited_path / shard) for shard in sorted(ref_edited_shards_read)}
+        if ref_edited_path is not None
+        else None
+    )
 
     return {
         "schema_version": 1,
@@ -803,6 +811,8 @@ def evaluate_checkpoints_projection_residual(
         "edited_dir": str(edited_path),
         "base_shard_hashes": base_shard_hashes,
         "edited_shard_hashes": edited_shard_hashes,
+        "reference_edited_dir": str(ref_edited_path.resolve()) if ref_edited_path is not None else None,
+        "reference_edited_shard_hashes": ref_edited_shard_hashes,
         "max_k": effective_max_k,
         "moe_experts": moe_experts,
         "measured_dtypes": {
@@ -904,6 +914,25 @@ def compare_projection_residuals(
     newly_flagged = sorted(heal_flagged - edit_flagged)
     resolved_flagged = sorted(edit_flagged - heal_flagged)
 
+    # Verify that heal_update_norm (if recorded on post_heal) was measured against the same post_edit checkpoint.
+    ref_matches_edit = True
+    heal_ref_dir = post_heal.get("reference_edited_dir")
+    edit_dir = post_edit.get("edited_dir")
+    if heal_ref_dir and edit_dir and Path(str(heal_ref_dir)).resolve() != Path(str(edit_dir)).resolve():
+        ref_matches_edit = False
+    heal_ref_hashes = post_heal.get("reference_edited_shard_hashes")
+    edit_hashes = post_edit.get("edited_shard_hashes")
+    if (
+        ref_matches_edit
+        and isinstance(heal_ref_hashes, Mapping)
+        and isinstance(edit_hashes, Mapping)
+        and heal_ref_hashes
+        and edit_hashes
+    ):
+        shared_ref_shards = set(heal_ref_hashes) & set(edit_hashes)
+        if not shared_ref_shards or any(heal_ref_hashes[s] != edit_hashes[s] for s in shared_ref_shards):
+            ref_matches_edit = False
+
     per_matrix: list[dict[str, Any]] = []
     norm_ratios: list[float] = []
     exceeded_norm_ratio_matrices: list[str] = []
@@ -916,7 +945,7 @@ def compare_projection_residuals(
         d_r = (float(r_h) - float(r_e)) if r_e is not None and r_h is not None else None
         dn_e = float(em.get("delta_norm") or 0.0)
         dn_h = float(hm.get("delta_norm") or 0.0)
-        heal_update_norm = hm.get("heal_update_norm")
+        heal_update_norm = hm.get("heal_update_norm") if ref_matches_edit else None
         total_delta_ratio = (dn_h / dn_e) if dn_e > 0.0 else None
         if heal_update_norm is not None and dn_e > 0.0:
             ratio = float(heal_update_norm) / dn_e

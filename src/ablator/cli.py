@@ -5323,7 +5323,7 @@ def cmd_projection_residual(args: argparse.Namespace) -> int:
             "flagged_count": summary["flagged_count"],
             "flagged_matrices": flagged,
             "passed": summary["passed"],
-            "out": str(out_path) if out_path is not None else None,
+            "out": str(out_path.resolve()) if out_path is not None else None,
         }
         if "post_heal_comparison" in record:
             cmp_rec = record["post_heal_comparison"]

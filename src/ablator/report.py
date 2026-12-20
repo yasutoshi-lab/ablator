@@ -1356,7 +1356,12 @@ def sections_not_of_the_current_edit(manifest: dict, arm: str | None, artifact_p
             if out_val is not None:
                 out_p = Path(str(out_val))
                 if expected_path is not None:
-                    if out_p.resolve() != expected_path:
+                    if out_p.is_absolute():
+                        if out_p.resolve() != expected_path:
+                            continue
+                    elif out_p.resolve() != expected_path and not out_p.as_posix().endswith(
+                        f"{run_dir.name}/eval/{expected_name}"
+                    ):
                         continue
                 elif out_p.name != expected_name or out_p.parent.name != "eval":
                     continue
