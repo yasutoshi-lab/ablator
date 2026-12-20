@@ -4934,9 +4934,19 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
 
     undecided = sorted(set(unpaired) | set(gate_excluded) | {task for task in judged if task in deltas
                                                              and deltas[task].get("decidable") is None})
+    gate_candidates = list(judged)
+    if isinstance(requested, (list, tuple)) and requested:
+        for req_name in requested:
+            if not isinstance(req_name, str) or not req_name:
+                continue
+            if _is_task_pattern(req_name):
+                if not any(fnmatch.fnmatchcase(t, req_name) for t in scored) and req_name not in gate_candidates:
+                    gate_candidates.append(req_name)
+            elif req_name not in gate_candidates:
+                gate_candidates.append(req_name)
     gate_result = evaluate_capability_gate(
         deltas,
-        judged_tasks=judged,
+        judged_tasks=gate_candidates,
         measurability=measurability,
         gate_thresholds=gate_thresholds,
         task_categories=task_categories,

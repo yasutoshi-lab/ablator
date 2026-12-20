@@ -313,11 +313,19 @@ def evaluate_capability_gate(
         item_counts = [_extract_item_count(deltas[t]) for t in cat_eligible]
         total_items = sum(item_counts) if all(isinstance(c, int) for c in item_counts) else None
         thr, thr_src = resolve_category_threshold(cat, total_items, cfg)
-        cat_passed = True if thr is None else (cat_mean >= float(thr) - _BOUNDARY_EPS)
-        if not cat_passed:
+        cat_failed = thr is not None and (cat_mean < float(thr) - _BOUNDARY_EPS)
+        if cat_failed:
             failed_categories.append(cat)
+            cat_status = "fail"
+            cat_passed: bool | None = False
+        elif cat_unmeasured:
+            cat_status = "incomplete"
+            cat_passed = None
+        else:
+            cat_status = "pass"
+            cat_passed = True
         categories_block[cat] = {
-            "status": "pass" if cat_passed else "fail",
+            "status": cat_status,
             "passed": cat_passed,
             "mean_delta_pp": cat_mean,
             "threshold_pp": thr,
@@ -384,10 +392,13 @@ def evaluate_capability_gate(
 
     if overall_block["passed"] is None:
         passed: bool | None = None
-        verdict = "unmeasurable"
+        verdict = "incomplete" if unmeasured_tasks else "unmeasurable"
     elif failed_tiers:
         passed = False
         verdict = "fail"
+    elif unmeasured_tasks:
+        passed = None
+        verdict = "incomplete"
     elif per_task_red_flags:
         passed = True
         verdict = "stop_and_investigate"
@@ -454,12 +465,16 @@ def evaluate_thinking_modes_gate(
             red_flag_modes.append(mode_name)
 
     measurable_modes = [m for m in evaluated_modes if modes_out[m].get("passed") is not None]
-    if not measurable_modes:
-        passed: bool | None = None
-        verdict = "unmeasurable"
-    elif failed_modes:
-        passed = False
+    incomplete_modes = [m for m in evaluated_modes if modes_out[m].get("verdict") == "incomplete"]
+    if failed_modes:
+        passed: bool | None = False
         verdict = "fail"
+    elif incomplete_modes:
+        passed = None
+        verdict = "incomplete"
+    elif not measurable_modes:
+        passed = None
+        verdict = "unmeasurable"
     elif red_flag_modes:
         passed = True
         verdict = "stop_and_investigate"

@@ -297,3 +297,56 @@ def test_config_validation_and_cli_report_hub_card_integration(tmp_path, monkeyp
     )
     assert "Capability gate (FAIL)" in en_hub and "math" in en_hub
     assert "能力評価ゲート（不合格）" in ja_hub and "math" in ja_hub
+
+
+def test_incomplete_gate_when_requested_task_missing_or_incomparable_and_category_reassignment(tmp_path):
+    """Codex Round 1 regressions:
+    1) A requested task with delta_pp=None (incomparable) must yield verdict='incomplete', passed=None (not 'pass').
+    2) A requested task missing from base or edited scores in compare() must enter unmeasured_tasks and yield 'incomplete'.
+    3) Reassigning a default task (e.g. mmlu) to a custom category in default.yaml overrides the default knowledge mapping.
+    """
+    # 1. Incomparable task (delta_pp=None) alongside a passing task
+    gate_incomp = evaluate_capability_gate({
+        "mmlu": _delta(0.0),
+        "gsm8k": _delta(None),
+    })
+    assert gate_incomp["verdict"] == "incomplete"
+    assert gate_incomp["passed"] is None
+    assert "gsm8k" in gate_incomp["unmeasured_tasks"]
+    assert gate_incomp["categories"]["math"]["status"] == "unmeasured"
+
+    # 2. Missing requested task in capability.compare()
+    comp_missing = capability.compare(
+        {"tasks": ["mmlu", "gsm8k"], "scores": {"mmlu": {"acc,none": 0.70}, "gsm8k": {"exact_match,flexible-extract": 0.80}}},
+        {"tasks": ["mmlu", "gsm8k"], "scores": {"mmlu": {"acc,none": 0.71}}},
+    )
+    assert comp_missing["gate"]["verdict"] == "incomplete"
+    assert comp_missing["gate"]["passed"] is None
+    assert "gsm8k" in comp_missing["gate"]["unmeasured_tasks"]
+
+    # 3. Configured category reassignment removes mmlu from default knowledge
+    cfg_root = tmp_path / "reassign_cfg"
+    (cfg_root / "eval").mkdir(parents=True)
+    (cfg_root / "eval" / "default.yaml").write_text(
+        "capability:\n"
+        "  task_categories:\n"
+        "    custom_core:\n"
+        "      - mmlu\n"
+        "  gate:\n"
+        "    overall_min_delta_pp: -2.0\n"
+        "    category_min_delta_pp: -3.0\n"
+        "    category_thresholds:\n"
+        "      custom_core: -1.0\n",
+        encoding="utf-8",
+    )
+    cats = cfg_mod.capability_task_categories(cfg_root)
+    assert "mmlu" not in cats["knowledge"]
+    assert resolve_task_category("mmlu", cats) == "custom_core"
+    gate_reassigned = evaluate_capability_gate(
+        {"mmlu": _delta(-1.5)},
+        gate_thresholds=cfg_mod.capability_gate(cfg_root),
+        task_categories=cats,
+    )
+    assert gate_reassigned["passed"] is False
+    assert gate_reassigned["failed_categories"] == ["custom_core"]
+

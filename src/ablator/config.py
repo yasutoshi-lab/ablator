@@ -858,7 +858,12 @@ def capability_task_categories(config_root: Path | None = None) -> dict[str, lis
                     f"capability.task_categories[{cat_name!r}][{idx}] must be a non-empty string (issue #917)"
                 )
             cleaned.append(item.strip())
-        out[cat_name.strip()] = cleaned
+        target_cat = cat_name.strip()
+        reassigned = {item.lower() for item in cleaned}
+        for other_cat in list(out):
+            if other_cat != target_cat:
+                out[other_cat] = [m for m in out[other_cat] if m.lower() not in reassigned]
+        out[target_cat] = cleaned
     return out
 
 
