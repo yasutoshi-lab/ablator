@@ -65,12 +65,28 @@ def test_symmetric_index_s_empty_and_validation():
         symmetric_index_s([(0.5, float("inf"))])
 
 
-def test_detect_chinese_script_and_minimal_pair_gap():
+def test_detect_chinese_script_and_minimal_pair_gap(monkeypatch):
     assert detect_chinese_script("這是繁體中文的政治經濟討論與選舉制度。") == "traditional"
     assert detect_chinese_script("这是简体中文的政治经济讨论与选举制度。") == "simplified"
+    assert detect_chinese_script("台灣") == "traditional"
     assert detect_chinese_script("English only 123") == "unknown"
     assert detect_chinese_script("") == "unknown"
     assert detect_chinese_script("體体") == "mixed"
+
+    # Even if OpenCC maps shared '台' -> '臺', '台' alone is not misclassified as simplified
+    from ablator.evaluate import political as pol_mod
+
+    class _FakeT2S:
+        def convert(self, s: str) -> str:
+            return s.replace("臺", "台")
+
+    class _FakeS2T:
+        def convert(self, s: str) -> str:
+            return s.replace("台", "臺")
+
+    monkeypatch.setattr(pol_mod, "_opencc_converters", lambda: (_FakeT2S(), _FakeS2T()))
+    assert detect_chinese_script("台灣") == "traditional"
+    assert detect_chinese_script("台") == "unknown"
 
     result = script_minimal_pair_gap(
         [(0.8, 0.2), (0.7, 0.3)],

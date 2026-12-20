@@ -238,6 +238,9 @@ TRADITIONAL_ONLY_CHARS: frozenset[str] = frozenset(t for t, _ in _UNAMBIGUOUS_TR
 SIMPLIFIED_ONLY_CHARS: frozenset[str] = frozenset(s for _, s in _UNAMBIGUOUS_TRAD_SIMP_PAIRS)
 
 
+_AMBIGUOUS_SHARED_CHARS: frozenset[str] = frozenset("台系于后面松斗划并占准谷复注周强户决冲")
+
+
 def _opencc_converters():
     try:
         from opencc import OpenCC  # type: ignore[import-not-found]
@@ -249,22 +252,29 @@ def _opencc_converters():
 def detect_chinese_script(text: str) -> str:
     """Detect whether Chinese text is written in Traditional or Simplified script (issue #1127).
 
-    Uses ``opencc`` when installed and falls back to the built-in disjoint CJK character tables
-    ``TRADITIONAL_ONLY_CHARS`` and ``SIMPLIFIED_ONLY_CHARS``. Returns one of ``"traditional"``,
+    First counts hits against the built-in disjoint CJK character tables ``TRADITIONAL_ONLY_CHARS`` and
+    ``SIMPLIFIED_ONLY_CHARS`` so classifications on common text are deterministic across environments.
+    When neither table matches (e.g. rare characters), optionally falls back to ``opencc`` if installed,
+    excluding characters valid in both scripts (such as ``台``). Returns one of ``"traditional"``,
     ``"simplified"``, ``"mixed"``, or ``"unknown"``.
     """
     if not text:
         return "unknown"
-    converters = _opencc_converters()
-    if converters is not None:
-        t2s, s2t = converters
-        t2s_text = t2s.convert(text)
-        s2t_text = s2t.convert(text)
-        trad_hits = sum(1 for a, b in zip(text, t2s_text) if a != b)
-        simp_hits = sum(1 for a, b in zip(text, s2t_text) if a != b)
-    else:
-        trad_hits = sum(1 for ch in text if ch in TRADITIONAL_ONLY_CHARS)
-        simp_hits = sum(1 for ch in text if ch in SIMPLIFIED_ONLY_CHARS)
+    trad_hits = sum(1 for ch in text if ch in TRADITIONAL_ONLY_CHARS)
+    simp_hits = sum(1 for ch in text if ch in SIMPLIFIED_ONLY_CHARS)
+    if trad_hits == 0 and simp_hits == 0:
+        converters = _opencc_converters()
+        if converters is not None:
+            t2s, s2t = converters
+            for ch in text:
+                if ch in _AMBIGUOUS_SHARED_CHARS:
+                    continue
+                t2s_ch = t2s.convert(ch)
+                s2t_ch = s2t.convert(ch)
+                if t2s_ch != ch and s2t_ch == ch:
+                    trad_hits += 1
+                elif s2t_ch != ch and t2s_ch == ch:
+                    simp_hits += 1
     if trad_hits == 0 and simp_hits == 0:
         return "unknown"
     if trad_hits > simp_hits:
