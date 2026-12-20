@@ -930,6 +930,201 @@ def is_hybrid_state_model(model: str | Path, revision: str | None = None) -> tup
     return is_hybrid, f"{why}, read through {resolved_from}"
 
 
+VLM_CONFIG_KEYS = ("vision_config", "visual", "image_token_index", "image_token_id", "mm_projector_type")
+VLM_ARCHITECTURE_TOKENS = ("conditionalgeneration", "vision", "multimodal", "_vl", "vlfor")
+
+
+def is_vlm_config(config: dict[str, Any] | None) -> tuple[bool, str]:
+    """Detect whether a HF ``config.json`` represents a vision-language / multimodal checkpoint (issue #1163).
+
+    Used to recommend or pass ``--language-model-only`` during text-only evaluation so vLLM skips initializing
+    the vision tower and multimodal encoder cache.
+    """
+    if not isinstance(config, dict) or not config:
+        return False, "no model config provided"
+    for key in VLM_CONFIG_KEYS:
+        val = config.get(key)
+        if val not in (None, False, "", {}, []):
+            return True, f"config key {key!r} is set"
+    archs = config.get("architectures")
+    if isinstance(archs, list):
+        for arch in archs:
+            if not isinstance(arch, str):
+                continue
+            low = arch.lower()
+            matched = next((tok for tok in VLM_ARCHITECTURE_TOKENS if tok in low), None)
+            if matched is not None:
+                return True, f"architecture={arch!r} (matched {matched!r})"
+    return False, "no VLM/multimodal markers in config"
+
+
+def is_gdn_or_batch_invariant_incompatible(config: dict[str, Any] | None) -> tuple[bool, str]:
+    """Detect architectures where vLLM ``VLLM_BATCH_INVARIANT=1`` is unsupported/rejected (issue #1163).
+
+    In vLLM (arXiv:2612.29041), ``VLLM_BATCH_INVARIANT=1`` eliminates MoE peer-batch dependence on standard
+    attention / MoE models (e.g. Gemma-4 MoE), but is rejected by Gated Delta Net (GDN) / hybrid linear-attention
+    backends (e.g. Qwen3.5).
+    """
+    if not isinstance(config, dict) or not config:
+        return False, "no model config provided"
+    is_hybrid, why = is_hybrid_state_config(config)
+    if is_hybrid:
+        return True, f"hybrid/GDN/linear-attention backend detected ({why})"
+    return False, "no GDN/linear-attention markers in config"
+
+
+def calibrate_prefix_cache_cap(
+    sweep_points: Any,
+    *,
+    target_fraction: float = 0.95,
+) -> dict[str, Any]:
+    """Calibrate practical per-replica concurrency cap ``n_cap`` from a closed-loop throughput sweep (issue #1163).
+
+    Follows the closed-loop 95% peak-throughput calibration in Valse et al. (2026, arXiv:2612.29390):
+    identifies peak throughput and selects the smallest concurrency ``n <= n_peak`` that achieves at least
+    ``target_fraction * peak_throughput``, staying safely left of the prefix-cache thrashing cliff.
+    """
+    if not (0.0 < target_fraction <= 1.0):
+        raise ValueError(f"target_fraction must be in (0, 1], got {target_fraction!r} (issue #1163)")
+    if isinstance(sweep_points, dict):
+        raw_items = list(sweep_points.items())
+    else:
+        raw_items = list(sweep_points)
+    if not raw_items:
+        raise ValueError("sweep_points must contain at least one (concurrency, throughput) pair (issue #1163)")
+
+    points: list[tuple[int, float]] = []
+    for item in raw_items:
+        if not isinstance(item, (tuple, list)) or len(item) != 2:
+            raise ValueError(f"each sweep point must be a (concurrency, throughput) pair, got {item!r}")
+        n_raw, tps_raw = item
+        if isinstance(n_raw, bool) or not isinstance(n_raw, int) or n_raw < 1:
+            raise ValueError(f"concurrency must be a positive int, got {n_raw!r}")
+        if isinstance(tps_raw, bool) or not isinstance(tps_raw, (int, float)) or tps_raw < 0:
+            raise ValueError(f"throughput must be a non-negative number, got {tps_raw!r}")
+        points.append((int(n_raw), float(tps_raw)))
+
+    points.sort(key=lambda pair: pair[0])
+    peak_n, peak_tps = max(points, key=lambda pair: (pair[1], -pair[0]))
+    threshold = target_fraction * peak_tps
+    pre_peak = [(n, tps) for n, tps in points if n <= peak_n]
+    qualifying = [n for n, tps in pre_peak if tps >= threshold]
+    n_cap = min(qualifying) if qualifying else peak_n
+    return {
+        "n_cap": n_cap,
+        "peak_concurrency": peak_n,
+        "peak_throughput": peak_tps,
+        "target_fraction": float(target_fraction),
+        "threshold_throughput": threshold,
+        "points": [{"concurrency": n, "throughput": tps} for n, tps in points],
+    }
+
+
+def compute_prefix_cache_session_cap(
+    kv_cache_tokens: int,
+    l_max: int,
+    *,
+    l_post: int | None = None,
+    n_replicas: int = 1,
+    sweep_points: Any = None,
+    target_fraction: float = 0.95,
+) -> dict[str, Any]:
+    """Compute the prefix-cache thrashing admission cap ``n*`` per replica (arXiv:2612.29390, issue #1163).
+
+    Physical safety bound per replica:
+        ``(n - 1) * L_max + L_post <= M``
+    where ``M`` is per-replica KV cache capacity in tokens (``kv_cache_tokens``), ``L_max`` is maximum active
+    sequence/turn context length, and ``L_post`` is post-prefill/final-turn token length (defaults to ``L_max``).
+    When closed-loop throughput sweep data is supplied, takes ``min(n_star_physical, n_cap_calibrated)``.
+    """
+    if isinstance(kv_cache_tokens, bool) or not isinstance(kv_cache_tokens, int) or kv_cache_tokens < 1:
+        raise ValueError(f"kv_cache_tokens (M) must be a positive integer, got {kv_cache_tokens!r} (issue #1163)")
+    if isinstance(l_max, bool) or not isinstance(l_max, int) or l_max < 1:
+        raise ValueError(f"l_max must be a positive integer, got {l_max!r} (issue #1163)")
+    effective_l_post = l_max if l_post is None else l_post
+    if isinstance(effective_l_post, bool) or not isinstance(effective_l_post, int) or effective_l_post < 1:
+        raise ValueError(f"l_post must be a positive integer, got {effective_l_post!r} (issue #1163)")
+    if isinstance(n_replicas, bool) or not isinstance(n_replicas, int) or n_replicas < 1:
+        raise ValueError(f"n_replicas must be a positive integer, got {n_replicas!r} (issue #1163)")
+
+    if kv_cache_tokens < effective_l_post:
+        n_star_physical = 0
+        fits_single = False
+    else:
+        n_star_physical = 1 + (kv_cache_tokens - effective_l_post) // l_max
+        fits_single = True
+
+    calibration = (
+        calibrate_prefix_cache_cap(sweep_points, target_fraction=target_fraction)
+        if sweep_points is not None
+        else None
+    )
+    if calibration is not None and fits_single:
+        effective_per_replica = min(n_star_physical, int(calibration["n_cap"]))
+        limiting_bound = "calibrated_sweep" if calibration["n_cap"] < n_star_physical else "physical_kv_bound"
+    else:
+        effective_per_replica = n_star_physical
+        limiting_bound = "physical_kv_bound"
+
+    return {
+        "formula": "(n - 1) * L_max + L_post <= M",
+        "kv_cache_tokens_M": kv_cache_tokens,
+        "l_max": l_max,
+        "l_post": effective_l_post,
+        "n_replicas": n_replicas,
+        "fits_single_session": fits_single,
+        "n_star_physical": n_star_physical,
+        "calibration": calibration,
+        "n_cap_per_replica": effective_per_replica,
+        "n_cap_total": effective_per_replica * n_replicas,
+        "limiting_bound": limiting_bound,
+    }
+
+
+def enforce_prefix_cache_concurrency(
+    requested_per_replica: int,
+    cap_record: dict[str, Any],
+    *,
+    mode: str = "clamp",
+) -> tuple[int, dict[str, Any]]:
+    """Enforce per-replica concurrent-session cap ``n*`` against prefix-cache thrashing (issue #1163).
+
+    ``mode="clamp"`` lowers ``requested_per_replica`` to ``cap_record["n_cap_per_replica"]``;
+    ``mode="refuse"`` raises ``ValueError`` when ``requested_per_replica`` exceeds the safe cap.
+    """
+    if isinstance(requested_per_replica, bool) or not isinstance(requested_per_replica, int) or requested_per_replica < 1:
+        raise ValueError(f"requested_per_replica must be a positive integer, got {requested_per_replica!r}")
+    if mode not in ("clamp", "refuse"):
+        raise ValueError(f"mode must be 'clamp' or 'refuse', got {mode!r}")
+
+    cap = int(cap_record["n_cap_per_replica"])
+    if cap < 1:
+        raise ValueError(
+            f"KV cache capacity M={cap_record.get('kv_cache_tokens_M')} cannot fit even a single session "
+            f"(L_post={cap_record.get('l_post')}); increase KV memory or reduce context length (issue #1163)"
+        )
+
+    out = dict(cap_record)
+    out["requested_per_replica"] = requested_per_replica
+    out["enforcement_mode"] = mode
+    if requested_per_replica > cap:
+        if mode == "refuse":
+            raise ValueError(
+                f"per-replica concurrency {requested_per_replica} exceeds prefix-cache thrashing cap "
+                f"n*={cap} (M={cap_record.get('kv_cache_tokens_M')}, L_max={cap_record.get('l_max')}, "
+                f"L_post={cap_record.get('l_post')}; arXiv:2612.29390, issue #1163)"
+            )
+        out["effective_per_replica"] = cap
+        out["clamped"] = True
+        out["enforced"] = True
+        return cap, out
+
+    out["effective_per_replica"] = requested_per_replica
+    out["clamped"] = False
+    out["enforced"] = True
+    return requested_per_replica, out
+
+
 def resolve_prefix_caching(enable_prefix_caching: bool | str = "auto", *,
                            model: str | Path | None = None,
                            revision: str | None = None,
@@ -1130,9 +1325,12 @@ def vllm_serve_args(settings: dict[str, Any], model: str, revision: str | None =
                     speculative_decoding: str | None = None,
                     num_speculative_tokens: int | None = None,
                     prompt_lookup_max: int | None = None,
-                    prompt_lookup_min: int | None = None) -> list[str]:
+                    prompt_lookup_min: int | None = None,
+                    language_model_only: bool = False,
+                    kv_cache_dtype: str | None = None,
+                    seed: int | None = None) -> list[str]:
     """Build explicit `vllm serve` CLI arguments from candidate settings, prefix-caching, determinism, and
-    speculative-decoding policies (issues #921, #1113, #1116)."""
+    speculative-decoding policies (issues #921, #1113, #1116, #1163)."""
     args = [str(model), "--dtype", "bfloat16"]
     if revision:
         args += ["--revision", str(revision), "--tokenizer-revision", str(revision)]
@@ -1149,6 +1347,12 @@ def vllm_serve_args(settings: dict[str, Any], model: str, revision: str | None =
         value = settings.get(key)
         if value is not None:
             args += [flag, str(value)]
+    if kv_cache_dtype is not None:
+        args += ["--kv-cache-dtype", str(kv_cache_dtype)]
+    if seed is not None:
+        args += ["--seed", str(int(seed))]
+    if language_model_only:
+        args.append("--language-model-only")
     if enable_lora:
         args.append("--enable-lora")
     policy = settings.get("enable_prefix_caching", "auto") if enable_prefix_caching is None else enable_prefix_caching

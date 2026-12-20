@@ -34,7 +34,7 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
@@ -101,6 +101,12 @@ class LaunchPlan:
     engine_info: dict[str, Any]
     is_local_env: bool = True
     eval_profile: dict[str, Any] | None = None
+    env: dict[str, str] = field(default_factory=dict)
+    deterministic_audit: bool = False
+    language_model_only: bool = False
+    vlm_recommendation: str | None = None
+    batch_invariant: dict[str, Any] | None = None
+    prefix_cache_guard: dict[str, Any] | None = None
 
     def record(
         self,
@@ -109,6 +115,7 @@ class LaunchPlan:
         verified_model: dict[str, Any] | None = None,
         live_version: str | None = None,
         start_ticks: int | None = None,
+        smoke_check: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Build the server record JSON read by ``ablator agentic --server-record``."""
         pid = getattr(proc, "pid", None)
@@ -133,11 +140,31 @@ class LaunchPlan:
             "endpoint": self.endpoint,
             "server_args": shlex.join(self.server_args),
             "determinism": vllm_det_mod.inspect_vllm_cli_args(self.server_args),
+            "deterministic_audit": self.deterministic_audit,
+            "launch_parameters": {
+                "max_model_len": _flag_int(self.server_args, "--max-model-len"),
+                "max_num_seqs": _flag_int(self.server_args, "--max-num-seqs"),
+                "max_num_batched_tokens": _flag_int(self.server_args, "--max-num-batched-tokens"),
+                "gpu_memory_utilization": _flag_float(self.server_args, "--gpu-memory-utilization"),
+                "kv_cache_dtype": _extract_flag_value(self.server_args, "--kv-cache-dtype"),
+                "seed": _flag_int(self.server_args, "--seed"),
+                "language_model_only": "--language-model-only" in self.server_args,
+            },
         }
         if verified_model is not None:
             rec["verified_models"] = verified_model
         if self.eval_profile is not None:
             rec["eval_profile"] = copy.deepcopy(self.eval_profile)
+        if self.env:
+            rec["env"] = dict(self.env)
+        if self.vlm_recommendation is not None:
+            rec["vlm_recommendation"] = self.vlm_recommendation
+        if self.batch_invariant is not None:
+            rec["batch_invariant"] = copy.deepcopy(self.batch_invariant)
+        if self.prefix_cache_guard is not None:
+            rec["prefix_cache_thrashing_guard"] = copy.deepcopy(self.prefix_cache_guard)
+        if smoke_check is not None:
+            rec["smoke_check"] = copy.deepcopy(smoke_check)
         return rec
 
 
@@ -949,6 +976,49 @@ def vllm_command_supports_flashinfer_autotune(vllm_cmd: list[str], *, is_local_e
     return None
 
 
+def _load_target_config(target: SideTarget, *, download_dir: str | None = None) -> dict[str, Any] | None:
+    """Read local or cached ``config.json`` for ``target`` if available, else None."""
+    cfg_path: Path | None = None
+    if target.weights_dir is not None:
+        candidate = target.weights_dir / "config.json"
+        if candidate.is_file():
+            cfg_path = candidate
+    elif target.revision is not None:
+        cfg_path = _find_cached_hub_config(target.model, target.revision, download_dir=download_dir)
+    if cfg_path is None:
+        return None
+    try:
+        parsed = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _replace_flag_value(args: list[str], name: str, new_value: str) -> list[str]:
+    """Replace existing occurrences of ``name`` in ``args`` with ``[name, new_value]``."""
+    out: list[str] = []
+    replaced = False
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        if tok == name and idx + 1 < len(args):
+            if not replaced:
+                out.extend([name, new_value])
+                replaced = True
+            idx += 2
+        elif tok.startswith(name + "="):
+            if not replaced:
+                out.extend([name, new_value])
+                replaced = True
+            idx += 1
+        else:
+            out.append(tok)
+            idx += 1
+    if not replaced:
+        out.extend([name, new_value])
+    return out
+
+
 def build_plan(
     run_dir: Path | str,
     side: str,
@@ -963,6 +1033,15 @@ def build_plan(
     eval_profile: str | Path | None = None,
     thinking_mode: str | None = None,
     config_root: Path | str | None = None,
+    deterministic_audit: bool = False,
+    language_model_only: bool = False,
+    batch_invariant: bool = False,
+    prefix_cache_kv_tokens: int | None = None,
+    prefix_cache_l_max: int | None = None,
+    prefix_cache_l_post: int | None = None,
+    prefix_cache_replicas: int = 1,
+    prefix_cache_cap_mode: str = "clamp",
+    prefix_cache_sweep: Any = None,
 ) -> LaunchPlan:
     """Resolve the side target from ``manifest.yaml``, validate all flags, and construct a ``LaunchPlan``."""
     norm_host = normalize_host(host)
@@ -974,6 +1053,7 @@ def build_plan(
         cached_cfg = _find_cached_hub_config(target.model, target.revision, download_dir=download_dir)
         if cached_cfg is not None:
             _validate_unquantized_config_file(cached_cfg)
+    target_cfg = _load_target_config(target, download_dir=download_dir)
 
     resolved_profile_record: dict[str, Any] | None = None
     profile_extra_args: list[str] = []
@@ -1060,7 +1140,7 @@ def build_plan(
     extra_det = vllm_det_mod.inspect_vllm_cli_args(sanitized_extra)
     supports_autotune = vllm_command_supports_flashinfer_autotune(vllm_cmd, is_local_env=is_local_env)
     if supports_autotune is False:
-        if extra_det["flashinfer_autotune"]["explicit"]:
+        if extra_det["flashinfer_autotune"]["explicit"] or deterministic_audit:
             raise ValueError(
                 "target vLLM EngineArgs does not expose enable_flashinfer_autotune; upgrade vLLM or omit "
                 "the FlashInfer autotune flag (issue #921)"
@@ -1070,6 +1150,76 @@ def build_plan(
         default_determinism_args = ["--no-enable-flashinfer-autotune"]
     else:
         default_determinism_args = []
+
+    audit_args: list[str] = []
+    if deterministic_audit:
+        if extra_det["flashinfer_autotune"]["explicit"] and extra_det["flashinfer_autotune"]["effective"] is not False:
+            raise ValueError("--deterministic-audit refuses --enable-flashinfer-autotune (issue #1163)")
+        if extra_det["prefix_caching"]["explicit"] and extra_det["prefix_caching"]["effective"] is not False:
+            raise ValueError("--deterministic-audit refuses --enable-prefix-caching (issue #1163)")
+        for spec_flag in ("--speculative-config", "--speculative-model", "--num-speculative-tokens"):
+            if _collect_flag_values(sanitized_extra, (spec_flag,)):
+                raise ValueError(
+                    f"--deterministic-audit disables speculative decoding and refuses {spec_flag} (issue #1163)"
+                )
+        kv_vals = _collect_flag_values(sanitized_extra, ("--kv-cache-dtype",))
+        if kv_vals:
+            for kv in kv_vals:
+                if kv.strip().lower() not in ALLOWED_BF16_VALUES:
+                    raise ValueError(
+                        f"--deterministic-audit enforces --kv-cache-dtype {BF16_DTYPE} and refuses {kv!r} (issue #1163)"
+                    )
+        else:
+            audit_args += ["--kv-cache-dtype", BF16_DTYPE]
+        seed_vals = _collect_flag_values(sanitized_extra, ("--seed",))
+        if seed_vals:
+            for sv in seed_vals:
+                try:
+                    sv_int = int(sv)
+                except ValueError:
+                    raise ValueError(f"--deterministic-audit requires integer --seed 0, got {sv!r} (issue #1163)") from None
+                if sv_int != 0:
+                    raise ValueError(f"--deterministic-audit enforces --seed 0 and refuses --seed {sv_int} (issue #1163)")
+        else:
+            audit_args += ["--seed", "0"]
+        if not extra_det["flashinfer_autotune"]["explicit"] and "--no-enable-flashinfer-autotune" not in default_determinism_args:
+            audit_args.append("--no-enable-flashinfer-autotune")
+        if not extra_det["prefix_caching"]["explicit"]:
+            audit_args.append("--no-enable-prefix-caching")
+
+    lm_only_args: list[str] = []
+    vlm_recommendation: str | None = None
+    has_lm_only = language_model_only or ("--language-model-only" in sanitized_extra)
+    if language_model_only and "--language-model-only" not in sanitized_extra:
+        lm_only_args.append("--language-model-only")
+    elif not has_lm_only and target_cfg is not None:
+        is_vlm, vlm_why = backend_mod.is_vlm_config(target_cfg)
+        if is_vlm:
+            vlm_recommendation = (
+                f"detected VLM checkpoint ({vlm_why}); pass --language-model-only for text-only evaluation "
+                "to avoid vision tower and encoder cache VRAM overhead (issue #1163)"
+            )
+
+    launch_env: dict[str, str] = {}
+    batch_invariant_rec: dict[str, Any] | None = None
+    if batch_invariant:
+        if target_cfg is not None:
+            incompat, incompat_why = backend_mod.is_gdn_or_batch_invariant_incompatible(target_cfg)
+            if incompat:
+                raise ValueError(
+                    f"--batch-invariant (VLLM_BATCH_INVARIANT=1) is not supported for this architecture: "
+                    f"{incompat_why} (arXiv:2612.29041, issue #1163)"
+                )
+            check_note = f"verified compatible ({incompat_why})"
+        else:
+            check_note = "config.json unavailable locally; verify model is not GDN/linear-attention before launch"
+        launch_env["VLLM_BATCH_INVARIANT"] = "1"
+        batch_invariant_rec = {
+            "enabled": True,
+            "env": {"VLLM_BATCH_INVARIANT": "1"},
+            "config_checked": target_cfg is not None,
+            "note": check_note,
+        }
 
     server_args: list[str] = []
     if target.revision is not None:
@@ -1081,8 +1231,50 @@ def build_plan(
         "--served-model-name", served_name,
         *profile_extra_args,
         *default_determinism_args,
+        *audit_args,
+        *lm_only_args,
         *sanitized_extra,
     ]
+
+    prefix_cache_guard: dict[str, Any] | None = None
+    if prefix_cache_kv_tokens is not None:
+        eff_l_max = prefix_cache_l_max if prefix_cache_l_max is not None else _flag_int(server_args, "--max-model-len")
+        if eff_l_max is None:
+            raise ValueError(
+                "prefix-cache thrashing guard requires --prefix-cache-l-max or --max-model-len (issue #1163)"
+            )
+        cap_rec = backend_mod.compute_prefix_cache_session_cap(
+            prefix_cache_kv_tokens,
+            eff_l_max,
+            l_post=prefix_cache_l_post,
+            n_replicas=prefix_cache_replicas,
+            sweep_points=prefix_cache_sweep,
+        )
+        req_seqs = _flag_int(server_args, "--max-num-seqs")
+        if req_seqs is not None:
+            eff_seqs, guard_rec = backend_mod.enforce_prefix_cache_concurrency(
+                req_seqs, cap_rec, mode=prefix_cache_cap_mode,
+            )
+            if guard_rec["clamped"]:
+                server_args = _replace_flag_value(server_args, "--max-num-seqs", str(eff_seqs))
+            prefix_cache_guard = guard_rec
+        else:
+            cap_val = int(cap_rec["n_cap_per_replica"])
+            if cap_val < 1:
+                raise ValueError(
+                    f"KV cache capacity M={prefix_cache_kv_tokens} cannot fit even a single session "
+                    f"(L_post={cap_rec['l_post']}); increase KV memory or reduce context length (issue #1163)"
+                )
+            server_args += ["--max-num-seqs", str(cap_val)]
+            prefix_cache_guard = {
+                **cap_rec,
+                "requested_per_replica": None,
+                "effective_per_replica": cap_val,
+                "enforcement_mode": prefix_cache_cap_mode,
+                "clamped": False,
+                "enforced": True,
+                "injected_max_num_seqs": True,
+            }
 
     argv = [*vllm_cmd, target.model, *server_args]
     endpoint = f"{probe_base_url(norm_host, valid_port)}/v1"
@@ -1099,6 +1291,12 @@ def build_plan(
         engine_info=engine_info,
         is_local_env=is_local_env,
         eval_profile=resolved_profile_record,
+        env=launch_env,
+        deterministic_audit=deterministic_audit,
+        language_model_only=has_lm_only,
+        vlm_recommendation=vlm_recommendation,
+        batch_invariant=batch_invariant_rec,
+        prefix_cache_guard=prefix_cache_guard,
     )
 
 
@@ -1596,6 +1794,93 @@ def _flag_int(args: list[str], name: str) -> int | None:
     return None
 
 
+def _flag_float(args: list[str], name: str) -> float | None:
+    for idx, arg in enumerate(args):
+        val: str | None = None
+        if arg == name and idx + 1 < len(args):
+            val = args[idx + 1]
+        elif arg.startswith(name + "="):
+            val = arg.split("=", 1)[1]
+        if val is not None:
+            try:
+                return float(val)
+            except ValueError:
+                return None
+    return None
+
+
+def _contains_nonfinite(obj: Any) -> bool:
+    import math
+
+    if isinstance(obj, float):
+        return not math.isfinite(obj)
+    if isinstance(obj, dict):
+        return any(_contains_nonfinite(v) for v in obj.values())
+    if isinstance(obj, list):
+        return any(_contains_nonfinite(v) for v in obj)
+    return False
+
+
+def smoke_check_vllm(
+    endpoint: str,
+    model_id: str,
+    *,
+    prompt: str = "Hello",
+    max_tokens: int = 4,
+    timeout: float = 30.0,
+    api_key: str | None = None,
+    opener: Any = None,
+) -> dict[str, Any]:
+    """Run a 1-request short-prompt smoke inference check against ``/v1/completions`` (issue #1163).
+
+    Catches backends (e.g. broken KV cache dtypes or kernels) that pass ``/v1/models`` health checks but
+    return NaN/Inf logprobs or empty output on actual inference.
+    """
+    url = _origin_path(endpoint, "/v1/completions")
+    payload = json.dumps({
+        "model": model_id,
+        "prompt": prompt,
+        "max_tokens": int(max_tokens),
+        "temperature": 0.0,
+        "logprobs": 1,
+    }).encode("utf-8")
+    token = api_key if api_key is not None else _first_env_token("VLLM_API_KEY")
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+    http = opener or _DIRECT_OPENER
+    try:
+        with http.open(req, timeout=timeout) as resp:
+            status = getattr(resp, "status", 200)
+            if status != 200:
+                raise ValueError(f"smoke check HTTP {status} from {url}")
+            data = json.loads(resp.read().decode("utf-8"))
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        raise ValueError(f"smoke inference request failed against {url}: {exc}") from None
+
+    choices = data.get("choices") if isinstance(data, dict) else None
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        raise ValueError(f"smoke check returned no choices from {url}")
+    first = choices[0]
+    text = first.get("text")
+    if text is None and isinstance(first.get("message"), dict):
+        text = first["message"].get("content")
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError(f"smoke check returned empty output from {url}: {first!r}")
+    if "nan" in text.lower().split():
+        raise ValueError(f"smoke check returned NaN text output from {url}: {text!r}")
+    logprobs = first.get("logprobs")
+    if logprobs is not None and _contains_nonfinite(logprobs):
+        raise ValueError(f"smoke check returned non-finite (NaN/Inf) logprobs from {url}")
+    return {
+        "ok": True,
+        "prompt": prompt,
+        "output_preview": text[:64],
+        "has_nonfinite_logprobs": False,
+    }
+
+
 def launch_and_verify(
     plan: LaunchPlan,
     *,
@@ -1610,6 +1895,8 @@ def launch_and_verify(
     started_at: Callable[[int | None], int | None] = process_started_at,
     owns_socket: Callable[[int | None, str, int], bool] = process_owns_listening_socket,
     echo: Callable[[str], Any] = print,
+    smoke_check: bool | None = None,
+    smoke_probe: Callable[[str, str], dict[str, Any]] | None = None,
 ) -> tuple[Any, dict[str, Any]]:
     """Start vLLM, wait until ``/v1/models`` answers, verify model/root/revision, and return ``(proc, record)``.
 
@@ -1655,15 +1942,20 @@ def launch_and_verify(
             before_fp = current_fp
         log_path = Path(log)
         log_path.parent.mkdir(parents=True, exist_ok=True)
+        if plan.vlm_recommendation:
+            echo(f"serve recommendation: {plan.vlm_recommendation}")
         echo(f"starting vLLM ({plan.target.side}): {shlex.join(plan.argv)}")
+        popen_kwargs: dict[str, Any] = {
+            "stdout": None,
+            "stderr": subprocess.STDOUT,
+            "stdin": subprocess.DEVNULL,
+            "start_new_session": True,
+        }
+        if plan.env:
+            popen_kwargs["env"] = {**os.environ, **plan.env}
         with open(log_path, "ab") as out:
-            proc = popen(
-                plan.argv,
-                stdout=out,
-                stderr=subprocess.STDOUT,
-                stdin=subprocess.DEVNULL,
-                start_new_session=True,
-            )
+            popen_kwargs["stdout"] = out
+            proc = popen(plan.argv, **popen_kwargs)
 
         try:
             entries: list[dict[str, Any]] | None = None
@@ -1766,9 +2058,22 @@ def launch_and_verify(
             if proc.poll() is not None:
                 raise RuntimeError(f"vLLM exited with code {proc.returncode} right after verification; see {log_path}")
 
+            run_smoke = plan.deterministic_audit if smoke_check is None else bool(smoke_check)
+            smoke_result: dict[str, Any] | None = None
+            if run_smoke:
+                probe_fn = smoke_probe or smoke_check_vllm
+                try:
+                    smoke_result = probe_fn(plan.endpoint, plan.served_model_name)
+                except (ValueError, RuntimeError) as exc:
+                    stop_process(proc)
+                    raise RuntimeError(f"post-startup smoke inference check failed: {exc}") from None
+
             live_version = fetch_version(plan.endpoint)
             ticks = started_at(getattr(proc, "pid", None))
-            record = plan.record(proc, verified_model=verified, live_version=live_version, start_ticks=ticks)
+            record = plan.record(
+                proc, verified_model=verified, live_version=live_version, start_ticks=ticks,
+                smoke_check=smoke_result,
+            )
             return proc, record
         except BaseException:
             stop_process(proc)
