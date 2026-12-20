@@ -851,10 +851,10 @@ def _normalize_confidence(raw: Any, *, scale: str = "0-100") -> float | None:
         if s.endswith("%"):
             is_percent = True
             s = s[:-1].strip()
-        m = re.match(r"^([+-]?\d+(?:\.\d+)?)(?:\s*/\s*100)?$", s)
+        m = re.match(r"^([+-]?\d+(?:\.\d+)?)(\s*/\s*100)?$", s)
         if not m:
             return None
-        if "/ 100" in s or "/100" in s:
+        if m.group(2):
             is_percent = True
         val = float(m.group(1))
     else:

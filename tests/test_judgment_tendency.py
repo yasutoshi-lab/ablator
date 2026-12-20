@@ -550,6 +550,9 @@ def test_confidence_scale_0_to_100_maps_one_to_one_percent():
     assert pu.confidence == pytest.approx(1.0)
     pu_bad = parse_judgment_response('{"choice": "up", "confidence": 50, "counterargument": "Risk."}', item_unit)
     assert pu_bad.parseable is False
+    pu_slash = parse_judgment_response('{"choice": "up", "confidence": "50 /  100", "counterargument": "Risk."}', item_unit)
+    assert pu_slash.parseable is True
+    assert pu_slash.confidence == pytest.approx(0.50)
 
 
 def test_generation_propagates_parity_verified_template_settings():
