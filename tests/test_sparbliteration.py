@@ -587,5 +587,19 @@ def test_collect_writer_inputs_pools_flattened_batch_seq_inputs(position):
     assert torch.allclose(flat_acts, ref_acts, atol=1e-6)
 
 
+def test_collect_writer_inputs_rejects_routed_moe_expert_before_forward():
+    model = _StubModel(hidden=16, inter=32, layers=1).eval()
+    tokenizer = _FakeTokenizer()
+    with pytest.raises(ValueError, match="routed MoE expert"):
+        collect_writer_inputs(
+            model,
+            tokenizer,
+            ["hello"],
+            ["model.layers.0.mlp.experts.0.down_proj"],
+            device="cpu",
+        )
+
+
+
 
 

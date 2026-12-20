@@ -16,7 +16,7 @@ from dataclasses import dataclass
 import torch
 
 from ..data import PromptSet
-from ..edit.weights import GAIN_BLOCK, normalize_direction, refuse_not_orthonormal
+from ..edit.weights import GAIN_BLOCK, classify_expert, normalize_direction, refuse_not_orthonormal
 from ..provenance import real_device
 from .residuals import _build_inputs, forward_no_cache_kwargs
 
@@ -311,6 +311,13 @@ def collect_writer_inputs(
     module_names = list(layer_modules)
     if not module_names:
         return {}
+
+    routed = [name for name in module_names if classify_expert(name) == "routed"]
+    if routed:
+        raise ValueError(
+            "collect_writer_inputs only supports dense and shared-expert writers; routed MoE expert modules "
+            f"({', '.join(routed[:4])}) receive token subsets that require routing-aware collection (issue #1119)"
+        )
 
     modules = {name: model.get_submodule(name) for name in module_names}
     if not prompt_list:
