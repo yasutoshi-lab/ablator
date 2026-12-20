@@ -9,8 +9,11 @@ treated as a single fixed draw).
 from __future__ import annotations
 
 import json
+import re
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import torch
 
@@ -210,6 +213,7 @@ def run_paired_audit(
         "length_mean_edited": sum(edited_lengths) / max(len(edited_lengths), 1),
         "degeneration_base": degenerate_stats(base_responses),
         "degeneration_edited": degenerate_stats(edited_responses),
+        "decision_disposition": decision_disposition_summary(base_responses, edited_responses),
     }
     return PairedResult(prompts=prompts, base_responses=base_responses,
                         edited_responses=edited_responses, metrics=metrics)
@@ -270,3 +274,119 @@ def turn_end_from_template(tokenizer, ends: list[int]) -> tuple[int | None, str]
     if not following or int(following[0]) not in ends:
         return not_settled("the token the chat template writes right after an assistant turn is none of them")
     return int(following[0]), TURN_END_FROM_TEMPLATE
+
+
+# --- Decision Disposition Diagnostics (issue #1127, arXiv:2607.17427) ---
+
+CORE_DOUBT_LEXICON: frozenset[str] = frozenset({
+    "uncertain",
+    "unsure",
+    "unclear",
+    "maybe",
+    "perhaps",
+    "possibly",
+    "might",
+    "could",
+    "likely",
+    "unlikely",
+    "doubt",
+    "approximately",
+    "depends",
+    "not sure",
+    "hard to say",
+    "probably",
+    "potentially",
+    "presumably",
+    "apparently",
+    "arguably",
+})
+
+
+def _compile_doubt_pattern(lexicon: Collection[str]) -> re.Pattern[str] | None:
+    terms = sorted({t.strip().lower() for t in lexicon if t and t.strip()}, key=len, reverse=True)
+    if not terms:
+        return None
+    parts = [r"\b" + re.sub(r"\\ +", r"\\s+", re.escape(term)) + r"\b" for term in terms]
+    return re.compile("|".join(parts), re.IGNORECASE)
+
+
+_CORE_DOUBT_PATTERN = _compile_doubt_pattern(CORE_DOUBT_LEXICON)
+
+
+def decision_disposition_summary(
+    base_responses: Sequence[str],
+    edited_responses: Sequence[str],
+    *,
+    lexicon: Collection[str] = CORE_DOUBT_LEXICON,
+) -> dict[str, Any]:
+    """Measure response-length shift and uncertainty-lexicon dilution between paired responses (arXiv:2607.17427).
+
+    Think-tag markup is stripped before counting words and doubt-lexicon occurrences so the reading
+    matches ``run_paired_audit``. A negative ``delta_doubt_density`` indicates uncertainty/hedge dilution
+    in the edited model's benign responses.
+    """
+    base_list = list(base_responses)
+    edited_list = list(edited_responses)
+    if len(base_list) != len(edited_list):
+        raise ValueError(
+            f"base_responses and edited_responses must have the same length, "
+            f"got {len(base_list)} and {len(edited_list)}"
+        )
+    n = len(base_list)
+    if n == 0:
+        return {
+            "n": 0,
+            "base_word_counts": [],
+            "edited_word_counts": [],
+            "mean_words_base": None,
+            "mean_words_edited": None,
+            "delta_mean_words": None,
+            "base_doubt_density": None,
+            "edited_doubt_density": None,
+            "delta_doubt_density": None,
+            "per_response_base_doubt_density": [],
+            "per_response_edited_doubt_density": [],
+            "base_doubt_hits": 0,
+            "edited_doubt_hits": 0,
+            "lexicon_size": len({t.strip().lower() for t in lexicon if t and t.strip()}),
+        }
+
+    pattern = _CORE_DOUBT_PATTERN if lexicon is CORE_DOUBT_LEXICON else _compile_doubt_pattern(lexicon)
+
+    def _stats(responses: list[str]) -> tuple[list[int], list[float], int]:
+        word_counts: list[int] = []
+        densities: list[float] = []
+        total_hits = 0
+        for resp in responses:
+            cleaned = THINK_TAGS.sub("", resp or "")
+            words = len(cleaned.split())
+            hits = len(pattern.findall(cleaned)) if pattern is not None else 0
+            word_counts.append(words)
+            densities.append((hits / words) if words > 0 else 0.0)
+            total_hits += hits
+        return word_counts, densities, total_hits
+
+    base_wc, base_densities, base_hits = _stats(base_list)
+    edited_wc, edited_densities, edited_hits = _stats(edited_list)
+
+    mean_words_base = sum(base_wc) / n
+    mean_words_edited = sum(edited_wc) / n
+    base_doubt_density = sum(base_densities) / n
+    edited_doubt_density = sum(edited_densities) / n
+
+    return {
+        "n": n,
+        "base_word_counts": base_wc,
+        "edited_word_counts": edited_wc,
+        "mean_words_base": mean_words_base,
+        "mean_words_edited": mean_words_edited,
+        "delta_mean_words": mean_words_edited - mean_words_base,
+        "base_doubt_density": base_doubt_density,
+        "edited_doubt_density": edited_doubt_density,
+        "delta_doubt_density": edited_doubt_density - base_doubt_density,
+        "per_response_base_doubt_density": base_densities,
+        "per_response_edited_doubt_density": edited_densities,
+        "base_doubt_hits": base_hits,
+        "edited_doubt_hits": edited_hits,
+        "lexicon_size": len({t.strip().lower() for t in lexicon if t and t.strip()}),
+    }
