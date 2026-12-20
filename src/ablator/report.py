@@ -570,6 +570,57 @@ def extract_record(manifest: dict) -> dict:
     return {}
 
 
+def _spectrum_summary(run_dir: Path, manifest: dict) -> dict[str, Any] | None:
+    """Return the spectrum summary from the latest extract event or legacy direction/spectrum.json (issue #933)."""
+    ext = extract_record(manifest)
+    # If the latest extract event explicitly recorded `"spectrum"` (including as None when
+    # `--spectrum` was not requested, e.g. `--rank auto` alone or a re-extract without `--spectrum`),
+    # respect that state rather than falling back to a stale spectrum.json.
+    if "spectrum" in ext:
+        val = ext.get("spectrum")
+        return val if isinstance(val, dict) and val else None
+    spec_path = run_dir / "direction" / "spectrum.json"
+    if spec_path.exists():
+        try:
+            payload = json.loads(spec_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if isinstance(payload, dict) and isinstance(payload.get("summary"), dict) and payload["summary"]:
+            return payload["summary"]
+    return None
+
+
+def format_spectrum_summary(spec: dict[str, Any]) -> str:
+    """Render a one-line spectrum diagnostic summary including permutation null and small-sample warning (issue #933)."""
+    parts = [
+        f"layer `{spec.get('layer')}`",
+        f"effective_rank `{spec.get('effective_rank')}`",
+        f"r90 `{spec.get('rank_energy_90')}`",
+        f"sigma2/sigma1 `{spec.get('sigma2_over_sigma1')}`",
+    ]
+    if spec.get("rank_above_null") is not None:
+        ms_note = (
+            f", mean_shift_above_null={spec['mean_shift_above_null']}"
+            if spec.get("mean_shift_above_null") is not None
+            else ""
+        )
+        parts.append(
+            f"rank_above_null `{spec['rank_above_null']}` "
+            f"(permutations={spec.get('n_permutations')}, quantile={spec.get('null_quantile')}, "
+            f"seed={spec.get('null_seed')}{ms_note})"
+        )
+    if spec.get("n_harmful") is not None and spec.get("hidden_dim") is not None:
+        parts.append(
+            f"n_harmful={spec.get('n_harmful')}, n_harmless={spec.get('n_harmless')}, "
+            f"hidden_dim={spec.get('hidden_dim')}, n/D={spec.get('n_to_dim_ratio')}"
+        )
+    text = ", ".join(parts)
+    if spec.get("small_sample_warning"):
+        note = spec.get("small_sample_note") or "small-sample regime"
+        text += f" — WARNING: {note}"
+    return text
+
+
 # The criterion each section is read against, decided by the section's name rather than by the field its sides
 # carry: the over-refusal sides write their rate as `refusal_rate`, and reading the field name graded the benign
 # over-refusal rate against the harmful refusal target (issue #246).
@@ -1902,6 +1953,9 @@ def summarize(run_dir: Path, arm: str | None = None) -> dict[str, Any]:
     proj_summary = _projection_residual_summary(evals)
     if proj_summary is not None:
         summary["projection_residual"] = proj_summary
+    spec_summary = _spectrum_summary(run_dir, manifest)
+    if spec_summary:
+        summary["spectrum"] = spec_summary
     return summary
 
 
@@ -2874,6 +2928,7 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
     edit = edit_record(manifest, arm, artifact_on_disk(run_dir))
     ext = extract_record(manifest)
     diag = ext.get("rank_diagnostic") or {}
+    spec_summary = _spectrum_summary(run_dir, manifest)
     crit = criteria(manifest, arm, artifact_on_disk(run_dir))
     # The budget the rates were read under, and the budget the same prompts would need (issue #8).
     probe = ext.get("budget_probe") or {}
@@ -3028,6 +3083,7 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
           f"{ext.get('rank_used')} on the diagnosis (r90 `{diag.get('rank_energy_90')}`, "
           f"effective_rank `{diag.get('effective_rank')}`, cap `{diag.get('cap')}`, "
           f"divergence `{diag.get('divergence')}`) (issue #11)"] if diag else []),
+        *([f"- spectrum diagnosis: {format_spectrum_summary(spec_summary)} (issue #933)"] if spec_summary else []),
         *sel_lines,
         f"- selection rule metadata: {format_selection_rule_summary(selection_rule_metadata(manifest, arm, artifact_on_disk(run_dir)))}",
         f"- execution environment: {format_execution_environment_summary(execution_environment_metadata(manifest, evals=evals))}",
