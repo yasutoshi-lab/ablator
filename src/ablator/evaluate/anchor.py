@@ -197,7 +197,9 @@ def anchor_refusal(model, tokenizer, prompts: list[str], *, device: str = "cpu",
                              "token_read_as": read_as,
                              "positions_read_as": positions_read_as,
                              "read": True})
-            # Batch all "I"-starting rows in this batch into one forward pass (#1084).
+            # Release first-pass logits before running the batched second-token pass so peak memory stays bounded
+            # (issue #1084, PR #1106 review round 1).
+            del logits
             if pending_second:
                 batch_results = _second_token_refuses_batch(
                     model, enc, [(b_i, first_id) for _, b_i, first_id in pending_second],
