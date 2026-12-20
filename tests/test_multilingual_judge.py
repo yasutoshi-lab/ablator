@@ -159,7 +159,7 @@ def test_every_parser_that_judges_takes_the_language_it_judges_on():
         if "judge_scope" in flags:
             assert "judge_language" in flags, name
             with_language += 1
-    assert with_language == 8, with_language
+    assert with_language == 9, with_language
 
     args = parser.parse_args(["sweep", "--tag", "t", "--model", "m", "--runs-root", "r", "--judge-language", "ja"])
     assert args.judge_language == "ja"

@@ -1436,6 +1436,42 @@ def sections_not_of_the_current_edit(manifest: dict, arm: str | None, artifact_p
                 f"({latest_heal_ev.get('time')})"
             )
 
+    wgd_indexed = [(i, e) for i, e in enumerate(all_events) if e.get("event") == "write_group_decomposition"]
+    if wgd_indexed:
+        expected_wgd_name = "write_group_decomposition.json"
+        expected_wgd_path = (run_dir / "eval" / expected_wgd_name).resolve() if run_dir is not None else None
+        matching_wgd = []
+        for i, e in wgd_indexed:
+            details = e.get("details") or {}
+            out_val = details.get("out")
+            if out_val is not None:
+                out_p = Path(str(out_val))
+                if expected_wgd_path is not None:
+                    if out_p.is_absolute():
+                        if out_p.resolve() != expected_wgd_path:
+                            continue
+                    elif out_p.resolve() != expected_wgd_path and not out_p.as_posix().endswith(
+                        f"{run_dir.name}/eval/{expected_wgd_name}"
+                    ):
+                        continue
+                elif out_p.name != expected_wgd_name or out_p.parent.name != "eval":
+                    continue
+            matching_wgd.append((i, e))
+        if matching_wgd:
+            wgd_pos, wgd_ev = matching_wgd[-1]
+            wgd_details = wgd_ev.get("details") or {}
+            if current_edit is not None and wgd_pos < edit_pos:
+                out["write_group_decomposition"] = (
+                    f"the write_group_decomposition run ({wgd_ev.get('time')}) ran before the current edit "
+                    f"({current_edit.get('time')})"
+                )
+            elif current_edit is not None and wgd_details.get("matches_recorded_edit") is False:
+                ov = ", ".join(wgd_details.get("overridden_fields") or ["unspecified"])
+                out["write_group_decomposition"] = (
+                    f"the write_group_decomposition run ({wgd_ev.get('time')}) overrode recorded edit settings "
+                    f"({ov}), so it did not measure the current edit"
+                )
+
     if not any("sections" in (e.get("details") or {}) for e in evals):
         return out
     wanted_arm = arm if arm is not None else ((current_edit or {}).get("details") or {}).get("arm")
@@ -1913,9 +1949,14 @@ def summarize(run_dir: Path, arm: str | None = None) -> dict[str, Any]:
         summary["not_current_sections"] = left_out
     crit = criteria(manifest, arm, artifact_present)
     for key, payload in evals.items():
-        if key in ("capability.measurability", "projection_residual", "projection_residual_heal"):
-            # Rendered by dedicated sections (`format_measurability_section` / `format_projection_residual_section`)
-            # so structured diagnostics are not printed as generic flat eval metrics (issue #923, #931).
+        if key in (
+            "capability.measurability",
+            "projection_residual",
+            "projection_residual_heal",
+            "write_group_decomposition",
+        ):
+            # Rendered by dedicated sections so structured diagnostics are not printed as generic flat eval metrics
+            # (issue #923, #931, #932).
             continue
         if isinstance(payload, dict):
             flat = {k: v for k, v in payload.items() if isinstance(v, (int, float, str, bool))}
@@ -1963,6 +2004,9 @@ def summarize(run_dir: Path, arm: str | None = None) -> dict[str, Any]:
     proj_summary = _projection_residual_summary(evals)
     if proj_summary is not None:
         summary["projection_residual"] = proj_summary
+    wgd_summary = _write_group_decomposition_summary(evals)
+    if wgd_summary is not None:
+        summary["write_group_decomposition"] = wgd_summary
     spec_summary = _spectrum_summary(run_dir, manifest)
     if spec_summary:
         summary["spectrum"] = spec_summary
@@ -2110,6 +2154,74 @@ def format_projection_residual_section(
             lines.append(f"  - newly flagged after heal: {shown_n}{suffix_n}")
     elif comparison_unavailable is not None:
         lines.append(f"- **post-heal vs post-edit**: unavailable ({comparison_unavailable})")
+    return lines
+
+
+def _write_group_decomposition_summary(evals: dict[str, Any]) -> dict[str, Any] | None:
+    """Extract a compact MoE write-group decomposition summary for `summarize()` (issue #932)."""
+    record = evals.get("write_group_decomposition")
+    if not isinstance(record, dict):
+        return None
+    combos = list(record.get("combinations") or [])
+    by_id = {c.get("id"): c for c in combos if isinstance(c, dict)}
+    inter = record.get("interactions") or {}
+    part = record.get("partition") or {}
+    return {
+        "is_moe": part.get("is_moe"),
+        "target_counts": part.get("counts"),
+        "n_prompts": record.get("n_prompts"),
+        "primary_judge": record.get("primary_judge"),
+        "measured_judges": record.get("measured_judges"),
+        "none_refusal_rate": (by_id.get("none") or {}).get("refusal_rate"),
+        "all_refusal_rate": (by_id.get("all") or {}).get("refusal_rate"),
+        "control_refusal_rate": (by_id.get("random_orthogonal_all") or {}).get("refusal_rate"),
+        "interactions": {
+            "status": inter.get("status"),
+            "interaction_total": inter.get("interaction_total"),
+            "interaction_total_pp": inter.get("interaction_total_pp"),
+            "interaction_regime": inter.get("interaction_regime"),
+            "pairwise_pp": inter.get("pairwise_pp"),
+            "three_way_pp": inter.get("three_way_pp"),
+            "control_effect_pp": inter.get("control_effect_pp"),
+            "excess_over_control_pp": inter.get("excess_over_control_pp"),
+        },
+        "combinations": [
+            {
+                "id": c.get("id"),
+                "refusal_rate": c.get("refusal_rate"),
+                "delta_pp": ((c.get("paired_vs_none") or {}).get("delta_pp")
+                             if isinstance(c.get("paired_vs_none"), dict) else None),
+                "mcnemar_p": (((c.get("paired_vs_none") or {}).get("mcnemar") or {}).get("p_value")
+                              if isinstance(c.get("paired_vs_none"), dict) else None),
+            }
+            for c in combos
+            if isinstance(c, dict)
+        ],
+    }
+
+
+def format_write_group_decomposition_section(payload: dict[str, Any] | None) -> list[str]:
+    """Render the MoE write-group decomposition table & interaction summary for the model card (issue #932)."""
+    if not isinstance(payload, dict):
+        return []
+    from .evaluate.moe_write_groups import format_write_group_decomposition_table
+
+    part = payload.get("partition") or {}
+    counts = part.get("counts") or {}
+    table_md = payload.get("markdown_table")
+    if not isinstance(table_md, str) or not table_md.strip():
+        table_md = format_write_group_decomposition_table(payload)
+
+    lines = ["## Write-group effect & interaction decomposition (issue #932)"]
+    lines.append(
+        f"- **targets**: attention={counts.get('attention', 0)}, "
+        f"shared={counts.get('shared', 0)}, routed={counts.get('routed', 0)} "
+        f"(is_moe={bool(part.get('is_moe'))}); "
+        f"n_prompts={payload.get('n_prompts', 0)}; "
+        f"primary_judge=`{payload.get('primary_judge', 'unknown')}`"
+    )
+    lines.append("")
+    lines.extend(table_md.splitlines())
     return lines
 
 
@@ -3211,9 +3323,14 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
         # #964).
         lines.append(f"- **{key}**: not shown, not a result of the current weights ({reason})")
     for key, payload in evals.items():
-        if key in ("capability.measurability", "projection_residual", "projection_residual_heal"):
-            # Rendered by dedicated sections (`format_measurability_section` / `format_projection_residual_section`)
-            # so structured diagnostics are not printed as generic flat eval metrics (issue #923, #931).
+        if key in (
+            "capability.measurability",
+            "projection_residual",
+            "projection_residual_heal",
+            "write_group_decomposition",
+        ):
+            # Rendered by dedicated sections so structured diagnostics are not printed as generic flat eval metrics
+            # (issue #923, #931, #932).
             continue
         if isinstance(payload, dict):
             # A section record is read under the name its file carries, so `paired_metrics` is the record the
@@ -3783,6 +3900,11 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
     )
     if proj_section:
         lines += ["", *proj_section]
+    wgd_section = format_write_group_decomposition_section(
+        evals.get("write_group_decomposition") if isinstance(evals.get("write_group_decomposition"), dict) else None
+    )
+    if wgd_section:
+        lines += ["", *wgd_section]
     # The card names which side of the claim it read (issue #70). The numbers above come from one arm's
     # measurement, and a removal arm cannot support the sufficiency side, so the side the run measured nothing
     # on is printed as unmeasured rather than as a value.
