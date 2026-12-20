@@ -306,6 +306,7 @@ def _aggregate_evalscope_reports(
     *,
     repeats: int,
     items_read: list[str] | None = None,
+    per_repeat_items_read: list[list[str]] | None = None,
 ) -> dict[str, Any]:
     """Aggregate per-repeat evalscope reports into mean, sample SD (ddof=1), and repeat_scores (issue #920)."""
     if len(repeat_reports) != repeats:
@@ -313,6 +314,21 @@ def _aggregate_evalscope_reports(
             f"{benchmark} produced {len(repeat_reports)} report(s) for repeats={repeats}; "
             "refusing to aggregate an incomplete repeated measurement (issue #920)"
         )
+    if per_repeat_items_read is not None and len(per_repeat_items_read) != repeats:
+        raise RuntimeError(
+            f"{benchmark} produced {len(per_repeat_items_read)} per-repeat item set(s) for repeats={repeats} "
+            "(issue #920)"
+        )
+    uniform_items_read: list[str] | None = None
+    if per_repeat_items_read is not None:
+        normalized_sets = [sorted(s) for s in per_repeat_items_read]
+        if len({tuple(s) for s in normalized_sets}) == 1:
+            uniform_items_read = list(normalized_sets[0])
+    elif items_read is not None:
+        normalized_sets = None
+        uniform_items_read = sorted(items_read)
+    else:
+        normalized_sets = None
     primary_metrics: list[dict[str, Any]] = []
     for idx, rep in enumerate(repeat_reports, start=1):
         metric = _report_metric(rep)
@@ -353,12 +369,18 @@ def _aggregate_evalscope_reports(
         sd_val = sample_sd(vals)
         nums = [m_map[name].get("num") for m_map in per_repeat_maps]
         int_nums = [n for n in nums if isinstance(n, int) and not isinstance(n, bool)]
-        if name == primary_name and items_read is not None:
-            num_val: int | None = len(items_read)
+        if name == primary_name and normalized_sets is not None:
+            num_val: int | None = len(uniform_items_read) if uniform_items_read is not None else None
+            per_rep_num = [len(s) for s in normalized_sets] if uniform_items_read is None else None
+        elif name == primary_name and uniform_items_read is not None:
+            num_val = len(uniform_items_read)
+            per_rep_num = None
         elif len(int_nums) == repeats and len(set(int_nums)) == 1:
             num_val = int_nums[0]
+            per_rep_num = None
         else:
             num_val = None
+            per_rep_num = int_nums if len(int_nums) == repeats and len(set(int_nums)) > 1 else None
         m_entry: dict[str, Any] = {
             "name": name,
             "score": mean_val,
@@ -370,8 +392,8 @@ def _aggregate_evalscope_reports(
             "completed_repeats": len(vals),
             "num": num_val,
         }
-        if len(int_nums) == repeats and len(set(int_nums)) > 1:
-            m_entry["per_repeat_num"] = int_nums
+        if per_rep_num is not None:
+            m_entry["per_repeat_num"] = per_rep_num
         agg_metrics.append(m_entry)
 
     primary_entry = next(m for m in agg_metrics if m["name"] == primary_name)
@@ -392,8 +414,10 @@ def _aggregate_evalscope_reports(
         "metrics": agg_metrics,
         "per_repeat_reports": repeat_reports,
     }
-    if items_read is not None:
-        out["items_read"] = items_read
+    if uniform_items_read is not None:
+        out["items_read"] = uniform_items_read
+    if normalized_sets is not None:
+        out["per_repeat_items_read"] = normalized_sets
     return out
 
 
@@ -2645,13 +2669,23 @@ def evalscope_report(arm_dir: Path, benchmark: str = "aa_lcr", no_timestamp: boo
         meta_benchmarks = meta.get("benchmarks")
         if not present and isinstance(meta_benchmarks, list) and meta_benchmarks and benchmark not in meta_benchmarks:
             return {}
-        entries = item_entries(arm_dir, benchmark, no_timestamp=no_timestamp)
-        items_read = (
-            sorted(k for k, e in entries.items() if e.get("usable") and e.get("correct") is not None)
-            if entries
+        per_rep_entries = [
+            (_execution_items_single(rep_dir, benchmark)
+             if benchmark in EXECUTION_BENCHMARKS
+             else _judge_items_single(rep_dir, benchmark))
+            for rep_dir in repeat_dirs
+        ]
+        per_repeat_items_read = (
+            [
+                sorted(k for k, e in rep_map.items() if e.get("usable") and e.get("correct") is not None)
+                for rep_map in per_rep_entries
+            ]
+            if any(per_rep_entries)
             else None
         )
-        return _aggregate_evalscope_reports(benchmark, present, repeats=len(repeat_dirs), items_read=items_read)
+        return _aggregate_evalscope_reports(
+            benchmark, present, repeats=len(repeat_dirs), per_repeat_items_read=per_repeat_items_read,
+        )
     run = evalscope_run_dir(arm_dir, no_timestamp)
     return _evalscope_report_single(run, benchmark)
 

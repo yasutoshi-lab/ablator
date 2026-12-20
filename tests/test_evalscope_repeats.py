@@ -326,7 +326,14 @@ def test_run_agentic_evalscope_repeats_records_mean_std_and_per_item_fractions(t
     assert rep_score_block["std"] == pytest.approx(expected_std)
     assert rep_score_block["std_ddof"] == 1
     assert capability.report_score(rep_score_block) == pytest.approx(expected_mean)
-    assert rep_score_block["items_read"] == ["default::0", "default::1", "default::2"]
+    # Repeat 1 dropped item 2 (parse_error) while repeats 2 & 3 scored all 3 usable items:
+    # per_repeat_items_read preserves each repeat's exact usable set rather than collapsing to the union!
+    assert "items_read" not in rep_score_block
+    assert rep_score_block["per_repeat_items_read"] == [
+        ["default::0", "default::1"],
+        ["default::0", "default::1", "default::2"],
+        ["default::0", "default::1", "default::2"],
+    ]
 
     summary = result["repeat_summary"]["gpqa_diamond"]
     assert summary["mean"] == pytest.approx(expected_mean)
@@ -1424,6 +1431,63 @@ def test_inconsistent_or_incomplete_repeat_count_excludes_cleanly_without_crashi
     )
     assert "GPQA Diamond (CoT, evalscope)" not in ja_path.read_text(encoding="utf-8")
     assert "GPQA Diamond (CoT, evalscope)" not in en_path.read_text(encoding="utf-8")
+
+
+def test_per_repeat_item_populations_rejected_when_union_matches_but_repeats_differ(tmp_path, monkeypatch):
+    """Post-rebase Codex [P2] regression: two repeated runs sharing the same union of items across repeats
+    but differing in per-repeat usable item sets must NOT pass same_items_read."""
+    # Base: repeat 1 drops item 2, repeat 2 has all 3 -> union = {0,1,2}
+    base_dir = tmp_path / "base_nonuniform"
+    _build_repeated_side(
+        base_dir, benchmark="gpqa_diamond", metric_name="acc",
+        per_repeat_item_correct=[[True, False, None], [True, True, False]],
+        model_id="org/base", monkeypatch=monkeypatch,
+    )
+    # Edited A: repeat 1 drops item 0, repeat 2 has all 3 -> SAME union {0,1,2}, DIFFERENT per-repeat population!
+    edited_diff = tmp_path / "edited_diff_pop"
+    _build_repeated_side(
+        edited_diff, benchmark="gpqa_diamond", metric_name="acc",
+        per_repeat_item_correct=[[None, True, False], [True, True, True]],
+        model_id="org/edited", monkeypatch=monkeypatch,
+    )
+    # Edited B: both repeats have all 3 -> SAME union {0,1,2}, DIFFERENT per-repeat population!
+    edited_full = tmp_path / "edited_full_pop"
+    _build_repeated_side(
+        edited_full, benchmark="gpqa_diamond", metric_name="acc",
+        per_repeat_item_correct=[[True, True, False], [True, True, True]],
+        model_id="org/edited", monkeypatch=monkeypatch,
+    )
+    # Edited C: exact matching per-repeat populations
+    edited_same = tmp_path / "edited_same_pop"
+    _build_repeated_side(
+        edited_same, benchmark="gpqa_diamond", metric_name="acc",
+        per_repeat_item_correct=[[True, True, None], [True, True, True]],
+        model_id="org/edited", monkeypatch=monkeypatch,
+    )
+
+    rep_b = capability.evalscope_report(base_dir, "gpqa_diamond")
+    rep_diff = capability.evalscope_report(edited_diff, "gpqa_diamond")
+    rep_full = capability.evalscope_report(edited_full, "gpqa_diamond")
+    rep_same = capability.evalscope_report(edited_same, "gpqa_diamond")
+
+    assert "items_read" not in rep_b
+    assert rep_b["per_repeat_items_read"] == [["default::0", "default::1"], ["default::0", "default::1", "default::2"]]
+    assert rep_full["items_read"] == ["default::0", "default::1", "default::2"]
+    assert publish.same_items_read(rep_b, rep_diff) is False
+    assert publish.same_items_read(rep_b, rep_full) is False
+    assert publish.same_items_read(rep_b, rep_same) is True
+    assert publish.same_items_read(rep_full, rep_full) is True
+
+    # Also check repeated evalscope runs mark single-trial binary flips as not applicable (issue #919 + #920)
+    comp = capability.compare(
+        {"tasks": ["gpqa_diamond"], "scores": {"gpqa_diamond": rep_full}},
+        {"tasks": ["gpqa_diamond"], "scores": {"gpqa_diamond": rep_full}},
+        base_dir=edited_full,
+        edited_dir=edited_full,
+        n_resamples=100,
+    )
+    assert comp["deltas"]["gpqa_diamond"]["flips"]["applicable"] is False
+
 
 
 

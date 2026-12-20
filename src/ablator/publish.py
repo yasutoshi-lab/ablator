@@ -1449,8 +1449,23 @@ def repeat_info_of(before_report: dict | None, after_report: dict | None, repeat
 
 
 def same_items_read(before: dict, after: dict) -> bool:
-    """Whether two sides' reports read their primary metric on the same items (issue #971): the items both name, or,
-    where a report names none, the count the primary metric was read on."""
+    """Whether two sides' reports read their primary metric on the same items (issue #971, #920): for repeated
+    evalscope reports, compares the per-repeat usable item sets so different repeat populations with the same
+    union are not treated as identical; otherwise compares the items both name, or, where a report names none,
+    the count the primary metric was read on."""
+    per_rep = (before.get("per_repeat_items_read"), after.get("per_repeat_items_read"))
+    if any(isinstance(entry, list) for entry in per_rep):
+        def _rep_sets(report: dict) -> list[list[str]] | None:
+            raw = report.get("per_repeat_items_read")
+            if isinstance(raw, list) and all(isinstance(s, list) for s in raw):
+                return sorted(sorted(str(x) for x in s) for s in raw)
+            if isinstance(report.get("items_read"), list) and report.get("repeats") in (None, 1):
+                return [sorted(str(x) for x in report["items_read"])]
+            return None
+
+        sets_b, sets_a = _rep_sets(before), _rep_sets(after)
+        return sets_b is not None and sets_a is not None and sets_b == sets_a
+
     items = (before.get("items_read"), after.get("items_read"))
     if all(isinstance(item, list) for item in items):
         return sorted(items[0]) == sorted(items[1])
