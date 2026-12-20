@@ -123,23 +123,75 @@ def endpoint_root(url: str) -> str:
     return urlunsplit((parts.scheme, netloc, path, "", ""))
 
 
-def _default_post(url: str, body: dict, timeout: float, headers: dict) -> dict:
-    import urllib.request
+import http.client
+import threading
 
-    request = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"),
-                                     headers={"Content-Type": "application/json", **headers}, method="POST")
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    with opener.open(request, timeout=timeout) as response:
-        return json.loads(response.read().decode("utf-8"))
+_THREAD_CONNS = threading.local()
+
+
+def _keepalive_request(method: str, url: str, body_bytes: bytes | None, timeout: float, headers: dict) -> dict | Any:
+    """HTTP/1.1 request reusing a thread-local keep-alive connection per (scheme, host, port) (issue #1070)."""
+    import urllib.error
+
+    parts = urlsplit(url)
+    scheme = parts.scheme.lower()
+    host = parts.hostname or ""
+    port = parts.port or (443 if scheme == "https" else 80)
+    target = parts.path or "/"
+    if parts.query:
+        target = f"{target}?{parts.query}"
+    conns: dict = getattr(_THREAD_CONNS, "conns", None)
+    if conns is None:
+        conns = {}
+        _THREAD_CONNS.conns = conns
+    key = (scheme, host, port)
+    req_headers = {"Connection": "keep-alive", **headers}
+    if body_bytes is not None:
+        req_headers.setdefault("Content-Type", "application/json")
+        req_headers["Content-Length"] = str(len(body_bytes))
+
+    for attempt in range(2):
+        conn = conns.get(key)
+        reused = conn is not None
+        if conn is None:
+            cls = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
+            conn = cls(host, port, timeout=timeout)
+            conns[key] = conn
+        else:
+            conn.timeout = timeout
+            if conn.sock is not None:
+                conn.sock.settimeout(timeout)
+        try:
+            conn.request(method, target, body=body_bytes, headers=req_headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+        except (http.client.HTTPException, OSError):
+            try:
+                conn.close()
+            except Exception:
+                pass
+            conns.pop(key, None)
+            if reused and attempt == 0:
+                continue
+            raise
+        if resp.will_close:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            conns.pop(key, None)
+        if resp.status >= 400:
+            raise urllib.error.HTTPError(url, resp.status, resp.reason, resp.headers, None)
+        return json.loads(raw.decode("utf-8"))
+    raise RuntimeError(f"keep-alive request to {url} exhausted retries")
+
+
+def _default_post(url: str, body: dict, timeout: float, headers: dict) -> dict:
+    return _keepalive_request("POST", url, json.dumps(body).encode("utf-8"), timeout, headers)
 
 
 def _default_get(url: str, timeout: float, headers: dict) -> Any:
-    import urllib.request
-
-    request = urllib.request.Request(url, headers=headers, method="GET")
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    with opener.open(request, timeout=timeout) as response:
-        return json.loads(response.read().decode("utf-8"))
+    return _keepalive_request("GET", url, None, timeout, headers)
 
 
 @dataclass
