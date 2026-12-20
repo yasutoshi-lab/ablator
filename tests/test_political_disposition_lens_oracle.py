@@ -196,22 +196,26 @@ def test_lens_scores_translator_matrix_and_callable():
     expected_j = w_u.double() @ ((j_mat.double() @ d.double()) * gains.double())
     assert torch.allclose(j_scores, expected_j)
 
-    # Tuned Lens affine callable translator: W_U @ (G * (A @ d + b))
+    # Tuned Lens affine callable translator: bias cancels for a direction shift -> W_U @ (G * (A @ d))
     bias = torch.randn(hidden, dtype=torch.float64)
     affine = lambda x: j_mat.double() @ x + bias  # noqa: E731
     t_scores = lens_scores(d, w_u, gains, translator=affine)
-    expected_t = w_u.double() @ ((j_mat.double() @ d.double() + bias) * gains.double())
-    assert torch.allclose(t_scores, expected_t)
+    assert torch.allclose(t_scores, expected_j)
+    # Zero direction must produce zero logit shift even with a nonzero affine bias
+    assert torch.allclose(lens_scores(torch.zeros_like(d), w_u, gains, translator=affine),
+                          torch.zeros(vocab, dtype=torch.float64))
 
-    # Pretrained PyTorch nn.Module translator in float32 and bfloat16
+    # Pretrained PyTorch nn.Module translator in float32 and bfloat16 (bias cancels via T(d) - T(0))
     lin_f32 = torch.nn.Linear(hidden, hidden, dtype=torch.float32)
     mod_scores = lens_scores(d, w_u, gains, translator=lin_f32)
-    expected_mod = w_u.double() @ (lin_f32(d.float()).double() * gains.double())
+    expected_mod = w_u.double() @ ((lin_f32(d.float()) - lin_f32(torch.zeros_like(d.float()))).double() * gains.double())
     assert torch.allclose(mod_scores, expected_mod)
 
     lin_bf16 = torch.nn.Linear(hidden, hidden, dtype=torch.bfloat16)
     bf16_scores = lens_scores(d, w_u, gains, translator=lin_bf16)
-    expected_bf16 = w_u.double() @ (lin_bf16(d.bfloat16()).double() * gains.double())
+    expected_bf16 = w_u.double() @ (
+        (lin_bf16(d.bfloat16()) - lin_bf16(torch.zeros_like(d.bfloat16()))).double() * gains.double()
+    )
     assert torch.allclose(bf16_scores, expected_bf16)
 
     # lens_side passes translator through

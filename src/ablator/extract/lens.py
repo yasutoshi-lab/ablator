@@ -287,16 +287,21 @@ def _apply_translator(
                 ref = next(translator.buffers(), None)
             inp = direction.to(device=ref.device, dtype=ref.dtype) if ref is not None else d
             out = translator(inp)
+            zero_out = translator(torch.zeros_like(inp))
         else:
             try:
-                out = translator(d)
+                inp = d
+                out = translator(inp)
             except RuntimeError:
                 if direction.dtype == torch.float64:
                     raise
-                out = translator(direction)
-        if not torch.is_tensor(out):
+                inp = direction
+                out = translator(inp)
+            zero_out = translator(torch.zeros_like(inp))
+        if not torch.is_tensor(out) or not torch.is_tensor(zero_out):
             raise TypeError(f"translator callable must return a torch.Tensor, got {type(out).__name__}")
-        return out.to(device=d.device, dtype=torch.float64)
+        # Subtract translator(0) so an affine Tuned Lens bias does not pollute a direction-level shift.
+        return (out - zero_out).to(device=d.device, dtype=torch.float64)
     raise TypeError(f"translator must be a callable, torch.Tensor, or None, got {type(translator).__name__}")
 
 
