@@ -414,8 +414,20 @@ def test_parse_effort_budgets_and_replace_gen_kwargs():
         parse_effort_budgets('{"low": true}', allowed_levels=EFFORT_PROFILES["qwen4"]["levels"])
 
     assert replace_gen_kwargs_budget("max_new_tokens=1024 temperature=0", 2048) == "max_new_tokens=2048 temperature=0"
+    assert replace_gen_kwargs_budget("max_new_tokens=512,temperature=0", 2048) == "max_new_tokens=2048 temperature=0"
     assert replace_gen_kwargs_budget("max_gen_toks=256", 4096) == "max_gen_toks=4096"
+    assert replace_gen_kwargs_budget("max_completion_tokens=512,do_sample=False", 2048) == (
+        "max_completion_tokens=2048 do_sample=False"
+    )
     assert replace_gen_kwargs_budget("temperature=0", 512) == "temperature=0 max_new_tokens=512"
+    replaced_json = replace_gen_kwargs_budget(
+        '{"max_completion_tokens": 512, "temperature": 0, "until": ["User: "]}', 2048
+    )
+    assert json.loads(replaced_json) == {"max_completion_tokens": 2048, "temperature": 0, "until": ["User: "]}
+    assert json.loads(replace_gen_kwargs_budget('{"temperature": 0}', 1024)) == {
+        "temperature": 0,
+        "max_new_tokens": 1024,
+    }
 
 
 def test_probe_budget_by_effort_binds_each_level():

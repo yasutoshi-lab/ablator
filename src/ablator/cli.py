@@ -5919,6 +5919,7 @@ def _cmd_eval_reasoning_efforts(args: argparse.Namespace) -> int:
         EFFORT_PROFILES,
         budget_for_effort,
         canonical_reasoning_effort,
+        gen_kwargs_to_cli_args,
         merge_effort_into_chat_template_kwargs,
         parse_effort_budgets,
         parse_reasoning_efforts,
@@ -10123,6 +10124,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
         active_reasoning_effort,
         budget_for_effort,
         canonical_reasoning_effort,
+        gen_kwargs_to_cli_args,
         merge_effort_into_chat_template_kwargs,
         parse_effort_budgets,
         parse_reasoning_efforts,
@@ -10194,7 +10196,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
             lvl_dir.mkdir(parents=True, exist_ok=True)
             eff_common = dict(
                 tasks=tasks, limit=args.limit, batch_size=args.batch_size,
-                extra_args=["--gen_kwargs", *eff_gen_kwargs.split()],
+                extra_args=gen_kwargs_to_cli_args(eff_gen_kwargs),
                 model_args=eff_model_args, model_backend=eff_model_backend, device=args.device,
                 visible_card=eff_visible_card, chat_template_kwargs=sweep_base_ct, reasoning_effort=spec,
             )
@@ -10317,7 +10319,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
         chosen = decision.get("chosen") or {}
         visible_card, decision["card_mapping"] = backend.child_mapping(logical_card, chosen.get("settings") or chosen)
     common = dict(tasks=tasks, limit=args.limit, batch_size=args.batch_size,
-                  extra_args=["--gen_kwargs", *gen_kwargs.split()],
+                  extra_args=gen_kwargs_to_cli_args(gen_kwargs),
                   model_args=model_args, model_backend=model_backend, device=args.device,
                   visible_card=visible_card, chat_template_kwargs=ct_kwargs, reasoning_effort=effort_spec)
     print(f"lm-eval (base): tasks={tasks} limit={args.limit} revision={load_revision}")
@@ -12456,6 +12458,7 @@ def main(argv: list[str] | None = None) -> int:
     from .reasoning_effort import (
         EFFORT_PROFILES,
         canonical_reasoning_effort,
+        gen_kwargs_to_cli_args,
         merge_effort_into_chat_template_kwargs,
         parse_effort_budgets,
         parse_reasoning_efforts,

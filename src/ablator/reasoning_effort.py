@@ -460,20 +460,62 @@ def probe_budget_by_effort(
     return results
 
 
+def _parse_json_gen_kwargs(text: str) -> dict[str, Any] | None:
+    from .config import _gen_kwargs_json
+
+    stripped = str(text or "").strip()
+    if stripped.startswith("{"):
+        try:
+            parsed = json.loads(stripped)
+            if isinstance(parsed, dict):
+                return parsed
+        except ValueError:
+            pass
+    return _gen_kwargs_json(stripped)
+
+
+def gen_kwargs_to_cli_args(gen_kwargs: str) -> list[str]:
+    """Convert `gen_kwargs` into lm-eval `--gen_kwargs` CLI tokens without splitting JSON strings (issue #621)."""
+    stripped = str(gen_kwargs or "").strip()
+    if not stripped:
+        return []
+    if _parse_json_gen_kwargs(stripped) is not None and stripped.startswith("{"):
+        return ["--gen_kwargs", stripped]
+    return ["--gen_kwargs", *stripped.split()]
+
+
 def replace_gen_kwargs_budget(gen_kwargs: str, max_new_tokens: int) -> str:
-    """Return `gen_kwargs` with its `max_new_tokens` / `max_gen_toks` / `max_tokens` cap set to `max_new_tokens`."""
-    tokens = str(gen_kwargs or "").split()
-    cap_keys = ("max_new_tokens", "max_gen_toks", "max_tokens")
+    """Return `gen_kwargs` with every supported budget alias set to `max_new_tokens` (issue #621).
+
+    Uses `ablator.config`'s shared gen-kwargs parser and `BUDGET_KEYS` so whitespace-separated, comma-separated,
+    and JSON forms all preserve non-budget settings without leaving conflicting cap aliases.
+    """
+    from .config import BUDGET_KEYS, _gen_kwargs_items
+
+    text = str(gen_kwargs or "").strip()
+    cap = int(max_new_tokens)
+    as_json = _parse_json_gen_kwargs(text)
+    if as_json is not None:
+        updated = dict(as_json)
+        present = [k for k in BUDGET_KEYS if k in updated]
+        if present:
+            for k in present:
+                updated[k] = cap
+        else:
+            updated["max_new_tokens"] = cap
+        return json.dumps(updated, ensure_ascii=False, separators=(",", ":"))
+
+    items = _gen_kwargs_items(text) if text else []
     replaced = False
     out: list[str] = []
-    for tok in tokens:
-        if "=" in tok:
-            k, _ = tok.split("=", 1)
-            if k in cap_keys:
-                out.append(f"{k}={int(max_new_tokens)}")
+    for item in items:
+        if "=" in item:
+            k, _ = item.split("=", 1)
+            if k in BUDGET_KEYS:
+                out.append(f"{k}={cap}")
                 replaced = True
                 continue
-        out.append(tok)
+        out.append(item)
     if not replaced:
-        out.append(f"max_new_tokens={int(max_new_tokens)}")
+        out.append(f"max_new_tokens={cap}")
     return " ".join(out)
