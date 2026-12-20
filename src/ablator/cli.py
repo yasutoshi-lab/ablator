@@ -176,6 +176,7 @@ from .report import (
     plot_tradeoff,
     plot_tradeoff_multi_seed,
     render_model_card,
+    write_capability_forest_artifacts,
 )
 from .retention import (
     SECTION_FILES,
@@ -11520,6 +11521,21 @@ def cmd_report(args: argparse.Namespace) -> int:
     if msg:
         print(msg)
         return 1
+    compare_runs = [Path(p) for p in (getattr(args, "compare_runs", None) or [])]
+    if compare_runs and not args.out:
+        print(
+            "INPUT ERROR: --compare-runs requires --out to write capability comparison figures and table (issue #928)",
+            file=sys.stderr,
+        )
+        return 2
+    missing_compare = [str(p) for p in compare_runs if not p.is_dir()]
+    if missing_compare:
+        print(
+            "INPUT ERROR: --compare-runs path(s) do not exist or are not directories: "
+            + ", ".join(missing_compare),
+            file=sys.stderr,
+        )
+        return 2
     manifest = manifest_mod.load(run_dir)
     geometry_plots: dict[str, Path | None] | None = None
     if args.out:
@@ -11533,6 +11549,8 @@ def cmd_report(args: argparse.Namespace) -> int:
         else:
             plot_tradeoff(run_dir, out_dir / "tradeoff.png", arm, include_sibling_seeds=True)
         geometry_plots = plot_layer_geometry(run_dir, out_dir)
+        capability_runs = [run_dir] + compare_runs
+        write_capability_forest_artifacts(capability_runs, out_dir, arm=arm)
     text = render_model_card(
         run_dir,
         Path(args.out) / "MODEL_CARD.md" if args.out else None,
@@ -16835,6 +16853,8 @@ def build_parser() -> argparse.ArgumentParser:
                         "in the run dir (issue #20).")
     p.add_argument("--seed-runs", nargs="+", default=None, dest="seed_runs",
                    help="additional seed run directories to overlay on the trade-off plot (issue #929).")
+    p.add_argument("--compare-runs", nargs="+", default=None, dest="compare_runs",
+                   help="additional candidate run directories to compare in the capability delta forest plot and table (issue #928).")
     add_retention_args(p)
     p.set_defaults(fn=cmd_report, config="report")
 
