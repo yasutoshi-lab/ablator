@@ -375,9 +375,12 @@ def merge_lm_eval_model_args(
     """Merge `chat_template_kwargs` into a single lm-eval `--model_args` value plus optional CLI flags/API patch.
 
     Returns `(effective_model_args, extra_cli_flags, api_gen_kwargs_patch)`:
-    - For `hf` and `vllm` backends, merges `chat_template_args` (and top-level `enable_thinking` for `vllm`,
-      working around lm-eval's overwrite of `self.enable_thinking`) into the single `--model_args` JSON object
-      so `pretrained`, `revision`, `dtype`, `parallelize`, etc. are never clobbered by a second `--model_args`.
+    - For `hf` and `vllm` backends (pinned `lm-evaluation-harness` v0.4.13 has no top-level `--chat_template_args`
+      CLI flag; `HFLM.__init__` in `lm_eval/models/huggingface.py` and `VLLM.__init__` in
+      `lm_eval/models/vllm_causallms.py` accept `chat_template_args` / `enable_thinking` via `--model_args`,
+      parsed as JSON by `MergeDictAction` in `lm_eval/_cli/utils.py`): merges `chat_template_args` (and top-level
+      `enable_thinking` for `vllm`, working around `vllm_causallms.py`'s overwrite of `self.enable_thinking`) into
+      the single `--model_args` JSON object so `pretrained`, `revision`, `dtype`, `parallelize`, etc. are preserved.
     - For OpenAI-compatible chat API backends (`local-chat-completions`, `openai-chat-completions`), leaves
       `base_model_args` intact, adds `--apply_chat_template`, and returns `{"chat_template_kwargs": ...}` to
       merge into request `gen_kwargs`.
