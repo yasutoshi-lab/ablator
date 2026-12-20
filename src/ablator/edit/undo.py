@@ -211,7 +211,7 @@ class WeightUndo:
             basis, _ = torch.linalg.qr(src)
             return basis
         key = (tensor.untyped_storage().data_ptr(), int(tensor.storage_offset()), tuple(tensor.shape),
-               tuple(tensor.stride()), version, bool(transpose), str(device), dtype)
+               tuple(tensor.stride()), tensor.dtype, version, bool(transpose), str(device), dtype)
         if self._last_qr is not None and self._last_qr[0] == key:
             return self._last_qr[2]
         src = tensor.to(device=device, dtype=dtype)
