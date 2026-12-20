@@ -7195,6 +7195,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
         )
         results["refusal"]["execution_environment"] = execution_environment_metadata(
             manifest,
+            runtime_env=environment.collect(),
             device=args.device,
             batch_record=gen_record,
             resumed=bool(resumed),
@@ -8082,6 +8083,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
     _eval_exec_env = execution_environment_metadata(
         manifest,
         evals=results,
+        runtime_env=environment.collect(),
         device=args.device,
         batch_record=gen_record,
         resumed=bool(resumed),

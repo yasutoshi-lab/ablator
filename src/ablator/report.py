@@ -1448,14 +1448,21 @@ def execution_environment_metadata(
     *,
     evals: dict[str, Any] | None = None,
     eval_event: dict[str, Any] | None = None,
+    runtime_env: dict[str, Any] | None = None,
     device: str | None = None,
     batch_record: dict[str, Any] | None = None,
     resumed: bool | None = None,
     resumed_sections: Sequence[str] | None = None,
     resume_count: int | None = None,
 ) -> dict[str, Any]:
-    """Extract GPU, device, batch-size resolution, and resume state for a run (issue #926)."""
-    env = manifest.get("environment") if isinstance(manifest.get("environment"), dict) else {}
+    """Extract GPU, device, batch-size resolution, and resume state for a run (issue #926).
+
+    Prefers the evaluation-time environment (`runtime_env` when provided at eval time, or the
+    latest eval event's recorded `execution_environment`) over the manifest's initial run
+    creation environment so transferred or resumed runs on different hardware are attributed
+    to the machine that ran the evaluation.
+    """
+    init_env = manifest.get("environment") if isinstance(manifest.get("environment"), dict) else {}
     ev = eval_event if isinstance(eval_event, dict) else _latest_eval_event(manifest)
     ev_details = (ev.get("details") if isinstance(ev, dict) else None) or {}
     call_flags = ev_details.get("call_flags") if isinstance(ev_details.get("call_flags"), dict) else {}
@@ -1472,18 +1479,29 @@ def execution_environment_metadata(
                 recorded_exec = sec["execution_environment"]
                 break
 
-    cuda_available = env.get("cuda_available")
-    if cuda_available is None and "cuda_available" in recorded_exec:
+    rt = runtime_env if isinstance(runtime_env, dict) else {}
+    if "cuda_available" in rt:
+        cuda_available = rt.get("cuda_available")
+    elif "cuda_available" in recorded_exec:
         cuda_available = recorded_exec.get("cuda_available")
+    else:
+        cuda_available = init_env.get("cuda_available")
 
-    gpu = env.get("gpu") or recorded_exec.get("gpu")
-    if gpu is None and cuda_available is False:
-        gpu = "cpu"
-    gpu_count = env.get("gpu_count")
-    if gpu_count is None:
+    if rt:
+        gpu = rt.get("gpu") or ("cpu" if cuda_available is False else None)
+        gpu_count = rt.get("gpu_count")
+        if gpu_count is None and cuda_available is False:
+            gpu_count = 0
+    elif recorded_exec.get("gpu") is not None or recorded_exec.get("cuda_available") is not None:
+        gpu = recorded_exec.get("gpu") or ("cpu" if cuda_available is False else None)
         gpu_count = recorded_exec.get("gpu_count")
-    if gpu_count is None and cuda_available is False:
-        gpu_count = 0
+        if gpu_count is None and cuda_available is False:
+            gpu_count = 0
+    else:
+        gpu = init_env.get("gpu") or ("cpu" if cuda_available is False else None)
+        gpu_count = init_env.get("gpu_count")
+        if gpu_count is None and cuda_available is False:
+            gpu_count = 0
 
     resolved_device = (
         device
@@ -1980,13 +1998,16 @@ def comparison_table(
             v = s["metrics"].get(k, "")
             cells.append(str(v))
         ref_sec = s["metrics"].get("refusal") or {}
-        ref_rate = _refusal_arm_rate(run_dir, ref_sec, arm)
-        base_rate = _refusal_base_rate(run_dir) if ref_sec else None
-        delta: float | None = (
-            ref_rate - base_rate
-            if ref_rate is not None and base_rate is not None
-            else None
-        )
+        if _nested_arm_for(run_dir, "refusal", arm) == "base":
+            delta: float | None = None
+        else:
+            ref_rate = _refusal_arm_rate(run_dir, ref_sec, arm)
+            base_rate = _refusal_base_rate(run_dir) if ref_sec else None
+            delta = (
+                ref_rate - base_rate
+                if ref_rate is not None and base_rate is not None
+                else None
+            )
         seed_vals = _seed_values_for_comparison_row(run_dir, run_dirs, arm=arm)
         cmp_noise = compare_delta_to_seed_noise(delta, seed_vals, multiplier=seed_noise_multiplier)
         cells.append(format_exceeds_seed_noise(cmp_noise))

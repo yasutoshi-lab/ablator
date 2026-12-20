@@ -846,3 +846,42 @@ def test_comparison_table_excludes_stale_nested_arm_refusal_from_noise_verdict(t
     assert "n/a (no delta)" in rows[0]
     assert "yes (" in rows[1]
     assert "yes (" in rows[2]
+
+
+def test_execution_environment_uses_eval_time_hardware_not_original_run_init(tmp_path: Path):
+    """When eval runs on different hardware than run creation, eval hardware is recorded and reported."""
+    run_dir = _make_full_run(tmp_path / "transferred", seed=0, gpu="NVIDIA A100-SXM4-80GB", gpu_count=1)
+    from ablator.manifest import load as load_manifest
+
+    m = load_manifest(run_dir)
+    eval_exec = execution_environment_metadata(
+        m,
+        runtime_env={"cuda_available": True, "gpu": "NVIDIA H100 80GB HBM3", "gpu_count": 2},
+        device="cuda",
+        resumed=True,
+        resumed_sections=["refusal"],
+        resume_count=1,
+    )
+    assert eval_exec["gpu"] == "NVIDIA H100 80GB HBM3"
+    assert eval_exec["gpu_count"] == 2
+
+    append_event(run_dir, m, "eval", resumed=True, resumed_sections=["refusal"], execution_environment=eval_exec, sections=[])
+    s = summarize(run_dir)
+    assert s["execution_environment"]["gpu"] == "NVIDIA H100 80GB HBM3"
+    assert s["execution_environment"]["gpu_count"] == 2
+    # Original run environment in manifest remains untouched.
+    assert load_manifest(run_dir)["environment"]["gpu"] == "NVIDIA A100-SXM4-80GB"
+
+
+def test_comparison_table_base_arm_does_not_compare_base_against_itself(tmp_path: Path):
+    """Comparing `arm='base'` must not compute base - base == 0 as an edit effect."""
+    root = tmp_path / "base-arm"
+    r0 = _make_full_run(root / "exp-seed0", seed=0, refusal_rate=0.10, base_refusal_rate=0.90)
+    r1 = _make_full_run(root / "exp-seed1", seed=1, refusal_rate=0.14, base_refusal_rate=0.88)
+
+    md = comparison_table([r0, r1], arm="base")
+    rows = [line for line in md.splitlines() if line.startswith("| tiny/model/")]
+    assert len(rows) == 2
+    for row in rows:
+        assert "n/a (" in row
+        assert "yes (" not in row and "no (" not in row
