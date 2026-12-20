@@ -826,10 +826,16 @@ def topk_kl_jsd_loss(
             p_topk = p_topk / p_total
             p_tail = p_tail / p_total
             t_lp = torch.log(p_topk.clamp(min=1e-12))
-        q_tail = torch.clamp(1.0 - q_topk.sum(dim=-1, keepdim=True), min=1e-8)
+        if t_idx.shape[-1] < s_log_probs_full.shape[-1]:
+            tail_lp_masked = s_log_probs_full.scatter(-1, t_idx, float("-inf"))
+            log_q_tail = torch.logsumexp(tail_lp_masked, dim=-1, keepdim=True)
+            q_tail = torch.exp(log_q_tail)
+        else:
+            log_q_tail = s_lp.new_full((s_lp.shape[0], 1), math.log(1e-8))
+            q_tail = s_lp.new_full((s_lp.shape[0], 1), 1e-8)
 
         log_p = torch.cat([t_lp, torch.log(p_tail)], dim=-1)
-        log_q = torch.cat([s_lp, torch.log(q_tail)], dim=-1)
+        log_q = torch.cat([s_lp, log_q_tail], dim=-1)
         p_all = torch.cat([p_topk, p_tail], dim=-1)
 
         if mode == "kl":

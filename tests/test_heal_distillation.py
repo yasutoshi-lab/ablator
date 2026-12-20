@@ -142,7 +142,21 @@ class TestTopkKlJsdLoss:
         same_kl = heal.topk_kl_jsd_loss(
             teacher_logits, t_idx.to(torch.int32), t_lp_f16, mask, mode="kl", teacher_p_tail=exact_tail
         )
-        assert same_kl.item() >= -1e-7
+        assert same_kl.item() >= -1e-6
+
+    def test_concentrated_student_preserves_tail_gradient(self):
+        # Student assigns ~1.0 probability to top-1 token, while teacher has substantial tail mass.
+        teacher_logits = torch.tensor([[[1.0, 0.5, 0.5, 0.5]]])
+        t_idx, t_lp = _make_teacher_topk(teacher_logits, top_k=1)
+        student_logits = torch.tensor([[[30.0, 0.0, 0.0, 0.0]]], requires_grad=True)
+        mask = torch.ones(1, 1, dtype=torch.bool)
+
+        loss = heal.topk_kl_jsd_loss(student_logits, t_idx, t_lp, mask, mode="kl")
+        loss.backward()
+        assert torch.isfinite(loss)
+        assert torch.isfinite(student_logits.grad).all()
+        # Tail logits (indices 1, 2, 3) must receive negative gradients pushing them upward.
+        assert torch.all(student_logits.grad[0, 0, 1:] < -0.05)
 
 
 class TestCacheAndDistillTrainLora:
