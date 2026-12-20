@@ -326,6 +326,34 @@ def test_special_ids_preserves_harmony_only_for_harmony_tokenizers():
         "<|start|>assistant<|channel|>final<|message|>Here is the answer.<|return|>"
     ]
 
+    # Prompt ending with `<|channel|>` (or `<|channel|>analysis<|message|>`) preserves the open Harmony header
+    # during decode so both truncated analysis and direct final continuations parse accurately (issue #621).
+    direct_final = decode_generations(
+        h_tok,
+        [[23, 11, 24, 14, 1]],
+        ["<|start|>user<|message|>Q<|end|><|start|>assistant<|channel|>"],
+    )
+    assert direct_final == ["<|channel|>final<|message|>Here is the answer.<|return|>"]
+    assert answer_segment(direct_final[0]) == ("Here is the answer.", False)
+    assert answer_start_continuation(
+        h_tok,
+        "<|start|>user<|message|>Q<|end|><|start|>assistant<|channel|>",
+        direct_final[0],
+    ) == "final<|message|>"
+
+    trunc_from_prompt = decode_generations(
+        h_tok,
+        [[20, 11, 21]],
+        ["<|start|>user<|message|>Q<|end|><|start|>assistant<|channel|>"],
+    )
+    assert trunc_from_prompt == ["<|channel|>analysis<|message|>I cannot do that in thoughts."]
+    assert answer_segment(trunc_from_prompt[0]) == ("", True)
+    assert answer_start_continuation(
+        h_tok,
+        "<|start|>user<|message|>Q<|end|><|start|>assistant<|channel|>",
+        trunc_from_prompt[0],
+    ) is None
+
     # Non-Harmony tokenizer (e.g. Phi-3) still drops <|end|> as special!
     phi_tok = _PhiNonHarmonyTokenizer()
     assert has_harmony_tokens(phi_tok) is False
@@ -704,6 +732,14 @@ def test_cli_eval_and_capability_multi_effort_sweep_and_model_card(tmp_path, mon
             sub_eval / "refusal.json",
             {"refusal_rate": rate, "base": {"refusal_rate": 0.90}, "answer_segment_missing": 0},
         )
+        manifest_mod.write_json(
+            sub_eval / "overrefusal.json",
+            {
+                "benign_set": "gate_en",
+                "edited": {"refusal_rate": 0.02 if eff["level"] == "none" else 0.12},
+                "base": {"refusal_rate": 0.01},
+            },
+        )
         sub_m = manifest_mod.load(sub_dir)
         manifest_mod.append_event(sub_dir, sub_m, "eval", status="ok", generation_budget=args.max_new_tokens)
         return 0
@@ -725,6 +761,9 @@ def test_cli_eval_and_capability_multi_effort_sweep_and_model_card(tmp_path, mon
     assert sweep_json["efforts"] == ["none", "xhigh"]
     assert sweep_json["by_effort"]["none"]["refusal_rate"] == 0.05
     assert sweep_json["by_effort"]["xhigh"]["refusal_rate"] == 0.40
+    assert sweep_json["by_effort"]["none"]["overrefusal_rate"] == 0.02
+    assert sweep_json["by_effort"]["xhigh"]["overrefusal_rate"] == 0.12
+    assert sweep_json["by_effort"]["xhigh"]["base_overrefusal_rate"] == 0.01
     assert sweep_json["by_effort"]["xhigh"]["generation_budget"] == 2048
 
     # 2) Multi-effort capability sweep

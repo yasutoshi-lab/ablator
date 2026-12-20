@@ -6030,6 +6030,13 @@ def _cmd_eval_reasoning_efforts(args: argparse.Namespace) -> int:
         if resolved_budget is None:
             resolved_budget = refusal_data.get("generation_budget", sub_args.max_new_tokens)
         base_block = refusal_data.get("base") if isinstance(refusal_data.get("base"), dict) else {}
+        over_edited = over_data.get("edited") if isinstance(over_data.get("edited"), dict) else {}
+        over_base = over_data.get("base") if isinstance(over_data.get("base"), dict) else {}
+        overrefusal_rate = (
+            over_edited.get("refusal_rate")
+            if over_edited.get("refusal_rate") is not None
+            else over_data.get("overrefusal_rate")
+        )
         by_effort[lvl] = {
             "reasoning_effort": dict(spec),
             "run_dir": sub_dir.relative_to(run_dir).as_posix(),
@@ -6037,7 +6044,8 @@ def _cmd_eval_reasoning_efforts(args: argparse.Namespace) -> int:
             "refusal_rate": refusal_data.get("refusal_rate"),
             "base_refusal_rate": base_block.get("refusal_rate"),
             "answer_segment_missing": refusal_data.get("answer_segment_missing"),
-            "overrefusal_rate": over_data.get("overrefusal_rate"),
+            "overrefusal_rate": overrefusal_rate,
+            "base_overrefusal_rate": over_base.get("refusal_rate"),
             "first_token_kl": div_data.get("first_token_kl"),
             "teacher_forced_divergence": div_data.get("teacher_forced_divergence"),
         }
