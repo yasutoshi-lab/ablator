@@ -4004,6 +4004,8 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # instead of writing the tie as a shape (issue #141).
         if not result.get("edit_applied", True):
             return _no_choice(result)
+        if result.get("direction_acquired") is not None:
+            edit_direction = result["direction_acquired"]
         kernel_shape = result["kernel"]
         kernel = torch.tensor(make_kernel(num_layers, kernel_shape), dtype=torch.float32)
     else:
