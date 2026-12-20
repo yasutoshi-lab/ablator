@@ -43,10 +43,16 @@ class Plan:
     server_args: list[str]
     fit: fit_mod.Fit
     ram_budget: int
+    # Whether prefix caching is enabled for requests sent to this llama-server (issue #1113).
+    prefix_caching: bool = True
     # The file's verified source as read before the server started, so the record names the file the server loaded
     # and not one put in its place while it loaded (review round 15). Unset, it is read when the record is made.
     loaded_source: dict | None = None
     source_read: bool = False
+
+    def request_payload(self, body: dict, *, cache_prompt: bool | None = None) -> dict:
+        """Build a llama-server completion/chat payload with `cache_prompt` set from this plan's policy (issue #1113)."""
+        return request_payload(body, cache_prompt=cache_prompt, prefix_caching=self.prefix_caching)
 
     def record(self, engine: LlamaCpp, gguf: Path, proc=None) -> dict:
         """What a run names the server by (`ablator agentic --server-record` reads it; ``source`` is the checkpoint
@@ -63,8 +69,23 @@ class Plan:
         return {**engine.describe(), "gguf": str(absolute(gguf)), "source": source,
                 "process": {"pid": pid, "start_ticks": process_start(pid)} if pid else None,
                 "server_args": shlex.join(self.server_args),
+                "prefix_caching": bool(self.prefix_caching),
+                "default_cache_prompt": bool(self.prefix_caching),
                 "host_memory_gib": round(self.fit.host_bytes / fit_mod.GIB, 2),
                 "ram_budget_gib": round(self.ram_budget / fit_mod.GIB, 2)}
+
+
+def request_payload(body: dict, *, cache_prompt: bool | None = None, prefix_caching: bool = True) -> dict:
+    """Attach llama-server's `cache_prompt` field to a completion or chat-completion request body (issue #1113).
+
+    Defaults to ``True`` when ``prefix_caching`` is enabled and ``False`` when disabled; an explicit
+    ``cache_prompt`` boolean overrides the default for that request. Returns a shallow copy without mutating ``body``.
+    """
+    if not isinstance(prefix_caching, bool):
+        raise TypeError(f"prefix_caching must be a bool, got {prefix_caching!r} (issue #1113)")
+    if cache_prompt is not None and not isinstance(cache_prompt, bool):
+        raise TypeError(f"cache_prompt must be a bool or None, got {cache_prompt!r} (issue #1113)")
+    return {**body, "cache_prompt": prefix_caching if cache_prompt is None else cache_prompt}
 
 
 def absolute(path) -> Path:
@@ -111,7 +132,10 @@ def server_args(placed: fit_mod.Fit, *, alias: str, slots: int, threads: int, ho
 
 def plan(engine: LlamaCpp, gguf: Path, *, alias: str, ctx_per_slot: int, slots: int, ram_budget: int,
          threads: int | None = None, host: str = "127.0.0.1", port: int = 8000, fit_target_mib: int = 1024,
-         unit: str | None = None, run: Callable = subprocess.run, sampling: dict | None = None) -> Plan:
+         unit: str | None = None, run: Callable = subprocess.run, sampling: dict | None = None,
+         prefix_caching: bool = True) -> Plan:
+    if not isinstance(prefix_caching, bool):
+        raise TypeError(f"prefix_caching must be a bool, got {prefix_caching!r} (issue #1113)")
     placed = fit_mod.fit(engine, gguf, ctx_per_slot=ctx_per_slot, slots=slots, ram_budget=ram_budget,
                          fit_target_mib=fit_target_mib, run=run)
     args = server_args(placed, alias=alias, slots=slots, threads=threads or (os.cpu_count() or 1), host=host,
@@ -125,7 +149,7 @@ def plan(engine: LlamaCpp, gguf: Path, *, alias: str, ctx_per_slot: int, slots: 
                                "start the server without one")
         argv = ["systemd-run", "--user", "--scope", "--quiet", "--collect", f"--unit={unit}",
                 "-p", f"MemoryMax={ram_budget}", "-p", "MemorySwapMax=0", *argv]
-    return Plan(argv=argv, server_args=args, fit=placed, ram_budget=ram_budget)
+    return Plan(argv=argv, server_args=args, fit=placed, ram_budget=ram_budget, prefix_caching=prefix_caching)
 
 
 def probe_url(host: str, port: int) -> str:
@@ -234,7 +258,7 @@ def serve(engine: LlamaCpp, gguf: Path, *, alias: str, ctx_per_slot: int, slots:
           unit: str | None = "ablator-llama-server", run: Callable = subprocess.run,
           popen: Callable = subprocess.Popen, is_healthy: Callable = healthy, sleep: Callable = time.sleep,
           is_free: Callable = port_free, lock_dir: Path | None = None, echo: Callable[[str], None] = print,
-          sampling: dict | None = None):
+          sampling: dict | None = None, prefix_caching: bool = True):
     """Fit, start and wait; on a start that fails, fit once more with a wider margin and start again.
 
     Starts on one port are taken one at a time (a lock per port, whatever the address: a wildcard bind and a
@@ -254,7 +278,7 @@ def serve(engine: LlamaCpp, gguf: Path, *, alias: str, ctx_per_slot: int, slots:
         for attempt in (1, 2):
             p = plan(engine, gguf, alias=alias, ctx_per_slot=ctx_per_slot, slots=slots, ram_budget=ram_budget,
                      threads=threads, host=host, port=port, fit_target_mib=margin, unit=unit, run=run,
-                     sampling=sampling)
+                     sampling=sampling, prefix_caching=prefix_caching)
             echo(f"starting llama-server (attempt {attempt}): {shlex.join(p.argv)}")
             from .convert import verified_source
 

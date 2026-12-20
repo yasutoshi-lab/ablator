@@ -278,6 +278,9 @@ class ServedGeneration:
     model: str | None = None
     concurrency: int = 8
     timeout: float = 3600.0
+    # Explicit prefix caching control for llama-server (`cache_prompt` request field, issue #1113).
+    # None defaults to True when talking to llama-server (/props) and is omitted for vLLM / strict OpenAI endpoints.
+    cache_prompt: bool | None = None
     post: Callable[[str, dict, float, dict], dict] = _default_post
     get: Callable[[str, float, dict], Any] = _default_get
     # What the run read, for the record.
@@ -306,6 +309,31 @@ class ServedGeneration:
         self.root = endpoint_root(self.url)
         if int(self.concurrency) < 1:
             raise ValueError(f"--generation-server-concurrency must be at least 1, got {self.concurrency} (issue #957)")
+        if self.cache_prompt is not None and not isinstance(self.cache_prompt, bool):
+            raise TypeError(f"cache_prompt must be a bool or None, got {self.cache_prompt!r} (issue #1113)")
+
+    def is_llama_server(self) -> bool:
+        """Whether the described server is llama.cpp's llama-server (answered `/props`, issue #1113)."""
+        reported = self.server.get("reported")
+        return isinstance(reported, dict) and "/props" in reported
+
+    def _effective_cache_prompt(self) -> bool | None:
+        """The `cache_prompt` value to attach to llama-server requests, or None for non-llama-server endpoints.
+
+        vLLM controls prefix caching at server launch (`--enable-prefix-caching` / `--no-enable-prefix-caching`) and
+        strict OpenAI-compatible endpoints reject unknown fields, so `cache_prompt` is only sent to llama-server.
+        """
+        if not self.is_llama_server():
+            return None
+        return True if self.cache_prompt is None else self.cache_prompt
+
+    def request_body(self, base: dict[str, Any]) -> dict[str, Any]:
+        """Build a completion or chat-completion payload, attaching `cache_prompt` only for llama-server (issue #1113)."""
+        body = dict(base)
+        effective = self._effective_cache_prompt()
+        if effective is not None:
+            body["cache_prompt"] = effective
+        return body
 
     # A stand-in carries no weights, so `real_device` falls through to the CPU.
     def parameters(self):
@@ -406,7 +434,7 @@ class ServedGeneration:
                                  f"(max_model_len), and a prompt of {longest} tokens leaves "
                                  f"{max(context - longest, 0)} of the {max_new_tokens} the run asks for; start the "
                                  "server with a longer context, or ask for a smaller budget (issue #962)")
-        body_common = {"model": self.model, "max_tokens": int(max_new_tokens), **GREEDY_REQUEST}
+        body_common = self.request_body({"model": self.model, "max_tokens": int(max_new_tokens), **GREEDY_REQUEST})
         headers = self._headers()
 
         def one(ids: list[int]) -> Completion:
@@ -681,7 +709,7 @@ class ServedGeneration:
         return {
             "read_on": "an OpenAI-compatible server (/v1/completions), not transformers (issue #957)",
             "server": dict(self.server),
-            "request": {k: v for k, v in GREEDY_REQUEST.items()},
+            "request": self.request_body(GREEDY_REQUEST),
             "prompt_sent_as": self._prompt_reading(),
             "concurrency": int(self.concurrency),
             "requests": self.requests,
