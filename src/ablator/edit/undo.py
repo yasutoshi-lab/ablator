@@ -119,6 +119,7 @@ class WeightUndo:
         self.bytes_whole = 0
         self.peak_bytes_held = 0
         self.peak_bytes_whole = 0
+        self._qr_cache: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
 
     def __len__(self) -> int:
         return len(self._entries)
@@ -187,8 +188,26 @@ class WeightUndo:
         self.peak_bytes_held = max(self.peak_bytes_held, self.bytes_held)
         self.peak_bytes_whole = max(self.peak_bytes_whole, self.bytes_whole)
 
-    @staticmethod
-    def _factors(old: torch.Tensor, new: torch.Tensor, left: torch.Tensor | None,
+    def _qr_basis(self, tensor: torch.Tensor, *, transpose: bool, device: torch.device,
+                  dtype: torch.dtype) -> torch.Tensor:
+        """Orthonormal column basis of `tensor` (or `tensor.T`), cached across slices sharing the same storage
+        (e.g., all experts in one MoE layer, issue #1067)."""
+        key = (tensor.untyped_storage().data_ptr(), int(tensor.storage_offset()), tuple(tensor.shape),
+               tuple(tensor.stride()), int(tensor._version), bool(transpose), str(device), dtype)
+        cached = self._qr_cache.get(key)
+        if cached is not None:
+            return cached[1]
+        src = tensor.to(device=device, dtype=dtype)
+        if transpose:
+            src = src.T
+        basis, _ = torch.linalg.qr(src)
+        if len(self._qr_cache) >= 64:
+            self._qr_cache.clear()
+        # Hold `tensor` alongside `basis` so its storage address cannot be reused while cached.
+        self._qr_cache[key] = (tensor, basis)
+        return basis
+
+    def _factors(self, old: torch.Tensor, new: torch.Tensor, left: torch.Tensor | None,
                  right: torch.Tensor | None) -> tuple[torch.Tensor, torch.Tensor]:
         """`(Q, B)` with `new − old ≈ Q @ B` on the edit's own basis, on the CPU, read one block of rows at a time as
         `_low_rank` reads them (issue #1058)."""
@@ -196,18 +215,17 @@ class WeightUndo:
         device = old.device
         blocks = _row_blocks(old)
         if left is not None:
-            Q, _ = torch.linalg.qr(left.to(device=device, dtype=wide))
+            Q = self._qr_basis(left, transpose=False, device=device, dtype=wide)
             B = torch.zeros(Q.shape[1], old.shape[1], device=device, dtype=wide)
             for a, b in blocks:
                 B += Q[a:b].T @ (new[a:b].to(wide) - old[a:b].to(wide))
         else:
-            basis, _ = torch.linalg.qr(right.to(device=device, dtype=wide).T)
+            basis = self._qr_basis(right, transpose=True, device=device, dtype=wide)
             Q = torch.cat([(new[a:b].to(wide) - old[a:b].to(wide)) @ basis for a, b in blocks])
             B = basis.T.contiguous()
         return Q.to("cpu"), B.to("cpu")
 
-    @staticmethod
-    def _low_rank(old: torch.Tensor, new: torch.Tensor, left: torch.Tensor | None,
+    def _low_rank(self, old: torch.Tensor, new: torch.Tensor, left: torch.Tensor | None,
                   right: torch.Tensor | None, limit: float) -> dict | None:
         """The low-rank record, or None when it would hold more than `limit` bytes. The size is read before
         anything is moved off the card, so a record that is not kept costs no host memory (PR #1047 review round 2).
@@ -221,32 +239,45 @@ class WeightUndo:
         blocks = _row_blocks(old)
         if left is not None:
             # The change is `L C` for the edit's own column basis, so it is read as its projection on that basis.
-            basis, _ = torch.linalg.qr(left.to(device=device, dtype=wide))
+            basis = self._qr_basis(left, transpose=False, device=device, dtype=wide)
             Q = basis
             B = torch.zeros(basis.shape[1], old.shape[1], device=device, dtype=wide)
             for a, b in blocks:
                 B += basis[a:b].T @ (new[a:b].to(wide) - old[a:b].to(wide))
         else:
-            basis, _ = torch.linalg.qr(right.to(device=device, dtype=wide).T)
+            basis = self._qr_basis(right, transpose=True, device=device, dtype=wide)
             Q = torch.cat([(new[a:b].to(wide) - old[a:b].to(wide)) @ basis for a, b in blocks])
             B = basis.T.contiguous()
         up_one = torch.ones((), device=device)
 
         def read(a: int, b: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
             # The elements of the block `W_new − Q B` does not give back, those one step does, and the side of each.
+            # Only the mismatched elements need `_neighbour` (issue #1067).
             rounded = (new[a:b].to(wide) - Q[a:b] @ B).to(old.dtype).reshape(-1)
             was = _bits(old[a:b]).reshape(-1)
             wrong = _bits(rounded) != was
-            up = wrong & (_bits(_neighbour(rounded, up_one)) == was)
-            step = up | (wrong & (_bits(_neighbour(rounded, -up_one)) == was))
+            step = torch.zeros_like(wrong)
+            up = torch.zeros_like(wrong)
+            if wrong.any():
+                bad_idx = wrong.nonzero().reshape(-1)
+                bad_rounded = rounded[bad_idx]
+                bad_was = was[bad_idx]
+                bad_up = _bits(_neighbour(bad_rounded, up_one)) == bad_was
+                bad_step = bad_up | (_bits(_neighbour(bad_rounded, -up_one)) == bad_was)
+                up[bad_idx] = bad_up
+                step[bad_idx] = bad_step
             return wrong, step, up
 
         # Counted first, so nothing as large as the corrections is held before the form is chosen (PR #1053 review
-        # round 2); the blocks are read again to gather what the chosen form holds.
+        # round 2); when the whole tensor fits in a single block (e.g. a MoE expert slice), reuse the first pass
+        # instead of recomputing `Q @ B` and `_neighbour` a second time (issue #1067).
         corrected = stepped = 0
         sides_bytes = 0
+        single_block_read = None
         for a, b in blocks:
-            wrong, step, _ = read(a, b)
+            wrong, step, up = read(a, b)
+            if len(blocks) == 1:
+                single_block_read = (wrong, step, up)
             corrected += int(wrong.sum())
             count = int(step.sum())
             stepped += count
@@ -262,7 +293,7 @@ class WeightUndo:
             return None
         packed, sides, side_counts, index, values = [], [], [], [], []
         for a, b in blocks:
-            wrong, step, up = read(a, b)
+            wrong, step, up = single_block_read if single_block_read is not None else read(a, b)
             rest = wrong & ~step if use_bits else wrong
             at = rest.nonzero().reshape(-1)
             values.append(old[a:b].reshape(-1)[at].to("cpu"))
@@ -338,6 +369,7 @@ class WeightUndo:
                     back[index[lo:hi] - a * cols] = values[lo:hi]
                     target[a:b].copy_(back.view(b - a, cols))
         self._entries.clear()
+        self._qr_cache.clear()
         self.bytes_held = 0
         self.bytes_whole = 0
 
