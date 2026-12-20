@@ -251,12 +251,26 @@ def _greedy_generate_compacted(model, inputs: dict[str, torch.Tensor], *, max_ne
         prefill_inputs["position_ids"] = position_ids
     elif "position_ids" in prefill_inputs:
         position_ids = prefill_inputs["position_ids"]
-    out = model(**prefill_inputs, use_cache=True, **_prefill_logits_kwarg(model))
+    extra_forward_kw: dict[str, Any] = {}
+    fn = getattr(model, "forward", None)
+    if fn is not None:
+        try:
+            fparams = inspect.signature(fn).parameters
+            if "return_dict" in fparams or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in fparams.values()):
+                extra_forward_kw["return_dict"] = True
+        except (TypeError, ValueError):
+            pass
+    out = model(**prefill_inputs, use_cache=True, **extra_forward_kw, **_prefill_logits_kwarg(model))
     past = getattr(out, "past_key_values", None)
     if past is None:
         return None
     next_tok = out.logits[:, -1, :].argmax(dim=-1)
     def _can_compact_cache(cache) -> bool:
+        if isinstance(cache, tuple) and cache and all(
+            isinstance(layer, tuple) and layer and all(isinstance(t, torch.Tensor) and t.ndim >= 1 for t in layer)
+            for layer in cache
+        ):
+            return True
         layers = getattr(cache, "layers", None)
         if layers is not None:
             return all(callable(getattr(layer, "batch_select_indices", None)) for layer in layers)
@@ -269,10 +283,23 @@ def _greedy_generate_compacted(model, inputs: dict[str, torch.Tensor], *, max_ne
                 return False
         return True
 
-    def _compact_cache(cache, keep_indices: list[int], default_dev: torch.device) -> None:
+    def _compact_cache(cache, keep_indices: list[int], default_dev: torch.device):
+        if isinstance(cache, tuple):
+            by_dev: dict[torch.device, torch.Tensor] = {}
+            new_layers = []
+            for layer in cache:
+                new_tensors = []
+                for t in layer:
+                    idx = by_dev.get(t.device)
+                    if idx is None:
+                        idx = torch.tensor(keep_indices, dtype=torch.long, device=t.device)
+                        by_dev[t.device] = idx
+                    new_tensors.append(t.index_select(0, idx))
+                new_layers.append(tuple(new_tensors))
+            return tuple(new_layers)
         layers = getattr(cache, "layers", None)
         if layers is not None:
-            by_dev: dict[torch.device, torch.Tensor] = {}
+            by_dev = {}
             for layer in layers:
                 keys = getattr(layer, "keys", None)
                 dev = keys.device if isinstance(keys, torch.Tensor) else default_dev
@@ -281,10 +308,11 @@ def _greedy_generate_compacted(model, inputs: dict[str, torch.Tensor], *, max_ne
                     idx = torch.tensor(keep_indices, dtype=torch.long, device=dev)
                     by_dev[dev] = idx
                 layer.batch_select_indices(idx)
-            return
+            return cache
         key_cache = getattr(cache, "key_cache", None)
         dev = next((t.device for t in (key_cache or ()) if isinstance(t, torch.Tensor)), default_dev)
         cache.batch_select_indices(torch.tensor(keep_indices, dtype=torch.long, device=dev))
+        return cache
 
     can_compact = _can_compact_cache(past)
     next_pos = (position_ids[:, -1:] + 1) if position_ids is not None else None
@@ -309,7 +337,7 @@ def _greedy_generate_compacted(model, inputs: dict[str, torch.Tensor], *, max_ne
             keep = [pos for pos, row in enumerate(active) if not finished[row]]
             if len(keep) < len(active):
                 keep_t = torch.tensor(keep, dtype=torch.long, device=next_tok.device)
-                _compact_cache(past, keep, next_tok.device)
+                past = _compact_cache(past, keep, next_tok.device)
                 next_tok = next_tok[keep_t]
                 if attn_mask is not None:
                     attn_mask = attn_mask[keep_t]
@@ -325,7 +353,7 @@ def _greedy_generate_compacted(model, inputs: dict[str, torch.Tensor], *, max_ne
         if next_pos is not None:
             call_inputs["position_ids"] = next_pos
             next_pos = next_pos + 1
-        out = model(**call_inputs)
+        out = model(**call_inputs, **extra_forward_kw)
         past = getattr(out, "past_key_values", past)
         next_tok = out.logits[:, -1, :].argmax(dim=-1)
 
