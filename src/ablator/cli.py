@@ -6086,9 +6086,14 @@ def cmd_null_control(args: argparse.Namespace) -> int:
             print(f"INPUT ERROR: {exc}", file=sys.stderr)
             return 2
 
-        out_path = Path(args.out) if args.out else (
-            (run_dir / "eval" / "direction_null_control.json") if run_dir is not None else rejudge_path
-        )
+        out_path = Path(args.out) if args.out else rejudge_path
+        if out_path.exists() and out_path.resolve() != rejudge_path.resolve():
+            print(
+                f"INPUT ERROR: {out_path} already exists and is distinct from --rejudge {rejudge_path}; "
+                "refusing to overwrite a distinct control record.",
+                file=sys.stderr,
+            )
+            return 2
         out_path.parent.mkdir(parents=True, exist_ok=True)
         manifest_mod.write_json(out_path, updated, ensure_ascii=False, indent=2)
 
@@ -6529,9 +6534,11 @@ def cmd_null_control(args: argparse.Namespace) -> int:
             out=str(out_path.resolve()) if out_path is not None else None,
         )
 
+    est_ref = record["estimated"]["refusal_rate"]
+    est_ref_str = f"{est_ref:.4f}" if isinstance(est_ref, (int, float)) else "n/a"
     null_mean_str = f"{ref_null['mean']:.4f}" if isinstance(ref_null.get("mean"), (int, float)) else "n/a"
     print(
-        f"null-control: estimated refusal={record['estimated']['refusal_rate']:.4f} vs "
+        f"null-control: estimated refusal={est_ref_str} vs "
         f"null(n={spec.n_draws}) mean={null_mean_str}, threshold(q={spec.quantile})={ref_null['threshold']}; "
         f"passed={verdict['passed_null_control']}"
     )

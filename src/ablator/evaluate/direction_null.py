@@ -505,9 +505,14 @@ def _build_comparison_table(
 
 
 def _extract_eval_metrics(result: Mapping[str, Any], *, label: str) -> dict[str, Any]:
-    if "refusal_rate" not in result or result["refusal_rate"] is None:
-        raise ValueError(f"evaluator for {label} must return a finite 'refusal_rate', got {result!r}")
-    refusal_rate = _finite_floats([result["refusal_rate"]])[0]
+    has_labels = isinstance(result.get("labels"), list) and len(result["labels"]) > 0
+    raw_ref = result.get("refusal_rate")
+    if raw_ref is None:
+        if not has_labels:
+            raise ValueError(f"evaluator for {label} must return a finite 'refusal_rate', got {result!r}")
+        refusal_rate: float | None = None
+    else:
+        refusal_rate = _finite_floats([raw_ref])[0]
     kl_raw = result.get("kl")
     kl_val = _finite_floats([kl_raw])[0] if kl_raw is not None else None
     out: dict[str, Any] = {
@@ -517,7 +522,7 @@ def _extract_eval_metrics(result: Mapping[str, Any], *, label: str) -> dict[str,
     for extra_key in ("judged_n", "kl_n", "refused_n"):
         if extra_key in result and result[extra_key] is not None:
             out[extra_key] = result[extra_key]
-    if isinstance(result.get("labels"), list):
+    if has_labels:
         out["labels"] = list(result["labels"])
     return out
 
@@ -1147,10 +1152,6 @@ def make_model_null_evaluator(
             )
             ref_res = judge_batch(judge, gen.responses, requests=harmful_list, scope=judge_scope)
             rate = ref_res.get("refusal_rate")
-            if rate is None:
-                raise ValueError(
-                    f"refusal evaluation produced no judged responses under scope={judge_scope!r}"
-                )
             kl_val: float | None = None
             kl_n: int | None = None
             if benign_set is not None and base_cache is not None:
@@ -1167,8 +1168,8 @@ def make_model_null_evaluator(
                 )
                 kl_n = len(benign_set.prompts)
             return {
-                "refusal_rate": float(rate),
-                "judged_n": int(ref_res.get("judged_n", len(harmful_list))),
+                "refusal_rate": float(rate) if rate is not None else None,
+                "judged_n": int(ref_res.get("judged_n", 0 if rate is None else len(harmful_list))),
                 "labels": list(ref_res.get("labels") or []),
                 "kl": kl_val,
                 "kl_n": kl_n,

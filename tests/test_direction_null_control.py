@@ -643,10 +643,18 @@ def test_make_model_null_evaluator_refuses_unjudged_answer_segment(monkeypatch):
     )
 
     direction = torch.randn(8, generator=torch.Generator().manual_seed(5))
-    with pytest.raises(ValueError, match="no judged responses under scope='answer_segment'"):
-        evaluator(direction, None)
+    res = evaluator(direction, None)
+    assert res["refusal_rate"] is None
+    assert res["judged_n"] == 0
+    assert res["labels"] == [None]
     # Weights must still be restored via finally block
     assert torch.allclose(model.model.layers[0].self_attn.o_proj.weight, orig_attn, atol=1e-6)
+
+    # Full evaluate_direction_null cleanly records an undecidable verdict instead of crashing
+    rec = evaluate_direction_null(direction, evaluator, n_draws=2, seed=0, quantile=0.90)
+    assert rec["verdict"]["decidable"] is False
+    assert rec["verdict"]["passed_null_control"] is False
+    assert rec["common_judged_n"] == 0
 
 
 def test_cli_null_control_reproduces_manifest_edit_kernel_alphas_and_exclusions(tmp_path: Path, monkeypatch):
@@ -1188,3 +1196,36 @@ def test_comparison_table_aligns_all_rows_on_moe_common_prompt_subset():
     assert by_arm["orthogonal_random_null"]["refusal_rate"] == 1.0
     assert by_arm["moe_random_expert_control"]["judged_n"] == 1
     assert by_arm["moe_random_expert_control"]["refusal_rate"] == 1.0
+
+
+def test_cli_rejudge_external_file_does_not_overwrite_run_dir_record(tmp_path: Path):
+    """Regression test: --rejudge <other> --run-dir <run> updates <other> and never overwrites <run>'s record."""
+    run_dir = tmp_path / "run_keep"
+    (run_dir / "eval").mkdir(parents=True)
+    init_manifest(run_dir, model="tiny-cpu-model", config="smoke", seed=0)
+
+    est = torch.randn(16, generator=torch.Generator().manual_seed(81), dtype=torch.float64)
+    rec_run = evaluate_direction_null(est, _cosine_evaluator(est), n_draws=4, seed=0, quantile=0.95)
+    rec_ext = evaluate_direction_null(est, _cosine_evaluator(est), n_draws=4, seed=10, quantile=0.90)
+
+    run_json = run_dir / "eval" / "direction_null_control.json"
+    ext_json = tmp_path / "external_control.json"
+    run_json.write_text(json.dumps(rec_run), encoding="utf-8")
+    ext_json.write_text(json.dumps(rec_ext), encoding="utf-8")
+
+    parser = build_parser()
+    # Rejudging ext_json with --run-dir updates ext_json and leaves run_json untouched
+    args = parser.parse_args(
+        ["null-control", "--run-dir", str(run_dir), "--rejudge", str(ext_json), "--quantile", "0.80"]
+    )
+    assert args.fn(args) == 0
+    assert json.loads(run_json.read_text(encoding="utf-8"))["pre_declared"]["seeds"] == [0, 1, 2, 3]
+    ext_after = json.loads(ext_json.read_text(encoding="utf-8"))
+    assert len(ext_after["post_hoc_decisions"]) == 1
+    assert ext_after["post_hoc_decisions"][0]["spec"]["quantile"] == 0.80
+
+    # Explicitly pointing --out at an existing distinct file is refused
+    args_bad = parser.parse_args(
+        ["null-control", "--rejudge", str(ext_json), "--out", str(run_json), "--quantile", "0.75"]
+    )
+    assert args_bad.fn(args_bad) == 2
