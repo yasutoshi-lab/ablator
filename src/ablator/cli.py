@@ -9191,11 +9191,27 @@ def cmd_eval(args: argparse.Namespace) -> int:
             failed_parity_record,
         )
         try:
-            jt_gen_record = _resolve_batch(
+            jt_prompts = [item.prompt for item in judgment_tasks]
+            jt_gen_base = _resolve_batch(
                 args,
-                edited_model or base_model,
+                base_model,
+                tokenizer,
+                jt_prompts,
+                "generation",
+                "the judgment tendency task prompts",
+                manifest.get("seed"),
+                "the run's own record",
+                side="base",
+                run_dir=run_dir,
+                manifest=manifest,
+                event="eval",
+                resident_models=(base_model, edited_model),
+            )
+            jt_gen_edited = _resolve_batch(
+                args,
+                edited_model,
                 edited_tokenizer,
-                [item.prompt for item in judgment_tasks],
+                jt_prompts,
                 "generation",
                 "the judgment tendency task prompts",
                 manifest.get("seed"),
@@ -9206,6 +9222,11 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 event="eval",
                 resident_models=(base_model, edited_model),
             )
+            jt_gen_record = {
+                "used": min(int(jt_gen_base["used"]), int(jt_gen_edited["used"])),
+                "base": jt_gen_base,
+                "edited": jt_gen_edited,
+            }
             jt_record = evaluate_judgment_tendency(
                 base_model,
                 edited_model,
