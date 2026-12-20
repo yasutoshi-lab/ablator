@@ -5711,29 +5711,38 @@ def cmd_decompose_write_groups(args: argparse.Namespace) -> int:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
-    resolved_revision = args.revision
-    if resolved_revision is None and manifest:
-        prov = manifest.get("provenance") or {}
-        resolved_revision = (
-            prov.get("resolved_revision")
-            or prov.get("revision")
-            or manifest.get("resolved_revision")
-            or manifest.get("revision")
-        )
-
-    model, tokenizer = load_model_and_tokenizer(model_arg, resolved_revision, device=args.device)
-
-    alpha_attn = float(args.alpha_attn) if args.alpha_attn is not None else float(edit_cfg.get("alpha_attn", 1.0))
-    alpha_mlp = float(args.alpha_mlp) if args.alpha_mlp is not None else float(edit_cfg.get("alpha_mlp", 1.0))
-    norm_mode = str(args.norm_mode) if args.norm_mode is not None else str(edit_cfg.get("norm_mode", "none"))
-
-    # Load per-layer direction row mapping & recorded direction selection when reading the run's direction (#140, #932)
+    # Validate & apply recorded direction selection / scope before loading the model (#140, #932)
     rows_by_layer: dict[int, int] | None = None
     if args.direction is None and edit_cfg:
         if edit_cfg.get("stages"):
             print(
                 "INPUT ERROR: multi-stage edits (edit.stages) cannot be represented as a single write-group "
                 "decomposition; pass an explicit --direction and strengths instead",
+                file=sys.stderr,
+            )
+            return 2
+        rec_targets = edit_cfg.get("targets")
+        if rec_targets is not None and rec_targets != "out":
+            print(
+                f"INPUT ERROR: recorded edit used targets={rec_targets!r}, which cannot be represented by "
+                "output-side write-group decomposition (targets='out'); pass an explicit --direction to run "
+                "a standalone output-side decomposition",
+                file=sys.stderr,
+            )
+            return 2
+        rec_moe = edit_cfg.get("moe_experts")
+        if rec_moe is not None and rec_moe != "all":
+            print(
+                f"INPUT ERROR: recorded edit used moe_experts={rec_moe!r}, which does not match full 3-group "
+                "write-group decomposition ('all'); pass an explicit --direction to run a standalone decomposition",
+                file=sys.stderr,
+            )
+            return 2
+        rec_op = edit_cfg.get("op")
+        if rec_op is not None and rec_op != "removal":
+            print(
+                f"INPUT ERROR: recorded edit used op={rec_op!r}, not 'removal'; pass an explicit --direction "
+                "to run a standalone removal decomposition",
                 file=sys.stderr,
             )
             return 2
@@ -5750,6 +5759,25 @@ def cmd_decompose_write_groups(args: argparse.Namespace) -> int:
                 return 2
             if direction.shape[0] > rec_rank:
                 direction = direction[:rec_rank]
+
+    manifest_model = (manifest.get("provenance") or {}).get("source") or manifest.get("model")
+    resolved_revision = args.revision
+    if resolved_revision is None and manifest:
+        # Only inherit the manifest's pinned revision when using the manifest's model (not an overridden --model)
+        if args.model is None or (manifest_model and str(args.model).strip() == str(manifest_model).strip()):
+            prov = manifest.get("provenance") or {}
+            resolved_revision = (
+                prov.get("resolved_revision")
+                or prov.get("revision")
+                or manifest.get("resolved_revision")
+                or manifest.get("revision")
+            )
+
+    model, tokenizer = load_model_and_tokenizer(model_arg, resolved_revision, device=args.device)
+
+    alpha_attn = float(args.alpha_attn) if args.alpha_attn is not None else float(edit_cfg.get("alpha_attn", 1.0))
+    alpha_mlp = float(args.alpha_mlp) if args.alpha_mlp is not None else float(edit_cfg.get("alpha_mlp", 1.0))
+    norm_mode = str(args.norm_mode) if args.norm_mode is not None else str(edit_cfg.get("norm_mode", "none"))
 
     raw_kernel = edit_cfg.get("kernel")
     if isinstance(raw_kernel, dict):

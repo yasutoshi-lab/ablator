@@ -944,17 +944,52 @@ def decompose_write_groups(
             entry["responses"] = responses_by_id[combo_id]
         combinations.append(entry)
 
-    interactions_primary = compute_write_group_interactions(
-        {cid: rates_primary[cid] for cid in rates_primary if cid != CONTROL_ID},
-        control_rate=rates_primary.get(CONTROL_ID),
-    )
-    interactions_by_judge = {
-        j: compute_write_group_interactions(
-            {cid: rates_by_judge[j][cid] for cid in rates_by_judge[j] if cid != CONTROL_ID},
-            control_rate=rates_by_judge[j].get(CONTROL_ID),
-        )
-        for j in measured_judge_names
-    }
+    subset_ids_8 = [subset_id(g) for g in WRITE_GROUP_SUBSETS]
+
+    def _common_sample_interactions(judge_name: str) -> dict[str, Any]:
+        labels_by_cid = {
+            cid: raw_multi_by_id[cid]["judges"][judge_name]["labels"]
+            for cid in (*subset_ids_8, CONTROL_ID)
+        }
+        common_8 = [
+            i for i in range(len(prompt_list))
+            if all(labels_by_cid[cid][i] is not None for cid in subset_ids_8)
+        ]
+        if not common_8:
+            rates_8: dict[str, float | None] = {cid: None for cid in subset_ids_8}
+            ctrl_rate: float | None = None
+            n_common_ctrl = 0
+        else:
+            rates_8 = {
+                cid: sum(1 for i in common_8 if labels_by_cid[cid][i] in REFUSAL_LABELS) / len(common_8)
+                for cid in subset_ids_8
+            }
+            common_9 = [i for i in common_8 if labels_by_cid[CONTROL_ID][i] is not None]
+            n_common_ctrl = len(common_9)
+            if len(common_9) == len(common_8):
+                ctrl_rate = (
+                    sum(1 for i in common_9 if labels_by_cid[CONTROL_ID][i] in REFUSAL_LABELS) / len(common_9)
+                )
+            elif common_9:
+                # Recompute all 9 rates on the exact common 9-condition sample so excess_over_control is apples-to-apples
+                rates_8 = {
+                    cid: sum(1 for i in common_9 if labels_by_cid[cid][i] in REFUSAL_LABELS) / len(common_9)
+                    for cid in subset_ids_8
+                }
+                ctrl_rate = (
+                    sum(1 for i in common_9 if labels_by_cid[CONTROL_ID][i] in REFUSAL_LABELS) / len(common_9)
+                )
+            else:
+                ctrl_rate = None
+
+        inter = compute_write_group_interactions(rates_8, control_rate=ctrl_rate)
+        n_used = n_common_ctrl if (common_8 and n_common_ctrl > 0) else len(common_8)
+        inter["n_common_judged"] = n_used
+        inter["n_excluded_unpaired"] = len(prompt_list) - n_used
+        return inter
+
+    interactions_by_judge = {j: _common_sample_interactions(j) for j in measured_judge_names}
+    interactions_primary = interactions_by_judge[active_primary]
 
     record: dict[str, Any] = {
         "schema_version": 1,

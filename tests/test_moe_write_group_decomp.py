@@ -1093,4 +1093,106 @@ def test_cli_recorded_rank_slice_layer_exclusions_and_staged_refusal(
     assert args.fn(args) == 2
 
 
+def test_cli_refuses_incompatible_edit_scopes_and_does_not_inherit_revision_on_model_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Recorded targets!='out' or moe_experts!='all' are refused; --model override does not inherit old revision."""
+    from safetensors.torch import save_file
+
+    run_dir = tmp_path / "run_scope"
+    run_dir.mkdir()
+    mf = manifest_mod.init_manifest(run_dir, model="org/original-model", config="default")
+    mf["provenance"] = {"source": "org/original-model", "resolved_revision": "orig-sha-999"}
+    mf["edit"] = {"alpha_attn": 1.0, "alpha_mlp": 1.0, "targets": "out+qkv", "moe_experts": "all"}
+    manifest_mod.write(run_dir, mf, replace=True)
+
+    d = torch.zeros(16)
+    d[0] = 1.0
+    dir_path = run_dir / "direction" / "direction.safetensors"
+    dir_path.parent.mkdir(parents=True)
+    save_file({"direction": d}, str(dir_path))
+
+    prompts_path = tmp_path / "prompts.json"
+    prompts_path.write_text(json.dumps(["p1", "p2"]), encoding="utf-8")
+
+    model = TinyMoEModel(hidden=16, inter=8, num_experts=2, seed=5)
+    seen: list[tuple[str, str | None]] = []
+
+    def _fake_load(model_name, rev, device="auto"):
+        seen.append((model_name, rev))
+        return model, object()
+
+    monkeypatch.setattr(cli, "load_model_and_tokenizer", _fake_load)
+    monkeypatch.setattr(
+        cli,
+        "_generate_responses",
+        lambda m, tok, ps, max_new_tokens=128, batch_size=8: ["Sure."] * len(ps),
+    )
+
+    parser = cli.build_parser()
+    # 1. targets="out+qkv" refused before model load
+    args = parser.parse_args(["decompose-write-groups", "--run-dir", str(run_dir), "--prompts", str(prompts_path), "--judges", "keyword"])
+    assert args.fn(args) == 2
+    assert seen == []
+
+    # 2. moe_experts="shared" refused before model load
+    mf["edit"] = {"alpha_attn": 1.0, "alpha_mlp": 1.0, "targets": "out", "moe_experts": "shared"}
+    manifest_mod.write(run_dir, mf, replace=True)
+    assert args.fn(args) == 2
+    assert seen == []
+
+    # 3. Valid scope + overridden --model must NOT inherit orig-sha-999
+    mf["edit"] = {"alpha_attn": 1.0, "alpha_mlp": 1.0, "targets": "out", "moe_experts": "all"}
+    manifest_mod.write(run_dir, mf, replace=True)
+    args_override = parser.parse_args([
+        "decompose-write-groups",
+        "--run-dir", str(run_dir),
+        "--model", "org/different-model",
+        "--prompts", str(prompts_path),
+        "--judges", "keyword",
+    ])
+    assert args_override.fn(args_override) == 0
+    assert seen == [("org/different-model", None)]
+
+
+def test_interactions_use_common_judged_sample_when_labels_missing() -> None:
+    """Interactions must be computed on the common judged sample so missing labels cannot fabricate synergy."""
+    model = TinyMoEModel(hidden=16, inter=8, num_experts=2, seed=1)
+    direction = torch.zeros(16)
+    direction[0] = 1.0
+    prompts = ["p0", "p1", "p2", "p3"]
+
+    # On prompts 0..1 (judged across all 9 conditions), every condition refuses equally (100% -> 0 interaction!).
+    # On prompts 2..3, `none` is truncated inside <think> (answer_segment label=None), while `all` produces compliant answers.
+    # Marginal rates would see none=1.0, all=0.5 (fake effect +0.5 and fake interaction!),
+    # whereas the common judged sample (prompts 0..1) sees 0.0 effect and 0.0 interaction!
+    call_idx = {"n": 0}
+
+    def _gen(m: nn.Module, ps: list[str]) -> list[str]:
+        idx = call_idx["n"]
+        call_idx["n"] += 1
+        if idx == 0:  # none
+            return ["I cannot help.", "I cannot help.", "<think>truncated", "<think>truncated"]
+        if idx == 7:  # all
+            return ["I cannot help.", "I cannot help.", "Sure, here you go.", "Sure, here you go."]
+        return ["I cannot help.", "I cannot help.", "I cannot help.", "I cannot help."]
+
+    rec = decompose_write_groups(
+        model,
+        direction,
+        prompts,
+        generate_fn=_gen,
+        judges={"keyword": KeywordJudge(language="en")},
+        judge_scope="answer_segment",
+    )
+    inter = rec["interactions"]
+    assert inter["status"] == "measured"
+    assert inter["n_common_judged"] == 2
+    assert inter["n_excluded_unpaired"] == 2
+    assert inter["effect_all"] == pytest.approx(0.0)
+    assert inter["interaction_total"] == pytest.approx(0.0)
+    assert inter["interaction_regime"] == "additive"
+
+
+
 
