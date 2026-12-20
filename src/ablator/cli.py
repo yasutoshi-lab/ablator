@@ -5936,6 +5936,7 @@ def _cmd_eval_reasoning_efforts(args: argparse.Namespace) -> int:
         budgets_by_effort = parse_effort_budgets(
             getattr(args, "max_new_tokens_by_effort", None),
             allowed_levels=EFFORT_PROFILES[fam]["levels"],
+            family=fam,
         )
     except ValueError as exc:
         print(f"INPUT ERROR: {exc}", file=sys.stderr)
@@ -6128,6 +6129,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
             budgets_by_effort = parse_effort_budgets(
                 args.max_new_tokens_by_effort,
                 allowed_levels=EFFORT_PROFILES[eff_spec["family"]]["levels"],
+                family=eff_spec["family"],
             )
         except ValueError as exc:
             print(f"INPUT ERROR: {exc}", file=sys.stderr)
@@ -10142,7 +10144,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
             effort_specs = parse_reasoning_efforts(efforts_raw, args.model)
             fam = effort_specs[0]["family"]
             budgets_by_effort = parse_effort_budgets(
-                budgets_raw, allowed_levels=EFFORT_PROFILES[fam]["levels"],
+                budgets_raw, allowed_levels=EFFORT_PROFILES[fam]["levels"], family=fam,
             )
             if getattr(args, "chat_template_kwargs", None) is not None:
                 sweep_base_ct = parse_chat_template_kwargs(args.chat_template_kwargs)
@@ -10278,6 +10280,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
                 )
             budgets_by_effort = parse_effort_budgets(
                 budgets_raw, allowed_levels=EFFORT_PROFILES[effort_spec["family"]]["levels"],
+                family=effort_spec["family"],
             )
             eff_budget = budget_for_effort(
                 effort_spec["level"], budgets_by_effort=budgets_by_effort, default_budget=budget,
@@ -12488,7 +12491,11 @@ def main(argv: list[str] | None = None) -> int:
         if efforts_raw is not None:
             specs = parse_reasoning_efforts(efforts_raw, model_for_effort)
             if budgets_raw is not None:
-                parse_effort_budgets(budgets_raw, allowed_levels=EFFORT_PROFILES[specs[0]["family"]]["levels"])
+                parse_effort_budgets(
+                    budgets_raw,
+                    allowed_levels=EFFORT_PROFILES[specs[0]["family"]]["levels"],
+                    family=specs[0]["family"],
+                )
             if parsed_ct is not None:
                 ct_kwargs = parsed_ct
             elif existing:
@@ -12509,7 +12516,11 @@ def main(argv: list[str] | None = None) -> int:
                     raise ValueError(
                         "--max-new-tokens-by-effort requires --reasoning-effort or --reasoning-efforts (issue #621)"
                     )
-                parse_effort_budgets(budgets_raw, allowed_levels=EFFORT_PROFILES[effort_spec["family"]]["levels"])
+                parse_effort_budgets(
+                    budgets_raw,
+                    allowed_levels=EFFORT_PROFILES[effort_spec["family"]]["levels"],
+                    family=effort_spec["family"],
+                )
 
             if run_dir_arg and not is_reproduce:
                 if parsed_ct is not None:

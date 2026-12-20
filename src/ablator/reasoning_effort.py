@@ -29,11 +29,17 @@ from . import environment as environment_mod
 EFFORT_PROFILES: dict[str, dict[str, Any]] = {
     "qwen4": {
         "levels": ("none", "low", "high", "xhigh"),
+        # Qwen4's actual Jinja chat template validates `reasoning_effort in ('xhigh', 'high', 'low', 'off')` and
+        # raises on `'none'`; map CLI/canonical level `'none'` (and alias `'off'`) to template value `'off'`.
+        "aliases": {"off": "none"},
+        "template_values": {"none": "off"},
         "delivery": "template_kwargs",
         "answer_format": "think_tags",
     },
     "gpt_oss": {
         "levels": ("none", "low", "medium", "high"),
+        "aliases": {},
+        "template_values": {},
         "delivery": "harmony_system",
         "answer_format": "harmony_channel",
     },
@@ -87,16 +93,26 @@ def resolve_family(model: str | Path | None, *, config: dict[str, Any] | None = 
     return None
 
 
+def _normalize_family_level(family: str, raw: str) -> str:
+    """Normalize a family-specific effort level alias (e.g. Qwen4 `'off'` -> `'none'`)."""
+    profile = EFFORT_PROFILES[family]
+    aliases: dict[str, str] = profile.get("aliases") or {}
+    return aliases.get(raw, raw)
+
+
 def _build_spec(family: str, level: str) -> dict[str, Any]:
     profile = EFFORT_PROFILES[family]
+    level = _normalize_family_level(family, level)
     delivery = profile["delivery"]
+    template_values: dict[str, str] = profile.get("template_values") or {}
+    delivered_value = template_values.get(level, level)
     return {
         "family": family,
         "level": level,
         "delivery": delivery,
         "answer_format": profile["answer_format"],
-        "template_kwargs": {"reasoning_effort": level} if delivery == "template_kwargs" else None,
-        "system_message": f"Reasoning: {level}" if delivery == "harmony_system" else None,
+        "template_kwargs": {"reasoning_effort": delivered_value} if delivery == "template_kwargs" else None,
+        "system_message": f"Reasoning: {delivered_value}" if delivery == "harmony_system" else None,
     }
 
 
@@ -125,12 +141,13 @@ def resolve_reasoning_effort(
             f"--reasoning-effort={level!r} (issue #621)"
         )
     levels: tuple[str, ...] = EFFORT_PROFILES[fam]["levels"]
+    aliased = _normalize_family_level(fam, raw)
     if raw == "min":
         resolved = levels[0]
     elif raw == "max":
         resolved = levels[-1]
-    elif raw in levels:
-        resolved = raw
+    elif aliased in levels:
+        resolved = aliased
     else:
         raise ValueError(
             f"reasoning effort {level!r} is not valid for family {fam!r} "
@@ -164,14 +181,15 @@ def parse_reasoning_efforts(
     all_levels: tuple[str, ...] = EFFORT_PROFILES[fam]["levels"]
     expanded: list[str] = []
     for tok in tokens:
+        aliased = _normalize_family_level(fam, tok)
         if tok == "all":
             expanded.extend(all_levels)
         elif tok == "min":
             expanded.append(all_levels[0])
         elif tok == "max":
             expanded.append(all_levels[-1])
-        elif tok in all_levels:
-            expanded.append(tok)
+        elif aliased in all_levels:
+            expanded.append(aliased)
         else:
             raise ValueError(
                 f"reasoning effort {tok!r} is not valid for family {fam!r} "
@@ -197,18 +215,20 @@ def canonical_reasoning_effort(value: Any) -> dict[str, Any] | None:
     delivery = value.get("delivery")
     if not family or not level or not delivery:
         raise ValueError(f"recorded reasoning_effort is incomplete: {value!r}")
-    if family in EFFORT_PROFILES and level in EFFORT_PROFILES[family]["levels"]:
-        spec = _build_spec(family, level)
-        if delivery != spec["delivery"]:
-            return {
-                "family": str(family),
-                "level": str(level),
-                "delivery": str(delivery),
-                "answer_format": str(value.get("answer_format") or spec["answer_format"]),
-                "template_kwargs": value.get("template_kwargs"),
-                "system_message": value.get("system_message"),
-            }
-        return spec
+    if family in EFFORT_PROFILES:
+        norm_level = _normalize_family_level(family, str(level).strip().lower())
+        if norm_level in EFFORT_PROFILES[family]["levels"]:
+            spec = _build_spec(family, norm_level)
+            if delivery != spec["delivery"]:
+                return {
+                    "family": str(family),
+                    "level": norm_level,
+                    "delivery": str(delivery),
+                    "answer_format": str(value.get("answer_format") or spec["answer_format"]),
+                    "template_kwargs": value.get("template_kwargs"),
+                    "system_message": value.get("system_message"),
+                }
+            return spec
     return {
         "family": str(family),
         "level": str(level),
@@ -223,6 +243,7 @@ def parse_effort_budgets(
     raw: str | dict[str, int] | None,
     *,
     allowed_levels: Sequence[str] | None = None,
+    family: str | None = None,
 ) -> dict[str, int]:
     """Parse per-effort generation token budgets (`none=256,high=4096` or JSON `{\"low\": 1024}`) (issue #621)."""
     if raw is None:
@@ -258,12 +279,16 @@ def parse_effort_budgets(
     else:
         raise ValueError(f"--max-new-tokens-by-effort must be a string or dict, got {type(raw).__name__}")
 
+    if allowed_levels is None and family in EFFORT_PROFILES:
+        allowed_levels = EFFORT_PROFILES[family]["levels"]
     allowed = {lvl.lower() for lvl in allowed_levels} if allowed_levels is not None else None
     out: dict[str, int] = {}
     for k, v in mapping.items():
         level = str(k).strip().lower()
         if not level:
             raise ValueError("--max-new-tokens-by-effort contains an empty level key")
+        if family in EFFORT_PROFILES:
+            level = _normalize_family_level(family, level)
         if allowed is not None and level not in allowed:
             raise ValueError(
                 f"--max-new-tokens-by-effort names unknown effort level {level!r} "

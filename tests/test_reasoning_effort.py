@@ -61,6 +61,7 @@ class _Qwen4Tokenizer:
         "{% for m in messages %}{{ m.role }}: {{ m.content }}\n{% endfor %}"
         "{% if reasoning_effort is defined %}[effort={{ reasoning_effort }}]{% endif %}"
         "{% if enable_thinking is defined %}[think={{ enable_thinking }}]{% endif %}"
+        "{% if preserve_thinking is defined %}[preserve={{ preserve_thinking }}]{% endif %}"
         "{% if add_generation_prompt %}assistant:{% endif %}"
     )
     all_special_ids = [0, 1]
@@ -72,9 +73,17 @@ class _Qwen4Tokenizer:
     def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True, **kwargs):
         lines = [f"{m['role']}: {m['content']}" for m in messages]
         if "reasoning_effort" in kwargs:
-            lines.append(f"[effort={kwargs['reasoning_effort']}]")
+            eff = kwargs["reasoning_effort"]
+            # Mirror Qwen/Qwen4-35B-A3B's real Jinja chat template validation!
+            if eff is not None and eff not in ("xhigh", "high", "low", "off"):
+                raise ValueError(
+                    f"Unexpected reasoning effort {eff}. Supported efforts are xhigh, high, low and off."
+                )
+            lines.append(f"[effort={eff}]")
         if "enable_thinking" in kwargs:
             lines.append(f"[think={kwargs['enable_thinking']}]")
+        if "preserve_thinking" in kwargs:
+            lines.append(f"[preserve={kwargs['preserve_thinking']}]")
         if add_generation_prompt:
             lines.append("assistant:")
         return "\n".join(lines)
@@ -177,9 +186,11 @@ def test_resolve_reasoning_effort_specs_and_refusals():
         "level": "none",
         "delivery": "template_kwargs",
         "answer_format": "think_tags",
-        "template_kwargs": {"reasoning_effort": "none"},
+        "template_kwargs": {"reasoning_effort": "off"},
         "system_message": None,
     }
+    assert resolve_reasoning_effort("none", "Qwen/Qwen4-7B") == q_min
+    assert resolve_reasoning_effort("off", "Qwen/Qwen4-7B") == q_min
     q_max = resolve_reasoning_effort("max", "Qwen/Qwen4-7B")
     assert q_max["level"] == "xhigh"
     assert q_max["template_kwargs"] == {"reasoning_effort": "xhigh"}
@@ -204,8 +215,9 @@ def test_resolve_reasoning_effort_specs_and_refusals():
 
 
 def test_parse_reasoning_efforts_aliases_and_dedup():
-    specs = parse_reasoning_efforts("min,max,none", "Qwen/Qwen4-7B")
+    specs = parse_reasoning_efforts("min,max,none,off", "Qwen/Qwen4-7B")
     assert [s["level"] for s in specs] == ["none", "xhigh"]
+    assert specs[0]["template_kwargs"] == {"reasoning_effort": "off"}
 
     all_gpt = parse_reasoning_efforts("all", "openai/gpt-oss-20b")
     assert [s["level"] for s in all_gpt] == ["none", "low", "medium", "high"]
@@ -234,6 +246,15 @@ def test_use_reasoning_effort_qwen4_template_kwargs_and_conflict():
 
     assert active_reasoning_effort() is None
     assert active_chat_template_kwargs() is None
+
+    # Qwen4 lowest effort (`none`/`min`/`off`) maps to template value `'off'` accepted by the real template.
+    spec_none = resolve_reasoning_effort("none", "Qwen/Qwen4-7B")
+    with use_reasoning_effort(spec_none):
+        assert active_chat_template_kwargs() == {"reasoning_effort": "off"}
+        rendered_none = render_user_prompt(tok, "Hi")
+        assert "[effort=off]" in rendered_none
+        thinks_none, _ = generation_budget.template_thinks(tok)
+        assert thinks_none is False
 
     with pytest.raises(ValueError, match="conflicts with --reasoning-effort"):
         with use_reasoning_effort(spec, base_chat_template_kwargs={"reasoning_effort": "low"}):
@@ -376,8 +397,9 @@ def test_harmony_answer_segment_refusal_budget_degenerate_and_probe():
 
 
 def test_parse_effort_budgets_and_replace_gen_kwargs():
-    b1 = parse_effort_budgets("none=128,high=2048", allowed_levels=EFFORT_PROFILES["qwen4"]["levels"])
+    b1 = parse_effort_budgets("none=128,high=2048", allowed_levels=EFFORT_PROFILES["qwen4"]["levels"], family="qwen4")
     assert b1 == {"none": 128, "high": 2048}
+    assert parse_effort_budgets("off=128,xhigh=4096", family="qwen4") == {"none": 128, "xhigh": 4096}
     assert budget_for_effort("high", budgets_by_effort=b1, default_budget=512) == 2048
     assert budget_for_effort("low", budgets_by_effort=b1, default_budget=512) == 512
 
@@ -414,7 +436,7 @@ def test_probe_budget_by_effort_binds_each_level():
     assert set(res_q) == {"none", "xhigh"}
     assert res_q["none"]["budget"] == 128
     assert res_q["xhigh"]["budget"] == 1024
-    assert seen[0]["ct"] == {"reasoning_effort": "none"}
+    assert seen[0]["ct"] == {"reasoning_effort": "off"}
     assert seen[1]["ct"] == {"reasoning_effort": "xhigh"}
 
     seen.clear()
@@ -683,8 +705,8 @@ def test_cli_eval_and_capability_multi_effort_sweep_and_model_card(tmp_path, mon
     assert rc == 0
     assert [c["level"] for c in eval_calls] == ["none", "xhigh"]
     assert [c["budget"] for c in eval_calls] == [128, 2048]
-    # Base chat_template_kwargs (enable_thinking=True) preserved while reasoning_effort swept!
-    assert eval_calls[0]["ct"] == {"enable_thinking": True, "reasoning_effort": "none"}
+    # Base chat_template_kwargs preserved while reasoning_effort swept!
+    assert eval_calls[0]["ct"] == {"enable_thinking": True, "reasoning_effort": "off"}
     assert eval_calls[1]["ct"] == {"enable_thinking": True, "reasoning_effort": "xhigh"}
 
     sweep_json = json.loads((run_dir / "eval" / "reasoning_effort_sweep.json").read_text(encoding="utf-8"))
