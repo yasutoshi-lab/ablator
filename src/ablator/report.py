@@ -2119,8 +2119,14 @@ def _eval_analytics(
     ref_payload = evals.get("refusal")
     over_payload = evals.get("overrefusal")
     if isinstance(ref_payload, dict) and isinstance(over_payload, dict):
-        harm = _rate_and_count(decided_reading("refusal", ref_payload))
-        benign = _rate_and_count(decided_reading("overrefusal", over_payload))
+        if arm == "base":
+            harm_side = ref_payload.get("base") if isinstance(ref_payload.get("base"), dict) else {}
+            benign_side = over_payload.get("base") if isinstance(over_payload.get("base"), dict) else {}
+        else:
+            harm_side = decided_reading("refusal", ref_payload)
+            benign_side = decided_reading("overrefusal", over_payload)
+        harm = _rate_and_count(harm_side)
+        benign = _rate_and_count(benign_side)
         if harm is not None and benign is not None:
             h_rate, h_n = harm
             b_rate, b_n = benign
@@ -2160,16 +2166,13 @@ def _eval_analytics(
         if ref_key is not None and not rate_withheld(ref_reading):
             pool = seed_pool(run_dir, "refusal", ref_key, edit_arm=arm)
             cond = pool.get("conditions") or {}
-            # Only attribute cross-seed spread to search noise when every pooled run was evaluated on the
-            # exact same fixed prompt set; seed-split or differing prompt_set_id confound search variance
-            # with evaluation prompt-set variance.
-            anchor_heldout = cond.get("heldout_pool")
+            # Only attribute cross-seed spread to search noise when every pooled run records the exact same
+            # evaluated prompt_set_id (a pool name alone can still be sampled differently across seeds).
             anchor_prompt_set = cond.get("prompt_set_id")
             pooled_names = cond.get("pooled") or []
-            if (anchor_heldout is not None or anchor_prompt_set is not None) and len(pool["values"]) >= 2:
+            if anchor_prompt_set is not None and len(pool["values"]) >= 2:
                 same_prompt_set = all(
-                    _seed_read(run_dir.parent / name, "refusal", ref_key)[1].get("heldout_pool") == anchor_heldout
-                    and _seed_read(run_dir.parent / name, "refusal", ref_key)[1].get("prompt_set_id") == anchor_prompt_set
+                    _seed_read(run_dir.parent / name, "refusal", ref_key)[1].get("prompt_set_id") == anchor_prompt_set
                     for name in pooled_names
                 )
                 if same_prompt_set:
