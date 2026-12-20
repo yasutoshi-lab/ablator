@@ -1909,6 +1909,33 @@ def _seed_values_for_comparison_row(
     return pooled_vals if len(pooled_vals) >= 2 else values
 
 
+def _refusal_arm_rate(run_dir: Path, ref_sec: dict[str, Any], arm: str | None) -> float | None:
+    nested_arm = _nested_arm_for(run_dir, "refusal", arm)
+    if nested_arm is None:
+        return None if ref_sec.get("rate_withheld") else _finite_number(ref_sec.get("refusal_rate"))
+    path = _eval_path(run_dir, "refusal")
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    side = data.get(nested_arm)
+    if not isinstance(side, dict):
+        return None
+    side_check = {
+        **side,
+        "heldout_n": side.get("heldout_n") or data.get("heldout_n"),
+        "n": side.get("n") or data.get("n"),
+        "scope": side.get("scope") or data.get("scope"),
+    }
+    if rate_withheld(side_check):
+        return None
+    return _finite_number(side.get("refusal_rate"))
+
+
 def comparison_table(
     run_dirs: list[Path],
     arm: str | None = None,
@@ -1950,7 +1977,7 @@ def comparison_table(
             v = s["metrics"].get(k, "")
             cells.append(str(v))
         ref_sec = s["metrics"].get("refusal") or {}
-        ref_rate = None if ref_sec.get("rate_withheld") else _finite_number(ref_sec.get("refusal_rate"))
+        ref_rate = _refusal_arm_rate(run_dir, ref_sec, arm)
         base_rate = _refusal_base_rate(run_dir)
         delta: float | None = (
             ref_rate - base_rate

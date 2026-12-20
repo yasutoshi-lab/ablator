@@ -792,3 +792,9 @@ def test_comparison_table_explicit_nested_arm_pools_requested_arm(tmp_path: Path
 
     custom_vals = _seed_values_for_comparison_row(r0, [r0, r1], arm="custom_arm")
     assert custom_vals == pytest.approx([0.20, 0.40])
+
+    # Delta also reads `custom_arm` (0.20 - 0.90 = -0.70 vs sd=0.1414 -> 4.95x, NOT top-level 0.10 - 0.90 -> 5.66x).
+    md = comparison_table([r0, r1], arm="custom_arm")
+    rows = [line for line in md.splitlines() if line.startswith("| tiny/model/")]
+    assert "4.95x seed_std, n=2, reference only" in rows[0]
+    assert "3.54x seed_std, n=2, reference only" in rows[1]
