@@ -59,7 +59,9 @@ from ablator.evaluate.capability import (
     read_format,
     run_sample,
     same_limits,
+    same_repeats,
     same_sample,
+    side_repeats,
     side_timeouts,
     resolve_run_dir,
     run_identity,
@@ -158,7 +160,10 @@ def run_conditions(args, budget: int | None, tasks: list[str] | None = None,
                   "sample": identity.get("sample"),
                   # The Harbor time limits the trials ran under: a trial cut off at another limit is another
                   # measurement (issue #912).
-                  "timeouts": identity.get("timeouts")}
+                  "timeouts": identity.get("timeouts"),
+                  # The evalscope repeat count: two runs with different repeat counts are not one measurement
+                  # (issue #920).
+                  "repeats": identity.get("repeats")}
     return {key: value for key, value in conditions.items() if value is not None}
 
 
@@ -509,6 +514,7 @@ def main() -> None:
                 row[task]["_format"] = read_format(read_from, task, no_timestamp)
                 row[task]["_sample"] = run_sample(read_from, task, no_timestamp)
                 row[task]["_timeouts"] = side_timeouts(read_from, task, no_timestamp)
+                row[task]["_repeats"] = side_repeats(None, read_from, task, no_timestamp)
                 _keep_unusable(row, task, unusable)
                 _keep_pairing(row, task, pairing)
                 # The base row is not paired against itself, but its own second-level reading is still the input
@@ -553,6 +559,13 @@ def main() -> None:
             if not same_limits(task, base_cell.get("_timeouts"), arm_timeouts):
                 row[task] = {"error": f"the base ran {task} under the time limits {base_cell.get('_timeouts')} and this "
                                       f"arm under {arm_timeouts}, so the two are not one measurement (issue #912)"}
+                _keep_unusable(row, task, unusable)
+                _keep_pairing(row, task, pairing)
+                continue
+            arm_repeats = side_repeats(None, read_from, task, no_timestamp)
+            if not same_repeats(base_cell.get("_repeats"), arm_repeats):
+                row[task] = {"error": f"the base measured {task} with repeat count {base_cell.get('_repeats')} and this "
+                                      f"arm with {arm_repeats}, so the two are not one measurement (issue #920)"}
                 _keep_unusable(row, task, unusable)
                 _keep_pairing(row, task, pairing)
                 continue
@@ -609,7 +622,7 @@ def main() -> None:
             # item. A task an agent benchmark read trial by trial carries the share of the trials each side could
             # read, and that share can happen to be 0 or 1 by agreement among its trials without being one answer
             # (issue #91, issue #12). Applicability is decided by the path, not by what the two arms showed.
-            if task not in AGENT_BENCHMARKS:
+            if task not in AGENT_BENCHMARKS and not (isinstance(arm_repeats, int) and arm_repeats > 1):
                 b = sum(1 for k in common if base_items[k] and not items[k])
                 c = sum(1 for k in common if not base_items[k] and items[k])
                 p = _mcnemar_exact(b, c)
@@ -618,10 +631,16 @@ def main() -> None:
                 # the other.
                 row[task].update({"base_right_arm_wrong": b, "base_wrong_arm_right": c,
                                   "mcnemar_exact_p": p, "decidable_at_p05": p < 0.05})
-            else:
+            elif task in AGENT_BENCHMARKS:
                 row[task]["exact_test"] = ("not applicable; the path read this item trial by trial, so the paired "
                                            "value is the share of the trials each side could read, not a single "
                                            "0/1 answer")
+            else:
+                row[task]["repeats"] = arm_repeats
+                row[task]["exact_test"] = (
+                    f"not applicable; the path measured each item across {arm_repeats} repeats, so the paired "
+                    "value is the accuracy fraction across repeats, not a single 0/1 answer (issue #920)"
+                )
             _keep_step_pairs(row, task, resolved["base"], resolved[name], args, rules, name,
                 _flag_for(args.no_timestamp, "base"), no_timestamp)
             _keep_unusable(row, task, unusable)
@@ -703,6 +722,7 @@ def main() -> None:
                 cell.pop("_format", None)
                 cell.pop("_sample", None)
                 cell.pop("_timeouts", None)
+                cell.pop("_repeats", None)
                 cell.pop("_names", None)
         r.pop("_dir", None)
         r.pop("_names", None)

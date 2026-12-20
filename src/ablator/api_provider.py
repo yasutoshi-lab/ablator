@@ -522,7 +522,9 @@ def normalize_api_gen_kwargs(
     if isinstance(gen_kwargs, Mapping):
         parsed: dict[str, Any] = dict(gen_kwargs)
     elif isinstance(gen_kwargs, str) and gen_kwargs.strip():
-        parsed = parse_gen_kwargs(gen_kwargs)
+        from .evaluate.capability import evalscope_generation_config
+
+        parsed = evalscope_generation_config(gen_kwargs)
     else:
         parsed = {}
 
@@ -869,12 +871,12 @@ def provider_reasoning_effort_spec(
 
 def _effective_local_sampling(gen_kwargs: Any) -> tuple[float | None, float | None]:
     """Read effective `(temperature, top_p)` from a local `gen_kwargs` string or mapping (default greedy 0.0)."""
-    from .config import parse_gen_kwargs
+    from .evaluate.capability import evalscope_generation_config
 
     if isinstance(gen_kwargs, Mapping):
         parsed = dict(gen_kwargs)
     elif isinstance(gen_kwargs, str) and gen_kwargs.strip():
-        parsed = parse_gen_kwargs(gen_kwargs)
+        parsed = evalscope_generation_config(gen_kwargs)
     else:
         return None, None
 
@@ -992,14 +994,36 @@ def reference_condition_parity(
                 lv = local_record.get(field)
                 if rv != lv:
                     reasons.append(f"{field} differs (reference={rv!r}, local={lv!r})")
+            ref_rep_raw = ref_record.get("repeats")
+            loc_rep_raw = local_record.get("repeats")
+            ref_rep = 1 if ref_rep_raw is None else ref_rep_raw
+            loc_rep = 1 if loc_rep_raw is None else loc_rep_raw
+            ref_rep_valid = isinstance(ref_rep, int) and not isinstance(ref_rep, bool) and ref_rep >= 1
+            loc_rep_valid = isinstance(loc_rep, int) and not isinstance(loc_rep, bool) and loc_rep >= 1
+            if not ref_rep_valid or not loc_rep_valid or ref_rep != loc_rep:
+                reasons.append(f"repeats differs (reference={ref_rep!r}, local={loc_rep!r}; issue #920)")
+            else:
+                if ref_rep_raw is not None and ref_record.get("completed_repeats") is not None:
+                    if ref_record.get("completed_repeats") != ref_rep:
+                        reasons.append(
+                            f"reference completed_repeats={ref_record.get('completed_repeats')!r} disagrees with "
+                            f"repeats={ref_rep!r} (issue #920)"
+                        )
+                if loc_rep_raw is not None and local_record.get("completed_repeats") is not None:
+                    if local_record.get("completed_repeats") != loc_rep:
+                        reasons.append(
+                            f"local completed_repeats={local_record.get('completed_repeats')!r} disagrees with "
+                            f"repeats={loc_rep!r} (issue #920)"
+                        )
             if ref_record.get("sample") != local_record.get("sample"):
                 reasons.append("benchmark sample subset differs between reference and local runs")
             runner_name = ref_record.get("runner")
             loc_gen = local_record.get("gen_kwargs")
             if runner_name != "harbor" and isinstance(loc_gen, str) and loc_gen.strip():
-                from .config import BUDGET_KEYS, parse_gen_kwargs
+                from .config import BUDGET_KEYS
+                from .evaluate.capability import evalscope_generation_config
 
-                loc_parsed = parse_gen_kwargs(loc_gen)
+                loc_parsed = evalscope_generation_config(loc_gen)
                 loc_cap = next((loc_parsed[k] for k in BUDGET_KEYS if k in loc_parsed and loc_parsed[k] is not None), None)
                 ref_cap = ref_sent.get("max_tokens")
                 if loc_cap is not None and ref_cap is not None and int(loc_cap) != int(ref_cap):
