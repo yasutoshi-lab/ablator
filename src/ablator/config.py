@@ -837,13 +837,16 @@ def capability_task_categories(config_root: Path | None = None) -> dict[str, lis
         cfg = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     cap_block = cfg.get("capability") or {}
     raw = cap_block.get("task_categories") if isinstance(cap_block, dict) else None
-    out = copy.deepcopy(DEFAULT_CAPABILITY_TASK_CATEGORIES)
+    import fnmatch
+
+    defaults = copy.deepcopy(DEFAULT_CAPABILITY_TASK_CATEGORIES)
     if raw is None:
-        return out
+        return defaults
     if not isinstance(raw, dict):
         raise ValueError(
             f"capability.task_categories must be a mapping, got {type(raw).__name__} (issue #917)"
         )
+    configured: dict[str, list[str]] = {}
     for cat_name, members in raw.items():
         if not isinstance(cat_name, str) or not cat_name.strip():
             raise ValueError(f"capability.task_categories key must be a non-empty string, got {cat_name!r}")
@@ -859,16 +862,24 @@ def capability_task_categories(config_root: Path | None = None) -> dict[str, lis
                 )
             cleaned.append(item.strip())
         target_cat = cat_name.strip()
-        import fnmatch
-
         reassigned = [item.lower() for item in cleaned]
-        for other_cat in list(out):
+        for other_cat in list(defaults):
             if other_cat != target_cat:
-                out[other_cat] = [
-                    m for m in out[other_cat]
+                defaults[other_cat] = [
+                    m for m in defaults[other_cat]
                     if not any(m.lower() == pat or fnmatch.fnmatchcase(m.lower(), pat) for pat in reassigned)
                 ]
-        out[target_cat] = cleaned
+        for other_cat in list(configured):
+            if other_cat != target_cat:
+                configured[other_cat] = [
+                    m for m in configured[other_cat]
+                    if not any(m.lower() == pat or fnmatch.fnmatchcase(m.lower(), pat) for pat in reassigned)
+                ]
+        configured[target_cat] = cleaned
+    out = dict(configured)
+    for k, v in defaults.items():
+        if k not in out:
+            out[k] = v
     return out
 
 

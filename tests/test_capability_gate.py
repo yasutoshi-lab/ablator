@@ -524,6 +524,68 @@ def test_lower_is_better_perplexity_excluded_from_percentage_point_gate():
     assert comp_only_ppl["gate"]["passed"] is None
 
 
+def test_one_sided_no_tasks_non_bootstrap_item_count_and_overlapping_wildcard_override(tmp_path: Path):
+    # 1. One-sided score with no tasks list -> incomplete gate (not silent pass)
+    comp_one_sided = capability.compare(
+        {"scores": {"mmlu": {"acc,none": 0.70}, "gsm8k": {"exact_match,flexible-extract": 0.80}}},
+        {"scores": {"mmlu": {"acc,none": 0.71}}},
+    )
+    assert comp_one_sided["gate"]["verdict"] == "incomplete"
+    assert comp_one_sided["gate"]["passed"] is None
+    assert "gsm8k" in comp_one_sided["gate"]["unmeasured_tasks"]
+
+    # 2. Non-bootstrap comparison preserves n_pairs so category_thresholds_by_items works
+    base_dir = tmp_path / "base_nb"
+    edited_dir = tmp_path / "edited_nb"
+    (base_dir / "samples").mkdir(parents=True)
+    (edited_dir / "samples").mkdir(parents=True)
+    # 20 items: base 16/20 (0.80), edited 15/20 (0.75 -> -5.0pp, or 19/20 vs 18/20 -> -5.0pp)
+    # Use 50 items: base 40/50 (0.80), edited 38/50 (0.76 -> -4.0pp)
+    rows_b = [json.dumps({"doc_id": i, "acc": 1.0 if i < 40 else 0.0, "filter": "none"}) for i in range(50)]
+    rows_a = [json.dumps({"doc_id": i, "acc": 1.0 if i < 38 else 0.0, "filter": "none"}) for i in range(50)]
+    (base_dir / "samples" / "samples_gpqa_diamond_zeroshot_2026-01-01.jsonl").write_text(
+        "\n".join(rows_b) + "\n", encoding="utf-8"
+    )
+    (edited_dir / "samples" / "samples_gpqa_diamond_zeroshot_2026-01-01.jsonl").write_text(
+        "\n".join(rows_a) + "\n", encoding="utf-8"
+    )
+    comp_nb = capability.compare(
+        {"tasks": ["gpqa_diamond_zeroshot"], "scores": {"gpqa_diamond_zeroshot": {"acc,none": 0.80}}},
+        {"tasks": ["gpqa_diamond_zeroshot"], "scores": {"gpqa_diamond_zeroshot": {"acc,none": 0.76}}},
+        base_dir=base_dir,
+        edited_dir=edited_dir,
+        method="stderr",
+        gate_thresholds={
+            "overall_min_delta_pp": -10.0,
+            "category_min_delta_pp": -3.0,
+            "task_min_delta_pp": -10.0,
+            "category_thresholds_by_items": [{"max_items": 100, "min_delta_pp": -5.0}],
+        },
+    )
+    assert comp_nb["deltas"]["gpqa_diamond_zeroshot"]["n_pairs"] == 50
+    assert comp_nb["gate"]["categories"]["knowledge"]["n_items"] == 50
+    assert comp_nb["gate"]["categories"]["knowledge"]["threshold_pp"] == -5.0
+    assert comp_nb["gate"]["verdict"] == "pass"
+
+    # 3. Custom wildcard overrides overlapping or narrower default wildcards
+    cfg_root = tmp_path / "overlap_wc"
+    (cfg_root / "eval").mkdir(parents=True)
+    (cfg_root / "eval" / "default.yaml").write_text(
+        "capability:\n"
+        "  task_categories:\n"
+        "    english_only:\n"
+        "      - '*_en'\n"
+        "    all_leaderboard:\n"
+        "      - 'leaderboard_*'\n",
+        encoding="utf-8",
+    )
+    cats = cfg_mod.capability_task_categories(cfg_root)
+    assert resolve_task_category("global_mmlu_en", cats) == "english_only"
+    assert resolve_task_category("global_mmlu_ja", cats) == "multilingual"
+    assert resolve_task_category("leaderboard_bbh_boolean_expressions", cats) == "all_leaderboard"
+
+
+
 
 
 

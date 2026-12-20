@@ -104,17 +104,12 @@ def resolve_task_category(
             if not _is_pattern(str(pat)) and _norm(str(pat)) == norm_task:
                 return str(category)
 
-    # 2. Pattern matches (most specific = longest non-wildcard literal length, then alphabetical category)
-    matched: list[tuple[int, str]] = []
+    # 2. Pattern matches in category order (user-configured categories placed first take precedence)
     for category, members in mapping.items():
         for pat in members or ():
             pat_norm = _norm(str(pat))
             if _is_pattern(pat_norm) and fnmatch.fnmatchcase(norm_task, pat_norm):
-                specificity = sum(1 for ch in pat_norm if ch not in ("*", "?", "["))
-                matched.append((specificity, str(category)))
-    if matched:
-        matched.sort(key=lambda item: (-item[0], item[1]))
-        return matched[0][1]
+                return str(category)
 
     return "uncategorized"
 
@@ -124,6 +119,11 @@ def _extract_item_count(delta: Mapping[str, Any]) -> int | None:
     n_pairs = delta.get("n_pairs")
     if isinstance(n_pairs, int) and not isinstance(n_pairs, bool) and n_pairs > 0:
         return n_pairs
+    flips = delta.get("flips")
+    if isinstance(flips, Mapping):
+        fp = flips.get("n_pairs")
+        if isinstance(fp, int) and not isinstance(fp, bool) and fp > 0:
+            return fp
     n_items = delta.get("n_items")
     if isinstance(n_items, int) and not isinstance(n_items, bool) and n_items > 0:
         return n_items

@@ -4708,6 +4708,9 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
         # Sides read on different keys decide nothing, paired or not: the interval would sit beside two scores that
         # are not one metric's, so the row goes to the reading that names the keys apart and reads no interval
         # (PR #805 review round 1).
+        if common and key_b == key_a:
+            entry["n_pairs"] = len(common)
+            entry["n_items"] = {"before": len(items_b), "after": len(items_a)}
         if method == "bootstrap_ci" and common and key_b == key_a:
             diffs = [float(items_a[k]) - float(items_b[k]) for k in common]
             # One pair, or pairs that all differ by the same value, leave every resample on one mean: the interval
@@ -4958,6 +4961,10 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
                     gate_candidates.append(req_name)
             elif req_name not in gate_candidates:
                 gate_candidates.append(req_name)
+    else:
+        for t in all_side_tasks:
+            if t not in gate_candidates:
+                gate_candidates.append(t)
     gate_result = evaluate_capability_gate(
         deltas,
         judged_tasks=gate_candidates,
