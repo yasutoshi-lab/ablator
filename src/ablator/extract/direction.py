@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 import torch
 
 
@@ -220,3 +222,86 @@ def cosine_similarity_matrix(directions: torch.Tensor) -> torch.Tensor:
     """Pairwise cosine similarity between per-layer directions (geometry logging)."""
     d = directions / directions.norm(dim=-1, keepdim=True).clamp_min(1e-12)
     return d @ d.T
+
+
+def direction_sparse_mask(direction: torch.Tensor, norm_threshold: float = 0.95) -> torch.Tensor:
+    """Boolean coordinate mask keeping the minimal top-energy coordinates that explain `norm_threshold` of squared norm.
+
+    Implements the 95% norm-explained dimension sparsity mask (COLM 2026, arXiv:2610.06903; issue #1118).
+    Accepts a 1D direction `(d,)` or 2D basis `(k, d)`. Per-coordinate squared energy is `r^2` for 1D or
+    `sum_i r[i]^2` across rows for 2D. Coordinates are sorted in descending energy order and the minimal
+    prefix whose cumulative squared energy reaches `norm_threshold * total_energy` (at least 1 coordinate)
+    is marked True. An all-zero input returns an all-False mask.
+    """
+    if (
+        isinstance(norm_threshold, bool)
+        or not isinstance(norm_threshold, (int, float))
+        or not math.isfinite(norm_threshold)
+        or not (0.0 < float(norm_threshold) <= 1.0)
+    ):
+        raise ValueError(f"norm_threshold must be in (0.0, 1.0], got {norm_threshold!r}")
+    if direction.dim() not in (1, 2):
+        raise ValueError(f"direction must be 1D or 2D, got shape {tuple(direction.shape)}")
+    if direction.shape[-1] == 0 or (direction.dim() == 2 and direction.shape[0] == 0):
+        raise ValueError(f"direction must be non-empty, got shape {tuple(direction.shape)}")
+
+    x = direction.to(torch.float64)
+    energy = x.pow(2) if x.dim() == 1 else x.pow(2).sum(dim=0)
+    sorted_energy, order = torch.sort(energy, descending=True, stable=True)
+    cumsum = torch.cumsum(sorted_energy, dim=0)
+    total_energy = cumsum[-1]
+    if float(total_energy.item()) == 0.0:
+        return torch.zeros(direction.shape[-1], dtype=torch.bool, device=direction.device)
+
+    target = total_energy * float(norm_threshold)
+    hits = torch.nonzero(cumsum >= target, as_tuple=False)
+    keep_count = max(1, int(hits[0].item()) + 1 if hits.numel() > 0 else direction.shape[-1])
+    mask = torch.zeros(direction.shape[-1], dtype=torch.bool, device=direction.device)
+    mask[order[:keep_count]] = True
+    return mask
+
+
+def sparsify_direction(
+    direction: torch.Tensor,
+    norm_threshold: float = 0.95,
+    *,
+    renormalize: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Zero out low-amplitude coordinates outside the `norm_threshold` squared-norm mask (issue #1118).
+
+    Returns `(sparse_direction, mask)` where `mask` is a 1D boolean tensor of shape `(d,)`.
+    When `renormalize=True`:
+      - 1D `(d,)` is re-normalized to unit L2 norm (all-zero input stays zero).
+      - 2D `(k, d)` is re-orthonormalized via QR within the masked coordinates when `mask.sum() >= k`,
+        or row-wise L2-normalized otherwise, preserving exact zeros on masked-out coordinates.
+    """
+    mask = direction_sparse_mask(direction, norm_threshold=norm_threshold)
+    out_dtype = direction.dtype if direction.is_floating_point() else torch.float32
+    masked = torch.where(mask, direction.to(out_dtype), torch.zeros(direction.shape, dtype=out_dtype, device=direction.device))
+    if not renormalize or not bool(mask.any().item()):
+        return masked, mask
+
+    if masked.dim() == 1:
+        m64 = masked.to(torch.float64)
+        norm = m64.norm()
+        if float(norm.item()) > 0.0:
+            masked = (m64 / norm).to(out_dtype)
+        return masked, mask
+
+    keep_count = int(mask.sum().item())
+    if keep_count >= masked.shape[0]:
+        sub64 = masked[:, mask].to(torch.float64)
+        q, r = torch.linalg.qr(sub64.T)  # (keep_count, k), (k, k)
+        diag = torch.diagonal(r)
+        max_diag = float(diag.abs().max().item()) if diag.numel() > 0 else 0.0
+        tol = max(sub64.shape) * torch.finfo(torch.float64).eps * max_diag
+        if max_diag > 0.0 and bool((diag.abs() > tol).all().item()):
+            signs = torch.where(diag < 0.0, -torch.ones_like(diag), torch.ones_like(diag))
+            out = torch.zeros_like(masked)
+            out[:, mask] = (q * signs).T.to(out_dtype)
+            return out, mask
+
+    m64 = masked.to(torch.float64)
+    norms = m64.norm(dim=-1, keepdim=True)
+    out64 = torch.where(norms > 0.0, m64 / norms.clamp_min(1e-12), torch.zeros_like(m64))
+    return out64.to(out_dtype), mask

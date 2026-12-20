@@ -23,8 +23,10 @@ def _run_dir(tmp_path, direction):
 
 
 @pytest.mark.parametrize("mode,direction", [("per_layer", torch.zeros(8)), ("interpolated", torch.zeros(8)),
+                                            ("momentum", torch.zeros(8)),
                                             ("per_layer", torch.zeros(12, 8)),
-                                            ("interpolated", torch.zeros(12, 8))])
+                                            ("interpolated", torch.zeros(12, 8)),
+                                            ("momentum", torch.zeros(12, 8))])
 def test_a_mode_that_reads_a_row_per_layer_is_refused_before_any_load(tmp_path, monkeypatch, capsys, mode,
                                                                       direction):
     run_dir = _run_dir(tmp_path, direction)
@@ -59,7 +61,7 @@ def test_the_search_draws_only_the_acquisition_a_single_row_answers(tiny_model_a
     assert code == 0
     assert seen["acquisitions"] == ("single_layer",) and seen["stored_as"] == "single_row"
     edit = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))["edit"]
-    assert edit["acquisitions_left_out"]["left_out"] == ["per_layer", "interpolated"]
+    assert edit["acquisitions_left_out"]["left_out"] == ["per_layer", "interpolated", "momentum"]
     assert not any(t.get("not_run") for t in edit["shape_trials"])
 
 
@@ -87,5 +89,5 @@ def test_a_search_that_chose_nothing_names_the_acquisitions_it_left_out(tiny_mod
     events = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))["events"]
     edit = [e for e in events if e["event"] == "edit"][-1]
     assert edit["status"] == "not applied", edit["status"]
-    assert edit["details"]["acquisitions_left_out"]["left_out"] == ["per_layer", "interpolated"]
+    assert edit["details"]["acquisitions_left_out"]["left_out"] == ["per_layer", "interpolated", "momentum"]
 

@@ -510,7 +510,7 @@ def _stored_direction_kind(run_dir: Path, stored: torch.Tensor) -> str:
 
 
 # The acquisitions that read a row per layer: a span or a single row has none, so they read nothing on it (#477).
-STACK_ACQUISITIONS = ("per_layer", "interpolated")
+STACK_ACQUISITIONS = ("per_layer", "interpolated", "momentum")
 
 
 def _load_direction(run_dir: Path) -> torch.Tensor:
@@ -3244,7 +3244,11 @@ def cmd_edit(args: argparse.Namespace) -> int:
     # the combination is refused before any model is loaded (issue #292).
     if getattr(args, "shape_trials", 0) > 0 and (run_dir / "direction" / "direction.safetensors").exists():
         stored = _load_direction(run_dir)
-        if stored.dim() == 2:
+        stack_shape_mode = (
+            stored_kind == "per_layer_stack"
+            and args.direction_mode in ("per_layer", "momentum", "search")
+        )
+        if stored.dim() == 2 and (not stack_shape_mode or args.taxonomy_split):
             print(f"REFUSED: --shape-trials {args.shape_trials} names the kernel-shape search, but the stored "
                   f"direction is a basis of {stored.shape[0]} row(s), which edit searches over its rank (or splits "
                   "into taxonomy stages) and never over the kernel shape. Run without --shape-trials, or extract a "
@@ -3926,7 +3930,11 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # (issue #716).
         edit_direction = torch.cat([direction[:refusal_rows], direction[defl_row:defl_row + 1]])
         edit_direction_rows = [[0, refusal_rows], [defl_row, defl_row + 1]]
-    elif direction.dim() == 2:
+    elif (
+        direction.dim() == 2
+        and args.direction_mode not in ("per_layer", "momentum")
+        and not (args.direction_mode == "search" and args.shape_trials > 0)
+    ):
         search = _make_search()
         # Rank selection over the stored subspace basis (案A). The range is the rank extract
         # stored — with `extract --rank auto` that is the diagnosis's r90 — not the number the
@@ -3996,10 +4004,14 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # instead of writing the tie as a shape (issue #141).
         if not result.get("edit_applied", True):
             return _no_choice(result)
+        if result.get("direction_acquired") is not None:
+            edit_direction = result["direction_acquired"]
         kernel_shape = result["kernel"]
         kernel = torch.tensor(make_kernel(num_layers, kernel_shape), dtype=torch.float32)
     else:
         search = _make_search()
+        if args.direction_mode in ("per_layer", "momentum"):
+            search.rows_by_layer = {layer: layer + 1 for layer in range(num_layers)}
         result = search.run(direction, base_model, alpha_max=args.alpha_max,
                             iterations=args.iterations)
         if not result.get("edit_applied", True):

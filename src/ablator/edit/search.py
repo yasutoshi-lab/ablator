@@ -2874,10 +2874,10 @@ class StrengthSearch:
                 {"position": position, "half_width": float(point.get("half_width", 0.4)),
                  "min_weight": float(point.get("min_weight", 0.0))},
                 kernel=point.get("kernel") or "trapezoid"), dtype=torch.float32)
-            # The row each layer reads for this trial: its own row on a per-layer acquisition, the whole span
-            # otherwise (issue #140).
+            # The row each layer reads for this trial: its own row on a per-layer or momentum acquisition,
+            # the whole span otherwise (issue #140, issue #1118).
             self.rows_by_layer = ({layer: layer + 1 for layer in range(self.num_layers)}
-                                  if mode == "per_layer" else None)
+                                  if mode in ("per_layer", "momentum") else None)
             named_m_tests = self.m_tests
             self.m_tests = planned_m_tests
             self.trace = self._new_trace()
