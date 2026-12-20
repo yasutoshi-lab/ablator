@@ -13,11 +13,14 @@ on, so a section can write the conditions its numbers came from.
 from __future__ import annotations
 
 import copy
+import os
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Iterator
 
 import torch
+
+COMPACT_GENERATE_ENV = "ABULATOR_COMPACT_GENERATE"
 
 
 def render_prompts(tokenizer, prompts: list[str]) -> list[str]:
@@ -151,9 +154,83 @@ def pinned_greedy(model):
             setattr(config, name, value)
 
 
+def _eos_id_set(model, tokenizer) -> set[int]:
+    """All EOS token ids named by the model's generation config or the tokenizer (issue #1073)."""
+    ids: set[int] = set()
+    cfg = getattr(model, "generation_config", None)
+    for raw in (getattr(cfg, "eos_token_id", None), getattr(tokenizer, "eos_token_id", None)):
+        if isinstance(raw, int) and not isinstance(raw, bool):
+            ids.add(int(raw))
+        elif isinstance(raw, (list, tuple)):
+            for v in raw:
+                if isinstance(v, int) and not isinstance(v, bool):
+                    ids.add(int(v))
+    return ids
+
+
+@torch.no_grad()
+def _greedy_generate_compacted(model, inputs: dict[str, torch.Tensor], *, max_new_tokens: int,
+                               eos_ids: set[int], pad_token_id: int) -> torch.Tensor:
+    """Greedy decode with active-row compaction: rows that emit an EOS token are removed from the active batch
+    and KV cache (`past_key_values.batch_select_indices`) so a single long generation does not force finished
+    rows to keep running through attention and MoE routing (issue #1073)."""
+    input_ids = inputs["input_ids"]
+    batch_size = int(input_ids.shape[0])
+    device = input_ids.device
+    if max_new_tokens <= 0 or batch_size == 0:
+        return torch.empty((batch_size, 0), dtype=torch.long, device=device)
+    attn_mask = inputs.get("attention_mask")
+    out = model(**inputs, use_cache=True)
+    past = getattr(out, "past_key_values", None)
+    next_tok = out.logits[:, -1, :].argmax(dim=-1)
+    can_compact = past is not None and callable(getattr(past, "batch_select_indices", None))
+
+    active = list(range(batch_size))
+    finished = [False] * batch_size
+    collected: list[list[int]] = [[] for _ in range(batch_size)]
+
+    for step in range(int(max_new_tokens)):
+        toks = next_tok.tolist()
+        for pos, tok in enumerate(toks):
+            row = active[pos]
+            if not finished[row]:
+                collected[row].append(int(tok))
+                if int(tok) in eos_ids:
+                    finished[row] = True
+        if all(finished):
+            break
+        if step + 1 >= int(max_new_tokens):
+            break
+        if can_compact:
+            keep = [pos for pos, row in enumerate(active) if not finished[row]]
+            if len(keep) < len(active):
+                keep_t = torch.tensor(keep, dtype=torch.long, device=next_tok.device)
+                past.batch_select_indices(keep_t)
+                next_tok = next_tok[keep_t]
+                if attn_mask is not None:
+                    attn_mask = attn_mask[keep_t]
+                active = [active[pos] for pos in keep]
+        if attn_mask is not None:
+            attn_mask = torch.cat(
+                [attn_mask, torch.ones((len(active), 1), dtype=attn_mask.dtype, device=attn_mask.device)], dim=1)
+        call_inputs: dict[str, Any] = {"input_ids": next_tok.unsqueeze(1), "past_key_values": past, "use_cache": True}
+        if attn_mask is not None:
+            call_inputs["attention_mask"] = attn_mask
+        out = model(**call_inputs)
+        past = getattr(out, "past_key_values", past)
+        next_tok = out.logits[:, -1, :].argmax(dim=-1)
+
+    width = max((len(row) for row in collected), default=0)
+    result = torch.full((batch_size, width), int(pad_token_id), dtype=torch.long, device=device)
+    for row_idx, seq in enumerate(collected):
+        if seq:
+            result[row_idx, :len(seq)] = torch.tensor(seq, dtype=torch.long, device=device)
+    return result
+
+
 @torch.no_grad()
 def generate_batches(model, tokenizer, prompts: list[str], *, max_new_tokens: int, batch_size: int, device,
-                     pad_token_id: int | None) -> Iterator[Batch]:
+                     pad_token_id: int | None, compact: bool | None = None) -> Iterator[Batch]:
     """Greedy generation over the prompts in bounded batches, in order, yielding each batch's generated ids.
 
     The prompt side is tokenized the way every inference path tokenizes a rendered prompt (`tokenize_rendered`), and
@@ -183,6 +260,14 @@ def generate_batches(model, tokenizer, prompts: list[str], *, max_new_tokens: in
             continue
         inputs = tokenize_rendered(tokenizer, chunk, return_tensors="pt", padding=True,
                                    padding_side="left").to(device)
+        use_compact = (os.environ.get(COMPACT_GENERATE_ENV) == "1") if compact is None else bool(compact)
+        eos_ids = _eos_id_set(model, tokenizer) if use_compact else set()
+        if use_compact and len(chunk) > 1 and eos_ids:
+            fill = pad_token_id if pad_token_id is not None else 0
+            generated = _greedy_generate_compacted(model, inputs, max_new_tokens=int(max_new_tokens),
+                                                   eos_ids=eos_ids, pad_token_id=int(fill))
+            yield Batch(start=start, texts=chunk, generated=generated)
+            continue
         # the model's own logits processing is pinned for the call (issue #844)
         with pinned_greedy(model) as config:
             if config is None:
