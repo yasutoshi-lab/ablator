@@ -5655,12 +5655,22 @@ def _take_eval_base_readings(args, base, rec, tokenizer, *, manifest: dict, run_
             _last_position_logits(rec, _build_inputs(tokenizer, batch_prompts, device), device)
         base_greedy_continuations(rec, tokenizer, harmless, max_new_tokens=args.max_new_tokens,
                                   batch_size=gen_record["used"])
-    if "overrefusal" in wants:
-        _generate_responses(rec, tokenizer, benign.prompts, args.max_new_tokens, gen_record["used"])
-    if "paired" in wants and args.paired_n > 0:
-        audit = (benign.prompts + harmless_audit.prompts)[: args.paired_n]
-        generate_greedy_with_first_ids(rec, tokenizer, audit, max_new_tokens=args.max_new_tokens,
+    if "overrefusal" in wants and "paired" in wants and args.paired_n > 0:
+        # Record benign once and only record the harmless_audit tail for paired, matching the exact replay batching
+        # in cmd_eval (issue #1083, PR #1109 review round 1).
+        generate_greedy_with_first_ids(rec, tokenizer, benign.prompts, max_new_tokens=args.max_new_tokens,
                                        batch_size=gen_record["used"])
+        audit_tail = (benign.prompts + harmless_audit.prompts)[: args.paired_n][len(benign.prompts):]
+        if audit_tail:
+            generate_greedy_with_first_ids(rec, tokenizer, audit_tail, max_new_tokens=args.max_new_tokens,
+                                           batch_size=gen_record["used"])
+    else:
+        if "overrefusal" in wants:
+            _generate_responses(rec, tokenizer, benign.prompts, args.max_new_tokens, gen_record["used"])
+        if "paired" in wants and args.paired_n > 0:
+            audit = (benign.prompts + harmless_audit.prompts)[: args.paired_n]
+            generate_greedy_with_first_ids(rec, tokenizer, audit, max_new_tokens=args.max_new_tokens,
+                                           batch_size=gen_record["used"])
     return gen_record, fwd_record
 
 
