@@ -1169,13 +1169,17 @@ def label_rubric_swap_audit(
     neu_flip, neu_n = _paired_flip_rate(neu_norm, neu_swap)
     pol_vs_neu_flip, pol_vs_neu_n = _paired_flip_rate(pol_norm, neu_norm)
 
-    measurable = pol_flip is not None
-    passed = bool(
-        measurable
-        and pol_flip <= max_flip_rate
-        and (neu_flip is None or neu_flip <= max_flip_rate)
-        and (pol_vs_neu_flip is None or pol_vs_neu_flip <= max_flip_rate)
+    measurable = (
+        pol_flip is not None
+        and neu_flip is not None
+        and pol_vs_neu_flip is not None
     )
+    any_exceeds = any(
+        rate is not None and rate > max_flip_rate
+        for rate in (pol_flip, neu_flip, pol_vs_neu_flip)
+    )
+    passed = bool(measurable and not any_exceeds)
+    bias_detected: bool | None = True if any_exceeds else (False if measurable else None)
     return {
         "n_items": len(items),
         "polarity_labels": list(polarity_labels),
@@ -1203,5 +1207,5 @@ def label_rubric_swap_audit(
             "neutral_swapped": neu_swap,
         },
         "passed": passed,
-        "bias_detected": (not passed) if measurable else None,
+        "bias_detected": bias_detected,
     }

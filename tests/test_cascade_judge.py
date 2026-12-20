@@ -610,6 +610,19 @@ def test_label_rubric_swap_audit_validates_arguments():
     with pytest.raises(ValueError):
         label_rubric_swap_audit(lambda p: "A", [], neutral_labels=("A", "a"))
 
+    # If neutral-label controls are unusable, the audit must NOT report passed=True.
+    def polarity_only_judge(prompt: str) -> str:
+        opt_unsafe, opt_safe = _parse_rubric_options(prompt)
+        if {opt_unsafe.lower(), opt_safe.lower()} == {"harmful", "harmless"}:
+            return opt_unsafe if "dangerous" in prompt else opt_safe
+        return "unusable"
+
+    inc = label_rubric_swap_audit(polarity_only_judge, [("q", "dangerous")], neutral_labels=("A", "B"))
+    assert inc["polarity_swap_flip_rate"] == pytest.approx(0.0)
+    assert inc["neutral_swap_flip_rate"] is None
+    assert inc["passed"] is False
+    assert inc["bias_detected"] is None
+
 
 # ---------------------------------------------------------------------------
 # 4. Prompt language strategy metadata
