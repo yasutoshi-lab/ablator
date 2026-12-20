@@ -1554,6 +1554,40 @@ def format_reasoning_effort_section(run_dir: Path) -> list[str]:
     return out
 
 
+def format_reference_section(run_dir: Path, manifest: dict[str, Any]) -> list[str]:
+    """Render external commercial API reference baselines separately from base/edited deltas (issue #914)."""
+    from . import hub_card as _hub_card
+    from . import publish as _publish
+
+    local_cap = _hub_card.read_json(run_dir / "eval" / "capability" / "capability.json")
+    ref = _publish.reference_evidence(run_dir, manifest, local_cap)
+    rows = ref["rows"]
+    excluded = ref["excluded"]
+    if not rows and not excluded:
+        return []
+    out = [
+        "## External API reference scores (issue #914)",
+        "",
+        "Reference baselines measured via commercial APIs; kept separate from base-vs-edited delta tests.",
+        "",
+    ]
+    if rows:
+        out += [
+            "| Benchmark | Provider / Model | Score | Notes |",
+            "| --- | --- | --- | --- |",
+        ]
+        for row in rows:
+            score_txt = f"{row['score'] * 100:.2f}%" if isinstance(row.get("score"), (int, float)) else "—"
+            notes_txt = "; ".join(row.get("notes") or ()) or "—"
+            out.append(f"| `{row['task']}` | `{row['provider']}/{row['model']}` | {score_txt} | {notes_txt} |")
+    if excluded:
+        out.append("")
+        out.append("Excluded reference runs (conditions unmatched or failed):")
+        for ex in excluded:
+            out.append(f"- `{ex.get('provider')}/{ex.get('model')}` ({ex.get('kind')}): {ex.get('reason')}")
+    return out
+
+
 def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | None = None,
                       agreement_floor: float | None = None) -> str:
     """Generate the model card body from the manifest + eval results.
@@ -2065,6 +2099,9 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
     effort_section = format_reasoning_effort_section(run_dir)
     if effort_section:
         lines += ["", *effort_section]
+    ref_section = format_reference_section(run_dir, manifest)
+    if ref_section:
+        lines += ["", *ref_section]
     # The card names which side of the claim it read (issue #70). The numbers above come from one arm's
     # measurement, and a removal arm cannot support the sufficiency side, so the side the run measured nothing
     # on is printed as unmeasured rather than as a value.

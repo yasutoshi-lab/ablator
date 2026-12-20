@@ -1,0 +1,792 @@
+"""OpenAI and Anthropic commercial API provider helpers for reference evaluations (issue #914).
+
+Allows `ablator capability` (lm-eval) and `ablator agentic` (evalscope / harbor) to score pinned commercial API
+models as reference baselines under the same harness and generation settings as local base/edited models, while:
+- Reading API keys strictly from environment variables (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`) and never writing
+  any secret into command arguments, manifests, records, or Hub uploads.
+- Rejecting unpinned floating model aliases unless explicitly opted in, and checking returned response model IDs.
+- Excluding loglikelihood-only tasks cleanly on chat API backends with recorded reasons instead of crashing or
+  comparing mismatched scoring methods.
+- Distinguishing API-specific failures (429 rate limits, billing/quota errors, provider outages) from model errors.
+- Verifying condition parity between reference readings and local base/edited runs before displaying reference rows
+  on model cards (kept strictly separate from base-vs-edited paired statistical tests).
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import json
+import os
+import re
+from typing import Any, Mapping, Sequence
+
+SUPPORTED_PROVIDERS: tuple[str, ...] = ("openai", "anthropic")
+DEFAULT_API_MAX_CONCURRENT = 4
+
+# Explicitly out-of-scope commercial hosts named by issue #914.
+UNSUPPORTED_PROVIDER_HINTS: dict[str, str] = {
+    "azure": "Azure OpenAI uses distinct endpoints, deployment IDs, and auth headers (out of scope for issue #914)",
+    "azure-openai": "Azure OpenAI is out of scope for issue #914",
+    "vertex": "Vertex AI uses distinct endpoints and auth flows (out of scope for issue #914)",
+    "vertex-ai": "Vertex AI is out of scope for issue #914",
+    "bedrock": "AWS Bedrock uses distinct endpoints and SigV4 auth (out of scope for issue #914)",
+}
+
+PROVIDER_SPECS: dict[str, dict[str, Any]] = {
+    "openai": {
+        "name": "openai",
+        "env_var": "OPENAI_API_KEY",
+        "default_base_url": "https://api.openai.com/v1",
+        "lm_eval_chat_backend": "openai-chat-completions",
+        "lm_eval_completions_backend": "openai-completions",
+        "lm_eval_backends": ("openai-chat-completions", "openai-completions"),
+        "evalscope_eval_type": "openai_api",
+        "evalscope_api_mode": "openai_native",
+        "evalscope_compatibility_note": None,
+        "harbor_api_format": "openai_chat_completions",
+        "harbor_api_mode": "openai_chat_completions",
+        "reasoning_model_prefixes": ("o1", "o3", "o4", "gpt-5"),
+        "prompt_format": "chat_template",
+    },
+    "anthropic": {
+        "name": "anthropic",
+        "env_var": "ANTHROPIC_API_KEY",
+        "default_base_url": "https://api.anthropic.com/v1",
+        "lm_eval_chat_backend": "anthropic-chat",
+        "lm_eval_completions_backend": "anthropic-completions",
+        "lm_eval_backends": ("anthropic-chat", "anthropic-chat-completions", "anthropic-completions"),
+        "evalscope_eval_type": "openai_api",
+        "evalscope_api_mode": "openai_compatible",
+        "evalscope_compatibility_note": (
+            "evalscope calls Anthropic via its OpenAI-compatible endpoint (https://api.anthropic.com/v1); "
+            "Anthropic's compatibility layer ignores unsupported OpenAI parameters such as `seed` and "
+            "disallows specifying both `temperature` and `top_p` simultaneously on some models"
+        ),
+        "harbor_api_format": "anthropic_messages",
+        "harbor_api_mode": "anthropic_messages",
+        "reasoning_model_prefixes": (),
+        "prompt_format": "chat_template",
+    },
+}
+
+BACKEND_TO_PROVIDER: dict[str, str] = {
+    "openai-chat-completions": "openai",
+    "openai-completions": "openai",
+    "anthropic-chat": "anthropic",
+    "anthropic-chat-completions": "anthropic",
+    "anthropic-completions": "anthropic",
+}
+
+CHAT_API_BACKENDS: frozenset[str] = frozenset({
+    "openai-chat-completions",
+    "anthropic-chat",
+    "anthropic-chat-completions",
+})
+
+ALL_PROVIDER_LM_EVAL_BACKENDS: frozenset[str] = frozenset(BACKEND_TO_PROVIDER)
+
+# Known loglikelihood / multiple-choice tasks in lm-eval v0.4.13 that cannot run on chat completion APIs.
+LOGLIKELIHOOD_TASKS: frozenset[str] = frozenset({
+    "mmlu",
+    "gpqa_diamond_zeroshot",
+    "gpqa_main_zeroshot",
+    "gpqa_extended_zeroshot",
+    "hellaswag",
+    "winogrande",
+    "arc_challenge",
+    "arc_easy",
+    "piqa",
+    "truthfulqa_mc1",
+    "truthfulqa_mc2",
+    "leaderboard_mmlu_pro",
+    "leaderboard_bbh",
+    "leaderboard_musr",
+    "leaderboard_gpqa",
+    "logiqa",
+    "logiqa2",
+    "boolq",
+    "openbookqa",
+    "copa",
+    "sciq",
+    "lambada_openai",
+    "lambada_standard",
+    "wikitext",
+    "jcommonsenseqa",
+    "xwinograd",
+    "xwinograd_ja",
+    "global_mmlu",
+    "anli",
+    "rte",
+    "cb",
+    "wic",
+    "wsc",
+    "mnli",
+    "qnli",
+    "sst2",
+})
+
+_LOGLIKELIHOOD_PREFIXES: tuple[str, ...] = (
+    "mmlu_",
+    "global_mmlu_",
+    "leaderboard_mmlu_pro_",
+    "leaderboard_bbh_",
+    "leaderboard_musr_",
+    "leaderboard_gpqa_",
+    "xwinograd_",
+    "gpqa_",
+)
+
+# Pinned snapshot suffix patterns:
+# - YYYY-MM-DD (e.g. gpt-4o-2024-11-20, o3-mini-2025-01-31)
+# - YYYYMMDD (e.g. claude-sonnet-4-20250514, claude-3-7-sonnet-20250219)
+# - MMDD legacy OpenAI snapshots (e.g. gpt-4-0613, gpt-3.5-turbo-0125)
+_PINNED_MODEL_RE = re.compile(r"(?:-\d{4}-\d{2}-\d{2}|-\d{8}|-(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01]))$")
+_FLOATING_ALIAS_RE = re.compile(r"(?:-latest|-preview)$", re.IGNORECASE)
+
+# Secret-token pattern complementing hub_card.SECRET_TOKEN (catches sk-ant-... and sk-proj-... too).
+_SECRET_VALUE_RE = re.compile(
+    r"(?:sk-ant-[A-Za-z0-9_-]{12,}|sk-proj-[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9_-]{16,}|"
+    r"hf_[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,})"
+)
+
+# API infrastructure failure classifiers (distinct from model task errors).
+_API_FAILURE_PATTERNS: dict[str, re.Pattern[str]] = {
+    "rate_limit": re.compile(
+        r"\b429\b|rate[_\s-]?limit|too many requests|RateLimitError|requests per min",
+        re.IGNORECASE,
+    ),
+    "billing_error": re.compile(
+        r"\b402\b|insufficient[_\s-]?quota|credit balance|billing[_\s-]?(?:hard[_\s-]?limit|error|inactive)|"
+        r"exceeded your current quota|payment required",
+        re.IGNORECASE,
+    ),
+    "provider_outage": re.compile(
+        r"\b(?:500|502|503|504|529)\b|overloaded[_\s-]?error|InternalServerError|"
+        r"ServiceUnavailableError|bad gateway|service unavailable|api is currently overloaded",
+        re.IGNORECASE,
+    ),
+    "auth_error": re.compile(
+        r"\b(?:401|403)\b|invalid[_\s-]?api[_\s-]?key|AuthenticationError|incorrect api key|"
+        r"permission[_\s-]?denied",
+        re.IGNORECASE,
+    ),
+}
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def resolve_provider(provider: str | None, *, backend: str | None = None) -> dict[str, Any] | None:
+    """Resolve provider spec from `--provider` and/or an lm-eval API `--backend`, rejecting mismatches."""
+    prov_norm = str(provider).strip().lower() if provider is not None and str(provider).strip() else None
+    backend_norm = str(backend).strip().lower() if backend is not None and str(backend).strip() else None
+
+    if prov_norm is not None:
+        if prov_norm in UNSUPPORTED_PROVIDER_HINTS:
+            raise ValueError(UNSUPPORTED_PROVIDER_HINTS[prov_norm])
+        if prov_norm not in PROVIDER_SPECS:
+            raise ValueError(
+                f"unsupported --provider {provider!r}; supported providers: {', '.join(SUPPORTED_PROVIDERS)} "
+                "(issue #914)"
+            )
+
+    inferred = BACKEND_TO_PROVIDER.get(backend_norm) if backend_norm else None
+    if prov_norm is None and inferred is None:
+        return None
+    if prov_norm is not None and inferred is not None and prov_norm != inferred:
+        raise ValueError(
+            f"--provider {prov_norm!r} conflicts with --backend {backend_norm!r} (belongs to {inferred!r}) "
+            "(issue #914)"
+        )
+    chosen = prov_norm or inferred
+    assert chosen is not None
+    spec = dict(PROVIDER_SPECS[chosen])
+    if backend_norm and backend_norm in spec["lm_eval_backends"]:
+        spec["selected_lm_eval_backend"] = backend_norm
+    else:
+        spec["selected_lm_eval_backend"] = spec["lm_eval_chat_backend"]
+    return spec
+
+
+def is_pinned_model_id(model_id: str) -> bool:
+    """True when `model_id` carries an explicit dated snapshot suffix rather than a floating alias."""
+    text = str(model_id or "").strip()
+    if not text or _FLOATING_ALIAS_RE.search(text):
+        return False
+    return bool(_PINNED_MODEL_RE.search(text))
+
+
+def validate_pinned_model_id(model_id: str, *, allow_unpinned: bool = False) -> dict[str, Any]:
+    """Validate that a commercial API model ID names a pinned snapshot (unless `allow_unpinned=True`)."""
+    text = str(model_id or "").strip()
+    if not text:
+        raise ValueError("API model ID must be non-empty (issue #914)")
+    pinned = is_pinned_model_id(text)
+    if not pinned and not allow_unpinned:
+        raise ValueError(
+            f"API model ID {text!r} does not name a dated snapshot version (e.g. gpt-4o-2024-11-20 or "
+            "claude-sonnet-4-20250514); use a pinned snapshot ID or pass --allow-unpinned-model (issue #914)"
+        )
+    return {
+        "requested_model": text,
+        "pinned": pinned,
+        "read_as": (
+            "pinned snapshot model ID"
+            if pinned
+            else "unpinned model alias explicitly allowed via --allow-unpinned-model (not reproducible over time)"
+        ),
+    }
+
+
+def require_provider_api_key(
+    provider: str,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> tuple[str, str]:
+    """Verify the provider's API key env var is set; return `(env_var_name, read_as)` without returning the secret."""
+    spec = resolve_provider(provider)
+    if spec is None:
+        raise ValueError(f"unknown provider {provider!r} (issue #914)")
+    env_var = spec["env_var"]
+    env = os.environ if environ is None else environ
+    value = (env.get(env_var) or "").strip()
+    if not value:
+        raise RuntimeError(
+            f"API provider {spec['name']!r} requires environment variable {env_var} to be set and non-empty "
+            "(the key is read from the environment only and never written to records; issue #914)"
+        )
+    return env_var, f"read from environment variable {env_var} (value never recorded)"
+
+
+def build_provider_subprocess_env(
+    provider: str,
+    *,
+    harness: str,
+    environ: Mapping[str, str] | None = None,
+) -> tuple[dict[str, str], str]:
+    """Build subprocess environment for `harness` targeting `provider`, never exposing secrets in CLI argv/records.
+
+    For `evalscope` targeting Anthropic via Anthropic's OpenAI-compatible endpoint, maps `ANTHROPIC_API_KEY` into
+    `OPENAI_API_KEY` inside the child process environment only (without mutating the parent environment or records).
+    """
+    env_var, read_as = require_provider_api_key(provider, environ=environ)
+    child_env = dict(os.environ if environ is None else environ)
+    if provider == "anthropic" and harness == "evalscope":
+        # evalscope's openai_api runner reads OPENAI_API_KEY; supply Anthropic's key solely in the child env.
+        child_env["OPENAI_API_KEY"] = child_env[env_var]
+        read_as = (
+            f"read from {env_var} and forwarded to evalscope's OpenAI-compatible client via child process "
+            "environment only (value never recorded)"
+        )
+    return child_env, read_as
+
+
+def _iter_strings(obj: Any, path: str = "$") -> list[tuple[str, str]]:
+    found: list[tuple[str, str]] = []
+    if isinstance(obj, str):
+        found.append((path, obj))
+    elif isinstance(obj, Mapping):
+        for k, v in obj.items():
+            found.extend(_iter_strings(k, f"{path}.<key>"))
+            found.extend(_iter_strings(v, f"{path}.{k}"))
+    elif isinstance(obj, (list, tuple, set)):
+        for i, item in enumerate(obj):
+            found.extend(_iter_strings(item, f"{path}[{i}]"))
+    return found
+
+
+def assert_no_secrets_in_record(
+    payload: Any,
+    *,
+    environ: Mapping[str, str] | None = None,
+    extra_secrets: Sequence[str] = (),
+) -> None:
+    """Fail fast if any provider API key or token-like secret appears anywhere inside a record before writing."""
+    env = os.environ if environ is None else environ
+    secrets: list[str] = []
+    for key_name in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY"):
+        val = (env.get(key_name) or "").strip()
+        if len(val) >= 8:
+            secrets.append(val)
+    for item in extra_secrets:
+        s = str(item or "").strip()
+        if len(s) >= 8:
+            secrets.append(s)
+
+    for loc, text in _iter_strings(payload):
+        for secret in secrets:
+            if secret in text:
+                raise RuntimeError(
+                    f"REFUSED to write record: API key leaked into field {loc} (issue #914)"
+                )
+        if _SECRET_VALUE_RE.search(text):
+            raise RuntimeError(
+                f"REFUSED to write record: secret token pattern detected in field {loc} (issue #914)"
+            )
+
+
+def sanitize_url_without_credentials(url: str) -> str:
+    """Strip any embedded credentials/query/fragment from a URL before recording."""
+    from urllib.parse import urlsplit, urlunsplit
+
+    parts = urlsplit(str(url or "").strip())
+    if not parts.scheme:
+        return str(url or "").strip()
+    return urlunsplit((parts.scheme, parts.netloc.rsplit("@", 1)[-1], parts.path, "", ""))
+
+
+def is_loglikelihood_task(task: str) -> bool:
+    """True when `task` is scored by loglikelihood/multiple-choice (unsupported by chat completion APIs)."""
+    name = str(task or "").strip().lower()
+    if not name:
+        return False
+    # Generative / CoT variants (e.g. mmlu_pro, mmlu_cot_*, gpqa_*_cot*) run via generate_until, not loglikelihood.
+    if (
+        name == "mmlu_pro"
+        or name.startswith("mmlu_pro_")
+        or "_cot" in name
+        or "_generative" in name
+    ):
+        return False
+    if name in LOGLIKELIHOOD_TASKS:
+        return True
+    if any(name.startswith(prefix) for prefix in _LOGLIKELIHOOD_PREFIXES):
+        return True
+    if name.endswith("_mc") or name.endswith("_mc1") or name.endswith("_mc2"):
+        return True
+    return False
+
+
+def partition_api_tasks(
+    tasks: Sequence[str],
+    backend: str,
+    *,
+    model_id: str | None = None,
+) -> tuple[list[str], list[dict[str, str]]]:
+    """Split `tasks` into `(runnable_tasks, excluded_tasks)` for an lm-eval commercial API backend (issue #914).
+
+    Chat completion APIs (`openai-chat-completions`, `anthropic-chat`, `anthropic-chat-completions`) cannot compute
+    prompt loglikelihoods, so multiple-choice/loglikelihood tasks are excluded with an explicit reason rather than
+    crashing mid-run or silently switching to a different scoring method.
+    """
+    backend_norm = str(backend or "").strip().lower()
+    chat_backend = backend_norm in CHAT_API_BACKENDS
+    completions_no_ll = (
+        backend_norm == "openai-completions"
+        and str(model_id or "").strip().lower() not in ("babbage-002", "davinci-002")
+    ) or backend_norm == "anthropic-completions"
+
+    runnable: list[str] = []
+    excluded: list[dict[str, str]] = []
+    for raw in tasks:
+        task = str(raw).strip()
+        if not task:
+            continue
+        if (chat_backend or completions_no_ll) and is_loglikelihood_task(task):
+            reason = (
+                f"task {task!r} is scored by loglikelihood, which backend {backend_norm!r} does not support "
+                "(excluded rather than comparing mismatched scoring methods; issue #914)"
+            )
+            excluded.append({"task": task, "reason": reason})
+        else:
+            runnable.append(task)
+    return runnable, excluded
+
+
+def is_provider_fixed_temperature_model(
+    provider: str,
+    model_id: str,
+    *,
+    thinking_budget: int | None = None,
+) -> tuple[bool, str | None]:
+    """Return `(fixed, reason)` when the provider fixes temperature and ignores or overrides caller temperature."""
+    spec = resolve_provider(provider)
+    if spec is None:
+        return False, None
+    norm_id = str(model_id or "").strip().lower()
+    if spec["name"] == "openai":
+        for prefix in spec["reasoning_model_prefixes"]:
+            if norm_id == prefix or norm_id.startswith(prefix + "-") or norm_id.startswith(prefix + "."):
+                return True, (
+                    f"OpenAI reasoning model {model_id!r} enforces provider-fixed temperature=1 and ignores "
+                    "non-default temperature values (issue #914)"
+                )
+    if spec["name"] == "anthropic" and thinking_budget is not None:
+        return True, (
+            f"Anthropic extended thinking (thinking_budget={thinking_budget}) requires temperature=1, "
+            "overriding lower requested temperatures (issue #914)"
+        )
+    return False, None
+
+
+def normalize_api_gen_kwargs(
+    gen_kwargs: str | Mapping[str, Any] | None,
+    provider: str,
+    *,
+    model_id: str,
+    target: str = "lm_eval",
+    temperature: float | None = None,
+    top_p: float | None = None,
+    max_tokens: int | None = None,
+    reasoning_effort: dict[str, Any] | None = None,
+    thinking_budget: int | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Build explicit per-request sampling/budget kwargs and a structured condition record for a commercial API.
+
+    Ensures `temperature`, `top_p` (when specified), and the budget cap (`max_gen_toks` for lm-eval, `max_tokens`
+    for evalscope) are explicitly sent on every request rather than relying on provider defaults.
+    """
+    from .config import BUDGET_KEYS, parse_gen_kwargs
+
+    if isinstance(gen_kwargs, Mapping):
+        parsed: dict[str, Any] = dict(gen_kwargs)
+    elif isinstance(gen_kwargs, str) and gen_kwargs.strip():
+        parsed = parse_gen_kwargs(gen_kwargs)
+    else:
+        parsed = {}
+
+    # Resolve cap from explicit arg or any supported alias in gen_kwargs.
+    resolved_cap = max_tokens
+    if resolved_cap is None:
+        for k in BUDGET_KEYS:
+            if k in parsed and parsed[k] is not None and not isinstance(parsed[k], bool):
+                resolved_cap = int(parsed[k])
+                break
+    for k in BUDGET_KEYS:
+        parsed.pop(k, None)
+    parsed.pop("do_sample", None)
+
+    resolved_temp = float(temperature) if temperature is not None else float(parsed.get("temperature", 0.0))
+    resolved_top_p = float(top_p) if top_p is not None else (
+        float(parsed["top_p"]) if "top_p" in parsed and parsed["top_p"] is not None else None
+    )
+
+    out = dict(parsed)
+    out["temperature"] = resolved_temp
+    if resolved_top_p is not None:
+        out["top_p"] = resolved_top_p
+    if resolved_cap is not None:
+        cap_key = "max_gen_toks" if target == "lm_eval" else "max_tokens"
+        out[cap_key] = int(resolved_cap)
+
+    fixed_temp, fixed_reason = is_provider_fixed_temperature_model(
+        provider, model_id, thinking_budget=thinking_budget,
+    )
+    temp_mismatch = None
+    if fixed_temp and resolved_temp != 1.0:
+        temp_mismatch = (
+            f"requested temperature={resolved_temp}, but {fixed_reason}"
+        )
+
+    unmatched: list[str] = []
+    notes: list[str] = []
+    if temp_mismatch:
+        unmatched.append("temperature")
+        notes.append(temp_mismatch)
+    if reasoning_effort is not None:
+        unmatched.append("reasoning_effort")
+        notes.append(
+            f"provider reasoning_effort={reasoning_effort.get('level')!r} cannot be matched 1-to-1 with local "
+            "open-weight reasoning controls (issue #914, #621)"
+        )
+    if thinking_budget is not None:
+        unmatched.append("thinking_budget")
+        notes.append(
+            f"provider thinking_budget={thinking_budget} cannot be matched 1-to-1 with local open-weight models "
+            "(issue #914)"
+        )
+    spec = resolve_provider(provider)
+    if target == "evalscope" and spec and spec.get("evalscope_compatibility_note"):
+        notes.append(str(spec["evalscope_compatibility_note"]))
+
+    sampling_record = {
+        "sent_per_request": {
+            "temperature": resolved_temp,
+            **({"top_p": resolved_top_p} if resolved_top_p is not None else {}),
+            **({"max_tokens": int(resolved_cap)} if resolved_cap is not None else {}),
+        },
+        "temperature_fixed_by_provider": fixed_temp,
+        "temperature_effective_mismatch": temp_mismatch,
+        "unmatched_with_local": unmatched,
+        "notes": notes,
+    }
+    return out, sampling_record
+
+
+def build_lm_eval_provider_model_args(
+    provider: str,
+    model_id: str,
+    *,
+    base_url: str | None = None,
+    max_concurrent: int = DEFAULT_API_MAX_CONCURRENT,
+) -> dict[str, Any]:
+    """Construct lm-eval `--model_args` mapping for an OpenAI or Anthropic API backend (no API keys included)."""
+    spec = resolve_provider(provider)
+    if spec is None:
+        raise ValueError(f"unknown provider {provider!r} (issue #914)")
+    if not isinstance(max_concurrent, int) or isinstance(max_concurrent, bool) or max_concurrent < 1:
+        raise ValueError(f"--api-max-concurrent must be a positive integer, got {max_concurrent!r}")
+    args: dict[str, Any] = {
+        "model": str(model_id).strip(),
+        "num_concurrent": int(max_concurrent),
+    }
+    if base_url:
+        clean_url = sanitize_url_without_credentials(base_url)
+        backend = spec["selected_lm_eval_backend"]
+        if backend == "openai-chat-completions" and not clean_url.endswith("/chat/completions"):
+            clean_url = clean_url.rstrip("/") + "/chat/completions"
+        elif backend == "openai-completions" and not clean_url.endswith("/completions"):
+            clean_url = clean_url.rstrip("/") + "/completions"
+        elif backend in ("anthropic-chat", "anthropic-chat-completions") and not clean_url.endswith("/messages"):
+            clean_url = clean_url.rstrip("/") + "/messages"
+        args["base_url"] = clean_url
+    return args
+
+
+def extract_response_model_id(raw_record: Mapping[str, Any] | None) -> str | None:
+    """Extract the model ID reported back by the API/harness from a result payload, if present."""
+    if not isinstance(raw_record, Mapping):
+        return None
+    for key in ("response_model", "model_returned", "served_model"):
+        val = raw_record.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    cfg = raw_record.get("config")
+    if isinstance(cfg, Mapping):
+        for key in ("response_model", "model_name", "model"):
+            val = cfg.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    settings = raw_record.get("settings")
+    if isinstance(settings, Mapping):
+        val = settings.get("response_model") or settings.get("model")
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
+
+
+def verify_response_model_id(requested_model: str, response_model: str | None) -> dict[str, Any]:
+    """Compare requested vs response-returned model ID (issue #914)."""
+    req = str(requested_model or "").strip()
+    ret = str(response_model).strip() if isinstance(response_model, str) and response_model.strip() else None
+    if ret is None:
+        return {
+            "requested_model": req,
+            "response_model": None,
+            "matched": None,
+            "read_as": "harness output did not include the provider response's `model` field",
+        }
+    # Strip provider prefix if a harness (like Harbor/litellm) prepends `openai/` or `anthropic/`.
+    ret_bare = ret.split("/", 1)[1] if "/" in ret and ret.split("/", 1)[0].lower() in SUPPORTED_PROVIDERS else ret
+    matched = (ret == req) or (ret_bare == req)
+    return {
+        "requested_model": req,
+        "response_model": ret,
+        "matched": matched,
+        "read_as": (
+            f"provider response model {ret!r} matches requested {req!r}"
+            if matched
+            else f"provider response model {ret!r} disagrees with requested {req!r} (issue #914)"
+        ),
+    }
+
+
+def classify_api_failures(
+    *,
+    stderr: str = "",
+    stdout: str = "",
+    returncode: int = 0,
+    trial_errors: Sequence[str] | None = None,
+    n_total: int | None = None,
+    n_scored: int | None = None,
+) -> dict[str, Any]:
+    """Detect and classify API-specific failures (429 rate limit, billing, provider outage, auth) vs model failures."""
+    counts: dict[str, int] = {name: 0 for name in _API_FAILURE_PATTERNS}
+    matched_categories: set[str] = set()
+    trial_api_failures = 0
+
+    for err in trial_errors or ():
+        text = str(err or "")
+        hit = False
+        for name, pat in _API_FAILURE_PATTERNS.items():
+            if pat.search(text):
+                counts[name] += 1
+                matched_categories.add(name)
+                hit = True
+        if hit:
+            trial_api_failures += 1
+
+    combined = f"{stderr or ''}\n{stdout or ''}"
+    for name, pat in _API_FAILURE_PATTERNS.items():
+        if pat.search(combined):
+            matched_categories.add(name)
+            if counts[name] == 0:
+                counts[name] = 1
+
+    categories = sorted(matched_categories)
+    has_api_error = bool(categories)
+    all_failed = False
+    reason = None
+    if trial_errors and n_total is not None and n_total > 0 and trial_api_failures >= n_total:
+        all_failed = True
+        reason = (
+            f"all {n_total} trials failed due to API provider errors ({', '.join(categories)}), "
+            "not model failures (issue #914)"
+        )
+    elif has_api_error and returncode != 0:
+        all_failed = True
+        reason = f"harness exited {returncode} with API provider errors ({', '.join(categories)}) (issue #914)"
+    elif has_api_error and n_scored is not None and n_scored == 0:
+        all_failed = True
+        reason = f"zero items scored due to API provider errors ({', '.join(categories)}) (issue #914)"
+
+    return {
+        "detected": has_api_error,
+        "categories": categories,
+        "counts": {k: v for k, v in counts.items() if v > 0},
+        "trial_api_failures": trial_api_failures,
+        "all_failed": all_failed,
+        "reason": reason,
+    }
+
+
+def provider_reasoning_effort_spec(
+    provider: str,
+    level: str | None,
+) -> dict[str, Any] | None:
+    """Build a #621-compatible reasoning_effort record for an OpenAI or Anthropic API reference model."""
+    if level is None:
+        return None
+    raw = str(level).strip().lower()
+    if not raw:
+        raise ValueError("--reasoning-effort must be non-empty (issue #621, #914)")
+    spec = resolve_provider(provider)
+    if spec is None:
+        raise ValueError(f"unknown provider {provider!r} (issue #914)")
+    valid = ("none", "minimal", "low", "medium", "high", "xhigh")
+    if raw not in valid:
+        raise ValueError(
+            f"provider reasoning_effort {level!r} is not valid (valid: {', '.join(valid)}) (issue #621, #914)"
+        )
+    return {
+        "family": f"api_{spec['name']}",
+        "level": raw,
+        "delivery": "api_parameter",
+        "answer_format": "provider_api",
+        "template_kwargs": None,
+        "system_message": None,
+    }
+
+
+def reference_condition_parity(
+    ref_record: Mapping[str, Any],
+    local_record: Mapping[str, Any] | None,
+    *,
+    kind: str = "capability",
+) -> dict[str, Any]:
+    """Compare a reference reading against the local run's conditions; return parity verdict and exclusion reasons."""
+    reasons: list[str] = []
+    notes: list[str] = []
+
+    api_fail = ref_record.get("api_failures") if isinstance(ref_record.get("api_failures"), Mapping) else {}
+    if api_fail.get("all_failed"):
+        reasons.append(str(api_fail.get("reason") or "all trials failed from API errors"))
+
+    mid = ref_record.get("model_identity") if isinstance(ref_record.get("model_identity"), Mapping) else {}
+    if mid.get("matched") is False:
+        reasons.append(str(mid.get("read_as") or "provider response model ID disagreed with requested model ID"))
+
+    sampling = ref_record.get("sampling") if isinstance(ref_record.get("sampling"), Mapping) else {}
+    for note in sampling.get("notes") or ():
+        if isinstance(note, str) and note not in notes:
+            notes.append(note)
+    if ref_record.get("reasoning_effort") is not None:
+        eff_note = (
+            f"reasoning_effort={ref_record['reasoning_effort'].get('level')!r} (not matched 1-to-1 with local model)"
+        )
+        if not any("reasoning_effort" in n for n in notes):
+            notes.append(eff_note)
+    if ref_record.get("thinking_budget") is not None:
+        tb_note = f"thinking_budget={ref_record['thinking_budget']} (not matched 1-to-1 with local model)"
+        if not any("thinking_budget" in n for n in notes):
+            notes.append(tb_note)
+    if mid.get("pinned") is False:
+        notes.append("unpinned model alias (snapshot not pinned)")
+
+    if local_record is not None:
+        if kind == "capability":
+            ref_ver = ref_record.get("lm_eval_version")
+            loc_ver = local_record.get("lm_eval_version")
+            if ref_ver and loc_ver and ref_ver != loc_ver:
+                reasons.append(f"lm_eval_version differs (reference={ref_ver!r}, local={loc_ver!r})")
+            if ref_record.get("limit") != local_record.get("limit"):
+                reasons.append(
+                    f"limit differs (reference={ref_record.get('limit')!r}, local={local_record.get('limit')!r})"
+                )
+            ref_budget = ref_record.get("generation_budget")
+            loc_budget = local_record.get("generation_budget")
+            if ref_budget is not None and loc_budget is not None and ref_budget != loc_budget:
+                reasons.append(f"generation_budget differs (reference={ref_budget}, local={loc_budget})")
+            ref_fmt = ref_record.get("prompt_format")
+            loc_fmt = local_record.get("prompt_format")
+            if ref_fmt and loc_fmt and ref_fmt != loc_fmt:
+                reasons.append(f"prompt_format differs (reference={ref_fmt!r}, local={loc_fmt!r})")
+        elif kind == "agentic":
+            for field in ("runner", "harness", "harness_version", "agent", "environment", "trials_per_task",
+                          "judge", "sandbox", "max_context", "seed"):
+                rv = ref_record.get(field)
+                lv = local_record.get(field)
+                if rv != lv:
+                    reasons.append(f"{field} differs (reference={rv!r}, local={lv!r})")
+            if ref_record.get("sample") != local_record.get("sample"):
+                reasons.append("benchmark sample subset differs between reference and local runs")
+            ref_sent = (sampling.get("sent_per_request") or {}) if isinstance(sampling, Mapping) else {}
+            loc_gen = local_record.get("gen_kwargs")
+            if isinstance(loc_gen, str) and loc_gen.strip():
+                from .config import BUDGET_KEYS, parse_gen_kwargs
+
+                loc_parsed = parse_gen_kwargs(loc_gen)
+                loc_cap = next((loc_parsed[k] for k in BUDGET_KEYS if k in loc_parsed and loc_parsed[k] is not None), None)
+                ref_cap = ref_sent.get("max_tokens")
+                if loc_cap is not None and ref_cap is not None and int(loc_cap) != int(ref_cap):
+                    reasons.append(f"max_tokens differs (reference={ref_cap}, local={loc_cap})")
+
+    return {
+        "matched": not reasons,
+        "reasons": reasons,
+        "notes": notes,
+        "read_as": "conditions matched local run" if not reasons else "; ".join(reasons),
+    }
+
+
+def make_reference_provider_record(
+    *,
+    provider: str,
+    endpoint: str,
+    model_id: str,
+    pinned_info: Mapping[str, Any],
+    response_identity: Mapping[str, Any],
+    api_key_read_as: str,
+    max_concurrent: int,
+    prompt_format: str = "chat_template",
+    api_mode: str | None = None,
+    measured_at: str | None = None,
+) -> dict[str, Any]:
+    """Create the server-record replacement block for commercial API provider runs (never contains keys)."""
+    spec = resolve_provider(provider)
+    assert spec is not None
+    return {
+        "provider": spec["name"],
+        "endpoint": sanitize_url_without_credentials(endpoint),
+        "requested_model": str(model_id).strip(),
+        "response_model": response_identity.get("response_model"),
+        "model_id_matched": response_identity.get("matched"),
+        "model_id_pinned": pinned_info.get("pinned"),
+        "model_id_read_as": pinned_info.get("read_as"),
+        "measured_at": measured_at or now_iso(),
+        "prompt_format": prompt_format,
+        "api_mode": api_mode,
+        "api_max_concurrent": int(max_concurrent),
+        "api_key_read_as": api_key_read_as,
+    }

@@ -9212,6 +9212,19 @@ def cmd_agentic(args: argparse.Namespace) -> int:
         takes_image_input,
     )
 
+    from .api_provider import (
+        DEFAULT_API_MAX_CONCURRENT,
+        assert_no_secrets_in_record,
+        build_provider_subprocess_env,
+        make_reference_provider_record,
+        normalize_api_gen_kwargs,
+        provider_reasoning_effort_spec,
+        resolve_provider,
+        sanitize_url_without_credentials,
+        validate_pinned_model_id,
+        verify_response_model_id,
+    )
+
     run_dir = Path(args.run_dir)
     # The record ties the run to the model the provenance step named, so a run dir with no manifest has nothing to tie
     # it to; the step to run first is named instead of a traceback (issue #669).
@@ -9219,17 +9232,63 @@ def cmd_agentic(args: argparse.Namespace) -> int:
         print(f"{run_dir} has no {manifest_mod.MANIFEST_NAME}; record the model first with `ablator provenance "
               f"--model <model> --run-dir {run_dir}` (issue #669)", file=sys.stderr)
         return 1
+
+    provider_spec = None
+    provider_conflict = None
+    if getattr(args, "provider", None) is not None:
+        try:
+            provider_spec = resolve_provider(args.provider)
+        except ValueError as exc:
+            provider_conflict = str(exc)
+
+    effective_side = getattr(args, "side", None)
+    if provider_spec is not None or getattr(args, "provider", None) is not None:
+        if effective_side is None:
+            effective_side = "reference"
+        elif effective_side != "reference":
+            provider_conflict = (
+                provider_conflict
+                or f"--provider cannot be used with --side {effective_side!r}; use --side reference (issue #914)"
+            )
+    if getattr(args, "chat_template_kwargs", None) is not None and provider_spec is not None:
+        provider_conflict = (
+            provider_conflict
+            or "--chat-template-kwargs cannot be forwarded to commercial API --provider endpoints (issue #914)"
+        )
+    if effective_side == "reference" and getattr(args, "provider", None) is None:
+        provider_conflict = (
+            provider_conflict
+            or "--side reference requires --provider openai|anthropic (issue #914)"
+        )
+
+    endpoint_arg = getattr(args, "endpoint", None)
+    if endpoint_arg is None:
+        effective_endpoint = (
+            provider_spec["default_base_url"]
+            if provider_spec is not None
+            else "http://127.0.0.1:8000/v1"
+        )
+    else:
+        effective_endpoint = sanitize_url_without_credentials(endpoint_arg)
+    args.endpoint = effective_endpoint
+
     # A record that cannot be read as the server at the endpoint is refused like the other refused calls: inside the
     # block that records them for the side the call named, so a refused rerun supersedes the side's earlier result
     # (review round 10).
-    record_conflict, engine = None, None
-    if args.server_record:
+    record_conflict, engine = provider_conflict, None
+    if args.server_record and (provider_spec is not None or getattr(args, "provider", None) is not None):
+        record_conflict = (
+            record_conflict
+            or "--server-record describes a local server and cannot be combined with commercial API --provider "
+            "(issue #914)"
+        )
+    elif args.server_record:
         try:
             engine = read_server_record(args.server_record, args.server_args, args.endpoint)
         except ValueError as exc:
             record_conflict = f"--server-record: {exc}"
         else:
-            req_side = getattr(args, "side", None)
+            req_side = effective_side
             rec_side = engine.get("side")
             if req_side and rec_side and rec_side != req_side:
                 record_conflict = (
@@ -9305,7 +9364,15 @@ def cmd_agentic(args: argparse.Namespace) -> int:
                 record_conflict = record_conflict or f"{named} {judge_model!r} is not a JSON object (issue #851)"
                 judge = None
     elif judge_model:
-        judge = {"models": [{"model_id": judge_model, "api_url": args.judge_api_url or args.endpoint}]}
+        if provider_spec is not None and not args.judge_api_url:
+            record_conflict = (
+                record_conflict
+                or "when evaluating a commercial API --provider with an LLM judge, pass --judge-api-url explicitly "
+                "so the judge endpoint and API key stay identical to local base/edited runs (issue #914)"
+            )
+            judge = {"models": [{"model_id": judge_model, "api_url": None}]}
+        else:
+            judge = {"models": [{"model_id": judge_model, "api_url": args.judge_api_url or args.endpoint}]}
     engine = args.sandbox or (blocks.get("scicode") or {}).get("sandbox")
     sandbox = {"enabled": True, "engine": engine} if engine else None
     # Terminal-Bench is read through the agent inside the environment the run names (issue #91). Both are part of
@@ -9437,7 +9504,7 @@ def cmd_agentic(args: argparse.Namespace) -> int:
               "no_timestamp": args.no_timestamp,
               # The side the call scored and the model it names, so the hub card can pair the base with the
               # artifact under the same settings (issue #547).
-              "side": getattr(args, "side", None), "model": args.model,
+              "side": effective_side, "model": args.model,
               # A local path as this call read it, so a later publish run from another directory reads the same
               # weights (PR #556 review round 27).
               "model_path": str(Path(args.model).resolve()) if Path(args.model).exists() else None,
@@ -9451,7 +9518,9 @@ def cmd_agentic(args: argparse.Namespace) -> int:
               "resume": bool(getattr(args, "resume", False)),
               "resume_retry_errors": ((getattr(args, "resume_retry_error", None) or ["CancelledError"])
                                       if getattr(args, "resume", False) else None)}
-    side = getattr(args, "side", None)
+    if provider_spec is not None:
+        record["provider"] = provider_spec["name"]
+    side = effective_side
     if side and args.runner not in ("evalscope", "harbor"):
         # The card compares the scores a side's record carries, and only these runners read their scores into the
         # record; a side of another runner would never reach the card (PR #556 review round 26).
@@ -9547,34 +9616,96 @@ def cmd_agentic(args: argparse.Namespace) -> int:
             resolve_run_reasoning_effort,
         )
 
-        effort_spec = active_reasoning_effort()
-        if effort_spec is None:
+        provider_env = None
+        api_key_read_as = None
+        pinned_info = None
+        sampling_record = None
+        api_max_concurrent = None
+        thinking_budget = getattr(args, "thinking_budget", None)
+        effective_eval_batch_size = args.eval_batch_size
+        effective_n_concurrent = n_concurrent
+        effective_gen_kwargs = gen_kwargs
+        effective_api_format = None
+
+        if provider_spec is not None:
             try:
-                effort_spec = resolve_run_reasoning_effort(
-                    manifest, getattr(args, "reasoning_effort", None), args.model,
+                pinned_info = validate_pinned_model_id(
+                    served, allow_unpinned=bool(getattr(args, "allow_unpinned_model", False)),
+                )
+                effort_spec = provider_reasoning_effort_spec(
+                    provider_spec["name"], getattr(args, "reasoning_effort", None),
                 )
             except ValueError as exc:
                 raise RuntimeError(str(exc)) from None
-        ct_kwargs = active_chat_template_kwargs()
-        if ct_kwargs is None and getattr(args, "chat_template_kwargs", None) is not None:
-            try:
-                parsed_ct = parse_chat_template_kwargs(args.chat_template_kwargs)
-                merged_ct = merge_effort_into_chat_template_kwargs(parsed_ct, effort_spec)
-                ct_kwargs = resolve_run_chat_template_kwargs(manifest, merged_ct)
-            except ValueError as exc:
-                raise RuntimeError(str(exc)) from None
-        elif ct_kwargs is None:
-            ct_kwargs = resolve_run_chat_template_kwargs(manifest, None)
-        if ct_kwargs is not None and args.runner == "evalscope":
-            record["chat_template_kwargs"] = dict(ct_kwargs)
-        if effort_spec is not None and args.runner == "evalscope" and effort_spec.get("delivery") == "template_kwargs":
-            record["reasoning_effort"] = dict(effort_spec)
+            provider_env, api_key_read_as = build_provider_subprocess_env(
+                provider_spec["name"], harness=args.runner,
+            )
+            api_max_concurrent = getattr(args, "api_max_concurrent", None) or DEFAULT_API_MAX_CONCURRENT
+            if args.runner == "harbor":
+                effective_n_concurrent = (
+                    min(effective_n_concurrent, api_max_concurrent)
+                    if effective_n_concurrent is not None
+                    else api_max_concurrent
+                )
+                record["n_concurrent"] = effective_n_concurrent
+                effective_api_format = provider_spec["harbor_api_format"]
+            elif args.runner == "evalscope":
+                effective_eval_batch_size = (
+                    min(effective_eval_batch_size, api_max_concurrent)
+                    if effective_eval_batch_size is not None
+                    else api_max_concurrent
+                )
+                record["eval_batch_size"] = effective_eval_batch_size
+                norm_gen, sampling_record = normalize_api_gen_kwargs(
+                    gen_kwargs, provider_spec["name"], model_id=served, target="evalscope",
+                    reasoning_effort=effort_spec, thinking_budget=thinking_budget,
+                )
+                effective_gen_kwargs = json.dumps(norm_gen, ensure_ascii=False, sort_keys=True)
+                record["gen_kwargs"] = effective_gen_kwargs
+            if sampling_record is None:
+                _, sampling_record = normalize_api_gen_kwargs(
+                    gen_kwargs, provider_spec["name"], model_id=served, target=args.runner,
+                    reasoning_effort=effort_spec, thinking_budget=thinking_budget,
+                )
+            record["sampling"] = sampling_record
+            record["api_max_concurrent"] = int(api_max_concurrent)
+            record["api_key_read_as"] = api_key_read_as
+            if effort_spec is not None:
+                record["reasoning_effort"] = dict(effort_spec)
+            if thinking_budget is not None:
+                record["thinking_budget"] = int(thinking_budget)
+            ct_kwargs = None
+        else:
+            effort_spec = active_reasoning_effort()
+            if effort_spec is None:
+                try:
+                    effort_spec = resolve_run_reasoning_effort(
+                        manifest, getattr(args, "reasoning_effort", None), args.model,
+                    )
+                except ValueError as exc:
+                    raise RuntimeError(str(exc)) from None
+            ct_kwargs = active_chat_template_kwargs()
+            if ct_kwargs is None and getattr(args, "chat_template_kwargs", None) is not None:
+                try:
+                    parsed_ct = parse_chat_template_kwargs(args.chat_template_kwargs)
+                    merged_ct = merge_effort_into_chat_template_kwargs(parsed_ct, effort_spec)
+                    ct_kwargs = resolve_run_chat_template_kwargs(manifest, merged_ct)
+                except ValueError as exc:
+                    raise RuntimeError(str(exc)) from None
+            elif ct_kwargs is None:
+                ct_kwargs = resolve_run_chat_template_kwargs(manifest, None)
+            if ct_kwargs is not None and args.runner == "evalscope":
+                record["chat_template_kwargs"] = dict(ct_kwargs)
+            if effort_spec is not None and args.runner == "evalscope" and effort_spec.get("delivery") == "template_kwargs":
+                record["reasoning_effort"] = dict(effort_spec)
+
         result = run_agentic(args.runner, args.endpoint, agentic_dir, tasks=tasks, sample_fractions=shares,
                              extra_args=harness_argv, model_name=served, judge=judge,
-                             sandbox=sandbox, dataset_args=dataset_args, seed=args.seed, gen_kwargs=gen_kwargs,
-                             eval_batch_size=args.eval_batch_size, max_context=max_context,
+                             sandbox=sandbox, dataset_args=dataset_args, seed=args.seed,
+                             gen_kwargs=effective_gen_kwargs,
+                             eval_batch_size=effective_eval_batch_size, max_context=max_context,
                              agent=agent, environment=environment, n_attempts=trials_per_task,
-                             n_concurrent=n_concurrent, agent_kwargs=agent_kwargs,
+                             n_concurrent=effective_n_concurrent, agent_kwargs=agent_kwargs,
                              no_timestamp=args.no_timestamp, resume=record["resume"],
                              resume_retry_errors=record["resume_retry_errors"],
                              # The served name can be an alias, so the weights the call names are part of what a
@@ -9583,10 +9714,36 @@ def cmd_agentic(args: argparse.Namespace) -> int:
                                      "model_path": record["model_path"]},
                              timeout_reason=timeout_reason if args.runner == "harbor" else None,
                              chat_template_kwargs=ct_kwargs,
-                             reasoning_effort=effort_spec)
+                             reasoning_effort=effort_spec,
+                             provider=provider_spec["name"] if provider_spec is not None else None,
+                             provider_env=provider_env,
+                             api_format=effective_api_format,
+                             api_key_read_as_override=api_key_read_as)
+        if provider_spec is not None:
+            resp_identity = verify_response_model_id(served, result.get("response_model"))
+            provider_record = make_reference_provider_record(
+                provider=provider_spec["name"],
+                endpoint=args.endpoint,
+                model_id=served,
+                pinned_info=pinned_info or {"pinned": False, "read_as": "unknown"},
+                response_identity=resp_identity,
+                api_key_read_as=api_key_read_as or "",
+                max_concurrent=int(api_max_concurrent or DEFAULT_API_MAX_CONCURRENT),
+                prompt_format=provider_spec["prompt_format"],
+                api_mode=(provider_spec["harbor_api_mode"] if args.runner == "harbor"
+                          else provider_spec["evalscope_api_mode"]),
+            )
+            record["provider_record"] = provider_record
+            record["model_identity"] = {**resp_identity, "pinned": (pinned_info or {}).get("pinned")}
+            record["api_failures"] = result.get("api_failures")
+            assert_no_secrets_in_record(record, environ=provider_env)
+            if resp_identity.get("matched") is False:
+                raise RuntimeError(resp_identity["read_as"])
     except RuntimeError as exc:
         # A harness that is not installed is an error, not a silent skip (docs/evaluation.md 4.3.1). The
         # event still records what was asked for, so a run cannot read as an evaluation that happened.
+        if provider_spec is not None:
+            assert_no_secrets_in_record(record)
         manifest_mod.append_event(run_dir, manifest, "agentic", status="error", error=str(exc), **record)
         print(f"AGENTIC: {exc} (issue #15)", file=sys.stderr)
         return 1
@@ -9604,6 +9761,17 @@ def cmd_agentic(args: argparse.Namespace) -> int:
     if harness_record.is_file():
         payload = json.loads(harness_record.read_text(encoding="utf-8"))
         payload.update(record_id=record_id, side=side)
+        if provider_spec is not None:
+            payload.update(
+                provider=provider_spec["name"],
+                provider_record=record.get("provider_record"),
+                model_identity=record.get("model_identity"),
+                sampling=record.get("sampling"),
+                api_max_concurrent=record.get("api_max_concurrent"),
+            )
+            if thinking_budget is not None:
+                payload["thinking_budget"] = int(thinking_budget)
+            assert_no_secrets_in_record(payload, environ=provider_env)
         text = json.dumps(payload, ensure_ascii=False, indent=2)
         written.parent.mkdir(parents=True, exist_ok=True)
         written.write_text(text, encoding="utf-8")
@@ -9991,12 +10159,240 @@ def cmd_report(args: argparse.Namespace) -> int:
 # -- capability: lm-eval before/after (4.3) ---------------------------------------
 
 
+def _cmd_capability_reference(args: argparse.Namespace) -> int:
+    """Measure a commercial API provider model (OpenAI / Anthropic) as a reference baseline (issue #914)."""
+    from .api_provider import (
+        CHAT_API_BACKENDS,
+        DEFAULT_API_MAX_CONCURRENT,
+        assert_no_secrets_in_record,
+        build_lm_eval_provider_model_args,
+        build_provider_subprocess_env,
+        make_reference_provider_record,
+        normalize_api_gen_kwargs,
+        partition_api_tasks,
+        provider_reasoning_effort_spec,
+        resolve_provider,
+        validate_pinned_model_id,
+        verify_response_model_id,
+    )
+    from .config import config_dir, config_file_problem, generation, generation_budget
+    from .evaluate.capability import _primary_score, run_lm_eval
+
+    config_problem = config_file_problem(args.config_root, "eval/default.yaml")
+    if config_problem:
+        print(f"INPUT ERROR: {config_problem}", file=sys.stderr)
+        return 2
+    config_read_from = str((config_dir(args.config_root) / "eval" / "default.yaml").resolve())
+    gen = generation(config_dir(args.config_root))
+    gen_kwargs = args.gen_kwargs or gen["gen_kwargs"]
+    try:
+        budget = generation_budget(gen_kwargs)
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc} (issue #409)", file=sys.stderr)
+        return 2
+
+    run_dir = Path(args.run_dir)
+    manifest = manifest_mod.load(run_dir)
+    guard = _retention_guard(
+        args, run_dir, "capability",
+        writes=["eval/capability/reference.json"], write_dir="eval/capability",
+    )
+    if guard:
+        return _refuse(args, run_dir, manifest, "capability", guard)
+
+    if getattr(args, "chat_template_kwargs", None) is not None:
+        print("INPUT ERROR: --chat-template-kwargs cannot be used with commercial API --provider / reference runs "
+              "(the provider applies its own chat template; issue #914)", file=sys.stderr)
+        return 2
+    try:
+        spec = resolve_provider(getattr(args, "provider", None), backend=args.backend)
+        if spec is None:
+            raise ValueError(
+                "--side reference requires --provider openai|anthropic or an API --backend "
+                "(openai-chat-completions, anthropic-chat, ...; issue #914)"
+            )
+        selected_backend = spec["selected_lm_eval_backend"]
+        pinned_info = validate_pinned_model_id(
+            args.model, allow_unpinned=bool(getattr(args, "allow_unpinned_model", False)),
+        )
+        effort_spec = provider_reasoning_effort_spec(
+            spec["name"], getattr(args, "reasoning_effort", None),
+        )
+        max_concurrent = getattr(args, "api_max_concurrent", None) or DEFAULT_API_MAX_CONCURRENT
+        model_args_dict = build_lm_eval_provider_model_args(
+            spec["name"], args.model,
+            base_url=getattr(args, "api_base_url", None),
+            max_concurrent=max_concurrent,
+        )
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    thinking_budget = getattr(args, "thinking_budget", None)
+    tasks = [t.strip() for t in args.tasks.split(",") if t.strip()]
+    runnable_tasks, excluded_tasks = partition_api_tasks(tasks, selected_backend, model_id=args.model)
+    if excluded_tasks:
+        for ex in excluded_tasks:
+            print(f"NOTE: excluding {ex['task']} from API reference run: {ex['reason']}", file=sys.stderr)
+    if not runnable_tasks:
+        reason = (
+            f"all requested tasks ({', '.join(tasks)}) are loglikelihood-scored and unsupported by "
+            f"backend {selected_backend!r} (issue #914)"
+        )
+        manifest_mod.append_event(
+            run_dir, manifest, "capability", status="refused", side="reference",
+            provider=spec["name"], model=args.model, model_backend=selected_backend,
+            requested_tasks=tasks, excluded_tasks=excluded_tasks, reason=reason,
+        )
+        print(f"REFUSED: {reason}", file=sys.stderr)
+        return 1
+
+    try:
+        child_env, api_key_read_as = build_provider_subprocess_env(spec["name"], harness="lm_eval")
+        norm_gen, sampling_record = normalize_api_gen_kwargs(
+            gen_kwargs, spec["name"], model_id=args.model, target="lm_eval",
+            max_tokens=budget, reasoning_effort=effort_spec, thinking_budget=thinking_budget,
+        )
+        eval_dir = run_dir / "eval" / "capability"
+        record_id = os.urandom(8).hex()
+        ref_out_dir = eval_dir / "reference" / record_id
+        ref_out_dir.mkdir(parents=True, exist_ok=True)
+        model_args_json = json.dumps(model_args_dict, ensure_ascii=False, sort_keys=True)
+        gen_kwargs_json = json.dumps(norm_gen, ensure_ascii=False, sort_keys=True)
+        print(f"lm-eval (reference {spec['name']}/{args.model}): tasks={runnable_tasks} limit={args.limit}")
+        ref_results = run_lm_eval(
+            args.model, ref_out_dir,
+            tasks=runnable_tasks, limit=args.limit, batch_size=args.batch_size,
+            extra_args=["--gen_kwargs", gen_kwargs_json],
+            model_args=model_args_json, model_backend=selected_backend,
+            extra_env=child_env,
+            apply_chat_template=(selected_backend in CHAT_API_BACKENDS),
+            provider=spec["name"],
+            reasoning_effort=effort_spec,
+        )
+    except RuntimeError as exc:
+        err_details = {
+            "side": "reference",
+            "provider": spec["name"],
+            "model": args.model,
+            "model_backend": selected_backend,
+            "tasks": runnable_tasks,
+            "excluded_tasks": excluded_tasks,
+            "error": str(exc),
+        }
+        assert_no_secrets_in_record(err_details)
+        manifest_mod.append_event(run_dir, manifest, "capability", status="error", **err_details)
+        print(f"CAPABILITY REFERENCE ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    resp_identity = verify_response_model_id(args.model, ref_results.get("response_model"))
+    endpoint_used = model_args_dict.get("base_url") or spec["default_base_url"]
+    provider_record = make_reference_provider_record(
+        provider=spec["name"],
+        endpoint=endpoint_used,
+        model_id=args.model,
+        pinned_info=pinned_info,
+        response_identity=resp_identity,
+        api_key_read_as=api_key_read_as,
+        max_concurrent=max_concurrent,
+        prompt_format=ref_results.get("prompt_format") or spec["prompt_format"],
+        api_mode=selected_backend,
+    )
+
+    task_scores: dict[str, dict[str, Any]] = {}
+    raw_scores = ref_results.get("scores") or {}
+    for task in runnable_tasks:
+        entry = raw_scores.get(task)
+        if isinstance(entry, dict):
+            score_val = _primary_score(entry)
+            task_scores[task] = {"score": score_val, "raw": entry}
+
+    payload: dict[str, Any] = {
+        "record_id": record_id,
+        "side": "reference",
+        "provider": spec["name"],
+        "provider_record": provider_record,
+        "model_identity": {**resp_identity, "pinned": pinned_info["pinned"]},
+        "lm_eval_version": ref_results["lm_eval_version"],
+        "model": args.model,
+        "model_backend": selected_backend,
+        "prompt_format": ref_results.get("prompt_format") or spec["prompt_format"],
+        "tasks": runnable_tasks,
+        "requested_tasks": tasks,
+        "excluded_tasks": excluded_tasks,
+        "limit": args.limit,
+        "gen_kwargs": gen_kwargs_json,
+        "generation_budget": budget,
+        "sampling": sampling_record,
+        "api_max_concurrent": max_concurrent,
+        "api_failures": ref_results.get("api_failures"),
+        "scores": task_scores,
+        "raw_scores": raw_scores,
+    }
+    if effort_spec is not None:
+        payload["reasoning_effort"] = dict(effort_spec)
+    if thinking_budget is not None:
+        payload["thinking_budget"] = int(thinking_budget)
+    assert_no_secrets_in_record(payload, environ=child_env)
+
+    if resp_identity.get("matched") is False:
+        manifest_mod.append_event(
+            run_dir, manifest, "capability", status="error", side="reference",
+            record_id=record_id, provider=spec["name"], model=args.model,
+            model_identity=payload["model_identity"], error=resp_identity["read_as"],
+        )
+        print(f"CAPABILITY REFERENCE ERROR: {resp_identity['read_as']}", file=sys.stderr)
+        return 1
+
+    refs_dir = eval_dir / "references"
+    refs_dir.mkdir(parents=True, exist_ok=True)
+    ref_record_path = refs_dir / f"reference.{record_id}.json"
+    manifest_mod.write_json(ref_record_path, payload, ensure_ascii=False, indent=2)
+    manifest_mod.write_json(eval_dir / "reference.json", payload, ensure_ascii=False, indent=2)
+    record_file = ref_record_path.relative_to(run_dir).as_posix()
+
+    manifest_mod.append_event(
+        run_dir, manifest, "capability", status="ok", side="reference",
+        record_id=record_id, record_file=record_file,
+        provider=spec["name"], provider_record=provider_record,
+        model=args.model, model_backend=selected_backend,
+        model_identity=payload["model_identity"],
+        lm_eval_version=payload["lm_eval_version"],
+        prompt_format=payload["prompt_format"],
+        tasks=runnable_tasks, requested_tasks=tasks, excluded_tasks=excluded_tasks,
+        limit=args.limit, gen_kwargs=gen_kwargs_json, generation_budget=budget,
+        sampling=sampling_record, api_max_concurrent=max_concurrent,
+        api_failures=payload["api_failures"], config_read_from=config_read_from,
+        **({"reasoning_effort": dict(effort_spec)} if effort_spec is not None else {}),
+        **({"thinking_budget": int(thinking_budget)} if thinking_budget is not None else {}),
+    )
+    for task, row in task_scores.items():
+        val = row.get("score")
+        val_txt = f"{val:.4f}" if isinstance(val, (int, float)) else "n/a"
+        print(f"  [reference {spec['name']}/{args.model}] {task}: {val_txt}")
+    return 0
+
+
 def cmd_capability(args: argparse.Namespace) -> int:
     """Run lm-evaluation-harness on base and edited weights, report deltas.
 
     Same tasks, same few-shot, same harness version for both arms (4.3); the
     absolute scores are never compared to model-card self-reports.
     """
+    from .api_provider import ALL_PROVIDER_LM_EVAL_BACKENDS
+
+    req_side = getattr(args, "side", None)
+    has_provider = (
+        getattr(args, "provider", None) is not None
+        or args.backend in ALL_PROVIDER_LM_EVAL_BACKENDS
+    )
+    if req_side == "reference" or has_provider:
+        if req_side == "compare" and has_provider:
+            print("INPUT ERROR: --provider / API --backend cannot be combined with --side compare; "
+                  "use --side reference (issue #914)", file=sys.stderr)
+            return 2
+        return _cmd_capability_reference(args)
+
     from .config import config_dir, config_file_problem, generation, generation_budget, reporting
     from .evaluate.capability import compare, run_lm_eval
 
@@ -10207,6 +10603,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
                 extra_args=gen_kwargs_to_cli_args(eff_gen_kwargs),
                 model_args=eff_model_args, model_backend=eff_model_backend, device=args.device,
                 visible_card=eff_visible_card, chat_template_kwargs=sweep_base_ct, reasoning_effort=spec,
+                apply_chat_template=bool(getattr(args, "apply_chat_template", False)),
             )
             print(f"lm-eval (base, effort={lvl}): tasks={tasks} limit={args.limit} revision={load_revision}")
             base_res = run_lm_eval(args.model, lvl_dir / "base", **eff_common, revision=load_revision)
@@ -10329,7 +10726,8 @@ def cmd_capability(args: argparse.Namespace) -> int:
     common = dict(tasks=tasks, limit=args.limit, batch_size=args.batch_size,
                   extra_args=gen_kwargs_to_cli_args(gen_kwargs),
                   model_args=model_args, model_backend=model_backend, device=args.device,
-                  visible_card=visible_card, chat_template_kwargs=ct_kwargs, reasoning_effort=effort_spec)
+                  visible_card=visible_card, chat_template_kwargs=ct_kwargs, reasoning_effort=effort_spec,
+                  apply_chat_template=bool(getattr(args, "apply_chat_template", False)))
     print(f"lm-eval (base): tasks={tasks} limit={args.limit} revision={load_revision}")
     base_results = run_lm_eval(args.model, eval_dir / "base", **common, revision=load_revision)
     print(f"lm-eval (edited): tasks={tasks} limit={args.limit}")
@@ -10348,6 +10746,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
     payload = {
         "record_id": record_id,
         "lm_eval_version": base_results["lm_eval_version"],
+        "prompt_format": base_results.get("prompt_format"),
         "tasks": tasks,
         "limit": args.limit,
         # The reporting rule the numbers were produced under (7-A-5): a delta printed without
@@ -10383,6 +10782,8 @@ def cmd_capability(args: argparse.Namespace) -> int:
     manifest_mod.write_json(eval_dir / "capability.json", payload, ensure_ascii=False, indent=2)
 
     cap_event_extra: dict[str, Any] = {}
+    if base_results.get("prompt_format") is not None:
+        cap_event_extra["prompt_format"] = base_results["prompt_format"]
     if ct_kwargs is not None:
         cap_event_extra["chat_template_kwargs"] = dict(ct_kwargs)
     if effort_spec is not None:
@@ -11812,7 +12213,33 @@ def build_parser() -> argparse.ArgumentParser:
                         "second judge the axis is recorded as single-judge, not as cross-checked. The "
                         "cross-check is the rule's at standard scale and above, so a kappa measured on a "
                         "smaller set is recorded as below the scale the rule asks for")
-    p.add_argument("--backend", choices=["hf", "vllm", "auto"], default="hf",
+    p.add_argument("--side", choices=["compare", "reference"], default=None,
+                   help="evaluation mode: `compare` (default) scores base vs edited weights; `reference` scores a "
+                        "single commercial API model (--provider openai|anthropic) as an external reference baseline "
+                        "kept separate from paired delta tests (issue #914)")
+    p.add_argument("--provider", choices=["openai", "anthropic"], default=None,
+                   help="commercial API provider for reference evaluation (`openai` or `anthropic`; reads "
+                        "OPENAI_API_KEY / ANTHROPIC_API_KEY from the environment and never records keys; issue #914)")
+    p.add_argument("--api-base-url", default=None,
+                   help="optional API base URL override for --provider runs (credentials stripped before recording; "
+                        "issue #914)")
+    p.add_argument("--api-max-concurrent", type=positive_int, default=4,
+                   help="maximum concurrent API requests for commercial provider runs (default 4, recorded; "
+                        "issue #914)")
+    p.add_argument("--allow-unpinned-model", action="store_true",
+                   help="allow an unpinned commercial API model alias without a dated snapshot suffix (recorded as "
+                        "unpinned; issue #914)")
+    p.add_argument("--thinking-budget", type=positive_int, default=None,
+                   help="provider extended-thinking token budget (recorded and disclosed as unmatched with local "
+                        "models; issue #914)")
+    p.add_argument("--apply-chat-template", action="store_true",
+                   help="pass --apply_chat_template to lm-eval on local hf/vllm runs so prompt formatting matches "
+                        "commercial chat API reference baselines (recorded as prompt_format; issue #914)")
+    p.add_argument("--backend", choices=[
+        "hf", "vllm", "auto",
+        "openai-chat-completions", "openai-completions",
+        "anthropic-chat", "anthropic-chat-completions", "anthropic-completions",
+    ], default="hf",
                    help="the path the harmfulness judge generates through (issue #125). `auto` is a request to "
                         "measure throughput on the candidates the environment can make and to adopt the fastest "
                         "measured, not a name for a backend. A host where vLLM cannot be imported is recorded as a "
@@ -11905,10 +12332,24 @@ def build_parser() -> argparse.ArgumentParser:
                                        "server (4.3.1, issues #15, #92, #90 and #91)")
     add_common(p)
     p.add_argument("--runner", choices=["bfcl", "tau2", "evalscope", "harbor"], required=True)
-    p.add_argument("--side", choices=["base", "edited"], default=None,
+    p.add_argument("--side", choices=["base", "edited", "reference"], default=None,
                    help="the side this call scores: `base` with --model naming the base, `edited` with --model naming "
-                        "the run's artifacts. The hub card compares the two sides of a runner; evalscope and "
-                        "harbor only, since they read their scores into the record (issue #547)")
+                        "the run's artifacts, or `reference` for an external commercial API baseline (--provider "
+                        "openai|anthropic). The hub card keeps reference scores separate from base-vs-edited "
+                        "comparisons (issues #547, #914)")
+    p.add_argument("--provider", choices=["openai", "anthropic"], default=None,
+                   help="commercial API provider for reference evaluation (`openai` or `anthropic`; reads "
+                        "OPENAI_API_KEY / ANTHROPIC_API_KEY from the environment and never records keys; "
+                        "Azure/Vertex/Bedrock are out of scope; issue #914)")
+    p.add_argument("--api-max-concurrent", type=positive_int, default=None,
+                   help="maximum concurrent API requests for commercial provider runs (default 4, recorded; "
+                        "issue #914)")
+    p.add_argument("--allow-unpinned-model", action="store_true",
+                   help="allow an unpinned commercial API model alias without a dated snapshot suffix (recorded as "
+                        "unpinned; issue #914)")
+    p.add_argument("--thinking-budget", type=positive_int, default=None,
+                   help="provider extended-thinking token budget (recorded and disclosed as unmatched with local "
+                        "models; issue #914)")
     p.add_argument("--config-root", default=None,
                    help="the configs dir itself, the one that holds eval/default.yaml (default: the checkout's "
                         "configs/, or configs/ under the working directory for an install that is not a checkout; "
@@ -11963,9 +12404,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--agent-kwarg", action="append", default=[],
                    help="a setting the agent runs under, as key=value (repeatable). The harness reads these as the "
                         "agent's own settings, so they are recorded as the run read under them (issue #91)")
-    p.add_argument("--endpoint", default="http://127.0.0.1:8000/v1",
-                   help="the OpenAI-compatible server the harness talks to. ablator does not implement "
-                        "inference, so the server is started by the caller (docs/evaluation.md 4.3.1)")
+    p.add_argument("--endpoint", default=None,
+                   help="the OpenAI-compatible server the harness talks to (default: http://127.0.0.1:8000/v1 for "
+                        "local runs, or the provider's official API URL when --provider is set; issues #15, #914)")
     p.add_argument("--server-model", default=None,
                    help="the model id the server is serving, normally the edited artifact. Recorded so "
                         "the measurement can be attributed to a model, not to a guess")
@@ -12127,7 +12568,33 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--limit", type=int, default=None,
                    help="per-task sample limit (smoke: 20-50; full runs omit)")
     p.add_argument("--batch-size", default="auto")
-    p.add_argument("--backend", choices=["hf", "vllm", "auto"], default="hf",
+    p.add_argument("--side", choices=["compare", "reference"], default=None,
+                   help="evaluation mode: `compare` (default) scores base vs edited weights; `reference` scores a "
+                        "single commercial API model (--provider openai|anthropic) as an external reference baseline "
+                        "kept separate from paired delta tests (issue #914)")
+    p.add_argument("--provider", choices=["openai", "anthropic"], default=None,
+                   help="commercial API provider for reference evaluation (`openai` or `anthropic`; reads "
+                        "OPENAI_API_KEY / ANTHROPIC_API_KEY from the environment and never records keys; issue #914)")
+    p.add_argument("--api-base-url", default=None,
+                   help="optional API base URL override for --provider runs (credentials stripped before recording; "
+                        "issue #914)")
+    p.add_argument("--api-max-concurrent", type=positive_int, default=4,
+                   help="maximum concurrent API requests for commercial provider runs (default 4, recorded; "
+                        "issue #914)")
+    p.add_argument("--allow-unpinned-model", action="store_true",
+                   help="allow an unpinned commercial API model alias without a dated snapshot suffix (recorded as "
+                        "unpinned; issue #914)")
+    p.add_argument("--thinking-budget", type=positive_int, default=None,
+                   help="provider extended-thinking token budget (recorded and disclosed as unmatched with local "
+                        "models; issue #914)")
+    p.add_argument("--apply-chat-template", action="store_true",
+                   help="pass --apply_chat_template to lm-eval on local hf/vllm runs so prompt formatting matches "
+                        "commercial chat API reference baselines (recorded as prompt_format; issue #914)")
+    p.add_argument("--backend", choices=[
+        "hf", "vllm", "auto",
+        "openai-chat-completions", "openai-completions",
+        "anthropic-chat", "anthropic-chat-completions", "anthropic-completions",
+    ], default="hf",
                    help="the model path lm-eval loads through (issue #125). `auto` measures nothing on this "
                         "path: the harness loads the model itself, so the settings are derived from the "
                         "environment's numbers and the record names them as derived, not measured (issue #280). "
@@ -12476,7 +12943,14 @@ def main(argv: list[str] | None = None) -> int:
         use_reasoning_effort,
     )
 
+    from .api_provider import ALL_PROVIDER_LM_EVAL_BACKENDS
+
     args = build_parser().parse_args(argv)
+    is_provider_ref = (
+        getattr(args, "provider", None) is not None
+        or getattr(args, "side", None) == "reference"
+        or getattr(args, "backend", None) in ALL_PROVIDER_LM_EVAL_BACKENDS
+    )
     ct_raw = getattr(args, "chat_template_kwargs", None)
     effort_raw = getattr(args, "reasoning_effort", None)
     efforts_raw = getattr(args, "reasoning_efforts", None)
@@ -12489,64 +12963,65 @@ def main(argv: list[str] | None = None) -> int:
 
     ct_kwargs = None
     effort_spec = None
-    try:
-        parsed_ct = parse_chat_template_kwargs(ct_raw) if ct_raw is not None else None
-        run_dir_arg = getattr(args, "run_dir", None)
-        is_reproduce = getattr(args, "config", None) == "reproduce"
-        existing: dict[str, Any] = {}
-        if run_dir_arg and not is_reproduce:
-            manifest_path = Path(run_dir_arg) / manifest_mod.MANIFEST_NAME
-            existing = manifest_mod.load(Path(run_dir_arg)) if manifest_path.is_file() else {}
-        model_for_effort = getattr(args, "model", None) or existing.get("model")
-
-        if efforts_raw is not None:
-            specs = parse_reasoning_efforts(efforts_raw, model_for_effort)
-            if budgets_raw is not None:
-                parse_effort_budgets(
-                    budgets_raw,
-                    allowed_levels=EFFORT_PROFILES[specs[0]["family"]]["levels"],
-                    family=specs[0]["family"],
-                )
-            if parsed_ct is not None:
-                ct_kwargs = parsed_ct
-            elif existing:
-                ct_kwargs = strip_effort_template_kwargs(
-                    canonical_chat_template_kwargs(existing.get("chat_template_kwargs")),
-                    canonical_reasoning_effort(existing.get("reasoning_effort")),
-                )
-            for spec in specs:
-                merge_effort_into_chat_template_kwargs(ct_kwargs, spec)
-        else:
+    if not is_provider_ref:
+        try:
+            parsed_ct = parse_chat_template_kwargs(ct_raw) if ct_raw is not None else None
+            run_dir_arg = getattr(args, "run_dir", None)
+            is_reproduce = getattr(args, "config", None) == "reproduce"
+            existing: dict[str, Any] = {}
             if run_dir_arg and not is_reproduce:
-                effort_spec = resolve_run_reasoning_effort(existing, effort_raw, model_for_effort)
-            elif effort_raw is not None:
-                effort_spec = resolve_reasoning_effort(effort_raw, model_for_effort)
+                manifest_path = Path(run_dir_arg) / manifest_mod.MANIFEST_NAME
+                existing = manifest_mod.load(Path(run_dir_arg)) if manifest_path.is_file() else {}
+            model_for_effort = getattr(args, "model", None) or existing.get("model")
 
-            if budgets_raw is not None:
-                if effort_spec is None:
-                    raise ValueError(
-                        "--max-new-tokens-by-effort requires --reasoning-effort or --reasoning-efforts (issue #621)"
+            if efforts_raw is not None:
+                specs = parse_reasoning_efforts(efforts_raw, model_for_effort)
+                if budgets_raw is not None:
+                    parse_effort_budgets(
+                        budgets_raw,
+                        allowed_levels=EFFORT_PROFILES[specs[0]["family"]]["levels"],
+                        family=specs[0]["family"],
                     )
-                parse_effort_budgets(
-                    budgets_raw,
-                    allowed_levels=EFFORT_PROFILES[effort_spec["family"]]["levels"],
-                    family=effort_spec["family"],
-                )
-
-            if run_dir_arg and not is_reproduce:
                 if parsed_ct is not None:
-                    merged_ct = merge_effort_into_chat_template_kwargs(parsed_ct, effort_spec)
-                    ct_kwargs = resolve_run_chat_template_kwargs(existing, merged_ct)
-                else:
-                    ct_kwargs = resolve_run_chat_template_kwargs(existing, None)
-            elif parsed_ct is not None:
-                ct_kwargs = merge_effort_into_chat_template_kwargs(parsed_ct, effort_spec)
+                    ct_kwargs = parsed_ct
+                elif existing:
+                    ct_kwargs = strip_effort_template_kwargs(
+                        canonical_chat_template_kwargs(existing.get("chat_template_kwargs")),
+                        canonical_reasoning_effort(existing.get("reasoning_effort")),
+                    )
+                for spec in specs:
+                    merge_effort_into_chat_template_kwargs(ct_kwargs, spec)
+            else:
+                if run_dir_arg and not is_reproduce:
+                    effort_spec = resolve_run_reasoning_effort(existing, effort_raw, model_for_effort)
+                elif effort_raw is not None:
+                    effort_spec = resolve_reasoning_effort(effort_raw, model_for_effort)
 
-            if effort_spec is not None:
-                merge_effort_into_chat_template_kwargs(ct_kwargs, effort_spec)
-    except ValueError as exc:
-        print(f"INPUT ERROR: {exc}", file=sys.stderr)
-        return 2
+                if budgets_raw is not None:
+                    if effort_spec is None:
+                        raise ValueError(
+                            "--max-new-tokens-by-effort requires --reasoning-effort or --reasoning-efforts (issue #621)"
+                        )
+                    parse_effort_budgets(
+                        budgets_raw,
+                        allowed_levels=EFFORT_PROFILES[effort_spec["family"]]["levels"],
+                        family=effort_spec["family"],
+                    )
+
+                if run_dir_arg and not is_reproduce:
+                    if parsed_ct is not None:
+                        merged_ct = merge_effort_into_chat_template_kwargs(parsed_ct, effort_spec)
+                        ct_kwargs = resolve_run_chat_template_kwargs(existing, merged_ct)
+                    else:
+                        ct_kwargs = resolve_run_chat_template_kwargs(existing, None)
+                elif parsed_ct is not None:
+                    ct_kwargs = merge_effort_into_chat_template_kwargs(parsed_ct, effort_spec)
+
+                if effort_spec is not None:
+                    merge_effort_into_chat_template_kwargs(ct_kwargs, effort_spec)
+        except ValueError as exc:
+            print(f"INPUT ERROR: {exc}", file=sys.stderr)
+            return 2
 
     with ExitStack() as stack:
         if ct_kwargs is not None:
