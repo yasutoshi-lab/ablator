@@ -420,7 +420,25 @@ class ServedGeneration:
             if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
                 raise ValueError(f"The generation server on {self.root} returned {reply!r:.300} for one completion "
                                  "(issue #957)")
-            return read_choice(choices[0], tokenizer)
+            completion = read_choice(choices[0], tokenizer)
+            if len(completion.ids) > int(max_new_tokens) and completion.ids_from != RETOKENIZED:
+                # A server that ignored `max_tokens` read a different budget than the run named. Text tokenized again
+                # need not come back as the count the server generated, so its count is not read as the server's
+                # (PR #958 review round 1). Validate per completion so a misconfigured server stops immediately
+                # without submitting the rest of the prompt set (PR #1091 review round 4).
+                raise ValueError(f"The generation server returned {len(completion.ids)} ids for a budget of "
+                                 f"{max_new_tokens} (issue #957)")
+            if (completion.finish_reason == "length" and completion.ids_from != RETOKENIZED
+                    and len(completion.ids) < int(max_new_tokens)):
+                # A reply that stopped on its length short of the budget was cut by the server (its context, or a cap
+                # of its own), not by the run's budget: the probe would not count it as reaching the cap, and the
+                # record would name a budget the generation did not read (issue #962). Text tokenized again need not
+                # come back as the count the server generated, so its count is not read here.
+                raise ValueError(f"The generation server stopped a generation on its length after "
+                                 f"{len(completion.ids)} ids, short of the budget of {max_new_tokens}, so it read a "
+                                 "budget other than the one the run named; start the server with a longer context "
+                                 "(issue #962)")
+            return completion
 
         from concurrent.futures import FIRST_COMPLETED, wait
 
@@ -453,22 +471,6 @@ class ServedGeneration:
             pool.shutdown(wait=True)
         out = [c for c in out if c is not None]
         for completion in out:
-            if len(completion.ids) > int(max_new_tokens) and completion.ids_from != RETOKENIZED:
-                # A server that ignored `max_tokens` read a different budget than the run named. Text tokenized again
-                # need not come back as the count the server generated, so its count is not read as the server's
-                # (PR #958 review round 1).
-                raise ValueError(f"The generation server returned {len(completion.ids)} ids for a budget of "
-                                 f"{max_new_tokens} (issue #957)")
-            if (completion.finish_reason == "length" and completion.ids_from != RETOKENIZED
-                    and len(completion.ids) < int(max_new_tokens)):
-                # A reply that stopped on its length short of the budget was cut by the server (its context, or a cap
-                # of its own), not by the run's budget: the probe would not count it as reaching the cap, and the
-                # record would name a budget the generation did not read (issue #962). Text tokenized again need not
-                # come back as the count the server generated, so its count is not read here.
-                raise ValueError(f"The generation server stopped a generation on its length after "
-                                 f"{len(completion.ids)} ids, short of the budget of {max_new_tokens}, so it read a "
-                                 "budget other than the one the run named; start the server with a longer context "
-                                 "(issue #962)")
             self.ids_from[completion.ids_from] = self.ids_from.get(completion.ids_from, 0) + 1
             reason = str(completion.finish_reason)
             self.finish_reasons[reason] = self.finish_reasons.get(reason, 0) + 1
