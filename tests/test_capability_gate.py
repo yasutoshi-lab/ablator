@@ -435,4 +435,49 @@ def test_incomplete_aggregate_not_definitive_fail_and_wildcard_category_reassign
     assert resolve_task_category("gsm8k", cats) == "custom_gsm"
 
 
+def test_wildcard_measurability_exclusion_and_unmeasurable_active_mode():
+    # 1. Wildcard measurability exclusion applies to expanded missing task (excluded, not incomplete)
+    comp = capability.compare(
+        {
+            "tasks": ["mmlu", "ruler_*"],
+            "scores": {
+                "mmlu": {"acc,none": 0.70},
+                "ruler_niah_4k": {"acc,none": 0.90},
+            },
+        },
+        {
+            "tasks": ["mmlu", "ruler_*"],
+            "scores": {
+                "mmlu": {"acc,none": 0.70},
+            },
+        },
+        measurability={
+            "tasks": {
+                "ruler_*": {
+                    "exclude_from_gate": True,
+                    "category": "context_length",
+                    "reason": "context limit too short",
+                }
+            }
+        },
+    )
+    assert comp["gate"]["verdict"] == "pass"
+    assert comp["gate"]["passed"] is True
+    assert "ruler_niah_4k" not in comp["gate"]["unmeasured_tasks"]
+    assert "ruler_niah_4k" in comp["gate"]["excluded_tasks"]
+
+    # 2. Active mode with unmeasurable verdict prevents combined pass
+    off_gate = evaluate_capability_gate({"gsm8k": _delta(-0.5)}, mode="off")
+    on_gate = evaluate_capability_gate(
+        {"gsm8k": _delta(-0.5)},
+        measurability={"tasks": {"gsm8k": {"exclude_from_gate": True, "category": "chance_floor"}}},
+        mode="on",
+    )
+    assert on_gate["verdict"] == "unmeasurable"
+    combined = evaluate_thinking_modes_gate({"off": off_gate, "on": on_gate})
+    assert combined["verdict"] == "incomplete"
+    assert combined["passed"] is None
+
+
+
 

@@ -217,9 +217,18 @@ def evaluate_capability_gate(
     excluded_auxiliary: dict[str, dict[str, Any]] = {}
     task_category_of: dict[str, str] = {}
 
+    def _lookup_excluded(task_name: str) -> dict[str, Any] | None:
+        direct = excluded_map.get(task_name)
+        if direct is not None:
+            return direct
+        for pat, ex_val in excluded_map.items():
+            if any(ch in pat for ch in "*?[") and fnmatch.fnmatchcase(task_name, pat):
+                return ex_val
+        return None
+
     for task in ordered_candidates:
-        if task in excluded_map:
-            ex = excluded_map[task]
+        ex = _lookup_excluded(task)
+        if ex is not None:
             if ex.get("auxiliary"):
                 excluded_auxiliary[task] = ex
             else:
@@ -491,6 +500,10 @@ def evaluate_thinking_modes_gate(
 
     measurable_modes = [m for m in evaluated_modes if modes_out[m].get("passed") is not None]
     incomplete_modes = [m for m in evaluated_modes if modes_out[m].get("verdict") == "incomplete"]
+    unmeasurable_modes = [
+        m for m in evaluated_modes
+        if modes_out[m].get("passed") is None and m not in incomplete_modes
+    ]
     if failed_modes:
         passed: bool | None = False
         verdict = "fail"
@@ -500,6 +513,9 @@ def evaluate_thinking_modes_gate(
     elif not measurable_modes:
         passed = None
         verdict = "unmeasurable"
+    elif unmeasurable_modes:
+        passed = None
+        verdict = "incomplete"
     elif red_flag_modes:
         passed = True
         verdict = "stop_and_investigate"
