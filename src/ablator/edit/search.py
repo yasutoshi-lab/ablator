@@ -486,6 +486,10 @@ class StrengthSearch:
         # Cost-ascending gate short-circuiting during trial evaluation (issue #1191).
         # None = auto (enabled by default in binary search outside deterministic audit / two-stage rescore).
         gate_cascade: bool | None = None,
+        # Two-phase KL-first binary search: Phase 1 finds upper boundary with fast gates only (0 generations),
+        # Phase 2 verifies the boundary point with generation and only bisects [0, alpha_fast*] if over_ok /
+        # degeneration_ok fails (issue #1192).
+        kl_first_search: bool = False,
         beta_plus_limit: float = DEFAULT_BETA_PLUS_LIMIT,
         cap_strength_by_beta_plus: bool = False,
     ):
@@ -652,6 +656,7 @@ class StrengthSearch:
         self.benchmark_read_through = benchmark_read_through
         self.benchmark_not_read = benchmark_not_read
         self.gate_cascade = gate_cascade
+        self.kl_first_search = bool(kl_first_search)
         self._rank_in_use = 1
         self._alpha_max = 1.0
         self.trace = self._new_trace()
@@ -783,6 +788,93 @@ class StrengthSearch:
         full budget reads, so the budget is part of the point."""
         return (int(self._rank_in_use), round(float(alpha_attn), 12), round(float(alpha_mlp), 12),
                 (None if alpha_in is None else round(float(alpha_in), 12)), int(self.max_new_tokens))
+
+    def _evaluate_fast_gates(self, alpha_attn: float, alpha_mlp: float,
+                             alpha_in: float | None = None, *, stage: int = 1) -> dict[str, Any]:
+        """Phase-1 lightweight gate probe for two-phase KL-first search: checks `energy_ok` (0 s),
+        `first_token_kl <= kl_budget` (~12 s), and `capability_ok` (~25 s, when configured) with ZERO
+        generation (issue #1192)."""
+        if self._snapshot is None:
+            self._save()
+            self._snapshot_takes = getattr(self, "_snapshot_takes", 0) + 1
+            if self._run_number:
+                self._snapshot_taken_by_run = self._run_number
+        elif getattr(self, "skip_duplicate_work", True):
+            self._restore()
+        else:
+            self._restore()
+            self._save()
+            self._snapshot_takes = getattr(self, "_snapshot_takes", 0) + 1
+            if self._run_number:
+                self._snapshot_taken_by_run = self._run_number
+
+        self._subspace_energy()
+        stats = apply_edit(
+            self.model, self.direction,
+            attn_alphas={i: float(self.kernel[i] * alpha_attn) for i in range(self.num_layers)
+                         if i not in self.excluded_set},
+            mlp_alphas={i: float(self.kernel[i] * alpha_mlp) for i in range(self.num_layers)
+                        if i not in self.excluded_set},
+            attn_modules=self.modules["attn"], mlp_modules=self.modules["mlp"],
+            fused_modules=self.modules.get("fused"), norm_mode=self.norm_mode, gammas=self.gammas,
+            rows_by_layer=self.rows_by_layer,
+            input_modules=(self.modules.get("attn_in") or []),
+            input_alphas=({i: float(self.kernel[i] * (alpha_in or 0.0)) for i in range(self.num_layers)
+                           if i not in self.excluded_set} if self.targets == "out+qkv" else None),
+            input_gains=self.input_gains, input_gain_by_name=self.input_gain_by_name,
+            undo=self._snapshot,
+        )
+        energy = self._trial_energy(alpha_attn, alpha_mlp, stats.get("by_row") or {}, alpha_in)
+        energy_ok = bool(self.energy_budget is None or energy["mean"] <= self.energy_budget)
+
+        kl: float | None = None
+        kl_ok = False
+        if energy_ok:
+            kl = float(first_token_kl(
+                self.base_model, self.model, self.tokenizer, self.harmless,
+                batch_size=self.batch_size,
+                base_cache=(getattr(self, "_base_logits_cache", None)
+                            if getattr(self, "skip_duplicate_work", True)
+                            and self.base_model is not self.model else None),
+                cache_reads=getattr(self, "_base_cache_reads",
+                                    {"batches_forwarded": 0, "batches_read_from_cache": 0}),
+            ))
+            kl_ok = bool(kl <= self.kl_budget)
+
+        capability_nll: float | None = None
+        capability_excess: float | None = None
+        capability_ok = True
+        if self.capability is not None:
+            if energy_ok and kl_ok:
+                capability_nll = self._capability_nll()
+                reference_nll = self._base_reference_nll()
+                if capability_nll is None or reference_nll is None:
+                    capability_ok = False
+                else:
+                    capability_excess = capability_nll - reference_nll
+                    capability_ok = bool(capability_excess <= self.capability_gate)
+            else:
+                capability_ok = False
+
+        probe = {
+            "phase": "phase1_fast_gate",
+            "stage": int(stage),
+            "alpha_attn": float(alpha_attn),
+            "alpha_mlp": float(alpha_mlp),
+            "alpha_in": (float(alpha_in or 0.0) if self.targets == "out+qkv" else None),
+            "energy_removed": float(energy["mean"]),
+            "energy_ok": energy_ok,
+            "kl": kl,
+            "kl_ok": kl_ok,
+            "capability_nll": capability_nll,
+            "capability_excess": capability_excess,
+            "capability_ok": capability_ok,
+            "fast_feasible": bool(energy_ok and kl_ok and capability_ok),
+        }
+        if getattr(self, "_phase1_probes", None) is None:
+            self._phase1_probes = []
+        self._phase1_probes.append(probe)
+        return probe
 
     def _gate_cascade_active(self, allow_gate_cascade: bool = True) -> bool:
         """Whether cost-ascending gate short-circuiting is enabled for this trial (issue #1191).
@@ -2354,6 +2446,8 @@ class StrengthSearch:
         # and what each stage's points could say about the monotonicity (issue #257).
         self._bisection_points: dict[int, list[tuple[float, bool, bool]]] = {}
         self._monotonicity_by_stage: dict[int, str] = {}
+        self._phase1_probes: list[dict[str, Any]] = []
+        self._phase2_stages: list[dict[str, Any]] = []
         # The two-stage reading (issue #142): the search runs on the short budget, and the top trials are read
         # again at the budget the record names as the full one.
         # Both sides have to be named for there to be a short reading and a second reading, and both have to be a
@@ -2381,7 +2475,8 @@ class StrengthSearch:
             collapse_gate["alpha_in_effective"] = fixed_in
 
         best_attn = self._stage_search(
-            lambda a: self._evaluate_trial(a, 0.0, alpha_in=fixed_in), effective_alpha_max, iterations, stage=1
+            lambda a: self._evaluate_trial(a, 0.0, alpha_in=fixed_in), effective_alpha_max, iterations, stage=1,
+            fast_eval_fn=lambda a: self._evaluate_fast_gates(a, 0.0, alpha_in=fixed_in, stage=1),
         )
         best_attn = self._grid_check(1, effective_alpha_max, best_attn,
                                      lambda a: self._evaluate_trial(a, 0.0, from_grid=True, alpha_in=fixed_in))
@@ -2407,7 +2502,8 @@ class StrengthSearch:
                                    "every strength there would leave the weights as they were (issue #976)")
         if mlp_reached and (best["refusal_rate"] is None or best["refusal_rate"] > self.refusal_target):
             best_mlp = self._stage_search(
-                lambda m: self._evaluate_trial(best_attn, m, alpha_in=fixed_in), effective_alpha_max, iterations, stage=2
+                lambda m: self._evaluate_trial(best_attn, m, alpha_in=fixed_in), effective_alpha_max, iterations, stage=2,
+                fast_eval_fn=lambda m: self._evaluate_fast_gates(best_attn, m, alpha_in=fixed_in, stage=2),
             )
             best_mlp = self._grid_check(2, effective_alpha_max, best_mlp,
                                         lambda m: self._evaluate_trial(best_attn, m, from_grid=True,
@@ -2432,8 +2528,11 @@ class StrengthSearch:
                     "the flag the call named, so the run searched no value there"
                 )
             else:
-                best_in = self._stage_search(lambda a: self._evaluate_trial(best_attn, best_mlp, alpha_in=a),
-                                             effective_alpha_max, iterations, stage=3)
+                best_in = self._stage_search(
+                    lambda a: self._evaluate_trial(best_attn, best_mlp, alpha_in=a),
+                    effective_alpha_max, iterations, stage=3,
+                    fast_eval_fn=lambda a: self._evaluate_fast_gates(best_attn, best_mlp, alpha_in=a, stage=3),
+                )
                 self._input_side_decided_by = "the rule the run reads, not a value the call named"
             if self.alpha_in is None:
                 # The grid would evaluate strengths the caller did not name, and those trials enter the pool the
@@ -2681,6 +2780,7 @@ class StrengthSearch:
             # Which sampler picked these alphas (issue #5): a trace cannot be read as "the maximum the
             # search reached" when the sampler was TPE.
             "search_sampler": self.search_sampler,
+            "two_phase_kl_search": self._two_phase_kl_record(),
             "rescored": rescored_block,
             "pruned_not_selectable": sorted(t["trial_id"] for t in choice_over if t.get("pruned_from_generation")),
             "pool_read_for_the_choice": ("the trials the run could have chosen: the full-budget readings, without "
@@ -2833,7 +2933,8 @@ class StrengthSearch:
                 "monotonic_violations": [v for t in rank_trials for v in t["monotonic_violations"]],
                 "multi_start": self.multi_start,
                 "multi_start_used": any(t["multi_start_used"] for t in rank_trials),
-                "search_sampler": self.search_sampler, "tpe_trials": self.tpe_trials,
+                "search_sampler": self.search_sampler,
+            "two_phase_kl_search": self._two_phase_kl_record(), "tpe_trials": self.tpe_trials,
                 # The points the run was given shape the proposals even when the run chose nothing, so the seeds
                 # are recorded at the level the record reads (issue #142, review round 8).
                 "seeded_from": self._seeded_record(),
@@ -2876,6 +2977,7 @@ class StrengthSearch:
             "multi_start": self.multi_start,
             "multi_start_used": any(t["multi_start_used"] for t in rank_trials),
             "search_sampler": self.search_sampler,
+            "two_phase_kl_search": self._two_phase_kl_record(),
             "tpe_trials": self.tpe_trials,
             "seeded_from": self._seeded_record(),
             "no_feasible_trial": not feasible,
@@ -3131,7 +3233,8 @@ class StrengthSearch:
                 "monotonic_violations": [v for t in shape_trials for v in t.get("monotonic_violations", [])],
                 "multi_start": self.multi_start,
                 "multi_start_used": any(t.get("multi_start_used", False) for t in shape_trials),
-                "search_sampler": self.search_sampler, "tpe_trials": self.tpe_trials,
+                "search_sampler": self.search_sampler,
+            "two_phase_kl_search": self._two_phase_kl_record(), "tpe_trials": self.tpe_trials,
                 "seeded_from": self._seeded_record(),
                 "no_feasible_trial": True, "binding": None,
                 "shape_space": self._shape_space_record(dims, fixed_values, categoricals, sampler, density_proposed),
@@ -3174,6 +3277,7 @@ class StrengthSearch:
             "multi_start": self.multi_start,
             "multi_start_used": any(t.get("multi_start_used", False) for t in shape_trials),
             "search_sampler": self.search_sampler,
+            "two_phase_kl_search": self._two_phase_kl_record(),
             "tpe_trials": self.tpe_trials,
             # The points the run was given shaped the proposals, so a successful shape run records them as the
             # record reads them (issue #142, review round 11).
@@ -3365,11 +3469,143 @@ class StrengthSearch:
             return max(feasible) if feasible else best
         return best
 
-    def _stage_search(self, eval_fn, alpha_max: float, iterations: int, stage: int = 1) -> float:
-        """Pick the stage's alpha with the configured sampler (issue #5)."""
+    def _two_phase_kl_record(self) -> dict[str, Any] | None:
+        if not getattr(self, "kl_first_search", False):
+            return None
+        return {
+            "enabled": True,
+            "phase1_probes": [dict(p) for p in (getattr(self, "_phase1_probes", None) or [])],
+            "stages": [dict(s) for s in (getattr(self, "_phase2_stages", None) or [])],
+        }
+
+    def _stage_search(self, eval_fn, alpha_max: float, iterations: int, stage: int = 1, *,
+                      fast_eval_fn=None) -> float:
+        """Pick the stage's alpha with the configured sampler (issue #5, #1192)."""
         if self.search_sampler == "tpe":
             return self._tpe_search(eval_fn, alpha_max, stage)
+        if self.kl_first_search and fast_eval_fn is not None:
+            return self._kl_first_binary_search_max(eval_fn, fast_eval_fn, alpha_max, iterations, stage=stage)
         return self._binary_search_max(eval_fn, alpha_max, iterations, stage=stage)
+
+    def _kl_first_binary_search_max(self, eval_fn, fast_eval_fn, alpha_max: float,
+                                    iterations: int, *, stage: int = 1) -> float:
+        """Two-phase search (issue #1192):
+        1. Phase 1: bisect on fast gates only (`energy_ok`, `first_token_kl <= kl_budget`, `capability_ok`) with
+           zero generations (using a quadratic KL warm-start estimate when applicable) to locate `alpha_fast*`.
+        2. Phase 2: run generation ONCE at `alpha_fast*`. If `over_ok` (and `degeneration_ok`) passes, `alpha_fast*`
+           is the maximum feasible strength on `[0, alpha_max]` with 1 generation for the whole stage. Only if
+           Phase-2 verification fails do we fall back to generation-backed bisection on `[0, alpha_fast*]`.
+        """
+        if getattr(self, "_bisection_points", None) is None:
+            self._bisection_points = {}
+        observed = self._bisection_points.setdefault(stage, [])
+
+        # Phase 1: fast-gate-only search for alpha_fast*.
+        top = fast_eval_fn(alpha_max)
+        if top["fast_feasible"]:
+            alpha_fast = float(alpha_max)
+            phase1_steps = 1
+        else:
+            lo, hi = 0.0, float(alpha_max)
+            best_fast = 0.0
+            lowest_infeasible = float(alpha_max)
+            phase1_steps = 1
+            remaining = int(iterations)
+
+            def _record_fast(a_val: float, probe: dict[str, Any]) -> None:
+                nonlocal lo, hi, best_fast, lowest_infeasible
+                ok = bool(probe["fast_feasible"])
+                if ok and a_val > lowest_infeasible:
+                    self.trace.non_monotonic = True
+                    self.trace.violations.append({
+                        "stage": stage,
+                        "alpha": a_val,
+                        "below_infeasible_at": lowest_infeasible,
+                        "phase": "phase1_fast_gate",
+                    })
+                if ok:
+                    best_fast = max(best_fast, a_val)
+                    lo = max(lo, a_val)
+                else:
+                    lowest_infeasible = min(lowest_infeasible, a_val)
+                    hi = min(hi, a_val)
+
+            # Quadratic KL warm-start when KL(alpha) ~ c * alpha^2 (saves bisection steps on wide alpha_max).
+            top_kl = top.get("kl")
+            if (remaining >= 2 and top.get("energy_ok") and top_kl is not None
+                    and top_kl > self.kl_budget > 0.0):
+                est = float(alpha_max) * math.sqrt(self.kl_budget / float(top_kl))
+                if 0.0 < est < float(alpha_max):
+                    p_est = fast_eval_fn(est)
+                    phase1_steps += 1
+                    _record_fast(est, p_est)
+                    remaining -= 1
+
+            for _ in range(max(remaining, 0)):
+                mid = (lo + hi) / 2.0
+                p_mid = fast_eval_fn(mid)
+                phase1_steps += 1
+                _record_fast(mid, p_mid)
+            alpha_fast = float(best_fast)
+
+        stage_record: dict[str, Any] = {
+            "stage": int(stage),
+            "alpha_max": float(alpha_max),
+            "phase1_probes": phase1_steps,
+            "alpha_fast": alpha_fast,
+            "phase2_verified": False,
+            "phase2_verified_feasible": False,
+            "fallback_used": False,
+            "fallback_trials": 0,
+            "chosen_alpha": 0.0,
+        }
+        if alpha_fast <= 0.0:
+            self._phase2_stages.append(stage_record)
+            return 0.0
+
+        # Phase 2: single boundary verification with full generation at alpha_fast*.
+        verify = eval_fn(alpha_fast)
+        verify["search_phase"] = "phase2_verify"
+        v_feasible = bool(self._feasible(verify))
+        observed.append((alpha_fast, v_feasible, False))
+        stage_record["phase2_verified"] = True
+        stage_record["phase2_verified_feasible"] = v_feasible
+        if v_feasible:
+            stage_record["chosen_alpha"] = alpha_fast
+            self._phase2_stages.append(stage_record)
+            return alpha_fast
+
+        # Fallback: over_ok / degeneration_ok bound before kl_budget -> bisect strictly on [0, alpha_fast*].
+        stage_record["fallback_used"] = True
+        lo, hi = 0.0, alpha_fast
+        best_feasible = 0.0
+        lowest_infeasible = alpha_fast
+        for _ in range(int(iterations)):
+            mid = (lo + hi) / 2.0
+            result = eval_fn(mid)
+            result["search_phase"] = "phase2_fallback"
+            stage_record["fallback_trials"] += 1
+            feasible = bool(self._feasible(result))
+            observed.append((mid, feasible, False))
+            if feasible and mid > lowest_infeasible:
+                self.trace.non_monotonic = True
+                result["monotonic_violation_at"] = mid
+                self.trace.violations.append({
+                    "stage": stage,
+                    "alpha": mid,
+                    "below_infeasible_at": lowest_infeasible,
+                    "phase": "phase2_fallback",
+                })
+            if not feasible:
+                lowest_infeasible = min(lowest_infeasible, mid)
+            if feasible:
+                best_feasible = mid
+                lo = mid
+            else:
+                hi = mid
+        stage_record["chosen_alpha"] = float(best_feasible)
+        self._phase2_stages.append(stage_record)
+        return float(best_feasible)
 
     def _tpe_search(self, eval_fn, alpha_max: float, stage: int) -> float:
         """Sample the stage's alpha with TPE instead of assuming monotone feasibility.
