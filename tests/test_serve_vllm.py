@@ -1556,7 +1556,9 @@ def test_sigterm_during_startup_cleans_up_detached_vllm_process(tmp_path):
     slow_bin.write_text(
         f"#!{sys.executable}\n"
         "import os, pathlib, time\n"
-        f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8')\n"
+        f"tmp_pid = pathlib.Path({str(pid_file) + '.tmp'!r})\n"
+        f"tmp_pid.write_text(str(os.getpid()), encoding='utf-8')\n"
+        f"os.replace(tmp_pid, {str(pid_file)!r})\n"
         "time.sleep(60)\n",
         encoding="utf-8",
     )
@@ -1580,10 +1582,13 @@ def test_sigterm_during_startup_cleans_up_detached_vllm_process(tmp_path):
     )
     child_pid: int | None = None
     try:
-        for _ in range(100):
-            if pid_file.is_file() and pid_file.read_text(encoding="utf-8").strip():
-                child_pid = int(pid_file.read_text(encoding="utf-8").strip())
-                break
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline:
+            if pid_file.is_file():
+                text = pid_file.read_text(encoding="utf-8").strip()
+                if text:
+                    child_pid = int(text)
+                    break
             assert launcher.poll() is None, launcher.stderr.read().decode("utf-8", errors="replace")
             time.sleep(0.05)
         assert child_pid is not None
@@ -1596,7 +1601,8 @@ def test_sigterm_during_startup_cleans_up_detached_vllm_process(tmp_path):
         assert not rec.exists()
 
         # Detached child vLLM process must also have exited cleanly.
-        for _ in range(50):
+        exit_deadline = time.monotonic() + 10.0
+        while time.monotonic() < exit_deadline:
             if serve.process_started_at(child_pid) != child_ticks:
                 break
             time.sleep(0.05)
@@ -1718,7 +1724,8 @@ def test_live_port_hijack_by_foreign_process_is_refused(tmp_path):
         start_new_session=True,
     )
     try:
-        for _ in range(100):
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline:
             if serve.fetch_vllm_models(endpoint):
                 break
             time.sleep(0.05)
