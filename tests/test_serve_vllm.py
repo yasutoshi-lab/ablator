@@ -67,6 +67,25 @@ def _make_run_dir(
     return run_dir, artifacts, hashes
 
 
+def _populate_hub_cache(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    model: str = "org/base-model",
+    revision: str = REV_A,
+    config: dict | None = None,
+) -> Path:
+    cache_root = tmp_path / "hf-hub-cache"
+    snap = cache_root / ("models--" + model.strip("/").replace("/", "--")) / "snapshots" / revision
+    snap.mkdir(parents=True, exist_ok=True)
+    (snap / "config.json").write_text(
+        json.dumps(config if config is not None else {"model_type": "qwen2", "torch_dtype": "bfloat16"}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HF_HUB_CACHE", str(cache_root))
+    return snap
+
+
 def _free_port(host: str = "127.0.0.1") -> int:
     family = socket.AF_INET6 if ":" in host else socket.AF_INET
     with socket.socket(family, socket.SOCK_STREAM) as s:
@@ -371,6 +390,16 @@ def test_build_plan_base_and_edited_argv_and_server_args(tmp_path):
         ("base", ["--quantization=awq"], "quantization"),
         ("base", ["-q", "bitsandbytes"], "quantization"),
         ("base", ["-qfp8"], "quantization"),
+        ("base", ["--load-format", "dummy"], "--load-format"),
+        ("base", ["--load-format=dummy"], "--load-format"),
+        ("base", ["--load-format", "bitsandbytes"], "--load-format"),
+        ("base", ["--load-format", "gguf"], "--load-format"),
+        ("base", ["--load-format", "safetensors", "--load-format", "dummy"], "--load-format"),
+        ("base", ["--load-format"], "requires a value"),
+        ("base", ["--hf-config-path", "/tmp/other-cfg"], "conflicting --hf-config-path"),
+        ("base", ["--hf-overrides", '{"quantization_config":{"quant_method":"fp8"}}'], "quantization_config"),
+        ("base", ["--hf-overrides", '{"torch_dtype":"float16"}'], "non-BF16"),
+        ("base", ["--hf-overrides", "not-json"], "invalid JSON"),
         ("base", ["--max-model-len", "4096", "--max-model-len", "8192"], "conflicting duplicate"),
         ("base", ["--max-model-len", "0"], "positive integer"),
         ("base", ["--max-model-len", "notanint"], "positive integer"),
@@ -398,13 +427,75 @@ def test_validate_extra_args_deduplicates_matching_bf16_and_revision(tmp_path):
         run_dir,
         "base",
         extra_args=["--dtype", "bfloat16", "--dtype=bf16", "--revision", REV_A, f"--tokenizer-revision={REV_A}",
-                    "--tensor-parallel-size", "2"],
+                    "--load-format", "safetensors", "--tensor-parallel-size", "2"],
         require_vllm=False,
     )
     assert plan.server_args.count("--dtype") == 1
     assert plan.server_args.count("--revision") == 1
     assert plan.server_args.count("--tokenizer-revision") == 1
-    assert plan.server_args[-2:] == ["--tensor-parallel-size", "2"]
+    assert plan.server_args[-4:] == ["--load-format", "safetensors", "--tensor-parallel-size", "2"]
+
+
+def test_quantized_checkpoint_configs_are_refused(tmp_path, monkeypatch):
+    """Quantization declared in checkpoint config.json or manifest provenance violates the BF16 policy."""
+    # 1. Edited checkpoint with top-level quantization_config
+    run_ed, art_ed, _ = _make_run_dir(tmp_path / "ed-q", with_save=False)
+    art_ed.mkdir(parents=True)
+    (art_ed / "config.json").write_text(
+        json.dumps({"model_type": "qwen2", "quantization_config": {"quant_method": "fp8"}}),
+        encoding="utf-8",
+    )
+    (art_ed / "model.safetensors").write_bytes(b"weights")
+    m = manifest_mod.load(run_ed)
+    sizes = {p.name: p.stat().st_size for p in art_ed.iterdir()}
+    append_event(run_ed, m, "save", status="ok", path=str(art_ed), sizes=sizes, hashes=artifact_hashes(art_ed))
+    with pytest.raises(ValueError, match="quantization_config"):
+        serve.resolve_side(run_ed, "edited")
+
+    # 2. Edited VLM checkpoint with nested text_config.quantization_config
+    run_vlm, art_vlm, _ = _make_run_dir(tmp_path / "vlm-q", with_save=False)
+    art_vlm.mkdir(parents=True)
+    (art_vlm / "config.json").write_text(
+        json.dumps({"model_type": "qwen2_vl", "text_config": {"quantization_config": {"quant_method": "awq"}}}),
+        encoding="utf-8",
+    )
+    (art_vlm / "model.safetensors").write_bytes(b"weights")
+    m = manifest_mod.load(run_vlm)
+    sizes = {p.name: p.stat().st_size for p in art_vlm.iterdir()}
+    append_event(run_vlm, m, "save", status="ok", path=str(art_vlm), sizes=sizes, hashes=artifact_hashes(art_vlm))
+    with pytest.raises(ValueError, match="text_config.quantization_config"):
+        serve.resolve_side(run_vlm, "edited")
+
+    # 3. Local base model with quantization_config
+    local_q = tmp_path / "local-q-base"
+    local_q.mkdir(parents=True)
+    (local_q / "config.json").write_text(
+        json.dumps({"model_type": "qwen2", "quantization_config": {"bits": 4}}),
+        encoding="utf-8",
+    )
+    run_lb, _, _ = _make_run_dir(tmp_path / "lb-q", model=str(local_q), revision="local", with_save=False)
+    with pytest.raises(ValueError, match="quantization_config"):
+        serve.resolve_side(run_lb, "base")
+
+    # 4. Hub base model with quantized config.json in local HF cache
+    _populate_hub_cache(
+        tmp_path / "hub-q-cache",
+        monkeypatch,
+        model="org/quant-model",
+        revision=REV_A,
+        config={"model_type": "qwen2", "quantization_config": {"quant_method": "fp8"}},
+    )
+    run_hb, _, _ = _make_run_dir(tmp_path / "hb-q", model="org/quant-model", revision=REV_A, with_save=False)
+    with pytest.raises(ValueError, match="quantization_config"):
+        serve.resolve_side(run_hb, "base")
+
+    # 5. Manifest provenance recording non-BF16 dtype
+    run_dt = tmp_path / "prov-fp16"
+    m = init_manifest(run_dt, model="org/fp16-model", config="edit")
+    update(m, provenance={"source": "org/fp16-model", "revision": REV_A, "dtype": "torch.float16"})
+    manifest_mod.write(run_dt, m)
+    with pytest.raises(ValueError, match="non-BF16 dtype"):
+        serve.resolve_side(run_dt, "base")
 
 
 def test_ipv6_and_wildcard_host_normalization_and_probe_urls(tmp_path):
@@ -466,7 +557,8 @@ def test_cli_serve_rejects_bad_shell_quoting_and_stray_positionals(tmp_path, cap
 # ---------------------------------------------------------------------------
 
 
-def test_launch_and_verify_success_and_atomic_record_write(tmp_path):
+def test_launch_and_verify_success_and_atomic_record_write(tmp_path, monkeypatch):
+    _populate_hub_cache(tmp_path, monkeypatch)
     run_dir, _, _ = _make_run_dir(tmp_path, with_save=True)
     plan = serve.build_plan(
         run_dir,
@@ -513,12 +605,13 @@ def test_launch_and_verify_success_and_atomic_record_write(tmp_path):
     assert json.loads(rec_path.read_text(encoding="utf-8")) == record
 
 
-def test_launch_and_verify_accepts_hub_snapshot_root_and_minimal_models_response(tmp_path):
+def test_launch_and_verify_accepts_hub_snapshot_root_and_minimal_models_response(tmp_path, monkeypatch):
+    snap = _populate_hub_cache(tmp_path, monkeypatch)
     run_dir, _, _ = _make_run_dir(tmp_path, with_save=False)
     plan = serve.build_plan(run_dir, "base", port=8201, require_vllm=False)
 
     # Hub cache snapshot matching pinned revision
-    snap_root = f"/cache/huggingface/hub/models--org--base-model/snapshots/{REV_A}"
+    snap_root = str(snap)
     _, rec_snap = serve.launch_and_verify(
         plan,
         log=tmp_path / "a.log",
@@ -563,10 +656,12 @@ def test_launch_and_verify_accepts_hub_snapshot_root_and_minimal_models_response
         ([{"id": "org/base-model", "root": "org/base-model", "revision": REV_B}], "reports revision"),
         ([{"id": "org/base-model", "root": "org/base-model", "model_revision": REV_B}], "reports revision"),
         ([{"id": "org/base-model", "root": "org/base-model", "max_model_len": 8192}], "max_model_len=8192"),
+        ([{"id": "org/base-model", "root": "org/base-model", "quantization": "fp8"}], "quantization"),
         ([{"id": "org/base-model", "root": ""}], "invalid root"),
     ],
 )
-def test_launch_and_verify_stops_process_on_mismatch(tmp_path, models_payload, match):
+def test_launch_and_verify_stops_process_on_mismatch(tmp_path, monkeypatch, models_payload, match):
+    _populate_hub_cache(tmp_path, monkeypatch)
     run_dir, _, _ = _make_run_dir(tmp_path, with_save=False)
     plan = serve.build_plan(
         run_dir,
@@ -612,6 +707,59 @@ def test_launch_and_verify_stops_process_when_socket_not_owned(tmp_path):
             echo=lambda _msg: None,
         )
     assert proc._terminated is True
+
+
+def test_launch_and_verify_stops_process_when_hub_config_missing_or_quantized(tmp_path, monkeypatch):
+    # Empty HF cache: config.json not present -> stops spawned server and fails cleanly
+    empty_cache = tmp_path / "empty-cache"
+    empty_cache.mkdir()
+    monkeypatch.setenv("HF_HUB_CACHE", str(empty_cache))
+    run_dir, _, _ = _make_run_dir(tmp_path, with_save=False)
+    plan = serve.build_plan(run_dir, "base", port=8209, require_vllm=False)
+    proc_missing = _FakeProc(pid=779)
+    with pytest.raises(RuntimeError, match="could not locate config.json"):
+        serve.launch_and_verify(
+            plan,
+            log=tmp_path / "missing-cfg.log",
+            popen=lambda argv, **kw: proc_missing,
+            fetch_models=lambda _ep: [{"id": "org/base-model", "root": "org/base-model"}],
+            fetch_version=lambda _ep: None,
+            sleep=lambda _s: None,
+            is_free=lambda _h, _p: True,
+            lock_dir=tmp_path / "locks",
+            started_at=lambda _pid: 123,
+            owns_socket=lambda _pid, _h, _p: True,
+            echo=lambda _msg: None,
+        )
+    assert proc_missing._terminated is True
+
+    # Quantized config.json downloaded by vLLM into HF cache during launch -> stops server and fails cleanly
+    proc_quant = _FakeProc(pid=780)
+
+    def fetch_and_download_quant_cfg(_ep):
+        snap = empty_cache / "models--org--base-model" / "snapshots" / REV_A
+        snap.mkdir(parents=True, exist_ok=True)
+        (snap / "config.json").write_text(
+            json.dumps({"model_type": "qwen2", "quantization_config": {"quant_method": "fp8"}}),
+            encoding="utf-8",
+        )
+        return [{"id": "org/base-model", "root": "org/base-model"}]
+
+    with pytest.raises(RuntimeError, match="quantization_config"):
+        serve.launch_and_verify(
+            plan,
+            log=tmp_path / "quant-cfg.log",
+            popen=lambda argv, **kw: proc_quant,
+            fetch_models=fetch_and_download_quant_cfg,
+            fetch_version=lambda _ep: None,
+            sleep=lambda _s: None,
+            is_free=lambda _h, _p: True,
+            lock_dir=tmp_path / "locks",
+            started_at=lambda _pid: 124,
+            owns_socket=lambda _pid, _h, _p: True,
+            echo=lambda _msg: None,
+        )
+    assert proc_quant._terminated is True
 
 
 def test_launch_and_verify_stops_process_on_timeout_early_exit_and_toctou(tmp_path):
@@ -844,6 +992,9 @@ def test_agentic_reads_vllm_server_record_and_verifies_live_models_and_process(m
         {**rec_data, "server_args": rec_data["server_args"] + " --hf-token hf_leaked_token"},
         {**rec_data, "server_args": rec_data["server_args"] + " --hf-token=hf_leaked_token"},
         {**rec_data, "server_args": rec_data["server_args"] + " --hf-token"},
+        {**rec_data, "server_args": rec_data["server_args"] + " --load-format dummy"},
+        {**rec_data, "server_args": rec_data["server_args"] + " --hf-config-path /tmp/cfg"},
+        {**rec_data, "server_args": rec_data["server_args"] + ' --hf-overrides \'{"quantization_config":{"bits":4}}\''},
         {
             **rec_data,
             "source": {"repo": "org/base-model", "revision": "main"},
@@ -1148,6 +1299,7 @@ if __name__ == "__main__":
 
 def test_end_to_end_live_mock_vllm_server_through_agentic_and_publish(tmp_path, monkeypatch):
     """Real subprocess + real HTTP `/v1/models` + real `/proc/<pid>/stat` end-to-end across base & edited."""
+    _populate_hub_cache(tmp_path, monkeypatch, model="org/base-model", revision=REV_A)
     run_dir, artifacts, _ = _make_run_dir(tmp_path, model="org/base-model", revision=REV_A, with_save=True)
     mock_bin = tmp_path / "mock-vllm"
     mock_bin.write_text(MOCK_VLLM_SCRIPT.format(python=sys.executable), encoding="utf-8")
@@ -1306,6 +1458,7 @@ def test_describe_vllm_engine_reads_vendor_stamp(tmp_path, monkeypatch):
 
 def test_env_vllm_api_key_authenticates_probes_without_leaking_credentials(tmp_path, monkeypatch, capsys):
     """VLLM_API_KEY authenticates readiness and server-record probes without appearing in stdout or record JSON."""
+    _populate_hub_cache(tmp_path, monkeypatch, model="org/base-model", revision=REV_A)
     run_dir, _, _ = _make_run_dir(tmp_path, model="org/base-model", revision=REV_A, with_save=False)
     mock_bin = tmp_path / "mock-vllm"
     mock_bin.write_text(MOCK_VLLM_SCRIPT.format(python=sys.executable), encoding="utf-8")

@@ -52,13 +52,14 @@ VALID_SIDES = ("base", "edited")
 
 # Flags owned by `ablator serve` rather than arbitrary user passthrough args, so the recorded flags, the live endpoint
 # probe, and the weights loaded by vLLM cannot silently diverge.
-FORBIDDEN_EXTRA_FLAGS = frozenset({"--model", "-m", "--host", "--port", "--served-model-name"})
+FORBIDDEN_EXTRA_FLAGS = frozenset({"--model", "-m", "--host", "--port", "--served-model-name", "--hf-config-path"})
 SECRET_EXTRA_FLAGS = {
     "--api-key": "VLLM_API_KEY",
     "--hf-token": "HF_TOKEN",
 }
 UNSUPPORTED_TRANSPORT_FLAGS = frozenset({"--ssl-keyfile", "--ssl-certfile", "--ssl-ca-certs", "--uds"})
 QUANTIZATION_FLAGS = frozenset({"--quantization", "-q"})
+ALLOWED_LOAD_FORMATS = frozenset({"auto", "safetensors", "pt", "fastsafetensors", "npcache", "runai_streamer"})
 REVISION_EXTRA_FLAGS = frozenset({"--revision", "--tokenizer-revision"})
 # Immutable git commit hash (matching vendor.py and llama_cpp/convert.py): mutable branches, tags, and short hashes
 # are refused so `--side base` cannot drift from the weights that produced the edited artifact.
@@ -178,6 +179,107 @@ def process_started_at(pid: int | None, proc_root: Path = Path("/proc")) -> int 
         return None
 
 
+def _hf_hub_cache_dirs(download_dir: str | Path | None = None) -> list[Path]:
+    """Candidate local Hugging Face Hub cache directories (honoring --download-dir and HF env vars at runtime)."""
+    dirs: list[Path] = []
+    if download_dir is not None and str(download_dir).strip():
+        dirs.append(Path(download_dir).expanduser())
+    for env_var in ("HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE"):
+        val = os.environ.get(env_var)
+        if val and val.strip():
+            dirs.append(Path(val).expanduser())
+    hf_home = os.environ.get("HF_HOME")
+    if hf_home and hf_home.strip():
+        dirs.append(Path(hf_home).expanduser() / "hub")
+    else:
+        dirs.append(Path.home() / ".cache" / "huggingface" / "hub")
+    seen: set[Path] = set()
+    out: list[Path] = []
+    for d in dirs:
+        if d not in seen:
+            seen.add(d)
+            out.append(d)
+    return out
+
+
+def _find_cached_hub_config(
+    model: str,
+    revision: str,
+    *,
+    download_dir: str | Path | None = None,
+) -> Path | None:
+    """Locate cached ``config.json`` for Hub ``model`` at pinned ``revision``, or None if not cached locally."""
+    cache_name = "models--" + model.strip("/").replace("/", "--")
+    for cache_root in _hf_hub_cache_dirs(download_dir):
+        candidate = cache_root / cache_name / "snapshots" / revision / "config.json"
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _find_quantization_in_config(obj: Any, prefix: str = "") -> str | None:
+    """Return the first dotted path declaring quantization in a HF config dict, or None if unquantized."""
+    if not isinstance(obj, dict):
+        return None
+    for key in ("quantization_config", "quantization"):
+        val = obj.get(key)
+        if val not in (None, False, "", {}, []):
+            return f"{prefix}{key}"
+    for key, val in obj.items():
+        if isinstance(val, dict) and (key.endswith("_config") or key in ("text_config", "vision_config", "llm_config")):
+            found = _find_quantization_in_config(val, prefix=f"{prefix}{key}.")
+            if found is not None:
+                return found
+    return None
+
+
+def _validate_unquantized_config_file(config_path: Path) -> None:
+    """Verify a checkpoint's ``config.json`` declares no quantization configuration."""
+    try:
+        data = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"could not read checkpoint config {config_path}: {exc}") from None
+    if not isinstance(data, dict):
+        raise ValueError(f"checkpoint config {config_path} is not a JSON object")  # noqa: TRY004
+    q_key = _find_quantization_in_config(data)
+    if q_key is not None:
+        raise ValueError(
+            f"checkpoint config {config_path} sets {q_key}, which causes vLLM to load quantized weights "
+            f"and violates the BF16 policy"
+        )
+
+
+def _validate_hf_overrides(raw: str, *, context: str) -> None:
+    """Refuse ``--hf-overrides`` JSON that introduces quantization or overrides dtype away from BF16."""
+    try:
+        parsed = json.loads(raw)
+    except ValueError as exc:
+        raise ValueError(f"{context} has invalid JSON for --hf-overrides: {exc}") from None
+    if not isinstance(parsed, dict):
+        raise ValueError(f"{context} --hf-overrides must be a JSON object")  # noqa: TRY004
+    q_key = _find_quantization_in_config(parsed)
+    if q_key is not None:
+        raise ValueError(
+            f"{context} --hf-overrides sets {q_key}, which violates the BF16 no-quantization policy"
+        )
+    for dtype_key in ("dtype", "torch_dtype"):
+        val = parsed.get(dtype_key)
+        if val is not None and str(val).strip().lower() not in ALLOWED_BF16_VALUES:
+            raise ValueError(
+                f"{context} --hf-overrides sets non-BF16 {dtype_key}={val!r}; only {BF16_DTYPE} is allowed"
+            )
+
+
+def _extract_flag_value(args: list[str], name: str) -> str | None:
+    val: str | None = None
+    for idx, arg in enumerate(args):
+        if arg == name and idx + 1 < len(args):
+            val = args[idx + 1]
+        elif arg.startswith(name + "="):
+            val = arg.split("=", 1)[1]
+    return val
+
+
 def dir_fingerprint(path: Path) -> dict[str, tuple[int, int, int, int]]:
     """Fast filesystem fingerprint of every regular file in ``path`` (for TOCTOU detection during load)."""
     out: dict[str, tuple[int, int, int, int]] = {}
@@ -289,6 +391,14 @@ def _resolve_base_side(run_dir: Path, manifest: dict[str, Any]) -> SideTarget:
                 "but that directory does not exist"
             )
         resolved_dir = local_dir.resolve()
+        fp_before = dir_fingerprint(resolved_dir)
+        cfg_path = resolved_dir / "config.json"
+        if not cfg_path.is_file():
+            raise ValueError(f"local base model {resolved_dir} has no config.json to verify unquantized BF16 weights")
+        _validate_unquantized_config_file(cfg_path)
+        fp_after = dir_fingerprint(resolved_dir)
+        if fp_after != fp_before:
+            raise ValueError(f"local base model directory {resolved_dir} changed while being verified; try again")
         return SideTarget(
             side="base",
             run_dir=run_dir,
@@ -299,7 +409,7 @@ def _resolve_base_side(run_dir: Path, manifest: dict[str, Any]) -> SideTarget:
             source_revision="local",
             weights_dir=resolved_dir,
             resolved_from=resolved_from,
-            verified_fingerprint=dir_fingerprint(resolved_dir),
+            verified_fingerprint=fp_after,
         )
 
     if not rev_str or rev_str.lower() == "unknown":
@@ -314,6 +424,23 @@ def _resolve_base_side(run_dir: Path, manifest: dict[str, Any]) -> SideTarget:
             "an immutable 40-character commit SHA (branches, tags, and short hashes can drift); run "
             f"`ablator provenance --model {model} --run-dir {run_dir}` to pin the resolved commit"
         )
+
+    prov_q = _find_quantization_in_config(provenance)
+    if prov_q is not None:
+        raise ValueError(
+            f"{run_dir / manifest_mod.MANIFEST_NAME} provenance records {prov_q}, which violates the BF16 policy"
+        )
+    prov_dtype = provenance.get("dtype")
+    if isinstance(prov_dtype, str) and prov_dtype.strip():
+        norm_dtype = prov_dtype.strip().lower().removeprefix("torch.")
+        if norm_dtype not in ALLOWED_BF16_VALUES:
+            raise ValueError(
+                f"{run_dir / manifest_mod.MANIFEST_NAME} provenance records non-BF16 dtype {prov_dtype!r}; "
+                f"`ablator serve` enforces {BF16_DTYPE}"
+            )
+    cached_cfg = _find_cached_hub_config(model, rev_str)
+    if cached_cfg is not None:
+        _validate_unquantized_config_file(cached_cfg)
 
     return SideTarget(
         side="base",
@@ -364,6 +491,7 @@ def _resolve_edited_side(run_dir: Path, manifest: dict[str, Any], *, verify_hash
     )
     if not check["ok"]:
         raise ValueError(_format_artifact_failure(check))
+    _validate_unquantized_config_file(weights_dir / "config.json")
     unnamed = sorted(p.name for p in weights_dir.iterdir() if p.is_file() and p.name not in recorded_hashes)
     if unnamed:
         raise ValueError(
@@ -442,10 +570,10 @@ def validate_vllm_extra_args(extra_args: list[str], target: SideTarget) -> list[
             )
 
         if name in FORBIDDEN_EXTRA_FLAGS:
-            if name in ("--model", "-m"):
+            if name in ("--model", "-m", "--hf-config-path"):
                 raise ValueError(
                     f"conflicting {name} in vLLM args; `ablator serve` chooses the model ({target.model!r}) "
-                    "from --run-dir and --side"
+                    "and its config from --run-dir and --side"
                 )
             raise ValueError(
                 f"conflicting {name} in vLLM args; pass {name} directly to `ablator serve` instead"
@@ -456,6 +584,43 @@ def validate_vllm_extra_args(extra_args: list[str], target: SideTarget) -> list[
                 f"{name} is refused by `ablator serve`: quantization violates the BF16 policy and measures a "
                 "different model than the saved weights"
             )
+
+        if name == "--load-format":
+            if has_attached:
+                lf_val = attached
+                lf_tokens = [tok]
+                step = 1
+            else:
+                if idx + 1 >= len(tokens):
+                    raise ValueError("--load-format requires a value")
+                lf_val = tokens[idx + 1]
+                lf_tokens = [tok, lf_val]
+                step = 2
+            if lf_val is None or lf_val.strip().lower() not in ALLOWED_LOAD_FORMATS:
+                raise ValueError(
+                    f"--load-format {lf_val!r} is refused by `ablator serve` (allowed: "
+                    f"{', '.join(sorted(ALLOWED_LOAD_FORMATS))}); dummy or quantized formats do not load the "
+                    "recorded BF16 checkpoint"
+                )
+            kept.extend(lf_tokens)
+            idx += step
+            continue
+
+        if name == "--hf-overrides":
+            if has_attached:
+                ov_val = attached
+                ov_tokens = [tok]
+                step = 1
+            else:
+                if idx + 1 >= len(tokens):
+                    raise ValueError("--hf-overrides requires a JSON object value")
+                ov_val = tokens[idx + 1]
+                ov_tokens = [tok, ov_val]
+                step = 2
+            _validate_hf_overrides(str(ov_val), context="vLLM args")
+            kept.extend(ov_tokens)
+            idx += step
+            continue
 
         if name == "--dtype":
             if has_attached:
@@ -632,6 +797,12 @@ def build_plan(
     valid_port = validate_port(port)
     target = resolve_side(run_dir, side, verify_hashes=verify_hashes)
     sanitized_extra = validate_vllm_extra_args(list(extra_args or []), target)
+    if target.weights_dir is None and target.revision is not None:
+        download_dir = _extract_flag_value(sanitized_extra, "--download-dir")
+        if download_dir:
+            cached_cfg = _find_cached_hub_config(target.model, target.revision, download_dir=download_dir)
+            if cached_cfg is not None:
+                _validate_unquantized_config_file(cached_cfg)
 
     if served_model_name is not None:
         served_name = served_model_name.strip()
@@ -859,6 +1030,12 @@ def verify_vllm_models(
                 f"the server{where} reports max_model_len={live_max_len}, "
                 f"not the --max-model-len {expected_max_model_len} {source_label} names"
             )
+
+    if matched.get("quantization") not in (None, "", False):
+        raise ValueError(
+            f"the server{where} reports quantization={matched['quantization']!r} on /v1/models, "
+            "which violates the BF16 policy"
+        )
 
     summary = {
         key: matched[key]
@@ -1281,6 +1458,35 @@ def launch_and_verify(
                 stop_process(proc)
                 raise RuntimeError(f"live server verification failed: {exc}") from None
 
+            if (
+                plan.target.weights_dir is None
+                and plan.target.revision is not None
+            ):
+                cfg_candidates: list[Path] = []
+                live_root = verified.get("root")
+                if isinstance(live_root, str) and live_root.strip():
+                    root_cfg = Path(live_root).expanduser() / "config.json"
+                    if root_cfg.is_file():
+                        cfg_candidates.append(root_cfg)
+                download_dir = _extract_flag_value(plan.server_args, "--download-dir")
+                cached_cfg = _find_cached_hub_config(
+                    plan.target.model, plan.target.revision, download_dir=download_dir
+                )
+                if cached_cfg is not None:
+                    cfg_candidates.append(cached_cfg)
+                if not cfg_candidates:
+                    stop_process(proc)
+                    raise RuntimeError(
+                        f"could not locate config.json for {plan.target.model}@{plan.target.revision} in the "
+                        "local Hugging Face cache or --download-dir to verify it has no quantization_config"
+                    )
+                try:
+                    for cfg_file in cfg_candidates:
+                        _validate_unquantized_config_file(cfg_file)
+                except ValueError as exc:
+                    stop_process(proc)
+                    raise RuntimeError(f"live server BF16 verification failed: {exc}") from None
+
             if before_fp is not None and plan.target.weights_dir is not None:
                 try:
                     loaded_fp = dir_fingerprint(plan.target.weights_dir)
@@ -1391,6 +1597,17 @@ def verify_vllm_record_fields(data: dict[str, Any], recorded: list[str], *, path
     recorded_model_flag = _unique_flag_value(recorded, ("--model", "-m"), path)
     if _collect_flag_values(recorded, ("--quantization", "-q")):
         raise ValueError(f"{path} names --quantization/-q in server_args, which violates the BF16 policy")
+    if _collect_flag_values(recorded, ("--hf-config-path",)):
+        raise ValueError(f"{path} names --hf-config-path in server_args, which overrides the recorded checkpoint config")
+
+    for lf_val in _collect_flag_values(recorded, ("--load-format",)):
+        if lf_val.strip().lower() not in ALLOWED_LOAD_FORMATS:
+            raise ValueError(
+                f"{path} names disallowed --load-format {lf_val!r} in server_args "
+                f"(allowed: {', '.join(sorted(ALLOWED_LOAD_FORMATS))})"
+            )
+    for ov_val in _collect_flag_values(recorded, ("--hf-overrides",)):
+        _validate_hf_overrides(ov_val, context=path)
 
     if recorded_dtype is not None and recorded_dtype.strip().lower() not in ALLOWED_BF16_VALUES:
         raise ValueError(f"{path} names non-BF16 --dtype {recorded_dtype!r} in server_args")
