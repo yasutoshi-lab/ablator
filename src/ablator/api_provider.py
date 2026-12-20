@@ -434,10 +434,32 @@ def normalize_api_gen_kwargs(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Build explicit per-request sampling/budget kwargs and a structured condition record for a commercial API.
 
-    Ensures `temperature`, `top_p` (when specified), and the budget cap (`max_gen_toks` for lm-eval, `max_tokens`
-    for evalscope) are explicitly sent on every request rather than relying on provider defaults.
+    Ensures `temperature`, `top_p` (when supported), the budget cap (`max_gen_toks` for lm-eval, `max_tokens`
+    for evalscope), and any requested reasoning controls are actually forwarded in the outgoing payload—adjusting
+    fixed-temperature provider restrictions or refusing unsupported controls rather than recording unapplied flags.
     """
     from .config import BUDGET_KEYS, parse_gen_kwargs
+
+    spec = resolve_provider(provider)
+    if spec is None:
+        raise ValueError(f"unknown provider {provider!r} (issue #914)")
+    prov_name = spec["name"]
+
+    if target == "harbor" and (reasoning_effort is not None or thinking_budget is not None):
+        raise ValueError(
+            "Harbor runner does not forward --reasoning-effort or --thinking-budget via generation kwargs; "
+            "pass model-specific options via --agent-kwarg or omit these flags (issue #914)"
+        )
+    if prov_name == "openai" and thinking_budget is not None:
+        raise ValueError(
+            "--thinking-budget is an Anthropic extended-thinking setting and is not supported for OpenAI; "
+            "use --reasoning-effort instead (issue #914)"
+        )
+    if prov_name == "anthropic" and target == "lm_eval" and reasoning_effort is not None:
+        raise ValueError(
+            "lm-eval's anthropic-chat backend uses Anthropic's Messages API and does not forward "
+            "--reasoning-effort; use --thinking-budget instead (issue #914)"
+        )
 
     if isinstance(gen_kwargs, Mapping):
         parsed: dict[str, Any] = dict(gen_kwargs)
@@ -457,26 +479,56 @@ def normalize_api_gen_kwargs(
         parsed.pop(k, None)
     parsed.pop("do_sample", None)
 
-    resolved_temp = float(temperature) if temperature is not None else float(parsed.get("temperature", 0.0))
-    resolved_top_p = float(top_p) if top_p is not None else (
+    if thinking_budget is not None and resolved_cap is not None and int(resolved_cap) <= int(thinking_budget):
+        raise ValueError(
+            f"Anthropic extended thinking requires max_tokens ({resolved_cap}) > thinking_budget "
+            f"({thinking_budget}); increase the generation budget or lower --thinking-budget (issue #914)"
+        )
+
+    requested_temp = float(temperature) if temperature is not None else float(parsed.get("temperature", 0.0))
+    requested_top_p = float(top_p) if top_p is not None else (
         float(parsed["top_p"]) if "top_p" in parsed and parsed["top_p"] is not None else None
     )
 
+    fixed_temp, fixed_reason = is_provider_fixed_temperature_model(
+        prov_name, model_id, thinking_budget=thinking_budget,
+    )
     out = dict(parsed)
-    out["temperature"] = resolved_temp
-    if resolved_top_p is not None:
-        out["top_p"] = resolved_top_p
+    out.pop("temperature", None)
+    out.pop("top_p", None)
+
+    sent_temp = 1.0 if fixed_temp else requested_temp
+    sent_top_p = None if fixed_temp else requested_top_p
+
+    out["temperature"] = sent_temp
+    if sent_top_p is not None:
+        out["top_p"] = sent_top_p
     if resolved_cap is not None:
         cap_key = "max_gen_toks" if target == "lm_eval" else "max_tokens"
         out[cap_key] = int(resolved_cap)
 
-    fixed_temp, fixed_reason = is_provider_fixed_temperature_model(
-        provider, model_id, thinking_budget=thinking_budget,
-    )
+    # Forward reasoning controls directly into the outgoing request payload (never record unapplied controls!).
+    if reasoning_effort is not None:
+        eff_level = str(reasoning_effort["level"])
+        out["reasoning_effort"] = eff_level
+    if thinking_budget is not None:
+        thinking_obj = {"type": "enabled", "budget_tokens": int(thinking_budget)}
+        if target == "lm_eval":
+            out["thinking"] = thinking_obj
+        elif target == "evalscope":
+            extra_body = dict(out.get("extra_body") or {}) if isinstance(out.get("extra_body"), Mapping) else {}
+            extra_body["thinking"] = thinking_obj
+            out["extra_body"] = extra_body
+
     temp_mismatch = None
-    if fixed_temp and resolved_temp != 1.0:
+    if fixed_temp and requested_temp != sent_temp:
         temp_mismatch = (
-            f"requested temperature={resolved_temp}, but {fixed_reason}"
+            f"requested temperature={requested_temp}, adjusted to temperature={sent_temp} because {fixed_reason}"
+        )
+    top_p_omitted = None
+    if fixed_temp and requested_top_p is not None:
+        top_p_omitted = (
+            f"requested top_p={requested_top_p} omitted because {fixed_reason}"
         )
 
     unmatched: list[str] = []
@@ -484,27 +536,36 @@ def normalize_api_gen_kwargs(
     if temp_mismatch:
         unmatched.append("temperature")
         notes.append(temp_mismatch)
+    if top_p_omitted:
+        unmatched.append("top_p")
+        notes.append(top_p_omitted)
     if reasoning_effort is not None:
         unmatched.append("reasoning_effort")
         notes.append(
-            f"provider reasoning_effort={reasoning_effort.get('level')!r} cannot be matched 1-to-1 with local "
-            "open-weight reasoning controls (issue #914, #621)"
+            f"provider reasoning_effort={reasoning_effort.get('level')!r} forwarded via request payload "
+            "(cannot be matched 1-to-1 with local open-weight reasoning controls; issue #914, #621)"
         )
     if thinking_budget is not None:
         unmatched.append("thinking_budget")
         notes.append(
-            f"provider thinking_budget={thinking_budget} cannot be matched 1-to-1 with local open-weight models "
-            "(issue #914)"
+            f"provider thinking_budget={thinking_budget} forwarded via request payload "
+            "(cannot be matched 1-to-1 with local open-weight models; issue #914)"
         )
-    spec = resolve_provider(provider)
-    if target == "evalscope" and spec and spec.get("evalscope_compatibility_note"):
+    if target == "evalscope" and spec.get("evalscope_compatibility_note"):
         notes.append(str(spec["evalscope_compatibility_note"]))
 
     sampling_record = {
-        "sent_per_request": {
-            "temperature": resolved_temp,
-            **({"top_p": resolved_top_p} if resolved_top_p is not None else {}),
+        "requested": {
+            "temperature": requested_temp,
+            **({"top_p": requested_top_p} if requested_top_p is not None else {}),
             **({"max_tokens": int(resolved_cap)} if resolved_cap is not None else {}),
+        },
+        "sent_per_request": {
+            "temperature": sent_temp,
+            **({"top_p": sent_top_p} if sent_top_p is not None else {}),
+            **({"max_tokens": int(resolved_cap)} if resolved_cap is not None else {}),
+            **({"reasoning_effort": str(reasoning_effort["level"])} if reasoning_effort is not None else {}),
+            **({"thinking_budget": int(thinking_budget)} if thinking_budget is not None else {}),
         },
         "temperature_fixed_by_provider": fixed_temp,
         "temperature_effective_mismatch": temp_mismatch,
@@ -545,24 +606,25 @@ def build_lm_eval_provider_model_args(
 
 
 def extract_response_model_id(raw_record: Mapping[str, Any] | None) -> str | None:
-    """Extract the model ID reported back by the API/harness from a result payload, if present."""
+    """Extract an actual provider-returned response model ID from a result payload, or None if unavailable.
+
+    Intentionally ignores requested-model configuration keys (`config.model_name`, `config.model`,
+    `settings.model`) so a missing API response echo is recorded as unknown (`None`) rather than falsely
+    verified as matching the requested model ID (issue #914).
+    """
     if not isinstance(raw_record, Mapping):
         return None
-    for key in ("response_model", "model_returned", "served_model"):
+    for key in ("response_model", "model_returned", "api_response_model"):
         val = raw_record.get(key)
         if isinstance(val, str) and val.strip():
             return val.strip()
-    cfg = raw_record.get("config")
-    if isinstance(cfg, Mapping):
-        for key in ("response_model", "model_name", "model"):
-            val = cfg.get(key)
-            if isinstance(val, str) and val.strip():
-                return val.strip()
-    settings = raw_record.get("settings")
-    if isinstance(settings, Mapping):
-        val = settings.get("response_model") or settings.get("model")
-        if isinstance(val, str) and val.strip():
-            return val.strip()
+    for container_key in ("provider_response", "config", "settings"):
+        container = raw_record.get(container_key)
+        if isinstance(container, Mapping):
+            for key in ("response_model", "model_returned", "api_response_model"):
+                val = container.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
     return None
 
 
@@ -679,6 +741,34 @@ def provider_reasoning_effort_spec(
     }
 
 
+def _effective_local_sampling(gen_kwargs: Any) -> tuple[float | None, float | None]:
+    """Read effective `(temperature, top_p)` from a local `gen_kwargs` string or mapping (default greedy 0.0)."""
+    from .config import parse_gen_kwargs
+
+    if isinstance(gen_kwargs, Mapping):
+        parsed = dict(gen_kwargs)
+    elif isinstance(gen_kwargs, str) and gen_kwargs.strip():
+        parsed = parse_gen_kwargs(gen_kwargs)
+    else:
+        return None, None
+
+    do_sample = parsed.get("do_sample")
+    temp_val = parsed.get("temperature")
+    top_p_val = parsed.get("top_p")
+    if do_sample is False:
+        eff_temp = 0.0
+    elif isinstance(temp_val, (int, float)) and not isinstance(temp_val, bool):
+        eff_temp = float(temp_val)
+    else:
+        eff_temp = 0.0
+    eff_top_p = (
+        float(top_p_val)
+        if isinstance(top_p_val, (int, float)) and not isinstance(top_p_val, bool) and eff_temp > 0.0
+        else None
+    )
+    return eff_temp, eff_top_p
+
+
 def reference_condition_parity(
     ref_record: Mapping[str, Any],
     local_record: Mapping[str, Any] | None,
@@ -714,6 +804,10 @@ def reference_condition_parity(
     if mid.get("pinned") is False:
         notes.append("unpinned model alias (snapshot not pinned)")
 
+    ref_sent = sampling.get("sent_per_request") if isinstance(sampling.get("sent_per_request"), Mapping) else {}
+    ref_temp = ref_sent.get("temperature")
+    ref_top_p = ref_sent.get("top_p")
+
     if local_record is not None:
         if kind == "capability":
             ref_ver = ref_record.get("lm_eval_version")
@@ -732,6 +826,15 @@ def reference_condition_parity(
             loc_fmt = local_record.get("prompt_format")
             if ref_fmt and loc_fmt and ref_fmt != loc_fmt:
                 reasons.append(f"prompt_format differs (reference={ref_fmt!r}, local={loc_fmt!r})")
+            loc_temp, loc_top_p = _effective_local_sampling(local_record.get("gen_kwargs"))
+            if isinstance(ref_temp, (int, float)) and not isinstance(ref_temp, bool) and loc_temp is not None:
+                if float(ref_temp) != float(loc_temp):
+                    reasons.append(
+                        f"effective temperature differs (reference={float(ref_temp)}, local={float(loc_temp)})"
+                    )
+            if ref_top_p is not None or loc_top_p is not None:
+                if ref_top_p != loc_top_p:
+                    reasons.append(f"effective top_p differs (reference={ref_top_p!r}, local={loc_top_p!r})")
         elif kind == "agentic":
             for field in ("runner", "harness", "harness_version", "agent", "environment", "trials_per_task",
                           "judge", "sandbox", "max_context", "seed"):
@@ -741,7 +844,6 @@ def reference_condition_parity(
                     reasons.append(f"{field} differs (reference={rv!r}, local={lv!r})")
             if ref_record.get("sample") != local_record.get("sample"):
                 reasons.append("benchmark sample subset differs between reference and local runs")
-            ref_sent = (sampling.get("sent_per_request") or {}) if isinstance(sampling, Mapping) else {}
             loc_gen = local_record.get("gen_kwargs")
             if isinstance(loc_gen, str) and loc_gen.strip():
                 from .config import BUDGET_KEYS, parse_gen_kwargs
@@ -751,6 +853,15 @@ def reference_condition_parity(
                 ref_cap = ref_sent.get("max_tokens")
                 if loc_cap is not None and ref_cap is not None and int(loc_cap) != int(ref_cap):
                     reasons.append(f"max_tokens differs (reference={ref_cap}, local={loc_cap})")
+                loc_temp, loc_top_p = _effective_local_sampling(loc_gen)
+                if isinstance(ref_temp, (int, float)) and not isinstance(ref_temp, bool) and loc_temp is not None:
+                    if float(ref_temp) != float(loc_temp):
+                        reasons.append(
+                            f"effective temperature differs (reference={float(ref_temp)}, local={float(loc_temp)})"
+                        )
+                if ref_top_p is not None or loc_top_p is not None:
+                    if ref_top_p != loc_top_p:
+                        reasons.append(f"effective top_p differs (reference={ref_top_p!r}, local={loc_top_p!r})")
 
     return {
         "matched": not reasons,

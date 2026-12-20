@@ -9656,17 +9656,21 @@ def cmd_agentic(args: argparse.Namespace) -> int:
                     else api_max_concurrent
                 )
                 record["eval_batch_size"] = effective_eval_batch_size
-                norm_gen, sampling_record = normalize_api_gen_kwargs(
-                    gen_kwargs, provider_spec["name"], model_id=served, target="evalscope",
-                    reasoning_effort=effort_spec, thinking_budget=thinking_budget,
-                )
-                effective_gen_kwargs = json.dumps(norm_gen, ensure_ascii=False, sort_keys=True)
-                record["gen_kwargs"] = effective_gen_kwargs
-            if sampling_record is None:
-                _, sampling_record = normalize_api_gen_kwargs(
-                    gen_kwargs, provider_spec["name"], model_id=served, target=args.runner,
-                    reasoning_effort=effort_spec, thinking_budget=thinking_budget,
-                )
+            try:
+                if args.runner == "evalscope":
+                    norm_gen, sampling_record = normalize_api_gen_kwargs(
+                        gen_kwargs, provider_spec["name"], model_id=served, target="evalscope",
+                        reasoning_effort=effort_spec, thinking_budget=thinking_budget,
+                    )
+                    effective_gen_kwargs = json.dumps(norm_gen, ensure_ascii=False, sort_keys=True)
+                    record["gen_kwargs"] = effective_gen_kwargs
+                else:
+                    _, sampling_record = normalize_api_gen_kwargs(
+                        gen_kwargs, provider_spec["name"], model_id=served, target=args.runner,
+                        reasoning_effort=effort_spec, thinking_budget=thinking_budget,
+                    )
+            except ValueError as exc:
+                raise RuntimeError(str(exc)) from None
             record["sampling"] = sampling_record
             record["api_max_concurrent"] = int(api_max_concurrent)
             record["api_key_read_as"] = api_key_read_as
@@ -10248,11 +10252,16 @@ def _cmd_capability_reference(args: argparse.Namespace) -> int:
         return 1
 
     try:
-        child_env, api_key_read_as = build_provider_subprocess_env(spec["name"], harness="lm_eval")
         norm_gen, sampling_record = normalize_api_gen_kwargs(
             gen_kwargs, spec["name"], model_id=args.model, target="lm_eval",
             max_tokens=budget, reasoning_effort=effort_spec, thinking_budget=thinking_budget,
         )
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    try:
+        child_env, api_key_read_as = build_provider_subprocess_env(spec["name"], harness="lm_eval")
         eval_dir = run_dir / "eval" / "capability"
         record_id = os.urandom(8).hex()
         ref_out_dir = eval_dir / "reference" / record_id

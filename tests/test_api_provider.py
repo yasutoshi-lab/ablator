@@ -103,25 +103,64 @@ def test_normalize_api_gen_kwargs_and_provider_fixed_temperature():
         target="lm_eval",
         reasoning_effort=eff,
     )
+    # Fixed-temperature reasoning model must send valid temperature=1.0 and omit top_p, while forwarding reasoning_effort!
     assert gen_dict["max_gen_toks"] == 1024
-    assert gen_dict["temperature"] == 0.0
-    assert gen_dict["top_p"] == 0.95
+    assert gen_dict["temperature"] == 1.0
+    assert "top_p" not in gen_dict
+    assert gen_dict["reasoning_effort"] == "high"
+    assert rec["requested"]["temperature"] == 0.0
+    assert rec["sent_per_request"]["temperature"] == 1.0
+    assert rec["sent_per_request"]["reasoning_effort"] == "high"
     assert rec["temperature_fixed_by_provider"] is True
-    assert "temperature=1" in rec["temperature_effective_mismatch"]
+    assert "adjusted to temperature=1.0" in rec["temperature_effective_mismatch"]
     assert "temperature" in rec["unmatched_with_local"]
     assert "reasoning_effort" in rec["unmatched_with_local"]
 
+    # Anthropic extended thinking requires max_tokens > thinking_budget and forwards `thinking` object
     an_gen, an_rec = api_provider.normalize_api_gen_kwargs(
-        "max_new_tokens=2048 temperature=0.2",
+        "max_new_tokens=4096 temperature=0.2",
+        "anthropic",
+        model_id="claude-sonnet-4-20250514",
+        target="lm_eval",
+        thinking_budget=2048,
+    )
+    assert an_gen["max_gen_toks"] == 4096
+    assert an_gen["temperature"] == 1.0
+    assert an_gen["thinking"] == {"type": "enabled", "budget_tokens": 2048}
+    assert an_rec["temperature_fixed_by_provider"] is True
+    assert "thinking_budget" in an_rec["unmatched_with_local"]
+
+    an_es_gen, an_es_rec = api_provider.normalize_api_gen_kwargs(
+        "max_new_tokens=4096 temperature=0.2",
         "anthropic",
         model_id="claude-sonnet-4-20250514",
         target="evalscope",
-        thinking_budget=4096,
+        thinking_budget=2048,
     )
-    assert an_gen["max_tokens"] == 2048
-    assert an_rec["temperature_fixed_by_provider"] is True
-    assert "thinking_budget" in an_rec["unmatched_with_local"]
-    assert any("OpenAI-compatible" in n for n in an_rec["notes"])
+    assert an_es_gen["max_tokens"] == 4096
+    assert an_es_gen["extra_body"]["thinking"] == {"type": "enabled", "budget_tokens": 2048}
+    assert any("OpenAI-compatible" in n for n in an_es_rec["notes"])
+
+    # Unsupported reasoning control combinations MUST be refused rather than silently recorded unapplied!
+    with pytest.raises(ValueError, match="not supported for OpenAI"):
+        api_provider.normalize_api_gen_kwargs(
+            "max_new_tokens=4096", "openai", model_id="gpt-4o-2024-11-20", thinking_budget=1024,
+        )
+    with pytest.raises(ValueError, match="does not forward --reasoning-effort"):
+        api_provider.normalize_api_gen_kwargs(
+            "max_new_tokens=4096", "anthropic", model_id="claude-sonnet-4-20250514",
+            target="lm_eval", reasoning_effort=api_provider.provider_reasoning_effort_spec("anthropic", "high"),
+        )
+    with pytest.raises(ValueError, match="Harbor runner does not forward"):
+        api_provider.normalize_api_gen_kwargs(
+            "max_new_tokens=4096", "openai", model_id="o3-mini-2025-01-31",
+            target="harbor", reasoning_effort=eff,
+        )
+    with pytest.raises(ValueError, match="max_tokens.*> thinking_budget"):
+        api_provider.normalize_api_gen_kwargs(
+            "max_new_tokens=1024", "anthropic", model_id="claude-sonnet-4-20250514",
+            target="lm_eval", thinking_budget=2048,
+        )
 
 
 def test_classify_api_failures_and_response_model_id_verification():
@@ -148,6 +187,14 @@ def test_classify_api_failures_and_response_model_id_verification():
     bad = api_provider.verify_response_model_id("gpt-4o-2024-11-20", "gpt-4o-2024-08-06")
     assert bad["matched"] is False and "disagrees" in bad["read_as"]
 
+    # Requested config fields (`config.model_name`, `settings.model`) must NOT be treated as provider response IDs!
+    assert api_provider.extract_response_model_id({"config": {"model_name": "gpt-4o-2024-11-20"}}) is None
+    assert api_provider.extract_response_model_id({"settings": {"model": "claude-sonnet-4-20250514"}}) is None
+    assert api_provider.extract_response_model_id({"response_model": "gpt-4o-2024-11-20"}) == "gpt-4o-2024-11-20"
+    assert api_provider.extract_response_model_id(
+        {"provider_response": {"response_model": "gpt-4o-2024-08-06"}}
+    ) == "gpt-4o-2024-08-06"
+
 
 # -- 3. CLI capability reference (lm-eval) ----------------------------------------
 
@@ -173,7 +220,7 @@ def test_cli_capability_reference_openai_and_anthropic_no_secrets(tmp_path, monk
         tasks = cmd[cmd.index("--tasks") + 1].split(",")
         scores = {t: {"exact_match,strict-match": 0.91} for t in tasks}
         (out_path.parent / "lm_eval_results_2026-12-20T00-00-00.json").write_text(
-            json.dumps({"results": scores, "config": {"model_name": model_args["model"]}}),
+            json.dumps({"results": scores, "response_model": model_args["model"]}),
             encoding="utf-8",
         )
         return SimpleNamespace(returncode=0, stdout="", stderr="")
@@ -198,6 +245,9 @@ def test_cli_capability_reference_openai_and_anthropic_no_secrets(tmp_path, monk
     assert "--apply_chat_template" in call["cmd"]
     ma = json.loads(call["cmd"][call["cmd"].index("--model_args") + 1])
     assert ma == {"model": "gpt-4o-2024-11-20", "num_concurrent": 3}
+    gk = json.loads(call["cmd"][call["cmd"].index("--gen_kwargs") + 1])
+    assert gk["reasoning_effort"] == "medium"
+    assert gk["temperature"] == 0.0
     assert call["env"]["OPENAI_API_KEY"] == secret_oa
     # Key must NEVER appear in command line or any written file!
     assert secret_oa not in " ".join(call["cmd"])
@@ -214,7 +264,7 @@ def test_cli_capability_reference_openai_and_anthropic_no_secrets(tmp_path, monk
     assert ref_data["reasoning_effort"]["level"] == "medium"
     assert ref_data["model_identity"]["matched"] is True
 
-    # Anthropic reference run with thinking_budget
+    # Anthropic reference run with thinking_budget (max_new_tokens > thinking_budget)
     rc_an = cli.main([
         "capability",
         "--provider", "anthropic",
@@ -222,12 +272,16 @@ def test_cli_capability_reference_openai_and_anthropic_no_secrets(tmp_path, monk
         "--run-dir", str(run_dir),
         "--tasks", "gsm8k_cot",
         "--limit", "20",
+        "--gen-kwargs", "max_new_tokens=4096",
         "--thinking-budget", "2048",
     ])
     assert rc_an == 0
     call_an = launched[-1]
     assert call_an["cmd"][call_an["cmd"].index("--model") + 1] == "anthropic-chat"
     assert "--apply_chat_template" in call_an["cmd"]
+    gk_an = json.loads(call_an["cmd"][call_an["cmd"].index("--gen_kwargs") + 1])
+    assert gk_an["thinking"] == {"type": "enabled", "budget_tokens": 2048}
+    assert gk_an["temperature"] == 1.0
     assert secret_an not in " ".join(call_an["cmd"])
     assert secret_an not in (run_dir / "manifest.yaml").read_text(encoding="utf-8")
 
@@ -246,7 +300,7 @@ def test_cli_capability_reference_openai_and_anthropic_no_secrets(tmp_path, monk
         out_path = Path(cmd[cmd.index("--output_path") + 1])
         out_path.parent.mkdir(parents=True, exist_ok=True)
         (out_path.parent / "lm_eval_results_2026-12-20T00-00-01.json").write_text(
-            json.dumps({"results": {"gsm8k_cot": {"exact_match": 0.9}}, "config": {"model_name": "gpt-4o-2024-08-06"}}),
+            json.dumps({"results": {"gsm8k_cot": {"exact_match": 0.9}}, "response_model": "gpt-4o-2024-08-06"}),
             encoding="utf-8",
         )
         return SimpleNamespace(returncode=0, stdout="", stderr="")
@@ -381,7 +435,8 @@ def test_cli_agentic_provider_evalscope_harbor_judge_isolation_and_failures(tmp_
     assert es_call["cmd"][es_call["cmd"].index("--api-url") + 1] == "https://api.openai.com/v1"
     assert es_call["cmd"][es_call["cmd"].index("--eval-batch-size") + 1] == "2"
     gc = json.loads(es_call["cmd"][es_call["cmd"].index("--generation-config") + 1])
-    assert gc["max_tokens"] == 1024 and gc["temperature"] == 0.0
+    # o3-mini enforces provider-fixed temperature=1.0 rather than sending invalid temperature=0.0!
+    assert gc["max_tokens"] == 1024 and gc["temperature"] == 1.0
     assert secret_oa not in " ".join(es_call["cmd"])
     assert secret_oa not in (run_dir / "manifest.yaml").read_text(encoding="utf-8")
     es_ev = manifest_mod.load(run_dir)["events"][-1]
@@ -446,6 +501,7 @@ def test_reference_evidence_parity_and_hub_card_separation(tmp_path):
         "prompt_format": "chat_template",
         "tasks": ["gsm8k_cot"],
         "limit": 50,
+        "gen_kwargs": "max_new_tokens=1024 temperature=1.0",
         "generation_budget": 1024,
         "deltas": {"gsm8k_cot": {"before": 0.70, "after": 0.69, "delta_pp": -1.0}},
     }
@@ -474,7 +530,10 @@ def test_reference_evidence_parity_and_hub_card_separation(tmp_path):
         "limit": 50,
         "generation_budget": 1024,
         "reasoning_effort": api_provider.provider_reasoning_effort_spec("openai", "high"),
-        "sampling": {"notes": ["requested temperature=0.0, but OpenAI reasoning model enforces temperature=1"]},
+        "sampling": {
+            "sent_per_request": {"temperature": 1.0, "max_tokens": 1024},
+            "notes": ["requested temperature=0.0, adjusted to temperature=1.0"],
+        },
         "model_identity": {"requested_model": "o3-mini-2025-01-31", "response_model": "o3-mini-2025-01-31", "matched": True, "pinned": True},
         "api_failures": {"detected": False, "all_failed": False},
         "scores": {"gsm8k_cot": {"score": 0.94}},
@@ -536,6 +595,15 @@ def test_reference_evidence_parity_and_hub_card_separation(tmp_path):
     )
     assert "#### Reference scores (external API models)" in card_en
     assert "`openai/o3-mini-2025-01-31`" in card_en
+
+    # Sampling mismatch (effective temperature 0.0 vs local 1.0) MUST also fail capability parity!
+    temp_mismatch_ref = {
+        **ref_ok,
+        "sampling": {"sent_per_request": {"temperature": 0.0, "max_tokens": 1024}, "notes": []},
+    }
+    parity_temp = api_provider.reference_condition_parity(temp_mismatch_ref, local_cap, kind="capability")
+    assert parity_temp["matched"] is False
+    assert "effective temperature differs" in parity_temp["read_as"]
 
     # Local report card also renders reference table + excluded reasons
     local_report = report.render_model_card(run_dir)
