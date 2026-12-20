@@ -467,3 +467,104 @@ def test_cmd_sweep_emits_multi_seed_tradeoff_png(tmp_path, monkeypatch):
     tradeoff_png = reports_dir / f"sweep-{tag}-tradeoff.png"
     assert tradeoff_png.exists()
     assert tradeoff_png.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+
+
+# ---------------------------------------------------------------------------
+# 6. Regression tests for Codex review findings
+# ---------------------------------------------------------------------------
+
+
+def test_sibling_discovery_does_not_substitute_when_requested_run_has_no_trace(tmp_path):
+    """When the requested run has no usable trace, sibling discovery must not plot another run."""
+    r0 = _make_run(tmp_path / "exp-seed0", config="exp-seed0", seed=0, trace=[])
+    _make_run(
+        tmp_path / "exp-seed1",
+        config="exp-seed1",
+        seed=1,
+        trace=[{"kl": 0.03, "refusal_rate": 0.08}],
+    )
+    _make_run(
+        tmp_path / "other-seed2",
+        config="other-seed2",
+        seed=2,
+        trace=[{"kl": 0.01, "refusal_rate": 0.02}],
+    )
+
+    data = collect_tradeoff_data(r0, include_sibling_seeds=True)
+    assert data["series"] == []
+    assert any(e["run"] == "exp-seed0" for e in data["excluded"])
+
+    out_png = tmp_path / "out" / "tradeoff.png"
+    assert plot_tradeoff(r0, out_png, include_sibling_seeds=True) is None
+    assert not out_png.exists()
+
+
+def test_arm_conditions_used_for_comparability_instead_of_last_edit(tmp_path):
+    """Comparability with --arm must read conditions from the selected arm's edit event, not manifest['edit']."""
+    def _make_two_arm_run(run_dir: Path, seed: int, arm_a_rank: int, arm_b_rank: int) -> Path:
+        run_dir.mkdir(parents=True, exist_ok=True)
+        m = manifest_mod.init_manifest(run_dir, model="org/model-a", config=f"exp-seed{seed}", seed=seed)
+        arm_a = {
+            "op": "removal",
+            "arm": "arm_a",
+            "rank": arm_a_rank,
+            "kl_budget": 0.1,
+            "refusal_target": 0.05,
+            "search_trace": [{"kl": 0.03 + 0.01 * seed, "refusal_rate": 0.08 - 0.01 * seed}],
+        }
+        arm_b = {
+            "op": "removal",
+            "arm": "arm_b",
+            "rank": arm_b_rank,
+            "kl_budget": 0.2,
+            "refusal_target": 0.05,
+            "search_trace": [{"kl": 0.09, "refusal_rate": 0.02}],
+        }
+        manifest_mod.append_event(run_dir, m, "edit", **arm_a)
+        manifest_mod.append_event(run_dir, m, "edit", **arm_b)
+        manifest_mod.update(m, edit=arm_b)  # last edit is arm_b
+        manifest_mod.write(run_dir, m)
+        return run_dir
+
+    # Same arm_a (rank=2), different last edit arm_b (rank=4 vs 8) -> arm_a must pool both seeds.
+    r0 = _make_two_arm_run(tmp_path / "same_a-seed0", seed=0, arm_a_rank=2, arm_b_rank=4)
+    r1 = _make_two_arm_run(tmp_path / "same_a-seed1", seed=1, arm_a_rank=2, arm_b_rank=8)
+    pooled = collect_tradeoff_data([r0, r1], arm="arm_a")
+    assert [s["seed"] for s in pooled["series"]] == [0, 1]
+
+    # Different arm_a (rank=2 vs 6), same last edit arm_b (rank=4 vs 4) -> arm_a must exclude seed 1.
+    r2 = _make_two_arm_run(tmp_path / "diff_a-seed0", seed=0, arm_a_rank=2, arm_b_rank=4)
+    r3 = _make_two_arm_run(tmp_path / "diff_a-seed1", seed=1, arm_a_rank=6, arm_b_rank=4)
+    filtered = collect_tradeoff_data([r2, r3], arm="arm_a")
+    assert [s["seed"] for s in filtered["series"]] == [0]
+    assert any(e["run"] == "diff_a-seed1" and "rank" in e["reason"] for e in filtered["excluded"])
+
+
+def test_chosen_point_requires_alpha_in_match_when_recorded(tmp_path):
+    """When edit records alpha_in, a trial with a different alpha_in must not be marked as chosen."""
+    r_mismatch = _make_run(
+        tmp_path / "alpha-in-mismatch",
+        config="alpha-in",
+        seed=0,
+        trace=[
+            {"alpha_attn": 0.5, "alpha_mlp": 0.2, "alpha_in": 0.9, "kl": 0.04, "refusal_rate": 0.06},
+            {"alpha_attn": 0.5, "alpha_mlp": 0.2, "kl": 0.05, "refusal_rate": 0.05},
+        ],
+        edit_extra={"alpha_attn": 0.5, "alpha_mlp": 0.2, "alpha_in": 0.3},
+    )
+    data_mismatch = collect_tradeoff_data(r_mismatch)
+    assert data_mismatch["series"][0]["chosen"] is None
+
+    r_match = _make_run(
+        tmp_path / "alpha-in-match",
+        config="alpha-in",
+        seed=0,
+        trace=[
+            {"alpha_attn": 0.5, "alpha_mlp": 0.2, "alpha_in": 0.9, "kl": 0.04, "refusal_rate": 0.06},
+            {"alpha_attn": 0.5, "alpha_mlp": 0.2, "alpha_in": 0.3, "kl": 0.06, "refusal_rate": 0.03},
+        ],
+        edit_extra={"alpha_attn": 0.5, "alpha_mlp": 0.2, "alpha_in": 0.3},
+    )
+    data_match = collect_tradeoff_data(r_match)
+    assert data_match["series"][0]["chosen"] == (0.06, 0.03)
+

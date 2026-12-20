@@ -3465,20 +3465,16 @@ def _extract_chosen_point(
     chosen_am = _finite_number(edit.get("alpha_mlp"))
     chosen_ai = _finite_number(edit.get("alpha_in"))
     if chosen_aa is not None and chosen_am is not None:
-        fallback: tuple[float, float] | None = None
         for trial in reversed(dict_trials):
             t_aa = _finite_number(trial.get("alpha_attn"))
             t_am = _finite_number(trial.get("alpha_mlp"))
-            if t_aa == chosen_aa and t_am == chosen_am:
-                pair = _extract_xy_from_item(trial, x_keys=x_keys)
-                if pair is None:
-                    continue
-                if chosen_ai is not None and _finite_number(trial.get("alpha_in")) == chosen_ai:
-                    return pair
-                if fallback is None:
-                    fallback = pair
-        if fallback is not None:
-            return fallback
+            if t_aa != chosen_aa or t_am != chosen_am:
+                continue
+            if chosen_ai is not None and _finite_number(trial.get("alpha_in")) != chosen_ai:
+                continue
+            pair = _extract_xy_from_item(trial, x_keys=x_keys)
+            if pair is not None:
+                return pair
     return None
 
 
@@ -3513,7 +3509,7 @@ def _load_tradeoff_run(run_dir: Path, arm: str | None = None) -> tuple[dict[str,
         kl_ceiling = _extract_threshold(edit, manifest, ("kl_ceiling", "kl_budget", "divergence_ceiling"))
     refusal_target = _extract_threshold(edit, manifest, ("refusal_target", "target_refusal"))
     seed = _run_seed_identity(run_dir, manifest, edit)
-    conditions = seed_conditions(manifest, {}, {})
+    conditions = seed_conditions(dict(manifest, edit=edit), {}, {})
     # Keep normalized ceiling/target in conditions for comparability even when alias keys were used.
     if conditions.get("kl_budget") is None and kl_ceiling is not None:
         conditions["kl_budget"] = kl_ceiling
@@ -3572,6 +3568,9 @@ def collect_tradeoff_data(
     seen_seeds: set[Any] = set()
 
     for rd, is_discovered_sibling in candidates:
+        if is_discovered_sibling and anchor is None:
+            # Never promote a discovered sibling to anchor when the requested run itself had no usable trace.
+            continue
         entry, err = _load_tradeoff_run(rd, arm=arm)
         if entry is None:
             excluded.append({"run": rd.name, "run_dir": str(rd), "reason": err or "unusable"})
