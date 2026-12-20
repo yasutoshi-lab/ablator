@@ -2099,6 +2099,25 @@ def apply_edit(
                         f"for {fname} with {num_experts} experts"
                     )
 
+        routed_indices_by_layer: dict[int, set[int]] = {}
+        for name in mlp_modules:
+            if classify_expert(name) != "routed":
+                continue
+            e_idx = _expert_index(name)
+            if e_idx is None:
+                continue
+            layer = _layer_index(name)
+            if mlp_alphas.get(layer, 0.0) == 0.0:
+                continue
+            routed_indices_by_layer.setdefault(layer, set()).add(e_idx)
+        for layer, available in routed_indices_by_layer.items():
+            for e_idx in resolved_support.get(layer, []):
+                if e_idx not in available:
+                    raise ValueError(
+                        f"expert_support[{layer}] contains out-of-range expert index {e_idx}; "
+                        f"discovered routed experts for layer {layer}: {sorted(available)}"
+                    )
+
     stats: dict = {"attn": {}, "mlp": {}, "input": {}, "norm_mode": norm_mode,
                    # The side the projection acted on for each module group (issue #144). An input side is read on
                    # the module's own input, so no post-norm gain is applied to it.

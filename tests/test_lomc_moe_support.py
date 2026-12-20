@@ -339,6 +339,25 @@ def test_apply_edit_top_aligned_validation_errors():
     for name, p in model.named_parameters():
         assert torch.equal(p, before[name])
 
+    # ModuleList-style MoE also validates out-of-range expert_support before modifying any weights.
+    ml_model = ModuleListMoEStub(hidden=16, inter=12, num_experts=4, layers=1)
+    ml_modules = find_edit_modules(ml_model, moe_experts="top_aligned")
+    ml_before = _snapshot(ml_model)
+    with pytest.raises(ValueError, match="out-of-range"):
+        apply_edit(
+            ml_model,
+            r,
+            attn_alphas={0: 0.0},
+            mlp_alphas={0: 1.0},
+            attn_modules=ml_modules["attn"],
+            mlp_modules=ml_modules["mlp"],
+            fused_modules=ml_modules["fused"],
+            moe_experts="top_aligned",
+            expert_support={0: [99]},
+        )
+    for name, p in ml_model.named_parameters():
+        assert torch.equal(p, ml_before[name])
+
 
 # ---------------------------------------------------------------------------
 # Stage II: aggregate_prototype_directions
