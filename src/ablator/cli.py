@@ -11687,7 +11687,7 @@ def _cmd_capability_reference(args: argparse.Namespace) -> int:
         return 2
 
     thinking_budget = getattr(args, "thinking_budget", None)
-    tasks = [t.strip() for t in args.tasks.split(",") if t.strip()]
+    tasks = [t.strip() for t in (args.tasks or "gsm8k,ifeval").split(",") if t.strip()]
     runnable_tasks, excluded_tasks = partition_api_tasks(tasks, selected_backend, model_id=args.model)
     if excluded_tasks:
         for ex in excluded_tasks:
@@ -12420,6 +12420,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
         generation_budget,
         measurability as measurability_config,
         reporting,
+        resolve_capability_suite,
         validate_capability_gate,
         validate_capability_red_flags,
         validate_capability_thinking,
@@ -12427,6 +12428,12 @@ def cmd_capability(args: argparse.Namespace) -> int:
     from .evaluate import measurability as meas_mod
     from .evaluate.capability import compare, run_lm_eval
     from .evaluate.capability_gate import evaluate_capability_gate, evaluate_thinking_modes_gate
+    from .evaluate.screening import (
+        build_limit_provenance,
+        merge_grouped_lm_eval_outputs,
+        resolve_suite_execution_plan,
+        validate_code_execution_policy,
+    )
     from .evaluate.thinking_modes import (
         parse_thinking_modes,
         partition_tasks_by_scoring,
@@ -12513,14 +12520,61 @@ def cmd_capability(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 2
+    raw_suite = getattr(args, "suite", None)
+    raw_tasks_arg = getattr(args, "tasks", None)
+    raw_purpose = getattr(args, "purpose", None)
+    use_suite_limits = bool(getattr(args, "use_suite_limits", False))
+    confirm_unsafe_code = bool(getattr(args, "confirm_run_unsafe_code", False))
+    code_exec_location = getattr(args, "code_execution_location", None)
+    if raw_suite is not None and raw_tasks_arg is not None:
+        print("INPUT ERROR: --suite and --tasks cannot be combined (issue #915)", file=sys.stderr)
+        return 2
+    if use_suite_limits and raw_suite is None:
+        print("INPUT ERROR: --use-suite-limits requires --suite (issue #915)", file=sys.stderr)
+        return 2
+
     gen_kwargs = args.gen_kwargs or gen["gen_kwargs"]
     # A budget that is not an integer is an input error: it is named and the run stops before anything is loaded,
     # instead of failing on a comparison deep in the settings (issue #409).
+    limit_provenance: dict[str, Any] | None = None
+    code_exec_record: dict[str, Any] = {"required": False, "tasks": [], "confirmed": False, "location": None, "extra_lm_eval_args": []}
+    external_tasks_skipped: dict[str, Any] = {}
+    effective_limit: int | None = args.limit
+    task_limit_groups: list[dict[str, Any]] = []
     try:
         budget = generation_budget(gen_kwargs)
         meas_cfg = measurability_config(cfg_root)
         deg_cfg = degeneration_config(cfg_root)
-        requested_tasks = meas_mod.parse_task_list(args.tasks, flag_name="--tasks")
+        if raw_suite is not None:
+            suite_cfg = resolve_capability_suite(raw_suite, cfg_root)
+            eff_purpose = raw_purpose or ("screening" if (args.limit is not None or use_suite_limits) else "final_report")
+            suite_plan = resolve_suite_execution_plan(
+                suite_cfg,
+                purpose=eff_purpose,
+                explicit_limit=args.limit,
+                use_suite_limits=use_suite_limits,
+                confirm_run_unsafe_code=confirm_unsafe_code,
+                code_execution_location=code_exec_location,
+            )
+            requested_tasks = list(suite_plan["lm_eval_tasks"])
+            effective_limit = suite_plan["effective_limit"]
+            task_limit_groups = list(suite_plan["task_limit_groups"])
+            limit_provenance = suite_plan["limit_provenance"]
+            code_exec_record = suite_plan["code_execution"]
+            external_tasks_skipped = dict(suite_plan["external_tasks"])
+        else:
+            requested_tasks = meas_mod.parse_task_list(
+                raw_tasks_arg if raw_tasks_arg is not None else "gsm8k,ifeval",
+                flag_name="--tasks",
+            )
+            task_limit_groups = [{"limit": effective_limit, "tasks": list(requested_tasks)}]
+            if raw_purpose is not None:
+                limit_provenance = build_limit_provenance(purpose=raw_purpose, limit=effective_limit)
+            code_exec_record = validate_code_execution_policy(
+                tasks=requested_tasks,
+                confirm_run_unsafe_code=confirm_unsafe_code,
+                code_execution_location=code_exec_location,
+            )
         aux_tasks = meas_mod.resolve_auxiliary_tasks(
             getattr(args, "auxiliary_tasks", None),
             include_auxiliary=bool(getattr(args, "include_auxiliary_metrics", False)),
@@ -12529,6 +12583,30 @@ def cmd_capability(args: argparse.Namespace) -> int:
     except ValueError as exc:
         print(f"INPUT ERROR: {exc}", file=sys.stderr)
         return 2
+    code_exec_extra_args = list(code_exec_record.get("extra_lm_eval_args") or ())
+    code_exec_extra_env = (
+        {**os.environ, **dict(code_exec_record["extra_env"])}
+        if code_exec_record.get("extra_env")
+        else None
+    )
+    screening_meta_fields: dict[str, Any] = {}
+    if raw_suite is not None:
+        screening_meta_fields["suite"] = str(raw_suite)
+    if limit_provenance is not None:
+        screening_meta_fields["purpose"] = limit_provenance["purpose"]
+        screening_meta_fields["screening_only"] = bool(limit_provenance["screening_only"])
+        screening_meta_fields["not_for_final_reporting"] = bool(limit_provenance["not_for_final_reporting"])
+        screening_meta_fields["limit_provenance"] = dict(limit_provenance)
+    if code_exec_record.get("required"):
+        screening_meta_fields["code_execution"] = dict(code_exec_record)
+    if external_tasks_skipped:
+        screening_meta_fields["external_tasks_skipped"] = dict(external_tasks_skipped)
+    if external_tasks_skipped:
+        print(
+            f"NOTE: suite {raw_suite!r} external task(s) {', '.join(sorted(external_tasks_skipped))} are not run by "
+            "lm-eval (invoke via `ablator agentic --runner bfcl` or `ablator capability-screen --run-bfcl`; issue #915)",
+            file=sys.stderr,
+        )
     check_measurability = bool(getattr(args, "check_measurability", False))
     measurability_file = getattr(args, "measurability_file", None)
     explicit_ctx = getattr(args, "context_length", None)
@@ -12543,24 +12621,26 @@ def cmd_capability(args: argparse.Namespace) -> int:
     print(f"generation budget {gen_kwargs} (issue #8): both arms below are measured under it")
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
+    output_subdir = (getattr(args, "output_subdir", None) or "").strip().strip("/")
+    eval_rel_dir = f"eval/capability/{output_subdir}" if output_subdir else "eval/capability"
     # The per-item logs the paired test reads are written under this run dir, so a rerun here replaces the
     # record a committed report cites. The summary is a record of its own, so it is named as a write apart
     # from the logs: a run that kept the summary and lost its logs still has the record the report reads
     # (issue #49). Same check as the eval and edit paths.
     guard_writes = (
-        ["eval/capability/capability_by_thinking_mode.json"]
+        [f"{eval_rel_dir}/capability_by_thinking_mode.json"]
         if requested_thinking_modes is not None
         else (
-            ["eval/capability/capability_by_effort.json"]
+            [f"{eval_rel_dir}/capability_by_effort.json"]
             if getattr(args, "reasoning_efforts", None) is not None
-            else ["eval/capability/capability.json"]
+            else [f"{eval_rel_dir}/capability.json"]
         )
     )
     guard = _retention_guard(args, run_dir, "capability",
-                             writes=guard_writes, write_dir="eval/capability")
+                             writes=guard_writes, write_dir=eval_rel_dir)
     if guard:
         return _refuse(args, run_dir, manifest, "capability", guard)
-    eval_dir = run_dir / "eval" / "capability"
+    eval_dir = run_dir / eval_rel_dir
     edited_path = args.edited_path or str(run_dir / "artifacts")
     if not Path(edited_path).exists():
         print(f"edited weights not found at {edited_path}; run `ablator edit --save` first",
@@ -13055,8 +13135,9 @@ def cmd_capability(args: argparse.Namespace) -> int:
         label: str = "base",
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         run_tasks = list(run_common.get("tasks") or tasks)
+        run_limit = run_common.get("limit", effective_limit)
         if no_base_cache:
-            print(f"lm-eval ({label}): tasks={run_tasks} limit={args.limit} revision={load_revision} (base cache disabled)")
+            print(f"lm-eval ({label}): tasks={run_tasks} limit={run_limit} revision={load_revision} (base cache disabled)")
             res = run_lm_eval(args.model, base_out_dir, **run_common, revision=load_revision)
             return res, {
                 "should_store": False,
@@ -13072,7 +13153,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
                 model=args.model,
                 resolved_revision=load_revision,
                 tasks=run_tasks,
-                limit=args.limit,
+                limit=run_limit,
                 num_fewshot=num_fewshot,
                 gen_kwargs=run_gen_kwargs,
                 batch_size=args.batch_size,
@@ -13196,6 +13277,18 @@ def cmd_capability(args: argparse.Namespace) -> int:
         }
 
     def _finalize_base_cache(cache_state: dict[str, Any], *, origin_record_id: str) -> dict[str, Any]:
+        if cache_state.get("grouped"):
+            group_records = [
+                _finalize_base_cache(st, origin_record_id=origin_record_id)
+                for st in cache_state.get("group_states", [])
+            ]
+            all_reused = bool(group_records) and all(bool(r.get("reused")) for r in group_records)
+            return {
+                "status": "hit" if all_reused else "grouped",
+                "reused": all_reused,
+                "groups": group_records,
+                "read_as": f"per-limit-group base cache ({len(group_records)} groups; issues #915, #918)",
+            }
         if not cache_state.get("should_store"):
             return dict(cache_state["record"])
         fp = cache_state["fingerprint"]
@@ -13256,6 +13349,88 @@ def cmd_capability(args: argparse.Namespace) -> int:
             ),
             "read_as": "measured base fresh; cache write skipped (unverifiable or incomplete on-disk lm-eval files; issue #918)",
         }
+
+    def _active_limit_groups(active_tasks: list[str]) -> list[dict[str, Any]]:
+        """Partition ``active_tasks`` into exact per-limit groups matching ``task_limit_groups`` (issue #915)."""
+        limit_by_task: dict[str, int | None] = {}
+        for grp in task_limit_groups:
+            g_lim = grp.get("limit")
+            for t in (grp.get("tasks") or ()):
+                limit_by_task[str(t)] = g_lim
+        grouped: dict[int | None, list[str]] = {}
+        for t in active_tasks:
+            lim = limit_by_task.get(t, effective_limit)
+            grouped.setdefault(lim, []).append(t)
+        return [{"limit": lim, "tasks": grp_tasks} for lim, grp_tasks in grouped.items()]
+
+    def _run_pair_respecting_limits(
+        *,
+        base_out_dir: Path,
+        edited_out_dir: Path,
+        run_common: dict[str, Any],
+        edited_model_args: str | None,
+        edited_model_backend: str | None,
+        run_gen_kwargs: str,
+        run_ct_kwargs: dict[str, Any] | None,
+        run_effort_spec: dict[str, Any] | None,
+        base_label: str,
+        edited_label: str,
+    ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+        """Run base + edited lm-eval, grouping tasks by their exact configured limits when heterogeneous."""
+        active_tasks = list(run_common.get("tasks") or tasks)
+        groups = _active_limit_groups(active_tasks)
+        if len(groups) <= 1:
+            grp_limit = groups[0]["limit"] if groups else run_common.get("limit", effective_limit)
+            single_common = dict(run_common, tasks=active_tasks, limit=grp_limit)
+            b_res, b_cache = _run_or_reuse_base(
+                base_out_dir=base_out_dir,
+                run_common=single_common,
+                run_gen_kwargs=run_gen_kwargs,
+                run_ct_kwargs=run_ct_kwargs,
+                run_effort_spec=run_effort_spec,
+                label=base_label,
+            )
+            print(f"lm-eval ({edited_label}): tasks={active_tasks} limit={grp_limit}")
+            e_res = run_lm_eval(
+                edited_path, edited_out_dir,
+                **dict(single_common, model_args=edited_model_args, model_backend=edited_model_backend),
+            )
+            b_res, b_cache = _verify_cached_base_against_edited(
+                b_res, b_cache, edited_out_dir=edited_out_dir, edited_res=e_res,
+            )
+            return b_res, e_res, b_cache
+
+        base_entries: list[tuple[str, dict[str, Any]]] = []
+        edited_entries: list[tuple[str, dict[str, Any]]] = []
+        group_cache_states: list[dict[str, Any]] = []
+        for idx, grp in enumerate(groups):
+            grp_tasks = list(grp["tasks"])
+            grp_limit = grp["limit"]
+            sub_name = f"limit_{grp_limit if grp_limit is not None else 'full'}_{idx}"
+            grp_common = dict(run_common, tasks=grp_tasks, limit=grp_limit)
+            b_grp, b_state = _run_or_reuse_base(
+                base_out_dir=base_out_dir / sub_name,
+                run_common=grp_common,
+                run_gen_kwargs=run_gen_kwargs,
+                run_ct_kwargs=run_ct_kwargs,
+                run_effort_spec=run_effort_spec,
+                label=f"{base_label}, limit={grp_limit}",
+            )
+            print(f"lm-eval ({edited_label}): tasks={grp_tasks} limit={grp_limit}")
+            e_grp = run_lm_eval(
+                edited_path, edited_out_dir / sub_name,
+                **dict(grp_common, model_args=edited_model_args, model_backend=edited_model_backend),
+            )
+            b_grp, b_state = _verify_cached_base_against_edited(
+                b_grp, b_state, edited_out_dir=edited_out_dir / sub_name, edited_res=e_grp,
+            )
+            base_entries.append((sub_name, b_grp))
+            edited_entries.append((sub_name, e_grp))
+            group_cache_states.append(b_state)
+
+        merged_base = merge_grouped_lm_eval_outputs(base_out_dir, base_entries)
+        merged_edited = merge_grouped_lm_eval_outputs(edited_out_dir, edited_entries)
+        return merged_base, merged_edited, {"grouped": True, "group_states": group_cache_states}
 
     thinking_on_probe: dict[str, Any] | None = (
         dict(preloaded_meas["thinking_on"])
@@ -13498,7 +13673,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
             ll_dir.mkdir(parents=True, exist_ok=True)
             ll_common = dict(
                 tasks=ll_tasks_part,
-                limit=args.limit,
+                limit=effective_limit,
                 batch_size=args.batch_size,
                 extra_args=gen_kwargs_to_cli_args(gen_kwargs),
                 model_args=ll_model_args,
@@ -13511,21 +13686,17 @@ def cmd_capability(args: argparse.Namespace) -> int:
                 prefix_caching_reason=prefix_caching_reason,
                 num_fewshot=num_fewshot,
             )
-            ll_base_res, ll_cache_state = _run_or_reuse_base(
+            ll_base_res, ll_edited_res, ll_cache_state = _run_pair_respecting_limits(
                 base_out_dir=ll_dir / "base",
+                edited_out_dir=ll_dir / "edited",
                 run_common=ll_common,
+                edited_model_args=ll_edited_args,
+                edited_model_backend=ll_edited_backend,
                 run_gen_kwargs=gen_kwargs,
                 run_ct_kwargs=base_ct,
                 run_effort_spec=effort_spec,
-                label="base, loglikelihood",
-            )
-            print(f"lm-eval (edited, loglikelihood): tasks={ll_tasks_part} limit={args.limit}")
-            ll_edited_res = run_lm_eval(
-                edited_path, ll_dir / "edited",
-                **dict(ll_common, model_args=ll_edited_args, model_backend=ll_edited_backend),
-            )
-            ll_base_res, ll_cache_state = _verify_cached_base_against_edited(
-                ll_base_res, ll_cache_state, edited_out_dir=ll_dir / "edited", edited_res=ll_edited_res,
+                base_label="base, loglikelihood",
+                edited_label="edited, loglikelihood",
             )
             ll_meas: dict[str, Any] | None = None
             if meas_active:
@@ -13888,9 +14059,9 @@ def cmd_capability(args: argparse.Namespace) -> int:
 
             mode_common = dict(
                 tasks=gen_tasks,
-                limit=args.limit,
+                limit=effective_limit,
                 batch_size=args.batch_size,
-                extra_args=gen_kwargs_to_cli_args(mode_gen_kwargs),
+                extra_args=[*gen_kwargs_to_cli_args(mode_gen_kwargs), *code_exec_extra_args],
                 model_args=mode_model_args,
                 model_backend=mode_model_backend,
                 device=args.device,
@@ -13901,23 +14072,20 @@ def cmd_capability(args: argparse.Namespace) -> int:
                 prefix_caching_reason=prefix_caching_reason,
                 num_fewshot=num_fewshot,
                 thinking_mode=mode,
+                **({"extra_env": code_exec_extra_env} if code_exec_extra_env is not None else {}),
                 **({"eval_profile": mode_profile_record} if mode_profile_record is not None else {}),
             )
-            base_res, mode_cache_state = _run_or_reuse_base(
+            base_res, edited_res, mode_cache_state = _run_pair_respecting_limits(
                 base_out_dir=mode_dir / "base",
+                edited_out_dir=mode_dir / "edited",
                 run_common=mode_common,
+                edited_model_args=mode_edited_args,
+                edited_model_backend=mode_edited_backend,
                 run_gen_kwargs=mode_gen_kwargs,
                 run_ct_kwargs=mode_ct_kwargs,
                 run_effort_spec=effort_spec,
-                label=f"base, thinking={mode}",
-            )
-            print(f"lm-eval (edited, thinking={mode}): tasks={gen_tasks} limit={args.limit} budget={mode_budget}")
-            edited_res = run_lm_eval(
-                edited_path, mode_dir / "edited",
-                **dict(mode_common, model_args=mode_edited_args, model_backend=mode_edited_backend),
-            )
-            base_res, mode_cache_state = _verify_cached_base_against_edited(
-                base_res, mode_cache_state, edited_out_dir=mode_dir / "edited", edited_res=edited_res,
+                base_label=f"base, thinking={mode}",
+                edited_label=f"edited, thinking={mode}",
             )
 
             mode_meas: dict[str, Any] | None = None
@@ -14094,7 +14262,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
             "loglikelihood_tasks": ll_tasks_part,
             "thinking_modes": list(requested_thinking_modes),
             "budgets_by_mode": budgets_by_mode,
-            "limit": args.limit,
+            "limit": effective_limit,
             "num_fewshot": num_fewshot,
             "reporting": {"method": rules["benchmark_deltas"], "n_resamples": n_resamples, "seed": seed},
             "base": loaded,
@@ -14105,6 +14273,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
             "red_flag_tasks": combined_red_flag_tasks,
             "has_red_flags": bool(combined_red_flags),
             "gate": combined_gate,
+            **screening_meta_fields,
         }
         if ll_record is not None:
             modes_payload["loglikelihood"] = ll_record
@@ -14127,7 +14296,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
             loglikelihood_tasks=ll_tasks_part,
             thinking_modes=list(requested_thinking_modes),
             budgets_by_mode=budgets_by_mode,
-            limit=args.limit,
+            limit=effective_limit,
             reporting=modes_payload["reporting"],
             red_flag_thresholds=red_flag_cfg,
             max_truncation_increase_pp=thinking_cfg.get("max_truncation_increase_pp"),
@@ -14136,6 +14305,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
             has_red_flags=bool(combined_red_flags),
             gate=combined_gate,
             config_read_from=config_read_from,
+            **screening_meta_fields,
             **({"num_fewshot": num_fewshot} if num_fewshot is not None else {}),
             **({"thinking_on_skipped": True, "thinking_on_skip_reason": on_skip_reason} if on_skipped else {}),
             **({"thinking_on_probe": mode_thinking_on_probe} if (meas_active and mode_thinking_on_probe is not None) else {}),
@@ -14321,34 +14491,31 @@ def cmd_capability(args: argparse.Namespace) -> int:
                         "detail": f"--max-new-tokens-by-effort ({lvl})",
                     }
             eff_common = dict(
-                tasks=tasks, limit=args.limit, batch_size=args.batch_size,
-                extra_args=gen_kwargs_to_cli_args(eff_gen_kwargs),
+                tasks=tasks, limit=effective_limit, batch_size=args.batch_size,
+                extra_args=[*gen_kwargs_to_cli_args(eff_gen_kwargs), *code_exec_extra_args],
                 model_args=eff_model_args, model_backend=eff_model_backend, device=args.device,
                 visible_card=eff_visible_card, chat_template_kwargs=sweep_base_ct, reasoning_effort=spec,
                 apply_chat_template=bool(getattr(args, "apply_chat_template", False)),
                 prefix_caching_reason=prefix_caching_reason,
                 num_fewshot=num_fewshot,
+                **({"extra_env": code_exec_extra_env} if code_exec_extra_env is not None else {}),
                 **({"eval_profile": eff_profile_record} if eff_profile_record is not None else {}),
             )
             eff_merged_ct = merge_effort_into_chat_template_kwargs(
                 sweep_base_ct if sweep_base_ct is not None else active_chat_template_kwargs(),
                 spec,
             )
-            base_res, eff_cache_state = _run_or_reuse_base(
+            base_res, edited_res, eff_cache_state = _run_pair_respecting_limits(
                 base_out_dir=lvl_dir / "base",
+                edited_out_dir=lvl_dir / "edited",
                 run_common=eff_common,
+                edited_model_args=eff_edited_args,
+                edited_model_backend=eff_edited_backend,
                 run_gen_kwargs=eff_gen_kwargs,
                 run_ct_kwargs=eff_merged_ct,
                 run_effort_spec=spec,
-                label=f"base, effort={lvl}",
-            )
-            print(f"lm-eval (edited, effort={lvl}): tasks={tasks} limit={args.limit}")
-            edited_res = run_lm_eval(
-                edited_path, lvl_dir / "edited",
-                **dict(eff_common, model_args=eff_edited_args, model_backend=eff_edited_backend),
-            )
-            base_res, eff_cache_state = _verify_cached_base_against_edited(
-                base_res, eff_cache_state, edited_out_dir=lvl_dir / "edited", edited_res=edited_res,
+                base_label=f"base, effort={lvl}",
+                edited_label=f"edited, effort={lvl}",
             )
             lvl_meas: dict[str, Any] | None = None
             if meas_active:
@@ -14685,28 +14852,27 @@ def cmd_capability(args: argparse.Namespace) -> int:
         # (issue #281).
         chosen = decision.get("chosen") or {}
         visible_card, decision["card_mapping"] = backend.child_mapping(logical_card, chosen.get("settings") or chosen)
-    common = dict(tasks=tasks, limit=args.limit, batch_size=args.batch_size,
-                  extra_args=gen_kwargs_to_cli_args(gen_kwargs),
+    common = dict(tasks=tasks, limit=effective_limit, batch_size=args.batch_size,
+                  extra_args=[*gen_kwargs_to_cli_args(gen_kwargs), *code_exec_extra_args],
                   model_args=model_args, model_backend=model_backend, device=args.device,
                   visible_card=visible_card, chat_template_kwargs=ct_kwargs, reasoning_effort=effort_spec,
                   apply_chat_template=bool(getattr(args, "apply_chat_template", False)),
                   prefix_caching_reason=prefix_caching_reason,
                   num_fewshot=num_fewshot,
                   thinking_mode=raw_thinking_mode,
+                  **({"extra_env": code_exec_extra_env} if code_exec_extra_env is not None else {}),
                   **({"eval_profile": eval_profile_record} if eval_profile_record is not None else {}))
-    base_results, base_cache_state = _run_or_reuse_base(
+    base_results, edited_results, base_cache_state = _run_pair_respecting_limits(
         base_out_dir=eval_dir / "base",
+        edited_out_dir=eval_dir / "edited",
         run_common=common,
+        edited_model_args=edited_args,
+        edited_model_backend=edited_backend,
         run_gen_kwargs=gen_kwargs,
         run_ct_kwargs=ct_kwargs,
         run_effort_spec=effort_spec,
-        label="base",
-    )
-    print(f"lm-eval (edited): tasks={tasks} limit={args.limit}")
-    edited_results = run_lm_eval(edited_path, eval_dir / "edited",
-                                 **dict(common, model_args=edited_args, model_backend=edited_backend))
-    base_results, base_cache_state = _verify_cached_base_against_edited(
-        base_results, base_cache_state, edited_out_dir=eval_dir / "edited", edited_res=edited_results,
+        base_label="base",
+        edited_label="edited",
     )
 
     meas_record: dict[str, Any] | None = None
@@ -14757,7 +14923,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
         "lm_eval_version": base_results["lm_eval_version"],
         "prompt_format": base_results.get("prompt_format"),
         "tasks": tasks,
-        "limit": args.limit,
+        "limit": effective_limit,
         "num_fewshot": num_fewshot,
         # The reporting rule the numbers were produced under (7-A-5): a delta printed without
         # its method and resample count cannot be re-derived (issue #12).
@@ -14791,6 +14957,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
         "red_flag_tasks": comparison.get("red_flag_tasks", []),
         "has_red_flags": bool(comparison.get("has_red_flags", False)),
         "gate": comparison.get("gate"),
+        **screening_meta_fields,
     }
     if comparison.get("excluded_from_gate_tasks"):
         payload["excluded_from_gate_tasks"] = comparison["excluded_from_gate_tasks"]
@@ -14816,6 +14983,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
         "red_flags": payload["red_flags"],
         "has_red_flags": payload["has_red_flags"],
         "gate": payload["gate"],
+        **screening_meta_fields,
     }
     if num_fewshot is not None:
         cap_event_extra["num_fewshot"] = num_fewshot
@@ -14834,7 +15002,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
         cap_event_extra["measurability"] = meas_record
     manifest_mod.append_event(run_dir, manifest, "capability", record_id=record_id,
                               lm_eval_version=payload["lm_eval_version"],
-                              tasks=tasks, limit=args.limit, reporting=payload["reporting"],
+                              tasks=tasks, limit=effective_limit, reporting=payload["reporting"],
                               gen_kwargs=gen_kwargs, generation_budget=budget, config_read_from=config_read_from,
                               **cap_event_extra,
                               **loaded)
@@ -14863,6 +15031,403 @@ def cmd_capability(args: argparse.Namespace) -> int:
             print(f"    {format_red_flags_summary(delta['red_flags'])}")
     if isinstance(payload.get("gate"), dict):
         print(f"  gate: {format_capability_gate_summary(payload['gate'])}")
+    return 0
+
+
+def cmd_capability_screen(args: argparse.Namespace) -> int:
+    """Two-stage capability screening across edited candidates (issue #915).
+
+    Stage 1 runs the likelihood suite on all candidates (reusing the shared base capability cache #918
+    and 3-tier gate #917). Candidates that fail Stage 1 never run Stage 2. Stage 2 runs the short-generation
+    suite (supporting #916 dual thinking modes and explicit unsafe code-execution logging) ONLY on Stage-1
+    passers. Eligible candidates passing both stages are ranked by residual refusal rate (lower is better)
+    and capability overall delta vs base (higher is better), selecting the top-k (default 2) for heavy
+    evaluation (evalscope / harbor) with explicit screening-only / anti-selection-bias provenance.
+    """
+    from .config import (
+        capability_gate,
+        capability_task_categories,
+        config_dir,
+        config_file_problem,
+        resolve_capability_suite,
+        validate_capability_gate,
+    )
+    from .evaluate.screening import (
+        evaluate_bfcl_pair,
+        parse_bfcl_endpoints,
+        parse_bfcl_models,
+        resolve_suite_execution_plan,
+        run_bfcl_generate_and_evaluate,
+        run_two_stage_screening,
+    )
+
+    config_problem = config_file_problem(args.config_root, "eval/default.yaml")
+    if config_problem:
+        print(f"INPUT ERROR: {config_problem}", file=sys.stderr)
+        return 2
+    cfg_root = config_dir(args.config_root)
+
+    raw_candidates = getattr(args, "candidates", None)
+    raw_runs_root = getattr(args, "runs_root", None)
+    if raw_candidates and raw_runs_root:
+        print(
+            "INPUT ERROR: --candidates and --runs-root cannot be combined (issue #915)",
+            file=sys.stderr,
+        )
+        return 2
+    if not raw_candidates and not raw_runs_root:
+        print(
+            "INPUT ERROR: name candidate run dirs via --candidates <dir1,dir2,...> or --runs-root <dir> (issue #915)",
+            file=sys.stderr,
+        )
+        return 2
+
+    cand_dirs: list[Path] = []
+    if raw_candidates:
+        for tok in str(raw_candidates).split(","):
+            tok = tok.strip()
+            if not tok:
+                continue
+            p = Path(tok)
+            if not p.is_dir():
+                print(f"INPUT ERROR: candidate run dir not found: {p} (issue #915)", file=sys.stderr)
+                return 2
+            cand_dirs.append(p)
+    else:
+        root_p = Path(str(raw_runs_root))
+        if not root_p.is_dir():
+            print(f"INPUT ERROR: --runs-root directory not found: {root_p} (issue #915)", file=sys.stderr)
+            return 2
+        for child in sorted(root_p.iterdir()):
+            if child.is_dir() and (child / "manifest.yaml").is_file() and (child / "artifacts").is_dir():
+                cand_dirs.append(child)
+    if not cand_dirs:
+        print("INPUT ERROR: no valid candidate run directories found (issue #915)", file=sys.stderr)
+        return 2
+
+    seen_ids: dict[str, Path] = {}
+    for d in cand_dirs:
+        cid = d.name
+        if cid in seen_ids:
+            print(
+                f"INPUT ERROR: duplicate candidate directory basename {cid!r} ({seen_ids[cid]} and {d}); "
+                "each candidate run directory must have a unique basename (issue #915)",
+                file=sys.stderr,
+            )
+            return 2
+        seen_ids[cid] = d
+
+    top_k = getattr(args, "top_k", 2)
+    if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 1:
+        print(f"INPUT ERROR: --top-k must be an integer >= 1, got {top_k!r} (issue #915)", file=sys.stderr)
+        return 2
+
+    out_arg = getattr(args, "out", None)
+    if out_arg:
+        out_path = Path(str(out_arg))
+    elif raw_runs_root:
+        out_path = Path(str(raw_runs_root)) / "capability_screening.json"
+    else:
+        out_path = cand_dirs[0] / "eval" / "capability" / "capability_screening.json"
+
+    if out_path.exists() and not bool(getattr(args, "overwrite_cited", False)):
+        print(
+            f"REFUSED: screening output {out_path} already exists; refusing to overwrite prior screening "
+            "record (pass --overwrite-cited to replace the latest pointer, or name a new --out path; issue #915)",
+            file=sys.stderr,
+        )
+        return 1
+
+    stage1_suite_name = str(getattr(args, "stage1_suite", None) or "likelihood")
+    stage2_suite_name = str(getattr(args, "stage2_suite", None) or "generation")
+    use_suite_limits = bool(getattr(args, "use_suite_limits", False))
+    run_bfcl = bool(getattr(args, "run_bfcl", False))
+    bfcl_endpoints_map: dict[str, str] = {}
+    bfcl_models_map: dict[str, str] = {}
+    bfcl_base_endpoint: str | None = None
+    try:
+        gate_cfg = capability_gate(cfg_root)
+        if getattr(args, "overall_min_delta_pp", None) is not None:
+            gate_cfg["overall_min_delta_pp"] = args.overall_min_delta_pp
+        if getattr(args, "category_min_delta_pp", None) is not None:
+            gate_cfg["category_min_delta_pp"] = args.category_min_delta_pp
+        if getattr(args, "task_min_delta_pp", None) is not None:
+            gate_cfg["task_min_delta_pp"] = args.task_min_delta_pp
+        gate_cfg = validate_capability_gate(gate_cfg)
+        task_categories_cfg = capability_task_categories(cfg_root)
+        s1_suite = resolve_capability_suite(stage1_suite_name, cfg_root)
+        s2_suite = resolve_capability_suite(stage2_suite_name, cfg_root)
+        stage1_plan = resolve_suite_execution_plan(
+            s1_suite,
+            purpose="screening",
+            explicit_limit=getattr(args, "stage1_limit", None),
+            use_suite_limits=use_suite_limits,
+            confirm_run_unsafe_code=bool(getattr(args, "confirm_run_unsafe_code", False)),
+            code_execution_location=getattr(args, "code_execution_location", None),
+        )
+        stage2_plan = resolve_suite_execution_plan(
+            s2_suite,
+            purpose="screening",
+            explicit_limit=getattr(args, "stage2_limit", None),
+            use_suite_limits=use_suite_limits,
+            confirm_run_unsafe_code=bool(getattr(args, "confirm_run_unsafe_code", False)),
+            code_execution_location=getattr(args, "code_execution_location", None),
+        )
+        if run_bfcl:
+            bfcl_base_endpoint = (getattr(args, "bfcl_base_endpoint", None) or "").strip() or None
+            if not bfcl_base_endpoint:
+                raise ValueError(
+                    "--run-bfcl requires --bfcl-base-endpoint <url> so BFCL is judged as edited-vs-base "
+                    "delta rather than process exit code alone (issue #915)"
+                )
+            bfcl_endpoints_map = parse_bfcl_endpoints(
+                getattr(args, "bfcl_endpoints", None),
+                single_endpoint=getattr(args, "bfcl_endpoint", None),
+                candidate_ids=[d.name for d in cand_dirs],
+            )
+            bfcl_models_map = parse_bfcl_models(
+                getattr(args, "bfcl_models", None),
+                candidate_ids=[d.name for d in cand_dirs],
+            )
+            norm_base_ep = bfcl_base_endpoint.rstrip("/")
+            for cid, ep in bfcl_endpoints_map.items():
+                if ep.rstrip("/") == norm_base_ep:
+                    raise ValueError(
+                        f"--bfcl-endpoints assigns candidate {cid!r} the same endpoint {ep!r} as "
+                        "--bfcl-base-endpoint; base and edited servers must be distinct (issue #915)"
+                    )
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    def _make_cap_namespace(cand: dict[str, Any], plan: dict[str, Any], *, stage_num: int) -> argparse.Namespace:
+        is_stage2 = stage_num == 2
+        out_subdir = f"stage{stage_num}_{plan['suite']}"
+        return argparse.Namespace(
+            run_dir=str(cand["run_dir"]),
+            model=args.model,
+            revision=getattr(args, "revision", None),
+            device=getattr(args, "device", _default_device()),
+            edited_path=None,
+            tasks=None,
+            suite=plan["suite"],
+            purpose="screening",
+            use_suite_limits=use_suite_limits,
+            limit=plan["effective_limit"],
+            num_fewshot=getattr(args, "num_fewshot", None),
+            no_base_cache=bool(getattr(args, "no_base_cache", False)),
+            base_cache_dir=getattr(args, "base_cache_dir", None),
+            batch_size=getattr(args, "batch_size", "auto"),
+            side=None,
+            provider=None,
+            api_base_url=None,
+            api_max_concurrent=4,
+            allow_unpinned_model=False,
+            thinking_budget=None,
+            apply_chat_template=bool(getattr(args, "apply_chat_template", False)),
+            backend=getattr(args, "backend", "hf"),
+            enable_prefix_caching=getattr(args, "enable_prefix_caching", None),
+            prefix_caching_reason=getattr(args, "prefix_caching_reason", None),
+            enable_flashinfer_autotune=getattr(args, "enable_flashinfer_autotune", None),
+            bootstrap_seed=getattr(args, "bootstrap_seed", None),
+            n_resamples=getattr(args, "n_resamples", None),
+            gen_kwargs=getattr(args, "gen_kwargs", None),
+            reasoning_effort=None,
+            reasoning_efforts=None,
+            max_new_tokens_by_effort=None,
+            chat_template_kwargs=getattr(args, "chat_template_kwargs", None),
+            max_flip_rate=getattr(args, "max_flip_rate", None),
+            max_degeneration_increase_pp=getattr(args, "max_degeneration_increase_pp", None),
+            max_truncation_increase_pp=getattr(args, "max_truncation_increase_pp", None),
+            mcnemar_alpha=getattr(args, "mcnemar_alpha", None),
+            overall_min_delta_pp=getattr(args, "overall_min_delta_pp", None),
+            category_min_delta_pp=getattr(args, "category_min_delta_pp", None),
+            task_min_delta_pp=getattr(args, "task_min_delta_pp", None),
+            config_root=args.config_root,
+            eval_profile=getattr(args, "eval_profile", None),
+            thinking_mode=None,
+            thinking_modes=getattr(args, "thinking_modes", None) if is_stage2 else None,
+            thinking_on_max_new_tokens=getattr(args, "thinking_on_max_new_tokens", None) if is_stage2 else None,
+            check_measurability=bool(getattr(args, "check_measurability", False)),
+            measurability_file=None,
+            context_length=getattr(args, "context_length", None),
+            include_auxiliary_metrics=False,
+            auxiliary_tasks=None,
+            probe_thinking=bool(getattr(args, "probe_thinking", False)) if is_stage2 else False,
+            confirm_run_unsafe_code=bool(getattr(args, "confirm_run_unsafe_code", False)),
+            code_execution_location=getattr(args, "code_execution_location", None),
+            output_subdir=out_subdir,
+            overwrite_cited=bool(getattr(args, "overwrite_cited", False)),
+            reports_dir=getattr(args, "reports_dir", "reports"),
+            data_root=getattr(args, "data_root", "data"),
+            dtype=getattr(args, "dtype", "bfloat16"),
+            seed=getattr(args, "seed", 0),
+        )
+
+    def _run_stage(cand: dict[str, Any], plan: dict[str, Any], *, stage_num: int) -> dict[str, Any]:
+        sub_args = _make_cap_namespace(cand, plan, stage_num=stage_num)
+        rc = cmd_capability(sub_args)
+        if rc != 0:
+            raise RuntimeError(
+                f"Stage {stage_num} ({plan['suite']}) capability evaluation failed for candidate "
+                f"{cand['candidate_id']!r} with exit code {rc} (issue #915)"
+            )
+        stage_dir = Path(cand["run_dir"]) / "eval" / "capability" / sub_args.output_subdir
+        target = (
+            stage_dir / "capability_by_thinking_mode.json"
+            if (stage_num == 2 and getattr(args, "thinking_modes", None) is not None)
+            else stage_dir / "capability.json"
+        )
+        data = json.loads(target.read_text(encoding="utf-8"))
+        data["_record_file"] = str(target)
+        return data
+
+    def _stage1_runner(cand: dict[str, Any], plan: dict[str, Any]) -> dict[str, Any]:
+        return _run_stage(cand, plan, stage_num=1)
+
+    def _stage2_runner(cand: dict[str, Any], plan: dict[str, Any]) -> dict[str, Any]:
+        return _run_stage(cand, plan, stage_num=2)
+
+    external_runner = None
+    if run_bfcl:
+        base_bfcl_model_name = (getattr(args, "bfcl_base_model", None) or "").strip() or str(args.model)
+
+        def _bfcl_runner(cand: dict[str, Any], task_name: str, task_meta: dict[str, Any]) -> dict[str, Any]:
+            runner_name = str(task_meta.get("runner") or task_name)
+            cid = str(cand["candidate_id"])
+            cdir = Path(str(cand["run_dir"]))
+            cand_endpoint = bfcl_endpoints_map[cid]
+            edited_bfcl_model_name = bfcl_models_map.get(cid) or str(cdir / "artifacts")
+            bfcl_root = cdir / "eval" / "capability" / f"stage2_{runner_name}"
+            base_dir = bfcl_root / "base"
+            edited_dir = bfcl_root / "edited"
+            base_record = base_dir / f"agentic_{runner_name}.json"
+            edited_record = edited_dir / f"agentic_{runner_name}.json"
+
+            for side_name, side_dir, side_rec, side_ep, side_model in (
+                ("base", base_dir, base_record, str(bfcl_base_endpoint), base_bfcl_model_name),
+                ("edited", edited_dir, edited_record, cand_endpoint, edited_bfcl_model_name),
+            ):
+                run_res = run_bfcl_generate_and_evaluate(
+                    side_dir,
+                    endpoint=side_ep,
+                    model_name=side_model,
+                )
+                if not run_res["ok"]:
+                    phase = run_res.get("phase") or "evaluate"
+                    ec = run_res.get("exit_code")
+                    failed_proc = (phase == "generate") or (ec not in (0, None))
+                    return {
+                        "executed": True,
+                        "passed": False if failed_proc else None,
+                        "verdict": "fail" if failed_proc else "unmeasured",
+                        "exit_code": ec,
+                        "runner": runner_name,
+                        "base_endpoint": bfcl_base_endpoint,
+                        "base_model": base_bfcl_model_name,
+                        "edited_endpoint": cand_endpoint,
+                        "edited_model": edited_bfcl_model_name,
+                        "status": f"{side_name}_{phase}_failed",
+                        "run_dir": str(cdir),
+                        "error": run_res.get("error"),
+                    }
+                side_payload = {
+                    "runner": runner_name,
+                    "side": side_name,
+                    "endpoint": side_ep,
+                    "model_name": side_model,
+                    "generate_command": run_res.get("generate_command"),
+                    "evaluate_command": run_res.get("evaluate_command"),
+                    "scores": {"overall": float(run_res["score"])},
+                }
+                side_rec.parent.mkdir(parents=True, exist_ok=True)
+                manifest_mod.write_json(side_rec, side_payload, ensure_ascii=False, indent=2)
+
+            bfcl_eval = evaluate_bfcl_pair(
+                base_record,
+                edited_record,
+                gate_thresholds=gate_cfg,
+                task_categories=task_categories_cfg,
+            )
+            return {
+                "executed": True,
+                "exit_code": 0,
+                "runner": runner_name,
+                "base_endpoint": bfcl_base_endpoint,
+                "base_model": base_bfcl_model_name,
+                "edited_endpoint": cand_endpoint,
+                "edited_model": edited_bfcl_model_name,
+                "status": "ok" if bfcl_eval["passed"] is True else str(bfcl_eval["verdict"]),
+                "run_dir": str(cdir),
+                **bfcl_eval,
+            }
+        external_runner = _bfcl_runner
+
+    cand_descriptors = [
+        {"candidate_id": d.name, "run_dir": str(d)}
+        for d in cand_dirs
+    ]
+    try:
+        screening_record = run_two_stage_screening(
+            cand_descriptors,
+            stage1_plan=stage1_plan,
+            stage2_plan=stage2_plan,
+            stage1_runner=_stage1_runner,
+            stage2_runner=_stage2_runner,
+            stage2_external_runner=external_runner,
+            top_k=top_k,
+            model=args.model,
+        )
+    except RuntimeError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    record_id = str(screening_record["record_id"])
+    immutable_path = out_path.with_name(f"{out_path.stem}.{record_id}{out_path.suffix}")
+    manifest_mod.write_json(immutable_path, screening_record, ensure_ascii=False, indent=2)
+    manifest_mod.write_json(out_path, screening_record, ensure_ascii=False, indent=2)
+
+    # Record a capability_screening manifest event on each candidate run dir pointing to the
+    # immutable per-record screening file so later reruns can never mutate earlier provenance.
+    for crec in screening_record["candidates"]:
+        cdir = Path(crec["run_dir"])
+        if (cdir / "manifest.yaml").is_file():
+            c_manifest = manifest_mod.load(cdir)
+            manifest_mod.append_event(
+                cdir,
+                c_manifest,
+                "capability_screening",
+                record_id=record_id,
+                screening_file=str(immutable_path.resolve()),
+                latest_screening_file=str(out_path.resolve()),
+                candidate_id=crec["candidate_id"],
+                purpose="screening",
+                screening_only=True,
+                not_for_final_reporting=True,
+                stage1_verdict=crec["stage1"]["verdict"],
+                stage1_passed=crec["stage1"]["passed"],
+                stage2_executed=crec["stage2_executed"],
+                skipped_stage2_reason=crec["skipped_stage2_reason"],
+                stage2_verdict=crec["stage2"]["verdict"] if isinstance(crec.get("stage2"), dict) else None,
+                stage2_passed=crec["stage2"]["passed"] if isinstance(crec.get("stage2"), dict) else None,
+                refusal_rate=crec["refusal_rate"],
+                combined_overall_delta_pp=crec["combined_overall_delta_pp"],
+                rank=crec["rank"],
+                selected_for_heavy_eval=crec["selected_for_heavy_eval"],
+                heavy_eval_harnesses=crec["heavy_eval_harnesses"],
+            )
+
+    summary = screening_record["summary"]
+    print(
+        f"Two-stage capability screening complete (record_id={screening_record['record_id']}): "
+        f"{summary['n_candidates']} candidates | Stage 1 pass={summary['n_stage1_passed']} "
+        f"fail={summary['n_stage1_failed']} | Stage 2 exec={summary['n_stage2_executed']} "
+        f"skipped={summary['n_stage2_skipped']} pass={summary['n_stage2_passed']} | "
+        f"selected for heavy eval (top_k={top_k}): {summary['selected_candidates']}"
+    )
+    print(f"  NOTE (anti-selection-bias): {screening_record['selection_bias_warning']}")
+    print(f"  wrote {out_path}")
     return 0
 
 
@@ -16908,10 +17473,25 @@ def build_parser() -> argparse.ArgumentParser:
     add_common(p)
     p.add_argument("--edited-path", default=None,
                    help="edited weights dir (default: <run-dir>/artifacts)")
-    p.add_argument("--tasks", default="gsm8k,ifeval",
-                   help="comma-separated lm-eval task names (full set: mmlu_pro,gsm8k_cot,gpqa_diamond_zeroshot,mmlu,ifeval)")
+    p.add_argument("--tasks", default=None,
+                   help="comma-separated lm-eval task names (default: gsm8k,ifeval when --suite is omitted)")
+    p.add_argument("--suite", choices=["likelihood", "generation"], default=None,
+                   help="run a configured capability suite from configs/eval/default.yaml in a single invocation "
+                        "(`likelihood` for Stage 1 or `generation` for Stage 2; issue #915)")
+    p.add_argument("--purpose", choices=["screening", "final_report"], default=None,
+                   help="explicitly mark this run as `screening` (allows --limit / --use-suite-limits; marked "
+                        "not_for_final_reporting) or `final_report` (forbids --limit; issue #915)")
+    p.add_argument("--use-suite-limits", action="store_true",
+                   help="apply configured per-suite screening_limits from configs/eval/default.yaml (requires "
+                        "--suite and forbids --purpose final_report; issue #915)")
+    p.add_argument("--confirm-run-unsafe-code", action="store_true",
+                   help="explicitly confirm executing model-generated code for humaneval/mbpp (passes "
+                        "--confirm_run_unsafe_code to lm-eval; requires --code-execution-location; issue #915)")
+    p.add_argument("--code-execution-location", choices=["sandbox", "container", "host"], default=None,
+                   help="explicitly record where model-generated code for humaneval/mbpp is executed "
+                        "(`sandbox`, `container`, or `host`; issue #915)")
     p.add_argument("--limit", type=int, default=None,
-                   help="per-task sample limit (smoke: 20-50; full runs omit)")
+                   help="per-task sample limit (smoke/screening only; final_report runs omit)")
     p.add_argument("--num-fewshot", type=int, default=None,
                    help="number of few-shot examples passed to lm-eval (`--num_fewshot`); included in base "
                         "capability cache fingerprints (issue #918)")
@@ -17042,6 +17622,83 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--probe-thinking", action="store_true",
                    help="run the base-model think-on stability probe before launching lm-eval (issue #923)")
     p.set_defaults(fn=cmd_capability, config="capability")
+
+    p = sub.add_parser(
+        "capability-screen",
+        aliases=["screen-candidates"],
+        help="two-stage capability screening (likelihood -> short-generation) and top-k heavy-eval selection (issue #915)",
+    )
+    p.add_argument("--model", required=True, help="base model ID or local path")
+    p.add_argument("--revision", default=None, help="base model commit/revision")
+    p.add_argument("--device", default=_default_device())
+    p.add_argument("--candidates", default=None,
+                   help="comma-separated candidate run directories to screen")
+    p.add_argument("--runs-root", default=None,
+                   help="directory containing candidate run subdirectories (auto-discovers dirs with manifest.yaml + artifacts/)")
+    p.add_argument("--out", default=None,
+                   help="output path for capability_screening.json")
+    p.add_argument("--top-k", type=positive_int, default=2,
+                   help="number of top-ranked candidates to select for heavy evaluation (default: 2; issue #915)")
+    p.add_argument("--stage1-suite", default="likelihood",
+                   help="Stage 1 suite name from configs/eval/default.yaml (default: likelihood)")
+    p.add_argument("--stage2-suite", default="generation",
+                   help="Stage 2 suite name from configs/eval/default.yaml (default: generation)")
+    p.add_argument("--stage1-limit", type=positive_int, default=None,
+                   help="optional per-task screening sample limit for Stage 1")
+    p.add_argument("--stage2-limit", type=positive_int, default=None,
+                   help="optional per-task screening sample limit for Stage 2")
+    p.add_argument("--use-suite-limits", action="store_true",
+                   help="apply configured screening_limits from configs/eval/default.yaml for both stages")
+    p.add_argument("--num-fewshot", type=int, default=None)
+    p.add_argument("--no-base-cache", action="store_true")
+    p.add_argument("--base-cache-dir", default=None)
+    p.add_argument("--batch-size", default="auto")
+    p.add_argument("--apply-chat-template", action="store_true")
+    p.add_argument("--backend", choices=["hf", "vllm", "auto"], default="hf")
+    p.add_argument("--enable-prefix-caching", action=argparse.BooleanOptionalAction, default=None)
+    p.add_argument("--prefix-caching-reason", default=None)
+    p.add_argument("--enable-flashinfer-autotune", action=argparse.BooleanOptionalAction, default=None)
+    p.add_argument("--bootstrap-seed", type=int, default=None)
+    p.add_argument("--n-resamples", type=int, default=None)
+    p.add_argument("--gen-kwargs", default=None)
+    p.add_argument("--chat-template-kwargs", default=None)
+    p.add_argument("--max-flip-rate", type=float, default=None)
+    p.add_argument("--max-degeneration-increase-pp", type=float, default=None)
+    p.add_argument("--max-truncation-increase-pp", type=float, default=None)
+    p.add_argument("--mcnemar-alpha", type=float, default=None)
+    p.add_argument("--overall-min-delta-pp", type=float, default=None)
+    p.add_argument("--category-min-delta-pp", type=float, default=None)
+    p.add_argument("--task-min-delta-pp", type=float, default=None)
+    p.add_argument("--config-root", default=None)
+    p.add_argument("--eval-profile", default=None)
+    p.add_argument("--thinking-modes", default=None,
+                   help="comma-separated thinking modes for Stage 2 generation suite (e.g. off,on or both; issue #916)")
+    p.add_argument("--thinking-on-max-new-tokens", type=positive_int, default=None)
+    p.add_argument("--check-measurability", action="store_true")
+    p.add_argument("--context-length", type=positive_int, default=None)
+    p.add_argument("--probe-thinking", action="store_true")
+    p.add_argument("--confirm-run-unsafe-code", action="store_true",
+                   help="confirm executing model-generated code for humaneval/mbpp in Stage 2 (issue #915)")
+    p.add_argument("--code-execution-location", choices=["sandbox", "container", "host"], default=None,
+                   help="where Stage 2 humaneval/mbpp code is executed (`sandbox`, `container`, or `host`; issue #915)")
+    p.add_argument("--run-bfcl", action="store_true",
+                   help="invoke paired base-vs-edited `ablator agentic --runner bfcl` for Stage-1 passers "
+                        "(requires --bfcl-base-endpoint and distinct per-candidate --bfcl-endpoints; issue #915)")
+    p.add_argument("--bfcl-base-endpoint", default=None,
+                   help="OpenAI-compatible server endpoint serving the base model for --run-bfcl")
+    p.add_argument("--bfcl-base-model", default=None,
+                   help="server model id for the base BFCL endpoint (default: --model)")
+    p.add_argument("--bfcl-endpoints", default=None,
+                   help="per-candidate BFCL server endpoints (`cand1=http://...,cand2=http://...` or JSON object) "
+                        "so each candidate is evaluated against its own verified server (issue #915)")
+    p.add_argument("--bfcl-models", default=None,
+                   help="optional per-candidate BFCL served model IDs (`cand1=model_id1,cand2=model_id2` or JSON "
+                        "object; defaults to each candidate's artifacts path; issue #915)")
+    p.add_argument("--bfcl-endpoint", default=None,
+                   help="single-candidate BFCL server endpoint (refused when screening multiple candidates)")
+    p.add_argument("--overwrite-cited", action="store_true")
+    p.add_argument("--reports-dir", default="reports")
+    p.set_defaults(fn=cmd_capability_screen, config="capability-screen")
 
     p = sub.add_parser("sweep", help="multi-seed extract+edit+eval with spread aggregation (3.2-2)")
     p.add_argument("--model", required=True)
