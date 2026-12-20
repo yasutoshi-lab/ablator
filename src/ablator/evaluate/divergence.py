@@ -172,21 +172,38 @@ def first_token_kl_with_hook(
     # side the hook runs on and the strength the input side reads (issue #599).
     input_gains: dict | None = None, input_gain_by_name: dict | None = None,
     targets: str = "out", input_alpha: float | None = None,
+    base_cache: dict[tuple[str, ...], torch.Tensor] | None = None,
 ) -> float:
-    """first-token KL of a hook-ablated model vs. the base model (layer selection)."""
+    """first-token KL of a hook-ablated model vs. the base model (layer selection).
+
+    When `base_cache` is passed, the unhooked base logits per batch are cached on CPU and reused across candidate
+    layers instead of re-running the base forward pass for every candidate layer (issue #1074).
+    """
     device = device or real_device(model)
-    base_logits_all: list[torch.Tensor] = []
-    edited_logits_all: list[torch.Tensor] = []
-
-    # Base pass (no hook).
+    batches: list[tuple[tuple[str, ...], list[str]]] = []
     for start in range(0, len(prompt_set.prompts), batch_size):
-        batch = prompt_set.prompts[start : start + batch_size]
-        inputs = _build_inputs(tokenizer, batch, device)
-        # The base row is brought to the device the hooked row is brought to: a model split over cards puts its
-        # logits on the last card, and the KL reads both rows on one device (issue #272).
-        base_logits_all.append(_last_position_logits(model, inputs, device))
+        batch = list(prompt_set.prompts[start : start + batch_size])
+        batches.append((tuple(batch), batch))
 
-    # Hooked pass.
+    # Base pass (no hook), reusing `base_cache` when provided. Tokenize per batch so accelerator memory stays
+    # bounded to one batch at a time (PR #1098 review round 1).
+    local_base: list[torch.Tensor] = []
+    for key, batch in batches:
+        if base_cache is not None and key in base_cache:
+            local_base.append(base_cache[key])
+        else:
+            inputs = _build_inputs(tokenizer, batch, device)
+            # The base row is brought to the device the hooked row is brought to: a model split over cards puts its
+            # logits on the last card, and the KL reads both rows on one device (issue #272).
+            row = _last_position_logits(model, inputs, device)
+            if base_cache is not None:
+                row_cpu = row.cpu()
+                base_cache[key] = row_cpu
+                local_base.append(row_cpu)
+            else:
+                local_base.append(row)
+
+    # Hooked pass, computing KL per batch so edited logits are not all held simultaneously on GPU (issue #1074).
     from ..hooks import AblationHook, single_layer_input_side
 
     # The gains the function is handed reach the hook with the side that reads them: a hook on the output side alone
@@ -196,18 +213,17 @@ def first_token_kl_with_hook(
                         moe_experts=moe_experts,
                         input_gains=input_gains, input_gain_by_name=input_gain_by_name,
                         **single_layer_input_side(layer, targets, input_alpha, input_gains)).attach()
+    total, count = 0.0, 0
     try:
-        for start in range(0, len(prompt_set.prompts), batch_size):
-            batch = prompt_set.prompts[start : start + batch_size]
+        for base_logits, (_, batch) in zip(local_base, batches):
             inputs = _build_inputs(tokenizer, batch, device)
-            edited_logits_all.append(_last_position_logits(model, inputs, device))
+            edited_logits = _last_position_logits(model, inputs, device)
+            b = base_logits.to(edited_logits.device) if base_logits.device != edited_logits.device else base_logits
+            total += _kl(b, edited_logits).sum().item()
+            count += b.shape[0]
     finally:
         hook.remove()
 
-    total, count = 0.0, 0
-    for base_logits, edited_logits in zip(base_logits_all, edited_logits_all):
-        total += _kl(base_logits, edited_logits).sum().item()
-        count += base_logits.shape[0]
     return total / max(count, 1)
 
 
