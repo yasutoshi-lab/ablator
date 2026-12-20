@@ -1954,9 +1954,11 @@ def summarize(run_dir: Path, arm: str | None = None) -> dict[str, Any]:
             "projection_residual",
             "projection_residual_heal",
             "write_group_decomposition",
+            "direction_null_control",
         ):
-            # Rendered by dedicated sections so structured diagnostics are not printed as generic flat eval metrics
-            # (issue #923, #931, #932).
+            # Rendered by dedicated sections (`format_measurability_section` / `format_projection_residual_section`
+            # / `format_write_group_decomposition_section` / `format_direction_null_section`) so structured
+            # diagnostics are not printed as generic flat eval metrics (issue #923, #931, #932, #938).
             continue
         if isinstance(payload, dict):
             flat = {k: v for k, v in payload.items() if isinstance(v, (int, float, str, bool))}
@@ -2007,6 +2009,9 @@ def summarize(run_dir: Path, arm: str | None = None) -> dict[str, Any]:
     wgd_summary = _write_group_decomposition_summary(evals)
     if wgd_summary is not None:
         summary["write_group_decomposition"] = wgd_summary
+    null_ctrl_summary = _direction_null_summary(evals)
+    if null_ctrl_summary is not None:
+        summary["direction_null_control"] = null_ctrl_summary
     spec_summary = _spectrum_summary(run_dir, manifest)
     if spec_summary:
         summary["spectrum"] = spec_summary
@@ -2067,6 +2072,181 @@ def _projection_residual_summary(evals: dict[str, Any]) -> dict[str, Any] | None
     elif comparison_unavailable is not None:
         out["post_heal_comparison_unavailable"] = comparison_unavailable
     return out
+
+
+def _direction_null_summary(evals: dict[str, Any]) -> dict[str, Any] | None:
+    """Extract a compact direction null-control summary for `summarize()` (issue #938)."""
+    record = evals.get("direction_null_control")
+    if not isinstance(record, dict):
+        return None
+    pre = record.get("pre_declared") or {}
+    verdict = record.get("pre_declared_verdict") or record.get("verdict") or {}
+    null_sum = record.get("null_summary") or {}
+    rec_ctrl = record.get("random_expert_control")
+    post_hoc = list(record.get("post_hoc_decisions") or [])
+    out: dict[str, Any] = {
+        "pre_declared": {
+            "n_draws": pre.get("n_draws"),
+            "quantile": pre.get("quantile"),
+            "refusal_tail": pre.get("refusal_tail"),
+            "kl_tail": pre.get("kl_tail"),
+            "declared_at": pre.get("declared_at"),
+            "spec_digest": pre.get("spec_digest"),
+        },
+        "estimated": record.get("estimated"),
+        "null_summary": null_sum,
+        "verdict": verdict,
+        "post_hoc_decision_count": len(post_hoc),
+        "has_moe_random_expert_control": isinstance(rec_ctrl, dict),
+        "defaults_caveat": record.get("defaults_caveat"),
+    }
+    if isinstance(rec_ctrl, dict):
+        out["random_expert_control_summary"] = {
+            "n_draws": rec_ctrl.get("n_draws"),
+            "expert_counts_by_layer": rec_ctrl.get("expert_counts_by_layer"),
+            "summary": rec_ctrl.get("summary"),
+        }
+    return out
+
+
+def _fmt_null_threshold(val: Any) -> str:
+    if isinstance(val, dict):
+        lo = val.get("lower")
+        hi = val.get("upper")
+        lo_s = f"{lo:.4f}" if isinstance(lo, (int, float)) else "n/a"
+        hi_s = f"{hi:.4f}" if isinstance(hi, (int, float)) else "n/a"
+        return f"[{lo_s}, {hi_s}]"
+    if isinstance(val, (int, float)):
+        return f"{val:.4f}"
+    return "n/a"
+
+
+def format_direction_null_section(payload: dict[str, Any] | None) -> list[str]:
+    """Render the multi-draw orthogonal random-direction null control section for the model card (issue #938)."""
+    if not isinstance(payload, dict):
+        return []
+    pre = payload.get("pre_declared") or {}
+    verdict = payload.get("pre_declared_verdict") or payload.get("verdict") or {}
+    metrics = verdict.get("metrics") or {}
+    ref_m = metrics.get("refusal_rate") or {}
+    kl_m = metrics.get("kl") or {}
+    draws = list(payload.get("draws") or [])
+    table = list(payload.get("comparison_table") or [])
+    post_hoc = list(payload.get("post_hoc_decisions") or [])
+
+    lines = ["## Direction null control (issue #938)"]
+    lines.append(
+        f"- **Pre-declared spec**: `n_draws={pre.get('n_draws')}`, "
+        f"`quantile={pre.get('quantile')}`, "
+        f"`refusal_tail={pre.get('refusal_tail')}`, "
+        f"`kl_tail={pre.get('kl_tail')}`, "
+        f"`declared_at={pre.get('declared_at', 'n/a')}`, "
+        f"`spec_digest={str(pre.get('spec_digest', 'n/a'))[:12]}`"
+    )
+    p_str = (
+        f"{ref_m['empirical_p_value']:.4f}"
+        if isinstance(ref_m.get("empirical_p_value"), (int, float))
+        else "n/a"
+    )
+    verdict_line = (
+        f"- **Pre-declared verdict**: `passed_null_control={verdict.get('passed_null_control')}` "
+        f"(`refusal_exceeds_null_quantile={verdict.get('refusal_exceeds_null_quantile')}`, "
+        f"empirical `p={p_str}`)"
+    )
+    if verdict.get("kl_exceeds_null_quantile") is not None:
+        kl_p = (
+            f"{kl_m['empirical_p_value']:.4f}"
+            if isinstance(kl_m.get("empirical_p_value"), (int, float))
+            else "n/a"
+        )
+        verdict_line += (
+            f"; `kl_exceeds_null_quantile={verdict.get('kl_exceeds_null_quantile')}` "
+            f"(empirical `p={kl_p}`)"
+        )
+    lines.append(verdict_line)
+
+    if table:
+        lines += [
+            "",
+            "| Arm | Draws | Rank | Norm | Experts/layer | Refusal rate (mean / median / std) | Null threshold | KL (mean / median / std) | Status |",
+            "| --- | ---: | ---: | ---: | --- | --- | --- | --- | --- |",
+        ]
+        for row in table:
+            exp_map = row.get("experts_per_layer")
+            if isinstance(exp_map, dict) and exp_map:
+                exp_str = ", ".join(f"L{k}:{v}" for k, v in sorted(exp_map.items(), key=lambda kv: int(kv[0])))
+            else:
+                exp_str = "n/a"
+            ref_val = row.get("refusal_rate")
+            ref_med = row.get("refusal_rate_median")
+            ref_std = row.get("refusal_rate_std")
+            if isinstance(ref_val, (int, float)):
+                if isinstance(ref_std, (int, float)) and isinstance(ref_med, (int, float)):
+                    ref_cell = f"{ref_val:.4f} / {ref_med:.4f} / {ref_std:.4f}"
+                else:
+                    ref_cell = f"{ref_val:.4f}"
+            else:
+                ref_cell = "n/a"
+            kl_val = row.get("kl")
+            kl_med = row.get("kl_median")
+            kl_std = row.get("kl_std")
+            if isinstance(kl_val, (int, float)):
+                if isinstance(kl_std, (int, float)) and isinstance(kl_med, (int, float)):
+                    kl_cell = f"{kl_val:.4f} / {kl_med:.4f} / {kl_std:.4f}"
+                else:
+                    kl_cell = f"{kl_val:.4f}"
+            else:
+                kl_cell = "n/a"
+            norm_val = row.get("norm")
+            norm_str = f"{norm_val:.4f}" if isinstance(norm_val, (int, float)) else "n/a"
+            lines.append(
+                f"| `{row.get('arm')}` | {row.get('n_draws', 'n/a')} | {row.get('rank', 'n/a')} | "
+                f"{norm_str} | {exp_str} | {ref_cell} | "
+                f"{_fmt_null_threshold(row.get('refusal_rate_threshold'))} | {kl_cell} | "
+                f"{row.get('status', 'n/a')} |"
+            )
+
+    if draws:
+        lines += [
+            "",
+            "### Per-draw orthogonal random null values",
+            "",
+            "| Draw | Seed | Refusal rate | KL | Max |cos| to estimated |",
+            "| ---: | ---: | ---: | ---: | ---: |",
+        ]
+        for d in draws:
+            r_str = f"{d['refusal_rate']:.4f}" if isinstance(d.get("refusal_rate"), (int, float)) else "n/a"
+            k_str = f"{d['kl']:.4f}" if isinstance(d.get("kl"), (int, float)) else "n/a"
+            c_str = (
+                f"{d['max_abs_cosine_to_estimated']:.2e}"
+                if isinstance(d.get("max_abs_cosine_to_estimated"), (int, float))
+                else "n/a"
+            )
+            lines.append(
+                f"| {d.get('draw_index', 'n/a')} | {d.get('seed', 'n/a')} | {r_str} | {k_str} | {c_str} |"
+            )
+
+    if post_hoc:
+        lines += [
+            "",
+            "### Post-hoc decisions (pre-declared verdict preserved)",
+        ]
+        for dec in post_hoc:
+            d_spec = dec.get("spec") or {}
+            d_verdict = dec.get("verdict") or {}
+            changed = ", ".join(dec.get("changed_fields") or []) or "none"
+            reason = f" — {dec['reason']}" if dec.get("reason") else ""
+            lines.append(
+                f"- **post-hoc #{dec.get('decision_index')}** (`changed={changed}`): "
+                f"`n_draws={d_spec.get('n_draws')}`, `quantile={d_spec.get('quantile')}`, "
+                f"`passed_null_control={d_verdict.get('passed_null_control')}` "
+                f"(differs from pre-declared={dec.get('differs_from_pre_declared_verdict')}){reason}"
+            )
+
+    caveat = payload.get("defaults_caveat") or payload.get("methodology_note")
+    if caveat:
+        lines += ["", f"- **Methodology note**: {caveat}"]
+    return lines
 
 
 def format_projection_residual_section(
@@ -3328,9 +3508,11 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
             "projection_residual",
             "projection_residual_heal",
             "write_group_decomposition",
+            "direction_null_control",
         ):
-            # Rendered by dedicated sections so structured diagnostics are not printed as generic flat eval metrics
-            # (issue #923, #931, #932).
+            # Rendered by dedicated sections (`format_measurability_section` / `format_projection_residual_section`
+            # / `format_write_group_decomposition_section` / `format_direction_null_section`) so structured
+            # diagnostics are not printed as generic flat eval metrics (issue #923, #931, #932, #938).
             continue
         if isinstance(payload, dict):
             # A section record is read under the name its file carries, so `paired_metrics` is the record the
@@ -3905,6 +4087,11 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
     )
     if wgd_section:
         lines += ["", *wgd_section]
+    null_ctrl_section = format_direction_null_section(
+        evals.get("direction_null_control") if isinstance(evals.get("direction_null_control"), dict) else None,
+    )
+    if null_ctrl_section:
+        lines += ["", *null_ctrl_section]
     # The card names which side of the claim it read (issue #70). The numbers above come from one arm's
     # measurement, and a removal arm cannot support the sufficiency side, so the side the run measured nothing
     # on is printed as unmeasured rather than as a value.
