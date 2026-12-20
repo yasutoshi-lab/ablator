@@ -395,20 +395,22 @@ def load_model_config_local(model: str | Path, revision: str | None = None) -> t
             refs_root = (cache_dir / "refs").resolve()
             snaps_root = snapshots.resolve() if snapshots.is_dir() else None
             rev = revision
+            has_main_ref = False
             if rev is None:
                 ref_main = cache_dir / "refs" / "main"
                 if ref_main.is_file():
+                    has_main_ref = True
                     try:
                         rev = ref_main.read_text(encoding="utf-8").strip()
-                    except OSError:
+                    except (OSError, UnicodeError):
                         rev = None
             else:
-                ref_cand = (cache_dir / "refs" / rev).resolve()
-                if ref_cand.is_relative_to(refs_root) and ref_cand.is_file():
-                    try:
+                try:
+                    ref_cand = (cache_dir / "refs" / rev).resolve()
+                    if ref_cand.is_relative_to(refs_root) and ref_cand.is_file():
                         rev = ref_cand.read_text(encoding="utf-8").strip()
-                    except OSError:
-                        pass
+                except (OSError, UnicodeError):
+                    pass
             if rev and snaps_root is not None:
                 try:
                     snap_dir = (snapshots / rev).resolve()
@@ -420,7 +422,7 @@ def load_model_config_local(model: str | Path, revision: str | None = None) -> t
                             cfg_path = snap_cfg
                 except OSError:
                     cfg_path = None
-            elif cfg_path is None and revision is None and not rev and snapshots.is_dir():
+            elif cfg_path is None and revision is None and not has_main_ref and snapshots.is_dir():
                 candidates: list[tuple[float, Path]] = []
                 for cand in snapshots.glob("*/config.json"):
                     try:
@@ -439,7 +441,7 @@ def load_model_config_local(model: str | Path, revision: str | None = None) -> t
         return None, f"{cfg_path} does not exist"
     try:
         data = json.loads(cfg_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
+    except (OSError, UnicodeError, ValueError) as exc:
         return None, f"could not parse {cfg_path}: {exc}"
     if not isinstance(data, dict):
         return None, f"{cfg_path} is not a JSON object"

@@ -159,6 +159,16 @@ def test_load_model_config_local_reads_local_and_hf_cache_safely(tmp_path, monke
     cfg_fallback, _ = environment.load_model_config_local("org/qwen-la")
     assert cfg_fallback in ({"model_type": "qwen3_5"}, {"model_type": "llama"})
 
+    # Invalid UTF-8 in config.json or refs/main is handled non-fatally.
+    bad_utf8_dir = tmp_path / "bad-utf8-model"
+    bad_utf8_dir.mkdir()
+    (bad_utf8_dir / "config.json").write_bytes(b"\xff\xfe\xfd")
+    cfg_bad, reason_bad = environment.load_model_config_local(bad_utf8_dir)
+    assert cfg_bad is None and "could not parse" in reason_bad
+    (repo_cache / "refs" / "main").write_bytes(b"\xff\xfe")
+    cfg_bad_ref, _ = environment.load_model_config_local("org/qwen-la")
+    assert cfg_bad_ref is None
+
 
 def test_linear_attention_check_and_cli_env_warn_without_stopping(tmp_path, monkeypatch, capsys):
     model_dir = tmp_path / "qwen36-mock"
