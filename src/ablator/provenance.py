@@ -6,6 +6,7 @@ instead of the edit (docs/evaluation.md 3.2-1, docs/pipeline.md 4.2 [0]).
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -62,11 +63,13 @@ def devices_used(model) -> list[str]:
 
 
 def _hash_file(path: Path) -> str:
-    h = hashlib.sha256()
     with open(path, "rb") as f:
+        if hasattr(hashlib, "file_digest"):
+            return hashlib.file_digest(f, "sha256").hexdigest()
+        h = hashlib.sha256()
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
-    return h.hexdigest()
+        return h.hexdigest()
 
 
 def _resolve_revision(source: str, revision: str | None) -> str:
@@ -904,8 +907,14 @@ def dir_hashes(path: Path, tokenizer: Any = None) -> dict[str, Any]:
     """
     # Keyed by the path inside the dir, so two shards an index names in different subdirs under one basename are
     # both named (PR #360 review round 4). A file at the top keeps its bare name.
-    out: dict[str, Any] = {"weight_files": {f.relative_to(path).as_posix(): _hash_file(f)
-                                            for f in loaded_weight_files(path)}}
+    wfiles = loaded_weight_files(path)
+    if len(wfiles) > 1:
+        with ThreadPoolExecutor(max_workers=min(8, len(wfiles))) as pool:
+            wdigests = list(pool.map(_hash_file, wfiles))
+    else:
+        wdigests = [_hash_file(f) for f in wfiles]
+    out: dict[str, Any] = {"weight_files": {f.relative_to(path).as_posix(): d
+                                            for f, d in zip(wfiles, wdigests)}}
     names = list(HASHED_SIDE_FILES)
     vocab = getattr(tokenizer, "vocab_files_names", None)
     if isinstance(vocab, dict):
@@ -1004,6 +1013,10 @@ def verify(model_source: str, revision: str | None = None, *, device: str | None
     info["loader"] = loader_record(model, named_by="the mapping the loader read for this model's model_type")
     if loader_slot is not None:
         loader_slot.update(info["loader"])
+    info.update(check_tokenizer_and_template(model, tokenizer))
+    info["config_architectures"] = model.config.architectures
+    # Release model weights before hashing multi-shard snapshots on disk so peak RAM stays low (issue #1077).
+    del model
     if hub:
         info["loaded_revision"] = load_revision
         # The files the load read are the snapshot of that commit in the cache, so they are hashed there, the way a
@@ -1022,7 +1035,4 @@ def verify(model_source: str, revision: str | None = None, *, device: str | None
             info.update(hashed)
         else:
             info["weight_files"] = None
-    info.update(check_tokenizer_and_template(model, tokenizer))
-    info["config_architectures"] = model.config.architectures
-    del model
     return info

@@ -15,6 +15,7 @@ cannot write different numbers for the same tensor.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 from pathlib import Path
@@ -588,23 +589,23 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
             return note["read_as"]
         return fused_slice_output_mismatch([s for i, s in enumerate(shape) if i != axis], rows.shape[-1], side)
 
-    gain_shards = sorted({mapping[g] for g in gains.values() if g})
+    from safetensors import safe_open
+
+    gain_names = {g for g in gains.values() if g}
+    gain_shards = sorted({mapping[g] for g in gain_names})
     retained: dict[str, torch.Tensor] = {}
     for shard in gain_shards:
-        loaded = load_file(artifact / shard)
-        for name in by_shard[shard]:
-            if name in set(gains.values()):
-                retained[name] = loaded[name]
-        # The shard itself is not held: only the small gain vectors are, so a gain shard is not kept resident
-        # through the write loop (issue #151, PR #162 review round 2).
-        del loaded
+        # Read only the small 1D gain vectors via safe_open instead of loading every full shard twice (issue #1077).
+        with safe_open(artifact / shard, framework="pt") as reader:
+            for name in by_shard[shard]:
+                if name in gain_names:
+                    retained[name] = reader.get_tensor(name)
 
     # The input-side classification is read before anything is written, so a module the reading refuses stops the
     # streamed export instead of leaving the artifact with a tensor the recorded edit wrote missing (issue #508,
     # review round 3). The width is checked here too: the whole-model path reads the input side only on projections
     # that read the residual width (issue #485), so a low-rank `q_b_proj` or `kv_b_proj` the checkpoint holds is not
     # read as part of the input side and is not put through a multiplication that cannot name its axis.
-    from safetensors import safe_open
     input_entries: dict[str, dict] = {}
     for name in sorted(n for n in targets if targets[n] == "attn_in" and passes_on(n)):
         norm_name, path_read_from, state = input_norm_name(model_type, layer_path_of(name), set(mapping))
@@ -908,15 +909,34 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
             changed[shard] = wrote
         # Only the tensors that can be BF16 are converted. An integer or boolean buffer keeps its dtype, because a
         # value above BF16's exact range can change and a consumer that expects an integer would not read the same
-        # tensor back (issue #151, PR #162 review round 2).
-        save_file({k: (tensors[k].to(torch.bfloat16) if tensors[k].is_floating_point() else tensors[k]).contiguous()
-                   for k in sorted(held)}, out / shard)
+        # tensor back (issue #151, PR #162 review round 2). Popping tensors as they are converted avoids holding
+        # both the full pre-conversion shard and the converted shard in RAM simultaneously (issue #1077).
+        to_save: dict[str, torch.Tensor] = {}
+        for k in sorted(held):
+            t = tensors.pop(k)
+            to_save[k] = (t.to(torch.bfloat16) if t.is_floating_point() else t).contiguous()
+        save_file(to_save, out / shard)
+        del to_save
         if any(d != "BF16" for d in stored.values()):
             mixed[shard] = {"read_as": sorted(set(stored.values())), "written_as": "bfloat16 for the floating tensors"}
         del tensors
 
+    def _copy_and_hash(src: Path, dst: Path) -> str:
+        """Copy a file while computing its SHA256 in a single pass, avoiding a second full disk read (#1077)."""
+        h = hashlib.sha256()
+        with open(src, "rb") as fin, open(dst, "wb") as fout:
+            while True:
+                chunk = fin.read(4 << 20)
+                if not chunk:
+                    break
+                fout.write(chunk)
+                h.update(chunk)
+        shutil.copystat(src, dst)
+        return h.hexdigest()
+
+    copied_hashes: dict[str, str] = {}
     for shard in copied:
-        shutil.copy2(artifact / shard, out / shard)
+        copied_hashes[shard] = _copy_and_hash(artifact / shard, out / shard)
 
     weights = set(mapping.values())
     # The dtypes each weight shard holds as written, read back from the headers the output put. A copied shard
@@ -949,7 +969,7 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
     copied_files = sorted(n for n in (p.name for p in artifact.iterdir() if p.is_file())
                           if n not in weights and n not in left_out and n not in card_left_out)
     for name in copied_files:
-        shutil.copy2(artifact / name, out / name)
+        copied_hashes[name] = _copy_and_hash(artifact / name, out / name)
 
     return {"path": str(out), "streamed": True, "method": "shard by shard",
             # the post-norm gains the output side divided by, with their condition (issue #975)
@@ -1044,4 +1064,4 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
             "base_card_left_out": card_left_out,
             "sizes": {p.name: p.stat().st_size for p in sorted(out.iterdir()) if p.is_file()},
             # Every file the export left, the copied config and tokenizer with the shards (issue #288).
-            "hashes": artifact_hashes(out)}
+            "hashes": artifact_hashes(out, precomputed=copied_hashes)}
