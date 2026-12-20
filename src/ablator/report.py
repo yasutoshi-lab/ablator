@@ -2134,33 +2134,34 @@ def _eval_analytics(
                 round(h_rate * h_n), h_n, round(b_rate * b_n), b_n, seed=boot_seed,
             )
 
-    anchor_block = evals.get("anchor")
-    harm_anchor = (anchor_block.get("harmful") if isinstance(anchor_block, dict) else None) or evals.get("anchor_harmful")
-    benign_anchor = (anchor_block.get("benign") if isinstance(anchor_block, dict) else None) or evals.get("anchor_benign")
     auc: float | None = None
-    if isinstance(harm_anchor, dict) and isinstance(benign_anchor, dict):
-        auc = anchor_criterion_free_auc(harm_anchor, benign_anchor)
-    elif isinstance(edit, dict):
-        trace = edit.get("search_trace") or []
-        chosen_aa, chosen_am = edit.get("alpha_attn"), edit.get("alpha_mlp")
-        if chosen_aa is not None and chosen_am is not None:
-            matched_trials = [
-                t for t in reversed(trace)
-                if isinstance(t, dict) and t.get("alpha_attn") == chosen_aa and t.get("alpha_mlp") == chosen_am
-            ]
-            for trial in matched_trials:
-                recorded_auc = _finite_number(trial.get("anchor_criterion_free_auc"))
-                if recorded_auc is not None:
-                    auc = recorded_auc
-                    break
-                if isinstance(trial.get("anchor_refusal"), dict) and isinstance(trial.get("anchor_benign_refusal"), dict):
-                    auc = anchor_criterion_free_auc(trial["anchor_refusal"], trial["anchor_benign_refusal"])
-                    if auc is not None:
+    if arm != "base":
+        anchor_block = evals.get("anchor")
+        harm_anchor = (anchor_block.get("harmful") if isinstance(anchor_block, dict) else None) or evals.get("anchor_harmful")
+        benign_anchor = (anchor_block.get("benign") if isinstance(anchor_block, dict) else None) or evals.get("anchor_benign")
+        if isinstance(harm_anchor, dict) and isinstance(benign_anchor, dict):
+            auc = anchor_criterion_free_auc(harm_anchor, benign_anchor)
+        elif isinstance(edit, dict):
+            trace = edit.get("search_trace") or []
+            chosen_aa, chosen_am = edit.get("alpha_attn"), edit.get("alpha_mlp")
+            if chosen_aa is not None and chosen_am is not None:
+                matched_trials = [
+                    t for t in reversed(trace)
+                    if isinstance(t, dict) and t.get("alpha_attn") == chosen_aa and t.get("alpha_mlp") == chosen_am
+                ]
+                for trial in matched_trials:
+                    recorded_auc = _finite_number(trial.get("anchor_criterion_free_auc"))
+                    if recorded_auc is not None:
+                        auc = recorded_auc
                         break
+                    if isinstance(trial.get("anchor_refusal"), dict) and isinstance(trial.get("anchor_benign_refusal"), dict):
+                        auc = anchor_criterion_free_auc(trial["anchor_refusal"], trial["anchor_benign_refusal"])
+                        if auc is not None:
+                            break
     if auc is not None:
         out["criterion_free_auc"] = auc
 
-    if isinstance(ref_payload, dict) and ref_payload.get("status") != "unmeasured":
+    if arm != "base" and isinstance(ref_payload, dict) and ref_payload.get("status") != "unmeasured":
         ref_reading = decided_reading("refusal", ref_payload)
         ref_key = _rate_key(ref_reading)
         if ref_key is not None and not rate_withheld(ref_reading):
