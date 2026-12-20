@@ -1,17 +1,15 @@
 """issue #1070: served generation submits all prompts in one complete() call (no chunk-boundary blocking)
-and reuses thread-local HTTP keep-alive connections.
+and uses a bounded submission window that stops submitting on the first error.
 
-CPU only, with an in-process stub HTTP server and a tiny tokenizer.
+CPU only, with a tiny tokenizer and stub served endpoints.
 """
 from __future__ import annotations
 
-import http.server
-import json
-import threading
+import pytest
 from transformers import AutoTokenizer
 
 from ablator.generation import generate_batches
-from ablator.served import Completion, ServedGeneration, _default_get, _default_post
+from ablator.served import Completion, ServedGeneration
 
 
 def test_served_generate_batches_submits_all_prompts_in_one_complete_call(tiny_model_and_tokenizer):
@@ -35,46 +33,19 @@ def test_served_generate_batches_submits_all_prompts_in_one_complete_call(tiny_m
     assert [(b.start, len(b.texts), b.generated.shape[0]) for b in batches] == [(0, 3, 3), (3, 3, 3), (6, 1, 1)]
 
 
-def test_default_post_and_get_reuse_keepalive_connection():
-    accepted_sockets: set[tuple] = set()
+def test_served_complete_stops_submitting_after_first_error(tiny_model_and_tokenizer):
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    seen: list[list[int]] = []
 
-    class KeepAliveHandler(http.server.BaseHTTPRequestHandler):
-        protocol_version = "HTTP/1.1"
+    def failing_post(url, body, timeout, headers):
+        seen.append(body["prompt"])
+        if len(seen) == 1:
+            raise OSError("boom")
+        return {"choices": [{"token_ids": [1], "finish_reason": "stop"}]}
 
-        def log_message(self, format, *args):
-            return
-
-        def do_GET(self):
-            accepted_sockets.add(self.client_address)
-            payload = json.dumps({"ok": True}).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(payload)))
-            self.end_headers()
-            self.wfile.write(payload)
-
-        def do_POST(self):
-            accepted_sockets.add(self.client_address)
-            length = int(self.headers.get("Content-Length", "0"))
-            body = json.loads(self.rfile.read(length).decode("utf-8"))
-            payload = json.dumps({"echo": body}).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(payload)))
-            self.end_headers()
-            self.wfile.write(payload)
-
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), KeepAliveHandler)
-    port = server.server_address[1]
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        url = f"http://127.0.0.1:{port}"
-        assert _default_get(url + "/v1/models", 5.0, {}) == {"ok": True}
-        assert _default_post(url + "/v1/completions", {"n": 1}, 5.0, {}) == {"echo": {"n": 1}}
-        assert _default_post(url + "/v1/completions", {"n": 2}, 5.0, {}) == {"echo": {"n": 2}}
-        # All three requests on the same thread reused one TCP connection.
-        assert len(accepted_sockets) == 1
-    finally:
-        server.shutdown()
-        server.server_close()
+    served = ServedGeneration("http://127.0.0.1:8000", model="m", concurrency=2, post=failing_post)
+    served.server = {"listed_model": {"id": "m", "max_model_len": 1024}}
+    with pytest.raises(RuntimeError, match="boom"):
+        served.complete([[i] for i in range(20)], 8, tokenizer)
+    # Bounded window (concurrency=2) stops immediately instead of queuing all 20 prompts.
+    assert len(seen) <= 2
