@@ -1128,3 +1128,42 @@ def test_dual_mode_overrides_inherited_manifest_thinking_toggle(tmp_path, monkey
     assert rc == 0
     assert next(s["ct"] for s in seen if s["mode"] == "off") == {"custom_flag": 1, "enable_thinking": False}
     assert next(s["ct"] for s in seen if s["mode"] == "on") == {"custom_flag": 1, "enable_thinking": True}
+
+
+def test_cli_dual_mode_preserves_one_sided_wildcard_task_as_incomplete(tmp_path, monkeypatch):
+    """Codex round-10 P1 regression: a wildcard task scored on only one side must keep combined gate incomplete."""
+    cfg_root = _write_config_root(tmp_path)
+    run_dir, edited_dir = _setup_run_dir(tmp_path)
+
+    def fake_run_lm_eval(model_path: str, out_dir: Path, **kwargs: Any) -> dict[str, Any]:
+        is_edited = Path(model_path).resolve() == edited_dir.resolve()
+        req_tasks = list(kwargs["tasks"])
+        if req_tasks == ["arc_*"]:
+            # Base scores both arc_easy and arc_challenge; edited only scores arc_easy!
+            expanded = ["arc_easy"] if is_edited else ["arc_easy", "arc_challenge"]
+            scores = {t: 0.80 for t in expanded}
+            res = _write_fake_lm_eval_output(
+                out_dir, tasks=expanded, scores_by_task=scores,
+                output_type_by_task={t: "loglikelihood" for t in expanded},
+            )
+            res["tasks"] = req_tasks
+            return res
+        scores = {t: 0.80 for t in req_tasks}
+        return _write_fake_lm_eval_output(
+            out_dir, tasks=req_tasks, scores_by_task=scores,
+            chat_template_kwargs=kwargs.get("chat_template_kwargs"),
+            apply_chat_template=True, thinking_mode=kwargs.get("thinking_mode"),
+        )
+
+    monkeypatch.setattr(cap_mod, "run_lm_eval", fake_run_lm_eval)
+    rc = cli.main([
+        "capability", "--run-dir", str(run_dir), "--model", "org/model-test",
+        "--config-root", str(cfg_root), "--tasks", "arc_*,gsm8k",
+        "--thinking-modes", "off,on", "--no-base-cache",
+    ])
+    assert rc == 0
+    payload = json.loads((run_dir / "eval" / "capability" / "capability_by_thinking_mode.json").read_text())
+    assert "arc_challenge" in payload["by_mode"]["off"]["gate"]["unmeasured_tasks"]
+    assert payload["by_mode"]["off"]["gate"]["verdict"] == "incomplete"
+    assert payload["gate"]["verdict"] == "incomplete"
+    assert payload["gate"]["passed"] is None
