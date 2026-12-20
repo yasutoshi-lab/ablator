@@ -3854,11 +3854,17 @@ def format_truncation_summary(trunc: dict[str, Any]) -> str:
     a_cnt = int(a.get("count", 0) or 0)
     n_b = int(n_map.get("before", 0) or 0)
     n_a = int(n_map.get("after", 0) or 0)
-    b_rate = float(b.get("rate", trunc.get("before_rate", 0.0)))
-    a_rate = float(a.get("rate", trunc.get("after_rate", 0.0)))
+    status = str(trunc.get("status") or "measured")
+    if status == "unknown" or trunc.get("delta_pp") is None:
+        cap = trunc.get("max_new_tokens")
+        cap_txt = f"; budget={cap}" if isinstance(cap, int) and not isinstance(cap, bool) else ""
+        return f"truncation: unknown (sample logs lack finish_reason/token counts; n={n_b}/{n_a}{cap_txt})"
+    b_rate = float(b.get("rate") if b.get("rate") is not None else (b_cnt / max(n_b, 1)))
+    a_rate = float(a.get("rate") if a.get("rate") is not None else (a_cnt / max(n_a, 1)))
     d_pp = float(trunc.get("delta_pp", 0.0))
+    prefix = "truncation (>=)" if status == "lower_bound" else "truncation"
     parts = [
-        f"truncation {b_cnt}/{n_b} ({b_rate * 100:.1f}%) -> {a_cnt}/{n_a} ({a_rate * 100:.1f}%) ({d_pp:+.2f}pp)"
+        f"{prefix} {b_cnt}/{n_b} ({b_rate * 100:.1f}%) -> {a_cnt}/{n_a} ({a_rate * 100:.1f}%) ({d_pp:+.2f}pp)"
     ]
     b_unclosed = int(b.get("unclosed_think_count", 0) or 0)
     a_unclosed = int(a.get("unclosed_think_count", 0) or 0)
@@ -3867,6 +3873,8 @@ def format_truncation_summary(trunc: dict[str, Any]) -> str:
     cap = trunc.get("max_new_tokens")
     if isinstance(cap, int) and not isinstance(cap, bool):
         parts.append(f"budget={cap}")
+    if status == "lower_bound":
+        parts.append("lower bound: sample logs lack finish_reason/token counts")
     return "; ".join(parts)
 
 
@@ -4099,11 +4107,15 @@ def format_thinking_modes_section(
             continue
         ts = rec.get("truncation_summary") if isinstance(rec.get("truncation_summary"), dict) else {}
         if ts.get("n_tasks"):
-            trunc_cell = (
-                f"{ts['before_count']}/{ts['before_n']} ({ts['before_rate'] * 100:.1f}%) -> "
-                f"{ts['after_count']}/{ts['after_n']} ({ts['after_rate'] * 100:.1f}%) "
-                f"({ts['delta_pp']:+.2f}pp)"
-            )
+            if ts.get("status") == "unknown" or ts.get("delta_pp") is None:
+                trunc_cell = "unknown (no finish_reason/token counts)"
+            else:
+                lb = " (lower bound)" if ts.get("status") == "lower_bound" else ""
+                trunc_cell = (
+                    f"{ts['before_count']}/{ts['before_n']} ({float(ts['before_rate']) * 100:.1f}%) -> "
+                    f"{ts['after_count']}/{ts['after_n']} ({float(ts['after_rate']) * 100:.1f}%) "
+                    f"({float(ts['delta_pp']):+.2f}pp){lb}"
+                )
         else:
             trunc_cell = "—"
         gate_rec = rec.get("gate") if isinstance(rec.get("gate"), dict) else {}

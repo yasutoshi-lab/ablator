@@ -237,6 +237,9 @@ def summarize_mode_truncation(deltas: Mapping[str, Mapping[str, Any]]) -> dict[s
     after_n = 0
     before_unclosed = 0
     after_unclosed = 0
+    before_unknown = 0
+    after_unknown = 0
+    all_observable = True
     per_task: dict[str, dict[str, Any]] = {}
 
     for task, delta in deltas.items():
@@ -254,32 +257,69 @@ def summarize_mode_truncation(deltas: Mapping[str, Mapping[str, Any]]) -> dict[s
         ac = int(a.get("count", 0) or 0)
         bu = int(b.get("unclosed_think_count", 0) or 0)
         au = int(a.get("unclosed_think_count", 0) or 0)
+        b_unk = int(b.get("limit_unknown_count", 0) or 0)
+        a_unk = int(a.get("limit_unknown_count", 0) or 0)
+        if trunc.get("limit_observable") is False or b_unk > 0 or a_unk > 0:
+            all_observable = False
         before_count += bc
         after_count += ac
         before_n += nb
         after_n += na
         before_unclosed += bu
         after_unclosed += au
+        before_unknown += b_unk
+        after_unknown += a_unk
+        b_rate_val = b.get("rate")
+        a_rate_val = a.get("rate")
+        d_val = trunc.get("delta_pp")
         per_task[str(task)] = {
+            "status": str(trunc.get("status") or ("measured" if b_unk == 0 and a_unk == 0 else "unknown")),
+            "limit_observable": bool(trunc.get("limit_observable", b_unk == 0 and a_unk == 0)),
             "before_count": bc,
             "after_count": ac,
-            "before_rate": float(b.get("rate", 0.0)),
-            "after_rate": float(a.get("rate", 0.0)),
-            "delta_pp": float(trunc.get("delta_pp", 0.0)),
+            "before_rate": float(b_rate_val) if isinstance(b_rate_val, (int, float)) else None,
+            "after_rate": float(a_rate_val) if isinstance(a_rate_val, (int, float)) else None,
+            "delta_pp": float(d_val) if isinstance(d_val, (int, float)) else None,
             "n_before": nb,
             "n_after": na,
             "before_unclosed_think": bu,
             "after_unclosed_think": au,
+            "before_unknown": b_unk,
+            "after_unknown": a_unk,
         }
 
-    before_rate = (before_count / before_n) if before_n > 0 else 0.0
-    after_rate = (after_count / after_n) if after_n > 0 else 0.0
-    delta_pp = (
-        float((Fraction(after_count, after_n) - Fraction(before_count, before_n)) * 100)
-        if before_n > 0 and after_n > 0
-        else 0.0
-    )
+    if not per_task:
+        status = "none"
+        before_rate: float | None = None
+        after_rate: float | None = None
+        delta_pp: float | None = None
+    elif all_observable:
+        status = "measured"
+        before_rate = (before_count / before_n) if before_n > 0 else 0.0
+        after_rate = (after_count / after_n) if after_n > 0 else 0.0
+        delta_pp = (
+            float((Fraction(after_count, after_n) - Fraction(before_count, before_n)) * 100)
+            if before_n > 0 and after_n > 0
+            else 0.0
+        )
+    elif before_count > 0 or after_count > 0:
+        status = "lower_bound"
+        before_rate = (before_count / before_n) if before_n > 0 else 0.0
+        after_rate = (after_count / after_n) if after_n > 0 else 0.0
+        delta_pp = (
+            float((Fraction(after_count, after_n) - Fraction(before_count, before_n)) * 100)
+            if before_n > 0 and after_n > 0
+            else 0.0
+        )
+    else:
+        status = "unknown"
+        before_rate = None
+        after_rate = None
+        delta_pp = None
+
     return {
+        "status": status,
+        "limit_observable": all_observable and bool(per_task),
         "n_tasks": len(per_task),
         "before_count": before_count,
         "after_count": after_count,
@@ -290,5 +330,7 @@ def summarize_mode_truncation(deltas: Mapping[str, Mapping[str, Any]]) -> dict[s
         "delta_pp": delta_pp,
         "before_unclosed_think": before_unclosed,
         "after_unclosed_think": after_unclosed,
+        "before_unknown": before_unknown,
+        "after_unknown": after_unknown,
         "per_task": per_task,
     }

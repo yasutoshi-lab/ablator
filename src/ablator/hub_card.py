@@ -801,14 +801,17 @@ def render_parts(lang: str, *, title: str, metadata: str, manifest: dict, arm: s
                 d_cell = f"{float(d_val):+.1f}" if isinstance(d_val, (int, float)) else "-"
                 trunc = delta.get("truncation")
                 if isinstance(trunc, dict) and trunc.get("applicable") is True:
-                    tb = trunc.get("before") or {}
-                    ta = trunc.get("after") or {}
-                    tn = trunc.get("n") or {}
-                    trunc_cell = (
-                        f"{tb.get('count', 0)}/{tn.get('before', 0)} -> "
-                        f"{ta.get('count', 0)}/{tn.get('after', 0)} "
-                        f"({float(trunc.get('delta_pp', 0.0)):+.1f}pt)"
-                    )
+                    if trunc.get("status") == "unknown" or trunc.get("delta_pp") is None:
+                        trunc_cell = t["unmeasured"]
+                    else:
+                        tb = trunc.get("before") or {}
+                        ta = trunc.get("after") or {}
+                        tn = trunc.get("n") or {}
+                        trunc_cell = (
+                            f"{tb.get('count', 0)}/{tn.get('before', 0)} -> "
+                            f"{ta.get('count', 0)}/{tn.get('after', 0)} "
+                            f"({float(trunc.get('delta_pp', 0.0)):+.1f}pt)"
+                        )
                 else:
                     trunc_cell = "-"
                 tm_rows.append(

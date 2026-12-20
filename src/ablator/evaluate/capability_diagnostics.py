@@ -837,14 +837,19 @@ def classify_response_truncation(
     *,
     meta: Mapping[str, Any] | None = None,
     max_new_tokens: int | None = None,
-) -> tuple[bool, list[str]]:
+) -> tuple[bool | None, list[str]]:
     """Determine whether a generated response hit the generation limit or left thinking unclosed (issue #916).
 
-    Returns ``(is_truncated, reasons)`` where ``reasons`` lists every triggered indicator:
-    - ``"finish_reason_length"``: explicit ``truncated=True`` or length finish/stop reason in sample metadata.
-    - ``"token_limit_reached"``: explicit generated token count >= ``max_new_tokens``.
-    - ``"unclosed_think"``: opened ``<think>``/``<thinking>``/``<|thinking|>``/Harmony analysis without closing.
-    - ``"word_count_at_limit"``: whitespace token count >= ``max_new_tokens`` when no metadata indicates normal stop.
+    Returns ``(is_truncated, reasons)`` where ``is_truncated`` is:
+    - ``True`` when truncation is positively detected via:
+      - ``"finish_reason_length"``: explicit ``truncated=True`` or length finish/stop reason in sample metadata.
+      - ``"token_limit_reached"``: explicit generated token count >= ``max_new_tokens``.
+      - ``"unclosed_think"``: opened ``<think>``/``<thinking>``/``<|thinking|>``/Harmony analysis without closing.
+      - ``"word_count_at_limit"``: whitespace token count >= ``max_new_tokens`` when no metadata indicates normal stop.
+    - ``False`` when sample metadata reliably confirms normal completion (``truncated=False``, non-length
+      ``finish_reason``/``stop_reason``, or ``generated_tokens < max_new_tokens``) and no unclosed think tag is present.
+    - ``None`` when no truncation was detected AND sample logs lack finish_reason/truncated/token-count metadata,
+      so non-truncation cannot be established (never silently reported as a measured zero).
     """
     reasons: list[str] = []
     meta_map = meta if isinstance(meta, Mapping) else {}
@@ -876,17 +881,20 @@ def classify_response_truncation(
     if has_unclosed_think(text):
         reasons.append("unclosed_think")
 
-    # Fallback when sample logs carry no finish_reason/token-count metadata:
-    # whitespace token count is a conservative lower bound on BPE token count for space-delimited text.
-    contradicted_by_meta = (
+    # Reliable non-truncation metadata (explicit stop reason, truncated=False, or token count strictly below cap).
+    meta_confirms_not_truncated = (
         explicit_truncated is False
         or finish_norm in _NON_LENGTH_FINISH_REASONS
         or (cap is not None and gen_toks is not None and gen_toks < cap)
     )
-    if cap is not None and not contradicted_by_meta and len(text.split()) >= cap:
+    if cap is not None and not meta_confirms_not_truncated and len(text.split()) >= cap:
         reasons.append("word_count_at_limit")
 
-    return bool(reasons), reasons
+    if reasons:
+        return True, reasons
+    if meta_confirms_not_truncated:
+        return False, []
+    return None, []
 
 
 def _summarize_truncation_side(
@@ -899,6 +907,8 @@ def _summarize_truncation_side(
 ) -> dict[str, Any]:
     total_responses = 0
     truncated_count = 0
+    confirmed_not_truncated_count = 0
+    limit_unknown_count = 0
     unclosed_think_count = 0
     limit_reached_count = 0
     reasons_by_kind: dict[str, int] = {}
@@ -914,7 +924,7 @@ def _summarize_truncation_side(
             is_trunc, reasons = classify_response_truncation(
                 text, meta=doc_meta, max_new_tokens=max_new_tokens,
             )
-            if is_trunc:
+            if is_trunc is True:
                 truncated_count += 1
                 doc_was_truncated = True
                 if "unclosed_think" in reasons:
@@ -923,18 +933,26 @@ def _summarize_truncation_side(
                     limit_reached_count += 1
                 for r in reasons:
                     reasons_by_kind[r] = reasons_by_kind.get(r, 0) + 1
+            elif is_trunc is False:
+                confirmed_not_truncated_count += 1
+            else:
+                limit_unknown_count += 1
         if doc_was_truncated:
             truncated_doc_ids.append(doc_id)
             truncated_docs_set.add(doc_id)
 
     denom = max(total_responses, 1)
+    completely_unknown = limit_unknown_count > 0 and truncated_count == 0 and confirmed_not_truncated_count == 0
     out: dict[str, Any] = {
         "count": truncated_count,
-        "rate": truncated_count / denom,
+        "rate": None if completely_unknown else (truncated_count / denom),
+        "confirmed_not_truncated_count": confirmed_not_truncated_count,
+        "limit_unknown_count": limit_unknown_count,
+        "limit_observable": limit_unknown_count == 0,
         "unclosed_think_count": unclosed_think_count,
         "unclosed_think_rate": unclosed_think_count / denom,
         "limit_reached_count": limit_reached_count,
-        "limit_reached_rate": limit_reached_count / denom,
+        "limit_reached_rate": None if completely_unknown else (limit_reached_count / denom),
         "truncated_doc_ids": truncated_doc_ids,
         "reasons_by_kind": dict(sorted(reasons_by_kind.items())),
     }
@@ -976,7 +994,9 @@ def compare_task_truncation(
 
     Counts items that hit ``max_new_tokens`` or left thinking tags unclosed separately from
     non-truncated incorrect answers, and records per-arm truncation counts, rates, and exact
-    percentage-point delta vs the base model.
+    percentage-point delta vs the base model. When sample logs omit finish_reason and token
+    counts, non-truncated responses are counted as ``limit_unknown_count`` rather than silently
+    reported as a measured 0% truncation rate.
     """
     base_gen = _collect_arm_generations(base_dir, task, filter_name=filter_name, no_timestamp=no_timestamp)
     edited_gen = _collect_arm_generations(edited_dir, task, filter_name=filter_name, no_timestamp=no_timestamp)
@@ -1035,12 +1055,40 @@ def compare_task_truncation(
         max_new_tokens=cap_after,
         item_scores=items_after,
     )
-    delta_pp = float(
-        (Fraction(after_summary["count"], n_after) - Fraction(before_summary["count"], n_before)) * 100
-    )
 
-    return {
+    both_observable = bool(before_summary["limit_observable"] and after_summary["limit_observable"])
+    any_detected = (before_summary["count"] > 0) or (after_summary["count"] > 0)
+    if both_observable:
+        status = "measured"
+        delta_pp: float | None = float(
+            (Fraction(after_summary["count"], n_after) - Fraction(before_summary["count"], n_before)) * 100
+        )
+        measurement_note: str | None = None
+    elif any_detected:
+        status = "lower_bound"
+        delta_pp = float(
+            (Fraction(after_summary["count"], n_after) - Fraction(before_summary["count"], n_before)) * 100
+        )
+        measurement_note = (
+            "lower bound only: sample logs omit finish_reason/token-count metadata for some responses "
+            f"(unknown: base={before_summary['limit_unknown_count']}/{n_before}, "
+            f"edited={after_summary['limit_unknown_count']}/{n_after}); observed count reflects unclosed "
+            "thinking tags and explicit/word-limit hits"
+        )
+    else:
+        status = "unknown"
+        delta_pp = None
+        measurement_note = (
+            "token-limit truncation is unknown: sample logs omit finish_reason/truncated/token-count metadata "
+            f"(base={before_summary['limit_unknown_count']}/{n_before}, "
+            f"edited={after_summary['limit_unknown_count']}/{n_after}); not reported as measured zero"
+        )
+
+    out: dict[str, Any] = {
         "applicable": True,
+        "status": status,
+        "limit_observable": both_observable,
+        "rate_is_lower_bound": not both_observable,
         "n": {"before": n_before, "after": n_after},
         "n_paired_docs": len(common_doc_ids),
         "max_new_tokens": (
@@ -1052,6 +1100,9 @@ def compare_task_truncation(
         "before": before_summary,
         "after": after_summary,
     }
+    if measurement_note is not None:
+        out["measurement_note"] = measurement_note
+    return out
 
 
 def evaluate_task_red_flags(

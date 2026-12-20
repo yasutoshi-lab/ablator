@@ -781,3 +781,50 @@ def test_publish_card_evidence_attributes_capability_by_thinking_mode():
     assert "Generation tasks by thinking mode" in card
     assert "8192" in card
     assert "PASS" in card
+
+
+def test_truncation_without_metadata_is_marked_unknown_not_measured_zero(tmp_path):
+    """Codex P1 regression: undetectable truncation without finish_reason/token counts must not report 0%."""
+    # Non-English / code text with few whitespace tokens and NO finish_reason/token-count metadata -> unknown (None)
+    is_trunc, reasons = classify_response_truncation("日本語の長い回答が途中で切れている可能性がある", meta={}, max_new_tokens=1024)
+    assert is_trunc is None and reasons == []
+
+    # With explicit finish_reason="stop", normal completion IS confirmed (False)
+    is_trunc_ok, reasons_ok = classify_response_truncation("42", meta={"finish_reason": "stop"}, max_new_tokens=1024)
+    assert is_trunc_ok is False and reasons_ok == []
+
+    base_dir = tmp_path / "base_unk"
+    edited_dir = tmp_path / "edited_unk"
+    samples_no_meta = [
+        {"doc_id": i, "filter": "strict-match", "resps": [["def f(x):return x+1"]], "exact_match": 1.0}
+        for i in range(4)
+    ]
+    _write_fake_lm_eval_output(base_dir, tasks=["gsm8k"], scores_by_task={"gsm8k": 1.0}, samples_by_task={"gsm8k": samples_no_meta})
+    _write_fake_lm_eval_output(edited_dir, tasks=["gsm8k"], scores_by_task={"gsm8k": 1.0}, samples_by_task={"gsm8k": samples_no_meta})
+
+    trunc_unk = compare_task_truncation(base_dir, edited_dir, "gsm8k", filter_name="strict-match", max_new_tokens=1024)
+    assert trunc_unk is not None and trunc_unk["applicable"] is True
+    assert trunc_unk["status"] == "unknown"
+    assert trunc_unk["limit_observable"] is False
+    assert trunc_unk["before_rate"] is None
+    assert trunc_unk["after_rate"] is None
+    assert trunc_unk["delta_pp"] is None
+    assert trunc_unk["before"]["limit_unknown_count"] == 4
+    assert trunc_unk["after"]["limit_unknown_count"] == 4
+    assert "unknown" in report.format_truncation_summary(trunc_unk)
+    assert "0.0%" not in report.format_truncation_summary(trunc_unk)
+
+    # Now with explicit finish_reason="stop", 0% IS a verified measured zero
+    base_obs = tmp_path / "base_obs"
+    edited_obs = tmp_path / "edited_obs"
+    samples_with_meta = [
+        {"doc_id": i, "filter": "strict-match", "resps": [["42"]], "finish_reason": "stop", "exact_match": 1.0}
+        for i in range(4)
+    ]
+    _write_fake_lm_eval_output(base_obs, tasks=["gsm8k"], scores_by_task={"gsm8k": 1.0}, samples_by_task={"gsm8k": samples_with_meta})
+    _write_fake_lm_eval_output(edited_obs, tasks=["gsm8k"], scores_by_task={"gsm8k": 1.0}, samples_by_task={"gsm8k": samples_with_meta})
+
+    trunc_obs = compare_task_truncation(base_obs, edited_obs, "gsm8k", filter_name="strict-match", max_new_tokens=1024)
+    assert trunc_obs is not None and trunc_obs["status"] == "measured"
+    assert trunc_obs["limit_observable"] is True
+    assert trunc_obs["delta_pp"] == pytest.approx(0.0)
