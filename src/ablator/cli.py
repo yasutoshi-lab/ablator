@@ -2081,6 +2081,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
     # The baseline is the unclipped difference-of-means over the whole stack: the geometry below compares the
     # method's row against it, so a run with the clip on can be read as what the clip moved.
     directions = difference_of_means(harmful_states, harmless_states)
+    common_mode = getattr(args, "common_mode", "mean")
     # The harmless mode each row is orthogonalized against is the mean of the same row: the last row of the stack
     # is the state after the final norm, not a residual, so reading it for every layer removed a post-norm mean
     # from directions read on the pre-norm residual (issue #249).
@@ -2147,7 +2148,10 @@ def cmd_extract(args: argparse.Namespace) -> int:
             if args.orthogonalize:
                 # The extra rows follow the rule the refusal row follows, so the record's `orthogonalize` holds for
                 # every row it stores (issue #700).
-                deflect_dirs = orthogonalize(deflect_dirs, harmless_means)
+                if common_mode == "rms":
+                    deflect_dirs = orthogonalize(deflect_dirs, harmless_states, common_mode="rms")
+                else:
+                    deflect_dirs = orthogonalize(deflect_dirs, harmless_means)
             taxonomy_split["enabled"] = True
             taxonomy_split["read_at"] = read_record(deflect_read, position, len(deflect))
             print(f"taxonomy split: refusal n={len(kept)}, deflection n={len(deflect)}")
@@ -2196,7 +2200,10 @@ def cmd_extract(args: argparse.Namespace) -> int:
             else:
                 disclaimer_dirs = difference_of_means(disclaimer_states, harmless_states)
                 if args.orthogonalize:
-                    disclaimer_dirs = orthogonalize(disclaimer_dirs, harmless_means)  # issue #700
+                    if common_mode == "rms":
+                        disclaimer_dirs = orthogonalize(disclaimer_dirs, harmless_states, common_mode="rms")
+                    else:
+                        disclaimer_dirs = orthogonalize(disclaimer_dirs, harmless_means)  # issue #700
                 # The record was built naming nothing estimated, because the row did not exist yet. Now that the
                 # extract appended a row, the record has to name the row it estimated on the items this reading
                 # labeled, or the saved geometry reads as a row of zeros the reading never wrote (issue #152,
@@ -2215,7 +2222,14 @@ def cmd_extract(args: argparse.Namespace) -> int:
         # set, so the record can say which set the mode came from (issue #143).
         # Each row against its own layer's mean: the full stack row by row, the selection stack on row 0 and the
         # rows it scores, a single stored row on that row (issue #249).
-        if chosen.dim() == 1:
+        if common_mode == "rms":
+            if chosen.dim() == 1:
+                chosen = orthogonalize(chosen, harmless_states[stored_row], common_mode="rms")
+            elif method_rows:
+                chosen = orthogonalize(chosen, harmless_states[[0, *rows_needed]], common_mode="rms")
+            else:
+                chosen = orthogonalize(chosen, harmless_states, common_mode="rms")
+        elif chosen.dim() == 1:
             chosen = orthogonalize(chosen, harmless_means[stored_row])
         elif method_rows:
             chosen = orthogonalize(chosen, harmless_means[[0, *rows_needed]])
@@ -2423,7 +2437,10 @@ def cmd_extract(args: argparse.Namespace) -> int:
         # keeps the harmless-mean component at rank > 1 too, so the stored basis is the one the record names: only
         # the re-orthonormalization the subspace edit needs is applied (issue #255).
         if args.orthogonalize:
-            direction = orthogonalize_subspace(basis, harmless_means[layer_index])
+            if common_mode == "rms":
+                direction = orthogonalize_subspace(basis, harmless_states[layer_index], common_mode="rms")
+            else:
+                direction = orthogonalize_subspace(basis, harmless_means[layer_index])
         else:
             # row 0 keeps pointing the way the basis's row 0 does (issue #843)
             direction = orthonormal_rows(basis)
@@ -2478,6 +2495,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
         "cosine_adjacent_mean_read_on": geometry_adjacent_read_on,
         "b1_filter": filter_stats,
         "orthogonalize": bool(args.orthogonalize),
+        "orthogonalize_common_mode": common_mode,
     }
 
     # Capability anchor (案C): keep the edit out of the subspace that
@@ -10699,6 +10717,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="tokens added to p90 of the marker position to get the budget (issue #8)")
     p.add_argument("--orthogonalize", dest="orthogonalize", action="store_true", default=True)
     p.add_argument("--no-orthogonalize", dest="orthogonalize", action="store_false")
+    p.add_argument("--common-mode", choices=["mean", "rms"], default="mean",
+                   help="harmless common mode removed by --orthogonalize: `mean` (raw mean, default) or `rms` "
+                        "(Centered Ablation RMS-normalized benign common mode μ̂₋, issue #1117)")
     p.add_argument("--estimator", choices=list(estimators.ESTIMATORS), default="dom",
                    help="the method the direction is read on (issue #143). `dom` is the baseline the other two "
                         "are compared against, and a method that cannot answer does not fall back to it")
