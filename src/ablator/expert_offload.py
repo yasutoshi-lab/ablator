@@ -1,4 +1,4 @@
-"""Offloaded MoE experts read from pinned memory, the routed experts only (issue #763, #1111).
+"""Offloaded MoE experts read from pinned memory, the routed experts only (issue #763, #1111, #1112).
 
 accelerate's offload hook puts a module's whole weight on the GPU before every forward, from pageable memory: a
 fused expert tensor (`experts.gate_up_proj`, `experts.down_proj`, all of a layer's experts in one tensor) crosses
@@ -6,8 +6,14 @@ PCIe whole for every generated token, at the speed pageable memory allows. This 
 modules off that hook and holds their weights pinned on the CPU; before each forward it copies the rows of the
 experts the router picked into a pre-allocated per-device ping-pong staging buffer (falling back to dynamic
 `torch.empty` if a slice exceeds the configured cap or pre-allocation hits OOM) on a dedicated CUDA copy stream,
-synchronizing with the compute stream via `torch.cuda.Event`, and runs the module's own forward on it. The forward
-is transformers' own, reading only the experts the router picked, so the numbers are the hook's bit for bit.
+synchronizing with the compute stream via `torch.cuda.Event`, and runs the module's own forward on it.
+
+Optionally, frequently routed ("hot") experts can be pinned directly on the execution device via
+`populate_hot_experts` (bounded by an explicit or free-VRAM byte budget, with dynamic re-population / expansion
+when VRAM frees up). Resident hot experts skip PCIe H2D transfers in `_routed_forward`, while non-resident ("cold")
+experts still stream through the staging pool. Weight edits in `edit/weights.py` and `WeightUndo.restore()` call
+`sync_hot_experts` so resident GPU copies never go stale. The forward is transformers' own, reading only the
+experts the router picked in ascending expert-ID order, so the numbers are the hook's bit for bit.
 
 The pinned tensor is the one the offload map holds (the map's entry is replaced by it), so a write through the map
 and a write through the parameter land in the same storage, and the weights are not held twice.
@@ -26,10 +32,13 @@ import torch
 
 ENV = "ABULATOR_EXPERT_OFFLOAD"
 STAGING_MB_ENV = "ABULATOR_EXPERT_OFFLOAD_STAGING_MB"
+HOT_MB_ENV = "ABULATOR_EXPERT_OFFLOAD_HOT_MB"
 MODES = ("hook", "pinned", "pageable")
 NUM_STAGING_SLOTS = 2
 STAGING_ALIGN_BYTES = 256
 DEFAULT_MAX_STAGING_BYTES = 512 * 1024 * 1024  # 512 MiB total per device (256 MiB per ping-pong slot)
+DEFAULT_HOT_RESERVE_BYTES = 512 * 1024 * 1024  # Reserve 512 MiB free VRAM when sizing dynamically
+DEFAULT_HOT_FREE_VRAM_FRACTION = 0.5
 
 
 def _align_up(nbytes: int, align: int = STAGING_ALIGN_BYTES) -> int:
@@ -59,6 +68,127 @@ def _is_oom_error(exc: BaseException) -> bool:
     if isinstance(exc, torch.OutOfMemoryError):
         return True
     return isinstance(exc, RuntimeError) and "out of memory" in str(exc).lower()
+
+
+def _resolve_hot_budget_bytes(
+    device: torch.device,
+    max_bytes: int | None,
+    *,
+    free_vram_fraction: float = DEFAULT_HOT_FREE_VRAM_FRACTION,
+    reserve_bytes: int = DEFAULT_HOT_RESERVE_BYTES,
+) -> int:
+    """Resolve the per-device hot-expert resident budget in bytes (issue #1112)."""
+    if not (0.0 <= free_vram_fraction <= 1.0):
+        raise ValueError(f"free_vram_fraction must be in [0, 1], got {free_vram_fraction}")
+    if reserve_bytes < 0:
+        raise ValueError(f"reserve_bytes must be >= 0, got {reserve_bytes}")
+    if max_bytes is not None:
+        if max_bytes < 0:
+            raise ValueError(f"max_bytes must be >= 0, got {max_bytes}")
+        return int(max_bytes)
+    raw = os.environ.get(HOT_MB_ENV)
+    if raw is not None and raw.strip():
+        try:
+            mb = int(raw.strip())
+        except ValueError as exc:
+            raise ValueError(f"{HOT_MB_ENV}={raw!r}: expected non-negative integer MiB") from exc
+        if mb < 0:
+            raise ValueError(f"{HOT_MB_ENV}={raw!r}: expected non-negative integer MiB")
+        return mb * 1024 * 1024
+    if device.type == "cuda" and torch.cuda.is_available():
+        free_bytes, _ = torch.cuda.mem_get_info(device)
+        return max(0, int((free_bytes - reserve_bytes) * free_vram_fraction))
+    return 0
+
+
+class _ModuleHotExperts:
+    """GPU-resident hot-expert slices for one offloaded fused expert module (issue #1112).
+
+    Stores a single contiguous `(n_hot, ...)` tensor per fused parameter on `device` ordered by ascending expert ID.
+    Because `hot_ids` is strictly increasing, any subset of resident experts preserves the exact ascending expert-ID
+    order required for bit-for-bit equivalence with the uncached forward.
+    """
+
+    def __init__(
+        self,
+        module: Any,
+        device: torch.device,
+        param_names: list[str],
+        num_experts: int,
+        hot_ids: list[int],
+        *,
+        copy_stream: Any = None,
+    ) -> None:
+        sorted_ids = sorted(set(int(i) for i in hot_ids))
+        self.device = device
+        self.hot_ids: list[int] = sorted_ids
+        self.n_hot: int = len(sorted_ids)
+        self.hot_slot_map: dict[int, int] = {eid: slot for slot, eid in enumerate(sorted_ids)}
+        self.cpu_copy_runs: list[tuple[int, int, int]] = []
+        dst = 0
+        for lo, hi in _contiguous_runs(sorted_ids):
+            self.cpu_copy_runs.append((dst, lo, hi))
+            dst += hi - lo
+
+        slot_host = torch.full((num_experts,), -1, dtype=torch.int64)
+        for eid, slot in self.hot_slot_map.items():
+            slot_host[eid] = slot
+        self.hot_slot_tensor: torch.Tensor = slot_host.to(device)
+
+        resident: dict[str, torch.Tensor] = {}
+        try:
+            with torch.no_grad():
+                for pname in param_names:
+                    source = module._parameters[pname]
+                    buf = torch.empty((self.n_hot, *source.shape[1:]), dtype=source.dtype, device=device)
+                    for dst_start, lo, hi in self.cpu_copy_runs:
+                        width = hi - lo
+                        buf[dst_start:dst_start + width].copy_(source.data[lo:hi], non_blocking=False)
+                    resident[pname] = buf
+        except Exception:
+            resident.clear()
+            raise
+        self.resident = resident
+        if copy_stream is not None and device.type == "cuda":
+            copy_stream.wait_stream(torch.cuda.current_stream(device))
+            for res in self.resident.values():
+                if res.is_cuda:
+                    res.record_stream(copy_stream)
+
+    @property
+    def total_bytes(self) -> int:
+        return sum(t.numel() * t.element_size() for t in self.resident.values())
+
+    def sync_from(self, module: Any, *, copy_stream: Any = None) -> int:
+        """Write-through refresh of resident GPU slices from the module's authoritative CPU parameters."""
+        if not self.resident:
+            return 0
+        with torch.no_grad():
+            for pname, res in self.resident.items():
+                source = module._parameters[pname]
+                for dst_start, lo, hi in self.cpu_copy_runs:
+                    width = hi - lo
+                    res[dst_start:dst_start + width].copy_(source.data[lo:hi], non_blocking=False)
+        if copy_stream is not None and self.device.type == "cuda":
+            copy_stream.wait_stream(torch.cuda.current_stream(self.device))
+            for res in self.resident.values():
+                if res.is_cuda:
+                    res.record_stream(copy_stream)
+        return self.total_bytes
+
+    def release(self, *, copy_stream: Any = None) -> int:
+        """Release resident GPU tensors cleanly."""
+        released = self.total_bytes
+        if copy_stream is not None and self.device.type == "cuda":
+            for res in self.resident.values():
+                if res.is_cuda:
+                    res.record_stream(copy_stream)
+        self.resident.clear()
+        self.hot_ids.clear()
+        self.hot_slot_map.clear()
+        self.cpu_copy_runs.clear()
+        self.n_hot = 0
+        return released
 
 
 class _DeviceStagingPool:
@@ -207,8 +337,14 @@ def _read(weights_map, key: str) -> tuple[torch.Tensor, dict | None, str]:
     return weights_map[key], None, full
 
 
-def pin_offloaded_experts(model, *, pin: bool = True, max_staging_bytes: int | None = None) -> dict[str, Any]:
-    """Move the offloaded fused experts off accelerate's hook and read only the routed ones (issue #763, #1071, #1111).
+def pin_offloaded_experts(
+    model,
+    *,
+    pin: bool = True,
+    max_staging_bytes: int | None = None,
+    track_frequencies: bool = True,
+) -> dict[str, Any]:
+    """Move the offloaded fused experts off accelerate's hook and read only the routed ones (issue #763, #1071, #1111, #1112).
 
     When `pin` is True (default, `ABULATOR_EXPERT_OFFLOAD=pinned`), CPU weights are placed in page-locked memory on
     CUDA hosts; when `pin` is False (`ABULATOR_EXPERT_OFFLOAD=pageable`), the same routed-expert forward runs from
@@ -218,6 +354,9 @@ def pin_offloaded_experts(model, *, pin: bool = True, max_staging_bytes: int | N
     device) and, on CUDA devices, a dedicated copy stream + events so H2D copies overlap with compute without
     per-step `torch.empty` allocator churn. If a requested slice exceeds the slot capacity or pre-allocation hits
     OOM, `_routed_forward` automatically falls back to dynamic `torch.empty`.
+
+    When `track_frequencies` is True (default), each pinned expert module maintains a zero-sync per-expert routing
+    hit counter on its execution device so `populate_hot_experts` can pin the hottest experts on GPU.
 
     Returns the record of what was moved. A model with no offloaded fused experts is left as it was.
     """
@@ -255,8 +394,13 @@ def pin_offloaded_experts(model, *, pin: bool = True, max_staging_bytes: int | N
         remove_hook_from_module(module)
         for pname, param in held.items():
             module._parameters[pname] = param
+        count = next(iter(held.values())).shape[0]
         module._ablator_orig_hook = hook
         module._ablator_pinned = {"device": device, "names": list(held)}
+        module._ablator_module_name = name
+        module._ablator_freq_counts = torch.zeros(count, dtype=torch.int64, device=device)
+        module._ablator_freq_enabled = bool(track_frequencies)
+        module._ablator_hot = None
         module._ablator_forward = module.forward
         module.forward = types.MethodType(_routed_forward, module)
         device_modules.setdefault(device, []).append(module)
@@ -285,14 +429,270 @@ def pin_offloaded_experts(model, *, pin: bool = True, max_staging_bytes: int | N
             "staging_slots": staging_slots,
             "named_by": (f"{ENV}={mode}: the offloaded fused experts are held in "
                          f"{'pinned' if pin else 'pageable'} CPU memory and only the experts the router picked are "
-                         "copied to the GPU before each forward (issue #763, #1071, #1111)")}
+                         "copied to the GPU before each forward (issue #763, #1071, #1111, #1112)")}
+
+
+def _iter_pinned_modules(model) -> list[tuple[str, Any]]:
+    """Return `(name, module)` pairs for all modules currently managed by `pin_offloaded_experts`."""
+    found: list[tuple[str, Any]] = []
+    for name, module in model.named_modules():
+        if hasattr(module, "_ablator_pinned"):
+            found.append((name or getattr(module, "_ablator_module_name", ""), module))
+    return found
+
+
+def _select_target_modules(model, target: Any = None) -> list[tuple[str, Any]]:
+    """Resolve `target` (None, module name, or module instance) to pinned `(name, module)` pairs."""
+    pinned = _iter_pinned_modules(model)
+    if target is None:
+        return pinned
+    if isinstance(target, str):
+        return [(name, mod) for name, mod in pinned if name == target]
+    return [(name, mod) for name, mod in pinned if mod is target]
+
+
+def set_frequency_tracking(model, enabled: bool) -> None:
+    """Enable or disable routing frequency collection on all pinned expert modules (issue #1112)."""
+    for _, module in _iter_pinned_modules(model):
+        module._ablator_freq_enabled = bool(enabled)
+
+
+def reset_expert_frequencies(model) -> None:
+    """Zero out accumulated per-expert routing hit counters on all pinned expert modules (issue #1112)."""
+    for _, module in _iter_pinned_modules(model):
+        freq = getattr(module, "_ablator_freq_counts", None)
+        if freq is not None:
+            freq.zero_()
+
+
+def get_expert_frequencies(model) -> dict[str, list[int]]:
+    """Return `{module_name: per_expert_hit_counts}` collected during `_routed_forward` (issue #1112)."""
+    out: dict[str, list[int]] = {}
+    for name, module in _iter_pinned_modules(model):
+        freq = getattr(module, "_ablator_freq_counts", None)
+        if freq is not None:
+            out[name] = [int(v) for v in freq.detach().to("cpu").tolist()]
+        else:
+            state = module._ablator_pinned
+            count = module._parameters[state["names"][0]].shape[0]
+            out[name] = [0] * count
+    return out
+
+
+def _normalize_module_counts(raw: Any, num_experts: int) -> list[int]:
+    if raw is None:
+        return [0] * num_experts
+    if isinstance(raw, dict):
+        vals = [int(raw.get(i, 0)) for i in range(num_experts)]
+    elif torch.is_tensor(raw):
+        vals = [int(v) for v in raw.detach().to("cpu").reshape(-1).tolist()]
+    else:
+        vals = [int(v) for v in raw]
+    if len(vals) != num_experts:
+        raise ValueError(f"Expected {num_experts} expert counts, got {len(vals)}")
+    if any(v < 0 for v in vals):
+        raise ValueError("Expert frequency counts must be non-negative")
+    return vals
+
+
+def clear_hot_experts(model, module: Any = None) -> dict[str, int]:
+    """Release GPU-resident hot-expert buffers for `module` (or all pinned modules) (issue #1112)."""
+    cleared = 0
+    released_bytes = 0
+    for _, mod in _select_target_modules(model, module):
+        hot: _ModuleHotExperts | None = getattr(mod, "_ablator_hot", None)
+        if hot is not None:
+            pool = getattr(mod, "_ablator_staging", None)
+            copy_stream = pool.copy_stream if pool is not None else None
+            released_bytes += hot.release(copy_stream=copy_stream)
+            mod._ablator_hot = None
+            cleared += 1
+    return {"modules": cleared, "released_bytes": int(released_bytes)}
+
+
+def invalidate_hot_experts(model, module: Any = None) -> dict[str, int]:
+    """Invalidate (drop) GPU-resident hot-expert buffers so subsequent forwards read CPU weights (issue #1112)."""
+    return clear_hot_experts(model, module=module)
+
+
+def sync_hot_experts(model, module: Any = None) -> dict[str, int]:
+    """Refresh GPU-resident hot-expert slices in-place from authoritative CPU weights (issue #1112).
+
+    Called automatically after weight edits (`edit/weights.py`) and `WeightUndo.restore()` so GPU-resident copies
+    can never go stale.
+    """
+    synced_modules = 0
+    synced_experts = 0
+    synced_bytes = 0
+    for _, mod in _select_target_modules(model, module):
+        hot: _ModuleHotExperts | None = getattr(mod, "_ablator_hot", None)
+        if hot is not None and hot.n_hot > 0:
+            pool = getattr(mod, "_ablator_staging", None)
+            copy_stream = pool.copy_stream if pool is not None else None
+            synced_bytes += hot.sync_from(mod, copy_stream=copy_stream)
+            synced_modules += 1
+            synced_experts += hot.n_hot
+    return {"modules": synced_modules, "hot_experts": synced_experts, "synced_bytes": int(synced_bytes)}
+
+
+def populate_hot_experts(
+    model,
+    *,
+    max_bytes: int | None = None,
+    counts: dict[Any, Any] | None = None,
+    min_hits: int = 1,
+    anchor_per_module: int = 0,
+    free_vram_fraction: float = DEFAULT_HOT_FREE_VRAM_FRACTION,
+    reserve_bytes: int = DEFAULT_HOT_RESERVE_BYTES,
+) -> dict[str, Any]:
+    """Pin the globally hottest routed experts on their execution device within `max_bytes` (issue #1112).
+
+    - Replaces any existing hot-expert resident pool on `model` (freeing old buffers first so dynamic re-sizing /
+      slot expansion does not double peak VRAM).
+    - When `counts` is None, uses the routing frequencies collected automatically during `_routed_forward`.
+      Otherwise accepts `{module_or_name: counts}` (list, 1D tensor, or `{expert_id: hits}` dict).
+    - When `anchor_per_module > 0`, reserves up to `anchor_per_module` highest-frequency eligible experts per module
+      before filling the remaining budget globally by descending hit count.
+    - Handles allocation OOM gracefully by keeping whatever modules fit cleanly.
+    """
+    if min_hits < 0:
+        raise ValueError(f"min_hits must be >= 0, got {min_hits}")
+    if anchor_per_module < 0:
+        raise ValueError(f"anchor_per_module must be >= 0, got {anchor_per_module}")
+
+    # Free any existing resident buffers first so dynamic expansion/re-population does not double peak VRAM.
+    clear_hot_experts(model)
+
+    pinned = _iter_pinned_modules(model)
+    if not pinned:
+        return {
+            "modules": 0,
+            "hot_experts": 0,
+            "total_experts": 0,
+            "resident_bytes": 0,
+            "budget_bytes": 0,
+            "by_module": {},
+        }
+
+    # Group pinned modules by execution device so budgets are enforced per device.
+    by_device: dict[torch.device, list[tuple[int, str, Any, int, int, list[int]]]] = {}
+    total_experts = 0
+    for mod_idx, (name, mod) in enumerate(pinned):
+        state = mod._ablator_pinned
+        device = state["device"]
+        names = state["names"]
+        num_experts = int(mod._parameters[names[0]].shape[0])
+        total_experts += num_experts
+        expert_bytes = sum(
+            mod._parameters[p][0].numel() * mod._parameters[p].element_size() for p in names
+        )
+        if counts is not None:
+            raw = counts.get(mod, counts.get(name))
+            mod_counts = _normalize_module_counts(raw, num_experts)
+        else:
+            freq = getattr(mod, "_ablator_freq_counts", None)
+            mod_counts = (
+                [int(v) for v in freq.detach().to("cpu").tolist()]
+                if freq is not None
+                else [0] * num_experts
+            )
+        by_device.setdefault(device, []).append((mod_idx, name, mod, num_experts, expert_bytes, mod_counts))
+
+    total_budget_bytes = 0
+    total_resident_bytes = 0
+    total_hot_experts = 0
+    modules_with_hot = 0
+    by_module: dict[str, list[int]] = {}
+
+    for device, entries in by_device.items():
+        budget = _resolve_hot_budget_bytes(
+            device, max_bytes, free_vram_fraction=free_vram_fraction, reserve_bytes=reserve_bytes
+        )
+        total_budget_bytes += budget
+        if budget <= 0:
+            continue
+
+        selected: dict[int, list[int]] = {mod_idx: [] for mod_idx, *_ in entries}
+        selected_pairs: set[tuple[int, int]] = set()
+        used_bytes = 0
+
+        # Phase 1: optional per-module anchor slots (highest-frequency eligible experts per module).
+        if anchor_per_module > 0:
+            for mod_idx, _, _, num_experts, expert_bytes, mod_counts in entries:
+                if expert_bytes <= 0:
+                    continue
+                eligible = sorted(
+                    ((mod_counts[eid], eid) for eid in range(num_experts) if mod_counts[eid] >= min_hits),
+                    key=lambda item: (-item[0], item[1]),
+                )
+                taken = 0
+                for _, eid in eligible:
+                    if taken >= anchor_per_module:
+                        break
+                    if used_bytes + expert_bytes > budget:
+                        break
+                    selected[mod_idx].append(eid)
+                    selected_pairs.add((mod_idx, eid))
+                    used_bytes += expert_bytes
+                    taken += 1
+
+        # Phase 2: fill remaining budget with globally hottest (module, expert_id) pairs.
+        candidates: list[tuple[int, int, int, int]] = []
+        for mod_idx, _, _, num_experts, expert_bytes, mod_counts in entries:
+            if expert_bytes <= 0:
+                continue
+            for eid, hits in enumerate(mod_counts):
+                if hits >= min_hits and (mod_idx, eid) not in selected_pairs:
+                    candidates.append((hits, mod_idx, eid, expert_bytes))
+        candidates.sort(key=lambda item: (-item[0], item[1], item[2]))
+        for _, mod_idx, eid, expert_bytes in candidates:
+            if used_bytes + expert_bytes <= budget:
+                selected[mod_idx].append(eid)
+                selected_pairs.add((mod_idx, eid))
+                used_bytes += expert_bytes
+
+        # Allocate resident buffers per module, stopping gracefully on OOM.
+        for mod_idx, name, mod, num_experts, _, _ in entries:
+            hot_ids = sorted(selected[mod_idx])
+            if not hot_ids:
+                continue
+            pool = getattr(mod, "_ablator_staging", None)
+            copy_stream = pool.copy_stream if pool is not None else None
+            try:
+                hot_pool = _ModuleHotExperts(
+                    mod,
+                    device,
+                    mod._ablator_pinned["names"],
+                    num_experts,
+                    hot_ids,
+                    copy_stream=copy_stream,
+                )
+            except (torch.OutOfMemoryError, RuntimeError) as exc:
+                if not _is_oom_error(exc):
+                    raise
+                break
+            mod._ablator_hot = hot_pool
+            modules_with_hot += 1
+            total_hot_experts += hot_pool.n_hot
+            total_resident_bytes += hot_pool.total_bytes
+            by_module[name] = list(hot_pool.hot_ids)
+
+    return {
+        "modules": modules_with_hot,
+        "hot_experts": total_hot_experts,
+        "total_experts": total_experts,
+        "resident_bytes": int(total_resident_bytes),
+        "budget_bytes": int(total_budget_bytes),
+        "by_module": by_module,
+    }
 
 
 def unpin_offloaded_experts(model) -> dict[str, int]:
-    """Restore patched expert forwards/offload hooks and release all staging buffers and CUDA streams/events (issue #1111)."""
+    """Restore patched expert forwards/offload hooks and release all staging buffers, hot-expert pools, frequency
+    counters, and CUDA streams/events (issue #1111, #1112)."""
     from accelerate.hooks import add_hook_to_module
 
-    released_bytes = 0
+    released_bytes = clear_hot_experts(model)["released_bytes"]
     seen_pools: set[int] = set()
     unpinned_modules = 0
 
@@ -303,6 +703,9 @@ def unpin_offloaded_experts(model) -> dict[str, int]:
                 seen_pools.add(id(pool))
                 released_bytes += pool.release()
             delattr(module, "_ablator_staging")
+        for attr in ("_ablator_hot", "_ablator_freq_counts", "_ablator_freq_enabled", "_ablator_module_name"):
+            if hasattr(module, attr):
+                delattr(module, attr)
         if hasattr(module, "_ablator_pinned"):
             original_forward = getattr(module, "_ablator_forward", None)
             if original_forward is not None:
@@ -344,33 +747,144 @@ def _contiguous_runs(indices: list[int]) -> list[tuple[int, int]]:
     return runs
 
 
+def _split_hot_cold_runs(
+    picked_ids: list[int],
+    hot_slot_map: dict[int, int],
+) -> tuple[list[tuple[int, int, int]], list[tuple[int, int, int]]]:
+    """Partition sorted `picked_ids` into contiguous `(dst_start, src_lo, src_hi)` runs for cold (CPU) and hot (GPU)
+    experts while preserving exact ascending expert-ID order in the compact destination buffer (issue #1112)."""
+    cold_runs: list[tuple[int, int, int]] = []
+    hot_runs: list[tuple[int, int, int]] = []
+    for dst, eid in enumerate(picked_ids):
+        slot = hot_slot_map.get(eid)
+        if slot is None:
+            if (
+                cold_runs
+                and cold_runs[-1][0] + (cold_runs[-1][2] - cold_runs[-1][1]) == dst
+                and cold_runs[-1][2] == eid
+            ):
+                d0, s0, _ = cold_runs[-1]
+                cold_runs[-1] = (d0, s0, eid + 1)
+            else:
+                cold_runs.append((dst, eid, eid + 1))
+        else:
+            if (
+                hot_runs
+                and hot_runs[-1][0] + (hot_runs[-1][2] - hot_runs[-1][1]) == dst
+                and hot_runs[-1][2] == slot
+            ):
+                d0, s0, _ = hot_runs[-1]
+                hot_runs[-1] = (d0, s0, slot + 1)
+            else:
+                hot_runs.append((dst, slot, slot + 1))
+    return cold_runs, hot_runs
+
+
 def _routed_forward(self, hidden_states, top_k_index, *args, **kwargs):
     """Copy the routed experts' rows into GPU buffers for this forward and run the module's own forward on them.
 
+    - Uses GPU-resident hot-expert slices when populated via `populate_hot_experts` (issue #1112):
+      - All-hot fast path (when not under autograd on grad-requiring inputs): binds resident GPU tensors directly
+        with zero H2D/D2D copies and zero staging allocation.
+      - Mixed hot+cold path: copies only cold experts via H2D from CPU and hot experts via D2D from the resident
+        pool into a compact buffer in exact ascending expert-ID order.
     - Uses a pre-allocated per-device ping-pong staging pool when available, falling back to `torch.empty` if a
       slice exceeds the slot capacity or staging is disabled (issue #1111).
     - On CUDA devices, H2D copies are enqueued on a dedicated `copy_stream` immediately after routed indices are
       resolved so DMA overlaps with `compute_stream` input transfers and index remapping, synchronized via
       per-slot ready/done `torch.cuda.Event`s before compute reads and before a ping-pong slot is reused.
-    - When nearly all experts are routed (`len(picked) * 4 >= count * 3`), copy the full tensor in one contiguous
-      DMA transfer instead of issuing per-expert `copy_` calls (issue #1071).
+    - When nearly all experts are cold and routed (`n_cold * 4 >= count * 3`), copy the full tensor in one
+      contiguous DMA transfer instead of issuing per-expert `copy_` calls (issue #1071).
     - Otherwise, allocate/slice a compact `(len(picked), ...)` buffer, copy contiguous index runs, and remap
       `top_k_index` to `0..len(picked)-1` so GPU buffer VRAM scales with the routed experts rather than all experts.
     """
     state = self._ablator_pinned
     device = state["device"]
     pool: _DeviceStagingPool | None = getattr(self, "_ablator_staging", None)
+    hot_pool: _ModuleHotExperts | None = getattr(self, "_ablator_hot", None)
     top_k_index = top_k_index.to(device)
     if top_k_index.is_floating_point():
         raise TypeError(f"{type(self).__name__} was handed floating-point values where the router's expert indices "
                         "go, so the routed rows cannot be read (issue #763)")
     count = self._parameters[state["names"][0]].shape[0]
+
+    # Lightweight zero-sync per-expert routing frequency accumulation (issue #1112).
+    freq_counts = getattr(self, "_ablator_freq_counts", None)
+    if freq_counts is not None and getattr(self, "_ablator_freq_enabled", True):
+        flat_idx = top_k_index.reshape(-1)
+        in_range_f = (flat_idx >= 0) & (flat_idx < count)
+        freq_counts.scatter_add_(0, flat_idx.clamp(0, count - 1).to(torch.int64), in_range_f.to(torch.int64))
+
     picked_t = torch.unique(top_k_index)
     picked_t = picked_t[(picked_t >= 0) & (picked_t < count)]
     n_picked = int(picked_t.numel())
-    use_bulk = n_picked * 4 >= count * 3
+
+    # When autograd is active on grad-requiring inputs, ops may save weight buffers for backward; fall back to
+    # dedicated per-forward allocations so subsequent ping-pong forwards or in-place hot-pool syncs cannot
+    # overwrite saved weights.
+    needs_autograd_lifetime = torch.is_grad_enabled() and (
+        hidden_states.requires_grad
+        or any(torch.is_tensor(a) and a.requires_grad for a in args)
+        or any(torch.is_tensor(v) and v.requires_grad for v in kwargs.values())
+    )
+
+    hot_slot_map = hot_pool.hot_slot_map if (hot_pool is not None and hot_pool.n_hot > 0) else None
+    if hot_slot_map is not None and n_picked > 0:
+        picked_ids = picked_t.tolist()
+        cold_dst_runs, hot_dst_runs = _split_hot_cold_runs(picked_ids, hot_slot_map)
+        n_cold = sum(hi - lo for _, lo, hi in cold_dst_runs)
+    else:
+        picked_ids = None
+        cold_dst_runs = []
+        hot_dst_runs = []
+        n_cold = n_picked
+
+    # All-hot fast path: every picked expert is already resident on `device` and autograd does not need a private
+    # weight snapshot -> bind resident tensors directly with zero copies and zero staging overhead.
+    all_hot_direct = (
+        hot_pool is not None
+        and hot_pool.n_hot > 0
+        and n_picked > 0
+        and n_cold == 0
+        and not needs_autograd_lifetime
+    )
+
+    held = {}
+    had_num_experts = hasattr(self, "num_experts")
+    saved_num_experts = getattr(self, "num_experts", None)
+
+    if all_hot_direct:
+        try:
+            for pname in state["names"]:
+                held[pname] = self._parameters[pname]
+                self._parameters[pname] = torch.nn.Parameter(hot_pool.resident[pname], requires_grad=False)
+            dev_hidden = hidden_states.to(device)
+            dev_args = tuple(a.to(device) if torch.is_tensor(a) else a for a in args)
+            in_range = (top_k_index >= 0) & (top_k_index < count)
+            slot_table = hot_pool.hot_slot_tensor
+            if slot_table.dtype != top_k_index.dtype:
+                slot_table = slot_table.to(top_k_index.dtype)
+            forward_index = torch.where(
+                in_range,
+                slot_table[top_k_index.clamp(0, count - 1)],
+                torch.where(top_k_index == count,
+                            torch.full_like(top_k_index, hot_pool.n_hot), top_k_index),
+            )
+            if had_num_experts:
+                self.num_experts = hot_pool.n_hot
+            return self._ablator_forward(dev_hidden, forward_index, *dev_args, **kwargs)
+        finally:
+            if had_num_experts:
+                self.num_experts = saved_num_experts
+            for pname, source in held.items():
+                self._parameters[pname] = source
+
+    use_bulk = n_cold * 4 >= count * 3
     use_compact = (not use_bulk) and n_picked > 0
-    runs = _contiguous_runs(picked_t.tolist()) if use_compact else []
+    if use_compact and hot_slot_map is None:
+        runs = _contiguous_runs(picked_t.tolist())
+    else:
+        runs = []
 
     target_shapes = {
         pname: ((n_picked, *self._parameters[pname].shape[1:]) if use_compact else self._parameters[pname].shape)
@@ -378,13 +892,6 @@ def _routed_forward(self, hidden_states, top_k_index, *args, **kwargs):
     }
     use_cuda_stream = device.type == "cuda" and pool is not None and pool.copy_stream is not None
     compute_stream = torch.cuda.current_stream(device) if use_cuda_stream else None
-    # When autograd is active on grad-requiring inputs, ops may save weight buffers for backward; fall back to
-    # dedicated per-forward allocations so subsequent ping-pong forwards cannot overwrite saved weights.
-    needs_autograd_lifetime = torch.is_grad_enabled() and (
-        hidden_states.requires_grad
-        or any(torch.is_tensor(a) and a.requires_grad for a in args)
-        or any(torch.is_tensor(v) and v.requires_grad for v in kwargs.values())
-    )
     can_use_slot = (
         not needs_autograd_lifetime
         and pool is not None
@@ -393,10 +900,6 @@ def _routed_forward(self, hidden_states, top_k_index, *args, **kwargs):
                 for pname in state["names"])
     )
     slot_idx = pool.acquire_slot() if (pool is not None and (can_use_slot or use_cuda_stream)) else 0
-
-    held = {}
-    had_num_experts = hasattr(self, "num_experts")
-    saved_num_experts = getattr(self, "num_experts", None)
     slot_dispatched = False
 
     def _prepare_buffers() -> bool:
@@ -418,11 +921,22 @@ def _routed_forward(self, hidden_states, top_k_index, *args, **kwargs):
             if use_bulk:
                 buffer.copy_(source.data, non_blocking=True)
             elif use_compact:
-                dst = 0
-                for lo, hi in runs:
-                    width = hi - lo
-                    buffer[dst:dst + width].copy_(source.data[lo:hi], non_blocking=True)
-                    dst += width
+                if hot_slot_map is not None and hot_pool is not None:
+                    # Cold experts: H2D from CPU pinned/pageable source.
+                    for dst_start, lo, hi in cold_dst_runs:
+                        width = hi - lo
+                        buffer[dst_start:dst_start + width].copy_(source.data[lo:hi], non_blocking=True)
+                    # Hot experts: D2D from GPU-resident pool (no PCIe H2D copy).
+                    res = hot_pool.resident[pname]
+                    for dst_start, lo, hi in hot_dst_runs:
+                        width = hi - lo
+                        buffer[dst_start:dst_start + width].copy_(res[lo:hi], non_blocking=True)
+                else:
+                    dst = 0
+                    for lo, hi in runs:
+                        width = hi - lo
+                        buffer[dst:dst + width].copy_(source.data[lo:hi], non_blocking=True)
+                        dst += width
             self._parameters[pname] = torch.nn.Parameter(buffer, requires_grad=False)
         return used_slot
 
