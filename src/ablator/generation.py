@@ -155,35 +155,51 @@ def pinned_greedy(model):
 
 
 def _eos_id_set(model, tokenizer) -> set[int]:
-    """All EOS token ids named by the model's generation config or the tokenizer (issue #1073)."""
+    """EOS token ids matching `model.generate`: read `generation_config.eos_token_id` when a generation config
+    exists (even if None), falling back to `tokenizer.eos_token_id` only when there is no generation config
+    (issue #1073, PR #1097 review round 1)."""
     ids: set[int] = set()
     cfg = getattr(model, "generation_config", None)
-    for raw in (getattr(cfg, "eos_token_id", None), getattr(tokenizer, "eos_token_id", None)):
-        if isinstance(raw, int) and not isinstance(raw, bool):
-            ids.add(int(raw))
-        elif isinstance(raw, (list, tuple)):
-            for v in raw:
-                if isinstance(v, int) and not isinstance(v, bool):
-                    ids.add(int(v))
+    raw = getattr(cfg, "eos_token_id", None) if cfg is not None else getattr(tokenizer, "eos_token_id", None)
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        ids.add(int(raw))
+    elif isinstance(raw, (list, tuple)):
+        for v in raw:
+            if isinstance(v, int) and not isinstance(v, bool):
+                ids.add(int(v))
     return ids
 
 
 @torch.no_grad()
 def _greedy_generate_compacted(model, inputs: dict[str, torch.Tensor], *, max_new_tokens: int,
-                               eos_ids: set[int], pad_token_id: int) -> torch.Tensor:
+                               eos_ids: set[int], pad_token_id: int) -> torch.Tensor | None:
     """Greedy decode with active-row compaction: rows that emit an EOS token are removed from the active batch
     and KV cache (`past_key_values.batch_select_indices`) so a single long generation does not force finished
-    rows to keep running through attention and MoE routing (issue #1073)."""
+    rows to keep running through attention and MoE routing (issue #1073).
+
+    Returns None when the model returns no cache, signalling the caller to fall back to `model.generate`
+    (PR #1097 review round 1).
+    """
     input_ids = inputs["input_ids"]
     batch_size = int(input_ids.shape[0])
     device = input_ids.device
     if max_new_tokens <= 0 or batch_size == 0:
         return torch.empty((batch_size, 0), dtype=torch.long, device=device)
     attn_mask = inputs.get("attention_mask")
-    out = model(**inputs, use_cache=True)
+    prefill_inputs = dict(inputs)
+    position_ids = None
+    if attn_mask is not None and "position_ids" not in prefill_inputs:
+        position_ids = (attn_mask.long().cumsum(dim=-1) - 1).clamp_min(0)
+        prefill_inputs["position_ids"] = position_ids
+    elif "position_ids" in prefill_inputs:
+        position_ids = prefill_inputs["position_ids"]
+    out = model(**prefill_inputs, use_cache=True)
     past = getattr(out, "past_key_values", None)
+    if past is None:
+        return None
     next_tok = out.logits[:, -1, :].argmax(dim=-1)
-    can_compact = past is not None and callable(getattr(past, "batch_select_indices", None))
+    can_compact = callable(getattr(past, "batch_select_indices", None))
+    next_pos = (position_ids[:, -1:] + 1) if position_ids is not None else None
 
     active = list(range(batch_size))
     finished = [False] * batch_size
@@ -209,6 +225,8 @@ def _greedy_generate_compacted(model, inputs: dict[str, torch.Tensor], *, max_ne
                 next_tok = next_tok[keep_t]
                 if attn_mask is not None:
                     attn_mask = attn_mask[keep_t]
+                if next_pos is not None:
+                    next_pos = next_pos[keep_t]
                 active = [active[pos] for pos in keep]
         if attn_mask is not None:
             attn_mask = torch.cat(
@@ -216,6 +234,9 @@ def _greedy_generate_compacted(model, inputs: dict[str, torch.Tensor], *, max_ne
         call_inputs: dict[str, Any] = {"input_ids": next_tok.unsqueeze(1), "past_key_values": past, "use_cache": True}
         if attn_mask is not None:
             call_inputs["attention_mask"] = attn_mask
+        if next_pos is not None:
+            call_inputs["position_ids"] = next_pos
+            next_pos = next_pos + 1
         out = model(**call_inputs)
         past = getattr(out, "past_key_values", past)
         next_tok = out.logits[:, -1, :].argmax(dim=-1)
@@ -266,8 +287,9 @@ def generate_batches(model, tokenizer, prompts: list[str], *, max_new_tokens: in
             fill = pad_token_id if pad_token_id is not None else 0
             generated = _greedy_generate_compacted(model, inputs, max_new_tokens=int(max_new_tokens),
                                                    eos_ids=eos_ids, pad_token_id=int(fill))
-            yield Batch(start=start, texts=chunk, generated=generated)
-            continue
+            if generated is not None:
+                yield Batch(start=start, texts=chunk, generated=generated)
+                continue
         # the model's own logits processing is pinned for the call (issue #844)
         with pinned_greedy(model) as config:
             if config is None:
