@@ -167,6 +167,33 @@ def test_build_vllm_engine_and_derive_settings_forward_speculative_config(monkey
     assert rec["model_loading"]["speculative_config"] == {
         "method": "ngram", "num_speculative_tokens": 3, "prompt_lookup_max": 6,
     }
+    margs = backend.model_args_for(dec_ngram["chosen"], str(model_dir))
+    assert 'speculative_config={"method":"ngram","num_speculative_tokens":3,"prompt_lookup_max":6}' in margs
+
+
+def test_ablator_cli_exposes_vllm_speculative_decoding_flags():
+    from ablator import cli
+
+    parser = cli.build_parser()
+    eval_ns = parser.parse_args([
+        "eval", "--model", "org/m", "--run-dir", "out",
+        "--backend", "vllm", "--speculative-decoding", "mtp", "--num-speculative-tokens", "2",
+    ])
+    assert eval_ns.speculative_decoding == "mtp"
+    assert eval_ns.num_speculative_tokens == 2
+
+    cap_ns = parser.parse_args([
+        "capability", "--model", "org/m", "--run-dir", "out",
+        "--backend", "vllm", "--speculative-decoding", "ngram",
+        "--num-speculative-tokens", "4", "--prompt-lookup-max", "6", "--prompt-lookup-min", "2",
+    ])
+    assert cap_ns.speculative_decoding == "ngram"
+    assert cap_ns.num_speculative_tokens == 4
+    assert cap_ns.prompt_lookup_max == 6
+    assert cap_ns.prompt_lookup_min == 2
+
+    cap_default = parser.parse_args(["capability", "--model", "org/m", "--run-dir", "out"])
+    assert cap_default.speculative_decoding is None
 
 
 # --- llama-server speculative decoding flags & CLI ---

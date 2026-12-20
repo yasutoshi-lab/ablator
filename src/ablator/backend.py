@@ -1579,6 +1579,9 @@ def model_args_for(settings: dict[str, Any], model: str, revision: str | None = 
         value = settings.get(key)
         if value is not None:
             parts.append(f"{key}={value}")
+    spec_cfg = settings.get("speculative_config")
+    if isinstance(spec_cfg, dict) and spec_cfg:
+        parts.append(f"speculative_config={json.dumps(spec_cfg, separators=(',', ':'), sort_keys=True)}")
     return ",".join(parts)
 
 

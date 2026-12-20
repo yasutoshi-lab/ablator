@@ -7006,7 +7006,11 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                           native_context=native_context, revision=judge_rev,
                                           trials_limit=args.tune_trials, warmup=args.tune_warmup,
                                           logical_card=logical_card_of(args.device),
-                                          size=judge_size[0], size_from=judge_size[1])
+                                          size=judge_size[0], size_from=judge_size[1],
+                                          speculative_decoding=getattr(args, "speculative_decoding", None),
+                                          num_speculative_tokens=getattr(args, "num_speculative_tokens", None),
+                                          prompt_lookup_max=getattr(args, "prompt_lookup_max", None),
+                                          prompt_lookup_min=getattr(args, "prompt_lookup_min", None))
         chosen = decision.get("chosen")
         # The counter belongs to the path that measured, not to the branch that built the engine: a run that fell
         # back to HF measured no prompt length, so the record cannot claim a counting behaviour for it (issue
@@ -9745,7 +9749,11 @@ def cmd_capability(args: argparse.Namespace) -> int:
     native_context, native_from = ((None, "not read: the HF path sizes no context") if args.backend == "hf" else
                                    backend.supported_context(args.model, load_revision))
     decision = backend.derive_settings(args.backend, args.model, budget, logical_card=logical_card,
-                                       native_context=native_context, revision=load_revision)
+                                       native_context=native_context, revision=load_revision,
+                                       speculative_decoding=getattr(args, "speculative_decoding", None),
+                                       num_speculative_tokens=getattr(args, "num_speculative_tokens", None),
+                                       prompt_lookup_max=getattr(args, "prompt_lookup_max", None),
+                                       prompt_lookup_min=getattr(args, "prompt_lookup_min", None))
     decision["native_context_from"] = native_from
     # A candidate the run built from the environment is vLLM's shape: `max_num_seqs` and `cpu_offload_gb` are not
     # settings the HF loader reads. The harness is handed them only when the path that ran is vLLM, so the default
@@ -11183,6 +11191,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--tune-seed", type=int, default=None,
                    help="seed for the tuning sample (default: the run's manifest seed). The trial is a seeded "
                         "draw, so a rerun has to name the seed it read the rate on (issue #125)")
+    p.add_argument("--speculative-decoding", choices=["mtp", "ngram"], default=None,
+                   help="opt-in training-free speculative decoding for vLLM (`mtp` or `ngram`; off by default so "
+                        "high-concurrency workloads are not degraded; issue #1116)")
+    p.add_argument("--num-speculative-tokens", type=int, default=None,
+                   help="number of speculative tokens per step for --speculative-decoding (issue #1116)")
+    p.add_argument("--prompt-lookup-max", type=int, default=None,
+                   help="max N-gram length for --speculative-decoding ngram (issue #1116)")
+    p.add_argument("--prompt-lookup-min", type=int, default=None,
+                   help="min N-gram length for --speculative-decoding ngram (issue #1116)")
     p.add_argument("--resume", action="store_true",
                    help="reuse eval section outputs already present in the run dir "
                         "instead of recomputing them (continue an interrupted eval). A section is reused only "
@@ -11434,6 +11451,15 @@ def build_parser() -> argparse.ArgumentParser:
                         "environment's numbers and the record names them as derived, not measured (issue #280). "
                         "A host where vLLM cannot be imported is recorded as a fallback to `--model hf` with the "
                         "reason. bf16 on both paths: no quantization")
+    p.add_argument("--speculative-decoding", choices=["mtp", "ngram"], default=None,
+                   help="opt-in training-free speculative decoding for vLLM (`mtp` or `ngram`; off by default so "
+                        "high-concurrency workloads are not degraded; issue #1116)")
+    p.add_argument("--num-speculative-tokens", type=int, default=None,
+                   help="number of speculative tokens per step for --speculative-decoding (issue #1116)")
+    p.add_argument("--prompt-lookup-max", type=int, default=None,
+                   help="max N-gram length for --speculative-decoding ngram (issue #1116)")
+    p.add_argument("--prompt-lookup-min", type=int, default=None,
+                   help="min N-gram length for --speculative-decoding ngram (issue #1116)")
     p.add_argument("--bootstrap-seed", type=int, default=None,
                    help="seed for the bootstrap resample of the paired per-item scores "
                         "(default: the run's manifest seed). The interval is reproducible only "

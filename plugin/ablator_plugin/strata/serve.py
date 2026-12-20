@@ -134,12 +134,12 @@ class Plan:
     def request_payload(self, body: dict, *, cvec: int | bool | None = None) -> dict:
         """Build a Strata request payload with per-request `cvec: 0 | 1` toggle (issue #1116).
 
-        When `cvec` is None, defaults to `1` on a server launched with `--control-vector-scaled` and omits the field
-        otherwise. Requesting `cvec=1` on a server launched without a control vector is refused.
+        When `cvec` is None, defaults to `1` on a server launched with `--control-vector-scaled` and validates any
+        existing `cvec` field in `body` otherwise. Requesting `cvec=1` on a server launched without a control vector is
+        refused.
         """
-        if cvec is None:
-            return request_payload(body, cvec=1 if self.cvec is not None else None)
-        payload = request_payload(body, cvec=cvec)
+        effective = (1 if self.cvec is not None else body.get("cvec")) if cvec is None else cvec
+        payload = request_payload(body, cvec=effective)
         if payload.get("cvec") == 1 and self.cvec is None:
             raise ValueError("cannot request cvec=1 on a Strata server started without --control-vector-scaled "
                              "(issue #1116)")

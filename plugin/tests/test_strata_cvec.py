@@ -230,8 +230,13 @@ def test_strata_plan_without_cvec_omits_flags_and_guards_cvec_1(made, tmp_path):
     assert p.cvec is None
     assert "cvec" not in p.request_payload({"model": "base"})
     assert p.request_payload({"model": "base"}, cvec=0)["cvec"] == 0
+    assert p.request_payload({"model": "base", "cvec": 0})["cvec"] == 0
     with pytest.raises(ValueError, match="without --control-vector-scaled"):
         p.request_payload({"model": "base"}, cvec=1)
+    with pytest.raises(ValueError, match="without --control-vector-scaled"):
+        p.request_payload({"model": "base", "cvec": 1})
+    with pytest.raises(ValueError, match="cvec must be"):
+        p.request_payload({"model": "base", "cvec": 2})
 
 
 def test_strata_serve_rejects_unsupported_family_and_warns_once_on_override(made, hf, tmp_path, monkeypatch):
