@@ -2566,6 +2566,7 @@ class StrengthSearch:
 
         shape_trials = []
         density_proposed: list[int] = []
+        measured_any = False
 
         def observed(trial: dict) -> None:
             """Hand the measured shape point back to the sampler, so the next proposal is read on this run's
@@ -2643,7 +2644,8 @@ class StrengthSearch:
             self.m_tests = planned_m_tests
             self.trace = self._new_trace()
             result = self.run(acquired, base_model, alpha_max=alpha_max, iterations=iterations,
-                              _reuse_base_cache=(trial_number > 0))
+                              _reuse_base_cache=measured_any)
+            measured_any = True
             self.m_tests = named_m_tests
             trial_record = {
                 "trial_number": trial_number, "point": point, "point_named_by": point_named_by,
