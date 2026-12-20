@@ -174,6 +174,19 @@ TEXT = {
                             "[`records/report.md`](records/report.md) を参照してください。"),
         "bench_gate_investigate": ("能力評価ゲート（赤信号・要調査）: {tasks} でタスク別の基準または赤信号が発火しました。"
                                    "詳細は [`records/report.md`](records/report.md) を参照してください。"),
+        "thinking_modes_heading": "思考オン・オフ別の生成タスク結果",
+        "thinking_modes_lead": "生成で採点するタスクを、思考オフと思考オンの別々の測定として元モデルと比較しました。",
+        "thinking_mode_col": "思考モード",
+        "thinking_off_label": "思考オフ",
+        "thinking_on_label": "思考オン",
+        "budget_col": "生成上限",
+        "truncation_col": "打ち切り（元 -> 編集後, 差）",
+        "thinking_on_skipped_note": "思考オンの測定は元モデルでの安定性確認によりスキップしました（理由: {reason}）。",
+        "bench_modes_gate_fail": ("能力評価ゲート（思考モード統合・不合格）: 不合格モード={modes}。詳細は "
+                                  "[`records/report.md`](records/report.md) を参照してください。"),
+        "bench_modes_gate_investigate": ("能力評価ゲート（思考モード統合・要調査）: 赤信号モード={modes}。詳細は "
+                                         "[`records/report.md`](records/report.md) を参照してください。"),
+        "bench_modes_gate_pass": "能力評価ゲート（思考モード統合・合格）: 評価モード={modes}。",
         "benchmark": "ベンチマーク", "delta": "差（pt）",
         "reference_heading": "参考値（外部 API モデル）",
         "reference_lead": "同じハーネスと条件で測った外部 API モデルの参考値です。元モデルとこのモデルの比較および差の検定には含みません。",
@@ -253,6 +266,19 @@ TEXT = {
                             "[`records/report.md`](records/report.md) for details."),
         "bench_gate_investigate": ("Capability gate (stop and investigate): per-task red flag triggered on {tasks}. "
                                    "See [`records/report.md`](records/report.md) for details."),
+        "thinking_modes_heading": "Generation tasks by thinking mode",
+        "thinking_modes_lead": "Generation-scored tasks were measured separately with thinking off and thinking on against the base model.",
+        "thinking_mode_col": "Thinking mode",
+        "thinking_off_label": "Thinking off",
+        "thinking_on_label": "Thinking on",
+        "budget_col": "Budget",
+        "truncation_col": "Truncation (base -> edited, delta)",
+        "thinking_on_skipped_note": "Thinking-on evaluation was skipped based on base-model stability screening (reason: {reason}).",
+        "bench_modes_gate_fail": ("Capability gate (thinking modes combined: FAIL): failed mode(s)={modes}. See "
+                                  "[`records/report.md`](records/report.md) for details."),
+        "bench_modes_gate_investigate": ("Capability gate (thinking modes combined: stop and investigate): "
+                                         "red-flag mode(s)={modes}. See [`records/report.md`](records/report.md) for details."),
+        "bench_modes_gate_pass": "Capability gate (thinking modes combined: PASS): evaluated mode(s)={modes}.",
         "benchmark": "Benchmark", "delta": "Delta (pt)",
         "reference_heading": "Reference scores (external API models)",
         "reference_lead": "Reference baselines measured through external commercial APIs under matched harness settings; kept separate from base-vs-edited comparisons and delta tests.",
@@ -586,12 +612,14 @@ def render(lang: str, *, title: str, metadata: str, manifest: dict, arm: str | N
            capability: dict | None, weights: dict[str, str], records: list[str], license: dict,
            base_card: str | None, unattributed: tuple[str, ...] = (),
            agentic: list[tuple] = (), agentic_unattributed: bool = False,
-           references: list[dict[str, Any]] = ()) -> str:
+           references: list[dict[str, Any]] = (),
+           capability_by_thinking_mode: dict | None = None) -> str:
     """The card in one language. `records` are the repo paths of the record files that go up with it."""
     return "".join(render_parts(lang, title=title, metadata=metadata, manifest=manifest, arm=arm, refusal=refusal,
                                 capability=capability, weights=weights, records=records, license=license,
                                 base_card=base_card, unattributed=unattributed, agentic=agentic,
-                                agentic_unattributed=agentic_unattributed, references=references))
+                                agentic_unattributed=agentic_unattributed, references=references,
+                                capability_by_thinking_mode=capability_by_thinking_mode))
 
 
 def render_parts(lang: str, *, title: str, metadata: str, manifest: dict, arm: str | None, refusal: dict | None,
@@ -599,7 +627,8 @@ def render_parts(lang: str, *, title: str, metadata: str, manifest: dict, arm: s
                  base_card: str | None, unattributed: tuple[str, ...] = (),
                  agentic: list[tuple] = (),
                  agentic_unattributed: bool = False,
-                 references: list[dict[str, Any]] = ()) -> tuple[str, str]:
+                 references: list[dict[str, Any]] = (),
+                 capability_by_thinking_mode: dict | None = None) -> tuple[str, str]:
     """The card in two parts: what this run's values built, and the base model's README.md as the hub serves it.
 
     The first part is what `redact` masks. The second is the README; a caller that read it as a `PublicCard` puts
@@ -621,9 +650,16 @@ def render_parts(lang: str, *, title: str, metadata: str, manifest: dict, arm: s
     else:
         out += [t["refusal_lead"], "", f"| | {t['base']} | {t['this']} |", "|---|---|---|",
                 f"| {t['rate']} | {base_rate or t['unmeasured']} | {this_rate} |", ""]
+    # Support capability_by_thinking_mode passed either via its own parameter or directly as `capability`.
+    thinking_modes_rec: dict | None = capability_by_thinking_mode
+    effective_capability: dict | None = capability
+    if thinking_modes_rec is None and isinstance(capability, dict) and isinstance(capability.get("by_mode"), dict):
+        thinking_modes_rec = capability
+        effective_capability = capability.get("loglikelihood") if isinstance(capability.get("loglikelihood"), dict) else None
+
     # One table, as a quantized release lays its scores out: the lm-eval tasks, then the agentic benchmarks.
     out += [f"### {t['bench']}", ""]
-    rows = bench_rows(capability)
+    rows = bench_rows(effective_capability)
     # A row the two sides read on a share of the benchmark carries the share (issue #836): its name says so in the
     # table and a note names the share and the seed, so the rate is not read as one over all of the benchmark.
     # A row read on a converted file carries the engine and the type (issue #846), named beside the benchmark and in a
@@ -647,7 +683,7 @@ def render_parts(lang: str, *, title: str, metadata: str, manifest: dict, arm: s
              + (t["repeats_mark"].format(repeats=repeat_info["repeats"])
                 if isinstance(repeat_info, dict) and repeat_info.get("repeats") else "")
              for task, _, _, sample, served, limits, repeat_info in agentic}
-    cap_deltas = (capability or {}).get("deltas") or {}
+    cap_deltas = (effective_capability or {}).get("deltas") or {}
     cap_names = {
         task: benchmark_name(task)
         + (t["repeats_mark"].format(repeats=cap_deltas[task]["repeats"])
@@ -680,17 +716,18 @@ def render_parts(lang: str, *, title: str, metadata: str, manifest: dict, arm: s
         sample_notes.append(t["bench_served_as"].format(tasks=tasks, served=label))
     left_off = ([t["bench_unattributed"]] if "capability" in unattributed and not rows else []) + \
         ([t["agentic_unattributed"]] if agentic_unattributed and not agentic_rows else [])
-    if not rows and not agentic_rows:
+    has_thinking_modes = isinstance(thinking_modes_rec, dict) and isinstance(thinking_modes_rec.get("by_mode"), dict) and bool(thinking_modes_rec["by_mode"])
+    if not rows and not agentic_rows and not has_thinking_modes:
         out += [*(left_off or [t["no_bench"]]), ""]
-    else:
+    elif rows or agentic_rows:
         out += [t["bench_lead"]]
         sep = "" if lang == "ja" else " "  # Japanese sentences run on without a space
-        if rows and (capability or {}).get("limit"):
+        if rows and (effective_capability or {}).get("limit"):
             if agentic_rows:
                 tasks = ("、" if lang == "ja" else ", ").join(benchmark_name(row[0]) for row in rows)
-                out[-1] += sep + t["bench_limit_some"].format(tasks=tasks, limit=capability["limit"])
+                out[-1] += sep + t["bench_limit_some"].format(tasks=tasks, limit=effective_capability["limit"])
             else:
-                out[-1] += sep + t["bench_limit"].format(limit=capability["limit"])
+                out[-1] += sep + t["bench_limit"].format(limit=effective_capability["limit"])
         for note in sample_notes:
             out[-1] += sep + note
         out += ["", f"| {t['benchmark']} | {t['base']} | {t['this']} | {t['delta']} |", "|---|---|---|---|"]
@@ -700,19 +737,19 @@ def render_parts(lang: str, *, title: str, metadata: str, manifest: dict, arm: s
                 for task, before, after, change in agentic_rows]
         out.append("")
         cap_red_flag_tasks = [
-            task for task in ((capability or {}).get("red_flag_tasks") or [])
+            task for task in ((effective_capability or {}).get("red_flag_tasks") or [])
             if isinstance(task, str)
         ] or sorted({
             flag["task"]
-            for flag in ((capability or {}).get("red_flags") or [])
+            for flag in ((effective_capability or {}).get("red_flags") or [])
             if isinstance(flag, dict) and isinstance(flag.get("task"), str)
         })
-        if rows and (capability or {}).get("red_flags") and cap_red_flag_tasks:
+        if rows and (effective_capability or {}).get("red_flags") and cap_red_flag_tasks:
             joiner = "、" if lang == "ja" else ", "
             flagged_names = joiner.join(benchmark_name(task) for task in cap_red_flag_tasks)
             out += [t["bench_red_flags"].format(tasks=flagged_names), ""]
-        cap_gate = (capability or {}).get("gate")
-        if rows and isinstance(cap_gate, dict):
+        cap_gate = (effective_capability or {}).get("gate")
+        if rows and isinstance(cap_gate, dict) and not has_thinking_modes:
             joiner = "、" if lang == "ja" else ", "
             if cap_gate.get("passed") is False:
                 tiers_txt = joiner.join(str(x) for x in (cap_gate.get("failed_tiers") or ["gate"]))
@@ -725,6 +762,77 @@ def render_parts(lang: str, *, title: str, metadata: str, manifest: dict, arm: s
                 out += [t["bench_gate_investigate"].format(tasks=rf_names), ""]
         if left_off:
             out += [("" if lang == "ja" else " ").join(left_off), ""]
+    if has_thinking_modes:
+        assert thinking_modes_rec is not None
+        by_mode = thinking_modes_rec["by_mode"]
+        mode_order = [m for m in (thinking_modes_rec.get("thinking_modes") or list(by_mode.keys())) if m in by_mode]
+        mode_labels = {"off": t["thinking_off_label"], "on": t["thinking_on_label"]}
+        out += [
+            f"#### {t['thinking_modes_heading']}",
+            "",
+            t["thinking_modes_lead"],
+            "",
+        ]
+        tm_rows: list[str] = []
+        skipped_notes: list[str] = []
+        for mode in mode_order:
+            rec = by_mode.get(mode)
+            if not isinstance(rec, dict):
+                continue
+            m_label = mode_labels.get(mode, mode)
+            if rec.get("thinking_on_skipped") or rec.get("skipped"):
+                reason = rec.get("thinking_on_skip_reason") or rec.get("reason") or t["unrecorded"]
+                skipped_notes.append(t["thinking_on_skipped_note"].format(reason=reason))
+                continue
+            budget_val = rec.get("generation_budget")
+            budget_cell = str(budget_val) if budget_val is not None else "-"
+            m_deltas = rec.get("deltas") if isinstance(rec.get("deltas"), dict) else {}
+            m_asked = [task for task in (rec.get("tasks") or []) if isinstance(task, str) and task in m_deltas]
+            iter_tasks = m_asked if m_asked else sorted(m_deltas.keys())
+            for task in iter_tasks:
+                delta = m_deltas[task]
+                if not isinstance(delta, dict):
+                    continue
+                b_cell = _pct(delta.get("before")) or "-"
+                a_cell = _pct(delta.get("after")) or "-"
+                d_val = delta.get("delta_pp")
+                d_cell = f"{float(d_val):+.1f}" if isinstance(d_val, (int, float)) else "-"
+                trunc = delta.get("truncation")
+                if isinstance(trunc, dict) and trunc.get("applicable") is True:
+                    tb = trunc.get("before") or {}
+                    ta = trunc.get("after") or {}
+                    tn = trunc.get("n") or {}
+                    trunc_cell = (
+                        f"{tb.get('count', 0)}/{tn.get('before', 0)} -> "
+                        f"{ta.get('count', 0)}/{tn.get('after', 0)} "
+                        f"({float(trunc.get('delta_pp', 0.0)):+.1f}pt)"
+                    )
+                else:
+                    trunc_cell = "-"
+                tm_rows.append(
+                    f"| {m_label} | {benchmark_name(task)} | {budget_cell} | {b_cell} | {a_cell} | {d_cell} | {trunc_cell} |"
+                )
+        if tm_rows:
+            out += [
+                f"| {t['thinking_mode_col']} | {t['benchmark']} | {t['budget_col']} | {t['base']} | {t['this']} | {t['delta']} | {t['truncation_col']} |",
+                "|---|---|---|---|---|---|---|",
+                *tm_rows,
+                "",
+            ]
+        for note in skipped_notes:
+            out += [note, ""]
+        comb_gate = thinking_modes_rec.get("gate")
+        if isinstance(comb_gate, dict):
+            joiner = "、" if lang == "ja" else ", "
+            if comb_gate.get("passed") is False:
+                f_modes = joiner.join(mode_labels.get(m, m) for m in (comb_gate.get("failed_modes") or []))
+                out += [t["bench_modes_gate_fail"].format(modes=f_modes or "-"), ""]
+            elif comb_gate.get("verdict") == "stop_and_investigate":
+                rf_modes = joiner.join(mode_labels.get(m, m) for m in (comb_gate.get("red_flag_modes") or []))
+                out += [t["bench_modes_gate_investigate"].format(modes=rf_modes or "-"), ""]
+            elif comb_gate.get("passed") is True:
+                ev_modes = joiner.join(mode_labels.get(m, m) for m in (comb_gate.get("evaluated_modes") or []))
+                out += [t["bench_modes_gate_pass"].format(modes=ev_modes or "-"), ""]
     if references:
         out += [
             f"#### {t['reference_heading']}",

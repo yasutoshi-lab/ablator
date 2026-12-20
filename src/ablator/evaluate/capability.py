@@ -41,6 +41,7 @@ from statistics import NormalDist
 
 from .capability_diagnostics import (
     compare_task_degeneration,
+    compare_task_truncation,
     evaluate_task_red_flags,
     extract_lm_eval_responses,
     item_flip_stats,
@@ -567,6 +568,7 @@ def run_lm_eval(
     eval_profile: dict[str, Any] | None = None,
     prefix_caching_reason: str | None = None,
     num_fewshot: int | None = None,
+    thinking_mode: str | None = None,
 ) -> dict[str, Any]:
     """Launch lm-evaluation-harness as an external process and ingest its JSON.
 
@@ -798,6 +800,10 @@ def run_lm_eval(
         normalized["system_instruction"] = effective_sys
     if num_fewshot is not None:
         normalized["num_fewshot"] = int(num_fewshot)
+    if thinking_mode is not None:
+        normalized["thinking_mode"] = str(thinking_mode)
+    if isinstance(requested_cap, int) and not isinstance(requested_cap, bool) and requested_cap > 0:
+        normalized["generation_budget"] = int(requested_cap)
     if provider is not None:
         n_scored = sum(
             1 for v in (results.values() if isinstance(results, dict) else ())
@@ -4477,7 +4483,10 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
            degeneration_thresholds: Mapping[str, Any] | None = None,
            measurability: Mapping[str, Any] | None = None,
            gate_thresholds: Mapping[str, Any] | None = None,
-           task_categories: Mapping[str, Sequence[str]] | None = None) -> dict[str, Any]:
+           task_categories: Mapping[str, Sequence[str]] | None = None,
+           max_new_tokens: int | None = None,
+           max_truncation_increase_pp: float | None = None,
+           thinking_mode: str | None = None) -> dict[str, Any]:
     """Before/after score deltas (pp) keyed by task; the reporting format for 4.3.
 
     A delta is never a bare number (issue #12). With the per-item logs of both arms the interval
@@ -4515,15 +4524,50 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
             f"cannot compare base and edited capability results read under different eval_profile: "
             f"base={prof_before!r}, edited={prof_after!r} (issue #922)"
         )
+    tm_before = before.get("thinking_mode")
+    tm_after = after.get("thinking_mode")
+    if tm_before != tm_after:
+        raise ValueError(
+            f"cannot compare base and edited capability results read under different thinking_mode: "
+            f"base={tm_before!r}, edited={tm_after!r} (issue #916)"
+        )
+    eff_thinking_mode = (
+        str(thinking_mode)
+        if thinking_mode is not None
+        else (
+            str(tm_before)
+            if tm_before is not None
+            else (prof_before.get("thinking_mode") if isinstance(prof_before, dict) else None)
+        )
+    )
     resolved_red_flags = validate_capability_red_flags(
         dict(red_flag_thresholds) if red_flag_thresholds is not None else None
     )
     thinking_hint = bool(
-        (isinstance(ct_before, dict)
-         and (ct_before.get("enable_thinking") is True or ct_before.get("thinking") is True))
+        eff_thinking_mode == "on"
+        or (isinstance(ct_before, dict)
+            and (ct_before.get("enable_thinking") is True or ct_before.get("thinking") is True))
         or (isinstance(eff_before, dict)
             and str(eff_before.get("level") or "").lower() not in ("", "none", "off"))
         or (isinstance(prof_before, dict) and prof_before.get("thinking_mode") == "on")
+    )
+    cap_before = (
+        max_new_tokens
+        if max_new_tokens is not None
+        else (
+            before.get("generation_budget")
+            if isinstance(before.get("generation_budget"), int) and not isinstance(before.get("generation_budget"), bool)
+            else ((prof_before.get("values") or {}).get("max_new_tokens") if isinstance(prof_before, dict) else None)
+        )
+    )
+    cap_after = (
+        max_new_tokens
+        if max_new_tokens is not None
+        else (
+            after.get("generation_budget")
+            if isinstance(after.get("generation_budget"), int) and not isinstance(after.get("generation_budget"), bool)
+            else ((prof_after.get("values") or {}).get("max_new_tokens") if isinstance(prof_after, dict) else None)
+        )
     )
     deltas = {}
     top_red_flags: list[dict[str, Any]] = []
@@ -4915,12 +4959,27 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
             )
             if deg is not None:
                 entry["degeneration"] = deg
+            trunc = compare_task_truncation(
+                base_dir,
+                edited_dir,
+                task,
+                filter_name=filt,
+                no_timestamp=no_timestamp,
+                max_new_tokens_before=cap_before,
+                max_new_tokens_after=cap_after,
+                items_before=items_b if common else None,
+                items_after=items_a if common else None,
+            )
+            if trunc is not None:
+                entry["truncation"] = trunc
         task_red_flags = (
             evaluate_task_red_flags(
                 task,
                 flips=entry.get("flips"),
                 degeneration=entry.get("degeneration"),
+                truncation=entry.get("truncation"),
                 thresholds=resolved_red_flags,
+                max_truncation_increase_pp=max_truncation_increase_pp,
             )
             if (is_judged and task not in unpaired and task not in gate_excluded)
             else []
@@ -4971,7 +5030,7 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
         measurability=measurability,
         gate_thresholds=gate_thresholds,
         task_categories=task_categories,
-        mode=(prof_before.get("thinking_mode") if isinstance(prof_before, dict) else None),
+        mode=eff_thinking_mode,
     )
     return {"tasks": before.get("tasks"), "deltas": deltas, "m_tests": m_tests,
             "decided_tasks": [task for task in judged if task not in undecided],

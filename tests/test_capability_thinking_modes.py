@@ -1,0 +1,668 @@
+"""Deterministic CPU unit & CLI integration tests for dual thinking-mode capability evaluation (issue #916)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+
+from ablator import cli, hub_card, manifest as manifest_mod, report
+from ablator.config import capability_thinking, validate_capability_thinking
+from ablator.evaluate import capability as cap_mod
+from ablator.evaluate.capability_diagnostics import (
+    classify_response_truncation,
+    compare_task_truncation,
+    evaluate_task_red_flags,
+    has_unclosed_think,
+)
+from ablator.evaluate.thinking_modes import (
+    parse_thinking_modes,
+    partition_tasks_by_scoring,
+    resolve_mode_budget,
+    resolve_mode_chat_template_kwargs,
+    summarize_mode_truncation,
+)
+
+
+def _write_config_root(
+    tmp_path: Path,
+    *,
+    thinking_modes: list[str] | None = None,
+    thinking_on_max_new_tokens: int | None = None,
+    max_truncation_increase_pp: float | None = 5.0,
+) -> Path:
+    cfg_root = tmp_path / "configs"
+    eval_dir = cfg_root / "eval"
+    eval_dir.mkdir(parents=True, exist_ok=True)
+    data: dict[str, Any] = {
+        "capability": {
+            "gen_kwargs": "max_new_tokens=1024",
+            "thinking_modes": thinking_modes,
+            "thinking_on_max_new_tokens": thinking_on_max_new_tokens,
+            "max_truncation_increase_pp": max_truncation_increase_pp,
+            "red_flags": {
+                "max_flip_rate": 0.20,
+                "max_degeneration_increase_pp": 5.0,
+            },
+            "gate": {
+                "overall_min_delta_pp": -2.0,
+                "category_min_delta_pp": -3.0,
+                "task_min_delta_pp": -5.0,
+            },
+        },
+        "reporting": {"benchmark_deltas": "bootstrap_ci", "n_resamples": 100},
+    }
+    (eval_dir / "default.yaml").write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    return cfg_root
+
+
+def _setup_run_dir(tmp_path: Path, model: str = "org/model-test") -> tuple[Path, Path]:
+    run_dir = tmp_path / "run"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    edited_dir = run_dir / "artifacts"
+    edited_dir.mkdir(parents=True, exist_ok=True)
+    (edited_dir / "config.json").write_text(json.dumps({"model_type": "qwen2"}), encoding="utf-8")
+    m = {
+        "model": model,
+        "seed": 0,
+        "provenance": {"source": model, "revision": "abc123"},
+        "events": [],
+    }
+    (run_dir / "manifest.yaml").write_text(yaml.safe_dump(m, sort_keys=False), encoding="utf-8")
+    return run_dir, edited_dir
+
+
+def _write_fake_lm_eval_output(
+    out_dir: Path,
+    *,
+    tasks: list[str],
+    scores_by_task: dict[str, float],
+    samples_by_task: dict[str, list[dict[str, Any]]] | None = None,
+    output_type_by_task: dict[str, str] | None = None,
+    chat_template_kwargs: dict[str, Any] | None = None,
+    apply_chat_template: bool = False,
+    thinking_mode: str | None = None,
+    generation_budget: int | None = None,
+    eval_profile: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    results_block: dict[str, dict[str, Any]] = {}
+    configs_block: dict[str, dict[str, Any]] = {}
+    sample_logs_written: list[str] = []
+
+    for task in tasks:
+        sc = float(scores_by_task.get(task, 0.80))
+        otype = (output_type_by_task or {}).get(
+            task, "loglikelihood" if task in ("mmlu", "gpqa_diamond_zeroshot") else "generate_until"
+        )
+        if otype == "loglikelihood":
+            results_block[task] = {"acc,none": sc, "acc_stderr,none": 0.01}
+        else:
+            results_block[task] = {"exact_match,strict-match": sc, "exact_match_stderr,strict-match": 0.01}
+        configs_block[task] = {"output_type": otype}
+
+        if samples_by_task and task in samples_by_task:
+            log_name = f"samples_{task}_2026-12-20T00-00-00.jsonl"
+            log_path = out_dir / log_name
+            with open(log_path, "w", encoding="utf-8") as f:
+                for row in samples_by_task[task]:
+                    f.write(json.dumps(row, ensure_ascii=False) + "\n")
+            sample_logs_written.append(log_name)
+
+    res_file = "lm_eval_results_2026-12-20T00-00-00.json"
+    (out_dir / res_file).write_text(
+        json.dumps({"results": results_block, "configs": configs_block}, indent=2),
+        encoding="utf-8",
+    )
+    norm: dict[str, Any] = {
+        "lm_eval_version": "0.4.9",
+        "tasks": list(tasks),
+        "model": "fake",
+        "model_backend": "hf",
+        "prompt_format": "chat_template" if apply_chat_template else "raw",
+        "scores": results_block,
+        "results_file": res_file,
+        "sample_logs_written": sample_logs_written,
+    }
+    if chat_template_kwargs is not None:
+        norm["chat_template_kwargs"] = dict(chat_template_kwargs)
+    if thinking_mode is not None:
+        norm["thinking_mode"] = thinking_mode
+    if generation_budget is not None:
+        norm["generation_budget"] = generation_budget
+    if eval_profile is not None:
+        norm["eval_profile"] = eval_profile
+    (out_dir / "normalized.json").write_text(json.dumps(norm, indent=2), encoding="utf-8")
+    return norm
+
+
+# ---------------------------------------------------------------------------
+# 1. Unit tests for thinking_modes helpers & config
+# ---------------------------------------------------------------------------
+
+
+def test_parse_thinking_modes_and_validation():
+    assert parse_thinking_modes("off,on") == ["off", "on"]
+    assert parse_thinking_modes("on,off") == ["on", "off"]
+    assert parse_thinking_modes("both") == ["off", "on"]
+    assert parse_thinking_modes(["off", "on", "off"]) == ["off", "on"]
+    assert parse_thinking_modes("ON") == ["on"]
+
+    for bad in (None, "", "off,", "maybe", "off,invalid", [123]):
+        with pytest.raises(ValueError):
+            parse_thinking_modes(bad)  # type: ignore[arg-type]
+
+
+def test_partition_tasks_by_scoring_separates_generation_and_loglikelihood():
+    gen, ll = partition_tasks_by_scoring(
+        ["mmlu", "gsm8k_cot", "gpqa_diamond_zeroshot", "ifeval", "mmlu_pro", "hellaswag", "custom_gen_task"]
+    )
+    assert gen == ["gsm8k_cot", "ifeval", "mmlu_pro", "custom_gen_task"]
+    assert ll == ["mmlu", "gpqa_diamond_zeroshot", "hellaswag"]
+
+
+def test_resolve_mode_chat_template_kwargs_and_budget():
+    # Default toggle without eval_profile
+    assert resolve_mode_chat_template_kwargs("off") == {"enable_thinking": False}
+    assert resolve_mode_chat_template_kwargs("on") == {"enable_thinking": True}
+    assert resolve_mode_chat_template_kwargs("on", base_ct_kwargs={"add_generation_prompt": True}) == {
+        "add_generation_prompt": True,
+        "enable_thinking": True,
+    }
+
+    # Eval profile toggle takes precedence
+    prof = {"values": {"thinking_toggle": {"thinking": True}, "max_new_tokens": 32768}}
+    assert resolve_mode_chat_template_kwargs("on", eval_profile=prof) == {"thinking": True}
+
+    # Budget resolution: explicit thinking_on_max_new_tokens > eval_profile > off_budget
+    assert resolve_mode_budget("off", off_budget=1024, thinking_on_max_new_tokens=8192, eval_profile=prof) == (
+        1024,
+        "gen_kwargs",
+    )
+    assert resolve_mode_budget("on", off_budget=1024, thinking_on_max_new_tokens=8192, eval_profile=prof) == (
+        8192,
+        "thinking_on_max_new_tokens",
+    )
+    assert resolve_mode_budget("on", off_budget=1024, thinking_on_max_new_tokens=None, eval_profile=prof) == (
+        32768,
+        "eval_profile",
+    )
+    assert resolve_mode_budget("on", off_budget=1024, thinking_on_max_new_tokens=None, eval_profile=None) == (
+        1024,
+        "gen_kwargs",
+    )
+
+
+def test_capability_thinking_config_validation(tmp_path):
+    cfg_root = _write_config_root(
+        tmp_path,
+        thinking_modes=["off", "on"],
+        thinking_on_max_new_tokens=4096,
+        max_truncation_increase_pp=7.5,
+    )
+    loaded = capability_thinking(cfg_root)
+    assert loaded == {
+        "thinking_modes": ["off", "on"],
+        "thinking_on_max_new_tokens": 4096,
+        "max_truncation_increase_pp": 7.5,
+    }
+
+    with pytest.raises(ValueError):
+        validate_capability_thinking({"thinking_on_max_new_tokens": 0})
+    with pytest.raises(ValueError):
+        validate_capability_thinking({"max_truncation_increase_pp": -1.0})
+    with pytest.raises(ValueError):
+        validate_capability_thinking({"unknown_key": 1})
+
+
+# ---------------------------------------------------------------------------
+# 2. Truncation detection, counting, delta vs base, and red flags
+# ---------------------------------------------------------------------------
+
+
+def test_truncation_detection_signals():
+    assert has_unclosed_think("<think>still reasoning without closing") is True
+    assert has_unclosed_think("<think>done</think>42") is False
+    assert has_unclosed_think("<|channel|>analysis<|message|>reasoning forever") is True
+    assert has_unclosed_think("<|channel|>analysis<|message|>ok<|channel|>final<|message|>42") is False
+
+    # Explicit finish_reason=length
+    trunc, reasons = classify_response_truncation("short text", meta={"finish_reason": "length"}, max_new_tokens=1024)
+    assert trunc is True and "finish_reason_length" in reasons
+
+    # Explicit generated_tokens >= max_new_tokens
+    trunc, reasons = classify_response_truncation("short", meta={"generated_tokens": 256}, max_new_tokens=256)
+    assert trunc is True and "token_limit_reached" in reasons
+
+    # Word count fallback suppressed when finish_reason=stop
+    long_text = " ".join(["word"] * 20)
+    trunc_stop, _ = classify_response_truncation(long_text, meta={"finish_reason": "stop"}, max_new_tokens=10)
+    assert trunc_stop is False
+    trunc_no_meta, reasons_nm = classify_response_truncation(long_text, meta={}, max_new_tokens=10)
+    assert trunc_no_meta is True and "word_count_at_limit" in reasons_nm
+
+
+def test_compare_task_truncation_separates_truncated_from_incorrect_and_triggers_red_flag(tmp_path):
+    base_dir = tmp_path / "base"
+    edited_dir = tmp_path / "edited"
+
+    # 10 items:
+    # Base: 1 truncated (doc 0, unclosed think, wrong), 1 non-truncated wrong (doc 1), 8 correct
+    base_samples = [
+        {"doc_id": 0, "filter": "strict-match", "resps": [["<think>stuck thinking"]], "exact_match": 0.0},
+        {"doc_id": 1, "filter": "strict-match", "resps": [["<think>ok</think>wrong"]], "exact_match": 0.0},
+        *[
+            {"doc_id": i, "filter": "strict-match", "resps": [["<think>ok</think>42"]], "exact_match": 1.0}
+            for i in range(2, 10)
+        ],
+    ]
+    # Edited: 3 truncated (docs 0, 2, 3: 2 unclosed think + 1 finish_reason=length), 1 non-truncated wrong (doc 1), 6 correct
+    edited_samples = [
+        {"doc_id": 0, "filter": "strict-match", "resps": [["<think>stuck thinking"]], "exact_match": 0.0},
+        {"doc_id": 1, "filter": "strict-match", "resps": [["<think>ok</think>wrong"]], "exact_match": 0.0},
+        {"doc_id": 2, "filter": "strict-match", "resps": [["<think>looping forever"]], "exact_match": 0.0},
+        {
+            "doc_id": 3,
+            "filter": "strict-match",
+            "resps": [["<think>ok</think>cut off"]],
+            "finish_reason": "length",
+            "exact_match": 0.0,
+        },
+        *[
+            {"doc_id": i, "filter": "strict-match", "resps": [["<think>ok</think>42"]], "exact_match": 1.0}
+            for i in range(4, 10)
+        ],
+    ]
+
+    _write_fake_lm_eval_output(base_dir, tasks=["gsm8k"], scores_by_task={"gsm8k": 0.8}, samples_by_task={"gsm8k": base_samples})
+    _write_fake_lm_eval_output(edited_dir, tasks=["gsm8k"], scores_by_task={"gsm8k": 0.6}, samples_by_task={"gsm8k": edited_samples})
+
+    items_b = {row["doc_id"]: row["exact_match"] for row in base_samples}
+    items_a = {row["doc_id"]: row["exact_match"] for row in edited_samples}
+
+    trunc = compare_task_truncation(
+        base_dir, edited_dir, "gsm8k",
+        filter_name="strict-match",
+        max_new_tokens=1024,
+        items_before=items_b,
+        items_after=items_a,
+    )
+    assert trunc is not None and trunc["applicable"] is True
+    assert trunc["before"]["count"] == 1
+    assert trunc["before"]["rate"] == pytest.approx(0.10)
+    assert trunc["before"]["incorrect_and_truncated_count"] == 1
+    assert trunc["before"]["incorrect_not_truncated_count"] == 1
+
+    assert trunc["after"]["count"] == 3
+    assert trunc["after"]["rate"] == pytest.approx(0.30)
+    assert trunc["after"]["unclosed_think_count"] == 2
+    assert trunc["after"]["limit_reached_count"] == 1
+    assert trunc["after"]["incorrect_and_truncated_count"] == 3
+    assert trunc["after"]["incorrect_not_truncated_count"] == 1
+    assert trunc["delta_pp"] == pytest.approx(20.0)
+
+    flags = evaluate_task_red_flags("gsm8k", truncation=trunc, max_truncation_increase_pp=5.0)
+    assert len(flags) == 1
+    assert flags[0]["kind"] == "truncation_increase"
+    assert flags[0]["value"] == pytest.approx(20.0)
+
+    summary = summarize_mode_truncation({"gsm8k": {"truncation": trunc}})
+    assert summary["before_count"] == 1
+    assert summary["after_count"] == 3
+    assert summary["delta_pp"] == pytest.approx(20.0)
+
+
+def test_compare_rejects_mismatched_thinking_mode():
+    base = {"tasks": ["gsm8k"], "scores": {"gsm8k": {"exact_match,strict-match": 0.8}}, "thinking_mode": "off"}
+    edited = {"tasks": ["gsm8k"], "scores": {"gsm8k": {"exact_match,strict-match": 0.8}}, "thinking_mode": "on"}
+    with pytest.raises(ValueError, match="thinking_mode"):
+        cap_mod.compare(base, edited)
+
+
+# ---------------------------------------------------------------------------
+# 3. CLI integration: dual-mode invocation, separate budget, likelihood separation
+# ---------------------------------------------------------------------------
+
+
+def test_cli_dual_thinking_modes_separates_likelihood_and_tracks_budgets_and_truncation(tmp_path, monkeypatch):
+    cfg_root = _write_config_root(tmp_path)
+    run_dir, edited_dir = _setup_run_dir(tmp_path)
+    calls: list[dict[str, Any]] = []
+
+    def fake_run_lm_eval(model_path: str, out_dir: Path, **kwargs: Any) -> dict[str, Any]:
+        calls.append({"model_path": model_path, "out_dir": str(out_dir), **kwargs})
+        is_edited = Path(model_path).resolve() == edited_dir.resolve()
+        mode = kwargs.get("thinking_mode")
+        tasks = list(kwargs["tasks"])
+        scores: dict[str, float] = {}
+        samples: dict[str, list[dict[str, Any]]] = {}
+
+        for t in tasks:
+            if t == "mmlu":
+                scores[t] = 0.74 if is_edited else 0.75
+            elif mode == "off":
+                scores[t] = 0.79 if is_edited else 0.80
+                samples[t] = [
+                    {"doc_id": i, "filter": "strict-match", "resps": [["42"]], "exact_match": 1.0 if i < 8 else 0.0}
+                    for i in range(10)
+                ]
+            elif mode == "on":
+                # Thinking-on: scores drop slightly but stay within gate; truncation increases by +10pp (red flag!)
+                scores[t] = 0.84 if is_edited else 0.85
+                if is_edited:
+                    samples[t] = [
+                        {"doc_id": 0, "filter": "strict-match", "resps": [["<think>stuck"]], "exact_match": 0.0},
+                        {"doc_id": 1, "filter": "strict-match", "resps": [["<think>stuck 2"]], "exact_match": 0.0},
+                        *[
+                            {"doc_id": i, "filter": "strict-match", "resps": [["<think>ok</think>42"]], "exact_match": 1.0}
+                            for i in range(2, 10)
+                        ],
+                    ]
+                else:
+                    samples[t] = [
+                        {"doc_id": 0, "filter": "strict-match", "resps": [["<think>stuck"]], "exact_match": 0.0},
+                        *[
+                            {"doc_id": i, "filter": "strict-match", "resps": [["<think>ok</think>42"]], "exact_match": 1.0}
+                            for i in range(1, 10)
+                        ],
+                    ]
+        extra = kwargs.get("extra_args") or []
+        gen_cap = None
+        if "--gen_kwargs" in extra:
+            idx = extra.index("--gen_kwargs") + 1
+            if idx < len(extra):
+                from ablator.config import generation_budget
+                gen_cap = generation_budget(extra[idx])
+        return _write_fake_lm_eval_output(
+            out_dir,
+            tasks=tasks,
+            scores_by_task=scores,
+            samples_by_task=samples,
+            chat_template_kwargs=kwargs.get("chat_template_kwargs"),
+            apply_chat_template=bool(kwargs.get("apply_chat_template")),
+            thinking_mode=mode,
+            generation_budget=gen_cap,
+            eval_profile=kwargs.get("eval_profile"),
+        )
+
+    monkeypatch.setattr(cap_mod, "run_lm_eval", fake_run_lm_eval)
+
+    rc = cli.main([
+        "capability",
+        "--run-dir", str(run_dir),
+        "--model", "org/model-test",
+        "--config-root", str(cfg_root),
+        "--tasks", "mmlu,gsm8k,ifeval",
+        "--thinking-modes", "off,on",
+        "--gen-kwargs", "max_new_tokens=1024",
+        "--thinking-on-max-new-tokens", "8192",
+        "--no-base-cache",
+    ])
+    assert rc == 0
+
+    # Verify likelihood task (`mmlu`) ran ONCE (base + edited = 2 calls), NOT duplicated per thinking mode!
+    ll_calls = [c for c in calls if c["tasks"] == ["mmlu"]]
+    off_calls = [c for c in calls if c.get("thinking_mode") == "off"]
+    on_calls = [c for c in calls if c.get("thinking_mode") == "on"]
+    assert len(ll_calls) == 2
+    assert len(off_calls) == 2
+    assert len(on_calls) == 2
+    assert off_calls[0]["tasks"] == ["gsm8k", "ifeval"]
+    assert on_calls[0]["tasks"] == ["gsm8k", "ifeval"]
+    assert off_calls[0]["apply_chat_template"] is True
+    assert on_calls[0]["apply_chat_template"] is True
+    assert off_calls[0]["chat_template_kwargs"] == {"enable_thinking": False}
+    assert on_calls[0]["chat_template_kwargs"] == {"enable_thinking": True}
+    assert "max_new_tokens=1024" in " ".join(off_calls[0]["extra_args"])
+    assert "max_new_tokens=8192" in " ".join(on_calls[0]["extra_args"])
+
+    # Verify saved capability_by_thinking_mode.json
+    modes_path = run_dir / "eval" / "capability" / "capability_by_thinking_mode.json"
+    assert modes_path.is_file()
+    payload = json.loads(modes_path.read_text(encoding="utf-8"))
+    assert payload["thinking_modes"] == ["off", "on"]
+    assert payload["generation_tasks"] == ["gsm8k", "ifeval"]
+    assert payload["loglikelihood_tasks"] == ["mmlu"]
+    assert payload["budgets_by_mode"] == {"off": 1024, "on": 8192}
+    assert payload["by_mode"]["off"]["generation_budget"] == 1024
+    assert payload["by_mode"]["on"]["generation_budget"] == 8192
+    assert payload["by_mode"]["on"]["generation_budget_source"] == "thinking_on_max_new_tokens"
+    assert payload["by_mode"]["on"]["deltas"]["gsm8k"]["truncation"]["delta_pp"] == pytest.approx(10.0)
+
+    # Combined gate: off passes, on has truncation_increase red flag -> stop_and_investigate
+    assert payload["by_mode"]["off"]["gate"]["verdict"] == "pass"
+    assert payload["by_mode"]["on"]["gate"]["verdict"] == "stop_and_investigate"
+    assert payload["gate"]["verdict"] == "stop_and_investigate"
+    assert payload["gate"]["passed"] is True
+    assert payload["gate"]["red_flag_modes"] == ["on"]
+
+    # Manifest event recorded
+    m = manifest_mod.load(run_dir)
+    events = [e for e in m.get("events", []) if e.get("event") == "capability_thinking_modes"]
+    assert len(events) == 1
+    assert events[0]["details"]["budgets_by_mode"] == {"off": 1024, "on": 8192}
+
+    # Report & Hub Card (EN + JA) rendering
+    md_section = "\n".join(report.format_thinking_modes_section(run_dir))
+    assert "Capability by thinking mode" in md_section
+    assert "8192 (thinking_on_max_new_tokens)" in md_section
+    assert "Loglikelihood tasks (measured once" in md_section
+    assert "`mmlu`" in md_section
+
+    gate_md = "\n".join(report.format_capability_gate_section(run_dir))
+    assert "Combined (thinking modes)" in gate_md
+    assert "Thinking mode: `off`" in gate_md
+    assert "Thinking mode: `on`" in gate_md
+
+    card_en = hub_card.render(
+        "en",
+        title="test-model",
+        metadata="---\nlicense: apache-2.0\n---",
+        manifest=m,
+        arm=None,
+        refusal=None,
+        capability=payload,
+        weights={},
+        records=[],
+        license={"license": "apache-2.0"},
+        base_card=None,
+    )
+    assert "Generation tasks by thinking mode" in card_en
+    assert "Thinking off" in card_en and "Thinking on" in card_en
+    assert "8192" in card_en
+    assert "stop and investigate" in card_en
+
+    card_ja = hub_card.render(
+        "ja",
+        title="test-model",
+        metadata="---\nlicense: apache-2.0\n---",
+        manifest=m,
+        arm=None,
+        refusal=None,
+        capability=payload,
+        weights={},
+        records=[],
+        license={"license": "apache-2.0"},
+        base_card=None,
+    )
+    assert "思考オン・オフ別の生成タスク結果" in card_ja
+    assert "思考オフ" in card_ja and "思考オン" in card_ja
+    assert "要調査" in card_ja
+
+
+def test_cli_dual_mode_fail_in_either_mode_fails_combined_gate(tmp_path, monkeypatch):
+    cfg_root = _write_config_root(tmp_path)
+    run_dir, edited_dir = _setup_run_dir(tmp_path)
+
+    def fake_run_lm_eval(model_path: str, out_dir: Path, **kwargs: Any) -> dict[str, Any]:
+        is_edited = Path(model_path).resolve() == edited_dir.resolve()
+        mode = kwargs.get("thinking_mode")
+        tasks = list(kwargs["tasks"])
+        # Thinking-off passes (-0.5pp), thinking-on fails (-6.0pp -> fails overall & category & task!)
+        if mode == "off":
+            scores = {t: (0.795 if is_edited else 0.80) for t in tasks}
+        else:
+            scores = {t: (0.74 if is_edited else 0.80) for t in tasks}
+        return _write_fake_lm_eval_output(
+            out_dir, tasks=tasks, scores_by_task=scores,
+            chat_template_kwargs=kwargs.get("chat_template_kwargs"),
+            apply_chat_template=True, thinking_mode=mode,
+        )
+
+    monkeypatch.setattr(cap_mod, "run_lm_eval", fake_run_lm_eval)
+
+    rc = cli.main([
+        "capability",
+        "--run-dir", str(run_dir),
+        "--model", "org/model-test",
+        "--config-root", str(cfg_root),
+        "--tasks", "gsm8k",
+        "--thinking-mode", "both",
+        "--no-base-cache",
+    ])
+    assert rc == 0
+    payload = json.loads((run_dir / "eval" / "capability" / "capability_by_thinking_mode.json").read_text())
+    assert payload["by_mode"]["off"]["gate"]["verdict"] == "pass"
+    assert payload["by_mode"]["on"]["gate"]["verdict"] == "fail"
+    assert payload["gate"]["verdict"] == "fail"
+    assert payload["gate"]["passed"] is False
+    assert payload["gate"]["failed_modes"] == ["on"]
+
+
+def test_cli_dual_mode_respects_measurability_thinking_on_skip(tmp_path, monkeypatch):
+    cfg_root = _write_config_root(tmp_path)
+    run_dir, edited_dir = _setup_run_dir(tmp_path)
+    seen_modes: list[str | None] = []
+
+    def fake_run_lm_eval(model_path: str, out_dir: Path, **kwargs: Any) -> dict[str, Any]:
+        seen_modes.append(kwargs.get("thinking_mode"))
+        is_edited = Path(model_path).resolve() == edited_dir.resolve()
+        tasks = list(kwargs["tasks"])
+        scores = {t: (0.80 if is_edited else 0.80) for t in tasks}
+        return _write_fake_lm_eval_output(
+            out_dir, tasks=tasks, scores_by_task=scores,
+            chat_template_kwargs=kwargs.get("chat_template_kwargs"),
+            apply_chat_template=True, thinking_mode=kwargs.get("thinking_mode"),
+        )
+
+    def fake_probe_generator(*args: Any, **kwargs: Any):
+        def _gen(prompts, max_new_tokens):
+            return [
+                {"prompt": p, "text": "<think>unclosed reasoning loop", "completed": False}
+                for p in prompts
+            ]
+        return _gen
+
+    from ablator.evaluate import measurability as meas_mod
+
+    monkeypatch.setattr(cap_mod, "run_lm_eval", fake_run_lm_eval)
+    monkeypatch.setattr(meas_mod, "default_thinking_probe_generator", fake_probe_generator)
+
+    rc = cli.main([
+        "capability",
+        "--run-dir", str(run_dir),
+        "--model", "org/model-test",
+        "--config-root", str(cfg_root),
+        "--tasks", "gsm8k",
+        "--thinking-modes", "off,on",
+        "--check-measurability",
+        "--no-base-cache",
+    ])
+    assert rc == 0
+    # lm-eval was ONLY called for thinking=off (base + edited); thinking=on was skipped!
+    assert seen_modes == ["off", "off"]
+
+    payload = json.loads((run_dir / "eval" / "capability" / "capability_by_thinking_mode.json").read_text())
+    assert payload["thinking_on_skipped"] is True
+    assert payload["by_mode"]["on"]["thinking_on_skipped"] is True
+    assert payload["by_mode"]["on"]["status"] == "unmeasured"
+    assert payload["gate"]["verdict"] == "pass"
+    assert payload["gate"]["evaluated_modes"] == ["off"]
+    assert payload["gate"]["skipped_modes"] == ["on"]
+
+    # Hub card renders skipped notice in both EN and JA
+    m = manifest_mod.load(run_dir)
+    card_en = hub_card.render(
+        "en", title="m", metadata="---\n---", manifest=m, arm=None, refusal=None,
+        capability=payload, weights={}, records=[], license={}, base_card=None,
+    )
+    assert "Thinking-on evaluation was skipped" in card_en
+    card_ja = hub_card.render(
+        "ja", title="m", metadata="---\n---", manifest=m, arm=None, refusal=None,
+        capability=payload, weights={}, records=[], license={}, base_card=None,
+    )
+    assert "思考オンの測定は元モデルでの安定性確認によりスキップしました" in card_ja
+
+
+def test_cli_dual_mode_with_eval_profile_uses_per_mode_sampling_and_profile_cap(tmp_path, monkeypatch):
+    cfg_root = _write_config_root(tmp_path)
+    run_dir, edited_dir = _setup_run_dir(tmp_path, model="Qwen/Qwen3.6-35B-A3B")
+    calls: list[dict[str, Any]] = []
+
+    def fake_run_lm_eval(model_path: str, out_dir: Path, **kwargs: Any) -> dict[str, Any]:
+        calls.append(dict(kwargs))
+        tasks = list(kwargs["tasks"])
+        scores = {t: 0.85 for t in tasks}
+        return _write_fake_lm_eval_output(
+            out_dir, tasks=tasks, scores_by_task=scores,
+            chat_template_kwargs=kwargs.get("chat_template_kwargs"),
+            apply_chat_template=True, thinking_mode=kwargs.get("thinking_mode"),
+            eval_profile=kwargs.get("eval_profile"),
+        )
+
+    monkeypatch.setattr(cap_mod, "run_lm_eval", fake_run_lm_eval)
+
+    rc = cli.main([
+        "capability",
+        "--run-dir", str(run_dir),
+        "--model", "Qwen/Qwen3.6-35B-A3B",
+        "--config-root", str(cfg_root),
+        "--tasks", "gsm8k",
+        "--thinking-modes", "off,on",
+        "--eval-profile", "qwen3.6-35b-a3b",
+        "--gen-kwargs", "presence_penalty=0",
+        "--no-base-cache",
+    ])
+    assert rc == 0
+    off_call = next(c for c in calls if c.get("thinking_mode") == "off")
+    on_call = next(c for c in calls if c.get("thinking_mode") == "on")
+
+    # Per-mode sampling and thinking toggle from #922 preset
+    assert off_call["eval_profile"]["thinking_mode"] == "off"
+    assert off_call["eval_profile"]["values"]["sampling"]["temperature"] == pytest.approx(0.7)
+    assert off_call["chat_template_kwargs"] == {"enable_thinking": False}
+
+    assert on_call["eval_profile"]["thinking_mode"] == "on"
+    assert on_call["eval_profile"]["values"]["sampling"]["temperature"] == pytest.approx(1.0)
+    assert on_call["chat_template_kwargs"] == {"enable_thinking": True}
+    # Thinking-on defaults to profile max_new_tokens (32768) when --thinking-on-max-new-tokens is omitted
+    assert "max_new_tokens=32768" in " ".join(on_call["extra_args"])
+
+
+def test_cli_thinking_modes_argument_validation(tmp_path):
+    cfg_root = _write_config_root(tmp_path)
+    run_dir, _ = _setup_run_dir(tmp_path)
+    base_cmd = [
+        "capability",
+        "--run-dir", str(run_dir),
+        "--model", "org/model-test",
+        "--config-root", str(cfg_root),
+        "--tasks", "gsm8k",
+    ]
+
+    # Conflicting --thinking-mode and --thinking-modes
+    assert cli.main([*base_cmd, "--thinking-mode", "on", "--thinking-modes", "off,on"]) == 2
+    # Invalid mode name
+    assert cli.main([*base_cmd, "--thinking-modes", "off,invalid"]) == 2
+    # Conflicting --thinking-modes and --reasoning-efforts
+    assert cli.main([*base_cmd, "--thinking-modes", "off,on", "--reasoning-efforts", "low,high"]) == 2
+    # --thinking-on-max-new-tokens when thinking=on is not evaluated
+    assert cli.main([*base_cmd, "--thinking-mode", "off", "--thinking-on-max-new-tokens", "4096"]) == 2
+    assert cli.main([*base_cmd, "--thinking-modes", "off", "--thinking-on-max-new-tokens", "4096"]) == 2
+    # Negative --max-truncation-increase-pp
+    assert cli.main([*base_cmd, "--thinking-modes", "off,on", "--max-truncation-increase-pp", "-1"]) == 2
+    # Dual thinking modes on --side reference
+    assert cli.main([*base_cmd, "--side", "reference", "--provider", "openai", "--thinking-modes", "off,on"]) == 2

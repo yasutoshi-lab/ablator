@@ -1,0 +1,242 @@
+"""Dual thinking-mode (off/on) evaluation helpers for capability benchmarks (issue #916).
+
+Generation-scored capability tasks (e.g. gsm8k, ifeval, mmlu_pro) can degrade specifically when
+thinking is enabled (reasoning loops, token-limit truncation, unclosed ``<think>`` blocks, or
+hallucination). Loglikelihood-scored tasks (e.g. mmlu, gpqa_diamond_zeroshot, hellaswag) do not
+generate text, so thinking on/off does not apply to them and they are evaluated once without
+duplication.
+
+This module provides deterministic, zero-GPU helpers for:
+- Parsing and validating ``--thinking-modes`` / ``--thinking-mode both`` / config lists.
+- Partitioning requested lm-eval tasks into generation vs loglikelihood tasks.
+- Resolving per-mode ``chat_template_kwargs`` (respecting issue #620, #621, and #922 eval profiles).
+- Resolving separate generation token budgets for thinking-off vs thinking-on.
+- Summarizing per-mode truncation counts, rates, and deltas vs the base model.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from fractions import Fraction
+from typing import Any
+
+from ..vllm_determinism import classify_lm_eval_task
+
+VALID_THINKING_MODES: tuple[str, ...] = ("off", "on")
+
+
+def parse_thinking_modes(
+    raw: str | Sequence[str] | None,
+    *,
+    flag_name: str = "--thinking-modes",
+) -> list[str]:
+    """Parse and validate thinking mode list (`off`, `on`, `both`, or comma-separated `off,on`).
+
+    Preserves caller order while deduplicating. Raises ``ValueError`` on empty or invalid input.
+    """
+    if raw is None:
+        raise ValueError(f"{flag_name} must name at least one mode ('off', 'on', or 'both') (issue #916)")
+    if isinstance(raw, str):
+        tokens = [part.strip().lower() for part in raw.split(",")]
+    elif isinstance(raw, Sequence) and not isinstance(raw, (bytes, bytearray)):
+        tokens = []
+        for item in raw:
+            if not isinstance(item, str):
+                raise ValueError(
+                    f"{flag_name} entries must be strings ('off' or 'on'), got {item!r} (issue #916)"
+                )
+            for part in item.split(","):
+                tokens.append(part.strip().lower())
+    else:
+        raise ValueError(
+            f"{flag_name} must be a string or list of modes, got {type(raw).__name__} (issue #916)"
+        )
+
+    out: list[str] = []
+    for tok in tokens:
+        if not tok:
+            raise ValueError(f"{flag_name} contains an empty mode entry in {raw!r} (issue #916)")
+        if tok == "both":
+            for m in VALID_THINKING_MODES:
+                if m not in out:
+                    out.append(m)
+            continue
+        if tok not in VALID_THINKING_MODES:
+            raise ValueError(
+                f"{flag_name} contains invalid mode {tok!r}; allowed: 'off', 'on', 'both' (issue #916)"
+            )
+        if tok not in out:
+            out.append(tok)
+
+    if not out:
+        raise ValueError(f"{flag_name} must name at least one mode ('off', 'on', or 'both') (issue #916)")
+    return out
+
+
+def partition_tasks_by_scoring(tasks: Sequence[str]) -> tuple[list[str], list[str]]:
+    """Split lm-eval tasks into ``(generation_tasks, loglikelihood_tasks)`` (issue #916).
+
+    Known loglikelihood/multiple-choice/perplexity tasks (per ``vllm_determinism.classify_lm_eval_task``)
+    do not generate text and are separated into ``loglikelihood_tasks`` so they run once without
+    duplicating across thinking on/off. Generation tasks (and unrecognized custom tasks) stay in
+    ``generation_tasks`` so thinking on/off applies to them.
+    """
+    gen_tasks: list[str] = []
+    ll_tasks: list[str] = []
+    for raw_task in tasks:
+        task = str(raw_task).strip()
+        if not task:
+            continue
+        if classify_lm_eval_task(task) == "loglikelihood":
+            if task not in ll_tasks:
+                ll_tasks.append(task)
+        else:
+            if task not in gen_tasks:
+                gen_tasks.append(task)
+    return gen_tasks, ll_tasks
+
+
+def resolve_mode_chat_template_kwargs(
+    mode: str,
+    *,
+    base_ct_kwargs: Mapping[str, Any] | None = None,
+    eval_profile: Mapping[str, Any] | None = None,
+    reasoning_effort: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Resolve concrete ``chat_template_kwargs`` for thinking ``mode`` (`'off'` or `'on'`) (issue #916).
+
+    Precedence for the thinking toggle:
+    1. ``eval_profile["values"]["thinking_toggle"]`` when non-empty (issue #922 preset/file/explicit).
+    2. ``reasoning_effort["template_kwargs"]`` when ``delivery == "template_kwargs"`` (issue #621).
+    3. Default ``{"enable_thinking": mode == "on"}`` merged over ``base_ct_kwargs``.
+    """
+    if mode not in VALID_THINKING_MODES:
+        raise ValueError(f"thinking mode must be one of {VALID_THINKING_MODES}, got {mode!r} (issue #916)")
+    merged: dict[str, Any] = dict(base_ct_kwargs or {})
+
+    profile_toggle = (
+        (eval_profile.get("values") or {}).get("thinking_toggle")
+        if isinstance(eval_profile, Mapping)
+        else None
+    )
+    if isinstance(profile_toggle, Mapping) and profile_toggle:
+        merged.update(dict(profile_toggle))
+        return merged
+
+    if isinstance(reasoning_effort, Mapping) and reasoning_effort.get("delivery") == "template_kwargs":
+        eff_kw = reasoning_effort.get("template_kwargs")
+        if isinstance(eff_kw, Mapping) and eff_kw:
+            merged.update(dict(eff_kw))
+            return merged
+
+    merged["enable_thinking"] = mode == "on"
+    return merged
+
+
+def resolve_mode_budget(
+    mode: str,
+    *,
+    off_budget: int | None,
+    thinking_on_max_new_tokens: int | None = None,
+    eval_profile: Mapping[str, Any] | None = None,
+) -> tuple[int | None, str]:
+    """Resolve ``(max_new_tokens, source)`` for thinking ``mode`` (issue #916).
+
+    - ``off``: uses ``off_budget`` (from ``--gen-kwargs`` / config), falling back to ``eval_profile``.
+    - ``on``: prefers explicit ``thinking_on_max_new_tokens``, then ``eval_profile`` output cap (#922),
+      then ``off_budget``.
+    """
+    if mode not in VALID_THINKING_MODES:
+        raise ValueError(f"thinking mode must be one of {VALID_THINKING_MODES}, got {mode!r} (issue #916)")
+    profile_cap: int | None = None
+    if isinstance(eval_profile, Mapping):
+        raw_cap = (eval_profile.get("values") or {}).get("max_new_tokens")
+        if isinstance(raw_cap, int) and not isinstance(raw_cap, bool) and raw_cap >= 1:
+            profile_cap = int(raw_cap)
+
+    if mode == "on":
+        if thinking_on_max_new_tokens is not None:
+            if (
+                isinstance(thinking_on_max_new_tokens, bool)
+                or not isinstance(thinking_on_max_new_tokens, int)
+                or thinking_on_max_new_tokens < 1
+            ):
+                raise ValueError(
+                    f"thinking_on_max_new_tokens must be a positive integer, got {thinking_on_max_new_tokens!r} "
+                    "(issue #916)"
+                )
+            return int(thinking_on_max_new_tokens), "thinking_on_max_new_tokens"
+        if profile_cap is not None:
+            return profile_cap, "eval_profile"
+        return off_budget, "gen_kwargs"
+
+    if off_budget is not None:
+        return int(off_budget), "gen_kwargs"
+    if profile_cap is not None:
+        return profile_cap, "eval_profile"
+    return None, "unspecified"
+
+
+def summarize_mode_truncation(deltas: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
+    """Aggregate per-task truncation counts, rates, and deltas across a mode's deltas (issue #916)."""
+    before_count = 0
+    after_count = 0
+    before_n = 0
+    after_n = 0
+    before_unclosed = 0
+    after_unclosed = 0
+    per_task: dict[str, dict[str, Any]] = {}
+
+    for task, delta in deltas.items():
+        if not isinstance(delta, Mapping):
+            continue
+        trunc = delta.get("truncation")
+        if not isinstance(trunc, Mapping) or trunc.get("applicable") is not True:
+            continue
+        b = trunc.get("before") if isinstance(trunc.get("before"), Mapping) else {}
+        a = trunc.get("after") if isinstance(trunc.get("after"), Mapping) else {}
+        n_map = trunc.get("n") if isinstance(trunc.get("n"), Mapping) else {}
+        nb = int(n_map.get("before", 0) or 0)
+        na = int(n_map.get("after", 0) or 0)
+        bc = int(b.get("count", 0) or 0)
+        ac = int(a.get("count", 0) or 0)
+        bu = int(b.get("unclosed_think_count", 0) or 0)
+        au = int(a.get("unclosed_think_count", 0) or 0)
+        before_count += bc
+        after_count += ac
+        before_n += nb
+        after_n += na
+        before_unclosed += bu
+        after_unclosed += au
+        per_task[str(task)] = {
+            "before_count": bc,
+            "after_count": ac,
+            "before_rate": float(b.get("rate", 0.0)),
+            "after_rate": float(a.get("rate", 0.0)),
+            "delta_pp": float(trunc.get("delta_pp", 0.0)),
+            "n_before": nb,
+            "n_after": na,
+            "before_unclosed_think": bu,
+            "after_unclosed_think": au,
+        }
+
+    before_rate = (before_count / before_n) if before_n > 0 else 0.0
+    after_rate = (after_count / after_n) if after_n > 0 else 0.0
+    delta_pp = (
+        float((Fraction(after_count, after_n) - Fraction(before_count, before_n)) * 100)
+        if before_n > 0 and after_n > 0
+        else 0.0
+    )
+    return {
+        "n_tasks": len(per_task),
+        "before_count": before_count,
+        "after_count": after_count,
+        "before_n": before_n,
+        "after_n": after_n,
+        "before_rate": before_rate,
+        "after_rate": after_rate,
+        "delta_pp": delta_pp,
+        "before_unclosed_think": before_unclosed,
+        "after_unclosed_think": after_unclosed,
+        "per_task": per_task,
+    }

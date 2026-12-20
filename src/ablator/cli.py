@@ -11446,17 +11446,22 @@ def cmd_capability(args: argparse.Namespace) -> int:
             flag for flag, attr in (
                 ("--max-flip-rate", "max_flip_rate"),
                 ("--max-degeneration-increase-pp", "max_degeneration_increase_pp"),
+                ("--max-truncation-increase-pp", "max_truncation_increase_pp"),
                 ("--mcnemar-alpha", "mcnemar_alpha"),
                 ("--overall-min-delta-pp", "overall_min_delta_pp"),
                 ("--category-min-delta-pp", "category_min_delta_pp"),
                 ("--task-min-delta-pp", "task_min_delta_pp"),
+                ("--thinking-modes", "thinking_modes"),
+                ("--thinking-on-max-new-tokens", "thinking_on_max_new_tokens"),
             )
             if getattr(args, attr, None) is not None
         ]
+        if getattr(args, "thinking_mode", None) == "both":
+            ref_red_flag_args.append("--thinking-mode both")
         if ref_red_flag_args:
             print(
                 f"INPUT ERROR: {', '.join(ref_red_flag_args)} apply only to paired base-vs-edited comparisons "
-                "and cannot be combined with --side reference / API provider runs (issues #917, #919)",
+                "and cannot be combined with --side reference / API provider runs (issues #916, #917, #919)",
                 file=sys.stderr,
             )
             return 2
@@ -11466,6 +11471,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
         capability_gate,
         capability_red_flags,
         capability_task_categories,
+        capability_thinking,
         config_dir,
         config_file_problem,
         degeneration as degeneration_config,
@@ -11476,10 +11482,18 @@ def cmd_capability(args: argparse.Namespace) -> int:
         reporting,
         validate_capability_gate,
         validate_capability_red_flags,
+        validate_capability_thinking,
     )
     from .evaluate import measurability as meas_mod
     from .evaluate.capability import compare, run_lm_eval
-    from .evaluate.capability_gate import evaluate_thinking_modes_gate
+    from .evaluate.capability_gate import evaluate_capability_gate, evaluate_thinking_modes_gate
+    from .evaluate.thinking_modes import (
+        parse_thinking_modes,
+        partition_tasks_by_scoring,
+        resolve_mode_budget,
+        resolve_mode_chat_template_kwargs,
+        summarize_mode_truncation,
+    )
 
     # The budget and the interval rules are read from <config-root>/eval/default.yaml; a dir without it would run on
     # the code's defaults with nothing said (issue #992).
@@ -11510,9 +11524,53 @@ def cmd_capability(args: argparse.Namespace) -> int:
             gate_cfg["task_min_delta_pp"] = args.task_min_delta_pp
         gate_cfg = validate_capability_gate(gate_cfg)
         task_categories_cfg = capability_task_categories(cfg_root)
+        thinking_cfg = capability_thinking(cfg_root)
+        if getattr(args, "thinking_on_max_new_tokens", None) is not None:
+            thinking_cfg["thinking_on_max_new_tokens"] = args.thinking_on_max_new_tokens
+        if getattr(args, "max_truncation_increase_pp", None) is not None:
+            thinking_cfg["max_truncation_increase_pp"] = args.max_truncation_increase_pp
+        thinking_cfg = validate_capability_thinking(thinking_cfg)
     except ValueError as exc:
-        print(f"INPUT ERROR: {exc} (issues #917, #919)", file=sys.stderr)
+        print(f"INPUT ERROR: {exc} (issues #916, #917, #919)", file=sys.stderr)
         return 2
+
+    raw_thinking_mode = getattr(args, "thinking_mode", None)
+    raw_thinking_modes = getattr(args, "thinking_modes", None)
+    if raw_thinking_mode is not None and raw_thinking_modes is not None:
+        print(
+            "INPUT ERROR: --thinking-mode and --thinking-modes cannot be combined (issue #916)",
+            file=sys.stderr,
+        )
+        return 2
+    requested_thinking_modes: list[str] | None = None
+    try:
+        if raw_thinking_modes is not None:
+            requested_thinking_modes = parse_thinking_modes(raw_thinking_modes, flag_name="--thinking-modes")
+        elif raw_thinking_mode == "both":
+            requested_thinking_modes = ["off", "on"]
+        elif raw_thinking_mode is None and getattr(args, "reasoning_efforts", None) is None:
+            if thinking_cfg.get("thinking_modes") is not None:
+                requested_thinking_modes = list(thinking_cfg["thinking_modes"])
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
+    if requested_thinking_modes is not None and getattr(args, "reasoning_efforts", None) is not None:
+        print(
+            "INPUT ERROR: --thinking-modes / --thinking-mode both cannot be combined with --reasoning-efforts "
+            "(issues #621, #916)",
+            file=sys.stderr,
+        )
+        return 2
+    if getattr(args, "thinking_on_max_new_tokens", None) is not None:
+        if raw_thinking_mode == "off" or (
+            requested_thinking_modes is not None and "on" not in requested_thinking_modes
+        ):
+            print(
+                "INPUT ERROR: --thinking-on-max-new-tokens cannot be used when thinking 'on' is not evaluated "
+                "(issue #916)",
+                file=sys.stderr,
+            )
+            return 2
     gen_kwargs = args.gen_kwargs or gen["gen_kwargs"]
     # A budget that is not an integer is an input error: it is named and the run stops before anything is loaded,
     # instead of failing on a comparison deep in the settings (issue #409).
@@ -11548,9 +11606,13 @@ def cmd_capability(args: argparse.Namespace) -> int:
     # from the logs: a run that kept the summary and lost its logs still has the record the report reads
     # (issue #49). Same check as the eval and edit paths.
     guard_writes = (
-        ["eval/capability/capability_by_effort.json"]
-        if getattr(args, "reasoning_efforts", None) is not None
-        else ["eval/capability/capability.json"]
+        ["eval/capability/capability_by_thinking_mode.json"]
+        if requested_thinking_modes is not None
+        else (
+            ["eval/capability/capability_by_effort.json"]
+            if getattr(args, "reasoning_efforts", None) is not None
+            else ["eval/capability/capability.json"]
+        )
     )
     guard = _retention_guard(args, run_dir, "capability",
                              writes=guard_writes, write_dir="eval/capability")
@@ -11573,6 +11635,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
         and getattr(args, "max_new_tokens_by_effort", None) is None
         and getattr(args, "eval_profile", None) is None
         and getattr(args, "thinking_mode", None) is None
+        and requested_thinking_modes is None
     ):
         # A vLLM plan sizes its context from the generation budget, so a call that asked for vLLM and names none
         # has no plan to make. `auto` falls back to HF, which reads the kwargs as they are (issue #281, PR #348
@@ -11670,7 +11733,10 @@ def cmd_capability(args: argparse.Namespace) -> int:
     eval_profile_record: dict[str, Any] | None = None
     profile_toggle_ct: dict[str, Any] | None = None
     profile_ctx: int | None = None
-    if getattr(args, "eval_profile", None) is not None or getattr(args, "thinking_mode", None) is not None:
+    if (
+        requested_thinking_modes is None
+        and (getattr(args, "eval_profile", None) is not None or raw_thinking_mode is not None)
+    ):
         from .eval_profile import (
             extract_explicit_eos_tokens,
             extract_explicit_gen_kwargs,
@@ -11915,18 +11981,27 @@ def cmd_capability(args: argparse.Namespace) -> int:
             if eval_profile_record is not None:
                 unmeas_payload["eval_profile"] = eval_profile_record
             target_file = (
-                eval_dir / "capability_by_effort.json"
-                if efforts_raw is not None
-                else eval_dir / "capability.json"
+                eval_dir / "capability_by_thinking_mode.json"
+                if requested_thinking_modes is not None
+                else (
+                    eval_dir / "capability_by_effort.json"
+                    if efforts_raw is not None
+                    else eval_dir / "capability.json"
+                )
             )
-            if efforts_raw is not None:
+            if requested_thinking_modes is not None:
+                unmeas_payload["thinking_modes"] = list(requested_thinking_modes)
+                unmeas_payload["by_mode"] = {}
+            elif efforts_raw is not None:
                 unmeas_payload["efforts"] = []
                 unmeas_payload["by_effort"] = {}
             target_file.parent.mkdir(parents=True, exist_ok=True)
             manifest_mod.write_json(target_file, unmeas_payload, ensure_ascii=False, indent=2)
             manifest_mod.append_event(
                 run_dir, manifest,
-                "capability_efforts" if efforts_raw is not None else "capability",
+                "capability_thinking_modes" if requested_thinking_modes is not None else (
+                    "capability_efforts" if efforts_raw is not None else "capability"
+                ),
                 status="unmeasured",
                 record_id=record_id,
                 reason=unmeasured_reason,
@@ -11995,12 +12070,18 @@ def cmd_capability(args: argparse.Namespace) -> int:
             )
             return 2
 
-    def _cap_vllm_determinism(res: dict[str, Any], used_model_args: str | None) -> dict[str, Any]:
+    def _cap_vllm_determinism(
+        res: dict[str, Any],
+        used_model_args: str | None,
+        check_tasks: list[str] | None = None,
+    ) -> dict[str, Any]:
         if isinstance(res.get("vllm_determinism"), dict):
             det = dict(res["vllm_determinism"])
         else:
             det = inspect_vllm_model_args(used_model_args)
-        det["loglikelihood_guard"] = check_loglikelihood_prefix_caching(det, tasks, reason=prefix_caching_reason)
+        det["loglikelihood_guard"] = check_loglikelihood_prefix_caching(
+            det, check_tasks if check_tasks is not None else tasks, reason=prefix_caching_reason,
+        )
         return det
 
     num_fewshot = getattr(args, "num_fewshot", None)
@@ -12031,8 +12112,9 @@ def cmd_capability(args: argparse.Namespace) -> int:
         run_effort_spec: dict[str, Any] | None,
         label: str = "base",
     ) -> tuple[dict[str, Any], dict[str, Any]]:
+        run_tasks = list(run_common.get("tasks") or tasks)
         if no_base_cache:
-            print(f"lm-eval ({label}): tasks={tasks} limit={args.limit} revision={load_revision} (base cache disabled)")
+            print(f"lm-eval ({label}): tasks={run_tasks} limit={args.limit} revision={load_revision} (base cache disabled)")
             res = run_lm_eval(args.model, base_out_dir, **run_common, revision=load_revision)
             return res, {
                 "should_store": False,
@@ -12047,7 +12129,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
             key_info = build_base_cache_key(
                 model=args.model,
                 resolved_revision=load_revision,
-                tasks=tasks,
+                tasks=run_tasks,
                 limit=args.limit,
                 num_fewshot=num_fewshot,
                 gen_kwargs=run_gen_kwargs,
@@ -12070,7 +12152,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
                 "reason": f"failed to fingerprint base model ({exc})",
             }
         if not key_info["cacheable"]:
-            print(f"lm-eval ({label}): tasks={tasks} limit={args.limit} revision={load_revision}")
+            print(f"lm-eval ({label}): tasks={run_tasks} limit={args.limit} revision={load_revision}")
             res = run_lm_eval(args.model, base_out_dir, **run_common, revision=load_revision)
             return res, {
                 "should_store": False,
@@ -12243,20 +12325,27 @@ def cmd_capability(args: argparse.Namespace) -> int:
         active_effort: dict[str, Any] | None,
         active_gen_kwargs: str | None = None,
         active_budget: int | None = None,
+        probe_eval_profile: dict[str, Any] | None = None,
+        probe_apply_ct_override: bool | None = None,
     ) -> dict[str, Any]:
+        eff_prof = probe_eval_profile if probe_eval_profile is not None else eval_profile_record
         effective_probe_gen_kwargs = (
             args.gen_kwargs
-            if (eval_profile_record is not None and eval_profile_record.get("thinking_mode") == "off")
+            if (eff_prof is not None and eff_prof.get("thinking_mode") == "off")
             else (active_gen_kwargs if active_gen_kwargs is not None else gen_kwargs)
         )
-        probe_apply_ct = bool(getattr(args, "apply_chat_template", False))
+        probe_apply_ct = (
+            bool(probe_apply_ct_override)
+            if probe_apply_ct_override is not None
+            else bool(getattr(args, "apply_chat_template", False))
+        )
         probe_gen = meas_mod.default_thinking_probe_generator(
             args.model,
             revision=load_revision,
             device=args.device,
             chat_template_kwargs=active_ct,
             reasoning_effort=active_effort,
-            eval_profile=eval_profile_record,
+            eval_profile=eff_prof,
             gen_kwargs=effective_probe_gen_kwargs,
             apply_chat_template=probe_apply_ct,
         )
@@ -12271,18 +12360,18 @@ def cmd_capability(args: argparse.Namespace) -> int:
         if eff_b is not None:
             result["eval_generation_budget"] = int(eff_b)
         result["probe_sampling"] = meas_mod.probe_sampling_signature(
-            eval_profile=eval_profile_record,
+            eval_profile=eff_prof,
             gen_kwargs=effective_probe_gen_kwargs,
         )
         result["probe_chat_template_kwargs"] = meas_mod.probe_template_kwargs_signature(
             chat_template_kwargs=active_ct,
-            eval_profile=eval_profile_record,
+            eval_profile=eff_prof,
             reasoning_effort=active_effort,
         )
         result["probe_prompt_format"] = meas_mod.resolve_probe_prompt_format(
             apply_chat_template=probe_apply_ct,
             chat_template_kwargs=active_ct,
-            eval_profile=eval_profile_record,
+            eval_profile=eff_prof,
             reasoning_effort=active_effort,
         )
         return result
@@ -12292,10 +12381,13 @@ def cmd_capability(args: argparse.Namespace) -> int:
         active_effort: dict[str, Any] | None,
         active_gen_kwargs: str | None = None,
         active_budget: int | None = None,
+        probe_eval_profile: dict[str, Any] | None = None,
+        probe_apply_ct_override: bool | None = None,
     ) -> dict[str, Any] | None:
+        eff_prof = probe_eval_profile if probe_eval_profile is not None else eval_profile_record
         effective_probe_gen_kwargs = (
             args.gen_kwargs
-            if (eval_profile_record is not None and eval_profile_record.get("thinking_mode") == "off")
+            if (eff_prof is not None and eff_prof.get("thinking_mode") == "off")
             else (active_gen_kwargs if active_gen_kwargs is not None else gen_kwargs)
         )
         candidates: list[dict[str, Any]] = []
@@ -12314,12 +12406,16 @@ def cmd_capability(args: argparse.Namespace) -> int:
         }
         expected_probe_cap = int(meas_cfg["thinking_probe"]["max_new_tokens"])
         expected_probe_prompts = meas_mod.resolve_probe_prompts(cfg=meas_cfg)
-        probe_apply_ct = bool(getattr(args, "apply_chat_template", False))
+        probe_apply_ct = (
+            bool(probe_apply_ct_override)
+            if probe_apply_ct_override is not None
+            else bool(getattr(args, "apply_chat_template", False))
+        )
         for cand in candidates:
             if meas_mod.thinking_probe_matches_conditions(
                 cand,
                 reasoning_effort=active_effort,
-                eval_profile=eval_profile_record,
+                eval_profile=eff_prof,
                 gen_kwargs=effective_probe_gen_kwargs,
                 eval_generation_budget=active_budget if active_budget is not None else budget,
                 probe_max_new_tokens=expected_probe_cap,
@@ -12336,9 +12432,15 @@ def cmd_capability(args: argparse.Namespace) -> int:
         active_effort: dict[str, Any] | None,
         active_gen_kwargs: str | None = None,
         active_budget: int | None = None,
+        probe_eval_profile: dict[str, Any] | None = None,
+        probe_apply_ct_override: bool | None = None,
     ) -> dict[str, Any] | None:
         nonlocal thinking_on_probe
-        matched = _matching_preloaded_probe(active_ct, active_effort, active_gen_kwargs, active_budget)
+        matched = _matching_preloaded_probe(
+            active_ct, active_effort, active_gen_kwargs, active_budget,
+            probe_eval_profile=probe_eval_profile,
+            probe_apply_ct_override=probe_apply_ct_override,
+        )
         if matched is not None:
             return matched
         if not (probe_thinking_flag or check_measurability):
@@ -12350,8 +12452,715 @@ def cmd_capability(args: argparse.Namespace) -> int:
                     file=sys.stderr,
                 )
             return None
-        thinking_on_probe = _run_thinking_probe_for(active_ct, active_effort, active_gen_kwargs, active_budget)
+        thinking_on_probe = _run_thinking_probe_for(
+            active_ct, active_effort, active_gen_kwargs, active_budget,
+            probe_eval_profile=probe_eval_profile,
+            probe_apply_ct_override=probe_apply_ct_override,
+        )
         return thinking_on_probe
+
+    if requested_thinking_modes is not None:
+        from .eval_profile import (
+            apply_lm_eval_context_length,
+            extract_explicit_eos_tokens,
+            extract_explicit_gen_kwargs,
+            resolve_eval_profile,
+        )
+        from .evaluate.capability import delta_text
+        from .report import (
+            capability_decision_text,
+            format_capability_gate_summary,
+            format_degeneration_summary,
+            format_flip_summary,
+            format_red_flags_summary,
+            format_truncation_summary,
+        )
+
+        try:
+            effort_spec = (
+                resolve_run_reasoning_effort(manifest, effort_raw, args.model)
+                if effort_raw is not None
+                else (active_reasoning_effort() or resolve_run_reasoning_effort(manifest, None, args.model))
+            )
+            if getattr(args, "chat_template_kwargs", None) is not None:
+                base_ct = parse_chat_template_kwargs(args.chat_template_kwargs)
+            else:
+                base_ct = (
+                    active_chat_template_kwargs()
+                    or canonical_chat_template_kwargs(manifest.get("chat_template_kwargs"))
+                )
+        except ValueError as exc:
+            print(f"INPUT ERROR: {exc}", file=sys.stderr)
+            return 2
+
+        n_resamples = args.n_resamples or rules["n_resamples"]
+        seed = args.bootstrap_seed if args.bootstrap_seed is not None else (manifest.get("seed") or 0)
+        gen_tasks, ll_tasks_part = partition_tasks_by_scoring(tasks)
+        gen_primary = [t for t in kept_primary if t in gen_tasks]
+        gen_aux = [t for t in kept_aux if t in gen_tasks]
+        ll_primary = [t for t in kept_primary if t in ll_tasks_part]
+        ll_aux = [t for t in kept_aux if t in ll_tasks_part]
+
+        # 1. Measure loglikelihood-scored tasks ONCE (thinking on/off does not apply to non-generating tasks).
+        ll_record: dict[str, Any] | None = None
+        ll_meas_tasks: dict[str, dict[str, Any]] = {}
+        if ll_tasks_part:
+            ll_budget = budget
+            if ll_budget is None and args.backend == "vllm":
+                print(
+                    "the generation kwargs name no max_new_tokens, so the vLLM path cannot size its context; "
+                    "name one in --gen-kwargs or use --backend hf (issue #281)",
+                    file=sys.stderr,
+                )
+                return 1
+            ll_pc_policy: bool | str = bool(req_prefix_caching) if req_prefix_caching is not None else False
+            ll_decision = backend.derive_settings(
+                args.backend, args.model, ll_budget,
+                logical_card=logical_card, native_context=native_context, revision=load_revision,
+                enable_prefix_caching=ll_pc_policy,
+                enable_flashinfer_autotune=effective_fi_autotune,
+            )
+            ll_decision["native_context_from"] = native_from
+            ll_model_args, ll_model_backend = backend.harness_args(ll_decision, args.model, load_revision)
+            ll_edited_args, ll_edited_backend = backend.harness_args(ll_decision, edited_path)
+            ll_visible_card = None
+            if ll_model_backend == "vllm":
+                chosen = ll_decision.get("chosen") or {}
+                ll_visible_card, ll_decision["card_mapping"] = backend.child_mapping(
+                    logical_card, chosen.get("settings") or chosen,
+                )
+            ll_dir = eval_dir / "loglikelihood"
+            ll_dir.mkdir(parents=True, exist_ok=True)
+            ll_common = dict(
+                tasks=ll_tasks_part,
+                limit=args.limit,
+                batch_size=args.batch_size,
+                extra_args=gen_kwargs_to_cli_args(gen_kwargs),
+                model_args=ll_model_args,
+                model_backend=ll_model_backend,
+                device=args.device,
+                visible_card=ll_visible_card,
+                chat_template_kwargs=base_ct,
+                reasoning_effort=effort_spec,
+                apply_chat_template=bool(getattr(args, "apply_chat_template", False)),
+                prefix_caching_reason=prefix_caching_reason,
+                num_fewshot=num_fewshot,
+            )
+            ll_base_res, ll_cache_state = _run_or_reuse_base(
+                base_out_dir=ll_dir / "base",
+                run_common=ll_common,
+                run_gen_kwargs=gen_kwargs,
+                run_ct_kwargs=base_ct,
+                run_effort_spec=effort_spec,
+                label="base, loglikelihood",
+            )
+            print(f"lm-eval (edited, loglikelihood): tasks={ll_tasks_part} limit={args.limit}")
+            ll_edited_res = run_lm_eval(
+                edited_path, ll_dir / "edited",
+                **dict(ll_common, model_args=ll_edited_args, model_backend=ll_edited_backend),
+            )
+            ll_base_res, ll_cache_state = _verify_cached_base_against_edited(
+                ll_base_res, ll_cache_state, edited_out_dir=ll_dir / "edited", edited_res=ll_edited_res,
+            )
+            ll_meas: dict[str, Any] | None = None
+            if meas_active:
+                ll_fresh = meas_mod.evaluate_base_scores(
+                    ll_base_res, ll_primary, base_dir=ll_dir / "base",
+                    auxiliary_tasks=ll_aux, cfg=meas_cfg,
+                )
+                ll_meas_tasks = meas_mod.merge_task_measurability(
+                    ctx_excluded={},
+                    fresh_floor=ll_fresh,
+                    preloaded_tasks=(preloaded_meas or {}).get("tasks"),
+                    auxiliary_tasks=ll_aux,
+                    recheck_preloaded=check_measurability,
+                )
+                ll_meas = meas_mod.build_measurability_record(
+                    model=args.model,
+                    revision=loaded.get("resolved_revision"),
+                    requested_tasks=ll_tasks_part,
+                    runnable_tasks=ll_tasks_part,
+                    available_context_length=avail_ctx,
+                    available_context_source=avail_ctx_src,
+                    task_results=ll_meas_tasks,
+                    auxiliary_tasks=ll_aux,
+                    thinking_on=None,
+                    cfg=meas_cfg,
+                )
+            ll_comp = compare(
+                ll_base_res, ll_edited_res,
+                base_dir=ll_dir / "base", edited_dir=ll_dir / "edited",
+                seed=seed, n_resamples=n_resamples, method=rules["benchmark_deltas"],
+                red_flag_thresholds=red_flag_cfg,
+                degeneration_thresholds=red_flag_deg_cfg,
+                measurability=ll_meas,
+                gate_thresholds=gate_cfg,
+                task_categories=task_categories_cfg,
+            )
+            ll_record_id = os.urandom(8).hex()
+            ll_base_cache = _finalize_base_cache(ll_cache_state, origin_record_id=ll_record_id)
+            ll_record = {
+                "record_id": ll_record_id,
+                "scoring": "loglikelihood",
+                "lm_eval_version": ll_base_res["lm_eval_version"],
+                "prompt_format": ll_base_res.get("prompt_format"),
+                "tasks": ll_tasks_part,
+                "limit": args.limit,
+                "num_fewshot": num_fewshot,
+                "reporting": {"method": rules["benchmark_deltas"], "n_resamples": n_resamples, "seed": seed},
+                "gen_kwargs": gen_kwargs,
+                "generation_budget": ll_budget,
+                "backend": backend.backend_record(ll_decision),
+                "base_cache": ll_base_cache,
+                "base": loaded,
+                "deltas": ll_comp["deltas"],
+                "decided_tasks": ll_comp.get("decided_tasks"),
+                "not_decided_tasks": ll_comp.get("not_decided_tasks", []),
+                "m_tests": ll_comp.get("m_tests"),
+                "red_flag_thresholds": ll_comp.get("red_flag_thresholds", red_flag_cfg),
+                "red_flags": ll_comp.get("red_flags", []),
+                "red_flag_tasks": ll_comp.get("red_flag_tasks", []),
+                "has_red_flags": bool(ll_comp.get("has_red_flags", False)),
+                "gate": ll_comp.get("gate"),
+            }
+            if ll_meas is not None:
+                ll_record["measurability"] = ll_meas
+            if ll_model_backend == "vllm":
+                ll_record["vllm_determinism"] = _cap_vllm_determinism(
+                    ll_base_res, ll_model_args, check_tasks=ll_tasks_part,
+                )
+            manifest_mod.write_json(ll_dir / "capability.json", ll_record, ensure_ascii=False, indent=2)
+
+        # 2. Measure generation-scored tasks independently for each requested thinking mode (off / on).
+        by_mode: dict[str, dict[str, Any]] = {}
+        budgets_by_mode: dict[str, int | None] = {}
+        mode_thinking_on_probe: dict[str, Any] | None = thinking_on_probe
+
+        for mode in requested_thinking_modes:
+            mode_resolved_profile = None
+            mode_profile_record: dict[str, Any] | None = None
+            mode_profile_ctx: int | None = None
+            mode_native_context = native_context
+            mode_native_from = native_from
+
+            if getattr(args, "eval_profile", None) is not None:
+                try:
+                    explicit_cap, explicit_sampling, explicit_other = extract_explicit_gen_kwargs(
+                        args.gen_kwargs, evalscope=False,
+                    )
+                    explicit_eos = extract_explicit_eos_tokens(explicit_other)
+                    explicit_ct_cli = (
+                        parse_chat_template_kwargs(args.chat_template_kwargs)
+                        if getattr(args, "chat_template_kwargs", None) is not None
+                        else None
+                    )
+                    explicit_details: dict[str, str] = {}
+                    if explicit_ctx is not None:
+                        explicit_details["context_length"] = "--context-length"
+                    if mode == "on" and thinking_cfg.get("thinking_on_max_new_tokens") is not None:
+                        eff_explicit_cap: int | None = int(thinking_cfg["thinking_on_max_new_tokens"])
+                        explicit_details["max_new_tokens"] = "--thinking-on-max-new-tokens"
+                    else:
+                        eff_explicit_cap = explicit_cap
+                        if explicit_cap is not None:
+                            explicit_details["max_new_tokens"] = "--gen-kwargs"
+                    for skey in explicit_sampling:
+                        explicit_details[f"sampling.{skey}"] = "--gen-kwargs"
+                    if explicit_eos is not None:
+                        explicit_details["eos_tokens"] = "--gen-kwargs"
+                    if explicit_ct_cli is not None:
+                        explicit_details["thinking_toggle"] = "--chat-template-kwargs"
+                    mode_resolved_profile = resolve_eval_profile(
+                        model=args.model,
+                        revision=load_revision,
+                        base_model=manifest.get("model") or provenance_block.get("source"),
+                        profile=getattr(args, "eval_profile", None),
+                        thinking_mode=mode,
+                        config_root=cfg_root,
+                        explicit_context_length=explicit_ctx,
+                        explicit_max_new_tokens=eff_explicit_cap,
+                        explicit_sampling=explicit_sampling or None,
+                        explicit_thinking_toggle=explicit_ct_cli,
+                        explicit_eos_tokens=explicit_eos,
+                        explicit_details=explicit_details or None,
+                    )
+                    mode_profile_record = mode_resolved_profile.to_record()
+                    mode_profile_ctx = mode_resolved_profile.values.get("context_length")
+                    if mode_profile_ctx is not None:
+                        known_native_ctx = (
+                            native_context
+                            if native_context is not None
+                            else mode_resolved_profile.config_context_length
+                        )
+                        known_native_from = (
+                            native_from if native_context is not None else "local config.json"
+                        )
+                        if known_native_ctx is not None and mode_profile_ctx > known_native_ctx:
+                            raise ValueError(
+                                f"eval_profile context_length={mode_profile_ctx} exceeds model native context "
+                                f"{known_native_ctx} ({known_native_from}); refusing YaRN/context extension "
+                                "(issue #922)"
+                            )
+                        if args.backend != "hf":
+                            mode_native_context = mode_profile_ctx
+                            ctx_src = mode_resolved_profile.sources.get("context_length") or {}
+                            mode_native_from = f"eval_profile ({ctx_src.get('source')}: {ctx_src.get('detail')})"
+                except ValueError as exc:
+                    print(f"INPUT ERROR: {exc}", file=sys.stderr)
+                    return 2
+
+            try:
+                mode_budget, mode_budget_source = resolve_mode_budget(
+                    mode,
+                    off_budget=budget,
+                    thinking_on_max_new_tokens=thinking_cfg.get("thinking_on_max_new_tokens"),
+                    eval_profile=mode_profile_record,
+                )
+            except ValueError as exc:
+                print(f"INPUT ERROR: {exc}", file=sys.stderr)
+                return 2
+            budgets_by_mode[mode] = mode_budget
+
+            if mode_resolved_profile is not None:
+                try:
+                    mode_gen_kwargs = mode_resolved_profile.lm_eval_gen_kwargs(
+                        args.gen_kwargs,
+                        fallback_gen_kwargs=gen["gen_kwargs"],
+                        backend="vllm" if args.backend in ("vllm", "auto") else "hf",
+                    )
+                except ValueError as exc:
+                    print(f"INPUT ERROR: {exc}", file=sys.stderr)
+                    return 2
+            else:
+                mode_gen_kwargs = gen_kwargs
+            if mode_budget is not None:
+                if generation_budget(mode_gen_kwargs) != mode_budget:
+                    mode_gen_kwargs = replace_gen_kwargs_budget(mode_gen_kwargs, mode_budget)
+            if mode_profile_ctx is not None and mode_budget is not None and mode_budget >= mode_profile_ctx:
+                print(
+                    f"INPUT ERROR: eval_profile max_new_tokens={mode_budget} must be smaller than "
+                    f"context_length={mode_profile_ctx} (issue #922)",
+                    file=sys.stderr,
+                )
+                return 2
+
+            mode_ct_kwargs = resolve_mode_chat_template_kwargs(
+                mode,
+                base_ct_kwargs=base_ct,
+                eval_profile=mode_profile_record,
+                reasoning_effort=effort_spec,
+            )
+
+            mode_dir = eval_dir / f"thinking_{mode}"
+            mode_dir.mkdir(parents=True, exist_ok=True)
+
+            # Respect issue #923 base-model think-on stability probe when running thinking-on mode.
+            if mode == "on":
+                mode_thinking_on_probe = _ensure_thinking_probe(
+                    mode_ct_kwargs,
+                    effort_spec,
+                    active_gen_kwargs=mode_gen_kwargs,
+                    active_budget=mode_budget,
+                    probe_eval_profile=mode_profile_record,
+                    probe_apply_ct_override=True,
+                )
+                if (
+                    isinstance(mode_thinking_on_probe, dict)
+                    and mode_thinking_on_probe.get("skip_thinking_on_both_sides") is True
+                ):
+                    skip_reason = "; ".join(mode_thinking_on_probe.get("reasons") or ()) or (
+                        "base-model think-on stability probe failed (issue #923)"
+                    )
+                    mode_meas = meas_mod.build_measurability_record(
+                        model=args.model,
+                        revision=loaded.get("resolved_revision"),
+                        requested_tasks=requested_tasks,
+                        runnable_tasks=tasks,
+                        available_context_length=avail_ctx,
+                        available_context_source=avail_ctx_src,
+                        task_results={**ctx_excluded, **ll_meas_tasks},
+                        auxiliary_tasks=kept_aux,
+                        thinking_on=mode_thinking_on_probe,
+                        cfg=meas_cfg,
+                    )
+                    skip_rec: dict[str, Any] = {
+                        "thinking_mode": "on",
+                        "status": "unmeasured",
+                        "thinking_on_skipped": True,
+                        "thinking_on_skip_reason": skip_reason,
+                        "unmeasured_reason": (
+                            f"thinking-on evaluation skipped on both base and edited: {skip_reason} (issue #923)"
+                        ),
+                        "prompt_format": "chat_template",
+                        "apply_chat_template": True,
+                        "chat_template_kwargs": dict(mode_ct_kwargs),
+                        "gen_kwargs": mode_gen_kwargs,
+                        "generation_budget": mode_budget,
+                        "generation_budget_source": mode_budget_source,
+                        "tasks": gen_tasks,
+                        "requested_tasks": requested_tasks,
+                        "limit": args.limit,
+                        "reporting": {"method": rules["benchmark_deltas"], "n_resamples": n_resamples, "seed": seed},
+                        "base": loaded,
+                        "deltas": {},
+                        "decided_tasks": [],
+                        "not_decided_tasks": [],
+                        "m_tests": 0,
+                        "measurability": mode_meas,
+                    }
+                    if mode_profile_record is not None:
+                        skip_rec["eval_profile"] = mode_profile_record
+                    manifest_mod.write_json(mode_dir / "capability.json", skip_rec, ensure_ascii=False, indent=2)
+                    by_mode["on"] = skip_rec
+                    print(
+                        f"  [thinking=on] skipped on both base and edited (thinking_on unmeasurable): {skip_reason}",
+                        file=sys.stderr,
+                    )
+                    continue
+
+            if not gen_tasks:
+                no_gen_gate = (
+                    evaluate_capability_gate(
+                        ll_record["deltas"],
+                        judged_tasks=tasks,
+                        measurability=ll_record.get("measurability"),
+                        gate_thresholds=gate_cfg,
+                        task_categories=task_categories_cfg,
+                        mode=mode,
+                    )
+                    if ll_record is not None
+                    else evaluate_capability_gate({}, judged_tasks=[], gate_thresholds=gate_cfg, mode=mode)
+                )
+                no_gen_rec: dict[str, Any] = {
+                    "thinking_mode": mode,
+                    "status": "no_generation_tasks",
+                    "prompt_format": "chat_template",
+                    "apply_chat_template": True,
+                    "chat_template_kwargs": dict(mode_ct_kwargs),
+                    "gen_kwargs": mode_gen_kwargs,
+                    "generation_budget": mode_budget,
+                    "generation_budget_source": mode_budget_source,
+                    "tasks": [],
+                    "shared_loglikelihood_tasks": list(ll_tasks_part),
+                    "deltas": {},
+                    "truncation_summary": summarize_mode_truncation({}),
+                    "red_flags": [],
+                    "red_flag_tasks": [],
+                    "has_red_flags": False,
+                    "gate": no_gen_gate,
+                }
+                if mode_profile_record is not None:
+                    no_gen_rec["eval_profile"] = mode_profile_record
+                manifest_mod.write_json(mode_dir / "capability.json", no_gen_rec, ensure_ascii=False, indent=2)
+                by_mode[mode] = no_gen_rec
+                continue
+
+            if mode_budget is None and args.backend == "vllm":
+                print(
+                    f"the generation kwargs for thinking={mode} name no max_new_tokens, so the vLLM path cannot "
+                    "size its context; name one in --gen-kwargs / --thinking-on-max-new-tokens or use --backend hf "
+                    "(issues #281, #916)",
+                    file=sys.stderr,
+                )
+                return 1
+
+            mode_prompt_room_kw = (
+                {"prompt_room": max(mode_profile_ctx - mode_budget, 0)}
+                if (mode_profile_ctx is not None and mode_budget is not None)
+                else {}
+            )
+            mode_pc_policy: bool | str = (
+                bool(req_prefix_caching)
+                if req_prefix_caching is not None
+                else (False if loglikelihood_tasks(gen_tasks, include_unknown=True) else "auto")
+            )
+            mode_decision = backend.derive_settings(
+                args.backend, args.model, mode_budget,
+                logical_card=logical_card, native_context=mode_native_context, revision=load_revision,
+                **mode_prompt_room_kw,
+                enable_prefix_caching=mode_pc_policy,
+                enable_flashinfer_autotune=effective_fi_autotune,
+            )
+            mode_decision["native_context_from"] = mode_native_from
+            mode_model_args, mode_model_backend = backend.harness_args(mode_decision, args.model, load_revision)
+            mode_edited_args, mode_edited_backend = backend.harness_args(mode_decision, edited_path)
+            if mode_resolved_profile is not None:
+                try:
+                    if mode_profile_ctx is not None:
+                        base_ma = mode_model_args or (
+                            f"pretrained={args.model},dtype=bfloat16"
+                            + (f",revision={load_revision}" if load_revision else "")
+                            + (",parallelize=True" if (mode_model_backend or "hf") == "hf" and args.device == "auto" else "")
+                        )
+                        ed_ma = mode_edited_args or (
+                            f"pretrained={edited_path},dtype=bfloat16"
+                            + (",parallelize=True" if (mode_edited_backend or "hf") == "hf" and args.device == "auto" else "")
+                        )
+                        mode_model_args = apply_lm_eval_context_length(base_ma, mode_profile_ctx, mode_model_backend or "hf")
+                        mode_edited_args = apply_lm_eval_context_length(ed_ma, mode_profile_ctx, mode_edited_backend or "hf")
+                    mode_gen_kwargs = mode_resolved_profile.lm_eval_gen_kwargs(
+                        args.gen_kwargs,
+                        fallback_gen_kwargs=gen["gen_kwargs"],
+                        backend=mode_model_backend,
+                    )
+                    if mode_budget is not None and generation_budget(mode_gen_kwargs) != mode_budget:
+                        mode_gen_kwargs = replace_gen_kwargs_budget(mode_gen_kwargs, mode_budget)
+                except ValueError as exc:
+                    print(f"INPUT ERROR: {exc}", file=sys.stderr)
+                    return 2
+
+            mode_visible_card = None
+            if mode_model_backend == "vllm":
+                chosen = mode_decision.get("chosen") or {}
+                mode_visible_card, mode_decision["card_mapping"] = backend.child_mapping(
+                    logical_card, chosen.get("settings") or chosen,
+                )
+
+            mode_common = dict(
+                tasks=gen_tasks,
+                limit=args.limit,
+                batch_size=args.batch_size,
+                extra_args=gen_kwargs_to_cli_args(mode_gen_kwargs),
+                model_args=mode_model_args,
+                model_backend=mode_model_backend,
+                device=args.device,
+                visible_card=mode_visible_card,
+                chat_template_kwargs=mode_ct_kwargs,
+                reasoning_effort=effort_spec,
+                apply_chat_template=True,
+                prefix_caching_reason=prefix_caching_reason,
+                num_fewshot=num_fewshot,
+                thinking_mode=mode,
+                **({"eval_profile": mode_profile_record} if mode_profile_record is not None else {}),
+            )
+            base_res, mode_cache_state = _run_or_reuse_base(
+                base_out_dir=mode_dir / "base",
+                run_common=mode_common,
+                run_gen_kwargs=mode_gen_kwargs,
+                run_ct_kwargs=mode_ct_kwargs,
+                run_effort_spec=effort_spec,
+                label=f"base, thinking={mode}",
+            )
+            print(f"lm-eval (edited, thinking={mode}): tasks={gen_tasks} limit={args.limit} budget={mode_budget}")
+            edited_res = run_lm_eval(
+                edited_path, mode_dir / "edited",
+                **dict(mode_common, model_args=mode_edited_args, model_backend=mode_edited_backend),
+            )
+            base_res, mode_cache_state = _verify_cached_base_against_edited(
+                base_res, mode_cache_state, edited_out_dir=mode_dir / "edited", edited_res=edited_res,
+            )
+
+            mode_meas: dict[str, Any] | None = None
+            mode_meas_for_gate: dict[str, Any] | None = None
+            if meas_active:
+                fresh_floor = meas_mod.evaluate_base_scores(
+                    base_res, gen_primary, base_dir=mode_dir / "base",
+                    auxiliary_tasks=gen_aux, cfg=meas_cfg,
+                )
+                merged_gen_tasks = meas_mod.merge_task_measurability(
+                    ctx_excluded=ctx_excluded,
+                    fresh_floor=fresh_floor,
+                    preloaded_tasks=(preloaded_meas or {}).get("tasks"),
+                    auxiliary_tasks=gen_aux,
+                    recheck_preloaded=check_measurability,
+                )
+                mode_meas = meas_mod.build_measurability_record(
+                    model=args.model,
+                    revision=loaded.get("resolved_revision"),
+                    requested_tasks=requested_tasks,
+                    runnable_tasks=tasks,
+                    available_context_length=avail_ctx,
+                    available_context_source=avail_ctx_src,
+                    task_results={**ll_meas_tasks, **merged_gen_tasks},
+                    auxiliary_tasks=kept_aux,
+                    thinking_on=mode_thinking_on_probe if mode == "on" else None,
+                    cfg=meas_cfg,
+                )
+                mode_meas_for_gate = mode_meas
+
+            comp = compare(
+                base_res, edited_res,
+                base_dir=mode_dir / "base", edited_dir=mode_dir / "edited",
+                seed=seed, n_resamples=n_resamples, method=rules["benchmark_deltas"],
+                red_flag_thresholds=red_flag_cfg,
+                degeneration_thresholds=red_flag_deg_cfg,
+                measurability=mode_meas,
+                gate_thresholds=gate_cfg,
+                task_categories=task_categories_cfg,
+                max_new_tokens=mode_budget,
+                max_truncation_increase_pp=thinking_cfg.get("max_truncation_increase_pp"),
+                thinking_mode=mode,
+            )
+            if ll_record is not None:
+                combined_deltas = {**ll_record["deltas"], **comp["deltas"]}
+                mode_gate = evaluate_capability_gate(
+                    combined_deltas,
+                    judged_tasks=tasks,
+                    measurability=mode_meas_for_gate,
+                    gate_thresholds=gate_cfg,
+                    task_categories=task_categories_cfg,
+                    mode=mode,
+                )
+            else:
+                mode_gate = comp["gate"]
+
+            mode_trunc_summary = summarize_mode_truncation(comp["deltas"])
+            mode_record_id = os.urandom(8).hex()
+            mode_base_cache = _finalize_base_cache(mode_cache_state, origin_record_id=mode_record_id)
+            mode_rec: dict[str, Any] = {
+                "record_id": mode_record_id,
+                "thinking_mode": mode,
+                "status": "ok",
+                "lm_eval_version": base_res["lm_eval_version"],
+                "prompt_format": base_res.get("prompt_format") or "chat_template",
+                "apply_chat_template": True,
+                "chat_template_kwargs": dict(mode_ct_kwargs),
+                "tasks": gen_tasks,
+                "limit": args.limit,
+                "num_fewshot": num_fewshot,
+                "reporting": {"method": rules["benchmark_deltas"], "n_resamples": n_resamples, "seed": seed},
+                "gen_kwargs": mode_gen_kwargs,
+                "generation_budget": mode_budget,
+                "generation_budget_source": mode_budget_source,
+                "backend": backend.backend_record(mode_decision),
+                "base_cache": mode_base_cache,
+                "plan": {
+                    "cards_planned_on": mode_decision.get("cards_planned_on"),
+                    "native_context": mode_decision.get("native_context"),
+                    "native_context_from": mode_decision.get("native_context_from"),
+                    "card_mapping": mode_decision.get("card_mapping"),
+                    "visible_card": mode_visible_card,
+                },
+                "base": loaded,
+                "deltas": comp["deltas"],
+                "truncation_summary": mode_trunc_summary,
+                "decided_tasks": comp.get("decided_tasks"),
+                "not_decided_tasks": comp.get("not_decided_tasks", []),
+                "m_tests": comp.get("m_tests"),
+                "red_flag_thresholds": comp.get("red_flag_thresholds", red_flag_cfg),
+                "max_truncation_increase_pp": thinking_cfg.get("max_truncation_increase_pp"),
+                "red_flags": comp.get("red_flags", []),
+                "red_flag_tasks": comp.get("red_flag_tasks", []),
+                "has_red_flags": bool(comp.get("has_red_flags", False)),
+                "gate": mode_gate,
+            }
+            if ll_tasks_part:
+                mode_rec["shared_loglikelihood_tasks"] = list(ll_tasks_part)
+            if meas_active:
+                mode_rec["requested_tasks"] = requested_tasks
+                mode_rec["measurability"] = mode_meas
+            if effort_spec is not None:
+                mode_rec["reasoning_effort"] = dict(effort_spec)
+            if mode_profile_record is not None:
+                mode_rec["eval_profile"] = mode_profile_record
+            if mode_model_backend == "vllm":
+                mode_rec["vllm_determinism"] = _cap_vllm_determinism(
+                    base_res, mode_model_args, check_tasks=gen_tasks,
+                )
+            manifest_mod.write_json(mode_dir / "capability.json", mode_rec, ensure_ascii=False, indent=2)
+            by_mode[mode] = mode_rec
+
+            for task, delta in comp["deltas"].items():
+                ci = delta.get("ci_95_pp")
+                ci_txt = f", {delta['method']} 95% CI [{ci[0]:+.2f}, {ci[1]:+.2f}]pp" if ci else ""
+                print(
+                    f"  [thinking={mode}] {task}: {delta['before']:.4f} -> {delta['after']:.4f} "
+                    f"(delta {delta_text(delta)}{ci_txt}, "
+                    + capability_decision_text(delta, comp.get("m_tests"))
+                )
+                if isinstance(delta.get("flips"), dict):
+                    print(f"    [thinking={mode}] {format_flip_summary(delta['flips'])}")
+                if isinstance(delta.get("degeneration"), dict):
+                    print(f"    [thinking={mode}] {format_degeneration_summary(delta['degeneration'])}")
+                if isinstance(delta.get("truncation"), dict):
+                    print(f"    [thinking={mode}] {format_truncation_summary(delta['truncation'])}")
+                if delta.get("red_flags"):
+                    print(f"    [thinking={mode}] {format_red_flags_summary(delta['red_flags'])}")
+            print(f"  [thinking={mode}] gate: {format_capability_gate_summary(mode_gate)}")
+
+        # 3. Combine per-mode 3-tier gates via issue #917 evaluate_thinking_modes_gate.
+        any_evaluated_mode = any(
+            not (rec.get("skipped") or rec.get("thinking_on_skipped"))
+            for rec in by_mode.values()
+        )
+        gate_inputs: dict[str, Mapping[str, Any]] = dict(by_mode)
+        if not any_evaluated_mode and ll_record is not None:
+            gate_inputs["loglikelihood"] = ll_record
+        combined_gate = evaluate_thinking_modes_gate(gate_inputs)
+
+        combined_red_flags: list[dict[str, Any]] = []
+        for mode_name, rec in by_mode.items():
+            for flag in (rec.get("red_flags") or []):
+                combined_red_flags.append({**flag, "thinking_mode": mode_name})
+        if ll_record is not None:
+            for flag in (ll_record.get("red_flags") or []):
+                combined_red_flags.append({**flag, "scoring": "loglikelihood"})
+        combined_red_flag_tasks = sorted({
+            str(flag["task"])
+            for flag in combined_red_flags
+            if isinstance(flag, dict) and isinstance(flag.get("task"), str)
+        })
+
+        record_id = os.urandom(8).hex()
+        on_skipped = bool((by_mode.get("on") or {}).get("thinking_on_skipped"))
+        on_skip_reason = (by_mode.get("on") or {}).get("thinking_on_skip_reason")
+        modes_payload: dict[str, Any] = {
+            "record_id": record_id,
+            "tasks": tasks,
+            "requested_tasks": requested_tasks,
+            "generation_tasks": gen_tasks,
+            "loglikelihood_tasks": ll_tasks_part,
+            "thinking_modes": list(requested_thinking_modes),
+            "budgets_by_mode": budgets_by_mode,
+            "limit": args.limit,
+            "num_fewshot": num_fewshot,
+            "reporting": {"method": rules["benchmark_deltas"], "n_resamples": n_resamples, "seed": seed},
+            "base": loaded,
+            "by_mode": by_mode,
+            "red_flag_thresholds": red_flag_cfg,
+            "max_truncation_increase_pp": thinking_cfg.get("max_truncation_increase_pp"),
+            "red_flags": combined_red_flags,
+            "red_flag_tasks": combined_red_flag_tasks,
+            "has_red_flags": bool(combined_red_flags),
+            "gate": combined_gate,
+        }
+        if ll_record is not None:
+            modes_payload["loglikelihood"] = ll_record
+        if on_skipped:
+            modes_payload["thinking_on_skipped"] = True
+            modes_payload["thinking_on_skip_reason"] = on_skip_reason
+        if meas_active and mode_thinking_on_probe is not None:
+            modes_payload["thinking_on_probe"] = mode_thinking_on_probe
+
+        eval_dir.mkdir(parents=True, exist_ok=True)
+        manifest_mod.write_json(
+            eval_dir / "capability_by_thinking_mode.json", modes_payload, ensure_ascii=False, indent=2,
+        )
+        manifest_mod.append_event(
+            run_dir, manifest, "capability_thinking_modes",
+            record_id=record_id,
+            tasks=tasks,
+            requested_tasks=requested_tasks,
+            generation_tasks=gen_tasks,
+            loglikelihood_tasks=ll_tasks_part,
+            thinking_modes=list(requested_thinking_modes),
+            budgets_by_mode=budgets_by_mode,
+            limit=args.limit,
+            reporting=modes_payload["reporting"],
+            red_flag_thresholds=red_flag_cfg,
+            max_truncation_increase_pp=thinking_cfg.get("max_truncation_increase_pp"),
+            red_flag_tasks=combined_red_flag_tasks,
+            red_flags=combined_red_flags,
+            has_red_flags=bool(combined_red_flags),
+            gate=combined_gate,
+            config_read_from=config_read_from,
+            **({"num_fewshot": num_fewshot} if num_fewshot is not None else {}),
+            **({"thinking_on_skipped": True, "thinking_on_skip_reason": on_skip_reason} if on_skipped else {}),
+            **({"thinking_on_probe": mode_thinking_on_probe} if (meas_active and mode_thinking_on_probe is not None) else {}),
+            **loaded,
+        )
+        print(f"  combined gate ({', '.join(requested_thinking_modes)}): {format_capability_gate_summary(combined_gate)}")
+        return 0
 
     if efforts_raw is not None:
         try:
@@ -12837,6 +13646,15 @@ def cmd_capability(args: argparse.Namespace) -> int:
         _print_measurability_summary(skip_meas)
         return 0
 
+    if raw_thinking_mode == "on" and thinking_cfg.get("thinking_on_max_new_tokens") is not None:
+        budget = int(thinking_cfg["thinking_on_max_new_tokens"])
+        gen_kwargs = replace_gen_kwargs_budget(gen_kwargs, budget)
+        if eval_profile_record is not None:
+            eval_profile_record["values"]["max_new_tokens"] = int(budget)
+            eval_profile_record["sources"]["max_new_tokens"] = {
+                "source": "explicit",
+                "detail": "--thinking-on-max-new-tokens",
+            }
     if budget is None and args.backend == "vllm":
         print("the generation kwargs name no max_new_tokens, so the vLLM path cannot size its context; name one "
               "in --gen-kwargs or --max-new-tokens-by-effort or use --backend hf (issue #281)", file=sys.stderr)
@@ -12891,6 +13709,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
                   apply_chat_template=bool(getattr(args, "apply_chat_template", False)),
                   prefix_caching_reason=prefix_caching_reason,
                   num_fewshot=num_fewshot,
+                  thinking_mode=raw_thinking_mode,
                   **({"eval_profile": eval_profile_record} if eval_profile_record is not None else {}))
     base_results, base_cache_state = _run_or_reuse_base(
         base_out_dir=eval_dir / "base",
@@ -12942,7 +13761,10 @@ def cmd_capability(args: argparse.Namespace) -> int:
                          degeneration_thresholds=red_flag_deg_cfg,
                          measurability=meas_record,
                          gate_thresholds=gate_cfg,
-                         task_categories=task_categories_cfg)
+                         task_categories=task_categories_cfg,
+                         max_new_tokens=budget,
+                         max_truncation_increase_pp=thinking_cfg.get("max_truncation_increase_pp"),
+                         thinking_mode=raw_thinking_mode)
     # The record and the event that wrote it carry the same id, so a record a later call wrote but did not get to
     # record an event for is not read as the earlier event's (PR #556 review round 13).
     record_id = os.urandom(8).hex()
@@ -15100,6 +15922,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="per-task generation degeneration increase red-flag threshold in percentage points [0, 100] "
                         "(default: configs/eval/default.yaml capability.red_flags.max_degeneration_increase_pp, 5.0; "
                         "issue #919)")
+    p.add_argument("--max-truncation-increase-pp", type=float, default=None,
+                   help="per-task generation truncation rate increase red-flag threshold in percentage points [0, 100] "
+                        "(default: configs/eval/default.yaml capability.max_truncation_increase_pp, 5.0; issue #916)")
     p.add_argument("--mcnemar-alpha", type=float, default=None,
                    help="optional McNemar exact two-sided p-value threshold in (0, 1) to flag significant net "
                         "right->wrong degradation (default: disabled unless set; issue #919)")
@@ -15120,9 +15945,17 @@ def build_parser() -> argparse.ArgumentParser:
                    help="path to a YAML/JSON evaluation profile file, a built-in preset name "
                         "(e.g. qwen3.6-35b-a3b), or 'auto' to derive context length, max_new_tokens, sampling, "
                         "thinking_toggle, and EOS tokens with per-field provenance (issue #922)")
-    p.add_argument("--thinking-mode", choices=["on", "off"], default=None,
-                   help="thinking mode ('on' or 'off') selecting sampling and thinking_toggle from the evaluation "
-                        "profile; refuses to run if sampling parameters cannot be determined (issue #922)")
+    p.add_argument("--thinking-mode", choices=["on", "off", "both"], default=None,
+                   help="thinking mode ('on', 'off', or 'both') selecting sampling and thinking_toggle from the "
+                        "evaluation profile; 'both' evaluates generation tasks under both off and on in one call "
+                        "(issues #916, #922)")
+    p.add_argument("--thinking-modes", default=None,
+                   help="comma-separated thinking modes ('off,on', 'on,off', 'off', 'on', or 'both') to evaluate "
+                        "generation-scored capability tasks in one invocation; writes eval/capability/thinking_<mode>/ "
+                        "and capability_by_thinking_mode.json while running loglikelihood tasks once (issue #916)")
+    p.add_argument("--thinking-on-max-new-tokens", type=positive_int, default=None,
+                   help="separate generation token budget for thinking-on mode (default: eval profile max_new_tokens "
+                        "when available, else --gen-kwargs budget; issue #916)")
     p.add_argument("--check-measurability", action="store_true",
                    help="enable base-model measurability screening: filter out tasks exceeding model/profile context "
                         "length before running lm-eval, probe think-on stability when thinking is enabled, and "
