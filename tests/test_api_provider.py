@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -89,6 +90,16 @@ def test_api_key_requirement_and_zero_secret_guard():
     assert env_an_es["ANTHROPIC_API_KEY"] == fake_an
     assert env_an_es["OPENAI_API_KEY"] == fake_an
     assert fake_an not in read_an_es
+
+    # Anthropic + evalscope with an LLM judge MUST be refused so judge OPENAI_API_KEY is never clobbered
+    # and ANTHROPIC_API_KEY is never forwarded to the judge endpoint (issue #914).
+    with pytest.raises(RuntimeError, match="cannot isolate ANTHROPIC_API_KEY"):
+        api_provider.build_provider_subprocess_env(
+            "anthropic",
+            harness="evalscope",
+            environ={"ANTHROPIC_API_KEY": fake_an, "OPENAI_API_KEY": fake_oa},
+            has_judge=True,
+        )
 
     # Leak detection catches both exact env secrets and generic sk-/sk-ant- tokens
     with pytest.raises(RuntimeError, match="API key leaked"):
@@ -386,6 +397,7 @@ def test_cli_agentic_provider_evalscope_harbor_judge_isolation_and_failures(tmp_
         "generation:\n  gen_kwargs: max_new_tokens=1024\n"
         "capability:\n"
         "  long_context:\n    enabled: true\n    judge_model: local-judge\n    max_context: 65536\n"
+        "  instruction_following:\n    enabled: true\n"
         "  agent_environment:\n    enabled: true\n    agent: terminus-2\n    environment: docker\n    trials_per_task: 1\n",
         encoding="utf-8",
     )
@@ -430,15 +442,22 @@ def test_cli_agentic_provider_evalscope_harbor_judge_isolation_and_failures(tmp_
         if cmd[0] == "evalscope":
             work = Path(cmd[cmd.index("--work-dir") + 1])
             model_id = cmd[cmd.index("--model") + 1]
+            dataset_name = cmd[cmd.index("--datasets") + 1]
             rep_dir = work / "reports" / model_id
             rep_dir.mkdir(parents=True, exist_ok=True)
-            (rep_dir / "aa_lcr.json").write_text(
-                json.dumps({"score": 0.72, "metrics": [{"name": "acc", "score": 0.72}]}),
-                encoding="utf-8",
-            )
+            if dataset_name == "ifbench":
+                (rep_dir / "ifbench.json").write_text(
+                    json.dumps({"score": 0.81, "metrics": [{"name": "prompt_level_strict", "score": 0.81}]}),
+                    encoding="utf-8",
+                )
+            else:
+                (rep_dir / "aa_lcr.json").write_text(
+                    json.dumps({"score": 0.72, "metrics": [{"name": "acc", "score": 0.72}]}),
+                    encoding="utf-8",
+                )
             (work / "configs").mkdir(parents=True, exist_ok=True)
             (work / "configs" / "task_config.yaml").write_text(
-                "api_url: https://api.openai.com/v1\neval_type: openai_api\n", encoding="utf-8"
+                f"api_url: {cmd[cmd.index('--api-url') + 1]}\neval_type: openai_api\n", encoding="utf-8"
             )
         elif cmd[0] == "harbor":
             jobs = Path(cmd[cmd.index("--jobs-dir") + 1])
@@ -497,6 +516,58 @@ def test_cli_agentic_provider_evalscope_harbor_judge_isolation_and_failures(tmp_
     assert es_ev["details"]["side"] == "reference"
     assert es_ev["details"]["provider_record"]["provider"] == "openai"
     assert es_ev["details"]["sampling"]["temperature_fixed_by_provider"] is True
+
+    # Anthropic + evalscope WITH a judge (aa_lcr) MUST be refused so OPENAI_API_KEY judge credentials are preserved
+    before_calls = len(seen_agentic)
+    rc_an_judge = cli.main([
+        "agentic",
+        "--runner", "evalscope",
+        "--provider", "anthropic",
+        "--model", "claude-sonnet-4-20250514",
+        "--run-dir", str(run_dir),
+        "--config-root", str(cfg_root),
+        "--tasks", "aa_lcr",
+        "--judge-api-url", "https://api.openai.com/v1",
+    ])
+    assert rc_an_judge == 1
+    assert len(seen_agentic) == before_calls
+    assert "cannot isolate ANTHROPIC_API_KEY" in manifest_mod.load(run_dir)["events"][-1]["details"]["error"]
+    assert secret_an not in (run_dir / "manifest.yaml").read_text(encoding="utf-8")
+    assert secret_oa not in (run_dir / "manifest.yaml").read_text(encoding="utf-8")
+
+    # Anthropic + evalscope passing --judge via raw --harness-args MUST also be refused!
+    rc_an_raw_judge = cli.main([
+        "agentic",
+        "--runner", "evalscope",
+        "--provider", "anthropic",
+        "--model", "claude-sonnet-4-20250514",
+        "--run-dir", str(run_dir),
+        "--config-root", str(cfg_root),
+        "--tasks", "ifbench",
+        "--harness-args", "--judge '{\"model_id\": \"gpt-4o\"}'",
+    ])
+    assert rc_an_raw_judge == 1
+    assert len(seen_agentic) == before_calls
+    assert "cannot isolate ANTHROPIC_API_KEY" in manifest_mod.load(run_dir)["events"][-1]["details"]["error"]
+
+    # Judge-free Anthropic + evalscope (ifbench) succeeds and forwards ANTHROPIC_API_KEY into child OPENAI_API_KEY only
+    rc_an_ifbench = cli.main([
+        "agentic",
+        "--runner", "evalscope",
+        "--provider", "anthropic",
+        "--model", "claude-sonnet-4-20250514",
+        "--run-dir", str(run_dir),
+        "--config-root", str(cfg_root),
+        "--tasks", "ifbench",
+        "--api-max-concurrent", "2",
+    ])
+    assert rc_an_ifbench == 0
+    an_if_call = seen_agentic[-1]
+    assert an_if_call["cmd"][an_if_call["cmd"].index("--api-url") + 1] == "https://api.anthropic.com/v1"
+    assert an_if_call["env"]["OPENAI_API_KEY"] == secret_an
+    assert os.environ["OPENAI_API_KEY"] == secret_oa
+    assert secret_an not in " ".join(an_if_call["cmd"])
+    assert secret_an not in (run_dir / "manifest.yaml").read_text(encoding="utf-8")
 
     # Harbor reference run for Anthropic uses anthropic_messages format and real ANTHROPIC_API_KEY
     rc_hb = cli.main([

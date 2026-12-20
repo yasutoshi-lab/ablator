@@ -1520,10 +1520,18 @@ def run_agentic(
         from ..api_provider import (
             assert_no_secrets_in_record,
             classify_api_failures,
+            evalscope_uses_judge,
             extract_response_model_id,
             sanitize_secret_text,
         )
 
+        if provider == "anthropic" and runner == "evalscope" and evalscope_uses_judge(judge, extra_args):
+            raise RuntimeError(
+                "evalscope reads OPENAI_API_KEY for both the evaluated OpenAI-compatible endpoint and its LLM judge, "
+                "so running --provider anthropic with an evalscope judge cannot isolate ANTHROPIC_API_KEY from judge "
+                "credentials; run judge-free evalscope benchmarks or a harness that separates model and judge "
+                "credentials (issue #914)"
+            )
         launch_env = dict(provider_env) if provider_env is not None else None
         api_key_read_as = api_key_read_as_override
         assert_no_secrets_in_record(cmd, environ=launch_env)

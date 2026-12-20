@@ -9216,6 +9216,7 @@ def cmd_agentic(args: argparse.Namespace) -> int:
         DEFAULT_API_MAX_CONCURRENT,
         assert_no_secrets_in_record,
         build_provider_subprocess_env,
+        evalscope_uses_judge,
         harbor_api_sampling_record,
         make_reference_provider_record,
         normalize_api_gen_kwargs,
@@ -9642,7 +9643,9 @@ def cmd_agentic(args: argparse.Namespace) -> int:
             except ValueError as exc:
                 raise RuntimeError(str(exc)) from None
             provider_env, api_key_read_as = build_provider_subprocess_env(
-                provider_spec["name"], harness=args.runner,
+                provider_spec["name"],
+                harness=args.runner,
+                has_judge=(args.runner == "evalscope" and evalscope_uses_judge(judge, harness_argv)),
             )
             api_max_concurrent = getattr(args, "api_max_concurrent", None) or DEFAULT_API_MAX_CONCURRENT
             if args.runner == "harbor":

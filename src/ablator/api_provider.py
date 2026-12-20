@@ -259,20 +259,49 @@ def require_provider_api_key(
     return env_var, f"read from environment variable {env_var} (value never recorded)"
 
 
+EVALSCOPE_JUDGE_FLAGS = frozenset({
+    "--judge",
+    "--judge-model-args",
+    "--judge-strategy",
+    "--judge-worker-num",
+})
+
+
+def evalscope_uses_judge(judge: Any, extra_args: Sequence[str] | None = None) -> bool:
+    """Return True when an evalscope invocation configures an LLM judge via `--judge` or raw `--harness-args`."""
+    if judge:
+        return True
+    for arg in extra_args or ():
+        flag = str(arg).split("=", 1)[0]
+        if flag in EVALSCOPE_JUDGE_FLAGS:
+            return True
+    return False
+
+
 def build_provider_subprocess_env(
     provider: str,
     *,
     harness: str,
     environ: Mapping[str, str] | None = None,
+    has_judge: bool = False,
 ) -> tuple[dict[str, str], str]:
     """Build subprocess environment for `harness` targeting `provider`, never exposing secrets in CLI argv/records.
 
     For `evalscope` targeting Anthropic via Anthropic's OpenAI-compatible endpoint, maps `ANTHROPIC_API_KEY` into
     `OPENAI_API_KEY` inside the child process environment only (without mutating the parent environment or records).
+    Because `evalscope` also reads `OPENAI_API_KEY` for its LLM judge client, Anthropic + `evalscope` with a judge
+    cannot isolate `ANTHROPIC_API_KEY` from the judge's credentials and is refused (issue #914).
     """
     env_var, read_as = require_provider_api_key(provider, environ=environ)
     child_env = dict(os.environ if environ is None else environ)
     if provider == "anthropic" and harness == "evalscope":
+        if has_judge:
+            raise RuntimeError(
+                "evalscope reads OPENAI_API_KEY for both the evaluated OpenAI-compatible endpoint and its LLM judge, "
+                "so running --provider anthropic with an evalscope judge cannot isolate ANTHROPIC_API_KEY from judge "
+                "credentials; run judge-free evalscope benchmarks or a harness that separates model and judge "
+                "credentials (issue #914)"
+            )
         # evalscope's openai_api runner reads OPENAI_API_KEY; supply Anthropic's key solely in the child env.
         child_env["OPENAI_API_KEY"] = child_env[env_var]
         read_as = (
