@@ -36,6 +36,10 @@ SAMPLING_FLAGS = (("temp", "--temp"), ("top_k", "--top-k"), ("top_p", "--top-p")
                   ("presence_penalty", "--presence-penalty"), ("repeat_penalty", "--repeat-penalty"),
                   ("n_predict", "-n"))
 
+# Opt-in training-free speculative decoding modes supported by llama-server (issue #1116).
+# Kept off by default so high-concurrency batched workloads are not degraded unexpectedly.
+SPECULATIVE_DECODING_MODES = ("ngram",)
+
 
 @dataclass
 class Plan:
@@ -45,6 +49,9 @@ class Plan:
     ram_budget: int
     # Whether prefix caching is enabled for requests sent to this llama-server (issue #1113).
     prefix_caching: bool = True
+    # Opt-in speculative decoding mode (None or "ngram") and optional --draft-max cap (issue #1116).
+    speculative_decoding: str | None = None
+    draft_max: int | None = None
     # The file's verified source as read before the server started, so the record names the file the server loaded
     # and not one put in its place while it loaded (review round 15). Unset, it is read when the record is made.
     loaded_source: dict | None = None
@@ -71,6 +78,8 @@ class Plan:
                 "server_args": shlex.join(self.server_args),
                 "prefix_caching": bool(self.prefix_caching),
                 "default_cache_prompt": bool(self.prefix_caching),
+                "speculative_decoding": self.speculative_decoding,
+                "draft_max": self.draft_max,
                 "host_memory_gib": round(self.fit.host_bytes / fit_mod.GIB, 2),
                 "ram_budget_gib": round(self.ram_budget / fit_mod.GIB, 2)}
 
@@ -124,25 +133,53 @@ def sampling_args(sampling: dict | None) -> list[str]:
     return [arg for key, flag in SAMPLING_FLAGS if key in sampling for arg in (flag, str(sampling[key]))]
 
 
+def speculative_args(speculative_decoding: str | None = None, *, draft_max: int | None = None) -> list[str]:
+    """llama-server's opt-in N-gram prompt-lookup speculative decoding flags (issue #1116).
+
+    Default is off (`speculative_decoding=None`). Passing `"ngram"` emits `--spec-type ngram-mod` (and
+    `--spec-ngram-mod-n-max <N>` when `draft_max` is given). Unsupported modes (including `"mtp"`) are refused.
+    """
+    if speculative_decoding is None:
+        if draft_max is not None:
+            raise ValueError("draft_max requires speculative_decoding='ngram' (issue #1116)")
+        return []
+    if not isinstance(speculative_decoding, str) or speculative_decoding.strip().lower() not in SPECULATIVE_DECODING_MODES:
+        raise ValueError(f"llama-server speculative_decoding must be None or 'ngram', got {speculative_decoding!r} "
+                         "(issue #1116)")
+    args = ["--spec-type", "ngram-mod"]
+    if draft_max is not None:
+        if isinstance(draft_max, bool) or not isinstance(draft_max, int) or not 1 <= draft_max <= 1024:
+            raise ValueError(f"draft_max must be an integer from 1 to 1024, got {draft_max!r} (issue #1116)")
+        args += ["--spec-ngram-mod-n-max", str(draft_max)]
+    return args
+
+
 def server_args(placed: fit_mod.Fit, *, alias: str, slots: int, threads: int, host: str, port: int,
-                sampling: dict | None = None, prefix_caching: bool = True) -> list[str]:
+                sampling: dict | None = None, prefix_caching: bool = True,
+                speculative_decoding: str | None = None, draft_max: int | None = None) -> list[str]:
     if not isinstance(prefix_caching, bool):
         raise TypeError(f"prefix_caching must be a bool, got {prefix_caching!r} (issue #1113)")
     cache_flags = [] if prefix_caching else ["--no-cache-prompt", "--cache-ram", "0", "--cache-reuse", "0"]
+    spec_flags = speculative_args(speculative_decoding, draft_max=draft_max)
     return [*placed.args(), "--fit", "off", "-np", str(slots), "-fa", "on", "-lm", "none", "-t", str(threads),
-            "--alias", alias, "--host", host, "--port", str(port), *cache_flags, *sampling_args(sampling)]
+            "--alias", alias, "--host", host, "--port", str(port), *cache_flags, *spec_flags, *sampling_args(sampling)]
 
 
 def plan(engine: LlamaCpp, gguf: Path, *, alias: str, ctx_per_slot: int, slots: int, ram_budget: int,
          threads: int | None = None, host: str = "127.0.0.1", port: int = 8000, fit_target_mib: int = 1024,
          unit: str | None = None, run: Callable = subprocess.run, sampling: dict | None = None,
-         prefix_caching: bool = True) -> Plan:
+         prefix_caching: bool = True, speculative_decoding: str | None = None,
+         draft_max: int | None = None) -> Plan:
     if not isinstance(prefix_caching, bool):
         raise TypeError(f"prefix_caching must be a bool, got {prefix_caching!r} (issue #1113)")
+    # Validate speculative decoding options before invoking llama-fit.
+    speculative_args(speculative_decoding, draft_max=draft_max)
+    normalized_spec = speculative_decoding.strip().lower() if isinstance(speculative_decoding, str) else None
     placed = fit_mod.fit(engine, gguf, ctx_per_slot=ctx_per_slot, slots=slots, ram_budget=ram_budget,
                          fit_target_mib=fit_target_mib, run=run)
     args = server_args(placed, alias=alias, slots=slots, threads=threads or (os.cpu_count() or 1), host=host,
-                       port=port, sampling=sampling, prefix_caching=prefix_caching)
+                       port=port, sampling=sampling, prefix_caching=prefix_caching,
+                       speculative_decoding=normalized_spec, draft_max=draft_max)
     # The path the server is handed is the one the record names, absolute, so the server's /props model_path and the
     # record's gguf are one string (issue #860).
     argv = [str(engine.program("llama-server")), "-m", str(absolute(gguf)), *args]
@@ -152,7 +189,8 @@ def plan(engine: LlamaCpp, gguf: Path, *, alias: str, ctx_per_slot: int, slots: 
                                "start the server without one")
         argv = ["systemd-run", "--user", "--scope", "--quiet", "--collect", f"--unit={unit}",
                 "-p", f"MemoryMax={ram_budget}", "-p", "MemorySwapMax=0", *argv]
-    return Plan(argv=argv, server_args=args, fit=placed, ram_budget=ram_budget, prefix_caching=prefix_caching)
+    return Plan(argv=argv, server_args=args, fit=placed, ram_budget=ram_budget, prefix_caching=prefix_caching,
+                speculative_decoding=normalized_spec, draft_max=draft_max)
 
 
 def probe_url(host: str, port: int) -> str:
@@ -261,12 +299,14 @@ def serve(engine: LlamaCpp, gguf: Path, *, alias: str, ctx_per_slot: int, slots:
           unit: str | None = "ablator-llama-server", run: Callable = subprocess.run,
           popen: Callable = subprocess.Popen, is_healthy: Callable = healthy, sleep: Callable = time.sleep,
           is_free: Callable = port_free, lock_dir: Path | None = None, echo: Callable[[str], None] = print,
-          sampling: dict | None = None, prefix_caching: bool = True):
+          sampling: dict | None = None, prefix_caching: bool = True,
+          speculative_decoding: str | None = None, draft_max: int | None = None):
     """Fit, start and wait; on a start that fails, fit once more with a wider margin and start again.
 
     Starts on one port are taken one at a time (a lock per port, whatever the address: a wildcard bind and a
     loopback bind on the same port overlap; held until the server answers or the start gives up), so a start cannot
     read another start's server answering as its own."""
+    speculative_args(speculative_decoding, draft_max=draft_max)
     lock_dir = Path(lock_dir) if lock_dir is not None else Path(tempfile.gettempdir())
     with _port_lock(lock_dir / f"ablator-llama-server-{port}.lock") as lock:
         try:
@@ -281,7 +321,8 @@ def serve(engine: LlamaCpp, gguf: Path, *, alias: str, ctx_per_slot: int, slots:
         for attempt in (1, 2):
             p = plan(engine, gguf, alias=alias, ctx_per_slot=ctx_per_slot, slots=slots, ram_budget=ram_budget,
                      threads=threads, host=host, port=port, fit_target_mib=margin, unit=unit, run=run,
-                     sampling=sampling, prefix_caching=prefix_caching)
+                     sampling=sampling, prefix_caching=prefix_caching,
+                     speculative_decoding=speculative_decoding, draft_max=draft_max)
             echo(f"starting llama-server (attempt {attempt}): {shlex.join(p.argv)}")
             from .convert import verified_source
 

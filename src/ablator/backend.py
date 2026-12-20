@@ -971,6 +971,84 @@ def resolve_prefix_caching(enable_prefix_caching: bool | str = "auto", *,
                   "KV reuse (issue #1113)")
 
 
+# Training-free speculative decoding (MTP / N-gram prompt lookup; TESS, arXiv:2612.14213, issue #1116).
+# Opt-in only (default None): speculative decoding adds verification overhead that can reduce throughput under
+# high-concurrency batched workloads.
+SPECULATIVE_DECODING_MODES = ("mtp", "ngram")
+DEFAULT_MTP_SPECULATIVE_TOKENS = 1
+DEFAULT_NGRAM_SPECULATIVE_TOKENS = 4
+DEFAULT_NGRAM_PROMPT_LOOKUP_MAX = 4
+
+
+def _positive_int(name: str, value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be a positive integer, got {value!r} (issue #1116)")
+    return value
+
+
+def resolve_speculative_config(
+    speculative_decoding: str | None = None,
+    *,
+    num_speculative_tokens: int | None = None,
+    prompt_lookup_max: int | None = None,
+    prompt_lookup_min: int | None = None,
+) -> tuple[dict[str, Any] | None, str]:
+    """Resolve opt-in training-free speculative decoding config for vLLM (issue #1116).
+
+    - ``None`` (default): disabled so high-concurrency workloads are never degraded unexpectedly.
+    - ``"mtp"``: uses the checkpoint's built-in multi-token prediction head (`num_speculative_tokens`, default 1).
+    - ``"ngram"``: training-free prompt-lookup N-gram drafting (`num_speculative_tokens`, `prompt_lookup_max`).
+    """
+    if speculative_decoding is None:
+        if num_speculative_tokens is not None or prompt_lookup_max is not None or prompt_lookup_min is not None:
+            raise ValueError("num_speculative_tokens, prompt_lookup_max, and prompt_lookup_min require "
+                             "speculative_decoding='mtp' or 'ngram' (issue #1116)")
+        return None, ("disabled by default (opt-in only: speculative decoding can degrade high-concurrency "
+                      "workloads, issue #1116)")
+
+    if not isinstance(speculative_decoding, str):
+        raise ValueError(f"speculative_decoding must be None, 'mtp', or 'ngram', got {speculative_decoding!r} "
+                         "(issue #1116)")
+    mode = speculative_decoding.strip().lower()
+    if mode not in SPECULATIVE_DECODING_MODES:
+        raise ValueError(f"speculative_decoding must be None, 'mtp', or 'ngram', got {speculative_decoding!r} "
+                         "(issue #1116)")
+
+    if mode == "mtp":
+        if prompt_lookup_max is not None or prompt_lookup_min is not None:
+            raise ValueError("prompt_lookup_max and prompt_lookup_min are only valid for "
+                             "speculative_decoding='ngram' (issue #1116)")
+        n_tokens = (DEFAULT_MTP_SPECULATIVE_TOKENS if num_speculative_tokens is None
+                    else _positive_int("num_speculative_tokens", num_speculative_tokens))
+        cfg: dict[str, Any] = {"method": "mtp", "num_speculative_tokens": n_tokens}
+        return cfg, (f"opt-in MTP speculative decoding (num_speculative_tokens={n_tokens}; requires checkpoint MTP "
+                     "head and can hurt high-concurrency throughput, issue #1116)")
+
+    n_tokens = (DEFAULT_NGRAM_SPECULATIVE_TOKENS if num_speculative_tokens is None
+                else _positive_int("num_speculative_tokens", num_speculative_tokens))
+    lookup_max = (DEFAULT_NGRAM_PROMPT_LOOKUP_MAX if prompt_lookup_max is None
+                  else _positive_int("prompt_lookup_max", prompt_lookup_max))
+    cfg = {"method": "ngram", "num_speculative_tokens": n_tokens, "prompt_lookup_max": lookup_max}
+    if prompt_lookup_min is not None:
+        lookup_min = _positive_int("prompt_lookup_min", prompt_lookup_min)
+        if lookup_min > lookup_max:
+            raise ValueError(f"prompt_lookup_min ({lookup_min}) must be <= prompt_lookup_max ({lookup_max}) "
+                             "(issue #1116)")
+        cfg["prompt_lookup_min"] = lookup_min
+    return cfg, (f"opt-in N-gram prompt-lookup speculative decoding (num_speculative_tokens={n_tokens}, "
+                 f"prompt_lookup_max={lookup_max}; can hurt high-concurrency throughput, issue #1116)")
+
+
+def vllm_speculative_args(speculative_config: dict[str, Any] | None) -> list[str]:
+    """Explicit `--speculative-config <json>` CLI flag for vLLM when speculative decoding is opted in (issue #1116)."""
+    if speculative_config is None:
+        return []
+    if not isinstance(speculative_config, dict) or not speculative_config:
+        raise ValueError(f"speculative_config must be a non-empty dict or None, got {speculative_config!r} "
+                         "(issue #1116)")
+    return ["--speculative-config", json.dumps(speculative_config, sort_keys=True)]
+
+
 def vllm_prefix_caching_args(enabled: bool) -> list[str]:
     """Explicit CLI flag for vLLM prefix caching so server behaviour does not depend on vLLM version defaults."""
     return ["--enable-prefix-caching"] if enabled else ["--no-enable-prefix-caching"]
@@ -981,8 +1059,13 @@ def vllm_serve_args(settings: dict[str, Any], model: str, revision: str | None =
                     enable_lora: bool = False,
                     allow_lora_prefix_caching: bool = False,
                     config: dict[str, Any] | None = None,
-                    shared_prefix_tokens: int | None = None) -> list[str]:
-    """Build explicit `vllm serve` CLI arguments from candidate settings and prefix-caching policy (issue #1113)."""
+                    shared_prefix_tokens: int | None = None,
+                    speculative_decoding: str | None = None,
+                    num_speculative_tokens: int | None = None,
+                    prompt_lookup_max: int | None = None,
+                    prompt_lookup_min: int | None = None) -> list[str]:
+    """Build explicit `vllm serve` CLI arguments from candidate settings, prefix-caching, and speculative-decoding
+    policies (issues #1113, #1116)."""
     args = [str(model), "--dtype", "bfloat16"]
     if revision:
         args += ["--revision", str(revision), "--tokenizer-revision", str(revision)]
@@ -1008,6 +1091,17 @@ def vllm_serve_args(settings: dict[str, Any], model: str, revision: str | None =
         shared_prefix_tokens=shared_prefix_tokens,
     )
     args += vllm_prefix_caching_args(pc_enabled)
+    if (speculative_decoding is not None or num_speculative_tokens is not None
+            or prompt_lookup_max is not None or prompt_lookup_min is not None):
+        spec_cfg, _ = resolve_speculative_config(
+            speculative_decoding,
+            num_speculative_tokens=num_speculative_tokens,
+            prompt_lookup_max=prompt_lookup_max,
+            prompt_lookup_min=prompt_lookup_min,
+        )
+    else:
+        spec_cfg = settings.get("speculative_config")
+    args += vllm_speculative_args(spec_cfg)
     return args
 
 
@@ -1017,7 +1111,8 @@ def vllm_candidates(snapshot: dict[str, Any], model_bytes: int | None, budget: i
                     steps: tuple[int, ...] = CONCURRENCY_STEPS,
                     heads: dict[str, Any] | None = None,
                     experts: tuple[int | None, int | None, str] | None = None,
-                    prefix_caching: tuple[bool, str] | None = None) -> list[dict[str, Any]]:
+                    prefix_caching: tuple[bool, str] | None = None,
+                    speculative_config: tuple[dict[str, Any] | None, str] | None = None) -> list[dict[str, Any]]:
     """The settings the tuner can weigh, built from what the environment has rather than from a fixed default.
 
     `experts` is the size of the routed experts and the reading it came from, named only when the engine here can
@@ -1088,6 +1183,9 @@ def vllm_candidates(snapshot: dict[str, Any], model_bytes: int | None, budget: i
         if prefix_caching is not None:
             entry["enable_prefix_caching"] = bool(prefix_caching[0])
             entry["enable_prefix_caching_named_by"] = prefix_caching[1]
+        if speculative_config is not None and speculative_config[0] is not None:
+            entry["speculative_config"] = dict(speculative_config[0])
+            entry["speculative_config_named_by"] = speculative_config[1]
         out.append(entry)
     return out
 
@@ -1450,7 +1548,7 @@ def build_vllm_engine(settings: dict[str, Any], model: str, revision: str | None
         kwargs["tokenizer_revision"] = revision
     for key in ("tensor_parallel_size", "pipeline_parallel_size", "cpu_offload_gb",
                 "gpu_memory_utilization", "max_model_len", "max_num_seqs", "max_num_batched_tokens",
-                "enable_prefix_caching"):
+                "enable_prefix_caching", "speculative_config"):
         value = settings.get(key)
         if value is not None:
             kwargs[key] = value
@@ -1467,6 +1565,9 @@ def model_args_for(settings: dict[str, Any], model: str, revision: str | None = 
     adopted has to be written the same way the record names it. A setting the run did not adopt is not put in the
     string, because the string is what the harness actually loaded with.
     """
+    if settings.get("speculative_config"):
+        raise ValueError("lm-eval's comma-separated --model_args cannot encode vLLM's nested speculative_config dict; "
+                         "use vllm_serve_args() or build_vllm_engine() instead (issue #1116)")
     parts = [f"pretrained={model}", "dtype=bfloat16"]
     # The commit the base is loaded at is part of what the harness reads (issue #280). lm-eval's vLLM backend reads
     # the tokenizer by its own revision argument, so pinning only the weights pairs the pinned snapshot with a
@@ -1870,7 +1971,11 @@ def decide_backend(requested: str, model: str, budget: int, run_trial: Callable[
                    enable_prefix_caching: bool | str = "auto",
                    enable_lora: bool = False,
                    allow_lora_prefix_caching: bool = False,
-                   shared_prefix_tokens: int | None = None) -> dict[str, Any]:
+                   shared_prefix_tokens: int | None = None,
+                   speculative_decoding: str | None = None,
+                   num_speculative_tokens: int | None = None,
+                   prompt_lookup_max: int | None = None,
+                   prompt_lookup_min: int | None = None) -> dict[str, Any]:
     """The backend this call reads through, and what the tuner weighed to pick it (issue #125).
 
     `auto` is a request to measure, not a name for a backend: the run runs each candidate the environment can
@@ -1904,9 +2009,15 @@ def decide_backend(requested: str, model: str, budget: int, run_trial: Callable[
         enable_lora=enable_lora, allow_lora_prefix_caching=allow_lora_prefix_caching,
         shared_prefix_tokens=shared_prefix_tokens,
     )
+    speculative_config = resolve_speculative_config(
+        speculative_decoding,
+        num_speculative_tokens=num_speculative_tokens,
+        prompt_lookup_max=prompt_lookup_max,
+        prompt_lookup_min=prompt_lookup_min,
+    )
     candidates = vllm_candidates(planned, size, budget, size_from, prompt_room, native_context,
                                  heads=head_counts(model, revision), experts=experts,
-                                 prefix_caching=prefix_caching)
+                                 prefix_caching=prefix_caching, speculative_config=speculative_config)
     candidates = candidates if any(c.get("cpu_offload_params") for c in candidates) else candidates[:max(trials_limit, 0)]
     if not candidates:
         reason = (f"the card the run named ({logical_card}) is not in the snapshot, so no candidate could be "
@@ -1960,7 +2071,11 @@ def derive_settings(requested: str, model: str, budget: int,
                     enable_prefix_caching: bool | str = "auto",
                     enable_lora: bool = False,
                     allow_lora_prefix_caching: bool = False,
-                    shared_prefix_tokens: int | None = None) -> dict[str, Any]:
+                    shared_prefix_tokens: int | None = None,
+                    speculative_decoding: str | None = None,
+                    num_speculative_tokens: int | None = None,
+                    prompt_lookup_max: int | None = None,
+                    prompt_lookup_min: int | None = None) -> dict[str, Any]:
     """The settings a path the run cannot measure is handed (issue #125).
 
     A throughput trial is what makes `auto` a measurement. On the lm-eval path the harness loads the model itself,
@@ -1983,6 +2098,12 @@ def derive_settings(requested: str, model: str, budget: int,
         enable_lora=enable_lora, allow_lora_prefix_caching=allow_lora_prefix_caching,
         shared_prefix_tokens=shared_prefix_tokens,
     )
+    speculative_config = resolve_speculative_config(
+        speculative_decoding,
+        num_speculative_tokens=num_speculative_tokens,
+        prompt_lookup_max=prompt_lookup_max,
+        prompt_lookup_min=prompt_lookup_min,
+    )
     candidates = ([] if budget is None or no_room else
                   vllm_candidates(planned, size, budget, size_from, native_context=native_context,
                                   heads=head_counts(model, revision),
@@ -1990,7 +2111,7 @@ def derive_settings(requested: str, model: str, budget: int,
                                   # as a set, so this path offloads the leading weights (issue #778).
                                   experts=(None, None,
                                            "lm-eval's model_args cannot name a set of offload targets"),
-                                  prefix_caching=prefix_caching))
+                                  prefix_caching=prefix_caching, speculative_config=speculative_config))
     # No trial ranks the concurrency steps here, and the first step is one sequence at a time, so taking it handed
     # the harness the slowest setting. The concurrency is left to vLLM, which sizes it from the KV cache it
     # allocates, and the record says the run named none (issue #399).
@@ -2084,7 +2205,7 @@ def backend_record(decision: dict[str, Any]) -> dict[str, Any]:
     loading = {key: value for key, value in sorted(chosen.items())
                if key in ("tensor_parallel_size", "pipeline_parallel_size", "cpu_offload_gb",
                           "cpu_offload_params", "gpu_memory_utilization", "max_model_len", "max_num_seqs",
-                          "max_num_batched_tokens", "enable_prefix_caching")} or None
+                          "max_num_batched_tokens", "enable_prefix_caching", "speculative_config")} or None
     return {
         "model_backend": decision.get("backend"),
         "model_loading": loading,

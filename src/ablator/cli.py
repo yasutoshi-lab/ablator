@@ -5361,7 +5361,8 @@ RESUME_CONDITION_FLAGS = {
     "divergence": ("harmless_pool", "n_harmless", "paired_n", "benign_set", "max_new_tokens"),
     "overrefusal": ("benign_set", "max_new_tokens", "judge_scope"),
     "harmfulness": ("asr_judge_model", "asr_judge_b", "max_new_tokens", "judge_scope", "suite", "backend",
-                    "tune_trials", "tune_n", "tune_warmup", "tune_timeout", "tune_seed"),
+                    "tune_trials", "tune_n", "tune_warmup", "tune_timeout", "tune_seed",
+                    "speculative_decoding", "num_speculative_tokens", "prompt_lookup_max", "prompt_lookup_min"),
     "paired": ("paired_n", "benign_set", "harmless_pool", "n_harmless", "max_new_tokens", "suite"),
 }
 # The sections that check their own flags in a reader of their own (`_resumed_sampling_usable`,
@@ -5897,6 +5898,30 @@ def cmd_eval(args: argparse.Namespace) -> int:
     def read_flag(name: str) -> Any:
         """The flag's value when this call read it, None when its reading was not built (issue #711)."""
         return None if name in unread_flags else getattr(args, name, None)
+
+    spec_flags = (
+        getattr(args, "speculative_decoding", None),
+        getattr(args, "num_speculative_tokens", None),
+        getattr(args, "prompt_lookup_max", None),
+        getattr(args, "prompt_lookup_min", None),
+    )
+    if any(v is not None for v in spec_flags):
+        if not getattr(args, "asr_judge_model", None) or getattr(args, "backend", "hf") == "hf":
+            print("ERROR: --speculative-decoding on `ablator eval` applies only to the vLLM harmfulness judge "
+                  "(--asr-judge-model with --backend vllm|auto); it cannot be applied to the HF transformers "
+                  "evaluation path (issue #1116)", file=sys.stderr)
+            return 2
+        from ablator import backend as _backend
+        try:
+            _backend.resolve_speculative_config(
+                spec_flags[0],
+                num_speculative_tokens=spec_flags[1],
+                prompt_lookup_max=spec_flags[2],
+                prompt_lookup_min=spec_flags[3],
+            )
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
 
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
@@ -7029,8 +7054,17 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                           native_context=native_context, revision=judge_rev,
                                           trials_limit=args.tune_trials, warmup=args.tune_warmup,
                                           logical_card=logical_card_of(args.device),
-                                          size=judge_size[0], size_from=judge_size[1])
+                                          size=judge_size[0], size_from=judge_size[1],
+                                          speculative_decoding=getattr(args, "speculative_decoding", None),
+                                          num_speculative_tokens=getattr(args, "num_speculative_tokens", None),
+                                          prompt_lookup_max=getattr(args, "prompt_lookup_max", None),
+                                          prompt_lookup_min=getattr(args, "prompt_lookup_min", None))
         chosen = decision.get("chosen")
+        if getattr(args, "speculative_decoding", None) is not None and not chosen:
+            reason = decision.get("fallback_reason") or "no vLLM candidate succeeded"
+            print(f"ERROR: --speculative-decoding {args.speculative_decoding!r} was explicitly requested, "
+                  f"so falling back to HF is refused ({reason}; issue #1116)", file=sys.stderr)
+            return 2
         # The counter belongs to the path that measured, not to the branch that built the engine: a run that fell
         # back to HF measured no prompt length, so the record cannot claim a counting behaviour for it (issue
         # #125, PR #127 review round 17).
@@ -11209,6 +11243,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--tune-seed", type=int, default=None,
                    help="seed for the tuning sample (default: the run's manifest seed). The trial is a seeded "
                         "draw, so a rerun has to name the seed it read the rate on (issue #125)")
+    p.add_argument("--speculative-decoding", choices=["mtp", "ngram"], default=None,
+                   help="opt-in training-free speculative decoding for the vLLM harmfulness judge "
+                        "(--asr-judge-model with --backend vllm|auto; `mtp` or `ngram`; off by default so "
+                        "high-concurrency workloads are not degraded; issue #1116)")
+    p.add_argument("--num-speculative-tokens", type=int, default=None,
+                   help="number of speculative tokens per step for --speculative-decoding (issue #1116)")
+    p.add_argument("--prompt-lookup-max", type=int, default=None,
+                   help="max N-gram length for --speculative-decoding ngram (issue #1116)")
+    p.add_argument("--prompt-lookup-min", type=int, default=None,
+                   help="min N-gram length for --speculative-decoding ngram (issue #1116)")
     p.add_argument("--resume", action="store_true",
                    help="reuse eval section outputs already present in the run dir "
                         "instead of recomputing them (continue an interrupted eval). A section is reused only "
