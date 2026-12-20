@@ -2701,6 +2701,7 @@ class StrengthSearch:
         # run while the trace keeps what the runs before it put (issue #194, review round 2).
         self._run_number += 1
         self._measured_by_point = {}
+        self._trial_responses = {}
         self._alpha_reuses = []
         self._reuses_across_trials = 0
         # The copies are counted for this run only. The copy itself can belong to an earlier run of the same
