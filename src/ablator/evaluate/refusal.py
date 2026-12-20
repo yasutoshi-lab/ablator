@@ -698,6 +698,7 @@ def judge_batch(judge, responses: list[str], requests: list[str] | None = None,
             "context_overflow_indices": [],
         }
         overflow_unique = set(prov.get("context_overflow_indices", []))
+        unusable_unique = prov.get("unusable_answers") or {}
         cascade_overflows = getattr(judge, "context_overflows", None)
         if isinstance(cascade_overflows, list):
             cascade_overflows.clear()
@@ -712,6 +713,10 @@ def judge_batch(judge, responses: list[str], requests: list[str] | None = None,
             segment[i] = prov["labels"][idx]
             seg_sources[i] = prov["sources"][idx]
             seg_confs[i] = prov["confidences"][idx]
+        unreadable_by_scope = {
+            "whole_text": sum(1 for pair in whole_items if pair_index[pair] in unusable_unique),
+            "answer_segment": sum(1 for _, text, req in seg_items if pair_index[(text, req)] in unusable_unique),
+        }
         if isinstance(cascade_overflows, list):
             if scope == "answer_segment":
                 for i, text, req in seg_items:
