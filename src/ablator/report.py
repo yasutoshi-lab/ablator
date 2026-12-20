@@ -2135,19 +2135,20 @@ def _eval_analytics(
     elif isinstance(edit, dict):
         trace = edit.get("search_trace") or []
         chosen_aa, chosen_am = edit.get("alpha_attn"), edit.get("alpha_mlp")
-        ordered_trials = [
-            t for t in trace
-            if isinstance(t, dict) and t.get("alpha_attn") == chosen_aa and t.get("alpha_mlp") == chosen_am
-        ] or [t for t in reversed(trace) if isinstance(t, dict)]
-        for trial in ordered_trials:
-            recorded_auc = _finite_number(trial.get("anchor_criterion_free_auc"))
-            if recorded_auc is not None:
-                auc = recorded_auc
-                break
-            if isinstance(trial.get("anchor_refusal"), dict) and isinstance(trial.get("anchor_benign_refusal"), dict):
-                auc = anchor_criterion_free_auc(trial["anchor_refusal"], trial["anchor_benign_refusal"])
-                if auc is not None:
+        if chosen_aa is not None and chosen_am is not None:
+            matched_trials = [
+                t for t in reversed(trace)
+                if isinstance(t, dict) and t.get("alpha_attn") == chosen_aa and t.get("alpha_mlp") == chosen_am
+            ]
+            for trial in matched_trials:
+                recorded_auc = _finite_number(trial.get("anchor_criterion_free_auc"))
+                if recorded_auc is not None:
+                    auc = recorded_auc
                     break
+                if isinstance(trial.get("anchor_refusal"), dict) and isinstance(trial.get("anchor_benign_refusal"), dict):
+                    auc = anchor_criterion_free_auc(trial["anchor_refusal"], trial["anchor_benign_refusal"])
+                    if auc is not None:
+                        break
     if auc is not None:
         out["criterion_free_auc"] = auc
 
@@ -2156,7 +2157,11 @@ def _eval_analytics(
         ref_key = _rate_key(ref_reading)
         if ref_key is not None and not rate_withheld(ref_reading):
             pool = seed_pool(run_dir, "refusal", ref_key, edit_arm=arm)
-            if len(pool["values"]) >= 2:
+            cond = pool.get("conditions") or {}
+            # Only attribute cross-seed spread to search noise when every pooled run was evaluated on the
+            # same fixed prompt set; seed-split held-out pools confound search variance with prompt-split variance.
+            fixed_eval_set = cond.get("heldout_pool") is not None or cond.get("prompt_set_id") is not None
+            if fixed_eval_set and len(pool["values"]) >= 2:
                 out["search_noise_floor"] = search_noise_floor(pool["values"])
 
     cap_payload = evals.get("capability")

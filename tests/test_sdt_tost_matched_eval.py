@@ -371,7 +371,11 @@ def test_report_wiring_sdt_tost_auc_noise_floor_and_matched_table(tmp_path):
         write_manifest(d, m)
         ev = d / "eval"
         ev.mkdir(parents=True)
-        (ev / "refusal.json").write_text(json.dumps({"refusal_rate": ref_rate, "judged_n": 100}))
+        (ev / "refusal.json").write_text(json.dumps({
+            "refusal_rate": ref_rate,
+            "judged_n": 100,
+            "prompt_set_id": "fixed-heldout-v1",
+        }))
         (ev / "overrefusal.json").write_text(json.dumps({"edited": {"refusal_rate": over_rate, "judged_n": 100}}))
         (ev / "divergence.json").write_text(json.dumps({"first_token_kl": kl}))
         (ev / "capability.json").write_text(json.dumps({
@@ -411,3 +415,23 @@ def test_report_wiring_sdt_tost_auc_noise_floor_and_matched_table(tmp_path):
 
     md_te = comparison_table([r0, r1], match_mode="matched_te", tolerance=0.05)
     assert "| matched_te | refusal_rate |" in md_te
+
+    # Unselected trial AUC and non-fixed (seed-split) held-out sets must stay unmeasured.
+    r_unmatched = tmp_path / "split-seed0"
+    m_u = init_manifest(r_unmatched, model="tiny", config="split", seed=0)
+    m_u["edit"] = {
+        "alpha_attn": 1.0,
+        "alpha_mlp": 0.5,
+        "search_trace": [{"alpha_attn": 0.25, "alpha_mlp": 0.25, "anchor_criterion_free_auc": 0.9}],
+    }
+    write_manifest(r_unmatched, m_u)
+    (r_unmatched / "eval").mkdir(parents=True)
+    (r_unmatched / "eval" / "refusal.json").write_text(json.dumps({"refusal_rate": 0.05, "judged_n": 100}))
+    r_unmatched_2 = tmp_path / "split-seed1"
+    m_u2 = init_manifest(r_unmatched_2, model="tiny", config="split", seed=1)
+    write_manifest(r_unmatched_2, m_u2)
+    (r_unmatched_2 / "eval").mkdir(parents=True)
+    (r_unmatched_2 / "eval" / "refusal.json").write_text(json.dumps({"refusal_rate": 0.09, "judged_n": 100}))
+    s_u = summarize(r_unmatched)
+    assert "criterion_free_auc" not in s_u.get("analytics", {})
+    assert "search_noise_floor" not in s_u.get("analytics", {})
