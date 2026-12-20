@@ -347,12 +347,18 @@ def test_build_plan_base_and_edited_argv_and_server_args(tmp_path):
         ("base", ["--max-model-len", "4096", "--max-model-len", "8192"], "conflicting duplicate"),
         ("base", ["--max-model-len", "0"], "positive integer"),
         ("base", ["--max-model-len", "notanint"], "positive integer"),
+        ("base", ["--api-key", "super-secret-key"], "VLLM_API_KEY"),
+        ("base", ["--api-key=super-secret-key"], "VLLM_API_KEY"),
+        ("base", ["--ssl-keyfile", "/tmp/key.pem"], "not supported"),
+        ("base", ["--ssl-certfile", "/tmp/cert.pem"], "not supported"),
+        ("base", ["--uds", "/tmp/vllm.sock"], "not supported"),
     ],
 )
 def test_validate_extra_args_conflicting_and_guarded_flags_refused(tmp_path, side, extra, match):
     run_dir, _, _ = _make_run_dir(tmp_path, with_save=True)
-    with pytest.raises(ValueError, match=match):
+    with pytest.raises(ValueError, match=match) as exc_info:
         serve.build_plan(run_dir, side, extra_args=extra, require_vllm=False)
+    assert "super-secret-key" not in str(exc_info.value)
 
 
 def test_validate_extra_args_deduplicates_matching_bf16_and_revision(tmp_path):
@@ -749,9 +755,13 @@ def test_agentic_reads_vllm_server_record_and_verifies_live_models_and_process(m
         {**rec_data, "server_args": rec_data["server_args"].replace(f"--tokenizer-revision {REV_A}", f"--tokenizer-revision {REV_B}")},
         {**rec_data, "source": {"repo": "org/base-model", "revision": REV_B}},
         {**rec_data, "server_args": rec_data["server_args"] + " --port 9999"},
+        {**rec_data, "server_args": rec_data["server_args"] + " --api-key leaked-token"},
+        {**rec_data, "server_args": rec_data["server_args"] + " --api-key=leaked-token"},
     ):
         rec.write_text(json.dumps(bad_record), encoding="utf-8")
         assert cli.main([*base_cmd, "--server-record", str(rec)]) == 1
+        last_err = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))["events"][-1]["details"]["error"]
+        assert "leaked-token" not in last_err
 
 
 def test_agentic_refuses_side_mismatch_with_vllm_server_record(monkeypatch, tmp_path):
@@ -871,6 +881,7 @@ def test_publish_server_settings_and_served_as_for_vllm():
 MOCK_VLLM_SCRIPT = """#!{python}
 import http.server
 import json
+import os
 import signal
 import sys
 
@@ -895,6 +906,7 @@ def main():
     served_name = get_flag("--served-model-name", model)
     revision = get_flag("--revision")
     max_len = get_flag("--max-model-len")
+    allowed_keys = [k.strip() for k in os.environ.get("VLLM_API_KEY", "").split(",") if k.strip()]
 
     entry = {{"id": served_name, "object": "model", "owned_by": "vllm", "root": model}}
     if revision is not None:
@@ -904,6 +916,12 @@ def main():
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
+            if allowed_keys:
+                auth = self.headers.get("Authorization", "")
+                if not any(auth == f"Bearer {{k}}" for k in allowed_keys):
+                    self.send_response(401)
+                    self.end_headers()
+                    return
             if self.path == "/v1/models":
                 body = json.dumps({{"object": "list", "data": [entry]}}).encode("utf-8")
             elif self.path == "/version":
@@ -1096,3 +1114,91 @@ def test_describe_vllm_engine_reads_vendor_stamp(tmp_path, monkeypatch):
     # External `--vllm-bin` outside local venv does not claim local checkout's commit/archs.
     ext = serve.describe_vllm_engine(is_local_env=False, live_version="0.36.0")
     assert ext == {"engine": "vllm", "version": "0.36.0", "commit": None, "gpu_archs": None}
+
+
+def test_env_vllm_api_key_authenticates_probes_without_leaking_credentials(tmp_path, monkeypatch, capsys):
+    """VLLM_API_KEY authenticates readiness and server-record probes without appearing in stdout or record JSON."""
+    run_dir, _, _ = _make_run_dir(tmp_path, model="org/base-model", revision=REV_A, with_save=False)
+    mock_bin = tmp_path / "mock-vllm"
+    mock_bin.write_text(MOCK_VLLM_SCRIPT.format(python=sys.executable), encoding="utf-8")
+    mock_bin.chmod(mock_bin.stat().st_mode | stat.S_IXUSR)
+
+    port = _free_port()
+    rec = tmp_path / "auth-record.json"
+    monkeypatch.setenv("VLLM_API_KEY", "secret-vllm-1,secret-vllm-2")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+
+    pid: int | None = None
+    try:
+        assert cli.main([
+            "serve", "--run-dir", str(run_dir), "--side", "base",
+            "--host", "127.0.0.1", "--port", str(port),
+            "--vllm-bin", str(mock_bin),
+            "--record-file", str(rec),
+            "--ready-timeout", "30",
+            "--background",
+        ]) == 0
+        captured = capsys.readouterr()
+        rec_text = rec.read_text(encoding="utf-8")
+        assert "secret-vllm-1" not in captured.out and "secret-vllm-1" not in captured.err
+        assert "secret-vllm-2" not in captured.out and "secret-vllm-2" not in captured.err
+        assert "secret-vllm-1" not in rec_text and "secret-vllm-2" not in rec_text
+
+        data = json.loads(rec_text)
+        pid = data["process"]["pid"]
+        assert data["version"] == "0.35.0-mock"
+
+        endpoint = f"http://127.0.0.1:{port}/v1"
+        # Authenticated server-record verification works with VLLM_API_KEY
+        read = cli.read_server_record(str(rec), endpoint=endpoint)
+        assert read["engine"] == "vllm"
+
+        # Without VLLM_API_KEY, unauthenticated probe fails with 401
+        monkeypatch.delenv("VLLM_API_KEY")
+        with pytest.raises(ValueError, match="no vLLM server answers /v1/models"):
+            cli.read_server_record(str(rec), endpoint=endpoint)
+
+        # With OPENAI_API_KEY matching the server key, 401 triggers fallback auth
+        monkeypatch.setenv("OPENAI_API_KEY", "secret-vllm-2")
+        read_fallback = cli.read_server_record(str(rec), endpoint=endpoint)
+        assert read_fallback["engine"] == "vllm"
+    finally:
+        if pid is not None:
+            try:
+                os.killpg(pid, 15)
+            except OSError:
+                pass
+            try:
+                os.waitpid(pid, 0)
+            except ChildProcessError:
+                pass
+
+
+def test_unauthenticated_probe_does_not_send_openai_api_key(monkeypatch):
+    """When VLLM_API_KEY is unset and the server does not return 401/403, OPENAI_API_KEY is never sent."""
+    seen_headers: list[dict[str, str]] = []
+
+    class _FakeResponse:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            return json.dumps({"data": [{"id": "m", "root": "m"}]}).encode("utf-8")
+
+    class _FakeOpener:
+        def open(self, req, timeout=5):
+            seen_headers.append(dict(req.header_items()))
+            return _FakeResponse()
+
+    monkeypatch.delenv("VLLM_API_KEY", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-do-not-leak")
+    monkeypatch.setattr(serve, "_DIRECT_OPENER", _FakeOpener())
+
+    entries = serve.fetch_vllm_models("http://127.0.0.1:8000/v1", allow_openai_fallback=True)
+    assert entries == [{"id": "m", "root": "m"}]
+    assert seen_headers == [{}]

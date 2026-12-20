@@ -8803,7 +8803,7 @@ def live_server_model_entries(endpoint: str, timeout: float = 5) -> list[dict] |
     """The raw model entry dicts the server at the endpoint lists on /v1/models, or None."""
     from . import serve as serve_mod
 
-    return serve_mod.fetch_vllm_models(endpoint, timeout=timeout)
+    return serve_mod.fetch_vllm_models(endpoint, timeout=timeout, allow_openai_fallback=True)
 
 
 def live_server_models(endpoint: str, timeout: float = 5) -> list[str] | None:
@@ -11501,9 +11501,11 @@ def build_parser() -> argparse.ArgumentParser:
                         "the resolved edited weights path for --side edited)")
     p.add_argument("--vllm-args", default="",
                    help="extra flags passed to `vllm serve` as one quoted string "
-                        "(e.g. --vllm-args \"--max-model-len 32768 --gpu-memory-utilization 0.9\"). Managed flags "
-                        "(--model, -m, --host, --port, --served-model-name, --quantization, -q, conflicting "
-                        "--revision/--tokenizer-revision, non-BF16 --dtype) are refused")
+                        "(e.g. --vllm-args \"--max-model-len 32768 --gpu-memory-utilization 0.9\"). Managed or "
+                        "secret-bearing flags (--model, -m, --host, --port, --served-model-name, --api-key, "
+                        "--ssl-keyfile, --ssl-certfile, --uds, --quantization, -q, conflicting "
+                        "--revision/--tokenizer-revision, non-BF16 --dtype) are refused; set VLLM_API_KEY in the "
+                        "environment if API-key authentication is required")
     p.add_argument("--vllm-bin", default=None,
                    help="path to the `vllm` executable (default: current Python env's `vllm`, PATH, or "
                         "`python -m vllm.entrypoints.cli.main`)")

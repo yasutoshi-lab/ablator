@@ -51,6 +51,8 @@ VALID_SIDES = ("base", "edited")
 # Flags owned by `ablator serve` rather than arbitrary user passthrough args, so the recorded flags, the live endpoint
 # probe, and the weights loaded by vLLM cannot silently diverge.
 FORBIDDEN_EXTRA_FLAGS = frozenset({"--model", "-m", "--host", "--port", "--served-model-name"})
+SECRET_EXTRA_FLAGS = frozenset({"--api-key"})
+UNSUPPORTED_TRANSPORT_FLAGS = frozenset({"--ssl-keyfile", "--ssl-certfile", "--uds"})
 QUANTIZATION_FLAGS = frozenset({"--quantization", "-q"})
 REVISION_EXTRA_FLAGS = frozenset({"--revision", "--tokenizer-revision"})
 UNPINNED_REVISIONS = frozenset({"", "unknown"})
@@ -398,6 +400,18 @@ def validate_vllm_extra_args(extra_args: list[str], target: SideTarget) -> list[
             raise ValueError("unexpected '--' inside vLLM args; pass only option flags after '--'")
         name, attached, has_attached = _split_flag(tok)
 
+        if name in SECRET_EXTRA_FLAGS:
+            raise ValueError(
+                f"{name} is refused in vLLM args so credentials are never printed or persisted in server records; "
+                "set the VLLM_API_KEY environment variable instead"
+            )
+
+        if name in UNSUPPORTED_TRANSPORT_FLAGS:
+            raise ValueError(
+                f"{name} is not supported by `ablator serve`; the launcher manages local HTTP endpoints on "
+                "--host and --port"
+            )
+
         if name in FORBIDDEN_EXTRA_FLAGS:
             if name in ("--model", "-m"):
                 raise ValueError(
@@ -631,32 +645,75 @@ def _origin_path(endpoint: str, path: str) -> str:
     return urlunsplit((parsed.scheme, parsed.netloc, path, "", ""))
 
 
-def fetch_vllm_models(endpoint: str, timeout: float = 5.0) -> list[dict[str, Any]] | None:
-    """Fetch raw model entry dicts from ``/v1/models``, or None if unreachable or malformed."""
-    url = _origin_path(endpoint, "/v1/models")
-    try:
-        with _DIRECT_OPENER.open(url, timeout=timeout) as response:
+def _first_env_token(var: str) -> str | None:
+    raw = os.environ.get(var)
+    if not raw:
+        return None
+    for part in raw.split(","):
+        token = part.strip()
+        if token:
+            return token
+    return None
+
+
+def _open_json(
+    url: str,
+    *,
+    timeout: float,
+    api_key: str | None = None,
+    allow_openai_fallback: bool = False,
+) -> Any | None:
+    token = api_key if api_key is not None else _first_env_token("VLLM_API_KEY")
+
+    def _fetch(bearer: str | None) -> Any:
+        headers = {"Authorization": f"Bearer {bearer}"} if bearer else {}
+        req = urllib.request.Request(url, headers=headers)
+        with _DIRECT_OPENER.open(req, timeout=timeout) as response:
             if getattr(response, "status", 200) != 200:
                 return None
-            data = json.loads(response.read().decode("utf-8"))
+            return json.loads(response.read().decode("utf-8"))
+
+    try:
+        return _fetch(token)
+    except urllib.error.HTTPError as exc:
+        if allow_openai_fallback and token is None and exc.code in (401, 403):
+            fallback = _first_env_token("OPENAI_API_KEY")
+            if fallback:
+                try:
+                    return _fetch(fallback)
+                except (urllib.error.URLError, OSError, ValueError):
+                    return None
+        return None
     except (urllib.error.URLError, OSError, ValueError):
         return None
+
+
+def fetch_vllm_models(
+    endpoint: str,
+    timeout: float = 5.0,
+    *,
+    api_key: str | None = None,
+    allow_openai_fallback: bool = False,
+) -> list[dict[str, Any]] | None:
+    """Fetch raw model entry dicts from ``/v1/models``, or None if unreachable or malformed."""
+    url = _origin_path(endpoint, "/v1/models")
+    data = _open_json(url, timeout=timeout, api_key=api_key, allow_openai_fallback=allow_openai_fallback)
     entries = data.get("data") if isinstance(data, dict) else None
     if not isinstance(entries, list):
         return None
     return [entry for entry in entries if isinstance(entry, dict)]
 
 
-def fetch_vllm_version(endpoint: str, timeout: float = 5.0) -> str | None:
+def fetch_vllm_version(
+    endpoint: str,
+    timeout: float = 5.0,
+    *,
+    api_key: str | None = None,
+    allow_openai_fallback: bool = False,
+) -> str | None:
     """Fetch vLLM's ``/version`` string if exposed, else None."""
     url = _origin_path(endpoint, "/version")
-    try:
-        with _DIRECT_OPENER.open(url, timeout=timeout) as response:
-            if getattr(response, "status", 200) != 200:
-                return None
-            data = json.loads(response.read().decode("utf-8"))
-    except (urllib.error.URLError, OSError, ValueError):
-        return None
+    data = _open_json(url, timeout=timeout, api_key=api_key, allow_openai_fallback=allow_openai_fallback)
     version = data.get("version") if isinstance(data, dict) else None
     return str(version) if isinstance(version, str) and version.strip() else None
 
@@ -1057,6 +1114,11 @@ def verify_vllm_record_fields(data: dict[str, Any], recorded: list[str], *, path
     recorded_dtype = _unique_flag_value(recorded, ("--dtype",), path)
     recorded_max_len_raw = _unique_flag_value(recorded, ("--max-model-len",), path)
     recorded_model_flag = _unique_flag_value(recorded, ("--model", "-m"), path)
+    if _collect_flag_values(recorded, ("--api-key",)):
+        raise ValueError(
+            f"{path} contains --api-key in server_args, which exposes credentials; "
+            "configure VLLM_API_KEY in the environment instead"
+        )
     if _collect_flag_values(recorded, ("--quantization", "-q")):
         raise ValueError(f"{path} names --quantization/-q in server_args, which violates the BF16 policy")
 
