@@ -1118,15 +1118,15 @@ class StrengthSearch:
 
     def _subspace_energy(self) -> dict[str, float]:
         """The energy the unedited weights carry on the edit subspace, per kind, summed over every layer the rows
-        can be read on (issue #688).
+        can be read on (issue #688, #1066).
 
-        It is what the edit would take at a strength of 1 on every layer, read through `apply_edit` itself so the
-        reading is the same formula the trial's removal is read on (the gain, the side, the fused experts and the
-        norm rule included). The edit is written and the snapshot put back at once, so the trial edits from the
-        weights it always did. The kernel and the excluded layers are not applied here: they are what the trial's
-        share of this energy reads.
+        Computed read-only directly on the unedited weights without mutating parameters, recording WeightUndo
+        entries, or restoring snapshots: matches the `by_row` sum of `apply_edit(..., alpha=1.0)` bit for bit.
         """
-        from .weights import apply_edit
+        from .weights import (
+            _layer_index, edit_param, edit_tensor, fused_slice_output_mismatch, gain_projection,
+            normalize_direction, output_gain_read, projection_compute_dtype, safe_gain,
+        )
 
         # Hashed in float32, which holds a bfloat16 direction exactly and which NumPy reads (PR #811 review round 1).
         key = (tuple(self.direction.shape),
@@ -1138,42 +1138,113 @@ class StrengthSearch:
         if self.kernel.sum() <= 0:
             energy: dict[str, float] = {}
         else:
-            # A per-layer acquisition names a row only for the layers it read; a layer with no row has no subspace
-            # to read (issue #140).
+            r = normalize_direction(self.direction)
+            rows = r.reshape(1, -1) if r.dim() == 1 else r
+            rows_by_layer = self.rows_by_layer
+
+            def rows_for(layer: int) -> torch.Tensor:
+                if rows_by_layer is None:
+                    return rows
+                return rows[int(rows_by_layer[layer])].reshape(1, -1)
+
             layers = [i for i in range(self.num_layers)
-                      if self.rows_by_layer is None or i in self.rows_by_layer]
-            if self._snapshot is None:
-                # Read outside a trial, the weights are copied first so they can be put back.
-                self._save()
+                      if rows_by_layer is None or i in rows_by_layer]
+            layer_set = set(layers)
             energy = {}
             not_read: list[dict] = []
+            gammas = self.gammas or {}
+            input_gains = self.input_gains or {}
+
+            # Group module names by (kind, layer) once so we don't scan all modules per layer.
+            by_layer: dict[tuple[str, int], list[str]] = {}
+            for kind, names in (("attn", self.modules["attn"]),
+                                ("mlp", self.modules["mlp"]),
+                                ("input", (self.modules.get("attn_in") or []) if self.targets == "out+qkv" else [])):
+                for name in names:
+                    lyr = _layer_index(name)
+                    if lyr in layer_set:
+                        by_layer.setdefault((kind, lyr), []).append(name)
+            fused_by_layer: dict[int, list[dict]] = {}
+            for entry in (self.modules.get("fused") or []):
+                if entry.get("axis") is None:
+                    continue
+                lyr = _layer_index(entry["parameter"])
+                if lyr in layer_set:
+                    fused_by_layer.setdefault(lyr, []).append(entry)
+
             kinds = ["attn", "mlp"] + (["input"] if self.targets == "out+qkv" else [])
-            # One layer and one kind at a time: a layer the trials never reach (excluded, outside the kernel) or a
-            # side they never put a strength on can hold a gain the edit refuses, and a refusal there is not a
-            # refusal of the trial. Such a layer is left out of the total and named (PR #811 review round 1). Each
-            # module's removal is read on its own weight, so the layers do not need putting back between calls.
-            try:
+            with torch.no_grad():
                 for layer in layers:
+                    read_rows = rows_for(layer)
                     for kind in kinds:
-                        one = {layer: 1.0}
                         try:
-                            stats = apply_edit(
-                                self.model, self.direction, attn_alphas=one if kind == "attn" else {},
-                                mlp_alphas=one if kind == "mlp" else {},
-                                attn_modules=self.modules["attn"], mlp_modules=self.modules["mlp"],
-                                fused_modules=self.modules.get("fused"), norm_mode=self.norm_mode,
-                                gammas=self.gammas, rows_by_layer=self.rows_by_layer,
-                                input_modules=(self.modules.get("attn_in") or []),
-                                input_alphas=(one if kind == "input" else {}) if self.targets == "out+qkv" else None,
-                                input_gains=self.input_gains, input_gain_by_name=self.input_gain_by_name,
-                                undo=self._snapshot)
+                            if kind in ("attn", "mlp"):
+                                inexact = (gammas.get(f"{kind}_not_exact") or {}).get(layer)
+                                if inexact is not None:
+                                    raise ValueError(str(inexact))
+                                g_layer = (gammas.get(kind, {}) or {}).get(layer)
+                                if g_layer is not None:
+                                    output_gain_read(g_layer, f"{kind} layer {layer}")
+                            layer_total = 0.0
+                            if kind == "mlp":
+                                for entry in fused_by_layer.get(layer, ()):
+                                    param = edit_param(self.model, entry["parameter"])
+                                    if param is None or param.device.type == "meta":
+                                        continue
+                                    axis = int(entry["axis"])
+                                    side = entry.get("output_side", "first")
+                                    slice_shape = [s for i, s in enumerate(param.shape) if i != axis]
+                                    if fused_slice_output_mismatch(slice_shape, rows.shape[-1], side) is not None:
+                                        continue
+                                    gain = (gammas.get("mlp", {}) or {}).get(layer)
+                                    gain = gain.to(device=param.device) if gain is not None else None
+                                    compute = projection_compute_dtype(param, gain)
+                                    r_read = read_rows.to(device=param.device, dtype=compute)
+                                    gain_read = gain.to(compute) if gain is not None else None
+                                    left_all = r_read / safe_gain(gain_read) if gain_read is not None else r_read
+                                    left_sq = (left_all ** 2).sum(dim=1)
+                                    moved = torch.moveaxis(param, axis, 0)
+                                    for i in range(moved.shape[0]):
+                                        W_view = moved[i].detach()
+                                        if side == "last":
+                                            W_view = W_view.T
+                                        W_base = W_view.to(compute)
+                                        proj_all = (gain_projection(r_read, gain_read, W_base)
+                                                    if gain_read is not None else r_read @ W_base)
+                                        proj32 = proj_all.to(torch.float32)
+                                        taken = left_sq * (proj32 ** 2).sum(dim=1)
+                                        layer_total += float(taken.sum().item())
+                            for name in by_layer.get((kind, layer), ()):
+                                W = edit_tensor(self.model, name)
+                                if W is None or W.device.type == "meta":
+                                    continue
+                                if kind == "input" and int(W.shape[1]) != int(r.shape[-1]):
+                                    continue
+                                gain = (input_gains.get(name) if kind == "input"
+                                        else (gammas.get(kind, {}) or {}).get(layer))
+                                gain = gain.to(device=W.device) if gain is not None else None
+                                compute = projection_compute_dtype(W, gain)
+                                r_read = read_rows.to(device=W.device, dtype=compute)
+                                gain_read = gain.to(compute) if gain is not None else None
+                                W_base = W.detach().to(compute)
+                                if kind == "input":
+                                    if gain_read is not None:
+                                        left_all = r_read / safe_gain(gain_read)
+                                        proj_all = (W_base @ (gain_read.unsqueeze(0) * r_read).T).T
+                                    else:
+                                        left_all = r_read
+                                        proj_all = (W_base @ r_read.T).T
+                                else:
+                                    left_all = r_read / safe_gain(gain_read) if gain_read is not None else r_read
+                                    proj_all = (gain_projection(r_read, gain_read, W_base)
+                                                if gain_read is not None else r_read @ W_base)
+                                proj32 = proj_all.to(torch.float32)
+                                taken = (left_all ** 2).sum(dim=1) * (proj32 ** 2).sum(dim=1)
+                                layer_total += float(taken.sum().item())
+                            energy[kind] = energy.get(kind, 0.0) + layer_total
                         except ValueError as refused:
                             not_read.append({"layer": layer, "kind": kind, "reason": str(refused)[:300]})
                             continue
-                        energy[kind] = energy.get(kind, 0.0) + float(sum((stats.get("by_row") or {}).get(kind)
-                                                                         or []))
-            finally:
-                self._restore()
             self._subspace_energy_not_read = not_read
         self._subspace_energy_cache = (key, energy)
         return energy
