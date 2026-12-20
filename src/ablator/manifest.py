@@ -21,6 +21,18 @@ from typing import Any
 
 import yaml
 
+# Prefer LibYAML C-backed loader/dumper when available for faster manifest I/O (issue #1086).
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+_YAML_DUMPER = getattr(yaml, "CSafeDumper", yaml.SafeDumper)
+
+
+def _yaml_load(stream):
+    return yaml.load(stream, Loader=_YAML_LOADER)
+
+
+def _yaml_dump(data, **kwargs):
+    return yaml.dump(data, Dumper=_YAML_DUMPER, **kwargs)
+
 MANIFEST_NAME = "manifest.yaml"
 # The two sides of the claim a direction measurement supports (issue #70). Taking the direction out of the
 # weights measures necessity: the behaviour goes when the direction is gone. Putting the same direction back in
@@ -127,7 +139,7 @@ def load(run_dir: Path) -> dict[str, Any]:
                     continue
             except (ImportError, OSError):
                 pass
-            manifest = yaml.safe_load(f)
+            manifest = _yaml_load(f)
         break
     if isinstance(manifest, dict):
         manifest = RunManifest(manifest)
@@ -234,7 +246,7 @@ def _fold_in_disk(target: Path, manifest: dict[str, Any], appended: dict[str, An
     merged = dict(manifest)
     try:
         with open(target, encoding="utf-8") as f:
-            disk = yaml.safe_load(f)
+            disk = _yaml_load(f)
     except (FileNotFoundError, PermissionError):
         # A record this user may write but not read is written as before, without the read-back (PR #748 review
         # round 1).
@@ -329,7 +341,7 @@ def _write(run_dir: Path, manifest: dict[str, Any], replace: bool, appended: dic
         # the write does not put the record back as this process read it (issue #682). The caller's manifest takes
         # the folded record only once it is written, so a write that did not land leaves it as handed (issue #400).
         merged = dict(manifest) if replace else _fold_in_disk(target, manifest, appended)
-        _write_text(target, yaml.safe_dump(merged, allow_unicode=True, sort_keys=False))
+        _write_text(target, _yaml_dump(merged, allow_unicode=True, sort_keys=False))
         _take_merged(manifest, merged)
         _remember(manifest)
     return True

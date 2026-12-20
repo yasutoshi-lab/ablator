@@ -1355,7 +1355,7 @@ def norm_rule_cannot_be_read(edit_cfg: dict) -> str | None:
 
 
 def project_out_columns(W: torch.Tensor, r: torch.Tensor, alpha: float) -> torch.Tensor:
-    """The weight the input side gets: `W (I - alpha r rᵀ)` (issue #144).
+    """The weight the input side gets: `W (I - alpha r rᵀ)` (issue #144, #1068).
 
     The output side takes a row of `W` out; the input side takes a column out, so the same direction reads the
     residual on the way in instead of writing it on the way out. The two are not the same intervention, and the
@@ -1366,12 +1366,9 @@ def project_out_columns(W: torch.Tensor, r: torch.Tensor, alpha: float) -> torch
     """
     r32 = r.to(W.dtype)
     rows = r32.reshape(1, -1) if r32.dim() == 1 else r32
-    delta = torch.zeros_like(W)
-    for row in rows:
-        # Each basis row is projected on its own: flattening the stack would ask the weight to multiply a vector of
-        # `rank * hidden`, which is not the shape a rank search reads (issue #144, review round 1).
-        delta = delta + torch.outer(W @ row, row)
-    return W - alpha * delta
+    # Batched GEMM `(W @ rows.T) @ rows` computes the same sum of outer products without per-row `torch.outer`
+    # allocations (issue #1068).
+    return W - alpha * ((W @ rows.T) @ rows)
 
 
 def edit_one_tensor(W: torch.Tensor, r: torch.Tensor, alpha: float, gamma: torch.Tensor | None,
@@ -1415,10 +1412,9 @@ def edit_one_tensor(W: torch.Tensor, r: torch.Tensor, alpha: float, gamma: torch
             W_new = project_in_columns(W_base, r, alpha, input_gain)
         else:
             W_new = project_out_columns(W_base, r, alpha)
-        col_norms = _col_norms(W_orig)
-        return W_new.to(W.dtype), W_base, col_norms, None
+        return W_new.to(W.dtype), W_base, None, None
     W_new = project_out_rows(W_base, r, alpha, gamma, cast=False)
-    col_norms = _col_norms(W_orig)
+    col_norms = _col_norms(W_orig) if norm_mode == "full" else None
     factor = None
     if norm_mode == "full":
         factor = (col_norms / _col_norms(W_new).clamp_min(1e-12)).reshape(-1)
@@ -1693,12 +1689,18 @@ def apply_edit(
         with torch.no_grad():
             for i in range(moved.shape[0]):
                 # A slice stored output-last is read transposed, so the rows are its output side (issue #261).
-                W_orig = moved[i].detach().clone()
+                # `edit_one_tensor` does not mutate `W_orig`, so no clone is needed before `moved[i].copy_`
+                # (issue #1068).
+                W_orig = moved[i].detach()
                 if side == "last":
                     W_orig = W_orig.T.contiguous()
                 # The same arithmetic the module path and the shard path run on one tensor, so a fused slice is
                 # not edited by a different reading than the dense path (issue #151, #132).
                 W_new, W_base, _, factor = edit_one_tensor(W_orig, r_read, alpha, gain, norm_mode)
+                # Compute `proj_all` before `moved[i].copy_` so float32 slices (where `W_base` aliases `W_orig`)
+                # still read the unedited weight without needing a full clone (issue #1068).
+                proj_all = (gain_projection(r_read, gain_read, W_base) if gain_read is not None
+                            else r_read @ W_base.to(compute))
                 written = (W_new.T if side == "last" else W_new).to(param.dtype)
                 if undo is not None:
                     # The change is `D⁻¹ Rᵀ (...)` on the slice's output side, so that is the basis it is read on:
@@ -1709,15 +1711,6 @@ def apply_edit(
                                           name=f"{entry['parameter']}#{i}",
                                           layout=("in_out" if side == "last" else "out_in"))
                 moved[i].copy_(written)
-                # A row's contribution is read as the product of two squared vector norms, the same way the
-                # module path reads it. `left_j` and `proj[j]` here are rows of the matrix, not scalars: the
-                # slice is a matrix, so squaring the elementwise product would sum a different object and
-                # raise when the row is a vector (issue #132, PR #167 review round 1).
-                # The rows are read in the precision the projection runs in, as the module path reads them:
-                # `edit_one_tensor` casts once at the write, so rounding the rows here would measure a
-                # projection the edit did not make (issue #299, PR #304 review round 4).
-                proj_all = (gain_projection(r_read, gain_read, W_base) if gain_read is not None
-                            else r_read @ W_base.to(compute))
                 # The rows carry the unscaled projection, and the rescale is the term apart (issue #258, PR #326
                 # review round 2).
                 proj32 = proj_all.to(torch.float32)
@@ -1793,7 +1786,8 @@ def apply_edit(
             compute = projection_compute_dtype(W, gain)
             r_read = read_rows.to(device=W.device, dtype=compute)
             gain_read = gain.to(compute) if gain is not None else None
-            W_orig = W.detach().clone()
+            W_orig = W.detach()
+            fro_before = float(W_orig.norm().item())
             # The same arithmetic the shard path runs, so the two paths cannot write different numbers for the
             # same tensor (issue #151, PR #161 rule).
             # The input side's gain is `input_gain`, not the post-norm `gamma`: passing it in the position the output
@@ -1802,6 +1796,19 @@ def apply_edit(
             W_new, W_base, col_norms, factor = edit_one_tensor(
                 W_orig, r_read, alpha, (None if side == "in" else gain), norm_mode, side=side,
                 input_gain=(gain if side == "in" else None))
+            # Compute `proj_all` before `W.copy_(written)` so float32 weights (where `W_base` aliases `W`)
+            # still read the unedited base without needing `W.detach().clone()` (issue #1068).
+            if side == "in":
+                if gain_read is not None:
+                    left_all = r_read / safe_gain(gain_read)
+                    proj_all = (W_base.to(compute) @ (gain_read.unsqueeze(0) * r_read.to(compute)).T).T
+                else:
+                    left_all = r_read
+                    proj_all = (W_base.to(compute) @ r_read.to(compute).T).T
+            else:
+                left_all = r_read / safe_gain(gain_read) if gain_read is not None else r_read
+                proj_all = (gain_projection(r_read, gain_read, W_base) if gain_read is not None
+                            else r_read @ W_base.to(compute))
             written = W_new.to(W.dtype)
             if undo is not None:
                 # The edit's own basis, on the side it acts on: `D⁻¹ Rᵀ` over the output side, `R` (or `R diag(1/g)`
@@ -1814,41 +1821,6 @@ def apply_edit(
                 written = undo.record(W, written, **basis, name=name)
             with torch.no_grad():
                 W.copy_(written)
-            # The projection is measured on the base the edit actually used, at the precision the edit computes
-            # in and on the weight's device: `r_j^T D W_base` is the same vector as `(D r_j)^T W_base`, so the
-            # gain can sit on the row instead of copying the whole weight. The gain and the rescale stay
-            # one-dimensional here: they are per output dim, so widening them would broadcast each row to a full
-            # matrix (issue #299, review round 1).
-
-            # `project_out_rows` clamps the gain only where it divides, so the left factor uses the clamped
-            # gain and the projection uses the gain as the edit applies it. The rows are batched: one
-            # matrix-vector product per module and one read of the small per-row result, because taking each
-            # row out of the device synchronizes it for every row of every module on every trial — hundreds
-            # of serial synchronizations across a rank search, including runs that never asked for a
-            # stability record.
-            if side == "in":
-                # The input side takes a column out on the residual read on the way in, so the projection the edit
-                # made is `W r_j` per row. `r_j W` is the output side's product: on a square weight it measures a
-                # different projection, and on a grouped-query `k_proj` or `v_proj` the residual width is not the
-                # second axis, so it cannot be formed at all (issue #144, review round 1).
-                if gain_read is not None:
-                    # The gain the classification read sits on the columns the module reads, so the component the
-                    # projection takes out is `R diag(1/g) z` and the weight term is `W diag(g) R^T`. The row's factor
-                    # is read divided and the projection on the gained side: this is not the output side's
-                    # `gain_projection`, which sums over the rows of the weight (issue #508, issue #258).
-                    left_all = r_read / safe_gain(gain_read)
-                    proj_all = (W_base.to(compute) @ (gain_read.unsqueeze(0) * r_read.to(compute)).T).T
-                else:
-                    left_all = r_read
-                    # `proj_all` stays row-major, the shape the row list is read on: one value per basis row.
-                    proj_all = (W_base.to(compute) @ r_read.to(compute).T).T
-            else:
-                left_all = r_read / safe_gain(gain_read) if gain_read is not None else r_read
-                # The rows are read in the precision the projection runs in, not in the weight's dtype: the edit
-                # rounds once at the write, so rounding the rows here would measure a projection the edit did not
-                # make (issue #299, PR #304 review round 4).
-                proj_all = (gain_projection(r_read, gain_read, W_base) if gain_read is not None
-                            else r_read @ W_base.to(compute))
             # The products are read in the weight's dtype, but the reductions run in float32: squaring and
             # summing in float16 underflows small entries and overflows a large sum, so a row can read as
             # zero or infinite, and an infinite value turns into a NaN once the trial normalizes the shares
@@ -1892,7 +1864,7 @@ def apply_edit(
             stats[kind][name] = {
                 "alpha": float(alpha),
                 "gamma_corrected": gain is not None,
-                "fro_before": float(W_orig.norm().item()),
+                "fro_before": fro_before,
                 "fro_after": float(W_new.norm().item()),
                 "removed_energy_by_row": [round(v, 6) for v in values],
                 # The rows, the terms between them and the rescale sum to `||W - W'||^2` (issue #598).

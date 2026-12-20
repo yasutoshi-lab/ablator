@@ -34,10 +34,32 @@ def _type_name(outtype: str) -> str:
     if outtype not in OUTTYPES:
         raise ValueError(f"outtype {outtype!r}: one of {', '.join(OUTTYPES)}")
     return OUTTYPES[outtype]
-# What a sidecar records beside the conversion it names: the file it describes, and for a quantized type the BF16 file
-# it was made from. A file is read again as the conversion when the rest matches (issue #826).
-RECORDED = ("file", "quantized_from")
+# What a sidecar records beside the conversion it names: the file it describes, for a quantized type the BF16 file
+# it was made from, and for a local checkpoint the digest of its tokenizer/config files so consumers like strata can
+# verify the tokenizer without re-hashing multi-GB weight shards (issue #826, issue #1078).
+RECORDED = ("file", "quantized_from", "tokenizer_digest")
+TOKENIZER_SIDE_FILES = (
+    "config.json", "tokenizer.json", "tokenizer_config.json", "special_tokens_map.json",
+    "added_tokens.json", "chat_template.jinja", "chat_template.json",
+    "tokenizer.model", "vocab.json", "merges.txt", "vocab.txt", "spiece.model",
+)
 FULL_REVISION = re.compile(r"[0-9a-f]{40}")
+
+
+def tokenizer_content_digest(directory: Path, hashes: dict[str, str] | None = None) -> str:
+    """Content digest of only the tokenizer/config files in a local checkpoint directory (issue #1078)."""
+    from ablator.artifacts import content_digest, hash_file
+
+    directory = Path(directory)
+    if hashes is not None:
+        sub = {name: hashes[name] for name in TOKENIZER_SIDE_FILES if name in hashes}
+    else:
+        sub = {}
+        for name in TOKENIZER_SIDE_FILES:
+            p = directory / name
+            if p.is_file():
+                sub[name] = hash_file(p)
+    return content_digest(sub)
 
 
 def gguf_path(out_dir: Path, repo: str, revision: str, outtype: str = OUTTYPE) -> Path:
@@ -96,7 +118,8 @@ def convert(engine: LlamaCpp, repo: str, revision: str, out_dir: Path, *, run: C
 
 
 def convert_local(engine: LlamaCpp, directory: Path, out_dir: Path, *, run: Callable = subprocess.run,
-                  echo: Callable[[str], None] = print, outtype: str = OUTTYPE) -> Path:
+                  echo: Callable[[str], None] = print, outtype: str = OUTTYPE,
+                  _precomputed: tuple[str, str] | None = None) -> Path:
     """The GGUF of a local checkpoint directory in ``outtype``, named by its path and the digest of its content."""
     from ablator.artifacts import artifact_hashes, content_digest
 
@@ -104,7 +127,12 @@ def convert_local(engine: LlamaCpp, directory: Path, out_dir: Path, *, run: Call
     directory = Path(directory).resolve()
     if not (directory / "config.json").is_file():
         raise ValueError(f"{directory} holds no config.json, so it is not a checkpoint to convert")
-    digest = content_digest(artifact_hashes(directory))
+    if _precomputed is not None:
+        digest, tok_digest = _precomputed
+    else:
+        hashes = artifact_hashes(directory)
+        digest = content_digest(hashes)
+        tok_digest = tokenizer_content_digest(directory, hashes)
     # The path is part of the key: two directories with one name and one content are two checkpoints, each named
     # by its own path in its sidecar (review round 3).
     import hashlib
@@ -120,9 +148,10 @@ def convert_local(engine: LlamaCpp, directory: Path, out_dir: Path, *, run: Call
 
     base = None
     if outtype in QUANTIZED:
-        base = lambda: convert_local(engine, directory, out_dir, run=run, echo=echo)
+        base = lambda: convert_local(engine, directory, out_dir, run=run, echo=echo,
+                                     _precomputed=(digest, tok_digest))
     return _convert(engine, out, str(directory), digest, lambda: directory, run=run, echo=echo, check=unchanged,
-                    outtype=outtype, base=base)
+                    outtype=outtype, base=base, extra_recorded={"tokenizer_digest": tok_digest})
 
 
 def converted_by(converter) -> dict | None:
@@ -143,7 +172,8 @@ def same_conversion(have: dict, want: dict, keys) -> bool:
 
 def _convert(engine: LlamaCpp, out: Path, repo: str, revision: str, source: Callable[[], Path], *,
              run: Callable, echo: Callable[[str], None], check: Callable[[Path], None] | None = None,
-             outtype: str = OUTTYPE, base: Callable[[], Path] | None = None) -> Path:
+             outtype: str = OUTTYPE, base: Callable[[], Path] | None = None,
+             extra_recorded: dict | None = None) -> Path:
     """``base``, for a quantized type, is the BF16 GGUF of the same checkpoint, converted first when it is missing."""
     want = {"repo": repo, "revision": revision, "outtype": outtype, "converter": engine.describe()}
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -211,11 +241,12 @@ def _convert(engine: LlamaCpp, out: Path, repo: str, revision: str, source: Call
                 partial.unlink(missing_ok=True)
                 raise
         # The sidecar is written before the file takes its name, so a GGUF under its final name always has one.
-        sidecar(out).write_text(json.dumps({**want, **made_from}, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        recorded = {**(extra_recorded or {}), **made_from}
+        sidecar(out).write_text(json.dumps({**want, **recorded}, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         partial.rename(out)
         # The sidecar then names the file it describes, so a file written or replaced after it is not read as the
         # conversion (review round 12).
-        _name_file(out, {**want, **made_from})
+        _name_file(out, {**want, **recorded})
         return out
 
 

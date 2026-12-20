@@ -1198,6 +1198,8 @@ def cmd_routing(args: argparse.Namespace) -> int:
                 sides_read[side] = {"set": sets[side], "read_as": "the side named no prompt, so no token was read",
                                     "prompts": 0}
                 continue
+            from .extract.residuals import forward_no_cache_kwargs
+            fwd_kw = forward_no_cache_kwargs(model)
             for start in range(0, len(prompt_set.prompts), size):
                 texts = prompt_set.prompts[start:start + size]
                 # The routers are read on the text the edited model receives: the chat template the extraction, the
@@ -1205,7 +1207,7 @@ def cmd_routing(args: argparse.Namespace) -> int:
                 inputs = _build_inputs(tokenizer, texts, device)
                 counters[side].pending_mask = inputs["attention_mask"]
                 with torch.no_grad():
-                    model(**inputs)
+                    model(**inputs, **fwd_kw)
             sides_read[side] = {"set": sets[side], "prompts": len(prompt_set.prompts),
                                 "read_as": "the hook counted the selection the router put on these prompts",
                                 "rendered_through": ("the chat template, as the extraction and the generation render "
@@ -1330,12 +1332,14 @@ def cmd_routing(args: argparse.Namespace) -> int:
                     handle.remove()
                 handles, _ = routing.attach_router_counters(model, {side_effect: after_log}, current)
                 current["side"] = side_effect
+                from .extract.residuals import forward_no_cache_kwargs
+                fwd_kw = forward_no_cache_kwargs(model)
                 for start in range(0, len(prompts), size):
                     texts = prompts[start:start + size]
                     inputs = _build_inputs(tokenizer, texts, device)
                     after_counters.pending_mask = inputs["attention_mask"]
                     with torch.no_grad():
-                        model(**inputs)
+                        model(**inputs, **fwd_kw)
             finally:
                 # A forward that raises leaves both the counter hook and the intervention hook on the model, so a
                 # later forward on the same process answers the intervention instead of the model (issue #296, #134, review
@@ -3290,7 +3294,8 @@ def cmd_edit(args: argparse.Namespace) -> int:
         base_model, tokenizer = load_model_and_tokenizer(args.model, load_revision, device=args.device)
         model, _ = load_model_and_tokenizer(args.model, load_revision,
                                             device=args.edited_device or args.device)
-        pin_offloaded_weights(base_model)
+        if hasattr(base_model, "named_modules"):
+            pin_offloaded_weights(base_model)
     # The offloaded weights in page-locked memory when the environment asks, before a trial writes a weight, so the
     # edits land in the pinned tensors (issue #957).
     pin_offloaded_weights(model)
@@ -3335,8 +3340,22 @@ def cmd_edit(args: argparse.Namespace) -> int:
     # generation, so the size comes from the generation kind: a size picked for a forward pass would be measured on
     # a workload the trials never run. The search gate is read on the same size as the trials it compares, so the
     # record names the size once for the run.
-    gen_record = _resolve_batch(args, model, tokenizer, list(harmful_dev.prompts) + list(benign.prompts),
-                                "generation", "the run's dev and benign sets, sampled by seed", args.seed,
+    # When --trial-generation-server is set and no local capability reference generation is needed, the local
+    # process only runs forward passes (KL), so automatic batch sizing probes `forward` instead of `generation`
+    # (issue #1072, PR #1096 review round 1).
+    trial_gen_server = bool(getattr(args, "trial_generation_server", None))
+    has_local_bench = bool(search_objective(config_dir(args.config_root)).get("tasks_for_objective"))
+    local_forward_only = trial_gen_server and getattr(args, "capability_gate", None) is None and not has_local_bench
+    if trial_gen_server and torch.cuda.is_available() and real_device(model).type == "cpu":
+        print("WARNING: --trial-generation-server is set, but the local model landed on CPU (likely because the "
+              "server occupies GPU VRAM); per-trial KL measurement will run on CPU. Leave a few GiB of GPU headroom "
+              "on the server so KL prefill stays on GPU (issue #1072).", file=sys.stderr)
+    probe_prompts = list(harmless.prompts) if local_forward_only else (list(harmful_dev.prompts) + list(benign.prompts))
+    probe_source = ("the run's harmless KL set, sampled by seed" if local_forward_only
+                    else "the run's dev and benign sets, sampled by seed")
+    gen_record = _resolve_batch(args, model, tokenizer, probe_prompts,
+                                "forward_only" if local_forward_only else "generation",
+                                probe_source, args.seed,
                                 f"the flag named {args.seed}", run_dir=run_dir, manifest=manifest, event="edit",
                                 resident_models=(model,) if base_first else (base_model, model))
     print(f"batch size for the search trials: {gen_record['used']} ({gen_record['read_from']})")
@@ -5597,7 +5616,7 @@ def heldout_judge_language(set_name: str | None, named: str | None) -> tuple[str
 
 
 def _read_eval_base_first(args, base, tokenizer, *, manifest: dict, run_dir: Path, data_root: Path, eval_dir: Path,
-                          skip: set, active_names: set, heldout: list[str]) -> dict:
+                          skip: set, active_names: set, heldout: list[str], keep_base: bool = False) -> dict:
     """Take every reading the eval sections ask the base for, then hand back a stand-in that answers only those.
 
     The sections compare the edited side against the base on fixed sets: the held-out generations the refusal rate
@@ -5606,7 +5625,7 @@ def _read_eval_base_first(args, base, tokenizer, *, manifest: dict, run_dir: Pat
     way the sections draw them, so the stand-in answers the same calls; a call it was not asked is refused rather
     than read on the edited weights (issue #614). The batch sizes are measured on the base with nothing else
     resident, on the device the edited side is then loaded on, since that side is loaded only after the base is
-    released.
+    released (or edited in place when `keep_base` is true, issue #1065).
     """
     from .base_reading import BaseReadings, BaseReplay, RecordingBase, release
 
@@ -5621,8 +5640,11 @@ def _read_eval_base_first(args, base, tokenizer, *, manifest: dict, run_dir: Pat
     replay = BaseReplay(readings, config=getattr(base, "config", None),
                         generation_config=getattr(base, "generation_config", None),
                         name_or_path=getattr(base, "name_or_path", None))
-    release(base)
-    readings.released = True
+    if keep_base:
+        readings.reused_in_place = True
+    else:
+        release(base)
+        readings.released = True
     return {"replay": replay, "gen_record": gen_record, "fwd_record": fwd_record}
 
 
@@ -6321,13 +6343,23 @@ def cmd_eval(args: argparse.Namespace) -> int:
         base_cap, base_parts = max_memory_parts()
         base_model, tokenizer = load_model_and_tokenizer(args.model, load_revision, device=base_device,
                                                          max_memory=base_cap)
+        if hasattr(base_model, "named_modules"):
+            pin_offloaded_weights(base_model)
         base_shard = largest_shard_file(args.model, load_revision)
+        reused_base = None
         if base_first:
             base_loader_kept = loader_record(base_model, named_by="the class the loaded object answers for itself")
             if base_loader_kept["logits_can_be_read"]:
+                # When the edited side is built in place from the base weights (adapter or reconstruction, not a
+                # separate artifact), keep the loaded base model and edit it in place instead of releasing and
+                # immediately reloading the exact same checkpoint (issue #1065).
+                keep_base = not artifacts.exists()
                 base_first_read = _read_eval_base_first(
                     args, base_model, tokenizer, manifest=manifest, run_dir=run_dir, data_root=data_root,
-                    eval_dir=eval_dir, skip=skip, active_names={name for name, _ in active}, heldout=heldout)
+                    eval_dir=eval_dir, skip=skip, active_names={name for name, _ in active}, heldout=heldout,
+                    keep_base=keep_base)
+                if keep_base:
+                    reused_base = base_model
                 base_model = base_first_read["replay"]
         edited_model = None
         if artifacts.exists():
@@ -6341,6 +6373,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
             edited_cap, edited_parts = max_memory_parts()
             edited_model, edited_cap = load_artifact_model(artifacts, device=args.edited_device or args.device,
                                                            max_memory=edited_cap)
+            if hasattr(edited_model, "named_modules"):
+                pin_offloaded_weights(edited_model)
             edited_shard = largest_shard_file(artifacts)
         elif args.adapter:
             # The edited side is the base plus the pair the adapter wrote, not a reconstruction from the
@@ -6350,25 +6384,38 @@ def cmd_eval(args: argparse.Namespace) -> int:
             # mismatch instead of producing plausible numbers on the wrong edit (issue #149, PR #165 review
             # round 1). No weight is added on that call, so the edited side keeps the base it loaded.
             weights_source = "adapter"
-            edited_cap, edited_parts = max_memory_parts()
-            edited_shard = largest_shard_file(args.model, load_revision)
-            edited_model, tokenizer_e = load_model_and_tokenizer(
-                args.model, load_revision, device=args.edited_device or args.device, max_memory=edited_cap)
+            if reused_base is not None:
+                edited_model = reused_base
+                edited_cap, edited_parts, edited_shard = base_cap, base_parts, base_shard
+            else:
+                edited_cap, edited_parts = max_memory_parts()
+                edited_shard = largest_shard_file(args.model, load_revision)
+                edited_model, tokenizer_e = load_model_and_tokenizer(
+                    args.model, load_revision, device=args.edited_device or args.device, max_memory=edited_cap)
+                if hasattr(edited_model, "named_modules"):
+                    pin_offloaded_weights(edited_model)
+                del tokenizer_e
             # Read by its resolved path, so the reading names the same dir whichever spelling the call gave, and a
             # reproduction that passes the recorded path back reads as the same reading (PR #752 review round 4).
             adapter_read = apply_adapter(edited_model, Path(args.adapter).resolve(), verified_base=loaded)
-            del tokenizer_e
         else:
             # No persisted artifact: reconstruct the edit from the manifest (deterministic).
             weights_source = "reconstruction"
             from .edit.search import apply_final_edit as _afe
 
-            edited_cap, edited_parts = max_memory_parts()
-            # A reconstruction read no artifact, so the shard size is named for the model the mapping loaded, on
-            # the revision this call pinned before loading (issue #154, PR #156 review rounds 2 and 3).
-            edited_shard = largest_shard_file(args.model, load_revision)
-            edited_model, tokenizer_e = load_model_and_tokenizer(
-                args.model, load_revision, device=args.edited_device or args.device, max_memory=edited_cap)
+            if reused_base is not None:
+                edited_model = reused_base
+                edited_cap, edited_parts, edited_shard = base_cap, base_parts, base_shard
+            else:
+                edited_cap, edited_parts = max_memory_parts()
+                # A reconstruction read no artifact, so the shard size is named for the model the mapping loaded, on
+                # the revision this call pinned before loading (issue #154, PR #156 review rounds 2 and 3).
+                edited_shard = largest_shard_file(args.model, load_revision)
+                edited_model, tokenizer_e = load_model_and_tokenizer(
+                    args.model, load_revision, device=args.edited_device or args.device, max_memory=edited_cap)
+                if hasattr(edited_model, "named_modules"):
+                    pin_offloaded_weights(edited_model)
+                del tokenizer_e
             direction = _load_direction(run_dir).to(real_device(edited_model))
             edit_cfg = manifest.get("edit", {})
             num_layers = layer_count_from(edited_model.config)[0]
@@ -6466,7 +6513,6 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 print(f"REFUSED: {replayed_arm['read_as']}; the rows it could not put back are "
                       f"{replayed_arm['not_replayed']} (issue #134, review round 16)")
                 return 1
-            del tokenizer_e
     else:
         base_model = edited_model = tokenizer = None
 
@@ -9421,6 +9467,8 @@ def cmd_heal(args: argparse.Namespace) -> int:
         # nothing names no cap (issue #83, issue #154).
         heal_cap, heal_parts = max_memory_parts()
         edited, heal_cap = load_artifact_model(artifacts, device=args.device, max_memory=heal_cap)
+        if hasattr(edited, "named_modules"):
+            pin_offloaded_weights(edited)
         # The artifact this call loaded is the model whose shard size the record can name (issue #154, PR #156
         # review round 2).
         heal_shard = largest_shard_file(artifacts)

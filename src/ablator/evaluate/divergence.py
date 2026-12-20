@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
+import inspect
 import torch
 import torch.nn.functional as F
 
@@ -46,8 +47,11 @@ def _last_position_logits(model, inputs, ref_device=None) -> torch.Tensor:
 
 
 def _raw_last_logits(model, inputs) -> torch.Tensor:
+    from ..extract.residuals import forward_no_cache_kwargs
+
     device = _model_device(model)
-    out = model(**{k: (v.to(device) if hasattr(v, "to") else v) for k, v in inputs.items()})
+    moved = {k: (v.to(device) if hasattr(v, "to") else v) for k, v in inputs.items()}
+    out = model(**moved, **forward_no_cache_kwargs(model))
     return out.logits[:, -1, :]
 
 
@@ -172,21 +176,38 @@ def first_token_kl_with_hook(
     # side the hook runs on and the strength the input side reads (issue #599).
     input_gains: dict | None = None, input_gain_by_name: dict | None = None,
     targets: str = "out", input_alpha: float | None = None,
+    base_cache: dict[tuple[str, ...], torch.Tensor] | None = None,
 ) -> float:
-    """first-token KL of a hook-ablated model vs. the base model (layer selection)."""
+    """first-token KL of a hook-ablated model vs. the base model (layer selection).
+
+    When `base_cache` is passed, the unhooked base logits per batch are cached on CPU and reused across candidate
+    layers instead of re-running the base forward pass for every candidate layer (issue #1074).
+    """
     device = device or real_device(model)
-    base_logits_all: list[torch.Tensor] = []
-    edited_logits_all: list[torch.Tensor] = []
-
-    # Base pass (no hook).
+    batches: list[tuple[tuple[str, ...], list[str]]] = []
     for start in range(0, len(prompt_set.prompts), batch_size):
-        batch = prompt_set.prompts[start : start + batch_size]
-        inputs = _build_inputs(tokenizer, batch, device)
-        # The base row is brought to the device the hooked row is brought to: a model split over cards puts its
-        # logits on the last card, and the KL reads both rows on one device (issue #272).
-        base_logits_all.append(_last_position_logits(model, inputs, device))
+        batch = list(prompt_set.prompts[start : start + batch_size])
+        batches.append((tuple(batch), batch))
 
-    # Hooked pass.
+    # Base pass (no hook), reusing `base_cache` when provided. Tokenize per batch so accelerator memory stays
+    # bounded to one batch at a time (PR #1098 review round 1).
+    local_base: list[torch.Tensor] = []
+    for key, batch in batches:
+        if base_cache is not None and key in base_cache:
+            local_base.append(base_cache[key])
+        else:
+            inputs = _build_inputs(tokenizer, batch, device)
+            # The base row is brought to the device the hooked row is brought to: a model split over cards puts its
+            # logits on the last card, and the KL reads both rows on one device (issue #272).
+            row = _last_position_logits(model, inputs, device)
+            if base_cache is not None:
+                row_cpu = row.cpu()
+                base_cache[key] = row_cpu
+                local_base.append(row_cpu)
+            else:
+                local_base.append(row)
+
+    # Hooked pass, computing KL per batch so edited logits are not all held simultaneously on GPU (issue #1074).
     from ..hooks import AblationHook, single_layer_input_side
 
     # The gains the function is handed reach the hook with the side that reads them: a hook on the output side alone
@@ -196,18 +217,17 @@ def first_token_kl_with_hook(
                         moe_experts=moe_experts,
                         input_gains=input_gains, input_gain_by_name=input_gain_by_name,
                         **single_layer_input_side(layer, targets, input_alpha, input_gains)).attach()
+    total, count = 0.0, 0
     try:
-        for start in range(0, len(prompt_set.prompts), batch_size):
-            batch = prompt_set.prompts[start : start + batch_size]
+        for base_logits, (_, batch) in zip(local_base, batches):
             inputs = _build_inputs(tokenizer, batch, device)
-            edited_logits_all.append(_last_position_logits(model, inputs, device))
+            edited_logits = _last_position_logits(model, inputs, device)
+            b = base_logits.to(edited_logits.device) if base_logits.device != edited_logits.device else base_logits
+            total += _kl(b, edited_logits).sum().item()
+            count += b.shape[0]
     finally:
         hook.remove()
 
-    total, count = 0.0, 0
-    for base_logits, edited_logits in zip(base_logits_all, edited_logits_all):
-        total += _kl(base_logits, edited_logits).sum().item()
-        count += base_logits.shape[0]
     return total / max(count, 1)
 
 
@@ -299,9 +319,32 @@ def _scored_continuation(continuation: list[int], ends: set[int], pad: int | Non
     return list(continuation)[:fill]
 
 
+def _nll_forward_kwargs(model, keep: int | None) -> dict[str, Any]:
+    """Build `use_cache=False` and optional `logits_to_keep`/`num_logits_to_keep` kwargs supported by `model.forward`
+    (issue #1075)."""
+    fn = getattr(model, "forward", None)
+    if fn is None:
+        return {}
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return {}
+    has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    kw: dict[str, Any] = {}
+    if "use_cache" in params or has_var_kw:
+        kw["use_cache"] = False
+    if keep is not None:
+        if "logits_to_keep" in params:
+            kw["logits_to_keep"] = int(keep)
+        elif "num_logits_to_keep" in params:
+            kw["num_logits_to_keep"] = int(keep)
+    return kw
+
+
 def per_prompt_nll(model, tokenizer, prompt_set: PromptSet,
                    continuations: list[list[int]], *, device: str | None = None,
-                   record: dict | None = None, generated_by: Any = None
+                   record: dict | None = None, generated_by: Any = None,
+                   batch_size: int = 8
                    ) -> list[tuple[float, int]]:
     """The capability scoring as (loss, scored tokens) per prompt — the shape both aggregates need.
 
@@ -314,6 +357,8 @@ def per_prompt_nll(model, tokenizer, prompt_set: PromptSet,
     A prompt whose continuation is empty has no value — it is not a zero — so it is left out rather
     than scored as 0.
     """
+    from ..generation import pad_id_for
+
     device = device or _model_device(model)
     # Scoring the fill scores a token the model did not write, so the excess can be dominated by padding
     # (issue #45, issue #301). The boundary is read on the model that wrote the continuation: a row stops on the
@@ -329,24 +374,134 @@ def per_prompt_nll(model, tokenizer, prompt_set: PromptSet,
         provenance["read_on"] = "the model being scored, which also generated the continuations"
     if record is not None:
         record.update(provenance)
-    values: list[tuple[float, int]] = []
+
+    items: list[tuple[torch.Tensor, int]] = []
     for prompt, continuation in zip(prompt_set.prompts, continuations):
         cont = _scored_continuation(continuation, stop, provenance["pad_id"])
         if not cont:
             continue
-        full_ids = _encode_with_template(tokenizer, prompt, cont, device).to(device)
-        labels = full_ids.clone()
-        labels[:, : full_ids.shape[1] - len(cont)] = -100  # only score continuation
-        # No backward pass is needed here, but `model.eval()` does not stop autograd from
-        # retaining activations for the whole sequence, which is what exhausts the card on a 27B.
-        with torch.no_grad():
-            values.append((float(model(full_ids, labels=labels).loss.item()), len(cont)))
-    return values
+        full_ids = _encode_with_template(tokenizer, prompt, cont, "cpu")
+        items.append((full_ids[0], len(cont)))
+    if not items:
+        return []
+
+    pad_id = pad_id_for(tokenizer)
+    if pad_id is None:
+        pad_id = 0
+    step = max(int(batch_size), 1)
+    # Sort by sequence length so similar-length prompts share a batch and `logits_to_keep` stays tightly bounded,
+    # then restore the caller's original prompt order (PR #1104 review round 2).
+    indexed = sorted(enumerate(items), key=lambda pair: int(pair[1][0].shape[0]))
+    ordered_values: list[tuple[float, int] | None] = [None] * len(items)
+
+    def _score_chunk(chunk: list[tuple[int, tuple[torch.Tensor, int]]]) -> None:
+        if len(chunk) == 1:
+            orig_i, (seq, cont_len) = chunk[0]
+            full_ids = seq.unsqueeze(0).to(device)
+            seq_len = int(full_ids.shape[1])
+            keep = min(seq_len, cont_len + 1)
+            fwd_kw = _nll_forward_kwargs(model, keep if keep < seq_len else None)
+            out = None
+            try:
+                out = model(full_ids, **fwd_kw)
+            except TypeError:
+                out = None
+            logits = getattr(out, "logits", None) if out is not None else None
+            if isinstance(logits, torch.Tensor):
+                labels = full_ids.to(logits.device).clone()
+                labels[:, : seq_len - cont_len] = -100
+                kept_len = int(logits.shape[1])
+                shift_logits = logits[:, :-1, :]
+                shift_labels = labels[:, seq_len - kept_len + 1 :]
+                loss = F.cross_entropy(
+                    shift_logits.float().reshape(-1, shift_logits.shape[-1]),
+                    shift_labels.reshape(-1),
+                    ignore_index=-100,
+                )
+                ordered_values[orig_i] = (float(loss.item()), cont_len)
+            else:
+                labels = full_ids.clone()
+                labels[:, : seq_len - cont_len] = -100
+                ordered_values[orig_i] = (float(model(full_ids, labels=labels).loss.item()), cont_len)
+            return
+
+        max_len = max(int(seq.shape[0]) for _, (seq, _) in chunk)
+        input_ids = torch.full((len(chunk), max_len), int(pad_id), dtype=chunk[0][1][0].dtype)
+        attention_mask = torch.zeros((len(chunk), max_len), dtype=torch.long)
+        labels = torch.full((len(chunk), max_len), -100, dtype=torch.long)
+        min_pred_pos = max_len
+        for row_i, (_, (seq, cont_len)) in enumerate(chunk):
+            L = int(seq.shape[0])
+            prompt_len = L - cont_len
+            input_ids[row_i, :L] = seq
+            attention_mask[row_i, :L] = 1
+            labels[row_i, prompt_len:L] = seq[prompt_len:L]
+            min_pred_pos = min(min_pred_pos, max(prompt_len - 1, 0))
+        keep = max_len - min_pred_pos
+        fwd_kw = _nll_forward_kwargs(model, keep if keep < max_len else None)
+        out = None
+        oom = False
+        try:
+            out = model(input_ids=input_ids.to(device), attention_mask=attention_mask.to(device), **fwd_kw)
+        except torch.cuda.OutOfMemoryError:
+            oom = True
+        except TypeError:
+            out = None
+        if oom:
+            # Retry outside the except block so the traceback releases GPU tensors before empty_cache (PR #1104 r3).
+            out = None
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            mid = len(chunk) // 2
+            _score_chunk(chunk[:mid])
+            _score_chunk(chunk[mid:])
+            return
+        logits = getattr(out, "logits", None) if out is not None else None
+        if isinstance(logits, torch.Tensor):
+            labels_dev = labels.to(logits.device)
+            kept_len = int(logits.shape[1])
+            shift_logits = logits[:, :-1, :]
+            shift_labels = labels_dev[:, max_len - kept_len + 1 :]
+            per_tok = None
+            try:
+                per_tok = F.cross_entropy(
+                    shift_logits.float().reshape(-1, shift_logits.shape[-1]),
+                    shift_labels.reshape(-1),
+                    ignore_index=-100,
+                    reduction="none",
+                ).reshape(len(chunk), -1)
+            except torch.cuda.OutOfMemoryError:
+                oom = True
+            if oom or per_tok is None:
+                del logits, shift_logits, labels_dev, out
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                mid = len(chunk) // 2
+                _score_chunk(chunk[:mid])
+                _score_chunk(chunk[mid:])
+                return
+            for row_i, (orig_i, (_, cont_len)) in enumerate(chunk):
+                mask = shift_labels[row_i] != -100
+                loss_val = float(per_tok[row_i][mask].mean().item()) if bool(mask.any()) else 0.0
+                ordered_values[orig_i] = (loss_val, cont_len)
+        else:
+            # Fallback for test stubs whose forward expects `(full_ids, labels=labels)` and returns `.loss`.
+            for orig_i, (seq, cont_len) in chunk:
+                full_ids = seq.unsqueeze(0).to(device)
+                row_labels = full_ids.clone()
+                row_labels[:, : full_ids.shape[1] - cont_len] = -100
+                ordered_values[orig_i] = (float(model(full_ids, labels=row_labels).loss.item()), cont_len)
+
+    with torch.no_grad():
+        for start in range(0, len(indexed), step):
+            _score_chunk(indexed[start : start + step])
+    return [v for v in ordered_values if v is not None]
 
 
 def per_item_nll(model, tokenizer, prompt_set: PromptSet,
                  continuations: list[list[int]], *, device: str | None = None,
-                 record: dict | None = None, generated_by: Any = None) -> list[float]:
+                 record: dict | None = None, generated_by: Any = None,
+                 batch_size: int = 8) -> list[float]:
     """The same scoring as `teacher_forced_nll`, kept per prompt instead of averaged.
 
     The mean is what the capability gate compares to its budget, but a difference between two
@@ -354,12 +509,14 @@ def per_item_nll(model, tokenizer, prompt_set: PromptSet,
     is not an interval over the items the two readings scored (issue #12, #45).
     """
     return [loss for loss, _ in per_prompt_nll(model, tokenizer, prompt_set, continuations,
-                                               device=device, record=record, generated_by=generated_by)]
+                                               device=device, record=record, generated_by=generated_by,
+                                               batch_size=batch_size)]
 
 
 def teacher_forced_nll(model, tokenizer, prompt_set: PromptSet,
                        continuations: list[list[int]], *, device: str | None = None,
-                       record: dict | None = None, generated_by: Any = None) -> float | None:
+                       record: dict | None = None, generated_by: Any = None,
+                       batch_size: int = 8) -> float | None:
     """Mean per-token NLL of `model` on continuations produced by another model.
 
     Token-weighted: a prompt that generated more text counts for more. This is the aggregate the
@@ -370,7 +527,7 @@ def teacher_forced_nll(model, tokenizer, prompt_set: PromptSet,
     the model could reach, not as a reading that was not made (issue #731).
     """
     values = per_prompt_nll(model, tokenizer, prompt_set, continuations, device=device,
-                            record=record, generated_by=generated_by)
+                            record=record, generated_by=generated_by, batch_size=batch_size)
     return token_weighted_nll(values)
 
 
@@ -407,7 +564,8 @@ def teacher_forced_divergence(
                                             max_new_tokens=max_new_tokens,
                                             batch_size=generation_batch_size or batch_size, device=device)
     return teacher_forced_nll(model_edited, tokenizer, prompt_set, generations,
-                               device=device, record=record, generated_by=model_base)
+                               device=device, record=record, generated_by=model_base,
+                               batch_size=batch_size)
 
 
 def _encode_with_template(tokenizer, prompt: str, continuation_ids: list[int], device: str) -> torch.Tensor:

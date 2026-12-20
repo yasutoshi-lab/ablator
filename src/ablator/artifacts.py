@@ -12,6 +12,7 @@ package.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 from pathlib import Path
@@ -24,12 +25,24 @@ INDEX_NAMES = ("model.safetensors.index.json", "pytorch_model.bin.index.json")
 
 
 def hash_file(path: Path) -> str:
-    """SHA256 of one file, read in chunks so a 50 GB shard is not put in memory (issue #150, issue #26)."""
-    h = hashlib.sha256()
+    """SHA256 of one file, read in chunks so a 50 GB shard is not put in memory (issue #150, issue #26, #1077)."""
     with open(path, "rb") as f:
+        if hasattr(hashlib, "file_digest"):
+            return hashlib.file_digest(f, "sha256").hexdigest()
+        h = hashlib.sha256()
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
-    return h.hexdigest()
+        return h.hexdigest()
+
+
+def _hash_files_parallel(items: list[tuple[str, Path]]) -> dict[str, str]:
+    """Hash multiple `(key, path)` pairs in parallel (SHA256 releases the GIL) while preserving key order (#1077)."""
+    if len(items) <= 1:
+        return {k: hash_file(p) for k, p in items}
+    workers = min(8, len(items))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        digests = list(pool.map(hash_file, [p for _, p in items]))
+    return {k: d for (k, _), d in zip(items, digests)}
 
 
 def verify_artifact(path: Path, expected: dict[str, int] | None = None,
@@ -75,7 +88,8 @@ def verify_artifact(path: Path, expected: dict[str, int] | None = None,
 
     # The content is read only when a recorded hash asks for it, so a check that read no content cannot name a
     # hash (issue #150).
-    hashes = {name: hash_file(path / name) for name in sorted(expected_hashes or {}) if (path / name).is_file()}
+    to_hash = [(name, path / name) for name in sorted(expected_hashes or {}) if (path / name).is_file()]
+    hashes = _hash_files_parallel(to_hash)
     # A name the record put for content, with no file on disk, is a file the check could not read. The index alone
     # does not name it, so the content check names it (issue #150, PR #161 review round 1).
     missing += sorted(n for n in (expected_hashes or {}) if not (path / n).is_file() and n not in missing)
@@ -95,15 +109,22 @@ def verify_artifact(path: Path, expected: dict[str, int] | None = None,
             "hash_mismatch": mismatch}
 
 
-def artifact_hashes(path: Path) -> dict[str, str]:
+def artifact_hashes(path: Path, *, precomputed: dict[str, str] | None = None) -> dict[str, str]:
     """The content hash of every file the directory holds, read at the moment the check is asked for it.
 
     The weights are not the only files a reader loads: the config, the tokenizer and the chat template change what
     the weights compute, and publish uploads every file in the directory. A record that hashed the weights alone
     let a changed `config.json` or a leftover shard through the gate, so every file is named (issue #288).
+
+    `precomputed` lets a caller that just copied a file byte-for-byte supply the SHA256 computed during the copy
+    so unchanged shards are not read a second time from disk (issue #1077).
     """
     path = Path(path)
-    return {p.name: hash_file(p) for p in sorted(path.iterdir()) if p.is_file()}
+    files = [p for p in sorted(path.iterdir()) if p.is_file()]
+    known = precomputed or {}
+    missing = [(p.name, p) for p in files if p.name not in known]
+    computed = _hash_files_parallel(missing)
+    return {p.name: known[p.name] if p.name in known else computed[p.name] for p in files}
 
 
 def content_digest(hashes: dict[str, str]) -> str:

@@ -52,13 +52,15 @@ def engine_module_name(name: str, model_type: str | None) -> str:
 
 
 def pad_experts(factors: dict[str, tuple[torch.Tensor, torch.Tensor]], *, model_type: str | None, num_experts: int,
-                hidden: int, intermediate: int) -> dict[str, tuple[torch.Tensor, torch.Tensor]]:
+                hidden: int, intermediate: int,
+                dtype: torch.dtype = torch.bfloat16) -> dict[str, tuple[torch.Tensor, torch.Tensor]]:
     """Fill every expert of a layer whose experts the trial wrote with a zero change where it wrote none.
 
     The engine packs a layer's expert adapters into one tensor per projection, and reads the gate, output and up
     projections of every expert there (vLLM 0.35 `PackedLoRALayerWeights.pack_moe`): a layer where only the output
     side of some experts carries a change is refused. A zero adapter changes nothing, so the change the engine applies
-    is still the trial's (PR #1061, found on the first served run).
+    is still the trial's (PR #1061, found on the first served run). Zero tensors are allocated directly in `dtype`
+    (bfloat16 by default) to avoid allocating hundreds of megabytes of float32 zeros per trial (issue #1072).
     """
     gate, down, up = EXPERT_NAMES.get(str(model_type or "").lower(), DEFAULT_EXPERT_NAMES)
     pattern = re.compile(rf"^(.*\.experts)\.(\d+)\.{re.escape(down)}$")
@@ -70,9 +72,11 @@ def pad_experts(factors: dict[str, tuple[torch.Tensor, torch.Tensor]], *, model_
     for layer in sorted(layers):
         for expert in range(num_experts):
             base = f"{layer}.{expert}"
-            out.setdefault(f"{base}.{down}", (torch.zeros(rank, intermediate), torch.zeros(hidden, rank)))
+            out.setdefault(f"{base}.{down}",
+                           (torch.zeros(rank, intermediate, dtype=dtype), torch.zeros(hidden, rank, dtype=dtype)))
             for name in (gate, up):
-                out.setdefault(f"{base}.{name}", (torch.zeros(rank, hidden), torch.zeros(intermediate, rank)))
+                out.setdefault(f"{base}.{name}",
+                               (torch.zeros(rank, hidden, dtype=dtype), torch.zeros(intermediate, rank, dtype=dtype)))
     return out
 
 
