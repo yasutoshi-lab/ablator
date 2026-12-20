@@ -5727,10 +5727,36 @@ def cmd_decompose_write_groups(args: argparse.Namespace) -> int:
             if isinstance(rec_acq, dict)
             else rec_acq
         )
-        if acq_name is not None and str(acq_name) not in ("stored", "none", "per_layer"):
+        if acq_name == "single_layer":
+            read_spec = rec_acq.get("read") if isinstance(rec_acq, dict) else None
+            if isinstance(read_spec, list) and read_spec:
+                if direction.dim() != 2 or any(int(r) < 0 or int(r) >= direction.shape[0] for r in read_spec):
+                    print(
+                        f"INPUT ERROR: direction_acquisition.read ({read_spec}) is incompatible with stored "
+                        f"direction shape {tuple(direction.shape)}",
+                        file=sys.stderr,
+                    )
+                    return 2
+                direction = direction[[int(r) for r in read_spec]]
+            elif read_spec not in (None, "every row"):
+                print(
+                    f"INPUT ERROR: unsupported single_layer direction_acquisition.read={read_spec!r}; "
+                    "pass an explicit --direction instead",
+                    file=sys.stderr,
+                )
+                return 2
+        elif acq_name is not None and str(acq_name) not in ("stored", "none", "per_layer"):
             print(
                 f"INPUT ERROR: recorded edit used direction_acquisition={acq_name!r}, which transforms the "
                 "stored direction tensor; pass an explicit --direction with the acquired tensor instead",
+                file=sys.stderr,
+            )
+            return 2
+        if (edit_cfg.get("router_arm") or {}).get("layers") or (edit_cfg.get("transplant_arm") or {}).get("layers"):
+            print(
+                "INPUT ERROR: recorded edit includes router_arm / transplant_arm interventions, which cannot "
+                "be represented by pure direction-projection write-group decomposition; pass an explicit "
+                "--direction to run a standalone decomposition",
                 file=sys.stderr,
             )
             return 2

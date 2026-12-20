@@ -1234,11 +1234,52 @@ def test_cli_refuses_taxonomy_stages_and_direction_acquisition_and_flags_overrid
     manifest_mod.write(run_dir, mf, replace=True)
     assert base_args.fn(base_args) == 2
 
-    # 2. direction_acquisition={"mode": "interpolated"} refused
+    # 2. direction_acquisition={"mode": "interpolated"} refused; router_arm / transplant_arm refused
     mf = manifest_mod.load(run_dir)
     mf["edit"] = {"alpha_attn": 1.0, "alpha_mlp": 1.0, "direction_acquisition": {"mode": "interpolated"}}
     manifest_mod.write(run_dir, mf, replace=True)
     assert base_args.fn(base_args) == 2
+
+    mf = manifest_mod.load(run_dir)
+    mf["edit"] = {"alpha_attn": 1.0, "alpha_mlp": 1.0, "router_arm": {"layers": {"0": {"strength": 0.5}}}}
+    manifest_mod.write(run_dir, mf, replace=True)
+    assert base_args.fn(base_args) == 2
+
+    mf = manifest_mod.load(run_dir)
+    mf["edit"] = {"alpha_attn": 1.0, "alpha_mlp": 1.0, "transplant_arm": {"layers": {"0": {"experts": [0]}}}}
+    manifest_mod.write(run_dir, mf, replace=True)
+    assert base_args.fn(base_args) == 2
+
+    # 2b. Default single_layer direction_acquisition (both span "every row" and specific row "[row]") succeeds!
+    mf = manifest_mod.load(run_dir)
+    mf["edit"] = {
+        "alpha_attn": 1.0,
+        "alpha_mlp": 1.0,
+        "targets": "out",
+        "moe_experts": "all",
+        "direction_acquisition": {"mode": "single_layer", "read": "every row"},
+    }
+    manifest_mod.write(run_dir, mf, replace=True)
+    assert base_args.fn(base_args) == 0
+
+    # Also test single_layer selecting a specific row from a stacked tensor
+    stack3 = torch.eye(16)[:3]
+    save_file({"direction": stack3}, str(dir_path))
+    mf = manifest_mod.load(run_dir)
+    mf["edit"] = {
+        "alpha_attn": 1.0,
+        "alpha_mlp": 1.0,
+        "targets": "out",
+        "moe_experts": "all",
+        "direction_acquisition": {"mode": "single_layer", "read": [1]},
+    }
+    manifest_mod.write(run_dir, mf, replace=True)
+    assert base_args.fn(base_args) == 0
+    saved_sl = json.loads((run_dir / "eval" / "write_group_decomposition.json").read_text(encoding="utf-8"))
+    assert saved_sl["rank"] == 1
+    assert saved_sl["matches_recorded_edit"] is True
+    # Restore original 1D direction for subsequent override assertions
+    save_file({"direction": d}, str(dir_path))
 
     # 3. Valid edit + explicit --direction (even pointing to default path) is flagged as an override in report
     mf = manifest_mod.load(run_dir)
