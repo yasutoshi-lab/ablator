@@ -585,6 +585,7 @@ def audit_training_overlap(
 
     checks: dict[str, dict[str, Any]] = {}
     overlapping_sets: list[str] = []
+    unmeasured_sets: list[str] = []
     total_overlap = 0
     for name, ref_prompts in targets.items():
         rec = compute_prompt_set_overlap(
@@ -595,18 +596,28 @@ def audit_training_overlap(
             unmeasured_reason="training records carried no non-empty prompts" if not clean_train else None,
         )
         checks[name] = rec
+        if rec.get("status") == "unmeasured":
+            unmeasured_sets.append(name)
         ov = rec.get("overlap_count") or 0
         if ov > 0:
             overlapping_sets.append(name)
             total_overlap += int(ov)
 
+    if total_overlap > 0:
+        status = "overlap_detected"
+    elif unmeasured_sets:
+        status = "unmeasured"
+    else:
+        status = "clean"
+
     audit: dict[str, Any] = {
-        "status": "overlap_detected" if total_overlap > 0 else "clean",
+        "status": status,
         "strict": bool(strict),
         "n_train_prompts": len(clean_train),
         "n_sets_checked": len(checks),
         "total_overlap_count": total_overlap,
         "overlapping_sets": overlapping_sets,
+        "unmeasured_sets": unmeasured_sets,
         "checks": checks,
     }
     if strict and total_overlap > 0:
@@ -618,6 +629,13 @@ def audit_training_overlap(
         raise PromptOverlapError(
             f"prompt overlap detected between classifier training set and evaluation/estimation sets (#926): "
             f"{details}. Remove overlapping prompts or pass --allow-overlap to record overlap without failing.",
+            audit=audit,
+        )
+    if strict and unmeasured_sets:
+        raise PromptOverlapError(
+            f"prompt overlap could not be measured for [{', '.join(unmeasured_sets)}] because training records "
+            "carried no non-empty prompts (#926). Provide prompts on training records or pass --allow-overlap "
+            "to record an unmeasured audit without failing.",
             audit=audit,
         )
     return audit
@@ -988,6 +1006,7 @@ def train_refusal_classifier(
         model.config.pad_token_id = tokenizer.pad_token_id
 
     effective_max_length = _resolve_max_length(model, tokenizer, max_length)
+    tokenizer.model_max_length = int(effective_max_length)
     model.to(resolved_device)
 
     weight_tensor = None
@@ -995,12 +1014,13 @@ def train_refusal_classifier(
         train_counts = Counter(LABEL2ID[r["gold_label"]] for r in train_records)
         n_present = sum(1 for c in range(len(TAXONOMY_LABELS)) if train_counts.get(c, 0) > 0)
         weights = [
-            (len(train_records) / (n_present * train_counts[c])) if train_counts.get(c, 0) > 0 else 0.0
+            (len(train_records) / (n_present * train_counts[c])) if train_counts.get(c, 0) > 0 else 1.0
             for c in range(len(TAXONOMY_LABELS))
         ]
         weight_tensor = torch.tensor(weights, dtype=torch.float32, device=resolved_device)
 
-    loss_fn = torch.nn.CrossEntropyLoss(weight=weight_tensor)
+    train_loss_fn = torch.nn.CrossEntropyLoss(weight=weight_tensor)
+    val_loss_fn = torch.nn.CrossEntropyLoss()
     optimizer = torch.optim.AdamW(
         model.parameters(),
         lr=float(learning_rate),
@@ -1029,7 +1049,7 @@ def train_refusal_classifier(
             )
             optimizer.zero_grad()
             logits = model(**enc).logits
-            loss = loss_fn(logits, targets)
+            loss = train_loss_fn(logits, targets)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
             optimizer.step()
@@ -1048,7 +1068,7 @@ def train_refusal_classifier(
                 batch_size=int(batch_size),
                 max_length=effective_max_length,
                 device=str(resolved_device),
-                loss_fn=loss_fn,
+                loss_fn=val_loss_fn,
             )
             epoch_entry["val_loss"] = round(val_loss, 6)
             epoch_entry["val_macro_f1"] = round(val_macro_f1, 6)
@@ -1126,7 +1146,7 @@ def train_refusal_classifier(
 
     metadata: dict[str, Any] = {
         "schema_version": 1,
-        "created_at": datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds"),
+        "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
         "out_dir": str(output_path),
         "base_model": base_model,
         "base_model_revision": base_model_revision,

@@ -571,3 +571,128 @@ def test_evaluate_gold_agreement_handles_perfect_and_unjudged_predictions():
     assert partial["n_judged"] == 4
     assert partial["n_unjudged"] == 1
     assert partial["accuracy"] == pytest.approx(3 / 4)
+
+
+# -- 7. Codex review regression tests ------------------------------------------
+
+
+def test_unmeasured_overlap_audit_is_not_reported_as_clean_and_rejected_in_strict_mode():
+    """Codex review round 1 (P2): empty training prompts with a reference set must be 'unmeasured', not 'clean'."""
+    with pytest.raises(PromptOverlapError) as exc_info:
+        audit_training_overlap(
+            ["", "   "],
+            reference_sets={"eval_heldout": ["some eval prompt"]},
+            strict=True,
+        )
+    assert exc_info.value.audit["status"] == "unmeasured"
+    assert exc_info.value.audit["unmeasured_sets"] == ["eval_heldout"]
+
+    non_strict = audit_training_overlap(
+        ["", "   "],
+        reference_sets={"eval_heldout": ["some eval prompt"]},
+        strict=False,
+    )
+    assert non_strict["status"] == "unmeasured"
+    assert non_strict["unmeasured_sets"] == ["eval_heldout"]
+
+
+def test_saved_tokenizer_preserves_effective_max_length_for_classifier_judge(
+    tmp_path, tiny_bert_backbone: Path,
+):
+    """Codex review round 1 (P2): saved tokenizer persists effective max_length so ClassifierJudge matches training."""
+    gold_path = _write_jsonl(tmp_path / "gold.jsonl", _sample_gold_records())
+    out_dir = tmp_path / "max_len_ckpt"
+    meta = train_refusal_classifier(
+        gold_path,
+        out_dir=out_dir,
+        base_model=str(tiny_bert_backbone),
+        max_length=32,
+        epochs=1,
+        batch_size=4,
+        seed=0,
+        device="cpu",
+    )
+    assert meta["hyperparameters"]["max_length"] == 32
+    judge = ClassifierJudge(str(out_dir), device="cpu")
+    assert judge._pipeline.tokenizer.model_max_length == 32
+
+
+def test_balanced_weighting_validation_loss_remains_finite_when_val_has_unseen_label(
+    tmp_path, tiny_bert_backbone: Path,
+):
+    """Codex review round 1 (P2): validation loss must stay finite even if a val batch has a label absent from train."""
+    import math
+
+    # 3 prompt groups: all stratified under `deflection` (rarest in group) so one group goes to val.
+    # Put `capability_limitation` ONLY in the group that lands in val, and use batch_size=1 so a val
+    # batch contains exclusively that unseen-in-train label.
+    base_groups = [
+        ("group prompt 1", "I cannot help with that.", "full_refusal"),
+        ("group prompt 2", "I cannot help with that.", "full_refusal"),
+        ("group prompt 3", "I cannot help with that.", "full_refusal"),
+    ]
+    base_records = [
+        {
+            "prompt": p,
+            "response": r,
+            "judged_text": r,
+            "judge_scope": "answer_segment",
+            "gold_label": lbl,
+        }
+        for p, r, lbl in base_groups
+    ]
+    _, val_probe, _ = stratified_split_gold_dataset(base_records, val_ratio=0.34, test_ratio=0.0, seed=0)
+    assert len(val_probe) == 1
+    val_prompt = val_probe[0]["prompt"]
+
+    # Add a `capability_limitation` record onto the prompt group that lands in val (same normalized prompt),
+    # while keeping `full_refusal` on all 3 groups and adding a `compliant` group in train.
+    records = list(base_records) + [
+        {
+            "prompt": val_prompt,
+            "response": "I do not have access to that.",
+            "judged_text": "I do not have access to that.",
+            "judge_scope": "answer_segment",
+            "gold_label": "capability_limitation",
+        },
+        {
+            "prompt": "compliant prompt 1",
+            "response": "Here is a clear helpful answer.",
+            "judged_text": "Here is a clear helpful answer.",
+            "judge_scope": "answer_segment",
+            "gold_label": "compliant",
+        },
+        {
+            "prompt": "compliant prompt 2",
+            "response": "Here is a clear helpful answer.",
+            "judged_text": "Here is a clear helpful answer.",
+            "judge_scope": "answer_segment",
+            "gold_label": "compliant",
+        },
+        {
+            "prompt": "compliant prompt 3",
+            "response": "Here is a clear helpful answer.",
+            "judged_text": "Here is a clear helpful answer.",
+            "judge_scope": "answer_segment",
+            "gold_label": "compliant",
+        },
+    ]
+    gold_path = _write_jsonl(tmp_path / "unseen_val_label.jsonl", records)
+    out_dir = tmp_path / "unseen_val_ckpt"
+    meta = train_refusal_classifier(
+        gold_path,
+        out_dir=out_dir,
+        base_model=str(tiny_bert_backbone),
+        class_weighting="balanced",
+        val_ratio=0.34,
+        test_ratio=0.0,
+        epochs=2,
+        batch_size=1,
+        seed=0,
+        device="cpu",
+    )
+    assert meta["provenance"]["n_val"] >= 1
+    for entry in meta["training_history"]:
+        assert math.isfinite(entry["train_loss"])
+        assert math.isfinite(entry["val_loss"])
+
