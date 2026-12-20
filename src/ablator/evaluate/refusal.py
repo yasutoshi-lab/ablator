@@ -663,11 +663,15 @@ def judge_batch(judge, responses: list[str], requests: list[str] | None = None,
                 unique_prompts.append(p)
         outputs = list(judge.generate_many(unique_prompts)) if unique_prompts else []
         for i, p in whole_pick:
-            whole[i] = judge.label(outputs[prompt_index[p]])
+            idx = prompt_index[p]
+            if idx < len(outputs):
+                whole[i] = judge.label(outputs[idx])
         for i, p in seg_pick:
-            segment[i] = judge.label(outputs[prompt_index[p]])
+            idx = prompt_index[p]
+            if idx < len(outputs):
+                segment[i] = judge.label(outputs[idx])
         batch_prompts += len(whole_pick) + len(seg_pick)
-    elif hasattr(judge, "classify_many"):
+    elif hasattr(judge, "classify_many_raw"):
         # Batched classifier path (e.g. ClassifierJudge): deduplicate identical (response, request) pairs across
         # whole_text and answer_segment and run one batched pipeline pass while preserving per-scope counters (#1079).
         read_through = "batch"
@@ -1278,8 +1282,8 @@ class ClassifierJudge:
         ]
         try:
             outs = self._pipeline(inputs, truncation=True, batch_size=batch_size)
-        except TypeError:
-            # Test fakes or custom callables that do not accept `batch_size` fall back to per-item calls.
+        except (TypeError, ValueError):
+            # Test fakes or pipelines whose tokenizer has no pad token fall back to per-item calls (#1079).
             outs = [self._pipeline(inp, truncation=True) for inp in inputs]
         if not isinstance(outs, list) or len(outs) != len(items):
             outs = [self._pipeline(inp, truncation=True) for inp in inputs]
