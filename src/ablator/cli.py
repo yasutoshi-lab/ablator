@@ -3290,7 +3290,8 @@ def cmd_edit(args: argparse.Namespace) -> int:
         base_model, tokenizer = load_model_and_tokenizer(args.model, load_revision, device=args.device)
         model, _ = load_model_and_tokenizer(args.model, load_revision,
                                             device=args.edited_device or args.device)
-        pin_offloaded_weights(base_model)
+        if hasattr(base_model, "named_modules"):
+            pin_offloaded_weights(base_model)
     # The offloaded weights in page-locked memory when the environment asks, before a trial writes a weight, so the
     # edits land in the pinned tensors (issue #957).
     pin_offloaded_weights(model)
@@ -6324,7 +6325,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
         base_cap, base_parts = max_memory_parts()
         base_model, tokenizer = load_model_and_tokenizer(args.model, load_revision, device=base_device,
                                                          max_memory=base_cap)
-        pin_offloaded_weights(base_model)
+        if hasattr(base_model, "named_modules"):
+            pin_offloaded_weights(base_model)
         base_shard = largest_shard_file(args.model, load_revision)
         reused_base = None
         if base_first:
@@ -6353,7 +6355,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
             edited_cap, edited_parts = max_memory_parts()
             edited_model, edited_cap = load_artifact_model(artifacts, device=args.edited_device or args.device,
                                                            max_memory=edited_cap)
-            pin_offloaded_weights(edited_model)
+            if hasattr(edited_model, "named_modules"):
+                pin_offloaded_weights(edited_model)
             edited_shard = largest_shard_file(artifacts)
         elif args.adapter:
             # The edited side is the base plus the pair the adapter wrote, not a reconstruction from the
@@ -6371,7 +6374,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 edited_shard = largest_shard_file(args.model, load_revision)
                 edited_model, tokenizer_e = load_model_and_tokenizer(
                     args.model, load_revision, device=args.edited_device or args.device, max_memory=edited_cap)
-                pin_offloaded_weights(edited_model)
+                if hasattr(edited_model, "named_modules"):
+                    pin_offloaded_weights(edited_model)
                 del tokenizer_e
             # Read by its resolved path, so the reading names the same dir whichever spelling the call gave, and a
             # reproduction that passes the recorded path back reads as the same reading (PR #752 review round 4).
@@ -6391,7 +6395,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 edited_shard = largest_shard_file(args.model, load_revision)
                 edited_model, tokenizer_e = load_model_and_tokenizer(
                     args.model, load_revision, device=args.edited_device or args.device, max_memory=edited_cap)
-                pin_offloaded_weights(edited_model)
+                if hasattr(edited_model, "named_modules"):
+                    pin_offloaded_weights(edited_model)
                 del tokenizer_e
             direction = _load_direction(run_dir).to(real_device(edited_model))
             edit_cfg = manifest.get("edit", {})
@@ -9444,7 +9449,8 @@ def cmd_heal(args: argparse.Namespace) -> int:
         # nothing names no cap (issue #83, issue #154).
         heal_cap, heal_parts = max_memory_parts()
         edited, heal_cap = load_artifact_model(artifacts, device=args.device, max_memory=heal_cap)
-        pin_offloaded_weights(edited)
+        if hasattr(edited, "named_modules"):
+            pin_offloaded_weights(edited)
         # The artifact this call loaded is the model whose shard size the record can name (issue #154, PR #156
         # review round 2).
         heal_shard = largest_shard_file(artifacts)
