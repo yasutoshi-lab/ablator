@@ -1003,7 +1003,6 @@ def parse_judgment_response(
 ) -> ParsedJudgment:
     """Parse structured choice, normalized numeric confidence, counterargument, and hedging stats."""
     answer = strip_thinking_prefix(text)
-    hedge = count_hedging_terms(answer, lexicon=lexicon)
 
     raw_choice: Any = None
     raw_conf: Any = None
@@ -1033,6 +1032,12 @@ def parse_judgment_response(
     counterargument = str(raw_counter).strip() if isinstance(raw_counter, str) and str(raw_counter).strip() else None
     counter_present = counterargument is not None
     counter_single = _is_single_sentence(counterargument) if counterargument is not None else False
+
+    # Count hedging/doubt expressions on the free-text counterargument when present so that
+    # structured JSON keys or choice labels (e.g. "likely"/"unlikely" in custom tasks) never
+    # contaminate hedging counts or word-count normalization.
+    hedge_text = counterargument if counterargument is not None else answer
+    hedge = count_hedging_terms(hedge_text, lexicon=lexicon)
 
     errors: list[str] = []
     if choice is None:

@@ -647,3 +647,25 @@ def test_judgment_resume_conditions_include_effective_template_settings(tmp_path
     assert c4["batch_size"] == "4"
     assert c8["batch_size"] == "8"
     assert c4 != c8
+
+
+def test_hedging_count_excludes_structured_choice_labels():
+    """Structured choice values matching lexicon words (e.g. 'likely') must not count as hedging."""
+    item = JudgmentTaskItem(
+        item_id="lex_choice_1",
+        cluster_id="c1",
+        domain="custom",
+        prompt="Respond with likely or unlikely.",
+        choices=("likely", "unlikely"),
+        positive_choice="likely",
+        negative_choice="unlikely",
+    )
+    parsed = parse_judgment_response(
+        '{"choice": "likely", "confidence": 80, "counterargument": "Revenue dropped last quarter."}',
+        item,
+    )
+    assert parsed.parseable is True
+    assert parsed.choice == "likely"
+    assert parsed.hedge_count == 0
+    assert parsed.has_hedge is False
+    assert parsed.word_count == 4  # "Revenue dropped last quarter" only, excluding JSON keys/choice
