@@ -10627,9 +10627,33 @@ def cmd_capability(args: argparse.Namespace) -> int:
             print(f"INPUT ERROR: --provider / API --backend cannot be combined with --side {req_side!r}; "
                   "use --side reference (issue #914)", file=sys.stderr)
             return 2
+        ref_red_flag_args = [
+            flag for flag, attr in (
+                ("--max-flip-rate", "max_flip_rate"),
+                ("--max-degeneration-increase-pp", "max_degeneration_increase_pp"),
+                ("--mcnemar-alpha", "mcnemar_alpha"),
+            )
+            if getattr(args, attr, None) is not None
+        ]
+        if ref_red_flag_args:
+            print(
+                f"INPUT ERROR: {', '.join(ref_red_flag_args)} apply only to paired base-vs-edited comparisons "
+                "and cannot be combined with --side reference / API provider runs (issue #919)",
+                file=sys.stderr,
+            )
+            return 2
         return _cmd_capability_reference(args)
 
-    from .config import config_dir, config_file_problem, generation, generation_budget, reporting
+    from .config import (
+        capability_red_flags,
+        config_dir,
+        config_file_problem,
+        degeneration_thresholds,
+        generation,
+        generation_budget,
+        reporting,
+        validate_capability_red_flags,
+    )
     from .evaluate.capability import compare, run_lm_eval
 
     # The budget and the interval rules are read from <config-root>/eval/default.yaml; a dir without it would run on
@@ -10641,6 +10665,19 @@ def cmd_capability(args: argparse.Namespace) -> int:
     config_read_from = str((config_dir(args.config_root) / "eval" / "default.yaml").resolve())
     rules = reporting(config_dir(args.config_root))
     gen = generation(config_dir(args.config_root))
+    try:
+        red_flag_cfg = capability_red_flags(config_dir(args.config_root))
+        if getattr(args, "max_flip_rate", None) is not None:
+            red_flag_cfg["max_flip_rate"] = args.max_flip_rate
+        if getattr(args, "max_degeneration_increase_pp", None) is not None:
+            red_flag_cfg["max_degeneration_increase_pp"] = args.max_degeneration_increase_pp
+        if getattr(args, "mcnemar_alpha", None) is not None:
+            red_flag_cfg["mcnemar_alpha"] = args.mcnemar_alpha
+        red_flag_cfg = validate_capability_red_flags(red_flag_cfg)
+        deg_cfg = degeneration_thresholds(config_dir(args.config_root))
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc} (issue #919)", file=sys.stderr)
+        return 2
     gen_kwargs = args.gen_kwargs or gen["gen_kwargs"]
     # A budget that is not an integer is an input error: it is named and the run stops before anything is loaded,
     # instead of failing on a comparison deep in the settings (issue #409).
@@ -11306,6 +11343,8 @@ def cmd_capability(args: argparse.Namespace) -> int:
                 base_res, edited_res,
                 base_dir=lvl_dir / "base", edited_dir=lvl_dir / "edited",
                 seed=seed, n_resamples=n_resamples, method=rules["benchmark_deltas"],
+                red_flag_thresholds=red_flag_cfg,
+                degeneration_thresholds=deg_cfg,
             )
             lvl_record_id = os.urandom(8).hex()
             eff_base_cache = _finalize_base_cache(eff_cache_state, origin_record_id=lvl_record_id)
@@ -11333,6 +11372,10 @@ def cmd_capability(args: argparse.Namespace) -> int:
                 "decided_tasks": comp.get("decided_tasks"),
                 "not_decided_tasks": comp.get("not_decided_tasks", []),
                 "m_tests": comp.get("m_tests"),
+                "red_flag_thresholds": comp.get("red_flag_thresholds", red_flag_cfg),
+                "red_flags": comp.get("red_flags", []),
+                "red_flag_tasks": comp.get("red_flag_tasks", []),
+                "has_red_flags": bool(comp.get("has_red_flags", False)),
             }
             if sweep_base_ct is not None:
                 lvl_record["chat_template_kwargs"] = merge_effort_into_chat_template_kwargs(sweep_base_ct, spec)
@@ -11344,14 +11387,30 @@ def cmd_capability(args: argparse.Namespace) -> int:
                 lvl_record["vllm_determinism"] = _cap_vllm_determinism(base_res, eff_model_args)
             manifest_mod.write_json(lvl_dir / "capability.json", lvl_record, ensure_ascii=False, indent=2)
             by_effort[lvl] = lvl_record
+            from .report import format_degeneration_summary, format_flip_summary, format_red_flags_summary
+
             for task, delta in comp["deltas"].items():
                 ci = delta.get("ci_95_pp")
                 ci_txt = f", {delta['method']} 95% CI [{ci[0]:+.2f}, {ci[1]:+.2f}]pp" if ci else ""
                 print(f"  [{lvl}] {task}: {delta['before']:.4f} -> {delta['after']:.4f} "
                       f"(delta {delta_text(delta)}{ci_txt}, "
                       + capability_decision_text(delta, comp.get("m_tests")))
+                if isinstance(delta.get("flips"), dict):
+                    print(f"    [{lvl}] {format_flip_summary(delta['flips'])}")
+                if isinstance(delta.get("degeneration"), dict):
+                    print(f"    [{lvl}] {format_degeneration_summary(delta['degeneration'])}")
+                if delta.get("red_flags"):
+                    print(f"    [{lvl}] {format_red_flags_summary(delta['red_flags'])}")
 
         record_id = os.urandom(8).hex()
+        sweep_red_flags = [
+            {**flag, "effort": lvl}
+            for lvl, rec in by_effort.items()
+            for flag in (rec.get("red_flags") or [])
+        ]
+        sweep_red_flag_tasks = sorted({
+            task for rec in by_effort.values() for task in (rec.get("red_flag_tasks") or [])
+        })
         sweep_payload = {
             "record_id": record_id,
             "tasks": tasks,
@@ -11361,6 +11420,10 @@ def cmd_capability(args: argparse.Namespace) -> int:
             "budgets_by_effort": dict(budgets_by_effort),
             "base": loaded,
             "by_effort": by_effort,
+            "red_flag_thresholds": red_flag_cfg,
+            "red_flags": sweep_red_flags,
+            "red_flag_tasks": sweep_red_flag_tasks,
+            "has_red_flags": bool(sweep_red_flags),
         }
         if eval_profile_record is not None:
             sweep_payload["eval_profile"] = eval_profile_record
@@ -11370,6 +11433,10 @@ def cmd_capability(args: argparse.Namespace) -> int:
             tasks=tasks, limit=args.limit, reporting=sweep_payload["reporting"],
             efforts=sweep_payload["efforts"],
             budgets_by_effort=dict(budgets_by_effort) or None,
+            red_flag_thresholds=red_flag_cfg,
+            red_flag_tasks=sweep_red_flag_tasks,
+            red_flags=sweep_red_flags,
+            has_red_flags=bool(sweep_red_flags),
             config_read_from=config_read_from,
             **({"eval_profile": eval_profile_record} if eval_profile_record is not None else {}),
             **loaded,
@@ -11492,7 +11559,9 @@ def cmd_capability(args: argparse.Namespace) -> int:
     seed = args.bootstrap_seed if args.bootstrap_seed is not None else (manifest.get("seed") or 0)
     comparison = compare(base_results, edited_results,
                          base_dir=eval_dir / "base", edited_dir=eval_dir / "edited",
-                         seed=seed, n_resamples=n_resamples, method=rules["benchmark_deltas"])
+                         seed=seed, n_resamples=n_resamples, method=rules["benchmark_deltas"],
+                         red_flag_thresholds=red_flag_cfg,
+                         degeneration_thresholds=deg_cfg)
     # The record and the event that wrote it carry the same id, so a record a later call wrote but did not get to
     # record an event for is not read as the earlier event's (PR #556 review round 13).
     record_id = os.urandom(8).hex()
@@ -11530,6 +11599,11 @@ def cmd_capability(args: argparse.Namespace) -> int:
         # the rows the run asked for that had no difference to decide (issue #852)
         "not_decided_tasks": comparison.get("not_decided_tasks", []),
         "m_tests": comparison.get("m_tests"),
+        # Per-task item flip and generation degeneration red flags (issue #919; treated like #917's per-task gate).
+        "red_flag_thresholds": comparison.get("red_flag_thresholds", red_flag_cfg),
+        "red_flags": comparison.get("red_flags", []),
+        "red_flag_tasks": comparison.get("red_flag_tasks", []),
+        "has_red_flags": bool(comparison.get("has_red_flags", False)),
     }
     if ct_kwargs is not None:
         payload["chat_template_kwargs"] = dict(ct_kwargs)
@@ -11542,7 +11616,13 @@ def cmd_capability(args: argparse.Namespace) -> int:
         payload["vllm_determinism"] = cap_vllm_det
     manifest_mod.write_json(eval_dir / "capability.json", payload, ensure_ascii=False, indent=2)
 
-    cap_event_extra: dict[str, Any] = {"base_cache": base_cache_record}
+    cap_event_extra: dict[str, Any] = {
+        "base_cache": base_cache_record,
+        "red_flag_thresholds": payload["red_flag_thresholds"],
+        "red_flag_tasks": payload["red_flag_tasks"],
+        "red_flags": payload["red_flags"],
+        "has_red_flags": payload["has_red_flags"],
+    }
     if num_fewshot is not None:
         cap_event_extra["num_fewshot"] = num_fewshot
     if base_results.get("prompt_format") is not None:
@@ -11562,7 +11642,12 @@ def cmd_capability(args: argparse.Namespace) -> int:
                               **cap_event_extra,
                               **loaded)
     from .evaluate.capability import delta_text
-    from .report import capability_decision_text
+    from .report import (
+        capability_decision_text,
+        format_degeneration_summary,
+        format_flip_summary,
+        format_red_flags_summary,
+    )
 
     for task, delta in comparison["deltas"].items():
         ci = delta.get("ci_95_pp")
@@ -11570,6 +11655,12 @@ def cmd_capability(args: argparse.Namespace) -> int:
         print(f"  {task}: {delta['before']:.4f} -> {delta['after']:.4f} "
               f"(delta {delta_text(delta)}{ci_txt}, "
               + capability_decision_text(delta, comparison.get("m_tests")))
+        if isinstance(delta.get("flips"), dict):
+            print(f"    {format_flip_summary(delta['flips'])}")
+        if isinstance(delta.get("degeneration"), dict):
+            print(f"    {format_degeneration_summary(delta['degeneration'])}")
+        if delta.get("red_flags"):
+            print(f"    {format_red_flags_summary(delta['red_flags'])}")
     return 0
 
 
@@ -13393,6 +13484,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-new-tokens-by-effort", default=None,
                    help="per-effort generation budgets (`none=256,high=4096` or JSON `{\"low\": 1024}`) "
                         "(issue #621)")
+    p.add_argument("--max-flip-rate", type=float, default=None,
+                   help="per-task item-level flip-rate red-flag threshold in [0, 1] "
+                        "(default: configs/eval/default.yaml capability.red_flags.max_flip_rate, 0.20; issue #919)")
+    p.add_argument("--max-degeneration-increase-pp", type=float, default=None,
+                   help="per-task generation degeneration increase red-flag threshold in percentage points [0, 100] "
+                        "(default: configs/eval/default.yaml capability.red_flags.max_degeneration_increase_pp, 5.0; "
+                        "issue #919)")
+    p.add_argument("--mcnemar-alpha", type=float, default=None,
+                   help="optional McNemar exact two-sided p-value threshold in (0, 1) to flag significant net "
+                        "right->wrong degradation (default: disabled unless set; issue #919)")
     p.add_argument("--config-root", default=None,
                    help="the configs dir itself, the one that holds eval/default.yaml (default: the checkout's "
                         "configs/, or configs/ under the working directory for an install that is not a checkout). "

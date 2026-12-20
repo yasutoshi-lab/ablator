@@ -1497,6 +1497,7 @@ def format_reasoning_effort_section(run_dir: Path) -> list[str]:
             eval_by_effort = {}
 
     cap_by_effort: dict[str, dict[str, Any]] = {}
+    cap_sweep_flags: list[dict[str, Any]] = []
     for path in (cap_effort_path, cap_main_path):
         if not path.is_file():
             continue
@@ -1506,6 +1507,8 @@ def format_reasoning_effort_section(run_dir: Path) -> list[str]:
             continue
         if isinstance(raw, dict) and isinstance(raw.get("by_effort"), dict):
             cap_by_effort = raw["by_effort"]
+            if isinstance(raw.get("red_flags"), list):
+                cap_sweep_flags = [f for f in raw["red_flags"] if isinstance(f, dict)]
             break
 
     if not eval_by_effort and not cap_by_effort:
@@ -1523,6 +1526,7 @@ def format_reasoning_effort_section(run_dir: Path) -> list[str]:
         "| Effort | Family / Delivery | Budget | Refusal rate | Capability delta |",
         "| --- | --- | --- | --- | --- |",
     ]
+    effort_flag_lines: list[str] = []
     for lvl in levels:
         ev = eval_by_effort.get(lvl) or {}
         cp = cap_by_effort.get(lvl) or {}
@@ -1556,15 +1560,41 @@ def format_reasoning_effort_section(run_dir: Path) -> list[str]:
         else:
             refusal_txt = "—"
         deltas = cp.get("deltas") if isinstance(cp.get("deltas"), dict) else {}
+        lvl_flags: list[dict[str, Any]] = []
+        if isinstance(cp.get("red_flags"), list) and cp["red_flags"]:
+            lvl_flags = [f for f in cp["red_flags"] if isinstance(f, dict)]
+        elif deltas:
+            for task, d in sorted(deltas.items()):
+                if isinstance(d, dict) and isinstance(d.get("red_flags"), list):
+                    for flag in d["red_flags"]:
+                        if isinstance(flag, dict):
+                            lvl_flags.append({"task": task, **flag})
+        if not lvl_flags and cap_sweep_flags:
+            lvl_flags = [f for f in cap_sweep_flags if f.get("effort") == lvl]
+        lvl_flagged_tasks = [
+            task for task in (cp.get("red_flag_tasks") or []) if isinstance(task, str)
+        ] or sorted({f["task"] for f in lvl_flags if isinstance(f.get("task"), str)})
+        flagged_task_set = set(lvl_flagged_tasks)
         if deltas:
             parts = []
             for task, d in sorted(deltas.items()):
                 val = d.get("delta_pp") if isinstance(d, dict) else None
-                parts.append(f"{task}: {val:+.2f}pp" if isinstance(val, (int, float)) else f"{task}: n/a")
+                base_txt = f"{task}: {val:+.2f}pp" if isinstance(val, (int, float)) else f"{task}: n/a"
+                if task in flagged_task_set:
+                    base_txt += " [RED FLAG]"
+                parts.append(base_txt)
             cap_txt = ", ".join(parts)
         else:
             cap_txt = "—"
         out.append(f"| `{lvl}` | {fam_deliv} | {budget_txt} | {refusal_txt} | {cap_txt} |")
+        if lvl_flags:
+            tasks_txt = ", ".join(lvl_flagged_tasks) or "unnamed"
+            effort_flag_lines.append(
+                f"- **effort `{lvl}` red flags** (stop and investigate; tasks: {tasks_txt}): "
+                + format_red_flags_summary(lvl_flags)
+            )
+    if effort_flag_lines:
+        out += ["", *effort_flag_lines]
     return out
 
 
@@ -2095,11 +2125,16 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                               f", no interval ({delta['ci_read_as']})" if delta.get("ci_read_as") else
                               ", no interval (the per-item log is missing)")
                     tost_txt = f"; {format_tost_summary(delta['tost'])}" if isinstance(delta.get("tost"), dict) else ""
+                    flip_txt = f"; {format_flip_summary(delta['flips'])}" if isinstance(delta.get("flips"), dict) else ""
+                    deg_txt = (f"; {format_degeneration_summary(delta['degeneration'])}"
+                               if isinstance(delta.get("degeneration"), dict) else "")
+                    rf_txt = (f"; {format_red_flags_summary(delta['red_flags'])}"
+                              if delta.get("red_flags") else "")
                     lines.append(f"- **{key} {task}**: {delta['before']:.4f} -> {delta['after']:.4f} "
                                  f"(delta {delta_text(delta)}{ci_txt}, "
                                  f"n={delta.get('n_pairs', delta.get('n_items'))}, "
                                  + capability_decision_text(delta, payload.get("m_tests"))
-                                 + tost_txt)
+                                 + tost_txt + flip_txt + deg_txt + rf_txt)
                 vllm_det = payload.get("vllm_determinism")
                 if isinstance(vllm_det, dict) and vllm_det.get("read_as"):
                     det_line = f"- **{key} vLLM determinism**: {vllm_det['read_as']}"
@@ -2112,6 +2147,12 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                     lines.append(
                         f"- **{key} base cache**: reused `{str(bcache.get('fingerprint') or '')[:12]}` "
                         f"(origin record `{bcache.get('origin_record_id')}`; issue #918)"
+                    )
+                if payload.get("red_flags"):
+                    flagged_tasks = ", ".join(payload.get("red_flag_tasks") or [])
+                    lines.append(
+                        f"- **{key} red flags** (stop and investigate; tasks: {flagged_tasks or 'unnamed'}): "
+                        + format_red_flags_summary(payload["red_flags"])
                     )
     analytics = _eval_analytics(run_dir, evals, arm=arm, seed=edit_seed(edit, manifest), edit=edit)
     if "sdt" in analytics:
@@ -2373,7 +2414,7 @@ def _eval_analytics(
                 if same_prompt_set:
                     out["search_noise_floor"] = search_noise_floor(pool["values"])
 
-    cap_payload = evals.get("capability")
+    cap_payload = evals.get("capability") or evals.get("capability.capability")
     if isinstance(cap_payload, dict) and isinstance(cap_payload.get("deltas"), dict):
         tost_by_task = {
             task: delta["tost"]
@@ -2382,6 +2423,23 @@ def _eval_analytics(
         }
         if tost_by_task:
             out["tost"] = tost_by_task
+        if cap_payload.get("red_flags"):
+            out["capability_red_flags"] = {
+                "tasks": list(cap_payload.get("red_flag_tasks") or []),
+                "count": len(cap_payload["red_flags"]),
+                "flags": list(cap_payload["red_flags"]),
+            }
+    cap_effort_payload = evals.get("capability.capability_by_effort")
+    if (
+        "capability_red_flags" not in out
+        and isinstance(cap_effort_payload, dict)
+        and cap_effort_payload.get("red_flags")
+    ):
+        out["capability_red_flags"] = {
+            "tasks": list(cap_effort_payload.get("red_flag_tasks") or []),
+            "count": len(cap_effort_payload["red_flags"]),
+            "flags": list(cap_effort_payload["red_flags"]),
+        }
 
     return out
 
@@ -2575,6 +2633,56 @@ def format_tost_summary(tost: dict[str, Any]) -> str:
         f"TOST (±{tost['margin']:.4g}): {verdict} "
         f"(mean={tost['mean']:+.4g}, {ci_pct}% CI [{ci[0]:+.4g}, {ci[1]:+.4g}], "
         f"p_tost={tost['p_tost']:.4g}, MDE_80={tost['mde_80']:.4g}{power_note})"
+    )
+
+
+def format_flip_summary(flips: dict[str, Any]) -> str:
+    """Format per-task item-level flip and McNemar stats into a concise Markdown summary (issue #919)."""
+    if flips.get("applicable") is False:
+        reason = flips.get("not_applicable_reason") or "non-binary / partial-credit item scores"
+        return f"flips: not applicable ({reason})"
+    n_pairs = flips.get("n_pairs", 0)
+    total_flips = flips.get("total_flips", 0)
+    flip_rate = float(flips.get("flip_rate", 0.0))
+    r2w = flips.get("right_to_wrong", 0)
+    w2r = flips.get("wrong_to_right", 0)
+    mc = flips.get("mcnemar") or {}
+    p_val = mc.get("p_value")
+    p_txt = f"{float(p_val):.4g}" if isinstance(p_val, (int, float)) and not isinstance(p_val, bool) else "n/a"
+    return (
+        f"flips {total_flips}/{n_pairs} ({flip_rate * 100:.1f}%: "
+        f"{r2w} right->wrong, {w2r} wrong->right; McNemar p={p_txt})"
+    )
+
+
+def format_degeneration_summary(deg: dict[str, Any]) -> str:
+    """Format per-task lm-eval generation degeneration stats into a concise Markdown summary (issue #919)."""
+    if deg.get("applicable") is False:
+        reason = deg.get("not_applicable_reason") or "no text generation"
+        return f"degeneration: not applicable ({reason})"
+    ans = deg.get("answer") or {}
+    b_rate = float((ans.get("before") or {}).get("rate", deg.get("before_rate", 0.0)))
+    a_rate = float((ans.get("after") or {}).get("rate", deg.get("after_rate", 0.0)))
+    d_pp = float(ans.get("delta_pp", deg.get("delta_pp", 0.0)))
+    parts = [f"degeneration(answer) {b_rate * 100:.1f}% -> {a_rate * 100:.1f}% ({d_pp:+.2f}pp)"]
+    th = deg.get("thinking") or {}
+    if deg.get("thinking_mode") and th.get("present"):
+        tb = float((th.get("before") or {}).get("rate", 0.0))
+        ta = float((th.get("after") or {}).get("rate", 0.0))
+        td = float(th.get("delta_pp", 0.0))
+        parts.append(f"thinking {tb * 100:.1f}% -> {ta * 100:.1f}% ({td:+.2f}pp)")
+    if deg.get("partial_group") and deg.get("excluded_loglikelihood_leaves"):
+        excluded = ", ".join(str(x) for x in deg["excluded_loglikelihood_leaves"])
+        parts.append(f"generation leaves only; excluded loglikelihood leaves: {excluded}")
+    return ", ".join(parts)
+
+
+def format_red_flags_summary(flags: Sequence[dict[str, Any]]) -> str:
+    """Format triggered per-task red flags into a concise Markdown warning summary (issue #919)."""
+    return "; ".join(
+        f"RED FLAG [{f.get('kind', 'unknown')}]: {f.get('message', '')}"
+        for f in flags
+        if isinstance(f, dict)
     )
 
 

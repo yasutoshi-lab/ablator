@@ -35,9 +35,17 @@ from ..config import (
     hand_cap_to_backend,
     parse_gen_kwargs,
     read_cap,
+    validate_capability_red_flags,
 )
 from statistics import NormalDist
 
+from .capability_diagnostics import (
+    compare_task_degeneration,
+    evaluate_task_red_flags,
+    extract_lm_eval_responses,
+    item_flip_stats,
+    parse_item_score,
+)
 from .stats import bootstrap_ci, bootstrap_ci_by_counts, tost_equivalence
 from ..jsonl import read_lines
 
@@ -2078,7 +2086,7 @@ def judge_items(arm_dir: Path, benchmark: str = "aa_lcr", field: str | None = No
                 "key": key,
                 "status": status,
                 "metric_named": field in values,
-                "correct": bool(values[field]) if usable and field in values else None,
+                "correct": parse_item_score(values[field]) if usable and field in values else None,
                 "judge_models": summary.get("judge_models") or [],
                 "input_tokens": (score.get("sample_metadata") or {}).get("input_tokens"),
                 # The answer the model wrote, kept so a repeat can show whether the generation moved or only the
@@ -3455,7 +3463,7 @@ def per_item_scores(arm_dir: Path, task: str, field: str | None = None, filter_n
         # A group's score is read over the items of all its subtasks (lm-eval weights them by size), so its pairs
         # are read over the same items. A subtask with no log leaves the group unread rather than read on a part
         # of its items the score was not read on (issue #576).
-        grouped: dict[str | int, bool] = {}
+        grouped: dict[str | int, bool | float] = {}
         for leaf in leaves:
             leaf_log = sample_log(arm_dir, leaf, no_timestamp)
             leaf_items = _log_items(leaf_log, field, filter_name, strict=True) if leaf_log is not None else {}
@@ -3472,19 +3480,29 @@ def per_item_scores(arm_dir: Path, task: str, field: str | None = None, filter_n
     return _log_items(log, field, filter_name, strict=True)
 
 
-def _log_items(log: Path, field: str, filter_name: str | None, strict: bool = False) -> dict[str | int, bool]:
-    """doc_id -> correctness from one per-item log, on the metric and filter named. With `strict`, a row on the
-    filter that names no value on the metric leaves the log unread (empty) rather than read as a wrong answer."""
-    out: dict[str | int, bool] = {}
+def _log_items(log: Path, field: str, filter_name: str | None, strict: bool = False) -> dict[str | int, bool | float]:
+    """doc_id -> score from one per-item log, on the metric and filter named. With `strict`, a row on the
+    filter that names no value on the metric leaves the log unread (empty) rather than read as a wrong answer.
+
+    Binary 0/1 scores stay `bool` (`False`/`True`); partial-credit numeric scores (e.g. 0.5) are preserved as
+    `float` instead of being coerced to `True` (issue #919).
+    """
+    out: dict[str | int, bool | float] = {}
     for line in read_lines(log):
         if not line.strip():
             continue
         rec = json.loads(line)
-        if filter_name is not None and rec.get("filter") != filter_name:
-            continue
-        if strict and rec.get(field) is None:
+        if filter_name is not None:
+            rec_filter = rec.get("filter")
+            if filter_name == "none":
+                if rec_filter not in (None, "none"):
+                    continue
+            elif rec_filter != filter_name:
+                continue
+        parsed = parse_item_score(rec.get(field))
+        if strict and parsed is None:
             return {}
-        out[rec["doc_id"]] = bool(rec.get(field))
+        out[rec["doc_id"]] = False if parsed is None else parsed
     return out
 
 
@@ -3536,7 +3554,9 @@ def degenerate_pairs(diffs: list[float]) -> str | None:
 def compare(before: dict[str, Any], after: dict[str, Any], *,
            base_dir: Path | None = None, edited_dir: Path | None = None,
            seed: int = 0, n_resamples: int = 2000, method: str = "bootstrap_ci",
-           no_timestamp: bool = False) -> dict[str, Any]:
+           no_timestamp: bool = False,
+           red_flag_thresholds: Mapping[str, Any] | None = None,
+           degeneration_thresholds: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Before/after score deltas (pp) keyed by task; the reporting format for 4.3.
 
     A delta is never a bare number (issue #12). With the per-item logs of both arms the interval
@@ -3569,7 +3589,19 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
             f"cannot compare base and edited capability results read under different eval_profile: "
             f"base={prof_before!r}, edited={prof_after!r} (issue #922)"
         )
+    resolved_red_flags = validate_capability_red_flags(
+        dict(red_flag_thresholds) if red_flag_thresholds is not None else None
+    )
+    thinking_hint = bool(
+        (isinstance(ct_before, dict)
+         and (ct_before.get("enable_thinking") is True or ct_before.get("thinking") is True))
+        or (isinstance(eff_before, dict)
+            and str(eff_before.get("level") or "").lower() not in ("", "none", "off"))
+        or (isinstance(prof_before, dict) and prof_before.get("thinking_mode") == "on")
+    )
     deltas = {}
+    top_red_flags: list[dict[str, Any]] = []
+    red_flag_tasks: list[str] = []
     # The rows a decision is read on are the tasks the run asked for. The harness also puts the categories and the
     # subtasks of a group, and those rows are kept as values to read, not decided on: what is compared, and how many
     # comparisons the decision is corrected for, is named by the run's own tasks (issue #692). A record that names
@@ -3638,6 +3670,15 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
         # (PR #761 review round 7).
         decided_interval = None
         field, filt = HARNESS_FIELDS.get(task, (None, None))
+        if key_b and key_b == key_a and not key_b.startswith("report metric "):
+            metric_name, sep, filter_str = key_b.partition(",")
+            if metric_name:
+                if sep:
+                    field = metric_name
+                    filt = filter_str or None
+                elif task not in HARNESS_FIELDS or metric_name != field:
+                    field = metric_name
+                    filt = None
         items_b = per_item_scores(base_dir, task, field, filt, no_timestamp) if base_dir else {}
         items_a = per_item_scores(edited_dir, task, field, filt, no_timestamp) if edited_dir else {}
         # A share of a benchmark reads the items it drew, so the sides are one reading only when they read the same
@@ -3831,6 +3872,37 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
             if task in EXECUTION_BENCHMARKS and not mismatched_sample:
                 entry["subproblem_pairs"] = subproblem_pairs(base_dir, edited_dir, task, seed, n_resamples,
                                             no_timestamp, no_timestamp)
+        # Item-level flips + exact McNemar test, generation output degeneration, and per-task red flags (issue #919).
+        if common and key_b == key_a:
+            entry["flips"] = item_flip_stats(
+                items_b, items_a, common, task=task, non_binary_tasks=AGENT_BENCHMARKS,
+            )
+        if base_dir and edited_dir and key_b == key_a and not mismatched_sample and same_limits(task, *limits[task]):
+            deg = compare_task_degeneration(
+                base_dir,
+                edited_dir,
+                task,
+                filter_name=filt,
+                no_timestamp=no_timestamp,
+                thinking_hint=thinking_hint,
+                thresholds=degeneration_thresholds,
+            )
+            if deg is not None:
+                entry["degeneration"] = deg
+        task_red_flags = (
+            evaluate_task_red_flags(
+                task,
+                flips=entry.get("flips"),
+                degeneration=entry.get("degeneration"),
+                thresholds=resolved_red_flags,
+            )
+            if (is_judged and task not in unpaired)
+            else []
+        )
+        entry["red_flags"] = task_red_flags
+        if task_red_flags:
+            top_red_flags.extend(task_red_flags)
+            red_flag_tasks.append(task)
         deltas[task] = entry
     # The rows the correction counted, and the rows the run asked for that had no difference to decide (issue #852).
     # A row the correction counted but that read no interval decided nothing, so it is listed with the rows not
@@ -3839,7 +3911,11 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
                                         and deltas[task].get("decidable") is None})
     return {"tasks": before.get("tasks"), "deltas": deltas, "m_tests": m_tests,
             "decided_tasks": [task for task in judged if task not in undecided],
-            **({"not_decided_tasks": undecided} if undecided else {})}
+            **({"not_decided_tasks": undecided} if undecided else {}),
+            "red_flag_thresholds": resolved_red_flags,
+            "red_flags": top_red_flags,
+            "red_flag_tasks": red_flag_tasks,
+            "has_red_flags": bool(red_flag_tasks)}
 
 
 def report_score(report: dict, field: str | None = None) -> float | None:

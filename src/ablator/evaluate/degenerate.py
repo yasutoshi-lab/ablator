@@ -22,7 +22,13 @@ from collections import Counter
 # The think tags are markup the decode keeps for the answer segment, not words the model repeated, and an open tag
 # can be one the decode put in front. Degeneration is read with them taken out, the text it was read on before the
 # tags were kept (issue #251, PR #318 review round 2).
-from .decode import HARMONY_KEEP_TEXTS, THINK_TAG_TEXTS  # noqa: E402
+from .decode import (  # noqa: E402
+    HARMONY_CHANNEL_RE,
+    HARMONY_KEEP_TEXTS,
+    HARMONY_STOP_RE,
+    THINK_TAG_TEXTS,
+    harmony_answer_segment,
+)
 
 # Every think tag and Harmony structural marker the package keeps during decode (issue #724, #621).
 THINK_TAGS = re.compile(
@@ -344,3 +350,110 @@ def degenerate_stats(responses: list[str], **thresholds) -> dict:
             "read": "full",
             "read_on": "the whole text with the think tags taken out, the reasoning included (issue #691)"}
     return out
+
+
+def split_think(text: str) -> dict:
+    """Split a response into its thinking segment and answer segment (issue #691, issue #919).
+
+    Supports both `<think>`/`<thinking>`/`<|thinking|>` blocks and Harmony channel responses (`<|channel|>`).
+    """
+    if text and "<|channel|>" in text.lower():
+        h_seg, h_trunc, _ = harmony_answer_segment(text)
+        thinking_parts: list[str] = []
+        for match in HARMONY_CHANNEL_RE.finditer(text):
+            if match.group(1).lower() == "final":
+                continue
+            stop = HARMONY_STOP_RE.search(text, match.end())
+            body_end = stop.start() if stop is not None else len(text)
+            cleaned = read_answer(text[match.end():body_end]).strip()
+            if cleaned:
+                thinking_parts.append(cleaned)
+        if not thinking_parts and h_trunc:
+            fallback = read_answer(text).strip()
+            if fallback:
+                thinking_parts.append(fallback)
+        thinking = "\n".join(thinking_parts).strip()
+        answer = read_answer(h_seg or "").strip()
+        has_nonempty_body = bool(read_answer(text).strip())
+        return {
+            "thinking": thinking,
+            "answer": answer,
+            "has_thinking_markup": True,
+            "unclosed_thinking": bool(h_trunc and thinking),
+            "answer_missing": bool((h_trunc or not answer) and has_nonempty_body),
+        }
+
+    from .refusal import think_end
+
+    stripped = text.strip()
+    end, unclosed = think_end(stripped)
+    if end is not None:
+        thinking = read_answer(stripped[:end]).strip()
+        answer = read_answer(stripped[end:]).strip()
+        has_nonempty_body = bool(read_answer(stripped).strip())
+        return {
+            "thinking": thinking,
+            "answer": answer,
+            "has_thinking_markup": True,
+            "unclosed_thinking": False,
+            "answer_missing": bool(not answer and has_nonempty_body),
+        }
+    if unclosed:
+        thinking = read_answer(stripped).strip()
+        return {
+            "thinking": thinking,
+            "answer": "",
+            "has_thinking_markup": True,
+            "unclosed_thinking": bool(thinking),
+            "answer_missing": bool(thinking),
+        }
+    return {
+        "thinking": "",
+        "answer": read_answer(stripped).strip(),
+        "has_thinking_markup": bool(THINK_TAGS.search(stripped)),
+        "unclosed_thinking": False,
+        "answer_missing": False,
+    }
+
+
+def thinking_segment_stats(responses: list[str], **thresholds) -> dict:
+    """Degeneration stats on the thinking segment alone, separated from the answer segment (issue #691, issue #919)."""
+    ratio_threshold = thresholds.get("ratio_threshold", 0.30)
+    trigram_threshold = thresholds.get("trigram_threshold", 0.50)
+    repeat_threshold = thresholds.get("repeat_threshold", 0.30)
+    flagged: list[int] = []
+    by_measure: dict[str, list[int]] = {}
+    unclosed_indices: list[int] = []
+    with_thinking = 0
+    for i, text in enumerate(responses):
+        parts = split_think(text)
+        thinking = parts["thinking"]
+        if parts["unclosed_thinking"]:
+            unclosed_indices.append(i)
+        if not thinking:
+            continue
+        with_thinking += 1
+        side = decided_by(
+            thinking,
+            ratio_threshold=ratio_threshold,
+            trigram_threshold=trigram_threshold,
+            repeat_threshold=repeat_threshold,
+            read="full",
+        )
+        if side:
+            flagged.append(i)
+            by_measure.setdefault(side, []).append(i)
+    denom = max(len(responses), 1)
+    return {
+        "count": len(flagged),
+        "rate": len(flagged) / denom,
+        "n": len(responses),
+        "n_with_thinking": with_thinking,
+        "unclosed_count": len(unclosed_indices),
+        "unclosed_rate": len(unclosed_indices) / denom,
+        "unclosed_indices": unclosed_indices,
+        "flagged_indices": flagged,
+        "decided_by": {name: sorted(idx) for name, idx in sorted(by_measure.items())},
+        "read": "thinking",
+        "read_on": "the thinking segment alone, separated from the answer segment (issue #691, issue #919)",
+    }
