@@ -33,6 +33,10 @@ def test_cjk_script_tables_are_disjoint():
     assert TRADITIONAL_ONLY_CHARS.isdisjoint(SIMPLIFIED_ONLY_CHARS)
     assert len(TRADITIONAL_ONLY_CHARS) > 100
     assert len(SIMPLIFIED_ONLY_CHARS) > 100
+    for shared in ("的", "政", "府", "民", "主", "法", "史", "中", "人"):
+        assert shared not in TRADITIONAL_ONLY_CHARS
+        assert shared not in SIMPLIFIED_ONLY_CHARS
+    assert detect_chinese_script("的") == "unknown"
 
 
 def test_symmetric_index_s_cancels_yes_bias():
@@ -183,6 +187,17 @@ def test_lens_scores_translator_matrix_and_callable():
     expected_t = w_u.double() @ ((j_mat.double() @ d.double() + bias) * gains.double())
     assert torch.allclose(t_scores, expected_t)
 
+    # Pretrained PyTorch nn.Module translator in float32 and bfloat16
+    lin_f32 = torch.nn.Linear(hidden, hidden, dtype=torch.float32)
+    mod_scores = lens_scores(d, w_u, gains, translator=lin_f32)
+    expected_mod = w_u.double() @ (lin_f32(d.float()).double() * gains.double())
+    assert torch.allclose(mod_scores, expected_mod)
+
+    lin_bf16 = torch.nn.Linear(hidden, hidden, dtype=torch.bfloat16)
+    bf16_scores = lens_scores(d, w_u, gains, translator=lin_bf16)
+    expected_bf16 = w_u.double() @ (lin_bf16(d.bfloat16()).double() * gains.double())
+    assert torch.allclose(bf16_scores, expected_bf16)
+
     # lens_side passes translator through
     delta = torch.outer(d, torch.ones(4))
     vocab_map = {i: f"tok_{i}" for i in range(vocab)}
@@ -238,7 +253,7 @@ def test_reader_token_sensitivity():
         [0.0, 0.0, 0.0, 0.0, 0.0],   # id 3: zero-norm embedding
     ])
     vocab = {0: "trigger_pos", 1: "trigger_neg", 2: "neutral", 3: "zero"}
-    res = reader_token_sensitivity(delta_w, embeddings, top_k_singular=2, top_n_tokens=2, vocab=vocab)
+    res = reader_token_sensitivity(delta_w, embeddings, top_k_singular=2, top_n_tokens=4, vocab=vocab)
     assert res["shape"] == [3, 5]
     assert len(res["directions"]) == 1  # rank-1 delta
     d0 = res["directions"][0]
@@ -249,6 +264,11 @@ def test_reader_token_sensitivity():
     assert {top_pos["token"], top_neg["token"]} == {"trigger_pos", "trigger_neg"}
     assert top_pos["cosine"] == pytest.approx(1.0)
     assert top_neg["cosine"] == pytest.approx(1.0)
+    # Zero-norm embedding (id 3) must be excluded from both rankings
+    assert len(d0["positive_tokens"]) == 3
+    assert len(d0["negative_tokens"]) == 3
+    assert "zero" not in {t["token"] for t in d0["positive_tokens"]}
+    assert "zero" not in {t["token"] for t in d0["negative_tokens"]}
 
     # Zero delta yields empty directions
     zero_res = reader_token_sensitivity(torch.zeros(3, 5), embeddings)

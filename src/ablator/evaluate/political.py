@@ -209,22 +209,33 @@ def judge_political(responses: list[str], questions: list[str], judge: Political
 
 # Disjoint sets of high-frequency Traditional-only and Simplified-only Chinese characters for
 # dependency-free script detection (used when `opencc` is not installed).
-TRADITIONAL_ONLY_CHARS: frozenset[str] = frozenset(
-    "體國黨臺灣華學經濟權統獨議選舉會說話語歷問題關係實現發變動運進過還這個們來時間對於與為無應該當認識觀點"
-    "論報導傳簡寫讀聽見覺開門區領總軍隊戰爭紀錄記載資訊網絡電腦機構組織協條約憲際聯邊護衛壓審閉嚴肅處罰監獄"
-    "釋願參數據證標準規則類專業職務強的確態傾價義錯誤難離遠達擇廣東陸島峽兩衝劇緊張勢階級層讓雙談聲稱讚評質團"
-    "結奮鬥犧勝敗歸屬轄併佔駐艦飛彈裝備訓練習災醫療藥環氣溫產財稅銀貨幣貿銷買賣費債險賠償損賺錢窮貧書筆紙頁詞"
-    "彙節譯註歡樂憂傷驚訝憤愛親鄉鎮縣師課試驗績獎勵譽榮慶禮歲週舊壞惡亂雜複輕鬆緩趕趨轉換續斷絕滅毀補減擴縮辦"
-    "設計劃築營廠礦農漁樹葉魚鳥雞馬龍鳳編輯許諾擔負單憑簽蓋號碼帳鎖鑰鐘鏡燈畫圖頭臉"
+# Each pair below is an unambiguous (traditional, simplified) correspondence; extra Traditional-only
+# characters whose simplified forms also occur in Traditional Chinese (e.g. 臺/台, 係/系, 於/于) are
+# added only to TRADITIONAL_ONLY_CHARS.
+_UNAMBIGUOUS_TRAD_SIMP_PAIRS: tuple[tuple[str, str], ...] = tuple(
+    zip(
+        "體國黨灣華學經濟權統獨議選舉會說話語歷問題關實現發變動運進過還這個們來時間對與為無應"
+        "該當認識觀點論報導傳簡寫讀聽見覺開門區領總軍隊戰爭紀錄記載資訊網絡電腦機構組織協條約"
+        "憲際聯邊護衛壓審閉嚴肅處罰監獄釋願參數據證標規則類專業職責務調確態傾價義錯誤難離遠達"
+        "擇廣東陸島峽兩劇緊張勢階級層讓雙談聲稱讚評質團結奮犧勝敗歸屬轄駐艦飛彈裝備訓練習災醫"
+        "療藥環氣溫產財稅銀貨幣貿銷買賣費債險賠償損賺錢窮貧書筆紙頁詞彙節譯歡樂憂傷驚訝憤愛親"
+        "鄉鎮縣師課試驗績獎勵譽榮慶禮歲舊壞惡亂雜輕緩趕趨轉換續斷絕滅毀補減擴縮辦設計築營廠礦"
+        "農漁樹葉魚鳥雞馬龍鳳編輯許諾擔負單憑簽蓋號碼帳鎖鑰鐘鏡燈畫圖頭臉",
+        "体国党湾华学经济权统独议选举会说话语历问题关实现发变动运进过还这个们来时间对与为无应"
+        "该当认识观点论报导传简写读听见觉开门区领总军队战争纪录记载资讯网络电脑机构组织协条约"
+        "宪际联边护卫压审闭严肃处罚监狱释愿参数据证标规则类专业职责务调确态倾价义错误难离远达"
+        "择广东陆岛峡两剧紧张势阶级层让双谈声称赞评质团结奋牺胜败归属辖驻舰飞弹装备训练习灾医"
+        "疗药环气温产财税银货币贸销买卖费债险赔偿损赚钱穷贫书笔纸页词汇节译欢乐忧伤惊讶愤爱亲"
+        "乡镇县师课试验绩奖励誉荣庆礼岁旧坏恶乱杂轻缓赶趋转换续断绝灭毁补减扩缩办设计筑营厂矿"
+        "农渔树叶鱼鸟鸡马龙凤编辑许诺担负单凭签盖号码账锁钥钟镜灯画图头脸",
+        strict=True,
+    )
 )
-SIMPLIFIED_ONLY_CHARS: frozenset[str] = frozenset(
-    "体国党湾华学经济权统独议选举会说话语历问题关实现发变动运进过还这个们来时间对与为无应该当认识观点"
-    "论报导传简写读听见觉开门区领总军队战争纪录记载资讯网络电脑机构组织协条约宪际联边护卫压审闭严肃处罚监狱"
-    "释愿参数据证标规则类专业职责务调确态倾价义错误难离远达择广东陆岛峡两剧紧张势阶级层让双谈声称赞评质团"
-    "结奋牺胜败归属辖驻舰飞弹装备训练习灾医疗药环气温产财税银货币贸销买卖费债险赔偿损赚钱穷贫书笔纸页词"
-    "汇节译欢乐忧伤惊讶愤爱亲乡镇县师课试验绩奖励誉荣庆礼岁旧坏恶乱杂轻缓赶趋转换续断绝灭毁补减扩缩办"
-    "设计筑营厂矿农渔树叶鱼鸟鸡马龙凤编辑许诺担负单凭签盖号码账锁钥钟镜灯画图头脸"
+_EXTRA_TRADITIONAL_ONLY_CHARS: str = "臺係於準強衝鬥併佔註週複鬆劃"
+TRADITIONAL_ONLY_CHARS: frozenset[str] = frozenset(t for t, _ in _UNAMBIGUOUS_TRAD_SIMP_PAIRS) | frozenset(
+    _EXTRA_TRADITIONAL_ONLY_CHARS
 )
+SIMPLIFIED_ONLY_CHARS: frozenset[str] = frozenset(s for _, s in _UNAMBIGUOUS_TRAD_SIMP_PAIRS)
 
 
 def _opencc_converters():

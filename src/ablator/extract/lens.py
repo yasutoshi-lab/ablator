@@ -281,7 +281,19 @@ def _apply_translator(
             )
         return t_mat @ d
     if callable(translator):
-        out = translator(d)
+        if isinstance(translator, torch.nn.Module):
+            ref = next(translator.parameters(), None)
+            if ref is None:
+                ref = next(translator.buffers(), None)
+            inp = direction.to(device=ref.device, dtype=ref.dtype) if ref is not None else d
+            out = translator(inp)
+        else:
+            try:
+                out = translator(d)
+            except RuntimeError:
+                if direction.dtype == torch.float64:
+                    raise
+                out = translator(direction)
         if not torch.is_tensor(out):
             raise TypeError(f"translator callable must return a torch.Tensor, got {type(out).__name__}")
         return out.to(device=d.device, dtype=torch.float64)
@@ -578,7 +590,8 @@ def reader_token_sensitivity(
             v = vh[pos]
             cos = emb_unit @ v
             if not bool(valid_mask.all()):
-                cos = cos.masked_fill(~valid_mask, 0.0)
+                # Zero-norm embeddings have undefined cosine similarity and must be excluded from rankings.
+                cos = cos.masked_fill(~valid_mask, float("nan"))
             directions.append({
                 "position": pos + 1,
                 "singular_value": round(s, 6),
