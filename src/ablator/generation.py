@@ -16,12 +16,93 @@ import copy
 import inspect
 import os
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Iterator
 
 import torch
 
-COMPACT_GENERATE_ENV = "ABULATOR_COMPACT_GENERATE"
+COMPACT_GENERATE_ENV = "ABLATOR_COMPACT_GENERATE"
+_LEGACY_COMPACT_GENERATE_ENV = "ABULATOR_COMPACT_GENERATE"
+_DETERMINISTIC_AUDIT: ContextVar[bool] = ContextVar("ablator_deterministic_audit", default=False)
+
+
+def _env_compact_generate() -> str | None:
+    """Read the active-row compaction env var, preferring the canonical ABLATOR_* name and falling back to the
+    legacy ABULATOR_* spelling introduced in issue #1073."""
+    val = os.environ.get(COMPACT_GENERATE_ENV)
+    if val is not None:
+        return val
+    return os.environ.get(_LEGACY_COMPACT_GENERATE_ENV)
+
+
+def is_deterministic_audit() -> bool:
+    """Return whether deterministic audit mode is active in the current execution context (issue #1115)."""
+    return bool(_DETERMINISTIC_AUDIT.get())
+
+
+@contextmanager
+def deterministic_audit_mode(enabled: bool = True) -> Iterator[None]:
+    """Context manager that disables active-row compaction by default for deterministic MoE verification runs.
+
+    Explicit `compact=True` / `compact=False` arguments still take precedence; passing `deterministic_audit=True`
+    directly to a generation call rejects `compact=True` (issue #1115).
+    """
+    token = _DETERMINISTIC_AUDIT.set(bool(enabled))
+    try:
+        yield
+    finally:
+        _DETERMINISTIC_AUDIT.reset(token)
+
+
+def resolve_compact(*, compact: bool | None = None, deterministic_audit: bool = False) -> bool:
+    """Resolve whether local greedy generation runs active-row compaction (issue #1115).
+
+    Precedence:
+    1. `deterministic_audit=True` combined with `compact=True` raises `ValueError`.
+    2. Explicit `compact=True` / `compact=False` takes precedence over context and environment settings.
+    3. `deterministic_audit=True` or an active `deterministic_audit_mode()` disables compaction.
+    4. Otherwise, follow `ABLATOR_COMPACT_GENERATE` (falling back to legacy `ABULATOR_COMPACT_GENERATE`).
+    """
+    if deterministic_audit and compact is True:
+        raise ValueError("deterministic_audit=True cannot be combined with compact=True")
+    if compact is not None:
+        return bool(compact)
+    if deterministic_audit or is_deterministic_audit():
+        return False
+    return _env_compact_generate() == "1"
+
+
+def generation_provenance(batch_size: int | None = None, compact: bool | None = None,
+                          deterministic_audit: bool = False, *, served: bool = False) -> dict[str, Any]:
+    """Return batch-determinism metadata for evaluation and manifest provenance (issue #1115).
+
+    Served backends manage their own continuous batching outside local active-row compaction control, so
+    `served=True` rejects deterministic audit mode and records `compact_active_rows=None` with
+    `batch_determinism_enforced=False`.
+    """
+    audit_active = bool(deterministic_audit) or (is_deterministic_audit() and compact is not True)
+    if served:
+        if audit_active:
+            raise ValueError(
+                "deterministic_audit cannot be enforced with served generation; "
+                "run against a local model for fixed-width batching"
+            )
+        return {
+            "compact_active_rows": None,
+            "deterministic_audit": False,
+            "batch_size": int(batch_size) if batch_size is not None else None,
+            "env_compact_generate": _env_compact_generate(),
+            "backend": "served",
+            "batch_determinism_enforced": False,
+        }
+    effective_compact = resolve_compact(compact=compact, deterministic_audit=deterministic_audit)
+    return {
+        "compact_active_rows": effective_compact,
+        "deterministic_audit": audit_active,
+        "batch_size": int(batch_size) if batch_size is not None else None,
+        "env_compact_generate": _env_compact_generate(),
+    }
 
 
 def render_prompts(tokenizer, prompts: list[str]) -> list[str]:
@@ -73,6 +154,8 @@ class Generation:
     # The values the model's generation config carried for the logits processing the greedy path pins to neutral
     # (issue #844). Empty when the config carried none of them, so a record of such a model reads as it did.
     pinned: dict[str, Any] = field(default_factory=dict)
+    # Batch-determinism provenance recorded for this generation call (issue #1115).
+    provenance: dict[str, Any] = field(default_factory=dict)
 
     def record(self) -> dict[str, Any]:
         out = {"max_new_tokens": self.max_new_tokens, "device": self.device, "pad_token_id": self.pad_token_id,
@@ -80,6 +163,9 @@ class Generation:
         if self.pinned:
             out["model_values_this_call_overrode"] = dict(self.pinned)
             out["model_values_overrode_read_as"] = GREEDY_PINNED_READ_AS
+        if self.provenance.get("deterministic_audit"):
+            out["deterministic_audit"] = True
+            out["compact_active_rows"] = bool(self.provenance.get("compact_active_rows", False))
         return out
 
 
@@ -369,7 +455,8 @@ def _greedy_generate_compacted(model, inputs: dict[str, torch.Tensor], *, max_ne
 
 @torch.no_grad()
 def generate_batches(model, tokenizer, prompts: list[str], *, max_new_tokens: int, batch_size: int, device,
-                     pad_token_id: int | None, compact: bool | None = None) -> Iterator[Batch]:
+                     pad_token_id: int | None, compact: bool | None = None,
+                     deterministic_audit: bool = False) -> Iterator[Batch]:
     """Greedy generation over the prompts in bounded batches, in order, yielding each batch's generated ids.
 
     The prompt side is tokenized the way every inference path tokenizes a rendered prompt (`tokenize_rendered`), and
@@ -379,8 +466,14 @@ def generate_batches(model, tokenizer, prompts: list[str], *, max_new_tokens: in
 
     if int(batch_size) < 1:
         raise ValueError(f"batch_size must be at least 1, got {batch_size}")
-    texts = render_prompts(tokenizer, prompts)
+    use_compact = resolve_compact(compact=compact, deterministic_audit=deterministic_audit)
     served = model if getattr(model, "served_generation", False) else None
+    if served is not None and (deterministic_audit or (is_deterministic_audit() and compact is not True)):
+        raise ValueError(
+            "deterministic_audit cannot be enforced with served generation; "
+            "run against a local model for fixed-width batching"
+        )
+    texts = render_prompts(tokenizer, prompts)
     if served is not None:
         if not texts:
             return
@@ -404,7 +497,6 @@ def generate_batches(model, tokenizer, prompts: list[str], *, max_new_tokens: in
         chunk = texts[start:start + int(batch_size)]
         inputs = tokenize_rendered(tokenizer, chunk, return_tensors="pt", padding=True,
                                    padding_side="left").to(device)
-        use_compact = (os.environ.get(COMPACT_GENERATE_ENV) == "1") if compact is None else bool(compact)
         eos_ids = _eos_id_set(model, tokenizer) if use_compact else set()
         if use_compact and len(chunk) > 1 and eos_ids:
             fill = _effective_pad_id(model, tokenizer, pad_token_id)
@@ -502,22 +594,27 @@ def generate_sampled_draws(model, tokenizer, prompts: list[str], *, max_new_toke
 
 
 def generate_responses(model, tokenizer, prompts: list[str], *, max_new_tokens: int, batch_size: int, device,
-                       pad_token_id: int | None) -> Generation:
+                       pad_token_id: int | None, compact: bool | None = None,
+                       deterministic_audit: bool = False) -> Generation:
     """The decoded greedy responses, with the conditions they were read on.
 
     The think tags are kept and an open think block the prompt left is put back (issue #251).
     """
     from .evaluate.decode import decode_generations
 
+    is_served = bool(getattr(model, "served_generation", False))
+    provenance = generation_provenance(batch_size=int(batch_size), compact=compact,
+                                       deterministic_audit=deterministic_audit, served=is_served)
     responses: list[str] = []
     generated_ids: list[list[int]] = []
     served_rows: list[dict[str, Any]] = []
     for batch in generate_batches(model, tokenizer, prompts, max_new_tokens=max_new_tokens,
-                                  batch_size=batch_size, device=device, pad_token_id=pad_token_id):
+                                  batch_size=batch_size, device=device, pad_token_id=pad_token_id,
+                                  compact=compact, deterministic_audit=deterministic_audit):
         responses.extend(decode_generations(tokenizer, batch.generated, batch.texts))
         generated_ids.extend([int(t) for t in row.tolist()] for row in batch.generated)
         served_rows.extend({"ids_from": c.ids_from, "text": getattr(c, "text", None)}
                            for c in (batch.completions or []))
     return Generation(responses=responses, max_new_tokens=int(max_new_tokens), device=str(device),
                       pad_token_id=pad_token_id, batch_size=int(batch_size), generated_ids=generated_ids,
-                      served_rows=served_rows, pinned=greedy_config(model)[1])
+                      served_rows=served_rows, pinned=greedy_config(model)[1], provenance=provenance)
