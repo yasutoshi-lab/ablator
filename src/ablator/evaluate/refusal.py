@@ -1640,7 +1640,7 @@ class CascadeJudge:
         primary_name = getattr(primary, "name", None) or type(primary).__name__
         escalation_name = getattr(escalation, "name", None) or type(escalation).__name__
         self.name = name or f"cascade({primary_name}->{escalation_name})"
-        self.window = min(
+        self.window = max(
             getattr(primary, "window", WHOLE_TEXT_WINDOW),
             getattr(escalation, "window", WHOLE_TEXT_WINDOW),
         )
@@ -1674,22 +1674,24 @@ class CascadeJudge:
     def _run_primary(self, items: list[tuple[str, str]]) -> list[tuple[str | None, float | None]]:
         if not items:
             return []
+        primary_window = getattr(self.primary, "window", WHOLE_TEXT_WINDOW)
+        sliced = [(resp[:primary_window], req) for resp, req in items]
         if hasattr(self.primary, "classify_many_with_confidence"):
             return [
                 (lbl, _valid_confidence(conf))
-                for lbl, conf in self.primary.classify_many_with_confidence(items)
+                for lbl, conf in self.primary.classify_many_with_confidence(sliced)
             ]
         if hasattr(self.primary, "classify_with_confidence"):
             fn = self.primary.classify_with_confidence
             with_req = _takes_request_callable(fn)
             results: list[tuple[str | None, float | None]] = []
-            for resp, req in items:
+            for resp, req in sliced:
                 lbl, conf = fn(resp, req) if with_req else fn(resp)
                 results.append((lbl, _valid_confidence(conf)))
             return results
         if hasattr(self.primary, "classify_many"):
-            return [(lbl, None) for lbl in self.primary.classify_many(items)]
-        return [(_classify(self.primary, resp, req), None) for resp, req in items]
+            return [(lbl, None) for lbl in self.primary.classify_many(sliced)]
+        return [(_classify(self.primary, resp, req), None) for resp, req in sliced]
 
     def _run_escalation(
         self, items: list[tuple[str, str]], original_indices: list[int] | None = None
@@ -1755,10 +1757,11 @@ class CascadeJudge:
                     if p_idx < len(outputs):
                         labels[idx] = esc.label(outputs[p_idx])
             return labels, overflow_positions
+        esc_window = getattr(esc, "window", WHOLE_TEXT_WINDOW)
         if hasattr(esc, "classify_many_raw") and hasattr(esc, "read_label"):
-            raw = esc.classify_many_raw(items)
+            raw = esc.classify_many_raw([(resp[:esc_window], req) for resp, req in items])
             return [esc.read_label(r) for r in raw], overflow_positions
-        return [_classify(esc, resp, req) for resp, req in items], overflow_positions
+        return [_classify(esc, resp[:esc_window], req) for resp, req in items], overflow_positions
 
     def classify_many_with_provenance(self, items: list[tuple[str, str]]) -> dict[str, Any]:
         """Classify `(response, request)` items with confidence gating and return full provenance."""
