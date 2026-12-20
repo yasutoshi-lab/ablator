@@ -65,8 +65,8 @@ GPU・`HF_TOKEN`・ディスクの空きは表示するだけで、停止はし�
 | 引数 | 渡す先 |
 |---|---|
 | `--seed 0`、`--rank 4` | extract と edit に同じ値で渡します。 |
-| `--device` | モデルを読むステップすべて。 |
-| `--edited-device` | edit と eval（編集済みモデルを置くデバイス） |
+| `--device` | モデルを読むステップすべて。`--device default=auto,edit=cpu,eval=auto` のようなステップ別マップ記法や、`--provenance-device` / `--extract-device` / `--edit-device` / `--eval-device` / `--export-device` による個別指定も可能。`--<ステップ名>-args` に `--device` が含まれる場合は共通指定を渡しません（[#615](https://github.com/yasutoshi-lab/ablator/issues/615)）。 |
+| `--edited-device` | edit と eval（編集済みモデルを置くデバイス）。`edit=cuda:0,eval=auto` のマップ記法や `--edit-edited-device` / `--eval-edited-device` も指定可能。 |
 | `--max-memory` | 環境変数 `ABULATOR_MAX_MEMORY` として設定します。|
 | `--suite smoke`、`--benign-set xstest_en` | eval |
 | `--gguf` | export |

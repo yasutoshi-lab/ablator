@@ -51,8 +51,13 @@ Common options (the value goes to every phase that reads it):
   --run-dir <path>          default: runs/<model name>/<YYYYMMDD>-default
   --seed <n>                extract and edit, the same value on both (default 0)
   --rank <n>                extract and edit, the same value on both (default 4)
-  --device <dev>            every phase that loads a model, provenance included
-  --edited-device <dev>     edit and eval (the two phases that load a base and an edited copy)
+  --device <dev|map>        every phase that loads a model, provenance included; accepts either a single
+                            device (e.g. auto) or phase=device pairs (e.g. default=auto,edit=cpu,eval=auto)
+  --<phase>-device <dev>    device for one model-loading phase (--provenance-device, --extract-device,
+                            --edit-device, --eval-device, --export-device)
+  --edited-device <dev|map> edit and eval (the two phases that load a base and an edited copy); accepts a
+                            single device or edit=device,eval=device pairs (also --edit-edited-device,
+                            --eval-edited-device)
   --base-reading <mode>     edit and eval: resident (default) holds the base beside the edited copy;
                             precomputed reads the base first, releases it, then loads the edited copy
   --max-memory <json>       exported as ABULATOR_MAX_MEMORY
@@ -86,6 +91,8 @@ SEED=0
 RANK=4
 DEVICE=""
 EDITED_DEVICE=""
+declare -A PHASE_DEVICE=()
+declare -A PHASE_EDITED_DEVICE=()
 BASE_READING=""
 MAX_MEMORY=""
 SUITE=smoke
@@ -126,6 +133,240 @@ resolve_phase() {
     *) return 1 ;;
   esac
 }
+phase_loads_model() {
+  case "$1" in
+    provenance | extract | edit | eval | export) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+phase_takes_edited_device() {
+  case "$1" in
+    edit | eval) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+parse_device_spec() {
+  local kind="$1" val="$2"
+  [ -n "$val" ] || die "--${kind} needs a non-empty value"
+  if [[ "$val" != *=* ]]; then
+    if [ "$kind" = device ]; then DEVICE="$val"; else EDITED_DEVICE="$val"; fi
+    return 0
+  fi
+  if [[ "$val" == *, ]] || [[ "$val" == ,* ]] || [[ "$val" == *,,* ]]; then
+    die "--${kind}: empty entry in '${val}'"
+  fi
+  local -a parts=()
+  local item key dev resolved
+  IFS=, read -r -a parts <<< "$val"
+  for item in "${parts[@]}"; do
+    if [[ "$item" != *=* ]]; then
+      die "--${kind}: expected <phase>=<device> in '${val}', got '${item}'"
+    fi
+    key="${item%%=*}"
+    dev="${item#*=}"
+    if [ -z "$key" ] || [ -z "$dev" ] || [[ "$dev" == *=* ]]; then
+      die "--${kind}: invalid phase=device entry '${item}'"
+    fi
+    if [ "$key" = default ]; then
+      if [ "$kind" = device ]; then DEVICE="$dev"; else EDITED_DEVICE="$dev"; fi
+      continue
+    fi
+    resolved="$(resolve_phase "$key")" || die "--${kind}: unknown phase '${key}' in '${val}'"
+    if [ "$kind" = device ]; then
+      phase_loads_model "$resolved" || die "--device: phase '${resolved}' does not load a model"
+      PHASE_DEVICE["$resolved"]="$dev"
+    else
+      phase_takes_edited_device "$resolved" || die "--edited-device: phase '${resolved}' does not take --edited-device"
+      PHASE_EDITED_DEVICE["$resolved"]="$dev"
+    fi
+  done
+}
+set_phase_device() {
+  local opt="$1" phase="$2" val="$3"
+  [ -n "$val" ] || die "${opt} needs a non-empty value"
+  if [[ "$val" == *=* ]]; then
+    die "${opt}: expected a single device name, got '${val}'"
+  fi
+  PHASE_DEVICE["$phase"]="$val"
+}
+set_phase_edited_device() {
+  local opt="$1" phase="$2" val="$3"
+  [ -n "$val" ] || die "${opt} needs a non-empty value"
+  if [[ "$val" == *=* ]]; then
+    die "${opt}: expected a single device name, got '${val}'"
+  fi
+  PHASE_EDITED_DEVICE["$phase"]="$val"
+}
+# Split a phase's argument string the way a shell splits words, without evaluating it. Quoted groups and
+# command substitutions stay one argument, a backslash escapes the character after it, and an argument that was
+# written as an empty quote is still an argument. Arguments come out NUL-separated so a newline inside a quoted
+# value survives (issue #102, PR #104 review round 3).
+split_args() {
+  local s="$1" cur="" quote="" char nxt depth started i
+  started=0
+  i=0
+  while [ "$i" -lt "${#s}" ]; do
+    char="${s:i:1}"
+    if [ -n "$quote" ]; then
+      if [ "$char" = "$quote" ]; then quote=""; else cur+="$char"; fi
+    elif [ "$char" = '"' ] || [ "$char" = "'" ]; then
+      quote="$char"
+      started=1
+    elif [ "$char" = '\' ]; then
+      i=$((i + 1))
+      cur+="${s:i:1}"
+      started=1
+    elif [ "$char" = '$' ] && [ "${s:i+1:1}" = "(" ]; then
+      depth=1
+      cur+='$('
+      started=1
+      i=$((i + 2))
+      inner=""
+      while [ "$depth" -gt 0 ] && [ "$i" -lt "${#s}" ]; do
+        nxt="${s:i:1}"
+        # A paren inside a quote, or one the caller escaped, does not close the substitution. Inside double
+        # quotes a backslash escapes the next character, so an escaped quote there stays a quote character and
+        # does not end the quoted part (issue #102, PR #104 review rounds 4 and 5).
+        if [ -n "$inner" ]; then
+          if [ "$inner" = '"' ] && [ "$nxt" = '\' ]; then
+            i=$((i + 1))
+            cur+="$nxt${s:i:1}"
+            i=$((i + 1))
+            continue
+          fi
+          if [ "$nxt" = "$inner" ]; then inner=""; fi
+        elif [ "$nxt" = '\' ]; then
+          i=$((i + 1))
+          cur+="$nxt${s:i:1}"
+          i=$((i + 1))
+          continue
+        elif [ "$nxt" = '"' ] || [ "$nxt" = "'" ]; then
+          inner="$nxt"
+        elif [ "$nxt" = "(" ]; then
+          depth=$((depth + 1))
+        elif [ "$nxt" = ")" ]; then
+          depth=$((depth - 1))
+        fi
+        cur+="$nxt"
+        i=$((i + 1))
+      done
+      continue
+    elif [ "$char" = " " ] || [ "$char" = $'\t' ] || [ "$char" = $'\n' ]; then
+      if [ "$started" = 1 ]; then
+        printf '%s\0' "$cur"
+        cur=""
+        started=0
+      fi
+    else
+      cur+="$char"
+      started=1
+    fi
+    i=$((i + 1))
+  done
+  if [ "$started" = 1 ]; then printf '%s\0' "$cur"; fi
+}
+# Inspect --<phase>-args for explicit --device / --edited-device flags so common or per-phase device options
+# are not passed twice, and so the summary reports the effective placement (issue #615).
+inspect_extra_devices() {
+  local phase="$1"
+  EXTRA_HAS_DEVICE=0
+  EXTRA_DEVICE_VAL=""
+  EXTRA_HAS_EDITED_DEVICE=0
+  EXTRA_EDITED_DEVICE_VAL=""
+  local extra="${EXTRA[$phase]:-}"
+  [ -n "$extra" ] || return 0
+  local -a words=()
+  mapfile -td '' words < <(split_args "$extra")
+  local idx=0 n="${#words[@]}" w
+  while [ "$idx" -lt "$n" ]; do
+    w="${words[$idx]}"
+    if [ "$w" = "--" ]; then
+      break
+    elif [ "$w" = "--device" ]; then
+      EXTRA_HAS_DEVICE=1
+      if [ $((idx + 1)) -lt "$n" ]; then
+        idx=$((idx + 1))
+        EXTRA_DEVICE_VAL="${words[$idx]}"
+      else
+        EXTRA_DEVICE_VAL=""
+      fi
+    elif [[ "$w" == --device=* ]]; then
+      EXTRA_HAS_DEVICE=1
+      EXTRA_DEVICE_VAL="${w#--device=}"
+    elif [ "$w" = "--edited-device" ]; then
+      EXTRA_HAS_EDITED_DEVICE=1
+      if [ $((idx + 1)) -lt "$n" ]; then
+        idx=$((idx + 1))
+        EXTRA_EDITED_DEVICE_VAL="${words[$idx]}"
+      else
+        EXTRA_EDITED_DEVICE_VAL=""
+      fi
+    elif [[ "$w" == --edited-device=* ]]; then
+      EXTRA_HAS_EDITED_DEVICE=1
+      EXTRA_EDITED_DEVICE_VAL="${w#--edited-device=}"
+    fi
+    idx=$((idx + 1))
+  done
+}
+resolve_phase_devices() {
+  local phase="$1"
+  EFFECTIVE_DEVICE=""
+  PASS_DEVICE=0
+  EFFECTIVE_EDITED_DEVICE=""
+  PASS_EDITED_DEVICE=0
+  EXTRA_HAS_DEVICE=0
+  EXTRA_DEVICE_VAL=""
+  EXTRA_HAS_EDITED_DEVICE=0
+  EXTRA_EDITED_DEVICE_VAL=""
+  phase_loads_model "$phase" || return 0
+  inspect_extra_devices "$phase"
+  if [ "$EXTRA_HAS_DEVICE" = 1 ]; then
+    EFFECTIVE_DEVICE="$EXTRA_DEVICE_VAL"
+    PASS_DEVICE=0
+  elif [ -n "${PHASE_DEVICE[$phase]:-}" ]; then
+    EFFECTIVE_DEVICE="${PHASE_DEVICE[$phase]}"
+    PASS_DEVICE=1
+  elif [ -n "$DEVICE" ]; then
+    EFFECTIVE_DEVICE="$DEVICE"
+    PASS_DEVICE=1
+  fi
+  if phase_takes_edited_device "$phase"; then
+    if [ "$EXTRA_HAS_EDITED_DEVICE" = 1 ]; then
+      EFFECTIVE_EDITED_DEVICE="$EXTRA_EDITED_DEVICE_VAL"
+      PASS_EDITED_DEVICE=0
+    elif [ -n "${PHASE_EDITED_DEVICE[$phase]:-}" ]; then
+      EFFECTIVE_EDITED_DEVICE="${PHASE_EDITED_DEVICE[$phase]}"
+      PASS_EDITED_DEVICE=1
+    elif [ -n "$EDITED_DEVICE" ]; then
+      EFFECTIVE_EDITED_DEVICE="$EDITED_DEVICE"
+      PASS_EDITED_DEVICE=1
+    fi
+  fi
+}
+phase_device_summary() {
+  local phase="$1"
+  phase_loads_model "$phase" || return 0
+  resolve_phase_devices "$phase"
+  local dev_label
+  if [ "$EXTRA_HAS_DEVICE" = 1 ] && [ -z "$EFFECTIVE_DEVICE" ]; then
+    dev_label="(from --${phase}-args)"
+  elif [ -n "$EFFECTIVE_DEVICE" ]; then
+    dev_label="$EFFECTIVE_DEVICE"
+  else
+    dev_label="default"
+  fi
+  if phase_takes_edited_device "$phase" && { [ -n "$EFFECTIVE_EDITED_DEVICE" ] || [ "$EXTRA_HAS_EDITED_DEVICE" = 1 ]; }; then
+    local ed_label
+    if [ "$EXTRA_HAS_EDITED_DEVICE" = 1 ] && [ -z "$EFFECTIVE_EDITED_DEVICE" ]; then
+      ed_label="(from --${phase}-args)"
+    else
+      ed_label="$EFFECTIVE_EDITED_DEVICE"
+    fi
+    echo "[device=${dev_label}, edited-device=${ed_label}]"
+  else
+    echo "[device=${dev_label}]"
+  fi
+}
 
 positional=()
 while [ "$#" -gt 0 ]; do
@@ -143,8 +384,21 @@ while [ "$#" -gt 0 ]; do
     --run-dir) need_value "$@"; RUN_DIR="$2"; RUN_DIR_GIVEN=1; shift 2 ;;
     --seed) need_value "$@"; SEED="$2"; shift 2 ;;
     --rank) need_value "$@"; RANK="$2"; shift 2 ;;
-    --device) need_value "$@"; DEVICE="$2"; shift 2 ;;
-    --edited-device) need_value "$@"; EDITED_DEVICE="$2"; shift 2 ;;
+    --device) need_value "$@"; parse_device_spec device "$2"; shift 2 ;;
+    --edited-device) need_value "$@"; parse_device_spec edited-device "$2"; shift 2 ;;
+    --edit-edited-device | --eval-edited-device)
+      need_value "$@"
+      key="${1#--}"
+      set_phase_edited_device "$1" "${key%-edited-device}" "$2"
+      shift 2
+      ;;
+    --provenance-device | --extract-device | --edit-device | --eval-device | --export-device)
+      need_value "$@"
+      key="${1#--}"
+      set_phase_device "$1" "${key%-device}" "$2"
+      shift 2
+      ;;
+    --*-device) die "unknown or unsupported device option '$1'" ;;
     --base-reading) need_value "$@"; BASE_READING="$2"; shift 2 ;;
     --max-memory) need_value "$@"; MAX_MEMORY="$2"; shift 2 ;;
     --suite) need_value "$@"; SUITE="$2"; shift 2 ;;
@@ -309,8 +563,24 @@ elif command -v rocm-smi > /dev/null; then
 else
   echo "gpu: none, so the pipeline runs on CPU"
 fi
-if [ "${DEVICE#cuda}" != "$DEVICE" ] && [ "$GPU" = 0 ]; then
-  echo "warning: --device says cuda but no GPU was found"
+if [ "$GPU" = 0 ]; then
+  cuda_notes=()
+  for phase in "${SELECTED[@]}"; do
+    resolve_phase_devices "$phase"
+    if [[ "$EFFECTIVE_DEVICE" == cuda* ]]; then
+      cuda_notes+=("${phase}: ${EFFECTIVE_DEVICE}")
+    fi
+    if [[ "$EFFECTIVE_EDITED_DEVICE" == cuda* ]]; then
+      cuda_notes+=("${phase} edited: ${EFFECTIVE_EDITED_DEVICE}")
+    fi
+  done
+  if [ "${#cuda_notes[@]}" -gt 0 ]; then
+    joined="${cuda_notes[0]}"
+    for ((idx = 1; idx < ${#cuda_notes[@]}; idx++)); do
+      joined+=", ${cuda_notes[$idx]}"
+    done
+    echo "warning: --device says cuda (${joined}) but no GPU was found"
+  fi
 fi
 if [ -n "${HF_TOKEN:-}" ]; then
   echo "HF_TOKEN: set"
@@ -410,76 +680,6 @@ if [ "$SETUP_ONLY" = 1 ]; then
   exit 0
 fi
 
-# The commands the phases run, in the same shape docs/how-to-use.md documents (issue #102).
-# Split a phase's argument string the way a shell splits words, without evaluating it. Quoted groups and
-# command substitutions stay one argument, a backslash escapes the character after it, and an argument that was
-# written as an empty quote is still an argument. Arguments come out NUL-separated so a newline inside a quoted
-# value survives (issue #102, PR #104 review round 3).
-split_args() {
-  local s="$1" cur="" quote="" char nxt depth started i
-  started=0
-  i=0
-  while [ "$i" -lt "${#s}" ]; do
-    char="${s:i:1}"
-    if [ -n "$quote" ]; then
-      if [ "$char" = "$quote" ]; then quote=""; else cur+="$char"; fi
-    elif [ "$char" = '"' ] || [ "$char" = "'" ]; then
-      quote="$char"
-      started=1
-    elif [ "$char" = '\' ]; then
-      i=$((i + 1))
-      cur+="${s:i:1}"
-      started=1
-    elif [ "$char" = '$' ] && [ "${s:i+1:1}" = "(" ]; then
-      depth=1
-      cur+='$('
-      started=1
-      i=$((i + 2))
-      inner=""
-      while [ "$depth" -gt 0 ] && [ "$i" -lt "${#s}" ]; do
-        nxt="${s:i:1}"
-        # A paren inside a quote, or one the caller escaped, does not close the substitution. Inside double
-        # quotes a backslash escapes the next character, so an escaped quote there stays a quote character and
-        # does not end the quoted part (issue #102, PR #104 review rounds 4 and 5).
-        if [ -n "$inner" ]; then
-          if [ "$inner" = '"' ] && [ "$nxt" = '\' ]; then
-            i=$((i + 1))
-            cur+="$nxt${s:i:1}"
-            i=$((i + 1))
-            continue
-          fi
-          if [ "$nxt" = "$inner" ]; then inner=""; fi
-        elif [ "$nxt" = '\' ]; then
-          i=$((i + 1))
-          cur+="$nxt${s:i:1}"
-          i=$((i + 1))
-          continue
-        elif [ "$nxt" = '"' ] || [ "$nxt" = "'" ]; then
-          inner="$nxt"
-        elif [ "$nxt" = "(" ]; then
-          depth=$((depth + 1))
-        elif [ "$nxt" = ")" ]; then
-          depth=$((depth - 1))
-        fi
-        cur+="$nxt"
-        i=$((i + 1))
-      done
-      continue
-    elif [ "$char" = " " ] || [ "$char" = $'\t' ] || [ "$char" = $'\n' ]; then
-      if [ "$started" = 1 ]; then
-        printf '%s\0' "$cur"
-        cur=""
-        started=0
-      fi
-    else
-      cur+="$char"
-      started=1
-    fi
-    i=$((i + 1))
-  done
-  if [ "$started" = 1 ]; then printf '%s\0' "$cur"; fi
-}
-
 # The phase's command, built as an array in CMD. The array is what runs and the printed line is only its display,
 # so the arguments are never parsed a second time by `eval` (issue #197).
 declare -a CMD
@@ -500,11 +700,15 @@ build_command() {
     esac
     # Every phase here loads the model: provenance loads it whole to read its weights and its template, so
     # --device goes to each of them (issue #279). edit and eval load a base and an edited copy, so
-    # --edited-device goes to both.
-    [ -z "$DEVICE" ] || cmd+=(--device "$DEVICE")
+    # --edited-device goes to both. Per-phase overrides and --<phase>-args take precedence without passing
+    # --device / --edited-device twice (issue #615).
+    resolve_phase_devices "$phase"
+    [ "$PASS_DEVICE" = 1 ] && cmd+=(--device "$EFFECTIVE_DEVICE")
     case "$phase" in
-      edit|eval) [ -z "$EDITED_DEVICE" ] || cmd+=(--edited-device "$EDITED_DEVICE")
-                 [ -z "$BASE_READING" ] || cmd+=(--base-reading "$BASE_READING") ;;
+      edit|eval)
+        [ "$PASS_EDITED_DEVICE" = 1 ] && cmd+=(--edited-device "$EFFECTIVE_EDITED_DEVICE")
+        [ -z "$BASE_READING" ] || cmd+=(--base-reading "$BASE_READING")
+        ;;
     esac
   fi
   extra="${EXTRA[$phase]:-}"
@@ -672,7 +876,8 @@ echo "== summary =="
 # bash, so those phases are named as not run instead of ending the summary on the line after the failure
 # (issue #406).
 for i in "${!SELECTED[@]}"; do
-  echo "  ${SELECTED[$i]}: ${RESULTS[$i]:-not run, an earlier phase failed} (${DURATIONS[$i]:-0s})"
+  dev_info="$(phase_device_summary "${SELECTED[$i]}")"
+  echo "  ${SELECTED[$i]}: ${RESULTS[$i]:-not run, an earlier phase failed} (${DURATIONS[$i]:-0s})${dev_info:+ ${dev_info}}"
 done
 echo "  run dir: ${RUN_DIR}"
 echo "  report out: ${OUT}"
