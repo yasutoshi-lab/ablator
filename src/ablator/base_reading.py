@@ -70,12 +70,20 @@ class BaseReadings:
     served: dict[str, int] = field(default_factory=lambda: {"generations": 0, "last_logits": 0, "values": 0})
     device: str | None = None
     released: bool = False
+    reused_in_place: bool = False
 
     def record(self) -> dict[str, Any]:
-        return {"mode": "precomputed", "read_as": MODE_READS["precomputed"], "read_on_device": self.device,
+        read_as = (
+            "the base was read before the edited side was built in place on the same loaded model (not released "
+            "and reloaded); the comparisons read the base's readings as they were kept, on the inputs they were "
+            "taken on (issue #614, issue #1065)"
+            if self.reused_in_place else MODE_READS["precomputed"]
+        )
+        return {"mode": "precomputed", "read_as": read_as, "read_on_device": self.device,
                 "kept": {"generations": len(self.generations), "last_logits": len(self.last_logits),
                          "values": len(self.values)},
-                "served": dict(self.served), "base_released_before_the_edited_side": self.released}
+                "served": dict(self.served), "base_released_before_the_edited_side": self.released,
+                **({"base_reused_in_place": True} if self.reused_in_place else {})}
 
 
 def resident_record() -> dict[str, Any]:
