@@ -510,7 +510,7 @@ def _stored_direction_kind(run_dir: Path, stored: torch.Tensor) -> str:
 
 
 # The acquisitions that read a row per layer: a span or a single row has none, so they read nothing on it (#477).
-STACK_ACQUISITIONS = ("per_layer", "interpolated")
+STACK_ACQUISITIONS = ("per_layer", "interpolated", "momentum")
 
 
 def _load_direction(run_dir: Path) -> torch.Tensor:

@@ -59,7 +59,7 @@ class Shape(S.StrengthSearch):
 
 
 def test_the_gate_record_reads_past_a_shape_trial_that_read_no_direction():
-    result = Shape(capability_gate=0.1).run_shape_search(torch.randn(16), None, n_trials=6,
+    result = Shape(capability_gate=0.1).run_shape_search(torch.randn(16), None, n_trials=12,
                                                          acquisitions=ACQUISITIONS)
     unread = [t for t in result["shape_trials"] if t.get("not_run")]
     measured = [t for t in result["shape_trials"] if t["chosen"]]

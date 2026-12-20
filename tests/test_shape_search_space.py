@@ -112,7 +112,7 @@ def test_the_acquisition_names_the_rows_and_the_weights_it_read_by():
     read, record = acquire(coincidental, "per_layer", layer_count=3, stored_as="basis")
     assert read is None and "as a span" in record["not_read"]
     assert "not one row per layer" in record["stack_named_by"]
-    assert len(ACQUISITIONS) == 3
+    assert len(ACQUISITIONS) == 4
 
 
 def test_the_shape_sampler_names_which_side_put_each_value():
