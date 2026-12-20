@@ -687,3 +687,72 @@ def test_explicit_seed_runs_overlay_requires_requested_anchor(tmp_path):
     assert not (out_dir / "tradeoff.png").exists()
 
 
+def test_edit_event_generation_budget_prevents_incomparable_pooling(tmp_path):
+    """Ordinary edits record generation_budget on the edit event; differing budgets must not be pooled."""
+    def _make_event_budget_run(run_dir: Path, seed: int, budget: int) -> Path:
+        run_dir.mkdir(parents=True, exist_ok=True)
+        m = manifest_mod.init_manifest(run_dir, model="org/model-a", config=f"eb-seed{seed}", seed=seed)
+        edit_block = {
+            "op": "removal",
+            "rank": 2,
+            "kl_budget": 0.1,
+            "refusal_target": 0.05,
+            "search_trace": [{"kl": 0.03 + 0.01 * seed, "refusal_rate": 0.08 - 0.01 * seed}],
+        }
+        manifest_mod.update(m, edit=edit_block)
+        manifest_mod.append_event(run_dir, m, "edit", status="ok", generation_budget=budget, **edit_block)
+        manifest_mod.write(run_dir, m)
+        return run_dir
+
+    r0 = _make_event_budget_run(tmp_path / "eb-seed0", seed=0, budget=64)
+    r1 = _make_event_budget_run(tmp_path / "eb-seed1", seed=1, budget=256)
+    r2 = _make_event_budget_run(tmp_path / "eb-seed2", seed=2, budget=64)
+
+    data = collect_tradeoff_data([r0, r1, r2])
+    assert [s["seed"] for s in data["series"]] == [0, 2]
+    excluded = {e["run"]: e["reason"] for e in data["excluded"]}
+    assert "generation_budget" in excluded["eb-seed1"]
+
+
+def test_rank_search_rescore_selects_only_chosen_rank_block(tmp_path):
+    """Rank search must use only the chosen rank's rescore block, not union trial IDs across candidates."""
+    rank1_rescore = {
+        "explore_budget": 32,
+        "full_budget": 256,
+        "full_budget_readings": [0, 1],  # reused trial_ids from rank 1 that are short-budget in rank 2!
+        "rescored": [],
+    }
+    rank2_rescore = {
+        "explore_budget": 32,
+        "full_budget": 256,
+        "full_budget_readings": [2],
+        "rescored": [
+            {"trial_id": 0, "trial": {"trial_id": 2, "alpha_attn": 0.6, "alpha_mlp": 0.0, "kl": 0.05, "refusal_rate": 0.04}},
+        ],
+    }
+    r = _make_run(
+        tmp_path / "rank-rescore-seed0",
+        config="rr-seed0",
+        seed=0,
+        trace=[
+            {"trial_id": 0, "alpha_attn": 0.2, "alpha_mlp": 0.0, "kl": 0.01, "refusal_rate": 0.01},  # short explore
+            {"trial_id": 1, "alpha_attn": 0.4, "alpha_mlp": 0.0, "kl": 0.02, "refusal_rate": 0.02},  # short explore
+            {"trial_id": 2, "alpha_attn": 0.6, "alpha_mlp": 0.0, "kl": 0.05, "refusal_rate": 0.04},  # full rescore
+        ],
+        edit_extra={
+            "rank": 2,
+            "rank_trials": [
+                {"rank": 1, "rescored": rank1_rescore},
+                {"rank": 2, "rescored": rank2_rescore},
+            ],
+            "rescored": [rank1_rescore, rank2_rescore],
+            "chosen_trial_id": 2,
+        },
+    )
+    data = collect_tradeoff_data(r)
+    assert data["series"][0]["points"] == [(0.05, 0.04)]
+    assert data["pareto_front"] == [(0.05, 0.04)]
+    assert data["series"][0]["chosen"] == (0.05, 0.04)
+
+
+

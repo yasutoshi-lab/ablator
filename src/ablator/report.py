@@ -3505,26 +3505,78 @@ def _extract_chosen_point(
     return None
 
 
-def _rescored_full_budget_info(edit: dict[str, Any]) -> tuple[set[Any], int | None]:
-    """Extract full-budget trial_ids and full_budget when two-stage explore/rescore ran (issue #142)."""
-    raw = edit.get("rescored")
-    blocks = raw if isinstance(raw, list) else ([raw] if isinstance(raw, dict) else [])
-    full_ids: set[Any] = set()
-    full_budget: int | None = None
-    for block in blocks:
-        if not isinstance(block, dict):
+def _block_matches_trace(block: dict[str, Any], trace_by_id: dict[Any, dict[str, Any]]) -> bool:
+    """Return True when a candidate's rescore block matches the trials in `trace`."""
+    rows = block.get("rescored") or []
+    matched_any = False
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("trial"), dict):
             continue
-        fb = block.get("full_budget")
-        if isinstance(fb, int) and not isinstance(fb, bool) and fb > 0:
-            full_budget = fb if full_budget is None else max(full_budget, fb)
-        for tid in block.get("full_budget_readings") or []:
+        tr = row["trial"]
+        tid = tr.get("trial_id")
+        if tid not in trace_by_id:
+            return False
+        cand = trace_by_id[tid]
+        for key in ("alpha_attn", "alpha_mlp", "alpha_in", "kl", "refusal_rate"):
+            if key in tr and key in cand and tr.get(key) != cand.get(key):
+                return False
+        matched_any = True
+    return matched_any
+
+
+def _selected_rescore_block(edit: dict[str, Any], trace: Sequence[Any]) -> dict[str, Any] | None:
+    """Select the single rescore block belonging to the chosen candidate (never union across candidates)."""
+    raw = edit.get("rescored")
+    if isinstance(raw, dict):
+        return raw
+
+    # Rank search: find the chosen rank's own rescore block.
+    chosen_rank = edit.get("rank")
+    rank_trials = edit.get("rank_trials")
+    if chosen_rank is not None and isinstance(rank_trials, list):
+        for rt in rank_trials:
+            if isinstance(rt, dict) and rt.get("rank") == chosen_rank and isinstance(rt.get("rescored"), dict):
+                return rt["rescored"]
+
+    # Shape search: find the chosen shape candidate's rescore block by matching trace trials.
+    trace_by_id = {
+        t.get("trial_id"): t
+        for t in trace
+        if isinstance(t, dict) and t.get("trial_id") is not None
+    }
+    shape_trials = edit.get("shape_trials")
+    if isinstance(shape_trials, list):
+        for st in shape_trials:
+            if isinstance(st, dict) and isinstance(st.get("rescored"), dict):
+                if _block_matches_trace(st["rescored"], trace_by_id):
+                    return st["rescored"]
+
+    if isinstance(raw, list):
+        dict_blocks = [b for b in raw if isinstance(b, dict)]
+        if len(dict_blocks) == 1:
+            return dict_blocks[0]
+        matched = [b for b in dict_blocks if _block_matches_trace(b, trace_by_id)]
+        if len(matched) == 1:
+            return matched[0]
+    return None
+
+
+def _rescored_full_budget_info(edit: dict[str, Any], trace: Sequence[Any]) -> tuple[set[Any], int | None]:
+    """Extract full-budget trial_ids and full_budget for the chosen candidate when two-stage rescore ran (issue #142)."""
+    block = _selected_rescore_block(edit, trace)
+    if not isinstance(block, dict):
+        return set(), None
+    full_ids: set[Any] = set()
+    fb = block.get("full_budget")
+    full_budget = fb if isinstance(fb, int) and not isinstance(fb, bool) and fb > 0 else None
+    for tid in block.get("full_budget_readings") or []:
+        if tid is not None:
+            full_ids.add(tid)
+    for row in block.get("rescored") or []:
+        if isinstance(row, dict) and isinstance(row.get("trial"), dict):
+            tid = row["trial"].get("trial_id")
             if tid is not None:
                 full_ids.add(tid)
-        for row in block.get("rescored") or []:
-            if isinstance(row, dict) and isinstance(row.get("trial"), dict):
-                tid = row["trial"].get("trial_id")
-                if tid is not None:
-                    full_ids.add(tid)
     return full_ids, full_budget
 
 
@@ -3533,7 +3585,7 @@ def _filter_comparable_budget_trials(
     trace: Sequence[Any],
 ) -> tuple[list[Any], int | None]:
     """Keep only trials from a single comparable generation budget (avoid mixing explore & rescore budgets)."""
-    full_ids, full_budget = _rescored_full_budget_info(edit)
+    full_ids, full_budget = _rescored_full_budget_info(edit, trace)
     if full_ids:
         matched = [t for t in trace if isinstance(t, dict) and t.get("trial_id") in full_ids]
         if matched:
@@ -3557,13 +3609,20 @@ def _trial_measurement_conditions(
     edit: dict[str, Any],
     trials: Sequence[Any],
     inferred_budget: int | None,
+    event_details: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Read measurement conditions (scope, language, class set, judged_n, budget) recorded on search trials."""
+    """Read measurement conditions (scope, language, class set, judged_n, budget) recorded on search trials/events."""
     out: dict[str, Any] = {}
     if inferred_budget is not None:
         out["generation_budget"] = inferred_budget
     elif isinstance(edit.get("generation_budget"), int) and not isinstance(edit.get("generation_budget"), bool):
         out["generation_budget"] = edit["generation_budget"]
+    elif (
+        isinstance(event_details, dict)
+        and isinstance(event_details.get("generation_budget"), int)
+        and not isinstance(event_details.get("generation_budget"), bool)
+    ):
+        out["generation_budget"] = event_details["generation_budget"]
 
     dict_trials = [t for t in trials if isinstance(t, dict)]
     if not dict_trials:
@@ -3600,7 +3659,10 @@ def _load_tradeoff_run(run_dir: Path, arm: str | None = None) -> tuple[dict[str,
         return None, "manifest missing"
     try:
         manifest = load_manifest(run_dir)
-        edit = edit_record(manifest, arm, artifact_on_disk(run_dir))
+        has_artifact = artifact_on_disk(run_dir)
+        edit = edit_record(manifest, arm, has_artifact)
+        edit_event = current_edit_event(manifest, arm, has_artifact)
+        event_details = (edit_event or {}).get("details") if isinstance(edit_event, dict) else None
     except (OSError, ValueError, yaml.YAMLError, AttributeError, TypeError) as exc:
         return None, f"unreadable ({type(exc).__name__}: {exc})"
     raw_trace = edit.get("search_trace") or []
@@ -3626,7 +3688,7 @@ def _load_tradeoff_run(run_dir: Path, arm: str | None = None) -> tuple[dict[str,
         kl_ceiling = _extract_threshold(edit, manifest, ("kl_ceiling", "kl_budget", "divergence_ceiling"))
     refusal_target = _extract_threshold(edit, manifest, ("refusal_target", "target_refusal"))
     seed = _run_seed_identity(run_dir, manifest, edit)
-    trial_meta = _trial_measurement_conditions(edit, trace, inferred_budget)
+    trial_meta = _trial_measurement_conditions(edit, trace, inferred_budget, event_details=event_details)
     conditions = seed_conditions(dict(manifest, edit=edit), trial_meta, {})
     # Keep normalized ceiling/target in conditions for comparability even when alias keys were used.
     if conditions.get("kl_budget") is None and kl_ceiling is not None:
