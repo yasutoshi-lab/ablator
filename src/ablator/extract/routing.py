@@ -347,8 +347,12 @@ class RouterCounters:
                         row_weights.extend([0.0] * (max_idx + 1 - len(row_weights)))
                     w_row_t = row_t.to(weights.device) if weights.device != row_t.device else row_t
                     w_pos_t = pos_t.to(weights.device) if weights.device != pos_t.device else pos_t
-                    flat_w = weights[w_row_t, w_pos_t].reshape(-1).to(torch.float64)
+                    flat_w = weights[w_row_t, w_pos_t].reshape(-1)
                     w_idx = flat_idx.to(flat_w.device) if flat_idx.device != flat_w.device else flat_idx
+                    if flat_w.device.type == "mps":
+                        flat_w = flat_w.cpu()
+                        w_idx = w_idx.cpu()
+                    flat_w = flat_w.to(torch.float64)
                     w_acc = torch.zeros(len(row_weights), dtype=torch.float64, device=flat_w.device)
                     w_acc.scatter_add_(0, w_idx, flat_w)
                     for i, v in enumerate(w_acc.cpu().tolist()):
@@ -367,9 +371,11 @@ class RouterCounters:
                     self.probability_not_read[layer] = reading
                 else:
                     self.name_reading(layer, reading)
-                    for i, p in enumerate(values.sum(dim=0, dtype=torch.float64).cpu().tolist()):
+                    vals_for_sum = values.cpu() if values.device.type == "mps" else values
+                    raw_for_sum = sel_prob.cpu().float() if sel_prob.device.type == "mps" else sel_prob.float()
+                    for i, p in enumerate(vals_for_sum.sum(dim=0, dtype=torch.float64).cpu().tolist()):
                         row_sums[i] += p
-                    for i, p in enumerate(sel_prob.float().sum(dim=0, dtype=torch.float64).cpu().tolist()):
+                    for i, p in enumerate(raw_for_sum.sum(dim=0, dtype=torch.float64).cpu().tolist()):
                         row_as_it_came[i] += p
         return {"position": self.position, "top_k": self.top_k, "experts": experts, "counted": True,
                 "counted_from": source, "experts_named_by": experts_named_by,
