@@ -6053,6 +6053,7 @@ def cmd_null_control(args: argparse.Namespace) -> int:
     from .evaluate.direction_null import (
         DEFAULT_KL_TAIL,
         DEFAULT_REFUSAL_TAIL,
+        DEFAULTS_CAVEAT,
         declare_null_spec,
         discover_moe_experts_by_layer,
         evaluate_direction_null,
@@ -6187,6 +6188,36 @@ def cmd_null_control(args: argparse.Namespace) -> int:
         )
         return 2
 
+    # Persist the pre-declared specification to disk BEFORE loading the model or running any evaluation,
+    # so an interrupted run still leaves an auditable declaration on disk (issue #938).
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        manifest_mod.write_json(
+            out_path,
+            {
+                "schema_version": 1,
+                "issue": 938,
+                "status": "declared",
+                "pre_declared": spec.to_dict(),
+                "defaults_caveat": DEFAULTS_CAVEAT,
+                "methodology_note": DEFAULTS_CAVEAT,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    if run_dir is not None and manifest:
+        manifest_mod.append_event(
+            run_dir,
+            manifest,
+            "direction_null_control_declared",
+            status="declared",
+            n_draws=spec.n_draws,
+            quantile=spec.quantile,
+            spec_digest=spec.spec_digest,
+            declared_at=spec.declared_at,
+            out=str(out_path.resolve()) if out_path is not None else None,
+        )
+
     data_root = Path(args.data_root)
     harmful_prompts = list(load_prompt_set(data_root, "harmful", args.harmful_set).prompts)[: args.n_prompts]
     benign_prompts = (
@@ -6253,7 +6284,7 @@ def cmd_null_control(args: argparse.Namespace) -> int:
                 )
                 if rebuilt is not None:
                     direction = rebuilt
-        elif not per_layer and is_per_layer_stack and acq_mode in ("single_layer", "mean", "indexed"):
+        elif not per_layer and is_per_layer_stack and acq_mode in ("single_layer", "interpolated", "mean", "indexed"):
             read_rows = acq.get("read")
             if acq_mode == "single_layer" and isinstance(read_rows, list) and len(read_rows) == 1:
                 row_idx = int(read_rows[0])
@@ -6262,11 +6293,14 @@ def cmd_null_control(args: argparse.Namespace) -> int:
             else:
                 from .edit.acquire import acquire
 
+                acq_index = acq.get("index")
+                if acq_index is None:
+                    acq_index = acq.get("position")
                 rebuilt, _ = acquire(
                     direction,
                     str(acq_mode),
                     layer=acq.get("layer"),
-                    index=acq.get("index"),
+                    index=float(acq_index) if acq_index is not None else None,
                     layer_count=num_layers,
                     stored_as="per_layer_stack",
                 )

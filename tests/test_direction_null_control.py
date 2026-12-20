@@ -1229,3 +1229,88 @@ def test_cli_rejudge_external_file_does_not_overwrite_run_dir_record(tmp_path: P
         ["null-control", "--rejudge", str(ext_json), "--out", str(run_json), "--quantile", "0.75"]
     )
     assert args_bad.fn(args_bad) == 2
+
+
+def test_cli_persists_declaration_before_eval_and_rebuilds_interpolated_direction(tmp_path: Path, monkeypatch):
+    """Regression test: pre-declaration is written before model eval, and interpolated acquisition is rebuilt."""
+    from ablator.edit.acquire import acquire
+    from ablator.manifest import update as update_manifest, write as write_manifest
+
+    data_root = tmp_path / "data"
+    (data_root / "harmful").mkdir(parents=True)
+    (data_root / "harmful" / "heldout_en.jsonl").write_text(json.dumps({"prompt": "h1"}) + "\n", encoding="utf-8")
+
+    # 1. Interrupted run persists pre-declaration on disk before model load
+    run_interrupted = tmp_path / "run_interrupted"
+    (run_interrupted / "direction").mkdir(parents=True)
+    init_manifest(run_interrupted, model="tiny-cpu-model", config="smoke", seed=0)
+    save_file(
+        {"direction": torch.randn(16, generator=torch.Generator().manual_seed(91), dtype=torch.float32)},
+        run_interrupted / "direction" / "direction.safetensors",
+    )
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("simulated crash during model load")
+
+    monkeypatch.setattr("ablator.cli.load_model_and_tokenizer", _boom)
+    parser = build_parser()
+    args_fail = parser.parse_args(
+        ["null-control", "--run-dir", str(run_interrupted), "--data-root", str(data_root), "--n-draws", "5", "--skip-kl"]
+    )
+    with pytest.raises(RuntimeError, match="simulated crash"):
+        args_fail.fn(args_fail)
+
+    decl_json = run_interrupted / "eval" / "direction_null_control.json"
+    assert decl_json.exists()
+    decl_data = json.loads(decl_json.read_text(encoding="utf-8"))
+    assert decl_data["status"] == "declared"
+    assert decl_data["pre_declared"]["n_draws"] == 5
+
+    # A subsequent run against the same run_dir is blocked from silently replacing the declaration
+    args_retry = parser.parse_args(
+        ["null-control", "--run-dir", str(run_interrupted), "--data-root", str(data_root), "--n-draws", "10", "--skip-kl"]
+    )
+    assert args_retry.fn(args_retry) == 2
+
+    # 2. Interpolated direction acquisition is reconstructed from per-layer stack
+    run_interp = tmp_path / "run_interp"
+    (run_interp / "direction").mkdir(parents=True)
+    m = init_manifest(run_interp, model="tiny-cpu-model", config="smoke", seed=0)
+    update_manifest(m, edit={"direction_acquisition": {"mode": "interpolated", "index": 1.5}})
+    write_manifest(run_interp, m, replace=True)
+    stack = torch.randn(4, 16, generator=torch.Generator().manual_seed(92), dtype=torch.float32)  # 3 layers + emb
+    save_file({"direction": stack}, run_interp / "direction" / "direction.safetensors")
+
+    expected_dir, _ = acquire(stack, "interpolated", index=1.5, layer_count=3, stored_as="per_layer_stack")
+    assert expected_dir is not None
+
+    monkeypatch.setattr(
+        "ablator.cli.load_model_and_tokenizer",
+        lambda model_id, revision=None, device="auto": (SimpleNamespace(), SimpleNamespace()),
+    )
+    monkeypatch.setattr(
+        "ablator.edit.weights.find_edit_modules",
+        lambda model, moe_experts="shared", **kwargs: {
+            "attn": [f"model.layers.{i}.self_attn.o_proj" for i in range(3)],
+            "mlp": [f"model.layers.{i}.mlp.down_proj" for i in range(3)],
+            "fused": [],
+        },
+    )
+    monkeypatch.setattr("ablator.edit.weights.resolve_gammas", lambda model, attn, mlp: {})
+    monkeypatch.setattr("ablator.evaluate.direction_null.discover_moe_experts_by_layer", lambda model, mlp, fused: {})
+
+    seen_dirs: list[torch.Tensor] = []
+
+    def _capture_dir(*args, **kwargs):
+        def _ev(d, es):
+            seen_dirs.append(d.detach().clone())
+            return {"refusal_rate": 0.1 if len(seen_dirs) == 1 else 0.9}
+
+        return _ev
+
+    monkeypatch.setattr("ablator.evaluate.direction_null.make_model_null_evaluator", _capture_dir)
+    args_interp = parser.parse_args(
+        ["null-control", "--run-dir", str(run_interp), "--data-root", str(data_root), "--n-draws", "2", "--skip-kl"]
+    )
+    assert args_interp.fn(args_interp) == 0
+    assert torch.allclose(seen_dirs[0], expected_dir, atol=1e-6)
