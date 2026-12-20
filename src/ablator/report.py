@@ -3415,9 +3415,15 @@ def pareto_front_points(points: Sequence[Any]) -> list[tuple[float, float]]:
     return front
 
 
-def _run_seed_identity(run_dir: Path, manifest: dict[str, Any], edit: dict[str, Any]) -> Any:
-    """Extract canonical seed identity from manifest, edit, or run directory name."""
-    for candidate in (manifest.get("seed"), edit.get("seed")):
+def _run_seed_identity(
+    run_dir: Path,
+    manifest: dict[str, Any],
+    edit: dict[str, Any],
+    event_details: dict[str, Any] | None = None,
+) -> Any:
+    """Extract canonical seed identity, preferring the selected edit's seed over the manifest's."""
+    ev_seed = event_details.get("seed") if isinstance(event_details, dict) else None
+    for candidate in (edit.get("seed"), ev_seed, manifest.get("seed")):
         norm = _normalize_seed(candidate)
         if norm is not None:
             return norm
@@ -3465,28 +3471,34 @@ def _extract_chosen_point(
     edit: dict[str, Any],
     trace: Sequence[Any],
     x_keys: tuple[str, ...],
+    event_details: dict[str, Any] | None = None,
 ) -> tuple[float, float] | None:
-    """Identify the chosen (x, y) point from an edit record and its search trace."""
-    chosen = edit.get("chosen")
-    if isinstance(chosen, dict):
-        pair = _extract_xy_from_item(chosen, x_keys=x_keys)
-        if pair is not None:
-            return pair
+    """Identify the chosen (x, y) point from an edit record, its edit event, and its search trace."""
+    ev = event_details if isinstance(event_details, dict) else {}
+    for src in (edit, ev):
+        chosen = src.get("chosen")
+        if isinstance(chosen, dict):
+            pair = _extract_xy_from_item(chosen, x_keys=x_keys)
+            if pair is not None:
+                return pair
 
     dict_trials = [t for t in trace if isinstance(t, dict)]
+    for src in (edit, ev):
+        chosen_tid = src.get("chosen_trial_id")
+        if chosen_tid is None and isinstance(src.get("chosen"), dict):
+            chosen_tid = src["chosen"].get("trial_id")
+        if chosen_tid is not None:
+            for trial in reversed(dict_trials):
+                if trial.get("trial_id") == chosen_tid:
+                    pair = _extract_xy_from_item(trial, x_keys=x_keys)
+                    if pair is not None:
+                        return pair
+
     for trial in reversed(dict_trials):
         if trial.get("chosen") is True or trial.get("selected") is True:
             pair = _extract_xy_from_item(trial, x_keys=x_keys)
             if pair is not None:
                 return pair
-
-    chosen_tid = edit.get("chosen_trial_id")
-    if chosen_tid is not None:
-        for trial in reversed(dict_trials):
-            if trial.get("trial_id") == chosen_tid:
-                pair = _extract_xy_from_item(trial, x_keys=x_keys)
-                if pair is not None:
-                    return pair
 
     chosen_aa = _finite_number(edit.get("alpha_attn"))
     chosen_am = _finite_number(edit.get("alpha_mlp"))
@@ -3676,7 +3688,9 @@ def _load_tradeoff_run(run_dir: Path, arm: str | None = None) -> tuple[dict[str,
     except (OSError, ValueError, yaml.YAMLError, AttributeError, TypeError) as exc:
         return None, f"unreadable ({type(exc).__name__}: {exc})"
     raw_trace = edit.get("search_trace") or []
-    chosen_raw = edit.get("chosen") if isinstance(edit.get("chosen"), dict) else None
+    chosen_raw = edit.get("chosen") if isinstance(edit.get("chosen"), dict) else (
+        event_details.get("chosen") if isinstance(event_details, dict) and isinstance(event_details.get("chosen"), dict) else None
+    )
     if not raw_trace and chosen_raw is None:
         return None, "no search_trace recorded"
     trace, inferred_budget = _filter_comparable_budget_trials(edit, raw_trace)
@@ -3686,7 +3700,7 @@ def _load_tradeoff_run(run_dir: Path, arm: str | None = None) -> tuple[dict[str,
         pair = _extract_xy_from_item(item, x_keys=x_keys)
         if pair is not None:
             points.append(pair)
-    chosen = _extract_chosen_point(edit, trace, x_keys)
+    chosen = _extract_chosen_point(edit, trace, x_keys, event_details=event_details)
     if not points and chosen is None:
         return None, "no finite non-withheld trade-off points"
     pareto_input = list(points)
@@ -3697,7 +3711,7 @@ def _load_tradeoff_run(run_dir: Path, arm: str | None = None) -> tuple[dict[str,
     else:
         kl_ceiling = _extract_threshold(edit, manifest, ("kl_ceiling", "kl_budget", "divergence_ceiling"))
     refusal_target = _extract_threshold(edit, manifest, ("refusal_target", "target_refusal"))
-    seed = _run_seed_identity(run_dir, manifest, edit)
+    seed = _run_seed_identity(run_dir, manifest, edit, event_details=event_details)
     trial_meta = _trial_measurement_conditions(edit, trace, inferred_budget, event_details=event_details)
     conditions = seed_conditions(dict(manifest, edit=edit), trial_meta, {})
     # Keep normalized ceiling/target in conditions for comparability even when alias keys were used.

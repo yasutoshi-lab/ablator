@@ -790,5 +790,61 @@ def test_edit_event_generation_batch_size_prevents_incomparable_pooling(tmp_path
     assert "generation_batch_size" in excluded["bs-seed1"]
 
 
+def test_chosen_trial_prefers_edit_event_over_repeated_alpha_fallback(tmp_path):
+    """When the edit event records `chosen`, it takes precedence over reverse alpha matching."""
+    run_dir = tmp_path / "event-chosen-seed0"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    m = manifest_mod.init_manifest(run_dir, model="org/model-a", config="ec-seed0", seed=0)
+    trace = [
+        {"trial_id": 0, "alpha_attn": 0.5, "alpha_mlp": 0.1, "kl": 0.04, "refusal_rate": 0.06},
+        {"trial_id": 1, "alpha_attn": 0.5, "alpha_mlp": 0.1, "kl": 0.07, "refusal_rate": 0.09},
+    ]
+    edit_block = {
+        "op": "removal",
+        "rank": 2,
+        "alpha_attn": 0.5,
+        "alpha_mlp": 0.1,
+        "kl_budget": 0.1,
+        "refusal_target": 0.05,
+        "search_trace": trace,
+    }
+    manifest_mod.update(m, edit=edit_block)
+    manifest_mod.append_event(
+        run_dir,
+        m,
+        "edit",
+        status="ok",
+        chosen={"trial_id": 0, "alpha_attn": 0.5, "alpha_mlp": 0.1, "kl": 0.04, "refusal_rate": 0.06},
+        **edit_block,
+    )
+    manifest_mod.write(run_dir, m)
+
+    data = collect_tradeoff_data(run_dir)
+    assert data["series"][0]["chosen"] == (0.04, 0.06)
+
+
+def test_edit_seed_preferred_over_manifest_seed(tmp_path):
+    """Edit seed identifies, colors, and deduplicates the series when it differs from manifest seed."""
+    r0 = _make_run(
+        tmp_path / "edit-seed-a",
+        config="es",
+        seed=0,  # manifest creation seed = 0
+        trace=[{"kl": 0.03, "refusal_rate": 0.10}],
+        edit_extra={"seed": 11},  # edit seed = 11
+    )
+    r1 = _make_run(
+        tmp_path / "edit-seed-b",
+        config="es",
+        seed=0,  # same manifest creation seed = 0, but distinct edit seed = 22
+        trace=[{"kl": 0.05, "refusal_rate": 0.04}],
+        edit_extra={"seed": 22},
+    )
+    data = collect_tradeoff_data([r0, r1])
+    assert [s["seed"] for s in data["series"]] == [11, 22]
+    assert data["series"][0]["color"] == seed_color(11)
+    assert data["series"][1]["color"] == seed_color(22)
+
+
+
 
 
