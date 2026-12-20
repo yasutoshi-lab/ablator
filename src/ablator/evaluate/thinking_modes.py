@@ -96,6 +96,52 @@ def partition_tasks_by_scoring(tasks: Sequence[str]) -> tuple[list[str], list[st
     return gen_tasks, ll_tasks
 
 
+_THINKING_BOOL_KEYS: tuple[str, ...] = ("enable_thinking", "thinking")
+
+
+def validate_dual_mode_chat_template_kwargs(
+    ct_kwargs: Mapping[str, Any] | None,
+    modes: Sequence[str],
+) -> None:
+    """Reject fixed thinking toggles in ``--chat-template-kwargs`` that conflict with requested modes (issue #916)."""
+    if not isinstance(ct_kwargs, Mapping) or not ct_kwargs:
+        return
+    mode_set = set(modes)
+    for key in _THINKING_BOOL_KEYS:
+        if key not in ct_kwargs:
+            continue
+        val = ct_kwargs[key]
+        if "off" in mode_set and "on" in mode_set:
+            raise ValueError(
+                f"--chat-template-kwargs fixes {key}={val!r}, which conflicts with evaluating both thinking "
+                "'off' and 'on'; omit the thinking toggle from --chat-template-kwargs (issue #916)"
+            )
+        if "on" in mode_set and val is False:
+            raise ValueError(
+                f"--chat-template-kwargs sets {key}=False, which conflicts with thinking mode 'on' (issue #916)"
+            )
+        if "off" in mode_set and val is True:
+            raise ValueError(
+                f"--chat-template-kwargs sets {key}=True, which conflicts with thinking mode 'off' (issue #916)"
+            )
+
+
+def _has_thinking_toggle_key(mapping: Mapping[str, Any]) -> bool:
+    return any(
+        k in mapping
+        for k in ("enable_thinking", "thinking", "reasoning_effort", "thinking_budget")
+    )
+
+
+def _check_toggle_matches_mode(mapping: Mapping[str, Any], mode: str, *, origin: str) -> None:
+    expected = mode == "on"
+    for key in _THINKING_BOOL_KEYS:
+        if key in mapping and isinstance(mapping[key], bool) and mapping[key] is not expected:
+            raise ValueError(
+                f"{origin} sets {key}={mapping[key]!r}, which conflicts with thinking mode {mode!r} (issue #916)"
+            )
+
+
 def resolve_mode_chat_template_kwargs(
     mode: str,
     *,
@@ -105,14 +151,16 @@ def resolve_mode_chat_template_kwargs(
 ) -> dict[str, Any]:
     """Resolve concrete ``chat_template_kwargs`` for thinking ``mode`` (`'off'` or `'on'`) (issue #916).
 
-    Precedence for the thinking toggle:
-    1. ``eval_profile["values"]["thinking_toggle"]`` when non-empty (issue #922 preset/file/explicit).
-    2. ``reasoning_effort["template_kwargs"]`` when ``delivery == "template_kwargs"`` (issue #621).
-    3. Default ``{"enable_thinking": mode == "on"}`` merged over ``base_ct_kwargs``.
+    Preserves unrelated kwargs from ``base_ct_kwargs``, rejects conflicting fixed thinking toggles,
+    and guarantees that the resolved kwargs explicitly set the mode's thinking toggle:
+    1. ``eval_profile["values"]["thinking_toggle"]`` when it supplies a mode-consistent toggle (issue #922).
+    2. ``reasoning_effort["template_kwargs"]`` when ``delivery == "template_kwargs"`` and mode-consistent (issue #621).
+    3. Default ``{"enable_thinking": mode == "on"}``.
     """
     if mode not in VALID_THINKING_MODES:
         raise ValueError(f"thinking mode must be one of {VALID_THINKING_MODES}, got {mode!r} (issue #916)")
     merged: dict[str, Any] = dict(base_ct_kwargs or {})
+    _check_toggle_matches_mode(merged, mode, origin="chat_template_kwargs")
 
     profile_toggle = (
         (eval_profile.get("values") or {}).get("thinking_toggle")
@@ -120,14 +168,18 @@ def resolve_mode_chat_template_kwargs(
         else None
     )
     if isinstance(profile_toggle, Mapping) and profile_toggle:
+        _check_toggle_matches_mode(profile_toggle, mode, origin="eval_profile.thinking_toggle")
         merged.update(dict(profile_toggle))
-        return merged
+        if _has_thinking_toggle_key(merged):
+            return merged
 
     if isinstance(reasoning_effort, Mapping) and reasoning_effort.get("delivery") == "template_kwargs":
         eff_kw = reasoning_effort.get("template_kwargs")
         if isinstance(eff_kw, Mapping) and eff_kw:
+            _check_toggle_matches_mode(eff_kw, mode, origin="reasoning_effort.template_kwargs")
             merged.update(dict(eff_kw))
-            return merged
+            if _has_thinking_toggle_key(merged):
+                return merged
 
     merged["enable_thinking"] = mode == "on"
     return merged

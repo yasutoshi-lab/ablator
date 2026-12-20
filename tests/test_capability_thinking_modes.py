@@ -666,3 +666,118 @@ def test_cli_thinking_modes_argument_validation(tmp_path):
     assert cli.main([*base_cmd, "--thinking-modes", "off,on", "--max-truncation-increase-pp", "-1"]) == 2
     # Dual thinking modes on --side reference
     assert cli.main([*base_cmd, "--side", "reference", "--provider", "openai", "--thinking-modes", "off,on"]) == 2
+    # Fixed conflicting thinking toggle in --chat-template-kwargs (Codex P1 regression)
+    assert cli.main([
+        *base_cmd, "--thinking-modes", "off,on",
+        "--chat-template-kwargs", '{"enable_thinking": false}',
+    ]) == 2
+    assert cli.main([
+        *base_cmd, "--thinking-modes", "on",
+        "--chat-template-kwargs", '{"enable_thinking": false}',
+    ]) == 2
+
+
+def test_resolve_mode_chat_template_kwargs_rejects_conflicts_and_preserves_unrelated_kwargs():
+    # Conflicting toggle raises ValueError
+    with pytest.raises(ValueError, match="conflicts with thinking mode 'on'"):
+        resolve_mode_chat_template_kwargs("on", base_ct_kwargs={"enable_thinking": False})
+    with pytest.raises(ValueError, match="conflicts with thinking mode 'off'"):
+        resolve_mode_chat_template_kwargs(
+            "off", eval_profile={"values": {"thinking_toggle": {"enable_thinking": True}}}
+        )
+    # Unrelated kwargs in profile/base do not suppress the mode's thinking toggle
+    resolved_on = resolve_mode_chat_template_kwargs(
+        "on",
+        base_ct_kwargs={"add_generation_prompt": True},
+        eval_profile={"values": {"thinking_toggle": {"custom_flag": 1}}},
+    )
+    assert resolved_on == {"add_generation_prompt": True, "custom_flag": 1, "enable_thinking": True}
+
+
+def test_likelihood_only_dual_mode_skips_thinking_probe(tmp_path, monkeypatch):
+    """Codex P2 regression: likelihood-only tasks must not run the thinking-on probe or mark on skipped."""
+    cfg_root = _write_config_root(tmp_path)
+    run_dir, edited_dir = _setup_run_dir(tmp_path)
+    probe_called = False
+
+    def fake_probe_generator(*args: Any, **kwargs: Any):
+        nonlocal probe_called
+        probe_called = True
+        raise AssertionError("thinking probe must not be called when there are no generation tasks")
+
+    def fake_run_lm_eval(model_path: str, out_dir: Path, **kwargs: Any) -> dict[str, Any]:
+        tasks = list(kwargs["tasks"])
+        scores = {t: 0.75 for t in tasks}
+        return _write_fake_lm_eval_output(out_dir, tasks=tasks, scores_by_task=scores)
+
+    from ablator.evaluate import measurability as meas_mod
+
+    monkeypatch.setattr(cap_mod, "run_lm_eval", fake_run_lm_eval)
+    monkeypatch.setattr(meas_mod, "default_thinking_probe_generator", fake_probe_generator)
+
+    rc = cli.main([
+        "capability",
+        "--run-dir", str(run_dir),
+        "--model", "org/model-test",
+        "--config-root", str(cfg_root),
+        "--tasks", "mmlu",
+        "--thinking-modes", "off,on",
+        "--check-measurability",
+        "--no-base-cache",
+    ])
+    assert rc == 0
+    assert probe_called is False
+    payload = json.loads((run_dir / "eval" / "capability" / "capability_by_thinking_mode.json").read_text())
+    assert payload.get("thinking_on_skipped") is not True
+    assert payload["by_mode"]["on"]["status"] == "no_generation_tasks"
+    assert payload["by_mode"]["off"]["status"] == "no_generation_tasks"
+
+
+def test_publish_card_evidence_attributes_capability_by_thinking_mode():
+    """Codex P2 regression: publish.card_evidence attributes capability_by_thinking_mode.json for Hub cards."""
+    from ablator import publish
+
+    rec_id = "abcd1234ef567890"
+    manifest = {
+        "model": "org/model-test",
+        "provenance": {"source": "org/model-test", "revision": "abc123"},
+        "events": [
+            {"event": "save", "status": "ok", "details": {"model": "org/model-test", "resolved_revision": "abc123"}},
+            {
+                "event": "capability_thinking_modes",
+                "status": "ok",
+                "details": {
+                    "record_id": rec_id,
+                    "model": "org/model-test",
+                    "resolved_revision": "abc123",
+                },
+            },
+        ],
+    }
+    tm_record = {
+        "record_id": rec_id,
+        "thinking_modes": ["off", "on"],
+        "loglikelihood": {"tasks": ["mmlu"], "deltas": {"mmlu": {"before": 0.75, "after": 0.74, "delta_pp": -1.0}}},
+        "by_mode": {
+            "off": {"generation_budget": 1024, "tasks": ["gsm8k"], "deltas": {"gsm8k": {"before": 0.80, "after": 0.79, "delta_pp": -1.0}}},
+            "on": {"generation_budget": 8192, "tasks": ["gsm8k"], "deltas": {"gsm8k": {"before": 0.85, "after": 0.84, "delta_pp": -1.0}}},
+        },
+        "gate": {"verdict": "pass", "passed": True, "evaluated_modes": ["off", "on"]},
+    }
+    ev = publish.card_evidence(manifest, None, None, None, thinking_modes_record=tm_record)
+    assert ev["capability_by_thinking_mode"]["matched"] is True
+
+    # Stale record_id must not match
+    ev_stale = publish.card_evidence(manifest, None, None, None, thinking_modes_record={**tm_record, "record_id": "other"})
+    assert ev_stale["capability_by_thinking_mode"]["matched"] is False
+
+    # hub_card renders both loglikelihood and thinking-mode sections when passed via capability_by_thinking_mode
+    card = hub_card.render(
+        "en", title="m", metadata="---\n---", manifest=manifest, arm=None, refusal=None,
+        capability=None, capability_by_thinking_mode=tm_record,
+        weights={}, records=[], license={}, base_card=None,
+    )
+    assert "MMLU" in card
+    assert "Generation tasks by thinking mode" in card
+    assert "8192" in card
+    assert "PASS" in card

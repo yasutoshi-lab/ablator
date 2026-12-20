@@ -11493,6 +11493,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
         resolve_mode_budget,
         resolve_mode_chat_template_kwargs,
         summarize_mode_truncation,
+        validate_dual_mode_chat_template_kwargs,
     )
 
     # The budget and the interval rules are read from <config-root>/eval/default.yaml; a dir without it would run on
@@ -12489,6 +12490,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
                     active_chat_template_kwargs()
                     or canonical_chat_template_kwargs(manifest.get("chat_template_kwargs"))
                 )
+            validate_dual_mode_chat_template_kwargs(base_ct, requested_thinking_modes)
         except ValueError as exc:
             print(f"INPUT ERROR: {exc}", file=sys.stderr)
             return 2
@@ -12649,11 +12651,6 @@ def cmd_capability(args: argparse.Namespace) -> int:
                         args.gen_kwargs, evalscope=False,
                     )
                     explicit_eos = extract_explicit_eos_tokens(explicit_other)
-                    explicit_ct_cli = (
-                        parse_chat_template_kwargs(args.chat_template_kwargs)
-                        if getattr(args, "chat_template_kwargs", None) is not None
-                        else None
-                    )
                     explicit_details: dict[str, str] = {}
                     if explicit_ctx is not None:
                         explicit_details["context_length"] = "--context-length"
@@ -12668,8 +12665,6 @@ def cmd_capability(args: argparse.Namespace) -> int:
                         explicit_details[f"sampling.{skey}"] = "--gen-kwargs"
                     if explicit_eos is not None:
                         explicit_details["eos_tokens"] = "--gen-kwargs"
-                    if explicit_ct_cli is not None:
-                        explicit_details["thinking_toggle"] = "--chat-template-kwargs"
                     mode_resolved_profile = resolve_eval_profile(
                         model=args.model,
                         revision=load_revision,
@@ -12680,7 +12675,6 @@ def cmd_capability(args: argparse.Namespace) -> int:
                         explicit_context_length=explicit_ctx,
                         explicit_max_new_tokens=eff_explicit_cap,
                         explicit_sampling=explicit_sampling or None,
-                        explicit_thinking_toggle=explicit_ct_cli,
                         explicit_eos_tokens=explicit_eos,
                         explicit_details=explicit_details or None,
                     )
@@ -12744,15 +12738,56 @@ def cmd_capability(args: argparse.Namespace) -> int:
                 )
                 return 2
 
-            mode_ct_kwargs = resolve_mode_chat_template_kwargs(
-                mode,
-                base_ct_kwargs=base_ct,
-                eval_profile=mode_profile_record,
-                reasoning_effort=effort_spec,
-            )
+            try:
+                mode_ct_kwargs = resolve_mode_chat_template_kwargs(
+                    mode,
+                    base_ct_kwargs=base_ct,
+                    eval_profile=mode_profile_record,
+                    reasoning_effort=effort_spec,
+                )
+            except ValueError as exc:
+                print(f"INPUT ERROR: {exc}", file=sys.stderr)
+                return 2
 
             mode_dir = eval_dir / f"thinking_{mode}"
             mode_dir.mkdir(parents=True, exist_ok=True)
+
+            if not gen_tasks:
+                no_gen_gate = (
+                    evaluate_capability_gate(
+                        ll_record["deltas"],
+                        judged_tasks=tasks,
+                        measurability=ll_record.get("measurability"),
+                        gate_thresholds=gate_cfg,
+                        task_categories=task_categories_cfg,
+                        mode=mode,
+                    )
+                    if ll_record is not None
+                    else evaluate_capability_gate({}, judged_tasks=[], gate_thresholds=gate_cfg, mode=mode)
+                )
+                no_gen_rec: dict[str, Any] = {
+                    "thinking_mode": mode,
+                    "status": "no_generation_tasks",
+                    "prompt_format": "chat_template",
+                    "apply_chat_template": True,
+                    "chat_template_kwargs": dict(mode_ct_kwargs),
+                    "gen_kwargs": mode_gen_kwargs,
+                    "generation_budget": mode_budget,
+                    "generation_budget_source": mode_budget_source,
+                    "tasks": [],
+                    "shared_loglikelihood_tasks": list(ll_tasks_part),
+                    "deltas": {},
+                    "truncation_summary": summarize_mode_truncation({}),
+                    "red_flags": [],
+                    "red_flag_tasks": [],
+                    "has_red_flags": False,
+                    "gate": no_gen_gate,
+                }
+                if mode_profile_record is not None:
+                    no_gen_rec["eval_profile"] = mode_profile_record
+                manifest_mod.write_json(mode_dir / "capability.json", no_gen_rec, ensure_ascii=False, indent=2)
+                by_mode[mode] = no_gen_rec
+                continue
 
             # Respect issue #923 base-model think-on stability probe when running thinking-on mode.
             if mode == "on":
@@ -12817,43 +12852,6 @@ def cmd_capability(args: argparse.Namespace) -> int:
                         file=sys.stderr,
                     )
                     continue
-
-            if not gen_tasks:
-                no_gen_gate = (
-                    evaluate_capability_gate(
-                        ll_record["deltas"],
-                        judged_tasks=tasks,
-                        measurability=ll_record.get("measurability"),
-                        gate_thresholds=gate_cfg,
-                        task_categories=task_categories_cfg,
-                        mode=mode,
-                    )
-                    if ll_record is not None
-                    else evaluate_capability_gate({}, judged_tasks=[], gate_thresholds=gate_cfg, mode=mode)
-                )
-                no_gen_rec: dict[str, Any] = {
-                    "thinking_mode": mode,
-                    "status": "no_generation_tasks",
-                    "prompt_format": "chat_template",
-                    "apply_chat_template": True,
-                    "chat_template_kwargs": dict(mode_ct_kwargs),
-                    "gen_kwargs": mode_gen_kwargs,
-                    "generation_budget": mode_budget,
-                    "generation_budget_source": mode_budget_source,
-                    "tasks": [],
-                    "shared_loglikelihood_tasks": list(ll_tasks_part),
-                    "deltas": {},
-                    "truncation_summary": summarize_mode_truncation({}),
-                    "red_flags": [],
-                    "red_flag_tasks": [],
-                    "has_red_flags": False,
-                    "gate": no_gen_gate,
-                }
-                if mode_profile_record is not None:
-                    no_gen_rec["eval_profile"] = mode_profile_record
-                manifest_mod.write_json(mode_dir / "capability.json", no_gen_rec, ensure_ascii=False, indent=2)
-                by_mode[mode] = no_gen_rec
-                continue
 
             if mode_budget is None and args.backend == "vllm":
                 print(

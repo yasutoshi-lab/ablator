@@ -656,6 +656,8 @@ def render_parts(lang: str, *, title: str, metadata: str, manifest: dict, arm: s
     if thinking_modes_rec is None and isinstance(capability, dict) and isinstance(capability.get("by_mode"), dict):
         thinking_modes_rec = capability
         effective_capability = capability.get("loglikelihood") if isinstance(capability.get("loglikelihood"), dict) else None
+    elif effective_capability is None and isinstance(thinking_modes_rec, dict) and isinstance(thinking_modes_rec.get("loglikelihood"), dict):
+        effective_capability = thinking_modes_rec["loglikelihood"]
 
     # One table, as a quantized release lays its scores out: the lm-eval tasks, then the agentic benchmarks.
     out += [f"### {t['bench']}", ""]
