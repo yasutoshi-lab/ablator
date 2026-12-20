@@ -807,8 +807,8 @@ def evaluate_checkpoints_projection_residual(
     return {
         "schema_version": 1,
         "stage": stage,
-        "base_dir": str(base_path),
-        "edited_dir": str(edited_path),
+        "base_dir": str(base_path.resolve()),
+        "edited_dir": str(edited_path.resolve()),
         "base_shard_hashes": base_shard_hashes,
         "edited_shard_hashes": edited_shard_hashes,
         "reference_edited_dir": str(ref_edited_path.resolve()) if ref_edited_path is not None else None,

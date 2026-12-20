@@ -813,6 +813,34 @@ def test_heal_update_norm_requires_matching_ref_edit_and_relative_run_dir_cwd_in
     assert "projection_residual" in (summary_other_cwd.get("not_current_sections") or {})
     assert "projection_residual" not in summary_other_cwd
 
+    # Relative --base / --edited paths stored as absolute paths so heal comparison works from another cwd
+    monkeypatch.chdir(tmp_path)
+    edit_rel_out = tmp_path / "edit_rel.json"
+    assert cli.main(["projection-residual", "--base", "base", "--edited", "edit1", "--out", str(edit_rel_out)]) == 0
+    monkeypatch.chdir(other_cwd)
+    heal_rel_out = tmp_path / "heal_rel.json"
+    assert (
+        cli.main(
+            [
+                "projection-residual",
+                "--base",
+                str(base_dir),
+                "--edited",
+                str(heal_dir),
+                "--stage",
+                "heal",
+                "--compare-to",
+                str(edit_rel_out),
+                "--out",
+                str(heal_rel_out),
+            ]
+        )
+        == 0
+    )
+    heal_rel = json.loads(heal_rel_out.read_text(encoding="utf-8"))
+    assert heal_rel["post_heal_comparison"]["norm_ratio_measured_count"] == 1
+
+
 
 
 

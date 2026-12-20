@@ -5293,7 +5293,7 @@ def cmd_projection_residual(args: argparse.Namespace) -> int:
         except ValueError as exc:
             print(f"INPUT ERROR: {exc}", file=sys.stderr)
             return 2
-        record["compared_to"] = str(compare_path)
+        record["compared_to"] = str(compare_path.resolve())
 
     out_path: Path | None = Path(args.out) if args.out else None
     if out_path is None and run_dir is not None:
