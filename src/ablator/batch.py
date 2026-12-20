@@ -537,7 +537,9 @@ def resolve(model, tokenizer, prompts: list[str], *, requested: Any, kind: str,
                 count_named_as = ("tokens the trial generated, each row counted up to and including its first "
                                   "stop id from the generation config; the fill after a row stopped is not counted")
             else:
-                model(**inputs)
+                from .extract.residuals import forward_no_cache_kwargs
+
+                model(**inputs, **forward_no_cache_kwargs(model))
                 count = forward_count
                 count_named_as = forward_named_as
         sync()

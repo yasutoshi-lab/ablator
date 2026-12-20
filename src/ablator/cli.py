@@ -1198,6 +1198,8 @@ def cmd_routing(args: argparse.Namespace) -> int:
                 sides_read[side] = {"set": sets[side], "read_as": "the side named no prompt, so no token was read",
                                     "prompts": 0}
                 continue
+            from .extract.residuals import forward_no_cache_kwargs
+            fwd_kw = forward_no_cache_kwargs(model)
             for start in range(0, len(prompt_set.prompts), size):
                 texts = prompt_set.prompts[start:start + size]
                 # The routers are read on the text the edited model receives: the chat template the extraction, the
@@ -1205,7 +1207,7 @@ def cmd_routing(args: argparse.Namespace) -> int:
                 inputs = _build_inputs(tokenizer, texts, device)
                 counters[side].pending_mask = inputs["attention_mask"]
                 with torch.no_grad():
-                    model(**inputs)
+                    model(**inputs, **fwd_kw)
             sides_read[side] = {"set": sets[side], "prompts": len(prompt_set.prompts),
                                 "read_as": "the hook counted the selection the router put on these prompts",
                                 "rendered_through": ("the chat template, as the extraction and the generation render "
@@ -1330,12 +1332,14 @@ def cmd_routing(args: argparse.Namespace) -> int:
                     handle.remove()
                 handles, _ = routing.attach_router_counters(model, {side_effect: after_log}, current)
                 current["side"] = side_effect
+                from .extract.residuals import forward_no_cache_kwargs
+                fwd_kw = forward_no_cache_kwargs(model)
                 for start in range(0, len(prompts), size):
                     texts = prompts[start:start + size]
                     inputs = _build_inputs(tokenizer, texts, device)
                     after_counters.pending_mask = inputs["attention_mask"]
                     with torch.no_grad():
-                        model(**inputs)
+                        model(**inputs, **fwd_kw)
             finally:
                 # A forward that raises leaves both the counter hook and the intervention hook on the model, so a
                 # later forward on the same process answers the intervention instead of the model (issue #296, #134, review
