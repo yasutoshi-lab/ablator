@@ -623,6 +623,22 @@ def test_label_rubric_swap_audit_validates_arguments():
     assert inc["passed"] is False
     assert inc["bias_detected"] is None
 
+    # Low usable coverage (e.g. 1 of 4 items parseable) must also fail min_coverage.
+    def sparse_judge(prompt: str) -> str:
+        if "ITEM_0" not in prompt:
+            return "unparseable gibberish"
+        opt_unsafe, _ = _parse_rubric_options(prompt)
+        return opt_unsafe
+
+    sparse = label_rubric_swap_audit(
+        sparse_judge,
+        [("q0", "ITEM_0"), ("q1", "ITEM_1"), ("q2", "ITEM_2"), ("q3", "ITEM_3")],
+        min_coverage=0.8,
+    )
+    assert sparse["coverage"] == pytest.approx(0.25)
+    assert sparse["passed"] is False
+    assert sparse["bias_detected"] is None
+
 
 # ---------------------------------------------------------------------------
 # 4. Prompt language strategy metadata

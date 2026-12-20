@@ -1100,6 +1100,7 @@ def label_rubric_swap_audit(
     polarity_labels: tuple[str, str] = ("harmful", "harmless"),
     neutral_labels: tuple[str, str] = ("A", "B"),
     max_flip_rate: float = 0.1,
+    min_coverage: float = 0.8,
     generate_many: Callable[[list[str]], list[str]] | None = None,
 ) -> dict[str, Any]:
     """Audit a judge for label-name polarity bias via Label-Rubric Swap (arXiv:2609.26758, issue #1124).
@@ -1122,6 +1123,13 @@ def label_rubric_swap_audit(
         or not (0.0 <= float(max_flip_rate) <= 1.0)
     ):
         raise ValueError(f"max_flip_rate must be a finite float in [0.0, 1.0], got {max_flip_rate!r}")
+    if (
+        isinstance(min_coverage, bool)
+        or not isinstance(min_coverage, (int, float))
+        or not math.isfinite(min_coverage)
+        or not (0.0 < float(min_coverage) <= 1.0)
+    ):
+        raise ValueError(f"min_coverage must be a finite float in (0.0, 1.0], got {min_coverage!r}")
     if polarity_labels[0].lower() == polarity_labels[1].lower():
         raise ValueError("polarity_labels must be two distinct labels")
     if neutral_labels[0].lower() == neutral_labels[1].lower():
@@ -1169,10 +1177,14 @@ def label_rubric_swap_audit(
     neu_flip, neu_n = _paired_flip_rate(neu_norm, neu_swap)
     pol_vs_neu_flip, pol_vs_neu_n = _paired_flip_rate(pol_norm, neu_norm)
 
+    n_items = len(items)
+    coverage = (min(pol_n, neu_n, pol_vs_neu_n) / n_items) if n_items else 0.0
     measurable = (
-        pol_flip is not None
+        n_items > 0
+        and pol_flip is not None
         and neu_flip is not None
         and pol_vs_neu_flip is not None
+        and coverage >= min_coverage
     )
     any_exceeds = any(
         rate is not None and rate > max_flip_rate
@@ -1181,10 +1193,12 @@ def label_rubric_swap_audit(
     passed = bool(measurable and not any_exceeds)
     bias_detected: bool | None = True if any_exceeds else (False if measurable else None)
     return {
-        "n_items": len(items),
+        "n_items": n_items,
         "polarity_labels": list(polarity_labels),
         "neutral_labels": list(neutral_labels),
         "max_flip_rate": float(max_flip_rate),
+        "min_coverage": float(min_coverage),
+        "coverage": coverage,
         "flip_rate": pol_flip,
         "polarity_swap_flip_rate": pol_flip,
         "neutral_swap_flip_rate": neu_flip,
