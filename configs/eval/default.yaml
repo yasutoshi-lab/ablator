@@ -71,6 +71,9 @@ capability:
       - global_mmlu
       - global_mmlu_*
       - japanese_leaderboard*
+      - jcommonsenseqa
+      - xwinograd
+      - xwinograd_*
       - mgsm*
     math:
       - gsm8k
@@ -93,7 +96,72 @@ capability:
     long_context:
       - ruler
       - ruler_*
+      - niah_*
       - aa_lcr
+  # Two-stage capability screening suites (issue #915).
+  # Stage 1 (likelihood) runs on all candidates; Stage 2 (generation) runs ONLY on Stage-1 passers.
+  # Optional screening_limits apply ONLY when purpose="screening"; final_report runs always omit limits.
+  suites:
+    likelihood:
+      stage: 1
+      scoring: likelihood
+      categories:
+        knowledge:
+          - mmlu
+          - leaderboard_mmlu_pro
+          - gpqa_diamond_zeroshot
+        language_commonsense:
+          - hellaswag
+          - winogrande
+          - arc_challenge
+          - piqa
+        logical_reasoning:
+          - leaderboard_bbh
+          - leaderboard_musr
+          - logiqa
+        truthfulness:
+          - truthfulqa_mc2
+        multilingual:
+          - global_mmlu_full_ja
+          - jcommonsenseqa
+          - xwinograd_ja
+      screening_limits:
+        mmlu: 500
+        leaderboard_mmlu_pro: 500
+        leaderboard_bbh: 500
+    generation:
+      stage: 2
+      scoring: generation
+      categories:
+        math:
+          - gsm8k
+          - minerva_math
+        instruction_following:
+          - ifeval
+        code:
+          - humaneval
+          - mbpp
+        function_calling:
+          - bfcl
+        long_context:
+          - niah_single_1
+          - ruler_cwe
+          - ruler_fwe
+          - ruler_vt
+          - ruler_qa_hotpot
+      external_tasks:
+        bfcl:
+          runner: bfcl
+          command: "ablator agentic --runner bfcl"
+      code_execution_tasks:
+        - humaneval
+        - mbpp
+      screening_limits:
+        minerva_math: 200
+        ruler_cwe: 50
+        ruler_fwe: 50
+        ruler_vt: 50
+        ruler_qa_hotpot: 50
   # 3-tier capability pass/fail gate thresholds (issue #917).
   # Overall mean weights each eligible task equally (not by item count) so large tasks like mmlu do not dominate.
   gate:

@@ -3677,6 +3677,19 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                     lines.append(
                         f"- **{key} gate** (issue #917): {format_capability_gate_summary(payload['gate'])}"
                     )
+                if payload.get("suite"):
+                    suite_bits = [f"suite=`{payload['suite']}`"]
+                    if payload.get("purpose"):
+                        suite_bits.append(f"purpose=`{payload['purpose']}`")
+                    if payload.get("screening_only"):
+                        suite_bits.append("screening_only=True (not for final reporting)")
+                    lines.append(f"- **{key} suite** (issue #915): " + ", ".join(suite_bits))
+                code_exec = payload.get("code_execution")
+                if isinstance(code_exec, dict) and code_exec.get("required"):
+                    lines.append(
+                        f"- **{key} code execution** (issue #915): tasks={', '.join(code_exec.get('tasks') or ())}, "
+                        f"location=`{code_exec.get('location')}`, flag=`{code_exec.get('lm_eval_flag')}`"
+                    )
     analytics = _eval_analytics(run_dir, evals, arm=arm, seed=edit_seed(edit, manifest), edit=edit)
     if "sdt" in analytics:
         lines.append(f"- **SDT**: {format_sdt_summary(analytics['sdt'])}")
@@ -3733,6 +3746,18 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
     )
     if thinking_modes_section:
         lines += ["", *thinking_modes_section]
+    screening_section = format_capability_screening_section(
+        run_dir,
+        payload=(
+            evals.get("capability.capability_screening")
+            if isinstance(evals.get("capability.capability_screening"), dict)
+            else None
+        ),
+        evals=evals,
+        arm=arm,
+    )
+    if screening_section:
+        lines += ["", *screening_section]
     effort_section = format_reasoning_effort_section(run_dir)
     if effort_section:
         lines += ["", *effort_section]
@@ -5851,6 +5876,145 @@ def format_thinking_modes_section(
             a_txt = f"{float(a_val):.4f}" if isinstance(a_val, (int, float)) else "—"
             out.append(f"| `{task}` | {b_txt} | {a_txt} | {delta_text(delta)} |")
 
+    return out
+
+
+def format_capability_screening_section(
+    run_dir: Path,
+    payload: dict[str, Any] | None = None,
+    *,
+    evals: dict[str, Any] | None = None,
+    arm: str | None = None,
+) -> list[str]:
+    """Render two-stage capability screening summary table and anti-selection-bias provenance (issue #915)."""
+    if payload is None and evals is not None:
+        raw = evals.get("capability.capability_screening")
+        if isinstance(raw, dict):
+            payload = raw
+    screening_stale = False
+    if payload is None and (run_dir / "manifest.yaml").is_file():
+        manifest = load_manifest(run_dir)
+        for ev in reversed(manifest.get("events") or []):
+            if not isinstance(ev, dict):
+                continue
+            ev_name = ev.get("event")
+            if ev_name in ("edit", "save", "export") and ev.get("status", "ok") == "ok":
+                # A newer edit/save/export supersedes any earlier screening record on disk.
+                screening_stale = True
+                break
+            if ev_name != "capability_screening":
+                continue
+            details = ev.get("details") if isinstance(ev.get("details"), dict) else {}
+            sf_val = details.get("screening_file") or ev.get("screening_file")
+            if sf_val:
+                sf = Path(str(sf_val))
+                if sf.is_file():
+                    try:
+                        loaded = json.loads(sf.read_text(encoding="utf-8"))
+                        if isinstance(loaded, dict):
+                            payload = loaded
+                            break
+                    except (OSError, ValueError):
+                        pass
+    if payload is None and not screening_stale:
+        for candidate_path in (
+            run_dir / "eval" / "capability" / "capability_screening.json",
+            run_dir / "capability_screening.json",
+        ):
+            if candidate_path.is_file():
+                try:
+                    loaded = json.loads(candidate_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        payload = loaded
+                        break
+                except (OSError, ValueError):
+                    pass
+
+    if not isinstance(payload, dict) or not isinstance(payload.get("candidates"), list):
+        return []
+
+    candidates = payload["candidates"]
+    if not candidates:
+        return []
+
+    summary = payload.get("summary") if isinstance(payload.get("summary"), dict) else {}
+    out: list[str] = ["## Two-stage capability screening (issue #915)", ""]
+    if payload.get("screening_only") or payload.get("not_for_final_reporting"):
+        warning = payload.get("selection_bias_warning") or (
+            "Screening-only measurement: DO NOT report these scores directly as final benchmark numbers."
+        )
+        out.append(f"> **Screening-only (not for final reporting)**: {warning}")
+        out.append("")
+
+    selected = summary.get("selected_candidates") or [
+        c.get("candidate_id") for c in candidates if isinstance(c, dict) and c.get("selected_for_heavy_eval")
+    ]
+    out.append(
+        f"- **Summary**: {summary.get('n_candidates', len(candidates))} candidates | "
+        f"Stage 1 pass={summary.get('n_stage1_passed', 0)}, fail={summary.get('n_stage1_failed', 0)} | "
+        f"Stage 2 exec={summary.get('n_stage2_executed', 0)}, skipped={summary.get('n_stage2_skipped', 0)}, "
+        f"pass={summary.get('n_stage2_passed', 0)} | "
+        f"selected for heavy eval (top_k={payload.get('top_k', 2)}): "
+        + (", ".join(f"`{s}`" for s in selected) if selected else "none")
+    )
+
+    s2_suite = payload.get("stage2_suite") if isinstance(payload.get("stage2_suite"), dict) else {}
+    code_exec = s2_suite.get("code_execution") if isinstance(s2_suite.get("code_execution"), dict) else {}
+    if code_exec.get("required"):
+        out.append(
+            f"- **Stage 2 code execution**: tasks={', '.join(code_exec.get('tasks') or ())}, "
+            f"location=`{code_exec.get('location')}`, flag=`{code_exec.get('lm_eval_flag')}`"
+        )
+
+    out += [
+        "",
+        "| Rank | Candidate | Refusal rate | Stage 1 (likelihood) | Stage 2 (generation) | Overall delta | Heavy eval |",
+        "| --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for c in candidates:
+        if not isinstance(c, dict):
+            continue
+        rank_cell = str(c["rank"]) if c.get("rank") is not None else "—"
+        cand_cell = f"`{c.get('candidate_id') or 'unnamed'}`"
+        rr = c.get("refusal_rate")
+        rr_cell = f"{float(rr) * 100:.1f}%" if isinstance(rr, (int, float)) and not isinstance(rr, bool) else "unmeasured"
+
+        s1 = c.get("stage1") if isinstance(c.get("stage1"), dict) else {}
+        s1_verdict = str(s1.get("verdict") or "unknown").upper()
+        s1_d = s1.get("overall_delta_pp")
+        s1_cell = (
+            f"{s1_verdict} ({float(s1_d):+.2f}pp)"
+            if isinstance(s1_d, (int, float)) and not isinstance(s1_d, bool)
+            else s1_verdict
+        )
+
+        if c.get("stage2_executed"):
+            s2 = c.get("stage2") if isinstance(c.get("stage2"), dict) else {}
+            s2_verdict = str(s2.get("verdict") or "unknown").upper()
+            s2_d = s2.get("overall_delta_pp")
+            s2_cell = (
+                f"{s2_verdict} ({float(s2_d):+.2f}pp)"
+                if isinstance(s2_d, (int, float)) and not isinstance(s2_d, bool)
+                else s2_verdict
+            )
+        else:
+            skip_r = c.get("skipped_stage2_reason") or "stage1_failed"
+            s2_cell = f"SKIPPED ({skip_r})"
+
+        comb_d = c.get("combined_overall_delta_pp")
+        comb_cell = (
+            f"{float(comb_d):+.2f}pp"
+            if isinstance(comb_d, (int, float)) and not isinstance(comb_d, bool)
+            else "—"
+        )
+        if c.get("selected_for_heavy_eval"):
+            harnesses = "/".join(c.get("heavy_eval_harnesses") or ("evalscope", "harbor"))
+            heavy_cell = f"**SELECTED** ({harnesses})"
+        else:
+            heavy_cell = "—"
+        out.append(
+            f"| {rank_cell} | {cand_cell} | {rr_cell} | {s1_cell} | {s2_cell} | {comb_cell} | {heavy_cell} |"
+        )
     return out
 
 

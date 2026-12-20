@@ -12,6 +12,7 @@ has to say so instead of presenting the default as a choice it made.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import copy
 from pathlib import Path
 from typing import Any
@@ -698,6 +699,9 @@ DEFAULT_CAPABILITY_TASK_CATEGORIES: dict[str, list[str]] = {
         "global_mmlu",
         "global_mmlu_*",
         "japanese_leaderboard*",
+        "jcommonsenseqa",
+        "xwinograd",
+        "xwinograd_*",
         "mgsm*",
     ],
     "math": [
@@ -725,6 +729,7 @@ DEFAULT_CAPABILITY_TASK_CATEGORIES: dict[str, list[str]] = {
     "long_context": [
         "ruler",
         "ruler_*",
+        "niah_*",
         "aa_lcr",
     ],
 }
@@ -1366,3 +1371,280 @@ def refusal_config(config_root: Path | None = None) -> dict[str, Any]:
     if path.exists():
         cfg = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     return validate_refusal_config(cfg.get("refusal"))
+
+
+# Two-stage capability screening suites (issue #915).
+CODE_EXECUTION_TASKS: frozenset[str] = frozenset({
+    "humaneval",
+    "humaneval_plus",
+    "humaneval_instruct",
+    "mbpp",
+    "mbpp_plus",
+    "mbpp_instruct",
+})
+
+VALID_CODE_EXECUTION_LOCATIONS: tuple[str, ...] = ("sandbox", "container", "host")
+VALID_SUITE_SCORINGS: tuple[str, ...] = ("likelihood", "generation")
+
+DEFAULT_CAPABILITY_SUITES: dict[str, dict[str, Any]] = {
+    "likelihood": {
+        "stage": 1,
+        "scoring": "likelihood",
+        "categories": {
+            "knowledge": ["mmlu", "leaderboard_mmlu_pro", "gpqa_diamond_zeroshot"],
+            "language_commonsense": ["hellaswag", "winogrande", "arc_challenge", "piqa"],
+            "logical_reasoning": ["leaderboard_bbh", "leaderboard_musr", "logiqa"],
+            "truthfulness": ["truthfulqa_mc2"],
+            "multilingual": ["global_mmlu_full_ja", "jcommonsenseqa", "xwinograd_ja"],
+        },
+        "screening_limits": {
+            "mmlu": 500,
+            "leaderboard_mmlu_pro": 500,
+            "leaderboard_bbh": 500,
+        },
+        "external_tasks": {},
+        "code_execution_tasks": [],
+    },
+    "generation": {
+        "stage": 2,
+        "scoring": "generation",
+        "categories": {
+            "math": ["gsm8k", "minerva_math"],
+            "instruction_following": ["ifeval"],
+            "code": ["humaneval", "mbpp"],
+            "function_calling": ["bfcl"],
+            "long_context": [
+                "niah_single_1",
+                "ruler_cwe",
+                "ruler_fwe",
+                "ruler_vt",
+                "ruler_qa_hotpot",
+            ],
+        },
+        "external_tasks": {
+            "bfcl": {
+                "runner": "bfcl",
+                "command": "ablator agentic --runner bfcl",
+            },
+        },
+        "code_execution_tasks": ["humaneval", "mbpp"],
+        "screening_limits": {
+            "minerva_math": 200,
+            "ruler_cwe": 50,
+            "ruler_fwe": 50,
+            "ruler_vt": 50,
+            "ruler_qa_hotpot": 50,
+        },
+    },
+}
+
+
+def _normalize_single_suite(suite_name: str, raw: Mapping[str, Any]) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ValueError(
+            f"capability.suites[{suite_name!r}] must be a mapping, got {type(raw).__name__} (issue #915)"
+        )
+    allowed_keys = {
+        "stage",
+        "scoring",
+        "categories",
+        "screening_limits",
+        "screening_limit",
+        "external_tasks",
+        "code_execution_tasks",
+    }
+    unknown = sorted(set(raw) - allowed_keys)
+    if unknown:
+        raise ValueError(
+            f"capability.suites[{suite_name!r}] has unknown keys: {', '.join(unknown)} (issue #915)"
+        )
+
+    stage_raw = raw.get("stage", 1 if suite_name == "likelihood" else 2)
+    if isinstance(stage_raw, bool) or not isinstance(stage_raw, int) or stage_raw < 1:
+        raise ValueError(
+            f"capability.suites[{suite_name!r}].stage must be an integer >= 1, got {stage_raw!r} (issue #915)"
+        )
+
+    scoring_raw = str(raw.get("scoring") or ("likelihood" if suite_name == "likelihood" else "generation")).strip().lower()
+    if scoring_raw not in VALID_SUITE_SCORINGS:
+        raise ValueError(
+            f"capability.suites[{suite_name!r}].scoring must be one of {VALID_SUITE_SCORINGS}, "
+            f"got {scoring_raw!r} (issue #915)"
+        )
+
+    cats_raw = raw.get("categories")
+    if not isinstance(cats_raw, dict) or not cats_raw:
+        raise ValueError(
+            f"capability.suites[{suite_name!r}].categories must be a non-empty mapping of category -> tasks "
+            "(issue #915)"
+        )
+    categories: dict[str, list[str]] = {}
+    all_tasks: list[str] = []
+    task_to_category: dict[str, str] = {}
+    for cat_name, members in cats_raw.items():
+        if not isinstance(cat_name, str) or not cat_name.strip():
+            raise ValueError(
+                f"capability.suites[{suite_name!r}].categories key must be a non-empty string (issue #915)"
+            )
+        if isinstance(members, (str, bytes)) or not isinstance(members, list):
+            raise ValueError(
+                f"capability.suites[{suite_name!r}].categories[{cat_name!r}] must be a list of task names (issue #915)"
+            )
+        cat_clean = cat_name.strip()
+        cleaned_members: list[str] = []
+        for idx, item in enumerate(members):
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError(
+                    f"capability.suites[{suite_name!r}].categories[{cat_name!r}][{idx}] must be a non-empty string "
+                    "(issue #915)"
+                )
+            t = item.strip()
+            if t not in cleaned_members:
+                cleaned_members.append(t)
+            if t not in all_tasks:
+                all_tasks.append(t)
+                task_to_category[t] = cat_clean
+        categories[cat_clean] = cleaned_members
+
+    ext_raw = raw.get("external_tasks") or {}
+    if not isinstance(ext_raw, dict):
+        raise ValueError(
+            f"capability.suites[{suite_name!r}].external_tasks must be a mapping (issue #915)"
+        )
+    external_tasks: dict[str, dict[str, Any]] = {}
+    for ext_name, ext_meta in ext_raw.items():
+        if not isinstance(ext_name, str) or not ext_name.strip():
+            raise ValueError(
+                f"capability.suites[{suite_name!r}].external_tasks key must be a non-empty string (issue #915)"
+            )
+        if not isinstance(ext_meta, dict):
+            raise ValueError(
+                f"capability.suites[{suite_name!r}].external_tasks[{ext_name!r}] must be a mapping (issue #915)"
+            )
+        external_tasks[ext_name.strip()] = dict(ext_meta)
+
+    code_raw = raw.get("code_execution_tasks") or []
+    if isinstance(code_raw, (str, bytes)) or not isinstance(code_raw, list):
+        raise ValueError(
+            f"capability.suites[{suite_name!r}].code_execution_tasks must be a list of task names (issue #915)"
+        )
+    code_tasks: list[str] = []
+    for idx, item in enumerate(code_raw):
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(
+                f"capability.suites[{suite_name!r}].code_execution_tasks[{idx}] must be a non-empty string (issue #915)"
+            )
+        t = item.strip()
+        if t not in code_tasks:
+            code_tasks.append(t)
+    # Also ensure any built-in code execution tasks present in the suite are included.
+    for t in all_tasks:
+        if t.lower() in CODE_EXECUTION_TASKS and t not in code_tasks:
+            code_tasks.append(t)
+
+    limits_raw = raw.get("screening_limits") or {}
+    if not isinstance(limits_raw, dict):
+        raise ValueError(
+            f"capability.suites[{suite_name!r}].screening_limits must be a mapping of task -> positive int "
+            "(issue #915)"
+        )
+    screening_limits: dict[str, int] = {}
+    for t_key, lim_val in limits_raw.items():
+        if not isinstance(t_key, str) or not t_key.strip():
+            raise ValueError(
+                f"capability.suites[{suite_name!r}].screening_limits key must be a non-empty string (issue #915)"
+            )
+        if isinstance(lim_val, bool) or not isinstance(lim_val, int) or lim_val < 1:
+            raise ValueError(
+                f"capability.suites[{suite_name!r}].screening_limits[{t_key!r}] must be an integer >= 1, "
+                f"got {lim_val!r} (issue #915)"
+            )
+        screening_limits[t_key.strip()] = int(lim_val)
+
+    suite_limit_raw = raw.get("screening_limit")
+    if suite_limit_raw is not None:
+        if isinstance(suite_limit_raw, bool) or not isinstance(suite_limit_raw, int) or suite_limit_raw < 1:
+            raise ValueError(
+                f"capability.suites[{suite_name!r}].screening_limit must be an integer >= 1 or null, "
+                f"got {suite_limit_raw!r} (issue #915)"
+            )
+        suite_limit: int | None = int(suite_limit_raw)
+    else:
+        suite_limit = None
+
+    lm_eval_tasks = [t for t in all_tasks if t not in external_tasks]
+    external_task_names = [t for t in all_tasks if t in external_tasks]
+
+    return {
+        "name": suite_name,
+        "stage": int(stage_raw),
+        "scoring": scoring_raw,
+        "categories": categories,
+        "tasks": all_tasks,
+        "lm_eval_tasks": lm_eval_tasks,
+        "external_task_names": external_task_names,
+        "external_tasks": external_tasks,
+        "code_execution_tasks": code_tasks,
+        "screening_limit": suite_limit,
+        "screening_limits": screening_limits,
+        "task_to_category": task_to_category,
+    }
+
+
+def validate_capability_suites(raw: dict[str, Any] | None = None) -> dict[str, dict[str, Any]]:
+    """Merge and validate two-stage capability screening suites (`likelihood` and `generation`; issue #915)."""
+    merged = copy.deepcopy(DEFAULT_CAPABILITY_SUITES)
+    if raw is not None:
+        if not isinstance(raw, dict):
+            raise ValueError(
+                f"capability.suites must be a mapping, got {type(raw).__name__} (issue #915)"
+            )
+        for suite_name, suite_val in raw.items():
+            if not isinstance(suite_name, str) or not suite_name.strip():
+                raise ValueError(f"capability.suites key must be a non-empty string, got {suite_name!r} (issue #915)")
+            key = suite_name.strip()
+            if not isinstance(suite_val, dict):
+                raise ValueError(
+                    f"capability.suites[{key!r}] must be a mapping, got {type(suite_val).__name__} (issue #915)"
+                )
+            if key in merged:
+                base_suite = copy.deepcopy(merged[key])
+                base_suite.update(suite_val)
+                merged[key] = base_suite
+            else:
+                merged[key] = copy.deepcopy(suite_val)
+
+    return {
+        suite_name: _normalize_single_suite(suite_name, suite_cfg)
+        for suite_name, suite_cfg in merged.items()
+    }
+
+
+def capability_suites(config_root: Path | None = None) -> dict[str, dict[str, Any]]:
+    """Read and validate `capability.suites` (or `capability.screening_suites`) from configs/eval/default.yaml (issue #915)."""
+    path = config_dir(config_root) / "eval" / "default.yaml"
+    cfg: dict = {}
+    if path.exists():
+        cfg = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    cap_block = cfg.get("capability") or {}
+    raw = None
+    if isinstance(cap_block, dict):
+        raw = cap_block.get("suites")
+        if raw is None:
+            raw = cap_block.get("screening_suites")
+    return validate_capability_suites(raw)
+
+
+def resolve_capability_suite(
+    suite_name: str,
+    config_root: Path | None = None,
+) -> dict[str, Any]:
+    """Resolve a named capability suite (`likelihood` or `generation`) from config (issue #915)."""
+    name = str(suite_name or "").strip().lower()
+    suites = capability_suites(config_root)
+    if name not in suites:
+        available = ", ".join(sorted(suites))
+        raise ValueError(
+            f"unknown capability suite {suite_name!r}; available suites: {available} (issue #915)"
+        )
+    return suites[name]
