@@ -750,6 +750,20 @@ def test_custom_out_does_not_refresh_default_eval_file_and_subset_base_hashes_co
     cmp_ok = compare_projection_residuals(rec1, rec2)
     assert cmp_ok["shared_matrices"] == 1
 
+    # Another directory also named `eval/projection_residual.json` must NOT refresh run_dir/eval/projection_residual.json
+    other_eval_out = tmp_path / "other" / "eval" / "projection_residual.json"
+    assert cli.main(["projection-residual", "--run-dir", str(run_dir), "--out", str(other_eval_out)]) == 0
+    summary2 = summarize(run_dir)
+    assert "projection_residual" in (summary2.get("not_current_sections") or {})
+
+    # Re-validate cached post_heal_comparison against the displayed primary record when both exist
+    base_b = _write_checkpoint(tmp_path / "base_b", {"model.layers.0.self_attn.o_proj.weight": w.clone()}, cfg)
+    rec_primary_b = evaluate_checkpoints_projection_residual(base_b, run_dir / "artifacts", stage="edit")
+    rec_heal_with_stale_cache = dict(rec1, stage="heal", post_heal_comparison=cmp_ok)
+    lines = format_projection_residual_section(rec_primary_b, rec_heal_with_stale_cache)
+    assert any("post-heal vs post-edit**: unavailable" in line for line in lines)
+
+
 
 
 

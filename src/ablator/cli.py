@@ -5201,7 +5201,7 @@ def cmd_projection_residual(args: argparse.Namespace) -> int:
             from .report import artifact_on_disk, sections_not_of_the_current_edit
 
             stale = (
-                sections_not_of_the_current_edit(manifest, None, artifact_on_disk(run_dir))
+                sections_not_of_the_current_edit(manifest, None, artifact_on_disk(run_dir), run_dir=run_dir)
                 if manifest
                 else {}
             )

@@ -1318,7 +1318,8 @@ def section_writer(evals: list[dict], section: str) -> dict | None:
     return producer
 
 
-def sections_not_of_the_current_edit(manifest: dict, arm: str | None, artifact_present: bool | None) -> dict[str, str]:
+def sections_not_of_the_current_edit(manifest: dict, arm: str | None, artifact_present: bool | None,
+                                     run_dir: Path | None = None) -> dict[str, str]:
     """The eval section files on disk that the eval of the current weights did not write, keyed as
     `load_eval_results` keys them, with the reason (issue #964).
 
@@ -1347,13 +1348,17 @@ def sections_not_of_the_current_edit(manifest: dict, arm: str | None, artifact_p
 
     for key, is_heal in (("projection_residual", False), ("projection_residual_heal", True)):
         expected_name = f"{key}.json"
+        expected_path = (run_dir / "eval" / expected_name).resolve() if run_dir is not None else None
         matching = []
         for i, e in pr_indexed:
             details = e.get("details") or {}
             out_val = details.get("out")
             if out_val is not None:
                 out_p = Path(str(out_val))
-                if out_p.name != expected_name or out_p.parent.name != "eval":
+                if expected_path is not None:
+                    if out_p.resolve() != expected_path:
+                        continue
+                elif out_p.name != expected_name or out_p.parent.name != "eval":
                     continue
             elif (details.get("stage") == "heal") != is_heal:
                 continue
@@ -1408,7 +1413,7 @@ def current_eval_results(run_dir: Path, manifest: dict, arm: str | None = None) 
     # A file that cannot be read is left out with the reason, as a file of other weights is (issue #991).
     unreadable: dict[str, str] = {}
     evals = load_eval_results(run_dir, unreadable)
-    stale = sections_not_of_the_current_edit(manifest, arm, artifact_on_disk(run_dir))
+    stale = sections_not_of_the_current_edit(manifest, arm, artifact_on_disk(run_dir), run_dir=run_dir)
     if not stale:
         return evals, dict(unreadable)
     left_out: dict[str, str] = dict(unreadable)
@@ -1894,6 +1899,25 @@ def summarize(run_dir: Path, arm: str | None = None) -> dict[str, Any]:
     return summary
 
 
+def _resolve_post_heal_comparison(
+    primary: dict[str, Any] | None,
+    heal: dict[str, Any] | None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Return `(comparison, unavailable_reason)` validated against both displayed records when both exist."""
+    if isinstance(primary, dict) and isinstance(heal, dict):
+        from .evaluate.projection_residual import compare_projection_residuals
+
+        try:
+            return compare_projection_residuals(primary, heal), None
+        except ValueError as exc:
+            return None, str(exc)
+    if isinstance(heal, dict) and isinstance(heal.get("post_heal_comparison"), dict):
+        return heal["post_heal_comparison"], None
+    if isinstance(primary, dict) and isinstance(primary.get("post_heal_comparison"), dict):
+        return primary["post_heal_comparison"], None
+    return None, None
+
+
 def _projection_residual_summary(evals: dict[str, Any]) -> dict[str, Any] | None:
     """Extract a compact projection-residual summary (and post-heal comparison if present) for `summarize()` (issue #931)."""
     primary = evals.get("projection_residual")
@@ -1918,19 +1942,10 @@ def _projection_residual_summary(evals: dict[str, Any]) -> dict[str, Any] | None
         "threshold_source": record.get("threshold_source"),
         "consistency": record.get("consistency"),
     }
-    comparison = None
-    comparison_unavailable: str | None = None
-    if isinstance(heal, dict) and isinstance(heal.get("post_heal_comparison"), dict):
-        comparison = heal["post_heal_comparison"]
-    elif isinstance(primary, dict) and isinstance(primary.get("post_heal_comparison"), dict):
-        comparison = primary["post_heal_comparison"]
-    elif isinstance(primary, dict) and isinstance(heal, dict):
-        from .evaluate.projection_residual import compare_projection_residuals
-
-        try:
-            comparison = compare_projection_residuals(primary, heal)
-        except ValueError as exc:
-            comparison_unavailable = str(exc)
+    comparison, comparison_unavailable = _resolve_post_heal_comparison(
+        primary if isinstance(primary, dict) else None,
+        heal if isinstance(heal, dict) else None,
+    )
     if comparison is not None:
         out["post_heal_comparison"] = {
             k: v for k, v in comparison.items() if k != "per_matrix"
@@ -1994,19 +2009,10 @@ def format_projection_residual_section(
         suffix = f" (+{len(flagged) - 10} more)" if len(flagged) > 10 else ""
         lines.append(f"- **flagged matrices**: {shown}{suffix}")
 
-    comparison = None
-    comparison_unavailable: str | None = None
-    if isinstance(heal_payload, dict) and isinstance(heal_payload.get("post_heal_comparison"), dict):
-        comparison = heal_payload["post_heal_comparison"]
-    elif isinstance(payload, dict) and isinstance(payload.get("post_heal_comparison"), dict):
-        comparison = payload["post_heal_comparison"]
-    elif isinstance(payload, dict) and isinstance(heal_payload, dict):
-        from .evaluate.projection_residual import compare_projection_residuals
-
-        try:
-            comparison = compare_projection_residuals(payload, heal_payload)
-        except ValueError as exc:
-            comparison_unavailable = str(exc)
+    comparison, comparison_unavailable = _resolve_post_heal_comparison(
+        payload if isinstance(payload, dict) else None,
+        heal_payload if isinstance(heal_payload, dict) else None,
+    )
 
     if comparison is not None:
         e_med = comparison.get("edit_median_r_hat")
