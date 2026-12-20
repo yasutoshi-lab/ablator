@@ -39,27 +39,30 @@ def difference_spectrum(
     Returns a list over layers of {"singular_values": top-k (desc),
     "effective_rank": float, "rank_energy_90": int}.
     """
+    # Batched economy SVD across all layers in a single call instead of per-layer Python loop (#1086).
+    diffs = harmful_states - harmless_states.mean(dim=1, keepdim=True)
+    diffs = diffs - diffs.mean(dim=1, keepdim=True)
+    all_s = torch.linalg.svdvals(diffs.to(torch.float32)).clamp_min(0.0)
+    threshold = torch.tensor(0.9, device=all_s.device, dtype=all_s.dtype)
     spectrum = []
-    for l in range(harmful_states.shape[0]):
-        d = harmful_states[l] - harmless_states[l].mean(dim=0, keepdim=True)
-        d = d - d.mean(dim=0, keepdim=True)
-        # Economy SVD of the (N, hidden) sample matrix; singular values in desc order.
-        s = torch.linalg.svdvals(d.to(torch.float32))
-        s = s.clamp_min(0.0)
-        if float((s ** 2).sum()) <= 0.0:
+    for l in range(all_s.shape[0]):
+        s = all_s[l]
+        s2 = s * s
+        energy_val = float(s2.sum().item())
+        if energy_val <= 0.0:
             # No difference energy at this layer: the cumulative share never reaches 90%, and a count read off it
             # would be N + 1, more components than there are. The layer is named as unreadable (issue #193).
-            spectrum.append({"singular_values": [round(float(v), 6) for v in s[:top_k]],
+            spectrum.append({"singular_values": [round(float(v), 6) for v in s[:top_k].tolist()],
                              "effective_rank": None, "rank_energy_90": None,
                              "unreadable": "the centered differences carry no energy at this layer"})
             continue
-        energy = (s ** 2).sum().clamp_min(1e-12)
-        eff = (energy ** 2) / (s ** 4).sum().clamp_min(1e-12)  # participation ratio
-        cum = torch.cumsum(s ** 2, dim=0) / energy
-        r90 = int(torch.searchsorted(cum, torch.tensor(0.9)).item()) + 1
+        energy = s2.sum().clamp_min(1e-12)
+        eff = (energy ** 2) / (s2 * s2).sum().clamp_min(1e-12)  # participation ratio
+        cum = torch.cumsum(s2, dim=0) / energy
+        r90 = int(torch.searchsorted(cum, threshold).item()) + 1
         spectrum.append({
-            "singular_values": [round(float(v), 6) for v in s[:top_k]],
-            "effective_rank": round(float(eff), 3),
+            "singular_values": [round(float(v), 6) for v in s[:top_k].tolist()],
+            "effective_rank": round(float(eff.item()), 3),
             "rank_energy_90": r90,
         })
     return spectrum

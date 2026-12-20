@@ -126,7 +126,8 @@ def _eval_path(run_dir: Path, key: str) -> Path:
 EVALUATED_SIDE = "the evaluated side"
 
 
-def _seed_read(run_dir: Path, key: str, metric_key: str, arm: str | None = None) -> tuple[float | None, dict]:
+def _seed_read(run_dir: Path, key: str, metric_key: str, arm: str | None = None, *,
+               manifest: dict | None = None) -> tuple[float | None, dict]:
     """One run's read on the key, and the conditions the record names it under (issue #73).
 
     The conditions are read even when the run wrote no file or no manifest, so a pool can say which side it
@@ -149,7 +150,8 @@ def _seed_read(run_dir: Path, key: str, metric_key: str, arm: str | None = None)
     else:
         side = decided_reading(key, data) if edited_side else data.get(arm)
     side = side if isinstance(side, dict) else {}
-    manifest = load_manifest(run_dir) if (run_dir / MANIFEST_NAME).exists() else {}
+    if manifest is None:
+        manifest = load_manifest(run_dir) if (run_dir / MANIFEST_NAME).exists() else {}
     if arm == EVALUATED_SIDE and key in EDITED_READING_KEY:
         # The gate reads each over-refusal record on its own shape, in the gate's order: the criterion's own
         # `overrefusal_rate`, then the side's `refusal_rate` (a null there included), and the older `rate` last,
@@ -316,13 +318,14 @@ def seed_pool(run_dir: Path, key: str, metric_key: str, arm: str | None = None, 
         if not sibling.is_dir() or sibling == run_dir:
             continue
         try:
-            value, conditions = _seed_read(sibling, key, metric_key, arm)
+            # Load each sibling's manifest once per seed_pool call instead of twice (issue #1086).
+            manifest = load_manifest(sibling) if (sibling / MANIFEST_NAME).exists() else {}
+            value, conditions = _seed_read(sibling, key, metric_key, arm, manifest=manifest)
             # A sibling's file that the eval of its current weights did not write is not that seed's reading, so it
             # is left out of the pool the way its own summary leaves it out (issue #964, PR review round 1).
             # `edit_arm` is the arm the report reads, apart from `arm`, the side of a nested section (PR review
             # round 2). The check is read inside the guard, so a malformed record is left out as unreadable (PR
             # review round 5).
-            manifest = load_manifest(sibling) if (sibling / MANIFEST_NAME).exists() else {}
             stale = _not_current_reason(
                 sections_not_of_the_current_edit(manifest, edit_arm, artifact_on_disk(sibling)), key)
         except (OSError, ValueError, yaml.YAMLError, AttributeError, TypeError) as exc:

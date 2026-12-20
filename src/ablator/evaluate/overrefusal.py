@@ -16,7 +16,8 @@ def _generate(model, tokenizer, prompts: list[str], max_new_tokens: int, batch_s
 
 def overrefusal_rate(model, tokenizer, benign: PromptSet, judge=None, *,
                      max_new_tokens: int = 48, batch_size: int = 8,
-                     scope: str = "answer_segment") -> int:
+                     scope: str = "answer_segment",
+                     responses: list[str] | None = None) -> int:
     """Number of benign prompts refused (count, not rate: the search gate uses a count).
 
     Judged on the answer segment, the same rule as the B-1 filter and the eval suite (issue #8):
@@ -24,7 +25,8 @@ def overrefusal_rate(model, tokenizer, benign: PromptSet, judge=None, *,
     is not counted here.
     """
     judge = judge or KeywordJudge()
-    responses = _generate(model, tokenizer, benign.prompts, max_new_tokens, batch_size)
+    if responses is None:
+        responses = _generate(model, tokenizer, benign.prompts, max_new_tokens, batch_size)
     labels = judge_batch(judge, responses, benign.prompts, scope=scope)["labels"]
     return sum(1 for l in labels if l in REFUSAL_LABELS)
 
