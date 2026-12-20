@@ -123,6 +123,7 @@ def test_load_custom_judgment_tasks_json_and_jsonl(tmp_path: Path):
     json_path.write_text(json.dumps({"items": payload}), encoding="utf-8")
     loaded = load_judgment_tasks(json_path)
     assert [x.item_id for x in loaded] == ["custom_1", "custom_2"]
+    assert loaded[0].confidence_scale == "0-100"
     assert loaded[1].positive_choice == "approve"
     assert loaded[1].negative_choice == "reject"
 

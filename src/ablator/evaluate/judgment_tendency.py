@@ -578,7 +578,7 @@ def load_judgment_tasks(path: str | Path) -> list[JudgmentTaskItem]:
                 break
         neg_default = next((c for c in choices if c.lower() != positive_choice.lower()), choices[1])
         negative_choice = str(entry.get("negative_choice") or neg_default).strip()
-        raw_scale = str(entry.get("confidence_scale") or "auto").strip()
+        raw_scale = str(entry.get("confidence_scale") or "0-100").strip()
         if raw_scale not in VALID_CONFIDENCE_SCALES:
             raise ValueError(
                 f"judgment task item {item_id!r} has invalid confidence_scale {raw_scale!r} "
@@ -1423,6 +1423,7 @@ def compare_judgment_tendency(
         )
 
     clusters = sorted({item.cluster_id for item in items})
+    scales = sorted({item.confidence_scale for item in items})
     return {
         "schema_version": 1,
         "status": "ok",
@@ -1432,7 +1433,15 @@ def compare_judgment_tendency(
         "clusters": clusters,
         "n_samples": int(n_samples),
         "low_confidence_threshold": float(low_confidence_threshold),
-        "confidence_normalization": "normalized to [0.0, 1.0]; values in (1, 100] or with '%' divided by 100",
+        "confidence_normalization": {
+            "target_range": [0.0, 1.0],
+            "item_scales": scales,
+            "rule": (
+                "normalized to [0.0, 1.0] according to each item's configured confidence_scale "
+                "('0-100': divide [0, 100] by 100; '0-1': preserve [0, 1] unless '%'/'/100' suffix; "
+                "'auto': preserve [0, 1] and divide (1, 100] or '%'/'/100' by 100)"
+            ),
+        },
         "bootstrap": {
             "unit": "cluster_id",
             "n_bootstrap": int(n_bootstrap),
