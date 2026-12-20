@@ -427,18 +427,28 @@ def collect_position_states(model, tokenizer, prompts: list[str], *, batch_size:
     ambiguous_matches: list[int] = []
     final_token_after_the_text: list[int] = []
     added: dict[int, tuple[int, int]] = {}
+    no_answer_set = set(no_answer)
+    merged_set = set(merged_with_answer)
+    only_gen_positions = all(p in GENERATION_POSITIONS for p in positions)
     for start in range(0, len(texts), batch_size):
         batch = texts[start:start + batch_size]
         if rows_by_ids is not None:
-            inputs = _left_padded(tokenizer, rows_by_ids[start:start + batch_size], device)
+            # Skip forward entirely for single-item batches whose only requested positions are excluded (#1082).
+            if only_gen_positions and all(
+                (start + r) in no_answer_set or (start + r) in merged_set or not rows_by_ids[start + r]
+                for r in range(len(batch))
+            ):
+                continue
+            cpu_inputs = _left_padded(tokenizer, rows_by_ids[start:start + batch_size], "cpu")
         else:
-            inputs = tokenize_rendered(tokenizer, batch, return_tensors="pt", padding=True,
-                                       padding_side="left").to(device)
+            cpu_inputs = tokenize_rendered(tokenizer, batch, return_tensors="pt", padding=True,
+                                           padding_side="left")
+        inputs = {k: v.to(device) for k, v in cpu_inputs.items()}
         outputs = model(**inputs, output_hidden_states=True)
         for row, text in enumerate(batch):
             item = start + row
-            ids_row = _row_values(inputs["input_ids"][row])
-            real_positions = _real_positions(ids_row, _mask_for(inputs, row))
+            ids_row = _row_values(cpu_inputs["input_ids"][row])
+            real_positions = _real_positions(ids_row, _mask_for(cpu_inputs, row))
             real_ids = [ids_row[position] for position in real_positions]
             own = text_ids[item]
             span, ambiguous = _contiguous_start(real_ids, own)

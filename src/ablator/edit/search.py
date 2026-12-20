@@ -1955,7 +1955,14 @@ class StrengthSearch:
         # another run. The points the run measured belong to the direction this run read: the same strengths on
         # another direction put other rows, so a later run cannot answer a point from an earlier direction's
         # measurement (issue #194, review round 1).
-        self._base_logits_cache = {}
+        # Reuse base logits across `run()` calls (e.g. rank / shape searches) when the base model object is
+        # unchanged and distinct from the edited model (issue #1082).
+        if not hasattr(self, "_base_logits_by_model"):
+            self._base_logits_by_model: dict[int, dict] = {}
+        if base_model is not None and base_model is not self.model:
+            self._base_logits_cache = self._base_logits_by_model.setdefault(id(base_model), {})
+        else:
+            self._base_logits_cache = {}
         self._base_cache_reads = {"batches_forwarded": 0, "batches_read_from_cache": 0}
         # The points an earlier run measured are not this run's measurements, so the cache starts empty for each
         # run while the trace keeps what the runs before it put (issue #194, review round 2).
