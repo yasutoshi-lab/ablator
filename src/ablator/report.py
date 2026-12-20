@@ -1459,10 +1459,17 @@ def sections_not_of_the_current_edit(manifest: dict, arm: str | None, artifact_p
             matching_wgd.append((i, e))
         if matching_wgd:
             wgd_pos, wgd_ev = matching_wgd[-1]
+            wgd_details = wgd_ev.get("details") or {}
             if current_edit is not None and wgd_pos < edit_pos:
                 out["write_group_decomposition"] = (
                     f"the write_group_decomposition run ({wgd_ev.get('time')}) ran before the current edit "
                     f"({current_edit.get('time')})"
+                )
+            elif current_edit is not None and wgd_details.get("matches_recorded_edit") is False:
+                ov = ", ".join(wgd_details.get("overridden_fields") or ["unspecified"])
+                out["write_group_decomposition"] = (
+                    f"the write_group_decomposition run ({wgd_ev.get('time')}) overrode recorded edit settings "
+                    f"({ov}), so it did not measure the current edit"
                 )
 
     if not any("sections" in (e.get("details") or {}) for e in evals):

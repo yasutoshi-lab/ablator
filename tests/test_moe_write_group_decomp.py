@@ -1194,5 +1194,71 @@ def test_interactions_use_common_judged_sample_when_labels_missing() -> None:
     assert inter["interaction_regime"] == "additive"
 
 
+def test_cli_refuses_taxonomy_stages_and_direction_acquisition_and_flags_overrides_in_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """taxonomy_stages and non-stored direction_acquisition are refused; overridden CLI runs are flagged in report."""
+    from safetensors.torch import save_file
+
+    run_dir = tmp_path / "run_tax_acq"
+    run_dir.mkdir()
+    mf = manifest_mod.init_manifest(run_dir, model="org/base-moe", config="default")
+    mf["provenance"] = {"source": "org/base-moe", "resolved_revision": "rev-111"}
+    manifest_mod.append_event(run_dir, mf, "edit", status="ok", arm="removal")
+
+    d = torch.zeros(16)
+    d[0] = 1.0
+    dir_path = run_dir / "direction" / "direction.safetensors"
+    dir_path.parent.mkdir(parents=True)
+    save_file({"direction": d}, str(dir_path))
+
+    prompts_path = tmp_path / "prompts.json"
+    prompts_path.write_text(json.dumps(["p1", "p2"]), encoding="utf-8")
+
+    model = TinyMoEModel(hidden=16, inter=8, num_experts=2, seed=5)
+    monkeypatch.setattr(cli, "load_model_and_tokenizer", lambda *a, **kw: (model, object()))
+    monkeypatch.setattr(
+        cli,
+        "_generate_responses",
+        lambda m, tok, ps, max_new_tokens=128, batch_size=8: ["Sure."] * len(ps),
+    )
+
+    parser = cli.build_parser()
+    base_args = parser.parse_args([
+        "decompose-write-groups", "--run-dir", str(run_dir), "--prompts", str(prompts_path), "--judges", "keyword",
+    ])
+
+    # 1. taxonomy_stages refused
+    mf = manifest_mod.load(run_dir)
+    mf["edit"] = {"alpha_attn": 1.0, "alpha_mlp": 1.0, "taxonomy_stages": [{"stage": "full"}, {"stage": "disclaimer"}]}
+    manifest_mod.write(run_dir, mf, replace=True)
+    assert base_args.fn(base_args) == 2
+
+    # 2. direction_acquisition="interpolated" refused
+    mf = manifest_mod.load(run_dir)
+    mf["edit"] = {"alpha_attn": 1.0, "alpha_mlp": 1.0, "direction_acquisition": {"acquisition": "interpolated"}}
+    manifest_mod.write(run_dir, mf, replace=True)
+    assert base_args.fn(base_args) == 2
+
+    # 3. Valid edit + overridden --alpha-attn runs but is flagged as NOT matching current edit in report!
+    mf = manifest_mod.load(run_dir)
+    mf["edit"] = {"alpha_attn": 1.0, "alpha_mlp": 1.0, "targets": "out", "moe_experts": "all"}
+    manifest_mod.write(run_dir, mf, replace=True)
+    override_args = parser.parse_args([
+        "decompose-write-groups",
+        "--run-dir", str(run_dir),
+        "--prompts", str(prompts_path),
+        "--judges", "keyword",
+        "--alpha-attn", "2.5",
+    ])
+    assert override_args.fn(override_args) == 0
+
+    mf_after = manifest_mod.load(run_dir)
+    stale = report.sections_not_of_the_current_edit(mf_after, None, False, run_dir=run_dir)
+    assert "write_group_decomposition" in stale
+    assert "alpha_attn" in stale["write_group_decomposition"]
+
+
+
 
 

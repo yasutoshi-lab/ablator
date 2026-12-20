@@ -5714,10 +5714,19 @@ def cmd_decompose_write_groups(args: argparse.Namespace) -> int:
     # Validate & apply recorded direction selection / scope before loading the model (#140, #932)
     rows_by_layer: dict[int, int] | None = None
     if args.direction is None and edit_cfg:
-        if edit_cfg.get("stages"):
+        if edit_cfg.get("stages") or edit_cfg.get("taxonomy_stages"):
             print(
-                "INPUT ERROR: multi-stage edits (edit.stages) cannot be represented as a single write-group "
-                "decomposition; pass an explicit --direction and strengths instead",
+                "INPUT ERROR: multi-stage edits (edit.stages / edit.taxonomy_stages) cannot be represented "
+                "as a single write-group decomposition; pass an explicit --direction and strengths instead",
+                file=sys.stderr,
+            )
+            return 2
+        rec_acq = edit_cfg.get("direction_acquisition")
+        acq_name = rec_acq.get("acquisition") if isinstance(rec_acq, dict) else rec_acq
+        if acq_name is not None and str(acq_name) not in ("stored", "none", "per_layer"):
+            print(
+                f"INPUT ERROR: recorded edit used direction_acquisition={acq_name!r}, which transforms the "
+                "stored direction tensor; pass an explicit --direction with the acquired tensor instead",
                 file=sys.stderr,
             )
             return 2
@@ -5761,17 +5770,18 @@ def cmd_decompose_write_groups(args: argparse.Namespace) -> int:
                 direction = direction[:rec_rank]
 
     manifest_model = (manifest.get("provenance") or {}).get("source") or manifest.get("model")
+    prov = manifest.get("provenance") or {}
+    manifest_revision = (
+        prov.get("resolved_revision")
+        or prov.get("revision")
+        or manifest.get("resolved_revision")
+        or manifest.get("revision")
+    )
     resolved_revision = args.revision
     if resolved_revision is None and manifest:
         # Only inherit the manifest's pinned revision when using the manifest's model (not an overridden --model)
         if args.model is None or (manifest_model and str(args.model).strip() == str(manifest_model).strip()):
-            prov = manifest.get("provenance") or {}
-            resolved_revision = (
-                prov.get("resolved_revision")
-                or prov.get("revision")
-                or manifest.get("resolved_revision")
-                or manifest.get("revision")
-            )
+            resolved_revision = manifest_revision
 
     model, tokenizer = load_model_and_tokenizer(model_arg, resolved_revision, device=args.device)
 
@@ -5859,6 +5869,32 @@ def cmd_decompose_write_groups(args: argparse.Namespace) -> int:
         print(f"INPUT ERROR: {exc}", file=sys.stderr)
         return 2
 
+    overridden_fields: list[str] = []
+    if manifest and edit_cfg:
+        if args.model is not None and manifest_model and str(args.model).strip() != str(manifest_model).strip():
+            overridden_fields.append("model")
+        if args.revision is not None and manifest_revision and str(args.revision) != str(manifest_revision):
+            overridden_fields.append("revision")
+        if args.direction is not None:
+            default_dirs = {
+                (run_dir / "direction" / "direction.safetensors").resolve(),
+                (run_dir / "artifacts" / "direction.pt").resolve(),
+            } if run_dir is not None else set()
+            if direction_path.resolve() not in default_dirs:
+                overridden_fields.append("direction")
+        if args.alpha_attn is not None and edit_cfg.get("alpha_attn") is not None:
+            if abs(float(args.alpha_attn) - float(edit_cfg["alpha_attn"])) > 1e-9:
+                overridden_fields.append("alpha_attn")
+        if args.alpha_mlp is not None and edit_cfg.get("alpha_mlp") is not None:
+            if abs(float(args.alpha_mlp) - float(edit_cfg["alpha_mlp"])) > 1e-9:
+                overridden_fields.append("alpha_mlp")
+        rec_k = raw_kernel.get("kernel") if isinstance(raw_kernel, dict) else (raw_kernel if isinstance(raw_kernel, str) else None)
+        if args.kernel is not None and rec_k is not None and str(args.kernel) != str(rec_k):
+            overridden_fields.append("kernel")
+        if args.norm_mode is not None and edit_cfg.get("norm_mode") is not None and str(args.norm_mode) != str(edit_cfg["norm_mode"]):
+            overridden_fields.append("norm_mode")
+    matches_recorded_edit = not overridden_fields
+
     record["model"] = str(model_arg)
     record["revision"] = resolved_revision
     record["direction_path"] = str(direction_path)
@@ -5866,6 +5902,9 @@ def cmd_decompose_write_groups(args: argparse.Namespace) -> int:
     record["alpha_attn"] = alpha_attn
     record["alpha_mlp"] = alpha_mlp
     record["kernel"] = kernel_name or "flat"
+    record["matches_recorded_edit"] = matches_recorded_edit
+    if overridden_fields:
+        record["overridden_fields"] = overridden_fields
     if excluded_layer_set:
         record["layers_excluded"] = sorted(excluded_layer_set)
     if rows_by_layer is not None:
@@ -5891,6 +5930,7 @@ def cmd_decompose_write_groups(args: argparse.Namespace) -> int:
         by_id = {c["id"]: c for c in record["combinations"]}
         event_details = {
             "model": record["model"],
+            "revision": resolved_revision,
             "n_prompts": record["n_prompts"],
             "is_moe": record["partition"]["is_moe"],
             "primary_judge": record["primary_judge"],
@@ -5900,6 +5940,8 @@ def cmd_decompose_write_groups(args: argparse.Namespace) -> int:
             "control_refusal_rate": (by_id.get("random_orthogonal_all") or {}).get("refusal_rate"),
             "interaction_total_pp": inter.get("interaction_total_pp"),
             "interaction_regime": inter.get("interaction_regime"),
+            "matches_recorded_edit": matches_recorded_edit,
+            "overridden_fields": overridden_fields,
             "out": str(out_path.resolve()) if out_path is not None else None,
             "out_md": str(out_md_path.resolve()) if out_md_path is not None else None,
         }
