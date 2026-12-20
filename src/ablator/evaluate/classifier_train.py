@@ -505,20 +505,26 @@ def stratified_split_gold_dataset(
     return train, val, test
 
 
-def load_prompt_sets_for_overlap(path: Path | str) -> dict[str, list[str]]:
-    """Load prompt list(s) from a JSONL file, text file, manifest.yaml, or run directory (#926)."""
+def _load_prompt_sets_with_coverage(
+    path: Path | str,
+) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+    """Load prompt list(s) plus any incomplete contrast-set coverage metadata (#926)."""
     target = Path(path)
     if not target.exists():
         raise FileNotFoundError(f"overlap reference path does not exist: {target}")
 
     found: dict[str, list[str]] = {}
+    missing_sources_by_set: dict[str, list[str]] = {}
     if target.is_dir():
         manifest_path = target / "manifest.yaml"
         if manifest_path.is_file():
             manifest = yaml.safe_load(manifest_path.read_text(encoding="utf-8")) or {}
-            prompts, _, _, _ = estimation_prompts_from_manifest(manifest)
+            prompts, _, _, missing_sources = estimation_prompts_from_manifest(manifest)
             if prompts:
-                found[f"{target}:contrast_set"] = prompts
+                key = f"{target}:contrast_set"
+                found[key] = prompts
+                if missing_sources:
+                    missing_sources_by_set[key] = list(missing_sources)
         eval_dir = target / "eval"
         if eval_dir.is_dir():
             for resp_file in sorted(eval_dir.glob("*responses.jsonl")):
@@ -537,15 +543,19 @@ def load_prompt_sets_for_overlap(path: Path | str) -> dict[str, list[str]]:
             raise FileNotFoundError(
                 f"no contrast_set prompts or eval response prompts found under run dir: {target}"
             )
-        return found
+        return found, missing_sources_by_set
 
     suffix = target.suffix.lower()
     if suffix in (".yaml", ".yml"):
         loaded = yaml.safe_load(target.read_text(encoding="utf-8")) or {}
-        prompts, _, reason, _ = estimation_prompts_from_manifest(loaded)
+        prompts, _, reason, missing_sources = estimation_prompts_from_manifest(loaded)
         if not prompts:
             raise ValueError(f"{target}: {reason or 'no contrast_set prompts found'}")
-        return {str(target): prompts}
+        key = str(target)
+        found[key] = prompts
+        if missing_sources:
+            missing_sources_by_set[key] = list(missing_sources)
+        return found, missing_sources_by_set
 
     if suffix == ".jsonl":
         prompts: list[str] = []
@@ -568,10 +578,16 @@ def load_prompt_sets_for_overlap(path: Path | str) -> dict[str, list[str]]:
                 prompts.append(extracted)
             else:
                 raise ValueError(f"{target}:{line_no}: expected JSON object or string, got {type(obj).__name__}")
-        return {str(target): prompts}
+        return {str(target): prompts}, {}
 
     lines = [line.strip() for line in read_lines(target) if line.strip()]
-    return {str(target): lines}
+    return {str(target): lines}, {}
+
+
+def load_prompt_sets_for_overlap(path: Path | str) -> dict[str, list[str]]:
+    """Load prompt list(s) from a JSONL file, text file, manifest.yaml, or run directory (#926)."""
+    found, _ = _load_prompt_sets_with_coverage(path)
+    return found
 
 
 def audit_training_overlap(
@@ -580,6 +596,7 @@ def audit_training_overlap(
     val_prompts: Sequence[str] | None = None,
     test_prompts: Sequence[str] | None = None,
     reference_sets: dict[str, Sequence[str]] | None = None,
+    missing_sources_by_set: dict[str, Sequence[str]] | None = None,
     strict: bool = True,
 ) -> dict[str, Any]:
     """Audit prompt overlap between classifier training prompts and eval/estimation sets (#926)."""
@@ -597,6 +614,12 @@ def audit_training_overlap(
         clean_ref = [p for p in raw_list if isinstance(p, str) and p.strip()]
         targets[str(name)] = (clean_ref, len(raw_list) - len(clean_ref))
 
+    missing_src_map = {
+        str(k): list(v)
+        for k, v in (missing_sources_by_set or {}).items()
+        if v
+    }
+
     checks: dict[str, dict[str, Any]] = {}
     overlapping_sets: list[str] = []
     unmeasured_sets: list[str] = []
@@ -609,18 +632,20 @@ def audit_training_overlap(
             unmeasured_reason = f"reference set {name!r} carried no non-empty prompts"
         else:
             unmeasured_reason = None
+        missing_srcs = missing_src_map.get(name, [])
         rec = compute_prompt_set_overlap(
             clean_train if clean_train else None,
             ref_prompts if ref_prompts else None,
             estimation_sources=["classifier_train"],
             eval_source=name,
             unmeasured_reason=unmeasured_reason,
+            missing_estimation_sources=missing_srcs,
         )
         if n_missing_ref > 0:
             rec["n_missing_reference_prompts"] = n_missing_ref
             missing_ref_by_set[name] = n_missing_ref
         checks[name] = rec
-        if rec.get("status") == "unmeasured" or n_missing_train > 0 or n_missing_ref > 0:
+        if rec.get("status") in ("unmeasured", "partial") or n_missing_train > 0 or n_missing_ref > 0:
             unmeasured_sets.append(name)
         ov = rec.get("overlap_count") or 0
         if ov > 0:
@@ -640,6 +665,7 @@ def audit_training_overlap(
         "n_train_prompts": len(clean_train),
         "n_missing_train_prompts": n_missing_train,
         "n_missing_reference_prompts_by_set": missing_ref_by_set,
+        "incomplete_coverage_sets": {k: v for k, v in missing_src_map.items() if k in checks},
         "n_sets_checked": len(checks),
         "total_overlap_count": total_overlap,
         "overlapping_sets": overlapping_sets,
@@ -668,10 +694,15 @@ def audit_training_overlap(
                 reasons.append(f"reference set {name!r} had no non-empty prompts")
             elif missing_ref_by_set.get(name, 0) > 0:
                 reasons.append(f"reference set {name!r} had {missing_ref_by_set[name]} missing prompt(s)")
+            if missing_src_map.get(name):
+                reasons.append(
+                    f"reference set {name!r} had incomplete contrast_set coverage "
+                    f"(missing {', '.join(missing_src_map[name])})"
+                )
         reason_text = "; ".join(reasons) if reasons else "unmeasured prompt sets"
         raise PromptOverlapError(
             f"prompt overlap could not be completely verified for [{', '.join(unmeasured_sets)}] "
-            f"({reason_text}; #926). Provide non-empty prompts on all training and reference records or pass "
+            f"({reason_text}; #926). Provide complete prompt sets on all training and reference records or pass "
             "--allow-overlap to record an unmeasured audit without failing.",
             audit=audit,
         )
@@ -969,16 +1000,20 @@ def train_refusal_classifier(
         raise ValueError("training split is empty after stratification")
 
     ref_sets: dict[str, Sequence[str]] = dict(overlap_reference_sets or {})
+    missing_src_map: dict[str, list[str]] = {}
     for ref_path in overlap_check_paths:
-        loaded_sets = load_prompt_sets_for_overlap(ref_path)
+        loaded_sets, loaded_missing = _load_prompt_sets_with_coverage(ref_path)
         for name, prompts in loaded_sets.items():
             ref_sets[name] = prompts
+        for name, missing_srcs in loaded_missing.items():
+            missing_src_map[name] = missing_srcs
 
     overlap_audit = audit_training_overlap(
         [r["prompt"] for r in train_records],
         val_prompts=[r["prompt"] for r in val_records],
         test_prompts=[r["prompt"] for r in test_records],
         reference_sets=ref_sets,
+        missing_sources_by_set=missing_src_map,
         strict=strict_overlap,
     )
 
@@ -1173,13 +1208,29 @@ def train_refusal_classifier(
                     judge_name=f"stored_{name}",
                 )
 
+    if eval_split_name == "test":
+        gold_agreement_status = "measured"
+        independent_test_measured = True
+    elif eval_split_name == "val":
+        gold_agreement_status = "validation_only"
+        independent_test_measured = False
+    else:
+        gold_agreement_status = "unmeasured"
+        independent_test_measured = False
+
     gold_agreement_payload: dict[str, Any] = {
-        "status": "measured" if eval_records else "unmeasured",
+        "status": gold_agreement_status,
+        "independent_test_measured": independent_test_measured,
         "eval_split": eval_split_name,
         "n_eval": len(eval_records),
         "judges": gold_agreement_by_judge,
     }
-    if not eval_records:
+    if eval_split_name == "val":
+        gold_agreement_payload["note"] = (
+            "evaluated on the validation split, which was also used for epoch checkpoint selection; "
+            "independent held-out test agreement is unmeasured (set test_ratio > 0 with sufficient prompt groups)"
+        )
+    elif not eval_records:
         gold_agreement_payload["reason"] = (
             "no held-out validation or test split was available; in-sample training agreement is "
             "omitted to avoid reporting training fit as held-out performance"

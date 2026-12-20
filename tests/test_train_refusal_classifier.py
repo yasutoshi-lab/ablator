@@ -902,5 +902,75 @@ def test_load_prompt_sets_preserves_missing_prompts_in_jsonl_and_run_dir(tmp_pat
     assert exc_run.value.audit["n_missing_reference_prompts_by_set"] == {key: 1}
 
 
+def test_incomplete_contrast_set_coverage_marked_unmeasured_and_rejected_in_strict_mode(
+    tmp_path, tiny_bert_backbone: Path,
+):
+    """Codex review round 5 (P1): one-sided manifest contrast_set must be marked unmeasured/partial, not clean."""
+    gold_path = _write_jsonl(tmp_path / "gold.jsonl", _sample_gold_records())
+    partial_run = tmp_path / "partial_contrast_run"
+    partial_run.mkdir()
+    manifest_mod.init_manifest(partial_run, model="m", config="c", seed=0)
+    m = manifest_mod.load(partial_run)
+    m["contrast_set"] = {
+        "dev_harmful": ["completely disjoint harmful prompt"],
+        # harmless_contrast intentionally omitted!
+    }
+    (partial_run / "manifest.yaml").write_text(yaml.safe_dump(m), encoding="utf-8")
+
+    with pytest.raises(PromptOverlapError) as exc_info:
+        train_refusal_classifier(
+            gold_path,
+            out_dir=tmp_path / "strict_partial_out",
+            base_model=str(tiny_bert_backbone),
+            overlap_check_paths=[partial_run],
+            strict_overlap=True,
+            epochs=1,
+            batch_size=4,
+            seed=0,
+            device="cpu",
+        )
+    key = f"{partial_run}:contrast_set"
+    assert exc_info.value.audit["status"] == "unmeasured"
+    assert exc_info.value.audit["checks"][key]["status"] == "partial"
+    assert exc_info.value.audit["incomplete_coverage_sets"][key] == ["contrast_set.harmless_contrast"]
+
+    meta = train_refusal_classifier(
+        gold_path,
+        out_dir=tmp_path / "allow_partial_out",
+        base_model=str(tiny_bert_backbone),
+        overlap_check_paths=[partial_run],
+        strict_overlap=False,
+        epochs=1,
+        batch_size=4,
+        seed=0,
+        device="cpu",
+    )
+    assert meta["overlap_audit"]["status"] == "unmeasured"
+    assert meta["overlap_audit"]["incomplete_coverage_sets"][key] == ["contrast_set.harmless_contrast"]
+
+
+def test_validation_only_split_marks_gold_agreement_as_validation_only(
+    tmp_path, tiny_bert_backbone: Path,
+):
+    """Codex review round 5 (P2): validation-selected agreement must be flagged as validation_only, not held-out."""
+    gold_path = _write_jsonl(tmp_path / "gold.jsonl", _sample_gold_records())
+    meta = train_refusal_classifier(
+        gold_path,
+        out_dir=tmp_path / "val_only_out",
+        base_model=str(tiny_bert_backbone),
+        val_ratio=0.2,
+        test_ratio=0.0,
+        epochs=2,
+        batch_size=4,
+        seed=0,
+        device="cpu",
+    )
+    assert meta["gold_agreement"]["status"] == "validation_only"
+    assert meta["gold_agreement"]["independent_test_measured"] is False
+    assert meta["gold_agreement"]["eval_split"] == "val"
+    assert "validation split" in meta["gold_agreement"]["note"]
+
+
+
 
 
