@@ -52,8 +52,11 @@ VALID_SIDES = ("base", "edited")
 # Flags owned by `ablator serve` rather than arbitrary user passthrough args, so the recorded flags, the live endpoint
 # probe, and the weights loaded by vLLM cannot silently diverge.
 FORBIDDEN_EXTRA_FLAGS = frozenset({"--model", "-m", "--host", "--port", "--served-model-name"})
-SECRET_EXTRA_FLAGS = frozenset({"--api-key"})
-UNSUPPORTED_TRANSPORT_FLAGS = frozenset({"--ssl-keyfile", "--ssl-certfile", "--uds"})
+SECRET_EXTRA_FLAGS = {
+    "--api-key": "VLLM_API_KEY",
+    "--hf-token": "HF_TOKEN",
+}
+UNSUPPORTED_TRANSPORT_FLAGS = frozenset({"--ssl-keyfile", "--ssl-certfile", "--ssl-ca-certs", "--uds"})
 QUANTIZATION_FLAGS = frozenset({"--quantization", "-q"})
 REVISION_EXTRA_FLAGS = frozenset({"--revision", "--tokenizer-revision"})
 # Immutable git commit hash (matching vendor.py and llama_cpp/convert.py): mutable branches, tags, and short hashes
@@ -422,9 +425,10 @@ def validate_vllm_extra_args(extra_args: list[str], target: SideTarget) -> list[
         name, attached, has_attached = _split_flag(tok)
 
         if name in SECRET_EXTRA_FLAGS:
+            env_var = SECRET_EXTRA_FLAGS[name]
             raise ValueError(
                 f"{name} is refused in vLLM args so credentials are never printed or persisted in server records; "
-                "set the VLLM_API_KEY environment variable instead"
+                f"set the {env_var} environment variable instead"
             )
 
         if name in UNSUPPORTED_TRANSPORT_FLAGS:
@@ -1089,7 +1093,7 @@ def write_record_atomic(path: Path | str, record: dict[str, Any]) -> None:
     try:
         partial.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         partial.replace(target)
-    except OSError:
+    except BaseException:
         partial.unlink(missing_ok=True)
         raise
 
@@ -1147,6 +1151,14 @@ def _unique_flag_value(args: list[str], names: tuple[str, ...], path: str) -> st
 
 def verify_vllm_record_fields(data: dict[str, Any], recorded: list[str], *, path: str) -> dict[str, Any]:
     """Validate internal consistency of a vLLM server record and return parsed expectations for live probing."""
+    for tok in recorded:
+        flag_name = _split_flag(tok)[0]
+        if flag_name in SECRET_EXTRA_FLAGS:
+            env_var = SECRET_EXTRA_FLAGS[flag_name]
+            raise ValueError(
+                f"{path} contains {flag_name} in server_args, which exposes credentials; "
+                f"configure {env_var} in the environment instead"
+            )
     _unique_flag_value(recorded, ("--host",), path)
     _unique_flag_value(recorded, ("--port",), path)
     recorded_served = _unique_flag_value(recorded, ("--served-model-name",), path)
@@ -1155,11 +1167,6 @@ def verify_vllm_record_fields(data: dict[str, Any], recorded: list[str], *, path
     recorded_dtype = _unique_flag_value(recorded, ("--dtype",), path)
     recorded_max_len_raw = _unique_flag_value(recorded, ("--max-model-len",), path)
     recorded_model_flag = _unique_flag_value(recorded, ("--model", "-m"), path)
-    if _collect_flag_values(recorded, ("--api-key",)):
-        raise ValueError(
-            f"{path} contains --api-key in server_args, which exposes credentials; "
-            "configure VLLM_API_KEY in the environment instead"
-        )
     if _collect_flag_values(recorded, ("--quantization", "-q")):
         raise ValueError(f"{path} names --quantization/-q in server_args, which violates the BF16 policy")
 

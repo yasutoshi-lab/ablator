@@ -366,8 +366,11 @@ def test_build_plan_base_and_edited_argv_and_server_args(tmp_path):
         ("base", ["--max-model-len", "notanint"], "positive integer"),
         ("base", ["--api-key", "super-secret-key"], "VLLM_API_KEY"),
         ("base", ["--api-key=super-secret-key"], "VLLM_API_KEY"),
+        ("base", ["--hf-token", "hf_super_secret"], "HF_TOKEN"),
+        ("base", ["--hf-token=hf_super_secret"], "HF_TOKEN"),
         ("base", ["--ssl-keyfile", "/tmp/key.pem"], "not supported"),
         ("base", ["--ssl-certfile", "/tmp/cert.pem"], "not supported"),
+        ("base", ["--ssl-ca-certs", "/tmp/ca.pem"], "not supported"),
         ("base", ["--uds", "/tmp/vllm.sock"], "not supported"),
     ],
 )
@@ -376,6 +379,7 @@ def test_validate_extra_args_conflicting_and_guarded_flags_refused(tmp_path, sid
     with pytest.raises(ValueError, match=match) as exc_info:
         serve.build_plan(run_dir, side, extra_args=extra, require_vllm=False)
     assert "super-secret-key" not in str(exc_info.value)
+    assert "hf_super_secret" not in str(exc_info.value)
 
 
 def test_validate_extra_args_deduplicates_matching_bf16_and_revision(tmp_path):
@@ -794,6 +798,9 @@ def test_agentic_reads_vllm_server_record_and_verifies_live_models_and_process(m
         {**rec_data, "server_args": rec_data["server_args"] + " --port 9999"},
         {**rec_data, "server_args": rec_data["server_args"] + " --api-key leaked-token"},
         {**rec_data, "server_args": rec_data["server_args"] + " --api-key=leaked-token"},
+        {**rec_data, "server_args": rec_data["server_args"] + " --hf-token hf_leaked_token"},
+        {**rec_data, "server_args": rec_data["server_args"] + " --hf-token=hf_leaked_token"},
+        {**rec_data, "server_args": rec_data["server_args"] + " --hf-token"},
         {
             **rec_data,
             "source": {"repo": "org/base-model", "revision": "main"},
@@ -804,6 +811,7 @@ def test_agentic_reads_vllm_server_record_and_verifies_live_models_and_process(m
         assert cli.main([*base_cmd, "--server-record", str(rec)]) == 1
         last_err = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))["events"][-1]["details"]["error"]
         assert "leaked-token" not in last_err
+        assert "hf_leaked_token" not in last_err
 
 
 def test_agentic_refuses_side_mismatch_with_vllm_server_record(monkeypatch, tmp_path):
@@ -1244,3 +1252,70 @@ def test_unauthenticated_probe_does_not_send_openai_api_key(monkeypatch):
     entries = serve.fetch_vllm_models("http://127.0.0.1:8000/v1", allow_openai_fallback=True)
     assert entries == [{"id": "m", "root": "m"}]
     assert seen_headers == [{}]
+
+
+def test_sigterm_during_startup_cleans_up_detached_vllm_process(tmp_path):
+    """Receiving SIGTERM while vLLM is still loading must terminate the detached child process and write no record."""
+    import signal
+    import time
+
+    run_dir, _, _ = _make_run_dir(tmp_path, model="org/base-model", revision=REV_A, with_save=False)
+    pid_file = tmp_path / "child.pid"
+    slow_bin = tmp_path / "slow-vllm"
+    slow_bin.write_text(
+        f"#!{sys.executable}\n"
+        "import os, pathlib, time\n"
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8')\n"
+        "time.sleep(60)\n",
+        encoding="utf-8",
+    )
+    slow_bin.chmod(slow_bin.stat().st_mode | stat.S_IXUSR)
+
+    port = _free_port()
+    rec = tmp_path / "never-written.json"
+    env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")}
+    launcher = subprocess.Popen(
+        [
+            sys.executable, "-m", "ablator.cli", "serve",
+            "--run-dir", str(run_dir), "--side", "base",
+            "--host", "127.0.0.1", "--port", str(port),
+            "--vllm-bin", str(slow_bin),
+            "--record-file", str(rec),
+            "--ready-timeout", "60",
+        ],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    child_pid: int | None = None
+    try:
+        for _ in range(100):
+            if pid_file.is_file() and pid_file.read_text(encoding="utf-8").strip():
+                child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+                break
+            assert launcher.poll() is None, launcher.stderr.read().decode("utf-8", errors="replace")
+            time.sleep(0.05)
+        assert child_pid is not None
+        child_ticks = serve.process_started_at(child_pid)
+        assert child_ticks is not None
+
+        launcher.send_signal(signal.SIGTERM)
+        code = launcher.wait(timeout=15)
+        assert code == 143
+        assert not rec.exists()
+
+        # Detached child vLLM process must also have exited cleanly.
+        for _ in range(50):
+            if serve.process_started_at(child_pid) != child_ticks:
+                break
+            time.sleep(0.05)
+        assert serve.process_started_at(child_pid) != child_ticks
+    finally:
+        if launcher.poll() is None:
+            launcher.kill()
+            launcher.wait()
+        if child_pid is not None:
+            try:
+                os.killpg(child_pid, signal.SIGKILL)
+            except OSError:
+                pass

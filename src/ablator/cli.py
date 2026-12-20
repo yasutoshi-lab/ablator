@@ -11503,9 +11503,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="extra flags passed to `vllm serve` as one quoted string "
                         "(e.g. --vllm-args \"--max-model-len 32768 --gpu-memory-utilization 0.9\"). Managed or "
                         "secret-bearing flags (--model, -m, --host, --port, --served-model-name, --api-key, "
-                        "--ssl-keyfile, --ssl-certfile, --uds, --quantization, -q, conflicting "
-                        "--revision/--tokenizer-revision, non-BF16 --dtype) are refused; set VLLM_API_KEY in the "
-                        "environment if API-key authentication is required")
+                        "--hf-token, --ssl-keyfile, --ssl-certfile, --ssl-ca-certs, --uds, --quantization, -q, "
+                        "conflicting --revision/--tokenizer-revision, non-BF16 --dtype) are refused; set "
+                        "VLLM_API_KEY / HF_TOKEN in the environment if authentication is required")
     p.add_argument("--vllm-bin", default=None,
                    help="path to the `vllm` executable (default: current Python env's `vllm`, PATH, or "
                         "`python -m vllm.entrypoints.cli.main`)")
@@ -11849,48 +11849,56 @@ def cmd_serve(args: argparse.Namespace) -> int:
         print(f"record: {json.dumps(plan.record(), sort_keys=True)}")
         return 0
 
+    class _Terminated(BaseException):
+        pass
+
     log_path = (
         Path(args.log)
         if args.log
         else plan.target.run_dir / "logs" / f"vllm-{plan.target.side}-{plan.port}.log"
     )
     proc = None
-    try:
-        proc, record = serve_mod.launch_and_verify(
-            plan,
-            log=log_path,
-            ready_timeout=args.ready_timeout,
-        )
-        if args.record_file:
-            try:
-                serve_mod.write_record_atomic(args.record_file, record)
-            except OSError:
-                serve_mod.stop_process(proc)
-                raise
-    except (ValueError, RuntimeError, OSError) as exc:
-        print(f"serve: {exc}", file=sys.stderr)
-        return 1
-
-    print(f"server: {json.dumps(record, sort_keys=True)}")
-    if args.background:
-        return 0
-
-    terminated = False
     prev_sigterm = None
     in_main = threading.current_thread() is threading.main_thread()
 
     def _on_sigterm(_signum, _frame):
-        nonlocal terminated
-        terminated = True
-        serve_mod.stop_process(proc)
+        # Ignore further SIGTERM while cleanup runs so stop_process(proc) completes without interruption.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        raise _Terminated()
 
+    # Install SIGTERM handling before launching vLLM so termination during startup or readiness checks cleans up
+    # the detached server process group instead of leaving an orphaned GPU process behind.
     if in_main:
         prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
     try:
-        code = proc.wait()
-        return 143 if terminated else int(code)
+        try:
+            proc, record = serve_mod.launch_and_verify(
+                plan,
+                log=log_path,
+                ready_timeout=args.ready_timeout,
+            )
+            if args.record_file:
+                try:
+                    serve_mod.write_record_atomic(args.record_file, record)
+                except OSError:
+                    serve_mod.stop_process(proc)
+                    proc = None
+                    raise
+        except (ValueError, RuntimeError, OSError) as exc:
+            print(f"serve: {exc}", file=sys.stderr)
+            return 1
+
+        print(f"server: {json.dumps(record, sort_keys=True)}")
+        if args.background:
+            return 0
+        return int(proc.wait())
+    except _Terminated:
+        if proc is not None:
+            serve_mod.stop_process(proc)
+        return 143
     except KeyboardInterrupt:
-        serve_mod.stop_process(proc)
+        if proc is not None:
+            serve_mod.stop_process(proc)
         return 130
     finally:
         if in_main and prev_sigterm is not None:
