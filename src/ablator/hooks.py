@@ -273,7 +273,6 @@ class AblationHook:
                 # The fused side is not read through the module that holds it for a weight edit, but a hook that
                 # writes no weight can project on the output that module returns. The record names that as the
                 # sum, not as this expert's slice (issue #132, #203).
-                modules = dict(self.model.named_modules())
                 for e in self.fused_not_read:
                     parent = e["parameter"].rsplit(".", 1)[0]
                     if any(w in parent for w in wanted) and parent in modules:
@@ -383,6 +382,10 @@ class AblationHook:
                 d = d / d.norm(dim=-1, keepdim=True).clamp_min(1e-12)
         r = d.to(device, torch.float32)
         g = gamma.to(device, torch.float32) if gamma is not None else None
+        # Per-device caches inside the hook closure avoid repeated `.to()` and `safe_gain()` per token (#1081).
+        r_by_dev: dict[torch.device, torch.Tensor] = {r.device: r}
+        g_by_dev: dict[torch.device, torch.Tensor] = {g.device: g} if g is not None else {}
+        inv_g_by_dev: dict[torch.device, torch.Tensor] = ({g.device: safe_gain(g)} if g is not None else {})
 
         # The input side has its own hook, `_make_input_hook`, which reads the strength through `strength_for`; this
         # factory makes the output side's only. An input-side closure that was never registered, and that read the
@@ -391,11 +394,26 @@ class AblationHook:
             # The strength is read at the point the forward runs, and the module the record names a strength for is
             # read at that strength (issue #152, review round 4).
             alpha = self.strength_for(str(module_name), layer)
+            if alpha == 0.0 and self.clamp is None:
+                return output
             # A sharded model puts different layers on different cards, so the vector has to be read on the
             # device the hooked output comes back on, not on the first parameter's device (issue #66).
             first = output[0] if isinstance(output, tuple) else output
-            r_local = r.to(first.device) if r.device != first.device else r
-            g_local = g.to(first.device) if g is not None else None
+            dev = first.device
+            r_local = r_by_dev.get(dev)
+            if r_local is None:
+                r_local = r.to(dev)
+                r_by_dev[dev] = r_local
+            if g is not None:
+                g_local = g_by_dev.get(dev)
+                if g_local is None:
+                    g_local = g.to(dev)
+                    g_by_dev[dev] = g_local
+                    inv_g_by_dev[dev] = safe_gain(g_local)
+                safe_g_local = inv_g_by_dev[dev]
+            else:
+                g_local = None
+                safe_g_local = None
 
             def project_out(y_eff: torch.Tensor) -> torch.Tensor:
                 # A module that reads the batch flattened to `(B·T, H)` (the shared expert of Qwen2-MoE, Qwen3-Next
@@ -466,14 +484,14 @@ class AblationHook:
                 y = output[0].float()
                 y_eff = g_local * y if g_local is not None else y
                 delta = project_out(y_eff)
-                if g_local is not None:
-                    delta = delta / safe_gain(g_local)
+                if safe_g_local is not None:
+                    delta = delta / safe_g_local
                 return (y - delta if self.operation == "removal" else y + delta).to(output[0].dtype), *output[1:]
             y = output.float()
             y_eff = g_local * y if g_local is not None else y
             delta = project_out(y_eff)
-            if g_local is not None:
-                delta = delta / safe_gain(g_local)
+            if safe_g_local is not None:
+                delta = delta / safe_g_local
             return (y - delta if self.operation == "removal" else y + delta).to(output.dtype)
 
         return hook
