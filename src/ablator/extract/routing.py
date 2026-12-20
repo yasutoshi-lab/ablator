@@ -338,7 +338,8 @@ class RouterCounters:
                 self.max_index_seen[layer] = max(self.max_index_seen.get(layer, -1), max_idx)
                 if max_idx >= len(row_counts):
                     row_counts.extend([0] * (max_idx + 1 - len(row_counts)))
-                counts_delta = torch.bincount(flat_idx, minlength=len(row_counts)).cpu().tolist()
+                idx_for_count = flat_idx.cpu() if flat_idx.device.type == "mps" else flat_idx
+                counts_delta = torch.bincount(idx_for_count, minlength=len(row_counts)).cpu().tolist()
                 for i, c in enumerate(counts_delta):
                     if c:
                         row_counts[i] += int(c)
