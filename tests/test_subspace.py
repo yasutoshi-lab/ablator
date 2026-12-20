@@ -319,6 +319,8 @@ def test_capability_gate_records_and_filters(tiny_model_and_tokenizer):
             harmful_dev=harmful, harmless=harmless, benign=benign,
             kl_budget=1.0, overrefusal_gate=20, max_new_tokens=8, batch_size=4,
             capability=capability, capability_gate=gate,
+            # Full-trace counterfactual checks every capability-failed trial's over_ok/refusal_rate (issue #46, #1191).
+            gate_cascade=False,
         )
 
     # The gate is a budget on the NLL *excess* over the base model's own NLL on the same

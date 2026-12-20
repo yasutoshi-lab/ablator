@@ -3786,6 +3786,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             # The cost rules the call named (issue #142). A run that named nothing reads every trial it measures.
             prune_kl_factor=args.prune_kl_factor, rescore_top_k=args.rescore_top_k,
             explore_budget=args.explore_budget, anchor_measure=args.anchor_measure, seed_from=seeded,
+            gate_cascade=(False if getattr(args, "no_gate_cascade", False) else None),
             # The pattern set the trials are judged on, as the call named it (issue #145, review round 2).
             judge_language=getattr(args, "judge_language", None) or "en",
         )
@@ -12886,6 +12887,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help=">0: extended search over kernel shape with this many trials (phase 5). A single "
                         "direction only: a stored basis is searched over its rank, so the flag is refused on "
                         "one (issue #292)")
+    p.add_argument("--no-gate-cascade", action="store_true",
+                   help="disable cost-ascending gate short-circuiting during binary search so every infeasible trial "
+                        "still runs full benign and harmful generations (issue #1191)")
     p.add_argument("--prune-kl-factor", type=float, default=None,
                    help="a trial whose KL is past this multiple of the budget skips the refusal generation. The "
                         "skip is recorded with the KL, and a pruned trial is not read as a trial that refused "

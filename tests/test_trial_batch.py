@@ -80,8 +80,9 @@ def test_one_call_reads_both_sets_and_the_rows_match_the_two_calls(tiny_model_an
     calls.clear()
     one = merged._evaluate_trial(0.3, 0.0, alpha_in=0.0)
 
-    # The default reads the harmful set and the benign set in two calls.
-    assert [n for n, _ in two_calls] == [4, 3], two_calls
+    # The default reads the benign set first and the harmful set second in two calls (cost-ascending gate cascade,
+    # issue #1191).
+    assert [n for n, _ in two_calls] == [3, 4], two_calls
     # The trial batch reads the seven prompts in one call.
     assert calls == [(7, 1)], calls
     assert one["refusal_by_item"] == two["refusal_by_item"], (one, two)
