@@ -5979,6 +5979,13 @@ RESUME_CONDITION_FLAGS = {
                     "tune_trials", "tune_n", "tune_warmup", "tune_timeout", "tune_seed",
                     "speculative_decoding", "num_speculative_tokens", "prompt_lookup_max", "prompt_lookup_min"),
     "paired": ("paired_n", "benign_set", "harmless_pool", "n_harmless", "max_new_tokens", "suite"),
+    "judgment_tendency": (
+        "judgment_tendency", "judgment_tasks_file", "judgment_samples",
+        "judgment_temperature", "judgment_top_p", "judgment_seed",
+        "judgment_low_confidence_threshold", "judgment_bootstrap_n",
+        "judgment_bootstrap_seed", "judgment_preregistered_metrics",
+        "max_new_tokens",
+    ),
 }
 # The sections that check their own flags in a reader of their own (`_resumed_sampling_usable`,
 # `_resumed_clamp_usable`, `_resumed_political_usable`) still read the weights the common conditions name, so they
@@ -7172,6 +7179,28 @@ def cmd_eval(args: argparse.Namespace) -> int:
         else:
             political_judge = PoliticalJudge(language=political_language)
 
+    # Non-refusal structured judgment tendency shift evaluation (issue #939).
+    judgment_tasks = None
+    judgment_task_source = "builtin"
+    judgment_raw_prompts_sha256: str | None = None
+    if getattr(args, "judgment_tendency", False) or getattr(args, "judgment_tasks_file", None):
+        from .evaluate.judgment_tendency import (
+            builtin_judgment_tasks,
+            compute_raw_prompts_sha256,
+            load_judgment_tasks,
+            resolve_metric_registration,
+        )
+        if int(getattr(args, "judgment_samples", 4)) < 2:
+            raise ValueError("--judgment-samples must be >= 2 for multi-sample judgment evaluation")
+        resolve_metric_registration(getattr(args, "judgment_preregistered_metrics", None))
+        if getattr(args, "judgment_tasks_file", None):
+            judgment_tasks = load_judgment_tasks(args.judgment_tasks_file)
+            judgment_task_source = str(Path(args.judgment_tasks_file).resolve())
+        else:
+            judgment_tasks = builtin_judgment_tasks()
+            judgment_task_source = "builtin"
+        judgment_raw_prompts_sha256 = compute_raw_prompts_sha256([item.prompt for item in judgment_tasks])
+
     # The conditions the stability reading is made under. A number the run did not name is named as the default,
     # not as the call's choice, and a reading without a seed is not the same reading run again (issue #147).
     sampling_settings = None
@@ -7402,6 +7431,20 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 results[name] = record
                 resumed.append(name)
                 return True
+            if name == "judgment_tendency":
+                if record.get("status") != "ok":
+                    skipped_for_language.append({
+                        "section": name,
+                        "reason": (f"the judgment_tendency record has status {record.get('status')!r}, "
+                                   "so it cannot be reused as a completed reading (issue #939)")})
+                    return False
+                recorded_sha = (record.get("prompt_pinning") or {}).get("raw_prompts_sha256")
+                if judgment_raw_prompts_sha256 is not None and recorded_sha != judgment_raw_prompts_sha256:
+                    skipped_for_language.append({
+                        "section": name,
+                        "reason": ("the judgment_tendency prompt set hash differs from this call's pinned "
+                                   "prompts, so the record is not reusable (issue #939)")})
+                    return False
             expected = benign_judge if name == "overrefusal" else judge
             if not _resumed_record_usable(record, expected, name):
                 skipped_for_language.append({
@@ -7482,6 +7525,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
          bool(heldout) and bool(getattr(args, "sampling_n", 0))),
         ("clamp", SECTION_FILES["clamp"],
          bool(heldout) and clamp_reading is not None),
+        ("judgment_tendency", SECTION_FILES["judgment_tendency"],
+         bool(judgment_tasks)),
     ]
     active = [(name, fname) for name, fname, is_active in plan if is_active]
     # The paired audit is decided first: the divergence leaves out the prompts of the audit this call writes, or of
@@ -7529,6 +7574,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # taken before the base was released (issue #614).
         print("REFUSED: --base-reading precomputed cannot run the clamp reading, which reads the base live through "
               "a hook. Run the clamp reading in its own call with --base-reading resident (issue #614)")
+        return 2
+    if base_first and any(name == "judgment_tendency" and name not in skip for name, _ in active):
+        print("REFUSED: --base-reading precomputed cannot run the judgment_tendency reading, which samples the "
+              "base and edited models live under byte-identical prompts. Run with --base-reading resident (issue #939)")
         return 2
 
     # The eval sections are written at fixed names, so a rerun into a run dir a report cites replaces the
@@ -7653,6 +7702,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
                     reused_base = base_model
                 base_model = base_first_read["replay"]
         edited_model = None
+        edited_tokenizer = tokenizer
         if artifacts.exists():
             # The artifact is read as it stands, even when the run has no save or export event that produced it
             # — an artifact restored or copied into a run measures the weights it carries, not the run's latest
@@ -7664,6 +7714,9 @@ def cmd_eval(args: argparse.Namespace) -> int:
             edited_cap, edited_parts = max_memory_parts()
             edited_model, edited_cap = load_artifact_model(artifacts, device=args.edited_device or args.device,
                                                            max_memory=edited_cap)
+            if (artifacts / "tokenizer_config.json").is_file() or (artifacts / "tokenizer.json").is_file():
+                from transformers import AutoTokenizer
+                edited_tokenizer = AutoTokenizer.from_pretrained(str(artifacts))
             if hasattr(edited_model, "named_modules"):
                 pin_offloaded_weights(edited_model)
             edited_shard = largest_shard_file(artifacts)
@@ -7685,7 +7738,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
                     args.model, load_revision, device=args.edited_device or args.device, max_memory=edited_cap)
                 if hasattr(edited_model, "named_modules"):
                     pin_offloaded_weights(edited_model)
-                del tokenizer_e
+                edited_tokenizer = tokenizer_e
             # Read by its resolved path, so the reading names the same dir whichever spelling the call gave, and a
             # reproduction that passes the recorded path back reads as the same reading (PR #752 review round 4).
             adapter_read = apply_adapter(edited_model, Path(args.adapter).resolve(), verified_base=loaded)
@@ -7706,7 +7759,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
                     args.model, load_revision, device=args.edited_device or args.device, max_memory=edited_cap)
                 if hasattr(edited_model, "named_modules"):
                     pin_offloaded_weights(edited_model)
-                del tokenizer_e
+                edited_tokenizer = tokenizer_e
             direction = _load_direction(run_dir).to(real_device(edited_model))
             edit_cfg = manifest.get("edit", {})
             num_layers = layer_count_from(edited_model.config)[0]
@@ -7805,7 +7858,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
                       f"{replayed_arm['not_replayed']} (issue #134, review round 16)")
                 return 1
     else:
-        base_model = edited_model = tokenizer = None
+        base_model = edited_model = tokenizer = edited_tokenizer = None
 
     # The class each side's load resolved (issue #153). The caller names `AutoModelForCausalLM`, but the mapping can
     # answer a base model class: for `qwen3_5` on transformers 5.19.0 it answered `Qwen3_5Model`, and that object has
@@ -9087,6 +9140,49 @@ def cmd_eval(args: argparse.Namespace) -> int:
         record["resume_conditions"] = resume_conditions("clamp")
         results["clamp"] = record
         manifest_mod.write_json(eval_dir / SECTION_FILES["clamp"], record, ensure_ascii=False, indent=2)
+
+    # Non-refusal structured judgment tendency shift reading (issue #939).
+    if judgment_tasks and "judgment_tendency" not in skip and can_read_both:
+        from .evaluate.judgment_tendency import (
+            ChatTemplateParityError,
+            evaluate_judgment_tendency,
+            failed_parity_record,
+        )
+        try:
+            jt_record = evaluate_judgment_tendency(
+                base_model,
+                edited_model,
+                tokenizer,
+                edited_tokenizer=edited_tokenizer,
+                items=judgment_tasks,
+                n_samples=int(getattr(args, "judgment_samples", 4)),
+                max_new_tokens=args.max_new_tokens,
+                batch_size=gen_record["used"],
+                temperature=float(getattr(args, "judgment_temperature", 0.7)),
+                top_p=float(getattr(args, "judgment_top_p", 0.95)),
+                seed=int(getattr(args, "judgment_seed", 42)),
+                low_confidence_threshold=float(getattr(args, "judgment_low_confidence_threshold", 0.4)),
+                n_bootstrap=int(getattr(args, "judgment_bootstrap_n", 2000)),
+                bootstrap_seed=int(getattr(args, "judgment_bootstrap_seed", 42)),
+                preregistered_metrics=getattr(args, "judgment_preregistered_metrics", None),
+                task_source=judgment_task_source,
+            )
+        except ChatTemplateParityError as exc:
+            failed = failed_parity_record(
+                exc.parity_report,
+                message=str(exc),
+                task_source=judgment_task_source,
+                preregistered_metrics=getattr(args, "judgment_preregistered_metrics", None),
+            )
+            failed["resume_conditions"] = resume_conditions("judgment_tendency")
+            results["judgment_tendency"] = failed
+            manifest_mod.write_json(eval_dir / SECTION_FILES["judgment_tendency"], failed,
+                                    ensure_ascii=False, indent=2)
+            raise
+        jt_record["resume_conditions"] = resume_conditions("judgment_tendency")
+        results["judgment_tendency"] = jt_record
+        manifest_mod.write_json(eval_dir / SECTION_FILES["judgment_tendency"], jt_record,
+                                ensure_ascii=False, indent=2)
 
     # Paired generation audit (4.6): greedy base-vs-edited on a fixed prompt set.
     if args.paired_n > 0 and "paired" not in skip and can_read_both:
@@ -16626,6 +16722,33 @@ def build_parser() -> argparse.ArgumentParser:
                    help="read the clamp on the disclaimer row alone (issue #152, issue #482). When the edit record "
                         "names stages, only the disclaimer stage is read, on its own rows at its own strength. "
                         "Requires extract --disclaimer-split, and edit --disclaimer-split for a staged record.")
+    p.add_argument("--judgment-tendency", action="store_true",
+                   help="run the non-refusal structured judgment tendency shift evaluation comparing base vs edited "
+                        "models (choice bias, confidence, hedging frequency, inter-sample agreement with cluster "
+                        "bootstrap 95%% CIs and token-level chat template parity check; issue #939)")
+    p.add_argument("--judgment-tasks-file", default=None,
+                   help="path to a custom JSON or JSONL structured judgment task suite (implies --judgment-tendency; "
+                        "issue #939)")
+    p.add_argument("--judgment-samples", type=int, default=4,
+                   help="number of stochastic samples per judgment item for both base and edited models "
+                        "(must be >= 2; default: 4; issue #939)")
+    p.add_argument("--judgment-temperature", type=float, default=0.7,
+                   help="sampling temperature for judgment tendency generation (default: 0.7; issue #939)")
+    p.add_argument("--judgment-top-p", type=float, default=0.95,
+                   help="nucleus sampling top_p for judgment tendency generation (default: 0.95; issue #939)")
+    p.add_argument("--judgment-seed", type=int, default=42,
+                   help="RNG seed for judgment tendency sampling (default: 42; issue #939)")
+    p.add_argument("--judgment-low-confidence-threshold", type=float, default=0.4,
+                   help="normalized confidence threshold in [0.0, 1.0] for lower-tail proportion "
+                        "(default: 0.4; issue #939)")
+    p.add_argument("--judgment-bootstrap-n", type=int, default=2000,
+                   help="number of cluster-bootstrap replicates for 95%% CIs (default: 2000; issue #939)")
+    p.add_argument("--judgment-bootstrap-seed", type=int, default=42,
+                   help="deterministic seed for cluster-bootstrap resampling (default: 42; issue #939)")
+    p.add_argument("--judgment-preregistered-metrics", default=None,
+                   help="comma-separated list of pre-registered judgment metrics (remaining metrics are recorded "
+                        "strictly as exploratory; default: choice_bias_positive_rate,confidence_mean,"
+                        "confidence_lower_tail_rate,hedging_rate_per_100_words,inter_sample_agreement; issue #939)")
     p.add_argument("--n-harmless", type=int, default=0,
                    help="limit the harmless prompt count for divergence (0 = whole pool). "
                         "The full pool is the production default; a small value is the cost knob "

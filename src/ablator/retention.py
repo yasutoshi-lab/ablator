@@ -73,7 +73,9 @@ SECTION_FILES = {"refusal": "refusal.json", "divergence": "divergence.json", "ov
                  # The clamp reading is its own section file. It holds the level the run read from a set and the
                  # decision the hook made per item, so the readback check names the file the eval wrote (issue
                  # #152).
-                 "clamp": "clamp.json"}
+                 "clamp": "clamp.json",
+                 # Non-refusal structured judgment tendency shift reading (issue #939).
+                 "judgment_tendency": "judgment_tendency.json"}
 
 WEIGHT_SUFFIXES = (".safetensors", ".bin", ".gguf")
 # The tail ends on a path character, not on the punctuation a sentence puts after the path. A report that

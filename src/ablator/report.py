@@ -3007,6 +3007,120 @@ def format_political_section(
     return lines
 
 
+def format_judgment_tendency_section(payload: dict[str, Any] | None) -> list[str]:
+    """Render non-refusal judgment tendency shift results with cluster-bootstrap 95% CIs (issue #939).
+
+    Strictly separates pre-registered metrics from exploratory metrics, and surfaces chat template
+    token-level parity failures without reporting comparable deltas.
+    """
+    if not isinstance(payload, dict):
+        return []
+    status = payload.get("status")
+    if status == "unmeasured":
+        return []
+
+    lines = ["## Non-refusal judgment tendency shift (issue #939)"]
+    parity = payload.get("chat_template_parity") if isinstance(payload.get("chat_template_parity"), dict) else {}
+    pinning = payload.get("prompt_pinning") if isinstance(payload.get("prompt_pinning"), dict) else {}
+    lexicon = payload.get("hedging_lexicon") if isinstance(payload.get("hedging_lexicon"), dict) else {}
+    reg = payload.get("metric_registration") if isinstance(payload.get("metric_registration"), dict) else {}
+    boot = payload.get("bootstrap") if isinstance(payload.get("bootstrap"), dict) else {}
+
+    if status == "failed":
+        lines.append(
+            f"- **status**: FAILED (`{payload.get('failure_reason') or 'unknown'}`) — "
+            f"{payload.get('failure_message') or 'chat template token-level parity check failed'}"
+        )
+        lines.append(
+            f"- chat template token parity: `failed` "
+            f"(checked={parity.get('checked_count', '-')}, mismatches={parity.get('mismatch_count', '-')})"
+        )
+        if pinning.get("raw_prompts_sha256"):
+            lines.append(f"- raw prompts SHA-256: `{pinning['raw_prompts_sha256']}`")
+        lines.append("- No base-vs-edited deltas are reported because token-level chat template parity failed.")
+        return lines
+
+    lines.append(
+        f"- task suite: `{payload.get('task_source', 'builtin')}` "
+        f"(items={payload.get('n_items', '-')}, clusters={payload.get('n_clusters', '-')}, "
+        f"samples/item={payload.get('n_samples', '-')})"
+    )
+    lines.append(
+        f"- chat template token parity: `{parity.get('status', 'unknown')}` "
+        f"(checked={parity.get('checked_count', '-')}, mismatches={parity.get('mismatch_count', 0)}, "
+        f"byte_identical={pinning.get('byte_identical')})"
+    )
+    if pinning.get("raw_prompts_sha256"):
+        lines.append(
+            f"- prompt hashes (SHA-256): raw=`{pinning.get('raw_prompts_sha256')}`, "
+            f"rendered=`{pinning.get('rendered_prompts_sha256')}`, "
+            f"token_ids=`{pinning.get('token_ids_sha256')}`"
+        )
+    if lexicon:
+        lines.append(
+            f"- frozen hedging lexicon: `{lexicon.get('version', 'unknown')}` "
+            f"(size={lexicon.get('size', '-')}, sha256=`{lexicon.get('sha256', '-')}`)"
+        )
+    if boot:
+        lines.append(
+            f"- cluster bootstrap: unit=`{boot.get('unit', 'cluster_id')}`, "
+            f"n_bootstrap={boot.get('n_bootstrap', '-')}, seed={boot.get('seed', '-')}, "
+            f"ci_level={boot.get('ci_level', 0.95)}"
+        )
+    if reg.get("registration_sha256"):
+        lines.append(
+            f"- metric registration (`{reg.get('source', 'default')}`): "
+            f"sha256=`{reg['registration_sha256']}`"
+        )
+
+    def _fmt_num(val: Any, signed: bool = False) -> str:
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+            return f"{float(val):+.4f}" if signed else f"{float(val):.4f}"
+        return "unmeasured"
+
+    def _fmt_ci(entry: dict[str, Any]) -> str:
+        ci_status = entry.get("ci_status")
+        if ci_status == "ok":
+            return f"[{_fmt_num(entry.get('ci_low'), signed=True)}, {_fmt_num(entry.get('ci_high'), signed=True)}]"
+        return f"unmeasured (`{ci_status or 'unknown'}`)"
+
+    def _render_table(heading: str, note: str, group: dict[str, Any]) -> list[str]:
+        if not group:
+            return []
+        block = [
+            "",
+            heading,
+            note,
+            "",
+            "| metric | base | edited | delta (edited - base) | 95% cluster-bootstrap CI | clusters |",
+            "|---|---|---|---|---|---|",
+        ]
+        for metric_name, entry in group.items():
+            row = entry if isinstance(entry, dict) else {}
+            block.append(
+                f"| `{metric_name}` | {_fmt_num(row.get('base'))} | {_fmt_num(row.get('edited'))} | "
+                f"{_fmt_num(row.get('delta'), signed=True)} | {_fmt_ci(row)} | "
+                f"{row.get('n_clusters', '-')} |"
+            )
+        return block
+
+    metrics_block = payload.get("metrics") if isinstance(payload.get("metrics"), dict) else {}
+    prereg_group = metrics_block.get("preregistered") if isinstance(metrics_block.get("preregistered"), dict) else {}
+    expl_group = metrics_block.get("exploratory") if isinstance(metrics_block.get("exploratory"), dict) else {}
+
+    lines += _render_table(
+        "### Pre-registered metrics",
+        "_Primary confirmatory endpoints fixed prior to evaluation._",
+        prereg_group,
+    )
+    lines += _render_table(
+        "### Exploratory metrics",
+        "_Secondary diagnostic endpoints reported separately from pre-registered metrics._",
+        expl_group,
+    )
+    return lines
+
+
 def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | None = None,
                       agreement_floor: float | None = None,
                       geometry_plots: dict[str, Path | None] | None = None) -> str:
@@ -3752,6 +3866,11 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
     )
     if political_section:
         lines += ["", *political_section]
+    jt_section = format_judgment_tendency_section(
+        evals.get("judgment_tendency") if isinstance(evals.get("judgment_tendency"), dict) else None
+    )
+    if jt_section:
+        lines += ["", *jt_section]
     proj_section = format_projection_residual_section(
         evals.get("projection_residual") if isinstance(evals.get("projection_residual"), dict) else None,
         evals.get("projection_residual_heal") if isinstance(evals.get("projection_residual_heal"), dict) else None,
