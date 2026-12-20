@@ -1955,19 +1955,20 @@ class StrengthSearch:
         # another run. The points the run measured belong to the direction this run read: the same strengths on
         # another direction put other rows, so a later run cannot answer a point from an earlier direction's
         # measurement (issue #194, review round 1).
-        # Reuse base logits across `run()` calls (e.g. rank / shape searches) when the base model object and its
-        # parameter versions/storage pointers are unchanged and distinct from the edited model (issue #1082, PR #1107 r1).
+        # Reuse base logits across `run()` calls (e.g. rank / shape searches) when the base model object is
+        # non-offloaded, distinct from the edited model, and all parameters & buffers have unchanged pointers and
+        # version counters (issue #1082, PR #1107 review rounds 1-2).
         if not hasattr(self, "_base_logits_by_model"):
             self._base_logits_by_model: dict[tuple, dict] = {}
         base_key = None
         if base_model is not None and base_model is not self.model and hasattr(base_model, "parameters"):
             try:
-                sig = tuple(
-                    (p.data_ptr(), int(p._version))
-                    for p in base_model.parameters()
-                    if isinstance(p, torch.Tensor) and p.device.type != "meta"
-                )
-                base_key = (id(base_model), sig)
+                tensors = list(base_model.parameters())
+                if hasattr(base_model, "buffers"):
+                    tensors.extend(base_model.buffers())
+                if tensors and all(isinstance(t, torch.Tensor) and t.device.type != "meta" for t in tensors):
+                    sig = tuple((t.data_ptr(), int(t._version)) for t in tensors)
+                    base_key = (id(base_model), sig)
             except RuntimeError:
                 base_key = None
         if base_key is not None:
