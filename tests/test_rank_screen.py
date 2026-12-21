@@ -290,3 +290,13 @@ def test_the_fallback_searches_every_rank_without_the_skip_rule(tiny_model_and_t
     order = result["rank_order"]
     assert order["fallback"]
     assert order["searched_in_order"] == [1, 2, 3] and order["not_searched"] == []
+
+
+def test_the_fallback_does_not_stop_at_the_target(tiny_model_and_tokenizer):
+    """Review round 5: the fallback is the rank-1-upward search in full, so reaching the target does not stop it."""
+    search, basis, base, _ = _setup(tiny_model_and_tokenizer, rates={1: 0.0, 2: 0.0, 3: 0.0},
+                                    kl_scale={1: 2.0, 2: 2.0, 3: 2.0}, refusal_target=0.05)
+    result = search.run_rank_search(basis, base, max_rank=3, alpha_max=2.0, iterations=5, rank_order="screen")
+    order = result["rank_order"]
+    assert order["fallback"] and order["stopped_after"] is None
+    assert order["searched_in_order"] == [1, 2, 3]

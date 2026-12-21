@@ -3914,7 +3914,9 @@ class StrengthSearch:
                 # on rank 3's front is not on rank 2's.
                 "pareto_front": result.get("pareto_front"),
             })
-            if screen:
+            # The fallback is the rank-1-upward search every recorded run used, in full: neither the skip rule nor
+            # the stop on the target applies there (review round 5).
+            if screen and not screen["record"]["fallback"]:
                 if self._screen_passed(result):
                     stopped_after = {"rank": rank, "reason": (
                         "its choice passed every gate and reached the refusal target, so the candidates after it "
