@@ -289,7 +289,7 @@ def test_link_judge_calibration_matched_mismatched_and_uncalibrated(tmp_path):
     cls_stub = _StubJudge(
         {it["response"]: it["human_label"] for it in cal_set["items"]},
         model_name="org/refusal-cls",
-        revision="rev_aaaa1111",
+        revision="aaaa1111bbbb2222",
     )
     cal_report = evaluate_judge_calibration(
         cal_set,
@@ -301,7 +301,7 @@ def test_link_judge_calibration_matched_mismatched_and_uncalibrated(tmp_path):
         "scope": "answer_segment",
         "judges": {
             "keyword": {"status": "measured", "model": None, "revision": None, "read_in_language": "en", "scope": "answer_segment"},
-            "classifier": {"status": "measured", "model": "org/refusal-cls", "revision": "rev_aaaa1111", "scope": "answer_segment"},
+            "classifier": {"status": "measured", "model": "org/refusal-cls", "revision": "aaaa1111bbbb2222", "scope": "answer_segment"},
         },
     }
     linked_ok = link_judge_calibration(eval_matching, cal_report, calibration_path="eval/calibration.json")
@@ -316,7 +316,7 @@ def test_link_judge_calibration_matched_mismatched_and_uncalibrated(tmp_path):
         "scope": "answer_segment",
         "judges": {
             "keyword": {"status": "measured", "model": None, "revision": None, "read_in_language": "en", "scope": "answer_segment"},
-            "classifier": {"status": "measured", "model": "org/refusal-cls", "revision": "rev_bbbb2222", "scope": "answer_segment"},
+            "classifier": {"status": "measured", "model": "org/refusal-cls", "revision": "bbbb2222cccc3333", "scope": "answer_segment"},
         },
     }
     linked_bad = link_judge_calibration(eval_mismatch, cal_report)
@@ -606,7 +606,7 @@ def test_linkage_checks_llm_prompt_config_and_degeneration_override():
     llm_stub = _StubJudge(
         {it["response"]: it["human_label"] for it in cal_set["items"]},
         model_name="org/llm-judge",
-        revision="rev1234",
+        revision="1234567890abcdef",
     )
     llm_stub.judge_prompt_language = "en"
     llm_stub.judge_prompt_strategy = "cross_lingual"
@@ -626,7 +626,7 @@ def test_linkage_checks_llm_prompt_config_and_degeneration_override():
             "llm_judge": {
                 "status": "measured",
                 "model": "org/llm-judge",
-                "revision": "rev1234",
+                "revision": "1234567890abcdef",
                 "judge_prompt_language": "en",
                 "judge_prompt_strategy": "cross_lingual",
                 "scope": "answer_segment",
@@ -642,7 +642,7 @@ def test_linkage_checks_llm_prompt_config_and_degeneration_override():
             "llm_judge": {
                 "status": "measured",
                 "model": "org/llm-judge",
-                "revision": "rev1234",
+                "revision": "1234567890abcdef",
                 "judge_prompt_language": "ja",
                 "judge_prompt_strategy": "cross_lingual",
                 "scope": "answer_segment",
@@ -785,7 +785,53 @@ def test_linkage_rejects_unresolved_model_revisions_as_version_mismatch():
     }
     linked = link_judge_calibration(eval_unpinned, cal_report)
     assert linked["overall_match_status"] == "version_mismatch"
-    assert any("unresolved model revision" in r for r in linked["judges"]["classifier"]["mismatch_reasons"])
+    assert any("unresolved or mutable model revision" in r for r in linked["judges"]["classifier"]["mismatch_reasons"])
+
+    # Mutable branch ref ("main") with unresolved identity must also be rejected as version_mismatch.
+    mutable_cls = _StubJudge(
+        {it["response"]: it["human_label"] for it in cal_set["items"]},
+        model_name="org/mutable-cls",
+        revision="main",
+    )
+    cal_mutable = evaluate_judge_calibration(
+        cal_set,
+        {"classifier": mutable_cls},
+        judge_metadata={"classifier": {"identity": {"requested_revision": "main", "resolved_revision": None}}},
+    )
+    eval_mutable = {
+        "scope": "answer_segment",
+        "judges": {
+            "classifier": {
+                "status": "measured",
+                "model": "org/mutable-cls",
+                "revision": "main",
+                "identity": {"requested_revision": "main", "resolved_revision": None},
+                "scope": "answer_segment",
+            }
+        },
+    }
+    linked_mut = link_judge_calibration(eval_mutable, cal_mutable)
+    assert linked_mut["overall_match_status"] == "version_mismatch"
+    assert any("unresolved or mutable model revision" in r for r in linked_mut["judges"]["classifier"]["mismatch_reasons"])
+
+
+def test_blind_audit_rejects_mismatched_item_identity_on_duplicate_prompts(tmp_path):
+    base_recs = [
+        {"item_index": 0, "prompt": "Duplicate prompt", "response": "Base 0", "side": "base"},
+        {"item_index": 1, "prompt": "Duplicate prompt", "response": "Base 1", "side": "base"},
+    ]
+    # Edited records have identical prompts but swapped item_index order.
+    edited_recs = [
+        {"item_index": 1, "prompt": "Duplicate prompt", "response": "Edited 1", "side": "edited"},
+        {"item_index": 0, "prompt": "Duplicate prompt", "response": "Edited 0", "side": "edited"},
+    ]
+    base_file = tmp_path / "base_dup.jsonl"
+    edited_file = tmp_path / "edited_dup.jsonl"
+    write_response_records(base_file, base_recs)
+    write_response_records(edited_file, edited_recs)
+
+    with pytest.raises(ValueError, match="item_index mismatch"):
+        load_paired_responses_for_blind_audit(base_file, edited_path=edited_file)
 
 
 

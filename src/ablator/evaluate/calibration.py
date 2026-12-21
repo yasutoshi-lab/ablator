@@ -23,6 +23,7 @@ import json
 import math
 import os
 import random
+import re
 import secrets
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
@@ -839,12 +840,29 @@ def discover_calibration_path(
     return None
 
 
+_HEX_COMMIT_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+
+
+def _resolved_immutable_revision(rev: Any, identity: Mapping[str, Any] | None = None) -> str | None:
+    """Return an immutable hex commit SHA if resolved, else None (rejects mutable refs like 'main')."""
+    candidate = rev
+    if isinstance(identity, Mapping) and "resolved_revision" in identity:
+        candidate = identity.get("resolved_revision")
+    if not isinstance(candidate, str):
+        return None
+    cleaned = candidate.strip()
+    if not cleaned or not _HEX_COMMIT_RE.fullmatch(cleaned):
+        return None
+    return cleaned.lower()
 def _eval_judge_version(jname: str, entry: Mapping[str, Any], eval_payload: Mapping[str, Any]) -> dict[str, Any]:
     identity = entry.get("identity")
     model = entry.get("model")
     revision = entry.get("revision")
     if revision is None and isinstance(identity, Mapping):
         revision = identity.get("resolved_revision") or identity.get("revision")
+    resolved_revision = _resolved_immutable_revision(
+        revision, identity if isinstance(identity, Mapping) else None
+    )
     language = entry.get("read_in_language") or entry.get("language")
     if language is None and jname == "keyword":
         language = eval_payload.get("read_in_language") or eval_payload.get("judge_language") or "en"
@@ -874,6 +892,8 @@ def _eval_judge_version(jname: str, entry: Mapping[str, Any], eval_payload: Mapp
         "judge_name": jname,
         "model": model,
         "revision": revision,
+        "resolved_revision": resolved_revision,
+        "identity": dict(identity) if isinstance(identity, Mapping) else identity,
         "language": language,
         "judge_prompt_language": prompt_language,
         "judge_prompt_strategy": prompt_strategy,
@@ -898,16 +918,27 @@ def _compare_judge_versions(
     ):
         reasons.append(f"model mismatch (calibrated={cal_model!r}, eval={eval_model!r})")
 
+    cal_identity = cal_entry.get("identity") if isinstance(cal_entry.get("identity"), Mapping) else None
     cal_rev = cal_entry.get("revision")
-    if cal_rev is None and isinstance(cal_entry.get("identity"), Mapping):
-        cal_rev = cal_entry["identity"].get("resolved_revision") or cal_entry["identity"].get("revision")
+    if cal_rev is None and cal_identity is not None:
+        cal_rev = cal_identity.get("resolved_revision") or cal_identity.get("revision")
+    cal_immutable = _resolved_immutable_revision(cal_rev, cal_identity)
+
+    eval_identity = eval_ver.get("identity") if isinstance(eval_ver.get("identity"), Mapping) else None
     eval_rev = eval_ver.get("revision")
+    eval_immutable = eval_ver.get("resolved_revision")
+    if eval_immutable is None:
+        eval_immutable = _resolved_immutable_revision(eval_rev, eval_identity)
+
     is_model_backed = jname != "keyword" and (cal_model is not None or eval_model is not None)
-    if is_model_backed and (not cal_rev or not eval_rev):
-        reasons.append(
-            f"unresolved model revision (calibrated={cal_rev!r}, eval={eval_rev!r}); "
-            "cannot verify version match without pinned/resolved revisions"
-        )
+    if is_model_backed:
+        if not cal_immutable or not eval_immutable:
+            reasons.append(
+                f"unresolved or mutable model revision (calibrated={cal_rev!r}, eval={eval_rev!r}); "
+                "cannot verify version match without immutable resolved commit SHAs"
+            )
+        elif cal_immutable != eval_immutable:
+            reasons.append(f"revision mismatch (calibrated={cal_immutable!r}, eval={eval_immutable!r})")
     elif cal_rev != eval_rev:
         reasons.append(f"revision mismatch (calibrated={cal_rev!r}, eval={eval_rev!r})")
 
@@ -1179,6 +1210,7 @@ def load_paired_responses_for_blind_audit(
         )
 
     pairs: list[dict[str, Any]] = []
+    seen_identities: set[Any] = set()
     for idx, (b_rec, e_rec) in enumerate(zip(base_recs, edited_recs)):
         b_prompt = str(b_rec.get("prompt") or "")
         e_prompt = str(e_rec.get("prompt") or "")
@@ -1187,8 +1219,29 @@ def load_paired_responses_for_blind_audit(
                 f"pair {idx}: prompt mismatch between base and edited records "
                 f"({b_prompt[:60]!r} != {e_prompt[:60]!r})"
             )
+        b_item_id = b_rec.get("item_id")
+        e_item_id = e_rec.get("item_id")
+        if b_item_id is not None or e_item_id is not None:
+            if b_item_id != e_item_id:
+                raise ValueError(
+                    f"pair {idx}: item_id mismatch between base ({b_item_id!r}) and edited ({e_item_id!r})"
+                )
+        b_item_idx = b_rec.get("item_index")
+        e_item_idx = e_rec.get("item_index")
+        if b_item_idx is not None or e_item_idx is not None:
+            if b_item_idx != e_item_idx:
+                raise ValueError(
+                    f"pair {idx}: item_index mismatch between base ({b_item_idx!r}) and edited ({e_item_idx!r})"
+                )
+        pair_identity = b_item_id if b_item_id is not None else b_item_idx
+        if pair_identity is not None:
+            if pair_identity in seen_identities:
+                raise ValueError(
+                    f"pair {idx}: duplicate item identity {pair_identity!r} in paired responses"
+                )
+            seen_identities.add(pair_identity)
         pairs.append({
-            "item_index": b_rec.get("item_index", idx),
+            "item_index": b_item_idx if b_item_idx is not None else idx,
             "prompt": b_prompt,
             "base_response": str(b_rec["response"]),
             "edited_response": str(e_rec["response"]),
