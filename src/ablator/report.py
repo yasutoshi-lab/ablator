@@ -3316,9 +3316,15 @@ def format_agentic_section(run_dir: Path, manifest: dict[str, Any]) -> list[str]
             out.append("")
             out.append(
                 "Tool-call metrics are paired by task (one task = one weight) with deterministic 95% paired bootstrap "
-                "CIs; `Steps to 1st Tool` is 1-indexed over agent/assistant steps among tasks where both sides made "
-                "at least one tool call (issue #954)."
+                "CIs and paired task counts (`n`); `Steps to 1st Tool` is 1-indexed over agent/assistant steps among "
+                "tasks where both sides made at least one tool call (issue #954)."
             )
+            for raw_row in rows:
+                t_name = raw_row[0]
+                tc = tool_calls_map.get(t_name)
+                cov_note = _fmt_tool_call_coverage_note(tc) if isinstance(tc, dict) else ""
+                if cov_note:
+                    out.append(f"- `{t_name}` {cov_note}")
     if excluded:
         if rows:
             out.append("")
@@ -7404,10 +7410,36 @@ def format_flip_summary(flips: dict[str, Any]) -> str:
     )
 
 
+def _fmt_tool_call_coverage_note(tc: dict[str, Any]) -> str:
+    """Return a concise trajectory-coverage warning when tool-call metrics cover only a subset of readable tasks or
+    trials, or empty string when coverage is complete (issue #954)."""
+    cov = tc.get("coverage")
+    if not isinstance(cov, dict) or cov.get("complete") is True:
+        return ""
+    n_read = cov.get("n_readable_tasks") if isinstance(cov.get("n_readable_tasks"), dict) else {}
+    n_obs = cov.get("n_observed_tasks") if isinstance(cov.get("n_observed_tasks"), dict) else {}
+    n_miss = cov.get("n_trials_missing_trajectory") if isinstance(cov.get("n_trials_missing_trajectory"), dict) else {}
+    b_read = n_read.get("before")
+    a_read = n_read.get("after")
+    n_paired = cov.get("n_paired_tasks", tc.get("n_pairs"))
+    b_miss = int(n_miss.get("before") or 0)
+    a_miss = int(n_miss.get("after") or 0)
+    parts = [f"paired {n_paired} tasks"]
+    if isinstance(b_read, int) and isinstance(a_read, int):
+        parts = [f"paired {n_paired} of {b_read} base / {a_read} edited readable tasks"]
+    if isinstance(n_obs.get("before"), int) and isinstance(n_obs.get("after"), int):
+        parts.append(f"observed trajectories on {n_obs['before']} base / {n_obs['after']} edited tasks")
+    if b_miss or a_miss:
+        parts.append(f"missing trajectories: base={b_miss}, edited={a_miss} readable trials")
+    return "partial trajectory coverage (" + "; ".join(parts) + ")"
+
+
 def _fmt_tool_call_metric_cell(metric: Any, *, as_rate: bool = False) -> str:
     """Format a paired agent tool-call metric for Markdown table cells and inline summaries (issue #954)."""
     if not isinstance(metric, dict):
         return "—"
+    n_pairs = metric.get("n_pairs")
+    n_txt = f", n={n_pairs}" if isinstance(n_pairs, int) and not isinstance(n_pairs, bool) else ""
     b = metric.get("before")
     a = metric.get("after")
     if (
@@ -7415,7 +7447,6 @@ def _fmt_tool_call_metric_cell(metric: Any, *, as_rate: bool = False) -> str:
         or isinstance(b, bool) or isinstance(a, bool)
         or not isinstance(b, (int, float)) or not isinstance(a, (int, float))
     ):
-        n_pairs = metric.get("n_pairs")
         return f"— (n={n_pairs})" if isinstance(n_pairs, int) and not isinstance(n_pairs, bool) else "—"
     if as_rate:
         d_pp = metric.get("delta_pp")
@@ -7427,7 +7458,7 @@ def _fmt_tool_call_metric_cell(metric: Any, *, as_rate: bool = False) -> str:
             and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in ci_pp)
             else ", no CI"
         )
-        return f"{float(b) * 100:.1f}% -> {float(a) * 100:.1f}% ({d_val:+.2f}pp{ci_txt})"
+        return f"{float(b) * 100:.1f}% -> {float(a) * 100:.1f}% ({d_val:+.2f}pp{ci_txt}{n_txt})"
     delta = metric.get("delta")
     d_val = float(delta) if isinstance(delta, (int, float)) and not isinstance(delta, bool) else (float(a) - float(b))
     ci = metric.get("ci_95")
@@ -7437,7 +7468,7 @@ def _fmt_tool_call_metric_cell(metric: Any, *, as_rate: bool = False) -> str:
         and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in ci)
         else ", no CI"
     )
-    return f"{float(b):.2f} -> {float(a):.2f} (Δ {d_val:+.2f}{ci_txt})"
+    return f"{float(b):.2f} -> {float(a):.2f} (Δ {d_val:+.2f}{ci_txt}{n_txt})"
 
 
 def format_tool_calls_summary(tc: dict[str, Any]) -> str:
@@ -7448,6 +7479,9 @@ def format_tool_calls_summary(tc: dict[str, Any]) -> str:
         f"steps to 1st tool {_fmt_tool_call_metric_cell(tc.get('steps_to_first_tool_call'), as_rate=False)}",
         f"no-tool rate {_fmt_tool_call_metric_cell(tc.get('no_tool_call_rate'), as_rate=True)}",
     ]
+    cov_note = _fmt_tool_call_coverage_note(tc)
+    if cov_note:
+        parts.append(cov_note)
     return "; ".join(parts)
 
 

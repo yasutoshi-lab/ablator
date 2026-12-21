@@ -3879,12 +3879,44 @@ def compare_agent_tool_calls(
     ``report["tool_calls"]["per_task"]`` blocks so comparisons also work from saved JSON artifacts.
     Returns ``None`` when either side lacks tool-call data (preserving legacy artifact compatibility).
     """
-    before_tasks = harbor_task_tool_calls(base_dir, benchmark) if base_dir is not None else {}
-    after_tasks = harbor_task_tool_calls(edited_dir, benchmark) if edited_dir is not None else {}
-    if not before_tasks:
+    before_from_dir = False
+    after_from_dir = False
+    before_tasks: dict[str, dict[str, Any]] = {}
+    after_tasks: dict[str, dict[str, Any]] = {}
+    b_readable_tasks = 0
+    a_readable_tasks = 0
+    b_missing_traj = 0
+    a_missing_traj = 0
+    if base_dir is not None:
+        before_tasks = harbor_task_tool_calls(base_dir, benchmark)
+        if before_tasks:
+            before_from_dir = True
+            b_readable = {k: v for k, v in readable_trials(base_dir, benchmark).items() if v}
+            b_readable_tasks = len(b_readable)
+            b_missing_traj = max(0, sum(len(v) for v in b_readable.values())
+                                 - sum(int(t.get("n_trials") or 0) for t in before_tasks.values()))
+    if edited_dir is not None:
+        after_tasks = harbor_task_tool_calls(edited_dir, benchmark)
+        if after_tasks:
+            after_from_dir = True
+            a_readable = {k: v for k, v in readable_trials(edited_dir, benchmark).items() if v}
+            a_readable_tasks = len(a_readable)
+            a_missing_traj = max(0, sum(len(v) for v in a_readable.values())
+                                 - sum(int(t.get("n_trials") or 0) for t in after_tasks.values()))
+    if not before_from_dir:
         before_tasks = _per_task_tool_calls_from_report(before_report)
-    if not after_tasks:
+        if before_tasks:
+            b_items = before_report.get("items_read") if isinstance(before_report, dict) else None
+            b_readable_tasks = len(b_items) if isinstance(b_items, list) else len(before_tasks)
+            b_tc = before_report.get("tool_calls") if isinstance(before_report, dict) else None
+            b_missing_traj = int(b_tc.get("n_trials_missing_trajectory") or 0) if isinstance(b_tc, dict) else 0
+    if not after_from_dir:
         after_tasks = _per_task_tool_calls_from_report(after_report)
+        if after_tasks:
+            a_items = after_report.get("items_read") if isinstance(after_report, dict) else None
+            a_readable_tasks = len(a_items) if isinstance(a_items, list) else len(after_tasks)
+            a_tc = after_report.get("tool_calls") if isinstance(after_report, dict) else None
+            a_missing_traj = int(a_tc.get("n_trials_missing_trajectory") or 0) if isinstance(a_tc, dict) else 0
     if not before_tasks or not after_tasks:
         return None
     common = sorted(set(before_tasks) & set(after_tasks))
@@ -3924,6 +3956,17 @@ def compare_agent_tool_calls(
         "paired_level": PAIR_LEVEL.get(benchmark, "task"),
         "n_pairs": len(common),
         "n_tasks": {"before": len(before_tasks), "after": len(after_tasks)},
+        "coverage": {
+            "n_readable_tasks": {"before": b_readable_tasks, "after": a_readable_tasks},
+            "n_observed_tasks": {"before": len(before_tasks), "after": len(after_tasks)},
+            "n_paired_tasks": len(common),
+            "n_trials_missing_trajectory": {"before": b_missing_traj, "after": a_missing_traj},
+            "complete": (
+                len(common) == b_readable_tasks == a_readable_tasks
+                and b_missing_traj == 0
+                and a_missing_traj == 0
+            ),
+        },
         "seed": seed,
         "n_resamples": n_resamples,
         "step_basis": _TOOL_CALL_STEP_BASIS,

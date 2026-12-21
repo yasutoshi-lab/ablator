@@ -546,3 +546,83 @@ def test_report_capability_section_renders_tool_calls_summary_and_legacy(tmp_pat
     md_legacy = report.render_model_card(run_dir)
     assert "tool calls" not in md_legacy
     assert "terminal_bench" in md_legacy
+
+
+def test_partial_trajectory_coverage_shows_n_pairs_and_missing_coverage_warning(tmp_path: Path):
+    """Regression test: when some readable trials lack trajectory.json, report cells show n_pairs and an explicit
+    partial-coverage note (issue #954)."""
+    base_dir = tmp_path / "base"
+    edited_dir = tmp_path / "edited"
+    base_trials = [_trial(f"task-{i}", f"task-{i}__b1", "passed") for i in (1, 2, 3)]
+    edited_trials = [_trial(f"task-{i}", f"task-{i}__e1", "failed") for i in (1, 2, 3)]
+    # task-3 is missing trajectory on edited side -> only 2 of 3 readable tasks can be paired for tool calls
+    base_traj = {
+        "task-1__b1": [{"step_id": 0, "source": "agent", "tool_calls": [_tc(), _tc()]}],
+        "task-2__b1": [{"step_id": 0, "source": "agent", "tool_calls": [_tc()]}],
+        "task-3__b1": [{"step_id": 0, "source": "agent", "tool_calls": [_tc()]}],
+    }
+    edited_traj = {
+        "task-1__e1": [{"step_id": 0, "source": "agent", "tool_calls": [_tc()]}],
+        "task-2__e1": [{"step_id": 0, "source": "agent", "message": "no tool"}],
+        "task-3__e1": None,
+    }
+    _write_harbor_job(base_dir, base_trials, base_traj, model_name="base", n_attempts=1)
+    _write_harbor_job(edited_dir, edited_trials, edited_traj, model_name="edited", n_attempts=1)
+
+    before = {"tasks": [BENCHMARK], "scores": {BENCHMARK: capability.harbor_report(base_dir, BENCHMARK)}}
+    after = {"tasks": [BENCHMARK], "scores": {BENCHMARK: capability.harbor_report(edited_dir, BENCHMARK)}}
+    comp = capability.compare(before, after, base_dir=base_dir, edited_dir=edited_dir, seed=0, n_resamples=100)
+    tc = comp["deltas"][BENCHMARK]["tool_calls"]
+    assert tc["coverage"]["complete"] is False
+    assert tc["coverage"]["n_paired_tasks"] == 2
+    assert tc["coverage"]["n_readable_tasks"] == {"before": 3, "after": 3}
+    assert tc["coverage"]["n_trials_missing_trajectory"] == {"before": 0, "after": 1}
+
+    summary = report.format_tool_calls_summary(tc)
+    assert "n=2" in summary
+    assert "n=1" in summary  # steps_to_first_tool_call excludes task-2 (no tool call on edited)
+    assert "partial trajectory coverage" in summary
+    assert "paired 2 of 3 base / 3 edited readable tasks" in summary
+    assert "missing trajectories: base=0, edited=1" in summary
+
+    # Also verify agentic section emits the partial-coverage note below the table
+    run_dir = tmp_path / "run_partial"
+    artifacts = run_dir / "artifacts"
+    artifacts.mkdir(parents=True, exist_ok=True)
+    rev = "b" * 40
+    m = init_manifest(run_dir, model="org/base-model", config="agentic")
+    manifest_mod.append_event(
+        run_dir, m, "save", status="ok", path=str(artifacts), format="hf",
+        model="org/base-model", resolved_revision=rev,
+    )
+    for side, model_str, rep, rec_id in (
+        ("base", "org/base-model", before["scores"][BENCHMARK], "rec-b"),
+        ("edited", str(artifacts), after["scores"][BENCHMARK], "rec-e"),
+    ):
+        rec_rel = f"agentic/{side}/records/agentic_harbor.{rec_id}.json"
+        rec_path = run_dir / rec_rel
+        rec_path.parent.mkdir(parents=True, exist_ok=True)
+        write_json(
+            rec_path,
+            {
+                "record_id": rec_id,
+                "runner": "harbor",
+                "scores": {BENCHMARK: rep},
+                "settings": {"model": model_str, "agent": AGENT, "environment": "docker", "n_attempts": 1},
+                "agent_version": "2.1.0",
+                "dataset_ref": REF,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+        manifest_mod.append_event(
+            run_dir, m, "agentic", status="ok", runner="harbor", side=side, model=model_str,
+            tasks=[BENCHMARK], agent=AGENT, environment="docker", trials_per_task=1,
+            record_id=rec_id, record_file=rec_rel,
+            server={"model_id": model_str, "args": ["--revision", rev] if side == "base" else []},
+        )
+    sec = "\n".join(report.format_agentic_section(run_dir, manifest_mod.load(run_dir)))
+    assert ", n=2)" in sec
+    assert ", n=1)" in sec
+    assert "partial trajectory coverage (paired 2 of 3 base / 3 edited readable tasks" in sec
+    assert "missing trajectories: base=0, edited=1" in sec
