@@ -827,10 +827,16 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
                     # checkpoint does not hold is still written here; the refusal belongs to `auto` (issue #508,
                     # review rounds 1 and 2).
                     entry["applied"] = False
-                    entry["read_as"] += (f". The mode this path read from the record is `ignore` ({'the record '
-                                         'carried no rule version' if input_gain_rule != INPUT_GAIN_RULE else
-                                         'the record named the mode'}), so the streamed tensor is the one the formula "
-                                         "issue #144 wrote (issue #508, review round 1)")
+                    ignore_reason = (
+                        "the record carried no rule version"
+                        if input_gain_rule != INPUT_GAIN_RULE
+                        else "the record named the mode"
+                    )
+                    entry["read_as"] += (
+                        f". The mode this path read from the record is `ignore` ({ignore_reason}), "
+                        "so the streamed tensor is the one the formula "
+                        "issue #144 wrote (issue #508, review round 1)"
+                    )
                 elif entry["reading"] in ("centered", "unreadable"):
                     input_not_read[name] = entry["read_as"]
                     continue
