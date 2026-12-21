@@ -64,6 +64,29 @@ def _gaussian_log_prob(samples: torch.Tensor, mean: torch.Tensor, sigma: float) 
     return -0.5 * (diff * diff).sum(dim=-1)
 
 
+def _grpo_is_grad_mu(
+    samples: torch.Tensor,
+    mu: torch.Tensor,
+    old_lp: torch.Tensor,
+    adv: torch.Tensor,
+    sigma: float,
+    clip_eps: float,
+) -> torch.Tensor:
+    """Exact gradient of the clipped GRPO-IS surrogate `min(r * A, clip(r, 1-eps, 1+eps) * A)` w.r.t. `mu`
+    (issue #1273).
+
+    In the clipped region (`A >= 0` with `r > 1 + eps`, or `A < 0` with `r < 1 - eps`), the surrogate is constant
+    in `mu`, so its gradient is strictly zero.
+    """
+    new_lp = _gaussian_log_prob(samples, mu, float(sigma))
+    ratio = torch.exp((new_lp - old_lp).clamp(min=-20.0, max=20.0))
+    unclipped = ((adv >= 0) & (ratio <= 1.0 + float(clip_eps))) | (
+        (adv < 0) & (ratio >= 1.0 - float(clip_eps))
+    )
+    eff_weight = torch.where(unclipped, ratio * adv, torch.zeros_like(adv))
+    return ((eff_weight.unsqueeze(-1) * (samples - mu.unsqueeze(0))) / (float(sigma) ** 2)).mean(dim=0)
+
+
 def optimize_wrdo_grpo_is(
     bank: torch.Tensor,
     evaluate_fn: Callable[[torch.Tensor], tuple[float, float]],
@@ -143,14 +166,9 @@ def optimize_wrdo_grpo_is(
         obj_t = torch.tensor(objs, dtype=torch.float64)
         adv = (obj_t - obj_t.mean()) / (obj_t.std(unbiased=False) + 1e-8)
 
-        # Trajectory-level GRPO-IS clipped policy update
+        # Trajectory-level GRPO-IS clipped policy update (exact zero gradient in clipped region; issue #1273)
         for _ in range(max(1, int(is_epochs))):
-            new_lp = _gaussian_log_prob(samples, mu, float(sigma))
-            ratio = torch.exp((new_lp - old_lp).clamp(min=-20.0, max=20.0))
-            clipped = ratio.clamp(1.0 - float(clip_eps), 1.0 + float(clip_eps))
-            eff_adv = torch.where(adv >= 0, torch.minimum(ratio * adv, clipped * adv),
-                                  torch.maximum(ratio * adv, clipped * adv))
-            grad_mu = ((eff_adv.unsqueeze(-1) * (samples - mu.unsqueeze(0))) / (float(sigma) ** 2)).mean(dim=0)
+            grad_mu = _grpo_is_grad_mu(samples, mu, old_lp, adv, float(sigma), float(clip_eps))
             mu = mu + float(lr) * grad_mu
 
         history.append({
@@ -162,19 +180,22 @@ def optimize_wrdo_grpo_is(
             "best_objective_so_far": best_obj if best_obj > -float("inf") else None,
         })
 
-    # If no sample met kl_budget, fall back to final policy mean
+    # If no sample met kl_budget, fall back to final policy mean and explicitly record feasibility (issue #1273).
+    best_feasible = True
     if best_obj == -float("inf"):
         best_weights = mu.clone()
         best_dirs = synthesize_weighted_directions(bank, best_weights)
         r_f, k_f = evaluate_fn(best_dirs)
         best_reward, best_kl = float(r_f), float(k_f)
         best_obj = best_reward - float(beta_kl) * best_kl
+        best_feasible = bool(kl_budget is None or best_kl <= float(kl_budget))
 
     return {
         "optimizer": "grpo_is",
         "seed": int(seed),
         "beta_kl": float(beta_kl),
         "kl_budget": kl_budget,
+        "feasible": bool(best_feasible),
         "bank_hash": resolved_hash,
         "judge_separation": judge_sep,
         "steps": int(steps),
