@@ -1507,6 +1507,28 @@ def matches_publication_exclusion(rel_path: str, exclusion: str) -> bool:
     )
 
 
+REQUIRED_MODEL_FILENAMES = frozenset({
+    "config.json",
+    "generation_config.json",
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "tokenizer.model",
+    "special_tokens_map.json",
+    "vocab.json",
+    "merges.txt",
+    "sentencepiece.bpe.model",
+    "spiece.model",
+    "chat_template.jinja",
+})
+REQUIRED_MODEL_SUFFIXES = (".safetensors", ".bin", ".gguf", ".index.json")
+
+
+def is_standard_model_artifact(name: str) -> bool:
+    """Whether a filename in artifacts/ is a standard model weight, config, or tokenizer file."""
+    base = name.rsplit("/", 1)[-1]
+    return base in REQUIRED_MODEL_FILENAMES or base.endswith(REQUIRED_MODEL_SUFFIXES)
+
+
 def threat_model_lines(
     manifest: dict,
     arm: str | None,
@@ -1558,18 +1580,18 @@ def threat_model_lines(
             else unrecorded
         )
     else:
-        has_directions = any("direction" in p.lower() for p in published_paths)
-        has_raw_logs = any(p.lower().endswith(".jsonl") or "responses" in p.lower() for p in published_paths)
-        default_items: list[str] = []
-        if not has_directions:
-            default_items.append("抽出した拒否方向ベクトル" if lang == "ja" else "extracted refusal direction vectors")
-        if not has_raw_logs:
-            default_items.append(
-                "生の生成ログ（有害プロンプトと応答のダンプ等）"
-                if lang == "ja"
-                else "raw generation logs (harmful prompt-response dumps)"
-            )
-        withheld_text = ("、" if lang == "ja" else ", ").join(default_items) if default_items else unrecorded
+        all_artifacts_standard = all(is_standard_model_artifact(name) for name in (weights or {}))
+        all_records_standard = all(
+            not p.lower().endswith(".jsonl")
+            and "responses" not in p.lower()
+            and "direction" not in p.lower()
+            for p in records
+        )
+        withheld_text = (
+            t["tm_withheld_default"]
+            if all_artifacts_standard and all_records_standard
+            else unrecorded
+        )
 
     return [
         f"## {t['threat_model']}",

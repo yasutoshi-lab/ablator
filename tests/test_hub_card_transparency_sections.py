@@ -876,19 +876,37 @@ def test_publication_exclusions_enforced_during_staging_and_verified_on_card(tmp
     tm_unlisted = _section((unlisted_dir / publish.CARD_NAME_EN).read_text(encoding="utf-8"), "Threat Model")
     assert "unrecorded (existing repository listing could not be verified)" in tm_unlisted
 
-    # Excluding a required weight file must refuse publication rather than uploading an incomplete model.
-    bad_dir = tmp_path / "bad_excl"
-    bad_dir.mkdir()
-    m_bad = {**m, "publication_exclusions": ["artifacts/model.safetensors"]}
-    write_manifest(bad_dir, m_bad)
-    (bad_dir / "artifacts").mkdir()
-    (bad_dir / "artifacts" / "model.safetensors").write_bytes(b"weights")
-    refused = publish.upload(
-        bad_dir, "org/derived-bad", public=False, manifest=m_bad,
-        hub=hub_for(FakeApi(), False), existing=[], read_base_card=lambda base, rev: None,
+    # When default mode has an unclassified non-standard artifact file, report unrecorded rather than claiming defaults.
+    default_with_extra = hub_card.render(
+        "en",
+        title="with-extra-file",
+        metadata="---\n---",
+        manifest={},
+        arm=None,
+        refusal=None,
+        capability=None,
+        weights={"model.safetensors": "a" * 64, "opaque_blob.pt": "b" * 64},
+        records=["records/manifest.yaml"],
+        license={},
+        base_card=None,
     )
-    assert refused["refused"] is True
-    assert "model.safetensors" in refused["reason"]
+    assert "Intentionally withheld artifacts**: unrecorded" in _section(default_with_extra, "Threat Model")
+
+    # Excluding a required weight or tokenizer file must refuse publication.
+    for required_name in ("model.safetensors", "tokenizer.json"):
+        bad_dir = tmp_path / f"bad_excl_{required_name.replace('.', '_')}"
+        bad_dir.mkdir()
+        m_bad = {**m, "publication_exclusions": [f"artifacts/{required_name}"]}
+        write_manifest(bad_dir, m_bad)
+        (bad_dir / "artifacts").mkdir()
+        (bad_dir / "artifacts" / "model.safetensors").write_bytes(b"weights")
+        (bad_dir / "artifacts" / "tokenizer.json").write_text("{}", encoding="utf-8")
+        refused = publish.upload(
+            bad_dir, "org/derived-bad", public=False, manifest=m_bad,
+            hub=hub_for(FakeApi(), False), existing=[], read_base_card=lambda base, rev: None,
+        )
+        assert refused["refused"] is True
+        assert required_name in refused["reason"]
 
 
 

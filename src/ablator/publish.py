@@ -1769,7 +1769,7 @@ def upload(run_dir: Path, repo: str, *, public: bool, manifest: dict,
     files = [p for p in all_artifact_files if p not in excluded_artifacts]
     required_excluded = [
         p.name for p in excluded_artifacts
-        if p.name == "config.json" or p.name.endswith((".safetensors", ".bin", ".gguf", ".index.json"))
+        if hub_card.is_standard_model_artifact(p.name)
     ]
     had_weights = any(p.name.endswith(hub_card.WEIGHT_SUFFIXES) for p in all_artifact_files)
     has_weights = any(p.name.endswith(hub_card.WEIGHT_SUFFIXES) for p in files)
