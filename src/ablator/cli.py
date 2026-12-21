@@ -6717,6 +6717,7 @@ def cmd_component_core(args: argparse.Namespace) -> int:
             include_components=include_components,
             stage1_thresholds=stage1_thresholds,
             stage2_thresholds=stage2_thresholds,
+            max_sufficient_refusal=float(args.max_sufficient_refusal),
             seeds=seeds,
             alpha_attn=alpha_attn,
             alpha_mlp=alpha_mlp,
@@ -19335,6 +19336,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="comma-separated Stage-1 proxy retention thresholds in (0, 1] (default: 0.85,0.90)")
     p.add_argument("--stage2-thresholds", default="0.02,0.05",
                    help="comma-separated Stage-2 max residual refusal rate increases >= 0 (default: 0.02,0.05)")
+    p.add_argument("--max-sufficient-refusal", type=float, default=0.15,
+                   help="maximum residual refusal rate in [0, 1] required to certify a set as sufficient (default: 0.15)")
     p.add_argument("--seeds", default="0,1,2",
                    help="comma-separated tie-breaking RNG seeds (default: 0,1,2)")
     p.add_argument("--alpha-attn", type=float, default=None,

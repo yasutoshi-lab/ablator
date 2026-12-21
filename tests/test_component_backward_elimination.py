@@ -322,6 +322,33 @@ def test_ineffective_full_set_does_not_claim_sufficient_core():
     assert all(r["sufficient"] is False and r["sufficient_set"] == [] for r in payload["runs"])
 
 
+def test_tiny_refusal_drop_above_max_sufficient_refusal_not_certified():
+    # Regression test: dropping refusal from 0.99 to 0.98 is a nonzero reduction,
+    # but still far above max_sufficient_refusal (0.15), so it must NOT be certified as a sufficient core.
+    candidates = ["layer_0.attn", "layer_0.mlp"]
+
+    def proxy_fn(subset: tuple[str, ...]) -> float:
+        return 1.0 - 0.5 * len(subset)
+
+    def refusal_fn(subset: tuple[str, ...]) -> float:
+        return 0.98 if len(subset) == 2 else 0.99
+
+    payload = run_component_core_sweep(
+        candidates,
+        proxy_fn=proxy_fn,
+        refusal_fn=refusal_fn,
+        direction_layer=1,
+        stage1_thresholds=(0.85,),
+        stage2_thresholds=(0.05,),
+        max_sufficient_refusal=0.15,
+        seeds=(0, 1),
+    )
+    assert payload["sufficiency_verified"] is False
+    assert payload["sufficiency_status"] == "full_set_above_max_sufficient_refusal"
+    assert payload["core"] == []
+    assert all(r["sufficient"] is False and r["sufficient_set"] == [] for r in payload["runs"])
+
+
 def test_unreadable_judge_raises_instead_of_zero_refusal(monkeypatch):
     model = _TinyCausalLM(num_layers=2, hidden=8, inter=6)
     tokenizer = _TinyTokenizer()

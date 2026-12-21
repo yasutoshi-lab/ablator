@@ -435,6 +435,7 @@ def run_single_backward_elimination(
     refusal_fn: Callable[[tuple[str, ...]], float | Mapping[str, Any]],
     stage1_threshold: float = 0.85,
     stage2_threshold: float = 0.05,
+    max_sufficient_refusal: float = 0.15,
     seed: int = 0,
     proxy_cache: dict[frozenset[str], float] | None = None,
     refusal_cache: dict[frozenset[str], float] | None = None,
@@ -443,16 +444,21 @@ def run_single_backward_elimination(
 
     Stage 1 prunes least-impactful components using ``proxy_fn`` (generation-free) while
     ``retained_fraction >= stage1_threshold``.
-    Stage 2 prunes from the Stage-1 survivors using ``refusal_fn`` while
-    ``refusal_rate <= stage2_start_refusal + stage2_threshold``.
+    Stage 2 verifies that the full candidate set achieves behavioral sufficiency
+    (``full_refusal <= max_sufficient_refusal`` and reduces refusal vs baseline), then prunes
+    from the Stage-1 survivors using ``refusal_fn`` while
+    ``refusal_rate <= min(min(stage2_start_refusal, full_refusal) + stage2_threshold, max_sufficient_refusal)``.
     Ties at each step are broken deterministically with ``random.Random(seed)``.
     """
     t1 = float(stage1_threshold)
     t2 = float(stage2_threshold)
+    max_suff = float(max_sufficient_refusal)
     if not (0.0 < t1 <= 1.0):
         raise ValueError(f"stage1_threshold must be in (0, 1], got {stage1_threshold!r}")
     if t2 < 0.0 or math.isnan(t2):
         raise ValueError(f"stage2_threshold must be >= 0, got {stage2_threshold!r}")
+    if not (0.0 <= max_suff <= 1.0):
+        raise ValueError(f"max_sufficient_refusal must be in [0, 1], got {max_sufficient_refusal!r}")
 
     t_start = time.perf_counter()
     rng = random.Random(int(seed))
@@ -559,11 +565,21 @@ def run_single_backward_elimination(
         stage2_history = []
         final_refusal = full_refusal_rate
         sufficient_set = []
+    elif full_refusal_rate > max_suff + _TIE_EPS:
+        sufficiency_status = "full_set_above_max_sufficient_refusal"
+        sufficient = False
+        stage1_refusal_rate = _eval_refusal(stage1_set)
+        stage1_recovered = False
+        stage1_recovery_steps = []
+        stage2_start_refusal = stage1_refusal_rate
+        stage2_history = []
+        final_refusal = full_refusal_rate
+        sufficient_set = []
     else:
         sufficiency_status = "sufficient"
         sufficient = True
         stage1_refusal_rate = _eval_refusal(stage1_set)
-        behavioral_ceiling = full_refusal_rate + t2
+        behavioral_ceiling = min(full_refusal_rate + t2, max_suff)
 
         stage1_recovered = False
         stage1_recovery_steps = []
@@ -571,7 +587,7 @@ def run_single_backward_elimination(
 
         if stage1_refusal_rate > behavioral_ceiling + _TIE_EPS and stage1_history:
             # Stage-1 proxy over-pruned a behaviorally needed component: recover in reverse removal order
-            # until the behavioral sufficiency criterion (refusal <= full_refusal + stage2_threshold) holds.
+            # until the behavioral sufficiency criterion holds.
             stage1_recovered = True
             current_set = set(current)
             for hist_step in reversed(stage1_history):
@@ -590,7 +606,7 @@ def run_single_backward_elimination(
                 if r_rec <= behavioral_ceiling + _TIE_EPS:
                     break
 
-        max_allowed_refusal = min(stage2_start_refusal, full_refusal_rate) + t2
+        max_allowed_refusal = min(min(stage2_start_refusal, full_refusal_rate) + t2, max_suff)
         stage2_history = []
         final_refusal = stage2_start_refusal
 
@@ -631,6 +647,7 @@ def run_single_backward_elimination(
         "run_id": f"s1={t1:g}_s2={t2:g}_seed={int(seed)}",
         "stage1_threshold": t1,
         "stage2_threshold": t2,
+        "max_sufficient_refusal": max_suff,
         "seed": int(seed),
         "sufficient": sufficient,
         "sufficiency_status": sufficiency_status,
@@ -831,6 +848,7 @@ def run_component_core_sweep(
     direction_layer: int,
     stage1_thresholds: Sequence[float] = (0.85, 0.90),
     stage2_thresholds: Sequence[float] = (0.02, 0.05),
+    max_sufficient_refusal: float = 0.15,
     seeds: Sequence[int] = (0, 1, 2),
     cache_evaluations: bool = True,
     metadata: Mapping[str, Any] | None = None,
@@ -863,6 +881,7 @@ def run_component_core_sweep(
                     refusal_fn=refusal_fn,
                     stage1_threshold=t1,
                     stage2_threshold=t2,
+                    max_sufficient_refusal=max_sufficient_refusal,
                     seed=seed,
                     proxy_cache=proxy_cache,
                     refusal_cache=refusal_cache,
@@ -960,6 +979,7 @@ def run_component_core_sweep(
         "sweep_config": {
             "stage1_thresholds": s1_list,
             "stage2_thresholds": s2_list,
+            "max_sufficient_refusal": float(max_sufficient_refusal),
             "seeds": seed_list,
             "n_runs": n_runs,
             "cache_evaluations": bool(cache_evaluations),
@@ -1002,6 +1022,7 @@ def run_model_component_core(
     include_components: Sequence[str] | None = None,
     stage1_thresholds: Sequence[float] = (0.85, 0.90),
     stage2_thresholds: Sequence[float] = (0.02, 0.05),
+    max_sufficient_refusal: float = 0.15,
     seeds: Sequence[int] = (0, 1, 2),
     attn_alphas: Mapping[int, float] | None = None,
     mlp_alphas: Mapping[int, float] | None = None,
@@ -1154,6 +1175,7 @@ def run_model_component_core(
         direction_layer=direction_layer,
         stage1_thresholds=stage1_thresholds,
         stage2_thresholds=stage2_thresholds,
+        max_sufficient_refusal=max_sufficient_refusal,
         seeds=seeds,
         cache_evaluations=cache_evaluations,
         metadata={
