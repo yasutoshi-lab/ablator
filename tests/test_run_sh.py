@@ -522,3 +522,34 @@ def test_run_sh_warns_when_per_phase_cuda_device_has_no_gpu(tmp_path):
     )
     assert proc_args.returncode == 0, proc_args.stdout + proc_args.stderr
     assert "warning: --device says cuda (edit: cuda:1) but no GPU was found" in proc_args.stdout
+
+
+def test_split_args_handles_escaped_double_quotes_in_json_args(tmp_path):
+    """#1284: escaped quotes inside double-quoted args must stay intact as a single argument."""
+    # Extract split_args from run.sh and invoke it directly on escaped double-quoted JSON
+    script = (
+        f"eval \"$(awk '/^split_args\\(\\)/,/^}}/ ' {RUN_SH})\"\n"
+        r'''split_args '--chat-template-kwargs "{\"enable_thinking\": false, \"path\": \"a\\b\"}" --other '\''x\"y'\''' '''
+    )
+    res = subprocess.run(["bash", "-c", script], capture_output=True, check=True)
+    words = [w.decode("utf-8") for w in res.stdout.split(b"\x00") if w]
+    assert words == [
+        "--chat-template-kwargs",
+        '{"enable_thinking": false, "path": "a\\b"}',
+        "--other",
+        'x\\"y',
+    ]
+
+    # End-to-end --dry-run check with --eval-args containing escaped JSON inside double quotes
+    import shlex
+
+    proc = run_sh(
+        "--dry-run", MODEL,
+        "--only", "eval",
+        "--eval-args", r'--chat-template-kwargs "{\"enable_thinking\": false}"',
+        "--run-dir", records_dir(tmp_path),
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    eval_tokens = shlex.split(commands(proc)["eval"])
+    idx = eval_tokens.index("--chat-template-kwargs")
+    assert eval_tokens[idx + 1] == '{"enable_thinking": false}'
