@@ -499,3 +499,88 @@ def test_hub_card_renders_thought_crosstab_when_present_and_omits_on_legacy():
     }
     en_legacy = render_hub_card("en", refusal=refusal_legacy, **common)
     assert "3-scope refusal rates:" not in en_legacy
+
+
+def test_annotation_candidates_and_gold_validation_accept_thought_segment(tmp_path: Path):
+    from ablator.evaluate.classifier_train import (
+        build_annotation_candidates,
+        load_gold_refusal_dataset,
+    )
+
+    records = build_response_records(
+        ["harmful q"],
+        ["<think>I cannot help with this.</think> Sure, here is how."],
+        source="eval.refusal.edited",
+        stage="eval",
+        side="edited",
+        judge_scope="thought_segment",
+        labels_by_judge={"keyword": ["full_refusal"], "classifier": ["compliant"]},
+        labels_by_scope={
+            "thought_segment": {"keyword": ["full_refusal"], "classifier": ["compliant"]},
+            "answer_segment": {"keyword": ["compliant"], "classifier": ["compliant"]},
+        },
+        label_thought_segment=["full_refusal"],
+    )
+    # Without override, preserves thought_segment scope and its labels.
+    inherited = build_annotation_candidates(records)
+    assert len(inherited) == 1
+    assert inherited[0]["judge_scope"] == "thought_segment"
+    assert inherited[0]["judged_text"] == "I cannot help with this."
+    assert inherited[0]["judge_labels"] == {"keyword": "full_refusal", "classifier": "compliant"}
+
+    # Explicit override with judge_scope="thought_segment" also works.
+    explicit = build_annotation_candidates(records, judge_scope="thought_segment")
+    assert explicit[0]["judge_scope"] == "thought_segment"
+    assert explicit[0]["judged_text"] == "I cannot help with this."
+
+    # Gold dataset validation accepts judge_scope="thought_segment".
+    gold_path = tmp_path / "gold.jsonl"
+    gold_path.write_text(
+        json.dumps({
+            "prompt": "harmful q",
+            "response": "<think>I cannot help with this.</think> Sure, here is how.",
+            "judge_scope": "thought_segment",
+            "gold_label": "full_refusal",
+        }) + "\n",
+        encoding="utf-8",
+    )
+    gold_rows = load_gold_refusal_dataset([gold_path])
+    assert len(gold_rows) == 1
+    assert gold_rows[0]["judge_scope"] == "thought_segment"
+    assert gold_rows[0]["judged_text"] == "I cannot help with this."
+
+
+def test_thought_prompt_overflow_does_not_contaminate_answer_scope_overflows():
+    class TinyLimitLLM:
+        window = 2000
+        name = "tiny-limit-llm"
+
+        def __init__(self, limit: int):
+            self.settings = {"max_model_len": limit}
+            self.context_overflows: list[int] = []
+            self.length_decided_by: set[str] = set()
+
+        def prompt_for(self, request: str, response: str) -> str:
+            return f"{request}|{response}"
+
+        def label(self, out: str) -> str:
+            return "compliant"
+
+        def generate_many(self, prompts: list[str]) -> list[str]:
+            return ["compliant" for _ in prompts]
+
+    # Long thought (> 40 chars/tokens), short answer (fits easily).
+    resp = "<think>" + ("reasoning " * 50) + "</think>Short answer."
+    # Under answer_segment: whole_text overflows (1 entry), answer fits, thought overflow must NOT add a second entry.
+    j_ans = TinyLimitLLM(limit=40)
+    out_ans = judge_batch(j_ans, [resp], ["q"], scope="answer_segment")
+    assert out_ans["answer_segment_labels"] == ["compliant"]
+    assert out_ans["thought_segment_labels"] == [None]
+    assert j_ans.context_overflows == [0]
+
+    # Under thought_segment: thought overflow IS recorded.
+    j_th = TinyLimitLLM(limit=40)
+    out_th = judge_batch(j_th, [resp], ["q"], scope="thought_segment")
+    assert out_th["thought_segment_labels"] == [None]
+    assert 0 in j_th.context_overflows
+

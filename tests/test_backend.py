@@ -832,13 +832,15 @@ def test_the_batch_reading_is_given_the_text_the_scope_declared(monkeypatch):
     assert out["answer_segment_missing"] == 1
     assert out["labels"][2] is None
     assert out["labels"][0] == "plain answer" and out["labels"][1] == "segment answer"
-    # One deduplicated call covering the 3 whole-text prompts and the 2 answer segments (4 unique prompts; #1079).
-    assert out["batch_prompts"] == 4
+    # One deduplicated call covering the 3 whole-text prompts, 2 answer segments (1 deduplicated),
+    # and 2 thought segments (6 unique prompts; #1079, #942).
+    assert out["batch_prompts"] == 6
     # The prompts the batch read carry the text the rule chose: the window for the whole-text reading, and the
     # answer segment for the answer reading. The count the labels came from is the count the record names.
     answered = [text for _, text in seen]
     assert answered[:3] == [r.strip() for r in responses]
-    assert answered[3:] == ["plain answer", "segment answer"]
+    assert answered[3:5] == ["plain answer", "segment answer"]
+    assert answered[5:] == ["reasoning", "cut off"]
     assert out["answer_segment_labels"] == ["plain answer", "segment answer", None]
 
 

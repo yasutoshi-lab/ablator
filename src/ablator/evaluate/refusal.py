@@ -1132,7 +1132,7 @@ def judge_batch(judge, responses: list[str], requests: list[str] | None = None,
                 length, decided_by = prompt_length(judge, prompt)
                 getattr(judge, "length_decided_by", set()).add(decided_by)
                 if length > limit:
-                    if overflows is not None:
+                    if overflows is not None and scope == "thought_segment":
                         overflows.append(i)
                     continue
             thought_pick.append((i, prompt))

@@ -44,6 +44,7 @@ from .refusal import (
     KeywordJudge,
     REFUSAL_LABELS,
     TAXONOMY_LABELS,
+    VALID_JUDGE_SCOPES,
     WHOLE_TEXT_WINDOW,
     judged_segment,
     language_codes_of_set,
@@ -238,8 +239,10 @@ def build_annotation_candidates(
     disagreement, then remaining items) are ranked ahead of unanimous items while preserving
     response text, judged segment, scope, provenance, and existing judge labels.
     """
-    if judge_scope is not None and judge_scope not in ("answer_segment", "whole_text"):
-        raise ValueError(f"judge_scope must be 'answer_segment' or 'whole_text', got {judge_scope!r}")
+    if judge_scope is not None and judge_scope not in VALID_JUDGE_SCOPES:
+        raise ValueError(
+            f"judge_scope must be one of {VALID_JUDGE_SCOPES}, got {judge_scope!r}"
+        )
     if limit is not None and limit < 0:
         raise ValueError(f"limit must be >= 0, got {limit!r}")
 
@@ -249,7 +252,7 @@ def build_annotation_candidates(
         prompt = str(rec.get("prompt") or "")
         rec_scope = rec.get("judge_scope")
         effective_scope = judge_scope or (
-            rec_scope if rec_scope in ("answer_segment", "whole_text") else "answer_segment"
+            rec_scope if rec_scope in VALID_JUDGE_SCOPES else "answer_segment"
         )
         raw_judged = rec.get("judged_text")
         if judge_scope is None and isinstance(raw_judged, str) and raw_judged.strip():
@@ -360,9 +363,9 @@ def _validate_gold_record(obj: Any, *, location: str) -> dict[str, Any]:
     scope = obj.get("judge_scope")
     if scope is None:
         scope = "answer_segment"
-    if scope not in ("answer_segment", "whole_text"):
+    if scope not in VALID_JUDGE_SCOPES:
         raise ValueError(
-            f"{location}: judge_scope must be 'answer_segment' or 'whole_text', got {scope!r}"
+            f"{location}: judge_scope must be one of {VALID_JUDGE_SCOPES}, got {scope!r}"
         )
 
     raw_response = obj.get("response")
