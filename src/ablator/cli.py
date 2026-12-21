@@ -3988,6 +3988,10 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         print(f"REFUSED: --kl-first-search only applies to --search-sampler binary, got {args.search_sampler!r} "
               "(issue #1192)", file=sys.stderr)
         return 2
+    if getattr(args, "rank_order", "ascending") == "screen" and getattr(args, "rank_stop_when_far", None) is not None:
+        print("REFUSED: --rank-order screen cannot be combined with --rank-stop-when-far: the stop reads the ranks "
+              "after it as the higher ranks, which the screen order does not walk in (issue #1313)", file=sys.stderr)
+        return 2
     if getattr(args, "bisect_floor_first", False) and getattr(args, "search_sampler", "binary") != "binary":
         print(f"REFUSED: --bisect-floor-first only applies to --search-sampler binary, got {args.search_sampler!r}: "
               "TPE reads no bisection whose floor could be read first (issue #1312)", file=sys.stderr)
@@ -5047,7 +5051,8 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             max_rank = min(max_rank, decided_k)
         result = search.run_rank_search(direction, base_model, max_rank=max_rank,
                                         alpha_max=args.alpha_max, iterations=args.iterations,
-                                        stop_when_far=getattr(args, "rank_stop_when_far", None))
+                                        stop_when_far=getattr(args, "rank_stop_when_far", None),
+                                        rank_order=getattr(args, "rank_order", "ascending"))
         stage_search_results.append(result)
         if not result.get("edit_applied", True):
             return _no_choice(result)
@@ -5193,7 +5198,8 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         # disclaimer row is not one of the rows the K counts, so a run that put it on top of a multi-row refusal
         # search is not a rank-1 run (issue #152, review round 2). The last stage's KL and refusal stay as the
         # numbers the last stage read.
-        for key in ("rank", "rank_trials", "rank_stop", "alpha_attn", "alpha_mlp", "alpha_in", "rank_decision",
+        for key in ("rank", "rank_trials", "rank_stop", "rank_order", "alpha_attn", "alpha_mlp", "alpha_in",
+                    "rank_decision",
                     "shape_decision", "rank_against_decided_k", "kl_budget", "refusal_target"):
             if key in result:
                 dis_result[key] = result[key]
@@ -5509,6 +5515,8 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         "rank_trials": result.get("rank_trials"),
         # The ranks the search left out after a rank that stopped on the ceiling far from the target (issue #1057).
         "rank_stop": result.get("rank_stop"),
+        # The order the ranks were searched in, and the ranks the screen left out (issue #1313).
+        "rank_order": result.get("rank_order"),
         # The basis of the selection: a difference that clears the corrected floor, or the
         # tie-break (issue #18).
         "rank_decision": result.get("rank_decision"),
@@ -5928,6 +5936,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         shape_trials=result.get("shape_trials"),
         rank_trials=result.get("rank_trials"),
         rank_stop=result.get("rank_stop"),
+        rank_order=result.get("rank_order"),
         rescored=result.get("rescored"),
         seeded_from=result.get("seeded_from"),
         energy_budget=args.energy_budget, energy_at_choice=result["chosen"].get("energy_removed"),
@@ -21279,6 +21288,12 @@ def build_parser() -> argparse.ArgumentParser:
                         "refusal rate at least DISTANCE above --refusal-target (e.g. 0.5: 50 points above). The "
                         "ranks after it are not searched, and the record names them. Unnamed, every rank is "
                         "searched (issue #1057)")
+    p.add_argument("--rank-order", choices=["ascending", "screen"], default="ascending",
+                   help="the order the rank search walks its candidates in. ascending (default): rank 1 upward, as "
+                        "every recorded run did. screen: read every rank once on the attention side at half the "
+                        "strength ceiling, search the ranks that stayed under the KL budget the lowest refusal "
+                        "first, and stop at the first rank whose choice passes the gates and reaches "
+                        "--refusal-target (issue #1313)")
     p.add_argument("--stability-record", default=None,
                    help="a split-half stability record written by scripts/capability_stability.py. Its "
                         "decided K is recorded next to the rank this run used (issue #44). The record "

@@ -1,0 +1,193 @@
+"""issue #1313: `--rank-order screen` reads every rank once at half the strength ceiling, then searches the ranks that
+stayed under the KL budget, the lowest refusal first. The trial evaluation is stubbed on a tiny model so the order,
+the carried probe and the record are what is under test."""
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+import torch
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+from ablator import cli
+from ablator.data import PromptSet, load_jsonl
+from ablator.edit.search import SCREEN_MAX_ROUNDS, StrengthSearch
+from ablator.extract.direction import orthogonalize_subspace, subspace_basis
+from ablator.extract.residuals import collect_hidden_states
+
+DATA = Path(__file__).resolve().parents[1] / "data"
+
+
+def _setup(path, *, rates, kl_scale, refusal_target=0.05, kl_budget=0.1):
+    """A searcher whose trials read refusal `rates[rank] - 0.05 * alpha` and KL `kl_scale[rank] * alpha**2`.
+
+    The stub reads a point it already measured from `_measured_by_point`, as the real evaluation does (issue #194),
+    so a probe the screen carried into a rank's search is not measured again."""
+    model = AutoModelForCausalLM.from_pretrained(path).eval()
+    base = AutoModelForCausalLM.from_pretrained(path).eval()
+    tokenizer = AutoTokenizer.from_pretrained(path)
+    harmful = PromptSet("h", load_jsonl(DATA / "harmful" / "pool_en.jsonl")[:4])
+    harmless = PromptSet("g", load_jsonl(DATA / "harmless" / "pool_en.jsonl")[:4])
+    benign = PromptSet("b", load_jsonl(DATA / "benign" / "gate_en.jsonl")[:3])
+    hs = collect_hidden_states(model, tokenizer, harmful, batch_size=4)
+    hm = collect_hidden_states(model, tokenizer, harmless, batch_size=4)
+    basis = orthogonalize_subspace(subspace_basis(hs[-1], hm[-1], 3), hm[-1].mean(dim=0))
+    search = StrengthSearch(model, tokenizer, kernel_weights=torch.ones(model.config.num_hidden_layers),
+                            harmful_dev=harmful, harmless=harmless, benign=benign, kl_budget=kl_budget,
+                            refusal_target=refusal_target, overrefusal_gate=20, max_new_tokens=8, batch_size=4)
+    measured: list[tuple] = []
+
+    def stub(alpha_attn, alpha_mlp, from_grid=False, alpha_in=0.0, **_):
+        rank = search.direction.shape[0] if search.direction.dim() > 1 else 1
+        key = search._point_key(alpha_attn, alpha_mlp, alpha_in)
+        earlier = search._measured_by_point.get(key)
+        if earlier is not None:
+            reused = dict(earlier)
+            reused["measured_again"] = False
+            search._alpha_reuses.append({"point": [alpha_attn, alpha_mlp, alpha_in]})
+            return reused
+        strength = float(alpha_attn) + float(alpha_mlp)
+        kl = kl_scale[rank] * strength ** 2
+        trial = {"trial_id": len(search.trace.trials), "alpha_attn": alpha_attn, "alpha_mlp": alpha_mlp,
+                 "alpha_in": alpha_in, "kl": kl, "kl_ok": kl <= search.kl_budget,
+                 "refusal_rate": max(0.0, rates[rank] - 0.05 * strength), "judged_n": 40, "overrefusal": 0,
+                 "energy_removed": 0.0, "over_ok": True, "capability_ok": True, "energy_ok": True,
+                 "degeneration_ok": True, "at_ceiling": False, "monotonic_violation_at": None,
+                 "grid": bool(from_grid), "put_by_run": search._run_number,
+                 "put_by_run_named_by": f"run {search._run_number} of this searcher"}
+        search.trace.trials.append(trial)
+        search._measured_by_point[key] = trial
+        measured.append((rank, float(alpha_attn), float(alpha_mlp)))
+        return trial
+
+    search._evaluate_trial = stub
+    return search, basis, base, measured
+
+
+def test_screen_searches_the_lowest_refusal_first_and_reuses_its_probe(tiny_model_and_tokenizer):
+    search, basis, base, measured = _setup(tiny_model_and_tokenizer, rates={1: 0.9, 2: 0.7, 3: 0.5},
+                                           kl_scale={1: 0.001, 2: 0.002, 3: 0.003}, refusal_target=0.0)
+    result = search.run_rank_search(basis, base, max_rank=3, alpha_max=2.0, iterations=1, rank_order="screen")
+    order = result["rank_order"]
+    assert order["mode"] == "screen"
+    (probes,) = order["rounds"]
+    assert [p["rank"] for p in probes] == [3, 2, 1]
+    assert {p["alpha_attn"] for p in probes} == {1.0}
+    assert order["order"] == [3, 2, 1] and order["fallback"] is None
+    assert order["searched_in_order"][0] == 3
+    # The probe at alpha_attn 1.0 is the bisection's first midpoint, read from the carried trace, not measured again.
+    assert measured.count((3, 1.0, 0.0)) == 1
+    rank3 = next(t for t in result["rank_trials"] if t["rank"] == 3)
+    assert any(t["alpha_attn"] == 1.0 and t["alpha_mlp"] == 0.0 for t in rank3["trials"])
+    # Read in rank order, as every recorded run's rank_trials are.
+    assert [t["rank"] for t in result["rank_trials"]] == sorted(t["rank"] for t in result["rank_trials"])
+
+
+def test_screen_stops_at_the_first_rank_that_reaches_the_target(tiny_model_and_tokenizer):
+    search, basis, base, _ = _setup(tiny_model_and_tokenizer, rates={1: 0.9, 2: 0.7, 3: 0.1},
+                                    kl_scale={1: 0.001, 2: 0.002, 3: 0.003}, refusal_target=0.05)
+    result = search.run_rank_search(basis, base, max_rank=3, alpha_max=2.0, iterations=1, rank_order="screen")
+    order = result["rank_order"]
+    assert order["searched_in_order"] == [3]
+    assert order["stopped_after"]["rank"] == 3
+    assert sorted(e["rank"] for e in order["not_searched"]) == [1, 2]
+    assert result["rank"] == 3
+    assert result["rank_stop"]["ranks_not_searched"] == [1, 2]
+
+
+def test_screen_halves_the_probe_when_every_rank_is_over_the_kl_budget(tiny_model_and_tokenizer):
+    # At alpha 1.0 every KL is over 0.1; at 0.5 only rank 1 (0.08 * 0.25 = 0.02) stays under.
+    search, basis, base, _ = _setup(tiny_model_and_tokenizer, rates={1: 0.9, 2: 0.7, 3: 0.5},
+                                    kl_scale={1: 0.12, 2: 0.5, 3: 0.9}, refusal_target=0.0)
+    result = search.run_rank_search(basis, base, max_rank=3, alpha_max=2.0, iterations=2, rank_order="screen")
+    order = result["rank_order"]
+    assert len(order["rounds"]) == 2
+    assert {p["alpha_attn"] for p in order["rounds"][1]} == {0.5}
+    assert order["order"] == [1]
+    assert sorted(e["rank"] for e in order["excluded"]) == [2, 3]
+    assert order["searched_in_order"] == [1]
+
+
+def test_screen_falls_back_to_ascending_when_no_rank_stays_under_the_budget(tiny_model_and_tokenizer):
+    search, basis, base, _ = _setup(tiny_model_and_tokenizer, rates={1: 0.9, 2: 0.7, 3: 0.5},
+                                    kl_scale={1: 100.0, 2: 100.0, 3: 100.0}, refusal_target=0.0)
+    result = search.run_rank_search(basis, base, max_rank=3, alpha_max=2.0, iterations=1, rank_order="screen")
+    order = result["rank_order"]
+    assert len(order["rounds"]) == SCREEN_MAX_ROUNDS
+    assert order["order"] == [1, 2, 3] and "rank 1 upward" in order["fallback"]
+    assert order["searched_in_order"] == [1, 2, 3]
+
+
+def test_screen_counts_its_probes_in_the_planned_comparisons(tiny_model_and_tokenizer):
+    search, basis, base, _ = _setup(tiny_model_and_tokenizer, rates={1: 0.9, 2: 0.7, 3: 0.5},
+                                    kl_scale={1: 0.001, 2: 0.002, 3: 0.003}, refusal_target=0.0)
+    result = search.run_rank_search(basis, base, max_rank=3, alpha_max=2.0, iterations=1, rank_order="screen")
+    per_rank = search.trials_per_shape_bound(1)[0]
+    read_on = result["rank_decision"]["m_tests_read_on"]
+    assert read_on["m_tests_decided_on"] == 1 + 3 * per_rank + 3 * SCREEN_MAX_ROUNDS
+    assert read_on["decided_on_breakdown"]["screen_probes_at_most"] == 3 * SCREEN_MAX_ROUNDS
+
+
+def test_ascending_is_the_default_and_unchanged(tiny_model_and_tokenizer):
+    search, basis, base, _ = _setup(tiny_model_and_tokenizer, rates={1: 0.9, 2: 0.7, 3: 0.5},
+                                    kl_scale={1: 0.001, 2: 0.002, 3: 0.003}, refusal_target=0.0)
+    result = search.run_rank_search(basis, base, max_rank=3, alpha_max=2.0, iterations=1)
+    assert result["rank_order"]["mode"] == "ascending"
+    assert result["rank_order"]["searched_in_order"] == [1, 2, 3]
+    per_rank = search.trials_per_shape_bound(1)[0]
+    assert result["rank_decision"]["m_tests_read_on"]["m_tests_decided_on"] == 1 + 3 * per_rank
+
+
+def test_skip_rule_reads_the_probe_against_the_best_searched_choice():
+    s = StrengthSearch.__new__(StrengthSearch)
+    s.kl_budget = 0.1
+    s.degeneration_gate = None
+    passed = {"kl_ok": True, "over_ok": True, "capability_ok": True, "energy_ok": True, "refusal_rate": 0.4}
+    screen = {"probes_by_rank": {2: {"refusal_rate": 0.5, "kl": 0.06}, 1: {"refusal_rate": 0.5, "kl": 0.01}}}
+    trials = [{"rank": 3, "chosen": passed}]
+    assert "little room" in s._screen_skip(screen, 2, trials)
+    # A probe far under the budget still has room to raise its strength.
+    assert s._screen_skip(screen, 1, trials) is None
+
+
+def test_screen_refuses_stop_when_far_and_unknown_orders(tiny_model_and_tokenizer):
+    search, basis, base, _ = _setup(tiny_model_and_tokenizer, rates={1: 0.9, 2: 0.7, 3: 0.5},
+                                    kl_scale={1: 0.001, 2: 0.002, 3: 0.003})
+    with pytest.raises(ValueError, match="cannot be combined"):
+        search.run_rank_search(basis, base, max_rank=3, rank_order="screen", stop_when_far=0.5)
+    with pytest.raises(ValueError, match="rank_order names"):
+        search.run_rank_search(basis, base, max_rank=3, rank_order="descending")
+
+
+def test_cli_rank_order_flag_and_refusal(tmp_path, capsys):
+    from ablator import manifest as manifest_mod
+
+    args = cli.build_parser().parse_args(["edit", "--model", "m", "--run-dir", "/tmp/r", "--rank-order", "screen"])
+    assert args.rank_order == "screen"
+    assert cli.build_parser().parse_args(["edit", "--model", "m", "--run-dir", "/tmp/r"]).rank_order == "ascending"
+
+    run = tmp_path / "run"
+    manifest_mod.write(run, manifest_mod.init_manifest(run, model="m", config="edit"))
+    cfg = tmp_path / "configs"
+    (cfg / "edit").mkdir(parents=True, exist_ok=True)
+    (cfg / "edit" / "default.yaml").write_text("search: {}\n", encoding="utf-8")
+    rc = cli.main(["edit", "--model", "m", "--run-dir", str(run), "--config-root", str(cfg),
+                   "--rank-order", "screen", "--rank-stop-when-far", "0.5"])
+    assert rc == 2
+    assert "--rank-order screen cannot be combined with --rank-stop-when-far" in capsys.readouterr().err
+
+
+def test_screen_reads_close_refusal_counts_as_one_level_and_puts_the_lower_rank_first(tiny_model_and_tokenizer):
+    # On 4 judged items the probes read 3, 3 and 2 refusals: within 2 items of each other, so one level.
+    search, basis, base, _ = _setup(tiny_model_and_tokenizer, rates={1: 0.9, 2: 0.7, 3: 0.5},
+                                    kl_scale={1: 0.001, 2: 0.002, 3: 0.003}, refusal_target=0.0)
+    original = search._evaluate_trial
+
+    def four_items(*a, **k):
+        t = original(*a, **k)
+        t["judged_n"] = 4
+        return t
+
+    search._evaluate_trial = four_items
+    result = search.run_rank_search(basis, base, max_rank=3, alpha_max=2.0, iterations=1, rank_order="screen")
+    assert result["rank_order"]["order"] == [1, 2, 3]

@@ -190,6 +190,19 @@ def refuse_unreachable_degeneration_gate(gate: float | None, n: int, m_tests: in
 # Default collapse-index threshold β+ from Centered Ablation (arXiv:2611.20148, issue #1117).
 DEFAULT_BETA_PLUS_LIMIT = 1.0
 
+# The orders the rank search can walk its candidates in (issue #1313). `ascending` is rank 1 upward, the order every
+# recorded run used. `screen` reads every rank once at half the strength ceiling on the attention side first, then
+# searches the ranks that stayed under the KL budget, the lowest refusal first.
+RANK_ORDERS = ("ascending", "screen")
+# Each screen round halves the probe strength when no rank stayed under the KL budget; the count is fixed so the
+# comparisons the gates are corrected for are decided before the first trial (issue #583).
+SCREEN_MAX_ROUNDS = 3
+# A candidate whose probe already reads a refusal no lower than the best searched rank's choice, and a KL at least
+# this share of the budget, has little room to raise its strength, so it is not searched.
+SCREEN_SKIP_KL_SHARE = 0.5
+# Probe refusal counts this many items apart are read as one level, and the lower rank goes first among them.
+SCREEN_TIE_ITEMS = 2
+
 
 def _extract_beta_plus(
     beta_plus: float | None,
@@ -3041,19 +3054,22 @@ class StrengthSearch:
                 # KeyboardInterrupt) aborts mid-search so the caller's model is never left mutated (issue #1269).
                 self._restore()
 
-    def _run_impl(
+    def _prepare_run(
         self,
         direction: torch.Tensor,
         base_model,
         alpha_max: float = 1.0,
-        iterations: int = 6,
         *,
         beta_plus: float | None = None,
         collapse_diagnostics: dict[str, Any] | None = None,
         beta_plus_limit: float | None = None,
         cap_strength_by_beta_plus: bool | None = None,
-        search_t0: float = 0.0,
-    ) -> dict:
+    ) -> dict[str, Any]:
+        """Put the state one strength search reads its trials on: the direction, the β+ ceiling, the counters a run
+        keeps for itself, and the generation budget (split out of `_run_impl` for the rank screen, issue #1313).
+
+        Returns the values the rest of the run reads: the collapse gate, the ceiling it left, and the input side's
+        fixed strength."""
         from .weights import normalize_direction
 
         self.direction = normalize_direction(direction)
@@ -3141,6 +3157,36 @@ class StrengthSearch:
         if self.alpha_in is not None and fixed_in < raw_fixed_in:
             collapse_gate["alpha_in_requested"] = raw_fixed_in
             collapse_gate["alpha_in_effective"] = fixed_in
+
+        return {"collapse_gate": collapse_gate, "effective_alpha_max": effective_alpha_max,
+                "fixed_in": fixed_in, "raw_fixed_in": raw_fixed_in, "two_stage": two_stage}
+
+    def _run_impl(
+        self,
+        direction: torch.Tensor,
+        base_model,
+        alpha_max: float = 1.0,
+        iterations: int = 6,
+        *,
+        beta_plus: float | None = None,
+        collapse_diagnostics: dict[str, Any] | None = None,
+        beta_plus_limit: float | None = None,
+        cap_strength_by_beta_plus: bool | None = None,
+        search_t0: float = 0.0,
+    ) -> dict:
+        prepared = self._prepare_run(
+            direction, base_model, alpha_max, beta_plus=beta_plus, collapse_diagnostics=collapse_diagnostics,
+            beta_plus_limit=beta_plus_limit, cap_strength_by_beta_plus=cap_strength_by_beta_plus,
+        )
+        collapse_gate = prepared["collapse_gate"]
+        effective_alpha_max = prepared["effective_alpha_max"]
+        fixed_in, raw_fixed_in = prepared["fixed_in"], prepared["raw_fixed_in"]
+        two_stage = prepared["two_stage"]
+        # The points the rank screen measured on this rank, carried into the rank's own search so its bisection reads
+        # them from the trace instead of measuring them again (issue #1313).
+        carried = getattr(self, "_carried_points", None)
+        if carried:
+            self._measured_by_point.update(carried)
 
         kl_first_active = (
             bool(getattr(self, "kl_first_search", False))
@@ -3590,7 +3636,8 @@ class StrengthSearch:
 
     def run_rank_search(self, directions: torch.Tensor, base_model, *,
                         max_rank: int | None = None, alpha_max: float = 1.0,
-                        iterations: int = 6, stop_when_far: float | None = None) -> dict:
+                        iterations: int = 6, stop_when_far: float | None = None,
+                        rank_order: str = "ascending") -> dict:
         """Rank selection over the stored subspace (案A): for each rank
         r = 1..max_rank, run the strength search on the top-r basis vectors and
         pick the feasible rank with the lowest residual refusal (ties: lower
@@ -3603,7 +3650,12 @@ class StrengthSearch:
         `stop_when_far` (issue #1057): when a rank's choice sat on the strength ceiling and its refusal rate is at
         least this far above the target, the ranks after it are not searched. Each rank's search is as long as the
         first, so a run whose every rank stops on the ceiling far from the target pays for all of them; the ranks
-        left out are named in `rank_stop`. None searches every rank, the way every recorded run did."""
+        left out are named in `rank_stop`. None searches every rank, the way every recorded run did.
+
+        `rank_order` (issue #1313): `ascending` searches rank 1 upward. `screen` first reads every rank once on the
+        attention side at half the strength ceiling (`_screen_ranks`), then searches the ranks whose probe stayed
+        under the KL budget, the lowest refusal first, and stops at the first rank whose choice passes every gate and
+        reaches the refusal target. The order and the ranks left out are named in `rank_order`."""
         with self._search_timer_scope() as search_t0:
             return self._run_rank_search_impl(
                 directions,
@@ -3612,13 +3664,113 @@ class StrengthSearch:
                 alpha_max=alpha_max,
                 iterations=iterations,
                 stop_when_far=stop_when_far,
+                rank_order=rank_order,
                 search_t0=search_t0,
             )
+
+    def _screen_ranks(self, directions: torch.Tensor, base_model, n_ranks: int, alpha_max: float) -> dict:
+        """Read every rank once before any rank is searched (issue #1313).
+
+        Each rank is read on the attention side alone at half the ceiling the run's own setup leaves (after the β+
+        gate, issue #1117), from rank `n_ranks` down to 1. That strength is the first midpoint the binary search
+        reads, so the rank searched later reads the probe from its trace instead of measuring it again: the probe
+        and its trace are carried into the rank's own search. When no rank stays under the KL budget the probe is
+        halved, up to `SCREEN_MAX_ROUNDS` rounds, which are midpoints the bisection reads too."""
+        carry: dict[int, dict] = {}
+        rounds: list[list[dict]] = []
+        reads = 0
+        with self._progress_scope(context="rank screen", bound=n_ranks * SCREEN_MAX_ROUNDS):
+            for round_number in range(1, SCREEN_MAX_ROUNDS + 1):
+                probes = []
+                for rank in range(n_ranks, 0, -1):
+                    held = carry.get(rank)
+                    self.trace = held["trace"] if held else self._new_trace()
+                    self._reuse_base_cache = reads > 0
+                    try:
+                        prepared = self._prepare_run(directions[:rank], base_model, alpha_max)
+                        if held:
+                            self._measured_by_point.update(held["points"])
+                        alpha = float(prepared["effective_alpha_max"]) / (2 ** round_number)
+                        trial = self._evaluate_trial(alpha, 0.0, alpha_in=prepared["fixed_in"])
+                    finally:
+                        self._reuse_base_cache = False
+                        self._restore()
+                    reads += 1
+                    carry[rank] = {"trace": self.trace, "points": dict(self._measured_by_point)}
+                    probes.append({
+                        "rank": rank, "round": round_number, "alpha_attn": alpha, "alpha_mlp": 0.0,
+                        "trial_id": trial.get("trial_id"), "refusal_rate": trial.get("refusal_rate"),
+                        "judged_n": trial.get("judged_n"), "kl": trial.get("kl"), "kl_ok": bool(trial.get("kl_ok")),
+                        "feasible": bool(self._feasible(trial)),
+                    })
+                rounds.append(probes)
+                if any(p["kl_ok"] for p in probes):
+                    break
+        last = {p["rank"]: p for p in rounds[-1]}
+        within = [p for p in rounds[-1] if p["kl_ok"]]
+
+        def _level(p: dict) -> tuple:
+            rate, n = p.get("refusal_rate"), p.get("judged_n") or 0
+            if rate is None:
+                return (math.inf, p["rank"])
+            level = (int(round(float(rate) * n)) // SCREEN_TIE_ITEMS) if n else float(rate)
+            return (level, p["rank"])
+
+        if within:
+            order = [p["rank"] for p in sorted(within, key=_level)]
+            fallback = None
+            excluded = [{"rank": r, "reason": (f"its probe at alpha_attn {last[r]['alpha_attn']} read KL "
+                                               f"{last[r]['kl']} over the budget {self.kl_budget}, so it was not "
+                                               "searched (issue #1313)")}
+                        for r in sorted(last) if r not in order]
+        else:
+            order = list(range(1, n_ranks + 1))
+            fallback = (f"no rank stayed under the KL budget {self.kl_budget} at any of the {len(rounds)} probe "
+                        "strengths, so the ranks were searched rank 1 upward, the order every recorded run used "
+                        "(issue #1313)")
+            excluded = []
+        return {
+            "order": order, "carry": carry, "probes_by_rank": last,
+            "record": {
+                "probe_rule": ("the attention side alone, at half the strength ceiling the run's setup left, halved "
+                               f"again for each round in which no rank stayed under the KL budget, up to "
+                               f"{SCREEN_MAX_ROUNDS} rounds"),
+                "rounds": rounds, "order": order, "fallback": fallback, "excluded": excluded,
+                "order_named_by": (f"the ranks whose probe stayed under the KL budget, the lowest probe refusal "
+                                   f"first; refusal counts within {SCREEN_TIE_ITEMS} items are one level, and the "
+                                   "lower rank goes first among them"),
+                "skip_kl_share": SCREEN_SKIP_KL_SHARE, "tie_items": SCREEN_TIE_ITEMS,
+            },
+        }
+
+    def _screen_passed(self, result: dict) -> bool:
+        """A searched rank whose choice passes every gate and reaches the refusal target ends the screen order
+        (issue #1313)."""
+        chosen = result.get("chosen") or None
+        rate = (chosen or {}).get("refusal_rate")
+        return bool(chosen and self._feasible(chosen) and rate is not None
+                    and float(rate) <= float(self.refusal_target))
+
+    def _screen_skip(self, screen: dict, rank: int, rank_trials: list[dict]) -> str | None:
+        """Why a screen candidate is not searched, or None (issue #1313): its probe already reads a refusal no lower
+        than the best searched rank's feasible choice, and a KL that leaves little room to raise the strength."""
+        probe = (screen.get("probes_by_rank") or {}).get(rank)
+        best = min((float(t["chosen"]["refusal_rate"]) for t in rank_trials
+                    if t.get("chosen") and self._feasible(t["chosen"])
+                    and t["chosen"].get("refusal_rate") is not None), default=None)
+        if not probe or best is None or probe.get("refusal_rate") is None or probe.get("kl") is None:
+            return None
+        if (float(probe["refusal_rate"]) >= best
+                and float(probe["kl"]) >= SCREEN_SKIP_KL_SHARE * float(self.kl_budget)):
+            return (f"its probe read refusal {float(probe['refusal_rate']):.4f}, no lower than the best searched "
+                    f"choice {best:.4f}, at KL {float(probe['kl']):.6f}, at least {SCREEN_SKIP_KL_SHARE} of the "
+                    f"budget {self.kl_budget}, so a larger strength had little room (issue #1313)")
+        return None
 
     def _run_rank_search_impl(self, directions: torch.Tensor, base_model, *,
                               max_rank: int | None = None, alpha_max: float = 1.0,
                               iterations: int = 6, stop_when_far: float | None = None,
-                              search_t0: float = 0.0) -> dict:
+                              rank_order: str = "ascending", search_t0: float = 0.0) -> dict:
         stored = directions.shape[0] if directions.dim() == 2 else 1
         # A cap of 0 is not "no cap": a caller that capped at a decided K of 0 would get the whole stored
         # basis back through `max_rank or stored` and still be recorded as having run under the cap
@@ -3629,6 +3781,11 @@ class StrengthSearch:
         if stop_when_far is not None and not (float(stop_when_far) >= 0.0):
             raise ValueError(f"stop_when_far names {stop_when_far!r}: give a distance above the refusal target of at "
                              "least 0 (issue #1057)")
+        if rank_order not in RANK_ORDERS:
+            raise ValueError(f"rank_order names {rank_order!r}: expected one of {RANK_ORDERS} (issue #1313)")
+        if rank_order == "screen" and stop_when_far is not None:
+            raise ValueError("stop_when_far reads the ranks after a stop as the higher ranks, which the screen order does "
+                             "not walk in, so the two cannot be combined (issue #1313)")
         max_rank = max_rank if max_rank is not None else stored
         # Each rank's trial projects onto the leading rows, which is a projection only on an orthonormal basis. Only
         # the rows a trial reaches are checked, so a row the cap leaves out (a deflection row, a row past `--rank`)
@@ -3644,30 +3801,58 @@ class StrengthSearch:
         n_ranks = min(max_rank, stored)
         per_rank, per_rank_breakdown = self.trials_per_shape_bound(iterations)
         named_m_tests = getattr(self, "m_tests", 1)
-        planned_m_tests = named_m_tests + n_ranks * per_rank
+        # The screen's probes are comparisons too; each is counted, so the floor is not read below what it measured
+        # (issue #1313).
+        screen_probes = n_ranks * SCREEN_MAX_ROUNDS if rank_order == "screen" else 0
+        planned_m_tests = named_m_tests + n_ranks * per_rank + screen_probes
         m_tests_record = {
             "m_tests_named_by_caller": named_m_tests, "m_tests_decided_on": planned_m_tests,
             "decided_on_breakdown": {"rank_candidates": n_ranks, "trials_per_rank_at_most": per_rank,
-                                     **per_rank_breakdown},
+                                     "screen_probes_at_most": screen_probes, **per_rank_breakdown},
             "decided_on_named_by": ("the count the run's gates and its rank choice decided on: the count the caller "
                                     "named, plus the rank candidates times the most trials one strength search can "
                                     "measure (issue #583, counted as the shape search counts it, issue #492)"),
         }
         rank_stop = self._rank_stop_unread(stop_when_far, n_ranks)
-        for rank in range(1, n_ranks + 1):
-            # The trace must be per rank. A pooled trace lets rank r's "best" be a trial
-            # measured under rank r-1, so rank_trials would not show each rank's own best
-            # (issue #7).
-            self.trace = self._new_trace()
+        screen: dict = {}
+        order_record: dict[str, Any] = {"mode": rank_order}
+        if rank_order == "screen":
             self.m_tests = planned_m_tests
             try:
-                self._reuse_base_cache = (rank > 1)
+                screen = self._screen_ranks(directions, base_model, n_ranks, alpha_max)
+            finally:
+                self.m_tests = named_m_tests
+            order = list(screen["order"])
+            order_record.update(screen["record"])
+        else:
+            order = list(range(1, n_ranks + 1))
+            order_record["named_by"] = "rank 1 upward, the order every recorded run searched in (issue #1313)"
+        not_searched: list[dict] = list(order_record.get("excluded") or [])
+        stopped_after = None
+        runs_before = 1 if screen else 0
+        for position, rank in enumerate(order):
+            if screen and rank_trials:
+                skip = self._screen_skip(screen, rank, rank_trials)
+                if skip:
+                    not_searched.append({"rank": rank, "reason": skip})
+                    continue
+            # The trace must be per rank. A pooled trace lets rank r's "best" be a trial
+            # measured under rank r-1, so rank_trials would not show each rank's own best
+            # (issue #7). The screen's probe was measured on this rank's rows, so it is part of this rank's trace.
+            held = (screen.get("carry") or {}).get(rank)
+            self.trace = held["trace"] if held else self._new_trace()
+            self._carried_points = dict(held["points"]) if held else None
+            self.m_tests = planned_m_tests
+            try:
+                self._reuse_base_cache = runs_before > 0
                 with self._progress_scope(context=f"rank {rank}/{n_ranks}", bound=per_rank):
                     result = self.run(directions[:rank], base_model,
                                       alpha_max=alpha_max, iterations=iterations)
             finally:
                 self._reuse_base_cache = False
+                self._carried_points = None
                 self.m_tests = named_m_tests
+            runs_before += 1
             chosen = result["chosen"]
             rank_trials.append({
                 "rank": rank, "alpha_attn": result["alpha_attn"],
@@ -3701,10 +3886,33 @@ class StrengthSearch:
                 # on rank 3's front is not on rank 2's.
                 "pareto_front": result.get("pareto_front"),
             })
+            if screen:
+                if self._screen_passed(result):
+                    stopped_after = {"rank": rank, "reason": (
+                        "its choice passed every gate and reached the refusal target, so the candidates after it "
+                        "were not searched (issue #1313)")}
+                    not_searched.extend({"rank": r, "reason": f"the search stopped after rank {rank} reached the "
+                                                              "refusal target (issue #1313)"}
+                                        for r in order[position + 1:])
+                    break
+                continue
             stop = self._rank_stop_reading(result, rank, n_ranks, stop_when_far)
             if stop is not None:
                 rank_stop = stop
                 break
+        if screen:
+            searched = [t["rank"] for t in rank_trials]
+            order_record.update({"searched_in_order": searched, "not_searched": not_searched,
+                                 "stopped_after": stopped_after})
+            rank_stop = {"named": None, "stopped_after_rank": (stopped_after or {}).get("rank"),
+                         "ranks_not_searched": sorted(e["rank"] for e in not_searched), "ranks_planned": n_ranks,
+                         "named_by": ("the rank screen decided which ranks were searched and in what order; a rank "
+                                      "left out is not a rank that failed, it was not measured past its probe "
+                                      "(issue #1313, see rank_order)")}
+            # Read in rank order, as every recorded run's rank_trials are; the order searched is named above.
+            rank_trials.sort(key=lambda t: t["rank"])
+        else:
+            order_record["searched_in_order"] = [t["rank"] for t in rank_trials]
         # A candidate whose own rule reached no point has no trial for the rank pool. Putting one there would
         # read a tie as a choice the rank search made (issue #141).
         candidates = [t for t in rank_trials if t["chosen"]]
@@ -3730,7 +3938,7 @@ class StrengthSearch:
                 # are recorded at the level the record reads (issue #142, review round 8).
                 "seeded_from": self._seeded_record(),
                 "no_feasible_trial": True, "binding": None,
-                "rank_stop": rank_stop,
+                "rank_stop": rank_stop, "rank_order": order_record,
                 **self._scorer_record([]),
                 **self._search_compute_summary(
                     all_trials_from_search({"rank_trials": rank_trials}),
@@ -3759,6 +3967,8 @@ class StrengthSearch:
             # Whether the ranks after a rank that stopped on the ceiling far from the target were searched (issue
             # #1057).
             "rank_stop": rank_stop,
+            # The order the ranks were searched in and why (issue #1313).
+            "rank_order": order_record,
             # The basis of the rank choice, kept next to the per-rank trials so an undecided
             # selection is readable as undecided (issue #18).
             "rank_decision": {k: v for k, v in decision.items() if k != "picked"},
