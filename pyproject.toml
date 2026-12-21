@@ -64,3 +64,6 @@ testpaths = ["tests", "plugin/tests"]
 # The repo root is on the path in every process, so a test that reads a helper of another test as `tests.<module>`
 # finds it whether it runs alone, in the whole suite or on any xdist worker (issue #739).
 pythonpath = ["."]
+
+[tool.ruff]
+target-version = "py310"
