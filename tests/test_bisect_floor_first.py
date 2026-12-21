@@ -34,11 +34,19 @@ class _MiniModel(nn.Module):
         self.model.layers = nn.ModuleList([_MiniLayer(hidden)])
 
 
-def _search(**kwargs) -> StrengthSearch:
+_PASSED = {"trial_id": -1, "alpha_attn": 1.0, "alpha_mlp": 0.0, "kl_ok": True, "over_ok": True,
+           "capability_ok": True, "energy_ok": True, "degeneration_ok": True, "refusal_rate": 0.5}
+
+
+def _search(*, passed_before: bool = True, **kwargs) -> StrengthSearch:
+    """A searcher whose trace already holds a trial that passed the gates (an earlier stage's), unless told not to:
+    the floor stops a stage only then (PR #1318 review round 3)."""
     ps = PromptSet(name="p", prompts=["hello"])
     s = StrengthSearch(_MiniModel(), tokenizer=SimpleNamespace(pad_token_id=0, eos_token_id=0),
                        kernel_weights=torch.tensor([1.0]), harmful_dev=ps, benign=ps, harmless=ps, **kwargs)
     s.trace = SearchTrace()
+    if passed_before:
+        s.trace.trials.append(dict(_PASSED))
     s._phase2_stages = []
     s._run_number = 1
     return s
@@ -209,3 +217,36 @@ def test_grid_visit_returns_the_floor_to_the_choice():
     assert "floor_probe_only" not in earlier and "floor_probe_only" not in reused
     assert s._floor_first_stages[0]["kept_out_of_the_choice"] is False
     assert s._floor_first_stages[0]["returned_to_the_choice_by"] == "the grid"
+
+
+def test_floor_does_not_stop_a_stage_when_nothing_has_passed_yet():
+    """PR #1318 review round 3: with no feasible trial the choice falls back to the failed trials, so the stage is
+    bisected as usual and the floor is read again at the end of the all-fail path."""
+    s = _search(passed_before=False, bisect_floor_first=True)
+    calls: list[float] = []
+    assert s._binary_search_max(_threshold_eval(0.0, calls), 8.0, 6, stage=1) == 0.0
+    assert calls == [8.0, 0.125, 4.0, 2.0, 1.0, 0.5, 0.25, 0.125]
+    (stage,) = s._floor_first_record()["stages"]
+    assert stage["stopped_at_floor"] is False and "not_stopped_because" in stage
+
+
+def test_two_stage_run_reads_no_floor():
+    """PR #1318 review round 3: a floor failed on the short budget does not answer the full-budget midpoints."""
+    s = _search(bisect_floor_first=True, rescore_top_k=2, explore_budget=4)
+    calls: list[float] = []
+    s._binary_search_max(_threshold_eval(0.0, calls), 8.0, 6, stage=1)
+    assert calls == [8.0, 4.0, 2.0, 1.0, 0.5, 0.25, 0.125]
+
+
+def test_cli_refuses_floor_first_with_two_stage(tmp_path, capsys):
+    from ablator import manifest as manifest_mod
+
+    run = tmp_path / "run"
+    manifest_mod.write(run, manifest_mod.init_manifest(run, model="m", config="edit"))
+    cfg = tmp_path / "configs"
+    (cfg / "edit").mkdir(parents=True, exist_ok=True)
+    (cfg / "edit" / "default.yaml").write_text("search: {}\n", encoding="utf-8")
+    rc = cli.main(["edit", "--model", "m", "--run-dir", str(run), "--config-root", str(cfg),
+                   "--bisect-floor-first", "--rescore-top-k", "2", "--explore-budget", "4"])
+    assert rc == 2
+    assert "--bisect-floor-first cannot be combined with --rescore-top-k" in capsys.readouterr().err

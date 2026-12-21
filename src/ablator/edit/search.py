@@ -4360,20 +4360,37 @@ class StrengthSearch:
         feasible)."""
         if not getattr(self, "bisect_floor_first", False) or int(iterations) < 1 or not hi > 0.0:
             return None, None
+        # A two-stage run reads the midpoints again at the full budget, where a point that failed the short one can
+        # pass, so a floor failed on the short budget does not answer them (PR #1318 review round 3). The CLI refuses
+        # the combination; a caller that built one anyway gets the plain bisection.
+        if self.two_stage():
+            return None, None
         floor = float(hi) / (2 ** int(iterations))
         result = eval_fn(floor)
         feasible = bool(self._feasible(result))
         observed.append((floor, feasible, False))
+        # When nothing the run measured has passed the gates, the choice falls back to ranking the failed trials, and
+        # the midpoints are part of that pool: the stage is bisected as usual, and the floor is read again from the
+        # trace at the end of the bisection's all-fail path (PR #1318 review round 3).
+        any_feasible = any(self._feasible(t) for t in getattr(getattr(self, "trace", None), "trials", ())
+                           if not t.get("pruned_from_generation") and not t.get("floor_probe_only"))
+        stop = (not feasible) and any_feasible
         if getattr(self, "_floor_first_stages", None) is None:
             self._floor_first_stages = []
-        self._floor_first_stages.append({
+        entry = {
             "run": getattr(self, "_run_number", 0), "rank": getattr(self, "_rank_in_use", None),
             "stage": int(stage), "path": path, "range_top": float(hi), "floor": floor,
-            "floor_feasible": feasible, "stopped_at_floor": not feasible,
-            "midpoints_not_read": int(iterations) if not feasible else 0,
+            "floor_feasible": feasible, "stopped_at_floor": stop,
+            "midpoints_not_read": int(iterations) if stop else 0,
             "trial_id": result.get("trial_id"),
-        })
-        return (floor if feasible else 0.0), result
+        }
+        if not feasible and not stop:
+            entry["not_stopped_because"] = ("no trial of the run had passed the gates, so the fallback choice reads "
+                                            "the failed trials and the stage was bisected as usual")
+        self._floor_first_stages.append(entry)
+        if feasible:
+            return floor, result
+        return (0.0 if stop else None), result
 
     def _keep_floor_out_of_the_choice(self, floor: float, trial: dict | None, midpoints: list[float]) -> None:
         """A floor that passed and that the bisection never came down to is a point the plain bisection would not
@@ -4511,8 +4528,9 @@ class StrengthSearch:
         # The same floor-first reading as the plain bisection (issue #1312), on the range the fallback bisects.
         floor, floor_trial = self._floor_probe(eval_fn, alpha_fast, iterations, stage, observed, "kl_first_fallback")
         midpoints: list[float] = []
-        if floor is not None:
+        if floor_trial is not None and floor_trial.get("measured_again") is not False:
             stage_record["fallback_trials"] += 1
+        if floor is not None:
             if floor <= 0.0:
                 stage_record["chosen_alpha"] = 0.0
                 self._phase2_stages.append(stage_record)

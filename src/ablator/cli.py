@@ -3992,6 +3992,12 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         print(f"REFUSED: --bisect-floor-first only applies to --search-sampler binary, got {args.search_sampler!r}: "
               "TPE reads no bisection whose floor could be read first (issue #1312)", file=sys.stderr)
         return 2
+    if (getattr(args, "bisect_floor_first", False) and getattr(args, "rescore_top_k", None)
+            and getattr(args, "explore_budget", None) and args.rescore_top_k > 0 and args.explore_budget > 0):
+        print("REFUSED: --bisect-floor-first cannot be combined with --rescore-top-k and --explore-budget: a floor "
+              "that fails on the short budget does not answer the midpoints the full budget reads again "
+              "(issue #1312)", file=sys.stderr)
+        return 2
     if getattr(args, "early_stop_generation", False) and getattr(args, "deterministic_audit", False):
         print("REFUSED: --early-stop-generation cannot be combined with --deterministic-audit (issue #1194)",
               file=sys.stderr)
