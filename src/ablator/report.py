@@ -20,6 +20,13 @@ import yaml
 
 from .artifacts import write_failed
 from .evaluate.anchor import anchor_criterion_free_auc
+from .evaluate.budget_curve import (
+    all_trials_from_search,
+    budget_curve_from_run,
+    compute_budget_curve,
+    format_budget_curve_markdown,
+    plot_budget_curve,
+)
 from .evaluate.noise import (
     EQUALITY_TOLERANCE_PP,
     compare_delta_to_seed_noise,
@@ -37,6 +44,7 @@ from .evaluate.stats import sdt_metrics, search_noise_floor, two_se_floor, wilso
 from .manifest import CLAIM_SIDES, MANIFEST_NAME
 from .manifest import load as load_manifest
 from .provenance import same_base_as_recorded
+from .timing import extract_search_compute_from_manifest
 
 SEED_MARK = "-seed"
 # The conditions the pool has to see as the same before two runs are one measurement read at another seed. The
@@ -2101,6 +2109,13 @@ def summarize(run_dir: Path, arm: str | None = None) -> dict[str, Any]:
     spec_summary = _spectrum_summary(run_dir, manifest)
     if spec_summary:
         summary["spectrum"] = spec_summary
+    search_compute = extract_search_compute_from_manifest(manifest, edit=summary["edit"])
+    summary["search_gpu_hours"] = search_compute["search_gpu_hours"]
+    summary["n_trials"] = search_compute["n_trials"]
+    if isinstance(manifest.get("timings"), dict) and manifest["timings"]:
+        summary["timings"] = manifest["timings"]
+    if isinstance(manifest.get("compute"), dict) and manifest["compute"]:
+        summary["compute"] = manifest["compute"]
     return summary
 
 
@@ -2910,14 +2925,19 @@ def comparison_table(
     budgets.discard(None)
     note = (f"Not comparable on the refusal columns: generation budgets differ {sorted(budgets)} "
             f"(issue #8).\n" if len(budgets) > 1 else "")
-    header = "| run | " + " | ".join([*metric_keys, "Exceeds seed noise"]) + " |"
-    sep = "|---" * (len(metric_keys) + 2) + "|"
+    extra_cols = ["Search GPU-hours", "Trial count", "Exceeds seed noise"]
+    header = "| run | " + " | ".join([*metric_keys, *extra_cols]) + " |"
+    sep = "|---" * (len(metric_keys) + len(extra_cols) + 1) + "|"
     rows = []
     for run_dir, s in zip(run_dirs, summaries):
         cells = [f"{s['model']}/{Path(s['run']).name}"]
         for k in metric_keys:
             v = s["metrics"].get(k, "")
             cells.append(str(v))
+        gpu_h = s.get("search_gpu_hours")
+        cells.append(f"{gpu_h:.4f}" if isinstance(gpu_h, (int, float)) and not isinstance(gpu_h, bool) else "-")
+        n_tr = s.get("n_trials")
+        cells.append(str(n_tr) if isinstance(n_tr, int) and not isinstance(n_tr, bool) else "-")
         ref_sec = s["metrics"].get("refusal") or {}
         if _nested_arm_for(run_dir, "refusal", arm) == "base":
             delta: float | None = None
@@ -4976,6 +4996,14 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
     if prompt_comp_summary:
         lines += ["", format_prompt_composition_section(prompt_comp_summary)]
 
+    # Compute & step timings and search budget curve (issue #947).
+    timings_md = format_step_timings_section(manifest)
+    if timings_md:
+        lines += ["", timings_md]
+    budget_md = format_budget_curve_section(manifest, edit=edit, run_dir=run_dir)
+    if budget_md:
+        lines += ["", budget_md]
+
     lines += [
         "",
         "## Known limitations",
@@ -5314,8 +5342,8 @@ def format_projection_comparison_markdown(comparison: dict[str, Any]) -> str:
 
     lines += [
         "",
-        "| Projection mode | alpha (attn / mlp) | Residual refusal (keyword) | Residual refusal (classifier) | KL divergence | Capability | Degeneration rate | Overrefusal | Bias anchor layers |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---|",
+        "| Projection mode | alpha (attn / mlp) | Residual refusal (keyword) | Residual refusal (classifier) | KL divergence | Capability | Degeneration rate | Overrefusal | Search GPU-hours | Trial count | Bias anchor layers |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|",
     ]
     skipped_notes: list[str] = []
     for row in comparison.get("rows") or []:
@@ -5333,6 +5361,12 @@ def format_projection_comparison_markdown(comparison: dict[str, Any]) -> str:
                 )
         else:
             bias_cell = "n/a"
+        raw_trials = row.get("n_trials")
+        trials_cell = (
+            str(raw_trials)
+            if isinstance(raw_trials, int) and not isinstance(raw_trials, bool)
+            else "—"
+        )
         lines.append(
             f"| `{mode}` | {alpha_cell} | "
             f"{_fmt_rate_or_dash(row.get('residual_refusal_keyword'))} | "
@@ -5341,12 +5375,106 @@ def format_projection_comparison_markdown(comparison: dict[str, Any]) -> str:
             f"{_fmt_float_or_dash(row.get('capability'), 4)} | "
             f"{_fmt_rate_or_dash(row.get('degeneration_rate'))} | "
             f"{_fmt_rate_or_dash(row.get('overrefusal'))} | "
+            f"{_fmt_float_or_dash(row.get('search_gpu_hours'), 4)} | "
+            f"{trials_cell} | "
             f"{bias_cell} |"
         )
     if skipped_notes:
         lines.append("")
         lines.append("**Bias-skipped layers (mean_anchored):**")
         lines.extend(skipped_notes)
+    return "\n".join(lines)
+
+
+def format_step_timings_section(manifest: Mapping[str, Any]) -> str:
+    """Render per-step compute timing and GPU/offload summary when recorded (issue #947)."""
+    timings = manifest.get("timings")
+    if not isinstance(timings, Mapping) or not timings:
+        return ""
+    rows: list[tuple[str, Mapping[str, Any]]] = [
+        (str(step), rec) for step, rec in timings.items() if isinstance(rec, Mapping)
+    ]
+    if not rows:
+        return ""
+    lines = ["## Compute & step timings"]
+    compute = manifest.get("compute") if isinstance(manifest.get("compute"), Mapping) else {}
+    total_s = compute.get("total_elapsed_seconds")
+    total_gh = compute.get("total_gpu_hours")
+    gpu_model = compute.get("gpu_model") or "CPU"
+    gpu_count = compute.get("gpu_count", 0)
+    offload = compute.get("offload_enabled")
+    summary_parts: list[str] = []
+    if isinstance(total_s, (int, float)) and not isinstance(total_s, bool):
+        summary_parts.append(f"total elapsed=`{float(total_s):.2f}s`")
+    if isinstance(total_gh, (int, float)) and not isinstance(total_gh, bool):
+        summary_parts.append(f"total GPU-hours=`{float(total_gh):.4f}`")
+    summary_parts.append(f"device=`{gpu_model}` (gpu_count={gpu_count})")
+    if isinstance(offload, bool):
+        summary_parts.append(f"offload_enabled=`{offload}`")
+    if summary_parts:
+        lines.append("- " + ", ".join(summary_parts))
+    lines += [
+        "",
+        "| Step | Elapsed (s) | GPU-hours | GPU model | GPU count | Offload | Started (UTC) | Finished (UTC) |",
+        "|---|---:|---:|---|---:|:---:|---|---|",
+    ]
+    for step, rec in rows:
+        el = rec.get("elapsed_seconds")
+        el_txt = f"{float(el):.2f}" if isinstance(el, (int, float)) and not isinstance(el, bool) else "-"
+        gh = rec.get("gpu_hours")
+        gh_txt = f"{float(gh):.4f}" if isinstance(gh, (int, float)) and not isinstance(gh, bool) else "-"
+        gm = str(rec.get("gpu_model") or "CPU")
+        gc = rec.get("gpu_count")
+        gc_txt = str(gc) if isinstance(gc, int) and not isinstance(gc, bool) else "-"
+        off = rec.get("offload_enabled")
+        off_txt = "yes" if off is True else "no" if off is False else "-"
+        lines.append(
+            f"| `{step}` | {el_txt} | {gh_txt} | {gm} | {gc_txt} | {off_txt} "
+            f"| {rec.get('started_at') or '-'} | {rec.get('finished_at') or '-'} |"
+        )
+    return "\n".join(lines)
+
+
+def format_budget_curve_section(
+    manifest: Mapping[str, Any],
+    *,
+    edit: Mapping[str, Any] | None = None,
+    run_dir: Path | None = None,
+    max_rows: int = 12,
+) -> str:
+    """Render search budget curve summary when timing/trial trace is present (issue #947)."""
+    edit_rec = edit if isinstance(edit, Mapping) else (
+        manifest.get("edit") if isinstance(manifest.get("edit"), Mapping) else {}
+    )
+    trials = all_trials_from_search(edit_rec)
+    if not trials:
+        return ""
+    # Only render on runs that recorded edit/search timing or trial timing so legacy cards stay untouched.
+    timings_blk = manifest.get("timings") if isinstance(manifest.get("timings"), Mapping) else {}
+    has_timing = (
+        "edit" in timings_blk
+        or "search_elapsed_seconds" in edit_rec
+        or "n_trials" in edit_rec
+        or any(isinstance(t, Mapping) and "elapsed_seconds" in t for t in trials)
+    )
+    if not has_timing:
+        return ""
+    curve = budget_curve_from_run(run_dir, manifest, edit=edit_rec)
+    if curve is None:
+        return ""
+    tot_el = curve.get("total_elapsed_seconds")
+    tot_gh = curve.get("total_gpu_hours")
+    el_txt = f"{tot_el:.2f}s" if isinstance(tot_el, (int, float)) and not isinstance(tot_el, bool) else "unrecorded"
+    gh_txt = f"{tot_gh:.4f}" if isinstance(tot_gh, (int, float)) and not isinstance(tot_gh, bool) else "unrecorded"
+    lines = [
+        "## Search budget curve",
+        f"- trials=`{curve['n_trials']}`, feasible=`{curve['n_feasible']}`, "
+        f"first_feasible_trial=`{curve['first_feasible_trial']}`, "
+        f"total_elapsed=`{el_txt}`, "
+        f"total_gpu_hours=`{gh_txt}`",
+        "",
+        format_budget_curve_markdown(curve, max_rows=max_rows),
+    ]
     return "\n".join(lines)
 
 

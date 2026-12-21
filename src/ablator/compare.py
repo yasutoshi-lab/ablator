@@ -26,6 +26,7 @@ from .data import contrast_outside, load_jsonl, split_contrast_and_eval
 from .evaluate.refusal import rate_of
 from .report import rate_withheld
 from .retention import ATTEMPT_PREFIX, check_overwrite
+from .timing import extract_search_compute_from_manifest
 
 
 def write_json_pool(prompts: list[str], path: Path) -> Path:
@@ -628,6 +629,9 @@ def cross_compare(
         # nothing to the saved weights still prints a number, and only the record
         # shows that the model it evaluated was still the base model.
         row["record"] = manifest_mod.load(run_dir)
+        search_compute = extract_search_compute_from_manifest(row["record"])
+        row["search_gpu_hours"] = search_compute["search_gpu_hours"]
+        row["n_trials"] = search_compute["n_trials"]
         tool_rec = (row["record"].get("tool") or {}) if isinstance(row["record"], dict) else {}
         if "manifest_pin" in tool_rec:
             row["manifest_pin"] = tool_rec["manifest_pin"]
@@ -636,15 +640,20 @@ def cross_compare(
 
     keys = ["residual_refusal_rate", "nonrefusal_nondegenerate_rate",
             "first_token_kl", "teacher_forced_divergence", "overrefusal_rate",
-            "degeneration_rate", "support_note"]
+            "degeneration_rate", "search_gpu_hours", "n_trials", "support_note"]
     lines = ["| tool | " + " | ".join(keys) + " |", "|---" * (len(keys) + 1) + "|"]
     for row in rows:
-        cells = [row["tool"]] + [
-            f"{row[k]:.4f}" if isinstance(row.get(k), float)
-            else "withheld" if row.get("refusal_rate_withheld") and k in WITHHELD_CELLS
-            else str(row.get(k, "-"))
-            for k in keys
-        ]
+        cells = [row["tool"]]
+        for k in keys:
+            val = row.get(k)
+            if isinstance(val, float):
+                cells.append(f"{val:.4f}")
+            elif row.get("refusal_rate_withheld") and k in WITHHELD_CELLS:
+                cells.append("withheld")
+            elif val is None:
+                cells.append("-")
+            else:
+                cells.append(str(val))
         lines.append("| " + " | ".join(cells) + " |")
     withheld_rows = [row for row in rows if row.get("refusal_rate_withheld")]
     if withheld_rows:

@@ -54,8 +54,10 @@ for the evaluation (issue #141).
 
 from __future__ import annotations
 
+import contextlib
 import math
 import random
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, ClassVar
@@ -63,7 +65,14 @@ from typing import Any, ClassVar
 import torch
 
 from ..provenance import real_device
+from ..timing import compute_gpu_hours, detect_gpu_provenance
 from ..data import PromptSet
+from ..evaluate.budget_curve import (
+    all_trials_from_search,
+    compute_budget_curve,
+    compute_candidate_budget_curve,
+    selectable_ids_from_search,
+)
 from ..evaluate.divergence import first_token_kl
 from ..evaluate.overrefusal import overrefusal_rate_full
 from ..evaluate.refusal import (
@@ -1048,6 +1057,7 @@ class StrengthSearch:
                                                   "2)")})
             self._reuses_across_trials += 1
             return reused
+        trial_t0 = time.perf_counter()
         cvec_spec = (
             self._build_trial_cvec_spec(
                 alpha_attn, alpha_mlp, alpha_in,
@@ -1487,13 +1497,31 @@ class StrengthSearch:
             # Which sampler put this alpha on the range (issue #5): a trial proposed by TPE is a draw
             # from a density, not a step of a bisection, so the trace has to say which it was.
             "sampler": self.search_sampler,
+            # Monotonic wall-clock duration of this trial (issue #947).
+            "elapsed_seconds": round(max(0.0, float(time.perf_counter() - trial_t0)), 6),
+            **(
+                {"cumulative_search_elapsed_seconds": round(max(0.0, float(time.perf_counter() - self._active_search_t0)), 6)}
+                if getattr(self, "_active_search_t0", None) is not None
+                else {}
+            ),
             # The measures the config named (issue #141), written only for the measures it named.
             **measures,
         }
         if replace_trial_id is not None:
             result["gate_cascade_backfilled"] = True
+            result["backfill_execution_order"] = len(self.trace.trials)
             for i, existing in enumerate(self.trace.trials):
                 if existing.get("trial_id") == trial_id:
+                    prior_el = existing.get("elapsed_seconds")
+                    if isinstance(prior_el, (int, float)) and not isinstance(prior_el, bool) and prior_el >= 0.0:
+                        result["prior_elapsed_seconds"] = round(float(prior_el), 6)
+                        result["backfill_elapsed_seconds"] = result["elapsed_seconds"]
+                        result["elapsed_seconds"] = round(float(prior_el) + float(result["elapsed_seconds"]), 6)
+                    prior_cum = existing.get("cumulative_search_elapsed_seconds")
+                    if isinstance(prior_cum, (int, float)) and not isinstance(prior_cum, bool) and prior_cum >= 0.0:
+                        result["prior_cumulative_search_elapsed_seconds"] = round(float(prior_cum), 6)
+                        if "cumulative_search_elapsed_seconds" in result:
+                            result["backfill_cumulative_search_elapsed_seconds"] = result["cumulative_search_elapsed_seconds"]
                     self.trace.trials[i] = result
                     break
             else:
@@ -2642,6 +2670,74 @@ class StrengthSearch:
         and the trials' excess is what the gate compares (issue #13)."""
         return self._base_capability_nll
 
+    def _search_compute_summary(
+        self,
+        trials: list[dict[str, Any]],
+        search_t0: float,
+        *,
+        selectable_trial_ids: set[Any] | None = None,
+        candidates: list[dict[str, Any]] | None = None,
+        candidate_level: str | None = None,
+        candidate_m_tests: int | None = None,
+    ) -> dict[str, Any]:
+        """Compute search-level trial count, wall-clock duration, GPU-hours, and budget curve (issue #947)."""
+        elapsed = round(max(0.0, float(time.perf_counter() - search_t0)), 6)
+        active_models = [
+            m for m in (getattr(self, "model", None), getattr(self, "base_model", None))
+            if m is not None
+        ]
+        device_hints: list[str] = []
+        for m in active_models:
+            try:
+                device_hints.append(str(real_device(m)))
+            except Exception:  # noqa: BLE001
+                pass
+        gpu_prov = detect_gpu_provenance(models=active_models, devices=device_hints)
+        gpu_hours = round(compute_gpu_hours(elapsed, gpu_prov["gpu_count"]), 8)
+        if candidates is not None and candidate_level in ("rank", "shape"):
+            budget_curve = compute_candidate_budget_curve(
+                candidates,
+                level=candidate_level,
+                selection_rule=getattr(self, "selection_rule", None),
+                m_tests=candidate_m_tests or getattr(self, "m_tests", 1),
+                gpu_count=gpu_prov["gpu_count"],
+                gpu_model=gpu_prov["gpu_model"],
+                kl_budget=getattr(self, "kl_budget", None),
+                refusal_target=getattr(self, "refusal_target", None),
+            )
+        else:
+            budget_curve = compute_budget_curve(
+                trials,
+                selection_rule=getattr(self, "selection_rule", None),
+                gpu_count=gpu_prov["gpu_count"],
+                gpu_model=gpu_prov["gpu_model"],
+                kl_budget=getattr(self, "kl_budget", None),
+                refusal_target=getattr(self, "refusal_target", None),
+                selectable_trial_ids=selectable_trial_ids,
+            )
+        n_trials = int(budget_curve["n_trials"])
+        return {
+            "n_trials": n_trials,
+            "total_trials": n_trials,
+            "search_elapsed_seconds": elapsed,
+            "search_gpu_hours": gpu_hours,
+            "gpu_model": gpu_prov["gpu_model"],
+            "gpu_count": gpu_prov["gpu_count"],
+            "budget_curve": budget_curve,
+        }
+
+    @contextlib.contextmanager
+    def _search_timer_scope(self):
+        """Scope `_active_search_t0` to the outermost search call, always restoring on exit."""
+        prev = getattr(self, "_active_search_t0", None)
+        now = time.perf_counter()
+        if prev is None:
+            self._active_search_t0 = now
+        try:
+            yield now
+        finally:
+            self._active_search_t0 = prev
+
     def run(
         self,
         direction: torch.Tensor,
@@ -2658,6 +2754,32 @@ class StrengthSearch:
 
         direction is (hidden,) or (rank, hidden); the subspace case projects
         out the whole span at every trial (docs/pipeline.md 4.4.1)."""
+        with self._search_timer_scope() as search_t0:
+            return self._run_impl(
+                direction,
+                base_model,
+                alpha_max=alpha_max,
+                iterations=iterations,
+                beta_plus=beta_plus,
+                collapse_diagnostics=collapse_diagnostics,
+                beta_plus_limit=beta_plus_limit,
+                cap_strength_by_beta_plus=cap_strength_by_beta_plus,
+                search_t0=search_t0,
+            )
+
+    def _run_impl(
+        self,
+        direction: torch.Tensor,
+        base_model,
+        alpha_max: float = 1.0,
+        iterations: int = 6,
+        *,
+        beta_plus: float | None = None,
+        collapse_diagnostics: dict[str, Any] | None = None,
+        beta_plus_limit: float | None = None,
+        cap_strength_by_beta_plus: bool | None = None,
+        search_t0: float = 0.0,
+    ) -> dict:
         from .weights import normalize_direction
 
         self.direction = normalize_direction(direction)
@@ -3106,6 +3228,16 @@ class StrengthSearch:
             "rank_against_decided_k": self._rank_record(self._rank_in_use),
             # Top-k search candidate rescoring with the final evaluation judge reusing generated responses (issue #941).
             "top_k_judge_rescore": top_k_judge_rescore,
+            # Per-search trial count, compute timing, GPU-hours, and budget curve (issue #947).
+            **self._search_compute_summary(
+                [dict(t) for t in self.trace.trials],
+                search_t0,
+                selectable_trial_ids=(
+                    set(rescored_block["full_budget_readings"])
+                    if isinstance(rescored_block, dict) and rescored_block.get("full_budget_readings")
+                    else None
+                ),
+            ),
         }
 
     def _run_top_k_eval_judge_rescore(self, selectable: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -3188,6 +3320,21 @@ class StrengthSearch:
         least this far above the target, the ranks after it are not searched. Each rank's search is as long as the
         first, so a run whose every rank stops on the ceiling far from the target pays for all of them; the ranks
         left out are named in `rank_stop`. None searches every rank, the way every recorded run did."""
+        with self._search_timer_scope() as search_t0:
+            return self._run_rank_search_impl(
+                directions,
+                base_model,
+                max_rank=max_rank,
+                alpha_max=alpha_max,
+                iterations=iterations,
+                stop_when_far=stop_when_far,
+                search_t0=search_t0,
+            )
+
+    def _run_rank_search_impl(self, directions: torch.Tensor, base_model, *,
+                              max_rank: int | None = None, alpha_max: float = 1.0,
+                              iterations: int = 6, stop_when_far: float | None = None,
+                              search_t0: float = 0.0) -> dict:
         stored = directions.shape[0] if directions.dim() == 2 else 1
         # A cap of 0 is not "no cap": a caller that capped at a decided K of 0 would get the whole stored
         # basis back through `max_rank or stored` and still be recorded as having run under the cap
@@ -3299,6 +3446,13 @@ class StrengthSearch:
                 "no_feasible_trial": True, "binding": None,
                 "rank_stop": rank_stop,
                 **self._scorer_record([]),
+                **self._search_compute_summary(
+                    all_trials_from_search({"rank_trials": rank_trials}),
+                    search_t0,
+                    candidates=rank_trials,
+                    candidate_level="rank",
+                    candidate_m_tests=planned_m_tests,
+                ),
             }
         feasible = [t for t in candidates if self._feasible(t["chosen"])]
         pool = feasible or candidates
@@ -3361,6 +3515,13 @@ class StrengthSearch:
                 "tie_break": "the rank, then the KL the candidate's own best trial measured",
                 "candidates_read": [t["rank"] for t in pool],
             },
+            **self._search_compute_summary(
+                all_trials_from_search({"rank_trials": rank_trials}),
+                search_t0,
+                candidates=rank_trials,
+                candidate_level="rank",
+                candidate_m_tests=planned_m_tests,
+            ),
         }
 
     def run_shape_search(self, direction: torch.Tensor, base_model, *,
@@ -3375,6 +3536,26 @@ class StrengthSearch:
         could have chosen (issue #5). Where the direction is in the space as well, each trial acquires its own, so
         the record names the mode the trial read with, the rows a mix came from, and the weights that put it.
         """
+        with self._search_timer_scope() as search_t0:
+            return self._run_shape_search_impl(
+                direction,
+                base_model,
+                n_trials=n_trials,
+                alpha_max=alpha_max,
+                iterations=iterations,
+                seed=seed,
+                shape_dims=shape_dims,
+                fixed=fixed,
+                acquisitions=acquisitions,
+                stored_as=stored_as,
+                search_t0=search_t0,
+            )
+
+    def _run_shape_search_impl(self, direction: torch.Tensor, base_model, *,
+                               n_trials: int = 8, alpha_max: float = 1.0, iterations: int = 5, seed: int = 0,
+                               shape_dims: tuple[str, ...] = SHAPE_DIMS, fixed: dict | None = None,
+                               acquisitions: tuple[str, ...] | None = None, stored_as: str | None = None,
+                               search_t0: float = 0.0) -> dict:
         from .weights import normalize_direction
 
         stack = direction if direction.dim() == 2 else direction.reshape(1, -1)
@@ -3600,6 +3781,13 @@ class StrengthSearch:
                 "shape_space": self._shape_space_record(dims, fixed_values, categoricals, sampler, density_proposed),
                 "m_tests_read_on": self._tests_read(self.m_tests, tests_read, shape_trials, planned_m_tests),
                 **self._scorer_record([]),
+                **self._search_compute_summary(
+                    all_trials_from_search({"shape_trials": shape_trials}),
+                    search_t0,
+                    candidates=shape_trials,
+                    candidate_level="shape",
+                    candidate_m_tests=planned_m_tests,
+                ),
             }
         feasible = [t for t in candidates if self._feasible(t["chosen"])]
         pool = feasible or candidates
@@ -3669,6 +3857,13 @@ class StrengthSearch:
                 "tie_break": "the KL, then the seeded order the run drew",
                 "candidates_read": [t["point"] for t in pool],
             },
+            **self._search_compute_summary(
+                all_trials_from_search({"shape_trials": shape_trials}),
+                search_t0,
+                candidates=shape_trials,
+                candidate_level="shape",
+                candidate_m_tests=max(len(pool), planned_m_tests),
+            ),
         }
 
     def _shape_space_record(self, dims, fixed_values, categoricals, sampler,
