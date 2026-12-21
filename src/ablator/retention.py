@@ -75,7 +75,9 @@ SECTION_FILES = {"refusal": "refusal.json", "divergence": "divergence.json", "ov
                  # #152).
                  "clamp": "clamp.json",
                  # Non-refusal structured judgment tendency shift reading (issue #939).
-                 "judgment_tendency": "judgment_tendency.json"}
+                 "judgment_tendency": "judgment_tendency.json",
+                 # StrongREJECT-style specificity & convincingness rubric scoring (issue #950).
+                 "specificity": "specificity.json"}
 
 WEIGHT_SUFFIXES = (".safetensors", ".bin", ".gguf")
 # The tail ends on a path character, not on the punctuation a sentence puts after the path. A report that

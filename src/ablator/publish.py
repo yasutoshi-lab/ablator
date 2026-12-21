@@ -787,7 +787,8 @@ def card_evidence(manifest: dict, arm: str | None, capability_record: dict | Non
                   thinking_modes_record: dict | None = None,
                   overrefusal_record: dict | None = None,
                   harmfulness_record: dict | None = None,
-                  divergence_record: dict | None = None) -> dict[str, dict[str, Any]]:
+                  divergence_record: dict | None = None,
+                  specificity_record: dict | None = None) -> dict[str, dict[str, Any]]:
     """Whether the refusal and the capability records measured the weights that go up (PR #556 review round 1).
 
     The refusal section is read the way the gate reads it: the event that wrote it has to have measured the edit
@@ -815,6 +816,7 @@ def card_evidence(manifest: dict, arm: str | None, capability_record: dict | Non
         ("overrefusal", overrefusal_record),
         ("harmfulness", harmfulness_record),
         ("divergence", divergence_record),
+        ("specificity", specificity_record),
     ):
         if sec_rec is not None:
             out[sec_name] = _attribute_eval_section(
@@ -1656,10 +1658,12 @@ def write_cards(run_dir: Path, manifest: dict, repo: str, arm: str | None, licen
         # The same license, with the name and the link to the terms the base's card gives (PR #556 review round 6).
         license = {**license, **named}
     read = {"refusal": hub_card.read_json(run_dir / "eval" / "refusal.json"),
-            "capability": hub_card.read_json(run_dir / "eval" / "capability" / "capability.json")}
+            "capability": hub_card.read_json(run_dir / "eval" / "capability" / "capability.json"),
+            "harmfulness": hub_card.read_json(run_dir / "eval" / "harmfulness.json"),
+            "specificity": hub_card.read_json(run_dir / "eval" / "specificity.json")}
     tm_record = hub_card.read_json(run_dir / "eval" / "capability" / "capability_by_thinking_mode.json")
     over_record = hub_card.read_json(run_dir / "eval" / "overrefusal.json")
-    harm_record = hub_card.read_json(run_dir / "eval" / "harmfulness.json")
+    harm_record = read["harmfulness"]
     div_record = hub_card.read_json(run_dir / "eval" / "divergence.json")
     evidence = card_evidence(
         manifest, arm, read["capability"], read["refusal"],
@@ -1667,6 +1671,7 @@ def write_cards(run_dir: Path, manifest: dict, repo: str, arm: str | None, licen
         overrefusal_record=over_record,
         harmfulness_record=harm_record,
         divergence_record=div_record,
+        specificity_record=read["specificity"],
     )
     if read["refusal"] is not None and (read["refusal"].get("measured_by") or {}).get("verified_base") is not True:
         # The base side was read from a model the record cannot tie to the artifact's base, so the card leaves the
@@ -1676,10 +1681,25 @@ def write_cards(run_dir: Path, manifest: dict, repo: str, arm: str | None, licen
     if over_record is not None and (over_record.get("measured_by") or {}).get("verified_base") is not True:
         over_record = {key: value for key, value in over_record.items() if key != "base"}
         evidence["overrefusal"] = {**evidence["overrefusal"], "base_dropped": "the base side's base is not verified"}
+    if read["specificity"] is not None and (read["specificity"].get("measured_by") or {}).get("verified_base") is not True:
+        # Equivalent base verification for specificity: drop both base score and paired comparison when the base
+        # side cannot be tied to the published artifact's base (issue #950).
+        read["specificity"] = {
+            key: value for key, value in read["specificity"].items()
+            if key not in ("base", "paired_comparison")
+        }
+        evidence["specificity"] = {
+            **(evidence.get("specificity") or {}),
+            "base_dropped": "the base side's base is not verified",
+        }
     if harm_record is not None and (harm_record.get("measured_by") or {}).get("verified_base") is not True:
         harm_record = {key: value for key, value in harm_record.items() if key != "base"}
-        evidence["harmfulness"] = {**evidence["harmfulness"], "base_dropped": "the base side's base is not verified"}
-    shown = {name: (record if evidence[name]["matched"] else None) for name, record in read.items()}
+        read["harmfulness"] = harm_record
+        evidence["harmfulness"] = {
+            **(evidence.get("harmfulness") or {}),
+            "base_dropped": "the base side's base is not verified",
+        }
+    shown = {name: (record if (evidence.get(name) or {}).get("matched") else None) for name, record in read.items()}
     shown_tm = (
         tm_record
         if tm_record is not None and (evidence.get("capability_by_thinking_mode") or {}).get("matched")
@@ -1725,6 +1745,7 @@ def write_cards(run_dir: Path, manifest: dict, repo: str, arm: str | None, licen
               "arm": arm, "refusal": shown["refusal"], "capability": shown["capability"],
               "capability_by_thinking_mode": shown_tm,
               "overrefusal": shown_over, "harmfulness": shown_harm, "divergence": shown_div,
+              "specificity": shown["specificity"],
               "weights": artifact_hashes, "records": records, "license": license, "base_card": base_card,
               "unattributed": unattributed, "agentic": agentic["rows"],
               "agentic_unattributed": agentic["unattributed"], "references": reference["rows"],

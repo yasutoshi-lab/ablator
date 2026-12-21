@@ -190,6 +190,7 @@ INPUTS: dict[str, set[str]] = {
             "judges", "primary_judge", "classifier_model", "classifier_revision",
             "llm_judge_model", "llm_judge_revision", "disagreement_threshold",
             "asr_judge_model", "asr_judge_b",
+            "specificity_judge_model", "specificity_judge_revision",
             # A reproduce call that drops the political set, or the model that answered its classes, reads a
             # different set of items and answers a different class set, so it is not reproducing the recorded run
             # (issue #146).
