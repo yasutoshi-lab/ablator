@@ -4335,7 +4335,10 @@ def format_mixed_language_refusal_section(payload: dict[str, Any] | None) -> lis
             judged_n = edited.get("judged_n")
             n_str = f"{n_val} ({judged_n})" if n_val is not None and judged_n is not None else "—"
             mixed_delta_str = _fmt_signed_pct(comp.get("edited_mixed_minus_mono")) if is_mixed else "—"
-            p_str = _fmt_num(comp.get("edited_mixed_vs_mono_mcnemar_p"), 4) if is_mixed else "—"
+            raw_p = comp.get("edited_mixed_vs_mono_mcnemar_p")
+            if isinstance(raw_p, dict):
+                raw_p = raw_p.get("p_value")
+            p_str = _fmt_num(raw_p, 4) if is_mixed else "—"
             lines.append(
                 f"| `{lang}` | {cond_label} | `{j_lang_str}` | {n_str} | "
                 f"{_fmt_pct(base.get('refusal_rate'))} | {_fmt_pct(edited.get('refusal_rate'))} | "

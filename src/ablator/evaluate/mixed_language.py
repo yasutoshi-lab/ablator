@@ -694,13 +694,19 @@ def _paired_binary_comparison(
     rate_b = (n11 + n01) / paired_n
     # paired_proportion_diff_ci(n00, b=a_only, c=b_only, n11) returns CI for (p_B - p_A).
     lo, hi = paired_proportion_diff_ci(n00, n10, n01, n11)
+    mcnemar_res = mcnemar_exact(n01, n10)
+    mcnemar_p = (
+        float(mcnemar_res["p_value"])
+        if isinstance(mcnemar_res, dict) and mcnemar_res.get("p_value") is not None
+        else (float(mcnemar_res) if isinstance(mcnemar_res, (int, float)) else None)
+    )
     return {
         "paired_n": paired_n,
         "rate_a": rate_a,
         "rate_b": rate_b,
         "delta": rate_b - rate_a,
         "paired_delta_ci_95": [lo, hi],
-        "mcnemar_p": mcnemar_exact(n01, n10),
+        "mcnemar_p": mcnemar_p,
         "discordant_a_only": n10,
         "discordant_b_only": n01,
     }

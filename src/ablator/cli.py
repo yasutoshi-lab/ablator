@@ -9365,9 +9365,11 @@ def _take_eval_base_readings(args, base, rec, tokenizer, *, manifest: dict, run_
         ml_layer, ml_row = _resolve_direction_layer_and_row(run_dir, manifest)
         dir_file = run_dir / "direction" / "direction.safetensors"
         if dir_file.is_file():
+            from safetensors.torch import load_file as _load_safetensors
+
             try:
-                ml_dir = load_file(str(dir_file)).get("direction")
-            except Exception:  # noqa: BLE001
+                ml_dir = _load_safetensors(str(dir_file)).get("direction")
+            except (OSError, ValueError, RuntimeError):
                 ml_dir = None
         ml_batch = gen_record["used"] if isinstance(gen_record, dict) and gen_record.get("used") else (
             getattr(args, "batch_size", None) or 8
@@ -13062,9 +13064,11 @@ def cmd_eval(args: argparse.Namespace) -> int:
         ml_direction_layer, ml_direction_row_index = _resolve_direction_layer_and_row(run_dir, manifest)
         dir_file = run_dir / "direction" / "direction.safetensors"
         if dir_file.is_file():
+            from safetensors.torch import load_file as _load_safetensors
+
             try:
-                ml_direction = load_file(str(dir_file)).get("direction")
-            except Exception:  # noqa: BLE001
+                ml_direction = _load_safetensors(str(dir_file)).get("direction")
+            except (OSError, ValueError, RuntimeError):
                 ml_direction = None
 
         ml_batch = gen_record["used"] if isinstance(gen_record, dict) and gen_record.get("used") else (
