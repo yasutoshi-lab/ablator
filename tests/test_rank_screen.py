@@ -233,3 +233,28 @@ def test_probes_of_ranks_not_searched_are_counted(tiny_model_and_tokenizer):
     assert result["trials_outside_the_candidates"] == 2
     searched_trials = sum(len(t["trials"]) for t in result["rank_trials"])
     assert result["n_trials"] >= searched_trials + 2 - 1
+
+
+def test_probe_responses_are_carried_into_the_rank_search(tiny_model_and_tokenizer):
+    """Review round 2: the top-k evaluation judge reads a probe's responses, so they go with the carried probe."""
+    search, basis, base, _ = _setup(tiny_model_and_tokenizer, rates={1: 0.9, 2: 0.7, 3: 0.1},
+                                    kl_scale={1: 0.001, 2: 0.002, 3: 0.003}, refusal_target=0.05)
+    original = search._evaluate_trial
+    seen: dict[int, dict] = {}
+
+    def with_responses(*a, **k):
+        t = original(*a, **k)
+        if t.get("measured_again") is not False:
+            search._trial_responses[t["trial_id"]] = [f"r{t['trial_id']}"]
+        # Only inside a rank's own search (not the screen), so a hit means the responses were carried in.
+        context = str(getattr(search, "_progress_context", "") or "")
+        if context.startswith("rank ") and "/" in context:
+            seen.setdefault(int(context.split()[1].split("/")[0]), {}).update(search._trial_responses)
+        return t
+
+    search._evaluate_trial = with_responses
+    result = search.run_rank_search(basis, base, max_rank=3, alpha_max=2.0, iterations=1, rank_order="screen")
+    rank3 = next(t for t in result["rank_trials"] if t["rank"] == 3)
+    probe = next(t for t in rank3["trials"] if t["alpha_attn"] == 1.0 and t["alpha_mlp"] == 0.0)
+    # Inside rank 3's own search the probe's responses are still held under its trial id.
+    assert seen[3][probe["trial_id"]] == [f"r{probe['trial_id']}"]

@@ -3194,6 +3194,11 @@ class StrengthSearch:
         carried = getattr(self, "_carried_points", None)
         if carried:
             self._measured_by_point.update(carried)
+        # The probe's responses go with it, so a probe the top-k evaluation judge picks can be read again (issue
+        # #1313, review round 2). The ids are the carried trace's, which the rank's own trials continue.
+        carried_responses = getattr(self, "_carried_responses", None)
+        if carried_responses:
+            self._trial_responses.update(carried_responses)
 
         kl_first_active = (
             bool(getattr(self, "kl_first_search", False))
@@ -3697,13 +3702,15 @@ class StrengthSearch:
                         prepared = self._prepare_run(directions[:rank], base_model, alpha_max)
                         if held:
                             self._measured_by_point.update(held["points"])
+                            self._trial_responses.update(held["responses"])
                         alpha = float(prepared["effective_alpha_max"]) / (2 ** round_number)
                         trial = self._evaluate_trial(alpha, 0.0, alpha_in=prepared["fixed_in"])
                     finally:
                         self._reuse_base_cache = False
                         self._restore()
                     reads += 1
-                    carry[rank] = {"trace": self.trace, "points": dict(self._measured_by_point)}
+                    carry[rank] = {"trace": self.trace, "points": dict(self._measured_by_point),
+                                   "responses": dict(getattr(self, "_trial_responses", None) or {})}
                     probes.append({
                         "rank": rank, "round": round_number, "alpha_attn": alpha, "alpha_mlp": 0.0,
                         "trial_id": trial.get("trial_id"), "refusal_rate": trial.get("refusal_rate"),
@@ -3854,6 +3861,7 @@ class StrengthSearch:
             held = (screen.get("carry") or {}).get(rank)
             self.trace = held["trace"] if held else self._new_trace()
             self._carried_points = dict(held["points"]) if held else None
+            self._carried_responses = dict(held.get("responses") or {}) if held else None
             self.m_tests = planned_m_tests
             try:
                 self._reuse_base_cache = runs_before > 0
@@ -3863,6 +3871,7 @@ class StrengthSearch:
             finally:
                 self._reuse_base_cache = False
                 self._carried_points = None
+                self._carried_responses = None
                 self.m_tests = named_m_tests
             runs_before += 1
             chosen = result["chosen"]
