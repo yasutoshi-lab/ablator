@@ -2027,10 +2027,12 @@ def summarize(run_dir: Path, arm: str | None = None) -> dict[str, Any]:
             "projection_residual_heal",
             "write_group_decomposition",
             "direction_null_control",
+            "component_core",
         ):
             # Rendered by dedicated sections (`format_measurability_section` / `format_projection_residual_section`
-            # / `format_write_group_decomposition_section` / `format_direction_null_section`) so structured
-            # diagnostics are not printed as generic flat eval metrics (issue #923, #931, #932, #938).
+            # / `format_write_group_decomposition_section` / `format_direction_null_section` /
+            # `format_component_core_section`) so structured diagnostics are not printed as generic flat eval
+            # metrics (issue #923, #931, #932, #938, #948).
             continue
         if isinstance(payload, dict):
             flat = {k: v for k, v in payload.items() if isinstance(v, (int, float, str, bool))}
@@ -2084,6 +2086,9 @@ def summarize(run_dir: Path, arm: str | None = None) -> dict[str, Any]:
     null_ctrl_summary = _direction_null_summary(evals)
     if null_ctrl_summary is not None:
         summary["direction_null_control"] = null_ctrl_summary
+    comp_core_summary = _component_core_summary(evals)
+    if comp_core_summary is not None:
+        summary["component_core"] = comp_core_summary
     spec_summary = _spectrum_summary(run_dir, manifest)
     if spec_summary:
         summary["spectrum"] = spec_summary
@@ -2474,6 +2479,51 @@ def format_write_group_decomposition_section(payload: dict[str, Any] | None) -> 
     )
     lines.append("")
     lines.extend(table_md.splitlines())
+    return lines
+
+
+def _component_core_summary(evals: dict[str, Any]) -> dict[str, Any] | None:
+    """Compact summary of upstream component backward elimination & invariant core (issue #948)."""
+    record = evals.get("component_core")
+    if not isinstance(record, dict):
+        return None
+    counts = record.get("evaluation_counts") or {}
+    inter = record.get("interaction") or {}
+    agg = inter.get("aggregate") or {}
+    sweep = record.get("sweep_config") or {}
+    return {
+        "direction_layer": record.get("direction_layer"),
+        "n_candidates": record.get("n_candidates"),
+        "sufficiency_verified": record.get("sufficiency_verified"),
+        "sufficiency_status": record.get("sufficiency_status"),
+        "core": list(record.get("core") or []),
+        "union": list(record.get("union") or []),
+        "n_runs": sweep.get("n_runs", len(record.get("runs") or [])),
+        "stage1_thresholds": sweep.get("stage1_thresholds"),
+        "stage2_thresholds": sweep.get("stage2_thresholds"),
+        "seeds": sweep.get("seeds"),
+        "n_stage1_evals": counts.get("n_stage1_evals"),
+        "n_stage2_evals": counts.get("n_stage2_evals"),
+        "n_interaction_evals": counts.get("n_interaction_evals"),
+        "total_evals": counts.get("total_evals"),
+        "elapsed_seconds": record.get("elapsed_seconds"),
+        "refusal_interaction_delta": agg.get("refusal_interaction_delta"),
+        "refusal_interaction_ratio": agg.get("refusal_interaction_ratio"),
+        "refusal_interaction_regime": agg.get("refusal_interaction_regime"),
+    }
+
+
+def format_component_core_section(payload: dict[str, Any] | None) -> list[str]:
+    """Render the upstream component backward elimination & invariant core section (issue #948)."""
+    if not isinstance(payload, dict):
+        return []
+    from .evaluate.component_core import format_component_core_markdown
+
+    md = payload.get("markdown_report")
+    if not isinstance(md, str) or not md.strip():
+        md = format_component_core_markdown(payload)
+    lines = ["## Upstream component backward elimination & invariant core (issue #948)"]
+    lines.extend(md.splitlines())
     return lines
 
 
@@ -3971,10 +4021,12 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
             "projection_residual_heal",
             "write_group_decomposition",
             "direction_null_control",
+            "component_core",
         ):
             # Rendered by dedicated sections (`format_measurability_section` / `format_projection_residual_section`
-            # / `format_write_group_decomposition_section` / `format_direction_null_section`) so structured
-            # diagnostics are not printed as generic flat eval metrics (issue #923, #931, #932, #938).
+            # / `format_write_group_decomposition_section` / `format_direction_null_section` /
+            # `format_component_core_section`) so structured diagnostics are not printed as generic flat eval
+            # metrics (issue #923, #931, #932, #938, #948).
             continue
         if isinstance(payload, dict):
             # A section record is read under the name its file carries, so `paired_metrics` is the record the
@@ -4603,6 +4655,11 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
     )
     if null_ctrl_section:
         lines += ["", *null_ctrl_section]
+    comp_core_section = format_component_core_section(
+        evals.get("component_core") if isinstance(evals.get("component_core"), dict) else None,
+    )
+    if comp_core_section:
+        lines += ["", *comp_core_section]
     # The card names which side of the claim it read (issue #70). The numbers above come from one arm's
     # measurement, and a removal arm cannot support the sufficiency side, so the side the run measured nothing
     # on is printed as unmeasured rather than as a value.
