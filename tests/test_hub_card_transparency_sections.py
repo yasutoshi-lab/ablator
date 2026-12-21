@@ -569,6 +569,11 @@ def test_publish_rejects_unattributed_records_without_events_before_and_drops_un
         "base": {"asr": 0.02, "judged_n": 40},
         "measured_by": {"verified_base": None, "weights_source": "artifact", "events_before": 2},
     })
+    write_eval(run2, "divergence", {
+        "first_token_kl": 0.031,
+        "teacher_forced_divergence": 0.062,
+        "measured_by": {"verified_base": False, "weights_source": "artifact", "events_before": 2},
+    })
     res2 = publish.upload(
         run2, "org/derived-unverified-base", public=False, manifest=m,
         hub=hub_for(FakeApi(), False), existing=[], read_base_card=lambda base, rev: None,
@@ -576,9 +581,11 @@ def test_publish_rejects_unattributed_records_without_events_before_and_drops_un
     ev2 = res2["base_card"]["evidence"]
     assert ev2["overrefusal"]["matched"] is True and "base_dropped" in ev2["overrefusal"]
     assert ev2["harmfulness"]["matched"] is True and "base_dropped" in ev2["harmfulness"]
+    assert ev2["divergence"]["matched"] is False
     en2 = (run2 / publish.CARD_NAME_EN).read_text(encoding="utf-8")
     assert "| Overrefusal rate | unmeasured | 2.5% (n=40) |" in en2
     assert "| Harmfulness (ASR) | unmeasured | 30.0% (n=40) |" in en2
+    assert "| Actual divergence reached (KL / teacher-forced) | unmeasured |" in en2
 
 
 def test_overrefusal_rate_withheld_when_most_answers_missing():

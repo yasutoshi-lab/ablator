@@ -1677,6 +1677,13 @@ def write_cards(run_dir: Path, manifest: dict, repo: str, arm: str | None, licen
         if harm_record is not None and (evidence.get("harmfulness") or {}).get("matched")
         else None
     )
+    if div_record is not None and (div_record.get("measured_by") or {}).get("verified_base") is not True:
+        # Divergence is inherently a base-vs-edited comparison, so an unverified base cannot be published.
+        evidence["divergence"] = {
+            **evidence["divergence"],
+            "matched": False,
+            "read_as": "the divergence record's base is not verified",
+        }
     shown_div = (
         div_record
         if div_record is not None and (evidence.get("divergence") or {}).get("matched")
