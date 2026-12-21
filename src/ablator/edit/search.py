@@ -2734,19 +2734,29 @@ class StrengthSearch:
         }
 
     @contextlib.contextmanager
-    def _progress_scope(self, *, context: str | None = None, bound: int | None = None):
-        """Scope progress context (rank/shape label) and per-search trial bound (issue #1004)."""
+    def _progress_scope(
+        self,
+        *,
+        context: str | None = None,
+        bound: int | None = None,
+        trial_offset: int | None = None,
+    ):
+        """Scope progress context (rank/shape label), per-search trial bound, and run trial offset (issue #1004)."""
         prev_context = getattr(self, "_progress_context", None)
         prev_bound = getattr(self, "_progress_bound", None)
+        prev_offset = getattr(self, "_progress_trial_offset", None)
         if context is not None:
             self._progress_context = context
         if bound is not None:
             self._progress_bound = int(bound)
+        if trial_offset is not None:
+            self._progress_trial_offset = int(trial_offset)
         try:
             yield
         finally:
             self._progress_context = prev_context
             self._progress_bound = prev_bound
+            self._progress_trial_offset = prev_offset
 
     @contextlib.contextmanager
     def _stage_progress_scope(self, stage: int | str | None):
@@ -2805,11 +2815,12 @@ class StrengthSearch:
             return f"{prefix}trial reused ({origin}): {alpha_str} -> reused {orig_label} (not re-measured)"
 
         bound = getattr(self, "_progress_bound", None)
-        trial_num = (
-            int(trial_id) + 1
-            if trial_id is not None
-            else len(getattr(getattr(self, "trace", None), "trials", ()))
-        )
+        trial_offset = int(getattr(self, "_progress_trial_offset", 0) or 0)
+        if trial_id is not None:
+            raw_id = int(trial_id)
+            trial_num = (raw_id - trial_offset + 1) if raw_id >= trial_offset else (raw_id + 1)
+        else:
+            trial_num = max(1, len(getattr(getattr(self, "trace", None), "trials", ())) - trial_offset)
         header = f"trial {trial_num}/≤{int(bound)}" if (bound is not None and int(bound) > 0) else f"trial {trial_num}"
 
         parts: list[str] = []
@@ -2893,7 +2904,11 @@ class StrengthSearch:
         planned_bound = getattr(self, "_progress_bound", None)
         if planned_bound is None:
             planned_bound, _ = self.trials_per_shape_bound(iterations)
-        with self._search_timer_scope() as search_t0, self._progress_scope(bound=planned_bound):
+        run_trial_offset = len(getattr(getattr(self, "trace", None), "trials", ()))
+        with (
+            self._search_timer_scope() as search_t0,
+            self._progress_scope(bound=planned_bound, trial_offset=run_trial_offset),
+        ):
             return self._run_impl(
                 direction,
                 base_model,

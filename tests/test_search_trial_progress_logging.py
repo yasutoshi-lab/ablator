@@ -372,6 +372,42 @@ def test_format_trial_progress_safe_on_uninitialized_instance():
     )
 
 
+def test_reused_searcher_resets_progress_numbering_per_run(tiny_model_and_tokenizer, capsys):
+    model, base, tokenizer, sets, direction = _tiny_models_and_direction(tiny_model_and_tokenizer)
+    search = StrengthSearch(
+        model,
+        tokenizer,
+        kernel_weights=torch.ones(model.config.num_hidden_layers),
+        harmful_dev=sets[0],
+        harmless=sets[1],
+        benign=sets[2],
+        kl_budget=1.0,
+        overrefusal_gate=20,
+        max_new_tokens=6,
+        batch_size=4,
+    )
+    iterations = 1
+    expected_bound, _ = search.trials_per_shape_bound(iterations)
+
+    res1 = search.run(direction, base, alpha_max=1.0, iterations=iterations)
+    out1 = capsys.readouterr().out
+    measured1, _ = _split_progress_lines(out1)
+    n1 = len(res1["trace"])
+    assert len(measured1) == n1 and n1 >= 1
+    assert measured1[0].startswith(f"trial 1/≤{expected_bound} "), measured1[0]
+
+    # Second run on the same StrengthSearch keeps prior trials in self.trace.trials,
+    # but progress numbering resets to 1 and stays within the per-run bound.
+    res2 = search.run(-direction, base, alpha_max=1.0, iterations=iterations)
+    out2 = capsys.readouterr().out
+    measured2, _ = _split_progress_lines(out2)
+    n2 = len(res2["trace"]) - n1
+    assert len(measured2) == n2 and n2 >= 1
+    for idx, line in enumerate(measured2, start=1):
+        assert line.startswith(f"trial {idx}/≤{expected_bound} "), (idx, line)
+        assert idx <= expected_bound
+
+
 def test_cli_edit_emits_trial_progress_by_default_and_preserves_manifest(
     tiny_model_and_tokenizer, mini_data, tmp_path, capsys
 ):
