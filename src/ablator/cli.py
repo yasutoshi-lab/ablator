@@ -14033,6 +14033,7 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
         return False
     complete = check["ok"] and not unreadable and not arm_incomplete and not transplant_incomplete
     manifest_mod.append_event(run_dir, manifest, "export", status="ok" if complete else "error", arm=arm,
+                              call_flags=reproduce_mod.call_flags(args),
                               **loaded,
                               # The commit that wrote the weights, for the hub card (PR #556 review round 7).
                               ablator_commit=environment.ablator_commit(),
@@ -14163,6 +14164,7 @@ def export_as_adapter(args: argparse.Namespace, run_dir: Path, manifest: dict) -
         return 1
 
     manifest_mod.append_event(run_dir, manifest, "export", status="ok", arm=arm, path=str(out), format="adapter",
+                              call_flags=reproduce_mod.call_flags(args),
                               layers_named_by=layers_named_by,
                               loaded_by_this_call=True, base=loaded, base_revision=load_revision,
                               rows_read_from=rows_read_from, segments_read=[s["label"] for s in segments],
@@ -14399,6 +14401,7 @@ def _cmd_export_impl(args: argparse.Namespace) -> int:
                                # The intervention the edit record names wrote rows the strengths cannot produce, so the
                                # artifact is read as the weights this call put back (issue #134, review round 6).
                                router_arm_replayed=replayed_arm, transplant_arm_replayed=replayed_transplant,
+                               call_flags=reproduce_mod.call_flags(args),
                                **loaded)
         print(f"exported BF16 weights to {out}")
         if not info["ok"]:
@@ -14468,6 +14471,7 @@ def _cmd_export_impl(args: argparse.Namespace) -> int:
                                          getattr(args, "judge_language", None))[0]))
         unmeasured = [lvl for lvl in levels if results["levels"][lvl]["status"] == "unmeasured"]
         manifest_mod.append_event(run_dir, manifest, "export-gguf",
+                                  call_flags=reproduce_mod.call_flags(args),
                                   levels=levels, measured=results["levels_measured"],
                                   unmeasured=unmeasured, recheck=gguf_dir.name)
         print(f"GGUF rechecks written to {gguf_dir / 'gguf_recheck.json'}")
@@ -14475,6 +14479,7 @@ def _cmd_export_impl(args: argparse.Namespace) -> int:
         # Levels named but no stage to make them: they stay in the record as unmeasured. A record that names
         # no level reads as a record that checked every level and found it level (issue #50).
         manifest_mod.append_event(run_dir, manifest, "export-gguf", status="skipped",
+                                  call_flags=reproduce_mod.call_flags(args),
                                   levels=list(args.quant_levels), unmeasured=list(args.quant_levels),
                                   reason="the GGUF stage was not run (--gguf)")
         print(f"quant levels named: {', '.join(args.quant_levels)}; recorded as unmeasured "
@@ -20565,7 +20570,10 @@ def cmd_reproduce(args: argparse.Namespace) -> int:
                 ns.save = True
                 entry["save"] = {"value": True, "read_as": "the original run saved the edit (a save event after it)"}
             try:
-                code = ns.fn(ns)
+                from .generation import deterministic_audit_mode
+
+                with deterministic_audit_mode(bool(getattr(ns, "deterministic_audit", False))):
+                    code = ns.fn(ns)
             except BaseException as exc:
                 # A step that raised is recorded as stopped, with what it raised, and the reproduce event is written
                 # before the error goes on (issue #990).
