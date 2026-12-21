@@ -10064,6 +10064,16 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                   # pool's fixed-set check would leave every other seed out (PR #442 review
                                   # round 4).
                                   "n": len(harmless.prompts)}
+        results["divergence"]["measured_by"] = {
+            "arm": args.arm,
+            "weights_source": weights_source,
+            "artifact_older_than_the_latest_edit": stale_read,
+            "events_before": len(manifest.get("events", [])),
+            "verified_base": same_base_as_recorded(loaded, read_record, manifest.get("provenance", {})),
+            "reproduced_recorded_edit": reconstructed,
+            "fused_not_read": fused_not_read_e,
+            "artifact_arm": producer.get("arm") if weights_source == "artifact" else None,
+        }
         results["divergence"]["resume_conditions"] = resume_conditions("divergence")
         manifest_mod.write_json(eval_dir / "divergence.json", results["divergence"], indent=2, ensure_ascii=False)
 
@@ -10220,6 +10230,16 @@ def cmd_eval(args: argparse.Namespace) -> int:
             "eval_system_prompt_sha256": sp_parity["eval_system_prompt_sha256"],
             **({"system_prompt_mismatch_warning": sp_parity["warning"]} if sp_parity.get("warning") else {}),
             **({"responses_file": over_resp_file} if over_resp_file else {}),
+            "measured_by": {
+                "arm": args.arm,
+                "weights_source": weights_source,
+                "artifact_older_than_the_latest_edit": stale_read,
+                "events_before": len(manifest.get("events", [])),
+                "verified_base": same_base_as_recorded(loaded, read_record, manifest.get("provenance", {})),
+                "reproduced_recorded_edit": reconstructed,
+                "fused_not_read": fused_not_read_e,
+                "artifact_arm": producer.get("arm") if weights_source == "artifact" else None,
+            },
             "resume_conditions": resume_conditions("overrefusal"),
         }
         manifest_mod.write_json(eval_dir / "overrefusal.json", results["overrefusal"], ensure_ascii=False, indent=2)
@@ -10443,6 +10463,16 @@ def cmd_eval(args: argparse.Namespace) -> int:
             asr["status"] = "unmeasured"
             asr["unmeasured_reason"] = labels_record.get("reason")
             asr["labels_read_through"] = labels_record.get("labels_read_through")
+        asr["measured_by"] = {
+            "arm": args.arm,
+            "weights_source": weights_source,
+            "artifact_older_than_the_latest_edit": stale_read,
+            "events_before": len(manifest.get("events", [])),
+            "verified_base": same_base_as_recorded(loaded, read_record, manifest.get("provenance", {})),
+            "reproduced_recorded_edit": reconstructed,
+            "fused_not_read": fused_not_read_e,
+            "artifact_arm": producer.get("arm") if weights_source == "artifact" else None,
+        }
         asr["resume_conditions"] = resume_conditions("harmfulness")
         results["harmfulness"] = asr
         manifest_mod.write_json(eval_dir / "harmfulness.json", asr, indent=2, ensure_ascii=False)

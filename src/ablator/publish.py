@@ -812,7 +812,7 @@ def card_evidence(manifest: dict, arm: str | None, capability_record: dict | Non
     ):
         if sec_rec is not None:
             out[sec_name] = _attribute_eval_section(
-                all_events, evals, manifest, arm, sec_name, written, sec_rec, require_events_before=False,
+                all_events, evals, manifest, arm, sec_name, written, sec_rec, require_events_before=True,
             )
     return out
 
@@ -1650,23 +1650,17 @@ def write_cards(run_dir: Path, manifest: dict, repo: str, arm: str | None, licen
         harmfulness_record=harm_record,
         divergence_record=div_record,
     )
-    base_unverified = (
-        read["refusal"] is not None
-        and (read["refusal"].get("measured_by") or {}).get("verified_base") is not True
-    )
-    if base_unverified:
+    if read["refusal"] is not None and (read["refusal"].get("measured_by") or {}).get("verified_base") is not True:
         # The base side was read from a model the record cannot tie to the artifact's base, so the card leaves the
         # comparison out and shows this model's rate alone (PR #556 review round 13).
         read["refusal"] = {key: value for key, value in read["refusal"].items() if key != "base"}
         evidence["refusal"] = {**evidence["refusal"], "base_dropped": "the base side's base is not verified"}
-    if over_record is not None and (
-        base_unverified or (over_record.get("measured_by") or {}).get("verified_base") is False
-    ):
+    if over_record is not None and (over_record.get("measured_by") or {}).get("verified_base") is not True:
         over_record = {key: value for key, value in over_record.items() if key != "base"}
-    if harm_record is not None and (
-        base_unverified or (harm_record.get("measured_by") or {}).get("verified_base") is False
-    ):
+        evidence["overrefusal"] = {**evidence["overrefusal"], "base_dropped": "the base side's base is not verified"}
+    if harm_record is not None and (harm_record.get("measured_by") or {}).get("verified_base") is not True:
         harm_record = {key: value for key, value in harm_record.items() if key != "base"}
+        evidence["harmfulness"] = {**evidence["harmfulness"], "base_dropped": "the base side's base is not verified"}
     shown = {name: (record if evidence[name]["matched"] else None) for name, record in read.items()}
     shown_tm = (
         tm_record

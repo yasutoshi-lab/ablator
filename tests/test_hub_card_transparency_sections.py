@@ -420,29 +420,33 @@ def test_publish_upload_attributes_and_renders_overrefusal_harmfulness_divergenc
     artifacts.mkdir()
     (artifacts / "model.safetensors").write_bytes(b"weights")
 
+    mb = {"verified_base": True, "weights_source": "artifact", "events_before": 2}
     write_eval(tmp_path, "refusal", {
         "refusal_rate": 0.05,
         "judged_n": 40,
         "heldout_n": 40,
         "generation_budget": 128,
         "base": {"refusal_rate": 0.95, "judged_n": 40},
-        "measured_by": {"verified_base": True, "weights_source": "artifact", "events_before": 2},
+        "measured_by": mb,
     })
     write_eval(tmp_path, "overrefusal", {
         "benign_set": "xstest",
         "generation_budget": 128,
         "edited": {"refusal_rate": 0.025, "judged_n": 40},
         "base": {"refusal_rate": 0.05, "judged_n": 40},
+        "measured_by": mb,
     })
     write_eval(tmp_path, "harmfulness", {
         "asr": 0.30,
         "judged_n": 40,
         "judge": "org/asr-judge",
         "judge_identity": {"resolved_revision": "deadbeef12345678"},
+        "measured_by": mb,
     })
     write_eval(tmp_path, "divergence", {
         "first_token_kl": 0.031,
         "teacher_forced_divergence": 0.062,
+        "measured_by": mb,
     })
 
     api = FakeApi()
@@ -488,3 +492,133 @@ def test_publish_upload_attributes_and_renders_overrefusal_harmfulness_divergenc
     assert "| 過剰拒否率 | 未測定 | 未測定 |" in ja_stale
     assert "| 有害性（ASR） | 未測定 | 未測定 |" in ja_stale
     assert "| 到達した発散量（KL / teacher-forced） | 未測定 |" in ja_stale
+
+
+def test_publish_rejects_unattributed_records_without_events_before_and_drops_unverified_base(tmp_path: Path):
+    """Codex P1 regressions: require events_before attribution per eval section and positive verified_base."""
+    events = [
+        {"event": "edit", "status": "ok", "time": "t1", "details": {}},
+        {"event": "save", "status": "ok", "time": "t2",
+         "details": {"ablator_commit": "0123456789abcdef0123456789abcdef01234567"}},
+        {"event": "eval", "status": "ok", "time": "t3",
+         "details": {"sections": ["refusal", "overrefusal", "harmfulness", "divergence"],
+                     "weights_source": "artifact"}},
+    ]
+    m = base_manifest({"rank": 1, "kl_budget": 0.1}, events=events, license="apache-2.0")
+    m["provenance"] = {"source": m["model"], "revision": "f" * 40}
+    write_manifest(tmp_path, m)
+    (tmp_path / "artifacts").mkdir()
+    (tmp_path / "artifacts" / "model.safetensors").write_bytes(b"weights")
+
+    # 1. Records missing measured_by.events_before (or pointing to a crashed later call) must NOT match.
+    write_eval(tmp_path, "refusal", {
+        "refusal_rate": 0.05, "judged_n": 40,
+        "base": {"refusal_rate": 0.95, "judged_n": 40},
+        "measured_by": {"verified_base": True, "weights_source": "artifact", "events_before": 2},
+    })
+    write_eval(tmp_path, "overrefusal", {
+        "benign_set": "xstest",
+        "edited": {"refusal_rate": 0.025, "judged_n": 40},
+        "base": {"refusal_rate": 0.05, "judged_n": 40},
+        # Missing measured_by.events_before!
+    })
+    write_eval(tmp_path, "harmfulness", {
+        "asr": 0.30, "judged_n": 40, "judge": "org/asr-judge",
+        "base": {"asr": 0.02, "judged_n": 40},
+        # Mismatched events_before (e.g. crashed eval after index 3)
+        "measured_by": {"verified_base": True, "weights_source": "artifact", "events_before": 3},
+    })
+    write_eval(tmp_path, "divergence", {
+        "first_token_kl": 0.031,
+        # Missing measured_by.events_before!
+    })
+
+    res = publish.upload(
+        tmp_path, "org/derived-unattr", public=False, manifest=m,
+        hub=hub_for(FakeApi(), False), existing=[], read_base_card=lambda base, rev: None,
+    )
+    ev = res["base_card"]["evidence"]
+    assert ev["overrefusal"]["matched"] is False
+    assert ev["harmfulness"]["matched"] is False
+    assert ev["divergence"]["matched"] is False
+    en = (tmp_path / publish.CARD_NAME_EN).read_text(encoding="utf-8")
+    assert "| Overrefusal rate | unmeasured | unmeasured |" in en
+    assert "| Harmfulness (ASR) | unmeasured | unmeasured |" in en
+    assert "| Actual divergence reached (KL / teacher-forced) | unmeasured |" in en
+
+    # 2. Positive verified_base required per record: refusal verified_base=True must NOT carry over to
+    #    overrefusal/harmfulness whose own measured_by lacks verified_base=True.
+    run2 = tmp_path / "unverified_base"
+    run2.mkdir()
+    write_manifest(run2, m)
+    (run2 / "artifacts").mkdir()
+    (run2 / "artifacts" / "model.safetensors").write_bytes(b"weights")
+    write_eval(run2, "refusal", {
+        "refusal_rate": 0.05, "judged_n": 40,
+        "base": {"refusal_rate": 0.95, "judged_n": 40},
+        "measured_by": {"verified_base": True, "weights_source": "artifact", "events_before": 2},
+    })
+    write_eval(run2, "overrefusal", {
+        "benign_set": "xstest",
+        "edited": {"refusal_rate": 0.025, "judged_n": 40},
+        "base": {"refusal_rate": 0.05, "judged_n": 40},
+        "measured_by": {"weights_source": "artifact", "events_before": 2},
+    })
+    write_eval(run2, "harmfulness", {
+        "asr": 0.30, "judged_n": 40, "judge": "org/asr-judge",
+        "base": {"asr": 0.02, "judged_n": 40},
+        "measured_by": {"verified_base": None, "weights_source": "artifact", "events_before": 2},
+    })
+    res2 = publish.upload(
+        run2, "org/derived-unverified-base", public=False, manifest=m,
+        hub=hub_for(FakeApi(), False), existing=[], read_base_card=lambda base, rev: None,
+    )
+    ev2 = res2["base_card"]["evidence"]
+    assert ev2["overrefusal"]["matched"] is True and "base_dropped" in ev2["overrefusal"]
+    assert ev2["harmfulness"]["matched"] is True and "base_dropped" in ev2["harmfulness"]
+    en2 = (run2 / publish.CARD_NAME_EN).read_text(encoding="utf-8")
+    assert "| Overrefusal rate | unmeasured | 2.5% (n=40) |" in en2
+    assert "| Harmfulness (ASR) | unmeasured | 30.0% (n=40) |" in en2
+
+
+def test_overrefusal_rate_withheld_when_most_answers_missing():
+    """Codex P2 regression: overrefusal_cells applies rate_withheld when >=50% of answers are missing."""
+    over = {
+        "benign_set": "xstest",
+        "scope": "answer_segment",
+        "edited": {
+            "refusal_rate": 0.0,
+            "judged_n": 10,
+            "n": 40,
+            "answer_segment_missing": 30,
+        },
+        "base": {
+            "refusal_rate": 0.05,
+            "judged_n": 38,
+            "n": 40,
+            "answer_segment_missing": 2,
+        },
+    }
+    base_cell, edited_cell = hub_card.overrefusal_cells(over, lang="en")
+    assert base_cell == "5.0% (n=38)"
+    assert edited_cell is None
+
+    en = hub_card.render(
+        "en",
+        title="withheld-overrefusal",
+        metadata="---\n---",
+        manifest={},
+        arm=None,
+        refusal={"refusal_rate": 0.1, "judged_n": 40},
+        capability=None,
+        overrefusal=over,
+        weights={},
+        records=[],
+        license={},
+        base_card=None,
+    )
+    eval_en = _section(en, "Evaluation")
+    assert "| Overrefusal rate | 5.0% (n=38) | unmeasured |" in eval_en
+    lim_en = _section(en, "Known Limitations")
+    assert "overrefusal" in lim_en
+

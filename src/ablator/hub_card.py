@@ -738,6 +738,34 @@ def system_prompt_conditions_lines(
     return lines
 
 
+def _overrefusal_side_withheld(side: dict, parent: dict) -> bool:
+    """Whether an overrefusal side's rate must be withheld due to missing answer segments (issue #629 / #944)."""
+    if side.get("rate_withheld") or side.get("refusal_rate_withheld"):
+        return True
+    missing = side.get("answer_segment_missing")
+    if isinstance(missing, bool) or not isinstance(missing, int):
+        return False
+    total = next(
+        (side[k] for k in ("heldout_n", "n", "benign_n")
+         if isinstance(side.get(k), int) and not isinstance(side.get(k), bool)),
+        None,
+    )
+    if total is None and isinstance(side.get("labels"), list):
+        total = len(side["labels"])
+    if total is None and isinstance(side.get("judged_n"), int) and not isinstance(side.get("judged_n"), bool):
+        total = side["judged_n"] + missing
+    if total is None:
+        return False
+    from .report import rate_withheld
+
+    check = {
+        **side,
+        "n": total,
+        "scope": side.get("scope") or parent.get("scope") or "answer_segment",
+    }
+    return bool(rate_withheld(check))
+
+
 def overrefusal_cells(overrefusal: dict | None, lang: str = "ja") -> tuple[str | None, str | None]:
     """The base's and this model's over-refusal rate, each with the count it was read on (issue #944)."""
     if not isinstance(overrefusal, dict) or overrefusal.get("status") == "unmeasured":
@@ -746,6 +774,8 @@ def overrefusal_cells(overrefusal: dict | None, lang: str = "ja") -> tuple[str |
 
     def cell(side: dict | None) -> str | None:
         if not isinstance(side, dict):
+            return None
+        if _overrefusal_side_withheld(side, overrefusal):
             return None
         val = next((side[k] for k in ("overrefusal_rate", "refusal_rate", "rate") if k in side and side[k] is not None), None)
         rate = _pct(val)
