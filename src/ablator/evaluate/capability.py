@@ -1469,6 +1469,18 @@ def run_letting_harbor_stop(cmd: list[str], *, grace: float = HARBOR_STOP_GRACE_
         finally:
             if unignore:
                 signal.signal(signal.SIGINT, signal.SIG_IGN)
+        def _force_kill() -> None:
+            if isolate:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                except OSError:
+                    proc.kill()
+            else:
+                proc.kill()
+            proc.wait()
+
         try:
             stdout, stderr = proc.communicate()
         except KeyboardInterrupt:
@@ -1476,12 +1488,10 @@ def run_letting_harbor_stop(cmd: list[str], *, grace: float = HARBOR_STOP_GRACE_
             try:
                 proc.communicate(timeout=grace)
             except (KeyboardInterrupt, subprocess.TimeoutExpired):
-                proc.kill()
-                proc.wait()
+                _force_kill()
             raise
         except BaseException:
-            proc.kill()
-            proc.wait()
+            _force_kill()
             raise
     finally:
         for signum, handler in previous.items():

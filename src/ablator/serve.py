@@ -1780,33 +1780,25 @@ def _port_lock(path: Path):
 
 
 def _flag_int(args: list[str], name: str) -> int | None:
-    for idx, arg in enumerate(args):
-        val: str | None = None
-        if arg == name and idx + 1 < len(args):
-            val = args[idx + 1]
-        elif arg.startswith(name + "="):
-            val = arg.split("=", 1)[1]
-        if val is not None:
-            try:
-                return int(val)
-            except ValueError:
-                return None
-    return None
+    """Parse the last occurrence of an integer CLI flag (matching argparse / vLLM last-wins semantics, #1283)."""
+    val = _extract_flag_value(args, name)
+    if val is None:
+        return None
+    try:
+        return int(val)
+    except ValueError:
+        return None
 
 
 def _flag_float(args: list[str], name: str) -> float | None:
-    for idx, arg in enumerate(args):
-        val: str | None = None
-        if arg == name and idx + 1 < len(args):
-            val = args[idx + 1]
-        elif arg.startswith(name + "="):
-            val = arg.split("=", 1)[1]
-        if val is not None:
-            try:
-                return float(val)
-            except ValueError:
-                return None
-    return None
+    """Parse the last occurrence of a float CLI flag (matching argparse / vLLM last-wins semantics, #1283)."""
+    val = _extract_flag_value(args, name)
+    if val is None:
+        return None
+    try:
+        return float(val)
+    except ValueError:
+        return None
 
 
 def _contains_nonfinite(obj: Any) -> bool:
