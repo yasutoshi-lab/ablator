@@ -626,3 +626,37 @@ def test_partial_trajectory_coverage_shows_n_pairs_and_missing_coverage_warning(
     assert ", n=1)" in sec
     assert "partial trajectory coverage (paired 2 of 3 base / 3 edited readable tasks" in sec
     assert "missing trajectories: base=0, edited=1" in sec
+
+
+def test_malformed_trajectory_steps_are_treated_as_missing_not_zero_tool_calls(tmp_path: Path):
+    """Regression test: non-dict step entries (e.g. [null] or ['bad']) must be treated as invalid/missing trajectory
+    data rather than silently discarded into a zero-tool-call observation (issue #954)."""
+    trials = [
+        _trial("task-ok", "task-ok__1", "passed"),
+        _trial("task-null", "task-null__1", "failed"),
+        _trial("task-str", "task-str__1", "failed"),
+    ]
+    _write_harbor_job(
+        tmp_path,
+        trials,
+        {
+            "task-ok__1": [{"step_id": 0, "source": "agent", "tool_calls": [_tc()]}],
+            "task-null__1": None,
+            "task-str__1": None,
+        },
+        n_attempts=1,
+    )
+    # Write malformed step lists directly
+    for tname, bad_steps in (("task-null__1", [None]), ("task-str__1", [{"source": "agent"}, "bad"])):
+        tpath = tmp_path / STAMP / tname / "agent" / "trajectory.json"
+        tpath.parent.mkdir(parents=True, exist_ok=True)
+        tpath.write_text(json.dumps({"session_id": tname, "steps": bad_steps}), encoding="utf-8")
+
+    assert capability.trajectory_tool_calls(tmp_path, "task-null__1") is None
+    assert capability.trajectory_tool_calls(tmp_path, "task-str__1") is None
+    summary = capability.harbor_tool_call_summary(tmp_path, BENCHMARK)
+    assert summary is not None
+    assert summary["n_tasks"] == 1
+    assert summary["n_trials"] == 1
+    assert summary["n_trials_missing_trajectory"] == 2
+    assert summary["no_tool_call_trial_count"] == 0

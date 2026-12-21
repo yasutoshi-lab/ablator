@@ -3562,9 +3562,9 @@ def _read_trajectory_steps(arm_dir: Path, trial_name: str) -> list[dict] | None:
         return None
     raw = _read_json(path)
     steps_raw = raw.get("steps")
-    if not isinstance(steps_raw, list):
+    if not isinstance(steps_raw, list) or any(not isinstance(step, dict) for step in steps_raw):
         return None
-    return [step for step in steps_raw if isinstance(step, dict)]
+    return list(steps_raw)
 
 
 def _step_tool_call_count(step: dict) -> int:
