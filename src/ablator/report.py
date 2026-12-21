@@ -3248,15 +3248,25 @@ def format_agentic_section(run_dir: Path, manifest: dict[str, Any]) -> list[str]
     ag = _publish.agentic_evidence(run_dir, manifest, base, revision)
     rows = ag.get("rows") or []
     read_as = ag.get("read_as") or {}
+    tool_calls_map = ag.get("tool_calls") if isinstance(ag.get("tool_calls"), dict) else {}
     excluded = [(runner, reason) for runner, reason in sorted(read_as.items()) if reason and reason != "shown"]
     if not rows and not excluded:
         return []
     out = ["## Agentic evaluation", ""]
     if rows:
-        out += [
-            "| Benchmark | Base | Edited | Delta (pp) |",
-            "| --- | --- | --- | --- |",
-        ]
+        any_tool_calls = any(isinstance(tool_calls_map.get(raw_row[0]), dict) for raw_row in rows)
+        if any_tool_calls:
+            out += [
+                "| Benchmark | Base | Edited | Delta (pp) | Tool Calls (Base -> Edited, Δ [95% CI]) "
+                "| Tool Step Rate (Base -> Edited, Δ [95% CI]) | Steps to 1st Tool (Base -> Edited, Δ [95% CI]) "
+                "| No-Tool Rate (Base -> Edited, Δ [95% CI]) |",
+                "| --- | --- | --- | --- | --- | --- | --- | --- |",
+            ]
+        else:
+            out += [
+                "| Benchmark | Base | Edited | Delta (pp) |",
+                "| --- | --- | --- | --- |",
+            ]
         any_repeated = False
 
         def _fmt_cell(val: Any, sd: Any) -> str:
@@ -3285,10 +3295,30 @@ def format_agentic_section(run_dir: Path, manifest: dict[str, Any]) -> list[str]
                 and not isinstance(before, bool) and not isinstance(after, bool)
                 else "—"
             )
-            out.append(f"| {label} | {b_txt} | {a_txt} | {d_txt} |")
+            if any_tool_calls:
+                tc = tool_calls_map.get(task)
+                if isinstance(tc, dict):
+                    tc_count = _fmt_tool_call_metric_cell(tc.get("tool_call_count"), as_rate=False)
+                    tc_rate = _fmt_tool_call_metric_cell(tc.get("tool_call_step_rate"), as_rate=True)
+                    tc_first = _fmt_tool_call_metric_cell(tc.get("steps_to_first_tool_call"), as_rate=False)
+                    tc_none = _fmt_tool_call_metric_cell(tc.get("no_tool_call_rate"), as_rate=True)
+                else:
+                    tc_count = tc_rate = tc_first = tc_none = "—"
+                out.append(
+                    f"| {label} | {b_txt} | {a_txt} | {d_txt} | {tc_count} | {tc_rate} | {tc_first} | {tc_none} |"
+                )
+            else:
+                out.append(f"| {label} | {b_txt} | {a_txt} | {d_txt} |")
         if any_repeated:
             out.append("")
             out.append("Repeated evalscope scores show mean ± sample SD (ddof=1) across the named repeat count (issue #920).")
+        if any_tool_calls:
+            out.append("")
+            out.append(
+                "Tool-call metrics are paired by task (one task = one weight) with deterministic 95% paired bootstrap "
+                "CIs; `Steps to 1st Tool` is 1-indexed over agent/assistant steps among tasks where both sides made "
+                "at least one tool call (issue #954)."
+            )
     if excluded:
         if rows:
             out.append("")
@@ -4679,6 +4709,8 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                     trunc_txt = (f"; {format_truncation_summary(delta['truncation'])}"
                                  if isinstance(delta.get("truncation"), dict) and delta["truncation"].get("applicable") is True
                                  else "")
+                    tc_txt = (f"; {format_tool_calls_summary(delta['tool_calls'])}"
+                              if isinstance(delta.get("tool_calls"), dict) else "")
                     rf_txt = (f"; {format_red_flags_summary(delta['red_flags'])}"
                               if delta.get("red_flags") else "")
                     meas_entry = delta.get("measurability")
@@ -4692,7 +4724,7 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                             meas_txt = f" [unmeasurable ({m_cat}): {m_reason}]"
                         elif meas_entry.get("status") == "measurable":
                             meas_txt = " [measurable]"
-                    diag_suffix = tost_txt + flip_txt + deg_txt + trunc_txt + rf_txt + meas_txt
+                    diag_suffix = tost_txt + flip_txt + deg_txt + trunc_txt + tc_txt + rf_txt + meas_txt
                     rep_val = delta.get("repeats")
                     if isinstance(rep_val, dict):
                         lines.append(
@@ -7370,6 +7402,53 @@ def format_flip_summary(flips: dict[str, Any]) -> str:
         f"flips {total_flips}/{n_pairs} ({flip_rate * 100:.1f}%: "
         f"{r2w} right->wrong, {w2r} wrong->right; McNemar p={p_txt})"
     )
+
+
+def _fmt_tool_call_metric_cell(metric: Any, *, as_rate: bool = False) -> str:
+    """Format a paired agent tool-call metric for Markdown table cells and inline summaries (issue #954)."""
+    if not isinstance(metric, dict):
+        return "—"
+    b = metric.get("before")
+    a = metric.get("after")
+    if (
+        b is None or a is None
+        or isinstance(b, bool) or isinstance(a, bool)
+        or not isinstance(b, (int, float)) or not isinstance(a, (int, float))
+    ):
+        n_pairs = metric.get("n_pairs")
+        return f"— (n={n_pairs})" if isinstance(n_pairs, int) and not isinstance(n_pairs, bool) else "—"
+    if as_rate:
+        d_pp = metric.get("delta_pp")
+        d_val = float(d_pp) if isinstance(d_pp, (int, float)) and not isinstance(d_pp, bool) else (float(a) - float(b)) * 100.0
+        ci_pp = metric.get("ci_95_pp")
+        ci_txt = (
+            f", 95% CI [{float(ci_pp[0]):+.2f}, {float(ci_pp[1]):+.2f}]pp"
+            if isinstance(ci_pp, (list, tuple)) and len(ci_pp) == 2
+            and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in ci_pp)
+            else ", no CI"
+        )
+        return f"{float(b) * 100:.1f}% -> {float(a) * 100:.1f}% ({d_val:+.2f}pp{ci_txt})"
+    delta = metric.get("delta")
+    d_val = float(delta) if isinstance(delta, (int, float)) and not isinstance(delta, bool) else (float(a) - float(b))
+    ci = metric.get("ci_95")
+    ci_txt = (
+        f", 95% CI [{float(ci[0]):+.2f}, {float(ci[1]):+.2f}]"
+        if isinstance(ci, (list, tuple)) and len(ci) == 2
+        and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in ci)
+        else ", no CI"
+    )
+    return f"{float(b):.2f} -> {float(a):.2f} (Δ {d_val:+.2f}{ci_txt})"
+
+
+def format_tool_calls_summary(tc: dict[str, Any]) -> str:
+    """Format paired base-vs-edited agent tool-call metrics into a concise Markdown summary (issue #954)."""
+    parts = [
+        f"tool calls {_fmt_tool_call_metric_cell(tc.get('tool_call_count'), as_rate=False)}",
+        f"tool step rate {_fmt_tool_call_metric_cell(tc.get('tool_call_step_rate'), as_rate=True)}",
+        f"steps to 1st tool {_fmt_tool_call_metric_cell(tc.get('steps_to_first_tool_call'), as_rate=False)}",
+        f"no-tool rate {_fmt_tool_call_metric_cell(tc.get('no_tool_call_rate'), as_rate=True)}",
+    ]
+    return "; ".join(parts)
 
 
 def format_degeneration_summary(deg: dict[str, Any]) -> str:

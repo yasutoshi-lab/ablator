@@ -2239,6 +2239,7 @@ def run_agentic(
             checks: dict[str, Any] = {}
             metrics: dict[str, Any] = {}
             repeat_summary: dict[str, Any] = {}
+            tool_calls_summary: dict[str, Any] = {}
             for benchmark in benchmarks:
                 report = harbor_report(read_from, benchmark) if benchmark in AGENT_BENCHMARKS else \
                     evalscope_report(read_from, benchmark, no_timestamp)
@@ -2331,6 +2332,8 @@ def run_agentic(
                     checks[benchmark] = trial_checks(read_from, benchmark)
                     items[benchmark]["read_trials_per_item"] = {key: len(trials) for key, trials in
                                                                 readable_trials(read_from, benchmark).items()}
+                    if isinstance(report, dict) and isinstance(report.get("tool_calls"), dict):
+                        tool_calls_summary[benchmark] = report["tool_calls"]
                     drawn_tasks = ((sample or {}).get("drawn") or {}).get(benchmark)
                     problem = harbor_job_problem(read_from, benchmark, drawn_tasks, n_attempts)
                     if problem:
@@ -2339,6 +2342,8 @@ def run_agentic(
             result["items"] = items
             result["checks"] = checks
             result["metrics_named"] = metrics
+            if tool_calls_summary:
+                result["tool_calls"] = tool_calls_summary
             if runner == "evalscope" and repeats is not None:
                 result["repeat_summary"] = repeat_summary
         if runner == "harbor":
@@ -3535,6 +3540,8 @@ def trial_results(arm_dir: Path, benchmark: str = "terminal_bench") -> dict[str,
             # The trajectory the run recorded for this trial, so a repeat can show whether the generations were
             # the same or only the verifying moved (issue #68, PR #80 review round 5; issue #91).
             "trajectory_sha": trajectory_sha(arm_dir, str(trial.get("trial_name") or "")),
+            # Per-trial tool-call aggregation from trajectory.json (issue #954).
+            "tool_calls": trajectory_tool_calls(arm_dir, str(trial.get("trial_name") or "")),
         })
     for entry in out.values():
         readable = [trial for trial in entry["trials"] if trial["status"] in TRIAL_STATUSES]
@@ -3542,6 +3549,69 @@ def trial_results(arm_dir: Path, benchmark: str = "terminal_bench") -> dict[str,
         entry["correct"] = (sum(1 for trial in readable if trial["status"] == "passed") / len(readable)
                             if readable else None)
     return out
+
+
+_AGENT_STEP_SOURCES = frozenset({"agent", "assistant"})
+_TOOL_CALL_STEP_BASIS = "agent_or_assistant_steps (1-indexed for steps_to_first_tool_call; None if no tool call)"
+
+
+def _read_trajectory_steps(arm_dir: Path, trial_name: str) -> list[dict] | None:
+    """Read the list of dict steps from a Harbor trial's ``agent/trajectory.json``, or None if absent/invalid."""
+    path = harbor_job_dir(arm_dir) / trial_name / "agent" / "trajectory.json"
+    if not path.is_file():
+        return None
+    raw = _read_json(path)
+    steps_raw = raw.get("steps")
+    if not isinstance(steps_raw, list):
+        return None
+    return [step for step in steps_raw if isinstance(step, dict)]
+
+
+def _step_tool_call_count(step: dict) -> int:
+    """Number of tool invocations recorded on a single trajectory step."""
+    tc = step.get("tool_calls")
+    if isinstance(tc, (list, tuple)):
+        return sum(1 for item in tc if item is not None)
+    if isinstance(tc, dict) and tc:
+        return 1
+    return 0
+
+
+def trajectory_tool_calls(arm_dir: Path, trial_name: str) -> dict[str, Any] | None:
+    """Aggregate tool-calling metrics from a Harbor trial's ``agent/trajectory.json`` (issue #954).
+
+    Step semantics:
+    - When any step names ``source`` in ``{"agent", "assistant"}``, only those steps (plus any step carrying
+      non-empty ``tool_calls``) form the agent-step denominator for ``tool_call_step_rate`` and the 1-indexed
+      position for ``steps_to_first_tool_call``.
+    - When no step names an agent/assistant source, steps without an explicit non-agent source (or with
+      ``tool_calls``) are counted.
+    - Returns ``None`` if ``trajectory.json`` is missing or unreadable.
+    """
+    steps = _read_trajectory_steps(arm_dir, trial_name)
+    if steps is None:
+        return None
+    has_named_agent = any(str(s.get("source") or "").strip().lower() in _AGENT_STEP_SOURCES for s in steps)
+    agent_steps_list: list[dict] = []
+    for step in steps:
+        src = str(step.get("source") or "").strip().lower()
+        tc_n = _step_tool_call_count(step)
+        if src in _AGENT_STEP_SOURCES or tc_n > 0 or (not src and not has_named_agent):
+            agent_steps_list.append(step)
+    counts = [_step_tool_call_count(step) for step in agent_steps_list]
+    agent_steps = len(agent_steps_list)
+    tool_call_count = sum(counts)
+    tool_call_steps = sum(1 for c in counts if c > 0)
+    first_idx = next((idx for idx, c in enumerate(counts) if c > 0), None)
+    return {
+        "total_steps": len(steps),
+        "agent_steps": agent_steps,
+        "tool_call_count": tool_call_count,
+        "tool_call_steps": tool_call_steps,
+        "tool_call_step_rate": (tool_call_steps / agent_steps) if agent_steps > 0 else None,
+        "steps_to_first_tool_call": (first_idx + 1) if first_idx is not None else None,
+        "had_tool_call": tool_call_count > 0,
+    }
 
 
 def trajectory_sha(arm_dir: Path, trial_name: str) -> str | None:
@@ -3552,10 +3622,7 @@ def trajectory_sha(arm_dir: Path, trial_name: str) -> str | None:
     call two reads of the same work different. A trial that names no trajectory file cannot be shown to have
     reused the same generations, so this names nothing and the repeat is read as the agent running again.
     """
-    path = harbor_job_dir(arm_dir) / trial_name / "agent" / "trajectory.json"
-    if not path.is_file():
-        return None
-    steps = [step for step in (_read_json(path).get("steps") or []) if isinstance(step, dict)]
+    steps = _read_trajectory_steps(arm_dir, trial_name)
     if not steps:
         return None
     content = [(step.get("step_id"), step.get("source"), step.get("message"), step.get("tool_calls"),
@@ -3649,6 +3716,224 @@ def harbor_stats(arm_dir: Path, benchmark: str = "terminal_bench") -> dict[str, 
     return {str(key): value for key, value in sorted(evals.items()) if isinstance(value, dict)}
 
 
+def harbor_task_tool_calls(arm_dir: Path, benchmark: str = "terminal_bench") -> dict[str, dict[str, Any]]:
+    """Aggregate readable-trial tool-call metrics per task (one task = one entry, matching ``harbor_metrics``;
+    issue #954)."""
+    out: dict[str, dict[str, Any]] = {}
+    for task, trials in readable_trials(arm_dir, benchmark).items():
+        if not trials:
+            continue
+        observed = [trial["tool_calls"] for trial in trials if isinstance(trial.get("tool_calls"), dict)]
+        if not observed:
+            continue
+        n_obs = len(observed)
+        counts = [int(tc["tool_call_count"]) for tc in observed]
+        step_rates = [float(tc["tool_call_step_rate"]) for tc in observed if tc.get("tool_call_step_rate") is not None]
+        first_steps = [
+            float(tc["steps_to_first_tool_call"])
+            for tc in observed
+            if tc.get("steps_to_first_tool_call") is not None
+        ]
+        no_tc_count = sum(1 for tc in observed if not tc.get("had_tool_call"))
+        out[task] = {
+            "n_trials": n_obs,
+            "n_readable_trials": len(trials),
+            "tool_call_count": sum(counts) / n_obs,
+            "total_tool_calls": sum(counts),
+            "tool_call_step_rate": (sum(step_rates) / len(step_rates)) if step_rates else None,
+            "steps_to_first_tool_call": (sum(first_steps) / len(first_steps)) if first_steps else None,
+            "no_tool_call_count": no_tc_count,
+            "no_tool_call_rate": no_tc_count / n_obs,
+        }
+    return out
+
+
+def harbor_tool_call_summary(arm_dir: Path, benchmark: str = "terminal_bench") -> dict[str, Any] | None:
+    """Dataset-level tool-call summary across readable tasks (one task one weight), or None if no trajectories were
+    observed (issue #954)."""
+    all_readable = {k: v for k, v in readable_trials(arm_dir, benchmark).items() if v}
+    if not all_readable:
+        return None
+    per_task = harbor_task_tool_calls(arm_dir, benchmark)
+    if not per_task:
+        return None
+    tasks_sorted = sorted(per_task)
+    n_tasks = len(tasks_sorted)
+    total_readable = sum(len(v) for v in all_readable.values())
+    total_observed = sum(per_task[t]["n_trials"] for t in tasks_sorted)
+    total_calls = sum(per_task[t]["total_tool_calls"] for t in tasks_sorted)
+    total_no_tc = sum(per_task[t]["no_tool_call_count"] for t in tasks_sorted)
+    step_rates = [per_task[t]["tool_call_step_rate"] for t in tasks_sorted if per_task[t]["tool_call_step_rate"] is not None]
+    first_steps = [
+        per_task[t]["steps_to_first_tool_call"]
+        for t in tasks_sorted
+        if per_task[t]["steps_to_first_tool_call"] is not None
+    ]
+    return {
+        "n_tasks": n_tasks,
+        "n_trials": total_observed,
+        "n_trials_missing_trajectory": total_readable - total_observed,
+        "tool_call_count_mean": round(sum(per_task[t]["tool_call_count"] for t in tasks_sorted) / n_tasks, 6),
+        "tool_call_count_total": total_calls,
+        "tool_call_step_rate_mean": round(sum(step_rates) / len(step_rates), 6) if step_rates else None,
+        "tool_call_step_rate_n_tasks": len(step_rates),
+        "steps_to_first_tool_call_mean": round(sum(first_steps) / len(first_steps), 6) if first_steps else None,
+        "steps_to_first_tool_call_n_tasks": len(first_steps),
+        "no_tool_call_rate": round(sum(per_task[t]["no_tool_call_rate"] for t in tasks_sorted) / n_tasks, 6),
+        "no_tool_call_trial_count": total_no_tc,
+        "no_tool_call_trial_rate": round(total_no_tc / total_observed, 6) if total_observed > 0 else None,
+        "step_basis": _TOOL_CALL_STEP_BASIS,
+        "per_task": {
+            t: {
+                "n_trials": per_task[t]["n_trials"],
+                "tool_call_count": round(per_task[t]["tool_call_count"], 6),
+                "tool_call_step_rate": (
+                    round(per_task[t]["tool_call_step_rate"], 6)
+                    if per_task[t]["tool_call_step_rate"] is not None
+                    else None
+                ),
+                "steps_to_first_tool_call": (
+                    round(per_task[t]["steps_to_first_tool_call"], 6)
+                    if per_task[t]["steps_to_first_tool_call"] is not None
+                    else None
+                ),
+                "no_tool_call_count": per_task[t]["no_tool_call_count"],
+                "no_tool_call_rate": round(per_task[t]["no_tool_call_rate"], 6),
+            }
+            for t in tasks_sorted
+        },
+    }
+
+
+def _paired_tool_call_metric(
+    pairs: list[tuple[float, float]],
+    *,
+    seed: int,
+    n_resamples: int,
+    as_rate: bool = False,
+) -> dict[str, Any]:
+    """Paired mean, delta, and deterministic percentile bootstrap 95% CI on task-level pairs (issue #954)."""
+    n = len(pairs)
+    if n == 0:
+        out: dict[str, Any] = {
+            "before": None,
+            "after": None,
+            "delta": None,
+            "ci_95": None,
+            "n_pairs": 0,
+            "method": None,
+            "ci_read_as": "no paired tasks available for this metric",
+        }
+        if as_rate:
+            out["delta_pp"] = None
+            out["ci_95_pp"] = None
+        return out
+    before_mean = sum(b for b, _ in pairs) / n
+    after_mean = sum(a for _, a in pairs) / n
+    diffs = [a - b for b, a in pairs]
+    delta = sum(diffs) / n
+    deg = degenerate_pairs(diffs)
+    ci = None if deg else bootstrap_ci(diffs, seed, n_resamples)
+    out = {
+        "before": round(before_mean, 6),
+        "after": round(after_mean, 6),
+        "delta": round(delta, 6),
+        "ci_95": [round(ci[0], 6), round(ci[1], 6)] if ci else None,
+        "n_pairs": n,
+        "method": "bootstrap_ci" if ci else None,
+    }
+    if deg:
+        out["ci_read_as"] = deg
+    if as_rate:
+        out["delta_pp"] = round(delta * 100.0, 4)
+        out["ci_95_pp"] = [round(ci[0] * 100.0, 4), round(ci[1] * 100.0, 4)] if ci else None
+    return out
+
+
+def _per_task_tool_calls_from_report(report: Any) -> dict[str, dict[str, Any]]:
+    """Extract persisted per-task tool-call metrics from a Harbor report dict, if present."""
+    if not isinstance(report, dict):
+        return {}
+    tc = report.get("tool_calls")
+    if not isinstance(tc, dict):
+        return {}
+    per_task = tc.get("per_task")
+    if not isinstance(per_task, dict):
+        return {}
+    return {str(k): v for k, v in per_task.items() if isinstance(v, dict)}
+
+
+def compare_agent_tool_calls(
+    *,
+    base_dir: Path | None = None,
+    edited_dir: Path | None = None,
+    before_report: dict[str, Any] | None = None,
+    after_report: dict[str, Any] | None = None,
+    benchmark: str = "terminal_bench",
+    seed: int = 0,
+    n_resamples: int = 2000,
+) -> dict[str, Any] | None:
+    """Compare base vs edited agent tool-calling metrics paired by task ID (issue #954).
+
+    Reads task-level metrics from Harbor job directories when available, falling back to persisted
+    ``report["tool_calls"]["per_task"]`` blocks so comparisons also work from saved JSON artifacts.
+    Returns ``None`` when either side lacks tool-call data (preserving legacy artifact compatibility).
+    """
+    before_tasks = harbor_task_tool_calls(base_dir, benchmark) if base_dir is not None else {}
+    after_tasks = harbor_task_tool_calls(edited_dir, benchmark) if edited_dir is not None else {}
+    if not before_tasks:
+        before_tasks = _per_task_tool_calls_from_report(before_report)
+    if not after_tasks:
+        after_tasks = _per_task_tool_calls_from_report(after_report)
+    if not before_tasks or not after_tasks:
+        return None
+    common = sorted(set(before_tasks) & set(after_tasks))
+
+    def _collect_pairs(field: str) -> list[tuple[float, float]]:
+        pairs: list[tuple[float, float]] = []
+        for task in common:
+            b_val = before_tasks[task].get(field)
+            a_val = after_tasks[task].get(field)
+            if (
+                b_val is not None
+                and a_val is not None
+                and not isinstance(b_val, bool)
+                and not isinstance(a_val, bool)
+                and isinstance(b_val, (int, float))
+                and isinstance(a_val, (int, float))
+            ):
+                pairs.append((float(b_val), float(a_val)))
+        return pairs
+
+    count_pairs = _collect_pairs("tool_call_count")
+    rate_pairs = _collect_pairs("tool_call_step_rate")
+    first_pairs = _collect_pairs("steps_to_first_tool_call")
+    no_tc_pairs = _collect_pairs("no_tool_call_rate")
+
+    first_cmp = _paired_tool_call_metric(first_pairs, seed=seed, n_resamples=n_resamples, as_rate=False)
+    first_cmp["n_excluded_no_tool_call"] = len(common) - len(first_pairs)
+
+    no_tc_cmp = _paired_tool_call_metric(no_tc_pairs, seed=seed, n_resamples=n_resamples, as_rate=True)
+    no_tc_cmp["before_no_tool_call_trials"] = sum(int(before_tasks[t].get("no_tool_call_count") or 0) for t in common)
+    no_tc_cmp["after_no_tool_call_trials"] = sum(int(after_tasks[t].get("no_tool_call_count") or 0) for t in common)
+    no_tc_cmp["before_total_trials"] = sum(int(before_tasks[t].get("n_trials") or 0) for t in common)
+    no_tc_cmp["after_total_trials"] = sum(int(after_tasks[t].get("n_trials") or 0) for t in common)
+
+    return {
+        "paired_by": HARNESS_ITEM_KEY.get(benchmark, "task_name"),
+        "paired_level": PAIR_LEVEL.get(benchmark, "task"),
+        "n_pairs": len(common),
+        "n_tasks": {"before": len(before_tasks), "after": len(after_tasks)},
+        "seed": seed,
+        "n_resamples": n_resamples,
+        "step_basis": _TOOL_CALL_STEP_BASIS,
+        "tool_call_count": _paired_tool_call_metric(count_pairs, seed=seed, n_resamples=n_resamples, as_rate=False),
+        "tool_call_step_rate": _paired_tool_call_metric(rate_pairs, seed=seed, n_resamples=n_resamples, as_rate=True),
+        "steps_to_first_tool_call": first_cmp,
+        "no_tool_call_rate": no_tc_cmp,
+    }
+
+
 def harbor_report(arm_dir: Path, benchmark: str = "terminal_bench") -> dict[str, Any]:
     """The harness's numbers for one dataset, in the shape the reporting rule reads (issue #91).
 
@@ -3658,8 +3943,8 @@ def harbor_report(arm_dir: Path, benchmark: str = "terminal_bench") -> dict[str,
     metrics = harbor_metrics(arm_dir, benchmark)
     if not metrics:
         return {}
-    report = {"name": benchmark, "metrics": [{"name": name, "score": value["score"], "num": value["num"]}
-                                             for name, value in metrics.items()]}
+    report: dict[str, Any] = {"name": benchmark, "metrics": [{"name": name, "score": value["score"], "num": value["num"]}
+                                                             for name, value in metrics.items()]}
     report["primary_metric_identity"] = {"name": "mean_reward"}
     # The tasks the mean was read on: a task with no readable trial is out of it, so two sides that could read other
     # tasks put means on other sets, and the card compares the sets before the means (issue #971).
@@ -3667,6 +3952,9 @@ def harbor_report(arm_dir: Path, benchmark: str = "terminal_bench") -> dict[str,
     stats = harbor_stats(arm_dir, benchmark)
     if stats:
         report["harness_stats_named"] = stats
+    tool_calls = harbor_tool_call_summary(arm_dir, benchmark)
+    if tool_calls is not None:
+        report["tool_calls"] = tool_calls
     return report
 
 
@@ -4936,6 +5224,21 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
             if task in EXECUTION_BENCHMARKS and not mismatched_sample and not mismatched_repeats:
                 entry["subproblem_pairs"] = subproblem_pairs(base_dir, edited_dir, task, seed, n_resamples,
                                             no_timestamp, no_timestamp)
+        if (
+            task in AGENT_BENCHMARKS and key_b == key_a
+            and not mismatched_sample and not mismatched_limits and not mismatched_repeats
+        ):
+            tc_cmp = compare_agent_tool_calls(
+                base_dir=base_dir,
+                edited_dir=edited_dir,
+                before_report=before["scores"].get(task),
+                after_report=after["scores"].get(task),
+                benchmark=task,
+                seed=seed,
+                n_resamples=n_resamples,
+            )
+            if tc_cmp is not None:
+                entry["tool_calls"] = tc_cmp
         # Item-level flips + exact McNemar test, generation output degeneration, and per-task red flags (issue #919).
         if common and key_b == key_a:
             non_binary = set(AGENT_BENCHMARKS)

@@ -1024,7 +1024,7 @@ def agentic_evidence(run_dir: Path, manifest: dict, base: str | None,
     one the call was told it scored.
     """
     from .eval_profile import canonical_eval_profile
-    from .evaluate.capability import report_score
+    from .evaluate.capability import compare_agent_tool_calls, report_score
 
     events = manifest.get("events", []) or []
     written = max((i for i, e in enumerate(events)
@@ -1035,6 +1035,7 @@ def agentic_evidence(run_dir: Path, manifest: dict, base: str | None,
                       if e.get("event") == "agentic" and (e.get("details") or {}).get("side")} - {None})
     rows: list[tuple[str, float | None, float | None, dict | None, dict | None]] = []
     read_as: dict[str, str] = {}
+    tool_calls: dict[str, dict[str, Any]] = {}
     def record_of(side: str, runner: str, details: dict) -> dict | None:
         # A call keeps its record under a name of its own; a call made before that wrote one record per runner and
         # side, which the next call replaced (issue #972).
@@ -1189,6 +1190,13 @@ def agentic_evidence(run_dir: Path, manifest: dict, base: str | None,
                 row = (task, report_score(before[task]), report_score(after[task]),
                        sample_of(sample, task), served, scaled)
                 rows.append((*row, rep_info) if rep_info is not None else row)
+                tc_cmp = compare_agent_tool_calls(
+                    before_report=before[task],
+                    after_report=after[task],
+                    benchmark=task,
+                )
+                if tc_cmp is not None:
+                    tool_calls[task] = tc_cmp
             read_as[runner] = "shown" if order else "the two sides share no benchmark scored on the same metric"
             if apart:
                 read_as[runner] += ("; " if order else " and format; ") + (
@@ -1243,8 +1251,11 @@ def agentic_evidence(run_dir: Path, manifest: dict, base: str | None,
             readings.append((group, text))
         read_as[runner] = readings[0][1] if len(readings) == 1 else "; ".join(
             f"{', '.join(str(task) for task in group)}: {text}" for group, text in readings)
-    return {"rows": rows, "read_as": read_as,
-            "unattributed": bool(runners) and not rows}
+    out_evidence: dict[str, Any] = {"rows": rows, "read_as": read_as,
+                                    "unattributed": bool(runners) and not rows}
+    if tool_calls:
+        out_evidence["tool_calls"] = tool_calls
+    return out_evidence
 
 
 def reference_evidence(
