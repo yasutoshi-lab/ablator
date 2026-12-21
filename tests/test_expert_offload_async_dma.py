@@ -20,11 +20,13 @@ if Qwen3MoeConfig is None:
     pytest.skip("this transformers has no Qwen3-MoE to offload", allow_module_level=True)
 
 
-def _tiny_moe():
+def _tiny_moe(experts_implementation: str | None = None):
     torch.manual_seed(0)
     config = Qwen3MoeConfig(vocab_size=64, hidden_size=16, intermediate_size=32, moe_intermediate_size=8,
                             num_hidden_layers=2, num_attention_heads=2, num_key_value_heads=1, head_dim=8,
                             num_experts=6, num_experts_per_tok=2, decoder_sparse_step=1, mlp_only_layers=[])
+    if experts_implementation is not None:
+        config._experts_implementation = experts_implementation
     model = AutoModelForCausalLM.from_config(config, dtype=torch.float32)
     return model.eval()
 
@@ -532,12 +534,12 @@ def test_two_stage_overlap_matches_bits_and_runs_gate_up_before_down_ready_event
     """Issue #1193: intra-layer 2-stage separation preserves exact bit-for-bit outputs and starts gate_up GEMMs
     right after `stage_ready` while `down_proj` transfers in parallel on `copy_stream`."""
     ids = torch.randint(0, 64, (2, 4), generator=torch.Generator().manual_seed(21))
-    reference = _logits(_tiny_moe(), ids)
+    reference = _logits(_tiny_moe("eager"), ids)
 
     # 1) CPU output parity under explicit two_stage mode (exact on AVX-512/CUDA; allow 1-ULP float32 MKL
     #    alignment rounding ~7.5e-9 observed on AVX2 small-matrix sgemm when staging per-expert activations).
     monkeypatch.setenv(expert_offload.OVERLAP_MODE_ENV, "two_stage")
-    hooked = _tiny_moe()
+    hooked = _tiny_moe("eager")
     cpu_offload(hooked, execution_device=torch.device("cpu"))
     expert_offload.pin_offloaded_experts(hooked)
     out = _logits(hooked, ids)
@@ -557,7 +559,7 @@ def test_two_stage_overlap_matches_bits_and_runs_gate_up_before_down_ready_event
 
     monkeypatch.setattr(torch.nn.functional, "linear", spy_linear)
 
-    ref_model = _tiny_moe()
+    ref_model = _tiny_moe("eager")
     experts = ref_model.model.layers[0].mlp.experts
     torch.manual_seed(3)
     h = torch.randn(3, 16)
@@ -604,10 +606,10 @@ def test_chunked_ping_pong_eliminates_staging_fallbacks_matches_bits_and_overlap
     from ablator.generation import deterministic_audit_mode
 
     ids = torch.randint(0, 64, (3, 6), generator=torch.Generator().manual_seed(29))
-    reference = _logits(_tiny_moe(), ids)
+    reference = _logits(_tiny_moe("eager"), ids)
 
     # Compute exact size for 2 experts (out of 6) so a tight staging slot fits 2 experts but NOT all 6.
-    probe = _tiny_moe().model.layers[0].mlp.experts
+    probe = _tiny_moe("eager").model.layers[0].mlp.experts
     two_exp_aligned = sum(
         expert_offload._align_up(2 * p[0].numel() * p.element_size())
         for p in (probe.gate_up_proj, probe.down_proj)
@@ -615,7 +617,7 @@ def test_chunked_ping_pong_eliminates_staging_fallbacks_matches_bits_and_overlap
     assert two_exp_aligned > 0
 
     # 1) Auto-chunked mode under tight staging cap -> 100% staging hit rate, 0 fallbacks, exact bit match!
-    hooked = _tiny_moe()
+    hooked = _tiny_moe("eager")
     cpu_offload(hooked, execution_device=torch.device("cpu"))
     expert_offload.pin_offloaded_experts(hooked, max_staging_bytes=2 * two_exp_aligned)
 
@@ -657,7 +659,7 @@ def test_chunked_ping_pong_eliminates_staging_fallbacks_matches_bits_and_overlap
 
     monkeypatch.setattr(torch.nn.functional, "linear", spy_linear)
 
-    ref_model = _tiny_moe()
+    ref_model = _tiny_moe("eager")
     experts = ref_model.model.layers[0].mlp.experts
     torch.manual_seed(7)
     h = torch.randn(4, 16)
@@ -805,3 +807,52 @@ def test_skip_unique_sync_when_full_expert_routing_is_certain(monkeypatch):
     out_small = _logits(hooked, small_ids)
     assert torch.equal(out_small, ref_small)
     assert unique_calls == 2
+
+
+def test_grouped_mm_disables_custom_swiglu_and_deterministic_audit_pins_single_path(monkeypatch):
+    """Issue #1266:
+    1. When `_experts_implementation != 'eager'` (e.g. default `grouped_mm`), custom eager SwiGLU pipeline is not used.
+    2. Under `deterministic_audit_mode(True)`, hot-pool population and batch size variations always take the same
+       `standard_forward` execution path and record it in provenance.
+    """
+    from ablator.generation import deterministic_audit_mode
+
+    ids_small = torch.randint(0, 64, (1, 2), generator=torch.Generator().manual_seed(41))
+    ids_large = torch.randint(0, 64, (3, 6), generator=torch.Generator().manual_seed(42))
+
+    # 1. Default grouped_mm config must not run custom eager SwiGLU two_stage/chunked even when OVERLAP_MODE=two_stage.
+    monkeypatch.setenv(expert_offload.OVERLAP_MODE_ENV, "two_stage")
+    m_grouped = _tiny_moe("grouped_mm")
+    cpu_offload(m_grouped, execution_device=torch.device("cpu"))
+    expert_offload.pin_offloaded_experts(m_grouped)
+    _logits(m_grouped, ids_large)
+    prov_grouped = expert_offload.get_expert_execution_provenance(m_grouped)
+    assert prov_grouped["paths_used"] == ["standard_forward"]
+    assert expert_offload.get_staging_stats(m_grouped)["two_stage_forwards"] == 0
+
+    # 2. Under deterministic_audit_mode(True), even eager + populated hot pool (all-hot) + OVERLAP_MODE=two_stage
+    #    must stay strictly on `standard_forward`.
+    m_eager = _tiny_moe("eager")
+    cpu_offload(m_eager, execution_device=torch.device("cpu"))
+    expert_offload.pin_offloaded_experts(m_eager)
+    probe = m_eager.model.layers[0].mlp.experts
+    per_exp = sum(p[0].numel() * p.element_size() for p in (probe.gate_up_proj, probe.down_proj))
+
+    with deterministic_audit_mode(True):
+        out_before_hot = _logits(m_eager, ids_small)
+        # Populate ALL 6 experts into hot pool so non-audit mode would switch to `all_hot_direct`.
+        expert_offload.populate_hot_experts(
+            m_eager,
+            max_bytes=12 * per_exp,
+            counts={
+                "model.layers.0.mlp.experts": [10, 10, 10, 10, 10, 10],
+                "model.layers.1.mlp.experts": [10, 10, 10, 10, 10, 10],
+            },
+        )
+        out_after_hot = _logits(m_eager, ids_small)
+        _logits(m_eager, ids_large)
+        prov_audit = expert_offload.get_expert_execution_provenance(m_eager)
+
+    assert torch.equal(out_before_hot, out_after_hot)
+    assert prov_audit["deterministic_audit"] is True
+    assert prov_audit["paths_used"] == ["standard_forward"]

@@ -1653,8 +1653,42 @@ def _supports_swiglu_pipeline(module: Any, state: dict[str, Any], hidden_states:
         return False
     if hidden_states.dim() >= 1 and hidden_states.shape[-1] != gu.shape[2]:
         return False
+    # Transformers 5.x wraps routed experts with `@use_experts_implementation` (default `grouped_mm`).
+    # Only allow the custom eager SwiGLU pipeline when the module's implementation is explicitly eager
+    # (or unset on standalone test stubs) so eager and grouped_mm kernels never mix (issue #1266).
+    experts_impl = getattr(getattr(module, "config", None), "_experts_implementation", None)
+    if experts_impl is not None and str(experts_impl) != "eager":
+        return False
     orig_fwd = getattr(module, "_ablator_forward", None)
     return getattr(orig_fwd, "__func__", None) is type(module).forward
+
+
+def _record_execution_path(module: Any, path_name: str) -> None:
+    counts = getattr(module, "_ablator_execution_paths", None)
+    if counts is None:
+        counts = {}
+        module._ablator_execution_paths = counts
+    counts[path_name] = int(counts.get(path_name, 0)) + 1
+
+
+def get_expert_execution_provenance(model: Any) -> dict[str, Any]:
+    """Return provenance of which offloaded expert execution paths ran on `model` (issue #1266)."""
+    from .generation import is_deterministic_audit
+
+    totals: dict[str, int] = {}
+    per_module: dict[str, dict[str, int]] = {}
+    for name, mod in _iter_pinned_modules(model):
+        counts = getattr(mod, "_ablator_execution_paths", None) or {}
+        if counts:
+            per_module[name] = dict(counts)
+            for k, v in counts.items():
+                totals[k] = totals.get(k, 0) + int(v)
+    return {
+        "deterministic_audit": bool(is_deterministic_audit()),
+        "paths_used": sorted(totals.keys()),
+        "path_counts": totals,
+        "per_module": per_module,
+    }
 
 
 def get_staging_stats(model: Any) -> dict[str, int]:
@@ -2062,12 +2096,16 @@ def _routed_forward(self, hidden_states, top_k_index, *args, **kwargs):
     use_cuda_stream = device.type == "cuda" and pool is not None and pool.copy_stream is not None
     compute_stream = torch.cuda.current_stream(device) if use_cuda_stream else None
     total_assignments = int(top_k_index.numel())
+    from .generation import is_deterministic_audit
 
-    # Check inter-layer prefetched staging slot (issue #1193).
+    audit_active = is_deterministic_audit()
+
+    # Check inter-layer prefetched staging slot (issue #1193). Disabled under --deterministic-audit so hot-pool
+    # / prefetch state never switches execution kernels across runs or batches (issue #1266).
     prefetched = pool.prefetched if pool is not None else None
     if prefetched is not None:
         pool.prefetched = None
-        if prefetched["module"] is self and not needs_autograd_lifetime:
+        if not audit_active and prefetched["module"] is self and not needs_autograd_lifetime:
             p_slot = prefetched["slot_idx"]
             p_bufs = prefetched["buffers"]
             p_used = prefetched["used_slot"]
@@ -2086,6 +2124,7 @@ def _routed_forward(self, hidden_states, top_k_index, *args, **kwargs):
                 _try_enqueue_next_layer_prefetch(
                     self, pool, total_assignments, use_cuda_stream=use_cuda_stream, compute_stream=compute_stream,
                 )
+                _record_execution_path(self, "prefetch")
                 return self._ablator_forward(dev_hidden, top_k_index, *dev_args, **kwargs)
             finally:
                 if p_used and use_cuda_stream:
@@ -2101,11 +2140,8 @@ def _routed_forward(self, hidden_states, top_k_index, *args, **kwargs):
             _align_up(self._parameters[p].numel() * self._parameters[p].element_size()) for p in state["names"]
         )
     swiglu_capable = _supports_swiglu_pipeline(self, state, hidden_states, args, kwargs, needs_autograd_lifetime)
-    overlap_mode = _resolve_overlap_mode() if swiglu_capable else "off"
-    from .generation import is_deterministic_audit
-
-    audit_active = is_deterministic_audit()
-    chunk_override = _resolve_chunk_experts() if swiglu_capable else None
+    overlap_mode = "off" if audit_active else (_resolve_overlap_mode() if swiglu_capable else "off")
+    chunk_override = _resolve_chunk_experts() if (swiglu_capable and not audit_active) else None
     per_expert_raw_bytes = sum(
         self._parameters[p][0].numel() * self._parameters[p].element_size() for p in state["names"]
     )
@@ -2158,8 +2194,10 @@ def _routed_forward(self, hidden_states, top_k_index, *args, **kwargs):
 
     # All-hot fast path: every picked expert is already resident on `device` and autograd does not need a private
     # weight snapshot -> bind resident tensors directly with zero copies and zero staging overhead.
+    # Disabled under --deterministic-audit so hot-pool population never switches execution paths (issue #1266).
     all_hot_direct = (
-        hot_pool is not None
+        not audit_active
+        and hot_pool is not None
         and hot_pool.n_hot > 0
         and n_picked > 0
         and n_cold == 0
@@ -2189,6 +2227,7 @@ def _routed_forward(self, hidden_states, top_k_index, *args, **kwargs):
             )
             if had_num_experts:
                 self.num_experts = hot_pool.n_hot
+            _record_execution_path(self, "all_hot_direct")
             return self._ablator_forward(dev_hidden, forward_index, *dev_args, **kwargs)
         finally:
             if had_num_experts:
@@ -2241,6 +2280,7 @@ def _routed_forward(self, hidden_states, top_k_index, *args, **kwargs):
             )
             dev_hidden = hidden_states.to(device)
             dev_weights = args[0].to(device) if torch.is_tensor(args[0]) else args[0]
+            _record_execution_path(self, "swiglu_chunked")
             return _swiglu_chunked_ping_pong(
                 self, dev_hidden, top_k_index, dev_weights, active_ids, chunk_size,
                 count=count, device=device, pool=pool, hot_pool=hot_pool, hot_slot_map=hot_slot_map,
@@ -2283,6 +2323,7 @@ def _routed_forward(self, hidden_states, top_k_index, *args, **kwargs):
             else:
                 fwd_idx = top_k_index
                 eff_n = count
+            _record_execution_path(self, "swiglu_two_stage")
             return _swiglu_two_stage_forward(
                 self, dev_hidden, fwd_idx, dev_weights,
                 eff_num_experts=eff_n, device=device, pool=pool, hot_pool=hot_pool,
@@ -2395,14 +2436,16 @@ def _routed_forward(self, hidden_states, top_k_index, *args, **kwargs):
             if used_slot and pool.slots[slot_idx].is_cuda:
                 pool.slots[slot_idx].record_stream(compute_stream)
             slot_dispatched = used_slot
-            _try_enqueue_next_layer_prefetch(
-                self, pool, total_assignments, use_cuda_stream=True, compute_stream=compute_stream,
-            )
+            if not audit_active:
+                _try_enqueue_next_layer_prefetch(
+                    self, pool, total_assignments, use_cuda_stream=True, compute_stream=compute_stream,
+                )
         else:
             _prepare_buffers()
             hidden_states, forward_index, args = _prepare_inputs()
         if use_compact and had_num_experts:
             self.num_experts = n_picked
+        _record_execution_path(self, "standard_forward")
         return self._ablator_forward(hidden_states, forward_index, *args, **kwargs)
     finally:
         if slot_dispatched and pool is not None:
