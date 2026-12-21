@@ -890,6 +890,16 @@ class StrengthSearch:
                     self._snapshot_taken_by_run = self._run_number
 
             self._subspace_energy()
+            extra_proj_kwargs: dict[str, Any] = {}
+            proj_mode = getattr(self, "projection_mode", "origin")
+            anc_mean = getattr(self, "anchor_mean", None)
+            anc_prov = getattr(self, "anchor_provenance", None)
+            if proj_mode != "origin" or anc_mean is not None or anc_prov is not None:
+                extra_proj_kwargs = {
+                    "projection_mode": proj_mode,
+                    "anchor_mean": anc_mean,
+                    "anchor_provenance": anc_prov,
+                }
             stats = apply_edit(
                 self.model, self.direction,
                 attn_alphas={i: float(self.kernel[i] * alpha_attn) for i in range(self.num_layers)
@@ -904,9 +914,7 @@ class StrengthSearch:
                                if i not in self.excluded_set} if self.targets == "out+qkv" else None),
                 input_gains=self.input_gains, input_gain_by_name=self.input_gain_by_name,
                 undo=self._snapshot,
-                projection_mode=getattr(self, "projection_mode", "origin"),
-                anchor_mean=getattr(self, "anchor_mean", None),
-                anchor_provenance=getattr(self, "anchor_provenance", None),
+                **extra_proj_kwargs,
             )
         energy = self._trial_energy(alpha_attn, alpha_mlp, stats.get("by_row") or {}, alpha_in)
         energy_ok = bool(self.energy_budget is None or energy["mean"] <= self.energy_budget)
@@ -1082,9 +1090,19 @@ class StrengthSearch:
                 # Every weight the trial writes is recorded first, so the next trial edits the weights the first one
                 # did (issue #1046).
                 undo=self._snapshot,
-                projection_mode=getattr(self, "projection_mode", "origin"),
-                anchor_mean=getattr(self, "anchor_mean", None),
-                anchor_provenance=getattr(self, "anchor_provenance", None),
+                **(
+                    {
+                        "projection_mode": getattr(self, "projection_mode", "origin"),
+                        "anchor_mean": getattr(self, "anchor_mean", None),
+                        "anchor_provenance": getattr(self, "anchor_provenance", None),
+                    }
+                    if (
+                        getattr(self, "projection_mode", "origin") != "origin"
+                        or getattr(self, "anchor_mean", None) is not None
+                        or getattr(self, "anchor_provenance", None) is not None
+                    )
+                    else {}
+                ),
             )
 
         # Cost-ascending Gate Cascade (issue #1191):
@@ -4062,7 +4080,13 @@ def apply_final_edit(model, direction: torch.Tensor, alpha_attn: float, alpha_ml
         # The same gain and the same reading the search ran its trials on, so the saved model is the intervention the
         # record names (issue #508).
         input_gains=gains, input_gain_by_name=block.get("per_module") or {},
-        projection_mode=projection_mode,
-        anchor_mean=anchor_mean,
-        anchor_provenance=anchor_provenance,
+        **(
+            {
+                "projection_mode": projection_mode,
+                "anchor_mean": anchor_mean,
+                "anchor_provenance": anchor_provenance,
+            }
+            if (projection_mode != "origin" or anchor_mean is not None or anchor_provenance is not None)
+            else {}
+        ),
     )
