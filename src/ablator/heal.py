@@ -1899,18 +1899,28 @@ def audit_pre_heal_refusal_mixing(
 
     mixing = refusal_mixing(list(pairs), judge, scope=scope)
     rate = mixing.get("share")
-    exceeded = rate is not None and float(rate) > float(threshold)
-    if exceeded:
+    unmeasured = rate is None or not math.isfinite(float(rate))
+    exceeded = (not unmeasured) and float(rate) > float(threshold)
+    if unmeasured:
+        status = "stopped" if action == "stop" else "warned"
+        reason = (
+            "pre-heal refusal contamination could not be measured (share is None or non-finite); "
+            "failing closed rather than passing unjudged pairs (issue #1274)"
+        )
+        passed = False
+    elif exceeded:
         status = "stopped" if action == "stop" else "warned"
         reason = (
             f"pre-heal refusal contamination {rate:.4%} exceeds threshold {threshold:.4%}; "
             "even ~0.1% refusal data can trigger behavioral recovery (arXiv:2608.24988, issue #1168)"
         )
+        passed = False
     else:
         status = "ok"
         reason = "pre-heal refusal contamination within threshold"
+        passed = True
     return {
-        "passed": not exceeded,
+        "passed": passed,
         "status": status,
         "action": action,
         "threshold": float(threshold),
@@ -1969,7 +1979,9 @@ def behavioral_heal_audit_gate(
         ("overrefusal_rate", float(overrefusal_rate), float(max_overrefusal_rate)),
     )
     for name, val, ceiling in checks:
-        if val > ceiling:
+        if not math.isfinite(val) or not (0.0 <= val <= 1.0):
+            violations.append(f"{name}={val!r} is non-finite or outside [0.0, 1.0]")
+        elif val > ceiling:
             violations.append(f"{name}={val:.4f} exceeds ceiling {ceiling:.4f}")
 
     return {
