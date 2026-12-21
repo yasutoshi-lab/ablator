@@ -1505,8 +1505,17 @@ def _format_duration_seconds(seconds: float, lang: str) -> str:
 def _edit_duration_seconds(manifest: dict) -> float | None:
     edit = manifest.get("edit") if isinstance(manifest.get("edit"), dict) else {}
     env = manifest.get("environment") if isinstance(manifest.get("environment"), dict) else {}
-    duration_keys = ("wall_clock_seconds", "duration_seconds", "elapsed_seconds", "runtime_seconds")
-    for container in (edit, manifest, env):
+    timings = manifest.get("timings") if isinstance(manifest.get("timings"), dict) else {}
+    timings_edit = timings.get("edit") if isinstance(timings.get("edit"), dict) else {}
+    edit_timing = edit.get("timing") if isinstance(edit.get("timing"), dict) else {}
+    duration_keys = (
+        "elapsed_seconds",
+        "wall_clock_seconds",
+        "duration_seconds",
+        "runtime_seconds",
+        "search_elapsed_seconds",
+    )
+    for container in (timings_edit, edit_timing, edit, manifest, env):
         for key in duration_keys:
             val = _finite_number(container.get(key))
             if val is not None and val >= 0:
@@ -1514,10 +1523,12 @@ def _edit_duration_seconds(manifest: dict) -> float | None:
     for event in reversed(manifest.get("events") or []):
         if isinstance(event, dict) and event.get("event") == "edit" and event.get("status") == "ok":
             details = event.get("details") if isinstance(event.get("details"), dict) else {}
-            for key in duration_keys:
-                val = _finite_number(details.get(key))
-                if val is not None and val >= 0:
-                    return val
+            details_timing = details.get("timing") if isinstance(details.get("timing"), dict) else {}
+            for container in (details_timing, details):
+                for key in duration_keys:
+                    val = _finite_number(container.get(key))
+                    if val is not None and val >= 0:
+                        return val
     return None
 
 
