@@ -11,7 +11,7 @@ REPO = Path(__file__).resolve().parents[1]
 def test_a_file_importing_tests_as_a_package_passes_when_run_alone(tmp_path):
     # run from a directory that is not the repo, in one process (no xdist), so nothing but the repo's own pytest
     # settings puts the repo root on the path
-    target = REPO / "tests" / "test_restore.py"
+    target = REPO / "tests" / "test_hub_card.py"
     assert "from tests." in target.read_text(encoding="utf-8")
     done = subprocess.run([sys.executable, "-m", "pytest", "-q", "-n0", "-p", "no:cacheprovider",
                            "--rootdir", str(REPO), "-c", str(REPO / "pyproject.toml"), str(target)],
@@ -24,7 +24,7 @@ def test_an_installed_tests_package_does_not_shadow_this_one(tmp_path):
     other = tmp_path / "elsewhere" / "tests"
     other.mkdir(parents=True)
     (other / "__init__.py").write_text("", encoding="utf-8")
-    target = REPO / "tests" / "test_restore.py"
+    target = REPO / "tests" / "test_hub_card.py"
     env = {**os.environ, "PYTHONPATH": str(other.parent)}
     done = subprocess.run([sys.executable, "-m", "pytest", "-q", "-n0", "-p", "no:cacheprovider",
                            "--rootdir", str(REPO), "-c", str(REPO / "pyproject.toml"), str(target)],
