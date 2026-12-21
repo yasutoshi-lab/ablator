@@ -349,6 +349,32 @@ def test_tiny_refusal_drop_above_max_sufficient_refusal_not_certified():
     assert all(r["sufficient"] is False and r["sufficient_set"] == [] for r in payload["runs"])
 
 
+def test_low_baseline_never_prunes_to_empty_sufficient_set():
+    # Regression test: baseline refusal=0.04, full=0.0, stage2_threshold=0.05.
+    # Pruning must stop before reaching the empty set (refusal 0.04 == baseline) so the certified
+    # sufficient set strictly reduces refusal relative to baseline.
+    candidates = ["layer_0.attn", "layer_0.mlp"]
+
+    def proxy_fn(subset: tuple[str, ...]) -> float:
+        return 1.0 - (1.0 if "layer_0.attn" in subset else 0.0)
+
+    def refusal_fn(subset: tuple[str, ...]) -> float:
+        return 0.0 if "layer_0.attn" in subset else 0.04
+
+    res = run_single_backward_elimination(
+        candidates,
+        proxy_fn=proxy_fn,
+        refusal_fn=refusal_fn,
+        stage1_threshold=0.85,
+        stage2_threshold=0.05,
+        max_sufficient_refusal=0.15,
+        seed=0,
+    )
+    assert res["sufficient"] is True
+    assert res["sufficient_set"] == ["layer_0.attn"]
+    assert res["final_refusal_rate"] < res["base_refusal_rate"]
+
+
 def test_unreadable_judge_raises_instead_of_zero_refusal(monkeypatch):
     model = _TinyCausalLM(num_layers=2, hidden=8, inter=6)
     tokenizer = _TinyTokenizer()

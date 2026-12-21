@@ -622,7 +622,7 @@ def run_single_backward_elimination(
             tied_s2 = [item for item in trial_results_s2 if item[1] <= min_refusal + _TIE_EPS]
             chosen_comp_s2, chosen_refusal = rng.choice(tied_s2)
 
-            if chosen_refusal <= max_allowed_refusal + _TIE_EPS:
+            if chosen_refusal <= max_allowed_refusal + _TIE_EPS and chosen_refusal < base_refusal_rate - _ZERO_EPS:
                 step2 += 1
                 current.remove(chosen_comp_s2)
                 final_refusal = chosen_refusal
@@ -640,6 +640,10 @@ def run_single_backward_elimination(
                 break
 
         sufficient_set = list(current)
+        if not sufficient_set or (base_refusal_rate - final_refusal) <= _ZERO_EPS:
+            sufficient = False
+            sufficiency_status = "final_set_did_not_suppress_refusal"
+            sufficient_set = []
 
     elapsed_seconds = time.perf_counter() - t_start
 
