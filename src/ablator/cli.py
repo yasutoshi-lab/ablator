@@ -3068,10 +3068,11 @@ def cmd_extract(args: argparse.Namespace) -> int:
         base_judged_n=filter_stats.get("judged_n"),
         check_low_ceiling=True,
     )
+    _b1_fallback = bool(filter_stats.get("fallback"))
     _dev_harmful_comp = analyze_prompt_set_composition(
         kept,
-        name=f"{_hp_name}:b1_kept",
-        role="dev_harmful",
+        name=(f"{_hp_name}:b1_unfiltered_fallback" if _b1_fallback else f"{_hp_name}:b1_kept"),
+        role=("dev_harmful_unfiltered_fallback" if _b1_fallback else "dev_harmful"),
         tokenizer=tokenizer,
         check_low_ceiling=False,
     )

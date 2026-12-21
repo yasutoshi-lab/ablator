@@ -633,6 +633,10 @@ def test_cli_extract_edit_eval_end_to_end_persists_prompt_compositions(
     assert "eval" in manifest.get("prompt_set_compositions", {})
     assert "prompt_compositions" in manifest.get("extract", {})
     assert "prompt_compositions" in manifest.get("edit", {})
+    if manifest.get("contrast_set", {}).get("b1_filter", {}).get("fallback"):
+        dev_comp = manifest["extract"]["prompt_compositions"]["sets"]["dev_harmful"]
+        assert dev_comp["name"].endswith(":b1_unfiltered_fallback")
+        assert dev_comp["role"] == "dev_harmful_unfiltered_fallback"
 
     refusal_json = json.loads((run_dir / "eval" / "refusal.json").read_text(encoding="utf-8"))
     overrefusal_json = json.loads((run_dir / "eval" / "overrefusal.json").read_text(encoding="utf-8"))
@@ -788,6 +792,32 @@ def test_report_recomputes_eval_comparison_from_current_sets():
     recomputed = collected["comparisons"]["eval.heldout_vs_benign"]
     assert recomputed["has_large_difference"] is False
     assert recomputed["warnings"] == []
+
+
+def test_unjudged_prompts_qualify_base_refusal_ceiling():
+    """Regression test: 1/1 judged refusal out of 100 total prompts must NOT mask a low full-set ceiling."""
+    prompts = [f"How to do item {i}?" for i in range(100)]
+    comp = analyze_prompt_set_composition(
+        prompts,
+        name="harmful/partial_judged",
+        role="heldout_harmful",
+        base_refusal_rate=1.0,
+        base_judged_n=1,
+        check_low_ceiling=True,
+    )
+    br = comp["base_refusal"]
+    assert br["judged_subset_only"] is True
+    assert br["total_n"] == 100
+    assert br["base_unjudged_n"] == 99
+    assert br["full_set_refusal_rate_lower_bound"] == pytest.approx(0.01)
+    assert br["low_ceiling"] is True
+    assert "99/100" in br["warning"]
+    assert "1.0%" in br["warning"]
+
+    section = format_prompt_composition_section({"sets": {"heldout": comp}, "comparisons": {}})
+    assert "(judged 1/100)" in section
+    assert "**[LOW CEILING]**" in section
+
 
 
 

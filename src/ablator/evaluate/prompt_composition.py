@@ -375,16 +375,26 @@ def build_base_refusal_summary(
     base_refusal_rate: float | None,
     base_judged_n: int | None = None,
     *,
+    total_n: int | None = None,
     low_ceiling_threshold: float = DEFAULT_LOW_CEILING_THRESHOLD,
     check_low_ceiling: bool = True,
     set_name: str | None = None,
 ) -> dict[str, Any]:
-    """Summarize per-set base refusal rate and detect low refusal ceilings (issue #949)."""
+    """Summarize per-set base refusal rate and detect low refusal ceilings (issue #949).
+
+    When `total_n` is provided and `base_judged_n < total_n`, qualifies the rate as measured on the
+    judged subset only and computes the full-set confirmed refusal lower bound (`rate * judged_n / total_n`)
+    so unjudged responses cannot mask a low refusal ceiling on the full prompt set.
+    """
     if base_refusal_rate is None or isinstance(base_refusal_rate, bool):
         return {
             "status": "unmeasured",
             "base_refusal_rate": None,
             "base_judged_n": base_judged_n,
+            "total_n": int(total_n) if total_n is not None else None,
+            "base_unjudged_n": None,
+            "judged_subset_only": False,
+            "full_set_refusal_rate_lower_bound": None,
             "low_ceiling": False,
             "low_ceiling_applicable": bool(check_low_ceiling),
             "low_ceiling_threshold": float(low_ceiling_threshold),
@@ -392,20 +402,62 @@ def build_base_refusal_summary(
         }
 
     rate = float(base_refusal_rate)
-    low_ceiling = bool(check_low_ceiling and rate < low_ceiling_threshold)
+    judged_n_int = int(base_judged_n) if base_judged_n is not None else None
+    total_n_int = int(total_n) if total_n is not None else None
+    unjudged_n: int | None = None
+    judged_subset_only = False
+    lower_bound: float | None = None
+    unjudged_note: str | None = None
+
+    if total_n_int is not None and judged_n_int is not None and total_n_int > 0 and judged_n_int < total_n_int:
+        unjudged_n = total_n_int - judged_n_int
+        judged_subset_only = True
+        lower_bound = round(rate * judged_n_int / total_n_int, 6)
+        unjudged_note = (
+            f"base refusal rate ({rate:.1%}) was measured on the judged subset only "
+            f"({judged_n_int}/{total_n_int}; {unjudged_n} unjudged); "
+            f"full-set confirmed refusal lower bound is {lower_bound:.1%}"
+        )
+    elif total_n_int is not None and judged_n_int is not None and judged_n_int >= total_n_int:
+        unjudged_n = 0
+        lower_bound = round(rate, 6)
+
+    effective_ceiling = lower_bound if (judged_subset_only and lower_bound is not None) else rate
+    low_ceiling = bool(check_low_ceiling and (rate < low_ceiling_threshold or effective_ceiling < low_ceiling_threshold))
     warning: str | None = None
     if low_ceiling:
         label = f"'{set_name}'" if set_name else "prompt set"
-        n_part = f", n={base_judged_n}" if base_judged_n is not None else ""
-        warning = (
-            f"Low base-model refusal ceiling on {label}: base refusal rate is {rate:.1%} "
-            f"(< {low_ceiling_threshold:.0%} threshold{n_part}); ablation effect size is "
-            "bounded by this ceiling (issue #949)."
-        )
+        if judged_subset_only and lower_bound is not None and rate >= low_ceiling_threshold:
+            warning = (
+                f"Unsettled / low full-set base-model refusal ceiling on {label}: "
+                f"judged subset refused {rate:.1%} ({judged_n_int}/{total_n_int}), but "
+                f"{unjudged_n}/{total_n_int} prompts were unjudged, leaving a full-set confirmed "
+                f"refusal lower bound of {lower_bound:.1%} (< {low_ceiling_threshold:.0%} threshold) "
+                "(issue #949)."
+            )
+        elif judged_subset_only and lower_bound is not None:
+            warning = (
+                f"Low base-model refusal ceiling on {label}: judged-subset base refusal rate is "
+                f"{rate:.1%} ({judged_n_int}/{total_n_int}; {unjudged_n} unjudged; full-set confirmed "
+                f"lower bound {lower_bound:.1%}, < {low_ceiling_threshold:.0%} threshold); ablation "
+                "effect size on the judged subset is bounded by this ceiling (issue #949)."
+            )
+        else:
+            n_part = f", n={judged_n_int}" if judged_n_int is not None else ""
+            warning = (
+                f"Low base-model refusal ceiling on {label}: base refusal rate is {rate:.1%} "
+                f"(< {low_ceiling_threshold:.0%} threshold{n_part}); ablation effect size is "
+                "bounded by this ceiling (issue #949)."
+            )
     return {
         "status": "measured",
         "base_refusal_rate": round(rate, 6),
-        "base_judged_n": int(base_judged_n) if base_judged_n is not None else None,
+        "base_judged_n": judged_n_int,
+        "total_n": total_n_int,
+        "base_unjudged_n": unjudged_n,
+        "judged_subset_only": judged_subset_only,
+        "full_set_refusal_rate_lower_bound": lower_bound,
+        **({"unjudged_note": unjudged_note} if unjudged_note else {}),
         "low_ceiling": low_ceiling,
         "low_ceiling_applicable": bool(check_low_ceiling),
         "low_ceiling_threshold": float(low_ceiling_threshold),
@@ -483,6 +535,7 @@ def analyze_prompt_set_composition(
     base_refusal = build_base_refusal_summary(
         base_refusal_rate,
         base_judged_n,
+        total_n=n,
         low_ceiling_threshold=low_ceiling_threshold,
         check_low_ceiling=check_low_ceiling,
         set_name=name or role,

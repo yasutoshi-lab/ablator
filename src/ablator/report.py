@@ -4932,10 +4932,14 @@ def format_prompt_composition_section(compositions: dict[str, Any]) -> str:
             br = comp.get("base_refusal") if isinstance(comp.get("base_refusal"), dict) else {}
             br_rate = br.get("base_refusal_rate", comp.get("base_refusal_rate"))
             br_n = br.get("base_judged_n", comp.get("base_judged_n"))
+            br_total = br.get("total_n", comp.get("n"))
+            judged_subset_only = bool(br.get("judged_subset_only"))
             low_ceil = bool(br.get("low_ceiling", comp.get("low_ceiling")))
             if br_rate is not None and not isinstance(br_rate, bool):
                 br_txt = f"{float(br_rate) * 100:.1f}%"
-                if br_n is not None:
+                if br_n is not None and judged_subset_only and br_total is not None:
+                    br_txt += f" (judged {br_n}/{br_total})"
+                elif br_n is not None:
                     br_txt += f" (n={br_n})"
                 if low_ceil:
                     br_txt += " **[LOW CEILING]**"
