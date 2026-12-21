@@ -45,6 +45,8 @@ EVAL_FLAGS_READ_ONLY_WITH = {
     "political_judge_model": ("political_set",),
     "political_language_script": ("political_set",),
     "benign_prefix_source": ("benign_prefix_lengths",),
+    "mixed_strategy": ("mixed_language_eval", "mixed_languages"),
+    "mixed_seed": ("mixed_language_eval", "mixed_languages"),
 }
 
 

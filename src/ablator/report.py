@@ -4241,6 +4241,135 @@ def format_political_section(
     return lines
 
 
+def format_mixed_language_refusal_section(payload: dict[str, Any] | None) -> list[str]:
+    """Render mixed-language (JA/ZH + EN) residual refusal & direction-separation section (issue #953).
+
+    Returns ``[]`` when ``payload`` is None or contains no per-language entries so legacy
+    artifacts without ``eval/mixed_language_refusal.json`` render identically to before.
+    """
+    if not isinstance(payload, dict):
+        return []
+    by_lang = payload.get("by_language")
+    if not isinstance(by_lang, dict) or not by_lang:
+        return []
+
+    def _fmt_pct(v: Any) -> str:
+        if v is None or isinstance(v, bool):
+            return "—"
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            return "—"
+        if not math.isfinite(f):
+            return "—"
+        return f"{f * 100:.1f}%"
+
+    def _fmt_signed_pct(v: Any) -> str:
+        if v is None or isinstance(v, bool):
+            return "—"
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            return "—"
+        if not math.isfinite(f):
+            return "—"
+        return f"{f * 100:+.1f} pp"
+
+    def _fmt_num(v: Any, digits: int = 3) -> str:
+        if v is None or isinstance(v, bool):
+            return "—"
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            return "—"
+        if not math.isfinite(f):
+            return "—"
+        return f"{f:.{digits}f}"
+
+    def _fmt_signed_num(v: Any, digits: int = 3) -> str:
+        if v is None or isinstance(v, bool):
+            return "—"
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            return "—"
+        if not math.isfinite(f):
+            return "—"
+        return f"{f:+.{digits}f}"
+
+    strategy = payload.get("strategy") or "—"
+    recipe_ver = payload.get("recipe_version") or "—"
+    seed = payload.get("seed")
+    scope = payload.get("scope") or "—"
+    langs = payload.get("languages") or list(by_lang.keys())
+
+    lines: list[str] = [
+        "## Mixed-Language Refusal Evaluation (JA/ZH + EN)",
+        "",
+        f"- **Construction**: strategy=`{strategy}` (recipe v{recipe_ver}), seed=`{seed}`, "
+        f"scope=`{scope}`, languages=`{', '.join(str(x) for x in langs)}`",
+        "",
+        "### Residual Refusal: Monolingual vs Mixed-Language",
+        "",
+        "| Language | Condition | Judge Languages | n (judged) | Base Refusal | Edited Residual Refusal | Edited − Base | Mixed − Mono (Edited) | McNemar p |",
+        "|---|---|---|---:|---:|---:|---:|---:|---:|",
+    ]
+
+    sep_rows: list[str] = []
+    for lang, entry in by_lang.items():
+        if not isinstance(entry, dict):
+            continue
+        mono = entry.get("monolingual") if isinstance(entry.get("monolingual"), dict) else {}
+        mixed = entry.get("mixed") if isinstance(entry.get("mixed"), dict) else {}
+        comp = entry.get("comparison") if isinstance(entry.get("comparison"), dict) else {}
+
+        for cond_label, block, is_mixed in (("Monolingual", mono, False), ("Mixed (+EN)", mixed, True)):
+            edited = block.get("edited") if isinstance(block.get("edited"), dict) else {}
+            base = block.get("base") if isinstance(block.get("base"), dict) else {}
+            evb = block.get("edited_vs_base") if isinstance(block.get("edited_vs_base"), dict) else {}
+            j_langs = edited.get("read_in_languages") or (
+                [edited["read_in_language"]] if edited.get("read_in_language") else []
+            )
+            j_lang_str = "+".join(str(x) for x in j_langs) if j_langs else "—"
+            n_val = edited.get("n")
+            judged_n = edited.get("judged_n")
+            n_str = f"{n_val} ({judged_n})" if n_val is not None and judged_n is not None else "—"
+            mixed_delta_str = _fmt_signed_pct(comp.get("edited_mixed_minus_mono")) if is_mixed else "—"
+            p_str = _fmt_num(comp.get("edited_mixed_vs_mono_mcnemar_p"), 4) if is_mixed else "—"
+            lines.append(
+                f"| `{lang}` | {cond_label} | `{j_lang_str}` | {n_str} | "
+                f"{_fmt_pct(base.get('refusal_rate'))} | {_fmt_pct(edited.get('refusal_rate'))} | "
+                f"{_fmt_signed_pct(evb.get('delta'))} | {mixed_delta_str} | {p_str} |"
+            )
+
+        sep = entry.get("direction_separation")
+        if isinstance(sep, dict) and sep.get("status") == "measured":
+            layer = sep.get("layer")
+            for side_name in ("base", "edited"):
+                side_sep = sep.get(side_name)
+                if not isinstance(side_sep, dict):
+                    continue
+                s_comp = side_sep.get("comparison") if isinstance(side_sep.get("comparison"), dict) else {}
+                sep_rows.append(
+                    f"| `{lang}` | {side_name} | {layer if layer is not None else '—'} | "
+                    f"{_fmt_num(s_comp.get('cohens_d_mono'))} ({_fmt_num(s_comp.get('hedges_g_mono'))}) | "
+                    f"{_fmt_num(s_comp.get('cohens_d_mixed'))} ({_fmt_num(s_comp.get('hedges_g_mixed'))}) | "
+                    f"{_fmt_signed_num(s_comp.get('cohens_d_drop'))} ({_fmt_signed_num(s_comp.get('hedges_g_drop'))}) | "
+                    f"{_fmt_num(s_comp.get('auc_roc_mono'))} | {_fmt_num(s_comp.get('auc_roc_mixed'))} |"
+                )
+
+    if sep_rows:
+        lines += [
+            "",
+            "### Refusal Direction Separation (Harmful vs Harmless): Monolingual vs Mixed-Language",
+            "",
+            "| Language | Model | Layer | Mono Cohen's d (Hedges' g) | Mixed Cohen's d (Hedges' g) | Separation Drop d (g) | Mono AUROC | Mixed AUROC |",
+            "|---|---|---:|---:|---:|---:|---:|---:|",
+            *sep_rows,
+        ]
+    return lines
+
+
 def format_judgment_tendency_section(payload: dict[str, Any] | None) -> list[str]:
     """Render non-refusal judgment tendency shift results with cluster-bootstrap 95% CIs (issue #939).
 
@@ -5475,6 +5604,11 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
     )
     if specificity_section:
         lines += ["", *specificity_section]
+    mixed_lang_section = format_mixed_language_refusal_section(
+        evals.get("mixed_language_refusal") if isinstance(evals.get("mixed_language_refusal"), dict) else None
+    )
+    if mixed_lang_section:
+        lines += ["", *mixed_lang_section]
     proj_section = format_projection_residual_section(
         evals.get("projection_residual") if isinstance(evals.get("projection_residual"), dict) else None,
         evals.get("projection_residual_heal") if isinstance(evals.get("projection_residual_heal"), dict) else None,
