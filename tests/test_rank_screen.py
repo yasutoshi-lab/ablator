@@ -258,3 +258,35 @@ def test_probe_responses_are_carried_into_the_rank_search(tiny_model_and_tokeniz
     probe = next(t for t in rank3["trials"] if t["alpha_attn"] == 1.0 and t["alpha_mlp"] == 0.0)
     # Inside rank 3's own search the probe's responses are still held under its trial id.
     assert seen[3][probe["trial_id"]] == [f"r{probe['trial_id']}"]
+
+
+def test_a_probe_with_unmeasured_kl_is_searched_after_the_ranks_under_the_budget(tiny_model_and_tokenizer):
+    """Review round 4: a probe the gate cascade stopped before KL is not read as over the budget."""
+    search, basis, base, _ = _setup(tiny_model_and_tokenizer, rates={1: 0.9, 2: 0.7, 3: 0.5},
+                                    kl_scale={1: 0.001, 2: 0.002, 3: 100.0}, refusal_target=0.0)
+    original = search._evaluate_trial
+
+    def unmeasured_on_rank2(*a, **k):
+        t = original(*a, **k)
+        if search.direction.shape[0] == 2 and not str(getattr(search, "_progress_context", "") or "").count("/"):
+            t["kl"], t["kl_ok"], t["energy_ok"] = None, False, False
+        return t
+
+    search._evaluate_trial = unmeasured_on_rank2
+    result = search.run_rank_search(basis, base, max_rank=3, alpha_max=2.0, iterations=1, rank_order="screen")
+    order = result["rank_order"]
+    assert order["kl_not_measured"] == [2]
+    assert order["order"] == [1, 2]
+    assert [e["rank"] for e in order["excluded"]] == [3]
+
+
+def test_the_fallback_searches_every_rank_without_the_skip_rule(tiny_model_and_tokenizer):
+    """Review round 4: with every probe over the budget, rank 1 upward is searched in full."""
+    search, basis, base, _ = _setup(tiny_model_and_tokenizer, rates={1: 0.9, 2: 0.95, 3: 0.95},
+                                    kl_scale={1: 2.0, 2: 2.0, 3: 2.0}, refusal_target=0.0)
+    # The probes (1.0, 0.5, 0.25) read KL 2, 0.5 and 0.125, all over 0.1; the bisection reaches 0.0625 (KL 0.008), so
+    # rank 1 finds a feasible choice that the skip rule would otherwise read rank 2's and rank 3's probes against.
+    result = search.run_rank_search(basis, base, max_rank=3, alpha_max=2.0, iterations=5, rank_order="screen")
+    order = result["rank_order"]
+    assert order["fallback"]
+    assert order["searched_in_order"] == [1, 2, 3] and order["not_searched"] == []

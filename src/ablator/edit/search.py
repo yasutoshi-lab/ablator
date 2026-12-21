@@ -3735,8 +3735,11 @@ class StrengthSearch:
             level = math.floor(float(rate) / width + 1e-9) if width > 0 else float(rate)
             return (level, p["rank"])
 
+        # A probe whose KL was not measured (the gate cascade stops at an earlier gate) says nothing about the budget,
+        # so its rank is not left out: it is searched after the ranks read under the budget (review round 4).
+        unread = sorted(r for r, p in last.items() if not p["kl_ok"] and p.get("kl") is None)
         if within:
-            order = [p["rank"] for p in sorted(within, key=_level)]
+            order = [p["rank"] for p in sorted(within, key=_level)] + unread
             fallback = None
             excluded = [{"rank": r, "reason": (f"its probe at alpha_attn {last[r]['alpha_attn']} read KL "
                                                f"{last[r]['kl']} over the budget {self.kl_budget}, so it was not "
@@ -3757,7 +3760,9 @@ class StrengthSearch:
                 "rounds": rounds, "order": order, "fallback": fallback, "excluded": excluded,
                 "order_named_by": (f"the ranks whose probe stayed under the KL budget, the lowest probe refusal rate "
                                    f"first; the rates are read in levels {SCREEN_TIE_ITEMS} items wide on the largest "
-                                   "judged count among the probes, and the lower rank goes first within a level"),
+                                   "judged count among the probes, and the lower rank goes first within a level; "
+                                   "the ranks whose probe KL was not measured follow, lowest rank first"),
+                "kl_not_measured": unread,
                 "skip_kl_share": SCREEN_SKIP_KL_SHARE, "tie_items": SCREEN_TIE_ITEMS,
             },
         }
@@ -3850,7 +3855,9 @@ class StrengthSearch:
         stopped_after = None
         runs_before = 1 if screen else 0
         for position, rank in enumerate(order):
-            if screen and rank_trials:
+            # The fallback searches rank 1 upward because no probe read under the budget, so no probe is read as a
+            # reason to skip a rank there (review round 4).
+            if screen and rank_trials and not screen["record"]["fallback"]:
                 skip = self._screen_skip(screen, rank, rank_trials)
                 if skip:
                     not_searched.append({"rank": rank, "reason": skip})
