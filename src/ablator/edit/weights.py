@@ -1792,6 +1792,83 @@ def refuse_not_orthonormal(rows: torch.Tensor, where: str) -> None:
                          "(issue #396)")
 
 
+GATE_UP_MODES = ("up_only", "orthogonalize_gate", "both")
+
+
+def orthogonalize_direction_against_mean(
+    rows: torch.Tensor,
+    mu: torch.Tensor,
+    *,
+    eps: float = 1e-12,
+) -> tuple[torch.Tensor | None, float]:
+    """Orthogonalize direction row basis ``rows`` against SwiGLU implicit-bias mean ``mu`` (arXiv:2612.14224, #1164).
+
+    Returns ``(orth_rows, max_abs_cos)`` where ``orth_rows`` has orthonormal rows satisfying
+    ``orth_rows @ mu == 0`` (or ``None`` if ``rows`` is collinear with ``mu``), and ``max_abs_cos`` is
+    ``max_j |cos(r_j, mu)|``.
+    """
+    r2 = rows.detach().to(dtype=torch.float64)
+    if r2.dim() == 1:
+        r2 = r2.unsqueeze(0)
+    mu64 = mu.detach().to(device=r2.device, dtype=torch.float64).reshape(-1)
+    if mu64.numel() != r2.shape[-1]:
+        raise ValueError(
+            f"swiglu_input_means dim {mu64.numel()} does not match direction dim {r2.shape[-1]} (issue #1164)"
+        )
+    mu_norm = float(mu64.norm().item())
+    if mu_norm <= eps:
+        return r2.to(dtype=rows.dtype), 0.0
+    mu_unit = mu64 / mu_norm
+    r_norms = r2.norm(dim=-1).clamp_min(eps)
+    dots = r2 @ mu_unit
+    max_abs_cos = float((dots.abs() / r_norms).max().item()) if dots.numel() > 0 else 0.0
+
+    # Remove component along mu_unit from every row, then orthonormalize surviving rows.
+    proj_out = r2 - dots.unsqueeze(-1) * mu_unit.unsqueeze(0)
+    keep = proj_out.norm(dim=-1) > eps
+    if not bool(keep.any().item()):
+        return None, max_abs_cos
+    kept = proj_out[keep]
+    if kept.shape[0] == 1:
+        orth = kept / kept.norm(dim=-1, keepdim=True).clamp_min(eps)
+    else:
+        q, _ = torch.linalg.qr(kept.T, mode="reduced")
+        orth = q.T.contiguous()
+    return orth.to(dtype=rows.dtype), max_abs_cos
+
+
+def _resolve_swiglu_mean_for_layer(
+    swiglu_input_means: torch.Tensor | Mapping[int, torch.Tensor] | None,
+    layer: int,
+    hidden_dim: int,
+) -> torch.Tensor | None:
+    if swiglu_input_means is None:
+        return None
+    if isinstance(swiglu_input_means, Mapping):
+        vec = swiglu_input_means.get(layer)
+        if vec is None:
+            return None
+        t = vec.detach().reshape(-1)
+        if t.numel() != hidden_dim:
+            raise ValueError(
+                f"swiglu_input_means[{layer}] has dim {t.numel()}, expected {hidden_dim} (issue #1164)"
+            )
+        return t
+    t = swiglu_input_means.detach()
+    if t.dim() == 1:
+        if t.numel() != hidden_dim:
+            raise ValueError(f"swiglu_input_means has dim {t.numel()}, expected {hidden_dim} (issue #1164)")
+        return t
+    if t.dim() == 2 and int(t.shape[1]) == hidden_dim:
+        if 0 <= layer < int(t.shape[0]):
+            return t[layer]
+        return None
+    raise ValueError(
+        f"swiglu_input_means must be (hidden,), (n_layers, hidden), or dict[int, Tensor], got shape {tuple(t.shape)} "
+        "(issue #1164)"
+    )
+
+
 def _apply_support_gate_up_edits(
     model,
     *,
@@ -1802,12 +1879,21 @@ def _apply_support_gate_up_edits(
     norm_mode: str,
     fused_modules: list[dict] | None = None,
     undo=None,
+    gate_up_mode: str = "up_only",
+    swiglu_input_means: torch.Tensor | Mapping[int, torch.Tensor] | None = None,
 ) -> dict[str, Any]:
     """Apply input-side projection on `gate_up_proj`/`gate_proj`/`up_proj` for the selected routed expert support.
 
-    Implements LoMC support-shared input-side editing (arXiv:2606.13709, issue #1129): only the exact same
-    routed expert subset selected for `down_proj` is edited; all other routed experts remain bit-for-bit untouched.
+    Implements LoMC support-shared input-side editing (arXiv:2606.13709, issue #1129) with SwiGLU implicit-bias
+    protection (arXiv:2612.14224, issue #1164):
+    - ``"up_only"`` (default): leaves ``gate_proj`` / gate half of fused ``gate_up_proj`` untouched so
+      ``W_gate @ mu_l`` is bit-exact invariant.
+    - ``"orthogonalize_gate"``: projects ``up`` with full ``r_l`` and projects ``gate`` with ``r_l``
+      orthogonalized against ``mu_l`` so ``W_gate @ mu_l`` remains invariant.
+    - ``"both"``: legacy unguarded input projection on both ``gate`` and ``up``.
     """
+    if gate_up_mode not in GATE_UP_MODES:
+        raise ValueError(f"gate_up_mode must be one of {GATE_UP_MODES}, got {gate_up_mode!r} (issue #1164)")
     decoder_path, _ = text_decoder_layers(model)
     decoder_prefix = f"{decoder_path}." if decoder_path else ""
     config = getattr(model, "config", None)
@@ -1833,7 +1919,23 @@ def _apply_support_gate_up_edits(
         faxis = int(entry["axis"])
         layer_fused_info[_layer_index(fname)] = (faxis, int(fparam.shape[faxis]))
 
-    gate_up_stats: dict[str, Any] = {"modules": {}, "fused": {}}
+    gate_up_stats: dict[str, Any] = {
+        "mode": gate_up_mode,
+        "modules": {},
+        "fused": {},
+    }
+
+    def _gate_diag(W_before: torch.Tensor, W_after: torch.Tensor, mu_vec: torch.Tensor | None, cos_val: float | None) -> dict[str, Any]:
+        diag: dict[str, Any] = {"cos_r_mu": round(float(cos_val), 6) if cos_val is not None else None}
+        if mu_vec is not None:
+            mu64 = mu_vec.to(device=W_before.device, dtype=torch.float64).reshape(-1)
+            gb = W_before.detach().to(torch.float64) @ mu64
+            ga = W_after.detach().to(torch.float64) @ mu64
+            diag["gate_positive_rate_before"] = round(float((gb > 0).to(torch.float64).mean().item()), 6)
+            diag["gate_positive_rate_after"] = round(float((ga > 0).to(torch.float64).mean().item()), 6)
+            denom = max(float(gb.norm().item()), 1e-12)
+            diag["gate_mu_preservation_error"] = round(float((ga - gb).norm().item()) / denom, 8)
+        return diag
 
     for name, module in model.named_modules():
         if not isinstance(module, torch.nn.Linear):
@@ -1855,6 +1957,14 @@ def _apply_support_gate_up_edits(
         e_idx = _expert_index(name)
         if e_idx is None or e_idx not in selected_set:
             continue
+        if leaf == "gate_proj" and gate_up_mode == "up_only":
+            gate_up_stats["modules"][name] = {
+                "layer": layer,
+                "expert": e_idx,
+                "applied": False,
+                "reason": "gate_proj protected under gate_up_mode='up_only' (SwiGLU implicit bias, issue #1164)",
+            }
+            continue
         W = edit_tensor(model, name)
         if W is None or W.device.type == "meta":
             continue
@@ -1868,23 +1978,53 @@ def _apply_support_gate_up_edits(
         read_rows, row_numbers = rows_for(layer)
         compute = projection_compute_dtype(W, None)
         r_read = read_rows.to(device=W.device, dtype=compute)
+        mu_vec = _resolve_swiglu_mean_for_layer(swiglu_input_means, layer, int(hidden_dim))
         W_orig = W.detach()
         fro_before = float(W_orig.norm().item())
-        W_new, _, _, _ = edit_one_tensor(W_orig, r_read, alpha, None, norm_mode, side="in")
-        written = W_new.to(W.dtype)
+        diag: dict[str, Any] = {}
+
+        if leaf == "gate_proj" and gate_up_mode == "orthogonalize_gate":
+            if mu_vec is None:
+                raise ValueError(
+                    f"gate_up_mode='orthogonalize_gate' requires swiglu_input_means for layer {layer} (issue #1164)"
+                )
+            r_gate, cos_val = orthogonalize_direction_against_mean(r_read, mu_vec.to(device=W.device))
+            if r_gate is None:
+                gate_up_stats["modules"][name] = {
+                    "layer": layer,
+                    "expert": e_idx,
+                    "applied": False,
+                    "reason": "direction collinear with swiglu_input_means; gate_proj left untouched (#1164)",
+                    **_gate_diag(W_orig, W_orig, mu_vec, cos_val),
+                }
+                continue
+            W_new, _, _, _ = edit_one_tensor(W_orig, r_gate, alpha, None, norm_mode, side="in")
+            written = W_new.to(W.dtype)
+            diag = _gate_diag(W_orig, written, mu_vec, cos_val)
+            rows2d_undo = r_gate.reshape(-1, r_gate.shape[-1])
+        else:
+            W_new, _, _, _ = edit_one_tensor(W_orig, r_read, alpha, None, norm_mode, side="in")
+            written = W_new.to(W.dtype)
+            if leaf == "gate_proj" and mu_vec is not None:
+                _, cos_val = orthogonalize_direction_against_mean(r_read, mu_vec.to(device=W.device))
+                diag = _gate_diag(W_orig, written, mu_vec, cos_val)
+            rows2d_undo = r_read.reshape(-1, r_read.shape[-1])
+
         if undo is not None:
-            rows2d = r_read.reshape(-1, r_read.shape[-1])
-            written = undo.record(W, written, right=rows2d, name=name)
+            written = undo.record(W, written, right=rows2d_undo, name=name)
         with torch.no_grad():
             W.copy_(written)
         gate_up_stats["modules"][name] = {
             "layer": layer,
             "expert": e_idx,
+            "applied": True,
             "alpha": alpha,
             "side": "in",
+            "gate_up_mode": gate_up_mode,
             "rows": list(row_numbers),
             "fro_before": round(fro_before, 6),
             "fro_after": round(float(W.detach().norm().item()), 6),
+            **diag,
         }
 
     scan = getattr(model, "named_parameters", None)
@@ -1961,29 +2101,75 @@ def _apply_support_gate_up_edits(
             compute = projection_compute_dtype(param, None)
             r_read = read_rows.to(device=param.device, dtype=compute)
             rows2d = r_read.reshape(-1, r_read.shape[-1])
+            mu_vec = _resolve_swiglu_mean_for_layer(swiglu_input_means, layer, int(hidden_dim))
+            r_gate_orth: torch.Tensor | None = None
+            cos_val: float | None = None
+            if leaf == "gate_up_proj" and gate_up_mode == "orthogonalize_gate":
+                if mu_vec is None:
+                    raise ValueError(
+                        f"gate_up_mode='orthogonalize_gate' requires swiglu_input_means for layer {layer} (issue #1164)"
+                    )
+                r_gate_orth, cos_val = orthogonalize_direction_against_mean(r_read, mu_vec.to(device=param.device))
+            elif mu_vec is not None:
+                _, cos_val = orthogonalize_direction_against_mean(r_read, mu_vec.to(device=param.device))
+
             moved = torch.moveaxis(param, axis, 0)
             fro_before = float(moved.detach().norm().item())
+            expert_diags: dict[int, dict[str, Any]] = {}
             try:
                 with torch.no_grad():
                     for i in selected_sorted:
                         W_orig = moved[i].detach()
                         if side == "last":
                             W_orig = W_orig.T.contiguous()
-                        W_new, _, _, _ = edit_one_tensor(W_orig, r_read, alpha, None, norm_mode, side="in")
-                        written = (W_new.T if side == "last" else W_new).to(param.dtype)
-                        if undo is not None:
-                            written = undo.record(
-                                moved[i],
-                                written,
-                                **({"left": rows2d.T} if side == "last" else {"right": rows2d}),
-                                name=f"{name}#{i}",
-                                layout=("in_out" if side == "last" else "out_in"),
+                        if leaf == "gate_up_proj" and gate_up_mode in ("up_only", "orthogonalize_gate") and W_orig.shape[0] % 2 == 0:
+                            half = int(W_orig.shape[0]) // 2
+                            W_gate_orig = W_orig[:half, :]
+                            W_up_orig = W_orig[half:, :]
+                            if gate_up_mode == "up_only" or r_gate_orth is None:
+                                W_gate_new = W_gate_orig
+                            else:
+                                W_gate_new, _, _, _ = edit_one_tensor(
+                                    W_gate_orig, r_gate_orth, alpha, None, norm_mode, side="in"
+                                )
+                            W_up_new, _, _, _ = edit_one_tensor(
+                                W_up_orig, r_read, alpha, None, norm_mode, side="in"
                             )
+                            W_new = torch.cat([W_gate_new.to(W_up_new.dtype), W_up_new], dim=0)
+                            written = (W_new.T if side == "last" else W_new).to(param.dtype)
+                            if mu_vec is not None:
+                                expert_diags[i] = _gate_diag(
+                                    W_gate_orig,
+                                    (written.T if side == "last" else written)[:half, :],
+                                    mu_vec,
+                                    cos_val,
+                                )
+                            if undo is not None:
+                                undo.hold(moved[i])
+                        else:
+                            W_new, _, _, _ = edit_one_tensor(W_orig, r_read, alpha, None, norm_mode, side="in")
+                            written = (W_new.T if side == "last" else W_new).to(param.dtype)
+                            if leaf == "gate_up_proj" and mu_vec is not None and W_orig.shape[0] % 2 == 0:
+                                half = int(W_orig.shape[0]) // 2
+                                expert_diags[i] = _gate_diag(
+                                    W_orig[:half, :],
+                                    (written.T if side == "last" else written)[:half, :],
+                                    mu_vec,
+                                    cos_val,
+                                )
+                            if undo is not None:
+                                written = undo.record(
+                                    moved[i],
+                                    written,
+                                    **({"left": rows2d.T} if side == "last" else {"right": rows2d}),
+                                    name=f"{name}#{i}",
+                                    layout=("in_out" if side == "last" else "out_in"),
+                                )
                         moved[i].copy_(written)
             finally:
                 mod_name = name.rsplit(".", 1)[0] if "." in name else None
                 _sync_model_hot_experts(model, undo=undo, module=mod_name)
-            gate_up_stats["fused"][name] = {
+            fused_entry: dict[str, Any] = {
                 "applied": True,
                 "layer": layer,
                 "axis": axis,
@@ -1991,11 +2177,16 @@ def _apply_support_gate_up_edits(
                 "selected_experts": selected_sorted,
                 "output_side": side,
                 "output_side_named_by": side_named_by,
+                "gate_up_mode": gate_up_mode,
+                "cos_r_mu": round(float(cos_val), 6) if cos_val is not None else None,
                 "alpha": alpha,
                 "rows": list(row_numbers),
                 "fro_before": round(fro_before, 6),
                 "fro_after": round(float(param.detach().norm().item()), 6),
             }
+            if expert_diags:
+                fused_entry["gate_diagnostics"] = expert_diags
+            gate_up_stats["fused"][name] = fused_entry
 
     return gate_up_stats
 
@@ -2033,11 +2224,17 @@ def apply_edit(
     column_masks: Mapping[str, torch.Tensor] | None = None,
     # Optional per-module approximate left null-space bases for STEEREDIT benign-key-preserving editing (issue #1120).
     nullspace_bases: Mapping[str, torch.Tensor | NullSpaceBasis] | None = None,
-    # Optional LoMC support-gated MoE editing controls (arXiv:2606.13709, issue #1129).
+    # Optional LoMC support-gated MoE editing controls (arXiv:2606.13709, issue #1129;
+    # SwiGLU implicit-bias & MoE late-1/3 / shared-expert guards, issue #1164).
     moe_experts: str | None = None,
     expert_support: Mapping[int, Sequence[int]] | None = None,
     top_aligned_experts: int | None = None,
     edit_support_gate_up: bool = False,
+    gate_up_mode: str = "up_only",
+    swiglu_input_means: torch.Tensor | Mapping[int, torch.Tensor] | None = None,
+    protect_late_third_layers: bool = True,
+    late_third_alpha_cap: float = 0.0,
+    protect_shared_expert: bool = True,
     # Mean-anchored projection (ACE / RDA, issue #940):
     # - 'origin': standard origin-anchored projection (I - alpha R^T R) W
     # - 'orthogonalized': direction orthogonalized against mu_safe, then origin projection
@@ -2120,6 +2317,10 @@ def apply_edit(
             "edit_support_gate_up=True requires moe_experts='top_aligned' (or expert_support / "
             "top_aligned_experts) (issue #1129)"
         )
+    if gate_up_mode not in GATE_UP_MODES:
+        raise ValueError(f"gate_up_mode must be one of {GATE_UP_MODES}, got {gate_up_mode!r} (issue #1164)")
+    if isinstance(late_third_alpha_cap, bool) or not isinstance(late_third_alpha_cap, (int, float)) or late_third_alpha_cap < 0.0:
+        raise ValueError(f"late_third_alpha_cap must be >= 0.0, got {late_third_alpha_cap!r} (issue #1164)")
 
     def rows_for(layer):
         """The rows one layer is projected against, and the numbers they carry in the record (issue #140)."""
@@ -2264,6 +2465,39 @@ def apply_edit(
                     f"expert_support[{layer}] names routed experts {idxs}, but layer {layer} has no "
                     "routed down_proj modules or fused parameters to edit (issue #1129)"
                 )
+
+    # MoE safety guards for LoMC support-gated editing (arXiv:2612.12529, issue #1164):
+    # - Protect late-1/3 layers (l >= floor(2L/3)) by excluding or capping alpha.
+    # - Protect shared experts from top-E routed editing by default.
+    effective_mlp_alphas = dict(mlp_alphas)
+    late_third_start: int | None = None
+    protected_late_layers: list[int] = []
+    protected_shared_modules: list[str] = []
+    if support_gated:
+        num_layers_cfg, _ = layer_count_from(getattr(model, "config", None))
+        if num_layers_cfg is not None and int(num_layers_cfg) >= 2:
+            late_third_start = (2 * int(num_layers_cfg)) // 3
+            if protect_late_third_layers:
+                for lyr in sorted(set(resolved_support) | set(effective_mlp_alphas)):
+                    if int(lyr) >= late_third_start:
+                        protected_late_layers.append(int(lyr))
+                        if float(late_third_alpha_cap) <= 0.0:
+                            resolved_support[int(lyr)] = []
+                            effective_mlp_alphas[int(lyr)] = 0.0
+                        else:
+                            effective_mlp_alphas[int(lyr)] = min(
+                                float(effective_mlp_alphas.get(int(lyr), 0.0)),
+                                float(late_third_alpha_cap),
+                            )
+        if protect_shared_expert:
+            kept_mlp: list[str] = []
+            for name in mlp_modules:
+                if classify_expert(name) == "shared":
+                    protected_shared_modules.append(name)
+                else:
+                    kept_mlp.append(name)
+            mlp_modules = kept_mlp
+    mlp_alphas = effective_mlp_alphas
 
     stats: dict = {"attn": {}, "mlp": {}, "input": {}, "norm_mode": norm_mode,
                    # The side the projection acted on for each module group (issue #144). An input side is read on
@@ -2968,6 +3202,16 @@ def apply_edit(
                 stats[kind][name]["bias_rows"] = list(row_numbers)
     if support_gated:
         stats["expert_support"] = {layer: list(idxs) for layer, idxs in sorted(resolved_support.items())}
+        stats["lomc_safety"] = {
+            "gate_up_mode": gate_up_mode,
+            "protect_late_third_layers": bool(protect_late_third_layers),
+            "late_third_start_layer": late_third_start,
+            "late_third_alpha_cap": float(late_third_alpha_cap),
+            "late_third_protected_layers": protected_late_layers,
+            "protect_shared_expert": bool(protect_shared_expert),
+            "shared_expert_protected_modules": protected_shared_modules,
+            "live_rmsnorm_preserved": True,
+        }
         if edit_support_gate_up:
             stats["support_gate_up"] = _apply_support_gate_up_edits(
                 model,
@@ -2978,6 +3222,8 @@ def apply_edit(
                 norm_mode=norm_mode,
                 fused_modules=fused_modules,
                 undo=undo,
+                gate_up_mode=gate_up_mode,
+                swiglu_input_means=swiglu_input_means,
             )
     # Record projection mode, anchor provenance, and per-layer anchor bias status (issue #940, #1257).
     anchor_bias_records.sort(key=lambda rec: int(rec["layer"]))

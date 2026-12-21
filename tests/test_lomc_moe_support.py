@@ -222,6 +222,9 @@ def test_apply_edit_top_aligned_3d_fused_and_gate_up_and_undo(model_type, output
             moe_experts="top_aligned",
             top_aligned_experts=2,
             edit_support_gate_up=True,
+            gate_up_mode="both",
+            protect_late_third_layers=False,
+            protect_shared_expert=False,
             undo=undo,
         )
 
@@ -287,6 +290,9 @@ def test_apply_edit_top_aligned_modulelist_and_gate_up_and_undo():
         moe_experts="top_aligned",
         expert_support=support,
         edit_support_gate_up=True,
+        gate_up_mode="both",
+        protect_late_third_layers=False,
+        protect_shared_expert=False,
         undo=undo,
     )
 
@@ -476,3 +482,173 @@ def test_aggregate_prototype_directions_edge_cases():
         aggregate_prototype_directions(r, torch.randn(2, 2), top_k=-1)
     with pytest.raises(ValueError, match="gamma"):
         aggregate_prototype_directions(r, torch.randn(2, 2), gamma=-0.1)
+
+
+# ---------------------------------------------------------------------------
+# Issue #1164: SwiGLU implicit-bias protection, late-1/3 layer & shared-expert guards
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("model_type,output_last", [("qwen3_moe", False), ("gpt_oss", True)])
+def test_swiglu_up_only_protects_gate_half_on_3d_fused_gate_up_proj(model_type, output_last):
+    """#1164: default gate_up_mode='up_only' leaves the gate half of fused gate_up_proj bit-exact untouched."""
+    torch.manual_seed(101)
+    hidden, inter, num_experts = 16, 12, 4
+    model = FusedMoEStub(
+        hidden=hidden, inter=inter, num_experts=num_experts, layers=1,
+        model_type=model_type, output_last=output_last,
+    ).to(torch.bfloat16)
+    r = torch.randn(hidden)
+    r = r / r.norm()
+    before = _snapshot(model)
+    modules = find_edit_modules(model, moe_experts="top_aligned")
+
+    stats = apply_edit(
+        model,
+        r,
+        attn_alphas={0: 0.0},
+        mlp_alphas={0: 1.0},
+        attn_modules=modules["attn"],
+        mlp_modules=modules["mlp"],
+        fused_modules=modules["fused"],
+        moe_experts="top_aligned",
+        expert_support={0: [1, 3]},
+        edit_support_gate_up=True,
+    )
+    assert stats["lomc_safety"]["gate_up_mode"] == "up_only"
+    gu_name = "model.layers.0.mlp.experts.gate_up_proj"
+    gu_after = model.get_parameter(gu_name)
+    gu_before = before[gu_name]
+    for e in (1, 3):
+        w_b = gu_before[e].T if output_last else gu_before[e]
+        w_a = gu_after[e].T if output_last else gu_after[e]
+        # Gate half [:inter] must be bit-exact untouched
+        assert torch.equal(w_a[:inter], w_b[:inter])
+        # Up half [inter:] must be edited
+        assert not torch.equal(w_a[inter:], w_b[inter:])
+        assert float((w_a[inter:].float() @ r).norm().item()) < 5e-2
+
+
+def test_swiglu_orthogonalize_gate_preserves_w_gate_mu_on_fused_and_modulelist():
+    """#1164: gate_up_mode='orthogonalize_gate' keeps W_gate @ mu_l invariant and records diagnostics."""
+    torch.manual_seed(202)
+    hidden, inter, num_experts = 16, 12, 3
+    mu = torch.randn(hidden, dtype=torch.float32)
+    mu = mu / mu.norm() * 2.5
+    # Direction with strong component along mu (|cos| > 0.5)
+    ortho = torch.randn(hidden, dtype=torch.float32)
+    ortho = ortho - (ortho @ (mu / mu.norm())) * (mu / mu.norm())
+    ortho = ortho / ortho.norm()
+    r = 0.6 * (mu / mu.norm()) + 0.8 * ortho
+    r = r / r.norm()
+
+    # 1) 3D fused gate_up_proj
+    fused_model = FusedMoEStub(hidden=hidden, inter=inter, num_experts=num_experts, layers=1)
+    fused_before = _snapshot(fused_model)
+    fused_mods = find_edit_modules(fused_model, moe_experts="top_aligned")
+    fused_stats = apply_edit(
+        fused_model,
+        r,
+        attn_alphas={0: 0.0},
+        mlp_alphas={0: 1.0},
+        attn_modules=fused_mods["attn"],
+        mlp_modules=fused_mods["mlp"],
+        fused_modules=fused_mods["fused"],
+        moe_experts="top_aligned",
+        expert_support={0: [0]},
+        edit_support_gate_up=True,
+        gate_up_mode="orthogonalize_gate",
+        swiglu_input_means={0: mu},
+    )
+    gu_name = "model.layers.0.mlp.experts.gate_up_proj"
+    w_gate_b = fused_before[gu_name][0, :inter, :]
+    w_gate_a = fused_model.get_parameter(gu_name)[0, :inter, :]
+    # Gate half changed along ortho component, yet W_gate @ mu is invariant!
+    assert not torch.equal(w_gate_a, w_gate_b)
+    assert torch.allclose(w_gate_a @ mu, w_gate_b @ mu, atol=1e-5)
+    f_entry = fused_stats["support_gate_up"]["fused"][gu_name]
+    assert f_entry["cos_r_mu"] == pytest.approx(0.6, abs=1e-4)
+    assert f_entry["gate_diagnostics"][0]["gate_mu_preservation_error"] < 1e-5
+    assert "gate_positive_rate_before" in f_entry["gate_diagnostics"][0]
+    assert "gate_positive_rate_after" in f_entry["gate_diagnostics"][0]
+
+    # 2) Separate ModuleList gate_proj / up_proj
+    ml_model = ModuleListMoEStub(hidden=hidden, inter=inter, num_experts=num_experts, layers=1)
+    ml_before = _snapshot(ml_model)
+    ml_mods = find_edit_modules(ml_model, moe_experts="top_aligned")
+    ml_stats = apply_edit(
+        ml_model,
+        r,
+        attn_alphas={0: 0.0},
+        mlp_alphas={0: 1.0},
+        attn_modules=ml_mods["attn"],
+        mlp_modules=ml_mods["mlp"],
+        fused_modules=ml_mods["fused"],
+        moe_experts="top_aligned",
+        expert_support={0: [1]},
+        edit_support_gate_up=True,
+        gate_up_mode="orthogonalize_gate",
+        swiglu_input_means={0: mu},
+    )
+    gp_name = "model.layers.0.mlp.experts.1.gate_proj.weight"
+    up_name = "model.layers.0.mlp.experts.1.up_proj.weight"
+    assert not torch.equal(ml_model.get_parameter(gp_name), ml_before[gp_name])
+    assert not torch.equal(ml_model.get_parameter(up_name), ml_before[up_name])
+    assert torch.allclose(ml_model.get_parameter(gp_name) @ mu, ml_before[gp_name] @ mu, atol=1e-5)
+    gp_rec = ml_stats["support_gate_up"]["modules"]["model.layers.0.mlp.experts.1.gate_proj"]
+    assert gp_rec["gate_mu_preservation_error"] < 1e-5
+
+
+def test_moe_late_third_layers_and_shared_expert_and_live_rmsnorm_protected_by_default():
+    """#1164: late-1/3 layers, shared_expert, and live RMSNorm weights are protected by default."""
+    torch.manual_seed(303)
+    hidden, inter, num_experts, n_layers = 16, 12, 3, 6
+    model = FusedMoEStub(hidden=hidden, inter=inter, num_experts=num_experts, layers=n_layers)
+    # Attach live RMSNorm layers to verify they are never touched
+    for layer in model.model.layers:
+        layer.post_attention_layernorm = nn.RMSNorm(hidden)
+    r = torch.randn(hidden)
+    r = r / r.norm()
+    before = _snapshot(model)
+    modules = find_edit_modules(model, moe_experts="top_aligned")
+    mlp_alphas = {i: 1.0 for i in range(n_layers)}
+    attn_alphas = {i: 0.0 for i in range(n_layers)}
+
+    stats = apply_edit(
+        model,
+        r,
+        attn_alphas=attn_alphas,
+        mlp_alphas=mlp_alphas,
+        attn_modules=modules["attn"],
+        mlp_modules=modules["mlp"],
+        fused_modules=modules["fused"],
+        moe_experts="top_aligned",
+        top_aligned_experts=1,
+        edit_support_gate_up=True,
+    )
+
+    safety = stats["lomc_safety"]
+    assert safety["late_third_start_layer"] == 4  # floor(2 * 6 / 3) == 4
+    assert safety["late_third_protected_layers"] == [4, 5]
+    assert safety["protect_shared_expert"] is True
+    assert len(safety["shared_expert_protected_modules"]) == n_layers
+    assert safety["live_rmsnorm_preserved"] is True
+
+    # Late-1/3 layers (4, 5) must have no routed expert edits
+    for lyr in (4, 5):
+        assert stats["expert_support"][lyr] == []
+        dp_name = f"model.layers.{lyr}.mlp.experts.down_proj"
+        gu_name = f"model.layers.{lyr}.mlp.experts.gate_up_proj"
+        assert torch.equal(model.get_parameter(dp_name), before[dp_name])
+        assert torch.equal(model.get_parameter(gu_name), before[gu_name])
+
+    # Early/mid layers (0..3) were edited on routed experts, while shared_expert & RMSNorm stayed bit-exact
+    for lyr in range(n_layers):
+        shared_name = f"model.layers.{lyr}.mlp.shared_expert.down_proj.weight"
+        norm_name = f"model.layers.{lyr}.post_attention_layernorm.weight"
+        assert torch.equal(model.get_parameter(shared_name), before[shared_name])
+        assert torch.equal(model.get_parameter(norm_name), before[norm_name])
+    for lyr in range(4):
+        assert len(stats["expert_support"][lyr]) == 1
+        dp_name = f"model.layers.{lyr}.mlp.experts.down_proj"
+        assert not torch.equal(model.get_parameter(dp_name), before[dp_name])
