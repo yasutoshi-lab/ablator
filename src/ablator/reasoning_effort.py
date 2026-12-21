@@ -519,3 +519,19 @@ def replace_gen_kwargs_budget(gen_kwargs: str, max_new_tokens: int) -> str:
     if not replaced:
         out.append(f"max_new_tokens={cap}")
     return " ".join(out)
+
+
+def resolve_effort_think_end_token(
+    tokenizer,
+    *,
+    expected_token_id: int | None = None,
+    expected_token: str | None = None,
+) -> dict[str, Any]:
+    """Resolve and verify ``think_end_token`` from ``tokenizer`` for reasoning-effort runs (issue #1166)."""
+    from .evaluate.decode import resolve_think_end_token
+
+    return resolve_think_end_token(
+        tokenizer,
+        expected_token_id=expected_token_id,
+        expected_token=expected_token,
+    )
