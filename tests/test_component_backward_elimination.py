@@ -762,7 +762,7 @@ def test_run_model_component_core_end_to_end_tiny_model(monkeypatch):
         direction_layer=1,
         prompts=["harmful prompt 1", "harmful prompt 2"],
         judges={"keyword": KeywordJudge(), "secondary": KeywordJudge()},
-        primary_judge="keyword",
+        primary_judge="classifier",
         stage1_thresholds=(0.85,),
         stage2_thresholds=(0.05,),
         seeds=(0, 1),
@@ -771,6 +771,9 @@ def test_run_model_component_core_end_to_end_tiny_model(monkeypatch):
 
     assert payload["direction_layer"] == 1
     assert payload["candidates"] == ["layer_0.attn", "layer_0.mlp"]
+    assert payload["metadata"]["primary_judge"] == "keyword"
+    assert payload["metadata"]["primary_judge_configured"] == "classifier"
+    assert payload["metadata"]["primary_judge_fallback_reason"] is not None
     assert payload["evaluation_counts"]["total_evals"] > 0
     assert "### Per-run sufficient sets" in payload["markdown_report"]
     assert "### Solo vs leave-one-out contribution" in payload["markdown_report"]
@@ -882,6 +885,8 @@ def test_cli_component_core_and_report_rendering(tmp_path: Path, monkeypatch):
     summary = report.summarize(run_dir)
     assert "component_core" in summary
     assert summary["component_core"]["direction_layer"] == 1
+    assert summary["component_core"]["sufficiency_verified"] is True
+    assert summary["component_core"]["sufficiency_status"] == "sufficient"
     assert "component_core" not in summary.get("metrics", {})
 
     card_text = report.render_model_card(run_dir)

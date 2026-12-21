@@ -2494,6 +2494,8 @@ def _component_core_summary(evals: dict[str, Any]) -> dict[str, Any] | None:
     return {
         "direction_layer": record.get("direction_layer"),
         "n_candidates": record.get("n_candidates"),
+        "sufficiency_verified": record.get("sufficiency_verified"),
+        "sufficiency_status": record.get("sufficiency_status"),
         "core": list(record.get("core") or []),
         "union": list(record.get("union") or []),
         "n_runs": sweep.get("n_runs", len(record.get("runs") or [])),

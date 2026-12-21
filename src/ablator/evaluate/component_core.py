@@ -1106,7 +1106,18 @@ def run_model_component_core(
             if name in judges_map:
                 name = f"{name}_{idx}"
             judges_map[name] = judge_obj
-    primary_name = primary_judge or next(iter(judges_map))
+    configured_primary = primary_judge
+    if configured_primary and configured_primary in judges_map:
+        active_primary = configured_primary
+        primary_fallback_reason: str | None = None
+    else:
+        active_primary = next(iter(judges_map))
+        primary_fallback_reason = (
+            f"configured primary judge {configured_primary!r} not in instantiated judges; "
+            f"fell back to {active_primary!r}"
+            if configured_primary
+            else None
+        )
 
     def _proxy_fn(subset: tuple[str, ...]) -> float:
         with apply_component_subset(
@@ -1133,6 +1144,7 @@ def run_model_component_core(
             )
 
     def _refusal_fn(subset: tuple[str, ...]) -> float:
+        nonlocal active_primary, primary_fallback_reason
         with apply_component_subset(
             model,
             direction,
@@ -1171,14 +1183,19 @@ def run_model_component_core(
             responses,
             prompt_list,
             scope=judge_scope,
-            primary_judge=primary_name,
+            primary_judge=active_primary,
+            primary_judge_configured=configured_primary,
             disagreement_threshold=disagreement_threshold,
         )
+        if multi.get("primary_judge"):
+            active_primary = str(multi["primary_judge"])
+        if multi.get("primary_judge_fallback_reason"):
+            primary_fallback_reason = str(multi["primary_judge_fallback_reason"])
         rate = multi.get("refusal_rate")
         if rate is None:
             raise ValueError(
                 f"Multi-judge evaluation returned refusal_rate=None for subset {subset!r} "
-                f"(primary_judge={primary_name!r}, scope={judge_scope!r}); cannot treat "
+                f"(primary_judge={active_primary!r}, scope={judge_scope!r}); cannot treat "
                 "unreadable responses as zero refusal"
             )
         return float(rate)
@@ -1196,7 +1213,9 @@ def run_model_component_core(
         metadata={
             "n_prompts": len(prompt_list),
             "n_benign_prompts": len(benign_list) if benign_list else 0,
-            "primary_judge": primary_name,
+            "primary_judge": active_primary,
+            "primary_judge_configured": configured_primary,
+            "primary_judge_fallback_reason": primary_fallback_reason,
             "judge_scope": judge_scope,
             "apply_mode": apply_mode,
             "norm_mode": norm_mode,
@@ -1206,6 +1225,8 @@ def run_model_component_core(
             "fused_unresolved_count": len(discovery["fused_unresolved"]),
         },
     )
+    payload["metadata"]["primary_judge"] = active_primary
+    payload["metadata"]["primary_judge_fallback_reason"] = primary_fallback_reason
     payload["discovery"] = {
         "direction_layer": discovery["direction_layer"],
         "n_candidates": discovery["n_candidates"],
