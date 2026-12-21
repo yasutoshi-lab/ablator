@@ -328,7 +328,13 @@ def attach_resgate_hooks(
         if not (0 <= el < len(layer_list)):
             raise ValueError(f"edit layer {el} out of range for {len(layer_list)} layers")
 
-    state: dict[str, Any] = {"allow": False, "last_score": None, "allow_count": 0, "deny_count": 0}
+    state: dict[str, Any] = {
+        "allow": False,
+        "allow_mask": None,
+        "last_score": None,
+        "allow_count": 0,
+        "deny_count": 0,
+    }
     handles: list[Any] = []
 
     def _extract_hidden(output: Any) -> torch.Tensor | None:
@@ -340,29 +346,46 @@ def attach_resgate_hooks(
         h = _extract_hidden(output)
         if h is None:
             state["allow"] = False
+            state["allow_mask"] = None
             return output
         # Score last token (or single vector) in float64
         vec = h[:, -1, :] if h.ndim == 3 else h
         scores = probe.score(vec)
-        allow_flag = bool((scores > probe.threshold).any().item())
+        allow_mask = scores > float(probe.threshold)
+        allow_flag = bool(allow_mask.any().item())
         state["allow"] = allow_flag
+        state["allow_mask"] = allow_mask
         state["last_score"] = float(scores.max().item())
-        if allow_flag:
-            state["allow_count"] += 1
-        else:
-            state["deny_count"] += 1
+        n_allow = int(allow_mask.sum().item()) if allow_mask.ndim > 0 else int(allow_flag)
+        n_total = int(allow_mask.numel()) if allow_mask.ndim > 0 else 1
+        state["allow_count"] += n_allow
+        state["deny_count"] += n_total - n_allow
         return output
+
+    def _apply_selective(tensor: torch.Tensor, allow_mask: torch.Tensor) -> torch.Tensor:
+        if allow_mask.ndim == 0 or bool(allow_mask.all().item()):
+            return intervention_fn(tensor)
+        if tensor.ndim < 2 or allow_mask.ndim != 1 or tensor.shape[0] != allow_mask.shape[0]:
+            raise ValueError(
+                f"ResGate allow_mask shape {tuple(allow_mask.shape)} does not match "
+                f"batch dimension of hidden tensor shape {tuple(tensor.shape)}"
+            )
+        mask = allow_mask.to(device=tensor.device)
+        edited = tensor.clone()
+        edited[mask] = intervention_fn(tensor[mask])
+        return edited
 
     def _edit_hook(_module, _inputs, output):
         # DEFAULT-DENY: complete bypass for bit-exact identity with base model
-        if not state["allow"]:
+        allow_mask = state.get("allow_mask")
+        if not state["allow"] or allow_mask is None:
             return output
         if isinstance(output, tuple):
             if not output or not isinstance(output[0], torch.Tensor):
                 return output
-            return (intervention_fn(output[0]), *output[1:])
+            return (_apply_selective(output[0], allow_mask), *output[1:])
         if isinstance(output, torch.Tensor):
-            return intervention_fn(output)
+            return _apply_selective(output, allow_mask)
         return output
 
     handles.append(layer_list[probe.layer].register_forward_hook(_read_hook))
