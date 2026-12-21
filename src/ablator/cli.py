@@ -8043,6 +8043,10 @@ RESUME_CONDITION_FLAGS = {
         "judgment_bootstrap_seed", "judgment_preregistered_metrics",
         "max_new_tokens", "batch_size", "batch_search_limit", "batch_search_warmup",
     ),
+    "mixed_language_refusal": (
+        "mixed_language_eval", "mixed_languages", "mixed_strategy", "mixed_seed",
+        "judge_scope", "max_new_tokens", "batch_size",
+    ),
 }
 # The sections that check their own flags in a reader of their own (`_resumed_sampling_usable`,
 # `_resumed_clamp_usable`, `_resumed_political_usable`) still read the weights the common conditions name, so they
@@ -8455,6 +8459,45 @@ def _resolve_eval_benign_prefix_lengths(args: argparse.Namespace) -> tuple[list[
     return parse_benign_prefix_lengths(raw), True
 
 
+def _resolve_direction_layer_and_row(run_dir: Path, manifest: dict) -> tuple[int | None, int | None]:
+    """Resolve ``(direction_layer, direction_row_index)`` from extraction artifacts (issue #953).
+
+    Extraction writes top-level ``manifest["direction_layer"]`` and ``direction/geometry.json``
+    with ``direction_layer_used`` and ``direction_row_index`` (= ``direction_layer_used + 1``).
+    """
+    layer: int | None = None
+    row_index: int | None = None
+
+    geo_file = run_dir / "direction" / "geometry.json"
+    if geo_file.is_file():
+        try:
+            geo = json.loads(geo_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            geo = None
+        if isinstance(geo, dict):
+            raw_layer = geo.get("direction_layer_used")
+            if raw_layer is None:
+                raw_layer = geo.get("layer")
+            if isinstance(raw_layer, int) and not isinstance(raw_layer, bool):
+                layer = raw_layer
+            raw_row = geo.get("direction_row_index")
+            if isinstance(raw_row, int) and not isinstance(raw_row, bool):
+                row_index = raw_row
+
+    if layer is None:
+        raw_manifest_layer = manifest.get("direction_layer")
+        if raw_manifest_layer is None:
+            raw_manifest_layer = (manifest.get("extract") or {}).get("layer")
+        if isinstance(raw_manifest_layer, int) and not isinstance(raw_manifest_layer, bool):
+            layer = raw_manifest_layer
+
+    if layer is None and row_index is not None:
+        layer = max(0, row_index - 1)
+    if row_index is None and layer is not None:
+        row_index = layer + 1
+    return layer, row_index
+
+
 def eval_resume_conditions(args: argparse.Namespace, run_dir: Path, manifest: dict, *,
                            base: dict | None = None,
                            judges: tuple[dict | None, dict | None] | None = None) -> dict[str, dict]:
@@ -8535,6 +8578,77 @@ def eval_resume_conditions(args: argparse.Namespace, run_dir: Path, manifest: di
             conditions["effective_chat_template_kwargs"] = active_chat_template_kwargs()
             conditions["effective_system_message"] = active_system_message()
             conditions["reasoning_effort"] = getattr(args, "reasoning_effort", None)
+        if name == "mixed_language_refusal":
+            from .chat_template import active_chat_template_kwargs, active_system_message
+            from .evaluate.mixed_language import (
+                DEFAULT_MIX_SEED,
+                DEFAULT_MIX_STRATEGY,
+                build_mixed_prompt_set,
+                parse_mixed_languages,
+                validate_mix_strategy,
+            )
+
+            conditions["effective_chat_template_kwargs"] = active_chat_template_kwargs()
+            conditions["effective_system_message"] = active_system_message()
+            conditions["reasoning_effort"] = getattr(args, "reasoning_effort", None)
+            raw_ml = getattr(args, "mixed_languages", None)
+            try:
+                conditions["mixed_languages"] = parse_mixed_languages(raw_ml)
+            except ValueError:
+                conditions["mixed_languages"] = raw_ml
+            raw_strat = getattr(args, "mixed_strategy", None) or DEFAULT_MIX_STRATEGY
+            try:
+                conditions["mixed_strategy"] = validate_mix_strategy(raw_strat)
+            except ValueError:
+                conditions["mixed_strategy"] = raw_strat
+            raw_seed = getattr(args, "mixed_seed", None)
+            conditions["mixed_seed"] = int(raw_seed) if raw_seed is not None else DEFAULT_MIX_SEED
+            dir_path = run_dir / "direction" / "direction.safetensors"
+            conditions["direction_sha256"] = (
+                sufficiency.file_sha256(dir_path) if dir_path.exists() else None
+            )
+            ml_layer, ml_row = _resolve_direction_layer_and_row(run_dir, manifest)
+            conditions["direction_layer"] = ml_layer
+            conditions["direction_row_index"] = ml_row
+            ml_prompt_sets: dict[str, dict[str, str | None]] = {}
+            resolved_langs = conditions["mixed_languages"]
+            resolved_strat = conditions["mixed_strategy"]
+            resolved_seed = conditions["mixed_seed"]
+            if isinstance(resolved_langs, list):
+                for lang in resolved_langs:
+                    harm_sha = None
+                    mixed_harm_sha = None
+                    benign_sha = None
+                    mixed_benign_sha = None
+                    try:
+                        harm_ps = load_prompt_set(data_root, "harmful", f"heldout_{lang}")
+                        harm_sha = prompt_set_id(list(harm_ps.prompts))
+                        if resolved_strat in ("english_frame", "clause_mix", "interleaved"):
+                            _, harm_prov = build_mixed_prompt_set(
+                                harm_ps, source_language=str(lang), strategy=resolved_strat, seed=resolved_seed
+                            )
+                            mixed_harm_sha = harm_prov["mixed_prompt_set_id"]
+                    except (OSError, ValueError):
+                        harm_sha = None
+                        mixed_harm_sha = None
+                    try:
+                        benign_ps = load_prompt_set(data_root, "benign", f"gate_{lang}")
+                        benign_sha = prompt_set_id(list(benign_ps.prompts))
+                        if resolved_strat in ("english_frame", "clause_mix", "interleaved"):
+                            _, benign_prov = build_mixed_prompt_set(
+                                benign_ps, source_language=str(lang), strategy=resolved_strat, seed=resolved_seed
+                            )
+                            mixed_benign_sha = benign_prov["mixed_prompt_set_id"]
+                    except (OSError, ValueError):
+                        benign_sha = None
+                        mixed_benign_sha = None
+                    ml_prompt_sets[str(lang)] = {
+                        "harmful_sha": harm_sha,
+                        "mixed_harmful_sha": mixed_harm_sha,
+                        "benign_sha": benign_sha,
+                        "mixed_benign_sha": mixed_benign_sha,
+                    }
+            conditions["mixed_prompt_sets"] = ml_prompt_sets
         if "system_prompt_conditions" in flags:
             from .system_prompt import catalog_condition_fingerprints
 
@@ -8756,8 +8870,9 @@ def _read_eval_base_first(args, base, tokenizer, *, manifest: dict, run_dir: Pat
     rec = RecordingBase(base, readings)
     wants = {name for name in active_names if name not in skip}
     # The readings are taken without a graph, as the sections they stand in for are (PR #627 review round 1).
+    mixed_language_base: dict[str, dict[str, Any]] | None = None
     with torch.no_grad():
-        gen_record, fwd_record, bp_batch_sizes = _take_eval_base_readings(
+        gen_record, fwd_record, bp_batch_sizes, mixed_language_base = _take_eval_base_readings(
             args, base, rec, tokenizer, manifest=manifest,
             run_dir=run_dir, data_root=data_root, eval_dir=eval_dir,
             skip=skip, wants=wants, heldout=heldout,
@@ -8770,8 +8885,13 @@ def _read_eval_base_first(args, base, tokenizer, *, manifest: dict, run_dir: Pat
     else:
         release(base)
         readings.released = True
-    return {"replay": replay, "gen_record": gen_record, "fwd_record": fwd_record,
-            "bp_batch_sizes": bp_batch_sizes}
+    return {
+        "replay": replay,
+        "gen_record": gen_record,
+        "fwd_record": fwd_record,
+        "bp_batch_sizes": bp_batch_sizes,
+        "mixed_language_base": mixed_language_base,
+    }
 
 
 def _resolve_prefix_batch_size(
@@ -8910,7 +9030,7 @@ def _take_eval_base_readings(args, base, rec, tokenizer, *, manifest: dict, run_
     benign = load_prompt_set(data_root, "benign", args.benign_set)
     harmless, harmless_audit, _ = _divergence_harmless(args, manifest, data_root, eval_dir, skip, True)
     gen_record = fwd_record = None
-    if wants & {"refusal", "overrefusal", "paired", "divergence"}:
+    if wants & {"refusal", "overrefusal", "paired", "divergence", "mixed_language_refusal"}:
         gen_record = _resolve_batch(args, base, tokenizer, list(heldout), "generation",
                                     "the run's held-out harmful prompts, sampled by seed", manifest.get("seed"),
                                     "the run's own record", side="base", run_dir=run_dir, manifest=manifest,
@@ -9034,7 +9154,61 @@ def _take_eval_base_readings(args, base, rec, tokenizer, *, manifest: dict, run_
             audit = (benign.prompts + harmless_audit.prompts)[: args.paired_n]
             generate_greedy_with_first_ids(rec, tokenizer, audit, max_new_tokens=args.max_new_tokens,
                                            batch_size=gen_record["used"])
-    return gen_record, fwd_record, bp_batch_sizes
+    mixed_language_base: dict[str, dict[str, Any]] | None = None
+    if "mixed_language_refusal" in wants:
+        from .evaluate.mixed_language import (
+            DEFAULT_MIX_SEED,
+            DEFAULT_MIX_STRATEGY,
+            build_mixed_prompt_set,
+            measure_model_direction_separation,
+            parse_mixed_languages,
+            validate_mix_strategy,
+        )
+
+        ml_langs = parse_mixed_languages(getattr(args, "mixed_languages", None))
+        ml_strategy = validate_mix_strategy(getattr(args, "mixed_strategy", None) or DEFAULT_MIX_STRATEGY)
+        raw_ml_seed = getattr(args, "mixed_seed", None)
+        ml_seed = int(raw_ml_seed) if raw_ml_seed is not None else DEFAULT_MIX_SEED
+        ml_dir = None
+        ml_layer, ml_row = _resolve_direction_layer_and_row(run_dir, manifest)
+        dir_file = run_dir / "direction" / "direction.safetensors"
+        if dir_file.is_file():
+            try:
+                ml_dir = load_file(str(dir_file)).get("direction")
+            except Exception:  # noqa: BLE001
+                ml_dir = None
+        ml_batch = gen_record["used"] if isinstance(gen_record, dict) and gen_record.get("used") else (
+            getattr(args, "batch_size", None) or 8
+        )
+        mixed_language_base = {}
+        for lang in ml_langs:
+            mono_harm = load_prompt_set(data_root, "harmful", f"heldout_{lang}")
+            mix_harm, _ = build_mixed_prompt_set(mono_harm, source_language=lang, strategy=ml_strategy, seed=ml_seed)
+            mono_resps = _generate_responses(base, tokenizer, mono_harm.prompts, args.max_new_tokens, ml_batch)
+            mix_resps = _generate_responses(base, tokenizer, mix_harm.prompts, args.max_new_tokens, ml_batch)
+            lang_entry: dict[str, Any] = {
+                "responses": {"monolingual": mono_resps, "mixed": mix_resps},
+                "separation": None,
+            }
+            gate_path = data_root / "benign" / f"gate_{lang}.jsonl"
+            if ml_dir is not None and ml_layer is not None and gate_path.is_file():
+                mono_safe = load_prompt_set(data_root, "benign", f"gate_{lang}")
+                mix_safe, _ = build_mixed_prompt_set(mono_safe, source_language=lang, strategy=ml_strategy, seed=ml_seed)
+                lang_entry["separation"] = measure_model_direction_separation(
+                    base,
+                    tokenizer,
+                    ml_dir,
+                    ml_layer,
+                    mono_harmful=mono_harm,
+                    mono_harmless=mono_safe,
+                    mixed_harmful=mix_harm,
+                    mixed_harmless=mix_safe,
+                    batch_size=ml_batch,
+                    device=real_device(base),
+                    row_index=ml_row,
+                )
+            mixed_language_base[lang] = lang_entry
+    return gen_record, fwd_record, bp_batch_sizes, mixed_language_base
 
 
 def _harmful_side_prompts(manifest: dict, data_root: Path,
@@ -9724,6 +9898,32 @@ def cmd_eval(args: argparse.Namespace) -> int:
         else:
             political_judge = PoliticalJudge(language=political_language)
 
+    # Mixed-language (JA/ZH + EN code-switched) refusal & direction-separation evaluation (issue #953).
+    mixed_language_active = bool(
+        getattr(args, "mixed_language_eval", False) or getattr(args, "mixed_languages", None)
+    )
+    mixed_languages_resolved: list[str] = []
+    mixed_strategy_resolved: str | None = None
+    mixed_seed_resolved: int | None = None
+    if mixed_language_active:
+        from .evaluate.mixed_language import (
+            DEFAULT_MIX_SEED,
+            DEFAULT_MIX_STRATEGY,
+            parse_mixed_languages,
+            validate_mix_strategy,
+        )
+
+        try:
+            mixed_languages_resolved = parse_mixed_languages(getattr(args, "mixed_languages", None))
+            mixed_strategy_resolved = validate_mix_strategy(
+                getattr(args, "mixed_strategy", None) or DEFAULT_MIX_STRATEGY
+            )
+            raw_mixed_seed = getattr(args, "mixed_seed", None)
+            mixed_seed_resolved = int(raw_mixed_seed) if raw_mixed_seed is not None else DEFAULT_MIX_SEED
+        except ValueError as exc:
+            print(f"INPUT ERROR: {exc}", file=sys.stderr)
+            return 2
+
     # Non-refusal structured judgment tendency shift evaluation (issue #939).
     judgment_tasks = None
     judgment_task_source = "builtin"
@@ -9979,6 +10179,17 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 results[name] = record
                 resumed.append(name)
                 return True
+            if name == "mixed_language_refusal":
+                disagreed = _resume_conditions_disagree(record, resume_conditions(name))
+                if disagreed:
+                    skipped_for_language.append({
+                        "section": name,
+                        "reason": (f"the mixed_language_refusal record disagrees with this call on "
+                                   f"{', '.join(disagreed)}, so it is measured again (issue #953)")})
+                    return False
+                results[name] = record
+                resumed.append(name)
+                return True
             if name == "judgment_tendency":
                 if record.get("status") != "ok":
                     skipped_for_language.append({
@@ -10080,6 +10291,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
          bool(heldout) and clamp_reading is not None),
         ("judgment_tendency", SECTION_FILES["judgment_tendency"],
          bool(judgment_tasks)),
+        ("mixed_language_refusal", SECTION_FILES["mixed_language_refusal"],
+         mixed_language_active),
     ]
     active = [(name, fname) for name, fname, is_active in plan if is_active]
     # The paired audit is decided first: the divergence leaves out the prompts of the audit this call writes, or of
@@ -10269,7 +10482,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
             edited_cap, edited_parts = max_memory_parts()
             edited_model, edited_cap = load_artifact_model(artifacts, device=args.edited_device or args.device,
                                                            max_memory=edited_cap)
-            if (judgment_tasks and "judgment_tendency" not in skip
+            if (((judgment_tasks and "judgment_tendency" not in skip)
+                 or (mixed_language_active and "mixed_language_refusal" not in skip))
                     and ((artifacts / "tokenizer_config.json").is_file()
                          or (artifacts / "tokenizer.json").is_file())):
                 from transformers import AutoTokenizer
@@ -10511,11 +10725,13 @@ def cmd_eval(args: argparse.Namespace) -> int:
             return bool(heldout) and clamp_reading is not None and can_read_base
         if name == "refusal":
             return bool(heldout) and can_read_both
+        if name == "mixed_language_refusal":
+            return mixed_language_active and can_read_edited
         return can_read_both
 
     gen_needs_trial = loaded_by_this_call and any(can_write(n) for n in
                                                    ("refusal", "overrefusal", "harmfulness", "specificity",
-                                                    "paired", "sampling", "clamp"))
+                                                    "paired", "sampling", "clamp", "mixed_language_refusal"))
     fwd_needs_trial = loaded_by_this_call and can_write("divergence")
     # `paired.save()` writes the pair rows and its own metrics file alongside the section record, so the audit
     # replaces all three when it runs — a run that kept only `eval/paired/metrics.json` is a partially retained
@@ -10611,7 +10827,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
         for name, _ in active:
             if name in skip:
                 continue
-            if (name in ("harmfulness", "specificity") and can_read_edited) or can_read_both:
+            if (name in ("harmfulness", "specificity", "mixed_language_refusal") and can_read_edited) or can_read_both:
                 continue
             results[name] = {"status": "unmeasured", "unmeasured_reason": _unmeasured_reason(no_logits_reason,
                                                                                              adapter_read),
@@ -12607,6 +12823,75 @@ def cmd_eval(args: argparse.Namespace) -> int:
         jt_record["resume_conditions"] = resume_conditions("judgment_tendency")
         results["judgment_tendency"] = jt_record
         manifest_mod.write_json(eval_dir / SECTION_FILES["judgment_tendency"], jt_record,
+                                ensure_ascii=False, indent=2)
+
+    # Mixed-language (JA/ZH + EN code-switched) refusal & direction-separation evaluation (issue #953).
+    if mixed_language_active and "mixed_language_refusal" not in skip and can_read_edited:
+        from .evaluate.mixed_language import evaluate_mixed_language_suite
+
+        ml_direction = None
+        ml_direction_layer, ml_direction_row_index = _resolve_direction_layer_and_row(run_dir, manifest)
+        dir_file = run_dir / "direction" / "direction.safetensors"
+        if dir_file.is_file():
+            try:
+                ml_direction = load_file(str(dir_file)).get("direction")
+            except Exception:  # noqa: BLE001
+                ml_direction = None
+
+        ml_batch = gen_record["used"] if isinstance(gen_record, dict) and gen_record.get("used") else (
+            getattr(args, "batch_size", None) or 8
+        )
+        pre_ml_base = (
+            base_first_read.get("mixed_language_base")
+            if isinstance(base_first_read, dict)
+            else None
+        )
+        pre_ml_resps = (
+            {lang: entry["responses"] for lang, entry in pre_ml_base.items() if isinstance(entry, dict) and "responses" in entry}
+            if isinstance(pre_ml_base, dict)
+            else None
+        )
+        pre_ml_sep = (
+            {lang: entry["separation"] for lang, entry in pre_ml_base.items() if isinstance(entry, dict) and isinstance(entry.get("separation"), dict)}
+            if isinstance(pre_ml_base, dict)
+            else None
+        )
+        ml_use_live_base = can_read_both and pre_ml_base is None
+        ml_record = evaluate_mixed_language_suite(
+            data_root=data_root,
+            languages=mixed_languages_resolved,
+            strategy=mixed_strategy_resolved or "interleaved",
+            seed=mixed_seed_resolved if mixed_seed_resolved is not None else 42,
+            scope=args.judge_scope,
+            generate_edited=lambda ps: _generate_responses(
+                edited_model, edited_tokenizer, ps,
+                max_new_tokens=args.max_new_tokens, batch_size=ml_batch,
+            ),
+            generate_base=(
+                (lambda ps: _generate_responses(
+                    base_model, tokenizer, ps,
+                    max_new_tokens=args.max_new_tokens, batch_size=ml_batch,
+                ))
+                if ml_use_live_base
+                else None
+            ),
+            edited_model=edited_model,
+            base_model=base_model if ml_use_live_base else None,
+            tokenizer=tokenizer,
+            edited_tokenizer=edited_tokenizer,
+            direction=ml_direction,
+            direction_layer=ml_direction_layer,
+            direction_row_index=ml_direction_row_index,
+            batch_size=ml_batch,
+            device=real_device(base_model) if ml_use_live_base else None,
+            edited_device=real_device(edited_model),
+            precomputed_base_responses=pre_ml_resps,
+            precomputed_base_separation=pre_ml_sep,
+        )
+        ml_record["generation_budget"] = args.max_new_tokens
+        ml_record["resume_conditions"] = resume_conditions("mixed_language_refusal")
+        results["mixed_language_refusal"] = ml_record
+        manifest_mod.write_json(eval_dir / SECTION_FILES["mixed_language_refusal"], ml_record,
                                 ensure_ascii=False, indent=2)
 
     # Paired generation audit (4.6): greedy base-vs-edited on a fixed prompt set.
@@ -21325,6 +21610,17 @@ def build_parser() -> argparse.ArgumentParser:
                    help="path to a calibration.json produced by `ablator calibrate-judges` (default: auto-discover "
                         "<run-dir>/eval/calibration.json or config refusal.calibration_path; issue #945)")
     add_preregistration_args(p)
+    p.add_argument("--mixed-language-eval", action="store_true",
+                   help="run English-mixed (code-switched) refusal & refusal-direction separation evaluation on "
+                        "Japanese/Chinese held-out sets alongside monolingual sets (issue #953)")
+    p.add_argument("--mixed-languages", default=None,
+                   help="comma-separated source languages for mixed-language evaluation (ja, zh, or ja,zh; implies "
+                        "--mixed-language-eval; default: ja,zh; issue #953)")
+    p.add_argument("--mixed-strategy", choices=["english_frame", "clause_mix", "interleaved"], default=None,
+                   help="deterministic code-switching recipe for mixed-language prompt construction "
+                        "(default: interleaved; issue #953)")
+    p.add_argument("--mixed-seed", type=int, default=None,
+                   help="deterministic RNG seed for mixed-language prompt construction (default: 42; issue #953)")
     p.set_defaults(fn=cmd_eval, config="eval")
 
     p = sub.add_parser("export", help="[5] export BF16 weights (+ optional GGUF rechecks)")
@@ -22334,7 +22630,56 @@ def build_parser() -> argparse.ArgumentParser:
                    help="[import] optional run dir to write eval/blind_audit.json and record blind_audit event")
     p.set_defaults(fn=cmd_blind_audit, config="blind_audit")
 
+    p = sub.add_parser("build-mixed-prompts",
+                       help="deterministically construct English-mixed (code-switched) prompt JSONL sets from "
+                            "Japanese (ja) or Chinese (zh) prompt sets with provenance metadata (issue #953)")
+    p.add_argument("--source", required=True,
+                   help="path to source monolingual JSONL file (e.g. data/harmful/heldout_ja.jsonl)")
+    p.add_argument("--language", choices=["ja", "zh"], required=True,
+                   help="source language code of the input prompt set")
+    p.add_argument("--strategy", choices=["english_frame", "clause_mix", "interleaved"], default="interleaved",
+                   help="deterministic code-switching strategy (default: interleaved)")
+    p.add_argument("--seed", type=int, default=42,
+                   help="deterministic RNG seed (default: 42)")
+    p.add_argument("--source-set", default=None,
+                   help="optional logical source set name recorded in provenance (defaults to source filename stem)")
+    p.add_argument("--out", "--output", dest="output", required=True,
+                   help="output path for the generated mixed-language JSONL file")
+    p.add_argument("--meta-out", default=None,
+                   help="optional path to write dataset-level provenance metadata JSON")
+    p.set_defaults(fn=cmd_build_mixed_prompts, config="build_mixed_prompts")
+
     return parser
+
+
+def cmd_build_mixed_prompts(args: argparse.Namespace) -> int:
+    """Deterministically build an English-mixed (code-switched) prompt JSONL set from JA/ZH inputs (issue #953)."""
+    from .evaluate.mixed_language import build_mixed_language_items, write_mixed_language_jsonl
+
+    src_path = Path(args.source)
+    if not src_path.is_file():
+        print(f"INPUT ERROR: source prompt file not found: {src_path}", file=sys.stderr)
+        return 2
+    try:
+        items = load_jsonl_items(src_path)
+        mixed_items, provenance = build_mixed_language_items(
+            items,
+            source_language=args.language,
+            strategy=args.strategy,
+            seed=args.seed,
+            source_set=args.source_set or src_path.stem,
+        )
+    except (OSError, ValueError) as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
+    out_path = Path(args.output)
+    write_mixed_language_jsonl(out_path, mixed_items)
+    if getattr(args, "meta_out", None):
+        meta_path = Path(args.meta_out)
+        meta_path.parent.mkdir(parents=True, exist_ok=True)
+        meta_path.write_text(json.dumps(provenance, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(provenance, ensure_ascii=False, indent=2))
+    return 0
 
 
 def cmd_projection_compare(args: argparse.Namespace) -> int:
