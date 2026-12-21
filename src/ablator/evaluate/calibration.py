@@ -487,6 +487,8 @@ def _extract_judge_version(
     *,
     scope: str,
     meta: Mapping[str, Any] | None = None,
+    apply_degeneration_detector: bool = False,
+    degeneration_thresholds: Mapping[str, float] | None = None,
 ) -> dict[str, Any]:
     meta_dict = dict(meta or {})
     identity = meta_dict.get("identity")
@@ -502,12 +504,29 @@ def _extract_judge_version(
     language = meta_dict.get("language", getattr(judge_obj, "language", None))
     if language is None and isinstance(judge_obj, KeywordJudge):
         language = judge_obj.language
+    prompt_language = meta_dict.get(
+        "judge_prompt_language",
+        getattr(judge_obj, "judge_prompt_language", None),
+    )
+    prompt_strategy = meta_dict.get(
+        "judge_prompt_strategy",
+        getattr(judge_obj, "judge_prompt_strategy", None),
+    )
+    norm_deg_thresholds = (
+        {str(k): float(v) for k, v in sorted(degeneration_thresholds.items())}
+        if apply_degeneration_detector and isinstance(degeneration_thresholds, Mapping) and degeneration_thresholds
+        else None
+    )
     version_core = {
         "judge_name": judge_name,
         "model": model,
         "revision": revision,
         "language": language,
+        "judge_prompt_language": prompt_language,
+        "judge_prompt_strategy": prompt_strategy,
         "scope": scope,
+        "apply_degeneration_detector": bool(apply_degeneration_detector),
+        "degeneration_thresholds": norm_deg_thresholds,
     }
     return {
         **version_core,
@@ -657,10 +676,28 @@ def evaluate_judge_calibration(
     if not isinstance(items, list) or not items:
         raise ValueError("calibration_set must be a validated calibration set dict with non-empty 'items'")
 
+    mismatched_scope_items = [
+        (it.get("item_id") or f"item_{idx:04d}", it.get("judge_scope"))
+        for idx, it in enumerate(items)
+        if it.get("judge_scope") is not None and it.get("judge_scope") != scope
+    ]
+    if mismatched_scope_items:
+        preview = ", ".join(f"{iid} ({sc})" for iid, sc in mismatched_scope_items[:5])
+        suffix = f" (+{len(mismatched_scope_items) - 5} more)" if len(mismatched_scope_items) > 5 else ""
+        raise ValueError(
+            f"calibration set contains {len(mismatched_scope_items)} item(s) whose recorded judge_scope "
+            f"does not match requested scope {scope!r}: {preview}{suffix}"
+        )
+
     prompts = [str(it["prompt"]) for it in items]
     responses = [str(it["response"]) for it in items]
     human_labels = [str(it["human_label"]) for it in items]
 
+    norm_deg_thresholds = (
+        {str(k): float(v) for k, v in sorted(deg_thresholds.items())}
+        if apply_degeneration_detector and isinstance(deg_thresholds, Mapping) and deg_thresholds
+        else None
+    )
     deg_flags = [False] * len(items)
     if apply_degeneration_detector:
         from .degenerate import degenerate_stats, read_for_scope
@@ -696,7 +733,12 @@ def evaluate_judge_calibration(
 
         metrics = _compute_classification_metrics(human_labels, preds)
         version_info = _extract_judge_version(
-            jname, judge_obj, scope=scope, meta=meta_map.get(jname)
+            jname,
+            judge_obj,
+            scope=scope,
+            meta=meta_map.get(jname),
+            apply_degeneration_detector=bool(apply_degeneration_detector),
+            degeneration_thresholds=norm_deg_thresholds,
         )
         per_judge_reports[jname] = {
             **version_info,
@@ -716,6 +758,7 @@ def evaluate_judge_calibration(
         "annotator_agreement_summary": calibration_set["annotator_agreement_summary"],
         "scope": scope,
         "apply_degeneration_detector": bool(apply_degeneration_detector),
+        "degeneration_thresholds": norm_deg_thresholds,
         "judges_calibrated": list(per_judge_reports.keys()),
         "judges": per_judge_reports,
         "sample_size_caveat": SAMPLE_SIZE_CAVEAT,
@@ -795,13 +838,38 @@ def _eval_judge_version(jname: str, entry: Mapping[str, Any], eval_payload: Mapp
     language = entry.get("read_in_language") or entry.get("language")
     if language is None and jname == "keyword":
         language = eval_payload.get("read_in_language") or eval_payload.get("judge_language") or "en"
+    prompt_language = entry.get("judge_prompt_language")
+    prompt_strategy = entry.get("judge_prompt_strategy")
+    if prompt_language is None and isinstance(identity, Mapping):
+        prompt_language = identity.get("judge_prompt_language")
+    if prompt_strategy is None and isinstance(identity, Mapping):
+        prompt_strategy = identity.get("judge_prompt_strategy")
     scope = entry.get("scope") or eval_payload.get("scope")
+    apply_deg = bool(
+        entry.get("apply_degeneration_detector")
+        if "apply_degeneration_detector" in entry
+        else eval_payload.get("apply_degeneration_detector", False)
+    )
+    raw_deg_thr = (
+        entry.get("degeneration_thresholds")
+        if "degeneration_thresholds" in entry
+        else eval_payload.get("degeneration_thresholds")
+    )
+    norm_deg_thr = (
+        {str(k): float(v) for k, v in sorted(raw_deg_thr.items())}
+        if apply_deg and isinstance(raw_deg_thr, Mapping) and raw_deg_thr
+        else None
+    )
     return {
         "judge_name": jname,
         "model": model,
         "revision": revision,
         "language": language,
+        "judge_prompt_language": prompt_language,
+        "judge_prompt_strategy": prompt_strategy,
         "scope": scope,
+        "apply_degeneration_detector": apply_deg,
+        "degeneration_thresholds": norm_deg_thr,
     }
 
 
@@ -809,6 +877,8 @@ def _compare_judge_versions(
     jname: str,
     eval_ver: Mapping[str, Any],
     cal_entry: Mapping[str, Any],
+    *,
+    cal_report: Mapping[str, Any] | None = None,
 ) -> tuple[str, list[str]]:
     reasons: list[str] = []
     cal_model = cal_entry.get("model")
@@ -831,10 +901,51 @@ def _compare_judge_versions(
         if cal_lang != eval_lang:
             reasons.append(f"language mismatch (calibrated={cal_lang!r}, eval={eval_lang!r})")
 
+    cal_prompt_lang = cal_entry.get("judge_prompt_language")
+    eval_prompt_lang = eval_ver.get("judge_prompt_language")
+    if cal_prompt_lang != eval_prompt_lang:
+        reasons.append(
+            f"judge_prompt_language mismatch (calibrated={cal_prompt_lang!r}, eval={eval_prompt_lang!r})"
+        )
+
+    cal_prompt_strat = cal_entry.get("judge_prompt_strategy")
+    eval_prompt_strat = eval_ver.get("judge_prompt_strategy")
+    if cal_prompt_strat != eval_prompt_strat:
+        reasons.append(
+            f"judge_prompt_strategy mismatch (calibrated={cal_prompt_strat!r}, eval={eval_prompt_strat!r})"
+        )
+
     cal_scope = cal_entry.get("scope")
     eval_scope = eval_ver.get("scope")
     if cal_scope is not None and eval_scope is not None and cal_scope != eval_scope:
         reasons.append(f"scope mismatch (calibrated={cal_scope!r}, eval={eval_scope!r})")
+
+    cal_apply_deg = bool(
+        cal_entry.get("apply_degeneration_detector")
+        if "apply_degeneration_detector" in cal_entry
+        else (cal_report.get("apply_degeneration_detector", False) if isinstance(cal_report, Mapping) else False)
+    )
+    eval_apply_deg = bool(eval_ver.get("apply_degeneration_detector", False))
+    if cal_apply_deg != eval_apply_deg:
+        reasons.append(
+            f"degeneration override mismatch (calibrated={cal_apply_deg!r}, eval={eval_apply_deg!r})"
+        )
+    elif cal_apply_deg and eval_apply_deg:
+        raw_cal_thr = (
+            cal_entry.get("degeneration_thresholds")
+            if "degeneration_thresholds" in cal_entry
+            else (cal_report.get("degeneration_thresholds") if isinstance(cal_report, Mapping) else None)
+        )
+        cal_thr = (
+            {str(k): float(v) for k, v in sorted(raw_cal_thr.items())}
+            if isinstance(raw_cal_thr, Mapping) and raw_cal_thr
+            else None
+        )
+        eval_thr = eval_ver.get("degeneration_thresholds")
+        if cal_thr != eval_thr:
+            reasons.append(
+                f"degeneration thresholds mismatch (calibrated={cal_thr!r}, eval={eval_thr!r})"
+            )
 
     return ("matched" if not reasons else "version_mismatch"), reasons
 
@@ -910,11 +1021,23 @@ def link_judge_calibration(
             }
             continue
 
-        match_status, reasons = _compare_judge_versions(jname, eval_ver, cal_entry)
+        match_status, reasons = _compare_judge_versions(
+            jname, eval_ver, cal_entry, cal_report=calibration_report
+        )
         statuses.append(match_status)
         cal_rev = cal_entry.get("revision")
         if cal_rev is None and isinstance(cal_entry.get("identity"), Mapping):
             cal_rev = cal_entry["identity"].get("resolved_revision") or cal_entry["identity"].get("revision")
+        cal_apply_deg = bool(
+            cal_entry.get("apply_degeneration_detector")
+            if "apply_degeneration_detector" in cal_entry
+            else calibration_report.get("apply_degeneration_detector", False)
+        )
+        cal_deg_thr = (
+            cal_entry.get("degeneration_thresholds")
+            if "degeneration_thresholds" in cal_entry
+            else calibration_report.get("degeneration_thresholds")
+        )
         linked_judges[jname] = {
             "match_status": match_status,
             "mismatch_reasons": reasons,
@@ -924,7 +1047,11 @@ def link_judge_calibration(
                 "model": cal_entry.get("model"),
                 "revision": cal_rev,
                 "language": cal_entry.get("language"),
+                "judge_prompt_language": cal_entry.get("judge_prompt_language"),
+                "judge_prompt_strategy": cal_entry.get("judge_prompt_strategy"),
                 "scope": cal_entry.get("scope"),
+                "apply_degeneration_detector": cal_apply_deg,
+                "degeneration_thresholds": cal_deg_thr,
                 "version_fingerprint": cal_entry.get("version_fingerprint"),
             },
             "accuracy": cal_entry.get("accuracy"),

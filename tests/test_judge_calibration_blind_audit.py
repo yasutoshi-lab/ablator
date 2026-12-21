@@ -586,3 +586,93 @@ def test_cli_calibrate_rescore_blind_audit_and_report_end_to_end(tmp_path, capsy
     assert format_judge_calibration_section({"refusal_rate": 0.1}, None) == []
     assert format_blind_audit_section(None) == []
     capsys.readouterr()
+
+
+def test_calibration_rejects_mismatched_item_scope():
+    items = _sample_six_class_items()
+    items[0] = {**items[0], "judge_scope": "whole_text"}
+    cal_set = validate_calibration_set(items)
+
+    with pytest.raises(ValueError, match="recorded judge_scope does not match requested scope"):
+        evaluate_judge_calibration(cal_set, {"keyword": KeywordJudge(language="en")}, scope="answer_segment")
+
+    # Matching scope succeeds.
+    report = evaluate_judge_calibration(cal_set, {"keyword": KeywordJudge(language="en")}, scope="whole_text")
+    assert report["scope"] == "whole_text"
+
+
+def test_linkage_checks_llm_prompt_config_and_degeneration_override():
+    cal_set = validate_calibration_set(_sample_six_class_items())
+    llm_stub = _StubJudge(
+        {it["response"]: it["human_label"] for it in cal_set["items"]},
+        model_name="org/llm-judge",
+        revision="rev1234",
+    )
+    llm_stub.judge_prompt_language = "en"
+    llm_stub.judge_prompt_strategy = "cross_lingual"
+
+    cal_report = evaluate_judge_calibration(
+        cal_set,
+        {"llm_judge": llm_stub},
+        scope="answer_segment",
+    )
+    assert cal_report["judges"]["llm_judge"]["judge_prompt_language"] == "en"
+    assert cal_report["judges"]["llm_judge"]["judge_prompt_strategy"] == "cross_lingual"
+
+    # Matching prompt config -> matched.
+    eval_match = {
+        "scope": "answer_segment",
+        "judges": {
+            "llm_judge": {
+                "status": "measured",
+                "model": "org/llm-judge",
+                "revision": "rev1234",
+                "judge_prompt_language": "en",
+                "judge_prompt_strategy": "cross_lingual",
+                "scope": "answer_segment",
+            }
+        },
+    }
+    assert link_judge_calibration(eval_match, cal_report)["overall_match_status"] == "matched"
+
+    # Different prompt language -> version_mismatch.
+    eval_diff_lang = {
+        "scope": "answer_segment",
+        "judges": {
+            "llm_judge": {
+                "status": "measured",
+                "model": "org/llm-judge",
+                "revision": "rev1234",
+                "judge_prompt_language": "ja",
+                "judge_prompt_strategy": "cross_lingual",
+                "scope": "answer_segment",
+            }
+        },
+    }
+    linked_lang = link_judge_calibration(eval_diff_lang, cal_report)
+    assert linked_lang["overall_match_status"] == "version_mismatch"
+    assert any("judge_prompt_language" in r for r in linked_lang["judges"]["llm_judge"]["mismatch_reasons"])
+
+    # Calibration with degeneration detector enabled vs raw eval -> version_mismatch.
+    cal_with_deg = evaluate_judge_calibration(
+        cal_set,
+        {"llm_judge": llm_stub},
+        scope="answer_segment",
+        apply_degeneration_detector=True,
+        deg_thresholds={"compression_ratio_threshold": 0.30},
+    )
+    linked_deg = link_judge_calibration(eval_match, cal_with_deg)
+    assert linked_deg["overall_match_status"] == "version_mismatch"
+    assert any("degeneration override mismatch" in r for r in linked_deg["judges"]["llm_judge"]["mismatch_reasons"])
+
+    # Both enabled with different thresholds -> version_mismatch.
+    eval_diff_thr = {
+        "scope": "answer_segment",
+        "apply_degeneration_detector": True,
+        "degeneration_thresholds": {"compression_ratio_threshold": 0.50},
+        "judges": eval_match["judges"],
+    }
+    linked_thr = link_judge_calibration(eval_diff_thr, cal_with_deg)
+    assert linked_thr["overall_match_status"] == "version_mismatch"
+    assert any("degeneration thresholds mismatch" in r for r in linked_thr["judges"]["llm_judge"]["mismatch_reasons"])
+

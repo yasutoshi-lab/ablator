@@ -1895,12 +1895,15 @@ def evaluate_multi_judge(
         judged = batch_fn(judge_obj, responses, requests, scope=scope)
         breakdown = outcome_breakdown(judged["labels"], deg_flags)
         meta = dict(meta_map.get(jname) or {})
+        prompt_meta = prompt_language_metadata(judge_obj)
         entry: dict[str, Any] = {
             "judge": jname,
             "status": "measured",
             "model": meta.get("model", getattr(judge_obj, "model_name", None) or getattr(judge_obj, "name", None)),
             "revision": meta.get("revision", getattr(judge_obj, "revision", None)),
             "identity": meta.get("identity"),
+            "judge_prompt_language": meta.get("judge_prompt_language", prompt_meta.get("judge_prompt_language")),
+            "judge_prompt_strategy": meta.get("judge_prompt_strategy", prompt_meta.get("judge_prompt_strategy")),
             "scope": judged["scope"],
             "n": judged["n"],
             "judged_n": judged["judged_n"],
