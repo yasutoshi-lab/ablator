@@ -531,6 +531,31 @@ def test_per_layer_rows_by_layer_proxy_uses_target_layer_row(monkeypatch):
         assert d.dim() == 1
         assert torch.allclose(d, d_stack[1])
 
+    # Final residual target (direction_layer == num_layers == 3) with rows_by_layer only for 0..2
+    d_stack_full = torch.zeros((4, 8))
+    d_stack_full[0, 0] = 1.0
+    d_stack_full[1, 1] = 1.0
+    d_stack_full[2, 2] = 1.0
+    d_stack_full[3, 3] = 1.0
+    seen_proxy_dirs.clear()
+    payload_final = run_model_component_core(
+        model,
+        tokenizer,
+        d_stack_full,
+        direction_layer=3,
+        prompts=["p1", "p2"],
+        judges={"keyword": KeywordJudge()},
+        rows_by_layer={0: 0, 1: 1, 2: 2},
+        stage1_thresholds=(0.85,),
+        stage2_thresholds=(0.05,),
+        seeds=(0,),
+        apply_mode="hook",
+    )
+    assert payload_final["direction_layer"] == 3
+    assert seen_proxy_dirs
+    for d in seen_proxy_dirs:
+        assert torch.allclose(d, d_stack_full[3])
+
 
 def test_unresolved_upstream_fused_expert_raises(monkeypatch):
     model = _TinyCausalLM(num_layers=2, hidden=8, inter=6)

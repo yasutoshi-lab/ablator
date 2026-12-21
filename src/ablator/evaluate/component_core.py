@@ -1123,12 +1123,17 @@ def run_model_component_core(
             raise ValueError(
                 f"rows_by_layer requires a 2D direction tensor, got shape {tuple(direction.shape)}"
             )
-        if int(direction_layer) not in rows_by_layer:
+        target_idx = int(direction_layer)
+        if target_idx in rows_by_layer:
+            proxy_direction = direction[int(rows_by_layer[target_idx])]
+        elif 0 <= target_idx < int(direction.shape[0]):
+            # Final residual target (direction_layer == num_layers) maps directly to its stack row.
+            proxy_direction = direction[target_idx]
+        else:
             raise ValueError(
-                f"rows_by_layer does not contain target direction_layer={direction_layer}; "
-                f"available keys={sorted(rows_by_layer.keys())}"
+                f"Cannot resolve target direction_layer={direction_layer} from rows_by_layer "
+                f"(keys={sorted(rows_by_layer.keys())}) or direction stack with {int(direction.shape[0])} rows"
             )
-        proxy_direction = direction[int(rows_by_layer[int(direction_layer)])]
     else:
         proxy_direction = direction
 

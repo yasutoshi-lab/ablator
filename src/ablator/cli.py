@@ -6716,6 +6716,43 @@ def cmd_component_core(args: argparse.Namespace) -> int:
     alpha_mlp = float(args.alpha_mlp) if args.alpha_mlp is not None else float(edit_cfg.get("alpha_mlp", 1.0))
     norm_mode = str(args.norm_mode) if args.norm_mode is not None else str(edit_cfg.get("norm_mode", "none"))
 
+    raw_kernel = edit_cfg.get("kernel")
+    if isinstance(raw_kernel, dict):
+        kernel_name: str | None = args.kernel if args.kernel is not None else raw_kernel.get("kernel")
+        kernel_config: dict = dict(raw_kernel)
+    else:
+        kernel_name = args.kernel if args.kernel is not None else (raw_kernel if isinstance(raw_kernel, str) else None)
+        kernel_config = (
+            dict(edit_cfg["kernel_shape"])
+            if isinstance(edit_cfg.get("kernel_shape"), dict)
+            else (dict(edit_cfg) if isinstance(edit_cfg, dict) else {})
+        )
+
+    raw_excluded = edit_cfg.get("layers_excluded")
+    excluded_layer_set: set[int] = set()
+    if isinstance(raw_excluded, dict):
+        excluded_layer_set = {int(i) for i in (raw_excluded.get("excluded") or [])}
+    elif isinstance(raw_excluded, list):
+        excluded_layer_set = {int(i) for i in raw_excluded}
+
+    attn_alphas_map: dict[int, float] | None = None
+    mlp_alphas_map: dict[int, float] | None = None
+    if kernel_name and kernel_name != "flat" and n_layers and n_layers > 0:
+        try:
+            kw = kernel_weights(n_layers, kernel_config, kernel=kernel_name)
+        except ValueError as exc:
+            print(f"INPUT ERROR: {exc}", file=sys.stderr)
+            return 2
+        attn_alphas_map = {
+            i: (0.0 if i in excluded_layer_set else alpha_attn * float(kw[i])) for i in range(n_layers)
+        }
+        mlp_alphas_map = {
+            i: (0.0 if i in excluded_layer_set else alpha_mlp * float(kw[i])) for i in range(n_layers)
+        }
+    elif excluded_layer_set and n_layers and n_layers > 0:
+        attn_alphas_map = {i: (0.0 if i in excluded_layer_set else alpha_attn) for i in range(n_layers)}
+        mlp_alphas_map = {i: (0.0 if i in excluded_layer_set else alpha_mlp) for i in range(n_layers)}
+
     include_components: list[str] | None = None
     if args.components:
         include_components = [c.strip() for c in str(args.components).split(",") if c.strip()]
@@ -6735,6 +6772,8 @@ def cmd_component_core(args: argparse.Namespace) -> int:
             stage2_thresholds=stage2_thresholds,
             max_sufficient_refusal=float(args.max_sufficient_refusal),
             seeds=seeds,
+            attn_alphas=attn_alphas_map,
+            mlp_alphas=mlp_alphas_map,
             alpha_attn=alpha_attn,
             alpha_mlp=alpha_mlp,
             norm_mode=norm_mode,
@@ -6756,6 +6795,7 @@ def cmd_component_core(args: argparse.Namespace) -> int:
     record["direction_path"] = str(direction_path)
     record["alpha_attn"] = alpha_attn
     record["alpha_mlp"] = alpha_mlp
+    record["kernel"] = kernel_name or "flat"
     record["primary_judge_configured"] = refusal_plan["primary_judge"]
     record["measured_judges"] = list(eval_judges.keys())
     record["judge_metadata"] = eval_judge_meta
@@ -19365,6 +19405,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="attention edit strength (defaults to manifest edit.alpha_attn or 1.0)")
     p.add_argument("--alpha-mlp", type=float, default=None,
                    help="MLP / expert edit strength (defaults to manifest edit.alpha_mlp or 1.0)")
+    p.add_argument("--kernel", default=None, help="optional layer kernel name (defaults to manifest edit.kernel or flat)")
     p.add_argument("--norm-mode", choices=["none", "pre", "full"], default=None,
                    help="weight normalization mode (defaults to manifest edit.norm_mode or none)")
     p.add_argument("--apply-mode", choices=["auto", "hook", "weight_undo"], default="auto",
