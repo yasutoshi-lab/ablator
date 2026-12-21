@@ -983,7 +983,7 @@ def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Te
         # The strength the hook ran on each module, as the record named it. The per-layer number is the strength the
         # attention modules or the MLP modules were read at, so the hook side is the intervention the weight edit
         # wrote, not one number over both (issue #152, review round 4).
-        "strength_named_by": (f"the strength this call put for each layer ({', '.join(f'layer {int(l)}: {alphas[int(l)]}' for l in layers)})"
+        "strength_named_by": (f"the strength this call put for each layer ({', '.join(f'layer {int(l)}: {float(alphas.get(int(l), 0.0))}' for l in layers)})"
                               if not module_strengths else
                               ("the strength the record names per module: " +
                                ", ".join(f"{name} at " + ", ".join(f"layer {l}: {v}" for l, v in sorted(by.items()))

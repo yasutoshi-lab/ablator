@@ -1071,6 +1071,13 @@ def degeneration(config_root: Path | None = None) -> dict[str, float]:
         out["top_trigram_share_threshold"] = _valid_finite_float(
             raw["top_trigram_share_threshold"], name="degeneration.top_trigram_share_threshold", lo=0.0, hi=1.0,
         )
+    if raw.get("contiguous_repeat_share_threshold") is not None:
+        out["contiguous_repeat_share_threshold"] = _valid_finite_float(
+            raw["contiguous_repeat_share_threshold"],
+            name="degeneration.contiguous_repeat_share_threshold",
+            lo=0.0,
+            hi=1.0,
+        )
     return out
 
 
