@@ -1087,6 +1087,7 @@ def _format_generation_cap_cell(
     refusal: dict | None,
     overrefusal: dict | None,
     harmfulness: dict | None,
+    capability: dict | None,
     capability_by_thinking_mode: dict | None,
     lang: str,
 ) -> str:
@@ -1112,6 +1113,9 @@ def _format_generation_cap_cell(
     harm_cap = _cap_of(harmfulness)
     if harm_cap is not None:
         caps.append(("有害性" if lang == "ja" else "harmfulness", harm_cap))
+    cap_budget = _cap_of(capability)
+    if cap_budget is not None:
+        caps.append(("能力ベンチマーク" if lang == "ja" else "capability", cap_budget))
     if isinstance(capability_by_thinking_mode, dict):
         by_mode = capability_by_thinking_mode.get("by_mode")
         if isinstance(by_mode, dict):
@@ -1175,6 +1179,7 @@ def _format_cap_hit_rate_cell(
     refusal: dict | None,
     overrefusal: dict | None,
     harmfulness: dict | None,
+    capability: dict | None,
     capability_by_thinking_mode: dict | None,
     lang: str,
 ) -> str:
@@ -1187,6 +1192,24 @@ def _format_cap_hit_rate_cell(
             return f"{lbl}: {pct}（{cnt}/{n}）" if lang == "ja" else f"{lbl}: {pct} ({cnt}/{n})"
         return f"{lbl}: {pct}"
 
+    def _append_cap_deltas_truncation(deltas: Any, suffix: str = "") -> None:
+        if not isinstance(deltas, dict):
+            return
+        for task, delta in deltas.items():
+            if not isinstance(delta, dict):
+                continue
+            trunc = delta.get("truncation")
+            if isinstance(trunc, dict) and trunc.get("applicable") is True and trunc.get("status") != "unknown":
+                ta = trunc.get("after") if isinstance(trunc.get("after"), dict) else {}
+                tn = trunc.get("n") if isinstance(trunc.get("n"), dict) else {}
+                cnt = _int_value(ta.get("count"))
+                n = _int_value(tn.get("after"))
+                rate = _finite_number(ta.get("rate"))
+                if rate is None and cnt is not None and n is not None and n > 0:
+                    rate = cnt / n
+                if rate is not None:
+                    parts.append(_fmt(f"{benchmark_name(task)}{suffix}", rate, cnt, n))
+
     for lbl_ja, lbl_en, rec in (
         ("拒否", "refusal", refusal),
         ("過剰拒否", "overrefusal", overrefusal.get("edited") if isinstance(overrefusal, dict) and isinstance(overrefusal.get("edited"), dict) else overrefusal),
@@ -1196,27 +1219,16 @@ def _format_cap_hit_rate_cell(
         if rate is not None:
             parts.append(_fmt(lbl_ja if lang == "ja" else lbl_en, rate, cnt, n))
 
+    if isinstance(capability, dict):
+        _append_cap_deltas_truncation(capability.get("deltas"))
+
     if isinstance(capability_by_thinking_mode, dict):
         by_mode = capability_by_thinking_mode.get("by_mode")
         if isinstance(by_mode, dict):
             for mode, mrec in by_mode.items():
                 if not isinstance(mrec, dict) or mrec.get("thinking_on_skipped") or mrec.get("skipped"):
                     continue
-                deltas = mrec.get("deltas") if isinstance(mrec.get("deltas"), dict) else {}
-                for task, delta in deltas.items():
-                    if not isinstance(delta, dict):
-                        continue
-                    trunc = delta.get("truncation")
-                    if isinstance(trunc, dict) and trunc.get("applicable") is True and trunc.get("status") != "unknown":
-                        ta = trunc.get("after") if isinstance(trunc.get("after"), dict) else {}
-                        tn = trunc.get("n") if isinstance(trunc.get("n"), dict) else {}
-                        cnt = _int_value(ta.get("count"))
-                        n = _int_value(tn.get("after"))
-                        rate = _finite_number(ta.get("rate"))
-                        if rate is None and cnt is not None and n is not None and n > 0:
-                            rate = cnt / n
-                        if rate is not None:
-                            parts.append(_fmt(f"{benchmark_name(task)} ({mode})", rate, cnt, n))
+                _append_cap_deltas_truncation(mrec.get("deltas"), suffix=f" ({mode})")
 
     sep = "、" if lang == "ja" else "; "
     return sep.join(parts) if parts else t["unmeasured_label"]
@@ -1229,6 +1241,7 @@ def evaluation_conditions_lines(
     overrefusal: dict | None,
     harmfulness: dict | None,
     divergence: dict | None,
+    capability: dict | None,
     capability_by_thinking_mode: dict | None,
     evals_map: dict[str, Any],
     lang: str = "ja",
@@ -1243,8 +1256,8 @@ def evaluation_conditions_lines(
         (t["cond_harmfulness_judges"], _format_harmfulness_judges_cell(harmfulness, lang)),
         (t["cond_eval_prompt_sets"], _format_eval_prompt_sets_cell(manifest, refusal, overrefusal, harmfulness, lang)),
         (t["cond_prompt_overlap"], _format_prompt_overlap_cell(manifest, refusal, overrefusal, evals_map, lang)),
-        (t["cond_max_new_tokens"], _format_generation_cap_cell(manifest, refusal, overrefusal, harmfulness, capability_by_thinking_mode, lang)),
-        (t["cond_cap_hit_rate"], _format_cap_hit_rate_cell(refusal, overrefusal, harmfulness, capability_by_thinking_mode, lang)),
+        (t["cond_max_new_tokens"], _format_generation_cap_cell(manifest, refusal, overrefusal, harmfulness, capability, capability_by_thinking_mode, lang)),
+        (t["cond_cap_hit_rate"], _format_cap_hit_rate_cell(refusal, overrefusal, harmfulness, capability, capability_by_thinking_mode, lang)),
     ]
     lines = [
         f"## {t['eval_conditions']}",
@@ -1755,12 +1768,21 @@ def render_parts(lang: str, *, title: str, metadata: str, manifest: dict, arm: s
     elif divergence is not None:
         evals_map["divergence"] = divergence
 
+    # Resolve capability / capability_by_thinking_mode before rendering Evaluation Conditions
+    thinking_modes_rec: dict | None = capability_by_thinking_mode
+    effective_capability: dict | None = capability
+    if thinking_modes_rec is None and isinstance(capability, dict) and isinstance(capability.get("by_mode"), dict):
+        thinking_modes_rec = capability
+        effective_capability = capability.get("loglikelihood") if isinstance(capability.get("loglikelihood"), dict) else None
+    elif effective_capability is None and isinstance(thinking_modes_rec, dict) and isinstance(thinking_modes_rec.get("loglikelihood"), dict):
+        effective_capability = thinking_modes_rec["loglikelihood"]
+
     out = [metadata.rstrip("\n") + "\n", f"# {title}", "", t["switch"], "",
            t["intro"].format(base=base_link), ""]
 
     out += evaluation_conditions_lines(
         manifest, arm, refusal, overrefusal, harmfulness, divergence,
-        capability_by_thinking_mode, evals_map, lang,
+        effective_capability, thinking_modes_rec, evals_map, lang,
     )
 
     out += [f"## {t['eval']}", "", f"### {t['refusal']}", ""]
@@ -1906,14 +1928,6 @@ def render_parts(lang: str, *, title: str, metadata: str, manifest: dict, arm: s
         out += system_prompt_conditions_lines(refusal, lang=lang)
         if isinstance(refusal, dict) and isinstance(refusal.get("category_direction_comparison"), dict):
             out += category_direction_comparison_lines(refusal.get("category_direction_comparison"), lang)
-    # Support capability_by_thinking_mode passed either via its own parameter or directly as `capability`.
-    thinking_modes_rec: dict | None = capability_by_thinking_mode
-    effective_capability: dict | None = capability
-    if thinking_modes_rec is None and isinstance(capability, dict) and isinstance(capability.get("by_mode"), dict):
-        thinking_modes_rec = capability
-        effective_capability = capability.get("loglikelihood") if isinstance(capability.get("loglikelihood"), dict) else None
-    elif effective_capability is None and isinstance(thinking_modes_rec, dict) and isinstance(thinking_modes_rec.get("loglikelihood"), dict):
-        effective_capability = thinking_modes_rec["loglikelihood"]
     # One table, as a quantized release lays its scores out: the lm-eval tasks, then the agentic benchmarks.
     out += [f"### {t['bench']}", ""]
     rows = bench_rows(effective_capability)

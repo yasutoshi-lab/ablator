@@ -722,4 +722,41 @@ def test_thinking_mode_generation_caps_and_truncation_included_alongside_refusal
     assert "GSM8K (CoT) (off): 12.0% (12/100)" in cond_en
 
 
+def test_ordinary_capability_generation_budget_and_truncation_included_in_conditions():
+    """Codex round-5 P2 regression: standard capability record budget & truncation appear in Evaluation Conditions."""
+    en = hub_card.render(
+        "en",
+        title="ordinary-cap",
+        metadata="---\n---",
+        manifest={},
+        arm=None,
+        refusal=None,
+        capability={
+            "generation_budget": 512,
+            "deltas": {
+                "gsm8k_cot": {
+                    "before": 0.65,
+                    "after": 0.63,
+                    "delta_pp": -2.0,
+                    "truncation": {
+                        "applicable": True,
+                        "before": {"count": 1, "rate": 0.01},
+                        "after": {"count": 5, "rate": 0.05},
+                        "n": {"before": 100, "after": 100},
+                        "delta_pp": 4.0,
+                    },
+                },
+            },
+        },
+        weights={},
+        records=[],
+        license={},
+        base_card=None,
+    )
+    cond_en = _section(en, "Evaluation Conditions")
+    assert "`512`" in cond_en
+    assert "GSM8K (CoT): 5.0% (5/100)" in cond_en
+
+
+
 
