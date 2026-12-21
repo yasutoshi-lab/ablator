@@ -154,6 +154,8 @@ def test_mean_anchored_projection_exact_formula_and_single_layer_shift(rank: int
         "skipped_layers": [],
         "n_applied": 1,
         "n_skipped": 0,
+        "n_edited_layers": 1,
+        "application_status": "full",
     }
     assert stats["anchor_provenance"] == {"harmless_set": "pool_en", "n_harmless": 64}
 
@@ -706,3 +708,212 @@ def test_cli_edit_mean_anchored_refuses_when_anchor_missing(tmp_path: Path, caps
     assert rc == 2
     err = capsys.readouterr().err
     assert "mean_anchored" in err and "mu_safe" in err
+
+
+# ---------------------------------------------------------------------------
+# 6. Issue #1257 regression tests: persistence, reconstruction, fail-closed export
+# ---------------------------------------------------------------------------
+
+
+def test_persist_and_load_edit_projection_state_roundtrip_and_fail_closed(tmp_path: Path):
+    """Effective direction (orthogonalized) and anchor_mean (mean_anchored) persist under run_dir/edit/
+    and reload identically; missing files or pre-#1257 unpersisted orthogonalized runs fail closed."""
+    run_dir = tmp_path / "run_orth"
+    (run_dir / "direction").mkdir(parents=True, exist_ok=True)
+    raw_dir = torch.randn(2, 8)
+    orth_dir = torch.randn(2, 8)
+    mu_safe = torch.randn(8)
+    save_file({"direction": raw_dir}, str(run_dir / "direction" / "direction.safetensors"))
+
+    eff_rel, anchor_rel = cli._persist_edit_projection_state(
+        run_dir, "orthogonalized", orth_dir, mu_safe, orthogonalized_in_edit=True
+    )
+    assert eff_rel == "edit/effective_direction.safetensors"
+    assert anchor_rel is None
+
+    loaded_dir, mode, loaded_mu, _, ok = cli._load_edit_projection_state(
+        run_dir, {"projection_mode": "orthogonalized", "effective_direction_file": eff_rel}
+    )
+    assert ok is True
+    assert mode == "orthogonalized"
+    assert loaded_mu is None
+    assert torch.allclose(loaded_dir, orth_dir)
+
+    # Pre-#1257 orthogonalized run without effective_direction_file and without extract-time orthogonalize fails closed.
+    _, _, _, _, ok_legacy = cli._load_edit_projection_state(
+        run_dir, {"projection_mode": "orthogonalized"}
+    )
+    assert ok_legacy is False
+
+    # Missing persisted effective_direction_file fails closed.
+    _, _, _, _, ok_missing = cli._load_edit_projection_state(
+        run_dir, {"projection_mode": "orthogonalized", "effective_direction_file": "edit/missing.safetensors"}
+    )
+    assert ok_missing is False
+
+    # mean_anchored roundtrip and missing anchor_mean fail-closed.
+    run_mean = tmp_path / "run_mean"
+    (run_mean / "direction").mkdir(parents=True, exist_ok=True)
+    save_file({"direction": raw_dir}, str(run_mean / "direction" / "direction.safetensors"))
+    eff_rel_m, anchor_rel_m = cli._persist_edit_projection_state(
+        run_mean, "mean_anchored", raw_dir, mu_safe, orthogonalized_in_edit=False
+    )
+    assert eff_rel_m is None
+    assert anchor_rel_m == "edit/anchor_mean.safetensors"
+
+    loaded_dir_m, mode_m, loaded_mu_m, _, ok_m = cli._load_edit_projection_state(
+        run_mean, {"projection_mode": "mean_anchored", "anchor_mean_file": anchor_rel_m}
+    )
+    assert ok_m is True
+    assert mode_m == "mean_anchored"
+    assert loaded_mu_m is not None and torch.allclose(loaded_mu_m, mu_safe)
+    assert torch.allclose(loaded_dir_m, raw_dir)
+
+    _, _, _, _, ok_no_mu = cli._load_edit_projection_state(
+        run_mean, {"projection_mode": "mean_anchored", "anchor_mean_file": "edit/missing_mu.safetensors"}
+    )
+    assert ok_no_mu is False
+
+
+def test_reproduced_recorded_edit_fail_closed_for_non_origin_projection_modes():
+    """reproduced_recorded_edit rejects non-origin projection modes on non-reconstruction paths or
+    when projection_reproduced is not True."""
+    loaded = {"model": "m", "resolved_revision": "rev1"}
+    prov = {"model": "m", "resolved_revision": "rev1"}
+
+    for mode in ("mean_anchored", "orthogonalized"):
+        edit_cfg = {**loaded, "projection_mode": mode}
+        assert cli.reproduced_recorded_edit(edit_cfg, prov, 1, loaded, [], path="export") is False
+        assert cli.reproduced_recorded_edit(edit_cfg, prov, 1, loaded, [], path="adapter") is False
+        assert cli.reproduced_recorded_edit(edit_cfg, prov, 1, loaded, [], path="reconstruction") is False
+        assert cli.reproduced_recorded_edit(
+            edit_cfg, prov, 1, loaded, [], path="reconstruction", projection_reproduced=False
+        ) is False
+        assert cli.reproduced_recorded_edit(
+            edit_cfg, prov, 1, loaded, [], path="reconstruction", projection_reproduced=True
+        ) is True
+
+    # origin mode remains unaffected.
+    origin_cfg = {**loaded, "projection_mode": "origin"}
+    assert cli.reproduced_recorded_edit(origin_cfg, prov, 1, loaded, [], path="export") is True
+    assert cli.reproduced_recorded_edit(origin_cfg, prov, 1, loaded, [], path="adapter") is True
+
+
+def test_shard_and_adapter_export_refuse_non_origin_projection_modes(tmp_path: Path):
+    """export_from_shards and export_as_adapter fail-closed when projection_mode != 'origin'."""
+    import argparse
+    import yaml
+
+    for mode in ("mean_anchored", "orthogonalized"):
+        run_dir = tmp_path / f"run_{mode}"
+        run_dir.mkdir(parents=True, exist_ok=True)
+        manifest = {"model": str(tmp_path / "base"), "edit": {"projection_mode": mode}, "events": []}
+        (run_dir / "manifest.yaml").write_text(yaml.safe_dump(manifest), encoding="utf-8")
+
+        args = argparse.Namespace(model=str(tmp_path / "base"), revision=None, run_dir=str(run_dir))
+
+        ok_shard = cli.export_from_shards(args, run_dir, manifest, run_dir / "artifacts")
+        assert ok_shard is False
+        assert manifest["events"][-1]["status"] == "refused"
+        assert manifest["events"][-1]["details"]["reproduced_recorded_edit"] is False
+
+        rc_adapter = cli.export_as_adapter(args, run_dir, manifest)
+        assert rc_adapter == 1
+        assert manifest["events"][-1]["status"] == "refused"
+        assert manifest["events"][-1]["details"]["reproduced_recorded_edit"] is False
+
+
+def test_anchor_bias_summary_distinguishes_full_partial_and_degenerate_origin():
+    """anchor_bias_summary and report formatting distinguish full, partial, and degenerate_origin."""
+    from ablator.report import format_projection_anchor_section
+
+    hidden = 8
+    direction = torch.randn(hidden)
+    mu_safe = torch.randn(hidden)
+
+    # All layers without bias -> degenerate_origin.
+    model_nobias = _StubModel([_DecoderLayer(hidden, attn_bias=False, mlp_bias=False)], hidden=hidden)
+    mods_nb = find_edit_modules(model_nobias)
+    stats_nb = apply_edit(
+        model_nobias, direction, attn_alphas={0: 0.5}, mlp_alphas={0: 0.5},
+        attn_modules=mods_nb["attn"], mlp_modules=mods_nb["mlp"],
+        projection_mode="mean_anchored", anchor_mean=mu_safe,
+    )
+    assert stats_nb["anchor_bias_summary"]["application_status"] == "degenerate_origin"
+    assert stats_nb["anchor_bias_summary"]["n_applied"] == 0
+    assert stats_nb["anchor_bias_summary"]["n_skipped"] == 1
+    md_nb = format_projection_anchor_section(stats_nb)
+    assert "`degenerate_origin`" in md_nb
+    assert "degenerated to `origin` projection" in md_nb
+
+    # Partial: layer 0 has bias, layer 1 does not.
+    model_partial = _StubModel(
+        [_DecoderLayer(hidden, attn_bias=True, mlp_bias=False),
+         _DecoderLayer(hidden, attn_bias=False, mlp_bias=False)],
+        hidden=hidden,
+    )
+    mods_p = find_edit_modules(model_partial)
+    stats_p = apply_edit(
+        model_partial, direction, attn_alphas={0: 0.5, 1: 0.5}, mlp_alphas={0: 0.5, 1: 0.5},
+        attn_modules=mods_p["attn"], mlp_modules=mods_p["mlp"],
+        projection_mode="mean_anchored", anchor_mean=mu_safe,
+    )
+    assert stats_p["anchor_bias_summary"]["application_status"] == "partial"
+    assert stats_p["anchor_bias_summary"]["n_applied"] == 1
+    assert stats_p["anchor_bias_summary"]["n_skipped"] == 1
+    md_p = format_projection_anchor_section(stats_p)
+    assert "`partial`" in md_p
+    assert "fell back to `origin` projection" in md_p
+
+    # Staged aggregation merges per-stage records into top-level summary.
+    recs, skipped, summary = cli._aggregate_staged_anchor_bias(
+        "mean_anchored",
+        [{"role": "refusal", "stats": stats_p}, {"role": "deflection", "stats": stats_nb}],
+    )
+    assert len(recs) == 3
+    assert summary["application_status"] == "partial"
+    assert summary["applied_layers"] == [0]
+    assert summary["skipped_layers"] == [0, 1]
+
+
+def test_mean_anchored_staged_apply_final_edit_matches_reconstruction():
+    """Applying mean_anchored across two stages via apply_final_edit reproduces identical weights
+    when replayed with projection_mode='mean_anchored' and diverges if replayed as 'origin'."""
+    from ablator.edit.search import apply_final_edit
+
+    torch.manual_seed(77)
+    hidden = 8
+    m_edit = _StubModel([_DecoderLayer(hidden, attn_bias=True, mlp_bias=True)], hidden=hidden)
+    _init_random(m_edit, seed=77)
+    m_replay = _StubModel([_DecoderLayer(hidden, attn_bias=True, mlp_bias=True)], hidden=hidden)
+    m_replay.load_state_dict(m_edit.state_dict())
+    m_origin = _StubModel([_DecoderLayer(hidden, attn_bias=True, mlp_bias=True)], hidden=hidden)
+    m_origin.load_state_dict(m_edit.state_dict())
+
+    q, _ = torch.linalg.qr(torch.randn(hidden, 2))
+    direction = q.T  # (2, hidden)
+    mu_safe = torch.randn(hidden)
+    kernel = torch.tensor([1.0])
+
+    for m, pmode, amean in (
+        (m_edit, "mean_anchored", mu_safe),
+        (m_replay, "mean_anchored", mu_safe),
+        (m_origin, "origin", None),
+    ):
+        mods = find_edit_modules(m)
+        apply_final_edit(
+            m, direction[:1], 0.6, 0.6, kernel, mods,
+            projection_mode=pmode, anchor_mean=amean,
+        )
+        apply_final_edit(
+            m, direction[1:2], 0.4, 0.4, kernel, mods,
+            projection_mode=pmode, anchor_mean=amean,
+        )
+
+    for (n, p1), (_, p2) in zip(m_edit.named_parameters(), m_replay.named_parameters()):
+        assert torch.allclose(p1, p2, atol=1e-6), f"mismatch on {n}"
+    assert not torch.allclose(
+        m_edit.model.layers[0].self_attn.o_proj.bias,
+        m_origin.model.layers[0].self_attn.o_proj.bias,
+        atol=1e-5,
+    )

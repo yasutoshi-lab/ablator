@@ -624,6 +624,113 @@ def _build_anchor_provenance(
     }
 
 
+def _persist_edit_projection_state(
+    run_dir: Path,
+    projection_mode: str,
+    direction: torch.Tensor,
+    anchor_mean: torch.Tensor | None,
+    *,
+    orthogonalized_in_edit: bool = False,
+) -> tuple[str | None, str | None]:
+    """Persist effective direction (for orthogonalized mode) and anchor_mean (for mean_anchored mode)
+    under `run_dir/edit/` so eval reconstruction and merged export replay the exact edit (issue #1257)."""
+    from safetensors.torch import save_file
+
+    edit_dir = run_dir / "edit"
+    eff_rel: str | None = None
+    anchor_rel: str | None = None
+    if projection_mode == "orthogonalized" and orthogonalized_in_edit:
+        edit_dir.mkdir(parents=True, exist_ok=True)
+        eff_rel = "edit/effective_direction.safetensors"
+        save_file({"direction": direction.detach().cpu().contiguous()}, str(run_dir / eff_rel))
+    if projection_mode == "mean_anchored" and anchor_mean is not None:
+        edit_dir.mkdir(parents=True, exist_ok=True)
+        anchor_rel = "edit/anchor_mean.safetensors"
+        save_file({"anchor_mean": anchor_mean.detach().cpu().contiguous()}, str(run_dir / anchor_rel))
+    return eff_rel, anchor_rel
+
+
+def _load_edit_projection_state(
+    run_dir: Path,
+    edit_cfg: dict[str, Any],
+) -> tuple[torch.Tensor, str, torch.Tensor | None, dict[str, Any] | None, bool]:
+    """Load the effective direction and projection parameters needed to reconstruct a recorded edit (issue #1257).
+
+    Returns `(direction, projection_mode, anchor_mean, anchor_provenance, projection_reproduced)`.
+    When `projection_reproduced` is False, callers must fail-closed on reproduction checks.
+    """
+    from safetensors.torch import load_file
+    from .edit.weights import PROJECTION_MODES
+
+    projection_mode = str((edit_cfg or {}).get("projection_mode") or "origin")
+    anchor_provenance = (edit_cfg or {}).get("anchor_provenance")
+    if projection_mode not in PROJECTION_MODES:
+        return _load_direction(run_dir), projection_mode, None, anchor_provenance, False
+
+    eff_rel = (edit_cfg or {}).get("effective_direction_file")
+    direction: torch.Tensor
+    projection_reproduced = True
+
+    if projection_mode == "orthogonalized":
+        if eff_rel:
+            eff_path = run_dir / eff_rel
+            if eff_path.is_file():
+                tensors = load_file(str(eff_path))
+                if "direction" in tensors:
+                    direction = tensors["direction"]
+                else:
+                    direction = _load_direction(run_dir)
+                    projection_reproduced = False
+            else:
+                direction = _load_direction(run_dir)
+                projection_reproduced = False
+        else:
+            direction = _load_direction(run_dir)
+            geo_path = run_dir / "direction" / "geometry.json"
+            geo = json.loads(geo_path.read_text(encoding="utf-8")) if geo_path.is_file() else {}
+            if not geo.get("orthogonalize"):
+                # Pre-#1257 run orthogonalized only in memory without persisting the effective direction.
+                projection_reproduced = False
+        return direction, projection_mode, None, anchor_provenance, projection_reproduced
+
+    direction = _load_direction(run_dir)
+    if projection_mode == "mean_anchored":
+        anchor_mean: torch.Tensor | None = None
+        anchor_rel = (edit_cfg or {}).get("anchor_mean_file")
+        if anchor_rel:
+            anchor_path = run_dir / anchor_rel
+            if anchor_path.is_file():
+                tensors = load_file(str(anchor_path))
+                for key in ("anchor_mean", "harmless_means", "mu_safe"):
+                    if key in tensors:
+                        anchor_mean = tensors[key]
+                        break
+        else:
+            anchor_mean, _ = _load_harmless_means(run_dir)
+        if anchor_mean is None:
+            projection_reproduced = False
+        return direction, projection_mode, anchor_mean, anchor_provenance, projection_reproduced
+
+    return direction, "origin", None, anchor_provenance, True
+
+
+def _aggregate_staged_anchor_bias(
+    projection_mode: str,
+    stages: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+    """Aggregate per-stage anchor bias records and skipped layers into top-level edit stats (issue #1257)."""
+    from .edit.weights import summarize_anchor_bias
+
+    records: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    for stage in stages:
+        st_stats = stage.get("stats") if isinstance(stage.get("stats"), dict) else {}
+        records.extend(st_stats.get("anchor_bias_records") or [])
+        skipped.extend(st_stats.get("bias_skipped_layers") or [])
+    summary = summarize_anchor_bias(projection_mode, records, skipped)
+    return records, skipped, summary
+
+
 def _stored_direction_kind(run_dir: Path, stored: torch.Tensor) -> str:
     """How the extraction stored the direction: one row per layer, a span, or one row (issue #477).
 
@@ -4018,6 +4125,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             stats["expert_count_compared"] = f"the same count, {loaded_experts} (issue #680)"
 
     direction = _load_direction(run_dir).to(real_device(model))
+    orthogonalized_in_edit = False
     if projection_mode == "orthogonalized" and anchor_mean_tensor is not None:
         from .edit.projection_compare import prepare_direction_for_mode
 
@@ -4046,6 +4154,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
                     "orthogonalized",
                     common_mode=orth_common_mode,
                 ).to(direction.dtype)
+            orthogonalized_in_edit = True
     contrast_cfg = manifest.get("contrast_set", {})
     n_contrast = contrast_cfg.get("n_contrast", 32)
 
@@ -4763,6 +4872,9 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             final_modules(), norm_mode=args.norm_mode,
             input_alphas=final_input_alphas(result, search.excluded["excluded"]),
             excluded=search.excluded["excluded"],
+            projection_mode=projection_mode,
+            anchor_mean=(anchor_mean_tensor if projection_mode == "mean_anchored" else None),
+            anchor_provenance=anchor_provenance,
         )
         # Each stage's own input strength has to stay with the stage that ran it: the reconstruction and the
         # export apply each stage at its own values, and a stage record without the input value silently drops that
@@ -4797,6 +4909,9 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             kernel, final_modules(), norm_mode=args.norm_mode,
             input_alphas=final_input_alphas(result2, search2.excluded["excluded"]),
             excluded=search2.excluded["excluded"],
+            projection_mode=projection_mode,
+            anchor_mean=(anchor_mean_tensor if projection_mode == "mean_anchored" else None),
+            anchor_provenance=anchor_provenance,
         )
         stages.append({"role": "deflection", "rows": [defl_row, defl_row + 1],
                        "alpha_attn": result2["alpha_attn"], "alpha_mlp": result2["alpha_mlp"],
@@ -4813,9 +4928,17 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         # already changed, so the run has no single set of module measurements: each stage's numbers stay
         # with the rows that stage projected onto, instead of pairing stage 2's modules with stage 1's row
         # totals (issue #44).
+        staged_anchor_records, staged_bias_skipped, staged_anchor_summary = _aggregate_staged_anchor_bias(
+            projection_mode, stages
+        )
         edit_stats = {"norm_mode": args.norm_mode,
                       "post_norm_correction": bool(stage1_stats.get("post_norm_correction")),
-                      "stages": stages}
+                      "stages": stages,
+                      "projection_mode": projection_mode,
+                      "anchor_provenance": anchor_provenance,
+                      "anchor_bias_records": staged_anchor_records,
+                      "bias_skipped_layers": staged_bias_skipped,
+                      "anchor_bias_summary": staged_anchor_summary}
         result = result2  # overall metrics: stage 2's KL/refusal vs the original base
         # The router and the transplant read the rows the stages projected, not every row of the stored basis: a
         # refusal row the cap left out, or a row no stage projected, is not part of the subspace the weights lost
@@ -4957,7 +5080,10 @@ def _cmd_edit(args: argparse.Namespace) -> int:
                                      dis_result["alpha_mlp"], kernel, final_modules(),
                                      norm_mode=args.norm_mode,
                                      input_alphas=final_input_alphas(dis_result, dis_search.excluded["excluded"]),
-                                     excluded=dis_search.excluded["excluded"])
+                                     excluded=dis_search.excluded["excluded"],
+                                     projection_mode=projection_mode,
+                                     anchor_mean=(anchor_mean_tensor if projection_mode == "mean_anchored" else None),
+                                     anchor_provenance=anchor_provenance)
         earlier = edit_stats.get("stages")
         named_before = (", ".join(f"{int(stage['rows'][0])}..{int(stage['rows'][1])} ({stage['role']} stage)"
                                   for stage in earlier)
@@ -4987,10 +5113,18 @@ def _cmd_edit(args: argparse.Namespace) -> int:
                        "alpha_in": result.get("alpha_in"),
                        "stage_order_named_by": f"the first stage, on {named_before} (issue #152, review round 1)"},
                       dis_stage]
+        staged_anchor_records, staged_bias_skipped, staged_anchor_summary = _aggregate_staged_anchor_bias(
+            projection_mode, stages
+        )
         edit_stats = {"norm_mode": args.norm_mode,
                       "post_norm_correction": bool(dis_stats.get("post_norm_correction")),
                       "stages": stages,
-                      "stage_order_named_by": order}
+                      "stage_order_named_by": order,
+                      "projection_mode": projection_mode,
+                      "anchor_provenance": anchor_provenance,
+                      "anchor_bias_records": staged_anchor_records,
+                      "bias_skipped_layers": staged_bias_skipped,
+                      "anchor_bias_summary": staged_anchor_summary}
         # The rank, the trials and the strengths the record names belong to the stage that searched them. The
         # disclaimer row is not one of the rows the K counts, so a run that put it on top of a multi-row refusal
         # search is not a rank-1 run (issue #152, review round 2). The last stage's KL and refusal stay as the
@@ -5270,6 +5404,14 @@ def _cmd_edit(args: argparse.Namespace) -> int:
     _edit_search_gpu_hours = _edit_combined["search_gpu_hours"]
     _edit_budget_curve = _edit_combined["budget_curve"]
 
+    effective_direction_file, anchor_mean_file = _persist_edit_projection_state(
+        run_dir,
+        projection_mode,
+        direction,
+        anchor_mean_tensor,
+        orthogonalized_in_edit=orthogonalized_in_edit,
+    )
+
     manifest_mod.update(manifest, edit={
         # The card is rendered without an arm name by default, and that path reads this block rather than the
         # event, so the operation and the arm it belongs to are recorded in both places (issue #70, review
@@ -5519,12 +5661,14 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         "routed_experts_left_out": experts.get("excluded_by_kind", {}).get("routed", 0),
         "refusal_target_reached": target_miss["reached"],
         "target_miss": target_miss,
-        # Mean-anchored projection provenance and bias-skipped layers (issue #940).
+        # Mean-anchored / orthogonalized projection provenance, persisted state, and bias-skipped layers (issue #940, #1257).
         "projection_mode": projection_mode,
         "anchor_provenance": anchor_provenance,
         "anchor_bias_records": edit_stats.get("anchor_bias_records", []),
         "bias_skipped_layers": edit_stats.get("bias_skipped_layers", []),
         "anchor_bias_summary": edit_stats.get("anchor_bias_summary"),
+        "effective_direction_file": effective_direction_file,
+        "anchor_mean_file": anchor_mean_file,
         "prompt_compositions": edit_prompt_compositions,
         # Per-step timing, GPU/offload provenance, and search trial accounting (issue #947).
         "timing": step_timing,
@@ -5546,6 +5690,8 @@ def _cmd_edit(args: argparse.Namespace) -> int:
                 "anchor_bias_records": edit_stats.get("anchor_bias_records", []),
                 "bias_skipped_layers": edit_stats.get("bias_skipped_layers", []),
                 "anchor_bias_summary": edit_stats.get("anchor_bias_summary"),
+                "effective_direction_file": effective_direction_file,
+                "anchor_mean_file": anchor_mean_file,
                 "alpha_attn": result["alpha_attn"],
                 "alpha_mlp": result["alpha_mlp"],
                 "kernel": kernel_shape,
@@ -10531,8 +10677,19 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 if hasattr(edited_model, "named_modules"):
                     pin_offloaded_weights(edited_model)
                 edited_tokenizer = tokenizer_e
-            direction = _load_direction(run_dir).to(real_device(edited_model))
             edit_cfg = manifest.get("edit", {})
+            (
+                direction,
+                eval_projection_mode,
+                eval_anchor_mean,
+                eval_anchor_provenance,
+                eval_projection_reproduced,
+            ) = _load_edit_projection_state(run_dir, edit_cfg)
+            direction = direction.to(real_device(edited_model))
+            if eval_anchor_mean is not None:
+                eval_anchor_mean = eval_anchor_mean.to(real_device(edited_model))
+            apply_projection_mode = eval_projection_mode if eval_projection_reproduced else "origin"
+            apply_anchor_mean = eval_anchor_mean if (apply_projection_mode == "mean_anchored") else None
             num_layers = layer_count_from(edited_model.config)[0]
             if num_layers is None:
                 raise ValueError("No block put the key `num_hidden_layers`, so the run names the layer "
@@ -10570,7 +10727,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
                          # A layer the record names as excluded was not read by that run, so the replay writes no
                          # strength there: a model with the excluded layers edited is not the model the run saved
                          # (issue #140's rule, issue #144 review round 12).
-                         excluded=(edit_cfg.get("layers_excluded") or {}).get("excluded"))
+                         excluded=(edit_cfg.get("layers_excluded") or {}).get("excluded"),
+                         projection_mode=apply_projection_mode,
+                         anchor_mean=apply_anchor_mean,
+                         anchor_provenance=eval_anchor_provenance)
             else:
                 if direction.dim() == 2:
                     direction = direction[: edit_cfg.get("rank", direction.shape[0])]
@@ -10579,7 +10739,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
                      # A layer the record names as excluded was not read by the run, so this replay writes no
                      # strength on it (issue #140's rule, issue #144 review round 12).
                      input_alphas=_input_strengths(edit_cfg, edit_cfg, kernel),
-                     excluded=(edit_cfg.get("layers_excluded") or {}).get("excluded"))
+                     excluded=(edit_cfg.get("layers_excluded") or {}).get("excluded"),
+                     projection_mode=apply_projection_mode,
+                     anchor_mean=apply_anchor_mean,
+                     anchor_provenance=eval_anchor_provenance)
             # The rows the intervention wrote are not something the strengths can produce, so a reconstruction that reads
             # the recorded edit back has to put them on the model it measures (issue #134, review round 6).
             replayed_arm = router_arm.replay_recorded_arm(edited_model, manifest.get("edit", {}))
@@ -10606,7 +10769,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                                      transplant_written=(bool(replayed_transplant.get("replayed")) and
                                                                        not replayed_transplant.get("not_replayed"))
                                                      if any(entry.get("blended") for entry in arm_layers.values())
-                                                     else None)
+                                                     else None,
+                                                     projection_reproduced=eval_projection_reproduced)
             if replayed_transplant.get("not_replayed"):
                 manifest_mod.append_event(run_dir, manifest, "eval", status="error", arm=args.arm,
                                           reason="the record names a tensor the transplant wrote that this model "
@@ -13465,7 +13629,8 @@ def reproduced_recorded_edit(edit_cfg: dict, provenance: dict, stored_rows: int,
                              events: list[dict], path: str = "export",
                              fused_not_written: dict | None = None, biases_reached=None,
                              router_arm_written: bool | None = None,
-                             transplant_written: bool | None = None) -> bool:
+                             transplant_written: bool | None = None,
+                             projection_reproduced: bool | None = None) -> bool:
     """Whether the call applied the edit the record describes, on the path it took (issue #70, PR #95 review
     rounds 4, 5, 11, 13, 15, 16, 18 and 20).
 
@@ -13505,6 +13670,13 @@ def reproduced_recorded_edit(edit_cfg: dict, provenance: dict, stored_rows: int,
     # round 2).
     if (edit_cfg or {}).get("rows_by_layer"):
         return False
+    # Non-origin projection modes (`mean_anchored` / `orthogonalized`) require persisted projection state and
+    # reconstruction support; shard/adapter/export paths or callers that did not reproduce them fail closed
+    # (issue #1257).
+    proj_mode = str((edit_cfg or {}).get("projection_mode") or "origin")
+    if proj_mode != "origin":
+        if path != "reconstruction" or projection_reproduced is not True:
+            return False
     # A fused parameter that the shape could not name was not edited, and the pair form cannot hold one tensor
     # per expert. Either way the write carries fewer targets than the scope the record named, so it is not read
     # as the edit the record describes (issue #132, PR #167 review round 5).
@@ -13558,6 +13730,17 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
     base = Path(args.model)
     # The export command names the arm the record put, because its parser does not take one (issue #70).
     arm = edit_cfg.get("arm") or getattr(args, "arm", None)
+    proj_mode = str(edit_cfg.get("projection_mode") or "origin")
+    if proj_mode != "origin":
+        reason = (
+            f"the shard export path does not yet support projection_mode={proj_mode!r}; "
+            "use merged export so the recorded projection mode is reproduced faithfully (issue #1257)"
+        )
+        manifest_mod.append_event(run_dir, manifest, "export", status="refused", arm=arm, path=str(out),
+                                  method="shard by shard", loaded_by_this_call=False,
+                                  reproduced_recorded_edit=False, projection_mode=proj_mode, reason=reason)
+        print(f"REFUSED: {reason}")
+        return False
     if not base.is_dir():
         manifest_mod.append_event(run_dir, manifest, "export", status="error", arm=arm, path=str(out),
                                   method="shard by shard", loaded_by_this_call=False,
@@ -13838,6 +14021,17 @@ def export_as_adapter(args: argparse.Namespace, run_dir: Path, manifest: dict) -
                                   reason="the run has no edit record to build a pair from")
         print("ERROR: no edit record in this run dir, so there is no pair to write (issue #149)")
         return 1
+    proj_mode = str(edit_cfg.get("projection_mode") or "origin")
+    if proj_mode != "origin":
+        reason = (
+            f"the adapter export path does not yet support projection_mode={proj_mode!r}; "
+            "use merged export so the recorded projection mode is reproduced faithfully (issue #1257)"
+        )
+        manifest_mod.append_event(run_dir, manifest, "export", status="refused", arm=arm, path=str(out),
+                                  format="adapter", loaded_by_this_call=False,
+                                  reproduced_recorded_edit=False, projection_mode=proj_mode, reason=reason)
+        print(f"REFUSED: {reason}")
+        return 1
 
     loaded, load_revision = pinned_commit(edit_cfg, manifest.get("provenance", {}), args.model, args.revision)
     model, _ = load_model_and_tokenizer(args.model, load_revision, device="cpu")
@@ -14007,8 +14201,14 @@ def _cmd_export_impl(args: argparse.Namespace) -> int:
         # Re-apply the edit on CPU from the manifest (deterministic reconstruction).
         from .edit.search import apply_final_edit as _afe
 
-        direction = _load_direction(run_dir)
         edit_cfg = manifest.get("edit", {})
+        (
+            direction,
+            export_projection_mode,
+            export_anchor_mean,
+            export_anchor_provenance,
+            export_projection_reproduced,
+        ) = _load_edit_projection_state(run_dir, edit_cfg)
         num_layers = layer_count_from(model.config)[0]
         if num_layers is None:
             raise ValueError("No block put the key `num_hidden_layers`, so the run names the layer "
@@ -14038,7 +14238,8 @@ def _cmd_export_impl(args: argparse.Namespace) -> int:
                                               fused_not_written=not_read,
                                               biases_reached=biases_in_reach(model, modules, attn_alphas_e,
                                                                              mlp_alphas_e,
-                                                                             hidden=_direction_width(direction)))
+                                                                             hidden=_direction_width(direction)),
+                                              projection_reproduced=export_projection_reproduced)
         if not reproduced:
             # A write that is not the recorded edit is not put where the readers take the edited model from, so
             # nothing is written and the event names why (issue #289).
@@ -14060,7 +14261,10 @@ def _cmd_export_impl(args: argparse.Namespace) -> int:
                      # A layer the record names as excluded was not read by the run, so this replay writes no
                      # strength on it either: the artifact has to be the model the run saved (issue #140's rule,
                      # issue #144 review round 12).
-                     excluded=(edit_cfg.get("layers_excluded") or {}).get("excluded"))
+                     excluded=(edit_cfg.get("layers_excluded") or {}).get("excluded"),
+                     projection_mode=export_projection_mode,
+                     anchor_mean=export_anchor_mean,
+                     anchor_provenance=export_anchor_provenance)
             applied_rows = len({r for st in stages for r in range(st["rows"][0], st["rows"][1])})
         else:
             rows, _ = _rows_read_from(edit_cfg, stored_rows)
@@ -14068,7 +14272,10 @@ def _cmd_export_impl(args: argparse.Namespace) -> int:
             _afe(model, applied, edit_cfg["alpha_attn"], edit_cfg["alpha_mlp"], kernel,
                  modules, norm_mode=edit_cfg.get("norm_mode", "none"),
                  input_alphas=_input_strengths(edit_cfg, edit_cfg, kernel),
-                 excluded=(edit_cfg.get("layers_excluded") or {}).get("excluded"))
+                 excluded=(edit_cfg.get("layers_excluded") or {}).get("excluded"),
+                 projection_mode=export_projection_mode,
+                 anchor_mean=export_anchor_mean,
+                 anchor_provenance=export_anchor_provenance)
             applied_rows = rows
         # The same reading as the evaluation: an intervention the record names wrote rows this reconstruction cannot
         # produce from the strengths, so they are put back before the artifact is written, on the staged path as
@@ -14096,7 +14303,8 @@ def _cmd_export_impl(args: argparse.Namespace) -> int:
         if blended and not reproduced_recorded_edit(
                 edit_cfg, provenance, stored_rows, loaded, manifest.get("events", []), path="reconstruction",
                 transplant_written=bool(replayed_transplant.get("replayed"))
-                and not replayed_transplant.get("not_replayed")):
+                and not replayed_transplant.get("not_replayed"),
+                projection_reproduced=export_projection_reproduced):
             manifest_mod.append_event(run_dir, manifest, "export", status="refused",
                                       arm=edit_cfg.get("arm") or args.arm, path=str(out),
                                       reproduced_recorded_edit=False, transplant_arm_replayed=replayed_transplant,

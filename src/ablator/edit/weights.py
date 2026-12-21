@@ -2974,7 +2974,7 @@ def apply_edit(
                 fused_modules=fused_modules,
                 undo=undo,
             )
-    # Record projection mode, anchor provenance, and per-layer anchor bias status (issue #940).
+    # Record projection mode, anchor provenance, and per-layer anchor bias status (issue #940, #1257).
     anchor_bias_records.sort(key=lambda rec: int(rec["layer"]))
     bias_skipped_layers.sort(key=lambda rec: int(rec["layer"]))
     stats["projection_mode"] = projection_mode
@@ -2983,17 +2983,47 @@ def apply_edit(
     )
     stats["anchor_bias_records"] = anchor_bias_records
     stats["bias_skipped_layers"] = bias_skipped_layers
-    stats["anchor_bias_summary"] = {
-        "projection_mode": projection_mode,
-        "applied_layers": [int(rec["layer"]) for rec in anchor_bias_records if rec.get("applied")],
-        "skipped_layers": [int(rec["layer"]) for rec in bias_skipped_layers],
-        "n_applied": sum(1 for rec in anchor_bias_records if rec.get("applied")),
-        "n_skipped": len(bias_skipped_layers),
-    }
+    stats["anchor_bias_summary"] = summarize_anchor_bias(
+        projection_mode, anchor_bias_records, bias_skipped_layers
+    )
     # `by_row` stays unrounded here: the caller normalizes the rows into shares, and a total below the
     # reporting precision would read as zero before that normalization, so a trial with a positive removal
     # could report that none of it fell on any row. The rounding happens when the number is reported.
     return stats
+
+
+def summarize_anchor_bias(
+    projection_mode: str,
+    anchor_bias_records: list[dict[str, Any]] | None,
+    bias_skipped_layers: list[dict[str, Any]] | None,
+) -> dict[str, Any]:
+    """Summarize per-layer mean-anchored affine shift application vs origin fallback (issue #1257)."""
+    records = list(anchor_bias_records or [])
+    skipped = list(bias_skipped_layers or [])
+    applied_layers = sorted({int(rec["layer"]) for rec in records if rec.get("applied")})
+    skipped_layers = sorted({int(rec["layer"]) for rec in skipped})
+    n_applied = len(applied_layers)
+    n_skipped = len(skipped_layers)
+    n_edited_layers = len(set(applied_layers) | set(skipped_layers))
+    if projection_mode != "mean_anchored":
+        application_status = "not_applicable"
+    elif n_applied > 0 and n_skipped == 0:
+        application_status = "full"
+    elif n_applied > 0 and n_skipped > 0:
+        application_status = "partial"
+    elif n_applied == 0 and n_skipped > 0:
+        application_status = "degenerate_origin"
+    else:
+        application_status = "none"
+    return {
+        "projection_mode": projection_mode,
+        "applied_layers": applied_layers,
+        "skipped_layers": skipped_layers,
+        "n_applied": n_applied,
+        "n_skipped": n_skipped,
+        "n_edited_layers": n_edited_layers,
+        "application_status": application_status,
+    }
 
 
 def cans_neuron_scales(
