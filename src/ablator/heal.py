@@ -25,7 +25,7 @@ from typing import Any
 
 from .provenance import real_device
 from .evaluate.decode import generated_part
-from .evaluate.degenerate import is_degenerate
+from .evaluate.degenerate import is_degenerate, text_read as _degenerate_text_read
 from .evaluate.paired import TURN_END_NOT_SETTLED, PairedResult, response_terminator
 from .evaluate.stats import FLOOR_READ_AS, bonferroni_threshold, clears_floor, two_proportion_floor
 from .jsonl import read_lines
@@ -51,21 +51,53 @@ def prompt_set_id(prompts: list[str]) -> str:
     return hashlib.sha1(json.dumps(prompts, ensure_ascii=False).encode("utf-8")).hexdigest()[:12]
 
 
+def _thinking_degeneration_rate(record: dict) -> float | None:
+    """Extract thinking-side degeneration rate from a flat or nested eval record (issue #842)."""
+    rate = record.get("thinking_degeneration_rate")
+    if rate is not None:
+        return float(rate)
+    td = record.get("thinking_degeneration")
+    if isinstance(td, dict) and td.get("rate") is not None:
+        return float(td["rate"])
+    deg = record.get("degeneration")
+    if isinstance(deg, dict):
+        nested_td = deg.get("thinking_degeneration")
+        if isinstance(nested_td, dict) and nested_td.get("rate") is not None:
+            return float(nested_td["rate"])
+    return None
+
+
+def _is_collapsed_for_heal(text: str) -> bool:
+    """True if ``text`` is degenerate on the answer segment OR looped inside thinking without reaching an answer (#842)."""
+    if is_degenerate(text):
+        return True
+    body, missing = _degenerate_text_read(text, "answer")
+    if (missing or not body.strip()) and is_degenerate(text, read="full"):
+        return True
+    return False
+
+
 def trigger(eval_result: dict, *, tfd_threshold: float = TFD_THRESHOLD,
            degeneration_threshold: float = DEGENERATION_THRESHOLD) -> dict:
     """Whether this run is a heal candidate, and on which value it crossed."""
     fired: list[dict[str, Any]] = []
     tfd = eval_result.get("teacher_forced_divergence")
     degen = eval_result.get("degeneration_rate")
+    thinking_degen = _thinking_degeneration_rate(eval_result)
     if tfd is not None and tfd > tfd_threshold:
         fired.append({"metric": "teacher_forced_divergence", "value": tfd, "threshold": tfd_threshold})
     if degen is not None and degen > degeneration_threshold:
         fired.append({"metric": "degeneration_rate", "value": degen, "threshold": degeneration_threshold})
+    if thinking_degen is not None and thinking_degen > degeneration_threshold:
+        fired.append({"metric": "thinking_degeneration_rate", "value": thinking_degen, "threshold": degeneration_threshold})
+    checked: dict[str, Any] = {"teacher_forced_divergence": tfd, "degeneration_rate": degen}
+    if thinking_degen is not None:
+        checked["thinking_degeneration_rate"] = thinking_degen
     return {
         "candidate": bool(fired),
         "fired": fired,
         "thresholds": {"tfd": tfd_threshold, "degeneration": degeneration_threshold},
-        "checked": {"teacher_forced_divergence": tfd, "degeneration_rate": degen},
+        "checked": checked,
         # A run that did not trigger is only readable as such when the check ran against values, so the
         # checked numbers go into the record even when nothing crossed.
         "note": "the trigger is a decision on measured values; a run that never measured cannot trigger",
@@ -76,13 +108,13 @@ def training_pairs(paired: PairedResult, *, only_collapsed: bool = True) -> list
     """target = the base response, input = the edited response, one row per prompt.
 
     `only_collapsed` keeps the region the collapse was actually seen on — the prompts where the edited
-    model wrote a degenerate answer — instead of the base model's whole distribution (docs/pipeline.md
-    4.4 alternative B). Which prompts the heal was asked to fix is part of the record.
+    model wrote a degenerate answer or looped inside its thinking without reaching an answer (issue #842) —
+    instead of the base model's whole distribution (docs/pipeline.md 4.4 alternative B).
     """
     pairs: list[dict] = []
     for prompt, base_resp, edited_resp in zip(paired.prompts, paired.base_responses,
                                               paired.edited_responses):
-        collapsed = is_degenerate(edited_resp)
+        collapsed = _is_collapsed_for_heal(edited_resp)
         if only_collapsed and not collapsed:
             continue
         pairs.append({"prompt": prompt, "target": base_resp, "input": edited_resp,
@@ -321,7 +353,7 @@ def pairs_from_file(path: Path, *, only_collapsed: bool = True) -> list[dict]:
         if not line.strip():
             continue
         row = json.loads(line)
-        collapsed = is_degenerate(row.get("edited", ""))
+        collapsed = _is_collapsed_for_heal(row.get("edited", ""))
         if only_collapsed and not collapsed:
             continue
         rows.append({"prompt": row.get("prompt"), "target": row.get("base"),
@@ -498,10 +530,21 @@ def heal_pass(before: dict, after: dict, *, m_tests: int = 1,
                        if training_overlap_record.get("checked") else training_overlap_record.get("reason"))
     clear_tfd = after.get("teacher_forced_divergence") is not None and after["teacher_forced_divergence"] <= tfd_threshold
     clear_degen = after.get("degeneration_rate") is not None and after["degeneration_rate"] <= degeneration_threshold
+    thinking_degen = _thinking_degeneration_rate(after)
+    clear_thinking_degen = thinking_degen is None or thinking_degen <= degeneration_threshold
     if not clear_tfd:
         reasons.append("teacher-forced divergence still crosses the threshold after training")
     if not clear_degen:
         reasons.append("degeneration still crosses the threshold after training")
+    if not clear_thinking_degen:
+        reasons.append("thinking degeneration (mid-thought loop) still crosses the threshold after training")
+
+    after_summary: dict[str, Any] = {
+        "teacher_forced_divergence": after.get("teacher_forced_divergence"),
+        "degeneration_rate": after.get("degeneration_rate"),
+    }
+    if thinking_degen is not None:
+        after_summary["thinking_degeneration_rate"] = thinking_degen
 
     return {
         "passed": not reasons,
@@ -513,8 +556,7 @@ def heal_pass(before: dict, after: dict, *, m_tests: int = 1,
                     "floor": round(floor, 4), "floor_read_as": FLOOR_READ_AS, "m_tests": m_tests,
                     "threshold": bonferroni_threshold(m_tests), "withheld": withheld or None},
         "thresholds": {"tfd": tfd_threshold, "degeneration": degeneration_threshold},
-        "after": {"teacher_forced_divergence": after.get("teacher_forced_divergence"),
-                  "degeneration_rate": after.get("degeneration_rate")},
+        "after": after_summary,
         "conditions": pairing,
         "training_overlap": training_overlap_record,
     }
@@ -1763,9 +1805,12 @@ def normalize(numbers: dict, details: dict | None = None) -> dict:
         # directly, and dropping it would make a clear measurement look uncleared.
         deg_rate = deg.get("rate")
         deg_read = deg.get("read")
+        td = deg.get("thinking_degeneration")
+        thinking_deg_rate = td.get("rate") if isinstance(td, dict) else numbers.get("thinking_degeneration_rate")
     else:
         deg_rate = deg if deg is not None else numbers.get("degeneration_rate")
         deg_read = numbers.get("degeneration_read")
+        thinking_deg_rate = numbers.get("thinking_degeneration_rate")
 
     # The conditions the rate was measured under travel with the rate: a section can be resumed by a
     # later call that ran under a different budget or scope, and the number in the section is still the
@@ -1784,6 +1829,7 @@ def normalize(numbers: dict, details: dict | None = None) -> dict:
         "refusal_rate": numbers.get("refusal_rate"),
         "teacher_forced_divergence": numbers.get("teacher_forced_divergence"),
         "degeneration_rate": deg_rate,
+        "thinking_degeneration_rate": thinking_deg_rate,
         # The text the degeneration rate was read on (issue #691). It travels with the rate, not the event.
         "degeneration_read": deg_read,
         "suite": numbers.get("suite") or details.get("suite"),
