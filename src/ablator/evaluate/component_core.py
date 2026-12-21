@@ -1074,10 +1074,11 @@ def run_model_component_core(
     all_attn = [m for c in discovery["components"] if c["kind"] == "attn" for m in c["modules"]]
     all_mlp = [m for c in discovery["components"] if c["kind"] == "mlp" for m in c["modules"]]
     all_fused = [f for c in discovery["components"] if c["kind"] == "mlp" for f in c["fused"]]
+    all_mlp_for_gammas = list(all_mlp) + [f["parameter"] for f in all_fused]
     resolved_gammas = (
         gammas
         if gammas is not None
-        else resolve_gammas(model, {"attn": all_attn, "mlp": all_mlp, "fused": all_fused})
+        else resolve_gammas(model, {"attn": all_attn, "mlp": all_mlp_for_gammas, "fused": all_fused})
     )
     eff_attn_alphas = (
         dict(attn_alphas)

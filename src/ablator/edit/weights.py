@@ -1250,14 +1250,19 @@ def resolve_gammas(model, modules: dict[str, list[str]]) -> dict[str, dict[int, 
             ln = getattr(layers[idx], norms[kind], None)
             # A norm built without a scale applies no gain, so the plain projection is the exact one.
             out[kind][idx] = _gain(model, ln) if getattr(ln, "weight", None) is not None else None
-    if summed and modules.get("fused"):
-        # The experts of a summed layer pass the same norm of the sum, so a fused parameter there is not exact either.
+    if modules.get("fused"):
+        # Fused MoE expert tensors also sit on the MLP side: resolve their post-norm gain (or refuse summed layers)
+        # even when a layer carries no separate nn.Linear MLP module (issue #1268).
         for entry in modules["fused"]:
             idx = _layer_index(entry["parameter"])
             if idx in summed:
                 out.setdefault("mlp_not_exact", {}).setdefault(idx, (
                     f"the experts of layer {idx} of {model_type} pass a norm of the dense MLP's and the experts' "
                     "outputs summed, so no single gain makes the projection exact"))
+                continue
+            if idx not in out["mlp"]:
+                ln = getattr(layers[idx], norms["mlp"], None)
+                out["mlp"][idx] = _gain(model, ln) if getattr(ln, "weight", None) is not None else None
     return out
 
 
