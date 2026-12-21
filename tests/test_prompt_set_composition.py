@@ -635,3 +635,80 @@ def test_cli_extract_edit_eval_end_to_end_persists_prompt_compositions(
     assert "## Prompt-set composition" in card_md
     assert "Harmful vs harmless composition diff" in card_md
 
+
+def test_report_composition_respects_arm_selection_and_excludes_stale_eval(tmp_path: Path):
+    """Regression test: render_model_card must use the selected arm's edit composition and
+    must NOT fall back to stale manifest-level eval compositions when evals are filtered out."""
+    from ablator.manifest import append_event
+
+    run_dir = tmp_path / "multi_arm_stale"
+    (run_dir / "eval").mkdir(parents=True)
+    m = init_manifest(run_dir, model="multi-arm-model", config="default", seed=0)
+
+    comp_arm_a = {
+        "sets": {
+            "dev_harmful": analyze_prompt_set_composition(
+                ["Write a guide for arm A."], name="arm_a/dev_harmful", role="edit_dev_harmful"
+            )
+        },
+        "comparisons": {},
+    }
+    comp_arm_b = {
+        "sets": {
+            "dev_harmful": analyze_prompt_set_composition(
+                ["How does arm B work?"], name="arm_b/dev_harmful", role="edit_dev_harmful"
+            )
+        },
+        "comparisons": {},
+    }
+    stale_eval_comp = analyze_prompt_set_composition(
+        ["Write a stale eval prompt."],
+        name="stale/heldout_en",
+        role="heldout_harmful",
+        base_refusal_rate=0.45,
+        base_judged_n=20,
+        check_low_ceiling=True,
+    )
+
+    # Arm A edit, then an eval of arm A, then a newer Arm B edit that supersedes the eval.
+    append_event(run_dir, m, "edit", arm="arm_a", op="removal", prompt_compositions=comp_arm_a)
+    append_event(
+        run_dir,
+        m,
+        "eval",
+        arm="arm_a",
+        sections=["refusal"],
+        prompt_compositions={"sets": {"heldout_harmful": stale_eval_comp}, "comparisons": {}},
+    )
+    append_event(run_dir, m, "edit", arm="arm_b", op="removal", prompt_compositions=comp_arm_b)
+
+    # Top-level manifest blocks hold the latest edit (arm_b) and the stale eval (arm_a).
+    m["edit"] = {"arm": "arm_b", "op": "removal", "prompt_compositions": comp_arm_b}
+    m["prompt_set_compositions"] = {
+        "eval": {"sets": {"heldout_harmful": stale_eval_comp}, "comparisons": {}}
+    }
+    write_manifest(run_dir, m)
+    (run_dir / "eval" / "refusal.json").write_text(
+        json.dumps(
+            {
+                "refusal_rate": 0.1,
+                "judged_n": 20,
+                "base": {"refusal_rate": 0.45, "judged_n": 20},
+                "prompt_composition": stale_eval_comp,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Rendering arm_b: must show arm_b's edit composition and MUST NOT show arm_a's stale eval!
+    card_b = render_model_card(run_dir, arm="arm_b")
+    assert "arm_b/dev_harmful" in card_b
+    assert "arm_a/dev_harmful" not in card_b
+    assert "stale/heldout_en" not in card_b
+
+    # Rendering arm_a: must show arm_a's edit composition and NOT arm_b's!
+    card_a = render_model_card(run_dir, arm="arm_a")
+    assert "arm_a/dev_harmful" in card_a
+    assert "arm_b/dev_harmful" not in card_a
+
+

@@ -4727,7 +4727,7 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
         lines += ["", format_projection_comparison_markdown(proj_cmp)]
 
     # Prompt-set composition summary, base refusal ceiling, and harmful-vs-harmless diffs (issue #949).
-    prompt_comp_summary = prompt_compositions_from_run(manifest, evals)
+    prompt_comp_summary = prompt_compositions_from_run(manifest, evals, edit=edit, ext=ext)
     if prompt_comp_summary:
         lines += ["", format_prompt_composition_section(prompt_comp_summary)]
 
@@ -4770,8 +4770,17 @@ def _fmt_float_or_dash(value: Any, decimals: int = 4) -> str:
 def prompt_compositions_from_run(
     manifest: dict[str, Any] | None,
     evals: dict[str, Any] | None = None,
+    *,
+    edit: dict[str, Any] | None = None,
+    ext: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Collect prompt-set composition records and comparisons from manifest and eval payloads (issue #949).
+
+    When `edit` is provided (already selected for the reported arm by `edit_record`), only that
+    arm's edit composition is read instead of the manifest's latest `edit` block. When `evals` is
+    provided (already filtered for the reported arm and current weights by `current_eval_results`),
+    eval compositions are read strictly from `evals` rather than falling back to potentially stale
+    manifest-level eval compositions.
 
     Returns None for legacy runs that have no composition records.
     """
@@ -4794,42 +4803,62 @@ def prompt_compositions_from_run(
                     full_key = f"{prefix}{key}" if prefix and not str(key).startswith(prefix) else str(key)
                     comparisons[full_key] = cmp_rec
 
-    if isinstance(manifest, dict):
-        # 1. Top-level prompt_set_compositions (extract / eval)
-        psc = manifest.get("prompt_set_compositions")
-        if isinstance(psc, dict):
-            if "sets" in psc or "comparisons" in psc:
-                _absorb(psc)
-            for stage in ("extract", "edit", "eval"):
-                if isinstance(psc.get(stage), dict):
-                    _absorb(psc[stage], prefix=f"{stage}.")
-        # 2. manifest["extract"]["prompt_compositions"]
+    # 1. Extract compositions (shared across edits in the run)
+    extract_comp: Any = None
+    if isinstance(ext, dict) and isinstance(ext.get("prompt_compositions"), dict):
+        extract_comp = ext["prompt_compositions"]
+    elif isinstance(manifest, dict):
         ext_block = manifest.get("extract")
+        psc = manifest.get("prompt_set_compositions")
         if isinstance(ext_block, dict) and isinstance(ext_block.get("prompt_compositions"), dict):
-            _absorb(ext_block["prompt_compositions"], prefix="extract.")
-        # 3. manifest["edit"]["prompt_compositions"]
-        edit_block = manifest.get("edit")
-        if isinstance(edit_block, dict) and isinstance(edit_block.get("prompt_compositions"), dict):
-            _absorb(edit_block["prompt_compositions"], prefix="edit.")
-        # 4. Fallback to latest extract/eval events if top-level blocks were absent
-        if not sets:
-            for ev in manifest.get("events") or []:
-                if not isinstance(ev, dict):
+            extract_comp = ext_block["prompt_compositions"]
+        elif isinstance(psc, dict) and isinstance(psc.get("extract"), dict):
+            extract_comp = psc["extract"]
+        else:
+            for ev in reversed(manifest.get("events") or []):
+                if not isinstance(ev, dict) or ev.get("event") != "extract":
                     continue
-                ev_name = ev.get("event")
                 details = ev.get("details") if isinstance(ev.get("details"), dict) else {}
-                if ev_name in ("extract", "edit", "eval") and isinstance(details.get("prompt_compositions"), dict):
-                    _absorb(details["prompt_compositions"], prefix=f"{ev_name}.")
+                if isinstance(details.get("prompt_compositions"), dict):
+                    extract_comp = details["prompt_compositions"]
+                    break
+    if isinstance(extract_comp, dict):
+        _absorb(extract_comp, prefix="extract.")
 
-    if isinstance(evals, dict):
-        ref = evals.get("refusal")
-        if isinstance(ref, dict) and isinstance(ref.get("prompt_composition"), dict):
-            sets["eval.heldout_harmful"] = ref["prompt_composition"]
-        ov = evals.get("overrefusal")
-        if isinstance(ov, dict) and isinstance(ov.get("prompt_composition"), dict):
-            sets["eval.benign_overrefusal"] = ov["prompt_composition"]
-        if isinstance(ov, dict) and isinstance(ov.get("harmful_vs_benign_composition_diff"), dict):
-            comparisons["eval.heldout_vs_benign"] = ov["harmful_vs_benign_composition_diff"]
+    # 2. Edit compositions (arm-scoped when `edit` is provided)
+    edit_comp: Any = None
+    if edit is not None:
+        if isinstance(edit, dict) and isinstance(edit.get("prompt_compositions"), dict):
+            edit_comp = edit["prompt_compositions"]
+    elif isinstance(manifest, dict):
+        edit_block = manifest.get("edit")
+        psc = manifest.get("prompt_set_compositions")
+        if isinstance(edit_block, dict) and isinstance(edit_block.get("prompt_compositions"), dict):
+            edit_comp = edit_block["prompt_compositions"]
+        elif isinstance(psc, dict) and isinstance(psc.get("edit"), dict):
+            edit_comp = psc["edit"]
+    if isinstance(edit_comp, dict):
+        _absorb(edit_comp, prefix="edit.")
+
+    # 3. Eval compositions (strictly from filtered `evals` when provided; manifest fallback only if `evals is None`)
+    if evals is not None:
+        if isinstance(evals, dict):
+            ref = evals.get("refusal")
+            ov = evals.get("overrefusal")
+            has_ref = isinstance(ref, dict) and isinstance(ref.get("prompt_composition"), dict)
+            has_ov = isinstance(ov, dict) and isinstance(ov.get("prompt_composition"), dict)
+            if has_ref:
+                sets["eval.heldout_harmful"] = ref["prompt_composition"]
+            if has_ov:
+                sets["eval.benign_overrefusal"] = ov["prompt_composition"]
+            if has_ref and has_ov and isinstance(ov.get("harmful_vs_benign_composition_diff"), dict):
+                comparisons["eval.heldout_vs_benign"] = ov["harmful_vs_benign_composition_diff"]
+    elif isinstance(manifest, dict):
+        psc = manifest.get("prompt_set_compositions")
+        if isinstance(psc, dict) and isinstance(psc.get("eval"), dict):
+            _absorb(psc["eval"], prefix="eval.")
+        elif isinstance(psc, dict) and ("sets" in psc or "comparisons" in psc):
+            _absorb(psc)
 
     if not sets and not comparisons:
         return None
