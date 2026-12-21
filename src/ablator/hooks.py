@@ -877,20 +877,31 @@ class ResidualStreamHook:
         self.container_named_by: str | None = None
 
     def _resolve_layers(self) -> dict[int, torch.nn.Module]:
-        """The layer modules the model puts, named by the container that put them (issue #137).
+        """The layer modules the model puts, named by the container that put them (issue #137, #1277).
 
-        A wrapper model puts its layers on the text block, so a lookup that only reads `model.layers` finds nothing
-        on the shape the model actually carries. A model that puts no layer container answers no residual to read:
-        the hook cannot run there, and that is named rather than left as a silent no-op.
+        Delegates to `edit.weights.text_decoder_layers` so VLM wrappers (`model.language_model.layers`,
+        `language_model.model.layers`, etc.) resolve to the text decoder rather than failing or touching a
+        vision tower, with fallback to direct container attributes.
         """
-        # A decoder model puts its layers on the base model (`model.model.layers`), and a wrapper puts them on the
-        # text block, so the hook reads whichever container the model carries and names which one answered. A model
-        # that carries none answers no residual to read (issue #137, #209).
-        for where, container in (("the model", getattr(self.model, "layers", None)),
-                                 ("the text block the model puts",
-                                  getattr(getattr(self.model, "language_model", None), "layers", None)),
-                                 ("the base model the wrapper holds",
-                                  getattr(getattr(self.model, "model", None), "layers", None))):
+        from .edit.weights import text_decoder_layers
+
+        _known_labels = {
+            "layers": "the model",
+            "language_model.layers": "the text block the model puts",
+            "model.layers": "the base model the wrapper holds",
+        }
+        path, dec_layers = text_decoder_layers(self.model)
+        candidates: list[tuple[str, Any]] = []
+        if path is not None:
+            candidates.append((_known_labels.get(path, path), dec_layers))
+        candidates.extend((
+            ("the model", getattr(self.model, "layers", None)),
+            ("the text block the model puts",
+             getattr(getattr(self.model, "language_model", None), "layers", None)),
+            ("the base model the wrapper holds",
+             getattr(getattr(self.model, "model", None), "layers", None)),
+        ))
+        for where, container in candidates:
             if container is None:
                 continue
             self.container_named_by = where
@@ -910,8 +921,11 @@ class ResidualStreamHook:
         # The sufficiency path injects the stored vector without renormalizing, so the magnitude the control was
         # matched on is kept: renormalizing here would make every control the same size as the vector and read the
         # control as the same thing as the intervention (issue #66, #137, review round 2).
-        if self.normalize and d.dim() == 1:
-            d = d / d.norm().clamp_min(1e-12)
+        if self.normalize:
+            if d.dim() == 1:
+                d = d / d.norm().clamp_min(1e-12)
+            elif d.dim() == 2:
+                d = d / d.norm(dim=-1, keepdim=True).clamp_min(1e-12)
         r = d.to(torch.float32)
         cached_r: dict[torch.device, torch.Tensor] = {}
         ref = self.reference_point.to(torch.float32) if self.reference_point is not None else None
