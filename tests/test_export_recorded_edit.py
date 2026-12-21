@@ -174,3 +174,73 @@ def test_the_adapter_names_a_blended_record_as_not_reproduced(tmp_path, tiny_mod
     assert event["event"] == "export" and event["details"]["format"] == "adapter"
     assert event["details"]["reproduced_recorded_edit"] is False
     assert event["details"]["transplant_tensors_not_in_adapter"] == {"0": [1, 3]}
+
+
+def test_export_with_default_arm_none_does_not_crash_with_attribute_error(tmp_path, tiny_model_and_tokenizer):
+    """Issue #1263: `ablator export` parser has no `--arm` flag; when `manifest['edit']['arm']` is None,
+    `_cmd_export_impl` must use `getattr(args, 'arm', None)` on both write and refusal paths."""
+    from safetensors.torch import save_file
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from ablator.cli import build_parser, _cmd_export_impl
+
+    model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+    base = tmp_path / "base"
+    model.save_pretrained(base)
+    AutoTokenizer.from_pretrained(tiny_model_and_tokenizer).save_pretrained(base)
+    hidden = int(model.config.hidden_size)
+
+    # 1. Fresh merged write path with arm=None.
+    run_ok = tmp_path / "run_ok"
+    m_ok = manifest_mod.init_manifest(run_ok, model=str(base), config="export", seed=0)
+    manifest_mod.update(
+        m_ok,
+        provenance={"source": str(base), "revision": "local"},
+        edit={
+            "arm": None,
+            "kernel": {},
+            "norm_mode": "none",
+            "alpha_attn": 0.5,
+            "alpha_mlp": 0.5,
+            "rank": 1,
+            "rank_trials": [{"rank": 1}],
+        },
+    )
+    manifest_mod.write(run_ok, m_ok)
+    (run_ok / "direction").mkdir()
+    r = torch.zeros(hidden, dtype=torch.float32)
+    r[0] = 1.0
+    save_file({"direction": r}, run_ok / "direction" / "direction.safetensors")
+
+    ns_ok = build_parser().parse_args(["export", "--run-dir", str(run_ok), "--model", str(base)])
+    assert not hasattr(ns_ok, "arm")
+    assert _cmd_export_impl(ns_ok) == 0
+    assert (run_ok / "artifacts").is_dir()
+
+    # 2. Refusal path (e.g. non-reproducible projection_mode without anchor_mean) with arm=None.
+    run_ref = tmp_path / "run_refused"
+    m_ref = manifest_mod.init_manifest(run_ref, model=str(base), config="export", seed=0)
+    manifest_mod.update(
+        m_ref,
+        provenance={"source": str(base), "revision": "local"},
+        edit={
+            "arm": None,
+            "kernel": {},
+            "norm_mode": "none",
+            "alpha_attn": 0.5,
+            "alpha_mlp": 0.5,
+            "rank": 1,
+            "rank_trials": [{"rank": 1}],
+            "projection_mode": "mean_anchored",
+            "anchor_mean_file": "edit/missing.safetensors",
+        },
+    )
+    manifest_mod.write(run_ref, m_ref)
+    (run_ref / "direction").mkdir()
+    save_file({"direction": r}, run_ref / "direction" / "direction.safetensors")
+
+    ns_ref = build_parser().parse_args(["export", "--run-dir", str(run_ref), "--model", str(base)])
+    assert not hasattr(ns_ref, "arm")
+    assert _cmd_export_impl(ns_ref) == 1
+    ev = manifest_mod.load(run_ref)["events"][-1]
+    assert ev["status"] == "refused"
+    assert ev["details"]["reproduced_recorded_edit"] is False

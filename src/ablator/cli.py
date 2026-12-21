@@ -14309,7 +14309,7 @@ def _cmd_export_impl(args: argparse.Namespace) -> int:
             # A write that is not the recorded edit is not put where the readers take the edited model from, so
             # nothing is written and the event names why (issue #289).
             manifest_mod.append_event(run_dir, manifest, "export", status="refused",
-                                      arm=edit_cfg.get("arm") or args.arm, path=str(out),
+                                      arm=edit_cfg.get("arm") or getattr(args, "arm", None), path=str(out),
                                       reproduced_recorded_edit=False, fused_not_read=not_read, **loaded,
                                       reason="this call cannot apply the edit the record describes, so it wrote "
                                              "no artifact: eval, capability and heal read `artifacts/` as the "
@@ -14351,7 +14351,7 @@ def _cmd_export_impl(args: argparse.Namespace) -> int:
             # edit, so nothing is put where the readers take the edited model from (issue #134, PR #289, review
             # round 14).
             manifest_mod.append_event(run_dir, manifest, "export", status="refused",
-                                      arm=edit_cfg.get("arm") or args.arm, path=str(out),
+                                      arm=edit_cfg.get("arm") or getattr(args, "arm", None), path=str(out),
                                       reproduced_recorded_edit=False, router_arm_replayed=replayed_arm, **loaded,
                                       reason="the record names a router row or entry this model does not carry, so "
                                              "the reconstruction could not put it back and wrote no artifact")
@@ -14371,7 +14371,7 @@ def _cmd_export_impl(args: argparse.Namespace) -> int:
                 and not replayed_transplant.get("not_replayed"),
                 projection_reproduced=export_projection_reproduced):
             manifest_mod.append_event(run_dir, manifest, "export", status="refused",
-                                      arm=edit_cfg.get("arm") or args.arm, path=str(out),
+                                      arm=edit_cfg.get("arm") or getattr(args, "arm", None), path=str(out),
                                       reproduced_recorded_edit=False, transplant_arm_replayed=replayed_transplant,
                                       **loaded,
                                       reason="the record names a tensor the transplant wrote that this call could "
@@ -14390,7 +14390,7 @@ def _cmd_export_impl(args: argparse.Namespace) -> int:
         # could not read rather than as a match (issue #150).
         recorded = expected_artifact(manifest)
         info = save_and_verify(model, tokenizer, out, run_dir, manifest, event="export",
-                               arm=edit_cfg.get("arm") or args.arm, reproduced_recorded_edit=reproduced,
+                               arm=edit_cfg.get("arm") or getattr(args, "arm", None), reproduced_recorded_edit=reproduced,
                                applied_rows=applied_rows, compare_against=recorded, fused_not_read=not_read,
                                # The intervention the edit record names wrote rows the strengths cannot produce, so the
                                # artifact is read as the weights this call put back (issue #134, review round 6).
@@ -14416,7 +14416,7 @@ def _cmd_export_impl(args: argparse.Namespace) -> int:
         stale = stale_artifact_reason(manifest)
         if stale:
             manifest_mod.append_event(run_dir, manifest, "export", status="refused", path=str(out),
-                                      arm=manifest.get("edit", {}).get("arm") or args.arm, reason=stale)
+                                      arm=manifest.get("edit", {}).get("arm") or getattr(args, "arm", None), reason=stale)
             print(f"REFUSED: {stale}; remove it or run `ablator edit --save` (issue #386)")
             return 1
         msg = check_message(out, expected_sizes(manifest), expected_hashes(manifest))
