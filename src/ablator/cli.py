@@ -9403,14 +9403,6 @@ def cmd_eval(args: argparse.Namespace) -> int:
     data_root = Path(args.data_root)
 
     eval_dir = run_dir / "eval"
-    eval_dir.mkdir(parents=True, exist_ok=True)
-    try:
-        pinned_stat_decl = _resolve_and_pin_statistical_declaration(
-            args, run_dir, manifest, post_evaluation=False,
-        )
-    except ValueError as exc:
-        print(f"INPUT ERROR: {exc}", file=sys.stderr)
-        return 2
     named_language = getattr(args, "judge_language", None)
     # The held-out items are the ones extract set aside (or overridden by --harmful-heldout; issue #936), so their
     # set is the one extract named: the held-out file, or the harmful pool when the run split the held-out side
@@ -10216,6 +10208,17 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                       reason=clamp_refusal, sections_written=[])
             print(f"REFUSED: {clamp_refusal}")
             return 2
+
+    # Pin the statistical declaration after all pre-flight refusal checks pass, and before any
+    # section file or model evaluation runs (issue #951; keeps refused calls from creating eval/).
+    eval_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        pinned_stat_decl = _resolve_and_pin_statistical_declaration(
+            args, run_dir, manifest, post_evaluation=False,
+        )
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
 
     # The rereads are written once the clamp check has passed, so a refused call leaves every section as it was
     # (PR #779 review round 3). A reused record is given its reading again only where no report cites it as it is:
