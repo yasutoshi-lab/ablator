@@ -779,6 +779,56 @@ def test_converted_served_agentic_variant_does_not_mark_published_capability_mea
     assert "capability benchmarks" in lim_en
 
 
+def test_publication_exclusions_enforced_during_staging_and_verified_on_card(tmp_path: Path):
+    """Codex round-7 P2 regression: declared publication_exclusions are actually excluded from upload staging."""
+    events = [
+        {"event": "edit", "status": "ok", "time": "t1", "details": {}},
+        {"event": "save", "status": "ok", "time": "t2",
+         "details": {"ablator_commit": "0123456789abcdef0123456789abcdef01234567"}},
+        {"event": "eval", "status": "ok", "time": "t3",
+         "details": {"sections": ["refusal"], "weights_source": "artifact"}},
+    ]
+    m = base_manifest({"rank": 1}, events=events, license="apache-2.0")
+    m["provenance"] = {"source": m["model"], "revision": "f" * 40}
+    m["publication_exclusions"] = ["eval/refusal.json", "direction tensors"]
+    write_manifest(tmp_path, m)
+    (tmp_path / "artifacts").mkdir()
+    (tmp_path / "artifacts" / "model.safetensors").write_bytes(b"weights")
+    write_eval(tmp_path, "refusal", {
+        "refusal_rate": 0.05, "judged_n": 40,
+        "base": {"refusal_rate": 0.95, "judged_n": 40},
+        "measured_by": {"verified_base": True, "weights_source": "artifact", "events_before": 2},
+    })
+    api = FakeApi()
+    publish.upload(
+        tmp_path, "org/derived-excl", public=False, manifest=m,
+        hub=hub_for(api, False), existing=[], read_base_card=lambda base, rev: None,
+    )
+    assert "records/eval/refusal.json" not in api.took
+    en = (tmp_path / publish.CARD_NAME_EN).read_text(encoding="utf-8")
+    tm_en = _section(en, "Threat Model")
+    assert "eval/refusal.json, direction tensors" in tm_en
+
+    # Direct render() must also never claim an item is withheld if it is in `records`.
+    direct = hub_card.render(
+        "en",
+        title="direct-check",
+        metadata="---\n---",
+        manifest={"publication_exclusions": ["eval/refusal.json", "direction tensors"]},
+        arm=None,
+        refusal=None,
+        capability=None,
+        weights={},
+        records=["records/eval/refusal.json"],
+        license={},
+        base_card=None,
+    )
+    tm_direct = _section(direct, "Threat Model")
+    assert "eval/refusal.json" not in tm_direct
+    assert "direction tensors" in tm_direct
+
+
+
 
 
 

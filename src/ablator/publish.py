@@ -662,6 +662,12 @@ def stage_records(run_dir: Path, manifest: dict, report: str) -> tuple[list[tupl
     sources.append((f"{hub_card.RECORDS_DIR}/report.md", report))
     for path, rel in hub_card.eval_records(run_dir):
         sources.append((rel, hub_card.staged_reference(path.read_text(encoding="utf-8"), rel)))
+    exclusions = hub_card.publication_exclusions(manifest)
+    if exclusions:
+        sources = [
+            (rel, text) for rel, text in sources
+            if not any(hub_card.matches_publication_exclusion(rel, exc) for exc in exclusions)
+        ]
     staged, masked = [], {}
     for rel, text in sources:
         out = staging / rel

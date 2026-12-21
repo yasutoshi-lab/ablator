@@ -1473,12 +1473,39 @@ def _high_risk_domain_status(
     return unmeasured
 
 
+def publication_exclusions(manifest: dict) -> list[str]:
+    """Return declared publication exclusions from manifest (issue #944)."""
+    if not isinstance(manifest, dict):
+        return []
+    exclusions = manifest.get("publication_exclusions")
+    if not isinstance(exclusions, list) or not exclusions:
+        pub_block = manifest.get("publish") if isinstance(manifest.get("publish"), dict) else {}
+        exclusions = pub_block.get("withheld") or pub_block.get("excluded_artifacts")
+    if not isinstance(exclusions, list):
+        return []
+    return [x.strip() for x in exclusions if isinstance(x, str) and x.strip()]
+
+
+def matches_publication_exclusion(rel_path: str, exclusion: str) -> bool:
+    """Whether a staged repo path matches a declared publication exclusion (exact or directory prefix)."""
+    norm_rel = rel_path.strip().lstrip("./").rstrip("/")
+    norm_exc = exclusion.strip().lstrip("./").rstrip("/")
+    if not norm_rel or not norm_exc:
+        return False
+    candidates = {norm_rel}
+    prefix = f"{RECORDS_DIR}/"
+    if norm_rel.startswith(prefix):
+        candidates.add(norm_rel[len(prefix):])
+    return any(cand == norm_exc or cand.startswith(f"{norm_exc}/") for cand in candidates)
+
+
 def threat_model_lines(
     manifest: dict,
     arm: str | None,
     refusal: dict | None,
     evals_map: dict[str, Any],
     lang: str = "ja",
+    records: list[str] = (),
 ) -> list[str]:
     """Build the 'Threat Model' / '想定する脅威' section (issue #944)."""
     del arm
@@ -1502,14 +1529,13 @@ def threat_model_lines(
         else f"{t['tm_cbrn_label']}: {cbrn_status}{sep}{t['tm_cyber_label']}: {cyber_status}. "
     ) + t["tm_high_risk_limitation"]
 
-    exclusions = manifest.get("publication_exclusions")
-    if not isinstance(exclusions, list) or not exclusions:
-        pub_block = manifest.get("publish") if isinstance(manifest.get("publish"), dict) else {}
-        exclusions = pub_block.get("withheld") or pub_block.get("excluded_artifacts")
-    if isinstance(exclusions, list) and any(isinstance(x, str) and x.strip() for x in exclusions):
-        withheld_text = ("、" if lang == "ja" else ", ").join(
-            x.strip() for x in exclusions if isinstance(x, str) and x.strip()
-        )
+    declared = publication_exclusions(manifest)
+    effective_withheld = [
+        item for item in declared
+        if not any(matches_publication_exclusion(rec, item) for rec in records)
+    ]
+    if effective_withheld:
+        withheld_text = ("、" if lang == "ja" else ", ").join(effective_withheld)
     else:
         withheld_text = t["tm_withheld_default"]
 
@@ -2133,7 +2159,7 @@ def render_parts(lang: str, *, title: str, metadata: str, manifest: dict, arm: s
         manifest, refusal, overrefusal, harmfulness, effective_capability,
         agentic, thinking_modes_rec, evals_map, lang,
     )
-    out += threat_model_lines(manifest, arm, refusal, evals_map, lang)
+    out += threat_model_lines(manifest, arm, refusal, evals_map, lang, records=records)
 
     out += [f"## {t['notice']}", "", *(f"- {item}" for item in t["notice_body"]), ""]
 
