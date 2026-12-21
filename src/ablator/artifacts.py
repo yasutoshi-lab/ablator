@@ -15,8 +15,12 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+import os
 from pathlib import Path
+import shutil
+import tempfile
 from typing import Any
+import uuid
 
 # Both checkpoint formats `from_pretrained` accepts are checked, so a local model saved as
 # `pytorch_model.bin` is not reported as incomplete by a safetensors-only rule.
@@ -326,21 +330,39 @@ def save_and_verify(model_obj, tokenizer, out: Path, run_dir: Path | None = None
     from .manifest import append_event
 
     out = Path(out)
-    out.mkdir(parents=True, exist_ok=True)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    # Stage into a clean sibling temporary directory, verify, then atomically swap into `out` so stale files
+    # from previous runs (single-file vs sharded weights, extra shards, 0-byte remnants) never survive (#1270).
+    staging = Path(tempfile.mkdtemp(prefix=f".{out.name}.tmp.", dir=str(out.parent)))
     try:
-        model_obj.save_pretrained(out, safe_serialization=True)
-        tokenizer.save_pretrained(out)
+        model_obj.save_pretrained(staging, safe_serialization=True)
+        tokenizer.save_pretrained(staging)
     except Exception as exc:
-        info = verify_artifact(out)
-        info["hashes"] = artifact_hashes(out)
+        info = verify_artifact(staging)
+        info["hashes"] = artifact_hashes(staging)
         if manifest is not None:
             append_event(run_dir, manifest, event, status="error", path=str(out), error=str(exc),
                          sizes=info["sizes"], hashes=info["hashes"], empty=info["empty"],
                          missing=info["missing"], arm=arm, **comparison(compare_against, info["hashes"], event), **extra)
+        shutil.rmtree(staging, ignore_errors=True)
         raise
 
-    info = verify_artifact(out)
-    info["hashes"] = artifact_hashes(out)
+    info = verify_artifact(staging)
+    info["hashes"] = artifact_hashes(staging)
+    backup: Path | None = None
+    if out.exists():
+        backup = out.parent / f".{out.name}.old.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+        out.rename(backup)
+    try:
+        staging.rename(out)
+    except Exception:
+        if backup is not None and backup.exists() and not out.exists():
+            backup.rename(out)
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    if backup is not None:
+        shutil.rmtree(backup, ignore_errors=True)
+
     if manifest is not None:
         # The commit that wrote the weights, which the hub card names; the checkout can move after the run was
         # initialized (PR #556 review round 7).
