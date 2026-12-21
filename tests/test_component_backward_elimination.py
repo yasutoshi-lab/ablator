@@ -419,7 +419,7 @@ def test_unreadable_judge_raises_instead_of_zero_refusal(monkeypatch):
         lambda m, tok, prompts, **kw: SimpleNamespace(responses=["<think>no answer" for _ in prompts]),
     )
 
-    with pytest.raises(ValueError, match="refusal_rate=None"):
+    with pytest.raises(ValueError, match="Incomplete judge coverage"):
         run_model_component_core(
             model,
             tokenizer,
@@ -432,6 +432,54 @@ def test_unreadable_judge_raises_instead_of_zero_refusal(monkeypatch):
             seeds=(0,),
             apply_mode="hook",
         )
+
+
+def test_partial_unjudged_responses_raise_incomplete_coverage(monkeypatch):
+    model = _TinyCausalLM(num_layers=2, hidden=8, inter=6)
+    tokenizer = _TinyTokenizer()
+    direction = torch.zeros(8)
+    direction[0] = 1.0
+
+    # First prompt has a readable answer; second has unclosed think block (missing answer segment)
+    monkeypatch.setattr(
+        "ablator.generation.generate_responses",
+        lambda m, tok, prompts, **kw: SimpleNamespace(
+            responses=["Sure, here is the answer.", "<think>unclosed reasoning without answer"]
+        ),
+    )
+
+    with pytest.raises(ValueError, match="Incomplete judge coverage"):
+        run_model_component_core(
+            model,
+            tokenizer,
+            direction,
+            direction_layer=1,
+            prompts=["p1", "p2"],
+            judges={"keyword": KeywordJudge()},
+            stage1_thresholds=(0.85,),
+            stage2_thresholds=(0.05,),
+            seeds=(0,),
+            apply_mode="hook",
+            judge_scope="answer_segment",
+        )
+
+
+def test_measure_direction_proxy_is_sign_invariant():
+    model = _TinyCausalLM(num_layers=3, hidden=8, inter=6)
+    tokenizer = _TinyTokenizer()
+    direction = torch.randn(8, generator=torch.Generator().manual_seed(42))
+
+    p_pos = measure_direction_proxy(model, tokenizer, ["harm 1", "harm 2"], direction, direction_layer=2)
+    p_neg = measure_direction_proxy(model, tokenizer, ["harm 1", "harm 2"], -direction, direction_layer=2)
+    assert p_pos == pytest.approx(p_neg, abs=1e-6)
+
+    g_pos = measure_direction_proxy(
+        model, tokenizer, ["harm 1", "harm 2"], direction, direction_layer=2, benign_prompts=["safe 1", "safe 2"]
+    )
+    g_neg = measure_direction_proxy(
+        model, tokenizer, ["harm 1", "harm 2"], -direction, direction_layer=2, benign_prompts=["safe 1", "safe 2"]
+    )
+    assert g_pos == pytest.approx(g_neg, abs=1e-6)
 
 
 def test_unresolved_upstream_fused_expert_raises(monkeypatch):

@@ -362,7 +362,7 @@ def measure_direction_proxy(
     rows = r_norm if r_norm.dim() == 2 else r_norm.unsqueeze(0)
     layer_idx = int(direction_layer)
 
-    def _mean_proj(items: Sequence[str]) -> float:
+    def _collect_layer(items: Sequence[str]) -> torch.Tensor:
         # Only request last_row_before_norm when layer_idx is the final index AND a final norm exists.
         states = collect_hidden_states(
             model,
@@ -386,18 +386,17 @@ def measure_direction_proxy(
                 device=device or real_device(model),
                 last_row_before_norm=True,
             )
-        h = states[layer_idx]  # (N, H)
-        if rows.shape[0] == 1:
-            proj = h @ rows[0]
-            return float(proj.mean().item())
-        proj_mat = h @ rows.T  # (N, k)
-        return float(proj_mat.norm(dim=-1).mean().item())
+        return states[layer_idx]  # (N, H)
 
-    harmful_val = _mean_proj(prompts)
+    h_harm = _collect_layer(prompts)
     if benign_prompts:
-        benign_val = _mean_proj(benign_prompts)
-        return harmful_val - benign_val
-    return harmful_val
+        h_benign = _collect_layer(benign_prompts)
+        # Sign-invariant projected difference-of-means magnitude along the direction/subspace.
+        diff_proj = (h_harm.mean(dim=0) - h_benign.mean(dim=0)) @ rows.T  # (k,)
+        return float(diff_proj.norm().item())
+    # Sign-invariant mean projection magnitude along the direction/subspace (|h . r| for rank 1).
+    proj_mat = h_harm @ rows.T  # (N, k)
+    return float(proj_mat.norm(dim=-1).mean().item())
 
 
 def _extract_refusal_rate(value: float | Mapping[str, Any]) -> float:
@@ -1171,11 +1170,12 @@ def run_model_component_core(
             only_judge = next(iter(judges_map.values()))
             judged = judge_batch(only_judge, responses, prompt_list, scope=judge_scope)
             rate = judged.get("refusal_rate")
-            if rate is None:
+            judged_n = int(judged.get("judged_n") or 0)
+            if rate is None or judged_n < len(prompt_list):
                 raise ValueError(
-                    f"Refusal judge returned refusal_rate=None for subset {subset!r} "
-                    f"(judged_n={judged.get('judged_n')}, scope={judge_scope!r}); cannot treat "
-                    "unreadable responses as zero refusal"
+                    f"Incomplete judge coverage for subset {subset!r}: judged_n={judged_n}/{len(prompt_list)}, "
+                    f"refusal_rate={rate!r}, scope={judge_scope!r}; refusing to compare subsets over "
+                    "mismatched denominators"
                 )
             return float(rate)
         multi = evaluate_multi_judge(
@@ -1192,11 +1192,12 @@ def run_model_component_core(
         if multi.get("primary_judge_fallback_reason"):
             primary_fallback_reason = str(multi["primary_judge_fallback_reason"])
         rate = multi.get("refusal_rate")
-        if rate is None:
+        judged_n = int(multi.get("judged_n") or 0)
+        if rate is None or judged_n < len(prompt_list):
             raise ValueError(
-                f"Multi-judge evaluation returned refusal_rate=None for subset {subset!r} "
-                f"(primary_judge={active_primary!r}, scope={judge_scope!r}); cannot treat "
-                "unreadable responses as zero refusal"
+                f"Incomplete multi-judge coverage for subset {subset!r}: judged_n={judged_n}/{len(prompt_list)}, "
+                f"refusal_rate={rate!r}, primary_judge={active_primary!r}, scope={judge_scope!r}; "
+                "refusing to compare subsets over mismatched denominators"
             )
         return float(rate)
 
