@@ -758,5 +758,27 @@ def test_ordinary_capability_generation_budget_and_truncation_included_in_condit
     assert "GSM8K (CoT): 5.0% (5/100)" in cond_en
 
 
+def test_converted_served_agentic_variant_does_not_mark_published_capability_measured():
+    """Codex round-6 P2 regression: converted GGUF/served agentic scores do not count as published-weight coverage."""
+    en = hub_card.render(
+        "en",
+        title="served-only",
+        metadata="---\n---",
+        manifest={},
+        arm=None,
+        refusal=None,
+        capability=None,
+        agentic=[("aa_lcr", 0.40, 0.38, None, {"engine": "llama.cpp", "outtype": "Q4_K_M"}, None, None)],
+        weights={},
+        records=[],
+        license={},
+        base_card=None,
+    )
+    lim_en = _section(en, "Known Limitations")
+    assert "long-context" in lim_en
+    assert "capability benchmarks" in lim_en
+
+
+
 
 

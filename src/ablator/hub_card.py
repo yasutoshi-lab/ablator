@@ -1299,6 +1299,7 @@ def known_limitations_lines(
     scored_agentic_tasks = {
         row[0] for row in agentic
         if len(row) >= 3 and _finite_number(row[2]) is not None
+        and not (len(row) >= 5 and row[4])
     }
     scored_tm_tasks: set[str] = set()
     if isinstance(capability_by_thinking_mode, dict) and isinstance(capability_by_thinking_mode.get("by_mode"), dict):
