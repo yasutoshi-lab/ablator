@@ -1534,6 +1534,9 @@ REQUIRED_MODEL_SUFFIXES = (".safetensors", ".bin", ".gguf", ".index.json")
 def is_standard_model_artifact(name: str) -> bool:
     """Whether a filename in artifacts/ is a standard model weight, config, or tokenizer file."""
     base = name.rsplit("/", 1)[-1]
+    lower = base.lower()
+    if "direction" in lower or "responses" in lower:
+        return False
     return base in REQUIRED_MODEL_FILENAMES or base.endswith(REQUIRED_MODEL_SUFFIXES)
 
 
@@ -1588,12 +1591,7 @@ def threat_model_lines(
             else unrecorded
         )
     else:
-        all_artifacts_standard = all(
-            is_standard_model_artifact(name)
-            and "direction" not in name.lower()
-            and "responses" not in name.lower()
-            for name in (weights or {})
-        )
+        all_artifacts_standard = all(is_standard_model_artifact(name) for name in (weights or {}))
         all_records_standard = all(
             not p.lower().endswith(".jsonl")
             and "responses" not in p.lower()

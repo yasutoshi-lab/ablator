@@ -790,27 +790,32 @@ def test_publication_exclusions_enforced_during_staging_and_verified_on_card(tmp
     ]
     m = base_manifest({"rank": 1}, events=events, license="apache-2.0")
     m["provenance"] = {"source": m["model"], "revision": "f" * 40}
-    m["publication_exclusions"] = ["eval/refusal.json", "artifacts/directions.pt", "raw generation logs"]
+    m["publication_exclusions"] = [
+        "eval/refusal.json", "artifacts/directions.pt", "artifacts/directions.safetensors", "raw generation logs",
+    ]
     write_manifest(tmp_path, m)
     (tmp_path / "artifacts").mkdir()
     (tmp_path / "artifacts" / "model.safetensors").write_bytes(b"weights")
     (tmp_path / "artifacts" / "directions.pt").write_bytes(b"dir-vec")
+    (tmp_path / "artifacts" / "directions.safetensors").write_bytes(b"dir-vec-st")
     write_eval(tmp_path, "refusal", {
         "refusal_rate": 0.05, "judged_n": 40,
         "base": {"refusal_rate": 0.95, "judged_n": 40},
         "measured_by": {"verified_base": True, "weights_source": "artifact", "events_before": 2},
     })
     api = FakeApi()
-    publish.upload(
+    res_excl = publish.upload(
         tmp_path, "org/derived-excl", public=False, manifest=m,
         hub=hub_for(api, False), existing=[], read_base_card=lambda base, rev: None,
     )
+    assert res_excl["refused"] is False
     assert "records/eval/refusal.json" not in api.took
     assert "directions.pt" not in api.took
+    assert "directions.safetensors" not in api.took
     assert "model.safetensors" in api.took
     en = (tmp_path / publish.CARD_NAME_EN).read_text(encoding="utf-8")
     tm_en = _section(en, "Threat Model")
-    assert "eval/refusal.json, artifacts/directions.pt, raw generation logs" in tm_en
+    assert "eval/refusal.json, artifacts/directions.pt, artifacts/directions.safetensors, raw generation logs" in tm_en
 
     # Direct render() must also never claim an item is withheld if it is in `records` or `weights`.
     direct = hub_card.render(
