@@ -12664,7 +12664,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                        pad_token_id=pad_id_for(tokenizer), repeats=args.sampling_n,
                                        temperature=settings.temperature, top_p=settings.top_p,
                                        seed=args.sampling_seed)
-        record = read_repeats(draws, judge, settings, scope=args.judge_scope)
+        record = read_repeats(draws, judge, settings, scope=args.judge_scope, prompts=heldout)
         # The filters the generation actually ran with, named by the side that put each one (issue #147, review
         # round 1).
         record["sampling"]["effective_filters"] = sampling_filters(edited_model, settings.temperature,
