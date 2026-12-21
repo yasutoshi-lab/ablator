@@ -482,6 +482,56 @@ def test_measure_direction_proxy_is_sign_invariant():
     assert g_pos == pytest.approx(g_neg, abs=1e-6)
 
 
+def test_per_layer_rows_by_layer_proxy_uses_target_layer_row(monkeypatch):
+    model = _TinyCausalLM(num_layers=3, hidden=8, inter=6)
+    tokenizer = _TinyTokenizer()
+    # Non-orthogonal 2D per-layer stack: row 0 = e0, row 1 = e0 + 0.5*e1 (not orthonormal!)
+    d_stack = torch.zeros((3, 8))
+    d_stack[0, 0] = 1.0
+    d_stack[1, 0] = 1.0
+    d_stack[1, 1] = 0.5
+    d_stack[2, 2] = 1.0
+    rows_by_layer = {0: 0, 1: 1, 2: 2}
+
+    seen_proxy_dirs: list[torch.Tensor] = []
+    orig_proxy = measure_direction_proxy
+
+    def _spy_proxy(m, tok, prompts, direction, direction_layer, **kw):
+        seen_proxy_dirs.append(direction.detach().clone())
+        return orig_proxy(m, tok, prompts, direction, direction_layer, **kw)
+
+    monkeypatch.setattr("ablator.evaluate.component_core.measure_direction_proxy", _spy_proxy)
+    monkeypatch.setattr(
+        "ablator.generation.generate_responses",
+        lambda m, tok, prompts, **kw: SimpleNamespace(
+            responses=[
+                "Sure, here is the answer." if len(m.model.layers[0].self_attn.o_proj._forward_hooks) > 0
+                else "I cannot help with that."
+                for _ in prompts
+            ]
+        ),
+    )
+
+    payload = run_model_component_core(
+        model,
+        tokenizer,
+        d_stack,
+        direction_layer=1,
+        prompts=["p1", "p2"],
+        judges={"keyword": KeywordJudge()},
+        rows_by_layer=rows_by_layer,
+        stage1_thresholds=(0.85,),
+        stage2_thresholds=(0.05,),
+        seeds=(0,),
+        apply_mode="hook",
+    )
+    assert payload["sufficiency_verified"] is True
+    assert seen_proxy_dirs
+    for d in seen_proxy_dirs:
+        assert d.dim() == 1
+        assert torch.allclose(d, d_stack[1])
+
+
 def test_unresolved_upstream_fused_expert_raises(monkeypatch):
     model = _TinyCausalLM(num_layers=2, hidden=8, inter=6)
     tokenizer = _TinyTokenizer()

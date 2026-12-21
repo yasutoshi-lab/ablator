@@ -6669,6 +6669,22 @@ def cmd_component_core(args: argparse.Namespace) -> int:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
+    rows_by_layer: dict[int, int] | None = None
+    if args.direction is None and edit_cfg:
+        if isinstance(edit_cfg.get("rows_by_layer"), dict) and edit_cfg["rows_by_layer"]:
+            rows_by_layer = {int(k): int(v) for k, v in edit_cfg["rows_by_layer"].items()}
+        elif edit_cfg.get("rank") is not None and direction.dim() == 2:
+            rec_rank = int(edit_cfg["rank"])
+            if rec_rank < 1 or rec_rank > direction.shape[0]:
+                print(
+                    f"INPUT ERROR: manifest edit.rank ({rec_rank}) is incompatible with stored direction "
+                    f"shape {tuple(direction.shape)}",
+                    file=sys.stderr,
+                )
+                return 2
+            if direction.shape[0] > rec_rank:
+                direction = direction[:rec_rank]
+
     manifest_model = (manifest.get("provenance") or {}).get("source") or manifest.get("model")
     prov = manifest.get("provenance") or {}
     manifest_revision = (
@@ -6722,6 +6738,7 @@ def cmd_component_core(args: argparse.Namespace) -> int:
             alpha_attn=alpha_attn,
             alpha_mlp=alpha_mlp,
             norm_mode=norm_mode,
+            rows_by_layer=rows_by_layer,
             apply_mode=args.apply_mode,
             max_new_tokens=args.max_new_tokens,
             batch_size=args.batch_size,

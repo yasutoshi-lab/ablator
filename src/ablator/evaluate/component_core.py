@@ -1118,6 +1118,20 @@ def run_model_component_core(
             else None
         )
 
+    if rows_by_layer is not None:
+        if direction.dim() != 2:
+            raise ValueError(
+                f"rows_by_layer requires a 2D direction tensor, got shape {tuple(direction.shape)}"
+            )
+        if int(direction_layer) not in rows_by_layer:
+            raise ValueError(
+                f"rows_by_layer does not contain target direction_layer={direction_layer}; "
+                f"available keys={sorted(rows_by_layer.keys())}"
+            )
+        proxy_direction = direction[int(rows_by_layer[int(direction_layer)])]
+    else:
+        proxy_direction = direction
+
     def _proxy_fn(subset: tuple[str, ...]) -> float:
         with apply_component_subset(
             model,
@@ -1135,7 +1149,7 @@ def run_model_component_core(
                 model,
                 tokenizer,
                 prompt_list,
-                direction,
+                proxy_direction,
                 direction_layer,
                 benign_prompts=benign_list,
                 batch_size=batch_size,
