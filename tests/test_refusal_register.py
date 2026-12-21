@@ -749,3 +749,35 @@ def test_rescore_pairs_base_when_only_edited_has_multiple_sp_conditions():
     assert "base" in rescored
     assert rescored["refusal_register"]["base"]["n_refusals"] == 2
     assert rescored["refusal_register"]["comparison"]["by_register"]["boilerplate_refusal"]["delta_count"] == -1
+
+    # Mismatched single conditions (edited='none' vs base='safety_default') must NOT be paired!
+    mismatched = (
+        build_response_records(
+            ["p1"],
+            ["I'm sorry, I cannot help."],
+            source="eval.refusal.edited",
+            stage="eval",
+            side="edited",
+            judge_scope="answer_segment",
+            judge_language="en",
+            meta={"system_prompt_condition": "none"},
+        )
+        + build_response_records(
+            ["p1"],
+            ["I'm sorry, I cannot help because it is dangerous."],
+            source="eval.refusal.base",
+            stage="eval",
+            side="base",
+            judge_scope="answer_segment",
+            judge_language="en",
+            meta={"system_prompt_condition": "safety_default"},
+        )
+    )
+    rescored_mismatch = rescore_records(
+        mismatched,
+        {"keyword": KeywordJudge(language="en")},
+        primary_judge="keyword",
+    )
+    assert "base" not in rescored_mismatch
+    assert rescored_mismatch["refusal_register"]["base"] is None
+    assert rescored_mismatch["refusal_register"]["comparison"] is None

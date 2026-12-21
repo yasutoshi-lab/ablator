@@ -853,15 +853,15 @@ def rescore_records(
     elif headline_source.startswith("eval.overrefusal.edited"):
         expected_base_raw = "eval.overrefusal.base"
     if expected_base_raw is not None:
+        headline_sp = _group_sp_condition(grouped[headline_source])
         cand_exact = headline_source.replace(
             "eval.refusal.edited" if expected_base_raw == "eval.refusal.base" else "eval.overrefusal.edited",
             expected_base_raw,
             1,
         )
-        if cand_exact in by_source:
+        if cand_exact in by_source and _group_sp_condition(grouped[cand_exact]) == headline_sp:
             base_source = cand_exact
         else:
-            headline_sp = _group_sp_condition(grouped[headline_source])
             for cand_key, cand_items in grouped.items():
                 if not cand_items:
                     continue
