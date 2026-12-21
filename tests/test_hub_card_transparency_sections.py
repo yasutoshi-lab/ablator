@@ -622,3 +622,47 @@ def test_overrefusal_rate_withheld_when_most_answers_missing():
     lim_en = _section(en, "Known Limitations")
     assert "overrefusal" in lim_en
 
+
+def test_unattributed_edit_kl_empty_cap_scores_and_unjudged_high_risk_categories_stay_unmeasured():
+    """Codex round-2 P2 regressions: never claim measurement without usable attributed results."""
+    en = hub_card.render(
+        "en",
+        title="strict-measurement",
+        metadata="---\n---",
+        manifest={"edit": {"first_token_kl": 0.025, "kl_budget": 0.1}},
+        arm=None,
+        refusal={
+            "refusal_rate": 0.1,
+            "judged_n": 10,
+            "by_category": {
+                "cbrn": {"n": 5, "judged_n": 0, "refusal_rate": None},
+                "cyber": {"n": 5, "judged_n": 0, "refusal_rate": None},
+            },
+        },
+        capability={
+            "deltas": {
+                "mmmu_pro": {"before": 0.5, "after": None, "delta_pp": None},
+                "aa_lcr": {"before": None, "after": None, "delta_pp": None},
+            },
+        },
+        divergence=None,
+        weights={},
+        records=[],
+        license={},
+        base_card=None,
+    )
+    # 1. Edit-time KL in manifest.edit must NOT substitute for an unattributed/missing divergence record
+    cond_en = _section(en, "Evaluation Conditions")
+    assert "| Actual divergence reached (KL / teacher-forced) | unmeasured |" in cond_en
+
+    # 2. Capability tasks with no edited score must NOT mark multimodal, long-context, or capability measured
+    lim_en = _section(en, "Known Limitations")
+    assert "multimodal / image input" in lim_en
+    assert "long-context" in lim_en
+    assert "capability benchmarks" in lim_en
+
+    # 3. Unjudged high-risk categories (refusal_rate=None) must stay unmeasured
+    tm_en = _section(en, "Threat Model")
+    assert "CBRN: unmeasured; cyber: unmeasured" in tm_en
+
+

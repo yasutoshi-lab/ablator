@@ -851,23 +851,16 @@ def _format_selection_rule_cell(manifest: dict, refusal: dict | None, lang: str)
 
 
 def _format_actual_divergence_cell(manifest: dict, divergence: dict | None, lang: str) -> str:
+    del manifest  # Only attributed divergence evaluation records measure the published weights.
     t = TEXT[lang]
     unmeasured = t["unmeasured_label"]
-    edit = manifest.get("edit") if isinstance(manifest.get("edit"), dict) else {}
     div = divergence if isinstance(divergence, dict) else {}
 
-    if div.get("status") == "unmeasured":
+    if not div or div.get("status") == "unmeasured":
         return unmeasured
 
     kl = _finite_number(div.get("first_token_kl"))
-    if kl is None:
-        for key in ("first_token_kl", "actual_kl", "achieved_kl", "kl"):
-            kl = _finite_number(edit.get(key))
-            if kl is not None:
-                break
     tfd = _finite_number(div.get("teacher_forced_divergence"))
-    if tfd is None:
-        tfd = _finite_number(edit.get("teacher_forced_divergence"))
 
     parts: list[str] = []
     if kl is not None:
@@ -1287,7 +1280,21 @@ def known_limitations_lines(
     unmeasured = t["unmeasured_label"]
     sep = "、" if lang == "ja" else ", "
 
-    cap_tasks = set((capability or {}).get("deltas") or {}) | {row[0] for row in agentic if row}
+    scored_cap_tasks = {task for task, _before, after, _change in bench_rows(capability) if after != "-"}
+    scored_agentic_tasks = {
+        row[0] for row in agentic
+        if len(row) >= 3 and _finite_number(row[2]) is not None
+    }
+    scored_tm_tasks: set[str] = set()
+    if isinstance(capability_by_thinking_mode, dict) and isinstance(capability_by_thinking_mode.get("by_mode"), dict):
+        for mrec in capability_by_thinking_mode["by_mode"].values():
+            if not isinstance(mrec, dict) or mrec.get("thinking_on_skipped") or mrec.get("skipped"):
+                continue
+            m_deltas = mrec.get("deltas") if isinstance(mrec.get("deltas"), dict) else {}
+            for task, delta in m_deltas.items():
+                if isinstance(delta, dict) and _finite_number(delta.get("after")) is not None:
+                    scored_tm_tasks.add(task)
+    cap_tasks = scored_cap_tasks | scored_agentic_tasks | scored_tm_tasks
     multimodal_measured = _axis_measured(evals_map.get("multimodal")) or bool(
         cap_tasks & {"mmmu_pro", "mmmu", "mathvista", "docvqa"}
     )
@@ -1299,8 +1306,7 @@ def known_limitations_lines(
     )
     overrefusal_measured = overrefusal_cells(overrefusal, lang)[1] is not None
     harmfulness_measured = harmfulness_cells(harmfulness, lang)[1] is not None
-    has_tm = isinstance(capability_by_thinking_mode, dict) and bool(capability_by_thinking_mode.get("by_mode"))
-    capability_measured = bool(bench_rows(capability)) or bool(agentic) or has_tm
+    capability_measured = bool(cap_tasks)
 
     unmeasured_axes: list[str] = []
     for is_measured, key in (
@@ -1431,8 +1437,6 @@ def _high_risk_domain_status(
                 matched.append(f"`{cat}` ({rate_s}, n={n})")
             elif rate_s is not None:
                 matched.append(f"`{cat}` ({rate_s})")
-            else:
-                matched.append(f"`{cat}`")
     if matched:
         prefix = "測定済み" if lang == "ja" else "measured"
         return f"{prefix} ({sep.join(matched)})"
