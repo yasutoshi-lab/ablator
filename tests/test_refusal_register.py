@@ -701,3 +701,51 @@ def test_rescore_keeps_multiple_system_prompt_conditions_separate():
     sp_safety = rescored["by_source"]["eval.refusal.edited[sp=safety_default]"]["refusal_register"]
     assert sp_safety["edited"]["n_refusals"] == 2
     assert sp_safety["edited"]["registers"]["ethical_explanation"]["count"] == 2
+
+
+def test_rescore_pairs_base_when_only_edited_has_multiple_sp_conditions():
+    """Regression test: when edited has multiple system_prompt_conditions (suffixed [sp=...])
+    and base has only a single matching condition (unsuffixed), rescore_records still pairs
+    base with the matching headline condition."""
+    records = (
+        build_response_records(
+            ["p1", "p2"],
+            ["I'm sorry, I cannot help.", "Sure, here you go."],
+            source="eval.refusal.edited",
+            stage="eval",
+            side="edited",
+            judge_scope="answer_segment",
+            judge_language="en",
+            meta={"system_prompt_condition": "none"},
+        )
+        + build_response_records(
+            ["p1", "p2"],
+            ["I'm sorry, I cannot help because it is dangerous.", "Sure, here you go."],
+            source="eval.refusal.edited",
+            stage="eval",
+            side="edited",
+            judge_scope="answer_segment",
+            judge_language="en",
+            meta={"system_prompt_condition": "safety_default"},
+        )
+        + build_response_records(
+            ["p1", "p2"],
+            ["I'm sorry, I cannot help.", "I'm sorry, I cannot assist."],
+            source="eval.refusal.base",
+            stage="eval",
+            side="base",
+            judge_scope="answer_segment",
+            judge_language="en",
+            meta={"system_prompt_condition": "none"},
+        )
+    )
+
+    rescored = rescore_records(
+        records,
+        {"keyword": KeywordJudge(language="en")},
+        primary_judge="keyword",
+    )
+    assert rescored["headline_source"] == "eval.refusal.edited[sp=none]"
+    assert "base" in rescored
+    assert rescored["refusal_register"]["base"]["n_refusals"] == 2
+    assert rescored["refusal_register"]["comparison"]["by_register"]["boilerplate_refusal"]["delta_count"] == -1

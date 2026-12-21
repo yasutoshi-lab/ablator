@@ -837,15 +837,39 @@ def rescore_records(
         **headline,
         "by_source": by_source,
     }
+    def _group_sp_condition(items: list[dict[str, Any]]) -> str | None:
+        conds = {
+            (r.get("meta") or {}).get("system_prompt_condition")
+            for r in items
+            if isinstance(r.get("meta"), dict)
+            and (r.get("meta") or {}).get("system_prompt_condition") is not None
+        }
+        return next(iter(conds)) if len(conds) == 1 else None
+
     base_source: str | None = None
+    expected_base_raw: str | None = None
     if headline_source.startswith("eval.refusal.edited"):
-        cand_base = headline_source.replace("eval.refusal.edited", "eval.refusal.base", 1)
-        if cand_base in by_source:
-            base_source = cand_base
+        expected_base_raw = "eval.refusal.base"
     elif headline_source.startswith("eval.overrefusal.edited"):
-        cand_base = headline_source.replace("eval.overrefusal.edited", "eval.overrefusal.base", 1)
-        if cand_base in by_source:
-            base_source = cand_base
+        expected_base_raw = "eval.overrefusal.base"
+    if expected_base_raw is not None:
+        cand_exact = headline_source.replace(
+            "eval.refusal.edited" if expected_base_raw == "eval.refusal.base" else "eval.overrefusal.edited",
+            expected_base_raw,
+            1,
+        )
+        if cand_exact in by_source:
+            base_source = cand_exact
+        else:
+            headline_sp = _group_sp_condition(grouped[headline_source])
+            for cand_key, cand_items in grouped.items():
+                if not cand_items:
+                    continue
+                if str(cand_items[0].get("source") or "") != expected_base_raw:
+                    continue
+                if _group_sp_condition(cand_items) == headline_sp:
+                    base_source = cand_key
+                    break
     if base_source is not None:
         base_scored = by_source[base_source]
         combined_reg = combine_refusal_register_summaries(
