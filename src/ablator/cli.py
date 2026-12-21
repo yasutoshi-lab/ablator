@@ -6288,9 +6288,9 @@ def cmd_sufficiency(args: argparse.Namespace) -> int:
                                           equivalence_pp=args.equivalence_pp, noise=noise, run=own_identity,
                                           benign_judge=benign_judge,
                                           benign_prompts=benign_prompts, benign_set=args.benign_set,
-                                          operation="addition",
+                                          operation="inject",
                                           # The reading the interventions ran through is named on the flags the run put
-                                          # (issue #137).
+                                          # (issue #137, #387).
                                           residual_hook=getattr(args, "residual_hook", False),
                                           residual_floor=getattr(args, "residual_floor", None))
     record["model"] = args.model
@@ -6302,17 +6302,17 @@ def cmd_sufficiency(args: argparse.Namespace) -> int:
 
     named_by_the_run = {
         "model": args.model, "arm": args.arm,
-        "op": ("the engine named the addition side for this run: the hook puts the projection in, and the sign is "
-               "the engine's, not a flip at the call site (issue #206)"),
+        "op": ("the engine named constant-vector injection (y + alpha * c * r) for this sufficiency run "
+               "(issue #206, #387)"),
         "layer": "the flag the run named",
         "control_layer": "the flag the run named, checked against the shapes and the layer records the run read",
         "rank": "the rank the run measured: the record next to the direction file, or the flag when the record is "
                 "gone",
     }
-    read_as = ("the arms read the same held-out items on the same gate, on the side the engine names addition. The "
-               "sufficiency side answers the hypothesis that the behaviour appears when the direction is put in; "
-               "the record keeps the benign reading apart from the harmful one, and it names this run as reading "
-               "nothing taken out, so no recovery is claimed here (issue #98, #206).")
+    read_as = ("the arms read the same held-out items on the same gate, on the side the engine names inject "
+               "(y + alpha * c * r). The sufficiency side answers the hypothesis that the behaviour appears when "
+               "the direction is put in; the record keeps the benign reading apart from the harmful one, and it "
+               "names this run as reading nothing taken out, so no recovery is claimed here (issue #98, #206, #387).")
     manifest_mod.append_event(run_dir, manifest, "sufficiency", status="ok", model=args.model, arm=args.arm,
                               base=base_record,
                               # The language the held-out side was judged in, and the side that decided it
@@ -6320,7 +6320,9 @@ def cmd_sufficiency(args: argparse.Namespace) -> int:
                               judge_language=judge.language,
                               judge_language_named_by=heldout_language_named_by,
                               generation_budget=budget, generation_budget_named_by=budget_named_by,
-                              op="addition", sides=record["sides"], claim=record["claim"],
+                              op="inject", intervention_formula=record.get("intervention_formula"),
+                              scale_c=record.get("scale_c"), scale_source=record.get("scale_source"),
+                              sides=record["sides"], claim=record["claim"],
                               m_tests=record["m_tests"], layers=record["layers"], run=own_identity,
                               # The reading the interventions ran through, and the hook's own firing, are part of the
                               # conditions the claim was read on (issue #137).

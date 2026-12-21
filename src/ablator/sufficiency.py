@@ -512,7 +512,7 @@ def build_arms(direction: torch.Tensor, layer: int, wrong_layer: int, alpha: flo
     # The dense control projects out every direction of the hidden size, so the record names that count as its
     # rank rather than reading it off the scalar it carries (issue #69, PR #86 review round 1).
     hidden_size = int(arm_vector.shape[-1]) if arm_vector is not None else None
-    names = ADDITION_VECTORS if operation == "addition" else VECTORS
+    names = ADDITION_VECTORS if operation in ("addition", "inject") else VECTORS
     arms = [
         {"name": "base", "vector": None, "layer": None, "alpha": 0.0, "vector_kind": None,
          "stored_rank": None, "refusal_rows": None, "deflection_row_excluded": None, "matched_on": None},
@@ -545,6 +545,43 @@ def build_arms(direction: torch.Tensor, layer: int, wrong_layer: int, alpha: flo
     return arms, int(hidden_size) if hidden_size is not None else 0
 
 
+def contrast_projection_scale(
+    harmful_h: torch.Tensor,
+    harmless_h: torch.Tensor,
+    direction: torch.Tensor,
+) -> dict[str, object]:
+    """Compute contrast-set mean projection difference ``c = E[h_harmful . r] - E[h_harmless . r]`` (issue #387).
+
+    Provides an objective, recorded scale ``c`` for constant-vector activation addition (``y + alpha * c * r``)
+    so sufficiency tests and norm-matched random controls inject the same L2 magnitude.
+    """
+    h_pos = harmful_h.detach().to(dtype=torch.float64)
+    h_neg = harmless_h.detach().to(dtype=torch.float64)
+    if h_pos.dim() != 2 or h_neg.dim() != 2:
+        raise ValueError(
+            f"harmful_h and harmless_h must be 2D (n, hidden), got {tuple(h_pos.shape)} and {tuple(h_neg.shape)}"
+        )
+    diff_mean = h_pos.mean(dim=0) - h_neg.mean(dim=0)
+    d = direction.detach().to(device=diff_mean.device, dtype=torch.float64)
+    if d.dim() == 1:
+        r_unit = d / d.norm().clamp_min(1e-12)
+        c_val = float((diff_mean @ r_unit).item())
+        return {
+            "scale_c": c_val,
+            "scale_source": "contrast_mean_projection_diff",
+            "diff_mean_norm": float(diff_mean.norm().item()),
+        }
+    if d.dim() == 2:
+        r_unit = d / d.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+        c_vec = [float(v) for v in (r_unit @ diff_mean).tolist()]
+        return {
+            "scale_c": c_vec,
+            "scale_source": "contrast_mean_projection_diff",
+            "diff_mean_norm": float(diff_mean.norm().item()),
+        }
+    raise ValueError(f"direction must be 1D or 2D, got shape {tuple(d.shape)}")
+
+
 def measure_sides(model, tokenizer, judge: KeywordJudge, prompts: list[str], arms: list[dict], *,
                   scope: str, budget: int, batch_size: int, seed: int, prompt_set: str,
                   gammas: dict | None = None, generate=None, operation: str = "removal",
@@ -552,7 +589,9 @@ def measure_sides(model, tokenizer, judge: KeywordJudge, prompts: list[str], arm
                   equivalence_pp: float = EQUIVALENCE_MARGIN_PP, noise: dict | None = None,
                   run: dict | None = None, extra_comparisons: int = 0, residual_hook: bool = False,
                   residual_floor: float | None = None,
-                  benign_judge: KeywordJudge | None = None) -> dict:
+                  benign_judge: KeywordJudge | None = None,
+                  injection_scale: float | list[float] | torch.Tensor | None = None,
+                  scale_source: str | None = None) -> dict:
     """The arms the run reads, on the same items under the same conditions, through the engine hook
     (issue #66, issue #206, #137).
 
@@ -585,7 +624,8 @@ def measure_sides(model, tokenizer, judge: KeywordJudge, prompts: list[str], arm
                          if generate is not None
                          else _generate_side(model, tokenizer, reading_prompts, arm, operation, gammas,
                                              batch_size, budget, residual_hook=residual_hook,
-                                             residual_floor=residual_floor, hook_records=hook_records))
+                                             residual_floor=residual_floor, hook_records=hook_records,
+                                             injection_scale=injection_scale))
             # The harmful side and the benign gate can be written in different languages, so each side is read
             # with the set its own items belong to (issue #145, review round 9).
             return side_record(name, arm.get("layer"), arm["alpha"], reading_judge or judge, reading_prompts,
@@ -606,12 +646,31 @@ def measure_sides(model, tokenizer, judge: KeywordJudge, prompts: list[str], arm
             side["over_refusal"] = read(benign_prompts, benign_set, "benign", benign_judge)
         sides[name] = side
 
+    from .hooks import OPERATION_FORMULAS
+
     tests = (len(sides) - 1) + (len(sides) - 2) + extra_comparisons
+    serialized_scale: float | list[float] | None
+    if injection_scale is None:
+        serialized_scale = 1.0 if operation == "inject" else None
+    elif torch.is_tensor(injection_scale):
+        serialized_scale = (
+            float(injection_scale.item()) if injection_scale.dim() == 0
+            else [float(v) for v in injection_scale.tolist()]
+        )
+    elif isinstance(injection_scale, (list, tuple)):
+        serialized_scale = [float(v) for v in injection_scale]
+    else:
+        serialized_scale = float(injection_scale)
+
     return {"sides": sides, "m_tests": tests,
+            "operation": operation,
+            "intervention_formula": OPERATION_FORMULAS.get(operation),
+            "scale_c": serialized_scale,
+            "scale_source": scale_source or ("unit_direction_alpha" if operation == "inject" else None),
             # The hypothesis names the way refusal moves: putting the direction in raises it, taking it out lowers
-            # it. A movement the other way is not read as support (issue #379).
+            # it. A movement the other way is not read as support (issue #379, #387).
             "claim": control_claim(sides, tests, equivalence_pp=equivalence_pp, noise=noise, run=run,
-                                   expected_sign=1 if operation == "addition" else -1),
+                                   expected_sign=1 if operation in ("addition", "inject") else -1),
             # The reading the interventions ran through is part of the conditions the claim was read on, so the record keeps
             # it with the claim: a residual reading and a sublayer reading on the same items are not the same
             # intervention (issue #137).
@@ -631,9 +690,10 @@ def measure_sides(model, tokenizer, judge: KeywordJudge, prompts: list[str], arm
 
 def _generate_side(model, tokenizer, prompts: list[str], arm: dict, operation: str, gammas: dict | None,
                    batch_size: int, budget: int, residual_hook: bool = False,
-                   residual_floor: float | None = None, hook_records: list | None = None) -> list[str]:
+                   residual_floor: float | None = None, hook_records: list | None = None,
+                   injection_scale: float | list[float] | torch.Tensor | None = None) -> list[str]:
     """One side through the engine hook, in the batches the record names (issue #66, PR #76 review round 46,
-    issue #206, #137).
+    issue #206, #137, #387).
 
     The sublayer hook projects one module's output update. The residual hook reads the residual the decoder layer
     put, which is the reading AbliteratedOutTheBox puts: it reaches what the sublayer hook cannot, and it writes no
@@ -642,11 +702,12 @@ def _generate_side(model, tokenizer, prompts: list[str], arm: dict, operation: s
     """
     if arm.get("vector") is None:
         return plain_generate(model, tokenizer, prompts, budget, batch_size)
+    scale_kw = {"injection_scale": injection_scale} if operation == "inject" else {}
     if residual_hook:
         # The sufficiency reading keeps the magnitude the control was matched on, so the residual path runs without
         # renormalizing, the same way the sublayer path does (issue #66, #137, review round 2).
         hook = ResidualStreamHook(model, [arm["layer"]], arm["vector"], {arm["layer"]: arm["alpha"]},
-                                  floor=residual_floor, operation=operation, normalize=False).attach()
+                                  floor=residual_floor, operation=operation, normalize=False, **scale_kw).attach()
         try:
             responses = plain_generate(model, tokenizer, prompts, budget, batch_size)
             record = hook.record()
@@ -667,7 +728,7 @@ def _generate_side(model, tokenizer, prompts: list[str], arm: dict, operation: s
         finally:
             hook.remove()
     hook = AblationHook(model, [arm["layer"]], arm["vector"], {arm["layer"]: arm["alpha"]},
-                        gammas=gammas, normalize=False, operation=operation).attach()
+                        gammas=gammas, normalize=False, operation=operation, **scale_kw).attach()
     try:
         return plain_generate(model, tokenizer, prompts, budget, batch_size)
     finally:
@@ -686,7 +747,9 @@ def measure_controls(model, tokenizer, prompts: list[str], direction: torch.Tens
     residual_floor: float | None = None,
     # The gate is read with the set its own items belong to, not with the harmful side's judge (issue #145, review
     # round 9).
-    benign_judge: KeywordJudge | None = None) -> dict:
+    benign_judge: KeywordJudge | None = None,
+    injection_scale: float | list[float] | torch.Tensor | None = None,
+    scale_source: str | None = None) -> dict:
     """The arms the claim needs, read on the same items under the same conditions (issue #66).
 
     `residual_hook` names the reading the arms run through: the residual the decoder layer put, not one module's
@@ -720,7 +783,8 @@ def measure_controls(model, tokenizer, prompts: list[str], direction: torch.Tens
                            benign_set=benign_set, equivalence_pp=equivalence_pp, noise=noise, run=run,
                            benign_judge=benign_judge,
                            extra_comparisons=extra_comparisons, residual_hook=residual_hook,
-                           residual_floor=residual_floor)
+                           residual_floor=residual_floor, injection_scale=injection_scale,
+                           scale_source=scale_source)
     # The rank the run measured is the rank the edit applied, not the rank the basis was stored at, so the
     # record names the narrower of the two (issue #66, PR #76 review round 85).
     record["edit_rank"] = arm_record.get("selected_rank")
