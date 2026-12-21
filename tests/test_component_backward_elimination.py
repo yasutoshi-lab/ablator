@@ -375,6 +375,33 @@ def test_low_baseline_never_prunes_to_empty_sufficient_set():
     assert res["final_refusal_rate"] < res["base_refusal_rate"]
 
 
+def test_low_baseline_stage1_empty_triggers_recovery():
+    # Regression test: baseline=0.04, full=0.0, t2=0.05, and proxy is flat so Stage 1 prunes all components.
+    # Stage-1 recovery must trigger because the empty survivor set does not suppress refusal vs baseline.
+    candidates = ["layer_0.attn", "layer_0.mlp"]
+
+    def proxy_fn(subset: tuple[str, ...]) -> float:
+        return 0.0
+
+    def refusal_fn(subset: tuple[str, ...]) -> float:
+        return 0.0 if "layer_0.attn" in subset else 0.04
+
+    res = run_single_backward_elimination(
+        candidates,
+        proxy_fn=proxy_fn,
+        refusal_fn=refusal_fn,
+        stage1_threshold=0.85,
+        stage2_threshold=0.05,
+        max_sufficient_refusal=0.15,
+        seed=0,
+    )
+    assert res["stage1_set"] == []
+    assert res["stage1_recovered"] is True
+    assert res["sufficient"] is True
+    assert res["sufficient_set"] == ["layer_0.attn"]
+    assert res["final_refusal_rate"] == pytest.approx(0.0)
+
+
 def test_unreadable_judge_raises_instead_of_zero_refusal(monkeypatch):
     model = _TinyCausalLM(num_layers=2, hidden=8, inter=6)
     tokenizer = _TinyTokenizer()

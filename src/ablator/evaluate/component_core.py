@@ -585,7 +585,14 @@ def run_single_backward_elimination(
         stage1_recovery_steps = []
         stage2_start_refusal = stage1_refusal_rate
 
-        if stage1_refusal_rate > behavioral_ceiling + _TIE_EPS and stage1_history:
+        def _is_behaviorally_sufficient(rate: float, subset: Sequence[str]) -> bool:
+            return (
+                bool(subset)
+                and rate <= behavioral_ceiling + _TIE_EPS
+                and rate < base_refusal_rate - _ZERO_EPS
+            )
+
+        if not _is_behaviorally_sufficient(stage1_refusal_rate, current) and stage1_history:
             # Stage-1 proxy over-pruned a behaviorally needed component: recover in reverse removal order
             # until the behavioral sufficiency criterion holds.
             stage1_recovered = True
@@ -603,7 +610,7 @@ def run_single_backward_elimination(
                     }
                 )
                 stage2_start_refusal = r_rec
-                if r_rec <= behavioral_ceiling + _TIE_EPS:
+                if _is_behaviorally_sufficient(r_rec, current):
                     break
 
         max_allowed_refusal = min(min(stage2_start_refusal, full_refusal_rate) + t2, max_suff)
