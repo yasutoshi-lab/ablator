@@ -407,7 +407,8 @@ def static_direction_refusal(classification: str | None, direction: torch.Tensor
 
 def apply_transplant(model, blend: float, classification: str, direction: torch.Tensor | None = None,
                      scale_record: dict | None = None, write_weights: bool = True,
-                     safety_count: int | None = None, direction_source: str | None = None) -> dict:
+                     safety_count: int | None = None, direction_source: str | None = None,
+                     undo=None) -> dict:
     """Run the transplant on the routed experts the arm can read as one tensor, and record what it wrote (issue #136).
 
     An expert reaches the arm two ways: the name puts it as a path part, or the shape names the axis against the
@@ -589,6 +590,9 @@ def apply_transplant(model, blend: float, classification: str, direction: torch.
             # The tensors are put back on the parameter the intervention read: a module's own weight, or the slice the fused
             # parameter carries for that expert. Writing through the slice keeps the answer on the same tensor the
             # model measures (issue #132, #136, review round 3).
+            from .weights import _sync_model_hot_experts
+
+            written_modules: set[str | None] = set()
             for expert, value in held_here.items():
                 read = tensors[int(expert)]
                 tensor = read["tensor"]
@@ -601,8 +605,16 @@ def apply_transplant(model, blend: float, classification: str, direction: torch.
                                            "and the write, so the blend has no tensor to land on (issue #483)")
                     tensor = target if read.get("axis") is None else torch.moveaxis(target, int(read["axis"]), 0)[
                         int(expert)]
+                if undo is not None:
+                    undo.hold(tensor)
                 with torch.no_grad():
                     tensor.copy_(value.to(device=tensor.device, dtype=tensor.dtype).reshape(tensor.shape))
+                pname = str(read.get("parameter") or "")
+                written_modules.add(pname.rsplit(".", 1)[0] if "." in pname else None)
+            # Refresh any GPU-resident hot-expert copies and register post-restore sync so subsequent forwards
+            # (e.g. --router-recheck-gates) never read stale pre-transplant weights (issue #1260).
+            for mod_name in sorted(written_modules, key=lambda x: (x is None, x or "")):
+                _sync_model_hot_experts(model, undo=undo, module=mod_name)
         layers[str(layer)] = entry
     return {"blended": wrote_any, "classification": classification, "blend": float(blend),
             "classification_read_per_layer": True,
@@ -701,7 +713,7 @@ def recorded_tensor(values, run_dir: Path | None, tensors_file: str | None,
     return tensor, None
 
 
-def replay_recorded_transplant(model, edit_block: dict, run_dir: Path | None = None) -> dict:
+def replay_recorded_transplant(model, edit_block: dict, run_dir: Path | None = None, undo=None) -> dict:
     """Put the tensors the transplant recorded back on the model the reconstruction reads (issue #136).
 
     The strengths cannot produce a blended tensor: the record's tensor is the mean mixed into the tensor as the arm
@@ -765,10 +777,21 @@ def replay_recorded_transplant(model, edit_block: dict, run_dir: Path | None = N
                 continue
             # The tensors are put back on the model the reconstruction measures, not on a tensor autograd has to
             # build a graph for (issue #136, review round 3).
+            if undo is not None:
+                undo.hold(tensor)
             with torch.no_grad():
                 tensor.copy_(value.to(device=tensor.device, dtype=parameter.dtype).reshape(tensor.shape))
             replayed.append({"layer": entry.get("layer"), "expert": number, "parameter": name,
                              "read_as": "the tensor the arm wrote was put back on the parameter this model carries"})
+    if replayed:
+        from .weights import _sync_model_hot_experts
+
+        replayed_modules = {
+            (str(item["parameter"]).rsplit(".", 1)[0] if "." in str(item["parameter"]) else None)
+            for item in replayed
+        }
+        for mod_name in sorted(replayed_modules, key=lambda x: (x is None, x or "")):
+            _sync_model_hot_experts(model, undo=undo, module=mod_name)
     return {"replayed": replayed, "not_replayed": not_replayed,
             "read_as": ("the reconstruction applies the strengths, which cannot produce a blended tensor, so the "
                         "tensors the record names are put back on the parameters that carry them")}
