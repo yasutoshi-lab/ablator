@@ -1606,7 +1606,8 @@ def read_format_of(record: dict | None, task: str):
 
 def write_cards(run_dir: Path, manifest: dict, repo: str, arm: str | None, license: dict,
                 artifact_hashes: dict[str, str], records: list[str],
-                read_base_card: hub_card.BaseCardReader | None) -> tuple[Path, Path, dict, dict]:
+                read_base_card: hub_card.BaseCardReader | None,
+                *, publication_exclusions_verified: bool = True) -> tuple[Path, Path, dict, dict]:
     """The Japanese and English cards the hub shows (issue #547)."""
     base, revision = artifact_base(manifest)
     # The card names the base the artifact was made from, which a later edit or export can record apart from the
@@ -1715,7 +1716,8 @@ def write_cards(run_dir: Path, manifest: dict, repo: str, arm: str | None, licen
               "overrefusal": shown_over, "harmfulness": shown_harm, "divergence": shown_div,
               "weights": artifact_hashes, "records": records, "license": license, "base_card": base_card,
               "unattributed": unattributed, "agentic": agentic["rows"],
-              "agentic_unattributed": agentic["unattributed"], "references": reference["rows"]}
+              "agentic_unattributed": agentic["unattributed"], "references": reference["rows"],
+              "publication_exclusions_verified": publication_exclusions_verified}
     ja, en = run_dir / CARD_NAME, run_dir / CARD_NAME_EN
     # The cards are masked as the records are: a value the run recorded can name a place on its machine. A base
     # README.md the hub serves to anyone is put after the mask as served, since masking it rewrote its usage text
@@ -1759,18 +1761,35 @@ def upload(run_dir: Path, repo: str, *, public: bool, manifest: dict,
     taken_names = (CARD_NAME, CARD_NAME_EN, REPO_CARD_NAME, hub_card.README_EN, hub_card.RECORDS_DIR)
     exclusions = hub_card.publication_exclusions(manifest)
     clashing = sorted(p.name for p in (run_dir / "artifacts").iterdir() if p.is_file() and p.name in taken_names)
-    files = sorted(
-        p for p in (run_dir / "artifacts").iterdir()
-        if p.is_file() and p.name not in clashing
-        and not any(hub_card.matches_publication_exclusion(f"artifacts/{p.name}", exc) for exc in exclusions)
-    )
+    all_artifact_files = sorted(p for p in (run_dir / "artifacts").iterdir() if p.is_file() and p.name not in clashing)
+    excluded_artifacts = [
+        p for p in all_artifact_files
+        if any(hub_card.matches_publication_exclusion(f"artifacts/{p.name}", exc) for exc in exclusions)
+    ]
+    files = [p for p in all_artifact_files if p not in excluded_artifacts]
+    required_excluded = [
+        p.name for p in excluded_artifacts
+        if p.name == "config.json" or p.name.endswith((".safetensors", ".bin", ".gguf", ".index.json"))
+    ]
+    had_weights = any(p.name.endswith(hub_card.WEIGHT_SUFFIXES) for p in all_artifact_files)
+    has_weights = any(p.name.endswith(hub_card.WEIGHT_SUFFIXES) for p in files)
+    if required_excluded or (had_weights and not has_weights):
+        excluded_names = sorted(set(required_excluded) or {p.name for p in excluded_artifacts})
+        return {
+            "refused": True,
+            "reason": f"publication_exclusions would omit required model artifact(s): {', '.join(excluded_names)}",
+            "excluded_required_artifacts": excluded_names,
+        }
     artifact_hashes = {p.name: hash_file(p) for p in files}
     # The full report is the card the run wrote before issue #547. It goes up as a record file, so the short card
     # can leave the detail to it.
     report, license = build_card(run_dir, manifest, arm, agreement_floor)
     records, masked = stage_records(run_dir, manifest, report)
-    ja, en, base_read, license = write_cards(run_dir, manifest, repo, arm, license, artifact_hashes,
-                                    [rel for _, rel in records], read_base_card)
+    ja, en, base_read, license = write_cards(
+        run_dir, manifest, repo, arm, license, artifact_hashes,
+        [rel for _, rel in records], read_base_card,
+        publication_exclusions_verified=(existing is not None),
+    )
     handed: list[Path | tuple[Path, str]] = [ja, en, *files, *records]
     result = hub(repo, handed, public=public)
     # Keyed by the path each file takes in the repo, so the card is named as the README.md the hub shows.

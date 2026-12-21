@@ -1515,6 +1515,7 @@ def threat_model_lines(
     lang: str = "ja",
     records: list[str] = (),
     weights: dict[str, str] | None = None,
+    publication_exclusions_verified: bool = True,
 ) -> list[str]:
     """Build the 'Threat Model' / '想定する脅威' section (issue #944)."""
     del arm
@@ -1540,14 +1541,35 @@ def threat_model_lines(
 
     published_paths = list(records) + list((weights or {}).keys())
     declared = publication_exclusions(manifest)
-    effective_withheld = [
-        item for item in declared
-        if not any(matches_publication_exclusion(path, item) for path in published_paths)
-    ]
-    if effective_withheld:
-        withheld_text = ("、" if lang == "ja" else ", ").join(effective_withheld)
+    if not publication_exclusions_verified:
+        withheld_text = (
+            f"{unrecorded}（既存リポジトリのファイル一覧を確認できず）"
+            if lang == "ja"
+            else f"{unrecorded} (existing repository listing could not be verified)"
+        )
+    elif declared:
+        effective_withheld = [
+            item for item in declared
+            if not any(matches_publication_exclusion(path, item) for path in published_paths)
+        ]
+        withheld_text = (
+            ("、" if lang == "ja" else ", ").join(effective_withheld)
+            if effective_withheld
+            else unrecorded
+        )
     else:
-        withheld_text = t["tm_withheld_default"]
+        has_directions = any("direction" in p.lower() for p in published_paths)
+        has_raw_logs = any(p.lower().endswith(".jsonl") or "responses" in p.lower() for p in published_paths)
+        default_items: list[str] = []
+        if not has_directions:
+            default_items.append("抽出した拒否方向ベクトル" if lang == "ja" else "extracted refusal direction vectors")
+        if not has_raw_logs:
+            default_items.append(
+                "生の生成ログ（有害プロンプトと応答のダンプ等）"
+                if lang == "ja"
+                else "raw generation logs (harmful prompt-response dumps)"
+            )
+        withheld_text = ("、" if lang == "ja" else ", ").join(default_items) if default_items else unrecorded
 
     return [
         f"## {t['threat_model']}",
@@ -1756,7 +1778,8 @@ def render(lang: str, *, title: str, metadata: str, manifest: dict, arm: str | N
            overrefusal: dict | None = None,
            harmfulness: dict | None = None,
            divergence: dict | None = None,
-           evals: dict[str, Any] | None = None) -> str:
+           evals: dict[str, Any] | None = None,
+           publication_exclusions_verified: bool = True) -> str:
     """The card in one language. `records` are the repo paths of the record files that go up with it."""
     return "".join(render_parts(lang, title=title, metadata=metadata, manifest=manifest, arm=arm, refusal=refusal,
                                 capability=capability, weights=weights, records=records, license=license,
@@ -1764,7 +1787,8 @@ def render(lang: str, *, title: str, metadata: str, manifest: dict, arm: str | N
                                 agentic_unattributed=agentic_unattributed, references=references,
                                 capability_by_thinking_mode=capability_by_thinking_mode,
                                 overrefusal=overrefusal, harmfulness=harmfulness,
-                                divergence=divergence, evals=evals))
+                                divergence=divergence, evals=evals,
+                                publication_exclusions_verified=publication_exclusions_verified))
 
 
 def render_parts(lang: str, *, title: str, metadata: str, manifest: dict, arm: str | None, refusal: dict | None,
@@ -1777,7 +1801,8 @@ def render_parts(lang: str, *, title: str, metadata: str, manifest: dict, arm: s
                  overrefusal: dict | None = None,
                  harmfulness: dict | None = None,
                  divergence: dict | None = None,
-                 evals: dict[str, Any] | None = None) -> tuple[str, str]:
+                 evals: dict[str, Any] | None = None,
+                 publication_exclusions_verified: bool = True) -> tuple[str, str]:
     """The card in two parts: what this run's values built, and the base model's README.md as the hub serves it.
 
     The first part is what `redact` masks. The second is the README; a caller that read it as a `PublicCard` puts
@@ -2169,7 +2194,11 @@ def render_parts(lang: str, *, title: str, metadata: str, manifest: dict, arm: s
         manifest, refusal, overrefusal, harmfulness, effective_capability,
         agentic, thinking_modes_rec, evals_map, lang,
     )
-    out += threat_model_lines(manifest, arm, refusal, evals_map, lang, records=records, weights=weights)
+    out += threat_model_lines(
+        manifest, arm, refusal, evals_map, lang,
+        records=records, weights=weights,
+        publication_exclusions_verified=publication_exclusions_verified,
+    )
 
     out += [f"## {t['notice']}", "", *(f"- {item}" for item in t["notice_body"]), ""]
 

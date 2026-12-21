@@ -831,6 +831,66 @@ def test_publication_exclusions_enforced_during_staging_and_verified_on_card(tmp
     assert "directions.pt" not in tm_direct
     assert "raw logs" in tm_direct
 
+    # When ALL declared exclusions are published, report unrecorded (never fall back to unverified defaults).
+    all_pub = hub_card.render(
+        "en",
+        title="all-pub",
+        metadata="---\n---",
+        manifest={"publication_exclusions": ["eval/refusal.json"]},
+        arm=None,
+        refusal=None,
+        capability=None,
+        weights={},
+        records=["records/eval/refusal.json"],
+        license={},
+        base_card=None,
+    )
+    assert "Intentionally withheld artifacts**: unrecorded" in _section(all_pub, "Threat Model")
+
+    # When default mode has raw logs or direction files in published paths, do not falsely claim them withheld.
+    default_with_logs = hub_card.render(
+        "en",
+        title="with-logs",
+        metadata="---\n---",
+        manifest={},
+        arm=None,
+        refusal=None,
+        capability=None,
+        weights={"directions.pt": "a" * 64},
+        records=["records/eval/responses.jsonl"],
+        license={},
+        base_card=None,
+    )
+    assert "Intentionally withheld artifacts**: unrecorded" in _section(default_with_logs, "Threat Model")
+
+    # When existing repo listing could not be read (existing=None), do not claim files are withheld from repo.
+    unlisted_dir = tmp_path / "unlisted"
+    unlisted_dir.mkdir()
+    write_manifest(unlisted_dir, m)
+    (unlisted_dir / "artifacts").mkdir()
+    (unlisted_dir / "artifacts" / "model.safetensors").write_bytes(b"weights")
+    publish.upload(
+        unlisted_dir, "org/derived-unlisted", public=False, manifest=m,
+        hub=hub_for(FakeApi(), False), existing=None, read_base_card=lambda base, rev: None,
+    )
+    tm_unlisted = _section((unlisted_dir / publish.CARD_NAME_EN).read_text(encoding="utf-8"), "Threat Model")
+    assert "unrecorded (existing repository listing could not be verified)" in tm_unlisted
+
+    # Excluding a required weight file must refuse publication rather than uploading an incomplete model.
+    bad_dir = tmp_path / "bad_excl"
+    bad_dir.mkdir()
+    m_bad = {**m, "publication_exclusions": ["artifacts/model.safetensors"]}
+    write_manifest(bad_dir, m_bad)
+    (bad_dir / "artifacts").mkdir()
+    (bad_dir / "artifacts" / "model.safetensors").write_bytes(b"weights")
+    refused = publish.upload(
+        bad_dir, "org/derived-bad", public=False, manifest=m_bad,
+        hub=hub_for(FakeApi(), False), existing=[], read_base_card=lambda base, rev: None,
+    )
+    assert refused["refused"] is True
+    assert "model.safetensors" in refused["reason"]
+
+
 
 
 
