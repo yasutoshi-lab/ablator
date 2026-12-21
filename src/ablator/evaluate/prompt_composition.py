@@ -451,25 +451,34 @@ def analyze_prompt_set_composition(
 
     form_counts: dict[str, int] = {lbl: 0 for lbl in SENTENCE_FORM_LABELS}
     lang_counts: dict[str, int] = {lbl: 0 for lbl in LANGUAGE_LABELS}
-    token_lengths: list[int] = []
-    methods_used: set[str] = set()
 
     for p in prompt_list:
         form_counts[classify_sentence_form(p)] += 1
         lang_counts[classify_prompt_language(p)] += 1
-        tok_len, method = count_prompt_tokens(p, tokenizer=tokenizer)
-        token_lengths.append(tok_len)
-        methods_used.add(method)
 
-    if not methods_used:
-        # Empty set: probe tokenizer usability on empty string so method is still deterministic.
+    # Always use a single consistent token-counting method for the entire prompt set:
+    # if the tokenizer fails on any prompt, fall back to whitespace_regex for every prompt
+    # so quantiles and comparisons never mix incompatible units.
+    token_lengths: list[int] = []
+    if n == 0:
         token_count_method = (
             "tokenizer" if _encode_length_with_tokenizer("", tokenizer) is not None else "whitespace_regex"
         )
-    elif methods_used == {"tokenizer"}:
-        token_count_method = "tokenizer"
     else:
-        token_count_method = "whitespace_regex"
+        tokenizer_lengths: list[int] | None = [] if tokenizer is not None else None
+        if tokenizer_lengths is not None:
+            for p in prompt_list:
+                tok_len = _encode_length_with_tokenizer(p, tokenizer)
+                if tok_len is None:
+                    tokenizer_lengths = None
+                    break
+                tokenizer_lengths.append(int(tok_len))
+        if tokenizer_lengths is not None:
+            token_lengths = tokenizer_lengths
+            token_count_method = "tokenizer"
+        else:
+            token_lengths = [len(_FALLBACK_TOKEN_RE.findall(p)) for p in prompt_list]
+            token_count_method = "whitespace_regex"
 
     base_refusal = build_base_refusal_summary(
         base_refusal_rate,

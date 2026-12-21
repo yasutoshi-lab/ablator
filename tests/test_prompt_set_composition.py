@@ -174,6 +174,18 @@ def test_token_count_tokenizer_vs_fallback():
     assert method == "tokenizer"
     assert tok_len == 3
 
+    # Partial tokenizer failure must fall back to whitespace_regex for the ENTIRE set (never mix units)
+    class _FlakyTokenizer:
+        def encode(self, text: str, add_special_tokens: bool = False):
+            if "fail" in text:
+                raise ValueError("tokenizer failure on second prompt")
+            return list(range(100))  # deliberately huge so mixing would be obvious
+
+    comp_flaky = analyze_prompt_set_composition(["hello world", "please fail now"], tokenizer=_FlakyTokenizer())
+    assert comp_flaky["token_count_method"] == "whitespace_regex"
+    assert comp_flaky["token_length"]["min"] == 2
+    assert comp_flaky["token_length"]["max"] == 3
+
 
 # ---------------------------------------------------------------------------
 # 3. Language share detection (EN / JA / ZH / other / mixed)
