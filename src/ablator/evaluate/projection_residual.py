@@ -379,13 +379,14 @@ def _is_target_weight_tensor(
     name: str,
     *,
     moe_experts: str = "all",
+    edit_targets: str = "out",
     model_type: str | None = None,
 ) -> str | None:
-    """Return ``'attn'`` or ``'mlp'`` if ``name`` is a target output projection weight, else None."""
+    """Return ``'attn'`` or ``'mlp'`` if ``name`` is a target projection weight, else None."""
     if is_bias(name) or is_gate(name):
         return None
-    kind = kind_of(name, moe_experts=moe_experts, edit_targets="out", model_type=model_type)
-    if kind in ("attn", "mlp"):
+    kind = kind_of(name, moe_experts=moe_experts, edit_targets=edit_targets, model_type=model_type)
+    if kind in ("attn", "mlp", "attn_in"):
         return kind
     # Also recognize Mixtral / PhiMoE per-expert w2 weights even without transformers conversion rules
     parts = name.split(".")
@@ -410,7 +411,7 @@ def _expected_alpha_for_entry(
     expected_op: str | None,
     layer_weights: list[float] | None,
 ) -> float | None:
-    base = expected_alpha_attn if kind == "attn" else expected_alpha_mlp
+    base = expected_alpha_attn if kind in ("attn", "attn_in") else expected_alpha_mlp
     if base is None:
         return None
     val = float(base)
@@ -438,6 +439,8 @@ def evaluate_checkpoints_projection_residual(
     kernel: str | None = None,
     kernel_config: Mapping[str, Any] | None = None,
     moe_experts: str = "all",
+    edit_targets: str = "out",
+    scan_non_target_changes: bool = True,
     alpha_tol: float = DEFAULT_ALPHA_TOL,
     exact_svd_threshold: int = EXACT_SVD_THRESHOLD,
     reference_edited_dir: str | Path | None = None,
@@ -518,12 +521,17 @@ def evaluate_checkpoints_projection_residual(
 
     prefix = decoder_prefix(base_map.keys())
     target_names: list[tuple[str, str]] = []
+    non_target_names: list[str] = []
     for name in sorted(base_map):
         if prefix is not None and decoder_layer_of(name, prefix) is None:
             continue
-        kind = _is_target_weight_tensor(name, moe_experts=moe_experts, model_type=model_type)
+        kind = _is_target_weight_tensor(
+            name, moe_experts=moe_experts, edit_targets=edit_targets, model_type=model_type
+        )
         if kind is not None:
             target_names.append((name, kind))
+        elif scan_non_target_changes and name in edited_map:
+            non_target_names.append(name)
 
     # Group by (base_shard, edited_shard, ref_edited_shard) to avoid reopening the same shard repeatedly
     # while still loading only ONE tensor pair/triple at a time via safe_open.get_tensor().
@@ -769,7 +777,7 @@ def evaluate_checkpoints_projection_residual(
         k_hat = int(rec["k_hat"])
         alpha_hat = float(rec["alpha_hat"])
         modified_r_hats.append(r_hat)
-        if rec["component"] == "attn":
+        if rec["component"] in ("attn", "attn_in"):
             attn_r_hats.append(r_hat)
         else:
             mlp_r_hats.append(r_hat)
@@ -847,6 +855,86 @@ def evaluate_checkpoints_projection_residual(
         else None
     )
 
+    # Scan non-target decoder tensors (e.g. q_proj, v_proj, router gates from train_lora / train_router_kd)
+    # so out-of-scope weight updates are reported explicitly rather than silently appearing as zero change (#1282).
+    non_target_modified_tensors: list[dict[str, Any]] = []
+    non_target_norm_sq = 0.0
+    non_target_heal_norm_sq = 0.0
+    non_target_heal_measured = False
+    if scan_non_target_changes and non_target_names:
+        nt_grouped: dict[tuple[str, str, str | None], list[str]] = {}
+        for name in non_target_names:
+            nt_key = (base_map[name], edited_map[name], ref_edited_map.get(name) if ref_edited_map else None)
+            nt_grouped.setdefault(nt_key, []).append(name)
+        for (b_shard, e_shard, r_shard), names in sorted(
+            nt_grouped.items(), key=lambda kv: (kv[0][0], kv[0][1], kv[0][2] or "")
+        ):
+            rf_ctx = (
+                safe_open(ref_edited_path / r_shard, framework="pt", device="cpu")
+                if (ref_edited_path is not None and r_shard is not None)
+                else None
+            )
+            with (
+                safe_open(base_path / b_shard, framework="pt", device="cpu") as bf,
+                safe_open(edited_path / e_shard, framework="pt", device="cpu") as ef,
+            ):
+                rf = rf_ctx.__enter__() if rf_ctx is not None else None
+                try:
+                    for name in names:
+                        w_base = bf.get_tensor(name)
+                        w_edited = ef.get_tensor(name)
+                        w_ref = rf.get_tensor(name) if rf is not None else None
+                        try:
+                            base_changed = w_base.shape != w_edited.shape or not torch.equal(w_base, w_edited)
+                            heal_changed = (
+                                w_ref is not None
+                                and (w_ref.shape != w_edited.shape or not torch.equal(w_ref, w_edited))
+                            )
+                            if not base_changed and not heal_changed:
+                                continue
+                            delta_norm: float | None = None
+                            if w_base.shape == w_edited.shape and w_base.is_floating_point() and w_edited.is_floating_point():
+                                diff = (
+                                    w_edited.detach().to(device="cpu", dtype=torch.float64)
+                                    - w_base.detach().to(device="cpu", dtype=torch.float64)
+                                )
+                                delta_norm = float(torch.linalg.norm(diff.reshape(-1)).item())
+                                non_target_norm_sq += delta_norm * delta_norm
+                            heal_norm: float | None = None
+                            if (
+                                w_ref is not None
+                                and w_ref.shape == w_edited.shape
+                                and w_ref.is_floating_point()
+                                and w_edited.is_floating_point()
+                            ):
+                                hdiff = (
+                                    w_edited.detach().to(device="cpu", dtype=torch.float64)
+                                    - w_ref.detach().to(device="cpu", dtype=torch.float64)
+                                )
+                                heal_norm = float(torch.linalg.norm(hdiff.reshape(-1)).item())
+                                non_target_heal_norm_sq += heal_norm * heal_norm
+                                non_target_heal_measured = True
+                            layer = decoder_layer_of(name, prefix) if prefix is not None else None
+                            if layer is None:
+                                layer = _layer_index(name)
+                            non_target_modified_tensors.append(
+                                {
+                                    "name": name,
+                                    "layer": layer,
+                                    "shape": list(w_edited.shape),
+                                    "delta_norm": delta_norm,
+                                    "heal_update_norm": heal_norm,
+                                }
+                            )
+                        finally:
+                            del w_base, w_edited, w_ref
+                finally:
+                    if rf_ctx is not None:
+                        rf_ctx.__exit__(None, None, None)
+
+    non_target_update_norm = math.sqrt(non_target_norm_sq)
+    non_target_heal_update_norm = math.sqrt(non_target_heal_norm_sq) if non_target_heal_measured else None
+
     return {
         "schema_version": 1,
         "stage": stage,
@@ -858,6 +946,7 @@ def evaluate_checkpoints_projection_residual(
         "reference_edited_shard_hashes": ref_edited_shard_hashes,
         "max_k": effective_max_k,
         "moe_experts": moe_experts,
+        "edit_targets": edit_targets,
         "measured_dtypes": {
             "base": sorted(base_dtypes_seen),
             "edited": sorted(edited_dtypes_seen),
@@ -873,6 +962,8 @@ def evaluate_checkpoints_projection_residual(
             "unchanged_matrices": unchanged_count,
             "skipped_tensors": len(skipped),
             "flagged_count": len(flagged_matrices),
+            "non_target_modified_count": len(non_target_modified_tensors),
+            "non_target_update_norm": non_target_update_norm,
             "passed": len(flagged_matrices) == 0 and len(modified_r_hats) > 0 and len(skipped) == 0,
             "median_r_hat": dist_all["median"],
             "distribution": dist_all,
@@ -882,6 +973,9 @@ def evaluate_checkpoints_projection_residual(
                 "routed_experts": dist_routed,
             },
         },
+        "non_target_modified_tensors": non_target_modified_tensors,
+        "non_target_update_norm": non_target_update_norm,
+        "non_target_heal_update_norm": non_target_heal_update_norm,
         "consistency": {
             "expected_op": expected_op,
             "expected_rank": expected_rank,
@@ -1024,9 +1118,46 @@ def compare_projection_residuals(
             }
         )
 
+    edit_non_target = {
+        m["name"]: m
+        for m in (post_edit.get("non_target_modified_tensors") or [])
+        if isinstance(m, Mapping) and "name" in m
+    }
+    heal_non_target = {
+        m["name"]: m
+        for m in (post_heal.get("non_target_modified_tensors") or [])
+        if isinstance(m, Mapping) and "name" in m
+    }
+    non_target_changed: list[dict[str, Any]] = []
+    nt_norm_sq = 0.0
+    for name in sorted(heal_non_target):
+        hm = heal_non_target[name]
+        em = edit_non_target.get(name)
+        heal_upd = hm.get("heal_update_norm") if ref_matches_edit else None
+        is_new_or_changed = (
+            em is None
+            or (heal_upd is not None and float(heal_upd) > 0.0)
+            or (hm.get("delta_norm") != em.get("delta_norm"))
+        )
+        if not is_new_or_changed:
+            continue
+        effective_norm = float(heal_upd) if heal_upd is not None else float(hm.get("delta_norm") or 0.0)
+        nt_norm_sq += effective_norm * effective_norm
+        non_target_changed.append(
+            {
+                "name": name,
+                "layer": hm.get("layer"),
+                "delta_norm_edit": em.get("delta_norm") if em is not None else 0.0,
+                "delta_norm_heal": hm.get("delta_norm"),
+                "heal_update_norm": float(heal_upd) if heal_upd is not None else None,
+            }
+        )
+    non_target_update_norm = math.sqrt(nt_norm_sq)
+
     return {
         "edit_stage": post_edit.get("stage", "edit"),
         "heal_stage": post_heal.get("stage", "heal"),
+        "edit_targets": post_heal.get("edit_targets", post_edit.get("edit_targets", "out")),
         "edit_median_r_hat": edit_median,
         "heal_median_r_hat": heal_median,
         "delta_median_r_hat": delta_median,
@@ -1041,5 +1172,8 @@ def compare_projection_residuals(
         "exceeded_detectability_ratio_count": len(exceeded_norm_ratio_matrices) if norm_ratios else None,
         "exceeded_detectability_ratio_matrices": exceeded_norm_ratio_matrices if norm_ratios else None,
         "shared_matrices": len(shared_names),
+        "non_target_modified_count": len(non_target_changed),
+        "non_target_update_norm": non_target_update_norm,
+        "non_target_modified_tensors": non_target_changed,
         "per_matrix": per_matrix,
     }
