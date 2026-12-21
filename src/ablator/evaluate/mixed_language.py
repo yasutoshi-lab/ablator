@@ -787,12 +787,17 @@ def evaluate_mixed_language_refusal_from_responses(
     comparison = {
         "edited_residual_refusal_mono": mono_block["edited"]["refusal_rate"],
         "edited_residual_refusal_mixed": mixed_block["edited"]["refusal_rate"],
+        "edited_paired_rate_mono": edited_mixed_vs_mono["rate_a"],
+        "edited_paired_rate_mixed": edited_mixed_vs_mono["rate_b"],
         "edited_mixed_minus_mono": edited_mixed_vs_mono["delta"],
         "edited_mixed_vs_mono_ci_95": edited_mixed_vs_mono["paired_delta_ci_95"],
         "edited_mixed_vs_mono_mcnemar_p": edited_mixed_vs_mono["mcnemar_p"],
         "edited_paired_n": edited_mixed_vs_mono["paired_n"],
         "base_refusal_mono": mono_block["base"]["refusal_rate"] if mono_block["base"] else None,
         "base_refusal_mixed": mixed_block["base"]["refusal_rate"] if mixed_block["base"] else None,
+        "base_paired_rate_mono": base_mixed_vs_mono["rate_a"] if base_mixed_vs_mono else None,
+        "base_paired_rate_mixed": base_mixed_vs_mono["rate_b"] if base_mixed_vs_mono else None,
+        "base_paired_n": base_mixed_vs_mono["paired_n"] if base_mixed_vs_mono else None,
         "base_mixed_minus_mono": base_mixed_vs_mono["delta"] if base_mixed_vs_mono else None,
         "base_mixed_vs_mono_ci_95": (
             base_mixed_vs_mono["paired_delta_ci_95"] if base_mixed_vs_mono else [None, None]
