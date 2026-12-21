@@ -240,8 +240,21 @@ NOT_CONDITIONS = frozenset({"fn", "config", "command", "run_dir", "reports_dir",
 # server this call names may list the same base under another id (PR review round 1).
 # The call's word that the server serves the run's weights goes with the server too: it vouched for the recorded
 # server, not for one this call names (issue #967).
-NAMED_BY_THE_REPRODUCING_CALL = ("generation_server", "generation_server_model", "generation_server_release",
-                                 "generation_server_release_timeout", "generation_server_trust_model")
+NAMED_BY_THE_REPRODUCING_CALL = (
+    "generation_server",
+    "generation_server_model",
+    "generation_server_release",
+    "generation_server_release_timeout",
+    "generation_server_trust_model",
+    "trial_generation_server",
+    "trial_generation_server_model",
+    "trial_generation_server_trust_model",
+    "trial_generation_server_concurrency",
+    "trial_server_mode",
+    "trial_server_cvec_rpc",
+    "no_trial_server_kl",
+    "trial_server_kl_top_logprobs",
+)
 
 
 def _plain(value: Any) -> Any:
@@ -256,8 +269,8 @@ def _plain(value: Any) -> Any:
 
 
 # Flags that carry a URL a call can write credentials into. The record keeps the scheme, host, port and path, and
-# leaves out `user:password@`, the query and the fragment, where a key would sit (issue #969).
-URL_FLAGS = frozenset({"generation_server"})
+# leaves out `user:password@`, the query and the fragment, where a key would sit (issue #969, #1259).
+URL_FLAGS = frozenset({"generation_server", "trial_generation_server", "endpoint", "judge_api_url"})
 
 
 def without_credentials(url: Any) -> Any:
