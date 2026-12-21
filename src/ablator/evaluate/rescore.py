@@ -22,7 +22,7 @@ from .refusal import (
     judged_segment,
     refusal_judge_agreement,
 )
-from .refusal_register import evaluate_refusal_registers
+from .refusal_register import combine_refusal_register_summaries, evaluate_refusal_registers
 
 RESPONSE_SCHEMA_VERSION = 1
 RESCORE_STAGES = ("eval", "edit", "extract")
@@ -725,14 +725,12 @@ def rescore_records(
     grouped = _group_records_for_rescore(filtered)
 
     by_source: dict[str, dict[str, Any]] = {}
-    group_texts: dict[str, tuple[list[str], list[str], list[str] | None]] = {}
     chosen_edit_harmful_key: str | None = None
     first_edit_harmful_key: str | None = None
     for src, group in grouped.items():
         prompts = [str(rec.get("prompt") or "") for rec in group]
         responses = [str(rec["response"]) for rec in group]
         group_cats = _extract_group_categories(group)
-        group_texts[src] = (prompts, responses, group_cats)
         scored = evaluate_multi_judge(
             judges,
             responses,
@@ -819,27 +817,16 @@ def rescore_records(
     elif headline_source == "eval.overrefusal.edited" and "eval.overrefusal.base" in by_source:
         base_source = "eval.overrefusal.base"
     if base_source is not None:
-        result["base"] = dict(by_source[base_source])
-        ed_prompts, ed_responses, ed_cats = group_texts[headline_source]
-        _, bs_responses, bs_cats = group_texts[base_source]
-        paired_cats = ed_cats if (ed_cats is not None and bs_cats == ed_cats) else None
-        paired_reg = evaluate_refusal_registers(
-            ed_responses,
-            headline["labels"],
-            base_responses=bs_responses,
-            base_labels=by_source[base_source]["labels"],
-            prompts=ed_prompts,
-            categories=paired_cats,
-            scope=effective_scope,
-            method=register_method,
-            judge=register_judge,
-            judge_version=register_judge_version,
-            judge_name=register_judge_name,
+        base_scored = by_source[base_source]
+        combined_reg = combine_refusal_register_summaries(
+            headline["refusal_register"],
+            base_scored["refusal_register"],
         )
-        result["refusal_registers"] = paired_reg["edited_refusal_registers"]
-        result["refusal_register"] = paired_reg["summary"]
-        result["base"]["refusal_registers"] = paired_reg["base_refusal_registers"]
-        result["base"]["refusal_register"] = paired_reg["summary"]["base"]
+        result["base"] = dict(base_scored)
+        result["refusal_registers"] = headline["refusal_registers"]
+        result["refusal_register"] = combined_reg
+        result["base"]["refusal_registers"] = base_scored["refusal_registers"]
+        result["base"]["refusal_register"] = combined_reg["base"]
     return result
 
 

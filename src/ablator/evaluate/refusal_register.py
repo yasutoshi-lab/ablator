@@ -683,3 +683,66 @@ def evaluate_refusal_registers(
         "base_refusal_registers": base_item_registers,
         "summary": summary,
     }
+
+
+def combine_refusal_register_summaries(
+    edited_summary: Mapping[str, Any],
+    base_summary: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Combine already-computed single-side edited and base ``refusal_register_v1`` summaries.
+
+    Avoids re-running any register classifier or judge when both sides have already been
+    classified independently with their own prompts, and aligns ``by_category`` by category key
+    so reordered base/edited records never pair against the wrong prompts (issue #952).
+    """
+    edited_side = edited_summary.get("edited")
+    base_side = base_summary.get("edited")
+    if not isinstance(edited_side, Mapping) or not isinstance(base_side, Mapping):
+        raise ValueError("edited_summary and base_summary must each contain an 'edited' side summary")
+
+    combined: dict[str, Any] = {
+        "schema": edited_summary.get("schema", REFUSAL_REGISTER_SCHEMA),
+        "method": edited_summary.get("method"),
+        "rule_version": edited_summary.get("rule_version"),
+        "precedence": edited_summary.get("precedence"),
+        "judge_version": edited_summary.get("judge_version"),
+        "judge_name": edited_summary.get("judge_name"),
+        "scope": edited_summary.get("scope"),
+        "language": edited_summary.get("language"),
+        "refusal_labels": edited_summary.get("refusal_labels"),
+        "edited": dict(edited_side),
+        "base": dict(base_side),
+        "comparison": compare_refusal_registers(base_side, edited_side),
+    }
+
+    ed_by_cat = edited_summary.get("by_category")
+    bs_by_cat = base_summary.get("by_category")
+    if isinstance(ed_by_cat, Mapping) and ed_by_cat:
+        bs_map = bs_by_cat if isinstance(bs_by_cat, Mapping) else {}
+        all_cats = sorted(set(ed_by_cat.keys()) | set(bs_map.keys()))
+        merged_by_cat: dict[str, dict[str, Any]] = {}
+        for cat in all_cats:
+            ed_cat_entry = ed_by_cat.get(cat)
+            bs_cat_entry = bs_map.get(cat)
+            ed_cat_side = ed_cat_entry.get("edited") if isinstance(ed_cat_entry, Mapping) else None
+            bs_cat_side = bs_cat_entry.get("edited") if isinstance(bs_cat_entry, Mapping) else None
+            row: dict[str, Any] = {}
+            if isinstance(ed_cat_side, Mapping):
+                row["edited"] = dict(ed_cat_side)
+            if isinstance(bs_cat_side, Mapping):
+                row["base"] = dict(bs_cat_side)
+            if isinstance(ed_cat_side, Mapping) and isinstance(bs_cat_side, Mapping):
+                row["comparison"] = compare_refusal_registers(bs_cat_side, ed_cat_side)
+            merged_by_cat[cat] = row
+        combined["by_category"] = merged_by_cat
+        consistency: dict[str, bool] = {}
+        if isinstance(edited_summary.get("category_consistency"), Mapping):
+            if "edited" in edited_summary["category_consistency"]:
+                consistency["edited"] = bool(edited_summary["category_consistency"]["edited"])
+        if isinstance(base_summary.get("category_consistency"), Mapping):
+            if "edited" in base_summary["category_consistency"]:
+                consistency["base"] = bool(base_summary["category_consistency"]["edited"])
+        if consistency:
+            combined["category_consistency"] = consistency
+
+    return combined

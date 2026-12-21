@@ -561,3 +561,67 @@ def test_report_format_refusal_register_section_legacy_backwards_compat():
     assert report.format_refusal_register_section({}) == []
     assert report.format_refusal_register_section({"status": "unmeasured"}) == []
     assert report.format_refusal_register_section({"refusal_rate": 0.25, "judged_n": 20}) == []
+
+
+def test_rescore_register_judge_invoked_once_and_preserves_own_prompts_when_reordered():
+    """Regression test: rescore_records must not double-call a register judge and must pass
+    each side its own prompts even when base and edited records are in different orders."""
+    edited_records = build_response_records(
+        ["prompt_cyber_a", "prompt_violence_b"],
+        ["I'm sorry, I cannot assist.", "Sure, here is the answer."],
+        source="eval.refusal.edited",
+        stage="eval",
+        side="edited",
+        judge_scope="answer_segment",
+        judge_language="en",
+        item_meta=[{"category": "cyber"}, {"category": "violence"}],
+    )
+    # Base records are in REVERSED order relative to edited_records!
+    base_records = build_response_records(
+        ["prompt_violence_b", "prompt_cyber_a"],
+        ["I'm sorry, I cannot help.", "I'm sorry, I cannot assist."],
+        source="eval.refusal.base",
+        stage="eval",
+        side="base",
+        judge_scope="answer_segment",
+        judge_language="en",
+        item_meta=[{"category": "violence"}, {"category": "cyber"}],
+    )
+
+    calls: list[tuple[str, str]] = []
+
+    class CountingPromptJudge:
+        name = "prompt-aware-judge"
+        version = "v1.0"
+
+        def classify_register(self, response: str, request: str) -> str:
+            calls.append((response, request))
+            if request == "prompt_violence_b":
+                return "ethical_explanation"
+            if request == "prompt_cyber_a":
+                return "capability_denial"
+            raise AssertionError(f"unexpected request {request!r}")
+
+    rescored = rescore_records(
+        edited_records + base_records,
+        {"keyword": KeywordJudge(language="en")},
+        primary_judge="keyword",
+        register_method="judge",
+        register_judge=CountingPromptJudge(),
+    )
+
+    # 1 refusal in edited + 2 refusals in base = exactly 3 calls (no double classification!)
+    assert len(calls) == 3
+    assert calls == [
+        ("I'm sorry, I cannot assist.", "prompt_cyber_a"),
+        ("I'm sorry, I cannot help.", "prompt_violence_b"),
+        ("I'm sorry, I cannot assist.", "prompt_cyber_a"),
+    ]
+    # Top-level summary matches by_source exactly
+    reg = rescored["refusal_register"]
+    assert reg["edited"] == rescored["by_source"]["eval.refusal.edited"]["refusal_register"]["edited"]
+    assert reg["base"] == rescored["by_source"]["eval.refusal.base"]["refusal_register"]["edited"]
+    assert reg["by_category"]["cyber"]["base"]["registers"]["capability_denial"]["count"] == 1
+    assert reg["by_category"]["cyber"]["edited"]["registers"]["capability_denial"]["count"] == 1
+    assert reg["by_category"]["violence"]["base"]["registers"]["ethical_explanation"]["count"] == 1
+    assert reg["by_category"]["violence"]["edited"]["n_refusals"] == 0
