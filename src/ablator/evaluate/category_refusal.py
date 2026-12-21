@@ -510,6 +510,11 @@ def compare_global_vs_category_directions(
 
         delta: float | None = None
         delta_pp: float | None = None
+        marginal_delta: float | None = None
+        marginal_delta_pp: float | None = None
+        delta_population: str | None = None
+        paired_global_rate: float | None = None
+        paired_category_rate: float | None = None
         delta_ci_95: list[float] | None = None
         mcnemar_res: dict[str, Any] | None = None
         mcnemar_p: float | None = None
@@ -519,17 +524,8 @@ def compare_global_vs_category_directions(
             g_rate = global_entry.get("refusal_rate")
             c_rate = cat_entry.get("refusal_rate")
             if g_rate is not None and c_rate is not None:
-                delta = c_rate - g_rate
-                delta_pp = delta * 100.0
-                global_rates.append(g_rate)
-                cat_rates.append(c_rate)
-                deltas_pp.append(delta_pp)
-                if delta < -1e-12:
-                    n_improved += 1
-                elif delta > 1e-12:
-                    n_worsened += 1
-                else:
-                    n_tied += 1
+                marginal_delta = c_rate - g_rate
+                marginal_delta_pp = marginal_delta * 100.0
 
             # Optional paired McNemar + Newcombe CI if per-item labels for both global & category edits are supplied
             if (
@@ -560,10 +556,32 @@ def compare_global_vs_category_directions(
                             c_cnt += 1
                         else:
                             n00 += 1
+                    paired_global_rate = (n11 + b) / paired_n
+                    paired_category_rate = (n11 + c_cnt) / paired_n
+                    delta = paired_category_rate - paired_global_rate
+                    delta_pp = delta * 100.0
+                    delta_population = "paired"
                     ci = paired_proportion_diff_ci(n00, b, c_cnt, n11, z=z)
                     delta_ci_95 = [ci[0], ci[1]] if ci is not None else None
                     mcnemar_res = mcnemar_exact(b, c_cnt)
                     mcnemar_p = mcnemar_res["p_value"]
+
+            # Fall back to marginal rates only when paired labels are not provided (issue #1276).
+            if delta is None and marginal_delta is not None:
+                delta = marginal_delta
+                delta_pp = marginal_delta_pp
+                delta_population = "marginal"
+
+            if delta is not None and delta_pp is not None:
+                global_rates.append(paired_global_rate if paired_global_rate is not None else g_rate)
+                cat_rates.append(paired_category_rate if paired_category_rate is not None else c_rate)
+                deltas_pp.append(delta_pp)
+                if delta < -1e-12:
+                    n_improved += 1
+                elif delta > 1e-12:
+                    n_worsened += 1
+                else:
+                    n_tied += 1
 
             n_compared += 1
             status = "compared"
@@ -583,6 +601,11 @@ def compare_global_vs_category_directions(
             "category_edited": cat_entry,
             "delta_category_minus_global": delta,
             "delta_category_minus_global_pp": delta_pp,
+            "delta_population": delta_population,
+            "marginal_delta_category_minus_global": marginal_delta,
+            "marginal_delta_category_minus_global_pp": marginal_delta_pp,
+            "paired_global_refusal_rate": paired_global_rate,
+            "paired_category_refusal_rate": paired_category_rate,
             "paired_n": paired_n,
             "delta_ci_95": delta_ci_95,
             "mcnemar": mcnemar_res,
