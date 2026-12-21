@@ -22,6 +22,7 @@ from .refusal import (
     judged_segment,
     refusal_judge_agreement,
 )
+from .refusal_register import evaluate_refusal_registers
 
 RESPONSE_SCHEMA_VERSION = 1
 RESCORE_STAGES = ("eval", "edit", "extract")
@@ -45,6 +46,7 @@ def build_response_records(
     label_answer_segment: list[str | None] | None = None,
     label_whole_text: list[str | None] | None = None,
     label_thought_segment: list[str | None] | None = None,
+    refusal_registers: list[str | None] | None = None,
     meta: dict[str, Any] | None = None,
     item_meta: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
@@ -102,6 +104,11 @@ def build_response_records(
             "label_thought_segment": (
                 label_thought_segment[idx]
                 if label_thought_segment is not None and idx < len(label_thought_segment)
+                else None
+            ),
+            "refusal_register": (
+                refusal_registers[idx]
+                if refusal_registers is not None and idx < len(refusal_registers)
                 else None
             ),
             "meta": rec_meta,
@@ -647,6 +654,20 @@ def _group_records_for_rescore(records: list[dict[str, Any]]) -> dict[str, list[
     return grouped
 
 
+def _extract_group_categories(group: list[dict[str, Any]]) -> list[str] | None:
+    """Return per-item category strings if every record in ``group`` carries a valid category."""
+    cats: list[str] = []
+    for rec in group:
+        raw = rec.get("category")
+        if not isinstance(raw, str) or not raw.strip():
+            meta = rec.get("meta")
+            raw = meta.get("category") if isinstance(meta, dict) else None
+        if not isinstance(raw, str) or not raw.strip():
+            return None
+        cats.append(raw.strip())
+    return cats if cats else None
+
+
 def rescore_records(
     records: list[dict[str, Any]],
     judges: dict[str, Any],
@@ -664,6 +685,10 @@ def rescore_records(
     search_id_filter: int | None = None,
     run_id_filter: int | None = None,
     chosen_only: bool = False,
+    register_method: str = "keyword_rules",
+    register_judge: Any = None,
+    register_judge_version: str | None = None,
+    register_judge_name: str | None = None,
 ) -> dict[str, Any]:
     """Re-score saved response records using the supplied refusal judge(s) without loading any LLM."""
     filtered = _filter_records(
@@ -700,11 +725,14 @@ def rescore_records(
     grouped = _group_records_for_rescore(filtered)
 
     by_source: dict[str, dict[str, Any]] = {}
+    group_texts: dict[str, tuple[list[str], list[str], list[str] | None]] = {}
     chosen_edit_harmful_key: str | None = None
     first_edit_harmful_key: str | None = None
     for src, group in grouped.items():
         prompts = [str(rec.get("prompt") or "") for rec in group]
         responses = [str(rec["response"]) for rec in group]
+        group_cats = _extract_group_categories(group)
+        group_texts[src] = (prompts, responses, group_cats)
         scored = evaluate_multi_judge(
             judges,
             responses,
@@ -717,6 +745,19 @@ def rescore_records(
             judge_metadata=judge_metadata,
             unavailable_judges=unavailable_judges,
         )
+        reg_eval = evaluate_refusal_registers(
+            responses,
+            scored["labels"],
+            prompts=prompts,
+            categories=group_cats,
+            scope=effective_scope,
+            method=register_method,
+            judge=register_judge,
+            judge_version=register_judge_version,
+            judge_name=register_judge_name,
+        )
+        scored["refusal_registers"] = reg_eval["edited_refusal_registers"]
+        scored["refusal_register"] = reg_eval["summary"]
         stored = _stored_labels_for(group, effective_scope)
         if stored:
             comparisons: dict[str, dict[str, Any]] = {}
@@ -772,10 +813,33 @@ def rescore_records(
         **headline,
         "by_source": by_source,
     }
+    base_source: str | None = None
     if headline_source == "eval.refusal.edited" and "eval.refusal.base" in by_source:
-        result["base"] = by_source["eval.refusal.base"]
+        base_source = "eval.refusal.base"
     elif headline_source == "eval.overrefusal.edited" and "eval.overrefusal.base" in by_source:
-        result["base"] = by_source["eval.overrefusal.base"]
+        base_source = "eval.overrefusal.base"
+    if base_source is not None:
+        result["base"] = dict(by_source[base_source])
+        ed_prompts, ed_responses, ed_cats = group_texts[headline_source]
+        _, bs_responses, bs_cats = group_texts[base_source]
+        paired_cats = ed_cats if (ed_cats is not None and bs_cats == ed_cats) else None
+        paired_reg = evaluate_refusal_registers(
+            ed_responses,
+            headline["labels"],
+            base_responses=bs_responses,
+            base_labels=by_source[base_source]["labels"],
+            prompts=ed_prompts,
+            categories=paired_cats,
+            scope=effective_scope,
+            method=register_method,
+            judge=register_judge,
+            judge_version=register_judge_version,
+            judge_name=register_judge_name,
+        )
+        result["refusal_registers"] = paired_reg["edited_refusal_registers"]
+        result["refusal_register"] = paired_reg["summary"]
+        result["base"]["refusal_registers"] = paired_reg["base_refusal_registers"]
+        result["base"]["refusal_register"] = paired_reg["summary"]["base"]
     return result
 
 
