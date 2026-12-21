@@ -22,6 +22,7 @@ from typing import Any
 import torch
 
 from ..extract.direction import orthogonalize, orthogonalize_subspace
+from ..timing import extract_search_compute_from_manifest
 from .weights import PROJECTION_MODES, normalize_direction
 
 COMPARISON_SCHEMA_VERSION = 1
@@ -267,6 +268,7 @@ def extract_mode_metrics_from_run(
     bias_records = list(abl.get("anchor_bias_records") or edit.get("anchor_bias_records") or [])
     bias_skipped = list(abl.get("bias_skipped_layers") or edit.get("bias_skipped_layers") or [])
     bias_applied_layers = [int(r["layer"]) for r in bias_records if r.get("applied")]
+    search_compute = extract_search_compute_from_manifest(manifest, ablation=ablation)
 
     return {
         "projection_mode": str(mode),
@@ -279,6 +281,8 @@ def extract_mode_metrics_from_run(
         "capability": cap_val,
         "degeneration_rate": degen_val,
         "overrefusal": over_val,
+        "search_gpu_hours": search_compute["search_gpu_hours"],
+        "n_trials": search_compute["n_trials"],
         "anchor_provenance": dict(anchor_prov) if isinstance(anchor_prov, Mapping) else None,
         "anchor_bias_records": bias_records,
         "bias_applied_layers": bias_applied_layers,
@@ -336,6 +340,12 @@ def build_projection_comparison(
             if rec.get("bias_applied_layers") is not None
             else [int(r["layer"]) for r in bias_records if r.get("applied")]
         )
+        raw_trials = rec.get("n_trials")
+        n_trials = (
+            int(raw_trials)
+            if isinstance(raw_trials, int) and not isinstance(raw_trials, bool) and raw_trials >= 0
+            else None
+        )
         rows.append({
             "projection_mode": mode,
             "run_dir": rec.get("run_dir"),
@@ -347,6 +357,8 @@ def build_projection_comparison(
             "capability": _float_or_none(rec.get("capability")),
             "degeneration_rate": _float_or_none(rec.get("degeneration_rate")),
             "overrefusal": _float_or_none(rec.get("overrefusal")),
+            "search_gpu_hours": _float_or_none(rec.get("search_gpu_hours")),
+            "n_trials": n_trials,
             "anchor_provenance": (
                 dict(rec["anchor_provenance"]) if isinstance(rec.get("anchor_provenance"), Mapping) else None
             ),

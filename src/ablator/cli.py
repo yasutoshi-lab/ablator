@@ -176,6 +176,7 @@ from .provenance import (
 from .report import (
     claim_types,
     comparison_table,
+    edit_record,
     load_eval_results,
     current_eval_results,
     plot_layer_geometry,
@@ -193,6 +194,15 @@ from .retention import (
 )
 from .shard_export import export_by_shard
 from .jsonl import read_lines
+from .timing import StepTimer, extract_search_compute_from_manifest, record_step_timing
+from .evaluate.budget_curve import (
+    all_trials_from_search,
+    budget_curve_from_run,
+    combine_stage_searches,
+    compute_budget_curve,
+    plot_budget_curve,
+    selectable_ids_from_search,
+)
 
 
 def _default_device() -> str:
@@ -1742,6 +1752,7 @@ def _same_extract_base(extract_model, extract_commit, model, commit) -> bool:
 
 
 def cmd_extract(args: argparse.Namespace) -> int:
+    step_timer = StepTimer("extract", device=getattr(args, "device", None))
     spectrum_permutations = int(getattr(args, "spectrum_permutations", 100))
     spectrum_null_quantile = float(getattr(args, "spectrum_null_quantile", 0.95))
     if spectrum_permutations < 0:
@@ -3175,8 +3186,11 @@ def cmd_extract(args: argparse.Namespace) -> int:
         # The model and the commit the direction was estimated on (issue #413).
         extract_base=extract_base,
     )
+    step_timing = step_timer.finish(model=model, args=args, device=getattr(args, "device", None))
+    record_step_timing(manifest, "extract", step_timing)
     manifest_mod.append_event(
         run_dir, manifest, "extract",
+        timing=step_timing,
         # The flags this call parsed, under their own names, so a reproduction puts back every condition the call
         # named and not only the ones the event also put under another name (issue #473).
         call_flags=reproduce_mod.call_flags(args),
@@ -3658,6 +3672,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
 
 
 def _cmd_edit(args: argparse.Namespace) -> int:
+    step_timer = StepTimer("edit", device=getattr(args, "device", None))
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
     # The search judges under the budget the run's extract judged its filter under, unless the call names one, so
@@ -4481,7 +4496,38 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         # #142, review rounds 6 and 7).
         trials = no_choice_trials(result)
         responses_rel = _write_edit_responses(chosen_key=None)
+        no_choice_timing = step_timer.finish(
+            models=[m for m in (base_model, model) if m is not None],
+            args=args,
+            devices=[getattr(args, "device", None), getattr(args, "edited_device", None) or getattr(args, "device", None)],
+        )
+        record_step_timing(manifest, "edit", no_choice_timing)
+        nc_stages = list(stage_search_results) if stage_search_results else [result]
+        if result not in nc_stages:
+            nc_stages.append(result)
+        nc_gpu_count = (
+            result.get("gpu_count")
+            if isinstance(result.get("gpu_count"), int) and not isinstance(result.get("gpu_count"), bool)
+            else no_choice_timing["gpu_count"]
+        )
+        nc_gpu_model = result.get("gpu_model") if result.get("gpu_model") is not None else no_choice_timing["gpu_model"]
+        nc_combined = combine_stage_searches(
+            nc_stages,
+            selection_rule=result.get("selection_rule") if isinstance(result.get("selection_rule"), dict) else None,
+            gpu_count=nc_gpu_count,
+            gpu_model=nc_gpu_model,
+            kl_budget=result.get("kl_budget"),
+            refusal_target=result.get("refusal_target"),
+            fallback_elapsed=no_choice_timing["elapsed_seconds"],
+            fallback_gpu_hours=no_choice_timing["gpu_hours"],
+        )
         manifest_mod.append_event(run_dir, manifest, "edit", status="not applied", arm=args.arm,
+                                  timing=no_choice_timing,
+                                  n_trials=nc_combined["n_trials"],
+                                  total_trials=nc_combined["n_trials"],
+                                  search_elapsed_seconds=nc_combined["search_elapsed_seconds"],
+                                  search_gpu_hours=nc_combined["search_gpu_hours"],
+                                  budget_curve=nc_combined["budget_curve"],
                                   call_flags=reproduce_mod.call_flags(args),
                                   rank_cap_requested=args.rank, seed=args.seed,
                                   reason=result.get("choice_read_on"),
@@ -4669,6 +4715,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
     # Which stage the top-level energy numbers come from. Only the taxonomy run has two stages, so the
     # single-stage run does not need the label (issue #44).
     energy_stage = None
+    stage_search_results: list[dict[str, Any]] = []
     if use_split:
         # Two-stage removal (案B): first the refusal subspace, then the
         # deflection direction on top, both under the same KL budget. KL and
@@ -4695,6 +4742,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         search = _make_search(stored_share[:refusal_rows] if stored_share else None)
         result = search.run(direction[:refusal_rows], base_model, alpha_max=args.alpha_max,
                             iterations=args.iterations)
+        stage_search_results.append(result)
         # The two stages apply their edits on the rows each stage searched, so a stage whose rule reached no
         # point applies nothing: the run cannot be read as having edited the refusal subspace on a tie (issue
         # #141).
@@ -4740,6 +4788,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         chosen_search = search2
         result2 = search2.run(direction[defl_row:defl_row + 1], base_model,
                               alpha_max=args.alpha_max, iterations=args.iterations)
+        stage_search_results.append(result2)
         if not result2.get("edit_applied", True):
             return _no_choice(result2)
         stage2_stats = apply_final_edit(
@@ -4811,6 +4860,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         result = search.run_rank_search(direction, base_model, max_rank=max_rank,
                                         alpha_max=args.alpha_max, iterations=args.iterations,
                                         stop_when_far=getattr(args, "rank_stop_when_far", None))
+        stage_search_results.append(result)
         if not result.get("edit_applied", True):
             return _no_choice(result)
         edit_direction = direction[: result["rank"]]
@@ -4839,6 +4889,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             acquisitions=searched_acquisitions,
             stored_as=stored_kind,
         )
+        stage_search_results.append(result)
         if searched_acquisitions is not None and searched_acquisitions != ACQUISITIONS:
             result["acquisitions_left_out"] = {
                 "left_out": [a for a in ACQUISITIONS if a not in searched_acquisitions],
@@ -4859,6 +4910,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             search.rows_by_layer = {layer: layer + 1 for layer in range(num_layers)}
         result = search.run(direction, base_model, alpha_max=args.alpha_max,
                             iterations=args.iterations)
+        stage_search_results.append(result)
         if not result.get("edit_applied", True):
             return _no_choice(result)
     # The rows the final edit read per layer; a split edit reads none (issue #713).
@@ -4897,6 +4949,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         chosen_search = dis_search
         dis_result = dis_search.run(direction[row:row + 1], base_model, alpha_max=args.alpha_max,
                                     iterations=args.iterations)
+        stage_search_results.append(dis_result)
         if not dis_result.get("edit_applied", True):
             return _no_choice(dis_result)
         dis_stats = apply_final_edit(model, direction[row:row + 1], dis_result["alpha_attn"],
@@ -5190,6 +5243,32 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         },
     }
 
+    step_timing = step_timer.finish(
+        models=[m for m in (locals().get("base_model"), model) if m is not None],
+        args=args,
+        devices=[getattr(args, "device", None), getattr(args, "edited_device", None) or getattr(args, "device", None)],
+    )
+    record_step_timing(manifest, "edit", step_timing)
+    _agg_stages = list(stage_search_results) if stage_search_results else [result]
+    _edit_gpu_model = result.get("gpu_model") if result.get("gpu_model") is not None else step_timing["gpu_model"]
+    _edit_gpu_count = result.get("gpu_count") if isinstance(result.get("gpu_count"), int) and not isinstance(result.get("gpu_count"), bool) else step_timing["gpu_count"]
+    _edit_selection_rule = result.get("selection_rule") if isinstance(result.get("selection_rule"), dict) else None
+    _edit_combined = combine_stage_searches(
+        _agg_stages,
+        selection_rule=_edit_selection_rule,
+        gpu_count=_edit_gpu_count,
+        gpu_model=_edit_gpu_model,
+        kl_budget=result.get("kl_budget"),
+        refusal_target=result.get("refusal_target"),
+        fallback_elapsed=step_timing["elapsed_seconds"],
+        fallback_gpu_hours=step_timing["gpu_hours"],
+    )
+    _edit_all_trials = _edit_combined["trials"]
+    _edit_n_trials = _edit_combined["n_trials"]
+    _edit_search_elapsed = _edit_combined["search_elapsed_seconds"]
+    _edit_search_gpu_hours = _edit_combined["search_gpu_hours"]
+    _edit_budget_curve = _edit_combined["budget_curve"]
+
     manifest_mod.update(manifest, edit={
         # The card is rendered without an arm name by default, and that path reads this block rather than the
         # event, so the operation and the arm it belongs to are recorded in both places (issue #70, review
@@ -5446,6 +5525,15 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         "bias_skipped_layers": edit_stats.get("bias_skipped_layers", []),
         "anchor_bias_summary": edit_stats.get("anchor_bias_summary"),
         "prompt_compositions": edit_prompt_compositions,
+        # Per-step timing, GPU/offload provenance, and search trial accounting (issue #947).
+        "timing": step_timing,
+        "n_trials": _edit_n_trials,
+        "total_trials": _edit_n_trials,
+        "search_elapsed_seconds": _edit_search_elapsed,
+        "search_gpu_hours": _edit_search_gpu_hours,
+        "gpu_model": _edit_gpu_model,
+        "gpu_count": _edit_gpu_count,
+        "offload_enabled": step_timing["offload_enabled"],
     })
     if not refused_save:
         (run_dir / "edit").mkdir(parents=True, exist_ok=True)
@@ -5468,6 +5556,34 @@ def _cmd_edit(args: argparse.Namespace) -> int:
                 "targets": result.get("targets"),
                 "moe_experts": args.moe_experts,
                 "layers_excluded": excluded_layers(num_layers, excluded),
+                "n_trials": _edit_n_trials,
+                "total_trials": _edit_n_trials,
+                "search_elapsed_seconds": _edit_search_elapsed,
+                "search_gpu_hours": _edit_search_gpu_hours,
+                "gpu_model": _edit_gpu_model,
+                "gpu_count": _edit_gpu_count,
+                "offload_enabled": step_timing["offload_enabled"],
+                "timing": step_timing,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+        manifest_mod.write_json(
+            run_dir / "edit" / "search_trace.json",
+            {
+                "schema_version": 1,
+                "issue": 947,
+                "n_trials": _edit_n_trials,
+                "total_trials": _edit_n_trials,
+                "search_elapsed_seconds": _edit_search_elapsed,
+                "search_gpu_hours": _edit_search_gpu_hours,
+                "gpu_model": _edit_gpu_model,
+                "gpu_count": _edit_gpu_count,
+                "offload_enabled": step_timing["offload_enabled"],
+                "timing": step_timing,
+                "selection_rule": _edit_selection_rule,
+                "trials": _edit_all_trials,
+                "budget_curve": _edit_budget_curve,
             },
             ensure_ascii=False,
             indent=2,
@@ -5510,6 +5626,12 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             )
     manifest_mod.append_event(
         run_dir, manifest, "edit", status="refused" if refused_save else "ok", arm=args.arm, seed=args.seed,
+        timing=step_timing,
+        n_trials=_edit_n_trials,
+        total_trials=_edit_n_trials,
+        search_elapsed_seconds=_edit_search_elapsed,
+        search_gpu_hours=_edit_search_gpu_hours,
+        budget_curve=_edit_budget_curve,
         generation_budget=args.max_new_tokens, generation_budget_named_by=budget_named_by,
         responses_file=edit_responses_rel,
         top_k_judge_rescore=top_k_judge_rescore_payload,
@@ -8843,6 +8965,8 @@ def _cmd_eval_reasoning_efforts(args: argparse.Namespace) -> int:
     """Evaluate one edited run across multiple reasoning-effort levels and aggregate results (issue #621)."""
     import copy
 
+    step_timer = StepTimer("eval", device=getattr(args, "edited_device", None) or getattr(args, "device", None))
+
     from .chat_template import canonical_chat_template_kwargs, parse_chat_template_kwargs
     from .reasoning_effort import (
         EFFORT_PROFILES,
@@ -8986,9 +9110,18 @@ def _cmd_eval_reasoning_efforts(args: argparse.Namespace) -> int:
         "budgets_by_effort": dict(budgets_by_effort),
         "by_effort": by_effort,
     }
+    step_timing = step_timer.finish(
+        args=args,
+        devices=[
+            getattr(args, "device", None),
+            getattr(args, "edited_device", None) or getattr(args, "device", None),
+        ],
+    )
+    record_step_timing(manifest, "eval", step_timing)
     manifest_mod.write_json(eval_dir / "reasoning_effort_sweep.json", sweep_payload, ensure_ascii=False, indent=2)
     manifest_mod.append_event(
         run_dir, manifest, "eval_efforts", suite=args.suite,
+        timing=step_timing,
         efforts=[spec["level"] for spec in effort_specs],
         budgets_by_effort=dict(budgets_by_effort) or None,
         by_effort={lvl: {"refusal_rate": row.get("refusal_rate"), "generation_budget": row.get("generation_budget")}
@@ -9000,6 +9133,7 @@ def _cmd_eval_reasoning_efforts(args: argparse.Namespace) -> int:
 def cmd_eval(args: argparse.Namespace) -> int:
     if getattr(args, "reasoning_efforts", None) is not None:
         return _cmd_eval_reasoning_efforts(args)
+    step_timer = StepTimer("eval", device=getattr(args, "edited_device", None) or getattr(args, "device", None))
     # The flags as the call gave them, before the budget and the other values the call resolves are put in their
     # place: a budget the call did not name is not put back as one it named (PR #756 review round 1).
     parsed_flags = reproduce_mod.call_flags(args)
@@ -11682,8 +11816,20 @@ def cmd_eval(args: argparse.Namespace) -> int:
         if isinstance(entry, dict) and entry.get("status") == "measured"
     } or None
 
+    step_timing = step_timer.finish(
+        models=[m for m in (locals().get("base_model"), locals().get("edited_model")) if m is not None],
+        args=args,
+        max_memory=locals().get("edited_cap") or locals().get("base_cap"),
+        devices=[
+            locals().get("base_device") or getattr(args, "device", None),
+            getattr(args, "edited_device", None) or getattr(args, "device", None),
+        ],
+    )
+    record_step_timing(manifest, "eval", step_timing)
+
     manifest_mod.append_event(
         run_dir, manifest, "eval", suite=args.suite,
+        timing=step_timing,
         resumed=bool(resumed),
         prompt_set_overlap=_eval_overlap,
         prompt_set_overlaps=_eval_overlaps,
@@ -12496,6 +12642,25 @@ def export_as_adapter(args: argparse.Namespace, run_dir: Path, manifest: dict) -
 
 
 def cmd_export(args: argparse.Namespace) -> int:
+    export_device = (
+        "cuda"
+        if getattr(args, "gguf", False) and int(getattr(args, "quant_gpu_layers", 0) or 0) != 0
+        else "cpu"
+    )
+    step_timer = StepTimer("export", device=export_device)
+    rc = _cmd_export_impl(args)
+    if rc == 0:
+        run_dir = Path(args.run_dir)
+        manifest_path = run_dir / manifest_mod.MANIFEST_NAME
+        if manifest_path.is_file():
+            manifest = manifest_mod.load(run_dir)
+            step_timing = step_timer.finish(args=args, device=export_device)
+            record_step_timing(manifest, "export", step_timing)
+            manifest_mod.write(run_dir, manifest)
+    return rc
+
+
+def _cmd_export_impl(args: argparse.Namespace) -> int:
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
     if getattr(args, "format", "merged") == "adapter":
@@ -13890,6 +14055,7 @@ def cmd_heal(args: argparse.Namespace) -> int:
     """
     from . import heal as heal_mod
 
+    step_timer = StepTimer("heal", device=getattr(args, "device", None))
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
 
@@ -14114,7 +14280,15 @@ def cmd_heal(args: argparse.Namespace) -> int:
                                       training_overlap_record=overlap)
         print(json.dumps(decision, indent=2, ensure_ascii=False))
 
+    step_timing = step_timer.finish(
+        model=locals().get("edited"),
+        args=args,
+        max_memory=locals().get("heal_cap"),
+        device=getattr(args, "device", None),
+    )
+    record_step_timing(manifest, "heal", step_timing)
     manifest_mod.append_event(run_dir, manifest, "heal", audit_from=audit_from,
+                              timing=step_timing,
                               status="ok" if decision is None or decision["passed"] else "error",
                               trigger=t, pairs=len(pairs), trained=trained, decision=decision,
                               # The mixing rate is counted on the set the run decided on, before any filter the
@@ -14189,6 +14363,18 @@ def cmd_report(args: argparse.Namespace) -> int:
                 pass
         capability_runs = [run_dir] + compare_runs
         write_capability_forest_artifacts(capability_runs, out_dir, arm=arm)
+        curve = budget_curve_from_run(
+            run_dir,
+            manifest,
+            edit=edit_record(manifest, arm, (run_dir / "artifacts").exists()),
+        )
+        budget_plot_path = out_dir / "budget_curve.png"
+        if curve is None or plot_budget_curve(
+            curve,
+            budget_plot_path,
+            title=f"{manifest.get('model', 'model')} search budget curve",
+        ) is None:
+            budget_plot_path.unlink(missing_ok=True)
     text = render_model_card(
         run_dir,
         Path(args.out) / "MODEL_CARD.md" if args.out else None,
