@@ -1127,11 +1127,22 @@ def _trial_server(args, model, revision: str | None = None):
     mode = str(getattr(args, "trial_server_mode", "lora") or "lora")
     equivalence = None
     if mode in ("cvec", "strata-cvec"):
+        from .edit.weights import resolve_gammas
+
+        cvec_mods = find_edit_modules(
+            model,
+            getattr(args, "moe_experts", "shared"),
+            targets=getattr(args, "edit_targets", "out") or "out",
+            input_gain_mode=getattr(args, "input_gain", "auto"),
+            path_check=False,
+        )
         equivalence = check_cvec_equivalence(
             norm_mode=getattr(args, "norm_mode", "none"),
-            targets=getattr(args, "edit_targets", "out"),
+            targets=getattr(args, "edit_targets", "out") or "out",
             moe_experts=getattr(args, "moe_experts", "shared"),
             input_gain_mode=getattr(args, "input_gain", "auto"),
+            has_post_norm_gammas=bool(resolve_gammas(model, cvec_mods)),
+            projection_mode=getattr(args, "projection_mode", "origin") or "origin",
         )
         if not equivalence["supported"]:
             raise SystemExit(f"--trial-server-mode {mode}: {equivalence['reason']}")

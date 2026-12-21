@@ -404,7 +404,15 @@ def test_cvec_trial_server_end_to_end_with_strength_search_both_kl_paths():
 
     served_strata = ServedGeneration("http://127.0.0.1:8002", model="tiny-llama", concurrency=1,
                                      post=strata_post, get=fake_get)
-    strata_server = CvecTrialServer(served_strata, base_model="tiny-llama", rpc_mode="strata_cvec", server_kl=False)
+    # By default (allow_static_cvec=False), failing /v1/cvec/set must error rather than silently measuring stale cvec.
+    strata_strict = CvecTrialServer(served_strata, base_model="tiny-llama", rpc_mode="strata_cvec", server_kl=False)
+    with pytest.raises(RuntimeError, match="strata_cvec server failed"):
+        strata_strict.generate_with_cvec(spec, ["hello"], tok, max_new_tokens=4, pad_token_id=0, trial_key="s1")
+
+    # Explicit opt-in allow_static_cvec=True allows testing a static cvec endpoint.
+    strata_server = CvecTrialServer(
+        served_strata, base_model="tiny-llama", rpc_mode="strata_cvec", server_kl=False, allow_static_cvec=True,
+    )
     strata_server.generate_with_cvec(spec, ["hello"], tok, max_new_tokens=4, pad_token_id=0, trial_key="s1")
     strata_server.generate_with_cvec(None, ["hello"], tok, max_new_tokens=4, pad_token_id=0, trial_key="base")
     assert seen_cvec_fields == [1, 0]
@@ -436,6 +444,87 @@ def test_cvec_equivalence_guards_kl_helper_and_cli_flags():
             model, tok, kernel_weights=torch.tensor([1.0, 1.0, 1.0]),
             harmful_dev=ps, benign=ps, harmless=ps,
             norm_mode="full", trial_server=cvec_srv,
+        )
+
+
+def test_issue_1258_cvec_equivalence_post_norm_mean_anchored_vlm_and_energy():
+    """Issue #1258 regression checks:
+    1. check_cvec_equivalence flags post-norm gammas as approximate and mean_anchored as unsupported.
+    2. _discover_hook_targets restricts hooks to text_decoder_layers on VLM-shaped models.
+    3. _server_skips_local_weights respects 'energy_removed' in objective_reads and marks skipped energy unmeasured.
+    """
+    from ablator.edit.cvec_worker import _discover_hook_targets
+
+    # 1. post-norm gammas & mean_anchored
+    eq_post = check_cvec_equivalence(norm_mode="none", targets="out", has_post_norm_gammas=True)
+    assert eq_post["supported"] is True
+    assert eq_post["exact"] is False
+    assert eq_post["mode"] == "approximate"
+    assert eq_post.get("requires_final_apply_edit_verification") is True
+
+    eq_mean = check_cvec_equivalence(norm_mode="none", targets="out", projection_mode="mean_anchored")
+    assert eq_mean["supported"] is False
+    assert eq_mean["exact"] is False
+    assert eq_mean["mode"] == "unsupported"
+
+    # 2. VLM vision tower exclusion via text_decoder_layers
+    class _Block(torch.nn.Module):
+        def __init__(self, hidden: int):
+            super().__init__()
+            self.self_attn = torch.nn.Module()
+            self.self_attn.o_proj = torch.nn.Linear(hidden, hidden, bias=False)
+            self.mlp = torch.nn.Module()
+            self.mlp.down_proj = torch.nn.Linear(hidden, hidden, bias=False)
+
+    class _VisionLayer(torch.nn.Module):
+        def __init__(self, hidden: int):
+            super().__init__()
+            self.self_attn = torch.nn.Module()
+            self.self_attn.out_proj = torch.nn.Linear(hidden, hidden, bias=False)
+            self.mlp = torch.nn.Module()
+            self.mlp.fc2 = torch.nn.Linear(hidden, hidden, bias=False)
+
+    class _FakeVLM(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.vision_model = torch.nn.Module()
+            self.vision_model.encoder = torch.nn.Module()
+            self.vision_model.encoder.layers = torch.nn.ModuleList([_VisionLayer(16)])
+            self.language_model = torch.nn.Module()
+            self.language_model.model = torch.nn.Module()
+            self.language_model.model.layers = torch.nn.ModuleList([_Block(32)])
+
+    targets = _discover_hook_targets(_FakeVLM())
+    all_names = [n for grp in targets.values() for _, n, _ in grp]
+    assert all_names
+    assert all(n.startswith("language_model.model.layers.") for n in all_names)
+    assert not any("vision_model" in n for n in all_names)
+
+    # 3. _server_skips_local_weights respects 'energy_removed' in objective_reads
+    tok = _TinyTokenizer()
+    model = _tiny_llama(seed=11)
+    dummy_served = ServedGeneration("http://127.0.0.1:8010", model="tiny-llama")
+    cvec_srv = CvecTrialServer(dummy_served, base_model="tiny-llama", server_kl=True)
+    ps = PromptSet(name="p", prompts=["hello"])
+
+    search = StrengthSearch(
+        model, tok, kernel_weights=torch.tensor([1.0, 1.0, 1.0]),
+        harmful_dev=ps, benign=ps, harmless=ps,
+        norm_mode="none", trial_server=cvec_srv,
+    )
+    search.objective_reads = {"refusal_rate"}
+    assert search._server_skips_local_weights() is True
+
+    search.objective_reads = {"refusal_rate", "energy_removed"}
+    assert search._server_skips_local_weights() is False
+
+    # StrengthSearch refuses mean_anchored with CvecTrialServer
+    with pytest.raises(ValueError, match="mean_anchored"):
+        StrengthSearch(
+            model, tok, kernel_weights=torch.tensor([1.0, 1.0, 1.0]),
+            harmful_dev=ps, benign=ps, harmless=ps,
+            norm_mode="none", projection_mode="mean_anchored",
+            anchor_mean=torch.zeros(32), trial_server=cvec_srv,
         )
 
     # CLI parser exposes the new --trial-server-* flags with safe defaults

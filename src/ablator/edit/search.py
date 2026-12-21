@@ -639,7 +639,12 @@ class StrengthSearch:
             from .cvec_worker import check_cvec_equivalence
 
             eq = check_cvec_equivalence(
-                norm_mode=norm_mode, targets=targets, moe_experts=moe_experts, input_gain_mode=input_gain_mode,
+                norm_mode=norm_mode,
+                targets=targets,
+                moe_experts=moe_experts,
+                input_gain_mode=input_gain_mode,
+                has_post_norm_gammas=bool(self.gammas),
+                projection_mode=projection_mode,
             )
             if not eq["supported"]:
                 raise ValueError(eq["reason"])
@@ -862,10 +867,28 @@ class StrengthSearch:
         return bool(
             self._server_handles_kl()
             and getattr(self, "energy_budget", None) is None
+            and "energy_removed" not in getattr(self, "objective_reads", ())
             and getattr(self, "capability", None) is None
             and not getattr(self, "anchor_measure", False)
             and getattr(self, "benchmark_score_fn", None) is None
         )
+
+    @staticmethod
+    def _unmeasured_energy() -> dict[str, Any]:
+        return {
+            "attn": None,
+            "mlp": None,
+            "mean": None,
+            "measured_on": "unmeasured: local weight edits skipped under cvec server KL (issue #1258)",
+            "no_subspace_energy_kinds": None,
+            "subspace_energy_not_read": True,
+            "by_component": None,
+            "by_component_measured_on": None,
+            "rows_by_number": None,
+            "by_component_unmeasurable_kinds": None,
+            "by_component_note": "unmeasured because local weight edits were skipped under cvec server KL (issue #1258)",
+            "within_first_k_rows": None,
+        }
 
     def _build_trial_cvec_spec(self, alpha_attn: float, alpha_mlp: float, alpha_in: float | None = None, *,
                                trial_id: str | None = None):
@@ -939,8 +962,14 @@ class StrengthSearch:
                 undo=self._snapshot,
                 **extra_proj_kwargs,
             )
-        energy = self._trial_energy(alpha_attn, alpha_mlp, stats.get("by_row") or {}, alpha_in)
-        energy_ok = bool(self.energy_budget is None or energy["mean"] <= self.energy_budget)
+        if self._server_skips_local_weights():
+            energy = self._unmeasured_energy()
+        else:
+            energy = self._trial_energy(alpha_attn, alpha_mlp, stats.get("by_row") or {}, alpha_in)
+        energy_ok = bool(
+            self.energy_budget is None
+            or (energy["mean"] is not None and energy["mean"] <= self.energy_budget)
+        )
 
         kl: float | None = None
         kl_ok = False
@@ -980,7 +1009,7 @@ class StrengthSearch:
             "alpha_attn": float(alpha_attn),
             "alpha_mlp": float(alpha_mlp),
             "alpha_in": (float(alpha_in or 0.0) if self.targets == "out+qkv" else None),
-            "energy_removed": float(energy["mean"]),
+            "energy_removed": (None if energy["mean"] is None else float(energy["mean"])),
             "energy_ok": energy_ok,
             "kl": kl,
             "kl_ok": kl_ok,
@@ -1139,9 +1168,15 @@ class StrengthSearch:
         # 1. energy_ok (0 s) -> 2. kl_ok (~12 s) -> 3. capability_ok (~25 s) ->
         # 4. benign generation / over_ok (20 prompts) -> 5. harmful_dev generation (68 prompts).
         cascade_on = self._gate_cascade_active(allow_gate_cascade=allow_gate_cascade)
-        energy = self._trial_energy(alpha_attn, alpha_mlp, stats.get("by_row") or {}, alpha_in)
+        if self._server_skips_local_weights():
+            energy = self._unmeasured_energy()
+        else:
+            energy = self._trial_energy(alpha_attn, alpha_mlp, stats.get("by_row") or {}, alpha_in)
         ceiling_sides = self._ceiling_sides(alpha_attn, alpha_mlp, alpha_in)
-        energy_ok = bool(self.energy_budget is None or energy["mean"] <= self.energy_budget)
+        energy_ok = bool(
+            self.energy_budget is None
+            or (energy["mean"] is not None and energy["mean"] <= self.energy_budget)
+        )
 
         pruned_from_generation = None
         gate_cascade_skipped = None
@@ -1449,7 +1484,8 @@ class StrengthSearch:
             # (issue #10): alpha = 1.0 removes the whole component, so the recorded fraction is
             # what turns "alpha 1.0" into "the objective was saturated", not a choice.
             "energy_removed_attn": energy["attn"], "energy_removed_mlp": energy["mlp"],
-            "energy_removed": energy["mean"], "energy_kept": 1.0 - energy["mean"],
+            "energy_removed": energy["mean"],
+            "energy_kept": (None if energy["mean"] is None else 1.0 - energy["mean"]),
             # What the share is read on: the weights, through the kernel and the excluded layers (issue #688).
             "energy_removed_measured_on": energy.get("measured_on"),
             "energy_removed_no_subspace_energy_kinds": energy.get("no_subspace_energy_kinds"),

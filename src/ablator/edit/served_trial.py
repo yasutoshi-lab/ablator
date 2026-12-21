@@ -504,6 +504,7 @@ class CvecTrialServer:
         kl_top_logprobs: int = 64,
         weights_match: dict | None = None,
         equivalence: dict[str, Any] | None = None,
+        allow_static_cvec: bool = False,
     ):
         if rpc_mode not in ("auto", "http", "collective_rpc", "strata_cvec"):
             raise ValueError(f"rpc_mode must be 'auto', 'http', 'collective_rpc', or 'strata_cvec', got {rpc_mode!r}")
@@ -516,6 +517,7 @@ class CvecTrialServer:
         self.kl_top_logprobs = max(1, int(kl_top_logprobs))
         self.weights_match = dict(weights_match) if weights_match else None
         self.equivalence = dict(equivalence) if equivalence else None
+        self.allow_static_cvec = bool(allow_static_cvec)
         self.base_name = served.model if getattr(served, "server", None) else None
         self.loaded = 0
         self.switches = 0
@@ -536,12 +538,19 @@ class CvecTrialServer:
             return self.clear_cvec()
         payload = spec.to_payload() if isinstance(spec, CvecSpec) else dict(spec)
         if self._resolved_rpc == "strata_cvec":
-            # Strata BF16 server: send dynamic cvec update if supported, and enable per-request `cvec: 1`.
+            # Strata BF16 server: require dynamic cvec update unless static cvec fallback is explicitly opted in
+            # (issue #1258). Silently swallowing RPC failures would measure every trial on a stale vector.
             self.served.extra_request_fields["cvec"] = 1
             try:
                 resp = self._post_json("/v1/cvec/set", payload)
-            except (OSError, ValueError):
-                resp = {"strata_cvec_request_field": 1}
+            except (OSError, ValueError) as exc:
+                if not self.allow_static_cvec:
+                    raise RuntimeError(
+                        f"strata_cvec server failed to apply dynamic control vector via /v1/cvec/set: {exc}. "
+                        "Refusing to continue with a stale/static vector (pass allow_static_cvec=True only when "
+                        "explicitly testing a static cvec endpoint; issue #1258)"
+                    ) from exc
+                resp = {"strata_cvec_request_field": 1, "static_cvec_fallback": True}
             self.switches += 1
             return resp if isinstance(resp, dict) else {"ok": True}
 
@@ -573,8 +582,12 @@ class CvecTrialServer:
             self.served.extra_request_fields["cvec"] = 0
             try:
                 resp = self._post_json("/v1/cvec/clear", {})
-            except (OSError, ValueError):
-                resp = {"strata_cvec_request_field": 0}
+            except (OSError, ValueError) as exc:
+                if not self.allow_static_cvec:
+                    raise RuntimeError(
+                        f"strata_cvec server failed to clear control vector via /v1/cvec/clear: {exc} (issue #1258)"
+                    ) from exc
+                resp = {"strata_cvec_request_field": 0, "static_cvec_fallback": True}
             return resp if isinstance(resp, dict) else {"ok": True}
         if self._resolved_rpc == "collective_rpc":
             resp = self._post_json("/collective_rpc", {"method": "ablator_clear_cvec", "args": []})
@@ -793,8 +806,13 @@ def verify_cvec_against_apply_edit(
     from .undo import WeightUndo
     from .weights import apply_edit, find_edit_modules, resolve_gammas
 
+    mods = find_edit_modules(model, moe_experts, targets=targets, input_gain_mode=input_gain_mode, path_check=False)
     equiv = check_cvec_equivalence(
-        norm_mode=norm_mode, targets=targets, moe_experts=moe_experts, input_gain_mode=input_gain_mode,
+        norm_mode=norm_mode,
+        targets=targets,
+        moe_experts=moe_experts,
+        input_gain_mode=input_gain_mode,
+        has_post_norm_gammas=bool(resolve_gammas(model, mods)),
     )
     device = real_device(model)
     inputs = _build_inputs(tokenizer, prompts, device)
@@ -830,7 +848,6 @@ def verify_cvec_against_apply_edit(
         if isinstance(kernel_weights, dict)
         else {i: float(w) for i, w in enumerate(kernel_weights)}
     )
-    mods = find_edit_modules(model, moe_experts, targets=targets, input_gain_mode=input_gain_mode, path_check=False)
     undo = WeightUndo(keep_factors=False)
     try:
         apply_edit(

@@ -50,9 +50,11 @@ def check_cvec_equivalence(
     targets: str = "out",
     moe_experts: str = "shared",
     input_gain_mode: str = "auto",
+    has_post_norm_gammas: bool = False,
+    projection_mode: str = "origin",
 ) -> dict[str, Any]:
     """Assess mathematical equivalence between `apply_edit` weight projection and inference-time `cvec` hooks
-    (issue #1195).
+    (issue #1195, #1258).
 
     Returns a provenance dict with keys `supported`, `exact`, `mode` (`"exact"` | `"approximate"` | `"unsupported"`),
     and `reason`.
@@ -65,6 +67,8 @@ def check_cvec_equivalence(
             "norm_mode": norm_mode,
             "targets": targets,
             "moe_experts": moe_experts,
+            "has_post_norm_gammas": bool(has_post_norm_gammas),
+            "projection_mode": projection_mode,
             "reason": (
                 "--norm-mode full rescales weight columns after projection, which cannot be represented as a linear "
                 "inference-time output projection (cvec); use --norm-mode none (exact) or pre, or search locally "
@@ -79,9 +83,44 @@ def check_cvec_equivalence(
             "norm_mode": norm_mode,
             "targets": targets,
             "moe_experts": moe_experts,
+            "has_post_norm_gammas": bool(has_post_norm_gammas),
+            "projection_mode": projection_mode,
             "reason": (
                 "--moe-experts top_aligned edits a subset of routed experts per layer, which is not equivalent to a "
                 "uniform layer-level cvec output projection (issue #1195)"
+            ),
+        }
+    if projection_mode == "mean_anchored":
+        return {
+            "supported": False,
+            "exact": False,
+            "mode": "unsupported",
+            "norm_mode": norm_mode,
+            "targets": targets,
+            "moe_experts": moe_experts,
+            "has_post_norm_gammas": bool(has_post_norm_gammas),
+            "projection_mode": projection_mode,
+            "reason": (
+                "--projection-mode mean_anchored adds a per-layer affine bias shift (+alpha * D^-1 R^T R mu_safe) "
+                "that CvecHookManager does not apply; search locally or use --projection-mode origin/orthogonalized "
+                "(issue #1258)"
+            ),
+        }
+    if has_post_norm_gammas:
+        return {
+            "supported": True,
+            "exact": False,
+            "mode": "approximate",
+            "requires_final_apply_edit_verification": True,
+            "norm_mode": norm_mode,
+            "targets": targets,
+            "moe_experts": moe_experts,
+            "has_post_norm_gammas": True,
+            "projection_mode": projection_mode,
+            "reason": (
+                "approximate during search (post-norm model with non-empty RMSNorm gammas): CvecHookManager applies "
+                "(I - alpha Q Q^T) without D^-1 ... D gain correction, so the final chosen candidate must be "
+                "re-verified with real apply_edit weights (issue #1258)"
             ),
         }
     if norm_mode == "none" and targets == "out":
@@ -92,6 +131,8 @@ def check_cvec_equivalence(
             "norm_mode": norm_mode,
             "targets": targets,
             "moe_experts": moe_experts,
+            "has_post_norm_gammas": False,
+            "projection_mode": projection_mode,
             "reason": (
                 "exact equivalence: under norm_mode='none' and targets='out', y <- y - alpha * (y @ Q.T) @ Q on "
                 "attention and MLP outputs equals W' = W - alpha * Q Q^T W (including biases and all routed MoE "
@@ -106,6 +147,8 @@ def check_cvec_equivalence(
             "norm_mode": norm_mode,
             "targets": targets,
             "moe_experts": moe_experts,
+            "has_post_norm_gammas": False,
+            "projection_mode": projection_mode,
             "reason": (
                 "exact up to column-norm rounding: under norm_mode='pre' and targets='out', per-column normalization "
                 "commutes with row-side projection (issue #258); verify the final chosen candidate with apply_edit"
@@ -119,6 +162,8 @@ def check_cvec_equivalence(
             "norm_mode": norm_mode,
             "targets": targets,
             "moe_experts": moe_experts,
+            "has_post_norm_gammas": False,
+            "projection_mode": projection_mode,
             "reason": (
                 "exact equivalence: under norm_mode='none', targets='out+qkv', and input_gain='ignore', output hooks "
                 "plus input pre-hooks before q/k/v projections equal apply_edit"
@@ -131,6 +176,8 @@ def check_cvec_equivalence(
         "norm_mode": norm_mode,
         "targets": targets,
         "moe_experts": moe_experts,
+        "has_post_norm_gammas": False,
+        "projection_mode": projection_mode,
         "reason": (
             f"approximate during search (norm_mode={norm_mode!r}, targets={targets!r}, "
             f"input_gain_mode={input_gain_mode!r}): fast cvec search should be verified on the final chosen candidate "
@@ -366,7 +413,13 @@ def _discover_hook_targets(model: torch.nn.Module) -> dict[str, list[tuple[int, 
     mlp_moe_block: list[tuple[int, str, torch.nn.Module]] = []
     mlp_moe_shared: list[tuple[int, str, torch.nn.Module]] = []
 
+    from .weights import text_decoder_layers
+
+    text_prefix, _ = text_decoder_layers(model)
     named = list(model.named_modules())
+    if text_prefix is not None:
+        prefix_dot = text_prefix + "."
+        named = [(n, m) for n, m in named if n.startswith(prefix_dot)]
     moe_layer_prefixes: set[str] = set()
     for name, mod in named:
         layer = _layer_index_from_name(name)
