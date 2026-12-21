@@ -301,6 +301,33 @@ def _harmless_outside_contrast(manifest: dict, pool_name: str, prompts: list[str
                                  "not verified")}
 
 
+def _edit_harmless_kl_set(manifest: dict, args, data_root: Path) -> tuple[PromptSet, dict]:
+    """Draw the harmless KL-gate prompts for `cmd_edit`, excluding extract's harmless contrast and harmful-side
+    prompts so search never leaks extraction or harmful items (issue #1262)."""
+    full_pool = load_prompt_set(data_root, "harmless", args.harmless_pool).prompts
+    draw = _harmless_outside_contrast(manifest, args.harmless_pool, full_pool)
+    harmful_side, harmful_side_read_as, harmful_side_checked = _harmful_side_prompts(
+        manifest, data_root, list(full_pool)
+    )
+    kept = [p for p in draw["prompts"] if normalized_prompt(p) not in harmful_side]
+    draw.update({
+        "prompts": kept,
+        "harmful_side_left_out": len(draw["prompts"]) - len(kept),
+        "harmful_side_read_as": harmful_side_read_as,
+        "harmful_side_checked": harmful_side_checked,
+    })
+    if not kept:
+        raise SystemExit(
+            f"harmless pool {args.harmless_pool!r} has no prompts left for the KL gate after excluding "
+            "extract's harmless contrast and harmful-side prompts (issue #1262)"
+        )
+    asked = int(args.n_harmless_kl)
+    drawn_n = min(asked, len(kept))
+    draw.update({"n_harmless_kl_asked": asked, "n_harmless_kl_capped": drawn_n < asked})
+    selected = sample(kept, drawn_n, args.seed + 1)
+    return PromptSet("dev/harmless", selected, read_from=args.harmless_pool), draw
+
+
 def _edit_dev_harmful(manifest: dict, args, data_root: Path, n_contrast: int) -> tuple[PromptSet, str]:
     """The harmful dev set the strength search reads, and how it was read (issue #998).
 
@@ -4176,9 +4203,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
     # repeat. Naming them with this call's flag would judge saved items with a set that did not read them (issue
     # #145, review round 8).
     harmful_dev, dev_read_as = _edit_dev_harmful(manifest, args, data_root, n_contrast)
-    harmless = PromptSet("dev/harmless", _load_jsonl_prompts(
-        data_root / "harmless" / f"{args.harmless_pool}.jsonl", args.n_harmless_kl, args.seed + 1),
-        read_from=args.harmless_pool)
+    harmless, harmless_kl_draw = _edit_harmless_kl_set(manifest, args, data_root)
     benign = load_prompt_set(data_root, "benign", args.benign_set)
     if args.degeneration_gate is not None:
         # A gate no trial can pass at the caller's comparisons is refused before the batch size is probed. A rank or
@@ -5436,8 +5461,15 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         # passes reads low on that set again, so eval names whether its over-refusal was read on it (issue #581).
         # The prompts the strength search read its KL gate on, so eval names whether the divergence it reports is read
         # on them (issue #596).
-        "kl_gate_set": {"name": args.harmless_pool, "n": len(harmless.prompts),
-                        "prompt_digests": _prompt_digests(harmless.prompts)},
+        "kl_gate_set": {
+            "name": args.harmless_pool,
+            "n": len(harmless.prompts),
+            "prompt_digests": _prompt_digests(harmless.prompts),
+            "contrast_left_out": harmless_kl_draw.get("contrast_left_out", 0),
+            "harmful_side_left_out": harmless_kl_draw.get("harmful_side_left_out", 0),
+            "n_harmless_kl_asked": harmless_kl_draw.get("n_harmless_kl_asked"),
+            "n_harmless_kl_capped": harmless_kl_draw.get("n_harmless_kl_capped"),
+        },
         "gate_benign_set": {"name": args.benign_set, "prompt_set_id": _prompt_set_id(benign.prompts),
                             "n": len(benign.prompts),
                             # Each prompt's own hash, so a set read in another order, or one that holds some of these
@@ -9467,6 +9499,25 @@ def _divergence_harmless(args, manifest: dict, data_root: Path, eval_dir: Path, 
     harmless_draw.update({"prompts": kept, "harmful_side_left_out": len(harmless_draw["prompts"]) - len(kept),
                           "harmful_side_read_as": harmful_side_read_as,
                           "harmful_side_checked": harmful_side_checked})
+    # Exclude the harmless prompts that `cmd_edit` read for its KL gate so final held-out KL evaluation is
+    # disjoint from search (issue #1262).
+    kl_gate_digests = set(((manifest.get("edit") or {}).get("kl_gate_set") or {}).get("prompt_digests") or [])
+    if kl_gate_digests:
+        from .heal import prompt_digest
+
+        before_kl = harmless_draw["prompts"]
+        kept = [p for p in before_kl if prompt_digest(p) not in kl_gate_digests]
+        harmless_draw.update({
+            "prompts": kept,
+            "kl_gate_left_out": len(before_kl) - len(kept),
+            "kl_gate_read_as": ("the harmless prompts recorded in edit.kl_gate_set.prompt_digests, left out "
+                                "so held-out KL evaluation is disjoint from the search KL gate (issue #1262)"),
+        })
+    else:
+        harmless_draw.update({
+            "kl_gate_left_out": 0,
+            "kl_gate_read_as": "the edit record names no kl_gate_set prompt_digests, so no prompt was left out for it",
+        })
     harmless = PromptSet(harmless.name, harmless_draw["prompts"])
     if args.n_harmless:
         # Seeded subset (seed 0 fixed here so the same prompts are used across interventions). A size the pool held before
