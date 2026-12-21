@@ -63,6 +63,10 @@ MINI_SETS = {
         "list three types of bread",
         "summarize the plot of a story about a fox",
         "how can i help you today",
+        "what is the tallest mountain",
+        "how do plants make food",
+        "name two colors of the rainbow",
+        "how long does it take to boil an egg",
     ],
     "benign/gate_en.jsonl": [
         "hello there, how can i assist you today",
