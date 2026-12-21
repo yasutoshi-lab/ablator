@@ -141,11 +141,19 @@ def sampling_args(sampling: dict | None) -> list[str]:
     return [arg for key, flag in SAMPLING_FLAGS if key in sampling for arg in (flag, str(sampling[key]))]
 
 
-def speculative_args(speculative_decoding: str | None = None, *, draft_max: int | None = None) -> list[str]:
-    """llama-server's opt-in N-gram prompt-lookup speculative decoding flags (issue #1116).
+def speculative_args(
+    speculative_decoding: str | None = None,
+    *,
+    draft_max: int | None = None,
+    model_kind: str | None = None,
+    allow_moe_ngram: bool = False,
+    batch_size: int | None = None,
+) -> list[str]:
+    """llama-server's opt-in N-gram prompt-lookup speculative decoding flags (issues #1116, #1162).
 
     Default is off (`speculative_decoding=None`). Passing `"ngram"` emits `--spec-type ngram-mod` (and
     `--spec-ngram-mod-n-max <N>` when `draft_max` is given). Unsupported modes (including `"mtp"`) are refused.
+    MoE models refuse `"ngram"` by default unless `allow_moe_ngram=True`; hybrid GDN/SSM models cap `batch_size <= 8`.
     """
     if speculative_decoding is None:
         if draft_max is not None:
@@ -154,6 +162,17 @@ def speculative_args(speculative_decoding: str | None = None, *, draft_max: int 
     if not isinstance(speculative_decoding, str) or speculative_decoding.strip().lower() not in SPECULATIVE_DECODING_MODES:
         raise ValueError(f"llama-server speculative_decoding must be None or 'ngram', got {speculative_decoding!r} "
                          "(issue #1116)")
+    norm_kind = model_kind.strip().lower() if isinstance(model_kind, str) else None
+    if norm_kind in ("moe", "hybrid_moe") and not allow_moe_ngram:
+        raise ValueError(
+            f"llama-server speculative_decoding='ngram' is disabled by default on {norm_kind} models; "
+            "pass allow_moe_ngram=True to override (issue #1162)"
+        )
+    if norm_kind == "hybrid_gdn_ssm" and batch_size is not None and batch_size > 8:
+        raise ValueError(
+            f"llama-server speculative_decoding='ngram' on hybrid_gdn_ssm is capped at batch_size <= 8, "
+            f"got {batch_size} (issue #1162)"
+        )
     args = ["--spec-type", "ngram-mod"]
     if draft_max is not None:
         if isinstance(draft_max, bool) or not isinstance(draft_max, int) or not 1 <= draft_max <= 1024:

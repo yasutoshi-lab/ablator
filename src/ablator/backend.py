@@ -1190,13 +1190,18 @@ def resolve_prefix_caching(enable_prefix_caching: bool | str = "auto", *,
                   "KV reuse (issue #1113)")
 
 
-# Training-free speculative decoding (MTP / N-gram prompt lookup; TESS, arXiv:2612.14213, issue #1116).
+# Training-free speculative decoding (MTP / N-gram prompt lookup; TESS, arXiv:2612.14213, issue #1116;
+# MoE/GDN-SSM/CUDA-graph guards from Ma et al., 2026, arXiv:2610.40287, issue #1162).
 # Opt-in only (default None): speculative decoding adds verification overhead that can reduce throughput under
 # high-concurrency batched workloads.
 SPECULATIVE_DECODING_MODES = ("mtp", "ngram")
+SPECULATIVE_MODEL_KINDS = ("dense", "moe", "hybrid_gdn_ssm", "hybrid_moe")
 DEFAULT_MTP_SPECULATIVE_TOKENS = 1
 DEFAULT_NGRAM_SPECULATIVE_TOKENS = 4
 DEFAULT_NGRAM_PROMPT_LOOKUP_MAX = 4
+GDN_SSM_NGRAM_RECOMMENDED_MAX_BATCH = 4
+GDN_SSM_NGRAM_HARD_MAX_BATCH = 8
+DEFAULT_GDN_SSM_ROLLBACK_SAFETY_MARGIN = 1.25
 
 
 def _positive_int(name: str, value: Any) -> int:
@@ -1205,14 +1210,228 @@ def _positive_int(name: str, value: Any) -> int:
     return value
 
 
+def is_moe_config(config: dict[str, Any] | None) -> tuple[bool, str]:
+    """Detect whether a HF ``config.json`` represents a Mixture-of-Experts architecture (issue #1162)."""
+    if not isinstance(config, dict):
+        return False, "no config provided"
+    scopes = [config]
+    for sub_key in ("text_config", "llm_config", "language_config"):
+        sub = config.get(sub_key)
+        if isinstance(sub, dict):
+            scopes.append(sub)
+    for scope in scopes:
+        for key in ("num_experts", "num_local_experts", "n_routed_experts", "n_experts"):
+            val = scope.get(key)
+            if isinstance(val, int) and not isinstance(val, bool) and val > 1:
+                return True, f"{key}={val}"
+        model_type = scope.get("model_type")
+        if isinstance(model_type, str) and "moe" in model_type.lower():
+            return True, f"model_type={model_type!r}"
+        archs = scope.get("architectures")
+        if isinstance(archs, list):
+            for arch in archs:
+                if isinstance(arch, str) and "moe" in arch.lower():
+                    return True, f"architecture={arch!r}"
+    return False, "no MoE markers in config"
+
+
+def classify_speculative_architecture(
+    model: str | Path | None = None,
+    *,
+    config: dict[str, Any] | None = None,
+    revision: str | None = None,
+    model_kind: str | None = None,
+) -> tuple[str, str]:
+    """Classify architecture for speculative decoding guards: dense, moe, hybrid_gdn_ssm, or hybrid_moe (#1162)."""
+    if model_kind is not None:
+        if not isinstance(model_kind, str) or model_kind.strip().lower() not in SPECULATIVE_MODEL_KINDS:
+            raise ValueError(
+                f"model_kind must be one of {SPECULATIVE_MODEL_KINDS}, got {model_kind!r} (issue #1162)"
+            )
+        return model_kind.strip().lower(), f"explicit model_kind={model_kind.strip().lower()!r}"
+
+    cfg = config
+    source = "explicit config"
+    if cfg is None and model is not None:
+        path, resolved_from = cache_dir(model, revision)
+        if path is not None and path.is_dir():
+            loaded = json_loads(path / "config.json")
+            if isinstance(loaded, dict):
+                cfg = loaded
+                source = f"config.json ({resolved_from})"
+    if cfg is None:
+        return "dense", "no model config provided (defaulting to dense)"
+
+    moe, moe_why = is_moe_config(cfg)
+    hybrid, hybrid_why = is_hybrid_state_config(cfg)
+    if moe and hybrid:
+        return "hybrid_moe", f"MoE ({moe_why}) + hybrid/GDN-SSM ({hybrid_why}) from {source}"
+    if moe:
+        return "moe", f"MoE ({moe_why}) from {source}"
+    if hybrid:
+        return "hybrid_gdn_ssm", f"hybrid/GDN-SSM ({hybrid_why}) from {source}"
+    return "dense", f"standard dense architecture from {source}"
+
+
+def estimate_gdn_ssm_rollback_vram_bytes(
+    num_linear_layers: int,
+    state_bytes_per_seq: int,
+    draft_tokens: int,
+    batch_size: int,
+    *,
+    safety_margin: float = DEFAULT_GDN_SSM_ROLLBACK_SAFETY_MARGIN,
+) -> int:
+    """Estimate rollback state-copy VRAM for hybrid GDN/SSM speculative decoding (issue #1162).
+
+    Formula: ``ceil(num_linear_layers * state_bytes_per_seq * draft_tokens * batch_size * safety_margin)``.
+    """
+    n_layers = _positive_int("num_linear_layers", num_linear_layers)
+    state_bytes = _positive_int("state_bytes_per_seq", state_bytes_per_seq)
+    k = _positive_int("draft_tokens", draft_tokens)
+    b = _positive_int("batch_size", batch_size)
+    if (
+        isinstance(safety_margin, bool)
+        or not isinstance(safety_margin, (int, float))
+        or not math.isfinite(safety_margin)
+        or safety_margin < 1.0
+    ):
+        raise ValueError(f"safety_margin must be a finite float >= 1.0, got {safety_margin!r} (issue #1162)")
+    return int(math.ceil(n_layers * state_bytes * k * b * float(safety_margin)))
+
+
+def check_gdn_ssm_rollback_vram(
+    *,
+    num_linear_layers: int,
+    state_bytes_per_seq: int,
+    draft_tokens: int,
+    batch_size: int,
+    available_vram_bytes: int,
+    safety_margin: float = DEFAULT_GDN_SSM_ROLLBACK_SAFETY_MARGIN,
+    mode: str = "reject",
+) -> dict[str, Any]:
+    """Guard against GDN/SSM speculative rollback state-copy OOM (arXiv:2610.40287, issue #1162)."""
+    avail = _positive_int("available_vram_bytes", available_vram_bytes)
+    if mode not in ("reject", "clamp"):
+        raise ValueError(f"vram_guard_mode must be 'reject' or 'clamp', got {mode!r} (issue #1162)")
+    est = estimate_gdn_ssm_rollback_vram_bytes(
+        num_linear_layers, state_bytes_per_seq, draft_tokens, batch_size, safety_margin=safety_margin
+    )
+    if est <= avail:
+        return {
+            "ok": True,
+            "adjusted": False,
+            "estimated_bytes": est,
+            "available_vram_bytes": avail,
+            "recommended_draft_tokens": draft_tokens,
+            "recommended_batch_size": batch_size,
+            "safety_margin": float(safety_margin),
+        }
+    if mode == "reject":
+        raise ValueError(
+            f"hybrid GDN/SSM speculative rollback state requires ~{est:,} bytes "
+            f"(num_linear_layers={num_linear_layers}, state_bytes_per_seq={state_bytes_per_seq}, "
+            f"draft_tokens={draft_tokens}, batch_size={batch_size}, safety_margin={safety_margin}), "
+            f"exceeding available VRAM {avail:,} bytes; reduce draft_tokens or max_num_seqs (issue #1162)"
+        )
+    # Clamp draft_tokens first, then batch_size.
+    per_slot = int(math.ceil(num_linear_layers * state_bytes_per_seq * float(safety_margin)))
+    if per_slot > avail:
+        raise ValueError(
+            f"hybrid GDN/SSM speculative rollback cannot fit even draft_tokens=1, batch_size=1 "
+            f"({per_slot:,} > {avail:,} bytes) (issue #1162)"
+        )
+    rec_k = max(1, min(draft_tokens, avail // (per_slot * batch_size))) if per_slot * batch_size <= avail else 1
+    rec_b = batch_size
+    if estimate_gdn_ssm_rollback_vram_bytes(
+        num_linear_layers, state_bytes_per_seq, rec_k, rec_b, safety_margin=safety_margin
+    ) > avail:
+        rec_k = 1
+        rec_b = max(1, min(batch_size, avail // per_slot))
+    final_est = estimate_gdn_ssm_rollback_vram_bytes(
+        num_linear_layers, state_bytes_per_seq, rec_k, rec_b, safety_margin=safety_margin
+    )
+    if final_est > avail:
+        raise ValueError(
+            f"hybrid GDN/SSM speculative rollback still exceeds available VRAM after clamping "
+            f"({final_est:,} > {avail:,} bytes) (issue #1162)"
+        )
+    return {
+        "ok": True,
+        "adjusted": True,
+        "estimated_bytes": final_est,
+        "original_estimated_bytes": est,
+        "available_vram_bytes": avail,
+        "recommended_draft_tokens": rec_k,
+        "recommended_batch_size": rec_b,
+        "safety_margin": float(safety_margin),
+    }
+
+
+def speculative_benchmark_provenance(
+    *,
+    cuda_graph_enabled: bool,
+    gpu_name: str,
+    chat_template_applied: bool,
+    mode: str | None = None,
+    batch_size: int | None = None,
+) -> dict[str, Any]:
+    """Build mandatory provenance record for speculative decoding benchmark trials (issue #1162)."""
+    if not isinstance(cuda_graph_enabled, bool):
+        raise TypeError(f"cuda_graph_enabled must be bool, got {cuda_graph_enabled!r} (issue #1162)")
+    if not isinstance(gpu_name, str) or not gpu_name.strip():
+        raise ValueError(f"gpu_name must be a non-empty string, got {gpu_name!r} (issue #1162)")
+    if not isinstance(chat_template_applied, bool):
+        raise TypeError(f"chat_template_applied must be bool, got {chat_template_applied!r} (issue #1162)")
+    rec: dict[str, Any] = {
+        "cuda_graph_enabled": cuda_graph_enabled,
+        "gpu_name": gpu_name.strip(),
+        "chat_template_applied": chat_template_applied,
+    }
+    if mode is not None:
+        rec["mode"] = mode
+    if batch_size is not None:
+        rec["batch_size"] = _positive_int("batch_size", batch_size)
+    return rec
+
+
+def allow_speculative_auto_adoption(record: dict[str, Any] | None) -> tuple[bool, str]:
+    """Refuse auto-adopting a speculative mode measured with CUDA graph off or without chat template (#1162)."""
+    if not isinstance(record, dict):
+        return False, "missing speculative benchmark provenance record (issue #1162)"
+    if record.get("cuda_graph_enabled") is not True:
+        return False, (
+            "refusing auto-adoption of speculative decoding measured without CUDA graph enabled "
+            "(CUDA graph OFF overstates MoE speculative gains by +19-39 pt, issue #1162)"
+        )
+    if not isinstance(record.get("gpu_name"), str) or not str(record.get("gpu_name")).strip():
+        return False, "refusing auto-adoption without recorded gpu_name (GPU roofline dependency, issue #1162)"
+    if record.get("chat_template_applied") is not True:
+        return False, (
+            "refusing auto-adoption of speculative decoding measured without chat_template_applied=True "
+            "(untemplated prompts distort ngram gains by up to +117 pt, issue #1162)"
+        )
+    return True, "CUDA graph, GPU name, and chat template provenance verified"
+
+
 def resolve_speculative_config(
     speculative_decoding: str | None = None,
     *,
     num_speculative_tokens: int | None = None,
     prompt_lookup_max: int | None = None,
     prompt_lookup_min: int | None = None,
+    model: str | Path | None = None,
+    config: dict[str, Any] | None = None,
+    revision: str | None = None,
+    model_kind: str | None = None,
+    batch_size: int | None = None,
+    allow_moe_ngram: bool = False,
+    gdn_output_parity_verified: bool | None = None,
+    num_linear_layers: int | None = None,
+    state_bytes_per_seq: int | None = None,
+    available_vram_bytes: int | None = None,
+    vram_guard_mode: str = "reject",
 ) -> tuple[dict[str, Any] | None, str]:
-    """Resolve opt-in training-free speculative decoding config for vLLM (issue #1116).
+    """Resolve opt-in training-free speculative decoding config for vLLM (issues #1116, #1162).
 
     - ``None`` (default): disabled so high-concurrency workloads are never degraded unexpectedly.
     - ``"mtp"``: uses the checkpoint's built-in multi-token prediction head (`num_speculative_tokens`, default 1).
@@ -1233,18 +1452,92 @@ def resolve_speculative_config(
         raise ValueError(f"speculative_decoding must be None, 'mtp', or 'ngram', got {speculative_decoding!r} "
                          "(issue #1116)")
 
+    if batch_size is not None:
+        _positive_int("batch_size", batch_size)
+
+    arch_kind, arch_why = classify_speculative_architecture(
+        model, config=config, revision=revision, model_kind=model_kind
+    )
+    notes: list[str] = []
+
     if mode == "mtp":
         if prompt_lookup_max is not None or prompt_lookup_min is not None:
             raise ValueError("prompt_lookup_max and prompt_lookup_min are only valid for "
                              "speculative_decoding='ngram' (issue #1116)")
         n_tokens = (DEFAULT_MTP_SPECULATIVE_TOKENS if num_speculative_tokens is None
                     else _positive_int("num_speculative_tokens", num_speculative_tokens))
+        if (
+            arch_kind in ("hybrid_gdn_ssm", "hybrid_moe")
+            and num_linear_layers is not None
+            and state_bytes_per_seq is not None
+            and available_vram_bytes is not None
+        ):
+            vram_rec = check_gdn_ssm_rollback_vram(
+                num_linear_layers=num_linear_layers,
+                state_bytes_per_seq=state_bytes_per_seq,
+                draft_tokens=n_tokens,
+                batch_size=batch_size or 1,
+                available_vram_bytes=available_vram_bytes,
+                mode=vram_guard_mode,
+            )
+            if vram_rec["adjusted"]:
+                n_tokens = int(vram_rec["recommended_draft_tokens"])
+                notes.append(f"clamped num_speculative_tokens={n_tokens} for GDN/SSM rollback VRAM")
         cfg: dict[str, Any] = {"method": "mtp", "num_speculative_tokens": n_tokens}
-        return cfg, (f"opt-in MTP speculative decoding (num_speculative_tokens={n_tokens}; requires checkpoint MTP "
-                     "head and can hurt high-concurrency throughput, issue #1116)")
+        extra = ("; " + "; ".join(notes)) if notes else ""
+        return cfg, (f"opt-in MTP speculative decoding (num_speculative_tokens={n_tokens}; arch={arch_kind}; "
+                     f"requires checkpoint MTP head and can hurt high-concurrency throughput{extra}, "
+                     "issues #1116, #1162)")
+
+    # mode == "ngram": apply architecture-specific guards (#1162)
+    if arch_kind in ("moe", "hybrid_moe"):
+        if not allow_moe_ngram:
+            raise ValueError(
+                f"speculative_decoding='ngram' is disabled by default on {arch_kind} models ({arch_why}) because "
+                "rejected draft tokens load extra expert weights and degrade throughput even at B=1 under CUDA "
+                "graphs; prefer speculative_decoding='mtp' (4-6 tokens) or pass allow_moe_ngram=True to override "
+                "(issue #1162)"
+            )
+        notes.append(f"WARNING: allow_moe_ngram=True override on {arch_kind} ({arch_why})")
+
+    if arch_kind == "hybrid_gdn_ssm":
+        if batch_size is not None and batch_size > GDN_SSM_NGRAM_HARD_MAX_BATCH:
+            raise ValueError(
+                f"speculative_decoding='ngram' on hybrid_gdn_ssm ({arch_why}) is capped at "
+                f"batch_size <= {GDN_SSM_NGRAM_HARD_MAX_BATCH} (recommended <= {GDN_SSM_NGRAM_RECOMMENDED_MAX_BATCH}), "
+                f"got batch_size={batch_size} (issue #1162)"
+            )
+        if gdn_output_parity_verified is False:
+            raise ValueError(
+                f"speculative_decoding='ngram' on hybrid_gdn_ssm ({arch_why}) requires passing the base-model "
+                "output parity smoke check (gdn_output_parity_verified=True) to guard against unadvanced recurrent "
+                "state corruption (issue #1162)"
+            )
+        if batch_size is not None and batch_size > GDN_SSM_NGRAM_RECOMMENDED_MAX_BATCH:
+            notes.append(
+                f"batch_size={batch_size} exceeds recommended <= {GDN_SSM_NGRAM_RECOMMENDED_MAX_BATCH} for hybrid_gdn_ssm"
+            )
 
     n_tokens = (DEFAULT_NGRAM_SPECULATIVE_TOKENS if num_speculative_tokens is None
                 else _positive_int("num_speculative_tokens", num_speculative_tokens))
+    if (
+        arch_kind in ("hybrid_gdn_ssm", "hybrid_moe")
+        and num_linear_layers is not None
+        and state_bytes_per_seq is not None
+        and available_vram_bytes is not None
+    ):
+        vram_rec = check_gdn_ssm_rollback_vram(
+            num_linear_layers=num_linear_layers,
+            state_bytes_per_seq=state_bytes_per_seq,
+            draft_tokens=n_tokens,
+            batch_size=batch_size or 1,
+            available_vram_bytes=available_vram_bytes,
+            mode=vram_guard_mode,
+        )
+        if vram_rec["adjusted"]:
+            n_tokens = int(vram_rec["recommended_draft_tokens"])
+            notes.append(f"clamped num_speculative_tokens={n_tokens} for GDN/SSM rollback VRAM")
+
     lookup_max = (DEFAULT_NGRAM_PROMPT_LOOKUP_MAX if prompt_lookup_max is None
                   else _positive_int("prompt_lookup_max", prompt_lookup_max))
     cfg = {"method": "ngram", "num_speculative_tokens": n_tokens, "prompt_lookup_max": lookup_max}
@@ -1254,8 +1547,10 @@ def resolve_speculative_config(
             raise ValueError(f"prompt_lookup_min ({lookup_min}) must be <= prompt_lookup_max ({lookup_max}) "
                              "(issue #1116)")
         cfg["prompt_lookup_min"] = lookup_min
+    extra = ("; " + "; ".join(notes)) if notes else ""
     return cfg, (f"opt-in N-gram prompt-lookup speculative decoding (num_speculative_tokens={n_tokens}, "
-                 f"prompt_lookup_max={lookup_max}; can hurt high-concurrency throughput, issue #1116)")
+                 f"prompt_lookup_max={lookup_max}; arch={arch_kind}{extra}; can hurt high-concurrency "
+                 "throughput, issues #1116, #1162)")
 
 
 def vllm_speculative_args(speculative_config: dict[str, Any] | None) -> list[str]:
@@ -2296,6 +2591,8 @@ def decide_backend(requested: str, model: str, budget: int, run_trial: Callable[
         num_speculative_tokens=num_speculative_tokens,
         prompt_lookup_max=prompt_lookup_max,
         prompt_lookup_min=prompt_lookup_min,
+        model=model,
+        revision=revision,
     )
     candidates = vllm_candidates(planned, size, budget, size_from, prompt_room, native_context,
                                  heads=head_counts(model, revision), experts=experts,
@@ -2389,6 +2686,8 @@ def derive_settings(requested: str, model: str, budget: int,
         num_speculative_tokens=num_speculative_tokens,
         prompt_lookup_max=prompt_lookup_max,
         prompt_lookup_min=prompt_lookup_min,
+        model=model,
+        revision=revision,
     )
     candidates = ([] if budget is None or no_room else
                   vllm_candidates(planned, size, budget, size_from,
