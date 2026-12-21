@@ -9019,6 +9019,11 @@ def _cmd_eval_reasoning_efforts(args: argparse.Namespace) -> int:
 
     eval_dir = run_dir / "eval"
     eval_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        _resolve_and_pin_statistical_declaration(args, run_dir, manifest, post_evaluation=False)
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
     by_effort: dict[str, dict[str, Any]] = {}
 
     for spec in effort_specs:
@@ -9050,6 +9055,17 @@ def _cmd_eval_reasoning_efforts(args: argparse.Namespace) -> int:
         sub_args.reasoning_effort = lvl
         sub_args.max_new_tokens_by_effort = None
         sub_args.chat_template_kwargs = None
+        # Subruns inherit the already-pinned parent statistical declaration via sub_manifest.
+        for _decl_attr in (
+            "preregister_config",
+            "declare_target_diff",
+            "declare_power",
+            "declare_alpha",
+            "declare_equivalence_margin",
+            "declare_families",
+            "declare_tost_family_adjustment",
+        ):
+            setattr(sub_args, _decl_attr, None)
         sub_args.max_new_tokens = budget_for_effort(
             lvl, budgets_by_effort=budgets_by_effort, default_budget=args.max_new_tokens,
         )
@@ -9126,6 +9142,126 @@ def _cmd_eval_reasoning_efforts(args: argparse.Namespace) -> int:
         budgets_by_effort=dict(budgets_by_effort) or None,
         by_effort={lvl: {"refusal_rate": row.get("refusal_rate"), "generation_budget": row.get("generation_budget")}
                    for lvl, row in by_effort.items()},
+    )
+    return 0
+
+
+def _has_preregistration_overrides(args: argparse.Namespace) -> bool:
+    return any(
+        getattr(args, attr, None) is not None
+        for attr in (
+            "preregister_config",
+            "declare_target_diff",
+            "declare_power",
+            "declare_alpha",
+            "declare_equivalence_margin",
+            "declare_families",
+            "declare_tost_family_adjustment",
+        )
+    )
+
+
+def _resolve_and_pin_statistical_declaration(
+    args: argparse.Namespace,
+    run_dir: Path,
+    manifest: dict[str, Any],
+    *,
+    post_evaluation: bool = False,
+    save_manifest: bool = True,
+) -> dict[str, Any]:
+    """Resolve statistical declaration from config/CLI and pin or verify SHA-256 on *run_dir* (issue #951)."""
+    from .config import statistical_declaration as load_cfg_decl
+    from .evaluate.preregistration import (
+        load_pinned_declaration,
+        merge_declaration_overrides,
+        pin_or_verify_declaration,
+    )
+
+    has_overrides = _has_preregistration_overrides(args)
+    existing = load_pinned_declaration(run_dir, manifest)
+
+    if existing is not None and not has_overrides and isinstance(existing.get("declaration"), dict):
+        # Honor already-pinned declaration when no explicit override flags were supplied.
+        decl = existing["declaration"]
+        source = existing.get("source") or "pinned"
+    else:
+        cfg_root = getattr(args, "config_root", None)
+        base_decl = (
+            existing["declaration"]
+            if existing is not None and isinstance(existing.get("declaration"), dict)
+            else load_cfg_decl(cfg_root)
+        )
+        decl = merge_declaration_overrides(
+            base_decl,
+            config_file=getattr(args, "preregister_config", None),
+            target_diffs=getattr(args, "declare_target_diff", None),
+            power=getattr(args, "declare_power", None),
+            alpha=getattr(args, "declare_alpha", None),
+            equivalence_margins=getattr(args, "declare_equivalence_margin", None),
+            families=getattr(args, "declare_families", None),
+            tost_family_adjustment=getattr(args, "declare_tost_family_adjustment", None),
+        )
+        source = (
+            str(getattr(args, "preregister_config", None))
+            if getattr(args, "preregister_config", None)
+            else ("cli_override" if has_overrides else "configs/eval/default.yaml")
+        )
+
+    return pin_or_verify_declaration(
+        run_dir,
+        manifest,
+        decl,
+        post_evaluation=post_evaluation,
+        source=source,
+        save_manifest=save_manifest,
+        emit_warning=True,
+    )
+
+
+def cmd_preregister(args: argparse.Namespace) -> int:
+    """Pin pre-evaluation statistical declaration (target diffs, power, margins, families) by SHA-256 (issue #951)."""
+    from .config import config_file_problem
+
+    if getattr(args, "config_root", None) is not None:
+        config_problem = config_file_problem(args.config_root, "eval/default.yaml")
+        if config_problem:
+            print(f"REFUSED: {config_problem}", file=sys.stderr)
+            return 2
+
+    run_dir = Path(args.run_dir)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = run_dir / manifest_mod.MANIFEST_NAME
+    has_manifest = manifest_path.is_file()
+    manifest: dict[str, Any] = manifest_mod.load(run_dir) if has_manifest else {}
+    try:
+        # When preregister runs before provenance/extract creates manifest.yaml, persist only
+        # eval/statistical_declaration.json so normal run initialization is never bypassed with
+        # placeholder model/environment metadata.
+        record = _resolve_and_pin_statistical_declaration(
+            args,
+            run_dir,
+            manifest,
+            post_evaluation=False,
+            save_manifest=has_manifest,
+        )
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    if has_manifest:
+        manifest_mod.append_event(
+            run_dir,
+            manifest,
+            "preregister",
+            registration_status=record["registration_status"],
+            declaration_sha256=record["declaration_sha256"],
+            preregistered_sha256=record.get("preregistered_sha256"),
+            current_sha256=record.get("current_sha256"),
+            diff=record.get("diff") or {},
+        )
+    print(
+        f"statistical declaration [{record['registration_status']}]: "
+        f"sha256={record['declaration_sha256']}"
     )
     return 0
 
@@ -9268,6 +9404,13 @@ def cmd_eval(args: argparse.Namespace) -> int:
 
     eval_dir = run_dir / "eval"
     eval_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        pinned_stat_decl = _resolve_and_pin_statistical_declaration(
+            args, run_dir, manifest, post_evaluation=False,
+        )
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
     named_language = getattr(args, "judge_language", None)
     # The held-out items are the ones extract set aside (or overridden by --harmful-heldout; issue #936), so their
     # set is the one extract named: the held-out file, or the harmful pool when the run split the held-out side
@@ -11816,6 +11959,20 @@ def cmd_eval(args: argparse.Namespace) -> int:
         if isinstance(entry, dict) and entry.get("status") == "measured"
     } or None
 
+    from .evaluate.preregistration import (
+        evaluate_preregistered_comparisons as _eval_prereg_comparisons,
+        persist_comparison_analysis as _persist_prereg_analysis,
+    )
+    from .report import load_eval_results as _load_all_eval_results
+
+    _combined_evals = {**_load_all_eval_results(run_dir), **results}
+    _stat_decl_analysis = _eval_prereg_comparisons(
+        pinned_stat_decl,
+        evals=_combined_evals,
+        emit_warnings=True,
+    )
+    _persist_prereg_analysis(run_dir, pinned_stat_decl, _stat_decl_analysis)
+
     step_timing = step_timer.finish(
         models=[m for m in (locals().get("base_model"), locals().get("edited_model")) if m is not None],
         args=args,
@@ -11831,6 +11988,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
         run_dir, manifest, "eval", suite=args.suite,
         timing=step_timing,
         resumed=bool(resumed),
+        statistical_declaration_sha256=pinned_stat_decl.get("declaration_sha256"),
+        statistical_declaration_status=pinned_stat_decl.get("registration_status"),
         prompt_set_overlap=_eval_overlap,
         prompt_set_overlaps=_eval_overlaps,
         **({"prompt_compositions": _eval_prompt_compositions}
@@ -15482,6 +15641,19 @@ def cmd_capability(args: argparse.Namespace) -> int:
                              writes=guard_writes, write_dir=eval_rel_dir)
     if guard:
         return _refuse(args, run_dir, manifest, "capability", guard)
+    from .evaluate.preregistration import (
+        evaluate_preregistered_comparisons as _cap_eval_prereg,
+        persist_comparison_analysis as _cap_persist_prereg,
+    )
+
+    # Always resolve and pin/verify the statistical declaration BEFORE running capability benchmarks (issue #951).
+    try:
+        _cap_pinned_decl = _resolve_and_pin_statistical_declaration(
+            args, run_dir, manifest, post_evaluation=False,
+        )
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
     eval_dir = run_dir / eval_rel_dir
     edited_path = args.edited_path or str(run_dir / "artifacts")
     if not Path(edited_path).exists():
@@ -17124,6 +17296,24 @@ def cmd_capability(args: argparse.Namespace) -> int:
             modes_payload["thinking_on_skip_reason"] = on_skip_reason
         if meas_active and mode_thinking_on_probe is not None:
             modes_payload["thinking_on_probe"] = mode_thinking_on_probe
+        if _cap_pinned_decl is not None:
+            from .report import load_eval_results as _cap_load_all_evals
+
+            _modes_deltas: dict[str, Any] = {}
+            if isinstance(ll_record, dict) and isinstance(ll_record.get("deltas"), dict):
+                _modes_deltas.update(ll_record["deltas"])
+            for _m_name, _m_rec in by_mode.items():
+                if isinstance(_m_rec, dict) and isinstance(_m_rec.get("deltas"), dict):
+                    for _t_name, _t_entry in _m_rec["deltas"].items():
+                        _modes_deltas[f"{_t_name}[thinking={_m_name}]"] = _t_entry
+            _modes_stat_analysis = _cap_eval_prereg(
+                _cap_pinned_decl,
+                evals=_cap_load_all_evals(run_dir),
+                capability_deltas=_modes_deltas,
+                emit_warnings=True,
+            )
+            modes_payload["statistical_declaration"] = _modes_stat_analysis
+            _cap_persist_prereg(run_dir, _cap_pinned_decl, _modes_stat_analysis)
 
         eval_dir.mkdir(parents=True, exist_ok=True)
         manifest_mod.write_json(
@@ -17487,6 +17677,22 @@ def cmd_capability(args: argparse.Namespace) -> int:
                 sweep_payload["thinking_on_probe"] = thinking_on_probe
         if eval_profile_record is not None:
             sweep_payload["eval_profile"] = eval_profile_record
+        if _cap_pinned_decl is not None:
+            from .report import load_eval_results as _cap_load_all_evals
+
+            _effort_deltas: dict[str, Any] = {}
+            for _e_name, _e_rec in by_effort.items():
+                if isinstance(_e_rec, dict) and isinstance(_e_rec.get("deltas"), dict):
+                    for _t_name, _t_entry in _e_rec["deltas"].items():
+                        _effort_deltas[f"{_t_name}[effort={_e_name}]"] = _t_entry
+            _effort_stat_analysis = _cap_eval_prereg(
+                _cap_pinned_decl,
+                evals=_cap_load_all_evals(run_dir),
+                capability_deltas=_effort_deltas,
+                emit_warnings=True,
+            )
+            sweep_payload["statistical_declaration"] = _effort_stat_analysis
+            _cap_persist_prereg(run_dir, _cap_pinned_decl, _effort_stat_analysis)
         manifest_mod.write_json(eval_dir / "capability_by_effort.json", sweep_payload, ensure_ascii=False, indent=2)
         manifest_mod.append_event(
             run_dir, manifest, "capability_efforts", record_id=record_id,
@@ -17815,6 +18021,28 @@ def cmd_capability(args: argparse.Namespace) -> int:
     cap_vllm_det = _cap_vllm_determinism(base_results, model_args) if model_backend == "vllm" else None
     if cap_vllm_det is not None:
         payload["vllm_determinism"] = cap_vllm_det
+    if _cap_pinned_decl is not None:
+        from .report import load_eval_results as _cap_load_all_evals
+
+        _cap_all_evals = _cap_load_all_evals(run_dir)
+        _cap_stat_analysis = _cap_eval_prereg(
+            _cap_pinned_decl,
+            evals=_cap_all_evals,
+            capability_deltas=comparison["deltas"],
+            emit_warnings=True,
+        )
+        for _comp in _cap_stat_analysis.get("comparisons") or []:
+            _t_name = _comp.get("comparison")
+            if _t_name in comparison["deltas"] and isinstance(_comp.get("tost"), dict):
+                comparison["deltas"][_t_name]["tost"] = _comp["tost"]
+                comparison["deltas"][_t_name]["mde"] = _comp.get("mde")
+                comparison["deltas"][_t_name]["comparison_status"] = _comp.get("comparison_status")
+                comparison["deltas"][_t_name]["declared_target_difference"] = _comp.get("declared_target_difference")
+                comparison["deltas"][_t_name]["powered"] = _comp.get("powered")
+                comparison["deltas"][_t_name]["underpowered_warning"] = _comp.get("underpowered_warning")
+        payload["statistical_declaration"] = _cap_stat_analysis
+        _cap_persist_prereg(run_dir, _cap_pinned_decl, _cap_stat_analysis)
+
     eval_dir.mkdir(parents=True, exist_ok=True)
     manifest_mod.write_json(eval_dir / "capability.json", payload, ensure_ascii=False, indent=2)
 
@@ -19984,6 +20212,57 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--out", default=None)
     p.set_defaults(fn=cmd_diagnostics, config="diagnostics")
 
+    def add_preregistration_args(subparser: argparse.ArgumentParser) -> None:
+        subparser.add_argument(
+            "--preregister-config",
+            default=None,
+            help="path to a YAML/JSON statistical declaration file (target_differences, power, alpha, "
+                 "equivalence_margins, test_families; issue #951)",
+        )
+        subparser.add_argument(
+            "--declare-target-diff",
+            action="append",
+            default=None,
+            help="override declared target difference(s) (`metric=value,...` or JSON object; issue #951)",
+        )
+        subparser.add_argument(
+            "--declare-power",
+            type=float,
+            default=None,
+            help="override declared statistical power in (0, 1) (default: 0.80; issue #951)",
+        )
+        subparser.add_argument(
+            "--declare-alpha",
+            type=float,
+            default=None,
+            help="override declared two-sided significance level alpha in (0, 0.5) (default: 0.05; issue #951)",
+        )
+        subparser.add_argument(
+            "--declare-equivalence-margin",
+            action="append",
+            default=None,
+            help="override declared TOST equivalence margin(s) (`0.02`, `task=value,...`, or JSON object; issue #951)",
+        )
+        subparser.add_argument(
+            "--declare-families",
+            default=None,
+            help="override declared test families (`family:m1,m2;family2:m3` or JSON object; issue #951)",
+        )
+        subparser.add_argument(
+            "--declare-tost-family-adjustment",
+            action="store_true",
+            default=None,
+            help="apply Bonferroni family-size adjustment (alpha / m_tests) to capability TOST tests (issue #951)",
+        )
+
+    p = sub.add_parser("preregister", help="pin pre-evaluation statistical declaration by SHA-256 (issue #951)")
+    p.add_argument("--run-dir", required=True, help="run directory to pin the statistical declaration in")
+    p.add_argument("--model", default=None, help="optional model identifier if initializing a new manifest")
+    p.add_argument("--config-root", default=None,
+                   help="the configs dir holding eval/default.yaml (default: checkout configs/)")
+    add_preregistration_args(p)
+    p.set_defaults(fn=cmd_preregister, config="preregister")
+
     p = sub.add_parser("eval", help="[4] evaluation suite")
     add_common(p, model=True)
     add_base_reading_args(p)
@@ -20181,6 +20460,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--judge-calibration", default=None,
                    help="path to a calibration.json produced by `ablator calibrate-judges` (default: auto-discover "
                         "<run-dir>/eval/calibration.json or config refusal.calibration_path; issue #945)")
+    add_preregistration_args(p)
     p.set_defaults(fn=cmd_eval, config="eval")
 
     p = sub.add_parser("export", help="[5] export BF16 weights (+ optional GGUF rechecks)")
@@ -20719,6 +20999,7 @@ def build_parser() -> argparse.ArgumentParser:
                         "issue #923)")
     p.add_argument("--probe-thinking", action="store_true",
                    help="run the base-model think-on stability probe before launching lm-eval (issue #923)")
+    add_preregistration_args(p)
     p.set_defaults(fn=cmd_capability, config="capability")
 
     p = sub.add_parser(

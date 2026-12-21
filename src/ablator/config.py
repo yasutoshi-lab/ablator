@@ -1652,3 +1652,17 @@ def resolve_capability_suite(
             f"unknown capability suite {suite_name!r}; available suites: {available} (issue #915)"
         )
     return suites[name]
+
+
+def statistical_declaration(config_root: Path | None = None) -> dict[str, Any]:
+    """Read and validate `statistical_declaration` (or `preregistration`) from configs/eval/default.yaml (issue #951)."""
+    from .evaluate.preregistration import validate_statistical_declaration
+
+    path = config_dir(config_root) / "eval" / "default.yaml"
+    cfg: dict[str, Any] = {}
+    if path.exists():
+        cfg = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    raw = cfg.get("statistical_declaration")
+    if raw is None:
+        raw = cfg.get("preregistration")
+    return validate_statistical_declaration(raw if isinstance(raw, Mapping) else ({} if raw is None else raw))
