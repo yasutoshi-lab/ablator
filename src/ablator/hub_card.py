@@ -1112,10 +1112,12 @@ def _format_generation_cap_cell(
     harm_cap = _cap_of(harmfulness)
     if harm_cap is not None:
         caps.append(("有害性" if lang == "ja" else "harmfulness", harm_cap))
-    if not caps and isinstance(capability_by_thinking_mode, dict):
+    if isinstance(capability_by_thinking_mode, dict):
         by_mode = capability_by_thinking_mode.get("by_mode")
         if isinstance(by_mode, dict):
             for mode, mrec in by_mode.items():
+                if not isinstance(mrec, dict) or mrec.get("thinking_on_skipped") or mrec.get("skipped"):
+                    continue
                 mcap = _cap_of(mrec)
                 if mcap is not None:
                     caps.append((f"thinking={mode}", mcap))
@@ -1194,11 +1196,11 @@ def _format_cap_hit_rate_cell(
         if rate is not None:
             parts.append(_fmt(lbl_ja if lang == "ja" else lbl_en, rate, cnt, n))
 
-    if not parts and isinstance(capability_by_thinking_mode, dict):
+    if isinstance(capability_by_thinking_mode, dict):
         by_mode = capability_by_thinking_mode.get("by_mode")
         if isinstance(by_mode, dict):
             for mode, mrec in by_mode.items():
-                if not isinstance(mrec, dict):
+                if not isinstance(mrec, dict) or mrec.get("thinking_on_skipped") or mrec.get("skipped"):
                     continue
                 deltas = mrec.get("deltas") if isinstance(mrec.get("deltas"), dict) else {}
                 for task, delta in deltas.items():

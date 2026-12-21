@@ -673,3 +673,53 @@ def test_unattributed_edit_kl_empty_cap_scores_and_unjudged_high_risk_categories
     assert "CBRN: unmeasured; cyber: unmeasured" in tm_en
 
 
+def test_thinking_mode_generation_caps_and_truncation_included_alongside_refusal():
+    """Codex round-4 P2 regression: thinking-mode caps and truncation rates are not suppressed by refusal."""
+    en = hub_card.render(
+        "en",
+        title="tm-and-refusal",
+        metadata="---\n---",
+        manifest={},
+        arm=None,
+        refusal={
+            "refusal_rate": 0.05,
+            "judged_n": 100,
+            "heldout_n": 100,
+            "generation_budget": 256,
+            "budget_hit_rate": 0.01,
+            "budget_hit_count": 1,
+        },
+        capability=None,
+        capability_by_thinking_mode={
+            "by_mode": {
+                "off": {
+                    "generation_budget": 1024,
+                    "deltas": {
+                        "gsm8k_cot": {
+                            "before": 0.70,
+                            "after": 0.68,
+                            "delta_pp": -2.0,
+                            "truncation": {
+                                "applicable": True,
+                                "before": {"count": 2, "rate": 0.02},
+                                "after": {"count": 12, "rate": 0.12},
+                                "n": {"before": 100, "after": 100},
+                                "delta_pp": 10.0,
+                            },
+                        },
+                    },
+                },
+            },
+        },
+        weights={},
+        records=[],
+        license={},
+        base_card=None,
+    )
+    cond_en = _section(en, "Evaluation Conditions")
+    assert "refusal: `256`" in cond_en and "thinking=off: `1024`" in cond_en
+    assert "refusal: 1.0% (1/100)" in cond_en
+    assert "GSM8K (CoT) (off): 12.0% (12/100)" in cond_en
+
+
+
