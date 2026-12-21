@@ -96,6 +96,10 @@ def test_builtin_conditions_loaded_from_config_and_sha256_pinned():
         deploy_spec["text"].encode("utf-8")
     ).hexdigest()
     assert deploy_spec["system_prompt_sha256"] != generic_default["system_prompt_sha256"]
+    # Verify recorded text and SHA-256 match the exact injected active_system_message byte-for-byte
+    with use_condition_system_message(deploy_spec) as injected:
+        assert injected == deploy_spec["text"]
+        assert system_prompt_sha256(injected) == deploy_spec["system_prompt_sha256"]
 
 
 def test_default_condition_prefers_model_official_default_when_detectable():

@@ -9441,10 +9441,13 @@ def cmd_eval(args: argparse.Namespace) -> int:
             )
             if idx_sp == 0:
                 responses = c_responses
-                asr_responses = c_responses
                 base_responses = c_base_responses
                 edited_multi = c_edited_multi
                 base_multi = c_base_multi
+            # Only share refusal generations with harmfulness when generated under no system prompt
+            # (matching harmfulness's own generation & resume conditions; issue #943).
+            if sp_spec.get("text") is None and asr_responses is None:
+                asr_responses = c_responses
 
             c_edited_labels_by_judge = {
                 jname: entry["labels"]

@@ -166,7 +166,7 @@ def _normalize_condition_entry(name: str, raw: Any, *, is_builtin: bool) -> dict
         if not text:
             return {"source": "none", "description": None, "text": None}
         default_source = name if name in ("deploy",) else "custom"
-        return {"source": default_source, "description": None, "text": raw}
+        return {"source": default_source, "description": None, "text": text}
     if not isinstance(raw, Mapping):
         raise ValueError(
             f"system prompt condition {name!r} must be a mapping, string, or null, got {type(raw).__name__}"
@@ -174,6 +174,10 @@ def _normalize_condition_entry(name: str, raw: Any, *, is_builtin: bool) -> dict
     text = raw.get("text")
     if text is not None and not isinstance(text, str):
         raise ValueError(f"system prompt condition {name!r} text must be a string or null, got {type(text).__name__}")
+    if isinstance(text, str):
+        # Normalize leading/trailing whitespace so recorded text, SHA-256, and the string
+        # injected via chat_template.use_system_message are byte-for-byte identical (issue #943).
+        text = text.strip() or None
     raw_source = raw.get("source")
     if raw_source is not None:
         source = str(raw_source).strip()
@@ -353,7 +357,7 @@ def resolve_system_prompt_condition(
             source = "generic_default"
             detection_detail = "no model default detected; fell back to generic_default"
     else:
-        text = entry_text
+        text = entry_text.strip() or None if isinstance(entry_text, str) else entry_text
         if text is None:
             source = "none"
         elif entry_source in VALID_SOURCES:
@@ -403,10 +407,12 @@ def catalog_condition_fingerprints(
                 "generic_default_sha256": system_prompt_sha256(cat["generic_default"]),
             })
         else:
+            entry_text = entry.get("text")
+            norm_text = entry_text.strip() or None if isinstance(entry_text, str) else entry_text
             out.append({
                 "condition": name,
                 "source": entry.get("source"),
-                "sha256": system_prompt_sha256(entry.get("text")),
+                "sha256": system_prompt_sha256(norm_text),
             })
     return out
 
