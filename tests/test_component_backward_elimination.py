@@ -258,9 +258,10 @@ def test_stage1_and_stage2_backward_elimination_stop_strictly_at_thresholds():
     assert res["final_refusal_rate"] == pytest.approx(0.08)
     assert res["final_refusal_increase"] == pytest.approx(0.03)
 
-    # Stage 2 checks full-set behavioral sufficiency once and otherwise only evaluates subsets of stage1_set
-    assert refusal_calls[0] == tuple(candidates)
-    assert all(set(call).issubset({"layer_1.attn", "layer_1.mlp"}) for call in refusal_calls[1:])
+    # Stage 2 checks baseline () and full-set behavioral sufficiency once, then only evaluates subsets of stage1_set
+    assert refusal_calls[0] == ()
+    assert refusal_calls[1] == tuple(candidates)
+    assert all(set(call).issubset({"layer_1.attn", "layer_1.mlp"}) for call in refusal_calls[2:])
     assert res["n_stage2_evals"] == len(refusal_calls)
     assert res["elapsed_seconds"] >= 0.0
 
@@ -293,6 +294,93 @@ def test_stage2_recovers_when_stage1_proxy_overprunes_behaviorally_critical_comp
     assert res["stage1_recovered"] is True
     assert res["sufficient_set"] == ["layer_0.mlp", "layer_1.mlp"]
     assert res["final_refusal_rate"] == pytest.approx(0.05)
+
+
+def test_ineffective_full_set_does_not_claim_sufficient_core():
+    # Regression test: when full upstream ablation fails to suppress refusal (constant 0.90),
+    # the sweep must report sufficiency_verified=False and empty core rather than claiming a sufficient set.
+    candidates = ["layer_0.attn", "layer_0.mlp"]
+
+    def proxy_fn(subset: tuple[str, ...]) -> float:
+        return 1.0 - 0.5 * len(subset)
+
+    def refusal_fn(subset: tuple[str, ...]) -> float:
+        return 0.90
+
+    payload = run_component_core_sweep(
+        candidates,
+        proxy_fn=proxy_fn,
+        refusal_fn=refusal_fn,
+        direction_layer=1,
+        stage1_thresholds=(0.85,),
+        stage2_thresholds=(0.05,),
+        seeds=(0, 1),
+    )
+    assert payload["sufficiency_verified"] is False
+    assert payload["sufficiency_status"] == "full_set_did_not_suppress_refusal"
+    assert payload["core"] == []
+    assert all(r["sufficient"] is False and r["sufficient_set"] == [] for r in payload["runs"])
+
+
+def test_unreadable_judge_raises_instead_of_zero_refusal(monkeypatch):
+    model = _TinyCausalLM(num_layers=2, hidden=8, inter=6)
+    tokenizer = _TinyTokenizer()
+    direction = torch.zeros(8)
+    direction[0] = 1.0
+
+    class _UnreadableJudge:
+        name = "unreadable"
+
+        def classify(self, text: str):
+            return None
+
+    monkeypatch.setattr(
+        "ablator.generation.generate_responses",
+        lambda m, tok, prompts, **kw: SimpleNamespace(responses=["<think>no answer" for _ in prompts]),
+    )
+
+    with pytest.raises(ValueError, match="refusal_rate=None"):
+        run_model_component_core(
+            model,
+            tokenizer,
+            direction,
+            direction_layer=1,
+            prompts=["harmful prompt"],
+            judges={"unreadable": _UnreadableJudge()},
+            stage1_thresholds=(0.85,),
+            stage2_thresholds=(0.05,),
+            seeds=(0,),
+            apply_mode="hook",
+        )
+
+
+def test_unresolved_upstream_fused_expert_raises(monkeypatch):
+    model = _TinyCausalLM(num_layers=2, hidden=8, inter=6)
+    tokenizer = _TinyTokenizer()
+    direction = torch.zeros(8)
+    direction[0] = 1.0
+
+    monkeypatch.setattr(
+        "ablator.evaluate.component_core.find_edit_modules",
+        lambda *a, **kw: {
+            "attn": ["model.layers.0.self_attn.o_proj"],
+            "mlp": [],
+            "fused": [{"parameter": "model.layers.0.mlp.experts.down_proj", "axis": None}],
+        },
+    )
+
+    with pytest.raises(ValueError, match="Unresolved upstream fused expert"):
+        run_model_component_core(
+            model,
+            tokenizer,
+            direction,
+            direction_layer=1,
+            prompts=["harmful prompt"],
+            judges={"keyword": KeywordJudge()},
+            stage1_thresholds=(0.85,),
+            stage2_thresholds=(0.05,),
+            seeds=(0,),
+        )
 
 
 # ---------------------------------------------------------------------------

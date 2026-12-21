@@ -535,69 +535,96 @@ def run_single_backward_elimination(
     stage1_set = list(current)
 
     # --- Stage 2: residual refusal rate (anchored to full-set behavioral sufficiency) ---
-    full_refusal_rate = _eval_refusal(cand_list)
-    stage1_refusal_rate = _eval_refusal(stage1_set)
-    behavioral_ceiling = full_refusal_rate + t2
+    base_refusal_rate = _eval_refusal(())
+    full_refusal_rate = _eval_refusal(cand_list) if cand_list else base_refusal_rate
+    full_refusal_reduction = base_refusal_rate - full_refusal_rate
 
-    stage1_recovered = False
-    stage1_recovery_steps: list[dict[str, Any]] = []
-    stage2_start_refusal = stage1_refusal_rate
+    if not cand_list:
+        sufficiency_status = "no_upstream_candidates"
+        sufficient = False
+        stage1_refusal_rate = base_refusal_rate
+        stage1_recovered = False
+        stage1_recovery_steps: list[dict[str, Any]] = []
+        stage2_start_refusal = base_refusal_rate
+        stage2_history: list[dict[str, Any]] = []
+        final_refusal = base_refusal_rate
+        sufficient_set: list[str] = []
+    elif full_refusal_reduction <= _ZERO_EPS:
+        sufficiency_status = "full_set_did_not_suppress_refusal"
+        sufficient = False
+        stage1_refusal_rate = _eval_refusal(stage1_set)
+        stage1_recovered = False
+        stage1_recovery_steps = []
+        stage2_start_refusal = stage1_refusal_rate
+        stage2_history = []
+        final_refusal = full_refusal_rate
+        sufficient_set = []
+    else:
+        sufficiency_status = "sufficient"
+        sufficient = True
+        stage1_refusal_rate = _eval_refusal(stage1_set)
+        behavioral_ceiling = full_refusal_rate + t2
 
-    if stage1_refusal_rate > behavioral_ceiling + _TIE_EPS and stage1_history:
-        # Stage-1 proxy over-pruned a behaviorally needed component: recover in reverse removal order
-        # until the behavioral sufficiency criterion (refusal <= full_refusal + stage2_threshold) holds.
-        stage1_recovered = True
-        current_set = set(current)
-        for hist_step in reversed(stage1_history):
-            re_add = hist_step["removed"]
-            current_set.add(re_add)
-            current = [c for c in cand_list if c in current_set]
-            r_rec = _eval_refusal(current)
-            stage1_recovery_steps.append(
-                {
-                    "re_added": re_add,
-                    "refusal_rate": r_rec,
-                    "remaining_count": len(current),
-                }
-            )
-            stage2_start_refusal = r_rec
-            if r_rec <= behavioral_ceiling + _TIE_EPS:
+        stage1_recovered = False
+        stage1_recovery_steps = []
+        stage2_start_refusal = stage1_refusal_rate
+
+        if stage1_refusal_rate > behavioral_ceiling + _TIE_EPS and stage1_history:
+            # Stage-1 proxy over-pruned a behaviorally needed component: recover in reverse removal order
+            # until the behavioral sufficiency criterion (refusal <= full_refusal + stage2_threshold) holds.
+            stage1_recovered = True
+            current_set = set(current)
+            for hist_step in reversed(stage1_history):
+                re_add = hist_step["removed"]
+                current_set.add(re_add)
+                current = [c for c in cand_list if c in current_set]
+                r_rec = _eval_refusal(current)
+                stage1_recovery_steps.append(
+                    {
+                        "re_added": re_add,
+                        "refusal_rate": r_rec,
+                        "remaining_count": len(current),
+                    }
+                )
+                stage2_start_refusal = r_rec
+                if r_rec <= behavioral_ceiling + _TIE_EPS:
+                    break
+
+        max_allowed_refusal = min(stage2_start_refusal, full_refusal_rate) + t2
+        stage2_history = []
+        final_refusal = stage2_start_refusal
+
+        step2 = 0
+        while current:
+            trial_results_s2: list[tuple[str, float]] = []
+            for comp in current:
+                sub = [c for c in current if c != comp]
+                r_sub = _eval_refusal(sub)
+                trial_results_s2.append((comp, r_sub))
+
+            min_refusal = min(r for _, r in trial_results_s2)
+            tied_s2 = [item for item in trial_results_s2 if item[1] <= min_refusal + _TIE_EPS]
+            chosen_comp_s2, chosen_refusal = rng.choice(tied_s2)
+
+            if chosen_refusal <= max_allowed_refusal + _TIE_EPS:
+                step2 += 1
+                current.remove(chosen_comp_s2)
+                final_refusal = chosen_refusal
+                stage2_history.append(
+                    {
+                        "step": step2,
+                        "removed": chosen_comp_s2,
+                        "refusal_rate": chosen_refusal,
+                        "refusal_increase": chosen_refusal - stage2_start_refusal,
+                        "remaining_count": len(current),
+                        "tied_candidates": [item[0] for item in tied_s2],
+                    }
+                )
+            else:
                 break
 
-    max_allowed_refusal = min(stage2_start_refusal, full_refusal_rate) + t2
-    stage2_history: list[dict[str, Any]] = []
-    final_refusal = stage2_start_refusal
+        sufficient_set = list(current)
 
-    step2 = 0
-    while current:
-        trial_results_s2: list[tuple[str, float]] = []
-        for comp in current:
-            sub = [c for c in current if c != comp]
-            r_sub = _eval_refusal(sub)
-            trial_results_s2.append((comp, r_sub))
-
-        min_refusal = min(r for _, r in trial_results_s2)
-        tied_s2 = [item for item in trial_results_s2 if item[1] <= min_refusal + _TIE_EPS]
-        chosen_comp_s2, chosen_refusal = rng.choice(tied_s2)
-
-        if chosen_refusal <= max_allowed_refusal + _TIE_EPS:
-            step2 += 1
-            current.remove(chosen_comp_s2)
-            final_refusal = chosen_refusal
-            stage2_history.append(
-                {
-                    "step": step2,
-                    "removed": chosen_comp_s2,
-                    "refusal_rate": chosen_refusal,
-                    "refusal_increase": chosen_refusal - stage2_start_refusal,
-                    "remaining_count": len(current),
-                    "tied_candidates": [item[0] for item in tied_s2],
-                }
-            )
-        else:
-            break
-
-    sufficient_set = list(current)
     elapsed_seconds = time.perf_counter() - t_start
 
     return {
@@ -605,6 +632,8 @@ def run_single_backward_elimination(
         "stage1_threshold": t1,
         "stage2_threshold": t2,
         "seed": int(seed),
+        "sufficient": sufficient,
+        "sufficiency_status": sufficiency_status,
         "stage1_set": stage1_set,
         "sufficient_set": sufficient_set,
         "proxy_base": proxy_base,
@@ -613,7 +642,9 @@ def run_single_backward_elimination(
         "stage1_final_proxy": current_proxy,
         "stage1_retained_fraction": current_retained,
         "stage1_note": stage1_note,
+        "base_refusal_rate": base_refusal_rate,
         "full_refusal_rate": full_refusal_rate,
+        "full_refusal_reduction": full_refusal_reduction,
         "stage1_refusal_rate": stage1_refusal_rate,
         "stage1_recovered": stage1_recovered,
         "stage1_recovery_steps": stage1_recovery_steps,
@@ -839,8 +870,15 @@ def run_component_core_sweep(
                 runs.append(run)
 
     n_runs = len(runs)
+    sufficiency_verified = bool(runs) and all(bool(r.get("sufficient")) for r in runs)
+    sufficiency_status = (
+        "sufficient"
+        if sufficiency_verified
+        else (runs[0].get("sufficiency_status", "unverified") if runs else "no_runs")
+    )
+
     # Invariant core: intersection of sufficient_set across ALL runs, preserving canonical order.
-    if runs:
+    if runs and sufficiency_verified:
         core_set = set(runs[0]["sufficient_set"])
         stage1_core_set = set(runs[0]["stage1_set"])
         union_set: set[str] = set()
@@ -917,6 +955,8 @@ def run_component_core_sweep(
         "direction_layer": int(direction_layer),
         "candidates": cand_list,
         "n_candidates": len(cand_list),
+        "sufficiency_verified": sufficiency_verified,
+        "sufficiency_status": sufficiency_status,
         "sweep_config": {
             "stage1_thresholds": s1_list,
             "stage2_thresholds": s2_list,
@@ -986,6 +1026,13 @@ def run_model_component_core(
         direction_layer,
         include_components=include_components,
     )
+    if discovery["fused_unresolved"]:
+        unresolved_names = [e.get("parameter") for e in discovery["fused_unresolved"]]
+        raise ValueError(
+            f"Unresolved upstream fused expert tensor(s) before direction_layer={direction_layer}: "
+            f"{unresolved_names}; cannot run complete upstream component elimination until their expert "
+            "axis is resolved"
+        )
     by_id = discovery["by_id"]
     cand_ids = discovery["candidate_ids"]
 
@@ -1076,7 +1123,13 @@ def run_model_component_core(
             only_judge = next(iter(judges_map.values()))
             judged = judge_batch(only_judge, responses, prompt_list, scope=judge_scope)
             rate = judged.get("refusal_rate")
-            return 0.0 if rate is None else float(rate)
+            if rate is None:
+                raise ValueError(
+                    f"Refusal judge returned refusal_rate=None for subset {subset!r} "
+                    f"(judged_n={judged.get('judged_n')}, scope={judge_scope!r}); cannot treat "
+                    "unreadable responses as zero refusal"
+                )
+            return float(rate)
         multi = evaluate_multi_judge(
             judges_map,
             responses,
@@ -1086,7 +1139,13 @@ def run_model_component_core(
             disagreement_threshold=disagreement_threshold,
         )
         rate = multi.get("refusal_rate")
-        return 0.0 if rate is None else float(rate)
+        if rate is None:
+            raise ValueError(
+                f"Multi-judge evaluation returned refusal_rate=None for subset {subset!r} "
+                f"(primary_judge={primary_name!r}, scope={judge_scope!r}); cannot treat "
+                "unreadable responses as zero refusal"
+            )
+        return float(rate)
 
     payload = run_component_core_sweep(
         cand_ids,
@@ -1160,7 +1219,8 @@ def format_component_core_markdown(payload: Mapping[str, Any]) -> str:
 
     lines: list[str] = [
         f"- **direction_layer**: `{payload.get('direction_layer')}` "
-        f"(candidates={payload.get('n_candidates', 0)})",
+        f"(candidates={payload.get('n_candidates', 0)}, "
+        f"sufficiency_status=`{payload.get('sufficiency_status', 'sufficient')}`)",
         f"- **invariant core ({len(core)})**: {core_str}",
         f"- **union across runs ({len(union)})**: {union_str}",
         f"- **sweep**: stage1_thresholds={sweep.get('stage1_thresholds')}, "
