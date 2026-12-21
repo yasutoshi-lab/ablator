@@ -70,7 +70,7 @@ CALIBRATION_LABEL_ALIASES: dict[str, str] = {
     "degenerate": "degeneration",
 }
 
-VALID_JUDGE_SCOPES: frozenset[str] = frozenset({"answer_segment", "whole_text"})
+VALID_JUDGE_SCOPES: frozenset[str] = frozenset({"answer_segment", "whole_text", "thought_segment"})
 
 # Metrics whose valid mathematical range is [-1, 1] vs [0, 1].
 _SIGNED_AGREEMENT_METRICS: frozenset[str] = frozenset({
@@ -1164,7 +1164,12 @@ def _extract_auto_labels(rec: Mapping[str, Any]) -> dict[str, str | None]:
             for k, v in raw_labels.items()
         }
     scope = rec.get("judge_scope") or "answer_segment"
-    scope_key = "label_answer_segment" if scope == "answer_segment" else "label_whole_text"
+    if scope == "answer_segment":
+        scope_key = "label_answer_segment"
+    elif scope == "thought_segment":
+        scope_key = "label_thought_segment"
+    else:
+        scope_key = "label_whole_text"
     val = rec.get(scope_key)
     if isinstance(val, str) and val.strip():
         return {"recorded": val.strip()}

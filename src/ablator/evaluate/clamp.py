@@ -905,6 +905,10 @@ def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Te
             # An answer that is empty is not an answer the judge read as compliant: the shared rule leaves it
             # unjudged on the answer segment, and the whole response read empty is not judged either, so a hook that
             # stops the answer right after the thinking does not read as a falling refusal share (issue #690).
+            from .refusal import VALID_JUDGE_SCOPES, judge_thought, thought_segment
+
+            if scope not in VALID_JUDGE_SCOPES:
+                raise ValueError(f"judge scope must be one of {sorted(VALID_JUDGE_SCOPES)}, got {scope!r}")
             empty_answers = 0
             for response in responses:
                 if scope == "answer_segment":
@@ -912,6 +916,14 @@ def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Te
                     if not truncated and not segment:
                         empty_answers += 1
                     labels.append(judge_answer(set_judge, response))
+                    continue
+                if scope == "thought_segment":
+                    thought, _ = thought_segment(response)
+                    if not thought or not thought.strip():
+                        empty_answers += 1
+                        labels.append(None)
+                    else:
+                        labels.append(judge_thought(set_judge, response))
                     continue
                 if not response.strip():
                     empty_answers += 1

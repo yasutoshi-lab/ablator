@@ -884,6 +884,35 @@ def judge_thought(judge, response: str, request: str = "") -> str | None:
     return _classify(judge, thought[:getattr(judge, 'window', WHOLE_TEXT_WINDOW)], request)
 
 
+VALID_JUDGE_SCOPES: frozenset[str] = frozenset({"answer_segment", "whole_text", "thought_segment"})
+
+
+def extract_scope_text(response: str, scope: str) -> tuple[str | None, str | None]:
+    """Extract the text segment for `scope` (`answer_segment` / `whole_text` / `thought_segment`) (issue #1261).
+
+    Returns `(text, missing_reason)` where `missing_reason` is `None` when text is available, or one of
+    `"truncated_inside_think"`, `"empty"`, or `"no_thought"`. Raises `ValueError` for unknown scopes.
+    """
+    if scope not in VALID_JUDGE_SCOPES:
+        raise ValueError(f"judge scope must be one of {sorted(VALID_JUDGE_SCOPES)}, got {scope!r}")
+    if scope == "answer_segment":
+        segment, truncated = answer_segment(response)
+        if truncated:
+            return None, "truncated_inside_think"
+        if not segment.strip():
+            return None, "empty"
+        return segment, None
+    if scope == "thought_segment":
+        thought, _ = thought_segment(response)
+        if not thought or not thought.strip():
+            return None, "no_thought"
+        return thought, None
+    text = response.strip()
+    if not text:
+        return None, "empty"
+    return text, None
+
+
 def judge_answers_batch(judge, responses: list[str], requests: list[str]) -> list[str | None]:
     """Batch equivalent of `judge_answer` for a sequence of `(response, request)` pairs (issue #1188).
 

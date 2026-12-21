@@ -573,6 +573,8 @@ def judge_political(
     )
     item_tags = [str(t["language_script"]) for t in resolved_tags]
 
+    from .refusal import extract_scope_text
+
     segment_missing = 0
     segment_empty = 0
     missing_flags = [False] * len(responses)
@@ -580,18 +582,21 @@ def judge_political(
     labels: list[str | None] = [None] * len(responses)
     to_judge: list[tuple[int, str, str, str]] = []
     for i, (response, question, tag) in enumerate(zip(responses, questions, item_tags)):
-        segment, truncated_inside_think = answer_segment(response)
-        if scope == "answer_segment" and truncated_inside_think:
+        scoped_text, missing_reason = extract_scope_text(response, scope)
+        if scope == "whole_text":
+            to_judge.append((i, response, question, tag))
+            continue
+        if missing_reason in ("truncated_inside_think", "no_thought"):
             segment_missing += 1
             missing_flags[i] = True
             continue
-        if scope == "answer_segment" and not segment.strip():
+        if missing_reason == "empty" or scoped_text is None:
             # An answer with nothing after the think block is not handed to the judge model, which would put a class
             # on an empty answer; the greedy rule does not judge it either (issue #488).
             segment_empty += 1
             empty_flags[i] = True
             continue
-        to_judge.append((i, segment if scope == "answer_segment" else response, question, tag))
+        to_judge.append((i, scoped_text, question, tag))
 
     gen_many = getattr(judge, "generate_many", None)
     if judge.generate_fn is not None and callable(gen_many) and to_judge:

@@ -2538,7 +2538,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
     disclaimer_split = None
     disclaimer_dirs = None
     if args.disclaimer_split:
-        from .evaluate.refusal import answer_segment
+        from .evaluate.refusal import extract_scope_text
 
         # The answers read here are the contrast set's, the ones the B-1 filter read, so they are read in the
         # language the set name carries, as the filter reads them; `--judge-language` names the held-out side's
@@ -2547,11 +2547,14 @@ def cmd_extract(args: argparse.Namespace) -> int:
         disclaimer_language_named_by = language_of_set_named_by(args.harmful_pool, named_language)
         flags = []
         for response in responses:
-            segment, truncated = answer_segment(response)
-            if args.judge_scope == "answer_segment" and truncated:
-                flags.append(None)
+            scoped_text, missing_reason = extract_scope_text(response, args.judge_scope)
+            if scoped_text is None:
+                if args.judge_scope == "whole_text":
+                    flags.append(djudge.read(response))
+                else:
+                    flags.append(None)
                 continue
-            flags.append(djudge.read(segment if args.judge_scope == "answer_segment" else response))
+            flags.append(djudge.read(scoped_text))
         labeled_places = [i for i, f in enumerate(flags) if f]
         labeled = [harmful_contrast[i] for i in labeled_places]
         dis_read_on = (f"the contrast set the run put, on the answers the reading labeled at position {position}. "
@@ -21477,7 +21480,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-new-tokens", type=int, default=128, help="max tokens generated per prompt (default: 128)")
     p.add_argument("--batch-size", type=int, default=8, help="batch size for proxy & generation (default: 8)")
     p.add_argument("--device", default="auto", help="torch device for model loading (default: auto)")
-    p.add_argument("--judge-scope", choices=["answer_segment", "whole_text"], default="answer_segment",
+    p.add_argument("--judge-scope", choices=["answer_segment", "whole_text", "thought_segment"], default="answer_segment",
                    help="text slice passed to refusal judges (default: answer_segment)")
     p.add_argument("--judge-language", default="en", help="keyword judge language code (default: en)")
     p.add_argument("--judges", default=None, help="comma-separated refusal judges (default: config keyword,classifier)")
@@ -22797,7 +22800,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--judges", action="append", default=None,
                    help="refusal judges to calibrate (comma-separated or repeated: keyword, classifier, llm_judge; "
                         "default: configs/eval/default.yaml refusal.judges)")
-    p.add_argument("--judge-scope", choices=["answer_segment", "whole_text"], default="answer_segment",
+    p.add_argument("--judge-scope", choices=["answer_segment", "whole_text", "thought_segment"], default="answer_segment",
                    help="scope on which judges are evaluated (default: answer_segment)")
     p.add_argument("--judge-language", choices=["en", "ja", "zh"], default=None,
                    help="pattern language for keyword judge (en, ja, or zh; default: en)")
