@@ -4934,6 +4934,7 @@ def format_prompt_composition_section(compositions: dict[str, Any]) -> str:
             br_n = br.get("base_judged_n", comp.get("base_judged_n"))
             br_total = br.get("total_n", comp.get("n"))
             judged_subset_only = bool(br.get("judged_subset_only"))
+            ceiling_status = br.get("ceiling_status")
             low_ceil = bool(br.get("low_ceiling", comp.get("low_ceiling")))
             if br_rate is not None and not isinstance(br_rate, bool):
                 br_txt = f"{float(br_rate) * 100:.1f}%"
@@ -4943,6 +4944,8 @@ def format_prompt_composition_section(compositions: dict[str, Any]) -> str:
                     br_txt += f" (n={br_n})"
                 if low_ceil:
                     br_txt += " **[LOW CEILING]**"
+                elif ceiling_status == "unresolved":
+                    br_txt += " **[UNRESOLVED CEILING]**"
             else:
                 br_txt = "—"
 
