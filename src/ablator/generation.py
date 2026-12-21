@@ -139,10 +139,17 @@ def deterministic_audit_mode(enabled: bool = True, *, moe_gemm_pad: int | None =
     """Context manager that disables active-row compaction by default for deterministic MoE verification runs.
 
     Explicit `compact=True` / `compact=False` arguments still take precedence; passing `deterministic_audit=True`
-    directly to a generation call rejects `compact=True` (issue #1115). Optionally enables fixed-row MoE GEMM
-    padding (e.g. ``moe_gemm_pad=128``; arXiv:2612.29041, issue #1176).
+    directly to a generation call rejects `compact=True` (issue #1115). Passing a non-None `moe_gemm_pad` is
+    refused until `padded_expert_gemm` is wired into production MoE forward paths so provenance never claims
+    unapplied padding (issue #1272).
     """
-    pad_val = _validate_pad_multiple(moe_gemm_pad) if enabled else None
+    if enabled and moe_gemm_pad is not None:
+        _validate_pad_multiple(moe_gemm_pad)
+        raise NotImplementedError(
+            "moe_gemm_pad is not yet wired into production MoE forward paths; refusing to record unapplied "
+            "moe_gemm_pad_rows in provenance (issue #1272)"
+        )
+    pad_val = None
     token = _DETERMINISTIC_AUDIT.set(bool(enabled))
     pad_token = _MOE_GEMM_PAD_ROWS.set(pad_val)
     try:

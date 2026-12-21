@@ -1898,6 +1898,13 @@ def _same_extract_base(extract_model, extract_commit, model, commit) -> bool:
 
 
 def cmd_extract(args: argparse.Namespace) -> int:
+    if getattr(args, "sequential_da", False):
+        print(
+            "REFUSED: --sequential-da is not yet wired into cmd_extract; refusing to run standard extraction "
+            "and record sequential_da=true in manifest.yaml (issue #1272)",
+            file=sys.stderr,
+        )
+        return 2
     step_timer = StepTimer("extract", device=getattr(args, "device", None))
     spectrum_permutations = int(getattr(args, "spectrum_permutations", 100))
     spectrum_null_quantile = float(getattr(args, "spectrum_null_quantile", 0.95))
@@ -3821,6 +3828,13 @@ def cmd_edit(args: argparse.Namespace) -> int:
 
 
 def _cmd_edit(args: argparse.Namespace) -> int:
+    if getattr(args, "wrdo", False):
+        print(
+            "REFUSED: --wrdo is not yet wired into cmd_edit; refusing to run standard strength search "
+            "and record wrdo=true in manifest.yaml (issue #1272)",
+            file=sys.stderr,
+        )
+        return 2
     step_timer = StepTimer("edit", device=getattr(args, "device", None))
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
