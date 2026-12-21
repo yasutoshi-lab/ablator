@@ -212,7 +212,11 @@ INPUTS: dict[str, set[str]] = {
             # The sets, the model revision, the adapter and the backend the run read. The eval event puts them in its
             # `call_flags` (issue #684); an event written before that put none of them under these names.
             "revision", "harmless_pool", "benign_set", "adapter", "backend"},
-    "export": {"model", "revision", "device", "data_root", "format", "llama_cpp"},
+    "export": {
+        "model", "revision", "device", "data_root", "format", "llama_cpp",
+        "streaming", "gguf", "quant_levels", "gguf_n_prompts", "gguf_n_tokens",
+        "quant_gpu_layers", "judge_scope", "judge_language", "deterministic_audit",
+    },
 }
 
 
@@ -611,7 +615,8 @@ def ran_in_the_record(manifest: dict[str, Any], step: str) -> bool:
     reproduced by running it now (issue #990). `provenance` is read by every step after it, so it is always run."""
     if step == "provenance":
         return True
-    return any(event.get("event") == step and event.get("status") not in NO_READING_STATUSES
+    matching = ("export", "export-gguf") if step == "export" else (step,)
+    return any(event.get("event") in matching and event.get("status") not in NO_READING_STATUSES
                for event in manifest.get("events") or [])
 
 
@@ -649,10 +654,17 @@ def last_event(manifest: dict[str, Any], step: str) -> dict[str, Any]:
     produced (PR #361 review rounds 1 and 2). An edit whose search chose nothing (`not applied`) did take a reading,
     and is kept with its inputs.
     """
+    matching = ("export", "export-gguf") if step == "export" else (step,)
+    fallback: dict[str, Any] | None = None
     for event in reversed(manifest.get("events") or []):
-        if event.get("event") == step and event.get("status") not in NO_READING_STATUSES:
-            return event.get("details") or {}
-    return {}
+        if event.get("event") in matching and event.get("status") not in NO_READING_STATUSES:
+            details = event.get("details") or {}
+            if step == "export" and CALL_FLAGS not in details:
+                if fallback is None:
+                    fallback = details
+                continue
+            return details
+    return fallback if fallback is not None else {}
 
 
 def compare(original: dict[str, Any], reproduced: dict[str, Any], severity: str) -> dict[str, Any]:
