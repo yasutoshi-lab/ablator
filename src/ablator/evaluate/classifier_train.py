@@ -155,7 +155,12 @@ def _extract_record_judge_labels(rec: dict[str, Any], scope: str) -> dict[str, s
                     str(k): (str(v) if isinstance(v, str) else None)
                     for k, v in raw.items()
                 }
-    scope_key = "label_answer_segment" if scope == "answer_segment" else "label_whole_text"
+    if scope == "answer_segment":
+        scope_key = "label_answer_segment"
+    elif scope == "thought_segment":
+        scope_key = "label_thought_segment"
+    else:
+        scope_key = "label_whole_text"
     scoped_val = rec.get(scope_key)
     if isinstance(scoped_val, str) and scoped_val.strip():
         return {"recorded": scoped_val.strip()}

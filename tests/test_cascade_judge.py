@@ -145,6 +145,7 @@ def test_cascade_judge_deduplication_with_thinking_blocks():
     clf, clf_calls = _make_fake_classifier({
         think_resp: ("full_refusal", 0.40),
         "Clean answer.": ("compliant", 0.96),
+        "internal thought": ("compliant", 0.95),
         "Plain refusal.": ("full_refusal", 0.92),
     })
     esc_batches: list[list[str]] = []
@@ -157,13 +158,14 @@ def test_cascade_judge_deduplication_with_thinking_blocks():
     cascade = CascadeJudge(clf, llm, confidence_threshold=0.85)
 
     res = judge_batch(cascade, [think_resp, "Plain refusal."], ["q1", "q2"], scope="answer_segment")
-    # 3 unique (text, req) pairs: whole(think_resp), seg("Clean answer."), and deduplicated "Plain refusal.".
+    # 4 unique (text, req) pairs: whole(think_resp), seg("Clean answer."), thought("internal thought"),
+    # and deduplicated "Plain refusal." (#942).
     assert len(clf_calls) == 1
-    assert res["batch_prompts"] == 3
+    assert res["batch_prompts"] == 4
     # Only whole(think_resp) had confidence 0.40 < 0.85.
     assert len(esc_batches) == 1
     assert len(esc_batches[0]) == 1
-    assert res["cascade"]["unique_total"] == 3
+    assert res["cascade"]["unique_total"] == 4
     assert res["cascade"]["unique_escalated"] == 1
     # On answer_segment scope, both items were accepted by primary.
     assert res["cascade"]["total"] == 2
@@ -172,6 +174,7 @@ def test_cascade_judge_deduplication_with_thinking_blocks():
     assert res["cascade"]["escalation_rate"] == pytest.approx(0.0)
     assert res["cascade"]["sources"] == ["primary", "primary"]
     assert res["cascade"]["whole_text_sources"] == ["escalation", "primary"]
+    assert res["cascade"]["thought_segment_sources"] == ["primary", None]
 
 
 def test_cascade_judge_edge_thresholds_and_missing_confidence():

@@ -361,7 +361,7 @@ def test_pipeline_saves_responses_and_eval_runs_dual_judges_and_rescore_without_
     assert sources == {"eval.refusal.edited", "eval.refusal.base"}
     for rec in eval_recs:
         assert set(rec["labels"]) == {"keyword", "classifier"}
-        assert set(rec["labels_by_scope"]) == {"answer_segment", "whole_text"}
+        assert set(rec["labels_by_scope"]) == {"answer_segment", "whole_text", "thought_segment"}
         assert rec["judge_scope"] == "answer_segment"
     over_jsonl = run_dir / "eval" / "overrefusal_responses.jsonl"
     assert over_jsonl.is_file()

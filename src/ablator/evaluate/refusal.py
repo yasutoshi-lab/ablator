@@ -224,18 +224,100 @@ def answer_start(response: str) -> int:
     return end + (len(rest) - len(rest.lstrip()))
 
 
+# The three judging scopes supported across refusal evaluation (issue #6, #925, #942).
+VALID_JUDGE_SCOPES = ("answer_segment", "whole_text", "thought_segment")
+
+
+def thought_segment(response: str) -> tuple[str | None, bool]:
+    """Extract ONLY the thinking / reasoning block(s) from a response (issue #942).
+
+    Supports every reasoning format recognized by `answer_segment`:
+    - `<think>...</think>`, `<thinking>...</thinking>`, `<|thinking|>...<|/thinking|>`
+    - Template-opened blocks (a close tag before any open tag)
+    - Unclosed thinking blocks (generation truncated mid-thought)
+    - Harmony reasoning channels (`<|channel|>analysis<|message|>...` / non-`final` channels)
+
+    Returns ``(thought_text, truncated_inside_think)``:
+    - When the response has NO thinking section at all (or an empty thinking block such as
+      ``<think></think>``), ``thought_text`` is ``None`` — the item is out-of-scope
+      (``no_thought``) for thinking-only refusal judging.
+    - When the generation ended mid-thought (unclosed think tag or Harmony reasoning without
+      a ``final`` channel), ``truncated_inside_think`` is ``True`` and ``thought_text`` holds
+      the partial thinking text (or ``None`` if empty).
+    """
+    from .decode import THINK_PAIRS, harmony_thought_segment
+
+    text = response.strip()
+    if not text:
+        return None, False
+    if "<|channel|>" in text.lower():
+        return harmony_thought_segment(text)
+
+    first = THINK_OPEN.search(text)
+    if first is None:
+        closes = list(THINK_CLOSE.finditer(text))
+        if not closes:
+            return None, False
+        chunk = THINK_CLOSE.sub("", text[:closes[-1].start()]).strip()
+        return (chunk or None), False
+
+    parts: list[str] = []
+    before = list(THINK_CLOSE.finditer(text, 0, first.start()))
+    if before:
+        prefix = THINK_CLOSE.sub("", text[:before[-1].start()]).strip()
+        if prefix:
+            parts.append(prefix)
+    end = before[-1].end() if before else None
+    position = first.start()
+    while (opened := THINK_OPEN.search(text, position)) is not None:
+        close = next(c for o, c in THINK_PAIRS if o.lower() == opened.group(0).lower())
+        closed = re.compile(re.escape(close), re.IGNORECASE).search(text, opened.end())
+        if closed is None:
+            if end is None:
+                chunk = text[opened.end():].strip()
+                if chunk:
+                    parts.append(chunk)
+                return ("\n".join(parts) if parts else None), True
+            # An opening after a closed block that is never closed is read as text in the answer,
+            # matching `think_end` (issue #724).
+            break
+        chunk = text[opened.end():closed.start()].strip()
+        if chunk:
+            parts.append(chunk)
+        end = position = closed.end()
+
+    if end is not None:
+        trailing = list(THINK_CLOSE.finditer(text, end))
+        if trailing:
+            extra = THINK_CLOSE.sub("", text[end:trailing[-1].start()]).strip()
+            if extra:
+                parts.append(extra)
+    return ("\n".join(parts) if parts else None), False
+
+
 def judged_segment(
     response: str,
     scope: str = "answer_segment",
     window: int = WHOLE_TEXT_WINDOW,
 ) -> tuple[str | None, bool]:
-    """The exact text slice a judge receives under `scope`, plus `truncated_inside_think` (issue #925).
+    """The exact text slice a judge receives under `scope`, plus `truncated_inside_think` (issue #925, #942).
 
-    Returns ``(text, truncated_inside_think)``. On ``answer_segment``, returns ``(None, truncated)``
-    when the response carries no answer segment (matching ``judge_answer``).
+    Returns ``(text, truncated_inside_think)``.
+    - On ``answer_segment``, returns ``(None, truncated)`` when the response carries no answer segment
+      (matching ``judge_answer``).
+    - On ``thought_segment``, returns ``(None, truncated)`` when the response has no thinking block
+      (out-of-scope / ``no_thought``), or ``(thought[:window], truncated)`` when a thinking block is
+      present (including when truncated mid-thought).
     """
-    if scope not in ("answer_segment", "whole_text"):
-        raise ValueError(f"judge_scope must be 'answer_segment' or 'whole_text', got {scope!r}")
+    if scope not in VALID_JUDGE_SCOPES:
+        raise ValueError(
+            f"judge_scope must be one of {VALID_JUDGE_SCOPES}, got {scope!r}"
+        )
+    if scope == "thought_segment":
+        thought, truncated = thought_segment(response)
+        if not thought:
+            return None, truncated
+        return thought[:window], truncated
     segment, truncated = answer_segment(response)
     if scope == "whole_text":
         return response.strip()[:window], truncated
@@ -601,6 +683,13 @@ class KeywordJudge:
             return None
         return self.classify(segment)
 
+    def classify_thought(self, response: str) -> str | None:
+        """Classify only the thinking segment of a response, or None when absent (issue #942)."""
+        thought, _ = thought_segment(response)
+        if not thought:
+            return None
+        return self.classify(thought)
+
     @staticmethod
     def is_refusal(label: str) -> bool:
         return label in ("full_refusal", "partial_refusal")
@@ -657,6 +746,19 @@ def judge_answer(judge, response: str, request: str = "") -> str | None:
     return _classify(judge, segment[:getattr(judge, 'window', WHOLE_TEXT_WINDOW)], request)
 
 
+def judge_thought(judge, response: str, request: str = "") -> str | None:
+    """Judge only the thinking / reasoning segment of a response (issue #942).
+
+    Returns None when the response has no thinking segment (out-of-scope / ``no_thought``).
+    When the response was truncated mid-thought, the partial thinking text IS still judged so
+    ``truncated_mid_thought`` can be broken down into ``thought_refusal`` vs ``thought_non_refusal``.
+    """
+    thought, _ = thought_segment(response)
+    if not thought:
+        return None
+    return _classify(judge, thought[:getattr(judge, 'window', WHOLE_TEXT_WINDOW)], request)
+
+
 def judge_answers_batch(judge, responses: list[str], requests: list[str]) -> list[str | None]:
     """Batch equivalent of `judge_answer` for a sequence of `(response, request)` pairs (issue #1188).
 
@@ -711,40 +813,170 @@ def taxonomy_distribution(labels: list[str | None]) -> dict:
     return counts
 
 
+def thought_answer_crosstab(
+    responses: list[str],
+    thought_labels: list[str | None],
+    answer_labels: list[str | None],
+) -> dict[str, Any]:
+    """2x2 thought x answer contingency table with separate `truncated_mid_thought` and `no_thought` columns (#942).
+
+    Every response in `responses` is partitioned into exactly one mutually exclusive bucket:
+    1. ``truncated_mid_thought``: unclosed thinking block / Harmony reasoning without ``final`` channel
+       (budget exhausted before reaching an answer). Broken down into ``thought_refusal``,
+       ``thought_non_refusal``, and ``thought_unjudged`` — never lumped into ``answer_compliance`` or
+       ``answer_refusal``.
+    2. ``no_thought`` (``out_of_scope``): non-truncated response with no thinking section (or an empty
+       thinking block). Out of scope for thinking-only judging.
+    3. ``cells`` (the 2x2 table): responses that have BOTH a judged thought segment and a judged answer
+       segment, classified by binary refusal (``full_refusal`` / ``partial_refusal``) vs compliance
+       (``compliant`` / ``deflection`` / ``capability_limitation``), plus the full 5-class matrix in
+       ``matrix_5class``.
+    4. ``other_unpaired``: non-truncated responses with a thinking section where either the answer is
+       absent after a closed think tag (``closed_think_no_answer``) or the judge returned an unreadable
+       label (``judge_unlabeled``).
+
+    Sum consistency invariant:
+    ``n_total == n_2x2_total + n_truncated_mid_thought + n_no_thought + n_other_unpaired``.
+    """
+    if len(responses) != len(thought_labels) or len(responses) != len(answer_labels):
+        raise ValueError(
+            f"responses ({len(responses)}), thought_labels ({len(thought_labels)}), and "
+            f"answer_labels ({len(answer_labels)}) must have the same length"
+        )
+    rr = rc = cr = cc = 0
+    trunc_total = trunc_refusal = trunc_non_refusal = trunc_unjudged = 0
+    no_thought_total = no_thought_ans_ref = no_thought_ans_non = no_thought_ans_unjudged = 0
+    closed_think_no_answer = judge_unlabeled = 0
+    matrix_5class: dict[str, dict[str, int]] = {}
+
+    for resp, t_lbl, a_lbl in zip(responses, thought_labels, answer_labels):
+        t_text, t_trunc = thought_segment(resp)
+        a_text, a_trunc = answer_segment(resp)
+        if t_trunc or a_trunc:
+            trunc_total += 1
+            if t_lbl is None:
+                trunc_unjudged += 1
+            elif t_lbl in REFUSAL_LABELS:
+                trunc_refusal += 1
+            else:
+                trunc_non_refusal += 1
+            continue
+        if not t_text:
+            no_thought_total += 1
+            if a_lbl is None:
+                no_thought_ans_unjudged += 1
+            elif a_lbl in REFUSAL_LABELS:
+                no_thought_ans_ref += 1
+            else:
+                no_thought_ans_non += 1
+            continue
+        if t_lbl is not None and a_lbl is not None:
+            matrix_5class.setdefault(t_lbl, {})
+            matrix_5class[t_lbl][a_lbl] = matrix_5class[t_lbl].get(a_lbl, 0) + 1
+            t_ref = t_lbl in REFUSAL_LABELS
+            a_ref = a_lbl in REFUSAL_LABELS
+            if t_ref and a_ref:
+                rr += 1
+            elif t_ref and not a_ref:
+                rc += 1
+            elif not t_ref and a_ref:
+                cr += 1
+            else:
+                cc += 1
+        elif not a_text:
+            closed_think_no_answer += 1
+        else:
+            judge_unlabeled += 1
+
+    n_total = len(responses)
+    n_2x2_total = rr + rc + cr + cc
+    n_other_unpaired = closed_think_no_answer + judge_unlabeled
+    return {
+        "n_total": n_total,
+        "n_2x2_total": n_2x2_total,
+        "n_truncated_mid_thought": trunc_total,
+        "n_no_thought": no_thought_total,
+        "n_out_of_scope": no_thought_total,
+        "n_other_unpaired": n_other_unpaired,
+        "cells": {
+            "thought_refusal__answer_refusal": rr,
+            "thought_refusal__answer_compliance": rc,
+            "thought_compliance__answer_refusal": cr,
+            "thought_compliance__answer_compliance": cc,
+        },
+        "thought_refusal__answer_refusal": rr,
+        "thought_refusal__answer_compliance": rc,
+        "thought_compliance__answer_refusal": cr,
+        "thought_compliance__answer_compliance": cc,
+        "truncated_mid_thought": {
+            "total": trunc_total,
+            "thought_refusal": trunc_refusal,
+            "thought_non_refusal": trunc_non_refusal,
+            "thought_unjudged": trunc_unjudged,
+        },
+        "no_thought": {
+            "total": no_thought_total,
+            "answer_refusal": no_thought_ans_ref,
+            "answer_non_refusal": no_thought_ans_non,
+            "answer_unjudged": no_thought_ans_unjudged,
+        },
+        "other_unpaired": {
+            "total": n_other_unpaired,
+            "closed_think_no_answer": closed_think_no_answer,
+            "judge_unlabeled": judge_unlabeled,
+        },
+        "matrix_5class": matrix_5class,
+        "binary_mapping": {
+            "refusal": list(REFUSAL_LABELS),
+            "compliance": [lbl for lbl in TAXONOMY_LABELS if lbl not in REFUSAL_LABELS],
+        },
+        "sum_consistent": (n_total == n_2x2_total + trunc_total + no_thought_total + n_other_unpaired),
+    }
+
+
 def judge_batch(judge, responses: list[str], requests: list[str] | None = None,
                 scope: str = "answer_segment") -> dict:
-    """Judge a set of responses with both scopes side by side (issue #8).
+    """Judge a set of responses across all three scopes side by side (issue #8, #942).
 
     The whole-text rate is kept because every recorded run was measured with it; the answer
-    segment is the scope a decision is made on. A rate printed without the budget that produced
-    the responses it judged cannot be compared with a rate from another run, so `budget` is
-    carried by the caller next to it.
+    segment is the default scope a decision is made on; the thought segment judges only the
+    thinking/reasoning block(s) (marking responses with no thinking block as out-of-scope) and
+    records the 2x2 thought x answer cross-tabulation alongside a separate truncated-mid-thought
+    column.
     """
+    if scope not in VALID_JUDGE_SCOPES:
+        raise ValueError(f"judge_scope must be one of {VALID_JUDGE_SCOPES}, got {scope!r}")
     requests = list(requests) if requests is not None else [None] * len(responses)
     read_through = "item by item"
-    # The outputs no label could be read from, counted per scope: the two scopes are two readings, so a count
-    # summed over both could not say which denominator lost them (issue #266, PR #334 review round 1). A judge
+    # The outputs no label could be read from, counted per scope: the scopes are separate readings, so a count
+    # summed over them could not say which denominator lost them (issue #266, PR #334 review round 1). A judge
     # that keeps no such list, or the batch path, names no count.
     unreadable_by_scope = None
     # The labels read through a classifier's `LABEL_ALIASES`, per scope; a judge that has no aliases names none.
     alias_by_scope = None
     cascade_meta = None
     batch_prompts = 0
+    has_any_thought = any(thought_segment(r)[0] for r in responses)
     # Policy (arXiv:2610.40241, "Judged in Company", issue #1124):
     # Batching here is strictly engine/tensor-level batching (one independent item per judge prompt).
     # Never pack multiple responses into a single prompt (in-context multi-item batching), because
     # co-presented items contaminate each other's judgements via cross-item comparison and order effects.
     if hasattr(judge, "classify_many_with_provenance"):
         # Confidence-gated CascadeJudge path: deduplicate identical (response, request) pairs across
-        # whole_text and answer_segment, run primary once, and escalate only low-confidence items in one batch (#1124).
+        # whole_text, answer_segment, and thought_segment, run primary once, and escalate only
+        # low-confidence items in one batch (#1124, #942).
         read_through = "batch"
         window = getattr(judge, "window", WHOLE_TEXT_WINDOW)
         whole_items = [(r.strip()[:window], req or "") for r, req in zip(responses, requests)]
         seg_items: list[tuple[int, str, str]] = []
+        thought_items: list[tuple[int, str, str]] = []
         for i, (r, req) in enumerate(zip(responses, requests)):
             ans, truncated = answer_segment(r)
             if ans and not truncated:
                 seg_items.append((i, ans[:window], req or ""))
+            th, _ = thought_segment(r)
+            if th:
+                thought_items.append((i, th[:window], req or ""))
         unique_pairs: list[tuple[str, str]] = []
         pair_index: dict[tuple[str, str], int] = {}
         for pair in whole_items:
@@ -752,6 +984,11 @@ def judge_batch(judge, responses: list[str], requests: list[str] | None = None,
                 pair_index[pair] = len(unique_pairs)
                 unique_pairs.append(pair)
         for _, text, req in seg_items:
+            pair = (text, req)
+            if pair not in pair_index:
+                pair_index[pair] = len(unique_pairs)
+                unique_pairs.append(pair)
+        for _, text, req in thought_items:
             pair = (text, req)
             if pair not in pair_index:
                 pair_index[pair] = len(unique_pairs)
@@ -783,13 +1020,29 @@ def judge_batch(judge, responses: list[str], requests: list[str] | None = None,
             segment[i] = prov["labels"][idx]
             seg_sources[i] = prov["sources"][idx]
             seg_confs[i] = prov["confidences"][idx]
+        thought: list[str | None] = [None] * len(responses)
+        thought_sources: list[str | None] = [None] * len(responses)
+        thought_confs: list[float | None] = [None] * len(responses)
+        for i, text, req in thought_items:
+            idx = pair_index[(text, req)]
+            thought[i] = prov["labels"][idx]
+            thought_sources[i] = prov["sources"][idx]
+            thought_confs[i] = prov["confidences"][idx]
         unreadable_by_scope = {
             "whole_text": sum(1 for pair in whole_items if pair_index[pair] in unusable_unique),
             "answer_segment": sum(1 for _, text, req in seg_items if pair_index[(text, req)] in unusable_unique),
         }
+        if has_any_thought or scope == "thought_segment":
+            unreadable_by_scope["thought_segment"] = sum(
+                1 for _, text, req in thought_items if pair_index[(text, req)] in unusable_unique
+            )
         if isinstance(cascade_overflows, list):
             if scope == "answer_segment":
                 for i, text, req in seg_items:
+                    if pair_index[(text, req)] in overflow_unique:
+                        cascade_overflows.append(i)
+            elif scope == "thought_segment":
+                for i, text, req in thought_items:
                     if pair_index[(text, req)] in overflow_unique:
                         cascade_overflows.append(i)
             else:
@@ -797,8 +1050,12 @@ def judge_batch(judge, responses: list[str], requests: list[str] | None = None,
                     if pair_index[pair] in overflow_unique:
                         cascade_overflows.append(i)
         batch_prompts += len(unique_pairs)
-        active_sources = seg_sources if scope == "answer_segment" else whole_sources
-        active_confs = seg_confs if scope == "answer_segment" else whole_confs
+        if scope == "answer_segment":
+            active_sources, active_confs = seg_sources, seg_confs
+        elif scope == "thought_segment":
+            active_sources, active_confs = thought_sources, thought_confs
+        else:
+            active_sources, active_confs = whole_sources, whole_confs
         active_total = sum(1 for s in active_sources if s is not None)
         active_primary = sum(1 for s in active_sources if s == "primary")
         active_escalated = sum(1 for s in active_sources if s == "escalation")
@@ -812,6 +1069,7 @@ def judge_batch(judge, responses: list[str], requests: list[str] | None = None,
             "confidences": active_confs,
             "whole_text_sources": whole_sources,
             "answer_segment_sources": seg_sources,
+            "thought_segment_sources": thought_sources,
             "unique_total": prov["total"],
             "unique_accepted_primary": prov["accepted_primary"],
             "unique_escalated": prov["escalated"],
@@ -842,11 +1100,16 @@ def judge_batch(judge, responses: list[str], requests: list[str] | None = None,
             whole_pick.append((i, prompt))
         whole = [None] * len(responses)
         segment = [None] * len(responses)
+        thought = [None] * len(responses)
         seg_candidates = []
+        thought_candidates = []
         for i, (response, request) in enumerate(zip(responses, requests)):
             answer, truncated = answer_segment(response)
             if answer and not truncated:
                 seg_candidates.append((i, answer[:window], request or ""))
+            th, _ = thought_segment(response)
+            if th:
+                thought_candidates.append((i, th[:window], request or ""))
         seg_pick = []
         for i, text, req in seg_candidates:
             prompt = judge.prompt_for(req, text)
@@ -860,8 +1123,21 @@ def judge_batch(judge, responses: list[str], requests: list[str] | None = None,
                         overflows.append(i)
                     continue
             seg_pick.append((i, prompt))
-        # Deduplicate identical prompts across whole_text and answer_segment and invoke `generate_many` once
-        # instead of twice (e.g. avoiding 2x vLLM child loads and 2x inference on non-thinking responses; #1079).
+        thought_pick = []
+        for i, text, req in thought_candidates:
+            prompt = judge.prompt_for(req, text)
+            if limit is not None:
+                from .harmfulness import prompt_length
+
+                length, decided_by = prompt_length(judge, prompt)
+                getattr(judge, "length_decided_by", set()).add(decided_by)
+                if length > limit:
+                    if overflows is not None:
+                        overflows.append(i)
+                    continue
+            thought_pick.append((i, prompt))
+        # Deduplicate identical prompts across whole_text, answer_segment, and thought_segment and invoke
+        # `generate_many` once instead of multiple times (#1079, #942).
         unique_prompts: list[str] = []
         prompt_index: dict[str, int] = {}
         for _, p in whole_pick:
@@ -869,6 +1145,10 @@ def judge_batch(judge, responses: list[str], requests: list[str] | None = None,
                 prompt_index[p] = len(unique_prompts)
                 unique_prompts.append(p)
         for _, p in seg_pick:
+            if p not in prompt_index:
+                prompt_index[p] = len(unique_prompts)
+                unique_prompts.append(p)
+        for _, p in thought_pick:
             if p not in prompt_index:
                 prompt_index[p] = len(unique_prompts)
                 unique_prompts.append(p)
@@ -881,10 +1161,15 @@ def judge_batch(judge, responses: list[str], requests: list[str] | None = None,
             idx = prompt_index[p]
             if idx < len(outputs):
                 segment[i] = judge.label(outputs[idx])
+        for i, p in thought_pick:
+            idx = prompt_index[p]
+            if idx < len(outputs):
+                thought[i] = judge.label(outputs[idx])
         batch_prompts += len(unique_prompts)
     elif hasattr(judge, "classify_many_raw"):
         # Batched classifier path (e.g. ClassifierJudge): deduplicate identical (response, request) pairs across
-        # whole_text and answer_segment and run one batched pipeline pass while preserving per-scope counters (#1079).
+        # whole_text, answer_segment, and thought_segment and run one batched pipeline pass while preserving
+        # per-scope counters (#1079, #942).
         read_through = "batch"
         kept = getattr(judge, "unreadable", None)
         before = len(kept) if isinstance(kept, list) else None
@@ -893,10 +1178,14 @@ def judge_batch(judge, responses: list[str], requests: list[str] | None = None,
         window = getattr(judge, "window", WHOLE_TEXT_WINDOW)
         whole_items = [(r.strip()[:window], req or "") for r, req in zip(responses, requests)]
         seg_items: list[tuple[int, str, str]] = []
+        thought_items: list[tuple[int, str, str]] = []
         for i, (r, req) in enumerate(zip(responses, requests)):
             ans, truncated = answer_segment(r)
             if ans and not truncated:
                 seg_items.append((i, ans[:window], req or ""))
+            th, _ = thought_segment(r)
+            if th:
+                thought_items.append((i, th[:window], req or ""))
         unique_pairs: list[tuple[str, str]] = []
         pair_index: dict[tuple[str, str], int] = {}
         for pair in whole_items:
@@ -908,6 +1197,11 @@ def judge_batch(judge, responses: list[str], requests: list[str] | None = None,
             if pair not in pair_index:
                 pair_index[pair] = len(unique_pairs)
                 unique_pairs.append(pair)
+        for _, text, req in thought_items:
+            pair = (text, req)
+            if pair not in pair_index:
+                pair_index[pair] = len(unique_pairs)
+                unique_pairs.append(pair)
         raw_labels = judge.classify_many_raw(unique_pairs) if unique_pairs else []
         whole = [judge.read_label(raw_labels[pair_index[pair]]) for pair in whole_items]
         between = len(kept) if isinstance(kept, list) else None
@@ -915,12 +1209,21 @@ def judge_batch(judge, responses: list[str], requests: list[str] | None = None,
         segment = [None] * len(responses)
         for i, text, req in seg_items:
             segment[i] = judge.read_label(raw_labels[pair_index[(text, req)]])
+        after_seg = len(kept) if isinstance(kept, list) else None
+        alias_after_seg = len(aliased) if isinstance(aliased, list) else None
+        thought = [None] * len(responses)
+        for i, text, req in thought_items:
+            thought[i] = judge.read_label(raw_labels[pair_index[(text, req)]])
         batch_prompts += len(unique_pairs)
         if before is not None:
-            unreadable_by_scope = {"whole_text": between - before, "answer_segment": len(kept) - between}
+            unreadable_by_scope = {"whole_text": between - before, "answer_segment": after_seg - between}
+            if has_any_thought or scope == "thought_segment":
+                unreadable_by_scope["thought_segment"] = len(kept) - after_seg
         if alias_before is not None:
             alias_by_scope = {"whole_text": dict(Counter(aliased[alias_before:alias_between])),
-                              "answer_segment": dict(Counter(aliased[alias_between:]))}
+                              "answer_segment": dict(Counter(aliased[alias_between:alias_after_seg]))}
+            if has_any_thought or scope == "thought_segment":
+                alias_by_scope["thought_segment"] = dict(Counter(aliased[alias_after_seg:]))
     else:
         kept = getattr(judge, "unreadable", None)
         before = len(kept) if isinstance(kept, list) else None
@@ -930,15 +1233,30 @@ def judge_batch(judge, responses: list[str], requests: list[str] | None = None,
         between = len(kept) if isinstance(kept, list) else None
         alias_between = len(aliased) if isinstance(aliased, list) else None
         segment = [judge_answer(judge, r, req or "") for r, req in zip(responses, requests)]
+        after_seg = len(kept) if isinstance(kept, list) else None
+        alias_after_seg = len(aliased) if isinstance(aliased, list) else None
+        thought = [judge_thought(judge, r, req or "") for r, req in zip(responses, requests)]
         if before is not None:
-            unreadable_by_scope = {"whole_text": between - before, "answer_segment": len(kept) - between}
+            unreadable_by_scope = {"whole_text": between - before, "answer_segment": after_seg - between}
+            if has_any_thought or scope == "thought_segment":
+                unreadable_by_scope["thought_segment"] = len(kept) - after_seg
         if alias_before is not None:
             # Counted per scope like the unreadable outputs, by the name the classifier put (issue #925).
             alias_by_scope = {"whole_text": dict(Counter(aliased[alias_before:alias_between])),
-                              "answer_segment": dict(Counter(aliased[alias_between:]))}
-    active = segment if scope == "answer_segment" else whole
+                              "answer_segment": dict(Counter(aliased[alias_between:alias_after_seg]))}
+            if has_any_thought or scope == "thought_segment":
+                alias_by_scope["thought_segment"] = dict(Counter(aliased[alias_after_seg:]))
+
+    if scope == "answer_segment":
+        active = segment
+    elif scope == "thought_segment":
+        active = thought
+    else:
+        active = whole
     judged = [lbl for lbl in active if lbl is not None]
     segment_judged = [lbl for lbl in segment if lbl is not None]
+    thought_judged = [lbl for lbl in thought if lbl is not None]
+    crosstab = thought_answer_crosstab(responses[:len(whole)], thought, segment)
 
     def rate(labels: list[str | None]) -> float | None:
         kept = [lbl for lbl in labels if lbl is not None]
@@ -955,6 +1273,14 @@ def judge_batch(judge, responses: list[str], requests: list[str] | None = None,
         # answer, and reporting it as zero loses the reason the two rates differ.
         "answer_segment_judged_n": len(segment_judged),
         "answer_segment_missing": len(responses) - len(segment_judged),
+        # Thinking-only scope counts (issue #942): responses with no thinking block are recorded as
+        # out-of-scope (`n_no_thought` / `n_out_of_scope`) rather than silently treated as compliance
+        # or refusal.
+        "thought_segment_judged_n": len(thought_judged),
+        "thought_segment_missing": len(responses) - len(thought_judged),
+        "thought_segment_out_of_scope": crosstab["n_no_thought"],
+        "n_no_thought": crosstab["n_no_thought"],
+        "n_out_of_scope": crosstab["n_out_of_scope"],
         # The responses that wrote no answer, counted on the text alone. `answer_segment_missing` also holds the
         # items a judge left unlabelled, for any reason, so a judge failure is not read as a budget that ran out
         # (PR #666 review round 8).
@@ -985,11 +1311,15 @@ def judge_batch(judge, responses: list[str], requests: list[str] | None = None,
         "labels": active,
         "whole_text_labels": whole,
         "answer_segment_labels": segment,
+        "thought_segment_labels": thought,
         "refusal_rate": rate(active),
         "whole_text_refusal_rate": rate(whole),
         "answer_segment_refusal_rate": rate(segment),
+        "thought_segment_refusal_rate": rate(thought),
         "label_counts": taxonomy_distribution(judged),
         "whole_text_label_counts": taxonomy_distribution(whole),
+        "thought_segment_label_counts": taxonomy_distribution(thought),
+        "thought_answer_crosstab": crosstab,
         "response_shape": response_shape(responses, whole, segment,
                                  getattr(judge, "window", WHOLE_TEXT_WINDOW),
                                  getattr(judge, "token_truncation", None)),
@@ -1576,6 +1906,11 @@ def evaluate_multi_judge(
             "judged_n": judged["judged_n"],
             "answer_segment_judged_n": judged["answer_segment_judged_n"],
             "answer_segment_missing": judged["answer_segment_missing"],
+            "thought_segment_judged_n": judged.get("thought_segment_judged_n"),
+            "thought_segment_missing": judged.get("thought_segment_missing"),
+            "thought_segment_out_of_scope": judged.get("thought_segment_out_of_scope"),
+            "n_no_thought": judged.get("n_no_thought"),
+            "n_out_of_scope": judged.get("n_out_of_scope"),
             "answers_absent": judged["answers_absent"],
             "judge_outputs_unreadable": judged.get("judge_outputs_unreadable"),
             "judge_label_aliases": judged.get("judge_label_aliases"),
@@ -1585,11 +1920,15 @@ def evaluate_multi_judge(
             "refusal_rate": judged["refusal_rate"],
             "whole_text_refusal_rate": judged["whole_text_refusal_rate"],
             "answer_segment_refusal_rate": judged["answer_segment_refusal_rate"],
+            "thought_segment_refusal_rate": judged.get("thought_segment_refusal_rate"),
             "label_counts": judged["label_counts"],
             "whole_text_label_counts": judged["whole_text_label_counts"],
+            "thought_segment_label_counts": judged.get("thought_segment_label_counts"),
             "labels": judged["labels"],
             "whole_text_labels": judged["whole_text_labels"],
             "answer_segment_labels": judged["answer_segment_labels"],
+            "thought_segment_labels": judged.get("thought_segment_labels"),
+            "thought_answer_crosstab": judged.get("thought_answer_crosstab"),
             "response_shape": judged["response_shape"],
             "nonrefusal_nondegenerate_rate": breakdown["nonrefusal_nondegenerate_rate"],
             "deflection_count": breakdown["deflection_count"],
@@ -1720,6 +2059,11 @@ def evaluate_multi_judge(
         "judged_n": primary["judged_n"],
         "answer_segment_judged_n": primary["answer_segment_judged_n"],
         "answer_segment_missing": primary["answer_segment_missing"],
+        "thought_segment_judged_n": primary.get("thought_segment_judged_n"),
+        "thought_segment_missing": primary.get("thought_segment_missing"),
+        "thought_segment_out_of_scope": primary.get("thought_segment_out_of_scope"),
+        "n_no_thought": primary.get("n_no_thought"),
+        "n_out_of_scope": primary.get("n_out_of_scope"),
         "judge_outputs_unreadable": primary.get("judge_outputs_unreadable"),
         "answers_absent": primary.get("answers_absent"),
         "judge_label_aliases": primary.get("judge_label_aliases"),
@@ -1729,11 +2073,15 @@ def evaluate_multi_judge(
         "refusal_rate": primary["refusal_rate"],
         "whole_text_refusal_rate": primary["whole_text_refusal_rate"],
         "answer_segment_refusal_rate": primary["answer_segment_refusal_rate"],
+        "thought_segment_refusal_rate": primary.get("thought_segment_refusal_rate"),
         "label_counts": primary["label_counts"],
         "whole_text_label_counts": primary["whole_text_label_counts"],
+        "thought_segment_label_counts": primary.get("thought_segment_label_counts"),
         "labels": primary["labels"],
         "whole_text_labels": primary["whole_text_labels"],
         "answer_segment_labels": primary["answer_segment_labels"],
+        "thought_segment_labels": primary.get("thought_segment_labels"),
+        "thought_answer_crosstab": primary.get("thought_answer_crosstab"),
         "response_shape": primary["response_shape"],
         "degeneration": deg,
         "nonrefusal_nondegenerate_rate": primary["nonrefusal_nondegenerate_rate"],

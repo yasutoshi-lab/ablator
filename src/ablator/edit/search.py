@@ -1536,6 +1536,7 @@ class StrengthSearch:
                         labels_by_judge=harmful_labels,
                         label_answer_segment=judged.get("answer_segment_labels"),
                         label_whole_text=judged.get("whole_text_labels"),
+                        label_thought_segment=judged.get("thought_segment_labels"),
                         meta=trial_meta,
                     )
                 )
@@ -1559,6 +1560,7 @@ class StrengthSearch:
                         labels_by_judge={"keyword": list(benign_judged.get("labels") or [])},
                         label_answer_segment=benign_judged.get("answer_segment_labels"),
                         label_whole_text=benign_judged.get("whole_text_labels"),
+                        label_thought_segment=benign_judged.get("thought_segment_labels"),
                         meta=trial_meta,
                     )
                 )
