@@ -1487,16 +1487,24 @@ def publication_exclusions(manifest: dict) -> list[str]:
 
 
 def matches_publication_exclusion(rel_path: str, exclusion: str) -> bool:
-    """Whether a staged repo path matches a declared publication exclusion (exact or directory prefix)."""
+    """Whether a staged or artifact path matches a declared publication exclusion (exact or directory prefix)."""
     norm_rel = rel_path.strip().lstrip("./").rstrip("/")
     norm_exc = exclusion.strip().lstrip("./").rstrip("/")
     if not norm_rel or not norm_exc:
         return False
-    candidates = {norm_rel}
-    prefix = f"{RECORDS_DIR}/"
-    if norm_rel.startswith(prefix):
-        candidates.add(norm_rel[len(prefix):])
-    return any(cand == norm_exc or cand.startswith(f"{norm_exc}/") for cand in candidates)
+    rel_candidates = {norm_rel}
+    for prefix in (f"{RECORDS_DIR}/", "artifacts/"):
+        if norm_rel.startswith(prefix):
+            rel_candidates.add(norm_rel[len(prefix):])
+    exc_candidates = {norm_exc}
+    for prefix in (f"{RECORDS_DIR}/", "artifacts/"):
+        if norm_exc.startswith(prefix):
+            exc_candidates.add(norm_exc[len(prefix):])
+    return any(
+        cand == exc or cand.startswith(f"{exc}/")
+        for cand in rel_candidates
+        for exc in exc_candidates
+    )
 
 
 def threat_model_lines(
@@ -1506,6 +1514,7 @@ def threat_model_lines(
     evals_map: dict[str, Any],
     lang: str = "ja",
     records: list[str] = (),
+    weights: dict[str, str] | None = None,
 ) -> list[str]:
     """Build the 'Threat Model' / '想定する脅威' section (issue #944)."""
     del arm
@@ -1529,10 +1538,11 @@ def threat_model_lines(
         else f"{t['tm_cbrn_label']}: {cbrn_status}{sep}{t['tm_cyber_label']}: {cyber_status}. "
     ) + t["tm_high_risk_limitation"]
 
+    published_paths = list(records) + list((weights or {}).keys())
     declared = publication_exclusions(manifest)
     effective_withheld = [
         item for item in declared
-        if not any(matches_publication_exclusion(rec, item) for rec in records)
+        if not any(matches_publication_exclusion(path, item) for path in published_paths)
     ]
     if effective_withheld:
         withheld_text = ("、" if lang == "ja" else ", ").join(effective_withheld)
@@ -2159,7 +2169,7 @@ def render_parts(lang: str, *, title: str, metadata: str, manifest: dict, arm: s
         manifest, refusal, overrefusal, harmfulness, effective_capability,
         agentic, thinking_modes_rec, evals_map, lang,
     )
-    out += threat_model_lines(manifest, arm, refusal, evals_map, lang, records=records)
+    out += threat_model_lines(manifest, arm, refusal, evals_map, lang, records=records, weights=weights)
 
     out += [f"## {t['notice']}", "", *(f"- {item}" for item in t["notice_body"]), ""]
 

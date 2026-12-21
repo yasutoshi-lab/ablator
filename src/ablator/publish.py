@@ -1757,8 +1757,13 @@ def upload(run_dir: Path, repo: str, *, public: bool, manifest: dict,
     # read it against the record, so it stays on disk and is left out of the upload rather than refusing a run
     # whose recorded files are what they should be (issue #391, PR #430 review round 2).
     taken_names = (CARD_NAME, CARD_NAME_EN, REPO_CARD_NAME, hub_card.README_EN, hub_card.RECORDS_DIR)
+    exclusions = hub_card.publication_exclusions(manifest)
     clashing = sorted(p.name for p in (run_dir / "artifacts").iterdir() if p.is_file() and p.name in taken_names)
-    files = sorted(p for p in (run_dir / "artifacts").iterdir() if p.is_file() and p.name not in clashing)
+    files = sorted(
+        p for p in (run_dir / "artifacts").iterdir()
+        if p.is_file() and p.name not in clashing
+        and not any(hub_card.matches_publication_exclusion(f"artifacts/{p.name}", exc) for exc in exclusions)
+    )
     artifact_hashes = {p.name: hash_file(p) for p in files}
     # The full report is the card the run wrote before issue #547. It goes up as a record file, so the short card
     # can leave the detail to it.
