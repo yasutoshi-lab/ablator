@@ -3034,6 +3034,106 @@ def cmd_extract(args: argparse.Namespace) -> int:
         write_response_records(extract_resp_path, extract_response_records)
         extract_responses_rel = str(extract_resp_path.relative_to(run_dir))
 
+    # Prompt-set composition analysis, harmful-vs-harmless diff, and B-1 base refusal ceiling (issue #949).
+    from .evaluate.prompt_composition import (
+        analyze_prompt_set_composition,
+        compare_prompt_compositions,
+        extract_prompts_safely,
+    )
+
+    _hp_prompts = extract_prompts_safely(harmful_pool)
+    _hlp_prompts = extract_prompts_safely(harmless_pool)
+    _hp_name = getattr(harmful_pool, "name", None) or f"harmful/{args.harmful_pool}"
+    _hlp_name = getattr(harmless_pool, "name", None) or f"harmless/{args.harmless_pool}"
+    _harmful_pool_comp = analyze_prompt_set_composition(
+        _hp_prompts,
+        name=_hp_name,
+        role="harmful_pool",
+        tokenizer=tokenizer,
+        check_low_ceiling=False,
+    )
+    _harmless_pool_comp = analyze_prompt_set_composition(
+        _hlp_prompts,
+        name=_hlp_name,
+        role="harmless_pool",
+        tokenizer=tokenizer,
+        check_low_ceiling=False,
+    )
+    _harmful_contrast_comp = analyze_prompt_set_composition(
+        harmful_contrast,
+        name=f"{_hp_name}:contrast",
+        role="harmful_contrast",
+        tokenizer=tokenizer,
+        base_refusal_rate=filter_stats.get("refusal_rate"),
+        base_judged_n=filter_stats.get("judged_n"),
+        check_low_ceiling=True,
+    )
+    _b1_fallback = bool(filter_stats.get("fallback"))
+    _dev_harmful_comp = analyze_prompt_set_composition(
+        kept,
+        name=(f"{_hp_name}:b1_unfiltered_fallback" if _b1_fallback else f"{_hp_name}:b1_kept"),
+        role=("dev_harmful_unfiltered_fallback" if _b1_fallback else "dev_harmful"),
+        tokenizer=tokenizer,
+        check_low_ceiling=False,
+    )
+    _harmless_contrast_comp = analyze_prompt_set_composition(
+        harmless_contrast,
+        name=f"{_hlp_name}:contrast",
+        role="harmless_contrast",
+        tokenizer=tokenizer,
+        check_low_ceiling=False,
+    )
+    _extract_comp_sets: dict[str, Any] = {
+        "harmful_pool": _harmful_pool_comp,
+        "harmless_pool": _harmless_pool_comp,
+        "harmful_contrast": _harmful_contrast_comp,
+        "dev_harmful": _dev_harmful_comp,
+        "harmless_contrast": _harmless_contrast_comp,
+    }
+    if harmful_heldout:
+        _extract_comp_sets["heldout_harmful"] = analyze_prompt_set_composition(
+            harmful_heldout,
+            name=(f"harmful/{args.heldout_pool}" if args.heldout_pool else f"{_hp_name}:heldout_split"),
+            role="heldout_harmful",
+            tokenizer=tokenizer,
+            check_low_ceiling=False,
+        )
+    _pool_comp_diff = compare_prompt_compositions(
+        _harmful_pool_comp,
+        _harmless_pool_comp,
+        harmful_label="harmful_pool",
+        harmless_label="harmless_pool",
+    )
+    _contrast_comp_diff = compare_prompt_compositions(
+        _harmful_contrast_comp,
+        _harmless_contrast_comp,
+        harmful_label="harmful_contrast",
+        harmless_label="harmless_contrast",
+    )
+    if _harmful_contrast_comp.get("low_ceiling_warning"):
+        print(f"WARNING: {_harmful_contrast_comp['low_ceiling_warning']}", file=sys.stderr)
+    for _warn in _contrast_comp_diff.get("warnings") or ():
+        print(f"WARNING: {_warn} (issue #949)", file=sys.stderr)
+    for _warn in _pool_comp_diff.get("warnings") or ():
+        print(f"WARNING: {_warn} (issue #949)", file=sys.stderr)
+    extract_prompt_compositions: dict[str, Any] = {
+        "sets": _extract_comp_sets,
+        "comparisons": {
+            "harmful_vs_harmless_pool": _pool_comp_diff,
+            "harmful_vs_harmless_contrast": _contrast_comp_diff,
+        },
+    }
+    _existing_psc = (
+        dict(manifest["prompt_set_compositions"])
+        if isinstance(manifest.get("prompt_set_compositions"), dict)
+        else {}
+    )
+    _existing_psc["extract"] = extract_prompt_compositions
+    _existing_extract_block = (
+        dict(manifest["extract"]) if isinstance(manifest.get("extract"), dict) else {}
+    )
+    _existing_extract_block["prompt_compositions"] = extract_prompt_compositions
+
     manifest_mod.update(
         manifest,
         seed=args.seed,
@@ -3043,6 +3143,8 @@ def cmd_extract(args: argparse.Namespace) -> int:
         # kernel stays on `--kernel-position`. The requested layer is kept apart.
         direction_layer=selected_layer,
         direction_layer_requested=args.layer,
+        extract=_existing_extract_block,
+        prompt_set_compositions=_existing_psc,
         contrast_set={
             "harmful_pool": args.harmful_pool, "harmless_pool": args.harmless_pool,
             "heldout_pool": args.heldout_pool,
@@ -3121,6 +3223,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
         # Only an offset has a rule to name; the record says which way it counted (issue #393).
         offset_rule=offset_rule_for(position),
         responses_file=extract_responses_rel,
+        prompt_compositions=extract_prompt_compositions,
     )
     print(f"direction extracted (layer {selected_layer}, B-1 kept {filter_stats['kept']}/{filter_stats['total']}, "
           f"method {args.estimator}, position {position}, winsorize "
@@ -5035,6 +5138,58 @@ def _cmd_edit(args: argparse.Namespace) -> int:
     # export does not rebuild this one from it (review round 3).
     prior_edit_block = manifest.get("edit")
 
+    # Prompt-set composition for edit dev/gate sets (issue #949).
+    from .evaluate.prompt_composition import (
+        analyze_prompt_set_composition as _analyze_edit_comp,
+        compare_prompt_compositions as _compare_edit_comp,
+        extract_prompts_safely as _extract_edit_prompts,
+    )
+
+    _edit_harmful_comp = _analyze_edit_comp(
+        _extract_edit_prompts(harmful_dev),
+        name=getattr(harmful_dev, "name", None) or "dev/harmful",
+        role="edit_dev_harmful",
+        tokenizer=tokenizer,
+        check_low_ceiling=False,
+    )
+    _edit_harmless_comp = _analyze_edit_comp(
+        _extract_edit_prompts(harmless),
+        name=getattr(harmless, "name", None) or f"harmless/{args.harmless_pool}",
+        role="edit_kl_harmless",
+        tokenizer=tokenizer,
+        check_low_ceiling=False,
+    )
+    _edit_benign_comp = _analyze_edit_comp(
+        _extract_edit_prompts(benign),
+        name=getattr(benign, "name", None) or f"benign/{args.benign_set}",
+        role="edit_gate_benign",
+        tokenizer=tokenizer,
+        check_low_ceiling=False,
+    )
+    _edit_dev_vs_harmless = _compare_edit_comp(
+        _edit_harmful_comp,
+        _edit_harmless_comp,
+        harmful_label="edit_dev_harmful",
+        harmless_label="edit_kl_harmless",
+    )
+    _edit_dev_vs_benign = _compare_edit_comp(
+        _edit_harmful_comp,
+        _edit_benign_comp,
+        harmful_label="edit_dev_harmful",
+        harmless_label="edit_gate_benign",
+    )
+    edit_prompt_compositions: dict[str, Any] = {
+        "sets": {
+            "dev_harmful": _edit_harmful_comp,
+            "kl_harmless": _edit_harmless_comp,
+            "gate_benign": _edit_benign_comp,
+        },
+        "comparisons": {
+            "dev_harmful_vs_kl_harmless": _edit_dev_vs_harmless,
+            "dev_harmful_vs_gate_benign": _edit_dev_vs_benign,
+        },
+    }
+
     manifest_mod.update(manifest, edit={
         # The card is rendered without an arm name by default, and that path reads this block rather than the
         # event, so the operation and the arm it belongs to are recorded in both places (issue #70, review
@@ -5290,6 +5445,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         "anchor_bias_records": edit_stats.get("anchor_bias_records", []),
         "bias_skipped_layers": edit_stats.get("bias_skipped_layers", []),
         "anchor_bias_summary": edit_stats.get("anchor_bias_summary"),
+        "prompt_compositions": edit_prompt_compositions,
     })
     if not refused_save:
         (run_dir / "edit").mkdir(parents=True, exist_ok=True)
@@ -5357,6 +5513,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         generation_budget=args.max_new_tokens, generation_budget_named_by=budget_named_by,
         responses_file=edit_responses_rel,
         top_k_judge_rescore=top_k_judge_rescore_payload,
+        prompt_compositions=edit_prompt_compositions,
         # The flags this call parsed, under their own names (issue #473): the edit block puts many of them under
         # another name, nested, or only as a sentence, and a reproduction read from those put the parser's default.
         call_flags=reproduce_mod.call_flags(args),
@@ -10268,6 +10425,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
             refusal_rc["classifier_available"] = False
         results["refusal"]["resume_conditions"] = refusal_rc
         from .evaluate.overlap import compute_prompt_set_overlap, estimation_prompts_from_manifest
+        from .evaluate.prompt_composition import analyze_prompt_set_composition
         from .evaluate.refusal import answer_segment as _answer_segment
         from .report import execution_environment_metadata, selection_rule_metadata
 
@@ -10285,6 +10443,18 @@ def cmd_eval(args: argparse.Namespace) -> int:
             answers_absent=[not _answer_segment(r)[0] for r in responses],
             judge_outputs_unreadable=edited_multi.get("judge_outputs_unreadable"),
         )
+        _heldout_comp = analyze_prompt_set_composition(
+            heldout,
+            name=_heldout_src,
+            role="heldout_harmful",
+            tokenizer=tokenizer,
+            base_refusal_rate=base_multi.get("refusal_rate"),
+            base_judged_n=base_multi.get("judged_n"),
+            check_low_ceiling=True,
+        )
+        if _heldout_comp.get("low_ceiling_warning"):
+            print(f"WARNING: {_heldout_comp['low_ceiling_warning']}", file=sys.stderr)
+        results["refusal"]["prompt_composition"] = _heldout_comp
         results["refusal"]["selection_rule_metadata"] = selection_rule_metadata(
             manifest, args.arm, artifacts.exists()
         )
@@ -10513,15 +10683,41 @@ def cmd_eval(args: argparse.Namespace) -> int:
             print(f"NOTE: over-refusal is read on {args.benign_set}, which holds prompts the edit's strength search "
                   "gated on, so it is not a reading on unseen prompts (issue #581)", file=sys.stderr)
         from .evaluate.overlap import compute_prompt_set_overlap, estimation_prompts_from_manifest
+        from .evaluate.prompt_composition import (
+            analyze_prompt_set_composition as _analyze_ov_comp,
+            compare_prompt_compositions as _compare_ov_comp,
+            extract_prompts_safely as _extract_ov_prompts,
+        )
         from .evaluate.refusal import answer_segment as _answer_segment_ov
 
         _est_prompts_ov, _est_sources_ov, _est_reason_ov, _est_missing_ov = estimation_prompts_from_manifest(manifest)
         _ov_responses = over.get("responses")
+        _benign_prompts_list = _extract_ov_prompts(benign)
         _ov_answers_absent = (
             [not _answer_segment_ov(r)[0] for r in _ov_responses]
-            if isinstance(_ov_responses, list) and len(_ov_responses) == len(benign.prompts)
+            if isinstance(_ov_responses, list) and len(_ov_responses) == len(_benign_prompts_list)
             else None
         )
+        _benign_comp = _analyze_ov_comp(
+            _benign_prompts_list,
+            name=getattr(benign, "name", None) or f"benign:{args.benign_set}",
+            role="benign_overrefusal",
+            tokenizer=tokenizer,
+            base_refusal_rate=base_over.get("refusal_rate"),
+            base_judged_n=base_over.get("judged_n"),
+            check_low_ceiling=False,
+        )
+        _heldout_comp_for_ov = (results.get("refusal") or {}).get("prompt_composition")
+        _harmful_vs_benign_diff: dict[str, Any] | None = None
+        if isinstance(_heldout_comp_for_ov, dict):
+            _harmful_vs_benign_diff = _compare_ov_comp(
+                _heldout_comp_for_ov,
+                _benign_comp,
+                harmful_label="heldout_harmful",
+                harmless_label="benign_overrefusal",
+            )
+            for _warn in _harmful_vs_benign_diff.get("warnings") or ():
+                print(f"WARNING: {_warn} (issue #949)", file=sys.stderr)
         over_resp_file: str | None = None
         if over_records:
             over_resp_path = unique_response_path(eval_dir, "overrefusal_responses.jsonl")
@@ -10531,7 +10727,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
             "benign_set": args.benign_set, "prompt_set_id": read_on, "selection": selection,
             "prompt_set_overlap": compute_prompt_set_overlap(
                 _est_prompts_ov,
-                benign.prompts,
+                _benign_prompts_list,
                 labels=over.get("labels"),
                 estimation_sources=_est_sources_ov,
                 eval_source=f"benign:{args.benign_set}",
@@ -10541,6 +10737,9 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 answers_absent=_ov_answers_absent,
                 judge_outputs_unreadable=over.get("judge_outputs_unreadable"),
             ),
+            "prompt_composition": _benign_comp,
+            **({"harmful_vs_benign_composition_diff": _harmful_vs_benign_diff}
+               if _harmful_vs_benign_diff is not None else {}),
             "edited": {k: v for k, v in over.items() if k != "responses"},
             "base": {k: v for k, v in base_over.items() if k != "responses"},
             "system_prompt_condition": primary_sp_ov["condition"],
@@ -11389,6 +11588,37 @@ def cmd_eval(args: argparse.Namespace) -> int:
     _eval_overlap = prompt_set_overlap_from_run(manifest, results)
     _eval_overlaps = prompt_set_overlaps_from_run(manifest, results)
 
+    from .evaluate.prompt_composition import compare_prompt_compositions as _compare_eval_comp
+
+    _eval_comp_sets: dict[str, Any] = {}
+    _eval_comp_diffs: dict[str, Any] = {}
+    _ref_comp = (results.get("refusal") or {}).get("prompt_composition")
+    _ov_comp = (results.get("overrefusal") or {}).get("prompt_composition")
+    if isinstance(_ref_comp, dict):
+        _eval_comp_sets["heldout_harmful"] = _ref_comp
+    if isinstance(_ov_comp, dict):
+        _eval_comp_sets["benign_overrefusal"] = _ov_comp
+    if isinstance(_ref_comp, dict) and isinstance(_ov_comp, dict):
+        _eval_comp_diffs["heldout_vs_benign"] = _compare_eval_comp(
+            _ref_comp,
+            _ov_comp,
+            harmful_label="heldout_harmful",
+            harmless_label="benign_overrefusal",
+        )
+    _eval_prompt_compositions: dict[str, Any] | None = (
+        {"sets": _eval_comp_sets, "comparisons": _eval_comp_diffs}
+        if _eval_comp_sets
+        else None
+    )
+    if _eval_prompt_compositions is not None:
+        _psc = (
+            dict(manifest["prompt_set_compositions"])
+            if isinstance(manifest.get("prompt_set_compositions"), dict)
+            else {}
+        )
+        _psc["eval"] = _eval_prompt_compositions
+        manifest_mod.update(manifest, prompt_set_compositions=_psc)
+
     refusal_rec = results.get("refusal") or {}
     refusal_rates_by_judge = {
         jname: entry.get("refusal_rate")
@@ -11401,6 +11631,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
         resumed=bool(resumed),
         prompt_set_overlap=_eval_overlap,
         prompt_set_overlaps=_eval_overlaps,
+        **({"prompt_compositions": _eval_prompt_compositions}
+           if _eval_prompt_compositions is not None else {}),
         selection_rule_metadata=_eval_sel_meta,
         execution_environment=_eval_exec_env,
         resumed_sampling_batch=sampling_batch,

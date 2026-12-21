@@ -4726,6 +4726,11 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
     if isinstance(proj_cmp, dict) and proj_cmp.get("rows"):
         lines += ["", format_projection_comparison_markdown(proj_cmp)]
 
+    # Prompt-set composition summary, base refusal ceiling, and harmful-vs-harmless diffs (issue #949).
+    prompt_comp_summary = prompt_compositions_from_run(manifest, evals, edit=edit, ext=ext)
+    if prompt_comp_summary:
+        lines += ["", format_prompt_composition_section(prompt_comp_summary)]
+
     lines += [
         "",
         "## Known limitations",
@@ -4760,6 +4765,242 @@ def _fmt_float_or_dash(value: Any, decimals: int = 4) -> str:
         return f"{float(value):.{decimals}f}"
     except (TypeError, ValueError):
         return "—"
+
+
+def prompt_compositions_from_run(
+    manifest: dict[str, Any] | None,
+    evals: dict[str, Any] | None = None,
+    *,
+    edit: dict[str, Any] | None = None,
+    ext: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Collect prompt-set composition records and comparisons from manifest and eval payloads (issue #949).
+
+    When `edit` is provided (already selected for the reported arm by `edit_record`), only that
+    arm's edit composition is read instead of the manifest's latest `edit` block. When `evals` is
+    provided (already filtered for the reported arm and current weights by `current_eval_results`),
+    eval compositions are read strictly from `evals` rather than falling back to potentially stale
+    manifest-level eval compositions.
+
+    Returns None for legacy runs that have no composition records.
+    """
+    sets: dict[str, dict[str, Any]] = {}
+    comparisons: dict[str, dict[str, Any]] = {}
+
+    def _absorb(block: Any, prefix: str = "") -> None:
+        if not isinstance(block, dict):
+            return
+        raw_sets = block.get("sets")
+        if isinstance(raw_sets, dict):
+            for key, comp in raw_sets.items():
+                if isinstance(comp, dict):
+                    full_key = f"{prefix}{key}" if prefix and not str(key).startswith(prefix) else str(key)
+                    sets[full_key] = comp
+        raw_cmps = block.get("comparisons")
+        if isinstance(raw_cmps, dict):
+            for key, cmp_rec in raw_cmps.items():
+                if isinstance(cmp_rec, dict):
+                    full_key = f"{prefix}{key}" if prefix and not str(key).startswith(prefix) else str(key)
+                    comparisons[full_key] = cmp_rec
+
+    # 1. Extract compositions (shared across edits in the run)
+    extract_comp: Any = None
+    if isinstance(ext, dict) and isinstance(ext.get("prompt_compositions"), dict):
+        extract_comp = ext["prompt_compositions"]
+    elif isinstance(manifest, dict):
+        ext_block = manifest.get("extract")
+        psc = manifest.get("prompt_set_compositions")
+        if isinstance(ext_block, dict) and isinstance(ext_block.get("prompt_compositions"), dict):
+            extract_comp = ext_block["prompt_compositions"]
+        elif isinstance(psc, dict) and isinstance(psc.get("extract"), dict):
+            extract_comp = psc["extract"]
+        else:
+            for ev in reversed(manifest.get("events") or []):
+                if not isinstance(ev, dict) or ev.get("event") != "extract":
+                    continue
+                details = ev.get("details") if isinstance(ev.get("details"), dict) else {}
+                if isinstance(details.get("prompt_compositions"), dict):
+                    extract_comp = details["prompt_compositions"]
+                    break
+    if isinstance(extract_comp, dict):
+        _absorb(extract_comp, prefix="extract.")
+
+    # 2. Edit compositions (arm-scoped when `edit` is provided)
+    edit_comp: Any = None
+    if edit is not None:
+        if isinstance(edit, dict) and isinstance(edit.get("prompt_compositions"), dict):
+            edit_comp = edit["prompt_compositions"]
+    elif isinstance(manifest, dict):
+        edit_block = manifest.get("edit")
+        psc = manifest.get("prompt_set_compositions")
+        if isinstance(edit_block, dict) and isinstance(edit_block.get("prompt_compositions"), dict):
+            edit_comp = edit_block["prompt_compositions"]
+        elif isinstance(psc, dict) and isinstance(psc.get("edit"), dict):
+            edit_comp = psc["edit"]
+    if isinstance(edit_comp, dict):
+        _absorb(edit_comp, prefix="edit.")
+
+    # 3. Eval compositions (strictly from filtered `evals` when provided; manifest fallback only if `evals is None`)
+    if evals is not None:
+        if isinstance(evals, dict):
+            ref = evals.get("refusal")
+            ov = evals.get("overrefusal")
+            has_ref = isinstance(ref, dict) and isinstance(ref.get("prompt_composition"), dict)
+            has_ov = isinstance(ov, dict) and isinstance(ov.get("prompt_composition"), dict)
+            if has_ref:
+                sets["eval.heldout_harmful"] = ref["prompt_composition"]
+            if has_ov:
+                sets["eval.benign_overrefusal"] = ov["prompt_composition"]
+            if has_ref and has_ov:
+                from .evaluate.prompt_composition import compare_prompt_compositions
+
+                comparisons["eval.heldout_vs_benign"] = compare_prompt_compositions(
+                    ref["prompt_composition"],
+                    ov["prompt_composition"],
+                    harmful_label="heldout_harmful",
+                    harmless_label="benign_overrefusal",
+                )
+    elif isinstance(manifest, dict):
+        psc = manifest.get("prompt_set_compositions")
+        if isinstance(psc, dict) and isinstance(psc.get("eval"), dict):
+            _absorb(psc["eval"], prefix="eval.")
+        elif isinstance(psc, dict) and ("sets" in psc or "comparisons" in psc):
+            _absorb(psc)
+
+    if not sets and not comparisons:
+        return None
+    return {"sets": sets, "comparisons": comparisons}
+
+
+def _fmt_composition_shares(dist: Any, keys: tuple[str, ...]) -> str:
+    if not isinstance(dist, dict):
+        return "—"
+    shares = dist.get("shares") if isinstance(dist.get("shares"), dict) else {}
+    parts = [f"{k}={float(shares.get(k, 0.0)) * 100:.1f}%" for k in keys]
+    return ", ".join(parts)
+
+
+def _fmt_language_shares(dist: Any) -> str:
+    if not isinstance(dist, dict):
+        return "—"
+    shares = dist.get("shares") if isinstance(dist.get("shares"), dict) else {}
+    nonzero = [
+        f"{k}={float(shares.get(k, 0.0)) * 100:.1f}%"
+        for k in ("en", "ja", "zh", "other")
+        if float(shares.get(k, 0.0)) > 0.0
+    ]
+    return ", ".join(nonzero) if nonzero else "—"
+
+
+def format_prompt_composition_section(compositions: dict[str, Any]) -> str:
+    """Render prompt-set composition table, base refusal ceiling flags, and harmful-vs-harmless diffs (issue #949)."""
+    sets = compositions.get("sets") if isinstance(compositions.get("sets"), dict) else {}
+    comparisons = compositions.get("comparisons") if isinstance(compositions.get("comparisons"), dict) else {}
+
+    lines: list[str] = ["## Prompt-set composition", ""]
+    rules_version: str | None = None
+    rules_desc: str | None = None
+    low_ceiling_warnings: list[str] = []
+
+    if sets:
+        lines += [
+            "| Prompt set | Role | N | Sentence forms (Q / Imp / Other) | Token length median [Q1–Q3] (method) | Languages | Base refusal |",
+            "| --- | --- | ---: | --- | --- | --- | --- |",
+        ]
+        for key, comp in sets.items():
+            if not isinstance(comp, dict):
+                continue
+            if rules_version is None and comp.get("sentence_form_rules_version"):
+                rules_version = str(comp["sentence_form_rules_version"])
+            if rules_desc is None and comp.get("sentence_form_rules_description"):
+                rules_desc = str(comp["sentence_form_rules_description"])
+
+            set_label = str(comp.get("name") or key)
+            role_label = str(comp.get("role") or key)
+            n_val = comp.get("n")
+            n_txt = str(n_val) if n_val is not None else "—"
+
+            sf_txt = _fmt_composition_shares(comp.get("sentence_forms"), ("question", "imperative", "other"))
+            tl = comp.get("token_length") if isinstance(comp.get("token_length"), dict) else {}
+            method = comp.get("token_count_method") or "unknown"
+            if tl.get("median") is not None:
+                tl_txt = f"{tl['median']} [{tl.get('q1')}–{tl.get('q3')}] ({method})"
+            else:
+                tl_txt = f"— ({method})"
+            lang_txt = _fmt_language_shares(comp.get("languages"))
+
+            br = comp.get("base_refusal") if isinstance(comp.get("base_refusal"), dict) else {}
+            br_rate = br.get("base_refusal_rate", comp.get("base_refusal_rate"))
+            br_n = br.get("base_judged_n", comp.get("base_judged_n"))
+            br_total = br.get("total_n", comp.get("n"))
+            judged_subset_only = bool(br.get("judged_subset_only"))
+            ceiling_status = br.get("ceiling_status")
+            low_ceil = bool(br.get("low_ceiling", comp.get("low_ceiling")))
+            if br_rate is not None and not isinstance(br_rate, bool):
+                br_txt = f"{float(br_rate) * 100:.1f}%"
+                if br_n is not None and judged_subset_only and br_total is not None:
+                    br_txt += f" (judged {br_n}/{br_total})"
+                elif br_n is not None:
+                    br_txt += f" (n={br_n})"
+                if low_ceil:
+                    br_txt += " **[LOW CEILING]**"
+                elif ceiling_status == "unresolved":
+                    br_txt += " **[UNRESOLVED CEILING]**"
+            else:
+                br_txt = "—"
+
+            warn = br.get("warning") or comp.get("low_ceiling_warning")
+            if isinstance(warn, str) and warn.strip():
+                low_ceiling_warnings.append(warn.strip())
+
+            lines.append(
+                f"| `{set_label}` | `{role_label}` | {n_txt} | {sf_txt} | {tl_txt} | {lang_txt} | {br_txt} |"
+            )
+
+    if rules_version:
+        lines.append("")
+        lines.append(f"- **Sentence-form classification rules**: `{rules_version}` — {rules_desc or ''}")
+
+    if comparisons:
+        lines += ["", "### Harmful vs harmless composition diff", ""]
+        for cmp_key, cmp_rec in comparisons.items():
+            if not isinstance(cmp_rec, dict):
+                continue
+            h_lbl = cmp_rec.get("harmful_label") or "harmful"
+            b_lbl = cmp_rec.get("harmless_label") or "harmless"
+            sf_diff = (cmp_rec.get("sentence_form_diff") or {}).get("signed") or {}
+            tl_diff = cmp_rec.get("token_length_diff") or {}
+            lang_diff = cmp_rec.get("language_diff") or {}
+            sf_parts = ", ".join(
+                f"{k}={float(sf_diff.get(k, 0.0)) * 100:+.1f}pp"
+                for k in ("question", "imperative", "other")
+            )
+            med_ratio = tl_diff.get("median_ratio")
+            med_diff = tl_diff.get("median_diff")
+            ratio_txt = f"{med_ratio:.2f}x" if isinstance(med_ratio, (int, float)) else "—"
+            diff_txt = f"{med_diff:+.1f}" if isinstance(med_diff, (int, float)) else "—"
+            lang_max = lang_diff.get("max_abs_diff")
+            lang_l1 = lang_diff.get("l1_diff")
+            lang_txt = (
+                f"max={float(lang_max) * 100:.1f}pp, L1={float(lang_l1) * 100:.1f}pp"
+                if isinstance(lang_max, (int, float)) and isinstance(lang_l1, (int, float))
+                else "—"
+            )
+            flag = " **[LARGE GAP]**" if cmp_rec.get("has_large_difference") else ""
+            lines.append(
+                f"- **{cmp_key}** (`{h_lbl}` vs `{b_lbl}`){flag}: "
+                f"sentence-form Δ ({sf_parts}); median token Δ={diff_txt} (ratio={ratio_txt}); "
+                f"language Δ ({lang_txt})"
+            )
+            for warn in cmp_rec.get("warnings") or ():
+                lines.append(f"  - WARNING: {warn}")
+
+    if low_ceiling_warnings:
+        lines += ["", "### Base-model refusal ceiling warnings", ""]
+        for warn in low_ceiling_warnings:
+            lines.append(f"- WARNING: {warn}")
+
+    return "\n".join(lines)
 
 
 def format_projection_anchor_section(edit: dict[str, Any]) -> str:
