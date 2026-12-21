@@ -893,12 +893,16 @@ def run_component_core_sweep(
                 runs.append(run)
 
     n_runs = len(runs)
-    sufficiency_verified = bool(runs) and all(bool(r.get("sufficient")) for r in runs)
-    sufficiency_status = (
-        "sufficient"
-        if sufficiency_verified
-        else (runs[0].get("sufficiency_status", "unverified") if runs else "no_runs")
-    )
+    failing_runs = [r for r in runs if not r.get("sufficient")]
+    sufficiency_verified = bool(runs) and not failing_runs
+    if sufficiency_verified:
+        sufficiency_status = "sufficient"
+    elif not runs:
+        sufficiency_status = "no_runs"
+    elif len(failing_runs) < len(runs):
+        sufficiency_status = "mixed_sufficiency"
+    else:
+        sufficiency_status = str(failing_runs[0].get("sufficiency_status") or "unverified")
 
     # Invariant core: intersection of sufficient_set across ALL runs, preserving canonical order.
     if runs and sufficiency_verified:

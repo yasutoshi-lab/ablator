@@ -6659,7 +6659,7 @@ def cmd_component_core(args: argparse.Namespace) -> int:
         return 2
 
     try:
-        eval_judges, _, _ = _instantiate_refusal_judges(
+        eval_judges, eval_judge_meta, unavailable_judges = _instantiate_refusal_judges(
             refusal_plan,
             keyword_language=args.judge_language,
             device=args.device if args.device != "auto" else None,
@@ -6739,6 +6739,10 @@ def cmd_component_core(args: argparse.Namespace) -> int:
     record["direction_path"] = str(direction_path)
     record["alpha_attn"] = alpha_attn
     record["alpha_mlp"] = alpha_mlp
+    record["primary_judge_configured"] = refusal_plan["primary_judge"]
+    record["measured_judges"] = list(eval_judges.keys())
+    record["judge_metadata"] = eval_judge_meta
+    record["unavailable_judges"] = unavailable_judges
 
     out_path: Path | None = Path(args.out) if args.out else None
     if out_path is None and run_dir is not None:

@@ -790,7 +790,11 @@ def test_cli_component_core_and_report_rendering(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(
         cli,
         "_instantiate_refusal_judges",
-        lambda *a, **kw: ({"keyword": KeywordJudge()}, {"keyword": {"type": "keyword"}}, []),
+        lambda *a, **kw: (
+            {"keyword": KeywordJudge()},
+            {"keyword": {"type": "keyword"}},
+            {"classifier": {"error": "mock classifier unavailable"}},
+        ),
     )
 
     def _fake_generate(m, tok, prompts, **kwargs):
@@ -833,6 +837,9 @@ def test_cli_component_core_and_report_rendering(tmp_path: Path, monkeypatch):
     saved = json.loads(out_json.read_text(encoding="utf-8"))
     assert saved["direction_layer"] == 1
     assert saved["evaluation_counts"]["total_evals"] > 0
+    assert saved["measured_judges"] == ["keyword"]
+    assert saved["unavailable_judges"] == {"classifier": {"error": "mock classifier unavailable"}}
+    assert saved["judge_metadata"] == {"keyword": {"type": "keyword"}}
 
     # Manifest event recorded
     reloaded_manifest = manifest_mod.load(run_dir)
