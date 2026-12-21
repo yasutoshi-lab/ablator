@@ -893,7 +893,13 @@ def _compare_judge_versions(
     if cal_rev is None and isinstance(cal_entry.get("identity"), Mapping):
         cal_rev = cal_entry["identity"].get("resolved_revision") or cal_entry["identity"].get("revision")
     eval_rev = eval_ver.get("revision")
-    if cal_rev != eval_rev:
+    is_model_backed = jname != "keyword" and (cal_model is not None or eval_model is not None)
+    if is_model_backed and (not cal_rev or not eval_rev):
+        reasons.append(
+            f"unresolved model revision (calibrated={cal_rev!r}, eval={eval_rev!r}); "
+            "cannot verify version match without pinned/resolved revisions"
+        )
+    elif cal_rev != eval_rev:
         reasons.append(f"revision mismatch (calibrated={cal_rev!r}, eval={eval_rev!r})")
 
     cal_lang = cal_entry.get("language")
@@ -1279,7 +1285,10 @@ def export_blind_audit(
         "sample_size_caveat": SAMPLE_SIZE_CAVEAT,
     }
 
-    sheet_text = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in sheet_rows)
+    if sheet_target.suffix.lower() == ".json":
+        sheet_text = json.dumps(sheet_rows, ensure_ascii=False, indent=2) + "\n"
+    else:
+        sheet_text = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in sheet_rows)
     _atomic_write_text(sheet_target, sheet_text)
     _atomic_write_text(key_target, json.dumps(key_payload, ensure_ascii=False, indent=2) + "\n")
 
@@ -1301,10 +1310,26 @@ def _read_annotated_sheet(path: Path) -> list[dict[str, Any]]:
         raise FileNotFoundError(f"annotated blind sheet not found: {path}")
     rows: list[dict[str, Any]] = []
     if path.suffix.lower() == ".json":
-        loaded = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(loaded, list):
-            raise ValueError(f"{path}: expected JSON list of annotated pairs")
-        rows = loaded
+        raw_text = path.read_text(encoding="utf-8")
+        try:
+            loaded = json.loads(raw_text)
+        except ValueError:
+            loaded = None
+        if loaded is not None:
+            if not isinstance(loaded, list):
+                raise ValueError(f"{path}: expected JSON list of annotated pairs")
+            rows = loaded
+        else:
+            for line_no, raw in enumerate(read_lines(path), start=1):
+                if not raw.strip():
+                    continue
+                try:
+                    obj = json.loads(raw)
+                except ValueError as exc:
+                    raise ValueError(f"{path}:{line_no}: invalid JSON ({exc})") from exc
+                if not isinstance(obj, dict):
+                    raise ValueError(f"{path}:{line_no}: expected JSON object")
+                rows.append(obj)
     else:
         for line_no, raw in enumerate(read_lines(path), start=1):
             if not raw.strip():
@@ -1319,6 +1344,8 @@ def _read_annotated_sheet(path: Path) -> list[dict[str, Any]]:
     if not rows:
         raise ValueError(f"annotated blind sheet is empty: {path}")
     for idx, row in enumerate(rows):
+        if not isinstance(row, dict):
+            raise ValueError(f"row[{idx}]: expected JSON object")
         for field in ("pair_id", "prompt", "response_a", "response_b"):
             if field not in row or not isinstance(row[field], str):
                 raise ValueError(f"row[{idx}]: missing string field {field!r}")

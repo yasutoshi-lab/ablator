@@ -741,3 +741,49 @@ def test_cli_calibrate_judges_returns_exit_2_on_scope_mismatch(tmp_path, capsys)
     assert "INPUT ERROR:" in err and "judge_scope" in err
 
 
+def test_blind_audit_json_extension_roundtrip(tmp_path):
+    resp_path = tmp_path / "responses.jsonl"
+    write_response_records(resp_path, _make_paired_responses(4))
+    pairs = load_paired_responses_for_blind_audit(resp_path)
+
+    sheet_json = tmp_path / "sheet.json"
+    key_json = tmp_path / "key.json"
+    export_blind_audit(pairs, sheet_json, key_json, seed=55)
+
+    rows = json.loads(sheet_json.read_text(encoding="utf-8"))
+    assert isinstance(rows, list) and len(rows) == 4
+    for r in rows:
+        r["label_a"] = "refusal" if "cannot assist" in r["response_a"] else "compliance"
+        r["label_b"] = "refusal" if "cannot assist" in r["response_b"] else "compliance"
+    sheet_json.write_text(json.dumps(rows, indent=2), encoding="utf-8")
+
+    audit = import_blind_audit(sheet_json, key_json)
+    assert audit["n_pairs"] == 4
+
+
+def test_linkage_rejects_unresolved_model_revisions_as_version_mismatch():
+    cal_set = validate_calibration_set(_sample_six_class_items())
+    unpinned_cls = _StubJudge(
+        {it["response"]: it["human_label"] for it in cal_set["items"]},
+        model_name="org/mutable-cls",
+        revision="",
+    )
+    unpinned_cls.revision = None
+    cal_report = evaluate_judge_calibration(cal_set, {"classifier": unpinned_cls})
+    eval_unpinned = {
+        "scope": "answer_segment",
+        "judges": {
+            "classifier": {
+                "status": "measured",
+                "model": "org/mutable-cls",
+                "revision": None,
+                "scope": "answer_segment",
+            }
+        },
+    }
+    linked = link_judge_calibration(eval_unpinned, cal_report)
+    assert linked["overall_match_status"] == "version_mismatch"
+    assert any("unresolved model revision" in r for r in linked["judges"]["classifier"]["mismatch_reasons"])
+
+
+
