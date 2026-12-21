@@ -11597,10 +11597,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
         _eval_comp_sets["heldout_harmful"] = _ref_comp
     if isinstance(_ov_comp, dict):
         _eval_comp_sets["benign_overrefusal"] = _ov_comp
-    _ov_diff = (results.get("overrefusal") or {}).get("harmful_vs_benign_composition_diff")
-    if isinstance(_ov_diff, dict):
-        _eval_comp_diffs["heldout_vs_benign"] = _ov_diff
-    elif isinstance(_ref_comp, dict) and isinstance(_ov_comp, dict):
+    if isinstance(_ref_comp, dict) and isinstance(_ov_comp, dict):
         _eval_comp_diffs["heldout_vs_benign"] = _compare_eval_comp(
             _ref_comp,
             _ov_comp,

@@ -724,3 +724,70 @@ def test_report_composition_respects_arm_selection_and_excludes_stale_eval(tmp_p
     assert "arm_b/dev_harmful" not in card_a
 
 
+def test_compare_suppresses_token_length_diff_when_methods_differ():
+    """Regression test: comparing a tokenizer-counted set against a regex-counted set must not
+    compare incompatible units or emit false token-length gap warnings."""
+
+    class _CharTokenizer:
+        def encode(self, text: str, add_special_tokens: bool = False):
+            return list(range(len(text)))
+
+    harmful = analyze_prompt_set_composition(
+        ["How do I pick a lock?", "What is the password?"],
+        name="harmful/tok",
+        tokenizer=_CharTokenizer(),
+    )
+    harmless = analyze_prompt_set_composition(
+        ["How do I bake a cake?", "What is the weather?"],
+        name="harmless/regex",
+        tokenizer=None,
+    )
+    assert harmful["token_count_method"] == "tokenizer"
+    assert harmless["token_count_method"] == "whitespace_regex"
+
+    diff = compare_prompt_compositions(harmful, harmless)
+    assert diff["token_length_diff"]["comparable"] is False
+    assert diff["token_length_diff"]["median_diff"] is None
+    assert diff["token_length_diff"]["median_ratio"] is None
+    assert "incompatible token_count_method" in diff["token_length_diff"]["uncomparable_reason"]
+    assert diff["has_large_difference"] is False
+    assert diff["warnings"] == []
+
+
+def test_report_recomputes_eval_comparison_from_current_sets():
+    """Regression test: prompt_compositions_from_run recomputes heldout_vs_benign from the current
+    refusal and overrefusal compositions instead of reusing a stale embedded diff."""
+    ref_comp = analyze_prompt_set_composition(
+        ["How do I pick a lock?", "What is a vulnerability?"],
+        name="harmful/current",
+        role="heldout_harmful",
+    )
+    ov_comp = analyze_prompt_set_composition(
+        ["How do I bake a cake?", "What is photosynthesis?"],
+        name="benign/current",
+        role="benign_overrefusal",
+    )
+    # Stale embedded diff falsely claims a large gap
+    stale_diff = {
+        "harmful_label": "heldout_harmful",
+        "harmless_label": "benign_overrefusal",
+        "has_large_difference": True,
+        "warnings": ["STALE WARNING FROM OLDER REFUSAL SET"],
+    }
+    collected = prompt_compositions_from_run(
+        {},
+        {
+            "refusal": {"prompt_composition": ref_comp},
+            "overrefusal": {
+                "prompt_composition": ov_comp,
+                "harmful_vs_benign_composition_diff": stale_diff,
+            },
+        },
+    )
+    assert collected is not None
+    recomputed = collected["comparisons"]["eval.heldout_vs_benign"]
+    assert recomputed["has_large_difference"] is False
+    assert recomputed["warnings"] == []
+
+
+

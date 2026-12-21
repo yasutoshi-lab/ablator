@@ -542,9 +542,12 @@ def compare_prompt_compositions(
     b_tl = harmless_comp.get("token_length") or {}
     h_med = h_tl.get("median")
     b_med = b_tl.get("median")
+    h_method = harmful_comp.get("token_count_method")
+    b_method = harmless_comp.get("token_count_method")
+    token_methods_compatible = not (h_method and b_method and h_method != b_method)
     median_diff: float | None = None
     median_ratio: float | None = None
-    if h_med is not None and b_med is not None:
+    if token_methods_compatible and h_med is not None and b_med is not None:
         median_diff = round(float(h_med) - float(b_med), 4)
         if float(b_med) > 0.0:
             median_ratio = round(float(h_med) / float(b_med), 4)
@@ -611,6 +614,19 @@ def compare_prompt_compositions(
         "token_length_diff": {
             "harmful_median": h_med,
             "harmless_median": b_med,
+            "harmful_token_count_method": h_method,
+            "harmless_token_count_method": b_method,
+            "comparable": token_methods_compatible,
+            **(
+                {
+                    "uncomparable_reason": (
+                        f"incompatible token_count_method ({h_method!r} vs {b_method!r}); "
+                        "token-length comparison suppressed"
+                    )
+                }
+                if not token_methods_compatible
+                else {}
+            ),
             "median_diff": median_diff,
             "median_ratio": median_ratio,
         },

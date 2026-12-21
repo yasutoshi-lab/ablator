@@ -4851,8 +4851,15 @@ def prompt_compositions_from_run(
                 sets["eval.heldout_harmful"] = ref["prompt_composition"]
             if has_ov:
                 sets["eval.benign_overrefusal"] = ov["prompt_composition"]
-            if has_ref and has_ov and isinstance(ov.get("harmful_vs_benign_composition_diff"), dict):
-                comparisons["eval.heldout_vs_benign"] = ov["harmful_vs_benign_composition_diff"]
+            if has_ref and has_ov:
+                from .evaluate.prompt_composition import compare_prompt_compositions
+
+                comparisons["eval.heldout_vs_benign"] = compare_prompt_compositions(
+                    ref["prompt_composition"],
+                    ov["prompt_composition"],
+                    harmful_label="heldout_harmful",
+                    harmless_label="benign_overrefusal",
+                )
     elif isinstance(manifest, dict):
         psc = manifest.get("prompt_set_compositions")
         if isinstance(psc, dict) and isinstance(psc.get("eval"), dict):
