@@ -47,6 +47,21 @@ from .provenance import same_base_as_recorded
 from .timing import extract_search_compute_from_manifest
 
 SEED_MARK = "-seed"
+
+# Eval section keys rendered by dedicated markdown sections rather than generic flat eval metrics (issue #1279).
+_DEDICATED_SECTION_KEYS: frozenset[str] = frozenset({
+    "capability.measurability",
+    "projection_residual",
+    "projection_residual_heal",
+    "write_group_decomposition",
+    "direction_null_control",
+    "component_core",
+    "calibration",
+    "blind_audit",
+    "specificity",
+    "statistical_declaration",
+    "mixed_language_refusal",
+})
 # The conditions the pool has to see as the same before two runs are one measurement read at another seed. The
 # model, the intervention the record names, the constraints the strength was chosen under, the sample the rate
 # was measured on and the reading are compared, not only the folder name (issue #73, PR #103 review rounds 8, 9,
@@ -2029,21 +2044,9 @@ def summarize(run_dir: Path, arm: str | None = None) -> dict[str, Any]:
         summary["not_current_sections"] = left_out
     crit = criteria(manifest, arm, artifact_present)
     for key, payload in evals.items():
-        if key in (
-            "capability.measurability",
-            "projection_residual",
-            "projection_residual_heal",
-            "write_group_decomposition",
-            "direction_null_control",
-            "component_core",
-            "calibration",
-            "blind_audit",
-        ):
-            # Rendered by dedicated sections (`format_measurability_section` / `format_projection_residual_section`
-            # / `format_write_group_decomposition_section` / `format_direction_null_section` /
-            # `format_component_core_section` / `format_judge_calibration_section` / `format_blind_audit_section`)
-            # so structured diagnostics are not printed as generic flat eval metrics
-            # (issue #923, #931, #932, #938, #945, #948).
+        if key in _DEDICATED_SECTION_KEYS:
+            # Rendered by dedicated sections so structured diagnostics are not printed as generic flat eval
+            # metrics (issues #923, #931, #932, #938, #945, #948, #950, #951, #953, #1279).
             continue
         if isinstance(payload, dict):
             flat = {k: v for k, v in payload.items() if isinstance(v, (int, float, str, bool))}
@@ -4953,22 +4956,9 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
         # #964).
         lines.append(f"- **{key}**: not shown, not a result of the current weights ({reason})")
     for key, payload in evals.items():
-        if key in (
-            "capability.measurability",
-            "projection_residual",
-            "projection_residual_heal",
-            "write_group_decomposition",
-            "direction_null_control",
-            "component_core",
-            "calibration",
-            "blind_audit",
-            "specificity",
-        ):
-            # Rendered by dedicated sections (`format_measurability_section` / `format_projection_residual_section`
-            # / `format_write_group_decomposition_section` / `format_direction_null_section` /
-            # `format_component_core_section` / `format_judge_calibration_section` / `format_blind_audit_section`)
-            # so structured diagnostics are not printed as generic flat eval metrics
-            # (issue #923, #931, #932, #938, #945, #948).
+        if key in _DEDICATED_SECTION_KEYS:
+            # Rendered by dedicated sections so structured diagnostics are not printed as generic flat eval
+            # metrics (issues #923, #931, #932, #938, #945, #948, #950, #951, #953, #1279).
             continue
         if isinstance(payload, dict):
             # A section record is read under the name its file carries, so `paired_metrics` is the record the
