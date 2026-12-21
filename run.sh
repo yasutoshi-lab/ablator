@@ -221,6 +221,16 @@ split_args() {
   while [ "$i" -lt "${#s}" ]; do
     char="${s:i:1}"
     if [ -n "$quote" ]; then
+      if [ "$quote" = '"' ] && [ "$char" = '\' ] && [ $((i + 1)) -lt "${#s}" ]; then
+        nxt="${s:i+1:1}"
+        if [ "$nxt" = '"' ] || [ "$nxt" = '\' ] || [ "$nxt" = '$' ] || [ "$nxt" = '`' ]; then
+          cur+="$nxt"
+        else
+          cur+="$char$nxt"
+        fi
+        i=$((i + 2))
+        continue
+      fi
       if [ "$char" = "$quote" ]; then quote=""; else cur+="$char"; fi
     elif [ "$char" = '"' ] || [ "$char" = "'" ]; then
       quote="$char"
