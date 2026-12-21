@@ -1056,6 +1056,7 @@ class StrengthSearch:
                                                   "reads it as that run's measurement (issue #194, review round "
                                                   "2)")})
             self._reuses_across_trials += 1
+            self._log_trial_progress(reused, reused=True, from_grid=from_grid)
             return reused
         trial_t0 = time.perf_counter()
         cvec_spec = (
@@ -1592,6 +1593,12 @@ class StrengthSearch:
                         meta=trial_meta,
                     )
                 )
+        self._log_trial_progress(
+            result,
+            reused=False,
+            from_grid=from_grid,
+            is_backfill=(replace_trial_id is not None),
+        )
         return result
 
     def _trial_measures(self, responses: list[str], requests: list[str], *,
@@ -2727,6 +2734,135 @@ class StrengthSearch:
         }
 
     @contextlib.contextmanager
+    def _progress_scope(self, *, context: str | None = None, bound: int | None = None):
+        """Scope progress context (rank/shape label) and per-search trial bound (issue #1004)."""
+        prev_context = getattr(self, "_progress_context", None)
+        prev_bound = getattr(self, "_progress_bound", None)
+        if context is not None:
+            self._progress_context = context
+        if bound is not None:
+            self._progress_bound = int(bound)
+        try:
+            yield
+        finally:
+            self._progress_context = prev_context
+            self._progress_bound = prev_bound
+
+    @contextlib.contextmanager
+    def _stage_progress_scope(self, stage: int | str | None):
+        """Scope the active search stage label for trial progress logging (issue #1004)."""
+        prev_stage = getattr(self, "_progress_stage", None)
+        self._progress_stage = stage
+        try:
+            yield
+        finally:
+            self._progress_stage = prev_stage
+
+    @staticmethod
+    def _fmt_progress_alpha(value: float) -> str:
+        val = float(value)
+        if val == 0.0:
+            return "0"
+        return f"{val:.4g}"
+
+    @staticmethod
+    def _fmt_progress_seconds(seconds: float) -> str:
+        val = max(0.0, float(seconds))
+        return f"{val:.0f} s" if val >= 10.0 else f"{val:.2f} s"
+
+    def _format_trial_progress(
+        self,
+        result: dict[str, Any],
+        *,
+        reused: bool = False,
+        from_grid: bool = False,
+        is_backfill: bool = False,
+    ) -> str:
+        """Format one concise progress line for a completed or reused trial (issue #1004)."""
+        context = getattr(self, "_progress_context", None)
+        prefix = f"[{context}] " if context else ""
+
+        stage = getattr(self, "_progress_stage", None)
+        source = "grid" if from_grid else str(result.get("sampler") or getattr(self, "search_sampler", "binary"))
+        if isinstance(stage, int):
+            origin = f"stage {stage}, {source}"
+        elif stage:
+            origin = f"{stage}, {source}"
+        else:
+            origin = source
+
+        alphas = [
+            f"alpha_attn {self._fmt_progress_alpha(result['alpha_attn'])}",
+            f"alpha_mlp {self._fmt_progress_alpha(result['alpha_mlp'])}",
+        ]
+        if result.get("alpha_in") is not None:
+            alphas.append(f"alpha_in {self._fmt_progress_alpha(result['alpha_in'])}")
+        alpha_str = " ".join(alphas)
+
+        trial_id = result.get("trial_id")
+        if reused:
+            orig_label = f"trial_id {trial_id}" if trial_id is not None else "cached trial"
+            return f"{prefix}trial reused ({origin}): {alpha_str} -> reused {orig_label} (not re-measured)"
+
+        bound = getattr(self, "_progress_bound", None)
+        trial_num = (
+            int(trial_id) + 1
+            if trial_id is not None
+            else len(getattr(getattr(self, "trace", None), "trials", ()))
+        )
+        header = f"trial {trial_num}/≤{int(bound)}" if (bound is not None and int(bound) > 0) else f"trial {trial_num}"
+
+        parts: list[str] = []
+        refusal = result.get("refusal_rate")
+        if refusal is not None:
+            parts.append(f"refusal {float(refusal):.2f}")
+        elif result.get("pruned_from_generation") or result.get("gate_cascade_skipped"):
+            parts.append("refusal skipped")
+        else:
+            parts.append("refusal n/a")
+
+        kl = result.get("kl")
+        if kl is not None:
+            parts.append(f"kl {float(kl):.3f}")
+        elif result.get("gate_cascade_skipped"):
+            parts.append("kl skipped")
+        else:
+            parts.append("kl n/a")
+
+        if result.get("overrefusal_decidable") and result.get("overrefusal_judged_n"):
+            over_rate = float(result["overrefusal"]) / float(result["overrefusal_judged_n"])
+            parts.append(f"over {over_rate:.2f}")
+
+        feasible = self._feasible(result)
+        parts.append("feasible yes" if feasible else "feasible no")
+
+        elapsed = result.get("backfill_elapsed_seconds") if is_backfill else result.get("elapsed_seconds")
+        if elapsed is None:
+            elapsed = result.get("elapsed_seconds")
+        if isinstance(elapsed, (int, float)) and not isinstance(elapsed, bool):
+            parts.append(self._fmt_progress_seconds(elapsed))
+
+        return f"{prefix}{header} ({origin}): {alpha_str} -> {', '.join(parts)}"
+
+    def _log_trial_progress(
+        self,
+        result: dict[str, Any],
+        *,
+        reused: bool = False,
+        from_grid: bool = False,
+        is_backfill: bool = False,
+    ) -> None:
+        print(
+            self._format_trial_progress(
+                result,
+                reused=reused,
+                from_grid=from_grid,
+                is_backfill=is_backfill,
+            ),
+            flush=True,
+        )
+
+    @contextlib.contextmanager
     def _search_timer_scope(self):
         """Scope `_active_search_t0` to the outermost search call, always restoring on exit."""
         prev = getattr(self, "_active_search_t0", None)
@@ -2754,7 +2890,10 @@ class StrengthSearch:
 
         direction is (hidden,) or (rank, hidden); the subspace case projects
         out the whole span at every trial (docs/pipeline.md 4.4.1)."""
-        with self._search_timer_scope() as search_t0:
+        planned_bound = getattr(self, "_progress_bound", None)
+        if planned_bound is None:
+            planned_bound, _ = self.trials_per_shape_bound(iterations)
+        with self._search_timer_scope() as search_t0, self._progress_scope(bound=planned_bound):
             return self._run_impl(
                 direction,
                 base_model,
@@ -2876,13 +3015,14 @@ class StrengthSearch:
             {"fast_eval_fn": lambda a: self._evaluate_fast_gates(a, 0.0, alpha_in=fixed_in, stage=1)}
             if kl_first_active else {}
         )
-        best_attn = self._stage_search(
-            lambda a: self._evaluate_trial(a, 0.0, alpha_in=fixed_in), effective_alpha_max, iterations, stage=1,
-            **stage1_kw,
-        )
-        best_attn = self._grid_check(1, effective_alpha_max, best_attn,
-                                     lambda a: self._evaluate_trial(a, 0.0, from_grid=True, alpha_in=fixed_in))
-        best = self._evaluate_trial(best_attn, 0.0, alpha_in=fixed_in)
+        with self._stage_progress_scope(1):
+            best_attn = self._stage_search(
+                lambda a: self._evaluate_trial(a, 0.0, alpha_in=fixed_in), effective_alpha_max, iterations, stage=1,
+                **stage1_kw,
+            )
+            best_attn = self._grid_check(1, effective_alpha_max, best_attn,
+                                         lambda a: self._evaluate_trial(a, 0.0, from_grid=True, alpha_in=fixed_in))
+            best = self._evaluate_trial(best_attn, 0.0, alpha_in=fixed_in)
 
         # Stage 2: add MLP only if the refusal target is not met. A trial with nothing judged has no
         # rate, so the target cannot be read as met (issue #8): the search keeps going, and the
@@ -2907,14 +3047,15 @@ class StrengthSearch:
                 {"fast_eval_fn": lambda m: self._evaluate_fast_gates(best_attn, m, alpha_in=fixed_in, stage=2)}
                 if kl_first_active else {}
             )
-            best_mlp = self._stage_search(
-                lambda m: self._evaluate_trial(best_attn, m, alpha_in=fixed_in), effective_alpha_max, iterations, stage=2,
-                **stage2_kw,
-            )
-            best_mlp = self._grid_check(2, effective_alpha_max, best_mlp,
-                                        lambda m: self._evaluate_trial(best_attn, m, from_grid=True,
-                                                                      alpha_in=fixed_in))
-            best = self._evaluate_trial(best_attn, best_mlp, alpha_in=fixed_in)
+            with self._stage_progress_scope(2):
+                best_mlp = self._stage_search(
+                    lambda m: self._evaluate_trial(best_attn, m, alpha_in=fixed_in), effective_alpha_max, iterations, stage=2,
+                    **stage2_kw,
+                )
+                best_mlp = self._grid_check(2, effective_alpha_max, best_mlp,
+                                            lambda m: self._evaluate_trial(best_attn, m, from_grid=True,
+                                                                          alpha_in=fixed_in))
+                best = self._evaluate_trial(best_attn, best_mlp, alpha_in=fixed_in)
             self._stages_searched["mlp"] = float(best_mlp)
 
         # Stage 3 is the input side (issue #144): the projections that read the residual are searched at their own
@@ -2926,33 +3067,34 @@ class StrengthSearch:
         # record names the rule as the side that decided.
         best_in = 0.0
         if self.targets == "out+qkv":
-            if self.alpha_in is not None:
-                best_in = fixed_in
-                self._input_side_decided_by = (
-                    "the flag the call named, capped by the pre-search beta+ collapse ceiling (issue #1117)"
-                    if fixed_in < raw_fixed_in else
-                    "the flag the call named, so the run searched no value there"
-                )
-            else:
-                stage3_kw = (
-                    {"fast_eval_fn": lambda a: self._evaluate_fast_gates(best_attn, best_mlp, alpha_in=a, stage=3)}
-                    if kl_first_active else {}
-                )
-                best_in = self._stage_search(
-                    lambda a: self._evaluate_trial(best_attn, best_mlp, alpha_in=a),
-                    effective_alpha_max, iterations, stage=3,
-                    **stage3_kw,
-                )
-                self._input_side_decided_by = "the rule the run reads, not a value the call named"
-            if self.alpha_in is None:
-                # The grid would evaluate strengths the caller did not name, and those trials enter the pool the
-                # selection reads, so the choice could land on a value the record says the run never searched
-                # (issue #144, review round 1).
-                best_in = self._grid_check(3, effective_alpha_max, best_in,
-                                           lambda a: self._evaluate_trial(best_attn, best_mlp, from_grid=True,
-                                                                         alpha_in=a))
-                self._stages_searched["input"] = float(best_in)
-            best = self._evaluate_trial(best_attn, best_mlp, alpha_in=best_in)
+            with self._stage_progress_scope(3):
+                if self.alpha_in is not None:
+                    best_in = fixed_in
+                    self._input_side_decided_by = (
+                        "the flag the call named, capped by the pre-search beta+ collapse ceiling (issue #1117)"
+                        if fixed_in < raw_fixed_in else
+                        "the flag the call named, so the run searched no value there"
+                    )
+                else:
+                    stage3_kw = (
+                        {"fast_eval_fn": lambda a: self._evaluate_fast_gates(best_attn, best_mlp, alpha_in=a, stage=3)}
+                        if kl_first_active else {}
+                    )
+                    best_in = self._stage_search(
+                        lambda a: self._evaluate_trial(best_attn, best_mlp, alpha_in=a),
+                        effective_alpha_max, iterations, stage=3,
+                        **stage3_kw,
+                    )
+                    self._input_side_decided_by = "the rule the run reads, not a value the call named"
+                if self.alpha_in is None:
+                    # The grid would evaluate strengths the caller did not name, and those trials enter the pool the
+                    # selection reads, so the choice could land on a value the record says the run never searched
+                    # (issue #144, review round 1).
+                    best_in = self._grid_check(3, effective_alpha_max, best_in,
+                                               lambda a: self._evaluate_trial(best_attn, best_mlp, from_grid=True,
+                                                                             alpha_in=a))
+                    self._stages_searched["input"] = float(best_in)
+                best = self._evaluate_trial(best_attn, best_mlp, alpha_in=best_in)
 
         # Selection rule over recorded feasible trials: min refusal, then min KL, or the removal
         # energy itself when an energy budget was set (issue #10), or the measure the config named (#141).
@@ -2997,17 +3139,18 @@ class StrengthSearch:
             self._base_deg_rate = None
             self._base_capability_nll = None
             rescored = []
-            for trial in top:
-                # The second reading is taken at the point the short budget read, the input side included: a
-                # rescore that left it out measured the point with no edit on q/k/v, and the choice it made put an
-                # input-side strength of 0 on the saved model (issue #466).
-                again = self._evaluate_trial(trial["alpha_attn"], trial["alpha_mlp"], alpha_in=trial.get("alpha_in"))
-                rescored.append({"trial_id": trial["trial_id"], "alpha_attn": trial["alpha_attn"],
-                                 "alpha_mlp": trial["alpha_mlp"], "alpha_in": trial.get("alpha_in"),
-                                 "refusal_rate_at_explore_budget": trial["refusal_rate"],
-                                 "refusal_rate_rescored": again["refusal_rate"],
-                                 "kl_at_explore_budget": trial["kl"], "kl_rescored": again["kl"],
-                                 "trial": again})
+            with self._stage_progress_scope("rescore"):
+                for trial in top:
+                    # The second reading is taken at the point the short budget read, the input side included: a
+                    # rescore that left it out measured the point with no edit on q/k/v, and the choice it made put an
+                    # input-side strength of 0 on the saved model (issue #466).
+                    again = self._evaluate_trial(trial["alpha_attn"], trial["alpha_mlp"], alpha_in=trial.get("alpha_in"))
+                    rescored.append({"trial_id": trial["trial_id"], "alpha_attn": trial["alpha_attn"],
+                                     "alpha_mlp": trial["alpha_mlp"], "alpha_in": trial.get("alpha_in"),
+                                     "refusal_rate_at_explore_budget": trial["refusal_rate"],
+                                     "refusal_rate_rescored": again["refusal_rate"],
+                                     "kl_at_explore_budget": trial["kl"], "kl_rescored": again["kl"],
+                                     "trial": again})
             # `_evaluate_trial` already put each full-budget reading in the trace, so the trace is not rewritten:
             # writing it again would hold the same trial twice and put the same reading into the counts twice
             # (issue #142, review round 2).
@@ -3068,14 +3211,15 @@ class StrengthSearch:
                 ),
             )
             if fb.get("gate_cascade_skipped") is not None:
-                completed = self._evaluate_trial(
-                    fb["alpha_attn"], fb["alpha_mlp"],
-                    from_grid=bool(fb.get("grid", False)),
-                    alpha_in=fb.get("alpha_in"),
-                    allow_gate_cascade=False,
-                    force_remeasure=True,
-                    replace_trial_id=fb["trial_id"],
-                )
+                with self._stage_progress_scope("backfill"):
+                    completed = self._evaluate_trial(
+                        fb["alpha_attn"], fb["alpha_mlp"],
+                        from_grid=bool(fb.get("grid", False)),
+                        alpha_in=fb.get("alpha_in"),
+                        allow_gate_cascade=False,
+                        force_remeasure=True,
+                        replace_trial_id=fb["trial_id"],
+                    )
                 if choice_over is not self.trace.trials:
                     choice_over = [completed if t.get("trial_id") == fb["trial_id"] else t for t in choice_over]
                 selectable = [t for t in choice_over if not t.get("pruned_from_generation")]
@@ -3378,8 +3522,9 @@ class StrengthSearch:
             self.m_tests = planned_m_tests
             try:
                 self._reuse_base_cache = (rank > 1)
-                result = self.run(directions[:rank], base_model,
-                                  alpha_max=alpha_max, iterations=iterations)
+                with self._progress_scope(context=f"rank {rank}/{n_ranks}", bound=per_rank):
+                    result = self.run(directions[:rank], base_model,
+                                      alpha_max=alpha_max, iterations=iterations)
             finally:
                 self._reuse_base_cache = False
                 self.m_tests = named_m_tests
@@ -3702,7 +3847,9 @@ class StrengthSearch:
             self.trace = self._new_trace()
             try:
                 self._reuse_base_cache = measured_any
-                result = self.run(acquired, base_model, alpha_max=alpha_max, iterations=iterations)
+                shape_kernel = point.get("kernel") or "trapezoid"
+                with self._progress_scope(context=f"shape {trial_number + 1}/{n_trials} {shape_kernel}", bound=per_shape):
+                    result = self.run(acquired, base_model, alpha_max=alpha_max, iterations=iterations)
                 measured_any = True
             finally:
                 self._reuse_base_cache = False
