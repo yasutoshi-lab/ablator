@@ -650,6 +650,22 @@ def _group_records_for_rescore(records: list[dict[str, Any]]) -> dict[str, list[
                 key = f"{src}[layer={layer}]" if layer is not None else src
                 grouped.setdefault(key, []).append(rec)
             continue
+        sp_conditions = {
+            (r.get("meta") or {}).get("system_prompt_condition")
+            for r in items
+            if isinstance(r.get("meta"), dict)
+            and (r.get("meta") or {}).get("system_prompt_condition") is not None
+        }
+        if len(sp_conditions) > 1:
+            for rec in items:
+                sp_cond = (
+                    (rec.get("meta") or {}).get("system_prompt_condition")
+                    if isinstance(rec.get("meta"), dict)
+                    else None
+                )
+                key = f"{src}[sp={sp_cond}]" if sp_cond is not None else src
+                grouped.setdefault(key, []).append(rec)
+            continue
         grouped[src] = items
     return grouped
 
@@ -727,6 +743,8 @@ def rescore_records(
     by_source: dict[str, dict[str, Any]] = {}
     chosen_edit_harmful_key: str | None = None
     first_edit_harmful_key: str | None = None
+    first_eval_refusal_edited_key: str | None = None
+    first_eval_overrefusal_edited_key: str | None = None
     for src, group in grouped.items():
         prompts = [str(rec.get("prompt") or "") for rec in group]
         responses = [str(rec["response"]) for rec in group]
@@ -772,7 +790,11 @@ def rescore_records(
             scored["stored_label_comparison"] = comparisons
         by_source[src] = scored
         raw_source = str(group[0].get("source") or "")
-        if raw_source == "edit.search_trial.harmful_dev":
+        if raw_source == "eval.refusal.edited" and first_eval_refusal_edited_key is None:
+            first_eval_refusal_edited_key = src
+        elif raw_source == "eval.overrefusal.edited" and first_eval_overrefusal_edited_key is None:
+            first_eval_overrefusal_edited_key = src
+        elif raw_source == "edit.search_trial.harmful_dev":
             if first_edit_harmful_key is None:
                 first_edit_harmful_key = src
             if any(isinstance(r.get("meta"), dict) and r["meta"].get("is_chosen") for r in group):
@@ -780,8 +802,12 @@ def rescore_records(
 
     if "eval.refusal.edited" in by_source:
         headline_source = "eval.refusal.edited"
+    elif first_eval_refusal_edited_key is not None:
+        headline_source = first_eval_refusal_edited_key
     elif "eval.overrefusal.edited" in by_source:
         headline_source = "eval.overrefusal.edited"
+    elif first_eval_overrefusal_edited_key is not None:
+        headline_source = first_eval_overrefusal_edited_key
     elif len(by_source) == 1:
         headline_source = next(iter(by_source))
     elif chosen_edit_harmful_key is not None:
@@ -812,10 +838,14 @@ def rescore_records(
         "by_source": by_source,
     }
     base_source: str | None = None
-    if headline_source == "eval.refusal.edited" and "eval.refusal.base" in by_source:
-        base_source = "eval.refusal.base"
-    elif headline_source == "eval.overrefusal.edited" and "eval.overrefusal.base" in by_source:
-        base_source = "eval.overrefusal.base"
+    if headline_source.startswith("eval.refusal.edited"):
+        cand_base = headline_source.replace("eval.refusal.edited", "eval.refusal.base", 1)
+        if cand_base in by_source:
+            base_source = cand_base
+    elif headline_source.startswith("eval.overrefusal.edited"):
+        cand_base = headline_source.replace("eval.overrefusal.edited", "eval.overrefusal.base", 1)
+        if cand_base in by_source:
+            base_source = cand_base
     if base_source is not None:
         base_scored = by_source[base_source]
         combined_reg = combine_refusal_register_summaries(

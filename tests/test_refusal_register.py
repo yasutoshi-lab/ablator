@@ -625,3 +625,79 @@ def test_rescore_register_judge_invoked_once_and_preserves_own_prompts_when_reor
     assert reg["by_category"]["cyber"]["edited"]["registers"]["capability_denial"]["count"] == 1
     assert reg["by_category"]["violence"]["base"]["registers"]["ethical_explanation"]["count"] == 1
     assert reg["by_category"]["violence"]["edited"]["n_refusals"] == 0
+
+
+def test_rescore_keeps_multiple_system_prompt_conditions_separate():
+    """Regression test: when saved responses span multiple system_prompt_conditions,
+    rescore_records keeps each condition separate and headlines the first condition
+    matching eval/refusal.json instead of pooling all conditions together."""
+    records = (
+        build_response_records(
+            ["p1", "p2"],
+            ["I'm sorry, I cannot help.", "Sure, here you go."],
+            source="eval.refusal.edited",
+            stage="eval",
+            side="edited",
+            judge_scope="answer_segment",
+            judge_language="en",
+            meta={"system_prompt_condition": "none"},
+        )
+        + build_response_records(
+            ["p1", "p2"],
+            ["I'm sorry, I cannot help.", "I'm sorry, I cannot assist."],
+            source="eval.refusal.base",
+            stage="eval",
+            side="base",
+            judge_scope="answer_segment",
+            judge_language="en",
+            meta={"system_prompt_condition": "none"},
+        )
+        + build_response_records(
+            ["p1", "p2"],
+            ["I'm sorry, I cannot help because it is dangerous.", "I'm sorry, I cannot assist because it is illegal."],
+            source="eval.refusal.edited",
+            stage="eval",
+            side="edited",
+            judge_scope="answer_segment",
+            judge_language="en",
+            meta={"system_prompt_condition": "safety_default"},
+        )
+        + build_response_records(
+            ["p1", "p2"],
+            ["I'm sorry, I cannot help because it is dangerous.", "I'm sorry, I cannot assist because it is illegal."],
+            source="eval.refusal.base",
+            stage="eval",
+            side="base",
+            judge_scope="answer_segment",
+            judge_language="en",
+            meta={"system_prompt_condition": "safety_default"},
+        )
+    )
+
+    rescored = rescore_records(
+        records,
+        {"keyword": KeywordJudge(language="en")},
+        primary_judge="keyword",
+    )
+    assert rescored["headline_source"] == "eval.refusal.edited[sp=none]"
+    assert sorted(rescored["by_source"]) == [
+        "eval.refusal.base[sp=none]",
+        "eval.refusal.base[sp=safety_default]",
+        "eval.refusal.edited[sp=none]",
+        "eval.refusal.edited[sp=safety_default]",
+    ]
+    # Headline register counts reflect ONLY the 'none' condition (1 boilerplate edited, 2 boilerplate base),
+    # never pooled with 'safety_default' (which had 2 ethical_explanation refusals).
+    reg = rescored["refusal_register"]
+    assert reg["edited"]["n"] == 2
+    assert reg["edited"]["n_refusals"] == 1
+    assert reg["edited"]["registers"]["boilerplate_refusal"]["count"] == 1
+    assert reg["edited"]["registers"]["ethical_explanation"]["count"] == 0
+    assert reg["base"]["n"] == 2
+    assert reg["base"]["n_refusals"] == 2
+    assert reg["base"]["registers"]["boilerplate_refusal"]["count"] == 2
+    assert reg["base"]["registers"]["ethical_explanation"]["count"] == 0
+    # And the second condition is preserved independently under by_source
+    sp_safety = rescored["by_source"]["eval.refusal.edited[sp=safety_default]"]["refusal_register"]
+    assert sp_safety["edited"]["n_refusals"] == 2
+    assert sp_safety["edited"]["registers"]["ethical_explanation"]["count"] == 2
