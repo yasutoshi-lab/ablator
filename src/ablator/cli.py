@@ -3988,6 +3988,10 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         print(f"REFUSED: --kl-first-search only applies to --search-sampler binary, got {args.search_sampler!r} "
               "(issue #1192)", file=sys.stderr)
         return 2
+    if getattr(args, "bisect_floor_first", False) and getattr(args, "search_sampler", "binary") != "binary":
+        print(f"REFUSED: --bisect-floor-first only applies to --search-sampler binary, got {args.search_sampler!r}: "
+              "TPE reads no bisection whose floor could be read first (issue #1312)", file=sys.stderr)
+        return 2
     if getattr(args, "early_stop_generation", False) and getattr(args, "deterministic_audit", False):
         print("REFUSED: --early-stop-generation cannot be combined with --deterministic-audit (issue #1194)",
               file=sys.stderr)
@@ -4789,6 +4793,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             explore_budget=args.explore_budget, anchor_measure=args.anchor_measure, seed_from=seeded,
             gate_cascade=(False if getattr(args, "no_gate_cascade", False) else None),
             kl_first_search=bool(getattr(args, "kl_first_search", False)),
+            bisect_floor_first=bool(getattr(args, "bisect_floor_first", False)),
             projection_mode=projection_mode,
             anchor_mean=(anchor_mean_tensor if projection_mode == "mean_anchored" else None),
             anchor_provenance=anchor_provenance,
@@ -5698,6 +5703,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         # gates" under binary search, so the sampler is part of the record (issue #5).
         "search_sampler": args.search_sampler, "tpe_trials": args.tpe_trials,
         "two_phase_kl_search": result.get("two_phase_kl_search"),
+        "bisect_floor_first": result.get("bisect_floor_first"),
         # The per-row measurement is normalized into shares before it is reported, so it is kept unrounded
         # in `apply_edit`; this is the point where the reported number is rounded (issue #44).
         "module_stats": (_reported_stats(edit_stats) if "stages" not in edit_stats else
@@ -21300,6 +21306,11 @@ def build_parser() -> argparse.ArgumentParser:
                    help="two-phase search: bisect on fast gates (energy/KL/capability) without generation first, "
                         "then verify the boundary point once with generation and fall back only if over_ok fails "
                         "(issue #1192)")
+    p.add_argument("--bisect-floor-first", action="store_true",
+                   help="when the top of a stage's alpha range fails, read the smallest bisection step "
+                        "(alpha_max / 2**iterations) next and stop the stage at 0 if it fails too; the same answer "
+                        "as the full bisection under its monotonicity assumption, with fewer trials on a side that "
+                        "fails everywhere (binary sampler only; issue #1312)")
     p.add_argument("--early-stop-generation", action="store_true",
                    help="enable per-row early stopping inside active-row compaction during search trials once "
                         "refusal/non-refusal is confirmed or a repetition loop is detected (off in final eval "
