@@ -6018,11 +6018,38 @@ def format_projection_anchor_section(edit: dict[str, Any]) -> str:
             applied_layers = [
                 int(r["layer"]) for r in (edit.get("anchor_bias_records") or []) if r.get("applied")
             ]
+        n_applied = int(summary.get("n_applied", len(applied_layers)))
+        n_skipped = int(summary.get("n_skipped", len(skipped)))
+        app_status = summary.get("application_status")
+        if app_status is None and mode == "mean_anchored":
+            if n_applied > 0 and n_skipped == 0:
+                app_status = "full"
+            elif n_applied > 0 and n_skipped > 0:
+                app_status = "partial"
+            elif n_applied == 0 and n_skipped > 0:
+                app_status = "degenerate_origin"
+            else:
+                app_status = "none"
+        if app_status and app_status != "not_applicable":
+            lines.append(
+                f"- **Anchor bias application status**: `{app_status}` "
+                f"(`n_applied={n_applied}`, `n_skipped={n_skipped}`)"
+            )
+            if app_status == "degenerate_origin":
+                lines.append(
+                    "- **WARNING**: all edited layers skipped the mean-anchored affine bias shift; "
+                    "the resulting weights degenerated to `origin` projection."
+                )
+            elif app_status == "partial":
+                lines.append(
+                    "- **WARNING**: mean-anchored affine bias shift was only applied to a subset of "
+                    "edited layers; skipped layers fell back to `origin` projection."
+                )
         lines.append(
-            f"- **Anchor bias applied layers**: {applied_layers if applied_layers else 'none'}"
+            f"- **Anchor bias applied layers ({n_applied})**: {applied_layers if applied_layers else 'none'}"
         )
         if skipped:
-            lines.append(f"- **Bias-skipped layers ({len(skipped)})**:")
+            lines.append(f"- **Bias-skipped layers ({n_skipped})**:")
             for item in skipped:
                 lines.append(f"  - layer `{item.get('layer')}`: {item.get('reason')}")
         else:
