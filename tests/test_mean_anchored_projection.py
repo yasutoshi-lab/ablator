@@ -1,0 +1,708 @@
+"""Tests for Issue #940: Mean-anchored projection (ACE / RDA) as a weight edit,
+anchor provenance, bias-less layer handling, 3-way comparison table, and CLI wiring.
+
+All tests are deterministic and run on CPU with synthetic models and tensors.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import torch
+from safetensors.torch import save_file
+from torch import nn
+
+from ablator import cli
+from ablator.edit.projection_compare import (
+    build_projection_comparison,
+    collect_projection_comparison_from_runs,
+    prepare_direction_for_mode,
+    run_projection_comparison,
+    write_projection_comparison,
+)
+from ablator.edit.undo import WeightUndo
+from ablator.edit.weights import (
+    PROJECTION_MODES,
+    anchor_bias_shift,
+    apply_edit,
+    find_edit_modules,
+)
+from ablator.report import (
+    format_projection_anchor_section,
+    format_projection_comparison_markdown,
+    render_model_card,
+)
+
+
+class _DecoderLayer(nn.Module):
+    def __init__(
+        self,
+        hidden: int,
+        *,
+        attn_bias: bool = True,
+        mlp_bias: bool = True,
+        routed_only: bool = False,
+        n_experts: int = 2,
+    ) -> None:
+        super().__init__()
+        if not routed_only:
+            self.self_attn = nn.Module()
+            self.self_attn.o_proj = nn.Linear(hidden, hidden, bias=attn_bias)
+            self.mlp = nn.Module()
+            self.mlp.down_proj = nn.Linear(2 * hidden, hidden, bias=mlp_bias)
+        else:
+            self.mlp = nn.Module()
+            self.mlp.experts = nn.ModuleList(
+                [self._make_expert(hidden, mlp_bias) for _ in range(n_experts)]
+            )
+
+    @staticmethod
+    def _make_expert(hidden: int, bias: bool) -> nn.Module:
+        exp = nn.Module()
+        exp.down_proj = nn.Linear(2 * hidden, hidden, bias=bias)
+        return exp
+
+
+class _StubModel(nn.Module):
+    def __init__(self, layers: list[_DecoderLayer], hidden: int = 12, model_type: str = "llama") -> None:
+        super().__init__()
+        self.model = nn.Module()
+        self.model.layers = nn.ModuleList(layers)
+        self.config = SimpleNamespace(
+            model_type=model_type,
+            hidden_size=hidden,
+            num_hidden_layers=len(layers),
+        )
+
+
+def _init_random(model: nn.Module, seed: int = 0) -> None:
+    torch.manual_seed(seed)
+    with torch.no_grad():
+        for p in model.parameters():
+            p.copy_(torch.randn_like(p) * 0.5)
+
+
+# ---------------------------------------------------------------------------
+# 1. Mathematical exactness (rank-1, rank-k, single-bias-per-layer, post-norm, WeightUndo)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("rank", [1, 3])
+def test_mean_anchored_projection_exact_formula_and_single_layer_shift(rank: int):
+    """On a decoder layer with BOTH o_proj.bias and down_proj.bias:
+    - anchor shift is added ONCE per layer (not double-counted),
+    - total residual update y = o_proj(h_attn) + down_proj(h_mlp) satisfies
+      y' == y - alpha * R^T R (y - mu_safe) bit-closely,
+    - WeightUndo restores both weights and biases bit-for-bit.
+    """
+    torch.manual_seed(10 + rank)
+    hidden = 12
+    model = _StubModel([_DecoderLayer(hidden, attn_bias=True, mlp_bias=True)], hidden=hidden)
+    _init_random(model, seed=10 + rank)
+
+    if rank == 1:
+        raw = torch.randn(hidden)
+        R = (raw / raw.norm()).unsqueeze(0)
+        direction = raw
+    else:
+        q, _ = torch.linalg.qr(torch.randn(hidden, rank))
+        R = q.T  # (rank, hidden)
+        direction = R
+
+    mu_safe = torch.randn(hidden)
+    alpha = 0.75
+
+    h_attn = torch.randn(6, hidden)
+    h_mlp = torch.randn(6, 2 * hidden)
+    layer0 = model.model.layers[0]
+    y_orig = layer0.self_attn.o_proj(h_attn) + layer0.mlp.down_proj(h_mlp)
+
+    orig_params = {n: p.detach().clone() for n, p in model.named_parameters()}
+    undo = WeightUndo()
+    modules = find_edit_modules(model)
+    stats = apply_edit(
+        model,
+        direction,
+        attn_alphas={0: alpha},
+        mlp_alphas={0: alpha},
+        attn_modules=modules["attn"],
+        mlp_modules=modules["mlp"],
+        undo=undo,
+        projection_mode="mean_anchored",
+        anchor_mean=mu_safe,
+        anchor_provenance={"harmless_set": "pool_en", "n_harmless": 64},
+    )
+
+    y_edited = layer0.self_attn.o_proj(h_attn) + layer0.mlp.down_proj(h_mlp)
+    expected = y_orig - alpha * ((y_orig - mu_safe) @ R.T) @ R
+    assert torch.allclose(y_edited, expected, atol=1e-5, rtol=1e-5)
+
+    # Anchor shift applied exactly once in layer 0 (to o_proj, not down_proj).
+    assert stats["projection_mode"] == "mean_anchored"
+    assert stats["attn"]["model.layers.0.self_attn.o_proj"]["anchor_bias_applied"] is True
+    assert "anchor_bias_applied" not in stats["mlp"]["model.layers.0.mlp.down_proj"]
+    assert stats["bias_skipped_layers"] == []
+    assert len(stats["anchor_bias_records"]) == 1
+    assert stats["anchor_bias_records"][0]["applied"] is True
+    assert stats["anchor_bias_records"][0]["layer"] == 0
+    assert stats["anchor_bias_summary"] == {
+        "projection_mode": "mean_anchored",
+        "applied_layers": [0],
+        "skipped_layers": [],
+        "n_applied": 1,
+        "n_skipped": 0,
+    }
+    assert stats["anchor_provenance"] == {"harmless_set": "pool_en", "n_harmless": 64}
+
+    # WeightUndo restores every weight AND bias bit-for-bit.
+    undo.restore()
+    for n, p in model.named_parameters():
+        assert torch.equal(p.detach(), orig_params[n]), f"mismatch after restore: {n}"
+
+
+def test_mean_anchored_bfloat16_weight_undo_bit_exact():
+    """In bfloat16, mean-anchored edit modifies weight + bias and WeightUndo restores both bit-for-bit."""
+    torch.manual_seed(321)
+    hidden = 16
+    model = _StubModel([_DecoderLayer(hidden, attn_bias=True, mlp_bias=True)], hidden=hidden).to(torch.bfloat16)
+    _init_random(model, seed=321)
+    orig_params = {n: p.detach().clone() for n, p in model.named_parameters()}
+
+    r = torch.randn(hidden)
+    mu_safe = torch.randn(hidden)
+    undo = WeightUndo()
+    modules = find_edit_modules(model)
+    apply_edit(
+        model, r,
+        attn_alphas={0: 0.9}, mlp_alphas={0: 0.9},
+        attn_modules=modules["attn"], mlp_modules=modules["mlp"],
+        undo=undo,
+        projection_mode="mean_anchored",
+        anchor_mean=mu_safe,
+    )
+    assert not torch.equal(model.model.layers[0].self_attn.o_proj.bias.detach(),
+                           orig_params["model.layers.0.self_attn.o_proj.bias"])
+    undo.restore()
+    for n, p in model.named_parameters():
+        assert torch.equal(p.detach(), orig_params[n]), f"bf16 mismatch after restore: {n}"
+
+
+def test_mean_anchored_projection_fixed_point_single_module_and_postnorm_gamma():
+    """Verify exact fixed point at mu_safe and post-norm gain D = diag(gamma) correction."""
+    torch.manual_seed(99)
+    hidden = 10
+    model = _StubModel([_DecoderLayer(hidden, attn_bias=True, mlp_bias=False)], hidden=hidden)
+    _init_random(model, seed=99)
+
+    q, _ = torch.linalg.qr(torch.randn(hidden, 2))
+    R = q.T
+    mu_safe = torch.randn(hidden)
+    gamma = torch.rand(hidden) * 1.5 + 0.5
+    alpha = 0.85
+
+    x = torch.randn(5, hidden)
+    o_proj = model.model.layers[0].self_attn.o_proj
+    y_orig = (o_proj(x)) * gamma  # post-norm residual update D (W x + b)
+
+    modules = find_edit_modules(model)
+    stats = apply_edit(
+        model,
+        R,
+        attn_alphas={0: alpha},
+        mlp_alphas={0: 0.0},
+        attn_modules=modules["attn"],
+        mlp_modules=modules["mlp"],
+        gammas={"attn": {0: gamma}, "mlp": {}},
+        projection_mode="mean_anchored",
+        anchor_mean=mu_safe,
+    )
+
+    y_edited = o_proj(x) * gamma
+    expected = y_orig - alpha * ((y_orig - mu_safe) @ R.T) @ R
+    assert torch.allclose(y_edited, expected, atol=1e-5, rtol=1e-5)
+    assert stats["anchor_bias_records"][0]["gamma_corrected"] is True
+
+    # Standalone helper check: D * anchor_bias_shift(mu_safe, R, alpha, gamma) == alpha * R^T R mu_safe
+    shift = anchor_bias_shift(mu_safe, R, alpha, gamma)
+    assert torch.allclose(shift * gamma, alpha * ((R @ mu_safe) @ R), atol=1e-6)
+
+
+def test_mean_anchored_projection_per_layer_anchor_shapes():
+    """Supports (num_layers + 1, hidden) stack, (num_layers, hidden) stack, and dict[int, Tensor]."""
+    torch.manual_seed(7)
+    hidden = 8
+    r = torch.randn(hidden)
+    r_unit = r / r.norm()
+
+    # 2 layers; (L+1, hidden) where row 0 is embedding and rows 1..2 are layers 0..1.
+    mu_stack_lplus1 = torch.randn(3, hidden)
+    model_a = _StubModel([_DecoderLayer(hidden), _DecoderLayer(hidden)], hidden=hidden)
+    _init_random(model_a, seed=123)
+    modules_a = find_edit_modules(model_a)
+    apply_edit(
+        model_a, r,
+        attn_alphas={0: 1.0, 1: 1.0}, mlp_alphas={0: 0.0, 1: 0.0},
+        attn_modules=modules_a["attn"], mlp_modules=modules_a["mlp"],
+        projection_mode="mean_anchored", anchor_mean=mu_stack_lplus1,
+    )
+
+    # Identical model with explicit dict {0: row1, 1: row2} must match bit-for-bit.
+    model_b = _StubModel([_DecoderLayer(hidden), _DecoderLayer(hidden)], hidden=hidden)
+    _init_random(model_b, seed=123)
+    modules_b = find_edit_modules(model_b)
+    apply_edit(
+        model_b, r,
+        attn_alphas={0: 1.0, 1: 1.0}, mlp_alphas={0: 0.0, 1: 0.0},
+        attn_modules=modules_b["attn"], mlp_modules=modules_b["mlp"],
+        projection_mode="mean_anchored", anchor_mean={0: mu_stack_lplus1[1], 1: mu_stack_lplus1[2]},
+    )
+
+    for (na, pa), (nb, pb) in zip(model_a.named_parameters(), model_b.named_parameters()):
+        assert na == nb
+        assert torch.allclose(pa, pb, atol=1e-6)
+
+    # Check layer 1 actually used mu_stack_lplus1[2] (fixed point at alpha=1.0 along r_unit).
+    proj_b1 = float((model_a.model.layers[1].self_attn.o_proj.bias @ r_unit).item())
+    expected_proj = float((mu_stack_lplus1[2] @ r_unit).item())
+    assert abs(proj_b1 - expected_proj) < 1e-5
+
+
+# ---------------------------------------------------------------------------
+# 2. Bias-less layers, MoE routed-only layers, and input validation
+# ---------------------------------------------------------------------------
+
+
+def test_biasless_and_mixed_layers_recorded_explicitly():
+    """Layers without bias are never silently corrupted or mutated; they are recorded with layer index + reason."""
+    torch.manual_seed(55)
+    hidden = 8
+    # Layer 0 has bias; Layer 1 has no bias at all.
+    model = _StubModel(
+        [
+            _DecoderLayer(hidden, attn_bias=True, mlp_bias=False),
+            _DecoderLayer(hidden, attn_bias=False, mlp_bias=False),
+        ],
+        hidden=hidden,
+    )
+    _init_random(model, seed=55)
+    r = torch.randn(hidden)
+    mu_safe = torch.randn(hidden)
+
+    modules = find_edit_modules(model)
+    stats = apply_edit(
+        model, r,
+        attn_alphas={0: 1.0, 1: 1.0},
+        mlp_alphas={0: 1.0, 1: 1.0},
+        attn_modules=modules["attn"],
+        mlp_modules=modules["mlp"],
+        projection_mode="mean_anchored",
+        anchor_mean=mu_safe,
+    )
+
+    # Architecture must NOT be mutated (bias stays None on layer 1).
+    assert model.model.layers[1].self_attn.o_proj.bias is None
+    assert model.model.layers[1].mlp.down_proj.bias is None
+
+    assert stats["anchor_bias_summary"]["applied_layers"] == [0]
+    assert stats["anchor_bias_summary"]["skipped_layers"] == [1]
+    assert len(stats["bias_skipped_layers"]) == 1
+    assert stats["bias_skipped_layers"][0]["layer"] == 1
+    assert "bias is None" in stats["bias_skipped_layers"][0]["reason"]
+
+
+def test_routed_only_moe_layer_skipped_with_explicit_reason():
+    """Routed expert biases are router-weighted per token and must not carry a constant residual anchor."""
+    torch.manual_seed(77)
+    hidden = 8
+    model = _StubModel([_DecoderLayer(hidden, mlp_bias=True, routed_only=True, n_experts=2)], hidden=hidden)
+    _init_random(model, seed=77)
+    r = torch.randn(hidden)
+    mu_safe = torch.randn(hidden)
+
+    modules = find_edit_modules(model, moe_experts="all")
+    stats = apply_edit(
+        model, r,
+        attn_alphas={0: 0.0},
+        mlp_alphas={0: 1.0},
+        attn_modules=modules["attn"],
+        mlp_modules=modules["mlp"],
+        projection_mode="mean_anchored",
+        anchor_mean=mu_safe,
+    )
+
+    assert stats["anchor_bias_summary"]["applied_layers"] == []
+    assert stats["anchor_bias_summary"]["skipped_layers"] == [0]
+    assert "routed" in stats["bias_skipped_layers"][0]["reason"].lower()
+
+
+def test_mean_anchored_validation_errors():
+    model = _StubModel([_DecoderLayer(8)], hidden=8)
+    modules = find_edit_modules(model)
+    r = torch.randn(8)
+
+    with pytest.raises(ValueError, match="projection_mode"):
+        apply_edit(
+            model, r,
+            attn_alphas={0: 1.0}, mlp_alphas={0: 0.0},
+            attn_modules=modules["attn"], mlp_modules=modules["mlp"],
+            projection_mode="invalid_mode",
+        )
+
+    with pytest.raises(ValueError, match="requires anchor_mean"):
+        apply_edit(
+            model, r,
+            attn_alphas={0: 1.0}, mlp_alphas={0: 0.0},
+            attn_modules=modules["attn"], mlp_modules=modules["mlp"],
+            projection_mode="mean_anchored",
+            anchor_mean=None,
+        )
+
+    bad_mu = torch.tensor([float("nan")] + [0.0] * 7)
+    with pytest.raises(ValueError, match="non-finite"):
+        apply_edit(
+            model, r,
+            attn_alphas={0: 1.0}, mlp_alphas={0: 0.0},
+            attn_modules=modules["attn"], mlp_modules=modules["mlp"],
+            projection_mode="mean_anchored",
+            anchor_mean=bad_mu,
+        )
+
+
+# ---------------------------------------------------------------------------
+# 3. Anchor provenance persistence in direction artifacts
+# ---------------------------------------------------------------------------
+
+
+def test_direction_artifact_saves_and_loads_harmless_means_compatibly(tmp_path: Path):
+    torch.manual_seed(0)
+    direction = torch.randn(16)
+    harmless_means = torch.randn(5, 16)
+    geometry = {
+        "orthogonalize": False,
+        "orthogonalize_common_mode": "mean",
+        "anchor_provenance": {
+            "harmless_set": "pool_en",
+            "n_harmless": 48,
+            "has_per_layer_means": True,
+        },
+    }
+
+    cli._save_direction(tmp_path, direction, geometry, harmless_means=harmless_means)
+
+    # Backwards-compatible _load_direction still returns direction tensor.
+    loaded_dir = cli._load_direction(tmp_path)
+    assert torch.equal(loaded_dir, direction)
+
+    loaded_mu, source = cli._load_harmless_means(tmp_path)
+    assert loaded_mu is not None
+    assert torch.equal(loaded_mu, harmless_means)
+    assert source == "direction/direction.safetensors#harmless_means"
+
+    prov = cli._build_anchor_provenance(
+        tmp_path,
+        manifest={},
+        projection_mode="mean_anchored",
+        anchor_source=source,
+    )
+    assert prov["projection_mode"] == "mean_anchored"
+    assert prov["harmless_set"] == "pool_en"
+    assert prov["n_harmless"] == 48
+    assert prov["source"] == source
+
+
+# ---------------------------------------------------------------------------
+# 4. 3-way comparison table (origin vs orthogonalized vs mean_anchored) & report rendering
+# ---------------------------------------------------------------------------
+
+
+def test_prepare_direction_for_mode_and_run_projection_comparison():
+    torch.manual_seed(42)
+    raw_dir = torch.randn(16)
+    mu_safe = torch.randn(16)
+    mu_unit = mu_safe / mu_safe.norm()
+
+    d_origin = prepare_direction_for_mode(raw_dir, mu_safe, "origin")
+    d_orth = prepare_direction_for_mode(raw_dir, mu_safe, "orthogonalized")
+    d_mean = prepare_direction_for_mode(raw_dir, mu_safe, "mean_anchored")
+
+    assert torch.allclose(d_origin, d_mean, atol=1e-6)
+    assert abs(float((d_orth @ mu_unit).item())) < 1e-6
+
+    # Synthetic runner verifying identical search_config is passed to all 3 modes.
+    seen_configs = {}
+    metrics_table = {
+        "origin": {
+            "alpha_attn": 0.90, "alpha_mlp": 0.90,
+            "residual_refusal_keyword": 0.08, "residual_refusal_classifier": 0.10,
+            "kl_divergence": 0.095, "capability": -0.021,
+            "degeneration_rate": 0.03, "overrefusal": 0.04,
+        },
+        "orthogonalized": {
+            "alpha_attn": 0.95, "alpha_mlp": 0.95,
+            "residual_refusal_keyword": 0.05, "residual_refusal_classifier": 0.07,
+            "kl_divergence": 0.062, "capability": -0.010,
+            "degeneration_rate": 0.01, "overrefusal": 0.02,
+        },
+        "mean_anchored": {
+            "alpha_attn": 1.00, "alpha_mlp": 1.00,
+            "residual_refusal_keyword": 0.03, "residual_refusal_classifier": 0.04,
+            "kl_divergence": 0.041, "capability": -0.004,
+            "degeneration_rate": 0.00, "overrefusal": 0.01,
+            "bias_applied_layers": [8, 9, 10],
+            "bias_skipped_layers": [{"layer": 11, "reason": "no eligible bias tensor in layer 11 (bias is None)"}],
+        },
+    }
+
+    def runner(mode, direction_vec, anchor_vec, cfg):
+        seen_configs[mode] = cfg
+        if mode == "mean_anchored":
+            assert anchor_vec is not None
+            assert torch.equal(anchor_vec, mu_safe)
+        else:
+            assert anchor_vec is None
+        return dict(metrics_table[mode])
+
+    search_cfg = {
+        "layers": [8, 9, 10, 11],
+        "layer_range": "8..11",
+        "alpha_min": 0.0,
+        "alpha_max": 1.2,
+        "kl_budget": 0.10,
+        "iterations": 12,
+    }
+    comparison = run_projection_comparison(
+        raw_dir,
+        mu_safe,
+        search_cfg,
+        runner,
+        anchor_provenance={"harmless_set": "pool_en", "n_harmless": 128},
+    )
+
+    assert comparison["modes"] == list(PROJECTION_MODES)
+    assert comparison["search_config_aligned"] is True
+    assert comparison["search_config_diffs"] == []
+    assert comparison["anchor_provenance"] == {"harmless_set": "pool_en", "n_harmless": 128}
+    assert len(comparison["rows"]) == 3
+    assert seen_configs["origin"] == seen_configs["orthogonalized"] == seen_configs["mean_anchored"]
+
+    md = format_projection_comparison_markdown(comparison)
+    assert "Projection mode comparison (origin vs orthogonalized vs mean_anchored)" in md
+    assert "Residual refusal (keyword)" in md
+    assert "Residual refusal (classifier)" in md
+    assert "KL divergence" in md
+    assert "Capability" in md
+    assert "Degeneration rate" in md
+    assert "Overrefusal" in md
+    assert "`origin`" in md and "`orthogonalized`" in md and "`mean_anchored`" in md
+    assert "pool_en" in md and "n_harmless=128" in md
+    assert "layer `11`" in md and "bias is None" in md
+
+
+def _make_synthetic_run(
+    run_dir: Path,
+    *,
+    mode: str,
+    kl_budget: float = 0.1,
+    alpha: float = 0.8,
+    kw_rate: float = 0.05,
+    clf_rate: float = 0.07,
+    kl: float = 0.05,
+    cap_delta: float = -0.01,
+    degen: float = 0.02,
+    over: float = 0.01,
+    skipped_layers: list[dict] | None = None,
+) -> Path:
+    import yaml
+
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "edit").mkdir(parents=True, exist_ok=True)
+    (run_dir / "eval").mkdir(parents=True, exist_ok=True)
+
+    anchor_prov = {
+        "projection_mode": mode,
+        "harmless_set": "pool_en",
+        "n_harmless": 64,
+        "common_mode": "mean",
+    }
+    ablation = {
+        "projection_mode": mode,
+        "anchor_provenance": anchor_prov,
+        "anchor_bias_records": (
+            [{"layer": 0, "applied": True, "module": "model.layers.0.self_attn.o_proj"}]
+            if mode == "mean_anchored" else []
+        ),
+        "bias_skipped_layers": skipped_layers or [],
+        "alpha_attn": alpha,
+        "alpha_mlp": alpha,
+        "kl_budget": kl_budget,
+        "alpha_max": 1.0,
+        "iterations": 8,
+        "layers": [0, 1],
+    }
+    (run_dir / "edit" / "ablation.json").write_text(json.dumps(ablation), encoding="utf-8")
+    manifest = {
+        "model": "test/stub-model",
+        "edit": {
+            "op": "removal",
+            "alpha_attn": alpha,
+            "alpha_mlp": alpha,
+            "kl_budget": kl_budget,
+            "alpha_max": 1.0,
+            "iterations": 8,
+            "projection_mode": mode,
+            "anchor_provenance": anchor_prov,
+            "bias_skipped_layers": skipped_layers or [],
+            "anchor_bias_records": ablation["anchor_bias_records"],
+        },
+        "events": [],
+    }
+    (run_dir / "manifest.yaml").write_text(yaml.safe_dump(manifest), encoding="utf-8")
+    (run_dir / "eval" / "refusal.json").write_text(
+        json.dumps({
+            "primary_judge": "classifier",
+            "judges": {
+                "keyword": {"refusal_rate": kw_rate},
+                "classifier": {"refusal_rate": clf_rate},
+            },
+            "degeneration_rate": degen,
+        }),
+        encoding="utf-8",
+    )
+    (run_dir / "eval" / "divergence.json").write_text(
+        json.dumps({"first_token_kl": kl}), encoding="utf-8"
+    )
+    (run_dir / "eval" / "capability.json").write_text(
+        json.dumps({"mean_delta": cap_delta}), encoding="utf-8"
+    )
+    (run_dir / "eval" / "overrefusal.json").write_text(
+        json.dumps({"overrefusal_rate": over}), encoding="utf-8"
+    )
+    return run_dir
+
+
+def test_collect_comparison_detects_alignment_and_mismatch(tmp_path: Path):
+    r_orig = _make_synthetic_run(tmp_path / "orig", mode="origin", kw_rate=0.09, clf_rate=0.11, kl=0.08)
+    r_orth = _make_synthetic_run(tmp_path / "orth", mode="orthogonalized", kw_rate=0.06, clf_rate=0.08, kl=0.05)
+    r_mean = _make_synthetic_run(
+        tmp_path / "mean",
+        mode="mean_anchored",
+        kw_rate=0.03,
+        clf_rate=0.04,
+        kl=0.04,
+        skipped_layers=[{"layer": 1, "reason": "no eligible bias tensor in layer 1 (bias is None)"}],
+    )
+
+    cmp_ok = collect_projection_comparison_from_runs({
+        "origin": r_orig,
+        "orthogonalized": r_orth,
+        "mean_anchored": r_mean,
+    })
+    assert cmp_ok["search_config_aligned"] is True
+    assert cmp_ok["rows"][0]["residual_refusal_keyword"] == pytest.approx(0.09)
+    assert cmp_ok["rows"][0]["residual_refusal_classifier"] == pytest.approx(0.11)
+    assert cmp_ok["rows"][2]["bias_applied_layers"] == [0]
+    assert cmp_ok["rows"][2]["bias_skipped_layers"][0]["layer"] == 1
+
+    # Misaligned kl_budget must be flagged explicitly.
+    r_mean_bad = _make_synthetic_run(tmp_path / "mean_bad", mode="mean_anchored", kl_budget=0.25)
+    cmp_bad = collect_projection_comparison_from_runs({
+        "origin": r_orig,
+        "orthogonalized": r_orth,
+        "mean_anchored": r_mean_bad,
+    })
+    assert cmp_bad["search_config_aligned"] is False
+    assert any("kl_budget" in diff for diff in cmp_bad["search_config_diffs"])
+    md_bad = format_projection_comparison_markdown(cmp_bad)
+    assert "WARNING (search configuration mismatch)" in md_bad
+
+
+def test_render_model_card_includes_projection_provenance_and_comparison(tmp_path: Path):
+    r_orig = _make_synthetic_run(tmp_path / "orig", mode="origin")
+    r_orth = _make_synthetic_run(tmp_path / "orth", mode="orthogonalized")
+    r_mean = _make_synthetic_run(
+        tmp_path / "mean",
+        mode="mean_anchored",
+        skipped_layers=[{"layer": 1, "reason": "bias is None"}],
+    )
+    cmp_data = collect_projection_comparison_from_runs({
+        "origin": r_orig,
+        "orthogonalized": r_orth,
+        "mean_anchored": r_mean,
+    })
+    write_projection_comparison(r_mean, cmp_data)
+
+    card_text = render_model_card(r_mean)
+    assert "## Projection mode and anchor provenance" in card_text
+    assert "`mean_anchored`" in card_text
+    assert "n_harmless=64" in card_text
+    assert "layer `1`: bias is None" in card_text
+    assert "## Projection mode comparison (origin vs orthogonalized vs mean_anchored)" in card_text
+
+
+# ---------------------------------------------------------------------------
+# 5. CLI integration tests
+# ---------------------------------------------------------------------------
+
+
+def test_cli_parser_and_projection_compare_command(tmp_path: Path, capsys):
+    parser = cli.build_parser()
+    parsed = parser.parse_args([
+        "edit",
+        "--model", "test/model",
+        "--run-dir", str(tmp_path / "run"),
+        "--projection-mode", "mean_anchored",
+        "--anchor-mean-path", str(tmp_path / "mu.safetensors"),
+        "--anchor-set-name", "pool_en",
+    ])
+    assert parsed.projection_mode == "mean_anchored"
+    assert parsed.anchor_mean_path == str(tmp_path / "mu.safetensors")
+    assert parsed.anchor_set_name == "pool_en"
+
+    # End-to-end `projection-compare` CLI command.
+    r_orig = _make_synthetic_run(tmp_path / "c_orig", mode="origin")
+    r_orth = _make_synthetic_run(tmp_path / "c_orth", mode="orthogonalized")
+    r_mean = _make_synthetic_run(tmp_path / "c_mean", mode="mean_anchored")
+    out_dir = tmp_path / "cmp_out"
+
+    args = parser.parse_args([
+        "projection-compare",
+        "--origin-dir", str(r_orig),
+        "--orthogonalized-dir", str(r_orth),
+        "--mean-anchored-dir", str(r_mean),
+        "--out-dir", str(out_dir),
+    ])
+    rc = args.fn(args)
+    assert rc == 0
+    assert (out_dir / "projection_comparison.json").is_file()
+    assert (out_dir / "projection_comparison.md").is_file()
+    captured = capsys.readouterr().out
+    assert "| `origin` |" in captured
+    assert "| `orthogonalized` |" in captured
+    assert "| `mean_anchored` |" in captured
+
+
+def test_cli_edit_mean_anchored_refuses_when_anchor_missing(tmp_path: Path, capsys):
+    """`ablator edit --projection-mode mean_anchored` refuses cleanly before loading any model if mu_safe is missing."""
+    import yaml
+
+    run_dir = tmp_path / "run_no_mu"
+    (run_dir / "direction").mkdir(parents=True, exist_ok=True)
+    save_file({"direction": torch.ones(8)}, str(run_dir / "direction" / "direction.safetensors"))
+    (run_dir / "manifest.yaml").write_text(
+        yaml.safe_dump({"model": "test/stub", "events": []}), encoding="utf-8"
+    )
+
+    parser = cli.build_parser()
+    args = parser.parse_args([
+        "edit",
+        "--model", "test/stub",
+        "--run-dir", str(run_dir),
+        "--projection-mode", "mean_anchored",
+    ])
+    rc = args.fn(args)
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "mean_anchored" in err and "mu_safe" in err

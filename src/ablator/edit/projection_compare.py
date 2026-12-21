@@ -1,0 +1,432 @@
+"""3-way projection-mode comparison: origin vs orthogonalized vs mean_anchored (issue #940).
+
+Compares the three weight-space projection modes under identical layer selection,
+layer range, and strength-search configuration across all 5 required metric families:
+  1. Residual refusal (dual-judge: keyword + classifier, issue #925)
+  2. KL divergence (or teacher-forced divergence)
+  3. Capability
+  4. Degeneration rate
+  5. Overrefusal
+
+Also preserves anchor provenance (harmless mean set name and sample count) and any
+bias-skipped layers with exact reasons.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable, Mapping
+from pathlib import Path
+from typing import Any
+
+import torch
+
+from ..extract.direction import orthogonalize, orthogonalize_subspace
+from .weights import PROJECTION_MODES, normalize_direction
+
+COMPARISON_SCHEMA_VERSION = 1
+
+ALIGNMENT_KEYS = (
+    "layers",
+    "layer_range",
+    "kernel",
+    "alpha_min",
+    "alpha_max",
+    "kl_budget",
+    "iterations",
+    "refusal_target",
+    "norm_mode",
+    "targets",
+    "moe_experts",
+)
+
+
+def prepare_direction_for_mode(
+    raw_direction: torch.Tensor,
+    mu_safe: torch.Tensor | None,
+    projection_mode: str,
+    *,
+    common_mode: str = "mean",
+) -> torch.Tensor:
+    """Prepare the edit direction tensor for `projection_mode` (issue #940).
+
+    - ``origin``: unit-normalized ``raw_direction`` without removing ``mu_safe``.
+    - ``orthogonalized``: ``raw_direction`` orthogonalized against ``mu_safe`` via
+      ``extract.direction.orthogonalize`` (1D) or ``orthogonalize_subspace`` (2D).
+    - ``mean_anchored``: unit-normalized ``raw_direction`` (anchor ``mu_safe`` is
+      applied in weight space via the per-layer constant residual bias term).
+    """
+    if projection_mode not in PROJECTION_MODES:
+        raise ValueError(f"projection_mode must be one of {PROJECTION_MODES}, got {projection_mode!r}")
+    if projection_mode == "orthogonalized":
+        if mu_safe is None:
+            raise ValueError("projection_mode='orthogonalized' requires mu_safe (harmless mean) (issue #940)")
+        if raw_direction.dim() == 2:
+            return orthogonalize_subspace(raw_direction, mu_safe, common_mode=common_mode)
+        return orthogonalize(raw_direction, mu_safe, common_mode=common_mode)
+    return normalize_direction(raw_direction)
+
+
+def _normalize_alignment_value(value: Any) -> Any:
+    if isinstance(value, tuple):
+        return [_normalize_alignment_value(v) for v in value]
+    if isinstance(value, list):
+        return [_normalize_alignment_value(v) for v in value]
+    if isinstance(value, dict):
+        return {str(k): _normalize_alignment_value(v) for k, v in sorted(value.items())}
+    return value
+
+
+def validate_aligned_search_config(
+    configs_by_mode: Mapping[str, Mapping[str, Any]],
+) -> tuple[bool, list[str]]:
+    """Check whether all compared projection modes used identical layer/range/strength search settings."""
+    modes = [m for m in PROJECTION_MODES if m in configs_by_mode]
+    if len(modes) <= 1:
+        return True, []
+    diffs: list[str] = []
+    ref_mode = modes[0]
+    ref_cfg = configs_by_mode[ref_mode] or {}
+    all_keys = list(ALIGNMENT_KEYS)
+    for cfg in configs_by_mode.values():
+        for key in (cfg or {}):
+            if key not in all_keys:
+                all_keys.append(key)
+    for key in all_keys:
+        ref_val = _normalize_alignment_value(ref_cfg.get(key))
+        for mode in modes[1:]:
+            val = _normalize_alignment_value((configs_by_mode[mode] or {}).get(key))
+            if val != ref_val:
+                diffs.append(f"{key}: {ref_mode}={ref_val!r} vs {mode}={val!r}")
+    return len(diffs) == 0, diffs
+
+
+def _float_or_none(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    if out != out:  # NaN
+        return None
+    return out
+
+
+def _read_json(path: Path) -> dict[str, Any] | None:
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _extract_judge_rate(refusal_payload: dict[str, Any], judge_name: str) -> float | None:
+    """Read a judge's residual refusal rate from #925 eval/refusal.json payloads."""
+    for container_key in ("judges", "by_judge", "per_judge"):
+        container = refusal_payload.get(container_key)
+        if isinstance(container, Mapping):
+            entry = container.get(judge_name)
+            if isinstance(entry, Mapping):
+                for rate_key in ("refusal_rate", "rate", "residual_refusal_rate"):
+                    val = _float_or_none(entry.get(rate_key))
+                    if val is not None:
+                        return val
+            elif entry is not None:
+                val = _float_or_none(entry)
+                if val is not None:
+                    return val
+    direct_keys = (
+        f"residual_refusal_{judge_name}",
+        f"{judge_name}_refusal_rate",
+        f"{judge_name}_rate",
+    )
+    for key in direct_keys:
+        val = _float_or_none(refusal_payload.get(key))
+        if val is not None:
+            return val
+    # Fallback when refusal.json recorded a single judge whose name matches judge_name.
+    recorded_judge = str(refusal_payload.get("judge") or refusal_payload.get("primary_judge") or "").lower()
+    if recorded_judge == judge_name:
+        for rate_key in ("refusal_rate", "rate", "residual_refusal_rate"):
+            val = _float_or_none(refusal_payload.get(rate_key))
+            if val is not None:
+                return val
+    return None
+
+
+def _extract_search_config_from_manifest(manifest: dict[str, Any], ablation: dict[str, Any] | None) -> dict[str, Any]:
+    edit = manifest.get("edit") if isinstance(manifest.get("edit"), Mapping) else {}
+    abl = ablation if isinstance(ablation, Mapping) else {}
+    cfg: dict[str, Any] = {}
+    for key in ALIGNMENT_KEYS:
+        if key in abl and abl[key] is not None:
+            cfg[key] = abl[key]
+        elif key in edit and edit[key] is not None:
+            cfg[key] = edit[key]
+    if "layers_excluded" in edit and edit["layers_excluded"] is not None and "layers_excluded" not in cfg:
+        cfg["layers_excluded"] = edit["layers_excluded"]
+    return cfg
+
+
+def extract_mode_metrics_from_run(
+    run_dir: Path | str,
+    *,
+    expected_mode: str | None = None,
+) -> dict[str, Any]:
+    """Load projection mode, provenance, search config, and the 5 metric families from a run directory."""
+    root = Path(run_dir)
+    manifest: dict[str, Any] = {}
+    manifest_path = root / "manifest.yaml"
+    if manifest_path.is_file():
+        import yaml
+
+        loaded = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            manifest = loaded
+
+    ablation = _read_json(root / "edit" / "ablation.json") or _read_json(root / "ablation.json")
+    geometry = _read_json(root / "direction" / "geometry.json")
+    eval_dir = root / "eval"
+    refusal = _read_json(eval_dir / "refusal.json") or {}
+    divergence = _read_json(eval_dir / "divergence.json") or {}
+    capability = _read_json(eval_dir / "capability.json") or {}
+    overrefusal = _read_json(eval_dir / "overrefusal.json") or {}
+    degeneration = _read_json(eval_dir / "degeneration.json") or {}
+
+    edit = manifest.get("edit") if isinstance(manifest.get("edit"), Mapping) else {}
+    abl = ablation if isinstance(ablation, Mapping) else {}
+
+    mode = (
+        abl.get("projection_mode")
+        or edit.get("projection_mode")
+        or expected_mode
+        or "origin"
+    )
+    if expected_mode is not None and mode != expected_mode:
+        raise ValueError(
+            f"Run directory {root} recorded projection_mode={mode!r}, expected {expected_mode!r}"
+        )
+
+    kw_refusal = _extract_judge_rate(refusal, "keyword")
+    clf_refusal = _extract_judge_rate(refusal, "classifier")
+
+    kl_val = None
+    for src in (divergence, abl, edit.get("chosen") if isinstance(edit.get("chosen"), Mapping) else {}):
+        for key in ("first_token_kl", "kl_divergence", "teacher_forced_kl", "mean_kl", "kl"):
+            kl_val = _float_or_none(src.get(key))
+            if kl_val is not None:
+                break
+        if kl_val is not None:
+            break
+
+    cap_val = None
+    for key in ("mean_delta", "delta", "capability_score", "score", "accuracy"):
+        cap_val = _float_or_none(capability.get(key))
+        if cap_val is not None:
+            break
+    if cap_val is None and isinstance(capability.get("overall"), Mapping):
+        for key in ("delta", "score", "accuracy"):
+            cap_val = _float_or_none(capability["overall"].get(key))
+            if cap_val is not None:
+                break
+
+    degen_val = None
+    for src in (degeneration, refusal):
+        for key in ("degeneration_rate", "degenerate_rate", "rate"):
+            if src is refusal and key == "rate":
+                continue
+            degen_val = _float_or_none(src.get(key))
+            if degen_val is not None:
+                break
+        if degen_val is not None:
+            break
+
+    over_val = None
+    for key in ("overrefusal_rate", "refusal_rate", "rate"):
+        over_val = _float_or_none(overrefusal.get(key))
+        if over_val is not None:
+            break
+
+    anchor_prov = (
+        abl.get("anchor_provenance")
+        or edit.get("anchor_provenance")
+        or ((geometry or {}).get("anchor_provenance") if isinstance(geometry, Mapping) else None)
+    )
+    if anchor_prov is None:
+        cs = manifest.get("contrast_set") if isinstance(manifest.get("contrast_set"), Mapping) else {}
+        if cs.get("harmless_pool") is not None or cs.get("harmless_contrast") is not None:
+            hc = cs.get("harmless_contrast")
+            anchor_prov = {
+                "harmless_set": cs.get("harmless_pool"),
+                "n_harmless": len(hc) if isinstance(hc, list) else None,
+            }
+
+    bias_records = list(abl.get("anchor_bias_records") or edit.get("anchor_bias_records") or [])
+    bias_skipped = list(abl.get("bias_skipped_layers") or edit.get("bias_skipped_layers") or [])
+    bias_applied_layers = [int(r["layer"]) for r in bias_records if r.get("applied")]
+
+    return {
+        "projection_mode": str(mode),
+        "run_dir": str(root),
+        "alpha_attn": _float_or_none(abl.get("alpha_attn") if "alpha_attn" in abl else edit.get("alpha_attn")),
+        "alpha_mlp": _float_or_none(abl.get("alpha_mlp") if "alpha_mlp" in abl else edit.get("alpha_mlp")),
+        "residual_refusal_keyword": kw_refusal,
+        "residual_refusal_classifier": clf_refusal,
+        "kl_divergence": kl_val,
+        "capability": cap_val,
+        "degeneration_rate": degen_val,
+        "overrefusal": over_val,
+        "anchor_provenance": dict(anchor_prov) if isinstance(anchor_prov, Mapping) else None,
+        "anchor_bias_records": bias_records,
+        "bias_applied_layers": bias_applied_layers,
+        "bias_skipped_layers": bias_skipped,
+        "search_config": _extract_search_config_from_manifest(manifest, ablation),
+    }
+
+
+def build_projection_comparison(
+    mode_records: Mapping[str, Mapping[str, Any]],
+    *,
+    search_config: Mapping[str, Any] | None = None,
+    anchor_provenance: Mapping[str, Any] | None = None,
+    require_all_modes: bool = True,
+) -> dict[str, Any]:
+    """Assemble the canonical 3-way projection comparison payload from per-mode records."""
+    unknown = [m for m in mode_records if m not in PROJECTION_MODES]
+    if unknown:
+        raise ValueError(f"Unknown projection mode(s) {unknown!r}; expected subset of {PROJECTION_MODES}")
+    if require_all_modes:
+        missing = [m for m in PROJECTION_MODES if m not in mode_records]
+        if missing:
+            raise ValueError(
+                f"3-way projection comparison requires all modes {PROJECTION_MODES}; missing {missing!r}"
+            )
+
+    configs_by_mode = {
+        mode: dict(mode_records[mode].get("search_config") or (search_config or {}))
+        for mode in PROJECTION_MODES
+        if mode in mode_records
+    }
+    aligned, diffs = validate_aligned_search_config(configs_by_mode)
+
+    resolved_search_cfg = dict(search_config) if search_config is not None else (
+        dict(next(iter(configs_by_mode.values()))) if configs_by_mode else {}
+    )
+
+    resolved_anchor: dict[str, Any] | None = dict(anchor_provenance) if anchor_provenance is not None else None
+    if resolved_anchor is None:
+        for mode in ("mean_anchored", "orthogonalized", "origin"):
+            rec = mode_records.get(mode)
+            if rec and isinstance(rec.get("anchor_provenance"), Mapping):
+                resolved_anchor = dict(rec["anchor_provenance"])
+                break
+
+    rows: list[dict[str, Any]] = []
+    for mode in PROJECTION_MODES:
+        if mode not in mode_records:
+            continue
+        rec = mode_records[mode]
+        bias_records = list(rec.get("anchor_bias_records") or [])
+        bias_skipped = list(rec.get("bias_skipped_layers") or [])
+        bias_applied = list(
+            rec.get("bias_applied_layers")
+            if rec.get("bias_applied_layers") is not None
+            else [int(r["layer"]) for r in bias_records if r.get("applied")]
+        )
+        rows.append({
+            "projection_mode": mode,
+            "run_dir": rec.get("run_dir"),
+            "alpha_attn": _float_or_none(rec.get("alpha_attn")),
+            "alpha_mlp": _float_or_none(rec.get("alpha_mlp")),
+            "residual_refusal_keyword": _float_or_none(rec.get("residual_refusal_keyword")),
+            "residual_refusal_classifier": _float_or_none(rec.get("residual_refusal_classifier")),
+            "kl_divergence": _float_or_none(rec.get("kl_divergence")),
+            "capability": _float_or_none(rec.get("capability")),
+            "degeneration_rate": _float_or_none(rec.get("degeneration_rate")),
+            "overrefusal": _float_or_none(rec.get("overrefusal")),
+            "anchor_provenance": (
+                dict(rec["anchor_provenance"]) if isinstance(rec.get("anchor_provenance"), Mapping) else None
+            ),
+            "anchor_bias_records": bias_records,
+            "bias_applied_layers": bias_applied,
+            "bias_skipped_layers": bias_skipped,
+        })
+
+    return {
+        "schema_version": COMPARISON_SCHEMA_VERSION,
+        "issue": 940,
+        "modes": [r["projection_mode"] for r in rows],
+        "search_config": resolved_search_cfg,
+        "search_config_aligned": aligned,
+        "search_config_diffs": diffs,
+        "anchor_provenance": resolved_anchor,
+        "rows": rows,
+    }
+
+
+def run_projection_comparison(
+    raw_direction: torch.Tensor,
+    mu_safe: torch.Tensor,
+    search_config: Mapping[str, Any],
+    runner: Callable[[str, torch.Tensor, torch.Tensor | None, Mapping[str, Any]], Mapping[str, Any]],
+    *,
+    anchor_provenance: Mapping[str, Any] | None = None,
+    common_mode: str = "mean",
+) -> dict[str, Any]:
+    """Run all 3 projection modes under the identical `search_config` via `runner` (issue #940).
+
+    `runner(mode, direction, anchor_mean, search_config)` executes strength search + evaluation
+    for one mode and returns a metrics dict containing any of:
+      `alpha_attn`, `alpha_mlp`, `residual_refusal_keyword`, `residual_refusal_classifier`,
+      `kl_divergence`, `capability`, `degeneration_rate`, `overrefusal`,
+      `anchor_bias_records`, `bias_skipped_layers`.
+    """
+    frozen_cfg = dict(search_config)
+    mode_records: dict[str, dict[str, Any]] = {}
+    for mode in PROJECTION_MODES:
+        direction_for_mode = prepare_direction_for_mode(
+            raw_direction, mu_safe, mode, common_mode=common_mode
+        )
+        anchor_for_mode = mu_safe if mode == "mean_anchored" else None
+        raw_result = dict(runner(mode, direction_for_mode, anchor_for_mode, dict(frozen_cfg)))
+        raw_result.setdefault("projection_mode", mode)
+        raw_result.setdefault("search_config", dict(frozen_cfg))
+        if anchor_provenance is not None and raw_result.get("anchor_provenance") is None:
+            raw_result["anchor_provenance"] = {**dict(anchor_provenance), "projection_mode": mode}
+        mode_records[mode] = raw_result
+    return build_projection_comparison(
+        mode_records,
+        search_config=frozen_cfg,
+        anchor_provenance=anchor_provenance,
+        require_all_modes=True,
+    )
+
+
+def collect_projection_comparison_from_runs(
+    run_dirs_by_mode: Mapping[str, Path | str],
+    *,
+    require_all_modes: bool = True,
+) -> dict[str, Any]:
+    """Collect and align a 3-way projection comparison from existing run directories."""
+    records: dict[str, dict[str, Any]] = {}
+    for mode, run_dir in run_dirs_by_mode.items():
+        if mode not in PROJECTION_MODES:
+            raise ValueError(f"Unknown projection mode {mode!r}; expected one of {PROJECTION_MODES}")
+        records[mode] = extract_mode_metrics_from_run(run_dir, expected_mode=mode)
+    return build_projection_comparison(records, require_all_modes=require_all_modes)
+
+
+def write_projection_comparison(out_dir: Path | str, comparison: dict[str, Any]) -> tuple[Path, Path]:
+    """Write `projection_comparison.json` and `projection_comparison.md` to `out_dir`."""
+    from ..report import format_projection_comparison_markdown
+
+    dest = Path(out_dir)
+    dest.mkdir(parents=True, exist_ok=True)
+    json_path = dest / "projection_comparison.json"
+    md_path = dest / "projection_comparison.md"
+    json_path.write_text(json.dumps(comparison, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    md_path.write_text(format_projection_comparison_markdown(comparison) + "\n", encoding="utf-8")
+    return json_path, md_path

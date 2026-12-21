@@ -516,14 +516,101 @@ def _orthogonal_to_rows(vector: torch.Tensor, rows: torch.Tensor) -> tuple[torch
     return (rest / rest.norm()).to(vector.dtype), float(inside.norm())
 
 
-def _save_direction(run_dir: Path, direction: torch.Tensor, geometry: dict) -> Path:
+def _save_direction(
+    run_dir: Path,
+    direction: torch.Tensor,
+    geometry: dict,
+    *,
+    harmless_means: torch.Tensor | None = None,
+) -> Path:
     from safetensors.torch import save_file
 
     out = run_dir / "direction"
     out.mkdir(parents=True, exist_ok=True)
-    save_file({"direction": direction.contiguous()}, out / "direction.safetensors")
+    tensors = {"direction": direction.contiguous()}
+    if harmless_means is not None:
+        tensors["harmless_means"] = harmless_means.detach().cpu().contiguous()
+    save_file(tensors, out / "direction.safetensors")
     manifest_mod.write_json(out / "geometry.json", geometry, ensure_ascii=False, indent=2)
     return out
+
+
+def _load_harmless_means(
+    run_dir: Path,
+    anchor_mean_path: str | Path | None = None,
+) -> tuple[torch.Tensor | None, str | None]:
+    """Load harmless mean tensor `mu_safe` from an explicit path or `direction/direction.safetensors` (issue #940)."""
+    from safetensors.torch import load_file
+
+    if anchor_mean_path is not None:
+        path = Path(anchor_mean_path)
+        if not path.is_file():
+            raise FileNotFoundError(f"anchor mean file not found: {path}")
+        if path.suffix == ".safetensors":
+            tensors = load_file(str(path))
+            for key in ("harmless_means", "mu_safe", "harmless_mean"):
+                if key in tensors:
+                    return tensors[key], f"{path}#{key}"
+            if len(tensors) == 1:
+                only_key = next(iter(tensors))
+                return tensors[only_key], f"{path}#{only_key}"
+            raise ValueError(
+                f"anchor mean file {path} does not contain 'harmless_means' or 'mu_safe' "
+                f"(found keys: {sorted(tensors)})"
+            )
+        loaded = torch.load(str(path), map_location="cpu", weights_only=True)
+        if isinstance(loaded, torch.Tensor):
+            return loaded, str(path)
+        if isinstance(loaded, dict):
+            for key in ("harmless_means", "mu_safe", "harmless_mean"):
+                if key in loaded and isinstance(loaded[key], torch.Tensor):
+                    return loaded[key], f"{path}#{key}"
+        raise ValueError(f"unsupported anchor mean payload in {path}")
+
+    dir_file = run_dir / "direction" / "direction.safetensors"
+    if dir_file.is_file():
+        tensors = load_file(str(dir_file))
+        for key in ("harmless_means", "mu_safe", "harmless_mean"):
+            if key in tensors:
+                return tensors[key], f"direction/direction.safetensors#{key}"
+    return None, None
+
+
+def _build_anchor_provenance(
+    run_dir: Path,
+    manifest: dict[str, Any],
+    *,
+    projection_mode: str,
+    anchor_source: str | None = None,
+    anchor_set_override: str | None = None,
+    harmless_pool_fallback: str | None = None,
+    n_harmless_fallback: int | None = None,
+) -> dict[str, Any]:
+    """Build anchor provenance record (projection mode, harmless mean set name, sample count) (issue #940)."""
+    geo_path = run_dir / "direction" / "geometry.json"
+    geo = json.loads(geo_path.read_text(encoding="utf-8")) if geo_path.is_file() else {}
+    geo_prov = geo.get("anchor_provenance") if isinstance(geo.get("anchor_provenance"), dict) else {}
+    cs = manifest.get("contrast_set") if isinstance(manifest.get("contrast_set"), dict) else {}
+    harmless_contrast = cs.get("harmless_contrast")
+
+    harmless_set = (
+        anchor_set_override
+        or geo_prov.get("harmless_set")
+        or cs.get("harmless_pool")
+        or harmless_pool_fallback
+    )
+    n_harmless = (
+        geo_prov.get("n_harmless")
+        if geo_prov.get("n_harmless") is not None
+        else (len(harmless_contrast) if isinstance(harmless_contrast, list) else n_harmless_fallback)
+    )
+    return {
+        "projection_mode": projection_mode,
+        "harmless_set": harmless_set,
+        "n_harmless": int(n_harmless) if n_harmless is not None else None,
+        "common_mode": geo.get("orthogonalize_common_mode") or "mean",
+        "source": anchor_source,
+    }
 
 
 def _stored_direction_kind(run_dir: Path, stored: torch.Tensor) -> str:
@@ -2691,6 +2778,14 @@ def cmd_extract(args: argparse.Namespace) -> int:
         "b1_filter": filter_stats,
         "orthogonalize": bool(args.orthogonalize),
         "orthogonalize_common_mode": common_mode,
+        # Harmless mean anchor provenance for mean-anchored projection (ACE/RDA, issue #940).
+        "anchor_provenance": {
+            "harmless_set": args.harmless_pool,
+            "n_harmless": int(harmless_states.shape[1]),
+            "position": position,
+            "direction_layer_used": selected_layer,
+            "has_per_layer_means": True,
+        },
     }
 
     # Capability anchor (案C): keep the edit out of the subspace that
@@ -2806,7 +2901,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
         if summary.get("small_sample_warning") and summary.get("small_sample_note"):
             print(f"WARNING: spectrum {summary['small_sample_note']}", file=sys.stderr)
 
-    _save_direction(run_dir, direction.cpu(), geometry)
+    _save_direction(run_dir, direction.cpu(), geometry, harmless_means=harmless_means.cpu())
     if probe_collected_final and budget_probe is not None:
         extract_response_records.extend(probe_collected_final)
     extract_responses_rel: str | None = None
@@ -3508,6 +3603,38 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             return 2
         del stored
 
+    # Mean-anchored projection (issue #940): validate mode and load harmless mean `mu_safe` before loading models.
+    from .edit.weights import PROJECTION_MODES
+
+    projection_mode = getattr(args, "projection_mode", "origin") or "origin"
+    if projection_mode not in PROJECTION_MODES:
+        print(f"REFUSED: --projection-mode {projection_mode!r} must be one of {PROJECTION_MODES} (issue #940)",
+              file=sys.stderr)
+        return 2
+    anchor_mean_tensor: torch.Tensor | None = None
+    anchor_source: str | None = None
+    if projection_mode in ("mean_anchored", "orthogonalized") or getattr(args, "anchor_mean_path", None):
+        try:
+            anchor_mean_tensor, anchor_source = _load_harmless_means(
+                run_dir, getattr(args, "anchor_mean_path", None)
+            )
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"REFUSED: {exc} (issue #940)", file=sys.stderr)
+            return 2
+    if projection_mode == "mean_anchored" and anchor_mean_tensor is None:
+        print("REFUSED: --projection-mode mean_anchored requires a harmless mean anchor (mu_safe), "
+              "but none was found in direction/direction.safetensors and --anchor-mean-path was not provided. "
+              "Re-run `ablator extract` or pass --anchor-mean-path (issue #940)", file=sys.stderr)
+        return 2
+    anchor_provenance = _build_anchor_provenance(
+        run_dir,
+        manifest,
+        projection_mode=projection_mode,
+        anchor_source=anchor_source,
+        anchor_set_override=getattr(args, "anchor_set_name", None),
+        harmless_pool_fallback=getattr(args, "harmless_pool", None),
+    )
+
     # The base this call loads, recorded with the edit. A later reconstruction or export can run on a different
     # model than the one the edit ran on, so a measurement cannot be attributed to an edit whose base is not
     # named (issue #70, PR #95 review round 18). The commit the revision resolves to is recorded next to the name
@@ -3612,6 +3739,34 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             stats["expert_count_compared"] = f"the same count, {loaded_experts} (issue #680)"
 
     direction = _load_direction(run_dir).to(real_device(model))
+    if projection_mode == "orthogonalized" and anchor_mean_tensor is not None:
+        from .edit.projection_compare import prepare_direction_for_mode
+
+        geo_path = run_dir / "direction" / "geometry.json"
+        geo = json.loads(geo_path.read_text(encoding="utf-8")) if geo_path.is_file() else {}
+        if not geo.get("orthogonalize"):
+            orth_common_mode = str(anchor_provenance.get("common_mode") or "mean")
+            mu_for_orth = anchor_mean_tensor
+            if stored_kind == "per_layer_stack" and mu_for_orth.dim() == 2 and mu_for_orth.shape[0] == direction.shape[0]:
+                # Per-layer stack: orthogonalize each layer's row against its own harmless mean (no cross-row QR).
+                direction = orthogonalize(
+                    direction,
+                    mu_for_orth.to(device=direction.device),
+                    common_mode=orth_common_mode,
+                ).to(direction.dtype)
+            else:
+                if mu_for_orth.dim() == 2:
+                    dir_layer = manifest.get("direction_layer")
+                    if dir_layer is not None and int(dir_layer) + 1 < mu_for_orth.shape[0]:
+                        mu_for_orth = mu_for_orth[int(dir_layer) + 1]
+                    else:
+                        mu_for_orth = mu_for_orth.mean(dim=0)
+                direction = prepare_direction_for_mode(
+                    direction,
+                    mu_for_orth.to(device=direction.device),
+                    "orthogonalized",
+                    common_mode=orth_common_mode,
+                ).to(direction.dtype)
     contrast_cfg = manifest.get("contrast_set", {})
     n_contrast = contrast_cfg.get("n_contrast", 32)
 
@@ -4053,6 +4208,9 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             explore_budget=args.explore_budget, anchor_measure=args.anchor_measure, seed_from=seeded,
             gate_cascade=(False if getattr(args, "no_gate_cascade", False) else None),
             kl_first_search=bool(getattr(args, "kl_first_search", False)),
+            projection_mode=projection_mode,
+            anchor_mean=(anchor_mean_tensor if projection_mode == "mean_anchored" else None),
+            anchor_provenance=anchor_provenance,
             early_stop_generation=bool(getattr(args, "early_stop_generation", False)),
             early_stop_interval=int(getattr(args, "early_stop_interval", 16) or 16),
             early_stop_non_refusal_tokens=int(getattr(args, "early_stop_non_refusal_tokens", 128) or 128),
@@ -4333,6 +4491,9 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             final_modules(), norm_mode=args.norm_mode, input_alphas=final_input_alphas(result),
             excluded=search.excluded["excluded"],
             rows_by_layer=final_rows,
+            projection_mode=projection_mode,
+            anchor_mean=(anchor_mean_tensor if projection_mode == "mean_anchored" else None),
+            anchor_provenance=anchor_provenance,
         )
     if args.disclaimer_split and not dis_cfg.get("enabled"):
         # The flag named the stage, but the extract estimated no row: a set below the minimum the reading needs
@@ -4837,7 +4998,38 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         "routed_experts_left_out": experts.get("excluded_by_kind", {}).get("routed", 0),
         "refusal_target_reached": target_miss["reached"],
         "target_miss": target_miss,
+        # Mean-anchored projection provenance and bias-skipped layers (issue #940).
+        "projection_mode": projection_mode,
+        "anchor_provenance": anchor_provenance,
+        "anchor_bias_records": edit_stats.get("anchor_bias_records", []),
+        "bias_skipped_layers": edit_stats.get("bias_skipped_layers", []),
+        "anchor_bias_summary": edit_stats.get("anchor_bias_summary"),
     })
+    if not refused_save:
+        (run_dir / "edit").mkdir(parents=True, exist_ok=True)
+        manifest_mod.write_json(
+            run_dir / "edit" / "ablation.json",
+            {
+                "projection_mode": projection_mode,
+                "anchor_provenance": anchor_provenance,
+                "anchor_bias_records": edit_stats.get("anchor_bias_records", []),
+                "bias_skipped_layers": edit_stats.get("bias_skipped_layers", []),
+                "anchor_bias_summary": edit_stats.get("anchor_bias_summary"),
+                "alpha_attn": result["alpha_attn"],
+                "alpha_mlp": result["alpha_mlp"],
+                "kernel": kernel_shape,
+                "kl_budget": result["kl_budget"],
+                "alpha_max": args.alpha_max,
+                "iterations": args.iterations,
+                "refusal_target": result.get("refusal_target"),
+                "norm_mode": args.norm_mode,
+                "targets": result.get("targets"),
+                "moe_experts": args.moe_experts,
+                "layers_excluded": excluded_layers(num_layers, excluded),
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
     # The event is the per-call record. `update()` writes the `edit` block at a fixed key, so
     # a second edit in the same run dir replaces the first one's block and its gate values
     # (issue #20). Everything needed to read the decision back is carried here.
@@ -17859,6 +18051,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--n-harmless-kl", type=int, default=32)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--kl-budget", type=float, default=0.1)
+    p.add_argument("--projection-mode", choices=["origin", "orthogonalized", "mean_anchored"], default="origin",
+                   help="weight-space projection mode (issue #940): 'origin' applies (I - alpha R^T R) W; "
+                        "'orthogonalized' orthogonalizes direction against harmless mean mu_safe before origin "
+                        "projection; 'mean_anchored' (ACE/RDA) adds + alpha * D^-1 (R^T R mu_safe) once per edited "
+                        "layer via an unconditional residual-writing bias")
+    p.add_argument("--anchor-mean-path", default=None,
+                   help="optional .safetensors or .pt file containing harmless mean mu_safe for --projection-mode "
+                        "mean_anchored/orthogonalized; defaults to direction/direction.safetensors (issue #940)")
+    p.add_argument("--anchor-set-name", default=None,
+                   help="optional harmless anchor set identifier recorded in anchor_provenance (issue #940)")
     p.add_argument("--wrdo", action="store_true",
                    help="opt-in WRDO prompt-weighted rank-1 direction optimization via KL-penalized GRPO-IS "
                         "(arXiv:2610.29555, issue #1170)")
@@ -19482,7 +19684,43 @@ def build_parser() -> argparse.ArgumentParser:
                    help="optional run dir whose manifest.yaml records the train_classifier event")
     p.set_defaults(fn=cmd_train_classifier, config="train_classifier")
 
+    p = sub.add_parser("projection-compare",
+                       help="compare origin, orthogonalized, and mean_anchored runs in one aligned table (issue #940)")
+    p.add_argument("--origin-dir", required=True, help="run directory for projection_mode=origin")
+    p.add_argument("--orthogonalized-dir", required=True, help="run directory for projection_mode=orthogonalized")
+    p.add_argument("--mean-anchored-dir", required=True, help="run directory for projection_mode=mean_anchored")
+    p.add_argument("--out-dir", default=None,
+                   help="optional output directory to write projection_comparison.json and projection_comparison.md")
+    p.set_defaults(fn=cmd_projection_compare, config="projection_compare")
+
     return parser
+
+
+def cmd_projection_compare(args: argparse.Namespace) -> int:
+    """Build and render the 3-way projection-mode comparison table (`origin` vs `orthogonalized` vs
+    `mean_anchored`) across identical layer/range/strength search settings (issue #940)."""
+    from .edit.projection_compare import (
+        collect_projection_comparison_from_runs,
+        write_projection_comparison,
+    )
+    from .report import format_projection_comparison_markdown
+
+    try:
+        comparison = collect_projection_comparison_from_runs({
+            "origin": Path(args.origin_dir),
+            "orthogonalized": Path(args.orthogonalized_dir),
+            "mean_anchored": Path(args.mean_anchored_dir),
+        })
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    md = format_projection_comparison_markdown(comparison)
+    if args.out_dir:
+        json_path, md_path = write_projection_comparison(Path(args.out_dir), comparison)
+        print(f"wrote {json_path} and {md_path}")
+    print(md)
+    return 0
 
 
 def cmd_rescore(args: argparse.Namespace) -> int:

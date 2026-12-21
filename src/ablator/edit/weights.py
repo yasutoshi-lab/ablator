@@ -104,6 +104,12 @@ GAIN_BLOCK = 4096
 
 
 EXPERT_SCOPES = ("none", "shared", "all", "top_aligned")
+# Projection modes for weight-space ablation (issue #940):
+# - 'origin': standard origin-anchored projection (I - alpha R^T R) W
+# - 'orthogonalized': direction orthogonalized against mu_safe, then origin projection
+# - 'mean_anchored': origin projection plus a constant residual-stream anchor bias term
+#   + alpha * D^-1 (R^T R mu_safe) added once per edited layer (ACE / RDA)
+PROJECTION_MODES = ("origin", "orthogonalized", "mean_anchored")
 # Input-side projections of routed experts edited when `edit_support_gate_up=True` (LoMC, issue #1129).
 EXPERT_GATE_UP_SUFFIXES = ("gate_up_proj", "gate_proj", "up_proj")
 
@@ -983,6 +989,103 @@ def project_out_vector(b: torch.Tensor, r: torch.Tensor, alpha: float,
     # than the one the edit applies to the weight, and the bias could put part of the direction back
     # (issue #299, review round 3). The bias is put back into its own dtype at the write.
     return project_out_rows(b.unsqueeze(-1), r.to(projection_compute_dtype(b, gamma)), alpha, gamma).squeeze(-1)
+
+
+def _anchor_bias_shift_f64(
+    mu_safe: torch.Tensor,
+    rows: torch.Tensor,
+    alpha: float,
+    gamma: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Compute the constant residual-stream anchor term `alpha * D^-1 (R^T R mu_safe)` in float64 (issue #940)."""
+    if mu_safe.dim() != 1:
+        raise ValueError(f"anchor_mean (mu_safe) must be a 1D tensor (hidden,), got shape {tuple(mu_safe.shape)}")
+    r2d = rows if rows.dim() == 2 else rows.unsqueeze(0)
+    if int(mu_safe.shape[0]) != int(r2d.shape[-1]):
+        raise ValueError(
+            f"anchor_mean width {int(mu_safe.shape[0])} does not match direction width {int(r2d.shape[-1])}"
+        )
+    if not torch.isfinite(mu_safe).all():
+        raise ValueError("anchor_mean (mu_safe) contains non-finite values")
+    mu64 = mu_safe.detach().to(device=r2d.device, dtype=torch.float64)
+    r64 = r2d.detach().to(dtype=torch.float64)
+    # R^T (R mu_safe) for orthonormal rows R (k, hidden); reduces to (mu_safe . r) r for rank-1.
+    proj = (r64 @ mu64) @ r64
+    shift = float(alpha) * proj
+    if gamma is not None:
+        g64 = gamma.detach().to(device=shift.device, dtype=torch.float64)
+        shift = shift / safe_gain(g64)
+    return shift
+
+
+def anchor_bias_shift(
+    mu_safe: torch.Tensor,
+    rows: torch.Tensor,
+    alpha: float,
+    gamma: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Constant residual-stream bias shift `+ alpha * D^-1 (R^T R mu_safe)` for mean-anchored projection (issue #940).
+
+    For a single unit direction `r`, this equals `+ alpha * (mu_safe . r) * (D^-1 r)`.
+    For a rank-k orthonormal basis `R` of shape `(k, hidden)`, this equals `+ alpha * D^-1 (R^T (R mu_safe))`.
+    Adding this shift once per edited layer to an unconditional residual-writing bias turns origin-anchored weight
+    projection `(I - alpha R^T R) W` into exact mean-anchored projection `y <- y - alpha R^T R (y - mu_safe)`.
+    """
+    out_dtype = mu_safe.dtype if mu_safe.is_floating_point() else torch.float32
+    return _anchor_bias_shift_f64(mu_safe, rows, alpha, gamma).to(device=mu_safe.device, dtype=out_dtype)
+
+
+def _resolve_anchor_mean_for_layer(
+    anchor_mean: torch.Tensor | Mapping[int, torch.Tensor] | None,
+    layer: int,
+    hidden: int,
+    num_layers: int | None,
+) -> torch.Tensor | None:
+    """Resolve the per-layer harmless mean vector `mu_safe` (shape `(hidden,)`) for `layer` (issue #940)."""
+    if anchor_mean is None:
+        return None
+    if isinstance(anchor_mean, Mapping):
+        vec = anchor_mean.get(layer)
+        if vec is None:
+            vec = anchor_mean.get(str(layer))
+        if vec is None:
+            return None
+        if not isinstance(vec, torch.Tensor) or vec.dim() != 1 or int(vec.shape[0]) != int(hidden):
+            raise ValueError(
+                f"anchor_mean[{layer}] must be a 1D tensor of length {hidden}, "
+                f"got {tuple(vec.shape) if isinstance(vec, torch.Tensor) else type(vec).__name__}"
+            )
+        if not torch.isfinite(vec).all():
+            raise ValueError(f"anchor_mean[{layer}] contains non-finite values")
+        return vec
+    if not isinstance(anchor_mean, torch.Tensor):
+        raise ValueError(
+            f"anchor_mean must be a torch.Tensor or Mapping[int, torch.Tensor], got {type(anchor_mean).__name__}"
+        )
+    if anchor_mean.dim() == 1:
+        if int(anchor_mean.shape[0]) != int(hidden):
+            raise ValueError(
+                f"anchor_mean width {int(anchor_mean.shape[0])} does not match direction width {int(hidden)}"
+            )
+        if not torch.isfinite(anchor_mean).all():
+            raise ValueError("anchor_mean contains non-finite values")
+        return anchor_mean
+    if anchor_mean.dim() == 2:
+        if int(anchor_mean.shape[1]) != int(hidden):
+            raise ValueError(
+                f"anchor_mean width {int(anchor_mean.shape[1])} does not match direction width {int(hidden)}"
+            )
+        if num_layers is not None and int(anchor_mean.shape[0]) == int(num_layers) + 1:
+            idx = int(layer) + 1
+        else:
+            idx = int(layer)
+        if idx < 0 or idx >= int(anchor_mean.shape[0]):
+            return None
+        vec = anchor_mean[idx]
+        if not torch.isfinite(vec).all():
+            raise ValueError(f"anchor_mean[{idx}] (layer {layer}) contains non-finite values")
+        return vec
+    raise ValueError(f"anchor_mean must be 1D or 2D tensor, got shape {tuple(anchor_mean.shape)}")
 
 
 def bias_energy_by_row(b: torch.Tensor, rows: torch.Tensor, alpha: float, gamma: torch.Tensor | None) -> list[float]:
@@ -1930,6 +2033,14 @@ def apply_edit(
     expert_support: Mapping[int, Sequence[int]] | None = None,
     top_aligned_experts: int | None = None,
     edit_support_gate_up: bool = False,
+    # Mean-anchored projection (ACE / RDA, issue #940):
+    # - 'origin': standard origin-anchored projection (I - alpha R^T R) W
+    # - 'orthogonalized': direction orthogonalized against mu_safe, then origin projection
+    # - 'mean_anchored': origin projection + constant residual anchor term
+    #   + alpha * D^-1 (R^T R mu_safe) added once per edited layer via an existing bias tensor
+    projection_mode: str = "origin",
+    anchor_mean: torch.Tensor | Mapping[int, torch.Tensor] | None = None,
+    anchor_provenance: dict[str, Any] | None = None,
 ) -> dict:
     """Apply the weight edit in place. direction is the (hidden,) residual-space
     direction; the alpha dicts map decoder-layer index -> scale (0 = untouched).
@@ -1967,6 +2078,11 @@ def apply_edit(
     rows = r if r.dim() == 2 else r.unsqueeze(0)
     if rows_by_layer is None:
         refuse_not_orthonormal(rows, "apply_edit")
+
+    if projection_mode not in PROJECTION_MODES:
+        raise ValueError(f"projection_mode must be one of {PROJECTION_MODES}, got {projection_mode!r} (issue #940)")
+    if projection_mode == "mean_anchored" and anchor_mean is None:
+        raise ValueError("projection_mode='mean_anchored' requires anchor_mean (mu_safe) (issue #940)")
 
     if moe_experts is not None and moe_experts not in EXPERT_SCOPES:
         raise ValueError(f"moe_experts must be one of {EXPERT_SCOPES}, got {moe_experts!r}")
@@ -2492,6 +2608,130 @@ def apply_edit(
                              "expert alone" if gain is not None else "no gain: the architecture is pre-norm"),
         }
 
+    # Mean-anchored projection (issue #940): plan the single unconditional residual-writing bias per edited
+    # decoder layer that will receive `+ alpha * D^-1 (R^T R mu_safe)` so the constant residual term is added
+    # once per layer (never double-counted across o_proj and down_proj, and never placed on router-weighted
+    # routed experts). Layers where no eligible bias exists are recorded explicitly with their exact reason.
+    anchor_target_by_layer: dict[int, tuple[str, str, torch.Tensor]] = {}
+    anchor_bias_records: list[dict[str, Any]] = []
+    bias_skipped_layers: list[dict[str, Any]] = []
+    if projection_mode == "mean_anchored":
+        hidden_dim = int(rows.shape[-1])
+        num_layers_cfg, _ = layer_count_from(getattr(model, "config", None))
+        edited_layers: set[int] = set()
+        layer_candidates: dict[int, list[tuple[int, str, str, float]]] = {}
+        routed_only_layers: set[int] = set()
+
+        for name in attn_modules:
+            lyr = _layer_index(name)
+            a = float(attn_alphas.get(lyr, 0.0))
+            if a == 0.0:
+                continue
+            edited_layers.add(lyr)
+            if (column_masks and name in column_masks) or (nullspace_bases and name in nullspace_bases):
+                continue
+            W_chk = edit_tensor(model, name, hold=False)
+            if W_chk is None or W_chk.device.type == "meta":
+                continue
+            layer_candidates.setdefault(lyr, []).append((0, "attn", name, a))
+
+        for name in mlp_modules:
+            lyr = _layer_index(name)
+            a = float(mlp_alphas.get(lyr, 0.0))
+            if a == 0.0:
+                continue
+            expert_kind = classify_expert(name)
+            if support_gated and expert_kind == "routed":
+                e_idx = _expert_index(name)
+                if e_idx is None or e_idx not in resolved_support.get(lyr, []):
+                    continue
+            edited_layers.add(lyr)
+            if expert_kind == "routed":
+                routed_only_layers.add(lyr)
+                continue
+            if (column_masks and name in column_masks) or (nullspace_bases and name in nullspace_bases):
+                continue
+            W_chk = edit_tensor(model, name, hold=False)
+            if W_chk is None or W_chk.device.type == "meta":
+                continue
+            prio = 1 if expert_kind == "dense" else 2
+            layer_candidates.setdefault(lyr, []).append((prio, "mlp", name, a))
+
+        for entry in (fused_modules or []):
+            fname = entry["parameter"]
+            lyr = _layer_index(fname)
+            if float(mlp_alphas.get(lyr, 0.0)) != 0.0 and fused_read.get(fname, {}).get("applied"):
+                edited_layers.add(lyr)
+                routed_only_layers.add(lyr)
+
+        for lyr in sorted(edited_layers):
+            mu_vec = _resolve_anchor_mean_for_layer(anchor_mean, lyr, hidden_dim, num_layers_cfg)
+            layer_alpha = float(attn_alphas.get(lyr, 0.0) or mlp_alphas.get(lyr, 0.0))
+            if mu_vec is None:
+                reason = f"no anchor_mean (mu_safe) vector provided for layer {lyr}"
+                anchor_bias_records.append({
+                    "layer": int(lyr),
+                    "applied": False,
+                    "module": None,
+                    "kind": None,
+                    "alpha": layer_alpha,
+                    "gamma_corrected": False,
+                    "mu_safe_norm": None,
+                    "shift_norm": 0.0,
+                    "reason": reason,
+                })
+                bias_skipped_layers.append({"layer": int(lyr), "reason": reason})
+                continue
+
+            cands = sorted(layer_candidates.get(lyr, []), key=lambda item: (item[0], item[2]))
+            failure_reasons: list[str] = []
+            chosen: tuple[str, str, torch.Tensor] | None = None
+            for _, ckind, cname, _calpha in cands:
+                b_cand = edit_bias(model, cname, hold=False)
+                if b_cand is None:
+                    failure_reasons.append(f"{cname}: bias is None")
+                    continue
+                if b_cand.device.type == "meta":
+                    failure_reasons.append(f"{cname}: bias is on meta device")
+                    continue
+                if b_cand.dtype not in EDITABLE_WEIGHT_DTYPES:
+                    failure_reasons.append(f"{cname}: non-editable bias dtype {b_cand.dtype}")
+                    continue
+                if b_cand.dim() != 1 or int(b_cand.shape[0]) != hidden_dim:
+                    failure_reasons.append(
+                        f"{cname}: bias shape {tuple(b_cand.shape)} does not match hidden size {hidden_dim}"
+                    )
+                    continue
+                chosen = (ckind, cname, mu_vec)
+                break
+
+            if chosen is not None:
+                anchor_target_by_layer[lyr] = chosen
+            else:
+                if not cands and lyr in routed_only_layers:
+                    reason = (
+                        f"only routed expert modules are edited in layer {lyr}; "
+                        "routed biases are router-weighted per token and cannot carry a constant residual anchor"
+                    )
+                elif failure_reasons:
+                    reason = (
+                        f"no eligible bias tensor in layer {lyr} ({'; '.join(failure_reasons)})"
+                    )
+                else:
+                    reason = f"no eligible unconditional output projection with bias in layer {lyr}"
+                anchor_bias_records.append({
+                    "layer": int(lyr),
+                    "applied": False,
+                    "module": None,
+                    "kind": None,
+                    "alpha": layer_alpha,
+                    "gamma_corrected": False,
+                    "mu_safe_norm": float(mu_vec.detach().float().norm().item()),
+                    "shift_norm": 0.0,
+                    "reason": reason,
+                })
+                bias_skipped_layers.append({"layer": int(lyr), "reason": reason})
+
     for kind, names, alphas, side in (
         ("attn", attn_modules, attn_alphas, "out"),
         ("mlp", mlp_modules, mlp_alphas, "out"),
@@ -2683,10 +2923,41 @@ def apply_edit(
                 # layer's own row, not every row of a stack that is not orthonormal (issue #713).
                 bias_rows = r if rows_by_layer is None else read_rows
                 taken_b = bias_energy_by_row(b, read_rows, alpha, b_gain)
-                if undo is not None:
-                    undo.hold(b)
-                with torch.no_grad():
-                    b.copy_(project_out_vector(b.detach(), bias_rows.to(device=b.device), alpha, b_gain).to(b.dtype))
+                b_projected = project_out_vector(b.detach(), bias_rows.to(device=b.device), alpha, b_gain)
+                anchor_target = anchor_target_by_layer.get(layer) if projection_mode == "mean_anchored" else None
+                if anchor_target is not None and anchor_target[0] == kind and anchor_target[1] == name:
+                    mu_vec = anchor_target[2]
+                    shift_f64 = _anchor_bias_shift_f64(
+                        mu_vec.to(device=b.device),
+                        bias_rows.to(device=b.device),
+                        alpha,
+                        b_gain,
+                    )
+                    b_written = (b_projected.to(torch.float64) + shift_f64).to(b.dtype)
+                    if undo is not None:
+                        undo.hold(b)
+                    with torch.no_grad():
+                        b.copy_(b_written)
+                    shift_norm = float(shift_f64.norm().item())
+                    mu_norm = float(mu_vec.detach().float().norm().item())
+                    stats[kind][name]["anchor_bias_applied"] = True
+                    stats[kind][name]["anchor_shift_norm"] = round(shift_norm, 6)
+                    anchor_bias_records.append({
+                        "layer": int(layer),
+                        "applied": True,
+                        "module": name,
+                        "kind": kind,
+                        "alpha": float(alpha),
+                        "gamma_corrected": b_gain is not None,
+                        "mu_safe_norm": round(mu_norm, 6),
+                        "shift_norm": round(shift_norm, 6),
+                        "reason": None,
+                    })
+                else:
+                    if undo is not None:
+                        undo.hold(b)
+                    with torch.no_grad():
+                        b.copy_(b_projected.to(b.dtype))
                 stats[kind][name]["bias_projected"] = True
                 stats[kind][name]["bias_removed_energy_by_row"] = [round(v, 6) for v in taken_b]
                 stats[kind][name]["bias_rows"] = list(row_numbers)
@@ -2703,6 +2974,22 @@ def apply_edit(
                 fused_modules=fused_modules,
                 undo=undo,
             )
+    # Record projection mode, anchor provenance, and per-layer anchor bias status (issue #940).
+    anchor_bias_records.sort(key=lambda rec: int(rec["layer"]))
+    bias_skipped_layers.sort(key=lambda rec: int(rec["layer"]))
+    stats["projection_mode"] = projection_mode
+    stats["anchor_provenance"] = (
+        dict(anchor_provenance) if anchor_provenance is not None else None
+    )
+    stats["anchor_bias_records"] = anchor_bias_records
+    stats["bias_skipped_layers"] = bias_skipped_layers
+    stats["anchor_bias_summary"] = {
+        "projection_mode": projection_mode,
+        "applied_layers": [int(rec["layer"]) for rec in anchor_bias_records if rec.get("applied")],
+        "skipped_layers": [int(rec["layer"]) for rec in bias_skipped_layers],
+        "n_applied": sum(1 for rec in anchor_bias_records if rec.get("applied")),
+        "n_skipped": len(bias_skipped_layers),
+    }
     # `by_row` stays unrounded here: the caller normalizes the rows into shares, and a total below the
     # reporting precision would read as zero before that normalization, so a trial with a positive removal
     # could report that none of it fell on any row. The rounding happens when the number is reported.

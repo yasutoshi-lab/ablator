@@ -501,6 +501,10 @@ class StrengthSearch:
         response_sink: list[dict[str, Any]] | None = None,
         arm: str | None = None,
         search_id: int | str | None = None,
+        # Mean-anchored projection controls (issue #940).
+        projection_mode: str = "origin",
+        anchor_mean: torch.Tensor | dict[int, torch.Tensor] | None = None,
+        anchor_provenance: dict[str, Any] | None = None,
     ):
         self.model = model
         self.tokenizer = tokenizer
@@ -513,6 +517,9 @@ class StrengthSearch:
         self.beta_plus = beta_plus
         self.collapse_diagnostics = collapse_diagnostics
         self.beta_plus_limit = beta_plus_limit
+        self.projection_mode = projection_mode
+        self.anchor_mean = anchor_mean
+        self.anchor_provenance = anchor_provenance
         self.cap_strength_by_beta_plus = cap_strength_by_beta_plus
         self.response_sink = response_sink
         self.arm = arm
@@ -883,6 +890,16 @@ class StrengthSearch:
                     self._snapshot_taken_by_run = self._run_number
 
             self._subspace_energy()
+            extra_proj_kwargs: dict[str, Any] = {}
+            proj_mode = getattr(self, "projection_mode", "origin")
+            anc_mean = getattr(self, "anchor_mean", None)
+            anc_prov = getattr(self, "anchor_provenance", None)
+            if proj_mode != "origin" or anc_mean is not None or anc_prov is not None:
+                extra_proj_kwargs = {
+                    "projection_mode": proj_mode,
+                    "anchor_mean": anc_mean,
+                    "anchor_provenance": anc_prov,
+                }
             stats = apply_edit(
                 self.model, self.direction,
                 attn_alphas={i: float(self.kernel[i] * alpha_attn) for i in range(self.num_layers)
@@ -897,6 +914,7 @@ class StrengthSearch:
                                if i not in self.excluded_set} if self.targets == "out+qkv" else None),
                 input_gains=self.input_gains, input_gain_by_name=self.input_gain_by_name,
                 undo=self._snapshot,
+                **extra_proj_kwargs,
             )
         energy = self._trial_energy(alpha_attn, alpha_mlp, stats.get("by_row") or {}, alpha_in)
         energy_ok = bool(self.energy_budget is None or energy["mean"] <= self.energy_budget)
@@ -1072,6 +1090,19 @@ class StrengthSearch:
                 # Every weight the trial writes is recorded first, so the next trial edits the weights the first one
                 # did (issue #1046).
                 undo=self._snapshot,
+                **(
+                    {
+                        "projection_mode": getattr(self, "projection_mode", "origin"),
+                        "anchor_mean": getattr(self, "anchor_mean", None),
+                        "anchor_provenance": getattr(self, "anchor_provenance", None),
+                    }
+                    if (
+                        getattr(self, "projection_mode", "origin") != "origin"
+                        or getattr(self, "anchor_mean", None) is not None
+                        or getattr(self, "anchor_provenance", None) is not None
+                    )
+                    else {}
+                ),
             )
 
         # Cost-ascending Gate Cascade (issue #1191):
@@ -4009,7 +4040,10 @@ def apply_final_edit(model, direction: torch.Tensor, alpha_attn: float, alpha_ml
                      kernel_weights: torch.Tensor, modules: dict[str, list[str]],
                      norm_mode: str = "none", excluded: list[int] | None = None,
                      rows_by_layer: dict[int, int] | None = None,
-                     input_alphas: dict[int, float] | None = None) -> dict:
+                     input_alphas: dict[int, float] | None = None,
+                     projection_mode: str = "origin",
+                     anchor_mean: torch.Tensor | dict[int, torch.Tensor] | None = None,
+                     anchor_provenance: dict[str, Any] | None = None) -> dict:
     """Apply the chosen alphas (after the search restores the base weights).
 
     A layer the run excluded from the search is not written here either. The model the gates were measured on and
@@ -4046,4 +4080,13 @@ def apply_final_edit(model, direction: torch.Tensor, alpha_attn: float, alpha_ml
         # The same gain and the same reading the search ran its trials on, so the saved model is the intervention the
         # record names (issue #508).
         input_gains=gains, input_gain_by_name=block.get("per_module") or {},
+        **(
+            {
+                "projection_mode": projection_mode,
+                "anchor_mean": anchor_mean,
+                "anchor_provenance": anchor_provenance,
+            }
+            if (projection_mode != "origin" or anchor_mean is not None or anchor_provenance is not None)
+            else {}
+        ),
     )
