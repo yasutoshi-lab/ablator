@@ -231,7 +231,7 @@ def test_stage1_and_stage2_backward_elimination_stop_strictly_at_thresholds():
     def refusal_fn(subset: tuple[str, ...]) -> float:
         refusal_calls.append(subset)
         s = set(subset)
-        if s == {"layer_1.attn", "layer_1.mlp"}:
+        if {"layer_1.attn", "layer_1.mlp"}.issubset(s):
             return 0.05
         if s == {"layer_1.mlp"}:
             return 0.08
@@ -251,16 +251,48 @@ def test_stage1_and_stage2_backward_elimination_stop_strictly_at_thresholds():
     assert res["stage1_set"] == ["layer_1.attn", "layer_1.mlp"]
     assert [step["removed"] for step in res["stage1_history"]] == ["layer_0.attn", "layer_0.mlp"]
     assert res["stage1_retained_fraction"] == pytest.approx(0.87)
+    assert res["stage1_recovered"] is False
 
     assert res["sufficient_set"] == ["layer_1.mlp"]
     assert [step["removed"] for step in res["stage2_history"]] == ["layer_1.attn"]
     assert res["final_refusal_rate"] == pytest.approx(0.08)
     assert res["final_refusal_increase"] == pytest.approx(0.03)
 
-    # Stage 2 only ever evaluated subsets of stage1_set (never full 4-component set)
-    assert all(set(call).issubset({"layer_1.attn", "layer_1.mlp"}) for call in refusal_calls)
+    # Stage 2 checks full-set behavioral sufficiency once and otherwise only evaluates subsets of stage1_set
+    assert refusal_calls[0] == tuple(candidates)
+    assert all(set(call).issubset({"layer_1.attn", "layer_1.mlp"}) for call in refusal_calls[1:])
     assert res["n_stage2_evals"] == len(refusal_calls)
     assert res["elapsed_seconds"] >= 0.0
+
+
+def test_stage2_recovers_when_stage1_proxy_overprunes_behaviorally_critical_component():
+    # Regression test: layer_0.mlp has tiny proxy contribution (0.05) so Stage 1 prunes it,
+    # yet behaviorally it is required to suppress refusal (without it refusal jumps to 0.85).
+    candidates = ["layer_0.attn", "layer_0.mlp", "layer_1.mlp"]
+    proxy_contrib = {"layer_0.attn": 0.05, "layer_0.mlp": 0.05, "layer_1.mlp": 0.90}
+
+    def proxy_fn(subset: tuple[str, ...]) -> float:
+        return 1.0 - sum(proxy_contrib[c] for c in subset)
+
+    def refusal_fn(subset: tuple[str, ...]) -> float:
+        s = set(subset)
+        return 0.05 if {"layer_0.mlp", "layer_1.mlp"}.issubset(s) else 0.85
+
+    res = run_single_backward_elimination(
+        candidates,
+        proxy_fn=proxy_fn,
+        refusal_fn=refusal_fn,
+        stage1_threshold=0.85,
+        stage2_threshold=0.05,
+        seed=0,
+    )
+
+    assert res["stage1_set"] == ["layer_1.mlp"]
+    assert res["full_refusal_rate"] == pytest.approx(0.05)
+    assert res["stage1_refusal_rate"] == pytest.approx(0.85)
+    assert res["stage1_recovered"] is True
+    assert res["sufficient_set"] == ["layer_0.mlp", "layer_1.mlp"]
+    assert res["final_refusal_rate"] == pytest.approx(0.05)
 
 
 # ---------------------------------------------------------------------------
@@ -561,7 +593,8 @@ def test_run_model_component_core_end_to_end_tiny_model(monkeypatch):
         direction,
         direction_layer=1,
         prompts=["harmful prompt 1", "harmful prompt 2"],
-        judges=[KeywordJudge()],
+        judges={"keyword": KeywordJudge(), "secondary": KeywordJudge()},
+        primary_judge="keyword",
         stage1_thresholds=(0.85,),
         stage2_thresholds=(0.05,),
         seeds=(0, 1),
@@ -616,7 +649,7 @@ def test_cli_component_core_and_report_rendering(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(
         cli,
         "_instantiate_refusal_judges",
-        lambda *a, **kw: ([KeywordJudge()], {"keyword": {"type": "keyword"}}, []),
+        lambda *a, **kw: ({"keyword": KeywordJudge()}, {"keyword": {"type": "keyword"}}, []),
     )
 
     def _fake_generate(m, tok, prompts, **kwargs):

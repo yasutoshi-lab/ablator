@@ -534,9 +534,37 @@ def run_single_backward_elimination(
 
     stage1_set = list(current)
 
-    # --- Stage 2: residual refusal rate ---
-    stage2_start_refusal = _eval_refusal(stage1_set)
-    max_allowed_refusal = stage2_start_refusal + t2
+    # --- Stage 2: residual refusal rate (anchored to full-set behavioral sufficiency) ---
+    full_refusal_rate = _eval_refusal(cand_list)
+    stage1_refusal_rate = _eval_refusal(stage1_set)
+    behavioral_ceiling = full_refusal_rate + t2
+
+    stage1_recovered = False
+    stage1_recovery_steps: list[dict[str, Any]] = []
+    stage2_start_refusal = stage1_refusal_rate
+
+    if stage1_refusal_rate > behavioral_ceiling + _TIE_EPS and stage1_history:
+        # Stage-1 proxy over-pruned a behaviorally needed component: recover in reverse removal order
+        # until the behavioral sufficiency criterion (refusal <= full_refusal + stage2_threshold) holds.
+        stage1_recovered = True
+        current_set = set(current)
+        for hist_step in reversed(stage1_history):
+            re_add = hist_step["removed"]
+            current_set.add(re_add)
+            current = [c for c in cand_list if c in current_set]
+            r_rec = _eval_refusal(current)
+            stage1_recovery_steps.append(
+                {
+                    "re_added": re_add,
+                    "refusal_rate": r_rec,
+                    "remaining_count": len(current),
+                }
+            )
+            stage2_start_refusal = r_rec
+            if r_rec <= behavioral_ceiling + _TIE_EPS:
+                break
+
+    max_allowed_refusal = min(stage2_start_refusal, full_refusal_rate) + t2
     stage2_history: list[dict[str, Any]] = []
     final_refusal = stage2_start_refusal
 
@@ -585,6 +613,10 @@ def run_single_backward_elimination(
         "stage1_final_proxy": current_proxy,
         "stage1_retained_fraction": current_retained,
         "stage1_note": stage1_note,
+        "full_refusal_rate": full_refusal_rate,
+        "stage1_refusal_rate": stage1_refusal_rate,
+        "stage1_recovered": stage1_recovered,
+        "stage1_recovery_steps": stage1_recovery_steps,
         "stage2_start_refusal_rate": stage2_start_refusal,
         "final_refusal_rate": final_refusal,
         "final_refusal_increase": final_refusal - stage2_start_refusal,
@@ -924,7 +956,7 @@ def run_model_component_core(
     direction_layer: int,
     prompts: Sequence[str],
     *,
-    judges: Sequence[Any],
+    judges: Mapping[str, Any] | Sequence[Any],
     primary_judge: str | None = None,
     benign_prompts: Sequence[str] | None = None,
     include_components: Sequence[str] | None = None,
@@ -982,8 +1014,16 @@ def run_model_component_core(
 
     if not judges:
         raise ValueError("At least one refusal judge must be provided")
-    judge_list = list(judges)
-    primary_name = primary_judge or getattr(judge_list[0], "name", "keyword")
+    if isinstance(judges, Mapping):
+        judges_map: dict[str, Any] = {str(k): v for k, v in judges.items()}
+    else:
+        judges_map = {}
+        for idx, judge_obj in enumerate(judges):
+            name = str(getattr(judge_obj, "name", f"judge_{idx}"))
+            if name in judges_map:
+                name = f"{name}_{idx}"
+            judges_map[name] = judge_obj
+    primary_name = primary_judge or next(iter(judges_map))
 
     def _proxy_fn(subset: tuple[str, ...]) -> float:
         with apply_component_subset(
@@ -1032,16 +1072,17 @@ def run_model_component_core(
                 pad_token_id=pad_id_for(tokenizer),
             )
             responses = gen.responses
-        if len(judge_list) == 1:
-            judged = judge_batch(judge_list[0], responses, prompt_list, scope=judge_scope)
+        if len(judges_map) == 1:
+            only_judge = next(iter(judges_map.values()))
+            judged = judge_batch(only_judge, responses, prompt_list, scope=judge_scope)
             rate = judged.get("refusal_rate")
             return 0.0 if rate is None else float(rate)
         multi = evaluate_multi_judge(
-            judge_list,
+            judges_map,
             responses,
             prompt_list,
             scope=judge_scope,
-            primary=primary_name,
+            primary_judge=primary_name,
             disagreement_threshold=disagreement_threshold,
         )
         rate = multi.get("refusal_rate")
