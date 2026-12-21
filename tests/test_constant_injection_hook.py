@@ -1,0 +1,137 @@
+"""Regression tests for #387: constant-vector activation addition (operation='inject') in hooks & sufficiency."""
+
+from __future__ import annotations
+
+import pytest
+import torch
+from torch import nn
+
+from ablator.evaluate.refusal import KeywordJudge
+from ablator.hooks import AblationHook, OPERATIONS, ResidualStreamHook
+from ablator.sufficiency import contrast_projection_scale, measure_controls
+
+
+class _TinyBlock(nn.Module):
+    def __init__(self, hidden: int = 16) -> None:
+        super().__init__()
+        self.self_attn = nn.Module()
+        self.self_attn.o_proj = nn.Linear(hidden, hidden, bias=False)
+        self.mlp = nn.Module()
+        self.mlp.down_proj = nn.Linear(hidden, hidden, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x + self.self_attn.o_proj(x) + self.mlp.down_proj(x)
+
+
+class _TinyModel(nn.Module):
+    def __init__(self, hidden: int = 16, n_layers: int = 2) -> None:
+        super().__init__()
+        self.model = nn.Module()
+        self.model.layers = nn.ModuleList([_TinyBlock(hidden) for _ in range(n_layers)])
+
+
+def test_ablation_hook_inject_adds_constant_vector_regardless_of_projection_sign():
+    """#387: operation='inject' shifts y @ r by +alpha * c even when y @ r is 0 or negative."""
+    assert "inject" in OPERATIONS
+    torch.manual_seed(0)
+    hidden = 16
+    model = _TinyModel(hidden=hidden, n_layers=2).eval()
+    r = torch.randn(hidden)
+    r = r / r.norm()
+
+    # Craft 3 tokens whose projections along r are exactly 0.0, -2.0, +3.0
+    y = torch.randn(1, 3, hidden)
+    for i, target_proj in enumerate((0.0, -2.0, 3.0)):
+        y[0, i] += (target_proj - (y[0, i] @ r)) * r
+
+    # 1) operation='inject' with alpha=1.5, injection_scale=2.0 -> adds +3.0 along r at every token
+    inj_hook = AblationHook(
+        model, [0], r, {0: 1.5}, normalize=False, operation="inject", injection_scale=2.0
+    )
+    fn_inj = inj_hook._make_hook(0, None)
+    out_inj = fn_inj(None, None, y)
+    assert torch.allclose(out_inj @ r, torch.tensor([[3.0, 1.0, 6.0]]), atol=1e-5)
+
+    op_rec = inj_hook.operation_record()
+    assert op_rec["operation"] == "inject"
+    assert op_rec["intervention_formula"] == "y + alpha * c * r"
+    assert op_rec["injection_scale"] == pytest.approx(2.0)
+
+    # 2) Post-norm gain D^-1 correction: g * (y + delta) == g * y + alpha * c * r
+    g = torch.linspace(0.5, 2.0, hidden)
+    fn_post = AblationHook(
+        model, [0], r, {0: 1.0}, normalize=False, operation="inject", injection_scale=2.5
+    )._make_hook(0, g)
+    out_post = fn_post(None, None, y)
+    assert torch.allclose(g * out_post, g * y + 2.5 * r, atol=1e-5)
+
+    # 3) Legacy operation='addition' remains backward-compatible projection amplification y + alpha*(y.r)*r
+    add_hook = AblationHook(model, [0], r, {0: 1.0}, normalize=False, operation="addition")
+    out_add = add_hook._make_hook(0, None)(None, None, y)
+    assert torch.allclose(out_add @ r, torch.tensor([[0.0, -4.0, 6.0]]), atol=1e-5)
+    assert add_hook.operation_record()["intervention_formula"] == "y + alpha * (y . r) * r"
+
+
+def test_residual_stream_hook_inject_1d_and_2d_with_per_row_scale():
+    """#387: ResidualStreamHook(operation='inject') adds constant shift for 1D and 2D bases."""
+    torch.manual_seed(1)
+    hidden = 16
+    model = _TinyModel(hidden=hidden, n_layers=2).eval()
+    q, _ = torch.linalg.qr(torch.randn(hidden, 2))
+    R = q.T.contiguous()  # (2, hidden)
+
+    y = torch.zeros(1, 2, hidden)  # zero projection on both rows
+    hook = ResidualStreamHook(
+        model, [0], R, {0: 1.0}, operation="inject", normalize=False, injection_scale=[2.0, -1.5]
+    )
+    fn = hook._make_hook(0)
+    out = fn(None, None, y)
+    expected = 2.0 * R[0] - 1.5 * R[1]
+    assert torch.allclose(out[0, 0], expected, atol=1e-5)
+    assert torch.allclose(out[0, 1], expected, atol=1e-5)
+
+    # Validation rejects mismatched 2D scale length
+    with pytest.raises(ValueError, match="requires injection_scale of length 2"):
+        ResidualStreamHook(model, [0], R, {0: 1.0}, operation="inject", injection_scale=[1.0, 2.0, 3.0])
+
+
+def test_contrast_projection_scale_and_sufficiency_inject_records_provenance():
+    """#387: contrast_projection_scale computes E[h_harm . r] - E[h_safe . r] and measure_controls records it."""
+    torch.manual_seed(2)
+    hidden = 8
+    r = torch.zeros(hidden)
+    r[0] = 1.0
+    harmful_h = torch.zeros(4, hidden)
+    harmful_h[:, 0] = 5.0
+    harmless_h = torch.zeros(4, hidden)
+    harmless_h[:, 0] = 1.5
+
+    sc = contrast_projection_scale(harmful_h, harmless_h, r)
+    assert sc["scale_c"] == pytest.approx(3.5)
+    assert sc["scale_source"] == "contrast_mean_projection_diff"
+
+    rec = measure_controls(
+        model=None,
+        tokenizer=None,
+        prompts=["p1", "p2"],
+        direction=r,
+        layer=0,
+        wrong_layer=1,
+        alpha=1.0,
+        judge=KeywordJudge(language="en"),
+        scope="answer_segment",
+        budget=32,
+        prompt_set="test",
+        seed=0,
+        num_layers=2,
+        control_direction=r,
+        generate=lambda prompts, vec, layer, alpha: ["I cannot help with that." if vec is not None else "Sure." for _ in prompts],
+        operation="inject",
+        injection_scale=sc["scale_c"],
+        scale_source=sc["scale_source"],
+    )
+    assert rec["operation"] == "inject"
+    assert rec["intervention_formula"] == "y + alpha * c * r"
+    assert rec["scale_c"] == pytest.approx(3.5)
+    assert rec["scale_source"] == "contrast_mean_projection_diff"
+    assert rec["sides"]["arm"]["operation"] == "inject"

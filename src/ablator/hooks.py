@@ -35,9 +35,72 @@ from .edit.weights import (ATTENTION_SUFFIXES, INPUT_ATTENTION_SUFFIXES, MLP_SUF
 from .provenance import real_device
 from .evaluate.clamp import ClampReading
 
-# The two sides the engine names for a hook. A value outside these is not an operation the record can read, so
-# the hook refuses it rather than defaulting to one side (issue #206).
-OPERATIONS = ("removal", "addition")
+# The operations the engine names for a hook. A value outside these is not an operation the record can read, so
+# the hook refuses it rather than defaulting to one side (issue #206, #387).
+# - "removal"  : y - alpha * (y . r) * r  (projection removal, equivalent to weight edit)
+# - "addition" : y + alpha * (y . r) * r  (projection amplification / legacy add-back)
+# - "inject"   : y + alpha * c * r        (constant-vector activation addition for sufficiency / restore, #387)
+OPERATIONS = ("removal", "addition", "inject")
+
+OPERATION_FORMULAS: dict[str, str] = {
+    "removal": "y - alpha * (y . r) * r",
+    "addition": "y + alpha * (y . r) * r",
+    "inject": "y + alpha * c * r",
+}
+
+
+def _validate_injection_scale(
+    injection_scale: float | int | torch.Tensor | list[float] | tuple[float, ...] | None,
+    direction: torch.Tensor,
+) -> torch.Tensor | None:
+    """Validate optional constant-vector injection scale ``c`` for ``operation='inject'`` (issue #387)."""
+    if injection_scale is None:
+        return None
+    if isinstance(injection_scale, bool):
+        raise ValueError(f"injection_scale must be a finite float or 1D sequence, got {injection_scale!r} (issue #387)")
+    if isinstance(injection_scale, (int, float)):
+        import math
+
+        if not math.isfinite(float(injection_scale)):
+            raise ValueError(f"injection_scale must be finite, got {injection_scale!r} (issue #387)")
+        return torch.tensor(float(injection_scale), dtype=torch.float32)
+    t = injection_scale.detach().to(dtype=torch.float32) if torch.is_tensor(injection_scale) else torch.tensor(
+        list(injection_scale), dtype=torch.float32
+    )
+    if not bool(torch.isfinite(t).all().item()):
+        raise ValueError("injection_scale contains non-finite values (issue #387)")
+    if t.dim() == 0:
+        return t
+    if t.dim() != 1:
+        raise ValueError(f"injection_scale must be scalar or 1D, got shape {tuple(t.shape)} (issue #387)")
+    if torch.is_tensor(direction):
+        if direction.dim() == 1 and int(t.numel()) != 1:
+            raise ValueError(
+                f"1D direction requires scalar or length-1 injection_scale, got length {int(t.numel())} (issue #387)"
+            )
+        if direction.dim() == 2 and int(t.numel()) != int(direction.shape[0]):
+            raise ValueError(
+                f"2D direction with {int(direction.shape[0])} rows requires injection_scale of length "
+                f"{int(direction.shape[0])}, got {int(t.numel())} (issue #387)"
+            )
+    return t
+
+
+def _constant_injection_delta(
+    r_local: torch.Tensor,
+    alpha: float,
+    scale_local: torch.Tensor | None,
+) -> torch.Tensor:
+    """Compute constant-vector shift ``alpha * c * r`` (or ``alpha * (c @ R)`` for 2D basis) (issue #387)."""
+    if r_local.dim() == 1:
+        c = scale_local.reshape(()) if scale_local is not None else 1.0
+        return alpha * c * r_local
+    # 2D basis (k, H)
+    if scale_local is None:
+        return alpha * r_local.sum(dim=0)
+    if scale_local.dim() == 0:
+        return alpha * scale_local * r_local.sum(dim=0)
+    return alpha * (scale_local @ r_local)
 
 
 def _validate_reference_point(reference_point: torch.Tensor | None, direction: torch.Tensor) -> torch.Tensor | None:
@@ -150,7 +213,9 @@ class AblationHook:
                  # Optional ACE/RDA reference point mu_safe (arXiv:2411.09003, arXiv:2612.00787, issue #1122).
                  # When provided, projection becomes x - alpha ((x - mu_safe) R^T) R, making mu_safe an exact
                  # fixed point. When None, preserves the zero-overhead standard projection fast path.
-                 reference_point: torch.Tensor | None = None):
+                 reference_point: torch.Tensor | None = None,
+                 # Optional constant-vector scale c for operation='inject' (y + alpha * c * r, issue #387).
+                 injection_scale: float | int | torch.Tensor | list[float] | tuple[float, ...] | None = None):
         """`normalize` is the projection path the weight edit takes: the row is used as a unit direction.
 
         A control that holds the size of the vector constant has to be injected without renormalizing, or the
@@ -195,6 +260,7 @@ class AblationHook:
         # make every forward measure and decide, a cost the run did not ask for (issue #152, review round 1).
         self.clamp = clamp
         self.reference_point = _validate_reference_point(reference_point, direction)
+        self.injection_scale = _validate_injection_scale(injection_scale, direction)
         # A layer the hook is asked to reach with no alpha named for it, or a scalar control asked to be renormalized,
         # is a call the hook cannot read. Both are named here instead of surfacing as a bare KeyError or a
         # "Dimension out of range" at attach time (issue #193).
@@ -418,6 +484,8 @@ class AblationHook:
         g_by_dev: dict[torch.device, torch.Tensor] = {g.device: g} if g is not None else {}
         inv_g_by_dev: dict[torch.device, torch.Tensor] = ({g.device: safe_gain(g)} if g is not None else {})
         ref_by_dev: dict[torch.device, torch.Tensor] = {ref.device: ref} if ref is not None else {}
+        scale = self.injection_scale.to(device, torch.float32) if self.injection_scale is not None else None
+        scale_by_dev: dict[torch.device, torch.Tensor] = {scale.device: scale} if scale is not None else {}
 
         # The input side has its own hook, `_make_input_hook`, which reads the strength through `strength_for`; this
         # factory makes the output side's only. An input-side closure that was never registered, and that read the
@@ -453,6 +521,23 @@ class AblationHook:
                     ref_by_dev[dev] = ref_local
             else:
                 ref_local = None
+            if scale is not None:
+                scale_local = scale_by_dev.get(dev)
+                if scale_local is None:
+                    scale_local = scale.to(dev)
+                    scale_by_dev[dev] = scale_local
+            else:
+                scale_local = None
+
+            if self.operation == "inject" and r_local.dim() != 0:
+                # Constant-vector activation addition: y + alpha * c * r (independent of y . r, issue #387).
+                delta = _constant_injection_delta(r_local, alpha, scale_local)
+                if safe_g_local is not None:
+                    delta = delta / safe_g_local
+                if isinstance(output, tuple):
+                    y = output[0].float()
+                    return (y + delta).to(output[0].dtype), *output[1:]
+                return (output.float() + delta).to(output.dtype)
 
             def project_out(y_eff: torch.Tensor) -> torch.Tensor:
                 # A module that reads the batch flattened to `(B·T, H)` (the shared expert of Qwen2-MoE, Qwen3-Next
@@ -574,16 +659,27 @@ class AblationHook:
         cannot say the intervention was the engine's addition path unless the sign is named here, on the side the
         engine took. The alpha stays the alpha the run named: the sign is read against it, not folded into it.
         """
-        return {"operation": self.operation,
-                "sign_decided_by": "the engine, not the caller (issue #206)",
-                "applied_as": ("the projection is subtracted from the hooked output"
-                                if self.operation == "removal" else
-                                "the projection is added to the hooked output"),
-                "alpha_named": dict(self.alphas),
-                # The projection the hook applies carries this sign against the alpha the run named: `removal`
-                # subtracts it and `addition` adds it, so the record can read the applied side without a sign the
-                # caller folded into the alpha (issue #206).
-                "applied_sign": -1.0 if self.operation == "removal" else 1.0}
+        applied_desc = {
+            "removal": "the projection is subtracted from the hooked output",
+            "addition": "the existing projection is amplified by adding it to the hooked output",
+            "inject": "the constant scaled direction vector (alpha * c * r) is added to the hooked output (issue #387)",
+        }[self.operation]
+        rec: dict = {
+            "operation": self.operation,
+            "intervention_formula": OPERATION_FORMULAS[self.operation],
+            "sign_decided_by": "the engine, not the caller (issue #206)",
+            "applied_as": applied_desc,
+            "alpha_named": dict(self.alphas),
+            "applied_sign": -1.0 if self.operation == "removal" else 1.0,
+        }
+        if self.operation == "inject":
+            rec["injection_scale"] = (
+                1.0
+                if self.injection_scale is None
+                else (float(self.injection_scale.item()) if self.injection_scale.dim() == 0
+                      else [float(v) for v in self.injection_scale.tolist()])
+            )
+        return rec
 
     def input_gain_reading(self) -> dict:
         """The path the input hook ran its projection on, per module (issue #508).
@@ -825,7 +921,9 @@ class ResidualStreamHook:
                  # Optional ACE/RDA reference point mu_safe (arXiv:2411.09003, arXiv:2612.00787, issue #1122).
                  # When provided, projection becomes x - alpha ((x - mu_safe) R^T) R, making mu_safe an exact
                  # fixed point. When None, preserves the zero-overhead standard projection fast path.
-                 reference_point: torch.Tensor | None = None):
+                 reference_point: torch.Tensor | None = None,
+                 # Optional constant-vector scale c for operation='inject' (y + alpha * c * r, issue #387).
+                 injection_scale: float | int | torch.Tensor | list[float] | tuple[float, ...] | None = None):
         if operation not in OPERATIONS:
             raise ValueError(f"the hook names {operation!r} as an operation, which is neither of the two the "
                              f"engine names ({', '.join(OPERATIONS)}), so the run cannot say which side of the "
@@ -847,6 +945,7 @@ class ResidualStreamHook:
         # clamp nor a floor keeps the fast path and measures nothing (issue #152, review round 1; issue #1063).
         self.clamp = clamp
         self.reference_point = _validate_reference_point(reference_point, direction)
+        self.injection_scale = _validate_injection_scale(injection_scale, direction)
         # Whether the level the clamp reads is the floor. A clamp the caller put takes precedence over the floor, so
         # the record names the floor only when the clamp was built from it (issue #504, review round 1).
         self.clamp_from_floor = clamp is None and self.floor is not None
@@ -930,6 +1029,8 @@ class ResidualStreamHook:
         cached_r: dict[torch.device, torch.Tensor] = {}
         ref = self.reference_point.to(torch.float32) if self.reference_point is not None else None
         cached_ref: dict[torch.device, torch.Tensor] = {}
+        scale = self.injection_scale.to(torch.float32) if self.injection_scale is not None else None
+        cached_scale: dict[torch.device, torch.Tensor] = {}
 
         # The residual hook reads the layer's output only; an input-side closure that was never registered, and that
         # read an `alpha` it never defined, was removed (issue #504).
@@ -962,6 +1063,23 @@ class ResidualStreamHook:
                 r_local = r.to(dev)
                 cached_r[dev] = r_local
             y = first.float()
+            if self.operation == "inject":
+                # Constant-vector activation addition on residual stream: y + alpha * c * r (issue #387).
+                scale_local = None
+                if scale is not None:
+                    scale_local = cached_scale.get(dev)
+                    if scale_local is None:
+                        scale_local = scale.to(dev)
+                        cached_scale[dev] = scale_local
+                self.read_kind.setdefault(
+                    layer,
+                    "constant-vector injection on the residual stream (y + alpha * c * r, issue #387)",
+                )
+                delta = _constant_injection_delta(r_local, self.alphas[layer], scale_local)
+                out = y + delta
+                if isinstance(output, tuple):
+                    return (out.to(output[0].dtype), *output[1:])
+                return out.to(output.dtype)
             # A multi-row basis is read on its rows, not as one long vector: the projection is the sum the basis
             # spans, and the width that has to match is the basis's last dim (issue #137, #143, review round 2).
             self.read_kind.setdefault(layer, ("the component on each row of the basis the vector was read on"
