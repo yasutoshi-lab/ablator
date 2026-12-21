@@ -3006,17 +3006,22 @@ class StrengthSearch:
             self._search_timer_scope() as search_t0,
             self._progress_scope(bound=planned_bound, trial_offset=run_trial_offset),
         ):
-            return self._run_impl(
-                direction,
-                base_model,
-                alpha_max=alpha_max,
-                iterations=iterations,
-                beta_plus=beta_plus,
-                collapse_diagnostics=collapse_diagnostics,
-                beta_plus_limit=beta_plus_limit,
-                cap_strength_by_beta_plus=cap_strength_by_beta_plus,
-                search_t0=search_t0,
-            )
+            try:
+                return self._run_impl(
+                    direction,
+                    base_model,
+                    alpha_max=alpha_max,
+                    iterations=iterations,
+                    beta_plus=beta_plus,
+                    collapse_diagnostics=collapse_diagnostics,
+                    beta_plus_limit=beta_plus_limit,
+                    cap_strength_by_beta_plus=cap_strength_by_beta_plus,
+                    search_t0=search_t0,
+                )
+            finally:
+                # Always restore base weights even when an exception (OOM, judge error, RPC error,
+                # KeyboardInterrupt) aborts mid-search so the caller's model is never left mutated (issue #1269).
+                self._restore()
 
     def _run_impl(
         self,
@@ -4334,6 +4339,7 @@ class StrengthSearch:
             alpha_fast = float(alpha_max)
             phase1_steps = 1
         else:
+            observed.append((float(alpha_max), False, False))
             lo, hi = 0.0, float(alpha_max)
             best_fast = 0.0
             lowest_infeasible = float(alpha_max)
@@ -4343,6 +4349,8 @@ class StrengthSearch:
             def _record_fast(a_val: float, probe: dict[str, Any]) -> None:
                 nonlocal lo, hi, best_fast, lowest_infeasible
                 ok = bool(probe["fast_feasible"])
+                if not ok:
+                    observed.append((float(a_val), False, False))
                 if ok and a_val > lowest_infeasible:
                     self.trace.non_monotonic = True
                     self.trace.violations.append({
@@ -4496,8 +4504,11 @@ class StrengthSearch:
         # The points an earlier run measured are read as the initial points the run drew around. They are not
         # readings this run made, so the stage cannot pick its winner from them, and they enter neither side of
         # the density the proposal is scored against (issue #142, review rounds 2 and 5).
-        measured_here = [t for t in sampler.observed if t.get("measured_by_this_run", True)]
-        pool = [t for t in measured_here if self._feasible(t)] or measured_here or list(sampler.observed)
+        measured_here = [
+            t for t in sampler.observed
+            if id(t) not in sampler.seeded_ids and t.get("measured_by_this_run", True)
+        ]
+        pool = [t for t in measured_here if self._feasible(t)] or measured_here
         chosen = min(pool, key=self._select_key)
         # The points the sample read, so the stage can say whether they could show a violation (issue #257).
         if getattr(self, "_bisection_points", None) is None:
