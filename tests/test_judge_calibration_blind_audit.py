@@ -720,6 +720,8 @@ def test_blind_audit_default_seed_is_unpredictable_and_kept_private(tmp_path):
     key1_data = json.loads(k1.read_text(encoding="utf-8"))
     key2_data = json.loads(k2.read_text(encoding="utf-8"))
     assert isinstance(key1_data["seed"], int) and key1_data["seed"] != key2_data["seed"]
+    # Private key file must be created with owner-only permissions (0600).
+    assert (k1.stat().st_mode & 0o777) == 0o600
 
 
 def test_cli_calibrate_judges_returns_exit_2_on_scope_mismatch(tmp_path, capsys):

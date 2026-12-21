@@ -97,12 +97,21 @@ SAMPLE_SIZE_CAVEAT = (
 )
 
 
-def _atomic_write_text(path: Path, payload: str) -> Path:
+def _atomic_write_text(path: Path, payload: str, *, mode: int | None = None) -> Path:
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_name(f".{target.name}.tmp.{os.getpid()}")
     try:
-        tmp.write_text(payload, encoding="utf-8")
+        if mode is not None:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(payload)
+            except Exception:
+                raise
+            os.chmod(tmp, mode)
+        else:
+            tmp.write_text(payload, encoding="utf-8")
         os.replace(tmp, target)
     finally:
         if tmp.exists():
@@ -1290,7 +1299,7 @@ def export_blind_audit(
     else:
         sheet_text = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in sheet_rows)
     _atomic_write_text(sheet_target, sheet_text)
-    _atomic_write_text(key_target, json.dumps(key_payload, ensure_ascii=False, indent=2) + "\n")
+    _atomic_write_text(key_target, json.dumps(key_payload, ensure_ascii=False, indent=2) + "\n", mode=0o600)
 
     # Do NOT expose the seed in the public export summary; it lives only in the private key file.
     return {
