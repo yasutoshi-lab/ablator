@@ -519,7 +519,7 @@ def cross_compare(
                 model, clone,
                 harmful=harmful_contrast,
                 harmless=harmless_contrast,
-                out_dir=run_dir, device=device,
+                out_dir=run_dir, device=device, timeout=timeout,
             )
             prepare_eval_run(
                 model, artifacts, run_dir, heldout,
