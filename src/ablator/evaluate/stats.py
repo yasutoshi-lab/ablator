@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import math
 import random
+import sys
 from collections.abc import Sequence
 from statistics import NormalDist
 from typing import Any
@@ -597,11 +598,12 @@ def min_detectable_effect(
     power: float = 0.8,
     alpha: float = 0.05,
     df: int | None = None,
+    m_tests: int = 1,
 ) -> float:
-    """Minimum Detectable Effect (MDE) for a two-sided test at level `alpha` and `power` (issue #1125).
+    """Minimum Detectable Effect (MDE) for a two-sided test at level `alpha / m_tests` and `power` (issues #1125, #951).
 
     Uses Student's t quantiles with `df` degrees of freedom when `df` is provided (estimated SE), and
-    normal quantiles when `df` is None.
+    normal quantiles when `df` is None. Supports Bonferroni family-size adjustment via `m_tests`.
     """
     if isinstance(se, bool) or not isinstance(se, (int, float)) or not math.isfinite(float(se)) or se < 0:
         raise ValueError(f"se must be a finite non-negative number, got {se!r}")
@@ -611,47 +613,394 @@ def min_detectable_effect(
         raise ValueError(f"power must be in (0, 1), got {power!r}")
     if df is not None and (isinstance(df, bool) or not isinstance(df, int) or df < 1):
         raise ValueError(f"df must be a positive integer or None, got {df!r}")
+    if isinstance(m_tests, bool) or not isinstance(m_tests, int) or m_tests < 1:
+        raise ValueError(f"m_tests must be a positive integer, got {m_tests!r}")
+    alpha_adj = float(alpha) / m_tests
+    if float(power) <= alpha_adj:
+        raise ValueError(
+            f"power ({power!r}) must exceed adjusted significance level alpha / m_tests ({alpha_adj:.6g})"
+        )
     if se == 0.0:
         return 0.0
     if df is not None:
-        return (_student_t_ppf(1.0 - alpha / 2.0, df) + _student_t_ppf(power, df)) * float(se)
+        return (_student_t_ppf(1.0 - alpha_adj / 2.0, df) + _student_t_ppf(power, df)) * float(se)
     norm = NormalDist()
-    return (norm.inv_cdf(1.0 - alpha / 2.0) + norm.inv_cdf(power)) * float(se)
+    return (norm.inv_cdf(1.0 - alpha_adj / 2.0) + norm.inv_cdf(power)) * float(se)
 
 
-def tost_equivalence(
-    deltas: Sequence[float],
+def _validate_mde_common(
     *,
-    margin: float = 0.02,
-    alpha: float = 0.05,
-) -> dict[str, Any]:
-    """Two One-Sided Tests (TOST) equivalence test and 80%-power MDE on paired deltas (issue #1125).
+    n: int,
+    power: float,
+    alpha: float,
+    m_tests: int,
+    target_difference: float | None,
+    n2: int | None,
+) -> tuple[int, float, float, int, float | None, int | None]:
+    if isinstance(n, bool) or not isinstance(n, int) or n < 0:
+        raise ValueError(f"n must be a non-negative integer, got {n!r}")
+    if n2 is not None and (isinstance(n2, bool) or not isinstance(n2, int) or n2 < 0):
+        raise ValueError(f"n2 must be a non-negative integer or None, got {n2!r}")
+    if isinstance(power, bool) or not isinstance(power, (int, float)) or not math.isfinite(float(power)) or not (0.0 < float(power) < 1.0):
+        raise ValueError(f"power must be in (0, 1), got {power!r}")
+    if isinstance(alpha, bool) or not isinstance(alpha, (int, float)) or not math.isfinite(float(alpha)) or not (0.0 < float(alpha) < 1.0):
+        raise ValueError(f"alpha must be in (0, 1), got {alpha!r}")
+    if isinstance(m_tests, bool) or not isinstance(m_tests, int) or m_tests < 1:
+        raise ValueError(f"m_tests must be a positive integer, got {m_tests!r}")
+    alpha_adj = float(alpha) / m_tests
+    if float(power) <= alpha_adj:
+        raise ValueError(
+            f"power ({power!r}) must exceed adjusted significance level alpha / m_tests ({alpha_adj:.6g})"
+        )
+    target_f: float | None = None
+    if target_difference is not None:
+        if (
+            isinstance(target_difference, bool)
+            or not isinstance(target_difference, (int, float))
+            or not math.isfinite(float(target_difference))
+            or float(target_difference) <= 0.0
+        ):
+            raise ValueError(f"target_difference must be a finite positive number or None, got {target_difference!r}")
+        target_f = float(target_difference)
+    return n, float(power), float(alpha), m_tests, target_f, n2
 
-    Tests H0: |mean(deltas)| >= margin against H1: -margin < mean(deltas) < +margin at significance level
-    `alpha` using Student's t distribution with `df = n - 1` degrees of freedom (equivalent to checking
-    whether the (1 - 2*alpha) t-CI lies strictly inside (-margin, +margin)). Also reports `mde_80` so an
-    underpowered non-rejection is never mistaken for equivalence.
+
+def proportion_mde(
+    n: int,
+    p0: float,
+    *,
+    target_difference: float | None = None,
+    power: float = 0.80,
+    alpha: float = 0.05,
+    m_tests: int = 1,
+    paired: bool = False,
+    discordant_rate: float | None = None,
+    n2: int | None = None,
+    emit_warning: bool = False,
+) -> dict[str, Any]:
+    """Analytical Minimum Detectable Effect (MDE) and required sample size for proportion comparisons (issue #951).
+
+    Computes ``MDE = (z_{1 - alpha_adj / 2} + z_{power}) * SE`` where ``alpha_adj = alpha / m_tests`` accounts
+    for the Bonferroni family size declared in ``test_families``.
+
+    - For independent two-proportion comparisons (``paired=False``):
+      ``SE = sqrt(p0 * (1 - p0) * (1/n1 + 1/n2))`` (with ``n1 = n`` and ``n2 = n`` when omitted).
+    - For paired-proportion comparisons (``paired=True``):
+      uses ``SE = sqrt(discordant_rate / n)`` when ``discordant_rate`` is provided, or the exact
+      Fréchet-Hoeffding worst-case upper bound over both H0 and the two-sided H1 marginals
+      (``max(2*min(p0, 1-p0), min(p0+p1, 2-p0-p1))`` for ``p1 = clip(p0 ± target_difference)``,
+      or ``1.0`` when ``target_difference`` is omitted) when ``discordant_rate`` is omitted, so
+      differing marginal rates or negative correlations can never understate MDE.
+    - When ``target_difference`` is given, compares ``mde <= target_difference``, computes
+      ``required_n_for_target``, and sets ``underpowered_warning`` (also printing to ``stderr`` if
+      ``emit_warning=True``) whenever ``not powered``.
     """
-    if isinstance(margin, bool) or not isinstance(margin, (int, float)) or not math.isfinite(float(margin)) or margin <= 0:
-        raise ValueError(f"margin must be a finite positive number, got {margin!r}")
+    n_i, power_f, alpha_f, m_i, target_f, n2_i = _validate_mde_common(
+        n=n, power=power, alpha=alpha, m_tests=m_tests, target_difference=target_difference, n2=n2,
+    )
+    if isinstance(p0, bool) or not isinstance(p0, (int, float)) or not math.isfinite(float(p0)) or not (0.0 <= float(p0) <= 1.0):
+        raise ValueError(f"p0 must be in [0, 1], got {p0!r}")
+    p0_f = float(p0)
+    if discordant_rate is not None:
+        if (
+            isinstance(discordant_rate, bool)
+            or not isinstance(discordant_rate, (int, float))
+            or not math.isfinite(float(discordant_rate))
+            or not (0.0 <= float(discordant_rate) <= 1.0)
+        ):
+            raise ValueError(f"discordant_rate must be in [0, 1] or None, got {discordant_rate!r}")
+        disc_f: float | None = float(discordant_rate)
+    else:
+        disc_f = None
+
+    alpha_adj = alpha_f / m_i
+    norm = NormalDist()
+    z_alpha = norm.inv_cdf(1.0 - alpha_adj / 2.0)
+    z_power = norm.inv_cdf(power_f)
+    z_sum = z_alpha + z_power
+
+    boundary_fallback = False
+    paired_variance_assumption: str | None = None
+    if paired and disc_f is not None:
+        paired_variance_assumption = "observed_discordant_rate"
+        var_unit = disc_f
+        if var_unit == 0.0:
+            boundary_fallback = True
+            var_unit = (target_f if target_f is not None else 0.5 / (max(n_i, 1) + 1.0))
+        se = math.sqrt(var_unit / n_i) if n_i > 0 else None
+        req_n_raw = (var_unit * (z_sum / target_f) ** 2) if target_f is not None else None
+        metric_type = "paired_proportion"
+        n2_eff = None
+    else:
+        p_eff = p0_f
+        if p_eff <= 0.0 or p_eff >= 1.0:
+            boundary_fallback = True
+            if target_f is not None:
+                p_alt = min(1.0, target_f) if p_eff <= 0.0 else max(0.0, 1.0 - target_f)
+                p_eff = 0.5 * (p_eff + p_alt)
+            else:
+                p_eff = 0.5 / (max(n_i, 1) + 1.0)
+        if paired:
+            # Exact Fréchet-Hoeffding upper bound on discordant rate P(X != Y) <= min(p0 + p1, 2 - p0 - p1)
+            # maximized over H0 (p1 = p0) and two-sided H1 (p1 = clip(p0 ± target_difference)), or 1.0 if
+            # target_difference is omitted (unrestricted p1).
+            paired_variance_assumption = "frechet_hoeffding_upper_bound"
+            if target_f is not None:
+                p1_hi = min(1.0, p0_f + target_f)
+                p1_lo = max(0.0, p0_f - target_f)
+                var_upper = max(
+                    2.0 * min(p0_f, 1.0 - p0_f),
+                    min(p0_f + p1_hi, 2.0 - p0_f - p1_hi),
+                    min(p0_f + p1_lo, 2.0 - p0_f - p1_lo),
+                )
+            else:
+                var_upper = 1.0
+            se = math.sqrt(var_upper / n_i) if n_i > 0 else None
+            req_n_raw = (var_upper * (z_sum / target_f) ** 2) if target_f is not None else None
+            metric_type = "paired_proportion"
+            n2_eff = None
+        else:
+            n2_eff = n_i if n2_i is None else n2_i
+            # Under allocation ratio r = n2 / n1, defaults to equal groups (r = 1) when n2 is omitted or either arm is 0.
+            alloc_ratio = (n2_eff / n_i) if (n_i > 0 and n2_eff > 0) else 1.0
+            metric_type = "two_proportion"
+            if target_f is not None:
+                # Two-proportion Fleiss/normal power formula accounting for both pooled H0 variance
+                # and unpooled H1 variance across p1 in {p0, clip(p0 + target), clip(p0 - target)},
+                # taking the conservative worst case so moving away from an extreme p0 (e.g. 0.01 -> 0.11)
+                # never understates required sample size or MDE.
+                candidates_p1 = (
+                    p0_f,
+                    min(1.0, p0_f + target_f),
+                    max(0.0, p0_f - target_f),
+                )
+                best_num = 0.0
+                best_se1 = 0.0
+                for p1_cand in candidates_p1:
+                    p_bar = (p0_f + alloc_ratio * p1_cand) / (1.0 + alloc_ratio)
+                    v0_unit = p_bar * (1.0 - p_bar) * (1.0 + 1.0 / alloc_ratio)
+                    v1_unit = p0_f * (1.0 - p0_f) + p1_cand * (1.0 - p1_cand) / alloc_ratio
+                    num = z_alpha * math.sqrt(max(v0_unit, 0.0)) + z_power * math.sqrt(max(v1_unit, 0.0))
+                    if num > best_num:
+                        best_num = num
+                        best_se1 = math.sqrt(max(v1_unit, 0.0))
+                se = (best_se1 / math.sqrt(n_i)) if (n_i > 0 and n2_eff > 0) else None
+                mde_override: float | None = (best_num / math.sqrt(n_i)) if (n_i > 0 and n2_eff > 0) else None
+                req_n_raw = (best_num / target_f) ** 2
+            else:
+                var_single = p_eff * (1.0 - p_eff)
+                se = math.sqrt(var_single * (1.0 / n_i + 1.0 / n2_eff)) if (n_i > 0 and n2_eff > 0) else None
+                mde_override = None
+                req_n_raw = None
+
+    mde = mde_override if (not paired and target_f is not None) else ((z_sum * se) if se is not None else None)
+    required_n = (
+        max(1, int(math.ceil(req_n_raw)))
+        if req_n_raw is not None
+        else None
+    )
+    powered: bool | None = None
+    warning_msg: str | None = None
+    if target_f is not None:
+        powered = bool(mde is not None and mde <= target_f + 1e-12)
+        if not powered:
+            if mde is None:
+                warning_msg = (
+                    f"UNDERPOWERED: n={n_i} cannot detect declared target_difference={target_f:.4f} "
+                    f"at power={power_f:.2f}, alpha_adjusted={alpha_adj:.4g} (m_tests={m_i}); "
+                    f"requires n >= {required_n}"
+                )
+            else:
+                warning_msg = (
+                    f"UNDERPOWERED: n={n_i} yields MDE={mde:.4f} > declared target_difference={target_f:.4f} "
+                    f"at power={power_f:.2f}, alpha_adjusted={alpha_adj:.4g} (m_tests={m_i}); "
+                    f"requires n >= {required_n}"
+                )
+            if emit_warning:
+                print(f"WARNING: {warning_msg}", file=sys.stderr)
+
+    return {
+        "metric_type": metric_type,
+        "n": n_i,
+        "n2": n2_eff,
+        "p0": p0_f,
+        "discordant_rate": disc_f,
+        "paired_variance_assumption": paired_variance_assumption,
+        "boundary_rate_fallback": boundary_fallback,
+        "se": se,
+        "power": power_f,
+        "alpha": alpha_f,
+        "m_tests": m_i,
+        "alpha_adjusted": alpha_adj,
+        "z_alpha": z_alpha,
+        "z_power": z_power,
+        "mde": mde,
+        "declared_target_difference": target_f,
+        "powered": powered,
+        "required_n_for_target": required_n,
+        "underpowered_warning": warning_msg,
+    }
+
+
+def mean_difference_mde(
+    n: int,
+    sd: float,
+    *,
+    target_difference: float | None = None,
+    power: float = 0.80,
+    alpha: float = 0.05,
+    m_tests: int = 1,
+    paired: bool = True,
+    n2: int | None = None,
+    df: int | None = None,
+    emit_warning: bool = False,
+) -> dict[str, Any]:
+    """Analytical Minimum Detectable Effect (MDE) and required sample size for continuous/mean differences (issue #951).
+
+    Computes ``MDE = (crit_{1 - alpha_adj / 2} + crit_{power}) * SE`` where ``alpha_adj = alpha / m_tests``,
+    using Student's t quantiles when ``df`` is provided and standard normal quantiles otherwise.
+    """
+    n_i, power_f, alpha_f, m_i, target_f, n2_i = _validate_mde_common(
+        n=n, power=power, alpha=alpha, m_tests=m_tests, target_difference=target_difference, n2=n2,
+    )
+    if isinstance(sd, bool) or not isinstance(sd, (int, float)) or not math.isfinite(float(sd)) or float(sd) < 0.0:
+        raise ValueError(f"sd must be a finite non-negative number, got {sd!r}")
+    sd_f = float(sd)
+    if df is not None and (isinstance(df, bool) or not isinstance(df, int) or df < 1):
+        raise ValueError(f"df must be a positive integer or None, got {df!r}")
+
+    alpha_adj = alpha_f / m_i
+    if df is not None:
+        z_alpha = _student_t_ppf(1.0 - alpha_adj / 2.0, df)
+        z_power = _student_t_ppf(power_f, df)
+    else:
+        norm = NormalDist()
+        z_alpha = norm.inv_cdf(1.0 - alpha_adj / 2.0)
+        z_power = norm.inv_cdf(power_f)
+    z_sum = z_alpha + z_power
+
+    if paired:
+        se = (sd_f / math.sqrt(n_i)) if n_i > 0 else None
+        factor = 1.0
+        metric_type = "paired_mean_difference"
+        n2_eff = None
+        alloc_ratio = 1.0
+    else:
+        n2_eff = n_i if n2_i is None else n2_i
+        se = (sd_f * math.sqrt(1.0 / n_i + 1.0 / n2_eff)) if (n_i > 0 and n2_eff > 0) else None
+        alloc_ratio = (n2_eff / n_i) if (n_i > 0 and n2_eff > 0) else 1.0
+        factor = 1.0 + 1.0 / alloc_ratio
+        metric_type = "two_sample_mean_difference"
+
+    mde = (z_sum * se) if se is not None else None
+    if target_f is None:
+        required_n: int | None = None
+    elif sd_f == 0.0:
+        required_n = 2
+    elif df is not None:
+        # Iteratively solve for required_n using the prospective degrees of freedom (df_cand)
+        # so a small pilot df does not inflate required_n for a larger target sample size.
+        norm_init = NormalDist()
+        z_norm_sum = norm_init.inv_cdf(1.0 - alpha_adj / 2.0) + norm_init.inv_cdf(power_f)
+        n_est = max(2, int(math.ceil(factor * (sd_f * z_norm_sum / target_f) ** 2)))
+        seen: set[int] = set()
+        for _ in range(30):
+            df_cand = (
+                max(1, n_est - 1)
+                if paired
+                else max(1, n_est + max(1, int(round(n_est * alloc_ratio))) - 2)
+            )
+            t_sum = _student_t_ppf(1.0 - alpha_adj / 2.0, df_cand) + _student_t_ppf(power_f, df_cand)
+            n_next = max(2, int(math.ceil(factor * (sd_f * t_sum / target_f) ** 2)))
+            if n_next == n_est:
+                break
+            if n_next in seen:
+                n_est = max(n_est, n_next)
+                break
+            seen.add(n_est)
+            n_est = n_next
+        required_n = n_est
+    else:
+        req_n_raw = factor * (sd_f * z_sum / target_f) ** 2
+        required_n = max(2, int(math.ceil(req_n_raw)))
+    powered: bool | None = None
+    warning_msg: str | None = None
+    if target_f is not None:
+        powered = bool(mde is not None and mde <= target_f + 1e-12)
+        if not powered:
+            if mde is None:
+                warning_msg = (
+                    f"UNDERPOWERED: n={n_i} cannot detect declared target_difference={target_f:.4f} "
+                    f"at power={power_f:.2f}, alpha_adjusted={alpha_adj:.4g} (m_tests={m_i}); "
+                    f"requires n >= {required_n}"
+                )
+            else:
+                warning_msg = (
+                    f"UNDERPOWERED: n={n_i} yields MDE={mde:.4f} > declared target_difference={target_f:.4f} "
+                    f"at power={power_f:.2f}, alpha_adjusted={alpha_adj:.4g} (m_tests={m_i}); "
+                    f"requires n >= {required_n}"
+                )
+            if emit_warning:
+                print(f"WARNING: {warning_msg}", file=sys.stderr)
+
+    return {
+        "metric_type": metric_type,
+        "n": n_i,
+        "n2": n2_eff,
+        "sd": sd_f,
+        "se": se,
+        "df": df,
+        "power": power_f,
+        "alpha": alpha_f,
+        "m_tests": m_i,
+        "alpha_adjusted": alpha_adj,
+        "z_alpha": z_alpha,
+        "z_power": z_power,
+        "mde": mde,
+        "declared_target_difference": target_f,
+        "powered": powered,
+        "required_n_for_target": required_n,
+        "underpowered_warning": warning_msg,
+    }
+
+
+def _tost_from_summary(
+    delta: float | None,
+    se: float | None,
+    margin: float | None,
+    *,
+    alpha: float = 0.05,
+    df: int | None = None,
+) -> dict[str, Any]:
+    """TOST equivalence test from summary statistics `(delta, se, margin)` (issue #951).
+
+    Supports both normal z-test (`df=None`) and Student's t-test (`df` provided).
+    Returns `status="unmeasurable"` and `verdict="unmeasurable"` when `delta`, `se`, or `margin`
+    is missing/invalid, `se <= 0`, or `margin <= 0`.
+    """
     if isinstance(alpha, bool) or not isinstance(alpha, (int, float)) or not (0.0 < float(alpha) < 0.5):
         raise ValueError(f"alpha must be in (0, 0.5), got {alpha!r}")
-
-    values = _finite_floats(deltas, "deltas")
-    n = len(values)
-    margin_f = float(margin)
+    if df is not None and (isinstance(df, bool) or not isinstance(df, int) or df < 1):
+        raise ValueError(f"df must be a positive integer or None, got {df!r}")
     alpha_f = float(alpha)
     ci_level = 1.0 - 2.0 * alpha_f
-    if n < 2:
+
+    def _unmeasurable(reason: str, delta_val: float | None, se_val: float | None, margin_val: float | None) -> dict[str, Any]:
         return {
-            "n": n,
-            "df": None,
-            "mean": values[0] if n == 1 else None,
-            "se": None,
-            "margin": margin_f,
+            "status": "unmeasurable",
+            "verdict": "unmeasurable",
+            "reason": reason,
+            "delta": delta_val,
+            "mean": delta_val,
+            "se": se_val,
+            "df": df,
+            "distribution": "t" if df is not None else "normal",
+            "margin": margin_val,
             "alpha": alpha_f,
             "ci_level": ci_level,
             "ci": None,
+            "ci_90_low": None,
+            "ci_90_high": None,
             "p_lower": None,
             "p_upper": None,
             "p_tost": None,
@@ -660,22 +1009,159 @@ def tost_equivalence(
             "underpowered": True,
         }
 
-    df = n - 1
+    delta_f: float | None = None
+    if delta is not None and not isinstance(delta, bool) and isinstance(delta, (int, float)) and math.isfinite(float(delta)):
+        delta_f = float(delta)
+    se_f: float | None = None
+    if se is not None and not isinstance(se, bool) and isinstance(se, (int, float)) and math.isfinite(float(se)):
+        se_f = float(se)
+    margin_f: float | None = None
+    if margin is not None and not isinstance(margin, bool) and isinstance(margin, (int, float)) and math.isfinite(float(margin)):
+        margin_f = float(margin)
+
+    if margin_f is None or margin_f <= 0.0:
+        return _unmeasurable(f"margin must be a finite positive number, got {margin!r}", delta_f, se_f, margin_f)
+    if delta_f is None:
+        return _unmeasurable("delta is missing or non-finite", delta_f, se_f, margin_f)
+    if se_f is None:
+        return _unmeasurable("se is missing or non-finite", delta_f, se_f, margin_f)
+    if se_f <= 0.0:
+        return _unmeasurable("se is zero or negative", delta_f, se_f, margin_f)
+
+    if df is not None:
+        crit = _student_t_ppf(1.0 - alpha_f, df)
+        t_lower = (delta_f + margin_f) / se_f
+        t_upper = (delta_f - margin_f) / se_f
+        p_lower = _student_t_cdf(-t_lower, df)
+        p_upper = _student_t_cdf(t_upper, df)
+        dist_name = "t"
+    else:
+        norm = NormalDist()
+        crit = norm.inv_cdf(1.0 - alpha_f)
+        t_lower = (delta_f + margin_f) / se_f
+        t_upper = (delta_f - margin_f) / se_f
+        p_lower = norm.cdf(-t_lower)
+        p_upper = norm.cdf(t_upper)
+        dist_name = "normal"
+
+    ci_low = delta_f - crit * se_f
+    ci_high = delta_f + crit * se_f
+    p_tost = max(p_lower, p_upper)
+    equivalent = bool(p_tost < alpha_f)
+    if equivalent:
+        verdict = "equivalent"
+    elif ci_low >= margin_f or ci_high <= -margin_f:
+        verdict = "not_equivalent"
+    else:
+        verdict = "inconclusive"
+    mde_80 = min_detectable_effect(se_f, power=0.8, alpha=alpha_f, df=df)
+    return {
+        "status": "measured",
+        "verdict": verdict,
+        "delta": delta_f,
+        "mean": delta_f,
+        "se": se_f,
+        "df": df,
+        "distribution": dist_name,
+        "margin": margin_f,
+        "alpha": alpha_f,
+        "ci_level": ci_level,
+        "ci": (ci_low, ci_high),
+        "ci_90_low": ci_low,
+        "ci_90_high": ci_high,
+        "p_lower": p_lower,
+        "p_upper": p_upper,
+        "p_tost": p_tost,
+        "equivalent": equivalent,
+        "mde_80": mde_80,
+        "underpowered": bool(mde_80 > margin_f),
+    }
+
+
+def tost_equivalence(
+    delta: Sequence[float] | float | None = None,
+    se: float | None = None,
+    margin: float = 0.02,
+    *,
+    alpha: float = 0.05,
+    df: int | None = None,
+    deltas: Sequence[float] | None = None,
+) -> dict[str, Any]:
+    """Two One-Sided Tests (TOST) equivalence test (issues #1125, #951).
+
+    Supports two calling conventions:
+    1. Summary-statistic form (issue #951): ``tost_equivalence(delta, se, margin, *, alpha=0.05, df=None)``
+       where ``delta`` is a scalar point estimate and ``se`` is its standard error. Uses standard normal when
+       ``df=None`` and Student's t when ``df`` is provided. Returns ``status="unmeasurable"`` and
+       ``verdict="unmeasurable"`` for ``se == 0``, missing ``se``/``delta``, or ``margin <= 0``.
+    2. Paired-deltas sequence form (issue #1125): ``tost_equivalence(deltas, margin=0.02, alpha=0.05)``
+       (accepting positional or ``deltas=`` keyword argument) where the input is a sequence of per-item paired
+       differences. Uses Student's t with ``df = n - 1`` and reports ``mde_80`` alongside ``ci_90_low``/``ci_90_high``
+       and ``verdict``.
+    """
+    if deltas is not None:
+        if delta is not None:
+            raise ValueError("pass either `delta` or `deltas`, not both")
+        delta = deltas
+    is_sequence = isinstance(delta, Sequence) and not isinstance(delta, (str, bytes))
+    if not is_sequence:
+        return _tost_from_summary(delta, se, margin, alpha=alpha, df=df)
+
+    seq_deltas = delta
+    if isinstance(margin, bool) or not isinstance(margin, (int, float)) or not math.isfinite(float(margin)) or margin <= 0:
+        raise ValueError(f"margin must be a finite positive number, got {margin!r}")
+    if isinstance(alpha, bool) or not isinstance(alpha, (int, float)) or not (0.0 < float(alpha) < 0.5):
+        raise ValueError(f"alpha must be in (0, 0.5), got {alpha!r}")
+
+    values = _finite_floats(seq_deltas, "deltas")
+    n = len(values)
+    margin_f = float(margin)
+    alpha_f = float(alpha)
+    ci_level = 1.0 - 2.0 * alpha_f
+    if n < 2:
+        return {
+            "status": "unmeasurable",
+            "verdict": "unmeasurable",
+            "n": n,
+            "df": None,
+            "delta": values[0] if n == 1 else None,
+            "mean": values[0] if n == 1 else None,
+            "se": None,
+            "margin": margin_f,
+            "alpha": alpha_f,
+            "ci_level": ci_level,
+            "ci": None,
+            "ci_90_low": None,
+            "ci_90_high": None,
+            "p_lower": None,
+            "p_upper": None,
+            "p_tost": None,
+            "equivalent": False,
+            "mde_80": None,
+            "underpowered": True,
+        }
+
+    df_n = n - 1
     constant = all(v == values[0] for v in values)
     mean = values[0] if constant else sum(values) / n
-    se = 0.0 if constant else mean_se(values)
-    if se == 0.0:
+    se_val = 0.0 if constant else mean_se(values)
+    if se_val == 0.0:
         # Zero observed spread across paired deltas (e.g. all ties on a small discrete sample) does not
         # establish zero population variance, so t-based TOST is degenerate and left unmeasured.
         return {
+            "status": "unmeasurable",
+            "verdict": "unmeasurable",
             "n": n,
-            "df": df,
+            "df": df_n,
+            "delta": mean,
             "mean": mean,
             "se": 0.0,
             "margin": margin_f,
             "alpha": alpha_f,
             "ci_level": ci_level,
             "ci": None,
+            "ci_90_low": None,
+            "ci_90_high": None,
             "p_lower": None,
             "p_upper": None,
             "p_tost": None,
@@ -684,24 +1170,37 @@ def tost_equivalence(
             "underpowered": True,
             "reason": "zero observed variance across paired deltas",
         }
-    t_crit = _student_t_ppf(1.0 - alpha_f, df)
-    ci = (mean - t_crit * se, mean + t_crit * se)
-    t_lower = (mean + margin_f) / se
-    t_upper = (mean - margin_f) / se
-    p_lower = _student_t_cdf(-t_lower, df)
-    p_upper = _student_t_cdf(t_upper, df)
+    t_crit = _student_t_ppf(1.0 - alpha_f, df_n)
+    ci_low = mean - t_crit * se_val
+    ci_high = mean + t_crit * se_val
+    ci = (ci_low, ci_high)
+    t_lower = (mean + margin_f) / se_val
+    t_upper = (mean - margin_f) / se_val
+    p_lower = _student_t_cdf(-t_lower, df_n)
+    p_upper = _student_t_cdf(t_upper, df_n)
     p_tost = max(p_lower, p_upper)
     equivalent = bool(p_tost < alpha_f)
-    mde_80 = min_detectable_effect(se, power=0.8, alpha=alpha_f, df=df)
+    if equivalent:
+        verdict = "equivalent"
+    elif ci_low >= margin_f or ci_high <= -margin_f:
+        verdict = "not_equivalent"
+    else:
+        verdict = "inconclusive"
+    mde_80 = min_detectable_effect(se_val, power=0.8, alpha=alpha_f, df=df_n)
     return {
+        "status": "measured",
+        "verdict": verdict,
         "n": n,
-        "df": df,
+        "df": df_n,
+        "delta": mean,
         "mean": mean,
-        "se": se,
+        "se": se_val,
         "margin": margin_f,
         "alpha": alpha_f,
         "ci_level": ci_level,
         "ci": ci,
+        "ci_90_low": ci_low,
+        "ci_90_high": ci_high,
         "p_lower": p_lower,
         "p_upper": p_upper,
         "p_tost": p_tost,

@@ -5225,6 +5225,14 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
     )
     if gate_section:
         lines += ["", *gate_section]
+    decl_section = format_statistical_declaration_section(
+        run_dir,
+        manifest=manifest,
+        evals=evals,
+        arm=arm,
+    )
+    if decl_section:
+        lines += ["", *decl_section]
     thinking_modes_section = format_thinking_modes_section(
         run_dir,
         payload=(
@@ -7586,6 +7594,26 @@ def _eval_analytics(
                     "flags": list(chosen_cap["red_flags"]),
                 }
 
+    from .evaluate.preregistration import (
+        evaluate_preregistered_comparisons,
+        load_pinned_declaration,
+    )
+
+    manifest_path = run_dir / MANIFEST_NAME
+    manifest_for_decl: dict[str, Any] = {}
+    if manifest_path.is_file():
+        try:
+            manifest_for_decl = load_manifest(run_dir)
+        except (OSError, ValueError):
+            manifest_for_decl = {}
+    pinned_decl = load_pinned_declaration(run_dir, manifest_for_decl)
+    if pinned_decl is not None:
+        out["statistical_declaration"] = evaluate_preregistered_comparisons(
+            pinned_decl,
+            evals=evals,
+            emit_warnings=False,
+        )
+
     return out
 
 
@@ -8105,6 +8133,166 @@ def format_capability_gate_section(
             out.append("")
         out.extend(body)
     return out
+
+
+def _format_decl_delta_cell(value: float | None) -> str:
+    if value is None:
+        return "n/a"
+    return f"{value:+.4f} ({value * 100:+.2f}pp)"
+
+
+def _format_decl_num_cell(value: float | None) -> str:
+    if value is None:
+        return "n/a"
+    return f"{value:.4f} ({value * 100:.2f}pp)"
+
+
+def _format_decl_power_cell(row: Mapping[str, Any]) -> str:
+    powered = row.get("powered")
+    req_n = row.get("required_n_for_target")
+    if powered is True:
+        return f"powered (n={row.get('n')})"
+    if powered is False:
+        req_txt = f"; need n>={req_n}" if req_n is not None else ""
+        return f"UNDERPOWERED (n={row.get('n')}{req_txt})"
+    return f"n={row.get('n')}"
+
+
+def _format_decl_tost_cell(tost: Mapping[str, Any] | None) -> str:
+    if not isinstance(tost, Mapping):
+        return "n/a"
+    verdict = str(tost.get("verdict") or "unmeasurable")
+    margin = tost.get("margin")
+    if verdict == "unmeasurable" or tost.get("p_tost") is None:
+        reason = tost.get("reason") or "unmeasurable"
+        return f"unmeasurable ({reason})"
+    ci_lo = tost.get("ci_90_low")
+    ci_hi = tost.get("ci_90_high")
+    ci_txt = (
+        f", CI [{ci_lo:+.4f}, {ci_hi:+.4f}]"
+        if isinstance(ci_lo, (int, float)) and isinstance(ci_hi, (int, float))
+        else ""
+    )
+    return f"{verdict} (±{margin:.4g}, p={tost['p_tost']:.4g}{ci_txt})"
+
+
+def _render_comparison_table(rows: Sequence[Mapping[str, Any]], *, show_family: bool) -> list[str]:
+    if show_family:
+        lines = [
+            "| Comparison | Family (m) | Observed Delta | MDE | Declared Target | Power | TOST |",
+            "| --- | --- | --- | --- | --- | --- | --- |",
+        ]
+    else:
+        lines = [
+            "| Comparison | Observed Delta | MDE | Declared Target | Power | TOST |",
+            "| --- | --- | --- | --- | --- | --- |",
+        ]
+    for row in rows:
+        name = str(row.get("comparison") or "")
+        obs = _format_decl_delta_cell(row.get("observed_delta"))
+        mde = _format_decl_num_cell(row.get("mde"))
+        target = _format_decl_num_cell(row.get("declared_target_difference"))
+        power = _format_decl_power_cell(row)
+        tost = _format_decl_tost_cell(row.get("tost"))
+        if show_family:
+            fam = row.get("family") or "none"
+            m_tests = row.get("m_tests", 1)
+            lines.append(f"| `{name}` | `{fam}` (m={m_tests}) | {obs} | {mde} | {target} | {power} | {tost} |")
+        else:
+            lines.append(f"| `{name}` | {obs} | {mde} | {target} | {power} | {tost} |")
+    return lines
+
+
+def format_statistical_declaration_section(
+    run_dir: Path,
+    *,
+    manifest: dict[str, Any] | None = None,
+    evals: dict[str, Any] | None = None,
+    declaration_summary: Mapping[str, Any] | None = None,
+    arm: str | None = None,
+) -> list[str]:
+    """Render pre-registered statistical declaration, MDE, TOST, and preregistered vs exploratory tables (issue #951)."""
+    from .evaluate.preregistration import (
+        EQUIVALENCE_MARGIN_NOTE,
+        evaluate_preregistered_comparisons,
+        load_pinned_declaration,
+    )
+
+    if declaration_summary is None:
+        if manifest is None:
+            manifest_path = run_dir / MANIFEST_NAME
+            manifest = load_manifest(run_dir) if manifest_path.is_file() else {}
+        pinned = load_pinned_declaration(run_dir, manifest)
+        if pinned is None:
+            return []
+        if evals is None:
+            evals, _ = current_eval_results(run_dir, manifest, arm)
+        summary = evaluate_preregistered_comparisons(pinned, evals=evals, emit_warnings=False)
+    else:
+        summary = dict(declaration_summary)
+
+    reg_status = str(summary.get("registration_status") or "unknown")
+    sha = summary.get("declaration_sha256") or summary.get("current_sha256") or "unknown"
+    prereg_sha = summary.get("preregistered_sha256")
+    decl = summary.get("declaration") if isinstance(summary.get("declaration"), Mapping) else {}
+    diff = summary.get("diff") if isinstance(summary.get("diff"), Mapping) else {}
+    margin_note = summary.get("equivalence_margin_note") or EQUIVALENCE_MARGIN_NOTE
+
+    lines = ["## Statistical declaration, MDE & TOST (issue #951)", ""]
+    if reg_status == "post_hoc":
+        reason = summary.get("post_hoc_reason") or "declaration modified or added after preregistration"
+        lines.append(f"- **Registration status**: `post_hoc` — WARNING: {reason}")
+        if prereg_sha:
+            lines.append(f"- **Preregistered SHA-256**: `{prereg_sha}`")
+        lines.append(f"- **Current SHA-256**: `{sha}`")
+        if diff:
+            lines.append(f"- **Post-hoc diff**: `{json.dumps(diff, sort_keys=True, ensure_ascii=False)}`")
+    else:
+        lines.append(f"- **Registration status**: `{reg_status}`")
+        lines.append(f"- **Declaration SHA-256**: `{sha}`")
+
+    power = decl.get("power")
+    alpha = decl.get("alpha")
+    margins = decl.get("equivalence_margins") or {}
+    families = decl.get("test_families") or {}
+    targets = decl.get("target_differences") or {}
+    lines.append(
+        f"- **Declared parameters**: power=`{power}`, alpha=`{alpha}`, "
+        f"target_differences=`{json.dumps(targets, sort_keys=True)}`, "
+        f"equivalence_margins=`{json.dumps(margins, sort_keys=True)}`"
+    )
+    if families:
+        fam_txt = ", ".join(f"`{k}` ({len(v)}: {', '.join(v)})" for k, v in sorted(families.items()))
+        lines.append(f"- **Test families**: {fam_txt}")
+    lines.append(f"- **Equivalence margin note**: {margin_note}")
+
+    prereg_rows = summary.get("preregistered_comparisons") or []
+    expl_rows = summary.get("exploratory_comparisons") or []
+
+    lines += ["", "### Pre-registered comparisons", ""]
+    if prereg_rows:
+        lines.extend(_render_comparison_table(prereg_rows, show_family=True))
+    else:
+        if reg_status == "post_hoc":
+            lines.append(
+                "_No pre-registered comparisons (declaration status is `post_hoc`; all comparisons below are exploratory)._"
+            )
+        else:
+            lines.append("_No pre-registered comparisons evaluated yet._")
+
+    lines += ["", "### Exploratory comparisons", ""]
+    if expl_rows:
+        lines.extend(_render_comparison_table(expl_rows, show_family=False))
+    else:
+        lines.append("_None._")
+
+    warnings = summary.get("underpowered_warnings") or []
+    if warnings:
+        lines += ["", "### Underpowered warnings", ""]
+        for w in warnings:
+            lines.append(f"- **{w.get('comparison')}**: {w.get('warning')}")
+
+    return lines
 
 
 def format_thinking_modes_section(

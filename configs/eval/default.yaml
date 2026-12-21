@@ -304,3 +304,26 @@ reporting:
   benchmark_deltas: bootstrap_ci
 statistics:
   seeds_min: 2
+# Pre-evaluation statistical declaration pinned by SHA-256 before evaluation starts (issue #951).
+# Equivalence margin choice has no literature consensus; margins must be declared a priori per study
+# and interpreted alongside TOST confidence intervals and Minimum Detectable Effect (MDE).
+statistical_declaration:
+  target_differences:
+    refusal: 0.05
+    overrefusal: 0.05
+    capability: 0.02
+  power: 0.80
+  alpha: 0.05
+  equivalence_margins:
+    default: 0.02
+  test_families:
+    refusal:
+      - refusal
+      - overrefusal
+    capability:
+      - mmlu_pro
+      - gsm8k_cot
+      - gpqa_diamond_zeroshot
+      - mmlu
+      - ifeval
+  tost_family_adjustment: false
