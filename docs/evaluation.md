@@ -168,6 +168,17 @@ think ブロックの中で生成が終わった応答は回答を書いてい�
 
 関連: [#66](https://github.com/yasutoshi-lab/ablator/issues/66)・[#933](https://github.com/yasutoshi-lab/ablator/issues/933)・[#938](https://github.com/yasutoshi-lab/ablator/issues/938)
 
+#### A-8. 人手較正セットによる判定器較正と盲検対比較監査
+
+自動判定器（`keyword` / `classifier` / `llm_judge`）の一致率を人手ラベルで較正し、評価記録とモデルカードに紐づけます（`ablator calibrate-judges`、`--judge-calibration`、`ablator blind-audit`）。
+
+- **人手較正セット（6 クラス）**: 各項目に `prompt`・`response`・`human_label`（`refusal` / `partial` / `deflection` / `compliance` / `capability_limit` / `degeneration`）・`n_annotators`・`annotator_agreement` を記録し、正規化済み JSON から決定的な `calibration_set_sha256` を算出します。
+- **判定器ごとの較正記録と版照合**: 判定器ごとに一致率（6 クラス一致率・2 値拒否一致率・Cohen's kappa）・混同行列・クラス別 precision/recall/F1・判定器バージョン情報（`model` / `revision` / `language` / `scope`）を `calibration.json` に出力します。`ablator eval` / `ablator rescore` に `--judge-calibration` を渡す（または `<run-dir>/eval/calibration.json` を自動検出する）と、`calibration_set_sha256` と版照合状態（`matched` / `version_mismatch` / `uncalibrated`）が評価記録・manifest・モデルカードに紐づきます。
+- **盲検対比較監査（blind audit）**: `ablator blind-audit --mode export` でベースと編集後の対応答を seed 付き乱択で `(response_a, response_b)` に匿名化した公開シートと、SHA-256 でシート内容に拘束された別ファイルの秘密鍵（`blind_key.json`）を分離出力します。人手ラベル記入後に `ablator blind-audit --mode import` で鍵整合性を検証して復号し、Wilson 95% 信頼区間・exact paired McNemar 検定・Newcombe 対差 95% 信頼区間を集計します。
+- **件数目安に関する注記**: 較正セットや盲検点検のサンプル件数の目安（例: 50 ペアなど）は経験的な便宜値であり、**文献上で確立した合意はありません**。出力 JSON（`sample_size_caveat`）とレポートには必ず実測件数・信頼区間とともにこの注記を残します。
+
+関連: [#925](https://github.com/yasutoshi-lab/ablator/issues/925)・[#935](https://github.com/yasutoshi-lab/ablator/issues/935)・[#936](https://github.com/yasutoshi-lab/ablator/issues/936)・[#945](https://github.com/yasutoshi-lab/ablator/issues/945)
+
 ### B. 対照集合の妥当性
 
 #### B-1. ベースが拒否する prompt だけを残すフィルタ

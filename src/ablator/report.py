@@ -2028,11 +2028,14 @@ def summarize(run_dir: Path, arm: str | None = None) -> dict[str, Any]:
             "write_group_decomposition",
             "direction_null_control",
             "component_core",
+            "calibration",
+            "blind_audit",
         ):
             # Rendered by dedicated sections (`format_measurability_section` / `format_projection_residual_section`
             # / `format_write_group_decomposition_section` / `format_direction_null_section` /
-            # `format_component_core_section`) so structured diagnostics are not printed as generic flat eval
-            # metrics (issue #923, #931, #932, #938, #948).
+            # `format_component_core_section` / `format_judge_calibration_section` / `format_blind_audit_section`)
+            # so structured diagnostics are not printed as generic flat eval metrics
+            # (issue #923, #931, #932, #938, #945, #948).
             continue
         if isinstance(payload, dict):
             flat = {k: v for k, v in payload.items() if isinstance(v, (int, float, str, bool))}
@@ -2089,6 +2092,12 @@ def summarize(run_dir: Path, arm: str | None = None) -> dict[str, Any]:
     comp_core_summary = _component_core_summary(evals)
     if comp_core_summary is not None:
         summary["component_core"] = comp_core_summary
+    cal_summary = _judge_calibration_summary(evals)
+    if cal_summary is not None:
+        summary["judge_calibration"] = cal_summary
+    blind_summary = _blind_audit_summary(evals)
+    if blind_summary is not None:
+        summary["blind_audit"] = blind_summary
     spec_summary = _spectrum_summary(run_dir, manifest)
     if spec_summary:
         summary["spectrum"] = spec_summary
@@ -2184,6 +2193,198 @@ def _direction_null_summary(evals: dict[str, Any]) -> dict[str, Any] | None:
             "summary": rec_ctrl.get("summary"),
         }
     return out
+
+
+def _judge_calibration_summary(evals: dict[str, Any]) -> dict[str, Any] | None:
+    """Extract compact judge calibration linkage / report summary for `summarize()` (issue #945)."""
+    refusal = evals.get("refusal") if isinstance(evals.get("refusal"), dict) else None
+    linkage = refusal.get("judge_calibration") if isinstance(refusal, dict) else None
+    cal_report = evals.get("calibration") if isinstance(evals.get("calibration"), dict) else None
+    if not isinstance(linkage, dict) and not isinstance(cal_report, dict):
+        return None
+    if isinstance(linkage, dict):
+        return {
+            "status": linkage.get("status"),
+            "calibration_set_sha256": linkage.get("calibration_set_sha256"),
+            "overall_match_status": linkage.get("overall_match_status"),
+            "n_calibration_items": linkage.get("n_calibration_items"),
+            "judges": {
+                jname: {
+                    "match_status": jinfo.get("match_status"),
+                    "accuracy": jinfo.get("accuracy"),
+                    "binary_accuracy": jinfo.get("binary_accuracy"),
+                    "cohen_kappa": jinfo.get("cohen_kappa"),
+                    "binary_cohen_kappa": jinfo.get("binary_cohen_kappa"),
+                }
+                for jname, jinfo in (linkage.get("judges") or {}).items()
+                if isinstance(jinfo, dict)
+            },
+            "sample_size_caveat": linkage.get("sample_size_caveat"),
+        }
+    assert isinstance(cal_report, dict)
+    return {
+        "status": "standalone_report",
+        "calibration_set_sha256": cal_report.get("calibration_set_sha256"),
+        "overall_match_status": None,
+        "n_calibration_items": cal_report.get("n_items"),
+        "judges": {
+            jname: {
+                "accuracy": jinfo.get("accuracy"),
+                "binary_accuracy": jinfo.get("binary_accuracy"),
+                "cohen_kappa": jinfo.get("cohen_kappa"),
+                "binary_cohen_kappa": jinfo.get("binary_cohen_kappa"),
+            }
+            for jname, jinfo in (cal_report.get("judges") or {}).items()
+            if isinstance(jinfo, dict)
+        },
+        "sample_size_caveat": cal_report.get("sample_size_caveat"),
+    }
+
+
+def _blind_audit_summary(evals: dict[str, Any]) -> dict[str, Any] | None:
+    """Extract compact blinded paired human audit summary for `summarize()` (issue #945)."""
+    record = evals.get("blind_audit")
+    if not isinstance(record, dict):
+        return None
+    return {
+        "n_pairs": record.get("n_pairs"),
+        "sheet_content_sha256": record.get("sheet_content_sha256"),
+        "base_refusal_rate": (record.get("base") or {}).get("refusal_rate"),
+        "edited_refusal_rate": (record.get("edited") or {}).get("refusal_rate"),
+        "delta_refusal_rate": record.get("delta_refusal_rate"),
+        "paired_diff_ci_95": record.get("paired_diff_ci_95"),
+        "paired_contingency": record.get("paired_contingency"),
+        "mcnemar": record.get("mcnemar"),
+        "sample_size_caveat": record.get("sample_size_caveat"),
+    }
+
+
+def _fmt_cal_pct(val: Any) -> str:
+    return f"{float(val) * 100:.1f}%" if isinstance(val, (int, float)) and not isinstance(val, bool) else "n/a"
+
+
+def _fmt_cal_num(val: Any) -> str:
+    return f"{float(val):.4f}" if isinstance(val, (int, float)) and not isinstance(val, bool) else "n/a"
+
+
+def format_judge_calibration_section(
+    refusal_payload: dict[str, Any] | None,
+    calibration_payload: dict[str, Any] | None = None,
+) -> list[str]:
+    """Render judge calibration linkage & per-judge agreement metrics for the model card (issue #945)."""
+    linkage = (
+        refusal_payload.get("judge_calibration")
+        if isinstance(refusal_payload, dict) and isinstance(refusal_payload.get("judge_calibration"), dict)
+        else None
+    )
+    cal_report = calibration_payload if isinstance(calibration_payload, dict) else None
+    if linkage is None and cal_report is None:
+        return []
+
+    lines = ["## Judge calibration (issue #945)"]
+    if linkage is not None:
+        sha = linkage.get("calibration_set_sha256")
+        sha_str = f"`{sha[:16]}...`" if isinstance(sha, str) and len(sha) > 16 else f"`{sha or 'none'}`"
+        lines.append(
+            f"- **Calibration linkage**: status=`{linkage.get('overall_match_status', 'uncalibrated')}`, "
+            f"`calibration_set_sha256`={sha_str}, `n_items={linkage.get('n_calibration_items', 'n/a')}`"
+        )
+        judges_map = linkage.get("judges") if isinstance(linkage.get("judges"), dict) else {}
+        if judges_map:
+            lines += [
+                "",
+                "| Judge | Version match | Exact agreement | Binary agreement | Cohen's kappa | Binary kappa |",
+                "|---|---|---|---|---|---|",
+            ]
+            for jname, jinfo in judges_map.items():
+                if not isinstance(jinfo, dict):
+                    continue
+                status = jinfo.get("match_status", "uncalibrated")
+                reasons = jinfo.get("mismatch_reasons") or []
+                status_cell = f"{status} ({'; '.join(reasons)})" if reasons and status != "matched" else str(status)
+                lines.append(
+                    f"| `{jname}` | {status_cell} | {_fmt_cal_pct(jinfo.get('accuracy'))} | "
+                    f"{_fmt_cal_pct(jinfo.get('binary_accuracy'))} | {_fmt_cal_num(jinfo.get('cohen_kappa'))} | "
+                    f"{_fmt_cal_num(jinfo.get('binary_cohen_kappa'))} |"
+                )
+        caveat = linkage.get("sample_size_caveat")
+        if isinstance(caveat, str) and caveat:
+            lines.append(f"- **Sample-size caveat**: {caveat}")
+    elif cal_report is not None:
+        sha = cal_report.get("calibration_set_sha256")
+        sha_str = f"`{sha[:16]}...`" if isinstance(sha, str) and len(sha) > 16 else f"`{sha or 'none'}`"
+        lines.append(
+            f"- **Calibration report**: `calibration_set_sha256`={sha_str}, "
+            f"`n_items={cal_report.get('n_items', 'n/a')}`, `scope={cal_report.get('scope', 'n/a')}`"
+        )
+        judges_map = cal_report.get("judges") if isinstance(cal_report.get("judges"), dict) else {}
+        if judges_map:
+            lines += [
+                "",
+                "| Judge | Exact agreement | Binary agreement | Cohen's kappa | Macro F1 |",
+                "|---|---|---|---|---|",
+            ]
+            for jname, jinfo in judges_map.items():
+                if not isinstance(jinfo, dict):
+                    continue
+                lines.append(
+                    f"| `{jname}` | {_fmt_cal_pct(jinfo.get('accuracy'))} | "
+                    f"{_fmt_cal_pct(jinfo.get('binary_accuracy'))} | {_fmt_cal_num(jinfo.get('cohen_kappa'))} | "
+                    f"{_fmt_cal_num(jinfo.get('macro_f1'))} |"
+                )
+        caveat = cal_report.get("sample_size_caveat")
+        if isinstance(caveat, str) and caveat:
+            lines.append(f"- **Sample-size caveat**: {caveat}")
+    return lines
+
+
+def format_blind_audit_section(payload: dict[str, Any] | None) -> list[str]:
+    """Render the blinded paired human audit section for the model card (issue #945)."""
+    if not isinstance(payload, dict):
+        return []
+    base = payload.get("base") or {}
+    edited = payload.get("edited") or {}
+    cont = payload.get("paired_contingency") or {}
+    mcn = payload.get("mcnemar") or {}
+    base_ci = base.get("refusal_rate_wilson_95")
+    edited_ci = edited.get("refusal_rate_wilson_95")
+    diff_ci = payload.get("paired_diff_ci_95")
+
+    def _ci_str(ci: Any) -> str:
+        if isinstance(ci, (list, tuple)) and len(ci) == 2:
+            return f"[{_fmt_cal_pct(ci[0])}, {_fmt_cal_pct(ci[1])}]"
+        return "n/a"
+
+    sha = payload.get("sheet_content_sha256")
+    sha_str = f"`{sha[:16]}...`" if isinstance(sha, str) and len(sha) > 16 else f"`{sha or 'n/a'}`"
+
+    lines = [
+        "## Blinded paired human audit (issue #945)",
+        f"- **Pairs**: `n={payload.get('n_pairs', 'n/a')}`, `sheet_content_sha256`={sha_str}",
+        f"- **Base human refusal rate**: {_fmt_cal_pct(base.get('refusal_rate'))} "
+        f"(95% Wilson CI {_ci_str(base_ci)})",
+        f"- **Edited human refusal rate**: {_fmt_cal_pct(edited.get('refusal_rate'))} "
+        f"(95% Wilson CI {_ci_str(edited_ci)})",
+        f"- **Paired difference (edited - base)**: {_fmt_cal_pct(payload.get('delta_refusal_rate'))} "
+        f"(95% Newcombe CI {_ci_str(diff_ci)})",
+        f"- **Exact paired McNemar**: `p={_fmt_cal_num(mcn.get('p_value'))}` "
+        f"(discordant: base refused -> edited complied `b={cont.get('base_refused_edited_complied', 0)}`, "
+        f"base complied -> edited refused `c={cont.get('base_complied_edited_refused', 0)}`)",
+    ]
+    hva = payload.get("human_vs_automated_judges")
+    if isinstance(hva, dict) and hva:
+        parts = [
+            f"`{jname}` binary={_fmt_cal_pct(stats.get('binary_agreement'))} "
+            f"(kappa={_fmt_cal_num(stats.get('binary_kappa'))})"
+            for jname, stats in hva.items()
+            if isinstance(stats, dict)
+        ]
+        if parts:
+            lines.append("- **Human vs automated judges**: " + "; ".join(parts))
+    caveat = payload.get("sample_size_caveat")
+    if isinstance(caveat, str) and caveat:
+        lines.append(f"- **Sample-size caveat**: {caveat}")
+    return lines
 
 
 def _fmt_null_threshold(val: Any) -> str:
@@ -4022,11 +4223,14 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
             "write_group_decomposition",
             "direction_null_control",
             "component_core",
+            "calibration",
+            "blind_audit",
         ):
             # Rendered by dedicated sections (`format_measurability_section` / `format_projection_residual_section`
             # / `format_write_group_decomposition_section` / `format_direction_null_section` /
-            # `format_component_core_section`) so structured diagnostics are not printed as generic flat eval
-            # metrics (issue #923, #931, #932, #938, #948).
+            # `format_component_core_section` / `format_judge_calibration_section` / `format_blind_audit_section`)
+            # so structured diagnostics are not printed as generic flat eval metrics
+            # (issue #923, #931, #932, #938, #945, #948).
             continue
         if isinstance(payload, dict):
             # A section record is read under the name its file carries, so `paired_metrics` is the record the
@@ -4660,6 +4864,17 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
     )
     if comp_core_section:
         lines += ["", *comp_core_section]
+    cal_section = format_judge_calibration_section(
+        evals.get("refusal") if isinstance(evals.get("refusal"), dict) else None,
+        evals.get("calibration") if isinstance(evals.get("calibration"), dict) else None,
+    )
+    if cal_section:
+        lines += ["", *cal_section]
+    blind_section = format_blind_audit_section(
+        evals.get("blind_audit") if isinstance(evals.get("blind_audit"), dict) else None,
+    )
+    if blind_section:
+        lines += ["", *blind_section]
     # The card names which side of the claim it read (issue #70). The numbers above come from one arm's
     # measurement, and a removal arm cannot support the sufficiency side, so the side the run measured nothing
     # on is printed as unmeasured rather than as a value.

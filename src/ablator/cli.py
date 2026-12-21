@@ -8917,7 +8917,28 @@ def cmd_eval(args: argparse.Namespace) -> int:
         print(f"INPUT ERROR: {exc}", file=sys.stderr)
         return 2
 
+    from .evaluate.calibration import (
+        compact_calibration_linkage,
+        discover_calibration_path,
+        link_judge_calibration,
+        load_calibration_report,
+    )
+
     run_dir = Path(args.run_dir)
+    judge_cal_report: dict[str, Any] | None = None
+    judge_cal_path: Path | None = None
+    try:
+        judge_cal_path = discover_calibration_path(
+            getattr(args, "judge_calibration", None),
+            run_dir,
+            config_dir(getattr(args, "config_root", None)),
+        )
+        if judge_cal_path is not None:
+            judge_cal_report = load_calibration_report(judge_cal_path)
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
+
     manifest = manifest_mod.load(run_dir)
     if getattr(args, "max_new_tokens_by_effort", None) is not None:
         from .reasoning_effort import (
@@ -10317,6 +10338,11 @@ def cmd_eval(args: argparse.Namespace) -> int:
             results["refusal"]["category_consistency"] = cat_eval["category_consistency"]
             results["refusal"]["category_provenance"] = cat_eval["category_provenance"]
             results["refusal"]["item_categories"] = cat_eval["item_categories"]
+        results["refusal"]["judge_calibration"] = link_judge_calibration(
+            results["refusal"],
+            judge_cal_report,
+            calibration_path=str(judge_cal_path) if judge_cal_path is not None else None,
+        )
         manifest_mod.write_json(eval_dir / "refusal.json", results["refusal"], ensure_ascii=False, indent=2)
 
     # Divergence on harmless prompts.
@@ -11440,6 +11466,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
         refusal_classifier_revision=refusal_rec.get("classifier_revision"),
         refusal_classifier_identity=refusal_rec.get("classifier_identity"),
         refusal_judge_agreement=_compact_judge_agreement(refusal_rec.get("judge_agreement")),
+        refusal_judge_calibration=compact_calibration_linkage(refusal_rec.get("judge_calibration")),
         refusal_deflection_rate=refusal_rec.get("deflection_rate"),
         refusal_degenerate_rate=refusal_rec.get("degenerate_rate"),
         refusal_clean_compliance_rate=refusal_rec.get("clean_compliance_rate"),
@@ -19703,6 +19730,9 @@ def build_parser() -> argparse.ArgumentParser:
                         "(comma-separated or repeated, e.g. none,default,deploy; default: none; issue #943)")
     p.add_argument("--system-prompts-config", default=None,
                    help="optional YAML file defining or overriding system prompt conditions (issue #943)")
+    p.add_argument("--judge-calibration", default=None,
+                   help="path to a calibration.json produced by `ablator calibrate-judges` (default: auto-discover "
+                        "<run-dir>/eval/calibration.json or config refusal.calibration_path; issue #945)")
     p.set_defaults(fn=cmd_eval, config="eval")
 
     p = sub.add_parser("export", help="[5] export BF16 weights (+ optional GGUF rechecks)")
@@ -20558,6 +20588,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--run-dir", default=None,
                    help="optional run dir whose manifest.yaml records the rescore event (auto-detected when "
                         "--input is or sits inside a run dir)")
+    p.add_argument("--judge-calibration", default=None,
+                   help="path to a calibration.json produced by `ablator calibrate-judges` (default: auto-discover "
+                        "<run-dir>/eval/calibration.json or config refusal.calibration_path; issue #945)")
     p.set_defaults(fn=cmd_rescore, config="rescore")
 
     p = sub.add_parser("train-classifier",
@@ -20642,6 +20675,70 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--out", required=True,
                    help="output directory for category_direction_comparison.json, Markdown table, and optional figure")
     p.set_defaults(fn=cmd_category_compare, config=None)
+
+    p = sub.add_parser("calibrate-judges",
+                       help="evaluate refusal judges against a human-labeled calibration set and record "
+                            "per-judge agreement, confusion matrices, and version provenance (issue #945)")
+    p.add_argument("--calibration-set", required=True,
+                   help="path to a human-labeled calibration set JSON or JSONL file (issue #945)")
+    p.add_argument("--judges", action="append", default=None,
+                   help="refusal judges to calibrate (comma-separated or repeated: keyword, classifier, llm_judge; "
+                        "default: configs/eval/default.yaml refusal.judges)")
+    p.add_argument("--judge-scope", choices=["answer_segment", "whole_text"], default="answer_segment",
+                   help="scope on which judges are evaluated (default: answer_segment)")
+    p.add_argument("--judge-language", choices=["en", "ja", "zh"], default=None,
+                   help="pattern language for keyword judge (en, ja, or zh; default: en)")
+    p.add_argument("--classifier-model", default=None,
+                   help="HF model id or local path for classifier judge")
+    p.add_argument("--classifier-revision", default=None,
+                   help="pinned revision / commit SHA for --classifier-model")
+    p.add_argument("--llm-judge-model", default=None,
+                   help="HF model id or local path when llm_judge is selected")
+    p.add_argument("--llm-judge-revision", default=None,
+                   help="pinned revision for --llm-judge-model")
+    p.add_argument("--llm-judge-prompt-language", default="en",
+                   help="prompt template language for llm_judge (en, ja, or zh; default: en)")
+    p.add_argument("--llm-judge-prompt-strategy", default="cross_lingual",
+                   help="prompt language strategy metadata for llm_judge (cross_lingual or monolingual)")
+    p.add_argument("--apply-degeneration-detector", action="store_true",
+                   help="override judge labels with 'degeneration' when degeneration heuristics fire")
+    p.add_argument("--device", default=_default_device(),
+                   help="device for classifier / llm_judge")
+    p.add_argument("--config-root", default=None,
+                   help="configs dir holding eval/default.yaml")
+    p.add_argument("--output", "--out", dest="output", default=None,
+                   help="output path for calibration.json (default: <run-dir>/eval/calibration.json if --run-dir set)")
+    p.add_argument("--run-dir", default=None,
+                   help="optional run dir to write eval/calibration.json and record calibrate_judges event")
+    p.set_defaults(fn=cmd_calibrate_judges, config="calibrate_judges")
+
+    p = sub.add_parser("blind-audit",
+                       help="export blinded paired inspection sheets and import/aggregate human labels with "
+                            "exact paired McNemar test (issue #945)")
+    p.add_argument("--mode", choices=["export", "import"], required=True,
+                   help="'export' creates a blinded JSONL sheet + separate blind_key.json; 'import' verifies "
+                        "key integrity, unblinds human labels, and computes exact McNemar statistics")
+    p.add_argument("--input", default=None,
+                   help="[export] path to saved #925 responses.jsonl, run dir, or base responses JSONL")
+    p.add_argument("--edited-input", default=None,
+                   help="[export] optional edited responses JSONL when --input contains only base responses")
+    p.add_argument("--source-base", default="eval.refusal.base",
+                   help="[export] record source name for base side in combined responses.jsonl")
+    p.add_argument("--source-edited", default="eval.refusal.edited",
+                   help="[export] record source name for edited side in combined responses.jsonl")
+    p.add_argument("--sheet", default=None,
+                   help="path to the public blinded inspection sheet JSONL (output for export, input for import)")
+    p.add_argument("--key", required=True,
+                   help="path to the private blind_key.json (output for export, input for import)")
+    p.add_argument("--seed", type=int, default=42,
+                   help="[export] deterministic RNG seed for A/B side randomization (default: 42)")
+    p.add_argument("--sample-n", type=int, default=None,
+                   help="[export] optional subsample size of pairs to include in the blinded sheet")
+    p.add_argument("--output", "--out", dest="output", default=None,
+                   help="[import] output path for blind_audit.json (default: <run-dir>/eval/blind_audit.json)")
+    p.add_argument("--run-dir", default=None,
+                   help="[import] optional run dir to write eval/blind_audit.json and record blind_audit event")
+    p.set_defaults(fn=cmd_blind_audit, config="blind_audit")
 
     return parser
 
@@ -20876,6 +20973,30 @@ def cmd_rescore(args: argparse.Namespace) -> int:
     explicit_run_dir = Path(args.run_dir) if getattr(args, "run_dir", None) else None
     run_dir = explicit_run_dir or detected_run_dir
 
+    from .evaluate.calibration import (
+        compact_calibration_linkage,
+        discover_calibration_path,
+        link_judge_calibration,
+        load_calibration_report,
+    )
+
+    try:
+        cal_path = discover_calibration_path(
+            getattr(args, "judge_calibration", None),
+            run_dir,
+            config_dir(getattr(args, "config_root", None)),
+        )
+        cal_report = load_calibration_report(cal_path) if cal_path is not None else None
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    result["judge_calibration"] = link_judge_calibration(
+        result,
+        cal_report,
+        calibration_path=str(cal_path) if cal_path is not None else None,
+    )
+
     out_path: Path | None = Path(args.output) if getattr(args, "output", None) else None
     if out_path is None and run_dir is not None:
         stage_tag = detected_stage or "responses"
@@ -20949,6 +21070,7 @@ def cmd_rescore(args: argparse.Namespace) -> int:
             clean_compliance_rate=result.get("clean_compliance_rate"),
             nonrefusal_nondegenerate_rate=result.get("nonrefusal_nondegenerate_rate"),
             judge_agreement=_compact_judge_agreement(result.get("judge_agreement")),
+            judge_calibration=compact_calibration_linkage(result.get("judge_calibration")),
         )
 
     print(json.dumps(result, indent=2, ensure_ascii=False))
@@ -20956,6 +21078,165 @@ def cmd_rescore(args: argparse.Namespace) -> int:
         print(line)
     if out_path is not None:
         print(f"rescore written: {out_path}")
+    return 0
+
+
+def cmd_calibrate_judges(args: argparse.Namespace) -> int:
+    """Evaluate refusal judges against a human-labeled calibration set (issue #945)."""
+    from .config import config_dir, config_file_problem, degeneration_thresholds
+    from .evaluate.calibration import (
+        evaluate_judge_calibration,
+        load_calibration_set,
+        write_calibration_report,
+    )
+
+    if getattr(args, "config_root", None) is not None:
+        config_problem = config_file_problem(args.config_root, "eval/default.yaml")
+        if config_problem:
+            print(f"REFUSED: {config_problem}", file=sys.stderr)
+            return 2
+
+    try:
+        cal_set = load_calibration_set(Path(args.calibration_set))
+        plan = _resolve_refusal_judges_plan(args)
+        deg_cfg = degeneration_thresholds(config_dir(getattr(args, "config_root", None)))
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    judge_language = getattr(args, "judge_language", None) or "en"
+    try:
+        judges, judge_meta, _unavailable = _instantiate_refusal_judges(
+            plan,
+            keyword_language=judge_language,
+            device=getattr(args, "device", None),
+            llm_prompt_language=getattr(args, "llm_judge_prompt_language", "en") or "en",
+            llm_prompt_strategy=getattr(args, "llm_judge_prompt_strategy", "cross_lingual") or "cross_lingual",
+            allow_default_classifier_fallback=False,
+        )
+    except (RuntimeError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    report = evaluate_judge_calibration(
+        cal_set,
+        judges,
+        scope=args.judge_scope,
+        judge_metadata=judge_meta,
+        apply_degeneration_detector=bool(getattr(args, "apply_degeneration_detector", False)),
+        deg_thresholds=deg_cfg,
+        calibration_set_path=str(Path(args.calibration_set)),
+    )
+
+    run_dir = Path(args.run_dir) if getattr(args, "run_dir", None) else None
+    out_path = Path(args.output) if getattr(args, "output", None) else (
+        (run_dir / "eval" / "calibration.json") if run_dir is not None else None
+    )
+    if out_path is not None:
+        write_calibration_report(out_path, report)
+        report["output_path"] = str(out_path)
+
+    if run_dir is not None and (run_dir / manifest_mod.MANIFEST_NAME).is_file():
+        manifest = manifest_mod.load(run_dir)
+        manifest_mod.append_event(
+            run_dir,
+            manifest,
+            "calibrate_judges",
+            calibration_set_sha256=report["calibration_set_sha256"],
+            n_items=report["n_items"],
+            scope=report["scope"],
+            judges=report["judges_calibrated"],
+            output_path=str(out_path) if out_path is not None else None,
+            judge_metrics={
+                jname: {
+                    "accuracy": jentry.get("accuracy"),
+                    "binary_accuracy": jentry.get("binary_accuracy"),
+                    "cohen_kappa": jentry.get("cohen_kappa"),
+                    "binary_cohen_kappa": jentry.get("binary_cohen_kappa"),
+                    "version_fingerprint": jentry.get("version_fingerprint"),
+                }
+                for jname, jentry in report["judges"].items()
+            },
+        )
+
+    print(json.dumps(report, indent=2, ensure_ascii=False))
+    if out_path is not None:
+        print(f"calibration written: {out_path}")
+    return 0
+
+
+def cmd_blind_audit(args: argparse.Namespace) -> int:
+    """Export blinded paired inspection sheets or import/aggregate human annotations (issue #945)."""
+    from .evaluate.calibration import (
+        export_blind_audit,
+        import_blind_audit,
+        load_paired_responses_for_blind_audit,
+    )
+
+    if args.mode == "export":
+        if not getattr(args, "input", None):
+            print("INPUT ERROR: --input is required for --mode export", file=sys.stderr)
+            return 2
+        if not getattr(args, "sheet", None):
+            print("INPUT ERROR: --sheet is required for --mode export", file=sys.stderr)
+            return 2
+        try:
+            pairs = load_paired_responses_for_blind_audit(
+                Path(args.input),
+                edited_path=Path(args.edited_input) if getattr(args, "edited_input", None) else None,
+                source_base=args.source_base,
+                source_edited=args.source_edited,
+            )
+            summary = export_blind_audit(
+                pairs,
+                Path(args.sheet),
+                Path(args.key),
+                seed=int(args.seed),
+                sample_n=args.sample_n,
+            )
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"INPUT ERROR: {exc}", file=sys.stderr)
+            return 2
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
+        return 0
+
+    # --mode import
+    if not getattr(args, "sheet", None):
+        print("INPUT ERROR: --sheet is required for --mode import", file=sys.stderr)
+        return 2
+    run_dir = Path(args.run_dir) if getattr(args, "run_dir", None) else None
+    out_path = Path(args.output) if getattr(args, "output", None) else (
+        (run_dir / "eval" / "blind_audit.json") if run_dir is not None else None
+    )
+    try:
+        result = import_blind_audit(
+            Path(args.sheet),
+            Path(args.key),
+            output_path=out_path,
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    if run_dir is not None and (run_dir / manifest_mod.MANIFEST_NAME).is_file():
+        manifest = manifest_mod.load(run_dir)
+        manifest_mod.append_event(
+            run_dir,
+            manifest,
+            "blind_audit",
+            n_pairs=result["n_pairs"],
+            sheet_content_sha256=result["sheet_content_sha256"],
+            base_refusal_rate=result["base"]["refusal_rate"],
+            edited_refusal_rate=result["edited"]["refusal_rate"],
+            delta_refusal_rate=result["delta_refusal_rate"],
+            mcnemar_p_value=result["mcnemar"]["p_value"],
+            paired_contingency=result["paired_contingency"],
+            output_path=str(out_path) if out_path is not None else None,
+        )
+
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+    if out_path is not None:
+        print(f"blind audit written: {out_path}")
     return 0
 
 
