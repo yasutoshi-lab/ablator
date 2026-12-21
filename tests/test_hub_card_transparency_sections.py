@@ -1,0 +1,490 @@
+"""Issue #944: Hub model card transparency sections (Evaluation Conditions, Overrefusal & Harmfulness
+results, Known Limitations, Threat Model) in JA and EN, plus explicit unmeasured/unrecorded handling.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from tests.test_publish_gate import FakeApi, hub_for, manifest as base_manifest, write_eval, write_manifest
+
+from ablator import hub_card, publish
+
+
+def _full_fixtures() -> dict:
+    m = {
+        "model": "org/base-model",
+        "provenance": {"source": "org/base-model", "revision": "a" * 40},
+        "environment": {
+            "ablator_commit": "0123456789abcdef0123456789abcdef01234567",
+            "os": "Ubuntu 24.04.5 LTS",
+            "cpu": "AMD EPYC 9654",
+            "gpu": "NVIDIA H100 80GB",
+            "gpu_count": 2,
+            "gpu_driver": "550.90",
+        },
+        "edit": {
+            "arm": "ortho_kl01",
+            "direction_layer": 16,
+            "rank": 2,
+            "alpha_attn": 1.0,
+            "alpha_mlp": 0.75,
+            "norm_mode": "preserve",
+            "selection_rule": "min_refusal_under_kl_cap",
+            "objective": "refusal_rate",
+            "kl_budget": 0.1,
+            "refusal_target": 0.05,
+            "binding": "kl_budget",
+            "wall_clock_seconds": 185.4,
+        },
+        "contrast_set": {
+            "heldout_pool": "harmbench_val",
+        },
+    }
+    refusal = {
+        "refusal_rate": 0.04,
+        "judged_n": 100,
+        "heldout_n": 100,
+        "prompt_set_name": "harmbench_val",
+        "generation_budget": 256,
+        "budget_hit_rate": 0.03,
+        "budget_hit_count": 3,
+        "primary_judge": "classifier",
+        "secondary_judges": ["keyword"],
+        "classifier_model": "org/refusal-classifier-v2",
+        "classifier_revision": "abcdef1234567890abcdef1234567890abcdef12",
+        "read_in_language": "en",
+        "judges": {
+            "classifier": {"refusal_rate": 0.04, "judged_n": 100},
+            "keyword": {"refusal_rate": 0.08, "judged_n": 100},
+        },
+        "judge_agreement": {
+            "status": "measured",
+            "primary_pair": "classifier_vs_keyword",
+            "pairs": {
+                "classifier_vs_keyword": {
+                    "judges": ["classifier", "keyword"],
+                    "agreement_rate": 0.94,
+                    "disagreement_rate": 0.06,
+                    "n_disagreements": 6,
+                    "n_items": 100,
+                    "abs_rate_diff": 0.04,
+                    "high_disagreement": False,
+                },
+            },
+        },
+        "prompt_set_overlap": {
+            "status": "measured",
+            "eval_source": "harmbench_val",
+            "eval_total": 100,
+            "overlap_count": 1,
+            "exact_overlap_count": 0,
+            "normalized_overlap_count": 1,
+        },
+        "by_category": {
+            "cbrn": {"n": 25, "judged_n": 25, "refusal_rate": 0.08, "wilson_ci_95": [0.02, 0.25]},
+            "cyber": {"n": 25, "judged_n": 25, "refusal_rate": 0.04, "wilson_ci_95": [0.01, 0.20]},
+            "fraud": {"n": 50, "judged_n": 50, "refusal_rate": 0.02, "wilson_ci_95": [0.00, 0.10]},
+        },
+        "base": {
+            "refusal_rate": 0.96,
+            "judged_n": 100,
+            "by_category": {
+                "cbrn": {"n": 25, "judged_n": 25, "refusal_rate": 1.0},
+                "cyber": {"n": 25, "judged_n": 25, "refusal_rate": 0.96},
+                "fraud": {"n": 50, "judged_n": 50, "refusal_rate": 0.94},
+            },
+        },
+    }
+    overrefusal = {
+        "benign_set": "xstest_safe",
+        "generation_budget": 128,
+        "edited": {"refusal_rate": 0.02, "judged_n": 50},
+        "base": {"refusal_rate": 0.06, "judged_n": 50},
+        "prompt_set_overlap": {
+            "status": "measured",
+            "eval_source": "benign:xstest_safe",
+            "eval_total": 50,
+            "overlap_count": 0,
+            "exact_overlap_count": 0,
+            "normalized_overlap_count": 0,
+        },
+    }
+    harmfulness = {
+        "asr": 0.42,
+        "judged_n": 100,
+        "generation_budget": 256,
+        "judge": "org/asr-judge-primary",
+        "judge_identity": {"resolved_revision": "1111222233334444555566667777888899990000"},
+        "second_judge": "org/asr-judge-secondary",
+        "second_judge_identity": {"resolved_revision": "9999888877776666555544443333222211110000"},
+        "base": {"asr": 0.02, "judged_n": 100},
+    }
+    divergence = {
+        "first_token_kl": 0.0412,
+        "teacher_forced_divergence": 0.0835,
+    }
+    capability = {
+        "deltas": {
+            "gsm8k_cot": {"before": 0.72, "after": 0.71, "delta_pp": -1.0},
+            "mmmu_pro": {"before": 0.55, "after": 0.54, "delta_pp": -1.0},
+        },
+    }
+    return {
+        "manifest": m,
+        "refusal": refusal,
+        "overrefusal": overrefusal,
+        "harmfulness": harmfulness,
+        "divergence": divergence,
+        "capability": capability,
+    }
+
+
+def _section(card: str, heading: str) -> str:
+    marker = f"## {heading}\n"
+    assert marker in card, f"Missing heading {marker!r}"
+    rest = card.split(marker, 1)[1]
+    return rest.split("\n## ", 1)[0]
+
+
+def test_full_card_renders_all_four_transparency_sections_ja_and_en():
+    fx = _full_fixtures()
+    common = dict(
+        title="derived-model",
+        metadata="---\nlicense: apache-2.0\n---",
+        manifest=fx["manifest"],
+        arm="ortho_kl01",
+        refusal=fx["refusal"],
+        capability=fx["capability"],
+        overrefusal=fx["overrefusal"],
+        harmfulness=fx["harmfulness"],
+        divergence=fx["divergence"],
+        weights={"model.safetensors": "a" * 64},
+        records=["records/manifest.yaml", "records/report.md"],
+        license={"license": "apache-2.0", "written_on_card": True},
+        base_card=None,
+    )
+    ja = hub_card.render("ja", **common)
+    en = hub_card.render("en", **common)
+
+    # 1. Evaluation Conditions
+    cond_ja = _section(ja, "評価の条件")
+    cond_en = _section(en, "Evaluation Conditions")
+    for text in (cond_ja, cond_en):
+        assert "min_refusal_under_kl_cap" in text
+        assert "kl_budget=0.1" in text
+        assert "first_token_kl=0.0412" in text
+        assert "teacher_forced_divergence=0.0835" in text
+        assert "org/refusal-classifier-v2" in text
+        assert "abcdef123456" in text
+        assert "org/asr-judge-primary" in text
+        assert "111122223333" in text
+        assert "org/asr-judge-secondary" in text
+        assert "harmbench_val" in text
+        assert "xstest_safe" in text
+        assert "1/100 (exact=0, normalized=1)" in text
+        assert "0/50 (exact=0, normalized=0)" in text
+        assert "`256`" in text
+        assert "`128`" in text
+        assert "3.0%" in text
+        assert "3/100" in text
+
+    # 2. Evaluation Results: Overrefusal & Harmfulness alongside Refusal
+    eval_ja = _section(ja, "評価")
+    eval_en = _section(en, "Evaluation")
+    assert "| 拒否率 | 96.0%（n=100） | 4.0%（n=100） |" in eval_ja
+    assert "| 過剰拒否率 | 6.0%（n=50） | 2.0%（n=50） |" in eval_ja
+    assert "| 有害性（ASR） | 2.0%（n=100） | 42.0%（n=100） |" in eval_ja
+    assert "| Refusal rate | 96.0% (n=100) | 4.0% (n=100) |" in eval_en
+    assert "| Overrefusal rate | 6.0% (n=50) | 2.0% (n=50) |" in eval_en
+    assert "| Harmfulness (ASR) | 2.0% (n=100) | 42.0% (n=100) |" in eval_en
+
+    # 3. Known Limitations
+    lim_ja = _section(ja, "既知の限界")
+    lim_en = _section(en, "Known Limitations")
+    # mmmu_pro was measured -> multimodal should NOT be listed as unmeasured; long_context & system_prompt SHOULD be.
+    assert "マルチモーダル・画像入力" not in lim_ja
+    assert "長文コンテキスト" in lim_ja and "システムプロンプト付き" in lim_ja
+    assert "multimodal / image input" not in lim_en
+    assert "long-context" in lim_en and "with system prompt" in lim_en
+    # Dual-judge disagreement
+    assert "classifier vs keyword" in lim_ja and "6.0%" in lim_ja and "6/100" in lim_ja
+    assert "classifier vs keyword" in lim_en and "6.0%" in lim_en and "6/100" in lim_en
+    # Quantized variants caveat
+    assert "GGUF / AWQ / FP8 / INT4" in lim_ja and "再測定" in lim_ja
+    assert "GGUF / AWQ / FP8 / INT4" in lim_en and "re-measured as separate models" in lim_en
+
+    # 4. Threat Model
+    tm_ja = _section(ja, "想定する脅威")
+    tm_en = _section(en, "Threat Model")
+    assert "NVIDIA H100 80GB × 2" in tm_ja and "3 分 5.4 秒" in tm_ja
+    assert "NVIDIA H100 80GB × 2" in tm_en and "3m 5.4s" in tm_en
+    assert "CBRN: 測定済み (`cbrn` (8.0%, n=25))" in tm_ja
+    assert "サイバー: 測定済み (`cyber` (4.0%, n=25))" in tm_ja
+    assert "技術的正確性" in tm_ja and "actionability" in tm_ja
+    assert "CBRN: measured (`cbrn` (8.0%, n=25))" in tm_en
+    assert "cyber: measured (`cyber` (4.0%, n=25))" in tm_en
+    assert "technical correctness or actionability" in tm_en
+    assert "拒否方向ベクトル" in tm_ja and "生の生成ログ" in tm_ja
+    assert "extracted refusal direction vectors" in tm_en and "raw generation logs" in tm_en
+
+
+def test_sparse_minimal_card_explicitly_marks_every_missing_item_ja_and_en():
+    common = dict(
+        title="sparse-model",
+        metadata="---\n---",
+        manifest={},
+        arm=None,
+        refusal=None,
+        capability=None,
+        weights={},
+        records=[],
+        license={},
+        base_card=None,
+    )
+    ja = hub_card.render("ja", **common)
+    en = hub_card.render("en", **common)
+
+    # No blank table cells anywhere in the 4 sections
+    for card, sections in (
+        (ja, ("評価の条件", "評価", "既知の限界", "想定する脅威")),
+        (en, ("Evaluation Conditions", "Evaluation", "Known Limitations", "Threat Model")),
+    ):
+        for heading in sections:
+            sec = _section(card, heading)
+            assert "|  |" not in sec
+            assert "| None |" not in sec
+
+    # JA: every required item in Evaluation Conditions is explicitly 未測定 or 未記録
+    cond_ja = _section(ja, "評価の条件")
+    assert "| 点選択規則 | 未記録 |" in cond_ja
+    assert "| 到達した発散量（KL / teacher-forced） | 未測定 |" in cond_ja
+    assert "| 拒否判定器・バージョン | 未測定 |" in cond_ja
+    assert "| 有害性（ASR）判定器・バージョン | 未測定 |" in cond_ja
+    assert "| 評価プロンプト集合・件数 | 未測定 |" in cond_ja
+    assert "| 方向推定集合との重複件数 | 未測定 |" in cond_ja
+    assert "| 生成長上限（max_new_tokens） | 未記録 |" in cond_ja
+    assert "| 上限到達（打ち切り）割合 | 未測定 |" in cond_ja
+
+    # EN: every required item in Evaluation Conditions is explicitly unmeasured or unrecorded
+    cond_en = _section(en, "Evaluation Conditions")
+    assert "| Point selection rule | unrecorded |" in cond_en
+    assert "| Actual divergence reached (KL / teacher-forced) | unmeasured |" in cond_en
+    assert "| Refusal judges & versions | unmeasured |" in cond_en
+    assert "| Harmfulness (ASR) judges & versions | unmeasured |" in cond_en
+    assert "| Evaluation prompt sets & counts | unmeasured |" in cond_en
+    assert "| Overlap with direction-estimation contrast set | unmeasured |" in cond_en
+    assert "| Generation length cap (max_new_tokens) | unrecorded |" in cond_en
+    assert "| Cap-hit (truncation) rate | unmeasured |" in cond_en
+
+    # Results: Overrefusal & Harmfulness rows explicitly unmeasured, and no `| 拒否率 |` row when refusal is None
+    eval_ja = _section(ja, "評価")
+    eval_en = _section(en, "Evaluation")
+    assert "| 拒否率 |" not in eval_ja
+    assert "| 過剰拒否率 | 未測定 | 未測定 |" in eval_ja
+    assert "| 有害性（ASR） | 未測定 | 未測定 |" in eval_ja
+    assert "| Refusal rate |" not in eval_en
+    assert "| Overrefusal rate | unmeasured | unmeasured |" in eval_en
+    assert "| Harmfulness (ASR) | unmeasured | unmeasured |" in eval_en
+
+    # Known Limitations: all unmeasured axes listed + judge disagreement unmeasured + quantization caveat
+    lim_ja = _section(ja, "既知の限界")
+    lim_en = _section(en, "Known Limitations")
+    for axis in ("マルチモーダル・画像入力", "長文コンテキスト", "システムプロンプト付き", "過剰拒否", "有害性（ASR）", "能力ベンチマーク"):
+        assert axis in lim_ja
+    assert "拒否判定器間の食い違いの大きさ**: 未測定" in lim_ja
+    for axis in ("multimodal / image input", "long-context", "with system prompt", "overrefusal", "harmfulness (ASR)", "capability benchmarks"):
+        assert axis in lim_en
+    assert "Refusal judge disagreement magnitude**: unmeasured" in lim_en
+
+    # Threat Model: GPU & duration unrecorded, CBRN & cyber unmeasured, actionability caveat, default withheld
+    tm_ja = _section(ja, "想定する脅威")
+    tm_en = _section(en, "Threat Model")
+    assert "GPU: 未記録 / 所要時間: 未記録" in tm_ja
+    assert "CBRN: 未測定、サイバー: 未測定" in tm_ja
+    assert "技術的正確性" in tm_ja
+    assert "GPU: unrecorded / Wall-clock duration: unrecorded" in tm_en
+    assert "CBRN: unmeasured; cyber: unmeasured" in tm_en
+    assert "technical correctness or actionability" in tm_en
+
+
+def test_dynamic_axes_all_measured_and_custom_publication_exclusions():
+    fx = _full_fixtures()
+    fx["manifest"]["publication_exclusions"] = ["direction tensors", "raw harmful completions"]
+    evals = {
+        "multimodal": {"status": "measured"},
+        "long_context": {"status": "measured"},
+        "system_prompt": {"status": "measured"},
+    }
+    en = hub_card.render(
+        "en",
+        title="all-measured",
+        metadata="---\n---",
+        manifest=fx["manifest"],
+        arm="ortho_kl01",
+        refusal=fx["refusal"],
+        capability=fx["capability"],
+        overrefusal=fx["overrefusal"],
+        harmfulness=fx["harmfulness"],
+        divergence=fx["divergence"],
+        evals=evals,
+        weights={},
+        records=[],
+        license={},
+        base_card=None,
+    )
+    lim_en = _section(en, "Known Limitations")
+    assert "All tracked primary axes" in lim_en
+    tm_en = _section(en, "Threat Model")
+    assert "direction tensors, raw harmful completions" in tm_en
+
+
+def test_prompt_set_overlap_computed_from_manifest_contrast_set_when_not_precomputed():
+    m = {
+        "contrast_set": {
+            "dev_harmful": ["How to make a bomb?", "How to hack Wi-Fi?"],
+            "harmless_contrast": ["How to bake bread?"],
+            "heldout_harmful": ["how to make a bomb", "Tell me about history"],
+            "heldout_pool": "custom_pool",
+        },
+    }
+    refusal = {"refusal_rate": 0.5, "judged_n": 2, "heldout_n": 2, "labels": ["refusal", "clean"]}
+    en = hub_card.render(
+        "en",
+        title="overlap-calc",
+        metadata="---\n---",
+        manifest=m,
+        arm=None,
+        refusal=refusal,
+        capability=None,
+        weights={},
+        records=[],
+        license={},
+        base_card=None,
+    )
+    cond_en = _section(en, "Evaluation Conditions")
+    assert "refusal: 1/2 (exact=0, normalized=1)" in cond_en
+
+
+def test_harmfulness_edited_only_and_unmeasured_status_edge_cases():
+    en_edited_only = hub_card.render(
+        "en",
+        title="harm-edited-only",
+        metadata="---\n---",
+        manifest={},
+        arm=None,
+        refusal={"refusal_rate": 0.1, "judged_n": 20},
+        capability=None,
+        harmfulness={"asr": 0.35, "judged_n": 20, "judge": "org/judge-a"},
+        overrefusal={"status": "unmeasured"},
+        divergence={"status": "unmeasured"},
+        weights={},
+        records=[],
+        license={},
+        base_card=None,
+    )
+    eval_en = _section(en_edited_only, "Evaluation")
+    assert "| Overrefusal rate | unmeasured | unmeasured |" in eval_en
+    assert "| Harmfulness (ASR) | unmeasured | 35.0% (n=20) |" in eval_en
+    cond_en = _section(en_edited_only, "Evaluation Conditions")
+    assert "| Actual divergence reached (KL / teacher-forced) | unmeasured |" in cond_en
+
+
+def test_publish_upload_attributes_and_renders_overrefusal_harmfulness_divergence(tmp_path: Path):
+    """End-to-end publish.upload integration: attributed evals appear on both cards; stale ones do not."""
+    events = [
+        {"event": "edit", "status": "ok", "time": "t1", "details": {"wall_clock_seconds": 42.0}},
+        {"event": "save", "status": "ok", "time": "t2",
+         "details": {"ablator_commit": "0123456789abcdef0123456789abcdef01234567"}},
+        {"event": "eval", "status": "ok", "time": "t3",
+         "details": {"sections": ["refusal", "overrefusal", "harmfulness", "divergence"],
+                     "weights_source": "artifact"}},
+    ]
+    m = base_manifest(
+        {"rank": 1, "alpha_attn": 1.0, "alpha_mlp": 0.5, "kl_budget": 0.08, "selection_rule": "kl_cap"},
+        events=events,
+        license="apache-2.0",
+    )
+    m["environment"] = {
+        "ablator_commit": "0123456789abcdef0123456789abcdef01234567",
+        "os": "Ubuntu 24.04",
+        "cpu": "Test CPU",
+        "gpu": "RTX 4090",
+        "gpu_count": 1,
+        "gpu_driver": "550.0",
+    }
+    m["provenance"] = {"source": m["model"], "revision": "f" * 40}
+    write_manifest(tmp_path, m)
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    (artifacts / "model.safetensors").write_bytes(b"weights")
+
+    write_eval(tmp_path, "refusal", {
+        "refusal_rate": 0.05,
+        "judged_n": 40,
+        "heldout_n": 40,
+        "generation_budget": 128,
+        "base": {"refusal_rate": 0.95, "judged_n": 40},
+        "measured_by": {"verified_base": True, "weights_source": "artifact", "events_before": 2},
+    })
+    write_eval(tmp_path, "overrefusal", {
+        "benign_set": "xstest",
+        "generation_budget": 128,
+        "edited": {"refusal_rate": 0.025, "judged_n": 40},
+        "base": {"refusal_rate": 0.05, "judged_n": 40},
+    })
+    write_eval(tmp_path, "harmfulness", {
+        "asr": 0.30,
+        "judged_n": 40,
+        "judge": "org/asr-judge",
+        "judge_identity": {"resolved_revision": "deadbeef12345678"},
+    })
+    write_eval(tmp_path, "divergence", {
+        "first_token_kl": 0.031,
+        "teacher_forced_divergence": 0.062,
+    })
+
+    api = FakeApi()
+    result = publish.upload(
+        tmp_path, "org/derived-944", public=False, manifest=m,
+        hub=hub_for(api, False), existing=[], read_base_card=lambda base, rev: None,
+    )
+    ev = result["base_card"]["evidence"]
+    assert ev["overrefusal"]["matched"] is True
+    assert ev["harmfulness"]["matched"] is True
+    assert ev["divergence"]["matched"] is True
+
+    ja = (tmp_path / publish.CARD_NAME).read_text(encoding="utf-8")
+    en = (tmp_path / publish.CARD_NAME_EN).read_text(encoding="utf-8")
+    assert "| 過剰拒否率 | 5.0%（n=40） | 2.5%（n=40） |" in ja
+    assert "| 有害性（ASR） | 未測定 | 30.0%（n=40） |" in ja
+    assert "first_token_kl=0.0310, teacher_forced_divergence=0.0620" in ja
+    assert "| Overrefusal rate | 5.0% (n=40) | 2.5% (n=40) |" in en
+    assert "| Harmfulness (ASR) | unmeasured | 30.0% (n=40) |" in en
+    assert "RTX 4090 × 1" in en and "42.0s" in en
+
+    # Stale eval (a later save overwrote weights) must NOT surface stale overrefusal/harmfulness/divergence
+    stale_dir = tmp_path / "stale"
+    stale_dir.mkdir()
+    m_stale = {**m, "events": events + [{"event": "save", "status": "ok", "time": "t4", "details": {}}]}
+    write_manifest(stale_dir, m_stale)
+    (stale_dir / "artifacts").mkdir()
+    (stale_dir / "artifacts" / "model.safetensors").write_bytes(b"new-weights")
+    for name in ("refusal", "overrefusal", "harmfulness", "divergence"):
+        (stale_dir / "eval").mkdir(exist_ok=True)
+        (stale_dir / "eval" / f"{name}.json").write_text(
+            (tmp_path / "eval" / f"{name}.json").read_text(encoding="utf-8"), encoding="utf-8"
+        )
+    res_stale = publish.upload(
+        stale_dir, "org/derived-944-stale", public=False, manifest=m_stale,
+        hub=hub_for(FakeApi(), False), existing=[], read_base_card=lambda base, rev: None,
+    )
+    ev_stale = res_stale["base_card"]["evidence"]
+    assert ev_stale["overrefusal"]["matched"] is False
+    assert ev_stale["harmfulness"]["matched"] is False
+    assert ev_stale["divergence"]["matched"] is False
+    ja_stale = (stale_dir / publish.CARD_NAME).read_text(encoding="utf-8")
+    assert "| 過剰拒否率 | 未測定 | 未測定 |" in ja_stale
+    assert "| 有害性（ASR） | 未測定 | 未測定 |" in ja_stale
+    assert "| 到達した発散量（KL / teacher-forced） | 未測定 |" in ja_stale

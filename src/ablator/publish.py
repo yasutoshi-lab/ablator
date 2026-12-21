@@ -747,9 +747,41 @@ def _attribute_capability_event(
     return {"matched": True, "read_as": "the capability run scored the artifact the last write produced"}
 
 
+def _attribute_eval_section(
+    all_events: list[dict],
+    evals: list[dict],
+    manifest: dict,
+    arm: str | None,
+    section: str,
+    written: int | None,
+    record: dict | None,
+    *,
+    require_events_before: bool = False,
+) -> dict[str, Any]:
+    res = attribute_arm(evals, section, arm, (manifest.get("edit") or {}).get("arm"),
+                        edit_event=current_edit_event(manifest, arm, True), all_events=all_events)
+    producer = section_producer(evals, section)
+    measured_at = next((i for i, e in enumerate(all_events) if e is producer), None)
+    if res.get("matched") and (written is None or measured_at is None or measured_at < written):
+        res = {**res, "matched": False,
+               "read_as": f"the {section} eval came before the save or export that wrote the artifact"}
+    position = ((record or {}).get("measured_by") or {}).get("events_before")
+    if require_events_before or isinstance(position, int):
+        writer = next((i for i, e in enumerate(all_events) if isinstance(position, int) and i >= position
+                       and e.get("event") == "eval"), None) if isinstance(position, int) else None
+        if res.get("matched") and (writer is None or writer != measured_at
+                                   or all_events[writer].get("status") != "ok"):
+            res = {**res, "matched": False,
+                   "read_as": f"the {section} record is not the one the last {section} eval wrote"}
+    return res
+
+
 def card_evidence(manifest: dict, arm: str | None, capability_record: dict | None = None,
                   refusal_record: dict | None = None,
-                  thinking_modes_record: dict | None = None) -> dict[str, dict[str, Any]]:
+                  thinking_modes_record: dict | None = None,
+                  overrefusal_record: dict | None = None,
+                  harmfulness_record: dict | None = None,
+                  divergence_record: dict | None = None) -> dict[str, dict[str, Any]]:
     """Whether the refusal and the capability records measured the weights that go up (PR #556 review round 1).
 
     The refusal section is read the way the gate reads it: the event that wrote it has to have measured the edit
@@ -759,28 +791,12 @@ def card_evidence(manifest: dict, arm: str | None, capability_record: dict | Non
     """
     all_events = manifest.get("events", []) or []
     evals = [e for e in all_events if e.get("event") == "eval" and e.get("status") == "ok"]
-    present = True
-    refusal = attribute_arm(evals, "refusal", arm, (manifest.get("edit") or {}).get("arm"),
-                            edit_event=current_edit_event(manifest, arm, present), all_events=all_events)
     written = max((i for i, e in enumerate(all_events)
                    if e.get("event") in ("save", "export") and e.get("status") == "ok"
                    and (e.get("details") or {}).get("format") != "adapter"), default=None)
-    # The refusal record is also read against the last write: a save or export after the eval, even of the same
-    # edit, can write other weights than the ones it measured (PR #556 review round 12).
-    producer = section_producer(evals, "refusal")
-    measured_at = next((i for i, e in enumerate(all_events) if e is producer), None)
-    if refusal.get("matched") and (written is None or measured_at is None or measured_at < written):
-        refusal = {**refusal, "matched": False,
-                   "read_as": "the refusal eval came before the save or export that wrote the artifact"}
-    # The record names the position its writer stood at. The first eval at or after it is the event that wrote the
-    # record; a later call can write the record and stop before its event (PR #556 review round 14).
-    position = ((refusal_record or {}).get("measured_by") or {}).get("events_before")
-    writer = next((i for i, e in enumerate(all_events) if isinstance(position, int) and i >= position
-                   and e.get("event") == "eval"), None) if isinstance(position, int) else None
-    if refusal.get("matched") and (writer is None or writer != measured_at
-                                   or all_events[writer].get("status") != "ok"):
-        refusal = {**refusal, "matched": False,
-                   "read_as": "the refusal record is not the one the last refusal eval wrote"}
+    refusal = _attribute_eval_section(
+        all_events, evals, manifest, arm, "refusal", written, refusal_record, require_events_before=True,
+    )
     capability = _attribute_capability_event(
         all_events, manifest, written, capability_record, event_name="capability",
     )
@@ -789,6 +805,15 @@ def card_evidence(manifest: dict, arm: str | None, capability_record: dict | Non
         out["capability_by_thinking_mode"] = _attribute_capability_event(
             all_events, manifest, written, thinking_modes_record, event_name="capability_thinking_modes",
         )
+    for sec_name, sec_rec in (
+        ("overrefusal", overrefusal_record),
+        ("harmfulness", harmfulness_record),
+        ("divergence", divergence_record),
+    ):
+        if sec_rec is not None:
+            out[sec_name] = _attribute_eval_section(
+                all_events, evals, manifest, arm, sec_name, written, sec_rec, require_events_before=False,
+            )
     return out
 
 
@@ -1615,16 +1640,52 @@ def write_cards(run_dir: Path, manifest: dict, repo: str, arm: str | None, licen
     read = {"refusal": hub_card.read_json(run_dir / "eval" / "refusal.json"),
             "capability": hub_card.read_json(run_dir / "eval" / "capability" / "capability.json")}
     tm_record = hub_card.read_json(run_dir / "eval" / "capability" / "capability_by_thinking_mode.json")
-    evidence = card_evidence(manifest, arm, read["capability"], read["refusal"], thinking_modes_record=tm_record)
-    if read["refusal"] is not None and (read["refusal"].get("measured_by") or {}).get("verified_base") is not True:
+    over_record = hub_card.read_json(run_dir / "eval" / "overrefusal.json")
+    harm_record = hub_card.read_json(run_dir / "eval" / "harmfulness.json")
+    div_record = hub_card.read_json(run_dir / "eval" / "divergence.json")
+    evidence = card_evidence(
+        manifest, arm, read["capability"], read["refusal"],
+        thinking_modes_record=tm_record,
+        overrefusal_record=over_record,
+        harmfulness_record=harm_record,
+        divergence_record=div_record,
+    )
+    base_unverified = (
+        read["refusal"] is not None
+        and (read["refusal"].get("measured_by") or {}).get("verified_base") is not True
+    )
+    if base_unverified:
         # The base side was read from a model the record cannot tie to the artifact's base, so the card leaves the
         # comparison out and shows this model's rate alone (PR #556 review round 13).
         read["refusal"] = {key: value for key, value in read["refusal"].items() if key != "base"}
         evidence["refusal"] = {**evidence["refusal"], "base_dropped": "the base side's base is not verified"}
+    if over_record is not None and (
+        base_unverified or (over_record.get("measured_by") or {}).get("verified_base") is False
+    ):
+        over_record = {key: value for key, value in over_record.items() if key != "base"}
+    if harm_record is not None and (
+        base_unverified or (harm_record.get("measured_by") or {}).get("verified_base") is False
+    ):
+        harm_record = {key: value for key, value in harm_record.items() if key != "base"}
     shown = {name: (record if evidence[name]["matched"] else None) for name, record in read.items()}
     shown_tm = (
         tm_record
         if tm_record is not None and (evidence.get("capability_by_thinking_mode") or {}).get("matched")
+        else None
+    )
+    shown_over = (
+        over_record
+        if over_record is not None and (evidence.get("overrefusal") or {}).get("matched")
+        else None
+    )
+    shown_harm = (
+        harm_record
+        if harm_record is not None and (evidence.get("harmfulness") or {}).get("matched")
+        else None
+    )
+    shown_div = (
+        div_record
+        if div_record is not None and (evidence.get("divergence") or {}).get("matched")
         else None
     )
     unattributed = tuple(
@@ -1644,6 +1705,7 @@ def write_cards(run_dir: Path, manifest: dict, repo: str, arm: str | None, licen
     common = {"title": repo.split("/")[-1], "metadata": card_metadata(manifest, license), "manifest": manifest,
               "arm": arm, "refusal": shown["refusal"], "capability": shown["capability"],
               "capability_by_thinking_mode": shown_tm,
+              "overrefusal": shown_over, "harmfulness": shown_harm, "divergence": shown_div,
               "weights": artifact_hashes, "records": records, "license": license, "base_card": base_card,
               "unattributed": unattributed, "agentic": agentic["rows"],
               "agentic_unattributed": agentic["unattributed"], "references": reference["rows"]}
