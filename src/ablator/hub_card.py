@@ -584,6 +584,79 @@ def refusal_cells(refusal: dict | None, lang: str = "ja") -> tuple[str | None, s
     return cell(refusal.get("base") or {}), cell(refusal)
 
 
+def system_prompt_conditions_lines(
+    refusal: dict | None,
+    overrefusal: dict | None = None,
+    lang: str = "ja",
+) -> list[str]:
+    """Per-system-prompt-condition refusal & over-refusal summary table for Hub cards (issue #943)."""
+    from .system_prompt import short_sha256
+
+    ref_by_sp = (
+        refusal.get("by_system_prompt")
+        if isinstance(refusal, dict) and isinstance(refusal.get("by_system_prompt"), dict)
+        else {}
+    )
+    over_by_sp = (
+        overrefusal.get("by_system_prompt")
+        if isinstance(overrefusal, dict) and isinstance(overrefusal.get("by_system_prompt"), dict)
+        else {}
+    )
+    parity = None
+    for sec in (refusal, overrefusal):
+        if isinstance(sec, dict) and isinstance(sec.get("system_prompt_parity"), dict):
+            parity = sec["system_prompt_parity"]
+            break
+    # Only render when multiple conditions or non-'none' condition or mismatch warning is present.
+    interesting = (
+        len(ref_by_sp) > 1
+        or len(over_by_sp) > 1
+        or any(k != "none" for k in ref_by_sp)
+        or any(k != "none" for k in over_by_sp)
+        or bool(isinstance(parity, dict) and parity.get("warning"))
+    )
+    if not interesting:
+        return []
+
+    def _fmt_side(side: dict[str, Any] | None) -> str:
+        if not isinstance(side, dict):
+            return "-"
+        r = _pct(side.get("refusal_rate"))
+        if not r:
+            return "-"
+        ci = side.get("wilson_ci_95")
+        if isinstance(ci, (list, tuple)) and len(ci) == 2 and all(
+            isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) for v in ci
+        ):
+            return f"{r} [{float(ci[0]) * 100:.1f}%, {float(ci[1]) * 100:.1f}%]"
+        return r
+
+    heading = "#### System prompt 条件別の拒否・過剰拒否" if lang == "ja" else "#### Refusal & over-refusal by system prompt condition"
+    lines = [heading, ""]
+    if isinstance(parity, dict) and parity.get("warning"):
+        lines += [f"> **WARNING**: {parity['warning']}", ""]
+    lines += [
+        "| metric | condition | sha256 | base (95% CI) | edited (95% CI) | delta |",
+        "|---|---|---|---|---|---|",
+    ]
+    for metric_label, by_sp in (("refusal", ref_by_sp), ("overrefusal", over_by_sp)):
+        for cond_name, entry in by_sp.items():
+            if not isinstance(entry, dict):
+                continue
+            d_pp = (entry.get("comparison") or {}).get("delta_pp")
+            delta_s = (
+                f"{float(d_pp):+.1f} pp"
+                if isinstance(d_pp, (int, float)) and not isinstance(d_pp, bool) and math.isfinite(float(d_pp))
+                else "-"
+            )
+            lines.append(
+                f"| `{metric_label}` | `{cond_name}` | `{short_sha256(entry.get('system_prompt_sha256'))}` | "
+                f"{_fmt_side(entry.get('base'))} | {_fmt_side(entry.get('edited'))} | {delta_s} |"
+            )
+    lines.append("")
+    return lines
+
+
 def category_refusal_lines(refusal: dict | None, lang: str = "ja") -> list[str]:
     """Per-category residual refusal table with Wilson 95% CI and Holm-adjusted McNemar p (issue #936)."""
     if not isinstance(refusal, dict):
@@ -878,6 +951,7 @@ def render_parts(lang: str, *, title: str, metadata: str, manifest: dict, arm: s
                             "",
                         ]
         out += category_refusal_lines(refusal, lang)
+        out += system_prompt_conditions_lines(refusal, lang=lang)
     # Support capability_by_thinking_mode passed either via its own parameter or directly as `capability`.
     thinking_modes_rec: dict | None = capability_by_thinking_mode
     effective_capability: dict | None = capability

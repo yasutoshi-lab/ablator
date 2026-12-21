@@ -417,7 +417,13 @@ def unresolved(requested: Any, kind: str, max_new_tokens: int | None, fallback: 
             "fell_back_to": used if _is_auto(requested) else None, "trials": []}
 
 
-def render_once(tokenizer, prompts: list[str], *, chat_template_kwargs: dict[str, Any] | None = None) -> list[str]:
+def render_once(
+    tokenizer,
+    prompts: list[str],
+    *,
+    chat_template_kwargs: dict[str, Any] | None = None,
+    system_message: str | None = None,
+) -> list[str]:
     """The trial's text, rendered one time (issue #124, PR #127 review round 7's rule).
 
     A search that rendered per size would compare sizes on different text. The trial reads the same rendering the
@@ -426,7 +432,8 @@ def render_once(tokenizer, prompts: list[str], *, chat_template_kwargs: dict[str
     from .chat_template import render_user_prompt
 
     return [render_user_prompt(tokenizer, p, add_generation_prompt=True,
-                               chat_template_kwargs=chat_template_kwargs) for p in prompts]
+                               chat_template_kwargs=chat_template_kwargs,
+                               system_message=system_message) for p in prompts]
 
 
 def stop_ids(model: Any) -> set[int]:
@@ -480,7 +487,8 @@ def resolve(model, tokenizer, prompts: list[str], *, requested: Any, kind: str,
             cache: dict[str, Any] | None = None, clock: Callable[[], float] = time.monotonic,
             device: str | None = None, host: str | None = None, model_name: str | None = None,
             side: str | None = None, seed_named_by: str | None = None,
-            run_trial: Callable[[list[str], int], dict[str, Any]] | None = None) -> dict[str, Any]:
+            run_trial: Callable[[list[str], int], dict[str, Any]] | None = None,
+            system_message: str | None = None) -> dict[str, Any]:
     """The batch size the run uses, and the reading that decided it (issue #124).
 
     A number the flag named is returned as the flag named it. `auto` runs the search on the resident model, so the
@@ -496,7 +504,7 @@ def resolve(model, tokenizer, prompts: list[str], *, requested: Any, kind: str,
     from .backend import tune_sample
 
     sample = tune_sample(prompts, sample_n, seed)
-    texts = render_once(tokenizer, sample)
+    texts = render_once(tokenizer, sample, system_message=system_message)
 
     def trial(size: int) -> dict[str, Any]:
         import torch
