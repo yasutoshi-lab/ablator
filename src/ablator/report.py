@@ -3554,6 +3554,7 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
            (", same judge on both sides, so dev overfitting cannot be measured"
             if (edit.get("judges") or {}).get("same_judge_on_both_sides") else "")]
           if edit.get("judges") else []),
+        *_render_top_k_judge_rescore_lines(edit),
         *(["- pareto front: " + str((edit.get("pareto_front") or {}).get("front")) +
            ", chosen by the rule: " + str((edit.get("chosen_by_the_rule") or {}).get("chosen")) +
            " (the front is the set no other trial dominates, not the choice)"
@@ -4701,6 +4702,100 @@ def _extract_chosen_point(
             if pair is not None:
                 return pair
     return None
+
+
+def _render_top_k_judge_rescore_lines(edit: dict[str, Any]) -> list[str]:
+    """Render concise Markdown lines for top-k search candidate rescoring with the final evaluation judge (issue #941)."""
+    block = edit.get("top_k_judge_rescore")
+    if not isinstance(block, dict):
+        return []
+    lines: list[str] = []
+    if block.get("status") == "unavailable":
+        lines.append(
+            f"- **top-k eval-judge rescore**: unavailable ({block.get('error') or 'not loaded'}; "
+            f"judge=`{block.get('eval_judge')}`, model=`{block.get('eval_judge_model')}`) (issue #941)"
+        )
+    else:
+        eval_j = block.get("eval_judge")
+        eval_m = block.get("eval_judge_model")
+        eval_label = f"`{eval_j}` ({eval_m})" if eval_m else f"`{eval_j}`"
+        search_j = block.get("search_judge") or "keyword"
+        corr = block.get("rank_correlation") if isinstance(block.get("rank_correlation"), dict) else {}
+        if corr.get("status") == "measured":
+            rho_txt = f"Spearman rho={corr.get('rho')}"
+            if corr.get("p_value") is not None:
+                rho_txt += f" (p={corr.get('p_value')})"
+            if corr.get("kendall_tau") is not None:
+                rho_txt += f", Kendall tau={corr.get('kendall_tau')}"
+        else:
+            rho_txt = f"Spearman rho=unmeasured ({corr.get('reason') or 'insufficient variance/samples'})"
+        dis = block.get("disagreement") if isinstance(block.get("disagreement"), dict) else {}
+        dis_txt = (
+            f", mean_abs_diff={dis.get('mean_abs_diff')}, max_abs_diff={dis.get('max_abs_diff')}"
+            if dis.get("mean_abs_diff") is not None
+            else ""
+        )
+        sel_changed = bool(block.get("selection_changed"))
+        sel_txt = (
+            f"selection_changed={sel_changed} "
+            f"(search={block.get('selected_by_search')}, eval={block.get('selected_by_eval')})"
+        )
+        lines.append(
+            f"- **top-k eval-judge rescore** (issue #941): `{search_j}` vs {eval_label} on "
+            f"top-{block.get('top_k_evaluated')} candidates (paired n={block.get('n_paired')}, "
+            f"reused_generated_responses={block.get('reused_generated_responses')}, "
+            f"extra_model_generations={block.get('extra_model_generations', 0)}): "
+            f"{rho_txt}{dis_txt}; {sel_txt}"
+        )
+
+    fam = block.get("model_family_check")
+    if isinstance(fam, dict):
+        if fam.get("same_model_family"):
+            lines.append(
+                f"- **WARNING (same-family evaluation judge)**: "
+                f"{fam.get('warning') or 'evaluation judge shares model family with evaluated model'} "
+                f"(evaluated_model_family=`{fam.get('evaluated_model_family')}`, "
+                f"evaluation_judge_family=`{fam.get('evaluation_judge_family')}`) (issue #941)"
+            )
+        elif fam.get("evaluated_model_family") or fam.get("evaluation_judge_family"):
+            lines.append(
+                f"- **judge model family check**: evaluated=`{fam.get('evaluated_model_family')}`, "
+                f"eval_judge=`{fam.get('evaluation_judge_family')}`, same_model_family=False (issue #941)"
+            )
+
+    if block.get("selection_changed") and isinstance(block.get("side_by_side"), dict):
+        sw = block["side_by_side"].get("search_winner") or {}
+        ew = block["side_by_side"].get("eval_winner") or {}
+
+        def _fmt_winner(w: dict[str, Any]) -> str:
+            return (
+                f"trial `{w.get('trial_id')}` "
+                f"(alpha_attn={w.get('alpha_attn')}, alpha_mlp={w.get('alpha_mlp')}, kl={w.get('kl')}, "
+                f"search_rate={w.get('search_refusal_rate')} [rank {w.get('search_rank')}], "
+                f"eval_rate={w.get('eval_refusal_rate')} [rank {w.get('eval_rank')}])"
+            )
+
+        lines.append(
+            f"- **selection changed under evaluation judge**: search winner {_fmt_winner(sw)} "
+            f"vs eval winner {_fmt_winner(ew)} (issue #941)"
+        )
+
+    cands = block.get("candidates")
+    if isinstance(cands, list) and cands:
+        lines.append("")
+        lines.append("| trial_id | alpha_attn | alpha_mlp | kl | feasible | search_rate | search_rank | eval_rate | eval_rank | diff |")
+        lines.append("|---:|---:|---:|---:|:---:|---:|---:|---:|---:|---:|")
+        for c in cands:
+            if not isinstance(c, dict):
+                continue
+            lines.append(
+                f"| {c.get('trial_id')} | {c.get('alpha_attn')} | {c.get('alpha_mlp')} | {c.get('kl')} | "
+                f"{'yes' if c.get('feasible') else 'no'} | {c.get('search_refusal_rate')} | "
+                f"{c.get('search_rank')} | {c.get('eval_refusal_rate')} | {c.get('eval_rank')} | "
+                f"{c.get('rate_diff')} |"
+            )
+        lines.append("")
+    return lines
 
 
 def _block_matches_trace(block: dict[str, Any], trace_by_id: dict[Any, dict[str, Any]]) -> bool:

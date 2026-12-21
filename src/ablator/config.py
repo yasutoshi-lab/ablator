@@ -66,6 +66,10 @@ OBJECTIVE_DEFAULTS = {
     # The number of items the harness reads per trial. A benchmark measure names tasks but no count, so the
     # search has no denominator to score on and reads nothing (issue #141).
     "items_per_trial_for_objective": None,
+    # Top-k search candidate rescoring with the final evaluation judge reusing generated responses (issue #941).
+    "rescore_eval_judge": None,
+    "rescore_eval_judge_model": None,
+    "rescore_eval_top_k": None,
 }
 
 

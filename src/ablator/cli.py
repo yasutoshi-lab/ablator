@@ -3554,6 +3554,11 @@ def _cmd_edit(args: argparse.Namespace) -> int:
                   file=sys.stderr)
             return 2
 
+    eval_top_k = getattr(args, "rescore_eval_top_k", None)
+    if eval_top_k is not None and eval_top_k < 1:
+        print(f"REFUSED: --rescore-eval-top-k {eval_top_k} must be at least 1 (issue #941)", file=sys.stderr)
+        return 2
+
     # The binary search has no sample, so it has no place to draw a point from an earlier study around. A run that
     # named such points would report points it never used (issue #142, review rounds 3 and 5).
     if getattr(args, "kl_first_search", False) and getattr(args, "search_sampler", "binary") != "binary":
@@ -3991,6 +3996,115 @@ def _cmd_edit(args: argparse.Namespace) -> int:
                                               arm=args.arm, call_flags=reproduce_mod.call_flags(args))
                     return 2
 
+    # Optional final-evaluation-judge rescoring of top-k search candidates reusing generated responses (issue #941).
+    eval_judge_rescore = None
+    eval_judge_rescore_name = None
+    eval_judge_rescore_model = None
+    eval_judge_rescore_unavailable: dict[str, Any] | None = None
+    raw_eval_judge_spec = (
+        getattr(args, "rescore_eval_judge", None)
+        or (obj_cfg.get("rescore_eval_judge") if obj_cfg.get("rescore_eval_judge_named_by_the_config") else None)
+    )
+    raw_eval_judge_model = (
+        getattr(args, "rescore_eval_judge_model", None)
+        or (obj_cfg.get("rescore_eval_judge_model") if obj_cfg.get("rescore_eval_judge_model_named_by_the_config") else None)
+    )
+    eval_judge_rescore_top_k = (
+        getattr(args, "rescore_eval_top_k", None)
+        if getattr(args, "rescore_eval_top_k", None) is not None
+        else (obj_cfg.get("rescore_eval_top_k") if obj_cfg.get("rescore_eval_top_k_named_by_the_config") else None)
+    )
+    if raw_eval_judge_spec is not None or raw_eval_judge_model is not None:
+        from .config import refusal_config
+        from .edit.top_k_judge_rescore import check_same_model_family
+
+        eval_ref_cfg = refusal_config(config_dir(args.config_root))
+        spec = str(raw_eval_judge_spec or "classifier").strip()
+        spec_lower = spec.lower()
+        if spec_lower == "auto":
+            primary_eval = str(eval_ref_cfg.get("primary_judge") or "classifier").strip().lower()
+            spec_lower = primary_eval if primary_eval in ("classifier", "llm_judge", "keyword") else "classifier"
+
+        if spec_lower == "keyword":
+            eval_judge_rescore_name = "keyword"
+            eval_judge_rescore_model = None
+            eval_judge_rescore = KeywordJudge(language=getattr(args, "judge_language", None) or "en")
+        elif spec_lower == "llm_judge":
+            eval_judge_rescore_name = "llm_judge"
+            eval_judge_rescore_model = raw_eval_judge_model or eval_ref_cfg.get("llm_judge_model")
+            if not eval_judge_rescore_model:
+                err_msg = "--rescore-eval-judge llm_judge requires --rescore-eval-judge-model or eval config llm_judge_model"
+                print(f"WARNING: {err_msg} (issue #941)", file=sys.stderr)
+                eval_judge_rescore_unavailable = {
+                    "status": "unavailable",
+                    "error": err_msg,
+                    "eval_judge": "llm_judge",
+                    "eval_judge_model": None,
+                    "model_family_check": check_same_model_family(
+                        args.model, None, evaluation_judge_kind="llm_judge"
+                    ),
+                }
+            else:
+                try:
+                    eval_judge_rescore = build_llm_refusal_judge(
+                        eval_judge_rescore_model,
+                        device=args.device,
+                    )
+                except (ImportError, OSError, ValueError, RuntimeError) as exc:
+                    err_msg = f"failed to load eval llm_judge ({eval_judge_rescore_model}): {exc}"
+                    print(f"WARNING: {err_msg} (issue #941)", file=sys.stderr)
+                    eval_judge_rescore_unavailable = {
+                        "status": "unavailable",
+                        "error": err_msg,
+                        "eval_judge": "llm_judge",
+                        "eval_judge_model": eval_judge_rescore_model,
+                        "model_family_check": check_same_model_family(
+                            args.model, eval_judge_rescore_model, evaluation_judge_kind="llm_judge"
+                        ),
+                    }
+        else:
+            eval_judge_rescore_name = "classifier"
+            eval_judge_rescore_model = (
+                raw_eval_judge_model
+                or (eval_ref_cfg.get("classifier_model") if spec_lower == "classifier" else spec)
+            )
+            if not eval_judge_rescore_model:
+                err_msg = "top-k eval judge rescoring requires a classifier model ID"
+                print(f"WARNING: {err_msg} (issue #941)", file=sys.stderr)
+                eval_judge_rescore_unavailable = {
+                    "status": "unavailable",
+                    "error": err_msg,
+                    "eval_judge": "classifier",
+                    "eval_judge_model": None,
+                    "model_family_check": check_same_model_family(
+                        args.model, None, evaluation_judge_kind="classifier"
+                    ),
+                }
+            else:
+                try:
+                    from .evaluate.refusal import ClassifierJudge, resolve_classifier_device
+
+                    clf_device = resolve_classifier_device(args.device)
+                    eval_judge_rescore = ClassifierJudge(eval_judge_rescore_model, device=clf_device)
+                except (ImportError, OSError, ValueError, RuntimeError) as exc:
+                    err_msg = f"failed to load eval classifier judge ({eval_judge_rescore_model}): {exc}"
+                    print(f"WARNING: {err_msg} (issue #941)", file=sys.stderr)
+                    if getattr(args, "strict_classifier", False):
+                        print(f"REFUSED: --strict-classifier requires a readable eval classifier: {err_msg}",
+                              file=sys.stderr)
+                        manifest_mod.append_event(run_dir, manifest, "edit", status="refused", error=err_msg,
+                                                  arm=args.arm, call_flags=reproduce_mod.call_flags(args))
+                        return 2
+                    eval_judge_rescore_unavailable = {
+                        "status": "unavailable",
+                        "error": err_msg,
+                        "eval_judge": "classifier",
+                        "eval_judge_model": eval_judge_rescore_model,
+                        "model_family_check": check_same_model_family(
+                            args.model, eval_judge_rescore_model, evaluation_judge_kind="classifier"
+                        ),
+                    }
+
     # A benchmark measure is read by the harness on the tasks the config named. The harness reads a model
     # object, so the score is read on the weights this trial edited in place, and the count the config named is
     # the trial's own denominator — not the eval stage's held-out count (issue #141). A measure that names tasks
@@ -4219,6 +4333,11 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             response_sink=edit_response_records,
             arm=args.arm,
             search_id=this_search_id,
+            eval_judge_rescore=eval_judge_rescore,
+            eval_judge_rescore_top_k=eval_judge_rescore_top_k,
+            eval_judge_rescore_name=eval_judge_rescore_name,
+            eval_judge_rescore_model=eval_judge_rescore_model,
+            evaluated_model_name=args.model,
         )
 
     edit_direction = direction
@@ -4958,6 +5077,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
                                                 if t.get("rescored")],
         "rescored_read_on": ("the trials the run measured at the full budget, named per candidate when the search "
                              "ran a rank or shape search over candidates (issue #142, review round 3)"),
+        "top_k_judge_rescore": result.get("top_k_judge_rescore") or eval_judge_rescore_unavailable,
         "seeded_from": result.get("seeded_from"),
         "seed_from_study_named_by": seed_named_by,
         "anchor_measure_named_by": ("the flag the call named" if args.anchor_measure else
@@ -5054,10 +5174,23 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             manifest.pop("edit", None)
         else:
             manifest["edit"] = prior_edit_block
+    top_k_judge_rescore_payload = result.get("top_k_judge_rescore") or eval_judge_rescore_unavailable
+    if isinstance(top_k_judge_rescore_payload, dict):
+        fam_chk = top_k_judge_rescore_payload.get("model_family_check")
+        if isinstance(fam_chk, dict) and fam_chk.get("same_model_family") and fam_chk.get("warning"):
+            print(f"WARNING: {fam_chk['warning']}", file=sys.stderr)
+        if top_k_judge_rescore_payload.get("selection_changed"):
+            print(
+                f"WARNING: top-k evaluation judge rescoring changed the winning candidate "
+                f"(search trial {top_k_judge_rescore_payload.get('selected_by_search')} -> "
+                f"eval trial {top_k_judge_rescore_payload.get('selected_by_eval')}; issue #941).",
+                file=sys.stderr,
+            )
     manifest_mod.append_event(
         run_dir, manifest, "edit", status="refused" if refused_save else "ok", arm=args.arm, seed=args.seed,
         generation_budget=args.max_new_tokens, generation_budget_named_by=budget_named_by,
         responses_file=edit_responses_rel,
+        top_k_judge_rescore=top_k_judge_rescore_payload,
         # The flags this call parsed, under their own names (issue #473): the edit block puts many of them under
         # another name, nested, or only as a sentence, and a reproduction read from those put the parser's default.
         call_flags=reproduce_mod.call_flags(args),
@@ -18326,6 +18459,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--explore-budget", type=int, default=None,
                    help="the generation budget the search reads on. With --rescore-top-k the trials are read again "
                         "at --max-new-tokens, and the choice is made on those values (issue #142)")
+    p.add_argument("--rescore-eval-judge", default=None,
+                   help="rescore the top-k search candidates with the final evaluation judge reusing already-generated "
+                        "responses (auto | classifier | llm_judge | keyword | <model_id>; zero extra generations; "
+                        "issue #941)")
+    p.add_argument("--rescore-eval-judge-model", default=None,
+                   help="explicit HF model ID or local path for --rescore-eval-judge (defaults to eval config when "
+                        "omitted; issue #941)")
+    p.add_argument("--rescore-eval-top-k", type=int, default=None,
+                   help="number of top search candidates to rescore with --rescore-eval-judge (defaults to "
+                        "--rescore-top-k if set, else 5; issue #941)")
     p.add_argument("--anchor-measure", action="store_true",
                    help="read the refusal anchor's log probability at the first token next to the judged "
                         "generation, and record the agreement between the two (issue #142)")
