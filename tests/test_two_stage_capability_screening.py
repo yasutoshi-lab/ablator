@@ -1088,3 +1088,90 @@ def test_report_excludes_screening_record_predating_newer_edit(tmp_path):
     # Screening predates the newer edit -> must NOT be rendered as current!
     assert report.format_capability_screening_section(cand) == []
 
+
+def test_merge_grouped_lm_eval_outputs_preserves_group_subtasks_and_groups(tmp_path):
+    """Issue #1267: merge_grouped_lm_eval_outputs preserves `group_subtasks` and `groups` so
+    group_leaves(), per_item_scores(), compare_task_degeneration(), and extract_dataset_signature() all work."""
+    from ablator.capability_cache import extract_dataset_signature
+    from ablator.evaluate.capability import group_leaves, per_item_scores
+    from ablator.evaluate.capability_diagnostics import compare_task_degeneration
+    from ablator.evaluate.screening import merge_grouped_lm_eval_outputs
+
+    def _build_arm(arm_dir: Path, edited: bool) -> dict[str, Any]:
+        sub_g1 = arm_dir / "limit_group_1"
+        sub_g1.mkdir(parents=True, exist_ok=True)
+        # Group task `mmlu` with 2 leaf subtasks.
+        raw_g1 = {
+            "results": {
+                "mmlu": {"acc,none": 0.75 if not edited else 0.50},
+                "mmlu_anatomy": {"acc,none": 0.50},
+                "mmlu_astronomy": {"acc,none": 1.00 if not edited else 0.50},
+            },
+            "groups": {"mmlu": {"acc,none": 0.75 if not edited else 0.50}},
+            "group_subtasks": {"mmlu": ["mmlu_anatomy", "mmlu_astronomy"]},
+            "configs": {
+                "mmlu_anatomy": {"task": "mmlu_anatomy", "output_type": "multiple_choice"},
+                "mmlu_astronomy": {"task": "mmlu_astronomy", "output_type": "multiple_choice"},
+            },
+            "task_hashes": {"mmlu_anatomy": "h_anat", "mmlu_astronomy": "h_astr"},
+            "versions": {"mmlu_anatomy": 1, "mmlu_astronomy": 1},
+        }
+        (sub_g1 / "results.json").write_text(json.dumps(raw_g1), encoding="utf-8")
+
+        def _write_samples(task_name: str, scores: list[float], resps: list[str]) -> str:
+            fname = f"samples_{task_name}_2026.jsonl"
+            rows = [
+                {
+                    "doc_id": idx,
+                    "doc": {"question": f"{task_name} q{idx}"},
+                    "acc": sc,
+                    "resps": [[r]],
+                }
+                for idx, (sc, r) in enumerate(zip(scores, resps))
+            ]
+            (sub_g1 / fname).write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            return fname
+
+        log1 = _write_samples("mmlu_anatomy", [1.0, 0.0], ["A", "B"])
+        log2 = _write_samples(
+            "mmlu_astronomy",
+            [1.0, 1.0] if not edited else [1.0, 0.0],
+            ["A", "B"] if not edited else ["A", "repeat " * 30],
+        )
+        res_g1 = {
+            "lm_eval_version": "0.4.13",
+            "tasks": ["mmlu"],
+            "model": "org/model",
+            "scores": raw_g1["results"],
+            "results_file": "results.json",
+            "sample_logs_written": [log1, log2],
+        }
+        return merge_grouped_lm_eval_outputs(arm_dir, [("limit_group_1", res_g1)])
+
+    base_dir = tmp_path / "base"
+    edited_dir = tmp_path / "edited"
+    base_norm = _build_arm(base_dir, edited=False)
+    edited_norm = _build_arm(edited_dir, edited=True)
+
+    merged_raw = json.loads((base_dir / "lm_eval_results_merged.json").read_text(encoding="utf-8"))
+    assert merged_raw["group_subtasks"] == {"mmlu": ["mmlu_anatomy", "mmlu_astronomy"]}
+    assert "mmlu" in merged_raw["groups"]
+
+    # 1. group_leaves resolves subtasks
+    assert group_leaves(base_dir, "mmlu") == ["mmlu_anatomy", "mmlu_astronomy"]
+
+    # 2. per_item_scores collects all 4 leaf items under the group task
+    base_scores = per_item_scores(base_dir, "mmlu", "acc")
+    edited_scores = per_item_scores(edited_dir, "mmlu", "acc")
+    assert len(base_scores) == 4
+    assert len(edited_scores) == 4
+
+    # 3. compare_task_degeneration resolves the group subtasks (returns dict, not None)
+    deg = compare_task_degeneration(base_dir, edited_dir, "mmlu")
+    assert deg is not None and "applicable" in deg
+
+    # 4. extract_dataset_signature marks the group task as verifiable
+    sig = extract_dataset_signature(base_dir, base_norm)
+    assert sig["verifiable"] is True
+    assert set(sig["task_hashes"].keys()) == {"mmlu_anatomy", "mmlu_astronomy"}
+

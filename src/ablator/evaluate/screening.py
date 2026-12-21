@@ -248,6 +248,8 @@ def merge_grouped_lm_eval_outputs(
     merged_configs: dict[str, Any] = {}
     merged_task_hashes: dict[str, Any] = {}
     merged_versions: dict[str, Any] = {}
+    merged_group_subtasks: dict[str, list[str]] = {}
+    merged_groups: dict[str, Any] = {}
     merged_sample_logs: list[str] = []
     first_meta: Mapping[str, Any] = {}
 
@@ -278,6 +280,16 @@ def merge_grouped_lm_eval_outputs(
                         merged_task_hashes.update(raw["task_hashes"])
                     if isinstance(raw.get("versions"), dict):
                         merged_versions.update(raw["versions"])
+                    if isinstance(raw.get("group_subtasks"), dict):
+                        for grp, subs in raw["group_subtasks"].items():
+                            if isinstance(subs, list):
+                                bucket = merged_group_subtasks.setdefault(str(grp), [])
+                                for s in subs:
+                                    s_str = str(s)
+                                    if s_str not in bucket:
+                                        bucket.append(s_str)
+                    if isinstance(raw.get("groups"), dict):
+                        merged_groups.update(raw["groups"])
 
     merged_results_name = "lm_eval_results_merged.json"
     (parent_dir / merged_results_name).write_text(
@@ -287,6 +299,8 @@ def merge_grouped_lm_eval_outputs(
                 "configs": merged_configs,
                 "task_hashes": merged_task_hashes,
                 "versions": merged_versions,
+                "group_subtasks": merged_group_subtasks,
+                "groups": merged_groups,
             },
             ensure_ascii=False,
             indent=2,
