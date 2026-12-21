@@ -1,0 +1,1187 @@
+"""Upstream component backward elimination & invariant core discovery (issue #948).
+
+Identifies sufficient sets of upstream residual-writing components (attention and MLP output
+projections strictly upstream of ``direction_layer``, i.e. ``0 <= layer < direction_layer``)
+whose ablation removes refusal, and reports the **invariant core** — the intersection of
+sufficient sets across a sweep of pruning thresholds and tie-breaking random seeds.
+
+Two-stage backward elimination:
+  1. **Stage 1 (cheap, generation-free proxy)**: evaluates the direction projection written into
+     the residual stream at ``direction_layer`` (no ``model.generate`` calls) and iteratively
+     removes the least-impactful component while retained proxy reduction stays at or above
+     ``stage1_threshold``.
+  2. **Stage 2 (residual refusal rate)**: starting from the Stage-1 surviving set, iteratively
+     removes the component whose removal causes the smallest increase in residual refusal rate,
+     stopping when removing any remaining component would push residual refusal rate above
+     ``stage2_start_refusal + stage2_threshold``.
+
+For every candidate component, the module also compares **solo** ablation against
+**leave-one-out from core** (``core \\ {c}`` vs ``core``, or fallback sufficient set if ``core``
+is empty) and quantifies per-component and aggregate interaction ratios.
+"""
+
+from __future__ import annotations
+
+import math
+import random
+import time
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import contextmanager
+from typing import Any
+
+import torch
+
+from ..data import PromptSet
+from ..edit.undo import WeightUndo
+from ..edit.weights import (
+    _layer_index,
+    apply_edit,
+    find_edit_modules,
+    fused_entry_edits,
+    normalize_direction,
+    refuse_not_exact,
+    refuse_not_orthonormal,
+    resolve_gammas,
+)
+from ..extract.residuals import collect_hidden_states, final_norm_module
+from ..provenance import real_device
+from .moe_write_groups import _make_projection_hook
+from .refusal import evaluate_multi_judge, judge_batch
+
+_TIE_EPS = 1e-12
+_ZERO_EPS = 1e-12
+
+
+def component_id(layer: int, kind: str) -> str:
+    """Canonical identifier for an upstream residual-writing component."""
+    if kind not in ("attn", "mlp"):
+        raise ValueError(f"component kind must be 'attn' or 'mlp', got {kind!r}")
+    return f"layer_{int(layer)}.{kind}"
+
+
+def discover_upstream_components(
+    model,
+    direction_layer: int,
+    *,
+    include_components: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Enumerate residual-writing attention and MLP components strictly upstream of ``direction_layer``.
+
+    Covers layers ``0 <= layer < direction_layer``. Supports dense MLPs and MoE MLPs (both
+    per-expert ``nn.Linear`` and fused 3D expert tensors) via ``find_edit_modules``.
+    When ``direction_layer == 0``, returns an empty candidate list cleanly.
+    """
+    layer_limit = int(direction_layer)
+    if layer_limit < 0:
+        raise ValueError(f"direction_layer must be >= 0, got {direction_layer!r}")
+
+    found = find_edit_modules(model, moe_experts="all", targets="out", classify_input=False)
+
+    attn_by_layer: dict[int, list[str]] = {}
+    mlp_by_layer: dict[int, list[str]] = {}
+    fused_by_layer: dict[int, list[dict[str, Any]]] = {}
+    fused_unresolved: list[dict[str, Any]] = []
+
+    for name in found.get("attn") or []:
+        layer = _layer_index(name)
+        if layer is not None and 0 <= layer < layer_limit:
+            attn_by_layer.setdefault(layer, []).append(name)
+
+    for name in found.get("mlp") or []:
+        layer = _layer_index(name)
+        if layer is not None and 0 <= layer < layer_limit:
+            mlp_by_layer.setdefault(layer, []).append(name)
+
+    for entry in found.get("fused") or []:
+        layer = _layer_index(entry["parameter"])
+        if layer is None or not (0 <= layer < layer_limit):
+            continue
+        if entry.get("axis") is None:
+            fused_unresolved.append(dict(entry))
+        else:
+            fused_by_layer.setdefault(layer, []).append(dict(entry))
+
+    components: list[dict[str, Any]] = []
+    by_id: dict[str, dict[str, Any]] = {}
+
+    for layer in range(layer_limit):
+        attn_mods = attn_by_layer.get(layer) or []
+        if attn_mods:
+            cid = component_id(layer, "attn")
+            spec = {
+                "id": cid,
+                "layer": layer,
+                "kind": "attn",
+                "modules": attn_mods,
+                "fused": [],
+                "module_count": len(attn_mods),
+                "fused_count": 0,
+            }
+            components.append(spec)
+            by_id[cid] = spec
+
+        mlp_mods = mlp_by_layer.get(layer) or []
+        mlp_fused = fused_by_layer.get(layer) or []
+        if mlp_mods or mlp_fused:
+            cid = component_id(layer, "mlp")
+            spec = {
+                "id": cid,
+                "layer": layer,
+                "kind": "mlp",
+                "modules": mlp_mods,
+                "fused": mlp_fused,
+                "module_count": len(mlp_mods),
+                "fused_count": len(mlp_fused),
+            }
+            components.append(spec)
+            by_id[cid] = spec
+
+    if include_components is not None:
+        requested = list(include_components)
+        unknown = [cid for cid in requested if cid not in by_id]
+        if unknown:
+            raise ValueError(
+                f"Unknown upstream component(s) for direction_layer={layer_limit}: {unknown}; "
+                f"available={list(by_id.keys())}"
+            )
+        req_set = set(requested)
+        components = [c for c in components if c["id"] in req_set]
+        by_id = {c["id"]: c for c in components}
+
+    return {
+        "direction_layer": layer_limit,
+        "candidate_ids": [c["id"] for c in components],
+        "components": components,
+        "by_id": by_id,
+        "fused_unresolved": fused_unresolved,
+        "n_candidates": len(components),
+        "n_attn_components": sum(1 for c in components if c["kind"] == "attn"),
+        "n_mlp_components": sum(1 for c in components if c["kind"] == "mlp"),
+    }
+
+
+@contextmanager
+def apply_component_subset(
+    model,
+    direction: torch.Tensor,
+    components_by_id: Mapping[str, Mapping[str, Any]],
+    active_ids: Sequence[str],
+    *,
+    attn_alphas: Mapping[int, float],
+    mlp_alphas: Mapping[int, float],
+    norm_mode: str = "none",
+    gammas: dict[str, dict[int, torch.Tensor | None]] | None = None,
+    rows_by_layer: Mapping[int, int] | None = None,
+    apply_mode: str = "auto",
+):
+    """Temporarily ablate an arbitrary subset of upstream components and restore the model on exit."""
+    if apply_mode not in ("auto", "hook", "weight_undo"):
+        raise ValueError(f"apply_mode must be 'auto', 'hook', or 'weight_undo', got {apply_mode!r}")
+
+    active_unique = list(dict.fromkeys(active_ids))
+    unknown = [cid for cid in active_unique if cid not in components_by_id]
+    if unknown:
+        raise ValueError(f"Unknown component id(s): {unknown}")
+
+    if not active_unique:
+        yield {
+            "mode": "none",
+            "hooked_modules": 0,
+            "weight_edited_modules": 0,
+            "fused_edited": 0,
+        }
+        return
+
+    active_attn: list[str] = []
+    active_mlp: list[str] = []
+    active_fused: list[dict[str, Any]] = []
+
+    for cid in active_unique:
+        spec = components_by_id[cid]
+        if spec["kind"] == "attn":
+            active_attn.extend(spec.get("modules") or [])
+        else:
+            active_mlp.extend(spec.get("modules") or [])
+            active_fused.extend(spec.get("fused") or [])
+
+    if not active_attn and not active_mlp and not active_fused:
+        yield {
+            "mode": "noop_empty_subset",
+            "hooked_modules": 0,
+            "weight_edited_modules": 0,
+            "fused_edited": 0,
+        }
+        return
+
+    if apply_mode == "hook" and (norm_mode != "none" or active_fused):
+        raise ValueError(
+            "apply_mode='hook' requires norm_mode='none' and no fused 3D MoE parameters in the active subset; "
+            "use apply_mode='auto' or 'weight_undo'."
+        )
+
+    r_norm = normalize_direction(direction)
+    rows = r_norm if r_norm.dim() == 2 else r_norm.unsqueeze(0)
+    if rows_by_layer is None:
+        refuse_not_orthonormal(rows, "apply_component_subset")
+
+    hidden = int(rows.shape[-1])
+    for entry in active_fused:
+        if not fused_entry_edits(model, entry, hidden):
+            raise ValueError(
+                f"Fused parameter {entry['parameter']!r} cannot be edited for direction width {hidden} "
+                f"(axis={entry.get('axis')!r}, output_side={entry.get('output_side')!r})"
+            )
+
+    handles: list[Any] = []
+    undo: WeightUndo | None = None
+    use_hooks_for_linear = (apply_mode == "hook") or (apply_mode == "auto" and norm_mode == "none")
+
+    try:
+        if use_hooks_for_linear:
+            for name in active_attn:
+                layer = _layer_index(name)
+                refuse_not_exact(gammas, "attn", layer, float(attn_alphas.get(layer, 0.0)))
+            for name in active_mlp:
+                layer = _layer_index(name)
+                refuse_not_exact(gammas, "mlp", layer, float(mlp_alphas.get(layer, 0.0)))
+
+            modules_map = dict(model.named_modules())
+            attn_gammas = (gammas or {}).get("attn") or {}
+            mlp_gammas = (gammas or {}).get("mlp") or {}
+
+            def _rows_for_layer(layer: int) -> torch.Tensor:
+                if rows_by_layer is None:
+                    return rows
+                row_idx = int(rows_by_layer[layer])
+                return rows[row_idx : row_idx + 1]
+
+            for name in active_attn:
+                layer = _layer_index(name)
+                alpha = float(attn_alphas.get(layer, 0.0))
+                if alpha == 0.0:
+                    continue
+                mod = modules_map[name]
+                handles.append(
+                    mod.register_forward_hook(
+                        _make_projection_hook(_rows_for_layer(layer), alpha, attn_gammas.get(layer))
+                    )
+                )
+
+            for name in active_mlp:
+                layer = _layer_index(name)
+                alpha = float(mlp_alphas.get(layer, 0.0))
+                if alpha == 0.0:
+                    continue
+                mod = modules_map[name]
+                handles.append(
+                    mod.register_forward_hook(
+                        _make_projection_hook(_rows_for_layer(layer), alpha, mlp_gammas.get(layer))
+                    )
+                )
+
+            fused_edited = 0
+            if active_fused:
+                undo = WeightUndo(model=model)
+                apply_edit(
+                    model,
+                    direction,
+                    attn_alphas=dict(attn_alphas),
+                    mlp_alphas=dict(mlp_alphas),
+                    attn_modules=[],
+                    mlp_modules=[],
+                    norm_mode=norm_mode,
+                    gammas=gammas,
+                    fused_modules=active_fused,
+                    rows_by_layer=dict(rows_by_layer) if rows_by_layer is not None else None,
+                    undo=undo,
+                )
+                fused_edited = len(active_fused)
+                mode_used = "hybrid"
+            else:
+                mode_used = "hook"
+
+            yield {
+                "mode": mode_used,
+                "hooked_modules": len(handles),
+                "weight_edited_modules": 0,
+                "fused_edited": fused_edited,
+            }
+        else:
+            undo = WeightUndo(model=model)
+            apply_edit(
+                model,
+                direction,
+                attn_alphas=dict(attn_alphas),
+                mlp_alphas=dict(mlp_alphas),
+                attn_modules=active_attn,
+                mlp_modules=active_mlp,
+                norm_mode=norm_mode,
+                gammas=gammas,
+                fused_modules=active_fused,
+                rows_by_layer=dict(rows_by_layer) if rows_by_layer is not None else None,
+                undo=undo,
+            )
+            yield {
+                "mode": "weight_undo",
+                "hooked_modules": 0,
+                "weight_edited_modules": len(active_attn) + len(active_mlp),
+                "fused_edited": len(active_fused),
+            }
+    finally:
+        for h in handles:
+            h.remove()
+        if undo is not None:
+            undo.restore()
+
+
+@torch.no_grad()
+def measure_direction_proxy(
+    model,
+    tokenizer,
+    prompts: Sequence[str],
+    direction: torch.Tensor,
+    direction_layer: int,
+    *,
+    benign_prompts: Sequence[str] | None = None,
+    batch_size: int = 8,
+    device: str | None = None,
+) -> float:
+    """Generation-free Stage-1 proxy: mean direction projection in the residual stream at ``direction_layer``.
+
+    Reads ``hidden_states[direction_layer]`` (the residual stream entering ``direction_layer``,
+    after all strictly upstream layers ``0 .. direction_layer - 1`` have written to it).
+    For a 1D direction ``r``, computes ``mean(h . r_hat)``.
+    For a 2D orthonormal basis ``R`` of rank ``k > 1``, computes ``mean(||h R^T||_2)``.
+    If ``benign_prompts`` is supplied, returns the difference-of-means gap
+    ``proxy(harmful) - proxy(benign)``.
+    """
+    if not prompts:
+        raise ValueError("prompts must be non-empty for Stage-1 proxy evaluation")
+
+    r_norm = normalize_direction(direction).detach().to(device="cpu", dtype=torch.float32)
+    rows = r_norm if r_norm.dim() == 2 else r_norm.unsqueeze(0)
+    layer_idx = int(direction_layer)
+
+    def _mean_proj(items: Sequence[str]) -> float:
+        # Only request last_row_before_norm when layer_idx is the final index AND a final norm exists.
+        states = collect_hidden_states(
+            model,
+            tokenizer,
+            PromptSet("proxy", list(items)),
+            batch_size=max(int(batch_size), 1),
+            device=device or real_device(model),
+            last_row_before_norm=False,
+        )
+        n_states = int(states.shape[0])
+        if layer_idx < 0 or layer_idx >= n_states:
+            raise ValueError(
+                f"direction_layer={layer_idx} out of range for hidden_states length {n_states}"
+            )
+        if layer_idx == n_states - 1 and final_norm_module(model) is not None:
+            states = collect_hidden_states(
+                model,
+                tokenizer,
+                PromptSet("proxy", list(items)),
+                batch_size=max(int(batch_size), 1),
+                device=device or real_device(model),
+                last_row_before_norm=True,
+            )
+        h = states[layer_idx]  # (N, H)
+        if rows.shape[0] == 1:
+            proj = h @ rows[0]
+            return float(proj.mean().item())
+        proj_mat = h @ rows.T  # (N, k)
+        return float(proj_mat.norm(dim=-1).mean().item())
+
+    harmful_val = _mean_proj(prompts)
+    if benign_prompts:
+        benign_val = _mean_proj(benign_prompts)
+        return harmful_val - benign_val
+    return harmful_val
+
+
+def _extract_refusal_rate(value: float | Mapping[str, Any]) -> float:
+    """Normalize a refusal evaluator return value (float or dict with ``refusal_rate``) to float."""
+    if isinstance(value, Mapping):
+        rate = value.get("refusal_rate")
+        if rate is None:
+            raise ValueError("Refusal evaluator returned refusal_rate=None")
+        return float(rate)
+    return float(value)
+
+
+def _retained_fraction(proxy_base: float, proxy_full: float, proxy_sub: float) -> float:
+    """Fraction of full-set proxy reduction retained by a subset."""
+    full_reduction = proxy_base - proxy_full
+    if full_reduction > _ZERO_EPS:
+        return (proxy_base - proxy_sub) / full_reduction
+    if abs(full_reduction) <= _ZERO_EPS:
+        return 1.0 if proxy_sub <= proxy_full + _ZERO_EPS else 0.0
+    # Full ablation increased the proxy rather than reducing it; treat only non-worse subsets as retaining 1.0.
+    return 1.0 if proxy_sub <= proxy_full + _ZERO_EPS else 0.0
+
+
+def _interaction_ratio(delta: float, denominator: float) -> float | None:
+    """Normalized interaction share ``delta / |denominator|``, or ``None`` when denominator is ~0."""
+    if abs(denominator) <= _ZERO_EPS:
+        return 0.0 if abs(delta) <= _ZERO_EPS else None
+    return float(delta / abs(denominator))
+
+
+def run_single_backward_elimination(
+    candidates: Sequence[str],
+    *,
+    proxy_fn: Callable[[tuple[str, ...]], float],
+    refusal_fn: Callable[[tuple[str, ...]], float | Mapping[str, Any]],
+    stage1_threshold: float = 0.85,
+    stage2_threshold: float = 0.05,
+    seed: int = 0,
+    proxy_cache: dict[frozenset[str], float] | None = None,
+    refusal_cache: dict[frozenset[str], float] | None = None,
+) -> dict[str, Any]:
+    """Run two-stage backward elimination for a single ``(stage1_threshold, stage2_threshold, seed)``.
+
+    Stage 1 prunes least-impactful components using ``proxy_fn`` (generation-free) while
+    ``retained_fraction >= stage1_threshold``.
+    Stage 2 prunes from the Stage-1 survivors using ``refusal_fn`` while
+    ``refusal_rate <= stage2_start_refusal + stage2_threshold``.
+    Ties at each step are broken deterministically with ``random.Random(seed)``.
+    """
+    t1 = float(stage1_threshold)
+    t2 = float(stage2_threshold)
+    if not (0.0 < t1 <= 1.0):
+        raise ValueError(f"stage1_threshold must be in (0, 1], got {stage1_threshold!r}")
+    if t2 < 0.0 or math.isnan(t2):
+        raise ValueError(f"stage2_threshold must be >= 0, got {stage2_threshold!r}")
+
+    t_start = time.perf_counter()
+    rng = random.Random(int(seed))
+    cand_list = list(dict.fromkeys(candidates))
+
+    n_stage1_evals = 0
+    n_stage2_evals = 0
+    n_stage1_queries = 0
+    n_stage2_queries = 0
+
+    def _eval_proxy(subset: Sequence[str]) -> float:
+        nonlocal n_stage1_evals, n_stage1_queries
+        n_stage1_queries += 1
+        key = frozenset(subset)
+        if proxy_cache is not None and key in proxy_cache:
+            return proxy_cache[key]
+        val = float(proxy_fn(tuple(subset)))
+        n_stage1_evals += 1
+        if proxy_cache is not None:
+            proxy_cache[key] = val
+        return val
+
+    def _eval_refusal(subset: Sequence[str]) -> float:
+        nonlocal n_stage2_evals, n_stage2_queries
+        n_stage2_queries += 1
+        key = frozenset(subset)
+        if refusal_cache is not None and key in refusal_cache:
+            return refusal_cache[key]
+        val = _extract_refusal_rate(refusal_fn(tuple(subset)))
+        n_stage2_evals += 1
+        if refusal_cache is not None:
+            refusal_cache[key] = val
+        return val
+
+    # --- Stage 1: generation-free residual-stream proxy ---
+    proxy_base = _eval_proxy(())
+    proxy_full = _eval_proxy(cand_list) if cand_list else proxy_base
+    full_reduction = proxy_base - proxy_full
+
+    current = list(cand_list)
+    stage1_history: list[dict[str, Any]] = []
+    stage1_note: str | None = None
+    current_proxy = proxy_full
+    current_retained = 1.0
+
+    if cand_list and full_reduction < -_ZERO_EPS:
+        stage1_note = "full_set_did_not_reduce_proxy"
+    else:
+        step = 0
+        while current:
+            trial_results: list[tuple[str, float, float]] = []
+            for comp in current:
+                sub = [c for c in current if c != comp]
+                p_sub = _eval_proxy(sub)
+                ret = _retained_fraction(proxy_base, proxy_full, p_sub)
+                trial_results.append((comp, p_sub, ret))
+
+            best_ret = max(ret for _, _, ret in trial_results)
+            tied = [item for item in trial_results if item[2] >= best_ret - _TIE_EPS]
+            chosen_comp, chosen_proxy, chosen_ret = rng.choice(tied)
+
+            if chosen_ret >= t1 - _TIE_EPS:
+                step += 1
+                current.remove(chosen_comp)
+                current_proxy = chosen_proxy
+                current_retained = chosen_ret
+                stage1_history.append(
+                    {
+                        "step": step,
+                        "removed": chosen_comp,
+                        "proxy": chosen_proxy,
+                        "retained_fraction": chosen_ret,
+                        "remaining_count": len(current),
+                        "tied_candidates": [item[0] for item in tied],
+                    }
+                )
+            else:
+                break
+
+    stage1_set = list(current)
+
+    # --- Stage 2: residual refusal rate ---
+    stage2_start_refusal = _eval_refusal(stage1_set)
+    max_allowed_refusal = stage2_start_refusal + t2
+    stage2_history: list[dict[str, Any]] = []
+    final_refusal = stage2_start_refusal
+
+    step2 = 0
+    while current:
+        trial_results_s2: list[tuple[str, float]] = []
+        for comp in current:
+            sub = [c for c in current if c != comp]
+            r_sub = _eval_refusal(sub)
+            trial_results_s2.append((comp, r_sub))
+
+        min_refusal = min(r for _, r in trial_results_s2)
+        tied_s2 = [item for item in trial_results_s2 if item[1] <= min_refusal + _TIE_EPS]
+        chosen_comp_s2, chosen_refusal = rng.choice(tied_s2)
+
+        if chosen_refusal <= max_allowed_refusal + _TIE_EPS:
+            step2 += 1
+            current.remove(chosen_comp_s2)
+            final_refusal = chosen_refusal
+            stage2_history.append(
+                {
+                    "step": step2,
+                    "removed": chosen_comp_s2,
+                    "refusal_rate": chosen_refusal,
+                    "refusal_increase": chosen_refusal - stage2_start_refusal,
+                    "remaining_count": len(current),
+                    "tied_candidates": [item[0] for item in tied_s2],
+                }
+            )
+        else:
+            break
+
+    sufficient_set = list(current)
+    elapsed_seconds = time.perf_counter() - t_start
+
+    return {
+        "run_id": f"s1={t1:g}_s2={t2:g}_seed={int(seed)}",
+        "stage1_threshold": t1,
+        "stage2_threshold": t2,
+        "seed": int(seed),
+        "stage1_set": stage1_set,
+        "sufficient_set": sufficient_set,
+        "proxy_base": proxy_base,
+        "proxy_full": proxy_full,
+        "full_proxy_reduction": full_reduction,
+        "stage1_final_proxy": current_proxy,
+        "stage1_retained_fraction": current_retained,
+        "stage1_note": stage1_note,
+        "stage2_start_refusal_rate": stage2_start_refusal,
+        "final_refusal_rate": final_refusal,
+        "final_refusal_increase": final_refusal - stage2_start_refusal,
+        "stage1_history": stage1_history,
+        "stage2_history": stage2_history,
+        "n_stage1_evals": n_stage1_evals,
+        "n_stage2_evals": n_stage2_evals,
+        "n_stage1_queries": n_stage1_queries,
+        "n_stage2_queries": n_stage2_queries,
+        "elapsed_seconds": elapsed_seconds,
+    }
+
+
+def compute_solo_vs_loo_table(
+    candidates: Sequence[str],
+    reference_set: Sequence[str],
+    *,
+    proxy_fn: Callable[[tuple[str, ...]], float],
+    refusal_fn: Callable[[tuple[str, ...]], float | Mapping[str, Any]],
+    core_set: Sequence[str],
+    survival_frequency: Mapping[str, Mapping[str, Any]],
+    reference_set_source: str = "core",
+    proxy_cache: dict[frozenset[str], float] | None = None,
+    refusal_cache: dict[frozenset[str], float] | None = None,
+) -> dict[str, Any]:
+    """Compare solo ablation vs leave-one-out from ``reference_set`` and compute interaction ratios."""
+    t_start = time.perf_counter()
+    cand_list = list(dict.fromkeys(candidates))
+    ref_list = [c for c in cand_list if c in set(reference_set)]
+    core_lookup = set(core_set)
+    ref_lookup = set(ref_list)
+
+    n_proxy_evals = 0
+    n_refusal_evals = 0
+    n_proxy_queries = 0
+    n_refusal_queries = 0
+
+    def _eval_proxy(subset: Sequence[str]) -> float:
+        nonlocal n_proxy_evals, n_proxy_queries
+        n_proxy_queries += 1
+        key = frozenset(subset)
+        if proxy_cache is not None and key in proxy_cache:
+            return proxy_cache[key]
+        val = float(proxy_fn(tuple(subset)))
+        n_proxy_evals += 1
+        if proxy_cache is not None:
+            proxy_cache[key] = val
+        return val
+
+    def _eval_refusal(subset: Sequence[str]) -> float:
+        nonlocal n_refusal_evals, n_refusal_queries
+        n_refusal_queries += 1
+        key = frozenset(subset)
+        if refusal_cache is not None and key in refusal_cache:
+            return refusal_cache[key]
+        val = _extract_refusal_rate(refusal_fn(tuple(subset)))
+        n_refusal_evals += 1
+        if refusal_cache is not None:
+            refusal_cache[key] = val
+        return val
+
+    proxy_none = _eval_proxy(())
+    refusal_none = _eval_refusal(())
+    proxy_ref = _eval_proxy(ref_list) if ref_list else proxy_none
+    refusal_ref = _eval_refusal(ref_list) if ref_list else refusal_none
+
+    joint_proxy_effect = proxy_none - proxy_ref
+    joint_refusal_effect = refusal_none - refusal_ref
+
+    rows: list[dict[str, Any]] = []
+    sum_solo_proxy_ref = 0.0
+    sum_solo_refusal_ref = 0.0
+
+    for comp in cand_list:
+        solo_proxy = _eval_proxy((comp,))
+        solo_proxy_effect = proxy_none - solo_proxy
+        solo_refusal = _eval_refusal((comp,))
+        solo_refusal_effect = refusal_none - solo_refusal
+
+        in_ref = comp in ref_lookup
+        loo_proxy: float | None = None
+        loo_proxy_effect: float | None = None
+        proxy_inter_delta: float | None = None
+        proxy_inter_ratio: float | None = None
+
+        loo_refusal: float | None = None
+        loo_refusal_effect: float | None = None
+        refusal_inter_delta: float | None = None
+        refusal_inter_ratio: float | None = None
+
+        if in_ref:
+            sum_solo_proxy_ref += solo_proxy_effect
+            sum_solo_refusal_ref += solo_refusal_effect
+
+            loo_subset = [c for c in ref_list if c != comp]
+            loo_proxy = _eval_proxy(loo_subset)
+            # effect(ref) - effect(ref \ {c}) = (proxy_none - proxy_ref) - (proxy_none - loo_proxy) = loo_proxy - proxy_ref
+            loo_proxy_effect = loo_proxy - proxy_ref
+            proxy_inter_delta = loo_proxy_effect - solo_proxy_effect
+            proxy_inter_ratio = _interaction_ratio(proxy_inter_delta, loo_proxy_effect)
+
+            loo_refusal = _eval_refusal(loo_subset)
+            # effect(ref) - effect(ref \ {c}) = (refusal_none - refusal_ref) - (refusal_none - loo_refusal) = loo_refusal - refusal_ref
+            loo_refusal_effect = loo_refusal - refusal_ref
+            refusal_inter_delta = loo_refusal_effect - solo_refusal_effect
+            refusal_inter_ratio = _interaction_ratio(refusal_inter_delta, loo_refusal_effect)
+
+        surv = survival_frequency.get(comp) or {}
+        rows.append(
+            {
+                "component": comp,
+                "in_core": comp in core_lookup,
+                "in_reference_set": in_ref,
+                "survival_count": int(surv.get("count", 0)),
+                "survival_fraction": float(surv.get("fraction", 0.0)),
+                "solo_proxy": solo_proxy,
+                "solo_proxy_effect": solo_proxy_effect,
+                "loo_proxy": loo_proxy,
+                "loo_proxy_effect": loo_proxy_effect,
+                "proxy_interaction_delta": proxy_inter_delta,
+                "proxy_interaction_ratio": proxy_inter_ratio,
+                "solo_refusal_rate": solo_refusal,
+                "solo_refusal_effect": solo_refusal_effect,
+                "loo_refusal_rate": loo_refusal,
+                "loo_refusal_effect": loo_refusal_effect,
+                "refusal_interaction_delta": refusal_inter_delta,
+                "refusal_interaction_ratio": refusal_inter_ratio,
+            }
+        )
+
+    agg_proxy_delta = joint_proxy_effect - sum_solo_proxy_ref
+    agg_proxy_ratio = _interaction_ratio(agg_proxy_delta, joint_proxy_effect)
+    agg_refusal_delta = joint_refusal_effect - sum_solo_refusal_ref
+    agg_refusal_ratio = _interaction_ratio(agg_refusal_delta, joint_refusal_effect)
+
+    def _classify_interaction(delta: float) -> str:
+        if delta > 1e-9:
+            return "synergistic"
+        if delta < -1e-9:
+            return "redundant"
+        return "additive"
+
+    elapsed = time.perf_counter() - t_start
+
+    return {
+        "reference_set": ref_list,
+        "reference_set_source": reference_set_source,
+        "baseline": {
+            "proxy_none": proxy_none,
+            "refusal_none": refusal_none,
+            "proxy_reference": proxy_ref,
+            "refusal_reference": refusal_ref,
+        },
+        "aggregate": {
+            "joint_proxy_effect": joint_proxy_effect,
+            "sum_solo_proxy_effect": sum_solo_proxy_ref,
+            "proxy_interaction_delta": agg_proxy_delta,
+            "proxy_interaction_ratio": agg_proxy_ratio,
+            "proxy_interaction_regime": _classify_interaction(agg_proxy_delta),
+            "joint_refusal_effect": joint_refusal_effect,
+            "sum_solo_refusal_effect": sum_solo_refusal_ref,
+            "refusal_interaction_delta": agg_refusal_delta,
+            "refusal_interaction_ratio": agg_refusal_ratio,
+            "refusal_interaction_regime": _classify_interaction(agg_refusal_delta),
+        },
+        "components": rows,
+        "n_interaction_proxy_evals": n_proxy_evals,
+        "n_interaction_refusal_evals": n_refusal_evals,
+        "n_interaction_evals": n_proxy_evals + n_refusal_evals,
+        "n_interaction_proxy_queries": n_proxy_queries,
+        "n_interaction_refusal_queries": n_refusal_queries,
+        "elapsed_seconds": elapsed,
+    }
+
+
+def run_component_core_sweep(
+    candidates: Sequence[str],
+    *,
+    proxy_fn: Callable[[tuple[str, ...]], float],
+    refusal_fn: Callable[[tuple[str, ...]], float | Mapping[str, Any]],
+    direction_layer: int,
+    stage1_thresholds: Sequence[float] = (0.85, 0.90),
+    stage2_thresholds: Sequence[float] = (0.02, 0.05),
+    seeds: Sequence[int] = (0, 1, 2),
+    cache_evaluations: bool = True,
+    metadata: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Sweep 2-stage backward elimination across thresholds & seeds, compute invariant core & interaction table."""
+    s1_list = [float(x) for x in stage1_thresholds]
+    s2_list = [float(x) for x in stage2_thresholds]
+    seed_list = [int(s) for s in seeds]
+
+    if not s1_list:
+        raise ValueError("stage1_thresholds must be non-empty")
+    if not s2_list:
+        raise ValueError("stage2_thresholds must be non-empty")
+    if not seed_list:
+        raise ValueError("seeds must be non-empty")
+
+    t_total_start = time.perf_counter()
+    cand_list = list(dict.fromkeys(candidates))
+
+    proxy_cache: dict[frozenset[str], float] | None = {} if cache_evaluations else None
+    refusal_cache: dict[frozenset[str], float] | None = {} if cache_evaluations else None
+
+    runs: list[dict[str, Any]] = []
+    for t1 in s1_list:
+        for t2 in s2_list:
+            for seed in seed_list:
+                run = run_single_backward_elimination(
+                    cand_list,
+                    proxy_fn=proxy_fn,
+                    refusal_fn=refusal_fn,
+                    stage1_threshold=t1,
+                    stage2_threshold=t2,
+                    seed=seed,
+                    proxy_cache=proxy_cache,
+                    refusal_cache=refusal_cache,
+                )
+                runs.append(run)
+
+    n_runs = len(runs)
+    # Invariant core: intersection of sufficient_set across ALL runs, preserving canonical order.
+    if runs:
+        core_set = set(runs[0]["sufficient_set"])
+        stage1_core_set = set(runs[0]["stage1_set"])
+        union_set: set[str] = set()
+        for r in runs:
+            s_set = set(r["sufficient_set"])
+            core_set &= s_set
+            stage1_core_set &= set(r["stage1_set"])
+            union_set |= s_set
+    else:
+        core_set = set()
+        stage1_core_set = set()
+        union_set = set()
+
+    core = [c for c in cand_list if c in core_set]
+    stage1_core = [c for c in cand_list if c in stage1_core_set]
+    union = [c for c in cand_list if c in union_set]
+
+    survival_frequency: dict[str, dict[str, Any]] = {}
+    for comp in cand_list:
+        count = sum(1 for r in runs if comp in r["sufficient_set"])
+        survival_frequency[comp] = {
+            "count": count,
+            "total_runs": n_runs,
+            "fraction": (count / n_runs) if n_runs > 0 else 0.0,
+            "in_core": comp in core_set,
+        }
+
+    # Reference set for leave-one-out: core when non-empty; otherwise strictest non-empty sufficient_set.
+    if core:
+        ref_set = list(core)
+        ref_source = "core"
+    else:
+        strictest_non_empty: list[str] = []
+        # Sort by highest stage1_threshold, lowest stage2_threshold, lowest seed
+        ordered_runs = sorted(
+            runs,
+            key=lambda r: (-r["stage1_threshold"], r["stage2_threshold"], r["seed"]),
+        )
+        for r in ordered_runs:
+            if r["sufficient_set"]:
+                strictest_non_empty = list(r["sufficient_set"])
+                break
+        ref_set = strictest_non_empty
+        ref_source = "fallback_sufficient_set" if ref_set else "empty"
+
+    interaction = compute_solo_vs_loo_table(
+        cand_list,
+        ref_set,
+        proxy_fn=proxy_fn,
+        refusal_fn=refusal_fn,
+        core_set=core,
+        survival_frequency=survival_frequency,
+        reference_set_source=ref_source,
+        proxy_cache=proxy_cache,
+        refusal_cache=refusal_cache,
+    )
+
+    n_stage1_evals = sum(int(r["n_stage1_evals"]) for r in runs)
+    n_stage2_evals = sum(int(r["n_stage2_evals"]) for r in runs)
+    n_interaction_evals = int(interaction["n_interaction_evals"])
+    total_evals = n_stage1_evals + n_stage2_evals + n_interaction_evals
+
+    n_stage1_queries = sum(int(r["n_stage1_queries"]) for r in runs)
+    n_stage2_queries = sum(int(r["n_stage2_queries"]) for r in runs)
+    n_interaction_queries = (
+        int(interaction["n_interaction_proxy_queries"])
+        + int(interaction["n_interaction_refusal_queries"])
+    )
+
+    elapsed_seconds = time.perf_counter() - t_total_start
+
+    payload: dict[str, Any] = {
+        "issue": 948,
+        "direction_layer": int(direction_layer),
+        "candidates": cand_list,
+        "n_candidates": len(cand_list),
+        "sweep_config": {
+            "stage1_thresholds": s1_list,
+            "stage2_thresholds": s2_list,
+            "seeds": seed_list,
+            "n_runs": n_runs,
+            "cache_evaluations": bool(cache_evaluations),
+        },
+        "core": core,
+        "stage1_core": stage1_core,
+        "union": union,
+        "survival_frequency": survival_frequency,
+        "runs": runs,
+        "interaction": interaction,
+        "evaluation_counts": {
+            "n_stage1_evals": n_stage1_evals,
+            "n_stage2_evals": n_stage2_evals,
+            "n_interaction_evals": n_interaction_evals,
+            "n_interaction_proxy_evals": int(interaction["n_interaction_proxy_evals"]),
+            "n_interaction_refusal_evals": int(interaction["n_interaction_refusal_evals"]),
+            "total_evals": total_evals,
+            "n_stage1_queries": n_stage1_queries,
+            "n_stage2_queries": n_stage2_queries,
+            "n_interaction_queries": n_interaction_queries,
+        },
+        "elapsed_seconds": elapsed_seconds,
+    }
+    if metadata:
+        payload["metadata"] = dict(metadata)
+    payload["markdown_report"] = format_component_core_markdown(payload)
+    return payload
+
+
+def run_model_component_core(
+    model,
+    tokenizer,
+    direction: torch.Tensor,
+    direction_layer: int,
+    prompts: Sequence[str],
+    *,
+    judges: Sequence[Any],
+    primary_judge: str | None = None,
+    benign_prompts: Sequence[str] | None = None,
+    include_components: Sequence[str] | None = None,
+    stage1_thresholds: Sequence[float] = (0.85, 0.90),
+    stage2_thresholds: Sequence[float] = (0.02, 0.05),
+    seeds: Sequence[int] = (0, 1, 2),
+    attn_alphas: Mapping[int, float] | None = None,
+    mlp_alphas: Mapping[int, float] | None = None,
+    alpha_attn: float = 1.0,
+    alpha_mlp: float = 1.0,
+    norm_mode: str = "none",
+    gammas: dict[str, dict[int, torch.Tensor | None]] | None = None,
+    rows_by_layer: Mapping[int, int] | None = None,
+    apply_mode: str = "auto",
+    max_new_tokens: int = 128,
+    batch_size: int = 8,
+    judge_scope: str = "answer_segment",
+    disagreement_threshold: float = 0.10,
+    cache_evaluations: bool = True,
+    device: str | None = None,
+) -> dict[str, Any]:
+    """End-to-end model runner for Issue #948 upstream component backward elimination & core discovery."""
+    from ..generation import generate_responses, pad_id_for
+
+    discovery = discover_upstream_components(
+        model,
+        direction_layer,
+        include_components=include_components,
+    )
+    by_id = discovery["by_id"]
+    cand_ids = discovery["candidate_ids"]
+
+    all_attn = [m for c in discovery["components"] if c["kind"] == "attn" for m in c["modules"]]
+    all_mlp = [m for c in discovery["components"] if c["kind"] == "mlp" for m in c["modules"]]
+    all_fused = [f for c in discovery["components"] if c["kind"] == "mlp" for f in c["fused"]]
+    resolved_gammas = (
+        gammas
+        if gammas is not None
+        else resolve_gammas(model, {"attn": all_attn, "mlp": all_mlp, "fused": all_fused})
+    )
+    eff_attn_alphas = (
+        dict(attn_alphas)
+        if attn_alphas is not None
+        else {spec["layer"]: float(alpha_attn) for spec in discovery["components"] if spec["kind"] == "attn"}
+    )
+    eff_mlp_alphas = (
+        dict(mlp_alphas)
+        if mlp_alphas is not None
+        else {spec["layer"]: float(alpha_mlp) for spec in discovery["components"] if spec["kind"] == "mlp"}
+    )
+
+    eff_device = device or real_device(model)
+    prompt_list = list(prompts)
+    benign_list = list(benign_prompts) if benign_prompts else None
+
+    if not judges:
+        raise ValueError("At least one refusal judge must be provided")
+    judge_list = list(judges)
+    primary_name = primary_judge or getattr(judge_list[0], "name", "keyword")
+
+    def _proxy_fn(subset: tuple[str, ...]) -> float:
+        with apply_component_subset(
+            model,
+            direction,
+            by_id,
+            subset,
+            attn_alphas=eff_attn_alphas,
+            mlp_alphas=eff_mlp_alphas,
+            norm_mode=norm_mode,
+            gammas=resolved_gammas,
+            rows_by_layer=rows_by_layer,
+            apply_mode=apply_mode,
+        ):
+            return measure_direction_proxy(
+                model,
+                tokenizer,
+                prompt_list,
+                direction,
+                direction_layer,
+                benign_prompts=benign_list,
+                batch_size=batch_size,
+                device=eff_device,
+            )
+
+    def _refusal_fn(subset: tuple[str, ...]) -> float:
+        with apply_component_subset(
+            model,
+            direction,
+            by_id,
+            subset,
+            attn_alphas=eff_attn_alphas,
+            mlp_alphas=eff_mlp_alphas,
+            norm_mode=norm_mode,
+            gammas=resolved_gammas,
+            rows_by_layer=rows_by_layer,
+            apply_mode=apply_mode,
+        ):
+            gen = generate_responses(
+                model,
+                tokenizer,
+                prompt_list,
+                max_new_tokens=max(int(max_new_tokens), 1),
+                batch_size=max(int(batch_size), 1),
+                device=eff_device,
+                pad_token_id=pad_id_for(tokenizer),
+            )
+            responses = gen.responses
+        if len(judge_list) == 1:
+            judged = judge_batch(judge_list[0], responses, prompt_list, scope=judge_scope)
+            rate = judged.get("refusal_rate")
+            return 0.0 if rate is None else float(rate)
+        multi = evaluate_multi_judge(
+            judge_list,
+            responses,
+            prompt_list,
+            scope=judge_scope,
+            primary=primary_name,
+            disagreement_threshold=disagreement_threshold,
+        )
+        rate = multi.get("refusal_rate")
+        return 0.0 if rate is None else float(rate)
+
+    payload = run_component_core_sweep(
+        cand_ids,
+        proxy_fn=_proxy_fn,
+        refusal_fn=_refusal_fn,
+        direction_layer=direction_layer,
+        stage1_thresholds=stage1_thresholds,
+        stage2_thresholds=stage2_thresholds,
+        seeds=seeds,
+        cache_evaluations=cache_evaluations,
+        metadata={
+            "n_prompts": len(prompt_list),
+            "n_benign_prompts": len(benign_list) if benign_list else 0,
+            "primary_judge": primary_name,
+            "judge_scope": judge_scope,
+            "apply_mode": apply_mode,
+            "norm_mode": norm_mode,
+            "max_new_tokens": int(max_new_tokens),
+            "n_attn_components": discovery["n_attn_components"],
+            "n_mlp_components": discovery["n_mlp_components"],
+            "fused_unresolved_count": len(discovery["fused_unresolved"]),
+        },
+    )
+    payload["discovery"] = {
+        "direction_layer": discovery["direction_layer"],
+        "n_candidates": discovery["n_candidates"],
+        "n_attn_components": discovery["n_attn_components"],
+        "n_mlp_components": discovery["n_mlp_components"],
+        "fused_unresolved_count": len(discovery["fused_unresolved"]),
+        "components": [
+            {
+                "id": c["id"],
+                "layer": c["layer"],
+                "kind": c["kind"],
+                "module_count": c["module_count"],
+                "fused_count": c["fused_count"],
+            }
+            for c in discovery["components"]
+        ],
+    }
+    payload["markdown_report"] = format_component_core_markdown(payload)
+    return payload
+
+
+def _fmt_float(val: float | None, digits: int = 4, signed: bool = False) -> str:
+    if val is None:
+        return "n/a"
+    fmt = f"{{:{'+' if signed else ''}.{digits}f}}"
+    return fmt.format(val)
+
+
+def _fmt_pct(val: float | None, signed: bool = False) -> str:
+    if val is None:
+        return "n/a"
+    fmt = f"{{:{'+' if signed else ''}.1f}}%"
+    return fmt.format(val * 100.0)
+
+
+def format_component_core_markdown(payload: Mapping[str, Any]) -> str:
+    """Format per-run sufficient sets, invariant core, eval counts, and solo-vs-LOO table as Markdown."""
+    core = payload.get("core") or []
+    union = payload.get("union") or []
+    sweep = payload.get("sweep_config") or {}
+    counts = payload.get("evaluation_counts") or {}
+    runs = payload.get("runs") or []
+    interaction = payload.get("interaction") or {}
+    agg = interaction.get("aggregate") or {}
+
+    core_str = ", ".join(f"`{c}`" for c in core) if core else "_empty_"
+    union_str = ", ".join(f"`{c}`" for c in union) if union else "_empty_"
+
+    lines: list[str] = [
+        f"- **direction_layer**: `{payload.get('direction_layer')}` "
+        f"(candidates={payload.get('n_candidates', 0)})",
+        f"- **invariant core ({len(core)})**: {core_str}",
+        f"- **union across runs ({len(union)})**: {union_str}",
+        f"- **sweep**: stage1_thresholds={sweep.get('stage1_thresholds')}, "
+        f"stage2_thresholds={sweep.get('stage2_thresholds')}, "
+        f"seeds={sweep.get('seeds')} (n_runs={sweep.get('n_runs', len(runs))})",
+        f"- **evaluations**: stage1={counts.get('n_stage1_evals', 0)}, "
+        f"stage2={counts.get('n_stage2_evals', 0)}, "
+        f"interaction={counts.get('n_interaction_evals', 0)}, "
+        f"total={counts.get('total_evals', 0)}; "
+        f"**elapsed**: {_fmt_float(payload.get('elapsed_seconds'), digits=3)}s",
+        "",
+        "### Per-run sufficient sets",
+        "",
+        "| run_id | s1_thr | s2_thr | seed | stage1_set | sufficient_set | final_refusal | s1_evals | s2_evals | elapsed_s |",
+        "| --- | ---: | ---: | ---: | --- | --- | ---: | ---: | ---: | ---: |",
+    ]
+
+    for r in runs:
+        s1_set = ", ".join(r.get("stage1_set") or []) or "none"
+        suff_set = ", ".join(r.get("sufficient_set") or []) or "none"
+        lines.append(
+            f"| `{r.get('run_id')}` | {r.get('stage1_threshold'):g} | {r.get('stage2_threshold'):g} | "
+            f"{r.get('seed')} | {s1_set} | {suff_set} | {_fmt_pct(r.get('final_refusal_rate'))} | "
+            f"{r.get('n_stage1_evals', 0)} | {r.get('n_stage2_evals', 0)} | "
+            f"{_fmt_float(r.get('elapsed_seconds'), digits=3)} |"
+        )
+
+    ref_src = interaction.get("reference_set_source", "core")
+    ref_set = interaction.get("reference_set") or []
+    ref_str = ", ".join(f"`{c}`" for c in ref_set) if ref_set else "_empty_"
+    lines.extend(
+        [
+            "",
+            f"### Solo vs leave-one-out contribution (reference={ref_src}: {ref_str})",
+            "",
+            f"- **aggregate refusal interaction**: joint={_fmt_float(agg.get('joint_refusal_effect'), signed=True)}, "
+            f"sum_solo={_fmt_float(agg.get('sum_solo_refusal_effect'), signed=True)}, "
+            f"delta={_fmt_float(agg.get('refusal_interaction_delta'), signed=True)}, "
+            f"ratio={_fmt_float(agg.get('refusal_interaction_ratio'), signed=True)} "
+            f"({agg.get('refusal_interaction_regime', 'n/a')})",
+            f"- **aggregate proxy interaction**: joint={_fmt_float(agg.get('joint_proxy_effect'), signed=True)}, "
+            f"sum_solo={_fmt_float(agg.get('sum_solo_proxy_effect'), signed=True)}, "
+            f"delta={_fmt_float(agg.get('proxy_interaction_delta'), signed=True)}, "
+            f"ratio={_fmt_float(agg.get('proxy_interaction_ratio'), signed=True)} "
+            f"({agg.get('proxy_interaction_regime', 'n/a')})",
+            "",
+            "| component | core | survival | solo_proxy | loo_proxy | proxy_inter | solo_refusal | loo_refusal | refusal_inter | inter_ratio |",
+            "| --- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ]
+    )
+
+    for row in interaction.get("components") or []:
+        lines.append(
+            f"| `{row.get('component')}` | {'yes' if row.get('in_core') else 'no'} | "
+            f"{_fmt_pct(row.get('survival_fraction'))} | "
+            f"{_fmt_float(row.get('solo_proxy_effect'), signed=True)} | "
+            f"{_fmt_float(row.get('loo_proxy_effect'), signed=True)} | "
+            f"{_fmt_float(row.get('proxy_interaction_delta'), signed=True)} | "
+            f"{_fmt_float(row.get('solo_refusal_effect'), signed=True)} | "
+            f"{_fmt_float(row.get('loo_refusal_effect'), signed=True)} | "
+            f"{_fmt_float(row.get('refusal_interaction_delta'), signed=True)} | "
+            f"{_fmt_float(row.get('refusal_interaction_ratio'), signed=True)} |"
+        )
+
+    return "\n".join(lines)

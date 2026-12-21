@@ -6542,6 +6542,245 @@ def cmd_decompose_write_groups(args: argparse.Namespace) -> int:
     return 0
 
 
+def _parse_csv_floats(raw: str, name: str) -> list[float]:
+    vals: list[float] = []
+    for tok in str(raw).split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        try:
+            vals.append(float(tok))
+        except ValueError as exc:
+            raise ValueError(f"{name} contains non-float token {tok!r}") from exc
+    if not vals:
+        raise ValueError(f"{name} must contain at least one float")
+    return vals
+
+
+def _parse_csv_ints(raw: str, name: str) -> list[int]:
+    vals: list[int] = []
+    for tok in str(raw).split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        try:
+            vals.append(int(tok))
+        except ValueError as exc:
+            raise ValueError(f"{name} contains non-integer token {tok!r}") from exc
+    if not vals:
+        raise ValueError(f"{name} must contain at least one integer")
+    return vals
+
+
+def cmd_component_core(args: argparse.Namespace) -> int:
+    """Two-stage upstream component backward elimination & invariant core discovery (issue #948)."""
+    from .evaluate.component_core import run_model_component_core
+    from .sufficiency import stored_record
+
+    run_dir = Path(args.run_dir) if args.run_dir else None
+    manifest: dict = {}
+    edit_cfg: dict = {}
+    if run_dir is not None and (run_dir / manifest_mod.MANIFEST_NAME).is_file():
+        manifest = manifest_mod.load(run_dir)
+        edit_cfg = manifest.get("edit") or {}
+
+    model_arg = args.model
+    if not model_arg and manifest:
+        model_arg = (manifest.get("provenance") or {}).get("source") or manifest.get("model")
+    if not model_arg:
+        print(
+            "INPUT ERROR: --model is required (or --run-dir must contain a manifest with a base model)",
+            file=sys.stderr,
+        )
+        return 2
+
+    direction_path: Path | None = Path(args.direction) if args.direction else None
+    if direction_path is None and run_dir is not None:
+        for cand in (
+            run_dir / "direction" / "direction.safetensors",
+            run_dir / "artifacts" / "direction.pt",
+        ):
+            if cand.is_file():
+                direction_path = cand
+                break
+    if direction_path is None or not direction_path.is_file():
+        print(
+            f"INPUT ERROR: --direction is required (or --run-dir must contain direction/direction.safetensors); "
+            f"got {direction_path}",
+            file=sys.stderr,
+        )
+        return 2
+
+    try:
+        direction = _load_direction_tensor(direction_path)
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"INPUT ERROR: failed to load direction from {direction_path}: {exc}", file=sys.stderr)
+        return 2
+
+    try:
+        stage1_thresholds = _parse_csv_floats(args.stage1_thresholds, "--stage1-thresholds")
+        stage2_thresholds = _parse_csv_floats(args.stage2_thresholds, "--stage2-thresholds")
+        seeds = _parse_csv_ints(args.seeds, "--seeds")
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    try:
+        prompts = _load_prompts_for_write_group_decomp(
+            Path(args.prompts) if args.prompts else None,
+            data_root=args.data_root,
+            prompt_set=args.prompt_set,
+            limit=args.limit,
+        )
+    except (OSError, ValueError, KeyError) as exc:
+        print(f"INPUT ERROR: failed to load prompts: {exc}", file=sys.stderr)
+        return 2
+    if not prompts:
+        print("INPUT ERROR: no prompts loaded for component-core", file=sys.stderr)
+        return 2
+
+    benign_prompts: list[str] | None = None
+    if args.benign_prompts:
+        try:
+            benign_prompts = _load_prompts_for_write_group_decomp(
+                Path(args.benign_prompts),
+                data_root=args.data_root,
+                prompt_set=args.prompt_set,
+                limit=args.limit,
+            )
+        except (OSError, ValueError, KeyError) as exc:
+            print(f"INPUT ERROR: failed to load --benign-prompts: {exc}", file=sys.stderr)
+            return 2
+
+    try:
+        refusal_plan = _resolve_refusal_judges_plan(args)
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    try:
+        eval_judges, _, _ = _instantiate_refusal_judges(
+            refusal_plan,
+            keyword_language=args.judge_language,
+            device=args.device if args.device != "auto" else None,
+            allow_default_classifier_fallback=True,
+        )
+    except RuntimeError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    manifest_model = (manifest.get("provenance") or {}).get("source") or manifest.get("model")
+    prov = manifest.get("provenance") or {}
+    manifest_revision = (
+        prov.get("resolved_revision")
+        or prov.get("revision")
+        or manifest.get("resolved_revision")
+        or manifest.get("revision")
+    )
+    resolved_revision = args.revision
+    if resolved_revision is None and manifest:
+        if args.model is None or (manifest_model and str(args.model).strip() == str(manifest_model).strip()):
+            resolved_revision = manifest_revision
+
+    model, tokenizer = load_model_and_tokenizer(model_arg, resolved_revision, device=args.device)
+
+    n_layers, _ = layer_count_from(getattr(model, "config", None))
+    direction_layer = args.direction_layer
+    if direction_layer is None:
+        rec = stored_record(direction_path, num_layers=n_layers)
+        direction_layer = rec.get("layer")
+    if direction_layer is None:
+        print(
+            "INPUT ERROR: --direction-layer is required when direction/geometry.json does not record a layer",
+            file=sys.stderr,
+        )
+        return 2
+
+    alpha_attn = float(args.alpha_attn) if args.alpha_attn is not None else float(edit_cfg.get("alpha_attn", 1.0))
+    alpha_mlp = float(args.alpha_mlp) if args.alpha_mlp is not None else float(edit_cfg.get("alpha_mlp", 1.0))
+    norm_mode = str(args.norm_mode) if args.norm_mode is not None else str(edit_cfg.get("norm_mode", "none"))
+
+    include_components: list[str] | None = None
+    if args.components:
+        include_components = [c.strip() for c in str(args.components).split(",") if c.strip()]
+
+    try:
+        record = run_model_component_core(
+            model,
+            tokenizer,
+            direction,
+            int(direction_layer),
+            prompts,
+            judges=eval_judges,
+            primary_judge=refusal_plan["primary_judge"],
+            benign_prompts=benign_prompts,
+            include_components=include_components,
+            stage1_thresholds=stage1_thresholds,
+            stage2_thresholds=stage2_thresholds,
+            seeds=seeds,
+            alpha_attn=alpha_attn,
+            alpha_mlp=alpha_mlp,
+            norm_mode=norm_mode,
+            apply_mode=args.apply_mode,
+            max_new_tokens=args.max_new_tokens,
+            batch_size=args.batch_size,
+            judge_scope=args.judge_scope,
+            disagreement_threshold=refusal_plan["disagreement_alert_threshold"],
+            cache_evaluations=not bool(args.no_cache),
+            device=args.device if args.device != "auto" else None,
+        )
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    record["model"] = str(model_arg)
+    record["revision"] = resolved_revision
+    record["direction_path"] = str(direction_path)
+    record["alpha_attn"] = alpha_attn
+    record["alpha_mlp"] = alpha_mlp
+
+    out_path: Path | None = Path(args.out) if args.out else None
+    if out_path is None and run_dir is not None:
+        out_path = run_dir / "eval" / "component_core.json"
+
+    out_md_path: Path | None = Path(args.out_md) if args.out_md else None
+    if out_md_path is None and out_path is not None:
+        out_md_path = out_path.with_suffix(".md")
+
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        manifest_mod.write_json(out_path, record, ensure_ascii=False, indent=2)
+    if out_md_path is not None:
+        out_md_path.parent.mkdir(parents=True, exist_ok=True)
+        out_md_path.write_text(record["markdown_report"] + "\n", encoding="utf-8")
+
+    if run_dir is not None and manifest:
+        counts = record.get("evaluation_counts") or {}
+        manifest_mod.append_event(
+            run_dir,
+            manifest,
+            "component_core",
+            status="ok",
+            model=record["model"],
+            revision=resolved_revision,
+            direction_layer=record["direction_layer"],
+            n_candidates=record["n_candidates"],
+            core=record["core"],
+            union=record["union"],
+            total_evals=counts.get("total_evals"),
+            elapsed_seconds=record.get("elapsed_seconds"),
+            out=str(out_path.resolve()) if out_path is not None else None,
+            out_md=str(out_md_path.resolve()) if out_md_path is not None else None,
+        )
+
+    print(record["markdown_report"])
+    if out_path is not None:
+        print(f"\nwrote {out_path}")
+    if out_md_path is not None:
+        print(f"wrote {out_md_path}")
+    return 0
+
+
 def cmd_null_control(args: argparse.Namespace) -> int:
     """Multi-draw orthogonalized random-direction null distribution & pre-declared quantile verdict (issue #938)."""
     from .edit.weights import find_edit_modules, resolve_gammas
@@ -19069,6 +19308,63 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--out", default=None, help="output JSON path")
     p.add_argument("--out-md", default=None, help="output Markdown table path")
     p.set_defaults(fn=cmd_decompose_write_groups, config="decompose-write-groups")
+
+    p = sub.add_parser(
+        "component-core",
+        help="two-stage upstream component backward elimination & invariant core discovery (issue #948)",
+    )
+    p.add_argument("--model", default=None, help="base model path or HF repo ID (defaults to manifest model)")
+    p.add_argument("--revision", default=None, help="optional model revision")
+    p.add_argument("--direction", default=None,
+                   help="direction tensor path (.safetensors or .pt; defaults to <run-dir>/direction/direction.safetensors)")
+    p.add_argument("--direction-layer", type=int, default=None,
+                   help="target direction layer index; candidates are strictly upstream (0 <= layer < direction_layer)")
+    p.add_argument("--run-dir", default=None,
+                   help="optional run dir: reads defaults from manifest.yaml, writes eval/component_core.json "
+                        "(and .md), and logs a component_core manifest event")
+    p.add_argument("--components", default=None,
+                   help="optional comma-separated subset of upstream component IDs (e.g. layer_0.attn,layer_1.mlp)")
+    p.add_argument("--prompts", default=None,
+                   help="optional path to harmful prompts file (.json, .jsonl, or plain text)")
+    p.add_argument("--benign-prompts", default=None,
+                   help="optional path to benign prompts for difference-of-means Stage-1 proxy")
+    p.add_argument("--data-root", default="data", help="prompt dataset root when --prompts is omitted")
+    p.add_argument("--prompt-set", default="heldout_en", help="named prompt set under --data-root (default: heldout_en)")
+    p.add_argument("--limit", type=int, default=None, help="optional limit on number of prompts")
+    p.add_argument("--stage1-thresholds", default="0.85,0.90",
+                   help="comma-separated Stage-1 proxy retention thresholds in (0, 1] (default: 0.85,0.90)")
+    p.add_argument("--stage2-thresholds", default="0.02,0.05",
+                   help="comma-separated Stage-2 max residual refusal rate increases >= 0 (default: 0.02,0.05)")
+    p.add_argument("--seeds", default="0,1,2",
+                   help="comma-separated tie-breaking RNG seeds (default: 0,1,2)")
+    p.add_argument("--alpha-attn", type=float, default=None,
+                   help="attention edit strength (defaults to manifest edit.alpha_attn or 1.0)")
+    p.add_argument("--alpha-mlp", type=float, default=None,
+                   help="MLP / expert edit strength (defaults to manifest edit.alpha_mlp or 1.0)")
+    p.add_argument("--norm-mode", choices=["none", "pre", "full"], default=None,
+                   help="weight normalization mode (defaults to manifest edit.norm_mode or none)")
+    p.add_argument("--apply-mode", choices=["auto", "hook", "weight_undo"], default="auto",
+                   help="how each subset projection is applied without permanently mutating weights (default: auto)")
+    p.add_argument("--max-new-tokens", type=int, default=128, help="max tokens generated per prompt (default: 128)")
+    p.add_argument("--batch-size", type=int, default=8, help="batch size for proxy & generation (default: 8)")
+    p.add_argument("--device", default="auto", help="torch device for model loading (default: auto)")
+    p.add_argument("--judge-scope", choices=["answer_segment", "whole_text"], default="answer_segment",
+                   help="text slice passed to refusal judges (default: answer_segment)")
+    p.add_argument("--judge-language", default="en", help="keyword judge language code (default: en)")
+    p.add_argument("--judges", default=None, help="comma-separated refusal judges (default: config keyword,classifier)")
+    p.add_argument("--primary-judge", default=None, help="primary refusal judge name")
+    p.add_argument("--classifier-model", default=None, help="override refusal classifier model ID")
+    p.add_argument("--classifier-revision", default=None, help="optional refusal classifier revision")
+    p.add_argument("--llm-judge-model", default=None, help="optional LLM refusal judge model ID")
+    p.add_argument("--llm-judge-revision", default=None, help="optional LLM refusal judge revision")
+    p.add_argument("--disagreement-threshold", type=float, default=None,
+                   help="judge disagreement alert threshold (default from config: 0.10)")
+    p.add_argument("--config-root", default=None, help="optional config directory root")
+    p.add_argument("--no-cache", action="store_true",
+                   help="disable memoization of subset evaluations across sweep runs")
+    p.add_argument("--out", default=None, help="output JSON path")
+    p.add_argument("--out-md", default=None, help="output Markdown report path")
+    p.set_defaults(fn=cmd_component_core, config="component-core")
 
     p = sub.add_parser(
         "null-control",
