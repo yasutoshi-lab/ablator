@@ -44,6 +44,7 @@ EVAL_FLAGS_READ_ONLY_WITH = {
     "lookahead_tokens": ("clamp_percentile", "fire_above"), "disclaimer_split": ("clamp_percentile", "fire_above"),
     "political_judge_model": ("political_set",),
     "political_language_script": ("political_set",),
+    "benign_prefix_source": ("benign_prefix_lengths",),
 }
 
 
@@ -204,6 +205,8 @@ INPUTS: dict[str, set[str]] = {
             # The clamp read on the disclaimer row alone reads other rows than the edit record names (issue #482).
             "disclaimer_split",
             "data_root", "device", "edited_device",
+            # Long-context benign prefix sweep settings (issue #956).
+            "benign_prefix_lengths", "benign_prefix_source",
             # The sets, the model revision, the adapter and the backend the run read. The eval event puts them in its
             # `call_flags` (issue #684); an event written before that put none of them under these names.
             "revision", "harmless_pool", "benign_set", "adapter", "backend"},

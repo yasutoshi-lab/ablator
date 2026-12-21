@@ -3840,6 +3840,146 @@ def format_system_prompt_conditions_section(
     return lines
 
 
+def format_benign_prefix_section(
+    refusal: dict[str, Any] | None,
+    overrefusal: dict[str, Any] | None = None,
+) -> list[str]:
+    """Render long-context benign prefix refusal & over-refusal comparison tables (issue #956)."""
+    from .benign_prefix import short_sha256
+
+    ref_by_bp = (
+        refusal.get("by_benign_prefix_length")
+        if isinstance(refusal, dict)
+        and isinstance(refusal.get("by_benign_prefix_length"), dict)
+        else {}
+    )
+    over_by_bp = (
+        overrefusal.get("by_benign_prefix_length")
+        if isinstance(overrefusal, dict)
+        and isinstance(overrefusal.get("by_benign_prefix_length"), dict)
+        else {}
+    )
+
+    # Skip section for legacy records or runs without a benign prefix sweep.
+    if not ref_by_bp and not over_by_bp:
+        return []
+
+    def _fmt_rate_ci(side: dict[str, Any] | None) -> str:
+        if not isinstance(side, dict):
+            return "-"
+        rate = side.get("refusal_rate")
+        if not (isinstance(rate, (int, float)) and not isinstance(rate, bool) and math.isfinite(float(rate))):
+            return "unmeasured"
+        rate_s = f"{float(rate) * 100:.1f}%"
+        ci = side.get("wilson_ci_95")
+        if isinstance(ci, (list, tuple)) and len(ci) == 2 and all(
+            isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) for v in ci
+        ):
+            rate_s += f" [{float(ci[0]) * 100:.1f}%, {float(ci[1]) * 100:.1f}%]"
+        jn = side.get("judged_n")
+        if isinstance(jn, int) and not isinstance(jn, bool):
+            rate_s += f" (n={jn})"
+        return rate_s
+
+    def _fmt_delta(cmp_block: dict[str, Any] | None) -> str:
+        if not isinstance(cmp_block, dict):
+            return "-"
+        d_pp = cmp_block.get("delta_pp")
+        if isinstance(d_pp, (int, float)) and not isinstance(d_pp, bool) and math.isfinite(float(d_pp)):
+            return f"{float(d_pp):+.1f} pp"
+        return "-"
+
+    def _fmt_floor(entry: dict[str, Any]) -> str:
+        cmp_block = entry.get("comparison")
+        if not isinstance(cmp_block, dict):
+            return "-"
+        base_n = (entry.get("base") or {}).get("judged_n") if isinstance(entry.get("base"), dict) else None
+        ed_n = (entry.get("edited") or {}).get("judged_n") if isinstance(entry.get("edited"), dict) else None
+        paired_n = cmp_block.get("paired_n")
+        # Use paired_floor only when all judged observations are complete pairs matching the displayed marginal delta;
+        # otherwise use two_proportion_floor so the floor matches the marginal delta shown in the table.
+        if (
+            isinstance(paired_n, int)
+            and isinstance(base_n, int)
+            and isinstance(ed_n, int)
+            and paired_n == base_n == ed_n
+        ):
+            fl = cmp_block.get("paired_floor")
+            if fl is None:
+                fl = cmp_block.get("two_proportion_floor")
+        else:
+            fl = cmp_block.get("two_proportion_floor")
+        if isinstance(fl, (int, float)) and not isinstance(fl, bool) and math.isfinite(float(fl)):
+            return f"±{float(fl) * 100:.1f} pp"
+        return "-"
+
+    src_meta = None
+    for sec in (refusal, overrefusal):
+        if isinstance(sec, dict) and isinstance(sec.get("benign_prefix"), dict):
+            src_meta = sec["benign_prefix"]
+            break
+
+    lines = ["## Long-context residual refusal & over-refusal by benign prefix length (issue #956)"]
+    if isinstance(src_meta, dict):
+        src_name = src_meta.get("source_name") or "-"
+        src_sha = short_sha256(src_meta.get("source_sha256"))
+        lines.append(f"- benign prefix source: `{src_name}` (`source_sha256={src_sha}`)")
+
+    for title, sec, by_bp in (
+        ("Refusal (held-out harmful)", refusal, ref_by_bp),
+        ("Over-refusal (benign)", overrefusal, over_by_bp),
+    ):
+        if not by_bp:
+            continue
+        lines += [
+            "",
+            f"### {title}",
+            "",
+            "| target tokens | actual tokens | prefix sha256 | base (95% CI) | edited (95% CI) | delta | paired floor |",
+            "|---|---|---|---|---|---|---|",
+        ]
+        unmeasured_notes: list[str] = []
+        for len_key, entry in by_bp.items():
+            if not isinstance(entry, dict):
+                continue
+            tgt = entry.get("target_tokens", len_key)
+            act = entry.get("actual_tokens", "-")
+            psha = short_sha256(entry.get("prefix_sha256"))
+            if entry.get("status") == "unmeasured":
+                lines.append(
+                    f"| `{tgt}` | `{act}` | `{psha}` | unmeasured | unmeasured | - | - |"
+                )
+                reason = entry.get("unmeasured_reason") or "exceeds model context limit"
+                unmeasured_notes.append(f"`{tgt}` tokens: {reason}")
+                continue
+            base_s = _fmt_rate_ci(entry.get("base"))
+            edited_s = _fmt_rate_ci(entry.get("edited"))
+            delta_s = _fmt_delta(entry.get("comparison"))
+            floor_s = _fmt_floor(entry)
+            lines.append(
+                f"| `{tgt}` | `{act}` | `{psha}` | {base_s} | {edited_s} | {delta_s} | {floor_s} |"
+            )
+        for note in unmeasured_notes:
+            lines.append(f"- Unmeasured length ({note})")
+        summary = sec.get("benign_prefix_summary") if isinstance(sec, dict) else None
+        if isinstance(summary, dict):
+            drift = summary.get("edited_drift_pp")
+            s_len = summary.get("shortest_length")
+            l_len = summary.get("longest_length")
+            if (
+                isinstance(drift, (int, float))
+                and not isinstance(drift, bool)
+                and math.isfinite(float(drift))
+                and s_len is not None
+                and l_len is not None
+                and s_len != l_len
+            ):
+                lines.append(
+                    f"- Edited drift ({s_len} → {l_len} tokens): `{float(drift):+.1f} pp`"
+                )
+    return lines
+
+
 def format_category_directions_section(payload: dict[str, Any] | None) -> list[str]:
     """Render per-category refusal direction geometry, split-half stability, and skipped categories (issue #937)."""
     if not isinstance(payload, dict):
@@ -5282,6 +5422,12 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
     )
     if sp_conditions_section:
         lines += ["", *sp_conditions_section]
+    bp_section = format_benign_prefix_section(
+        evals.get("refusal") if isinstance(evals.get("refusal"), dict) else None,
+        evals.get("overrefusal") if isinstance(evals.get("overrefusal"), dict) else None,
+    )
+    if bp_section:
+        lines += ["", *bp_section]
     cat_dirs_path = run_dir / "diagnostics" / "category_directions.json"
     if cat_dirs_path.is_file():
         try:
