@@ -97,6 +97,7 @@ from .edit.weights import (
     refuse_not_orthonormal,
 )
 from .evaluate.category_refusal import evaluate_category_refusal
+from .evaluate.refusal_register import evaluate_refusal_registers
 from .evaluate.degenerate import degenerate_stats
 from .evaluate.divergence import first_token_kl, teacher_forced_divergence
 from .evaluate.overrefusal import overrefusal_rate_full
@@ -10268,6 +10269,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
         primary_sp = eval_sp_specs[0]
         edited_multi = None
         base_multi = None
+        refusal_register_eval = None
         responses: list[str] = []
         base_responses: list[str] = []
         for idx_sp, sp_spec in enumerate(eval_sp_specs):
@@ -10368,6 +10370,22 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 "system_prompt_sha256": sp_spec["system_prompt_sha256"],
                 "system_prompt_source": sp_spec["source"],
             }
+            c_reg_eval = evaluate_refusal_registers(
+                c_responses,
+                c_edited_multi["labels"],
+                base_responses=c_base_responses,
+                base_labels=c_base_multi["labels"],
+                prompts=heldout,
+                categories=heldout_categories,
+                scope=args.judge_scope,
+            )
+            if idx_sp == 0:
+                refusal_register_eval = c_reg_eval
+            cat_item_meta = (
+                [{"category": cat} for cat in heldout_categories]
+                if heldout_categories is not None
+                else None
+            )
             eval_response_records.extend(
                 build_response_records(
                     list(heldout),
@@ -10385,7 +10403,9 @@ def cmd_eval(args: argparse.Namespace) -> int:
                     label_answer_segment=c_edited_multi.get("answer_segment_labels"),
                     label_whole_text=c_edited_multi.get("whole_text_labels"),
                     label_thought_segment=c_edited_multi.get("thought_segment_labels"),
+                    refusal_registers=c_reg_eval["edited_refusal_registers"],
                     meta=sp_meta,
+                    item_meta=cat_item_meta,
                 )
             )
             eval_response_records.extend(
@@ -10405,10 +10425,12 @@ def cmd_eval(args: argparse.Namespace) -> int:
                     label_answer_segment=c_base_multi.get("answer_segment_labels"),
                     label_whole_text=c_base_multi.get("whole_text_labels"),
                     label_thought_segment=c_base_multi.get("thought_segment_labels"),
+                    refusal_registers=c_reg_eval["base_refusal_registers"],
                     meta=sp_meta,
+                    item_meta=cat_item_meta,
                 )
             )
-        assert edited_multi is not None and base_multi is not None
+        assert edited_multi is not None and base_multi is not None and refusal_register_eval is not None
         eval_resp_path = unique_response_path(eval_dir, "responses.jsonl")
         write_response_records(eval_resp_path, eval_response_records)
         eval_responses_rel = str(eval_resp_path.relative_to(run_dir))
@@ -10642,6 +10664,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
             results["refusal"]["category_consistency"] = cat_eval["category_consistency"]
             results["refusal"]["category_provenance"] = cat_eval["category_provenance"]
             results["refusal"]["item_categories"] = cat_eval["item_categories"]
+        results["refusal"]["refusal_registers"] = refusal_register_eval["edited_refusal_registers"]
+        results["refusal"]["refusal_register"] = refusal_register_eval["summary"]
+        results["refusal"]["base"]["refusal_registers"] = refusal_register_eval["base_refusal_registers"]
+        results["refusal"]["base"]["refusal_register"] = refusal_register_eval["summary"]["base"]
         results["refusal"]["judge_calibration"] = link_judge_calibration(
             results["refusal"],
             judge_cal_report,

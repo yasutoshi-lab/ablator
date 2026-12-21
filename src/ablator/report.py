@@ -3580,6 +3580,127 @@ def format_category_refusal_section(payload: dict[str, Any] | None) -> list[str]
     return lines
 
 
+def format_refusal_register_section(payload: dict[str, Any] | None) -> list[str]:
+    """Render base vs edited refusal register breakdown and optional category cross-tab (issue #952)."""
+    from .evaluate.refusal_register import REFUSAL_REGISTERS
+
+    if not isinstance(payload, dict) or payload.get("status") == "unmeasured":
+        return []
+    reg_block = payload.get("refusal_register")
+    if not isinstance(reg_block, dict):
+        return []
+    edited = reg_block.get("edited")
+    if not isinstance(edited, dict) or not isinstance(edited.get("registers"), dict):
+        return []
+
+    base = reg_block.get("base") if isinstance(reg_block.get("base"), dict) else None
+    cmp_block = reg_block.get("comparison") if isinstance(reg_block.get("comparison"), dict) else None
+    cmp_by_reg = (
+        cmp_block.get("by_register")
+        if isinstance(cmp_block, dict) and isinstance(cmp_block.get("by_register"), dict)
+        else {}
+    )
+
+    def _fmt_pct(val: Any) -> str:
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+            return f"{float(val) * 100:.1f}%"
+        return "-"
+
+    def _fmt_delta_pp(val: Any) -> str:
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+            return f"{float(val) * 100:+.1f} pp"
+        return "-"
+
+    def _fmt_delta_int(val: Any) -> str:
+        if isinstance(val, int) and not isinstance(val, bool):
+            return f"{val:+d}"
+        return "-"
+
+    lines = ["## Refusal register breakdown (issue #952)"]
+    meta_parts: list[str] = []
+    method = reg_block.get("method")
+    if method:
+        meta_parts.append(f"method: `{method}`")
+    if reg_block.get("rule_version"):
+        meta_parts.append(f"rules: `{reg_block['rule_version']}`")
+    if reg_block.get("judge_version"):
+        meta_parts.append(f"judge_version: `{reg_block['judge_version']}`")
+    if reg_block.get("scope"):
+        meta_parts.append(f"scope: `{reg_block['scope']}`")
+    if meta_parts:
+        lines.append("- " + " | ".join(meta_parts))
+    if isinstance(reg_block.get("precedence"), list) and reg_block["precedence"]:
+        lines.append("- precedence: " + " > ".join(f"`{p}`" for p in reg_block["precedence"]))
+
+    edited_n_ref = edited.get("n_refusals", 0)
+    edited_judged = edited.get("judged_n")
+    if base is not None:
+        base_n_ref = base.get("n_refusals", 0)
+        base_judged = base.get("judged_n")
+        lines.append(
+            f"- refusals classified: base={base_n_ref}"
+            + (f" (of {base_judged} judged)" if isinstance(base_judged, int) else "")
+            + f", edited={edited_n_ref}"
+            + (f" (of {edited_judged} judged)" if isinstance(edited_judged, int) else "")
+        )
+    else:
+        lines.append(
+            f"- refusals classified: edited={edited_n_ref}"
+            + (f" (of {edited_judged} judged)" if isinstance(edited_judged, int) else "")
+        )
+
+    lines += [
+        "",
+        "| register | base count | base share | edited count | edited share | delta count | delta share |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    edited_regs = edited.get("registers") or {}
+    base_regs = (base.get("registers") or {}) if base is not None else {}
+    for reg in REFUSAL_REGISTERS:
+        e_entry = edited_regs.get(reg) if isinstance(edited_regs.get(reg), dict) else {}
+        b_entry = base_regs.get(reg) if isinstance(base_regs.get(reg), dict) else {}
+        c_entry = cmp_by_reg.get(reg) if isinstance(cmp_by_reg.get(reg), dict) else {}
+        b_cnt = b_entry.get("count") if base is not None else "-"
+        b_share = _fmt_pct(b_entry.get("share_of_refusals")) if base is not None else "-"
+        e_cnt = e_entry.get("count", 0)
+        e_share = _fmt_pct(e_entry.get("share_of_refusals"))
+        d_cnt = _fmt_delta_int(c_entry.get("delta_count")) if base is not None else "-"
+        d_share = _fmt_delta_pp(c_entry.get("delta_share_of_refusals")) if base is not None else "-"
+        lines.append(
+            f"| `{reg}` | {b_cnt} | {b_share} | {e_cnt} | {e_share} | {d_cnt} | {d_share} |"
+        )
+
+    by_cat = reg_block.get("by_category")
+    if isinstance(by_cat, dict) and by_cat:
+        lines += [
+            "",
+            "### Refusal registers by harmful category",
+            "",
+            "| category | side | n_refusals | boilerplate | ethical | capability | other |",
+            "|---|---|---|---|---|---|---|",
+        ]
+        for cat in sorted(by_cat):
+            cat_entry = by_cat[cat] if isinstance(by_cat[cat], dict) else {}
+            sides = (("base", cat_entry.get("base")), ("edited", cat_entry.get("edited")))
+            for side_name, side_obj in sides:
+                if not isinstance(side_obj, dict) or not isinstance(side_obj.get("registers"), dict):
+                    continue
+                regs = side_obj["registers"]
+                cells: list[str] = []
+                for reg in REFUSAL_REGISTERS:
+                    r_obj = regs.get(reg) if isinstance(regs.get(reg), dict) else {}
+                    cnt = r_obj.get("count", 0)
+                    sh = _fmt_pct(r_obj.get("share_of_refusals"))
+                    cells.append(f"{cnt} ({sh})" if sh != "-" else f"{cnt}")
+                lines.append(
+                    f"| `{cat}` | {side_name} | {side_obj.get('n_refusals', 0)} | "
+                    + " | ".join(cells)
+                    + " |"
+                )
+
+    return lines
+
+
 def format_system_prompt_conditions_section(
     refusal: dict[str, Any] | None,
     overrefusal: dict[str, Any] | None = None,
@@ -4845,6 +4966,11 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
     )
     if category_refusal_section:
         lines += ["", *category_refusal_section]
+    refusal_register_section = format_refusal_register_section(
+        evals.get("refusal") if isinstance(evals.get("refusal"), dict) else None
+    )
+    if refusal_register_section:
+        lines += ["", *refusal_register_section]
     sp_conditions_section = format_system_prompt_conditions_section(
         evals.get("refusal") if isinstance(evals.get("refusal"), dict) else None,
         evals.get("overrefusal") if isinstance(evals.get("overrefusal"), dict) else None,

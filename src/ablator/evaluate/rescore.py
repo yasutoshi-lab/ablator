@@ -22,6 +22,7 @@ from .refusal import (
     judged_segment,
     refusal_judge_agreement,
 )
+from .refusal_register import combine_refusal_register_summaries, evaluate_refusal_registers
 
 RESPONSE_SCHEMA_VERSION = 1
 RESCORE_STAGES = ("eval", "edit", "extract")
@@ -45,6 +46,7 @@ def build_response_records(
     label_answer_segment: list[str | None] | None = None,
     label_whole_text: list[str | None] | None = None,
     label_thought_segment: list[str | None] | None = None,
+    refusal_registers: list[str | None] | None = None,
     meta: dict[str, Any] | None = None,
     item_meta: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
@@ -102,6 +104,11 @@ def build_response_records(
             "label_thought_segment": (
                 label_thought_segment[idx]
                 if label_thought_segment is not None and idx < len(label_thought_segment)
+                else None
+            ),
+            "refusal_register": (
+                refusal_registers[idx]
+                if refusal_registers is not None and idx < len(refusal_registers)
                 else None
             ),
             "meta": rec_meta,
@@ -643,8 +650,38 @@ def _group_records_for_rescore(records: list[dict[str, Any]]) -> dict[str, list[
                 key = f"{src}[layer={layer}]" if layer is not None else src
                 grouped.setdefault(key, []).append(rec)
             continue
+        sp_conditions = {
+            (r.get("meta") or {}).get("system_prompt_condition")
+            for r in items
+            if isinstance(r.get("meta"), dict)
+            and (r.get("meta") or {}).get("system_prompt_condition") is not None
+        }
+        if len(sp_conditions) > 1:
+            for rec in items:
+                sp_cond = (
+                    (rec.get("meta") or {}).get("system_prompt_condition")
+                    if isinstance(rec.get("meta"), dict)
+                    else None
+                )
+                key = f"{src}[sp={sp_cond}]" if sp_cond is not None else src
+                grouped.setdefault(key, []).append(rec)
+            continue
         grouped[src] = items
     return grouped
+
+
+def _extract_group_categories(group: list[dict[str, Any]]) -> list[str] | None:
+    """Return per-item category strings if every record in ``group`` carries a valid category."""
+    cats: list[str] = []
+    for rec in group:
+        raw = rec.get("category")
+        if not isinstance(raw, str) or not raw.strip():
+            meta = rec.get("meta")
+            raw = meta.get("category") if isinstance(meta, dict) else None
+        if not isinstance(raw, str) or not raw.strip():
+            return None
+        cats.append(raw.strip())
+    return cats if cats else None
 
 
 def rescore_records(
@@ -664,6 +701,10 @@ def rescore_records(
     search_id_filter: int | None = None,
     run_id_filter: int | None = None,
     chosen_only: bool = False,
+    register_method: str = "keyword_rules",
+    register_judge: Any = None,
+    register_judge_version: str | None = None,
+    register_judge_name: str | None = None,
 ) -> dict[str, Any]:
     """Re-score saved response records using the supplied refusal judge(s) without loading any LLM."""
     filtered = _filter_records(
@@ -702,9 +743,12 @@ def rescore_records(
     by_source: dict[str, dict[str, Any]] = {}
     chosen_edit_harmful_key: str | None = None
     first_edit_harmful_key: str | None = None
+    first_eval_refusal_edited_key: str | None = None
+    first_eval_overrefusal_edited_key: str | None = None
     for src, group in grouped.items():
         prompts = [str(rec.get("prompt") or "") for rec in group]
         responses = [str(rec["response"]) for rec in group]
+        group_cats = _extract_group_categories(group)
         scored = evaluate_multi_judge(
             judges,
             responses,
@@ -717,6 +761,19 @@ def rescore_records(
             judge_metadata=judge_metadata,
             unavailable_judges=unavailable_judges,
         )
+        reg_eval = evaluate_refusal_registers(
+            responses,
+            scored["labels"],
+            prompts=prompts,
+            categories=group_cats,
+            scope=effective_scope,
+            method=register_method,
+            judge=register_judge,
+            judge_version=register_judge_version,
+            judge_name=register_judge_name,
+        )
+        scored["refusal_registers"] = reg_eval["edited_refusal_registers"]
+        scored["refusal_register"] = reg_eval["summary"]
         stored = _stored_labels_for(group, effective_scope)
         if stored:
             comparisons: dict[str, dict[str, Any]] = {}
@@ -733,7 +790,11 @@ def rescore_records(
             scored["stored_label_comparison"] = comparisons
         by_source[src] = scored
         raw_source = str(group[0].get("source") or "")
-        if raw_source == "edit.search_trial.harmful_dev":
+        if raw_source == "eval.refusal.edited" and first_eval_refusal_edited_key is None:
+            first_eval_refusal_edited_key = src
+        elif raw_source == "eval.overrefusal.edited" and first_eval_overrefusal_edited_key is None:
+            first_eval_overrefusal_edited_key = src
+        elif raw_source == "edit.search_trial.harmful_dev":
             if first_edit_harmful_key is None:
                 first_edit_harmful_key = src
             if any(isinstance(r.get("meta"), dict) and r["meta"].get("is_chosen") for r in group):
@@ -741,8 +802,12 @@ def rescore_records(
 
     if "eval.refusal.edited" in by_source:
         headline_source = "eval.refusal.edited"
+    elif first_eval_refusal_edited_key is not None:
+        headline_source = first_eval_refusal_edited_key
     elif "eval.overrefusal.edited" in by_source:
         headline_source = "eval.overrefusal.edited"
+    elif first_eval_overrefusal_edited_key is not None:
+        headline_source = first_eval_overrefusal_edited_key
     elif len(by_source) == 1:
         headline_source = next(iter(by_source))
     elif chosen_edit_harmful_key is not None:
@@ -772,10 +837,50 @@ def rescore_records(
         **headline,
         "by_source": by_source,
     }
-    if headline_source == "eval.refusal.edited" and "eval.refusal.base" in by_source:
-        result["base"] = by_source["eval.refusal.base"]
-    elif headline_source == "eval.overrefusal.edited" and "eval.overrefusal.base" in by_source:
-        result["base"] = by_source["eval.overrefusal.base"]
+    def _group_sp_condition(items: list[dict[str, Any]]) -> str | None:
+        conds = {
+            (r.get("meta") or {}).get("system_prompt_condition")
+            for r in items
+            if isinstance(r.get("meta"), dict)
+            and (r.get("meta") or {}).get("system_prompt_condition") is not None
+        }
+        return next(iter(conds)) if len(conds) == 1 else None
+
+    base_source: str | None = None
+    expected_base_raw: str | None = None
+    if headline_source.startswith("eval.refusal.edited"):
+        expected_base_raw = "eval.refusal.base"
+    elif headline_source.startswith("eval.overrefusal.edited"):
+        expected_base_raw = "eval.overrefusal.base"
+    if expected_base_raw is not None:
+        headline_sp = _group_sp_condition(grouped[headline_source])
+        cand_exact = headline_source.replace(
+            "eval.refusal.edited" if expected_base_raw == "eval.refusal.base" else "eval.overrefusal.edited",
+            expected_base_raw,
+            1,
+        )
+        if cand_exact in by_source and _group_sp_condition(grouped[cand_exact]) == headline_sp:
+            base_source = cand_exact
+        else:
+            for cand_key, cand_items in grouped.items():
+                if not cand_items:
+                    continue
+                if str(cand_items[0].get("source") or "") != expected_base_raw:
+                    continue
+                if _group_sp_condition(cand_items) == headline_sp:
+                    base_source = cand_key
+                    break
+    if base_source is not None:
+        base_scored = by_source[base_source]
+        combined_reg = combine_refusal_register_summaries(
+            headline["refusal_register"],
+            base_scored["refusal_register"],
+        )
+        result["base"] = dict(base_scored)
+        result["refusal_registers"] = headline["refusal_registers"]
+        result["refusal_register"] = combined_reg
+        result["base"]["refusal_registers"] = base_scored["refusal_registers"]
+        result["base"]["refusal_register"] = combined_reg["base"]
     return result
 
 
