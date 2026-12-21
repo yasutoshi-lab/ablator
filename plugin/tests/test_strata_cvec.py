@@ -206,6 +206,7 @@ def test_strata_plan_and_serve_wire_cvec_args_and_record(made, hf, tmp_path, mon
         "scale": -1.25,
         "mode": "project",
         "arch": "qwen35moe",
+        "sha256": cvec_mod.sha256_file(cv),
     }
 
     # Per-request cvec=0 (base) vs cvec=1 (projected) on the same resident server
@@ -292,6 +293,60 @@ def test_strata_request_payload_validation():
     for bad in (-1, 2, "0", "1", 1.0):
         with pytest.raises(ValueError, match="cvec must be"):
             serve_mod.request_payload(body, cvec=bad)  # type: ignore[arg-type]
+
+
+def _write_minimal_model_gguf(path: Path, arch: str) -> None:
+    import struct
+
+    buf = bytearray()
+    buf += cvec_mod.GGUF_MAGIC
+    buf += struct.pack("<IQQ", cvec_mod.GGUF_VERSION, 0, 1)
+    buf += cvec_mod._pack_gguf_str("general.architecture")
+    buf += struct.pack("<I", cvec_mod.GGUF_TYPE_STRING)
+    buf += cvec_mod._pack_gguf_str(arch)
+    path.write_bytes(bytes(buf))
+
+
+def test_strata_cvec_checks_gguf_header_arch_and_records_sha256_and_detects_swap(made, hf, tmp_path: Path, monkeypatch):
+    """Issue #1280: check_cvec_family reads GGUF general.architecture, rejects unsupported GGUF even under
+    default --arch, records cvec sha256 in Plan.record, and detects cvec file replacement during startup."""
+    cv = tmp_path / "dir.gguf"
+    cvec_mod.write_control_vector_gguf(cv, {1: [1.0, 0.0]}, model_hint="qwen35moe")
+    expected_sha = cvec_mod.sha256_file(cv)
+
+    # 1. Unsupported GGUF architecture (`llama`) must be refused even when default arch="qwen35moe" is passed.
+    gguf_llama = tmp_path / "llama.gguf"
+    _write_minimal_model_gguf(gguf_llama, "llama")
+    assert cvec_mod.read_gguf_architecture(gguf_llama) == "llama"
+    with pytest.raises(ValueError, match="Flash-Next / qwen / coder"):
+        cvec_mod.cvec_engine_args(cv, arch="qwen35moe", gguf=gguf_llama)
+
+    # 2. Supported GGUF (`qwen35moe`) succeeds and records sha256 in Plan.record["cvec"].
+    gguf_qwen = tmp_path / "qwen.gguf"
+    _write_minimal_model_gguf(gguf_qwen, "qwen35moe")
+    monkeypatch.setattr(serve_mod.llama_serve, "process_start", lambda pid: 88)
+    _, p = serve_mod.serve(
+        made, gguf_qwen, hf, alias="qwen", ctx=4096, slots=1, ram_budget=None, log=tmp_path / "log",
+        port=8045, unit=None, run=_fake_run, popen=_FakeServer, sleep=lambda s: None,
+        is_free=lambda h, p: True, lock_dir=tmp_path, echo=lambda s: None,
+        arch="qwen35moe", control_vector=cv,
+    )
+    rec = p.record(made, gguf_qwen, 1234)
+    assert rec["cvec"]["sha256"] == expected_sha
+
+    # 3. Replacing cvec file while the server loads is detected and rejected.
+    class _SwapCvecServer(_FakeServer):
+        def __init__(self, argv, **kw):
+            super().__init__(argv, **kw)
+            cvec_mod.write_control_vector_gguf(cv, {1: [0.0, 1.0]}, model_hint="qwen35moe")
+
+    with pytest.raises(RuntimeError, match="changed while Strata's server loaded it"):
+        serve_mod.serve(
+            made, gguf_qwen, hf, alias="qwen", ctx=4096, slots=1, ram_budget=None, log=tmp_path / "log2",
+            port=8046, unit=None, run=_fake_run, popen=_SwapCvecServer, sleep=lambda s: None,
+            is_free=lambda h, p: True, lock_dir=tmp_path, echo=lambda s: None,
+            arch="qwen35moe", control_vector=cv,
+        )
 
 
 def test_strata_cvec_engine_args_validation():

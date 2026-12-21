@@ -185,6 +185,7 @@ def plan(engine: build_mod.StrataBuild, py: Path, gguf: Path, tok: Path, *, alia
         scale=control_vector_scale,
         mode=cvec_mode,
         arch=arch,
+        gguf=gguf,
         allow_unsupported_family=allow_unsupported_cvec_family,
     )
     config = {"exe": str(engine.program()), "args": ["--model", str(gguf), "--max-context", str(ctx), *cvec_args],
@@ -260,12 +261,13 @@ def serve(engine: build_mod.StrataBuild, gguf: Path, hf_dir: Path, *, alias: str
     cvec_path = Path(control_vector).resolve() if control_vector is not None else None
     if cvec_path is not None and not cvec_path.is_file():
         raise RuntimeError(f"{cvec_path} is not a file")
-    # Validate cvec options and model-family guard before doing venv/tokenizer setup or taking port locks.
+    # Validate cvec options and model-family guard (reading GGUF header) before setup or port locks (issue #1280).
     cvec_mod.cvec_engine_args(
         cvec_path,
         scale=control_vector_scale,
         mode=cvec_mode,
         arch=arch,
+        gguf=gguf,
         allow_unsupported_family=allow_unsupported_cvec_family,
         warn_unsupported=False,
     )
@@ -290,6 +292,10 @@ def serve(engine: build_mod.StrataBuild, gguf: Path, hf_dir: Path, *, alias: str
                  cvec_mode=cvec_mode, allow_unsupported_cvec_family=allow_unsupported_cvec_family)
         # read before anything else when the caller chose the tokenizer by them, so a file replaced since is caught
         p.loaded_source, loaded_file = chosen if chosen is not None else (verified_source(gguf), fingerprint(gguf))
+        loaded_cvec_fp = fingerprint(cvec_path) if cvec_path is not None else None
+        loaded_cvec_sha = cvec_mod.sha256_file(cvec_path) if cvec_path is not None else None
+        if p.cvec is not None and loaded_cvec_sha is not None:
+            p.cvec["sha256"] = loaded_cvec_sha
         echo(f"starting Strata's server: {shlex.join(p.argv)}")
         proc = start(p, cwd=terminal(engine), log=log, popen=popen, sleep=sleep)
         if proc is None:
@@ -302,5 +308,12 @@ def serve(engine: build_mod.StrataBuild, gguf: Path, hf_dir: Path, *, alias: str
             # the file or its sidecar changed while the server loaded, so which one it read cannot be named
             llama_serve.stop(proc)
             raise RuntimeError(f"{gguf} or its sidecar changed while Strata's server loaded it; start it again")
+        if cvec_path is not None and (
+            fingerprint(cvec_path) != loaded_cvec_fp or cvec_mod.sha256_file(cvec_path) != loaded_cvec_sha
+        ):
+            llama_serve.stop(proc)
+            raise RuntimeError(
+                f"{cvec_path} changed while Strata's server loaded it; start it again (issue #1280)"
+            )
         echo("server: " + json.dumps(p.record(engine, gguf, proc.pid), sort_keys=True))
         return proc, p

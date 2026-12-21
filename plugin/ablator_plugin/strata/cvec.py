@@ -6,6 +6,7 @@ on one resident server without rewriting the model GGUF.
 """
 from __future__ import annotations
 
+import hashlib
 import math
 import os
 import struct
@@ -29,6 +30,7 @@ GGUF_TYPE_INT32 = 5
 GGUF_TYPE_FLOAT32 = 6
 GGUF_TYPE_BOOL = 7
 GGUF_TYPE_STRING = 8
+GGUF_TYPE_ARRAY = 9
 GGUF_TYPE_UINT64 = 10
 GGUF_TYPE_INT64 = 11
 GGUF_TYPE_FLOAT64 = 12
@@ -279,24 +281,100 @@ def read_control_vector_gguf(path: Path | str) -> tuple[dict[str, Any], dict[int
     return metadata, directions
 
 
+def sha256_file(path: Path | str) -> str:
+    """Compute SHA-256 hex digest of a file in chunks (issue #1280)."""
+    h = hashlib.sha256()
+    with open(Path(path), "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _skip_gguf_value(f, vtype: int) -> Any:
+    if vtype == GGUF_TYPE_STRING:
+        raw_len = f.read(8)
+        if len(raw_len) < 8:
+            raise ValueError("truncated GGUF string length")
+        (n,) = struct.unpack("<Q", raw_len)
+        raw = f.read(n)
+        if len(raw) < n:
+            raise ValueError("truncated GGUF string payload")
+        return raw.decode("utf-8", errors="replace")
+    if vtype == GGUF_TYPE_ARRAY:
+        hdr = f.read(12)
+        if len(hdr) < 12:
+            raise ValueError("truncated GGUF array header")
+        elem_type, count = struct.unpack("<IQ", hdr)
+        for _ in range(count):
+            _skip_gguf_value(f, elem_type)
+        return None
+    if vtype in _GGUF_SCALAR_FMTS:
+        fmt, size = _GGUF_SCALAR_FMTS[vtype]
+        raw = f.read(size)
+        if len(raw) < size:
+            raise ValueError("truncated GGUF scalar")
+        return struct.unpack(fmt, raw)[0]
+    raise ValueError(f"unsupported GGUF metadata type {vtype}")
+
+
+def read_gguf_architecture(path: Path | str) -> str | None:
+    """Read `general.architecture` from a GGUF v2/v3 header, or return None if not a valid GGUF header
+    (issue #1280)."""
+    p = Path(path)
+    if not p.is_file():
+        return None
+    try:
+        with open(p, "rb") as f:
+            hdr = f.read(24)
+            if len(hdr) < 24 or hdr[:4] != GGUF_MAGIC:
+                return None
+            version, _n_tensors, n_kv = struct.unpack("<IQQ", hdr[4:24])
+            if version not in (2, 3):
+                return None
+            for _ in range(n_kv):
+                key = _skip_gguf_value(f, GGUF_TYPE_STRING)
+                raw_t = f.read(4)
+                if len(raw_t) < 4:
+                    return None
+                (vtype,) = struct.unpack("<I", raw_t)
+                val = _skip_gguf_value(f, vtype)
+                if key == "general.architecture" and isinstance(val, str) and val.strip():
+                    return val.strip()
+    except (OSError, ValueError, struct.error):
+        return None
+    return None
+
+
 def cvec_engine_args(
     control_vector: Path | str | None,
     *,
     scale: float = 1.0,
     mode: str | None = None,
     arch: str = "qwen35moe",
+    gguf: Path | str | None = None,
     allow_unsupported_family: bool = False,
     warn_unsupported: bool = True,
 ) -> tuple[list[str], dict[str, Any] | None]:
-    """Validate and build Strata engine CLI args for control vector projection (issue #1116).
+    """Validate and build Strata engine CLI args for control vector projection (issue #1116, #1280).
 
-    Returns `(argv_fragment, record_dict)` where both are empty/None when `control_vector` is None.
+    When `gguf` carries a readable `general.architecture` header, validates that actual architecture with
+    `check_cvec_family` and refuses mismatches against an explicit `--arch`. Records `sha256` of the cvec
+    file when it exists on disk.
     """
     if control_vector is None:
         if mode is not None:
             raise ValueError("cvec_mode cannot be set without control_vector (issue #1116)")
         return [], None
-    check_cvec_family(arch, allow_unsupported=allow_unsupported_family, warn=warn_unsupported)
+    gguf_arch = read_gguf_architecture(gguf) if gguf is not None else None
+    effective_arch = gguf_arch or arch
+    if gguf_arch is not None and arch and gguf_arch.strip().lower() != str(arch).strip().lower():
+        if not is_supported_cvec_family(gguf_arch):
+            check_cvec_family(gguf_arch, allow_unsupported=allow_unsupported_family, warn=warn_unsupported)
+        raise ValueError(
+            f"GGUF general.architecture is {gguf_arch!r}, which does not match --arch {arch!r}; "
+            "pass matching --arch for the GGUF model (issue #1280)"
+        )
+    check_cvec_family(effective_arch, allow_unsupported=allow_unsupported_family, warn=warn_unsupported)
     if isinstance(scale, bool) or not isinstance(scale, (int, float)) or not math.isfinite(float(scale)):
         raise ValueError(f"control_vector_scale must be a finite number, got {scale!r} (issue #1116)")
     effective_mode = "project" if mode is None else str(mode).strip().lower()
@@ -306,11 +384,12 @@ def cvec_engine_args(
     scale_val = float(scale)
     spec = f"{cvec_path}:{scale_val}"
     args = ["--control-vector-scaled", spec, "--cvec-mode", effective_mode]
-    info = {
+    info: dict[str, Any] = {
         "path": str(cvec_path),
         "scale": scale_val,
         "mode": effective_mode,
-        "arch": arch,
+        "arch": effective_arch,
+        "sha256": sha256_file(cvec_path) if cvec_path.is_file() else None,
     }
     return args, info
 
