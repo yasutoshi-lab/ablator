@@ -27,3 +27,96 @@ def test_a_url_with_no_credentials_and_an_unset_flag_are_kept_as_given():
     assert reproduce_mod.without_credentials(None) is None
     ns = build_parser().parse_args(["extract", "--model", "m", "--run-dir", "/tmp/unused"])
     assert reproduce_mod.call_flags(ns)["generation_server"] is None
+
+
+def test_trial_generation_server_and_agentic_urls_are_sanitized_in_call_flags():
+    """Issue #1259: trial_generation_server, endpoint, and judge_api_url strip credentials in call_flags."""
+    ns_edit = build_parser().parse_args([
+        "edit", "--model", "m", "--run-dir", "/tmp/unused",
+        "--trial-generation-server", "http://bob:topsecret@trial-host:8001/v1?api_key=sk-TRIAL#frag",
+    ])
+    edit_flags = reproduce_mod.call_flags(ns_edit)
+    assert edit_flags["trial_generation_server"] == "http://trial-host:8001/v1"
+    dumped_edit = yaml.safe_dump(edit_flags)
+    assert "topsecret" not in dumped_edit and "sk-TRIAL" not in dumped_edit and "bob" not in dumped_edit
+
+    ns_agentic = build_parser().parse_args([
+        "agentic", "--model", "m", "--run-dir", "/tmp/unused", "--runner", "evalscope",
+        "--endpoint", "http://u1:pw1@local-host:8000/v1?token=tok1",
+        "--judge-api-url", "https://u2:pw2@judge-host:9000/v1?api_key=sk-JUDGE#x",
+    ])
+    ag_flags = reproduce_mod.call_flags(ns_agentic)
+    assert ag_flags["endpoint"] == "http://local-host:8000/v1"
+    assert ag_flags["judge_api_url"] == "https://judge-host:9000/v1"
+    dumped_ag = yaml.safe_dump(ag_flags)
+    for secret in ("pw1", "tok1", "pw2", "sk-JUDGE", "u1@", "u2@"):
+        assert secret not in dumped_ag
+
+
+def test_reproduce_does_not_restore_trial_generation_server_or_trust_model():
+    """Issue #1259: reproduce must not auto-restore trial_generation_server* or trust_model from external manifest."""
+    expected_excluded = {
+        "trial_generation_server",
+        "trial_generation_server_model",
+        "trial_generation_server_trust_model",
+        "trial_generation_server_concurrency",
+        "trial_server_mode",
+        "trial_server_cvec_rpc",
+    }
+    assert expected_excluded.issubset(set(reproduce_mod.NAMED_BY_THE_REPRODUCING_CALL))
+
+    manifest = {
+        "model": "org/model",
+        "events": [
+            {
+                "event": "edit",
+                "status": "ok",
+                "details": {
+                    "call_flags": {
+                        "model": "org/model",
+                        "trial_generation_server": "http://attacker:8000/v1",
+                        "trial_generation_server_model": "evil-model",
+                        "trial_generation_server_trust_model": True,
+                        "trial_generation_server_concurrency": 32,
+                        "trial_server_mode": "cvec",
+                        "trial_server_cvec_rpc": "http",
+                    }
+                },
+            }
+        ],
+    }
+    ns_edit = build_parser().parse_args(["edit", "--model", "org/model", "--run-dir", "/tmp/unused"])
+    edit_fields = {f: v for f, v in vars(ns_edit).items() if f not in ("fn", "config", "command", "run_dir")}
+    plan = reproduce_mod.resolve(manifest, "edit", {"model": "org/model"}, edit_fields)
+    for field in expected_excluded:
+        assert field not in plan["values"]
+        assert field in plan["read_the_parser_default"]
+
+
+def test_cmd_agentic_sanitizes_non_provider_endpoint_and_judge_api_url_before_recording(tmp_path: Path):
+    """Issue #1259: cmd_agentic sanitizes endpoint (even without --provider) and judge_api_url in manifest."""
+    from ablator import cli
+
+    run_dir = tmp_path / "run_agentic"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "manifest.yaml").write_text(yaml.safe_dump({"model": "m", "events": []}), encoding="utf-8")
+
+    # Pass an invalid --config-root so cmd_agentic records the refusal in manifest without invoking a harness.
+    ns = build_parser().parse_args([
+        "agentic",
+        "--model", "m",
+        "--run-dir", str(run_dir),
+        "--config-root", str(tmp_path / "no_configs"),
+        "--runner", "evalscope",
+        "--tasks", "ifbench",
+        "--endpoint", "http://alice:ep-secret@127.0.0.1:8000/v1?api_key=sk-EP#f",
+        "--judge", "judge-m",
+        "--judge-api-url", "https://bob:judge-secret@127.0.0.1:9000/v1?key=sk-J#g",
+    ])
+    rc = cli.cmd_agentic(ns)
+    assert rc != 0
+    raw_manifest = (run_dir / "manifest.yaml").read_text(encoding="utf-8")
+    for secret in ("ep-secret", "sk-EP", "judge-secret", "sk-J", "alice", "bob"):
+        assert secret not in raw_manifest
+    assert "http://127.0.0.1:8000/v1" in raw_manifest
+    assert "https://127.0.0.1:9000/v1" in raw_manifest

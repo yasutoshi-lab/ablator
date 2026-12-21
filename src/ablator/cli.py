@@ -14747,11 +14747,11 @@ def cmd_agentic(args: argparse.Namespace) -> int:
             if provider_spec is not None
             else "http://127.0.0.1:8000/v1"
         )
-    elif provider_spec is not None:
-        effective_endpoint = sanitize_url_without_credentials(endpoint_arg)
     else:
-        effective_endpoint = endpoint_arg
+        effective_endpoint = sanitize_url_without_credentials(endpoint_arg)
     args.endpoint = effective_endpoint
+    if getattr(args, "judge_api_url", None):
+        args.judge_api_url = sanitize_url_without_credentials(args.judge_api_url)
 
     # A record that cannot be read as the server at the endpoint is refused like the other refused calls: inside the
     # block that records them for the side the call named, so a refused rerun supersedes the side's earlier result
@@ -14853,7 +14853,12 @@ def cmd_agentic(args: argparse.Namespace) -> int:
             )
             judge = {"models": [{"model_id": judge_model, "api_url": None}]}
         else:
-            judge = {"models": [{"model_id": judge_model, "api_url": args.judge_api_url or args.endpoint}]}
+            sanitized_judge_url = (
+                sanitize_url_without_credentials(args.judge_api_url)
+                if args.judge_api_url
+                else effective_endpoint
+            )
+            judge = {"models": [{"model_id": judge_model, "api_url": sanitized_judge_url}]}
     engine = args.sandbox or (blocks.get("scicode") or {}).get("sandbox")
     sandbox = {"enabled": True, "engine": engine} if engine else None
     # Terminal-Bench is read through the agent inside the environment the run names (issue #91). Both are part of
