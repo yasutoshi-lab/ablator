@@ -3243,7 +3243,8 @@ class StrengthSearch:
             # The count the call named is filled with the trials the run read a refusal on: the gate-passing ones
             # first, then the rest. A run that read one feasible trial still puts the other readings it has on the
             # second budget, because a longer generation can change a gate decision (issue #142, review round 8).
-            top = top_candidates(self.trace.trials, key_fn=self._select_key, feasible_fn=self._feasible,
+            top = top_candidates([t for t in self.trace.trials if not t.get("floor_probe_only")],
+                                 key_fn=self._select_key, feasible_fn=self._feasible,
                                  k=self.rescore_top_k, rule=self.selection_rule)
             rescore_pool_ranked_on = ("the trials the run read a refusal on, the gate-passing ones first and the "
                                       "rest filling the count the call named, one slot per strength. A trial the "
@@ -3320,7 +3321,8 @@ class StrengthSearch:
         # A trial whose generation was skipped has no refusal reading, so it cannot stand in the fallback either:
         # choosing it would apply an edit the run never judged on the measure the gate reads (issue #142, review
         # round 3).
-        selectable = [t for t in choice_over if not t.get("pruned_from_generation")]
+        # A floor the bisection never came down to is not a point the plain bisection would have read (issue #1312).
+        selectable = [t for t in choice_over if not t.get("pruned_from_generation") and not t.get("floor_probe_only")]
         # When every trial failed a gate and Gate Cascade skipped generation on the fallback candidate, backfill
         # full generation ONLY on that single fallback candidate so the chosen fallback carries real refusal and
         # gate readings without paying generation cost on every infeasible trial (issue #1191).
@@ -3346,7 +3348,8 @@ class StrengthSearch:
                     )
                 if choice_over is not self.trace.trials:
                     choice_over = [completed if t.get("trial_id") == fb["trial_id"] else t for t in choice_over]
-                selectable = [t for t in choice_over if not t.get("pruned_from_generation")]
+                selectable = [t for t in choice_over
+                              if not t.get("pruned_from_generation") and not t.get("floor_probe_only")]
         if not selectable:
             # Every trial the run measured was skipped before its refusal was read, so there is no reading the
             # rule could choose on. The run applies nothing, and the record says the choice is not a choice the
@@ -3465,6 +3468,7 @@ class StrengthSearch:
             "early_stop_generation": self._early_stop_record(),
             "rescored": rescored_block,
             "pruned_not_selectable": sorted(t["trial_id"] for t in choice_over if t.get("pruned_from_generation")),
+            "floor_probe_not_selectable": sorted(t["trial_id"] for t in choice_over if t.get("floor_probe_only")),
             "pool_read_for_the_choice": ("the trials the run could have chosen: the full-budget readings, without "
                                           "the trials whose generation was skipped (issue #142, review round 3)"),
             "seeded_from": self._seeded_record(),
@@ -4337,13 +4341,14 @@ class StrengthSearch:
         }
 
     def _floor_probe(self, eval_fn, hi: float, iterations: int, stage: int, observed: list,
-                     path: str) -> float | None:
+                     path: str) -> tuple[float | None, dict | None]:
         """Read the smallest step of a bisection on [0, hi] before bisecting (issue #1312).
 
-        Returns None when the option is off or the bisection has no step, 0.0 when the floor failed (the stage stops
-        there), and the floor when it passed (the bisection goes on, knowing the floor is feasible)."""
+        Returns (None, None) when the option is off or the bisection has no step, (0.0, trial) when the floor failed
+        (the stage stops there), and (floor, trial) when it passed (the bisection goes on, knowing the floor is
+        feasible)."""
         if not getattr(self, "bisect_floor_first", False) or int(iterations) < 1 or not hi > 0.0:
-            return None
+            return None, None
         floor = float(hi) / (2 ** int(iterations))
         result = eval_fn(floor)
         feasible = bool(self._feasible(result))
@@ -4355,8 +4360,24 @@ class StrengthSearch:
             "stage": int(stage), "path": path, "range_top": float(hi), "floor": floor,
             "floor_feasible": feasible, "stopped_at_floor": not feasible,
             "midpoints_not_read": int(iterations) if not feasible else 0,
+            "trial_id": result.get("trial_id"),
         })
-        return floor if feasible else 0.0
+        return (floor if feasible else 0.0), result
+
+    def _keep_floor_out_of_the_choice(self, floor: float, trial: dict | None, midpoints: list[float]) -> None:
+        """A floor that passed and that the bisection never came down to is a point the plain bisection would not
+        have measured, so it is kept out of the choice (issue #1312, PR #1318 review round 1): the selection ranks
+        every feasible trial, and an extra feasible point could win there and change the applied edit. It stays in
+        the trace and in the stage's points, which is what the monotonicity check reads."""
+        if trial is None or any(math.isclose(m, floor) for m in midpoints):
+            return
+        trial["floor_probe_only"] = True
+        trial["floor_probe_only_named_by"] = ("the smallest step read before the bisection (--bisect-floor-first); the "
+                                              "bisection never came down to it, so the plain bisection would not "
+                                              "have measured it and the choice does not read it (issue #1312)")
+        for entry in getattr(self, "_floor_first_stages", None) or []:
+            if entry.get("trial_id") == trial.get("trial_id") and entry.get("run") == getattr(self, "_run_number", 0):
+                entry["kept_out_of_the_choice"] = True
 
     def _two_phase_kl_record(self) -> dict[str, Any] | None:
         if not getattr(self, "kl_first_search", False):
@@ -4473,7 +4494,8 @@ class StrengthSearch:
         best_feasible = 0.0
         lowest_infeasible = alpha_fast
         # The same floor-first reading as the plain bisection (issue #1312), on the range the fallback bisects.
-        floor = self._floor_probe(eval_fn, alpha_fast, iterations, stage, observed, "kl_first_fallback")
+        floor, floor_trial = self._floor_probe(eval_fn, alpha_fast, iterations, stage, observed, "kl_first_fallback")
+        midpoints: list[float] = []
         if floor is not None:
             stage_record["fallback_trials"] += 1
             if floor <= 0.0:
@@ -4483,6 +4505,7 @@ class StrengthSearch:
             best_feasible = floor
         for _ in range(int(iterations)):
             mid = (lo + hi) / 2.0
+            midpoints.append(mid)
             result = eval_fn(mid)
             result["search_phase"] = "phase2_fallback"
             stage_record["fallback_trials"] += 1
@@ -4504,6 +4527,8 @@ class StrengthSearch:
                 lo = mid
             else:
                 hi = mid
+        if floor is not None:
+            self._keep_floor_out_of_the_choice(floor, floor_trial, midpoints)
         stage_record["chosen_alpha"] = float(best_feasible)
         self._phase2_stages.append(stage_record)
         return float(best_feasible)
@@ -4633,13 +4658,15 @@ class StrengthSearch:
         # The floor first (issue #1312): every midpoint is at least the smallest step, so a failed floor answers the
         # whole bisection under the monotonicity it assumes. A floor that passed is read again from the trace when
         # the bisection comes down to it, so it costs one trial at most.
-        floor = self._floor_probe(eval_fn, alpha_max, iterations, stage, observed, "binary")
+        floor, floor_trial = self._floor_probe(eval_fn, alpha_max, iterations, stage, observed, "binary")
         if floor is not None:
             if floor <= 0.0:
                 return 0.0
             best_feasible = floor
+        midpoints: list[float] = []
         for _ in range(iterations):
             mid = (lo + hi) / 2
+            midpoints.append(mid)
             result = eval_fn(mid)
             feasible = self._feasible(result)
             observed.append((mid, bool(feasible), False))
@@ -4660,6 +4687,8 @@ class StrengthSearch:
                 lo = mid
             else:
                 hi = mid
+        if floor is not None:
+            self._keep_floor_out_of_the_choice(floor, floor_trial, midpoints)
         return best_feasible
 
 

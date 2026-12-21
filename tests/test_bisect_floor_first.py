@@ -148,3 +148,34 @@ def test_cli_flag_and_tpe_refusal(tmp_path, capsys):
                    "--search-sampler", "tpe", "--bisect-floor-first"])
     assert rc == 2
     assert "--bisect-floor-first only applies to --search-sampler binary" in capsys.readouterr().err
+
+
+def test_floor_the_bisection_never_reached_is_kept_out_of_the_choice():
+    """PR #1318 review round 1: an extra feasible floor could win the selection and change the applied edit."""
+    s = _search(bisect_floor_first=True)
+    trials: list[dict] = []
+
+    def _eval(alpha: float) -> dict:
+        t = _threshold_eval(5.2, [])(alpha)
+        t["trial_id"] = len(trials)
+        trials.append(t)
+        return t
+
+    assert s._binary_search_max(_eval, 8.0, 6, stage=1) == 5.125
+    floor_trial = next(t for t in trials if t["alpha_attn"] == 0.125)
+    assert floor_trial["floor_probe_only"] is True
+    assert s._floor_first_record()["stages"][0]["kept_out_of_the_choice"] is True
+    assert not any(t.get("floor_probe_only") for t in trials if t is not floor_trial)
+
+
+def test_floor_the_bisection_came_down_to_stays_in_the_choice():
+    s = _search(bisect_floor_first=True)
+    trials: list[dict] = []
+
+    def _eval(alpha: float) -> dict:
+        t = _threshold_eval(0.13, [])(alpha)
+        trials.append(t)
+        return t
+
+    assert s._binary_search_max(_eval, 8.0, 6, stage=1) == 0.125
+    assert not any(t.get("floor_probe_only") for t in trials)
