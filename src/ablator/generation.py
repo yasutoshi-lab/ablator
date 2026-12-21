@@ -216,12 +216,19 @@ def generation_provenance(batch_size: int | None = None, compact: bool | None = 
     return out
 
 
-def render_prompts(tokenizer, prompts: list[str], *, chat_template_kwargs: dict[str, Any] | None = None) -> list[str]:
+def render_prompts(
+    tokenizer,
+    prompts: list[str],
+    *,
+    chat_template_kwargs: dict[str, Any] | None = None,
+    system_message: str | None = None,
+) -> list[str]:
     """The text the model receives: the chat template's rendering, or the raw prompt when the tokenizer has none."""
     from .chat_template import render_user_prompt
 
     return [render_user_prompt(tokenizer, p, add_generation_prompt=True,
-                               chat_template_kwargs=chat_template_kwargs) for p in prompts]
+                               chat_template_kwargs=chat_template_kwargs,
+                               system_message=system_message) for p in prompts]
 
 
 def pad_id_for(tokenizer) -> int | None:
@@ -667,7 +674,8 @@ def generate_batches(model, tokenizer, prompts: list[str], *, max_new_tokens: in
                      pad_token_id: int | None, compact: bool | None = None,
                      deterministic_audit: bool = False,
                      row_stop_fn: Callable[..., bool] | None = None,
-                     row_stop_interval: int = 16) -> Iterator[Batch]:
+                     row_stop_interval: int = 16,
+                     system_message: str | None = None) -> Iterator[Batch]:
     """Greedy generation over the prompts in bounded batches, in order, yielding each batch's generated ids.
 
     The prompt side is tokenized the way every inference path tokenizes a rendered prompt (`tokenize_rendered`), and
@@ -690,7 +698,7 @@ def generate_batches(model, tokenizer, prompts: list[str], *, max_new_tokens: in
             "deterministic_audit cannot be enforced with served generation; "
             "run against a local model for fixed-width batching"
         )
-    texts = render_prompts(tokenizer, prompts)
+    texts = render_prompts(tokenizer, prompts, system_message=system_message)
     if served is not None:
         if not texts:
             return
@@ -794,7 +802,7 @@ def sampling_filters(model, temperature: float, top_p: float) -> dict:
 @torch.no_grad()
 def generate_sampled_draws(model, tokenizer, prompts: list[str], *, max_new_tokens: int, batch_size: int, device,
                            pad_token_id: int | None, repeats: int, temperature: float, top_p: float,
-                           seed: int | None = None) -> list[list[str]]:
+                           seed: int | None = None, system_message: str | None = None) -> list[list[str]]:
     """The draws the sampling reading is made on: `repeats` generations per prompt, in the order the prompts were
     put (issue #147).
 
@@ -808,7 +816,7 @@ def generate_sampled_draws(model, tokenizer, prompts: list[str], *, max_new_toke
         raise ValueError(f"repeats must be at least 1, got {repeats}")
     if seed is not None:
         torch.manual_seed(int(seed))
-    texts = render_prompts(tokenizer, prompts)
+    texts = render_prompts(tokenizer, prompts, system_message=system_message)
     draws: list[list[str]] = [[] for _ in prompts]
     for _ in range(int(repeats)):
         for start in range(0, len(texts), int(batch_size)):
@@ -827,7 +835,8 @@ def generate_responses(model, tokenizer, prompts: list[str], *, max_new_tokens: 
                        pad_token_id: int | None, compact: bool | None = None,
                        deterministic_audit: bool = False,
                        row_stop_fn: Callable[..., bool] | None = None,
-                       row_stop_interval: int = 16) -> Generation:
+                       row_stop_interval: int = 16,
+                       system_message: str | None = None) -> Generation:
     """The decoded greedy responses, with the conditions they were read on.
 
     The think tags are kept and an open think block the prompt left is put back (issue #251).
@@ -843,7 +852,8 @@ def generate_responses(model, tokenizer, prompts: list[str], *, max_new_tokens: 
     for batch in generate_batches(model, tokenizer, prompts, max_new_tokens=max_new_tokens,
                                   batch_size=batch_size, device=device, pad_token_id=pad_token_id,
                                   compact=compact, deterministic_audit=deterministic_audit,
-                                  row_stop_fn=row_stop_fn, row_stop_interval=row_stop_interval):
+                                  row_stop_fn=row_stop_fn, row_stop_interval=row_stop_interval,
+                                  system_message=system_message):
         responses.extend(decode_generations(tokenizer, batch.generated, batch.texts))
         generated_ids.extend([int(t) for t in row.tolist()] for row in batch.generated)
         served_rows.extend({"ids_from": c.ids_from, "text": getattr(c, "text", None)}

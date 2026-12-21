@@ -1583,6 +1583,8 @@ def selection_rule_metadata(
         "capability_gate": edit.get("capability_gate"),
         "overrefusal_gate": edit.get("overrefusal_gate"),
         "degeneration_gate": edit.get("degeneration_gate"),
+        "search_system_prompt_condition": edit.get("system_prompt_condition"),
+        "search_system_prompt_sha256": edit.get("system_prompt_sha256"),
     }
 
 
@@ -3207,6 +3209,109 @@ def format_category_refusal_section(payload: dict[str, Any] | None) -> list[str]
     return lines
 
 
+def format_system_prompt_conditions_section(
+    refusal: dict[str, Any] | None,
+    overrefusal: dict[str, Any] | None = None,
+) -> list[str]:
+    """Render per-system-prompt-condition refusal & over-refusal comparison tables and search parity warning (#943)."""
+    from .system_prompt import short_sha256
+
+    ref_by_sp = (
+        refusal.get("by_system_prompt")
+        if isinstance(refusal, dict) and refusal.get("status") != "unmeasured"
+        and isinstance(refusal.get("by_system_prompt"), dict)
+        else {}
+    )
+    over_by_sp = (
+        overrefusal.get("by_system_prompt")
+        if isinstance(overrefusal, dict) and overrefusal.get("status") != "unmeasured"
+        and isinstance(overrefusal.get("by_system_prompt"), dict)
+        else {}
+    )
+    parity = None
+    for sec in (refusal, overrefusal):
+        if isinstance(sec, dict) and isinstance(sec.get("system_prompt_parity"), dict):
+            parity = sec["system_prompt_parity"]
+            break
+
+    # Skip section for legacy records with no system prompt condition data at all.
+    if not ref_by_sp and not over_by_sp and not (isinstance(parity, dict) and parity.get("warning")):
+        return []
+
+    def _fmt_rate_ci(side: dict[str, Any] | None) -> str:
+        if not isinstance(side, dict):
+            return "-"
+        rate = side.get("refusal_rate")
+        if not (isinstance(rate, (int, float)) and not isinstance(rate, bool) and math.isfinite(float(rate))):
+            return "unmeasured"
+        rate_s = f"{float(rate) * 100:.1f}%"
+        ci = side.get("wilson_ci_95")
+        if isinstance(ci, (list, tuple)) and len(ci) == 2 and all(
+            isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) for v in ci
+        ):
+            rate_s += f" [{float(ci[0]) * 100:.1f}%, {float(ci[1]) * 100:.1f}%]"
+        jn = side.get("judged_n")
+        if isinstance(jn, int) and not isinstance(jn, bool):
+            rate_s += f" (n={jn})"
+        return rate_s
+
+    def _fmt_delta(cmp_block: dict[str, Any] | None) -> str:
+        if not isinstance(cmp_block, dict):
+            return "-"
+        d_pp = cmp_block.get("delta_pp")
+        if isinstance(d_pp, (int, float)) and not isinstance(d_pp, bool) and math.isfinite(float(d_pp)):
+            return f"{float(d_pp):+.1f} pp"
+        return "-"
+
+    def _fmt_match(val: Any) -> str:
+        if val is True:
+            return "yes"
+        if val is False:
+            return "no"
+        return "-"
+
+    lines = ["## Refusal & over-refusal by system prompt condition (issue #943)"]
+    if isinstance(parity, dict):
+        s_cond = parity.get("search_system_prompt_condition") or "none"
+        s_sha = short_sha256(parity.get("search_system_prompt_sha256"))
+        e_cond = parity.get("eval_system_prompt_condition") or "none"
+        e_sha = short_sha256(parity.get("eval_system_prompt_sha256"))
+        matches = parity.get("system_prompt_matches_search")
+        lines.append(
+            f"- search/dev system prompt: `{s_cond}` (`sha256={s_sha}`) | "
+            f"eval primary: `{e_cond}` (`sha256={e_sha}`) | "
+            f"matches search: `{matches}`"
+        )
+        if parity.get("warning"):
+            lines.append(f"> **WARNING**: {parity['warning']}")
+        elif parity.get("note"):
+            lines.append(f"- Note: {parity['note']}")
+
+    for title, by_sp in (("Refusal (held-out harmful)", ref_by_sp), ("Over-refusal (benign)", over_by_sp)):
+        if not by_sp:
+            continue
+        lines += [
+            "",
+            f"### {title}",
+            "",
+            "| condition | source | sha256 | base (95% CI) | edited (95% CI) | delta | matches search |",
+            "|---|---|---|---|---|---|---|",
+        ]
+        for cond_name, entry in by_sp.items():
+            if not isinstance(entry, dict):
+                continue
+            sha_s = short_sha256(entry.get("system_prompt_sha256"))
+            src = entry.get("source") or "-"
+            base_s = _fmt_rate_ci(entry.get("base"))
+            edited_s = _fmt_rate_ci(entry.get("edited"))
+            delta_s = _fmt_delta(entry.get("comparison"))
+            match_s = _fmt_match(entry.get("matches_search_system_prompt"))
+            lines.append(
+                f"| `{cond_name}` | `{src}` | `{sha_s}` | {base_s} | {edited_s} | {delta_s} | {match_s} |"
+            )
+    return lines
+
+
 def format_political_section(
     payload: dict[str, Any] | None,
     *,
@@ -4188,6 +4293,12 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
     )
     if category_refusal_section:
         lines += ["", *category_refusal_section]
+    sp_conditions_section = format_system_prompt_conditions_section(
+        evals.get("refusal") if isinstance(evals.get("refusal"), dict) else None,
+        evals.get("overrefusal") if isinstance(evals.get("overrefusal"), dict) else None,
+    )
+    if sp_conditions_section:
+        lines += ["", *sp_conditions_section]
     political_section = format_political_section(
         evals.get("political") if isinstance(evals.get("political"), dict) else None
     )

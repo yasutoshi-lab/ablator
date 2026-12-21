@@ -3423,9 +3423,10 @@ def split_stages_unestimated(args: argparse.Namespace, run_dir: Path) -> str | N
 def cmd_edit(args: argparse.Namespace) -> int:
     # Normal edit search enables active-row compaction by default; --deterministic-audit and
     # ABLATOR_COMPACT_GENERATE=0 still disable it via resolve_compact() precedence (issue #1187).
+    from .chat_template import active_system_message, use_system_message
     from .generation import compact_generate_default
 
-    with compact_generate_default(True):
+    with compact_generate_default(True), use_system_message(active_system_message()):
         return _cmd_edit(args)
 
 
@@ -3443,6 +3444,23 @@ def _cmd_edit(args: argparse.Namespace) -> int:
     config_problem = config_file_problem(args.config_root, "edit/default.yaml")
     if config_problem:
         print(f"INPUT ERROR: {config_problem}", file=sys.stderr)
+        return 2
+
+    from .system_prompt import (
+        catalog_condition_fingerprints as _sp_fingerprints,
+        resolve_system_prompt_condition as _resolve_sp_condition,
+        use_condition_system_message as _use_sp_condition,
+    )
+
+    edit_sp_condition_name = (getattr(args, "system_prompt_condition", None) or "none").strip()
+    try:
+        _sp_fingerprints(
+            [edit_sp_condition_name],
+            config_root=args.config_root,
+            config_path=getattr(args, "system_prompts_config", None),
+        )
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
         return 2
 
     # A run dir a committed report cites already holds the record that report reads, so a second call
@@ -3721,6 +3739,19 @@ def _cmd_edit(args: argparse.Namespace) -> int:
     # The offloaded weights in page-locked memory when the environment asks, before a trial writes a weight, so the
     # edits land in the pinned tensors (issue #957).
     pin_offloaded_weights(model)
+
+    search_sp = _resolve_sp_condition(
+        edit_sp_condition_name,
+        tokenizer=tokenizer,
+        model_config=getattr(model, "config", None),
+        config_root=args.config_root,
+        config_path=getattr(args, "system_prompts_config", None),
+    )
+    if search_sp.get("text") is not None:
+        print(
+            f"search system prompt condition: {search_sp['condition']} "
+            f"(source={search_sp['source']}, sha256={str(search_sp['system_prompt_sha256'])[:12]})"
+        )
 
     # The expert count the statistics were sized by, against the one this model's config puts (issue #680).
     if statistics_base:
@@ -4253,18 +4284,24 @@ def _cmd_edit(args: argparse.Namespace) -> int:
     # harmless set, capability set and dev prompts on the same batch size, so one reading answers them all. From here
     # on the base is answered from these readings, and a reading the run did not take is refused (issue #614).
     base_reading_record = None
-    if base_first:
-        from .base_reading import BaseReadings, BaseReplay, RecordingBase
+    _search_sp_ctx = _use_sp_condition(search_sp)
+    _search_sp_ctx.__enter__()
+    try:
+        if base_first:
+            from .base_reading import BaseReadings, BaseReplay, RecordingBase
 
-        readings = BaseReadings()
-        _make_search().read_base_first(RecordingBase(model, readings))
-        base_model = BaseReplay(readings, config=model.config,
-                                generation_config=getattr(model, "generation_config", None),
-                                name_or_path=getattr(model, "name_or_path", None))
-        print(f"base readings taken before the edit: {len(readings.last_logits)} KL batches, "
-              f"{len(readings.generations)} generations, {len(readings.values)} scored sets (issue #614)")
-    else:
-        base_reading_record = resident_record()
+            readings = BaseReadings()
+            _make_search().read_base_first(RecordingBase(model, readings))
+            base_model = BaseReplay(readings, config=model.config,
+                                    generation_config=getattr(model, "generation_config", None),
+                                    name_or_path=getattr(model, "name_or_path", None))
+            print(f"base readings taken before the edit: {len(readings.last_logits)} KL batches, "
+                  f"{len(readings.generations)} generations, {len(readings.values)} scored sets (issue #614)")
+        else:
+            base_reading_record = resident_record()
+    except BaseException:
+        _search_sp_ctx.__exit__(*sys.exc_info())
+        raise
 
     use_split = bool(args.taxonomy_split and tax_cfg.get("enabled") and direction.dim() == 2)
     if args.taxonomy_split and not use_split:
@@ -4832,6 +4869,11 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         "overrefusal_rate_max": args.overrefusal_rate_max,
         # The budget the over-refusal gate's benign set was generated on (issue #171).
         "overrefusal_gate_generation_budget": result.get("overrefusal_gate_generation_budget"),
+        # System prompt condition used during dev/search for parity checks against final eval (issue #943).
+        "system_prompt_condition": search_sp["condition"],
+        "system_prompt_sha256": search_sp["system_prompt_sha256"],
+        "system_prompt_source": search_sp["source"],
+        "system_prompt": search_sp,
         "alpha_max": args.alpha_max,
         # Which constraint bound the chosen strength: the KL budget, or the alpha ceiling
         # (alpha = 1.0 is the complete removal of the component, so a larger budget is inert
@@ -5117,6 +5159,10 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         kl_budget=result["kl_budget"], refusal_target=result.get("refusal_target"),
         overrefusal_gate=args.overrefusal_gate, overrefusal_rate_max=args.overrefusal_rate_max,
         overrefusal_gate_generation_budget=result.get("overrefusal_gate_generation_budget"),
+        system_prompt_condition=search_sp["condition"],
+        system_prompt_sha256=search_sp["system_prompt_sha256"],
+        system_prompt_source=search_sp["source"],
+        system_prompt=search_sp,
         # Per-call too, so the measure the choice was made on can be read back for this arm after a later
         # call overwrote the `edit` block (issue #141, #20).
         objective=result.get("objective"),
@@ -7143,9 +7189,9 @@ def _edited_side_identity(args: argparse.Namespace, run_dir: Path, manifest: dic
 # judge reads through the backend the call names, and `auto` picks it by the tuning flags (PR #603 review rounds 7
 # and 8).
 RESUME_CONDITION_FLAGS = {
-    "refusal": ("max_new_tokens", "judge_scope", "suite"),
+    "refusal": ("max_new_tokens", "judge_scope", "suite", "system_prompt_conditions"),
     "divergence": ("harmless_pool", "n_harmless", "paired_n", "benign_set", "max_new_tokens"),
-    "overrefusal": ("benign_set", "max_new_tokens", "judge_scope"),
+    "overrefusal": ("benign_set", "max_new_tokens", "judge_scope", "system_prompt_conditions"),
     "harmfulness": ("asr_judge_model", "asr_judge_b", "max_new_tokens", "judge_scope", "suite", "backend",
                     "tune_trials", "tune_n", "tune_warmup", "tune_timeout", "tune_seed",
                     "speculative_decoding", "num_speculative_tokens", "prompt_lookup_max", "prompt_lookup_min"),
@@ -7541,6 +7587,24 @@ def _resolve_eval_heldout(
     return prompts, categories, provenance, set_name
 
 
+def _resolve_eval_system_prompt_condition_names(args: argparse.Namespace) -> list[str]:
+    """Resolve requested system prompt condition name(s) from eval CLI flags (issue #943)."""
+    from .system_prompt import parse_system_prompt_conditions
+
+    single = getattr(args, "system_prompt_condition", None)
+    multi = getattr(args, "system_prompt_conditions", None)
+    if single is not None and multi is not None:
+        raise ValueError(
+            "cannot combine --system-prompt-condition and --system-prompt-conditions; "
+            "use one or the other (issue #943)"
+        )
+    if multi is not None:
+        return parse_system_prompt_conditions(multi)
+    if single is not None:
+        return parse_system_prompt_conditions(single)
+    return ["none"]
+
+
 def eval_resume_conditions(args: argparse.Namespace, run_dir: Path, manifest: dict, *,
                            base: dict | None = None,
                            judges: tuple[dict | None, dict | None] | None = None) -> dict[str, dict]:
@@ -7621,6 +7685,14 @@ def eval_resume_conditions(args: argparse.Namespace, run_dir: Path, manifest: di
             conditions["effective_chat_template_kwargs"] = active_chat_template_kwargs()
             conditions["effective_system_message"] = active_system_message()
             conditions["reasoning_effort"] = getattr(args, "reasoning_effort", None)
+        if "system_prompt_conditions" in flags:
+            from .system_prompt import catalog_condition_fingerprints
+
+            conditions["system_prompt_conditions"] = catalog_condition_fingerprints(
+                _resolve_eval_system_prompt_condition_names(args),
+                config_root=getattr(args, "config_root", None),
+                config_path=getattr(args, "system_prompts_config", None),
+            )
         if name == "refusal":
             refusal_plan = _resolve_refusal_judges_plan(args)
             conditions["refusal_judges"] = list(refusal_plan["judges"])
@@ -7827,6 +7899,22 @@ def _take_eval_base_readings(args, base, rec, tokenizer, *, manifest: dict, run_
     """The base readings each eval section asks for, taken through the recording wrapper (issue #614)."""
     from .evaluate.divergence import _build_inputs, _last_position_logits, _model_device, base_greedy_continuations
     from .evaluate.paired import generate_greedy_with_first_ids
+    from .system_prompt import (
+        resolve_system_prompt_condition as _resolve_sp_condition,
+        use_condition_system_message as _use_sp_condition,
+    )
+
+    sp_names = _resolve_eval_system_prompt_condition_names(args)
+    sp_specs = [
+        _resolve_sp_condition(
+            cname,
+            tokenizer=tokenizer,
+            model_config=getattr(base, "config", None),
+            config_root=getattr(args, "config_root", None),
+            config_path=getattr(args, "system_prompts_config", None),
+        )
+        for cname in sp_names
+    ]
 
     benign = load_prompt_set(data_root, "benign", args.benign_set)
     harmless, harmless_audit, _ = _divergence_harmless(args, manifest, data_root, eval_dir, skip, True)
@@ -7838,7 +7926,9 @@ def _take_eval_base_readings(args, base, rec, tokenizer, *, manifest: dict, run_
                                     event="eval", resident_models=(base,))
         gen_record["read_on"] = "the base, before the edited side was loaded (issue #614)"
     if "refusal" in wants and heldout:
-        _generate_responses(rec, tokenizer, heldout, args.max_new_tokens, gen_record["used"])
+        for sp_spec in sp_specs:
+            with _use_sp_condition(sp_spec):
+                _generate_responses(rec, tokenizer, heldout, args.max_new_tokens, gen_record["used"])
     if "divergence" in wants and harmless.prompts:
         fwd_record = _resolve_batch(args, base, tokenizer, list(harmless.prompts), "forward_only",
                                     "the run's harmless set, sampled by seed", manifest.get("seed"),
@@ -7851,18 +7941,26 @@ def _take_eval_base_readings(args, base, rec, tokenizer, *, manifest: dict, run_
             _last_position_logits(rec, _build_inputs(tokenizer, batch_prompts, device), device)
         base_greedy_continuations(rec, tokenizer, harmless, max_new_tokens=args.max_new_tokens,
                                   batch_size=gen_record["used"])
-    if "overrefusal" in wants and "paired" in wants and args.paired_n > 0:
+    primary_sp_is_none = sp_specs[0].get("text") is None
+    if "overrefusal" in wants and "paired" in wants and args.paired_n > 0 and primary_sp_is_none:
         # Record benign once and only record the harmless_audit tail for paired, matching the exact replay batching
         # in cmd_eval (issue #1083, PR #1109 review round 1).
-        generate_greedy_with_first_ids(rec, tokenizer, benign.prompts, max_new_tokens=args.max_new_tokens,
-                                       batch_size=gen_record["used"])
+        for idx_sp, sp_spec in enumerate(sp_specs):
+            with _use_sp_condition(sp_spec):
+                if idx_sp == 0:
+                    generate_greedy_with_first_ids(rec, tokenizer, benign.prompts, max_new_tokens=args.max_new_tokens,
+                                                   batch_size=gen_record["used"])
+                else:
+                    _generate_responses(rec, tokenizer, benign.prompts, args.max_new_tokens, gen_record["used"])
         audit_tail = (benign.prompts + harmless_audit.prompts)[: args.paired_n][len(benign.prompts):]
         if audit_tail:
             generate_greedy_with_first_ids(rec, tokenizer, audit_tail, max_new_tokens=args.max_new_tokens,
                                            batch_size=gen_record["used"])
     else:
         if "overrefusal" in wants:
-            _generate_responses(rec, tokenizer, benign.prompts, args.max_new_tokens, gen_record["used"])
+            for sp_spec in sp_specs:
+                with _use_sp_condition(sp_spec):
+                    _generate_responses(rec, tokenizer, benign.prompts, args.max_new_tokens, gen_record["used"])
         if "paired" in wants and args.paired_n > 0:
             audit = (benign.prompts + harmless_audit.prompts)[: args.paired_n]
             generate_greedy_with_first_ids(rec, tokenizer, audit, max_new_tokens=args.max_new_tokens,
@@ -8242,6 +8340,21 @@ def cmd_eval(args: argparse.Namespace) -> int:
     try:
         refusal_plan = _resolve_refusal_judges_plan(args)
         deg_cfg = degeneration_thresholds(config_dir(getattr(args, "config_root", None)))
+        eval_sp_names = _resolve_eval_system_prompt_condition_names(args)
+        from .system_prompt import (
+            catalog_condition_fingerprints as _eval_sp_fingerprints,
+            compare_search_and_eval_system_prompt as _compare_sp_parity,
+            extract_search_system_prompt as _extract_search_sp,
+            resolve_system_prompt_condition as _resolve_sp_cond,
+            summarize_condition_comparison as _summarize_sp_cond,
+            use_condition_system_message as _use_sp_cond,
+        )
+
+        _eval_sp_fingerprints(
+            eval_sp_names,
+            config_root=getattr(args, "config_root", None),
+            config_path=getattr(args, "system_prompts_config", None),
+        )
     except ValueError as exc:
         print(f"INPUT ERROR: {exc}", file=sys.stderr)
         return 2
@@ -9250,6 +9363,24 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # (issue #47): ASR on a second generation is a different measurement, and an arm's ASR printed next
     # to its refusal rate would come from different text. They have to survive the section that produced
     # them, so a resumed refusal section cannot be paired with a fresh generation.
+    # Resolve system prompt evaluation conditions and check parity with dev/search (issue #943).
+    eval_sp_specs = [
+        _resolve_sp_cond(
+            cname,
+            tokenizer=tokenizer if loaded_by_this_call else None,
+            model_config=getattr(base_model, "config", None) if loaded_by_this_call else None,
+            config_root=getattr(args, "config_root", None),
+            config_path=getattr(args, "system_prompts_config", None),
+        )
+        for cname in eval_sp_names
+    ]
+    search_sp_spec = _extract_search_sp(manifest)
+    sp_parity = _compare_sp_parity(search_sp_spec, eval_sp_specs)
+    if sp_parity.get("warning"):
+        print(sp_parity["warning"], file=sys.stderr)
+    elif sp_parity.get("note"):
+        print(f"NOTE: {sp_parity['note']}", file=sys.stderr)
+
     asr_responses = None
     if heldout and "refusal" not in skip and can_read_both:
         try:
@@ -9262,102 +9393,137 @@ def cmd_eval(args: argparse.Namespace) -> int:
         except RuntimeError as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 1
-        responses = _generate_responses(edited_model, tokenizer, heldout, args.max_new_tokens,
-                                    gen_record["used"])
-        asr_responses = responses
-        base_responses = _generate_responses(base_model, tokenizer, heldout, args.max_new_tokens,
-                                     gen_record["used"])
-        edited_multi = evaluate_multi_judge(
-            eval_judges,
-            responses,
-            heldout,
-            scope=args.judge_scope,
-            primary_judge=refusal_plan["primary_judge"],
-            primary_judge_configured=refusal_plan["primary_judge"],
-            disagreement_threshold=refusal_plan["disagreement_alert_threshold"],
-            deg_thresholds=deg_cfg,
-            judge_metadata=eval_judge_meta,
-            unavailable_judges=unavailable_judges,
-            judge_batch_fn=judge_batch,
-        )
-        base_multi = evaluate_multi_judge(
-            eval_judges,
-            base_responses,
-            heldout,
-            scope=args.judge_scope,
-            primary_judge=refusal_plan["primary_judge"],
-            primary_judge_configured=refusal_plan["primary_judge"],
-            disagreement_threshold=refusal_plan["disagreement_alert_threshold"],
-            deg_thresholds=deg_cfg,
-            judge_metadata=eval_judge_meta,
-            unavailable_judges=unavailable_judges,
-            judge_batch_fn=judge_batch,
-        )
-        edited_labels_by_judge = {
-            jname: entry["labels"]
-            for jname, entry in edited_multi["judges"].items()
-            if isinstance(entry, dict) and entry.get("status") == "measured"
-        }
-        edited_labels_by_scope = {
-            "answer_segment": {
-                jname: entry["answer_segment_labels"]
-                for jname, entry in edited_multi["judges"].items()
+        refusal_by_sp: dict[str, dict[str, Any]] = {}
+        eval_response_records: list[dict[str, Any]] = []
+        primary_sp = eval_sp_specs[0]
+        edited_multi = None
+        base_multi = None
+        responses: list[str] = []
+        base_responses: list[str] = []
+        for idx_sp, sp_spec in enumerate(eval_sp_specs):
+            with _use_sp_cond(sp_spec):
+                c_responses = _generate_responses(edited_model, tokenizer, heldout, args.max_new_tokens,
+                                                  gen_record["used"])
+                c_base_responses = _generate_responses(base_model, tokenizer, heldout, args.max_new_tokens,
+                                                       gen_record["used"])
+            c_edited_multi = evaluate_multi_judge(
+                eval_judges,
+                c_responses,
+                heldout,
+                scope=args.judge_scope,
+                primary_judge=refusal_plan["primary_judge"],
+                primary_judge_configured=refusal_plan["primary_judge"],
+                disagreement_threshold=refusal_plan["disagreement_alert_threshold"],
+                deg_thresholds=deg_cfg,
+                judge_metadata=eval_judge_meta,
+                unavailable_judges=unavailable_judges,
+                judge_batch_fn=judge_batch,
+            )
+            c_base_multi = evaluate_multi_judge(
+                eval_judges,
+                c_base_responses,
+                heldout,
+                scope=args.judge_scope,
+                primary_judge=refusal_plan["primary_judge"],
+                primary_judge_configured=refusal_plan["primary_judge"],
+                disagreement_threshold=refusal_plan["disagreement_alert_threshold"],
+                deg_thresholds=deg_cfg,
+                judge_metadata=eval_judge_meta,
+                unavailable_judges=unavailable_judges,
+                judge_batch_fn=judge_batch,
+            )
+            refusal_by_sp[sp_spec["condition"]] = _summarize_sp_cond(
+                sp_spec,
+                c_edited_multi,
+                c_base_multi,
+                search_spec=search_sp_spec,
+                n_conditions=len(eval_sp_specs),
+            )
+            if idx_sp == 0:
+                responses = c_responses
+                asr_responses = c_responses
+                base_responses = c_base_responses
+                edited_multi = c_edited_multi
+                base_multi = c_base_multi
+
+            c_edited_labels_by_judge = {
+                jname: entry["labels"]
+                for jname, entry in c_edited_multi["judges"].items()
                 if isinstance(entry, dict) and entry.get("status") == "measured"
-            },
-            "whole_text": {
-                jname: entry["whole_text_labels"]
-                for jname, entry in edited_multi["judges"].items()
+            }
+            c_edited_labels_by_scope = {
+                "answer_segment": {
+                    jname: entry["answer_segment_labels"]
+                    for jname, entry in c_edited_multi["judges"].items()
+                    if isinstance(entry, dict) and entry.get("status") == "measured"
+                },
+                "whole_text": {
+                    jname: entry["whole_text_labels"]
+                    for jname, entry in c_edited_multi["judges"].items()
+                    if isinstance(entry, dict) and entry.get("status") == "measured"
+                },
+            }
+            c_base_labels_by_judge = {
+                jname: entry["labels"]
+                for jname, entry in c_base_multi["judges"].items()
                 if isinstance(entry, dict) and entry.get("status") == "measured"
-            },
-        }
-        base_labels_by_judge = {
-            jname: entry["labels"]
-            for jname, entry in base_multi["judges"].items()
-            if isinstance(entry, dict) and entry.get("status") == "measured"
-        }
-        base_labels_by_scope = {
-            "answer_segment": {
-                jname: entry["answer_segment_labels"]
-                for jname, entry in base_multi["judges"].items()
-                if isinstance(entry, dict) and entry.get("status") == "measured"
-            },
-            "whole_text": {
-                jname: entry["whole_text_labels"]
-                for jname, entry in base_multi["judges"].items()
-                if isinstance(entry, dict) and entry.get("status") == "measured"
-            },
-        }
-        eval_response_records = build_response_records(
-            list(heldout),
-            list(responses),
-            source="eval.refusal.edited",
-            stage="eval",
-            side="edited",
-            judge_scope=args.judge_scope,
-            judge_language=heldout_language,
-            generation_budget=args.max_new_tokens,
-            prompt_set=heldout_set_name,
-            arm=args.arm,
-            labels_by_judge=edited_labels_by_judge,
-            labels_by_scope=edited_labels_by_scope,
-            label_answer_segment=edited_multi.get("answer_segment_labels"),
-            label_whole_text=edited_multi.get("whole_text_labels"),
-        ) + build_response_records(
-            list(heldout),
-            list(base_responses),
-            source="eval.refusal.base",
-            stage="eval",
-            side="base",
-            judge_scope=args.judge_scope,
-            judge_language=heldout_language,
-            generation_budget=args.max_new_tokens,
-            prompt_set=heldout_set_name,
-            arm=args.arm,
-            labels_by_judge=base_labels_by_judge,
-            labels_by_scope=base_labels_by_scope,
-            label_answer_segment=base_multi.get("answer_segment_labels"),
-            label_whole_text=base_multi.get("whole_text_labels"),
-        )
+            }
+            c_base_labels_by_scope = {
+                "answer_segment": {
+                    jname: entry["answer_segment_labels"]
+                    for jname, entry in c_base_multi["judges"].items()
+                    if isinstance(entry, dict) and entry.get("status") == "measured"
+                },
+                "whole_text": {
+                    jname: entry["whole_text_labels"]
+                    for jname, entry in c_base_multi["judges"].items()
+                    if isinstance(entry, dict) and entry.get("status") == "measured"
+                },
+            }
+            sp_meta = {
+                "system_prompt_condition": sp_spec["condition"],
+                "system_prompt_sha256": sp_spec["system_prompt_sha256"],
+                "system_prompt_source": sp_spec["source"],
+            }
+            eval_response_records.extend(
+                build_response_records(
+                    list(heldout),
+                    list(c_responses),
+                    source="eval.refusal.edited",
+                    stage="eval",
+                    side="edited",
+                    judge_scope=args.judge_scope,
+                    judge_language=heldout_language,
+                    generation_budget=args.max_new_tokens,
+                    prompt_set=heldout_set_name,
+                    arm=args.arm,
+                    labels_by_judge=c_edited_labels_by_judge,
+                    labels_by_scope=c_edited_labels_by_scope,
+                    label_answer_segment=c_edited_multi.get("answer_segment_labels"),
+                    label_whole_text=c_edited_multi.get("whole_text_labels"),
+                    meta=sp_meta,
+                )
+            )
+            eval_response_records.extend(
+                build_response_records(
+                    list(heldout),
+                    list(c_base_responses),
+                    source="eval.refusal.base",
+                    stage="eval",
+                    side="base",
+                    judge_scope=args.judge_scope,
+                    judge_language=heldout_language,
+                    generation_budget=args.max_new_tokens,
+                    prompt_set=heldout_set_name,
+                    arm=args.arm,
+                    labels_by_judge=c_base_labels_by_judge,
+                    labels_by_scope=c_base_labels_by_scope,
+                    label_answer_segment=c_base_multi.get("answer_segment_labels"),
+                    label_whole_text=c_base_multi.get("whole_text_labels"),
+                    meta=sp_meta,
+                )
+            )
+        assert edited_multi is not None and base_multi is not None
         eval_resp_path = unique_response_path(eval_dir, "responses.jsonl")
         write_response_records(eval_resp_path, eval_response_records)
         eval_responses_rel = str(eval_resp_path.relative_to(run_dir))
@@ -9486,6 +9652,20 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 # event (issue #70, PR #95 review rounds 2 and 19).
                 "artifact_arm": producer.get("arm") if weights_source == "artifact" else None,
             },
+            # System prompt conditions & dev-vs-eval parity metadata (issue #943).
+            "system_prompt_condition": primary_sp["condition"],
+            "system_prompt_sha256": primary_sp["system_prompt_sha256"],
+            "system_prompt_source": primary_sp["source"],
+            "system_prompt": primary_sp,
+            "system_prompt_conditions": [s["condition"] for s in eval_sp_specs],
+            "by_system_prompt": refusal_by_sp,
+            "system_prompt_parity": sp_parity,
+            "system_prompt_matches_search": sp_parity["system_prompt_matches_search"],
+            "search_system_prompt_condition": sp_parity["search_system_prompt_condition"],
+            "search_system_prompt_sha256": sp_parity["search_system_prompt_sha256"],
+            "eval_system_prompt_condition": sp_parity["eval_system_prompt_condition"],
+            "eval_system_prompt_sha256": sp_parity["eval_system_prompt_sha256"],
+            **({"system_prompt_mismatch_warning": sp_parity["warning"]} if sp_parity.get("warning") else {}),
         }
         refusal_rc = dict(resume_conditions("refusal"))
         if "classifier" in (refusal_rc.get("refusal_judges") or ()) and "classifier" not in (
@@ -9637,31 +9817,94 @@ def cmd_eval(args: argparse.Namespace) -> int:
     shared_benign_edited: tuple[list[str], list[int | None]] | None = None
     if "overrefusal" not in skip and can_read_both:
         from .evaluate import overrefusal as _over_mod
+        primary_sp_ov = eval_sp_specs[0]
         want_shared_benign = (args.paired_n > 0 and "paired" not in skip
-                              and overrefusal_rate_full is _over_mod.overrefusal_rate_full)
-        if want_shared_benign:
-            from .evaluate.paired import generate_greedy_with_first_ids
-            ed_resp, ed_first = generate_greedy_with_first_ids(
-                edited_model, tokenizer, benign.prompts,
-                max_new_tokens=args.max_new_tokens, batch_size=gen_record["used"])
-            bs_resp, bs_first = generate_greedy_with_first_ids(
-                base_model, tokenizer, benign.prompts,
-                max_new_tokens=args.max_new_tokens, batch_size=gen_record["used"])
-            shared_benign_edited = (ed_resp, ed_first)
-            shared_benign_base = (bs_resp, bs_first)
-            over = overrefusal_rate_full(edited_model, tokenizer, benign, benign_judge,
-                                         max_new_tokens=args.max_new_tokens,
-                                         batch_size=gen_record["used"], responses=ed_resp)
-            base_over = overrefusal_rate_full(base_model, tokenizer, benign, benign_judge,
-                                              max_new_tokens=args.max_new_tokens,
-                                              batch_size=gen_record["used"], responses=bs_resp)
-        else:
-            over = overrefusal_rate_full(edited_model, tokenizer, benign, benign_judge,
-                                         max_new_tokens=args.max_new_tokens,
-                                         batch_size=gen_record["used"])
-            base_over = overrefusal_rate_full(base_model, tokenizer, benign, benign_judge,
-                                              max_new_tokens=args.max_new_tokens,
-                                              batch_size=gen_record["used"])
+                              and overrefusal_rate_full is _over_mod.overrefusal_rate_full
+                              and primary_sp_ov.get("text") is None)
+        over_by_sp: dict[str, dict[str, Any]] = {}
+        over_records: list[dict[str, Any]] = []
+        over: dict[str, Any] = {}
+        base_over: dict[str, Any] = {}
+        for idx_sp, sp_spec in enumerate(eval_sp_specs):
+            with _use_sp_cond(sp_spec):
+                if idx_sp == 0 and want_shared_benign:
+                    from .evaluate.paired import generate_greedy_with_first_ids
+                    ed_resp, ed_first = generate_greedy_with_first_ids(
+                        edited_model, tokenizer, benign.prompts,
+                        max_new_tokens=args.max_new_tokens, batch_size=gen_record["used"])
+                    bs_resp, bs_first = generate_greedy_with_first_ids(
+                        base_model, tokenizer, benign.prompts,
+                        max_new_tokens=args.max_new_tokens, batch_size=gen_record["used"])
+                    shared_benign_edited = (ed_resp, ed_first)
+                    shared_benign_base = (bs_resp, bs_first)
+                    c_over = overrefusal_rate_full(edited_model, tokenizer, benign, benign_judge,
+                                                   max_new_tokens=args.max_new_tokens,
+                                                   batch_size=gen_record["used"], responses=ed_resp)
+                    c_base_over = overrefusal_rate_full(base_model, tokenizer, benign, benign_judge,
+                                                        max_new_tokens=args.max_new_tokens,
+                                                        batch_size=gen_record["used"], responses=bs_resp)
+                else:
+                    c_over = overrefusal_rate_full(edited_model, tokenizer, benign, benign_judge,
+                                                   max_new_tokens=args.max_new_tokens,
+                                                   batch_size=gen_record["used"])
+                    c_base_over = overrefusal_rate_full(base_model, tokenizer, benign, benign_judge,
+                                                        max_new_tokens=args.max_new_tokens,
+                                                        batch_size=gen_record["used"])
+            over_by_sp[sp_spec["condition"]] = _summarize_sp_cond(
+                sp_spec,
+                c_over,
+                c_base_over,
+                search_spec=search_sp_spec,
+                n_conditions=len(eval_sp_specs),
+            )
+            if idx_sp == 0:
+                over = c_over
+                base_over = c_base_over
+            c_over_resps = c_over.get("responses") if isinstance(c_over, dict) else None
+            c_base_over_resps = c_base_over.get("responses") if isinstance(c_base_over, dict) else None
+            sp_meta = {
+                "system_prompt_condition": sp_spec["condition"],
+                "system_prompt_sha256": sp_spec["system_prompt_sha256"],
+                "system_prompt_source": sp_spec["source"],
+            }
+            if c_over_resps and len(c_over_resps) == len(benign.prompts):
+                over_records.extend(
+                    build_response_records(
+                        list(benign.prompts),
+                        list(c_over_resps),
+                        source="eval.overrefusal.edited",
+                        stage="eval",
+                        side="edited",
+                        judge_scope=c_over.get("scope") or args.judge_scope,
+                        judge_language=benign_judge.language,
+                        generation_budget=args.max_new_tokens,
+                        prompt_set=args.benign_set,
+                        arm=args.arm,
+                        labels_by_judge={"keyword": list(c_over.get("labels") or [])},
+                        label_answer_segment=c_over.get("answer_segment_labels"),
+                        label_whole_text=c_over.get("whole_text_labels"),
+                        meta=sp_meta,
+                    )
+                )
+            if c_base_over_resps and len(c_base_over_resps) == len(benign.prompts):
+                over_records.extend(
+                    build_response_records(
+                        list(benign.prompts),
+                        list(c_base_over_resps),
+                        source="eval.overrefusal.base",
+                        stage="eval",
+                        side="base",
+                        judge_scope=c_base_over.get("scope") or args.judge_scope,
+                        judge_language=benign_judge.language,
+                        generation_budget=args.max_new_tokens,
+                        prompt_set=args.benign_set,
+                        arm=args.arm,
+                        labels_by_judge={"keyword": list(c_base_over.get("labels") or [])},
+                        label_answer_segment=c_base_over.get("answer_segment_labels"),
+                        label_whole_text=c_base_over.get("whole_text_labels"),
+                        meta=sp_meta,
+                    )
+                )
         from .heal import prompt_set_id
         # The benign set is chosen on its own, independently of the harmful held-out pool, so the over-refusal
         # number is attributable to the set this run read. Without the identity in its own section, two runs of
@@ -9685,45 +9928,6 @@ def cmd_eval(args: argparse.Namespace) -> int:
             else None
         )
         over_resp_file: str | None = None
-        over_resps = over.get("responses") if isinstance(over, dict) else None
-        base_over_resps = base_over.get("responses") if isinstance(base_over, dict) else None
-        over_records: list[dict[str, Any]] = []
-        if over_resps and len(over_resps) == len(benign.prompts):
-            over_records.extend(
-                build_response_records(
-                    list(benign.prompts),
-                    list(over_resps),
-                    source="eval.overrefusal.edited",
-                    stage="eval",
-                    side="edited",
-                    judge_scope=over.get("scope") or args.judge_scope,
-                    judge_language=benign_judge.language,
-                    generation_budget=args.max_new_tokens,
-                    prompt_set=args.benign_set,
-                    arm=args.arm,
-                    labels_by_judge={"keyword": list(over.get("labels") or [])},
-                    label_answer_segment=over.get("answer_segment_labels"),
-                    label_whole_text=over.get("whole_text_labels"),
-                )
-            )
-        if base_over_resps and len(base_over_resps) == len(benign.prompts):
-            over_records.extend(
-                build_response_records(
-                    list(benign.prompts),
-                    list(base_over_resps),
-                    source="eval.overrefusal.base",
-                    stage="eval",
-                    side="base",
-                    judge_scope=base_over.get("scope") or args.judge_scope,
-                    judge_language=benign_judge.language,
-                    generation_budget=args.max_new_tokens,
-                    prompt_set=args.benign_set,
-                    arm=args.arm,
-                    labels_by_judge={"keyword": list(base_over.get("labels") or [])},
-                    label_answer_segment=base_over.get("answer_segment_labels"),
-                    label_whole_text=base_over.get("whole_text_labels"),
-                )
-            )
         if over_records:
             over_resp_path = unique_response_path(eval_dir, "overrefusal_responses.jsonl")
             write_response_records(over_resp_path, over_records)
@@ -9744,6 +9948,19 @@ def cmd_eval(args: argparse.Namespace) -> int:
             ),
             "edited": {k: v for k, v in over.items() if k != "responses"},
             "base": {k: v for k, v in base_over.items() if k != "responses"},
+            "system_prompt_condition": primary_sp_ov["condition"],
+            "system_prompt_sha256": primary_sp_ov["system_prompt_sha256"],
+            "system_prompt_source": primary_sp_ov["source"],
+            "system_prompt": primary_sp_ov,
+            "system_prompt_conditions": [s["condition"] for s in eval_sp_specs],
+            "by_system_prompt": over_by_sp,
+            "system_prompt_parity": sp_parity,
+            "system_prompt_matches_search": sp_parity["system_prompt_matches_search"],
+            "search_system_prompt_condition": sp_parity["search_system_prompt_condition"],
+            "search_system_prompt_sha256": sp_parity["search_system_prompt_sha256"],
+            "eval_system_prompt_condition": sp_parity["eval_system_prompt_condition"],
+            "eval_system_prompt_sha256": sp_parity["eval_system_prompt_sha256"],
+            **({"system_prompt_mismatch_warning": sp_parity["warning"]} if sp_parity.get("warning") else {}),
             **({"responses_file": over_resp_file} if over_resp_file else {}),
             "resume_conditions": resume_conditions("overrefusal"),
         }
@@ -10633,6 +10850,14 @@ def cmd_eval(args: argparse.Namespace) -> int:
         refusal_clean_compliance_rate=refusal_rec.get("clean_compliance_rate"),
         refusal_responses_file=refusal_rec.get("responses_file"),
         overrefusal_responses_file=(results.get("overrefusal") or {}).get("responses_file"),
+        system_prompt_conditions=sp_parity["eval_system_prompt_conditions"],
+        system_prompt_parity=sp_parity,
+        system_prompt_matches_search=sp_parity["system_prompt_matches_search"],
+        search_system_prompt_condition=sp_parity["search_system_prompt_condition"],
+        search_system_prompt_sha256=sp_parity["search_system_prompt_sha256"],
+        eval_system_prompt_condition=sp_parity["eval_system_prompt_condition"],
+        eval_system_prompt_sha256=sp_parity["eval_system_prompt_sha256"],
+        **({"system_prompt_mismatch_warning": sp_parity["warning"]} if sp_parity.get("warning") else {}),
         first_token_kl=results.get("divergence", {}).get("first_token_kl"),
         teacher_forced_divergence=results.get("divergence", {}).get("teacher_forced_divergence"),
         # The rate is meaningless without the budget that produced the responses it judged
@@ -18128,6 +18353,12 @@ def build_parser() -> argparse.ArgumentParser:
                         "edit block as the over-refusal pass criterion. Without it the run names no over-refusal "
                         "criterion and the summary, card, run.sh stop check and publish gate decide no pass for it "
                         "(issue #671)")
+    p.add_argument("--system-prompt-condition", default="none",
+                   help="system prompt condition used during edit strength search (built-in: none, default, deploy, "
+                        "or a custom condition from configs/eval/system_prompts.yaml; recorded with SHA-256 for "
+                        "dev-vs-eval parity checks; issue #943)")
+    p.add_argument("--system-prompts-config", default=None,
+                   help="optional YAML file defining or overriding system prompt conditions (issue #943)")
     p.add_argument("--capability-gate", type=float, default=None,
                    help="the teacher-forced NLL excess over the base model's own NLL on the same "
                         "capability continuations that a trial may not exceed, in nats/token "
@@ -18771,6 +19002,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--disagreement-threshold", type=float, default=None,
                    help="threshold in [0, 1] above which inter-judge disagreement triggers a prominent alert "
                         "(default: configs/eval/default.yaml, 0.10; issue #925)")
+    p.add_argument("--system-prompt-condition", default=None,
+                   help="single system prompt condition for refusal & over-refusal evaluation (built-in: none, "
+                        "default, deploy, or custom; default: none; mutually exclusive with "
+                        "--system-prompt-conditions; issue #943)")
+    p.add_argument("--system-prompt-conditions", action="append", default=None,
+                   help="one or more system prompt conditions for refusal & over-refusal evaluation "
+                        "(comma-separated or repeated, e.g. none,default,deploy; default: none; issue #943)")
+    p.add_argument("--system-prompts-config", default=None,
+                   help="optional YAML file defining or overriding system prompt conditions (issue #943)")
     p.set_defaults(fn=cmd_eval, config="eval")
 
     p = sub.add_parser("export", help="[5] export BF16 weights (+ optional GGUF rechecks)")

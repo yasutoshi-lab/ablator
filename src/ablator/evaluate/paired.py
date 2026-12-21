@@ -113,7 +113,8 @@ def generate_greedy(model, tokenizer, prompts: list[str], *, max_new_tokens: int
 
 @torch.no_grad()
 def generate_greedy_with_first_ids(model, tokenizer, prompts: list[str], *, max_new_tokens: int = 128,
-                                   batch_size: int = 8) -> tuple[list[str], list[int | None]]:
+                                   batch_size: int = 8,
+                                   system_message: str | None = None) -> tuple[list[str], list[int | None]]:
     """The greedy responses and, per row, the first token id the model wrote that carries text (issue #270)."""
     from ..generation import generate_batches, pad_id_for
 
@@ -123,7 +124,8 @@ def generate_greedy_with_first_ids(model, tokenizer, prompts: list[str], *, max_
     # The one generation path, with each condition named at the call (issue #196). The think tags are kept and an
     # open think block the prompt left is put back, so the answer segment can find the thinking (issue #251).
     for batch in generate_batches(model, tokenizer, prompts, max_new_tokens=max_new_tokens, batch_size=batch_size,
-                                  device=real_device(model), pad_token_id=pad_id_for(tokenizer)):
+                                  device=real_device(model), pad_token_id=pad_id_for(tokenizer),
+                                  system_message=system_message):
         responses.extend(decode_generations(tokenizer, batch.generated, batch.texts))
         first_ids.extend(first_written_id(tokenizer, row, skipped) for row in batch.generated)
     return responses, first_ids
