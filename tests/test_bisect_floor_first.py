@@ -179,3 +179,33 @@ def test_floor_the_bisection_came_down_to_stays_in_the_choice():
 
     assert s._binary_search_max(_eval, 8.0, 6, stage=1) == 0.125
     assert not any(t.get("floor_probe_only") for t in trials)
+
+
+def test_floor_read_from_the_trace_is_not_kept_out():
+    """PR #1318 review round 2: a floor measured earlier by another path is a point the plain search took too."""
+    s = _search(bisect_floor_first=True)
+
+    def _eval(alpha: float) -> dict:
+        t = _threshold_eval(5.2, [])(alpha)
+        if alpha == 0.125:
+            t["measured_again"] = False
+        return t
+
+    s._binary_search_max(_eval, 8.0, 6, stage=1)
+    assert "kept_out_of_the_choice" not in s._floor_first_record()["stages"][0]
+
+
+def test_grid_visit_returns_the_floor_to_the_choice():
+    """PR #1318 review round 2: a later path that reaches the floor puts it back in the choice."""
+    s = _search(bisect_floor_first=True)
+    s._rank_in_use = 1
+    earlier = {"trial_id": 7, "floor_probe_only": True, "floor_probe_only_named_by": "x",
+               "put_by_run": 1, "put_by_run_named_by": "run 1 of this searcher"}
+    s._measured_by_point = {s._point_key(0.125, 0.0, None): earlier}
+    s._alpha_reuses = []
+    s._floor_first_stages = [{"run": 1, "trial_id": 7, "kept_out_of_the_choice": True}]
+    s._log_trial_progress = lambda *a, **k: None
+    reused = s._evaluate_trial(0.125, 0.0, from_grid=True)
+    assert "floor_probe_only" not in earlier and "floor_probe_only" not in reused
+    assert s._floor_first_stages[0]["kept_out_of_the_choice"] is False
+    assert s._floor_first_stages[0]["returned_to_the_choice_by"] == "the grid"

@@ -1071,6 +1071,17 @@ class StrengthSearch:
             # reads it as the trial it already put. The trace is not written twice: a second entry for one point
             # would put the same reading into the counts twice and swell the pool the front is read on (issue
             # #194). What the run left out is named here, not read as a measurement it made.
+            if earlier.get("floor_probe_only"):
+                # Another path of the search (the grid, a later stage's bisection) came to the floor the
+                # floor-first reading measured, so the plain search would have measured it as well and the choice
+                # reads it again (issue #1312, PR #1318 review round 2). The trace holds `earlier` itself.
+                earlier.pop("floor_probe_only", None)
+                earlier.pop("floor_probe_only_named_by", None)
+                for entry in getattr(self, "_floor_first_stages", None) or []:
+                    if entry.get("trial_id") == earlier.get("trial_id") and entry.get("kept_out_of_the_choice"):
+                        entry["kept_out_of_the_choice"] = False
+                        entry["returned_to_the_choice_by"] = ("the grid" if from_grid else "another reading of the "
+                                                              "search")
             reused = dict(earlier)
             reused["measured_again"] = False
             if from_grid:
@@ -4370,6 +4381,10 @@ class StrengthSearch:
         every feasible trial, and an extra feasible point could win there and change the applied edit. It stays in
         the trace and in the stage's points, which is what the monotonicity check reads."""
         if trial is None or any(math.isclose(m, floor) for m in midpoints):
+            return
+        # A floor read from the trace was measured earlier by another path of this run, which the plain search
+        # took too, so it stays in the choice (PR #1318 review round 2).
+        if trial.get("measured_again") is False:
             return
         trial["floor_probe_only"] = True
         trial["floor_probe_only_named_by"] = ("the smallest step read before the bisection (--bisect-floor-first); the "
