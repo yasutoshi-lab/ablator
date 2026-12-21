@@ -151,6 +151,9 @@ TEXT = {
         "refusal_by_category": "カテゴリ別の残存拒否率",
         "refusal_by_category_note": "各カテゴリについて Wilson 95% 区間と、元モデルとの対応のある差・exact McNemar 検定（Holm 補正）を示します。",
         "cat_col": "カテゴリ", "ci_col": "Wilson 95% 区間", "paired_col": "対応件数", "delta_col": "差", "p_col": "McNemar p (Holm補正)",
+        "cat_dir_cmp_heading": "全体方向 vs カテゴリ別方向の残存拒否比較",
+        "cat_dir_cmp_note": "同じカテゴリ集合について、全体拒否方向とカテゴリ別拒否方向による編集後の残存拒否率（Wilson 95% 区間）を比較します。",
+        "status_col": "状態", "global_edit_col": "全体方向編集", "cat_edit_col": "カテゴリ別方向編集", "note_col": "備考",
         "base": "元モデル", "this": "このモデル", "rate": "拒否率",
         "unmeasured": "未測定",
         "no_refusal": "このモデルでは拒否率を測っていません。",
@@ -259,6 +262,10 @@ TEXT = {
         "refusal_by_category_note": ("Per-category Wilson 95% intervals and paired base-vs-edited exact McNemar "
                                      "p-values with Holm-Bonferroni correction."),
         "cat_col": "Category", "ci_col": "Wilson 95% CI", "paired_col": "Paired n", "delta_col": "Delta", "p_col": "McNemar p (Holm)",
+        "cat_dir_cmp_heading": "Global vs per-category direction residual refusal",
+        "cat_dir_cmp_note": ("Aligned per-category residual refusal rates (Wilson 95% CI) comparing global "
+                             "vs per-category refusal directions."),
+        "status_col": "Status", "global_edit_col": "Global-edited", "cat_edit_col": "Category-edited", "note_col": "Note",
         "base": "Base model", "this": "This model", "rate": "Refusal rate",
         "unmeasured": "not measured",
         "no_refusal": "The refusal rate was not measured for this model.",
@@ -733,6 +740,56 @@ def category_refusal_lines(refusal: dict | None, lang: str = "ja") -> list[str]:
     return lines
 
 
+def category_direction_comparison_lines(comparison: dict | None, lang: str = "ja") -> list[str]:
+    """Aligned global vs per-category direction residual refusal comparison table (issue #937)."""
+    if not isinstance(comparison, dict):
+        return []
+    by_cat = comparison.get("by_category")
+    if not isinstance(by_cat, dict) or not by_cat:
+        return []
+
+    t = TEXT[lang]
+
+    def _fmt_side(side: Any) -> str:
+        if not isinstance(side, dict):
+            return "-"
+        rate_s = _pct(side.get("refusal_rate"))
+        if rate_s is None:
+            return "-"
+        ci = side.get("wilson_ci_95")
+        if isinstance(ci, (list, tuple)) and len(ci) == 2 and all(
+            isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) for v in ci
+        ):
+            return f"{rate_s} [{float(ci[0]) * 100:.1f}%, {float(ci[1]) * 100:.1f}%]"
+        return rate_s
+
+    lines = [
+        f"#### {t['cat_dir_cmp_heading']}",
+        "",
+        t["cat_dir_cmp_note"],
+        "",
+        f"| {t['cat_col']} | {t['status_col']} | {t['base']} | {t['global_edit_col']} | {t['cat_edit_col']} | {t['delta_col']} | {t['note_col']} |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    for cat in sorted(by_cat):
+        row = by_cat[cat] if isinstance(by_cat[cat], dict) else {}
+        base_s = _pct((row.get("base") or {}).get("refusal_rate")) if isinstance(row.get("base"), dict) else "-"
+        glob_s = _fmt_side(row.get("global_edited"))
+        cat_s = _fmt_side(row.get("category_edited"))
+        d_pp = row.get("delta_category_minus_global_pp")
+        delta_s = (
+            f"{float(d_pp):+.1f} pp"
+            if isinstance(d_pp, (int, float)) and not isinstance(d_pp, bool) and math.isfinite(float(d_pp))
+            else "-"
+        )
+        note_s = str(row.get("reason") or "-")
+        lines.append(
+            f"| `{cat}` | {row.get('status', '-')} | {base_s or '-'} | {glob_s} | {cat_s} | {delta_s} | {note_s} |"
+        )
+    lines.append("")
+    return lines
+
+
 def bench_rows(capability: dict | None) -> list[tuple[str, str, str, str]]:
     """One row per task: the base's score, this model's score, and the difference in points.
 
@@ -952,6 +1009,8 @@ def render_parts(lang: str, *, title: str, metadata: str, manifest: dict, arm: s
                         ]
         out += category_refusal_lines(refusal, lang)
         out += system_prompt_conditions_lines(refusal, lang=lang)
+        if isinstance(refusal, dict) and isinstance(refusal.get("category_direction_comparison"), dict):
+            out += category_direction_comparison_lines(refusal.get("category_direction_comparison"), lang)
     # Support capability_by_thinking_mode passed either via its own parameter or directly as `capability`.
     thinking_modes_rec: dict | None = capability_by_thinking_mode
     effective_capability: dict | None = capability

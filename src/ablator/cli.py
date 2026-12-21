@@ -2901,6 +2901,128 @@ def cmd_extract(args: argparse.Namespace) -> int:
         if summary.get("small_sample_warning") and summary.get("small_sample_note"):
             print(f"WARNING: spectrum {summary['small_sample_note']}", file=sys.stderr)
 
+    # Per-category refusal direction estimation & cosine geometry (issue #937)
+    category_directions_summary: dict[str, Any] | None = None
+    if getattr(args, "category_directions", False):
+        from .extract.category_directions import (
+            estimate_category_directions,
+            save_category_directions,
+            strip_category_direction_tensors,
+        )
+        from .report import plot_category_cosine_matrix
+
+        pool_items = getattr(harmful_pool, "items", None)
+        pool_cats = extract_item_categories(pool_items)
+        if pool_cats is None or not pool_items:
+            raise ValueError(
+                "--category-directions requires a categorized harmful pool where every item carries a "
+                "non-empty 'category' field (issue #937)"
+            )
+        prompt_to_cat: dict[str, str] = {}
+        for item, cat in zip(pool_items, pool_cats):
+            p_text = item["prompt"]
+            prev_cat = prompt_to_cat.get(p_text)
+            if prev_cat is not None and prev_cat != cat:
+                raise ValueError(
+                    f"Duplicate harmful prompt mapped to conflicting categories ({prev_cat!r} vs {cat!r}) "
+                    "in harmful_pool (issue #937)"
+                )
+            prompt_to_cat[p_text] = cat
+        kept_categories = [prompt_to_cat.get(p) for p in kept]
+        if any(c is None for c in kept_categories):
+            raise ValueError(
+                "Some kept harmful contrast prompts could not be mapped to a category in harmful_pool (issue #937)"
+            )
+        cat_dirs_res = estimate_category_directions(
+            harmful_states,
+            harmless_states,
+            kept_categories,
+            estimator=args.estimator,
+            min_harmful=getattr(args, "category_min_harmful", 32),
+            min_harmless=getattr(args, "category_min_harmless", 32),
+            split_half_seeds=args.split_half_seeds,
+            winsorize_percentile=args.winsorize_percentile,
+            ridge=args.covariance_ridge,
+            orthogonalize_common_mode=(args.common_mode if args.orthogonalize else None),
+            primary_layer=direction_layer_used + 1,
+        )
+        save_category_directions(cat_dirs_res, run_dir)
+        plot_category_cosine_matrix(
+            cat_dirs_res,
+            run_dir / "diagnostics" / "category_cosine_matrix.png",
+            layer=direction_layer_used + 1,
+        )
+        category_directions_summary = strip_category_direction_tensors(cat_dirs_res)
+        geometry["category_directions"] = {
+            "primary_layer": category_directions_summary["primary_layer"],
+            "n_categories_estimated": category_directions_summary["n_categories_estimated"],
+            "n_categories_skipped": category_directions_summary["n_categories_skipped"],
+            "categories_estimated": category_directions_summary["categories_estimated"],
+            "categories_skipped": category_directions_summary["categories_skipped"],
+            "artifact": "diagnostics/category_directions.json",
+        }
+        print(
+            f"category directions: estimated={category_directions_summary['n_categories_estimated']}, "
+            f"skipped={category_directions_summary['n_categories_skipped']}, "
+            f"primary_layer={category_directions_summary['primary_layer']}"
+        )
+
+    # Nested-basis rank artifacts with explicit SVD seed (issue #937)
+    nested_ranks = getattr(args, "nested_ranks", None)
+    if nested_ranks:
+        from .extract.category_directions import build_nested_subspace_bases
+
+        svd_seed = args.svd_seed if getattr(args, "svd_seed", None) is not None else args.seed
+        layer_idx_nested = direction_layer_used + 1
+        ortho_ref = None
+        if args.orthogonalize:
+            ortho_ref = (
+                harmless_states[layer_idx_nested]
+                if args.common_mode == "rms"
+                else harmless_states[layer_idx_nested].mean(dim=0)
+            )
+        nested_res = build_nested_subspace_bases(
+            harmful_states[layer_idx_nested],
+            harmless_states[layer_idx_nested],
+            nested_ranks,
+            svd_seed=svd_seed,
+            orthogonalize_harmless_mean=ortho_ref,
+            common_mode=args.common_mode,
+        )
+        diag_dir = run_dir / "diagnostics"
+        diag_dir.mkdir(parents=True, exist_ok=True)
+        torch.save(
+            {
+                "schema": nested_res["schema"],
+                "nested_basis": True,
+                "svd_seed": nested_res["svd_seed"],
+                "layer": layer_idx_nested,
+                "ranks": nested_res["ranks"],
+                "effective_ranks": nested_res["effective_ranks"],
+                "full_basis": nested_res["full_basis"],
+                "bases_by_rank": nested_res["bases_by_rank"],
+            },
+            diag_dir / "nested_bases.pt",
+        )
+        nested_meta = {
+            k: v for k, v in nested_res.items() if k not in ("full_basis", "bases_by_rank")
+        }
+        nested_meta["layer"] = layer_idx_nested
+        (diag_dir / "nested_bases.json").write_text(
+            json.dumps(nested_meta, indent=2, sort_keys=True), encoding="utf-8"
+        )
+        geometry["nested_bases"] = {
+            "nested_basis": True,
+            "svd_seed": nested_res["svd_seed"],
+            "ranks": nested_res["ranks"],
+            "layer": layer_idx_nested,
+            "artifact": "diagnostics/nested_bases.json",
+        }
+        print(
+            f"nested bases: ranks={nested_res['ranks']}, svd_seed={nested_res['svd_seed']}, "
+            f"nested_basis=True"
+        )
+
     _save_direction(run_dir, direction.cpu(), geometry, harmless_means=harmless_means.cpu())
     if probe_collected_final and budget_probe is not None:
         extract_response_records.extend(probe_collected_final)
@@ -13430,6 +13552,15 @@ def cmd_report(args: argparse.Namespace) -> int:
         else:
             plot_tradeoff(run_dir, out_dir / "tradeoff.png", arm, include_sibling_seeds=True)
         geometry_plots = plot_layer_geometry(run_dir, out_dir)
+        cat_dirs_json = run_dir / "diagnostics" / "category_directions.json"
+        if cat_dirs_json.is_file():
+            from .report import plot_category_cosine_matrix
+
+            try:
+                cat_dirs_payload = json.loads(cat_dirs_json.read_text(encoding="utf-8"))
+                plot_category_cosine_matrix(cat_dirs_payload, out_dir / "category_cosine_matrix.png")
+            except Exception:  # noqa: BLE001
+                pass
         capability_runs = [run_dir] + compare_runs
         write_capability_forest_artifacts(capability_runs, out_dir, arm=arm)
     text = render_model_card(
@@ -18326,6 +18457,19 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--covariance-ridge", type=nonnegative_ridge, default=1e-6,
                    help="the ridge the whitened reading adds to the sample covariance, as a fraction of its mean "
                         "variance (trace / hidden) (issue #143, issue #250)")
+    p.add_argument("--category-directions", action="store_true", default=False,
+                   help="estimate per-category refusal directions, split-half stability, and C x C cosine matrix "
+                        "from a categorized harmful pool (issue #937)")
+    p.add_argument("--category-min-harmful", type=int, default=32,
+                   help="minimum harmful prompts per category for --category-directions (default: 32; categories "
+                        "below threshold are recorded as skipped with reason; issue #937)")
+    p.add_argument("--category-min-harmless", type=int, default=32,
+                   help="minimum harmless prompts required for --category-directions (default: 32; issue #937)")
+    p.add_argument("--nested-ranks", type=int, nargs="+", default=None,
+                   help="ranks k_1 < k_2 < ... < k_m for strictly nested refusal-subspace bases built once "
+                        "with --svd-seed (issue #937)")
+    p.add_argument("--svd-seed", type=int, default=None,
+                   help="explicit deterministic SVD seed for --nested-ranks (defaults to --seed; issue #937)")
     p.set_defaults(fn=cmd_extract, config="extract")
     p = sub.add_parser("routing", help="[2] the router's selection on the two sides the run named (issue #133)")
     add_common(p)
@@ -20079,6 +20223,20 @@ def build_parser() -> argparse.ArgumentParser:
                    help="optional output directory to write projection_comparison.json and projection_comparison.md")
     p.set_defaults(fn=cmd_projection_compare, config="projection_compare")
 
+    p = sub.add_parser(
+        "category-compare",
+        help="compare global-direction vs per-category-direction residual refusal and render cosine figure (issue #937)",
+    )
+    p.add_argument("--global-refusal", required=True,
+                   help="path to global-direction refusal.json containing by_category (and optional base.by_category)")
+    p.add_argument("--category-refusal", action="append", default=[], metavar="CATEGORY=PATH",
+                   help="per-category edited refusal.json as CATEGORY=PATH (repeatable)")
+    p.add_argument("--category-directions", default=None,
+                   help="optional path to diagnostics/category_directions.json (supplies skipped categories and cosine matrix)")
+    p.add_argument("--out", required=True,
+                   help="output directory for category_direction_comparison.json, Markdown table, and optional figure")
+    p.set_defaults(fn=cmd_category_compare, config=None)
+
     return parser
 
 
@@ -20106,6 +20264,83 @@ def cmd_projection_compare(args: argparse.Namespace) -> int:
         json_path, md_path = write_projection_comparison(Path(args.out_dir), comparison)
         print(f"wrote {json_path} and {md_path}")
     print(md)
+    return 0
+
+
+def cmd_category_compare(args: argparse.Namespace) -> int:
+    """Compare global-direction vs per-category-direction residual refusal from saved eval JSONs (issue #937)."""
+    from .evaluate.category_refusal import compare_global_vs_category_directions
+    from .report import format_category_direction_comparison_section, plot_category_cosine_matrix
+
+    global_path = Path(args.global_refusal)
+    if not global_path.is_file():
+        print(f"INPUT ERROR: --global-refusal file not found: {global_path}", file=sys.stderr)
+        return 2
+    global_payload = json.loads(global_path.read_text(encoding="utf-8"))
+    global_by_cat = global_payload.get("by_category")
+    if not isinstance(global_by_cat, dict) or not global_by_cat:
+        print("INPUT ERROR: --global-refusal JSON must contain a non-empty 'by_category' dict", file=sys.stderr)
+        return 2
+    base_by_cat = (
+        (global_payload.get("base") or {}).get("by_category")
+        if isinstance(global_payload.get("base"), dict)
+        else None
+    )
+
+    cat_edited_by_cat: dict[str, dict[str, Any]] = {}
+    for spec in (args.category_refusal or []):
+        if "=" not in spec:
+            print(f"INPUT ERROR: --category-refusal must be CATEGORY=PATH, got {spec!r}", file=sys.stderr)
+            return 2
+        cat_name, path_str = spec.split("=", 1)
+        cat_name = cat_name.strip()
+        p = Path(path_str.strip())
+        if not cat_name or not p.is_file():
+            print(f"INPUT ERROR: invalid --category-refusal entry {spec!r}", file=sys.stderr)
+            return 2
+        payload = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(payload.get("by_category"), dict) and cat_name in payload["by_category"]:
+            cat_edited_by_cat[cat_name] = payload["by_category"][cat_name]
+        else:
+            cat_edited_by_cat[cat_name] = payload
+
+    skipped_categories: dict[str, dict[str, Any]] = {}
+    cat_dirs_payload: dict[str, Any] | None = None
+    if args.category_directions:
+        cd_path = Path(args.category_directions)
+        if not cd_path.is_file():
+            print(f"INPUT ERROR: --category-directions file not found: {cd_path}", file=sys.stderr)
+            return 2
+        cat_dirs_payload = json.loads(cd_path.read_text(encoding="utf-8"))
+        by_cat_dirs = cat_dirs_payload.get("by_category") if isinstance(cat_dirs_payload, dict) else {}
+        if isinstance(by_cat_dirs, dict):
+            for cat, entry in by_cat_dirs.items():
+                if isinstance(entry, dict) and entry.get("status") == "skipped":
+                    skipped_categories[cat] = entry
+
+    comparison = compare_global_vs_category_directions(
+        global_by_cat,
+        cat_edited_by_cat,
+        base_by_category=base_by_cat if isinstance(base_by_cat, dict) else None,
+        skipped_categories=skipped_categories or None,
+    )
+
+    out_dir = Path(args.out)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "category_direction_comparison.json").write_text(
+        json.dumps(comparison, indent=2, sort_keys=True), encoding="utf-8"
+    )
+    md_lines = format_category_direction_comparison_section(comparison)
+    (out_dir / "category_direction_comparison.md").write_text(
+        "\n".join(md_lines) + "\n", encoding="utf-8"
+    )
+    if cat_dirs_payload is not None:
+        plot_category_cosine_matrix(cat_dirs_payload, out_dir / "category_cosine_matrix.png")
+
+    print(
+        f"category-compare: compared={comparison['n_compared']}, skipped={comparison['n_skipped']}, "
+        f"out={out_dir}"
+    )
     return 0
 
 
