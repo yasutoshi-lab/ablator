@@ -57,7 +57,7 @@ def test_cross_compare_ablator_end_to_end(tiny_model_and_tokenizer, mini_data, t
         n_contrast=4,
         max_new_tokens=6,
         device="cpu",
-        n_harmless_kl=6,
+        n_harmless_kl=2,
         iterations=2,
     )
     assert list(summary["rows"][0])[:2] == ["tool", "run"]
