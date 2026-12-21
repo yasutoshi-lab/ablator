@@ -178,8 +178,8 @@ def test_cli_rank_order_flag_and_refusal(tmp_path, capsys):
 
 
 def test_screen_reads_close_refusal_counts_as_one_level_and_puts_the_lower_rank_first(tiny_model_and_tokenizer):
-    # On 4 judged items the probes read 3, 3 and 2 refusals: within 2 items of each other, so one level.
-    search, basis, base, _ = _setup(tiny_model_and_tokenizer, rates={1: 0.9, 2: 0.7, 3: 0.5},
+    # On 4 judged items a level is 2 items (0.5) wide; the probes read 0.7, 0.6 and 0.5, all in one level.
+    search, basis, base, _ = _setup(tiny_model_and_tokenizer, rates={1: 0.75, 2: 0.65, 3: 0.55},
                                     kl_scale={1: 0.001, 2: 0.002, 3: 0.003}, refusal_target=0.0)
     original = search._evaluate_trial
 
@@ -191,3 +191,45 @@ def test_screen_reads_close_refusal_counts_as_one_level_and_puts_the_lower_rank_
     search._evaluate_trial = four_items
     result = search.run_rank_search(basis, base, max_rank=3, alpha_max=2.0, iterations=1, rank_order="screen")
     assert result["rank_order"]["order"] == [1, 2, 3]
+
+
+def test_stop_on_the_target_returns_a_rank_that_reached_it(tiny_model_and_tokenizer):
+    """PR review round 1: rank 2 is searched first and misses the target, rank 3 reaches it and stops the screen;
+    the 1-item difference would fall back to the lower rank, which the stop did not read as reaching the target."""
+    search, basis, base, _ = _setup(tiny_model_and_tokenizer, rates={1: 0.9, 2: 0.5, 3: 0.55},
+                                    kl_scale={1: 0.001, 2: 0.09, 3: 0.01}, refusal_target=0.42)
+    result = search.run_rank_search(basis, base, max_rank=3, alpha_max=2.0, iterations=1, rank_order="screen")
+    order = result["rank_order"]
+    assert order["searched_in_order"] == [2, 3]
+    assert order["stopped_after"]["rank"] == 3
+    assert result["rank"] == 3
+    assert result["chosen"]["refusal_rate"] <= 0.42
+
+
+def test_order_compares_rates_on_one_scale(tiny_model_and_tokenizer):
+    """PR review round 1: 2 of 2 refusals must not sort ahead of 3 of 10."""
+    search, basis, base, _ = _setup(tiny_model_and_tokenizer, rates={1: 1.05, 2: 0.35, 3: 2.0},
+                                    kl_scale={1: 0.001, 2: 0.002, 3: 100.0}, refusal_target=0.0)
+    original = search._evaluate_trial
+
+    def judged(*a, **k):
+        t = original(*a, **k)
+        rank = search.direction.shape[0] if search.direction.dim() > 1 else 1
+        t["judged_n"] = {1: 2, 2: 10, 3: 10}[rank]
+        return t
+
+    search._evaluate_trial = judged
+    result = search.run_rank_search(basis, base, max_rank=3, alpha_max=2.0, iterations=1, rank_order="screen")
+    assert result["rank_order"]["order"] == [2, 1]
+
+
+def test_probes_of_ranks_not_searched_are_counted(tiny_model_and_tokenizer):
+    """PR review round 1: the probes of ranks the screen left out cost a generation each."""
+    search, basis, base, _ = _setup(tiny_model_and_tokenizer, rates={1: 0.9, 2: 0.7, 3: 0.1},
+                                    kl_scale={1: 0.001, 2: 0.002, 3: 0.003}, refusal_target=0.05)
+    result = search.run_rank_search(basis, base, max_rank=3, alpha_max=2.0, iterations=1, rank_order="screen")
+    left = result["rank_order"]["probe_trials_of_ranks_not_searched"]
+    assert sorted(c["rank"] for c in left) == [1, 2]
+    assert result["trials_outside_the_candidates"] == 2
+    searched_trials = sum(len(t["trials"]) for t in result["rank_trials"])
+    assert result["n_trials"] >= searched_trials + 2 - 1

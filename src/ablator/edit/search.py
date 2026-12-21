@@ -2760,8 +2760,13 @@ class StrengthSearch:
         candidates: list[dict[str, Any]] | None = None,
         candidate_level: str | None = None,
         candidate_m_tests: int | None = None,
+        trials_outside_the_candidates: int = 0,
     ) -> dict[str, Any]:
-        """Compute search-level trial count, wall-clock duration, GPU-hours, and budget curve (issue #947)."""
+        """Compute search-level trial count, wall-clock duration, GPU-hours, and budget curve (issue #947).
+
+        `trials_outside_the_candidates` counts trials the search measured that belong to no candidate it searched,
+        such as the rank screen's probes of ranks it left out (issue #1313): they cost a generation each, so the
+        count includes them, and the budget curve, read over the candidates, does not."""
         elapsed = round(max(0.0, float(time.perf_counter() - search_t0)), 6)
         active_models = [
             m for m in (getattr(self, "model", None), getattr(self, "base_model", None))
@@ -2796,10 +2801,12 @@ class StrengthSearch:
                 refusal_target=getattr(self, "refusal_target", None),
                 selectable_trial_ids=selectable_trial_ids,
             )
-        n_trials = int(budget_curve["n_trials"])
+        n_trials = int(budget_curve["n_trials"]) + int(trials_outside_the_candidates)
         return {
             "n_trials": n_trials,
             "total_trials": n_trials,
+            **({"trials_outside_the_candidates": int(trials_outside_the_candidates)}
+               if trials_outside_the_candidates else {}),
             "search_elapsed_seconds": elapsed,
             "search_gpu_hours": gpu_hours,
             "gpu_model": gpu_prov["gpu_model"],
@@ -3709,11 +3716,16 @@ class StrengthSearch:
         last = {p["rank"]: p for p in rounds[-1]}
         within = [p for p in rounds[-1] if p["kl_ok"]]
 
+        # Rates are compared on one scale (PR review round 1): the width of a level is SCREEN_TIE_ITEMS items of the
+        # largest judged count among the probes, so a probe judged on fewer items is not ranked by its raw count.
+        n_ref = max((int(p.get("judged_n") or 0) for p in within), default=0)
+        width = (SCREEN_TIE_ITEMS / n_ref) if n_ref > 0 else 0.0
+
         def _level(p: dict) -> tuple:
-            rate, n = p.get("refusal_rate"), p.get("judged_n") or 0
+            rate = p.get("refusal_rate")
             if rate is None:
                 return (math.inf, p["rank"])
-            level = (int(round(float(rate) * n)) // SCREEN_TIE_ITEMS) if n else float(rate)
+            level = math.floor(float(rate) / width + 1e-9) if width > 0 else float(rate)
             return (level, p["rank"])
 
         if within:
@@ -3736,9 +3748,9 @@ class StrengthSearch:
                                f"again for each round in which no rank stayed under the KL budget, up to "
                                f"{SCREEN_MAX_ROUNDS} rounds"),
                 "rounds": rounds, "order": order, "fallback": fallback, "excluded": excluded,
-                "order_named_by": (f"the ranks whose probe stayed under the KL budget, the lowest probe refusal "
-                                   f"first; refusal counts within {SCREEN_TIE_ITEMS} items are one level, and the "
-                                   "lower rank goes first among them"),
+                "order_named_by": (f"the ranks whose probe stayed under the KL budget, the lowest probe refusal rate "
+                                   f"first; the rates are read in levels {SCREEN_TIE_ITEMS} items wide on the largest "
+                                   "judged count among the probes, and the lower rank goes first within a level"),
                 "skip_kl_share": SCREEN_SKIP_KL_SHARE, "tie_items": SCREEN_TIE_ITEMS,
             },
         }
@@ -3900,10 +3912,16 @@ class StrengthSearch:
             if stop is not None:
                 rank_stop = stop
                 break
+        # The probes of the ranks the screen did not search were measured too, so the compute summary counts them
+        # (PR review round 1); they are not rank candidates, so they stay out of rank_trials.
+        screened_only: list[dict] = []
         if screen:
             searched = [t["rank"] for t in rank_trials]
+            screened_only = [{"rank": r, "trials": [dict(t) for t in held["trace"].trials]}
+                             for r, held in sorted((screen.get("carry") or {}).items()) if r not in searched]
             order_record.update({"searched_in_order": searched, "not_searched": not_searched,
-                                 "stopped_after": stopped_after})
+                                 "stopped_after": stopped_after,
+                                 "probe_trials_of_ranks_not_searched": screened_only})
             rank_stop = {"named": None, "stopped_after_rank": (stopped_after or {}).get("rank"),
                          "ranks_not_searched": sorted(e["rank"] for e in not_searched), "ranks_planned": n_ranks,
                          "named_by": ("the rank screen decided which ranks were searched and in what order; a rank "
@@ -3944,12 +3962,21 @@ class StrengthSearch:
                     all_trials_from_search({"rank_trials": rank_trials}),
                     search_t0,
                     candidates=rank_trials,
+                    trials_outside_the_candidates=sum(len(c["trials"]) for c in screened_only),
                     candidate_level="rank",
                     candidate_m_tests=planned_m_tests,
                 ),
             }
         feasible = [t for t in candidates if self._feasible(t["chosen"])]
         pool = feasible or candidates
+        if screen and stopped_after:
+            # The screen stopped because a rank reached the target; the ranks it did not search were left out on that
+            # ground, so the choice is made among the ranks that reached it, or it could return a rank that misses the
+            # target the stop read (PR review round 1).
+            reached = [t for t in feasible if self._screen_passed(t)]
+            pool = reached or pool
+            order_record["choice_pool"] = ("the searched ranks whose choice passed every gate and reached the refusal "
+                                           f"target: {[t['rank'] for t in pool]}")
         # A rank choice made on a 1-item difference is not a decision (issue #18): the gap, the
         # corrected floor and the threshold are recorded, and an undecided choice falls back to the
         # tie-break (lowest rank, then lowest KL).
@@ -4016,6 +4043,7 @@ class StrengthSearch:
                 all_trials_from_search({"rank_trials": rank_trials}),
                 search_t0,
                 candidates=rank_trials,
+                trials_outside_the_candidates=sum(len(c["trials"]) for c in screened_only),
                 candidate_level="rank",
                 candidate_m_tests=planned_m_tests,
             ),
