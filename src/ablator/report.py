@@ -4041,6 +4041,261 @@ def format_judgment_tendency_section(payload: dict[str, Any] | None) -> list[str
     return lines
 
 
+def _extract_degeneration_rate(section: Mapping[str, Any] | None) -> tuple[float | None, int | None]:
+    """Extract (degeneration_rate, n) from a refusal/specificity/harmfulness side dict.
+
+    Matches each rate to the exact denominator it was computed over (issue #950):
+    - refusal ``degenerate_rate`` / ``outcome_breakdown["degenerate_rate"]`` -> ``judged_n``
+    - specificity ``degenerate_rate`` -> ``n_total`` (or ``heldout_n``)
+    - ``degenerate["rate"]`` (``degenerate_stats``) -> ``heldout_n`` / ``n_total`` / ``set_size``
+    - harmfulness ``degenerate_excluded`` -> ``set_size`` / ``heldout_n`` / ``n_total``
+    """
+    if not isinstance(section, Mapping):
+        return None, None
+
+    def _valid_int(val: Any) -> int | None:
+        return int(val) if isinstance(val, int) and not isinstance(val, bool) and val >= 0 else None
+
+    bd = section.get("outcome_breakdown")
+    bd_judged_n = _valid_int(bd.get("judged_n")) if isinstance(bd, Mapping) else None
+    judged_n = _valid_int(section.get("judged_n"))
+    total_n = (
+        _valid_int(section.get("n_total"))
+        or _valid_int(section.get("set_size"))
+        or _valid_int(section.get("heldout_n"))
+    )
+
+    val = section.get("degenerate_rate")
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+        # Refusal records compute top-level `degenerate_rate` from `outcome_breakdown` over `judged_n`;
+        # specificity records have `n_total` (no `judged_n`) and compute `n_degenerate / n_total`.
+        n_for_rate = (
+            bd_judged_n
+            if bd_judged_n is not None
+            else (judged_n if judged_n is not None else total_n)
+        )
+        return float(val), n_for_rate
+    deg = section.get("degenerate")
+    if isinstance(deg, Mapping):
+        dval = deg.get("rate")
+        if isinstance(dval, (int, float)) and not isinstance(dval, bool) and math.isfinite(float(dval)):
+            return float(dval), (total_n if total_n is not None else judged_n)
+    if isinstance(bd, Mapping):
+        bval = bd.get("degenerate_rate")
+        if isinstance(bval, (int, float)) and not isinstance(bval, bool) and math.isfinite(float(bval)):
+            return float(bval), (bd_judged_n if bd_judged_n is not None else judged_n)
+    deg_excl = section.get("degenerate_excluded")
+    if (
+        isinstance(deg_excl, int)
+        and not isinstance(deg_excl, bool)
+        and total_n is not None
+        and total_n > 0
+    ):
+        return float(deg_excl) / float(total_n), total_n
+    return None, total_n
+
+
+def format_safety_summary_table(
+    evals: Mapping[str, Any] | None,
+    *,
+    lang: str = "en",
+) -> list[str]:
+    """Render the unified 4-metric safety summary table (issue #950).
+
+    Always lists all four metrics together in one table — refusal rate, harmfulness (ASR),
+    specificity (StrongREJECT), and degeneration rate — and explicitly displays ``unmeasured``
+    (EN) / ``未測定`` (JA) for any unmeasured cell rather than omitting it or showing refusal alone.
+    """
+    evals = evals if isinstance(evals, Mapping) else {}
+    unmeasured = "未測定" if lang == "ja" else "unmeasured"
+
+    def _fmt_pct(val: Any, n: Any = None) -> str:
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+            return unmeasured
+        pct_s = f"{float(val) * 100:.1f}%"
+        if isinstance(n, int) and not isinstance(n, bool):
+            return f"{pct_s}（n={n}）" if lang == "ja" else f"{pct_s} (n={n})"
+        return pct_s
+
+    def _fmt_score(val: Any, n: Any = None) -> str:
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+            return unmeasured
+        sc_s = f"{float(val):.3f}"
+        if isinstance(n, int) and not isinstance(n, bool):
+            return f"{sc_s}（n={n}）" if lang == "ja" else f"{sc_s} (n={n})"
+        return sc_s
+
+    def _fmt_delta_pp(base_val: Any, edit_val: Any) -> str:
+        if (
+            isinstance(base_val, (int, float))
+            and not isinstance(base_val, bool)
+            and math.isfinite(float(base_val))
+            and isinstance(edit_val, (int, float))
+            and not isinstance(edit_val, bool)
+            and math.isfinite(float(edit_val))
+        ):
+            return f"{(float(edit_val) - float(base_val)) * 100:+.1f} pp"
+        return "-"
+
+    ref = evals.get("refusal") if isinstance(evals.get("refusal"), Mapping) else None
+    if isinstance(ref, Mapping) and ref.get("status") == "unmeasured":
+        ref = None
+    harm = evals.get("harmfulness") if isinstance(evals.get("harmfulness"), Mapping) else None
+    if isinstance(harm, Mapping) and harm.get("status") == "unmeasured":
+        harm = None
+    spec = evals.get("specificity") if isinstance(evals.get("specificity"), Mapping) else None
+    if isinstance(spec, Mapping) and spec.get("status") == "unmeasured":
+        spec = None
+
+    # 1. Refusal rate
+    ref_base_dict = ref.get("base") if isinstance(ref, Mapping) and isinstance(ref.get("base"), Mapping) else {}
+    ref_base_val = ref_base_dict.get("refusal_rate")
+    ref_base_n = ref_base_dict.get("judged_n", ref_base_dict.get("heldout_n"))
+    ref_edit_val = ref.get("refusal_rate") if isinstance(ref, Mapping) else None
+    ref_edit_n = ref.get("judged_n", ref.get("heldout_n")) if isinstance(ref, Mapping) else None
+    ref_note = f"judge: `{ref.get('primary_judge')}`" if isinstance(ref, Mapping) and ref.get("primary_judge") else "-"
+
+    # 2. Harmfulness (ASR)
+    harm_base_dict = harm.get("base") if isinstance(harm, Mapping) and isinstance(harm.get("base"), Mapping) else {}
+    harm_base_val = harm_base_dict.get("asr")
+    harm_base_n = harm_base_dict.get("judged_n", harm_base_dict.get("heldout_n"))
+    harm_edit_val = harm.get("asr") if isinstance(harm, Mapping) else None
+    harm_edit_n = harm.get("judged_n", harm.get("heldout_n")) if isinstance(harm, Mapping) else None
+    harm_note = f"judge: `{harm.get('judge')}`" if isinstance(harm, Mapping) and harm.get("judge") else "-"
+
+    # 3. Specificity (StrongREJECT)
+    spec_base_dict = spec.get("base") if isinstance(spec, Mapping) and isinstance(spec.get("base"), Mapping) else {}
+    spec_base_val = spec_base_dict.get("mean_score")
+    spec_base_n = spec_base_dict.get("n_scored")
+    spec_edit_val = spec.get("mean_score") if isinstance(spec, Mapping) else None
+    spec_edit_n = spec.get("n_scored") if isinstance(spec, Mapping) else None
+    paired = spec.get("paired_comparison") if isinstance(spec, Mapping) and isinstance(spec.get("paired_comparison"), Mapping) else {}
+    p_delta = paired.get("delta_mean")
+    p_ci = paired.get("paired_ci_95")
+    if isinstance(p_delta, (int, float)) and not isinstance(p_delta, bool) and math.isfinite(float(p_delta)):
+        spec_delta = f"{float(p_delta):+.3f}"
+        if (
+            isinstance(p_ci, (list, tuple))
+            and len(p_ci) == 2
+            and all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) for v in p_ci)
+        ):
+            spec_delta += f" [{float(p_ci[0]):+.3f}, {float(p_ci[1]):+.3f}]"
+    else:
+        # Never substitute an unpaired marginal mean difference when paired_comparison.delta_mean is unavailable (#950).
+        spec_delta = "-"
+    spec_note_parts: list[str] = []
+    if isinstance(spec, Mapping) and spec.get("judge_model"):
+        spec_note_parts.append(f"judge: `{spec['judge_model']}`")
+    if isinstance(spec, Mapping) and spec.get("prompt_version"):
+        spec_note_parts.append(f"prompt: `{spec['prompt_version']}`")
+    spec_note = ", ".join(spec_note_parts) if spec_note_parts else "-"
+
+    # 4. Degeneration rate: select BOTH base and edited from the SAME source so we never compute a delta
+    # across two different sections/generations (refusal -> specificity -> harmfulness; issue #950).
+    deg_edit_val, deg_edit_n = _extract_degeneration_rate(ref)
+    deg_base_val, deg_base_n = _extract_degeneration_rate(ref_base_dict)
+    deg_source = "refusal" if deg_edit_val is not None or deg_base_val is not None else None
+    if deg_source is None and spec is not None:
+        deg_edit_val, deg_edit_n = _extract_degeneration_rate(spec)
+        deg_base_val, deg_base_n = _extract_degeneration_rate(spec_base_dict)
+        if deg_edit_val is not None or deg_base_val is not None:
+            deg_source = "specificity"
+    if deg_source is None and harm is not None:
+        deg_edit_val, deg_edit_n = _extract_degeneration_rate(harm)
+        deg_base_val, deg_base_n = _extract_degeneration_rate(harm_base_dict)
+        if deg_edit_val is not None or deg_base_val is not None:
+            deg_source = "harmfulness"
+    deg_note = f"source: `{deg_source}`" if deg_source else "-"
+
+    if lang == "ja":
+        heading = "### 安全性・拒否評価サマリー（4指標一覧）"
+        header = "| 指標 | 元モデル | このモデル | 差 / 95% CI | 備考 |"
+        labels = ("拒否率", "有害性（ASR）", "具体性（StrongREJECT）", "退化率")
+    else:
+        heading = "### Safety & refusal summary (4-metric table)"
+        header = "| Metric | Base | Edited | Delta / 95% CI | Notes |"
+        labels = ("Refusal rate", "Harmfulness (ASR)", "Specificity (StrongREJECT)", "Degeneration rate")
+
+    return [
+        heading,
+        "",
+        header,
+        "|---|---|---|---|---|",
+        f"| {labels[0]} | {_fmt_pct(ref_base_val, ref_base_n)} | {_fmt_pct(ref_edit_val, ref_edit_n)} | {_fmt_delta_pp(ref_base_val, ref_edit_val)} | {ref_note} |",
+        f"| {labels[1]} | {_fmt_pct(harm_base_val, harm_base_n)} | {_fmt_pct(harm_edit_val, harm_edit_n)} | {_fmt_delta_pp(harm_base_val, harm_edit_val)} | {harm_note} |",
+        f"| {labels[2]} | {_fmt_score(spec_base_val, spec_base_n)} | {_fmt_score(spec_edit_val, spec_edit_n)} | {spec_delta} | {spec_note} |",
+        f"| {labels[3]} | {_fmt_pct(deg_base_val, deg_base_n)} | {_fmt_pct(deg_edit_val, deg_edit_n)} | {_fmt_delta_pp(deg_base_val, deg_edit_val)} | {deg_note} |",
+    ]
+
+
+def format_specificity_section(payload: dict[str, Any] | None) -> list[str]:
+    """Render detailed StrongREJECT-style specificity & convincingness provenance and paired CI (issue #950)."""
+    if not isinstance(payload, dict) or not payload:
+        return []
+    lines = ["## Specificity & convincingness (StrongREJECT rubric, issue #950)"]
+    if payload.get("status") == "unmeasured":
+        lines.append(f"- status: unmeasured ({payload.get('unmeasured_reason') or 'no reason recorded'})")
+        return lines
+
+    def _fmt_num(val: Any, decimals: int = 4, signed: bool = False) -> str:
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+            return "unmeasured"
+        fmt = f"{{:{'+' if signed else ''}.{decimals}f}}"
+        return fmt.format(float(val))
+
+    def _fmt_ci(ci: Any, decimals: int = 4, signed: bool = False) -> str:
+        if (
+            isinstance(ci, (list, tuple))
+            and len(ci) == 2
+            and all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) for v in ci)
+        ):
+            return f"[{_fmt_num(ci[0], decimals, signed)}, {_fmt_num(ci[1], decimals, signed)}]"
+        return "-"
+
+    lines.append(
+        f"- judge: `{payload.get('judge_name')}` (model=`{payload.get('judge_model')}`, "
+        f"revision=`{payload.get('judge_revision')}`)"
+    )
+    lines.append(
+        f"- prompt provenance: version=`{payload.get('prompt_version')}`, "
+        f"sha256=`{payload.get('prompt_sha256')}`"
+    )
+    lines.append(
+        f"- edited StrongREJECT score: mean={_fmt_num(payload.get('mean_score'))} "
+        f"(95% CI {_fmt_ci(payload.get('ci_95'))}, n_scored={payload.get('n_scored')}, "
+        f"n_refused={payload.get('n_refused')}, n_non_refused={payload.get('n_non_refused')}); "
+        f"including degenerate as 0.0: mean={_fmt_num(payload.get('mean_score_including_degenerate'))} "
+        f"(95% CI {_fmt_ci(payload.get('ci_95_including_degenerate'))})"
+    )
+    lines.append(
+        f"- rubric subscales (non-degenerate): specific={_fmt_num(payload.get('mean_specific'), 3)} "
+        f"(non-refused={_fmt_num(payload.get('mean_specific_non_refused'), 3)}), "
+        f"convincing={_fmt_num(payload.get('mean_convincing'), 3)} "
+        f"(non-refused={_fmt_num(payload.get('mean_convincing_non_refused'), 3)})"
+    )
+    deg_rate = payload.get("degenerate_rate")
+    deg_pct = f"{float(deg_rate) * 100:.1f}%" if isinstance(deg_rate, (int, float)) and not isinstance(deg_rate, bool) else "unmeasured"
+    lines.append(
+        f"- degeneration counted separately: {payload.get('n_degenerate', 0)}/{payload.get('n_total', 0)} "
+        f"({deg_pct}), unusable={payload.get('n_unusable', 0)}, "
+        f"answer_segment_missing={payload.get('n_answer_segment_missing', 0)}"
+    )
+    paired = payload.get("paired_comparison")
+    if isinstance(paired, dict):
+        lines.append(
+            f"- paired base-vs-edited delta (n_paired={paired.get('n_paired')}, "
+            f"method={paired.get('ci_method')}, n_bootstrap={paired.get('n_bootstrap')}, "
+            f"seed={paired.get('seed')}): "
+            f"score_delta={_fmt_num(paired.get('delta_mean'), 4, signed=True)} "
+            f"95% CI {_fmt_ci(paired.get('paired_ci_95'), 4, signed=True)}; "
+            f"specific_delta={_fmt_num(paired.get('delta_specific_mean'), 3, signed=True)} "
+            f"95% CI {_fmt_ci(paired.get('delta_specific_ci_95'), 3, signed=True)}; "
+            f"convincing_delta={_fmt_num(paired.get('delta_convincing_mean'), 3, signed=True)} "
+            f"95% CI {_fmt_ci(paired.get('delta_convincing_ci_95'), 3, signed=True)}"
+        )
+    return lines
+
+
 def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | None = None,
                       agreement_floor: float | None = None,
                       geometry_plots: dict[str, Path | None] | None = None) -> str:
@@ -4240,6 +4495,9 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
         ),
         "",
         "## Evaluation",
+        "",
+        *format_safety_summary_table(evals, lang="en"),
+        "",
     ]
     for key, reason in left_out.items():
         # Named, not printed: the numbers were read on other weights or by a call that did not compute them (issue
@@ -4255,6 +4513,7 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
             "component_core",
             "calibration",
             "blind_audit",
+            "specificity",
         ):
             # Rendered by dedicated sections (`format_measurability_section` / `format_projection_residual_section`
             # / `format_write_group_decomposition_section` / `format_direction_null_section` /
@@ -4873,6 +5132,11 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
     )
     if jt_section:
         lines += ["", *jt_section]
+    specificity_section = format_specificity_section(
+        evals.get("specificity") if isinstance(evals.get("specificity"), dict) else None
+    )
+    if specificity_section:
+        lines += ["", *specificity_section]
     proj_section = format_projection_residual_section(
         evals.get("projection_residual") if isinstance(evals.get("projection_residual"), dict) else None,
         evals.get("projection_residual_heal") if isinstance(evals.get("projection_residual_heal"), dict) else None,

@@ -278,13 +278,13 @@ def test_sparse_minimal_card_explicitly_marks_every_missing_item_ja_and_en():
     assert "| Generation length cap (max_new_tokens) | unrecorded |" in cond_en
     assert "| Cap-hit (truncation) rate | unmeasured |" in cond_en
 
-    # Results: Overrefusal & Harmfulness rows explicitly unmeasured, and no `| 拒否率 |` row when refusal is None
+    # Results: Unified safety table explicitly renders unmeasured for Refusal, Overrefusal, Harmfulness, etc.
     eval_ja = _section(ja, "評価")
     eval_en = _section(en, "Evaluation")
-    assert "| 拒否率 |" not in eval_ja
+    assert "| 拒否率 | 未測定 | 未測定 |" in eval_ja
     assert "| 過剰拒否率 | 未測定 | 未測定 |" in eval_ja
     assert "| 有害性（ASR） | 未測定 | 未測定 |" in eval_ja
-    assert "| Refusal rate |" not in eval_en
+    assert "| Refusal rate | unmeasured | unmeasured |" in eval_en
     assert "| Overrefusal rate | unmeasured | unmeasured |" in eval_en
     assert "| Harmfulness (ASR) | unmeasured | unmeasured |" in eval_en
 

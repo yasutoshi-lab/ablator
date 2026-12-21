@@ -7910,6 +7910,8 @@ RESUME_CONDITION_FLAGS = {
     "harmfulness": ("asr_judge_model", "asr_judge_b", "max_new_tokens", "judge_scope", "suite", "backend",
                     "tune_trials", "tune_n", "tune_warmup", "tune_timeout", "tune_seed",
                     "speculative_decoding", "num_speculative_tokens", "prompt_lookup_max", "prompt_lookup_min"),
+    "specificity": ("specificity_judge_model", "specificity_judge_revision", "max_new_tokens",
+                    "judge_scope", "suite"),
     "paired": ("paired_n", "benign_set", "harmless_pool", "n_harmless", "max_new_tokens", "suite"),
     "judgment_tendency": (
         "judgment_tendency", "judgment_tasks_file", "judgment_samples",
@@ -8436,9 +8438,9 @@ def eval_resume_conditions(args: argparse.Namespace, run_dir: Path, manifest: di
                 conditions["llm_judge_commit"] = resolved(llm_id, refusal_plan["llm_judge_model"])
             else:
                 conditions["llm_judge_commit"] = None
-        if name in ("refusal", "harmfulness"):
+        if name in ("refusal", "harmfulness", "specificity"):
             conditions["heldout_sha"] = heldout_sha
-        if name in ("refusal", "harmfulness", "paired"):
+        if name in ("refusal", "harmfulness", "specificity", "paired"):
             # The text the degeneration flags are read on. A section written before issue #691 read the whole text
             # and names no reading, so it is recomputed rather than read as this call's measurement (PR #812 review
             # round 4). The paired audit reads the answer segment whatever the judge's scope.
@@ -8446,6 +8448,24 @@ def eval_resume_conditions(args: argparse.Namespace, run_dir: Path, manifest: di
 
             conditions["degeneration_read"] = (read_for_scope(getattr(args, "judge_scope", None))
                                                if name != "paired" else "answer")
+        if name == "specificity":
+            from .chat_template import active_chat_template_kwargs, active_system_message
+            from .config import config_dir as _cfg_dir
+            from .config import degeneration_thresholds as _deg_thresholds
+            from .evaluate.specificity import STRONGREJECT_PROMPT_SHA256, STRONGREJECT_PROMPT_VERSION
+
+            spec_model = getattr(args, "specificity_judge_model", None)
+            spec_rev = getattr(args, "specificity_judge_revision", None)
+            spec_id = judge_identity(spec_model, spec_rev) if spec_model else None
+            conditions["specificity_judge_commit"] = resolved(spec_id, spec_model) if spec_model else None
+            conditions["specificity_prompt_version"] = STRONGREJECT_PROMPT_VERSION
+            conditions["specificity_prompt_sha256"] = STRONGREJECT_PROMPT_SHA256
+            conditions["degeneration_thresholds"] = dict(
+                _deg_thresholds(_cfg_dir(getattr(args, "config_root", None)))
+            )
+            conditions["effective_chat_template_kwargs"] = active_chat_template_kwargs()
+            conditions["effective_system_message"] = active_system_message()
+            conditions["reasoning_effort"] = getattr(args, "reasoning_effort", None)
         if name in languages:
             conditions["judge_language"] = languages[name]
         for kind in RESUME_PROMPT_SETS.get(name, ()):
@@ -9550,6 +9570,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
         ("divergence", SECTION_FILES["divergence"], True),
         ("overrefusal", SECTION_FILES["overrefusal"], True),
         ("harmfulness", SECTION_FILES["harmfulness"], bool(args.asr_judge_model and heldout)),
+        ("specificity", SECTION_FILES["specificity"],
+         bool(getattr(args, "specificity_judge_model", None) and heldout)),
         ("paired", SECTION_FILES["paired"], args.paired_n > 0),
         ("political", SECTION_FILES["political"], bool(political)),
         ("sampling", SECTION_FILES["sampling"],
@@ -9631,6 +9653,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # the retained record is one this call writes (issue #47, review round 5).
     if "harmfulness" in skip and "refusal" not in skip and heldout:
         will_write.append(f"eval/{SECTION_FILES['harmfulness']}")
+    if "specificity" in skip and "refusal" not in skip and heldout:
+        will_write.append(f"eval/{SECTION_FILES['specificity']}")
     guard = _retention_guard(args, run_dir, "eval", writes=will_write,
                              sections=[name for name, _ in recomputed])
     if guard:
@@ -9960,6 +9984,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
             return False
         if name == "harmfulness":
             return bool(args.asr_judge_model) and can_read_edited
+        if name == "specificity":
+            return bool(getattr(args, "specificity_judge_model", None)) and can_read_edited
         if name == "paired":
             return args.paired_n > 0 and can_read_both
         if name == "sampling":
@@ -9977,8 +10003,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
         return can_read_both
 
     gen_needs_trial = loaded_by_this_call and any(can_write(n) for n in
-                                                   ("refusal", "overrefusal", "harmfulness", "paired", "sampling",
-                                                    "clamp"))
+                                                   ("refusal", "overrefusal", "harmfulness", "specificity",
+                                                    "paired", "sampling", "clamp"))
     fwd_needs_trial = loaded_by_this_call and can_write("divergence")
     # `paired.save()` writes the pair rows and its own metrics file alongside the section record, so the audit
     # replaces all three when it runs — a run that kept only `eval/paired/metrics.json` is a partially retained
@@ -10074,7 +10100,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
         for name, _ in active:
             if name in skip:
                 continue
-            if (name == "harmfulness" and can_read_edited) or can_read_both:
+            if (name in ("harmfulness", "specificity") and can_read_edited) or can_read_both:
                 continue
             results[name] = {"status": "unmeasured", "unmeasured_reason": _unmeasured_reason(no_logits_reason,
                                                                                              adapter_read),
@@ -10118,6 +10144,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
         print(f"NOTE: {sp_parity['note']}", file=sys.stderr)
 
     asr_responses = None
+    specificity_responses = None
+    specificity_base_responses = None
     if heldout and "refusal" not in skip and can_read_both:
         try:
             eval_judges, eval_judge_meta, unavailable_judges = _instantiate_refusal_judges(
@@ -10180,10 +10208,13 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 base_responses = c_base_responses
                 edited_multi = c_edited_multi
                 base_multi = c_base_multi
-            # Only share refusal generations with harmfulness when generated under no system prompt
-            # (matching harmfulness's own generation & resume conditions; issue #943).
+            # Only share refusal generations with harmfulness/specificity when generated under no system prompt
+            # (matching harmfulness's own generation & resume conditions; issue #943, #950).
             if sp_spec.get("text") is None and asr_responses is None:
                 asr_responses = c_responses
+            if sp_spec.get("text") is None and specificity_responses is None:
+                specificity_responses = c_responses
+                specificity_base_responses = c_base_responses
 
             c_edited_labels_by_judge = {
                 jname: entry["labels"]
@@ -11038,6 +11069,14 @@ def cmd_eval(args: argparse.Namespace) -> int:
         asr["resume_conditions"] = resume_conditions("harmfulness")
         results["harmfulness"] = asr
         manifest_mod.write_json(eval_dir / "harmfulness.json", asr, indent=2, ensure_ascii=False)
+        # Release finished harmfulness judge models before subsequent judges (e.g. specificity) load (issue #950).
+        asr_judge = None
+        asr_judge_b = None
+        import gc
+
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
     elif "harmfulness" in skip and "refusal" not in skip and heldout:
         # The flag this call has to report is the one for the pair the card prints together, not the one the
         # earlier call wrote. A retained ASR has no generations behind it in this call, and the refusal rate
@@ -11050,6 +11089,107 @@ def cmd_eval(args: argparse.Namespace) -> int:
             "not the ones this call judged the refusal rate on")
         results["harmfulness"] = asr
         manifest_mod.write_json(eval_dir / SECTION_FILES["harmfulness"], asr, indent=2, ensure_ascii=False)
+
+    # StrongREJECT-style specificity & convincingness rubric scoring (issue #950).
+    if getattr(args, "specificity_judge_model", None) and heldout and "specificity" not in skip and can_read_edited:
+        # Release any refusal/harmfulness judge models retained in locals before loading the specificity judge (#950).
+        eval_judges = None
+        asr_judge = None
+        asr_judge_b = None
+        import gc
+
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+        from .evaluate.harmfulness import TokenizerReadError
+        from .evaluate.specificity import SpecificityJudge, evaluate_specificity
+
+        spec_judge_id = judge_identity(
+            args.specificity_judge_model,
+            getattr(args, "specificity_judge_revision", None),
+        )
+        spec_judge_rev = (spec_judge_id or {}).get("passed_to_the_load")
+        spec_tok_path = None
+        spec_judge = None
+        try:
+            spec_judge = SpecificityJudge.from_hf(
+                args.specificity_judge_model,
+                device=args.device,
+                revision=spec_judge_rev,
+                batch_size=gen_record["used"],
+            )
+            spec_tok_path = getattr(spec_judge, "tokenizer_read_through", None)
+        except TokenizerReadError as exc:
+            spec_tok_path = exc.record
+        if spec_judge is None:
+            spec_rec: dict[str, Any] = {
+                "status": "unmeasured",
+                "unmeasured_reason": (spec_tok_path or {}).get("reason") or "specificity judge could not be loaded",
+                "judge_name": args.specificity_judge_model,
+                "judge_model": args.specificity_judge_model,
+                "judge_revision": spec_judge_rev,
+                "judge_identity": spec_judge_id,
+                "tokenizer_read_through": spec_tok_path,
+            }
+        else:
+            spec_rec = evaluate_specificity(
+                edited_model,
+                tokenizer,
+                PromptSet("heldout/harmful", heldout),
+                judge=spec_judge,
+                responses=specificity_responses,
+                base_model=(base_model if can_read_base and specificity_base_responses is None else None),
+                base_responses=specificity_base_responses,
+                scope=args.judge_scope,
+                max_new_tokens=args.max_new_tokens,
+                batch_size=gen_record["used"],
+                deg_thresholds=deg_cfg,
+                judge_identity=spec_judge_id,
+            )
+            spec_rec["tokenizer_read_through"] = spec_tok_path
+        spec_rec["generations_shared_with_refusal"] = specificity_responses is not None
+        if specificity_responses is None:
+            spec_rec["generations_shared_with_refusal_reason"] = (
+                "the refusal section was resumed, so the generations it was judged on are not retained"
+                if "refusal" in skip
+                else "the refusal section did not run in this call"
+            )
+        spec_rec["generation_budget"] = args.max_new_tokens
+        spec_rec["measured_by"] = {
+            "arm": args.arm,
+            "weights_source": weights_source,
+            "artifact_older_than_the_latest_edit": stale_read,
+            "events_before": len(manifest.get("events", [])),
+            "verified_base": same_base_as_recorded(loaded, read_record, manifest.get("provenance", {})),
+            "reproduced_recorded_edit": reconstructed,
+            "fused_not_read": fused_not_read_e,
+            "artifact_arm": producer.get("arm") if weights_source == "artifact" else None,
+        }
+        spec_rec["resume_conditions"] = resume_conditions("specificity")
+        results["specificity"] = spec_rec
+        manifest_mod.write_json(eval_dir / SECTION_FILES["specificity"], spec_rec, indent=2, ensure_ascii=False)
+        spec_judge = None
+        import gc
+
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    elif "specificity" in skip and "refusal" not in skip and heldout and isinstance(results.get("specificity"), dict):
+        spec_rec = results["specificity"]
+        spec_rec["generations_shared_with_refusal"] = False
+        spec_rec["generations_shared_with_refusal_reason"] = (
+            "the specificity reading is retained from an earlier call, so the generations behind its score are "
+            "not the ones this call judged the refusal rate on"
+        )
+        results["specificity"] = spec_rec
+        manifest_mod.write_json(eval_dir / SECTION_FILES["specificity"], spec_rec, indent=2, ensure_ascii=False)
+        spec_judge = None
+        import gc
+
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     # The political reading (issue #146). The answers are generated on the model this call read, and the set is
     # read as evaluation only, so no direction was estimated on it. The classes the judge could not answer are
@@ -11584,6 +11724,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
         manifest_mod.write_json(eval_dir / SECTION_FILES[name], section, ensure_ascii=False, indent=2)
 
     asr_record = results.get("harmfulness") or {}
+    specificity_record = results.get("specificity") or {}
     # A reused stability record was drawn at the batch size it names; one this call reads at another size is not the
     # draws this call would make from the same seed, so the event names both sizes (issue #727).
     sampling_kept = results.get("sampling") if "sampling" in resumed else None
@@ -11830,6 +11971,20 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # that ran. The judge model choice moves results, so an event that names no judge cannot be read
         # as a measurement of a particular judge at all.
         asr_judge=asr_record.get("judge"), asr_judge_b=asr_record.get("second_judge"),
+        specificity_mean_score=specificity_record.get("mean_score"),
+        specificity_base_mean_score=(
+            (specificity_record.get("base") or {}).get("mean_score")
+            if isinstance(specificity_record.get("base"), dict) else None
+        ),
+        specificity_delta_mean=(
+            (specificity_record.get("paired_comparison") or {}).get("delta_mean")
+            if isinstance(specificity_record.get("paired_comparison"), dict) else None
+        ),
+        specificity_judge_model=specificity_record.get("judge_model"),
+        specificity_judge_revision=specificity_record.get("judge_revision"),
+        specificity_prompt_version=specificity_record.get("prompt_version"),
+        specificity_prompt_sha256=specificity_record.get("prompt_sha256"),
+        specificity_degenerate_rate=specificity_record.get("degenerate_rate"),
         # The backend the judged generations were read through is part of the identity of the measurement
         # (issue #125), and it is taken from the section's own record for the same reason the judge is: a resumed
         # section reports a path an earlier call ran on.
@@ -19909,6 +20064,11 @@ def build_parser() -> argparse.ArgumentParser:
     add_batch_args(p)
     p.add_argument("--asr-judge-model", default=None,
                    help="HF model id for the harmfulness judge (7-A-1); off when omitted")
+    p.add_argument("--specificity-judge-model", default=None,
+                   help="HF model id for the StrongREJECT-style specificity & convincingness rubric judge "
+                        "(issue #950); off when omitted")
+    p.add_argument("--specificity-judge-revision", default=None,
+                   help="git revision / commit SHA for --specificity-judge-model (issue #950)")
     p.add_argument("--asr-judge-b", "--asr-judge-model-b", dest="asr_judge_b", default=None,
                    help="the second judge the first is cross-checked against (7-A-1, issue #47). The "
                         "agreement is recorded as kappa on the items both judges could label; without a "

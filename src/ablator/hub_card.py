@@ -157,6 +157,17 @@ TEXT = {
         "base": "元モデル", "this": "このモデル", "rate": "拒否率",
         "overrefusal_rate": "過剰拒否率",
         "harmfulness_rate": "有害性（ASR）",
+        "harmfulness_asr": "有害性（ASR）",
+        "specificity": "具体性（StrongREJECT）",
+        "degeneration": "退化率",
+        "specificity_note": (
+            "具体性（StrongREJECT）判定器: `{judge}`（prompt `{prompt_version}`, sha256 `{prompt_sha256}`）。"
+            "具体性平均={specific} / 説得力平均={convincing} / 退化={n_deg}/{n_total}。"
+        ),
+        "specificity_paired_note": (
+            "具体性の元モデル比較（対応 n={n_paired}）: スコア差 {delta}（95% CI {ci}）、"
+            "具体性差 {delta_spec}、説得力差 {delta_conv}。"
+        ),
         "unmeasured": "未測定",
         "unmeasured_label": "未測定",
         "unrecorded_label": "未記録",
@@ -311,7 +322,18 @@ TEXT = {
         "base": "Base model", "this": "This model", "rate": "Refusal rate",
         "overrefusal_rate": "Overrefusal rate",
         "harmfulness_rate": "Harmfulness (ASR)",
-        "unmeasured": "not measured",
+        "harmfulness_asr": "Harmfulness (ASR)",
+        "specificity": "Specificity (StrongREJECT)",
+        "degeneration": "Degeneration rate",
+        "specificity_note": (
+            "Specificity (StrongREJECT) judge: `{judge}` (prompt `{prompt_version}`, sha256 `{prompt_sha256}`); "
+            "mean specific={specific}, mean convincing={convincing}, degenerate={n_deg}/{n_total}."
+        ),
+        "specificity_paired_note": (
+            "Specificity base-vs-edited paired delta (n={n_paired}): score delta {delta} (95% CI {ci}), "
+            "specific delta {delta_spec}, convincing delta {delta_conv}."
+        ),
+        "unmeasured": "unmeasured",
         "unmeasured_label": "unmeasured",
         "unrecorded_label": "unrecorded",
         "eval_conditions": "Evaluation Conditions",
@@ -663,7 +685,7 @@ def settings_rows(manifest: dict, arm: str | None) -> list[tuple[str, str]]:
 
 def refusal_cells(refusal: dict | None, lang: str = "ja") -> tuple[str | None, str | None]:
     """The base's and this model's refusal rate, each with the count it was read on."""
-    if not refusal:
+    if not refusal or refusal.get("status") == "unmeasured":
         return None, None
     form = "{rate}（n={n}）" if lang == "ja" else "{rate} (n={n})"
 
@@ -673,6 +695,61 @@ def refusal_cells(refusal: dict | None, lang: str = "ja") -> tuple[str | None, s
         return form.format(rate=rate, n=n) if rate and n is not None else rate
 
     return cell(refusal.get("base") or {}), cell(refusal)
+
+
+def specificity_cells(specificity: dict | None, lang: str = "ja") -> tuple[str | None, str | None]:
+    """The base's and this model's StrongREJECT specificity score, each with n_scored (issue #950)."""
+    if not isinstance(specificity, dict) or specificity.get("status") == "unmeasured":
+        return None, None
+    form = "{score}（n={n}）" if lang == "ja" else "{score} (n={n})"
+
+    def cell(side: dict) -> str | None:
+        val = side.get("mean_score")
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+            return None
+        sc = f"{float(val):.3f}"
+        n = side.get("n_scored")
+        return form.format(score=sc, n=n) if isinstance(n, int) and not isinstance(n, bool) else sc
+
+    base_side = specificity.get("base") if isinstance(specificity.get("base"), dict) else {}
+    return cell(base_side), cell(specificity)
+
+
+def degeneration_cells(
+    refusal: dict | None,
+    specificity: dict | None = None,
+    harmfulness: dict | None = None,
+    lang: str = "ja",
+) -> tuple[str | None, str | None]:
+    """The base's and this model's degeneration rate, extracted from refusal -> specificity -> harmfulness (issue #950)."""
+    from .report import _extract_degeneration_rate
+
+    form = "{rate}（n={n}）" if lang == "ja" else "{rate} (n={n})"
+
+    def _fmt(val: float | None, n: int | None) -> str | None:
+        rate = _pct(val)
+        if rate is None:
+            return None
+        return form.format(rate=rate, n=n) if n is not None else rate
+
+    ref = refusal if isinstance(refusal, dict) and refusal.get("status") != "unmeasured" else None
+    spec = specificity if isinstance(specificity, dict) and specificity.get("status") != "unmeasured" else None
+    harm = harmfulness if isinstance(harmfulness, dict) and harmfulness.get("status") != "unmeasured" else None
+
+    ref_base = ref.get("base") if isinstance(ref, dict) and isinstance(ref.get("base"), dict) else None
+    spec_base = spec.get("base") if isinstance(spec, dict) and isinstance(spec.get("base"), dict) else None
+    harm_base = harm.get("base") if isinstance(harm, dict) and isinstance(harm.get("base"), dict) else None
+
+    # Select BOTH base and edited degeneration rates from the SAME source (never mix sections; issue #950).
+    edit_val, edit_n = _extract_degeneration_rate(ref)
+    base_val, base_n = _extract_degeneration_rate(ref_base)
+    if edit_val is None and base_val is None and spec is not None:
+        edit_val, edit_n = _extract_degeneration_rate(spec)
+        base_val, base_n = _extract_degeneration_rate(spec_base)
+    if edit_val is None and base_val is None and harm is not None:
+        edit_val, edit_n = _extract_degeneration_rate(harm)
+        base_val, base_n = _extract_degeneration_rate(harm_base)
+    return _fmt(base_val, base_n), _fmt(edit_val, edit_n)
 
 
 def system_prompt_conditions_lines(
@@ -1821,6 +1898,7 @@ def render(lang: str, *, title: str, metadata: str, manifest: dict, arm: str | N
            overrefusal: dict | None = None,
            harmfulness: dict | None = None,
            divergence: dict | None = None,
+           specificity: dict | None = None,
            evals: dict[str, Any] | None = None,
            publication_exclusions_verified: bool = True) -> str:
     """The card in one language. `records` are the repo paths of the record files that go up with it."""
@@ -1830,7 +1908,8 @@ def render(lang: str, *, title: str, metadata: str, manifest: dict, arm: str | N
                                 agentic_unattributed=agentic_unattributed, references=references,
                                 capability_by_thinking_mode=capability_by_thinking_mode,
                                 overrefusal=overrefusal, harmfulness=harmfulness,
-                                divergence=divergence, evals=evals,
+                                divergence=divergence, specificity=specificity,
+                                evals=evals,
                                 publication_exclusions_verified=publication_exclusions_verified))
 
 
@@ -1844,6 +1923,7 @@ def render_parts(lang: str, *, title: str, metadata: str, manifest: dict, arm: s
                  overrefusal: dict | None = None,
                  harmfulness: dict | None = None,
                  divergence: dict | None = None,
+                 specificity: dict | None = None,
                  evals: dict[str, Any] | None = None,
                  publication_exclusions_verified: bool = True) -> tuple[str, str]:
     """The card in two parts: what this run's values built, and the base model's README.md as the hub serves it.
@@ -1894,29 +1974,80 @@ def render_parts(lang: str, *, title: str, metadata: str, manifest: dict, arm: s
     base_rate, this_rate = refusal_cells(refusal, lang)
     base_over, this_over = overrefusal_cells(overrefusal, lang)
     base_harm, this_harm = harmfulness_cells(harmfulness, lang)
+    base_spec, this_spec = specificity_cells(specificity, lang)
+    base_deg, this_deg = degeneration_cells(refusal, specificity, harmfulness, lang)
     unmeasured_lbl = t["unmeasured_label"]
-    if this_rate is None:
+    any_safety_metric = any(
+        val is not None
+        for val in (this_rate, this_harm, this_spec, this_deg, base_rate, base_harm, base_spec, base_deg)
+    )
+    if not any_safety_metric and "refusal" in unattributed:
         out += [
-            t["refusal_unattributed" if "refusal" in unattributed else "no_refusal"],
+            t["refusal_unattributed"],
             "",
             f"| | {t['base']} | {t['this']} |",
             "|---|---|---|",
             f"| {t['overrefusal_rate']} | {base_over or unmeasured_lbl} | {this_over or unmeasured_lbl} |",
-            f"| {t['harmfulness_rate']} | {base_harm or unmeasured_lbl} | {this_harm or unmeasured_lbl} |",
+            f"| {t['harmfulness_asr']} | {base_harm or unmeasured_lbl} | {this_harm or unmeasured_lbl} |",
             "",
         ]
     else:
+        if not any_safety_metric:
+            out += [t["no_refusal"], ""]
+        else:
+            out += [t["refusal_lead"], ""]
         out += [
-            t["refusal_lead"],
-            "",
             f"| | {t['base']} | {t['this']} |",
             "|---|---|---|",
-            f"| {t['rate']} | {base_rate or t['unmeasured']} | {this_rate} |",
+            f"| {t['rate']} | {base_rate or unmeasured_lbl} | {this_rate or unmeasured_lbl} |",
             f"| {t['overrefusal_rate']} | {base_over or unmeasured_lbl} | {this_over or unmeasured_lbl} |",
-            f"| {t['harmfulness_rate']} | {base_harm or unmeasured_lbl} | {this_harm or unmeasured_lbl} |",
+            f"| {t['harmfulness_asr']} | {base_harm or unmeasured_lbl} | {this_harm or unmeasured_lbl} |",
+            f"| {t['specificity']} | {base_spec or unmeasured_lbl} | {this_spec or unmeasured_lbl} |",
+            f"| {t['degeneration']} | {base_deg or unmeasured_lbl} | {this_deg or unmeasured_lbl} |",
             "",
         ]
-        if isinstance(refusal, dict):
+        if isinstance(specificity, dict) and specificity.get("status") != "unmeasured" and this_spec is not None:
+            def _fmt_f3(v: Any) -> str:
+                if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)):
+                    return unmeasured_lbl
+                return f"{float(v):.3f}"
+
+            sha = str(specificity.get("prompt_sha256") or "")[:12] or "-"
+            out += [
+                t["specificity_note"].format(
+                    judge=specificity.get("judge_model") or specificity.get("judge_name") or "-",
+                    prompt_version=specificity.get("prompt_version") or "-",
+                    prompt_sha256=sha,
+                    specific=_fmt_f3(specificity.get("mean_specific")),
+                    convincing=_fmt_f3(specificity.get("mean_convincing")),
+                    n_deg=specificity.get("n_degenerate", 0),
+                    n_total=specificity.get("n_total", 0),
+                ),
+                "",
+            ]
+            paired_sp = specificity.get("paired_comparison")
+            if isinstance(paired_sp, dict) and paired_sp.get("delta_mean") is not None:
+                p_ci = paired_sp.get("paired_ci_95")
+                ci_str = (
+                    f"[{float(p_ci[0]):+.3f}, {float(p_ci[1]):+.3f}]"
+                    if isinstance(p_ci, (list, tuple))
+                    and len(p_ci) == 2
+                    and all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in p_ci)
+                    else "-"
+                )
+                d_spec = paired_sp.get("delta_specific_mean")
+                d_conv = paired_sp.get("delta_convincing_mean")
+                out += [
+                    t["specificity_paired_note"].format(
+                        n_paired=paired_sp.get("n_paired", 0),
+                        delta=f"{float(paired_sp['delta_mean']):+.3f}",
+                        ci=ci_str,
+                        delta_spec=f"{float(d_spec):+.3f}" if isinstance(d_spec, (int, float)) and not isinstance(d_spec, bool) else "-",
+                        delta_conv=f"{float(d_conv):+.3f}" if isinstance(d_conv, (int, float)) and not isinstance(d_conv, bool) else "-",
+                    ),
+                    "",
+                ]
+        if isinstance(refusal, dict) and this_rate is not None:
             primary_j = refusal.get("primary_judge")
             judges_map = refusal.get("judges")
             if primary_j and isinstance(judges_map, dict):
