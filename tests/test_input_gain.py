@@ -170,7 +170,7 @@ def test_a_path_reached_through_the_attention_block_is_read_through_the_norm_in_
     """A layer that reaches the projection through an enclosing attention block hands the block the norm's answer, so
     the norm in front of the block's call is the one the projection reads through (issue #564; issue #508, review
     round 1 refused it). The one forward the path check runs confirms it; a block that changes the answer before the
-    projection is refused there (tests/test_input_gain_families.py)."""
+    projection is refused there."""
     from torch import nn
 
     class Attention(nn.Module):
