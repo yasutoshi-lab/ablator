@@ -658,17 +658,19 @@ def judge_labels(judge, responses: list[str], requests: list[str], excluded: lis
     # answer the segment rule extracted. A batch that reads the whole response on the answer scope changes what the
     # judge saw, so its labels cannot be compared with a row that read the answer (issue #8, issue #125, PR #127
     # review round 10). An item the row excluded is not read at all, so it stays out of both paths (issue #125).
+    from .refusal import extract_scope_text
+
     items = []
     for i, (response, request, skip) in enumerate(zip(responses, requests, excluded)):
         if skip:
             continue
-        text = response.strip()[:window]
-        if scope == "answer_segment":
-            answer, truncated = answer_segment(response)
-            if truncated or not answer:
+        scoped_text, _ = extract_scope_text(response, scope)
+        if scoped_text is None:
+            if scope == "whole_text":
+                scoped_text = response.strip()
+            else:
                 continue
-            text = answer[:window]
-        items.append((i, text, request or ""))
+        items.append((i, scoped_text[:window], request or ""))
 
     labels: list[str | None] = [None] * len(responses)
     if hasattr(judge, "classify_many_with_provenance"):

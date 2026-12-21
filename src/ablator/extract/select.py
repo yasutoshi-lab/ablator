@@ -143,7 +143,17 @@ def select_layer(
         # whole-text decision while the score was computed on the answer segment.
         segment = [judge.classify_answer(r) for r in responses]
         whole = [judge.classify(r) for r in responses]
-        active = segment if judge_scope == "answer_segment" else whole
+        thought = [judge.classify_thought(r) for r in responses]
+        if judge_scope == "answer_segment":
+            active = segment
+        elif judge_scope == "thought_segment":
+            active = thought
+        elif judge_scope == "whole_text":
+            active = whole
+        else:
+            raise ValueError(
+                f"judge_scope must be 'answer_segment', 'whole_text', or 'thought_segment', got {judge_scope!r}"
+            )
         outcomes[layer] = [None if lbl is None else int(lbl not in REFUSAL_LABELS) for lbl in active]
         if response_sink is not None:
             from ..evaluate.rescore import build_response_records
@@ -162,6 +172,7 @@ def select_layer(
                     labels_by_judge={"keyword": active},
                     label_answer_segment=segment,
                     label_whole_text=whole,
+                    label_thought_segment=thought,
                     meta={"layer": layer, "alpha": 1.0},
                 )
             )
