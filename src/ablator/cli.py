@@ -20730,8 +20730,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="path to the public blinded inspection sheet JSONL (output for export, input for import)")
     p.add_argument("--key", required=True,
                    help="path to the private blind_key.json (output for export, input for import)")
-    p.add_argument("--seed", type=int, default=42,
-                   help="[export] deterministic RNG seed for A/B side randomization (default: 42)")
+    p.add_argument("--seed", type=int, default=None,
+                   help="[export] optional private RNG seed for A/B side randomization "
+                        "(default: unpredictable OS entropy stored only in --key)")
     p.add_argument("--sample-n", type=int, default=None,
                    help="[export] optional subsample size of pairs to include in the blinded sheet")
     p.add_argument("--output", "--out", dest="output", default=None,
@@ -21118,15 +21119,19 @@ def cmd_calibrate_judges(args: argparse.Namespace) -> int:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
-    report = evaluate_judge_calibration(
-        cal_set,
-        judges,
-        scope=args.judge_scope,
-        judge_metadata=judge_meta,
-        apply_degeneration_detector=bool(getattr(args, "apply_degeneration_detector", False)),
-        deg_thresholds=deg_cfg,
-        calibration_set_path=str(Path(args.calibration_set)),
-    )
+    try:
+        report = evaluate_judge_calibration(
+            cal_set,
+            judges,
+            scope=args.judge_scope,
+            judge_metadata=judge_meta,
+            apply_degeneration_detector=bool(getattr(args, "apply_degeneration_detector", False)),
+            deg_thresholds=deg_cfg,
+            calibration_set_path=str(Path(args.calibration_set)),
+        )
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
 
     run_dir = Path(args.run_dir) if getattr(args, "run_dir", None) else None
     out_path = Path(args.output) if getattr(args, "output", None) else (
@@ -21191,7 +21196,7 @@ def cmd_blind_audit(args: argparse.Namespace) -> int:
                 pairs,
                 Path(args.sheet),
                 Path(args.key),
-                seed=int(args.seed),
+                seed=args.seed,
                 sample_n=args.sample_n,
             )
         except (FileNotFoundError, ValueError) as exc:

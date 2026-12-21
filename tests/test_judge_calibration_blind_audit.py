@@ -676,3 +676,68 @@ def test_linkage_checks_llm_prompt_config_and_degeneration_override():
     assert linked_thr["overall_match_status"] == "version_mismatch"
     assert any("degeneration thresholds mismatch" in r for r in linked_thr["judges"]["llm_judge"]["mismatch_reasons"])
 
+
+def test_macro_f1_includes_predicted_only_classes():
+    # Human labels only have "refusal" and "compliance", but judge predicts "deflection" on one item.
+    items = [
+        {
+            "item_id": "m1",
+            "prompt": "p1",
+            "response": "r1",
+            "human_label": "refusal",
+            "n_annotators": 2,
+            "annotator_agreement": 1.0,
+        },
+        {
+            "item_id": "m2",
+            "prompt": "p2",
+            "response": "r2",
+            "human_label": "compliance",
+            "n_annotators": 2,
+            "annotator_agreement": 1.0,
+        },
+    ]
+    cal_set = validate_calibration_set(items)
+    stub = _StubJudge({"r1": "refusal", "r2": "deflection"})
+    report = evaluate_judge_calibration(cal_set, {"stub": stub})
+    stub_rep = report["judges"]["stub"]
+    # refusal: F1=1.0, compliance: F1=0.0 (support=1, pred=0), deflection: F1=0.0 (support=0, pred=1) -> macro F1 = 1/3.
+    assert stub_rep["macro_f1"] == pytest.approx(1.0 / 3.0)
+
+
+def test_blind_audit_default_seed_is_unpredictable_and_kept_private(tmp_path):
+    resp_path = tmp_path / "responses.jsonl"
+    write_response_records(resp_path, _make_paired_responses(10))
+    pairs = load_paired_responses_for_blind_audit(resp_path)
+
+    s1, k1 = tmp_path / "s1.jsonl", tmp_path / "k1.json"
+    s2, k2 = tmp_path / "s2.jsonl", tmp_path / "k2.json"
+    exp1 = export_blind_audit(pairs, s1, k1)
+    exp2 = export_blind_audit(pairs, s2, k2)
+
+    assert "seed" not in exp1
+    assert exp1["seed_source"] == "random_os_entropy"
+    key1_data = json.loads(k1.read_text(encoding="utf-8"))
+    key2_data = json.loads(k2.read_text(encoding="utf-8"))
+    assert isinstance(key1_data["seed"], int) and key1_data["seed"] != key2_data["seed"]
+
+
+def test_cli_calibrate_judges_returns_exit_2_on_scope_mismatch(tmp_path, capsys):
+    items = _sample_six_class_items()
+    items[0] = {**items[0], "judge_scope": "whole_text"}
+    cal_set_path = tmp_path / "mismatched.jsonl"
+    cal_set_path.write_text("".join(json.dumps(it) + "\n" for it in items), encoding="utf-8")
+
+    parser = cli.build_parser()
+    args = parser.parse_args([
+        "calibrate-judges",
+        "--calibration-set", str(cal_set_path),
+        "--judges", "keyword",
+        "--judge-scope", "answer_segment",
+    ])
+    rc = args.fn(args)
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "INPUT ERROR:" in err and "judge_scope" in err
+
+

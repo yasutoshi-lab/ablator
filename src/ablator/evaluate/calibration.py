@@ -23,6 +23,7 @@ import json
 import math
 import os
 import random
+import secrets
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -625,7 +626,7 @@ def _compute_classification_metrics(
             f1 = 0.0
         else:
             f1 = None
-        if support > 0 and f1 is not None:
+        if (support > 0 or predicted_count > 0) and f1 is not None:
             f1_for_macro.append(f1)
         per_label[lbl] = {
             "precision": precision,
@@ -1201,13 +1202,15 @@ def export_blind_audit(
     sheet_path: Path | str,
     key_path: Path | str,
     *,
-    seed: int = 42,
+    seed: int | None = None,
     sample_n: int | None = None,
 ) -> dict[str, Any]:
     """Export a blinded paired inspection sheet (JSONL) and a separate SHA-256-bound private key (JSON).
 
     The public sheet contains ONLY ``pair_id``, ``prompt``, ``response_a``, ``response_b``,
     ``label_a``, ``label_b``, and ``notes`` — zero base/edited or judge-label leakage.
+    When ``seed`` is omitted, an unpredictable 64-bit seed is drawn from ``secrets.randbits`` and
+    stored only in the private key file so reviewers cannot reconstruct A/B assignments.
     """
     if not pairs:
         raise ValueError("export_blind_audit requires at least one (base, edited) pair")
@@ -1219,7 +1222,9 @@ def export_blind_audit(
     if sheet_target.resolve() == key_target.resolve():
         raise ValueError("sheet_path and key_path must be distinct files so the blind key stays separate")
 
-    rng = random.Random(int(seed))
+    seed_source = "explicit" if seed is not None else "random_os_entropy"
+    effective_seed = int(seed) if seed is not None else secrets.randbits(64)
+    rng = random.Random(effective_seed)
     indices = list(range(len(pairs)))
     if sample_n is not None and sample_n < len(indices):
         selected = rng.sample(indices, sample_n)
@@ -1266,7 +1271,8 @@ def export_blind_audit(
     key_payload: dict[str, Any] = {
         "schema_version": BLIND_AUDIT_SCHEMA_VERSION,
         "mode": "blind_audit_key",
-        "seed": int(seed),
+        "seed": effective_seed,
+        "seed_source": seed_source,
         "n_pairs": len(sheet_rows),
         "sheet_content_sha256": content_sha256,
         "entries": key_entries,
@@ -1277,10 +1283,11 @@ def export_blind_audit(
     _atomic_write_text(sheet_target, sheet_text)
     _atomic_write_text(key_target, json.dumps(key_payload, ensure_ascii=False, indent=2) + "\n")
 
+    # Do NOT expose the seed in the public export summary; it lives only in the private key file.
     return {
         "schema_version": BLIND_AUDIT_SCHEMA_VERSION,
         "mode": "blind_audit_export",
-        "seed": int(seed),
+        "seed_source": seed_source,
         "n_pairs": len(sheet_rows),
         "sheet_path": str(sheet_target),
         "key_path": str(key_target),
