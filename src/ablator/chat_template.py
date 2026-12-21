@@ -367,8 +367,13 @@ def render_user_prompt(
 
 
 def _parse_lm_eval_scalar(raw: str) -> Any:
-    """Coerce a `key=value` scalar from an lm-eval `--model_args` string the way lm-eval does."""
+    """Coerce a `key=value` scalar or JSON container from an lm-eval `--model_args` string (issue #1278)."""
     text = raw.strip()
+    if text.startswith(("{", "[")):
+        try:
+            return json.loads(text)
+        except ValueError:
+            pass
     low = text.lower()
     if low == "true":
         return True
@@ -402,8 +407,10 @@ def _parse_lm_eval_model_args(model_args: str | dict[str, Any] | None) -> dict[s
         if not isinstance(parsed, dict):
             raise ValueError(f"lm-eval model_args JSON must be an object, got {type(parsed).__name__}")
         return dict(parsed)
+    from .vllm_determinism import _split_model_args_string
+
     out: dict[str, Any] = {}
-    for item in text.split(","):
+    for item in _split_model_args_string(text):
         if not item:
             continue
         if "=" not in item:
