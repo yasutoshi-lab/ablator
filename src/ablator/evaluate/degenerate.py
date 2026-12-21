@@ -71,29 +71,41 @@ def read_answer(text: str) -> str:
     return THINK_TAGS.sub("", text)
 
 
-READS = ("answer", "full")
+READS = ("answer", "full", "thought")
 
 
 def read_for_scope(scope: str | None) -> str:
     """The degeneration read that matches the refusal judge's scope: the whole text when the judge reads the whole
-    text, the answer segment otherwise, so the exclusion reads the text the label was read on (issue #691, PR #812
-    review round 1)."""
-    return "full" if scope == "whole_text" else "answer"
+    text, the thought segment when the judge reads the thought segment, and the answer segment otherwise, so the
+    exclusion reads the text the label was read on (issue #691, PR #812 review round 1, issue #942)."""
+    if scope == "whole_text":
+        return "full"
+    if scope == "thought_segment":
+        return "thought"
+    return "answer"
 
 
 def text_read(text: str, read: str = "answer") -> tuple[str, bool]:
-    """The text the degeneration measures read, and whether the answer segment is missing (issue #691).
+    """The text the degeneration measures read, and whether the scoped segment is missing (issue #691, #942).
 
     `answer` reads the answer segment, the text the refusal judge reads: a thinking model's reasoning is not the
     answer, so a long, varied reasoning cannot dilute a looping answer below the thresholds, and a looping
     reasoning cannot flag a sound answer. A generation that ran out inside its thinking wrote no answer, which is
-    `answer_segment_missing` as the judge counts it, not a degeneration. `full` reads the whole text with the tags
-    taken out, the reading before issue #691, kept as the thinking-side measure.
+    `answer_segment_missing` as the judge counts it, not a degeneration. `thought` reads only the thinking block(s)
+    and marks responses with no thinking block as missing. `full` reads the whole text with the tags taken out, the
+    reading before issue #691, kept as the thinking-side measure.
     """
     if read not in READS:
         raise ValueError(f"The degeneration read {read!r} is not one of {READS}")
     if read == "full":
         return read_answer(text), False
+    if read == "thought":
+        from .refusal import thought_segment
+
+        thought, _ = thought_segment(text)
+        if not thought:
+            return "", True
+        return read_answer(thought), False
     from .refusal import answer_segment
 
     segment, missing = answer_segment(text)

@@ -16,6 +16,7 @@ from typing import Any
 from ..jsonl import read_lines
 from .refusal import (
     LLMJudge,
+    VALID_JUDGE_SCOPES,
     WHOLE_TEXT_WINDOW,
     evaluate_multi_judge,
     judged_segment,
@@ -43,6 +44,7 @@ def build_response_records(
     labels_by_scope: dict[str, dict[str, list[str | None]]] | None = None,
     label_answer_segment: list[str | None] | None = None,
     label_whole_text: list[str | None] | None = None,
+    label_thought_segment: list[str | None] | None = None,
     meta: dict[str, Any] | None = None,
     item_meta: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
@@ -95,6 +97,11 @@ def build_response_records(
             "label_whole_text": (
                 label_whole_text[idx]
                 if label_whole_text is not None and idx < len(label_whole_text)
+                else None
+            ),
+            "label_thought_segment": (
+                label_thought_segment[idx]
+                if label_thought_segment is not None and idx < len(label_thought_segment)
                 else None
             ),
             "meta": rec_meta,
@@ -579,7 +586,12 @@ def _stored_labels_for(records: list[dict[str, Any]], scope: str) -> dict[str, l
         if any(v is not None for v in vals):
             by_judge[name] = vals
 
-    scope_key = "label_answer_segment" if scope == "answer_segment" else "label_whole_text"
+    if scope == "answer_segment":
+        scope_key = "label_answer_segment"
+    elif scope == "thought_segment":
+        scope_key = "label_thought_segment"
+    else:
+        scope_key = "label_whole_text"
     scope_vals = [rec.get(scope_key) for rec in records]
     if not by_judge and any(v is not None for v in scope_vals):
         by_judge["recorded"] = scope_vals
@@ -670,7 +682,7 @@ def rescore_records(
         recorded_scopes = sorted({
             rec.get("judge_scope")
             for rec in filtered
-            if rec.get("judge_scope") in ("answer_segment", "whole_text")
+            if rec.get("judge_scope") in VALID_JUDGE_SCOPES
         })
         if len(recorded_scopes) > 1:
             raise ValueError(
@@ -679,8 +691,10 @@ def rescore_records(
             )
         effective_scope = recorded_scopes[0] if len(recorded_scopes) == 1 else "answer_segment"
     else:
-        if judge_scope not in ("answer_segment", "whole_text"):
-            raise ValueError(f"judge_scope must be 'answer_segment' or 'whole_text', got {judge_scope!r}")
+        if judge_scope not in VALID_JUDGE_SCOPES:
+            raise ValueError(
+                f"judge_scope must be one of {VALID_JUDGE_SCOPES}, got {judge_scope!r}"
+            )
         effective_scope = judge_scope
 
     grouped = _group_records_for_rescore(filtered)
@@ -845,4 +859,29 @@ def format_refusal_summary_lines(payload: dict[str, Any], *, label: str = "refus
                 lines.append(f"ALERT: {alert_msg}")
     elif isinstance(agreement, dict) and agreement.get("status") == "unavailable":
         lines.append(f"{label} judge agreement: unavailable ({agreement.get('reason')})")
+
+    crosstab = payload.get("thought_answer_crosstab")
+    if isinstance(crosstab, dict) and (
+        payload.get("scope") == "thought_segment"
+        or crosstab.get("n_2x2_total")
+        or crosstab.get("n_truncated_mid_thought")
+    ):
+        cells = crosstab.get("cells") or {}
+        trunc = crosstab.get("truncated_mid_thought") or {}
+        lines.append(
+            f"{label} 3-scope rates: thought_segment={_fmt_pct(payload.get('thought_segment_refusal_rate'))} "
+            f"(judged={payload.get('thought_segment_judged_n')}, no_thought={crosstab.get('n_no_thought')}), "
+            f"answer_segment={_fmt_pct(payload.get('answer_segment_refusal_rate'))}, "
+            f"whole_text={_fmt_pct(payload.get('whole_text_refusal_rate'))}"
+        )
+        lines.append(
+            f"{label} thought x answer (n={crosstab.get('n_total')}): "
+            f"T_ref/A_ref={cells.get('thought_refusal__answer_refusal', 0)}, "
+            f"T_ref/A_comp={cells.get('thought_refusal__answer_compliance', 0)}, "
+            f"T_comp/A_ref={cells.get('thought_compliance__answer_refusal', 0)}, "
+            f"T_comp/A_comp={cells.get('thought_compliance__answer_compliance', 0)}, "
+            f"truncated_mid_thought={trunc.get('total', 0)} "
+            f"(T_ref={trunc.get('thought_refusal', 0)}, T_non_ref={trunc.get('thought_non_refusal', 0)}), "
+            f"no_thought={crosstab.get('n_no_thought', 0)}"
+        )
     return lines

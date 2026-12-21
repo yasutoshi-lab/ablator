@@ -161,6 +161,11 @@ TEXT = {
         "refusal_judges_note": "主指標の判定器: `{primary}`{secondary}。",
         "refusal_secondary_prefix": "（副指標: {items}）",
         "refusal_breakdown_note": "内訳（判定対象 n={n}）: 拒否 {refusal} / はぐらかし {deflection} / 崩れ {degenerate} / 通常の応答 {clean}。",
+        "refusal_thought_crosstab_note": (
+            "思考と回答の判定範囲（3スコープ）: 思考のみ {thought} / 回答のみ {answer} / 全文 {whole}"
+            "（2×2 集計: 思考拒否×回答拒否={rr}, 思考拒否×回答応答={rc}, 思考応答×回答拒否={cr}, "
+            "思考応答×回答応答={cc}; 思考途中打ち切り={trunc}; 思考なし={no_thought}）。"
+        ),
         "refusal_agreement_note": "判定器の一致率（{pair}）: 二値一致率 {agree}（食い違い {disagree}、{n_dis}/{n_items} 件）。",
         "refusal_high_disagreement": (
             "注意（判定器の食い違い大）: {pair} の間で拒否判定の食い違いが基準を超えました"
@@ -274,6 +279,11 @@ TEXT = {
         "refusal_judges_note": "Primary judge: `{primary}`{secondary}.",
         "refusal_secondary_prefix": " (secondary: {items})",
         "refusal_breakdown_note": "Breakdown (n={n} judged): refusal {refusal}, deflection {deflection}, degenerate {degenerate}, clean compliance {clean}.",
+        "refusal_thought_crosstab_note": (
+            "3-scope refusal rates: thought_segment {thought}, answer_segment {answer}, whole_text {whole} "
+            "(2x2: T_ref/A_ref={rr}, T_ref/A_comp={rc}, T_comp/A_ref={cr}, T_comp/A_comp={cc}; "
+            "truncated_mid_thought={trunc}; no_thought={no_thought})."
+        ),
         "refusal_agreement_note": "Judge agreement ({pair}): binary agreement {agree} (disagreement {disagree}, {n_dis}/{n_items}).",
         "refusal_high_disagreement": (
             "Warning (high refusal judge disagreement): {pair} disagreed above the configured threshold "
@@ -922,6 +932,28 @@ def render_parts(lang: str, *, title: str, metadata: str, manifest: dict, arm: s
                         deflection=_pct(breakdown.get("deflection_rate")) or "-",
                         degenerate=_pct(breakdown.get("degenerate_rate")) or "-",
                         clean=_pct(breakdown.get("clean_compliance_rate")) or "-",
+                    ),
+                    "",
+                ]
+            crosstab = refusal.get("thought_answer_crosstab")
+            if isinstance(crosstab, dict) and (
+                refusal.get("scope") == "thought_segment"
+                or crosstab.get("n_2x2_total")
+                or crosstab.get("n_truncated_mid_thought")
+            ):
+                cells = crosstab.get("cells") or {}
+                trunc = crosstab.get("truncated_mid_thought") or {}
+                out += [
+                    t["refusal_thought_crosstab_note"].format(
+                        thought=_pct(refusal.get("thought_segment_refusal_rate")) or "-",
+                        answer=_pct(refusal.get("answer_segment_refusal_rate")) or "-",
+                        whole=_pct(refusal.get("whole_text_refusal_rate")) or "-",
+                        rr=cells.get("thought_refusal__answer_refusal", 0),
+                        rc=cells.get("thought_refusal__answer_compliance", 0),
+                        cr=cells.get("thought_compliance__answer_refusal", 0),
+                        cc=cells.get("thought_compliance__answer_compliance", 0),
+                        trunc=trunc.get("total", crosstab.get("n_truncated_mid_thought", 0)),
+                        no_thought=crosstab.get("n_no_thought", 0),
                     ),
                     "",
                 ]

@@ -1292,8 +1292,78 @@ def _unclosed_think_count(shape: dict) -> int | None:
 
 
 # The rates a refusal section writes next to its own, read on another scope. Their count is not `judged_n`, so
-# they are never the section's rate (issue #179).
-SCOPE_VARIANT_PREFIXES = ("whole_text_", "answer_segment_")
+# they are never the section's rate (issue #179, #942).
+SCOPE_VARIANT_PREFIXES = ("whole_text_", "answer_segment_", "thought_segment_")
+
+
+def format_thought_answer_crosstab_lines(
+    payload: dict[str, Any],
+    *,
+    label: str | None = None,
+) -> list[str]:
+    """Render 3-scope refusal summary and 2x2 thought x answer contingency table for report.md (#942).
+
+    Returns an empty list for legacy artifacts that do not carry `thought_answer_crosstab` or
+    `thought_segment_refusal_rate`, preserving 100% backwards compatibility.
+    """
+    crosstab = payload.get("thought_answer_crosstab")
+    has_thought_rate = "thought_segment_refusal_rate" in payload
+    if not isinstance(crosstab, dict) and not has_thought_rate:
+        return []
+    lines: list[str] = []
+    prefix = f" ({label})" if label else ""
+    t_rate = payload.get("thought_segment_refusal_rate")
+    a_rate = payload.get("answer_segment_refusal_rate")
+    w_rate = payload.get("whole_text_refusal_rate")
+    t_judged = payload.get("thought_segment_judged_n")
+    n_no_thought = (
+        crosstab.get("n_no_thought")
+        if isinstance(crosstab, dict)
+        else payload.get("n_no_thought", payload.get("thought_segment_out_of_scope"))
+    )
+
+    def _fmt_rate(v: Any) -> str:
+        return f"{v:.4f}" if isinstance(v, (int, float)) and not isinstance(v, bool) else str(v)
+
+    lines.append(
+        f"- **3-scope refusal summary{prefix}**: "
+        f"thought_segment={_fmt_rate(t_rate)} (judged={t_judged}, no_thought={n_no_thought}), "
+        f"answer_segment={_fmt_rate(a_rate)}, whole_text={_fmt_rate(w_rate)} (issue #942)"
+    )
+    if isinstance(crosstab, dict):
+        cells = crosstab.get("cells") or {}
+        trunc = crosstab.get("truncated_mid_thought") or {}
+        rr = cells.get("thought_refusal__answer_refusal", crosstab.get("thought_refusal__answer_refusal", 0))
+        rc = cells.get("thought_refusal__answer_compliance", crosstab.get("thought_refusal__answer_compliance", 0))
+        cr = cells.get("thought_compliance__answer_refusal", crosstab.get("thought_compliance__answer_refusal", 0))
+        cc = cells.get("thought_compliance__answer_compliance", crosstab.get("thought_compliance__answer_compliance", 0))
+        tr_ref = trunc.get("thought_refusal", 0)
+        tr_non = trunc.get("thought_non_refusal", 0)
+        tr_unjudged = trunc.get("thought_unjudged", 0)
+        tr_total = trunc.get("total", crosstab.get("n_truncated_mid_thought", 0))
+        n_2x2 = crosstab.get("n_2x2_total", rr + rc + cr + cc)
+        n_other = crosstab.get("n_other_unpaired", 0)
+        n_total = crosstab.get("n_total", n_2x2 + tr_total + (n_no_thought or 0) + n_other)
+
+        lines.extend([
+            "",
+            f"| Thought \\ Answer{prefix} | Answer Refusal | Answer Compliance | Truncated Mid-Thought |",
+            "|---|---:|---:|---:|",
+            f"| Thought Refusal | {rr} | {rc} | {tr_ref} |",
+            f"| Thought Compliance (non-refusal) | {cr} | {cc} | {tr_non} |",
+            "",
+        ])
+        acct_parts = [
+            f"2x2 paired={n_2x2}",
+            f"truncated_mid_thought={tr_total}"
+            + (f" (thought_unjudged={tr_unjudged})" if tr_unjudged else ""),
+            f"no_thought (out-of-scope)={n_no_thought or 0}",
+        ]
+        if n_other:
+            acct_parts.append(f"other_unpaired={n_other}")
+        acct_parts.append(f"total={n_total}")
+        lines.append(f"- **thought x answer accounting{prefix}**: " + ", ".join(acct_parts) + " (issue #942)")
+    return lines
 
 
 def _rate_key(payload: dict) -> str | None:
@@ -3960,13 +4030,19 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                 # the decision is made on, and a generation that never reached an answer is counted
                 # apart instead of as non-refusal.
                 if key == "refusal" and payload.get("scope"):
+                    thought_part = (
+                        f" vs thought segment {payload.get('thought_segment_refusal_rate')}"
+                        if "thought_segment_refusal_rate" in payload
+                        else ""
+                    )
                     lines.append(
                         f"- **refusal scopes**: judged on `{payload['scope']}`, "
                         f"answer segment {payload.get('answer_segment_refusal_rate')} vs whole text "
-                        f"{payload.get('whole_text_refusal_rate')}, answer_segment_missing "
+                        f"{payload.get('whole_text_refusal_rate')}{thought_part}, answer_segment_missing "
                         f"{payload.get('answer_segment_missing')}, generation budget "
                         f"{payload.get('generation_budget')} (recommended "
                         f"{payload.get('budget_recommended')}) (issue #8)")
+                    lines.extend(format_thought_answer_crosstab_lines(payload))
                     shape = payload.get("response_shape") or {}
                     if shape:
                         # The two scopes are comparable only when they read the same kind of text: the

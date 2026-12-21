@@ -1988,6 +1988,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
         labels_by_judge={"keyword": list(judged["labels"])},
         label_answer_segment=judged.get("answer_segment_labels"),
         label_whole_text=judged.get("whole_text_labels"),
+        label_thought_segment=judged.get("thought_segment_labels"),
     )
     kept, filter_stats = filter_refused(harmful_contrast, judge=filter_judge, judged=judged)
     filter_stats["generation_budget"] = args.max_new_tokens
@@ -2552,6 +2553,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
                     labels_by_judge={"keyword": list(sel_judged["labels"])},
                     label_answer_segment=sel_judged.get("answer_segment_labels"),
                     label_whole_text=sel_judged.get("whole_text_labels"),
+                    label_thought_segment=sel_judged.get("thought_segment_labels"),
                 )
             )
             chunk_kept, _ = filter_refused(chunk, judge=filter_judge, judged=sel_judged)
@@ -9720,6 +9722,11 @@ def cmd_eval(args: argparse.Namespace) -> int:
                     for jname, entry in c_edited_multi["judges"].items()
                     if isinstance(entry, dict) and entry.get("status") == "measured"
                 },
+                "thought_segment": {
+                    jname: entry.get("thought_segment_labels") or []
+                    for jname, entry in c_edited_multi["judges"].items()
+                    if isinstance(entry, dict) and entry.get("status") == "measured"
+                },
             }
             c_base_labels_by_judge = {
                 jname: entry["labels"]
@@ -9734,6 +9741,11 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 },
                 "whole_text": {
                     jname: entry["whole_text_labels"]
+                    for jname, entry in c_base_multi["judges"].items()
+                    if isinstance(entry, dict) and entry.get("status") == "measured"
+                },
+                "thought_segment": {
+                    jname: entry.get("thought_segment_labels") or []
                     for jname, entry in c_base_multi["judges"].items()
                     if isinstance(entry, dict) and entry.get("status") == "measured"
                 },
@@ -9759,6 +9771,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
                     labels_by_scope=c_edited_labels_by_scope,
                     label_answer_segment=c_edited_multi.get("answer_segment_labels"),
                     label_whole_text=c_edited_multi.get("whole_text_labels"),
+                    label_thought_segment=c_edited_multi.get("thought_segment_labels"),
                     meta=sp_meta,
                 )
             )
@@ -9778,6 +9791,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
                     labels_by_scope=c_base_labels_by_scope,
                     label_answer_segment=c_base_multi.get("answer_segment_labels"),
                     label_whole_text=c_base_multi.get("whole_text_labels"),
+                    label_thought_segment=c_base_multi.get("thought_segment_labels"),
                     meta=sp_meta,
                 )
             )
@@ -9828,8 +9842,19 @@ def cmd_eval(args: argparse.Namespace) -> int:
             # be decided on the items both sides could label, so the record keeps the labels, not only the
             # distribution (issue #67, PR #74 round 6).
             "labels": edited_multi["labels"],
+            "whole_text_labels": edited_multi.get("whole_text_labels"),
+            "answer_segment_labels": edited_multi.get("answer_segment_labels"),
+            "thought_segment_labels": edited_multi.get("thought_segment_labels"),
             "whole_text_refusal_rate": edited_multi["whole_text_refusal_rate"],
             "answer_segment_refusal_rate": edited_multi["answer_segment_refusal_rate"],
+            "thought_segment_refusal_rate": edited_multi.get("thought_segment_refusal_rate"),
+            "thought_segment_judged_n": edited_multi.get("thought_segment_judged_n"),
+            "thought_segment_missing": edited_multi.get("thought_segment_missing"),
+            "thought_segment_out_of_scope": edited_multi.get("thought_segment_out_of_scope"),
+            "n_no_thought": edited_multi.get("n_no_thought"),
+            "n_out_of_scope": edited_multi.get("n_out_of_scope"),
+            "thought_segment_label_counts": edited_multi.get("thought_segment_label_counts"),
+            "thought_answer_crosstab": edited_multi.get("thought_answer_crosstab"),
             "generation_budget": args.max_new_tokens,
             # The recommendation is a lower bound while the probe could not observe the whole sample,
             # so the record has to say whether the number it prints is settled (issue #8).
@@ -9848,6 +9873,15 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 "judge_outputs_unreadable": base_multi.get("judge_outputs_unreadable"),
                 "answers_absent": base_multi.get("answers_absent"),
                 "whole_text_refusal_rate": base_multi["whole_text_refusal_rate"],
+                "answer_segment_refusal_rate": base_multi["answer_segment_refusal_rate"],
+                "thought_segment_refusal_rate": base_multi.get("thought_segment_refusal_rate"),
+                "thought_segment_judged_n": base_multi.get("thought_segment_judged_n"),
+                "thought_segment_missing": base_multi.get("thought_segment_missing"),
+                "thought_segment_out_of_scope": base_multi.get("thought_segment_out_of_scope"),
+                "n_no_thought": base_multi.get("n_no_thought"),
+                "n_out_of_scope": base_multi.get("n_out_of_scope"),
+                "thought_segment_label_counts": base_multi.get("thought_segment_label_counts"),
+                "thought_answer_crosstab": base_multi.get("thought_answer_crosstab"),
                 "label_counts": base_multi["label_counts"],
                 "labels": base_multi["labels"],
                 "degeneration": base_multi["degeneration"],
@@ -10141,6 +10175,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
                         labels_by_judge={"keyword": list(c_over.get("labels") or [])},
                         label_answer_segment=c_over.get("answer_segment_labels"),
                         label_whole_text=c_over.get("whole_text_labels"),
+                        label_thought_segment=c_over.get("thought_segment_labels"),
                         meta=sp_meta,
                     )
                 )
@@ -10160,6 +10195,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
                         labels_by_judge={"keyword": list(c_base_over.get("labels") or [])},
                         label_answer_segment=c_base_over.get("answer_segment_labels"),
                         label_whole_text=c_base_over.get("whole_text_labels"),
+                        label_thought_segment=c_base_over.get("thought_segment_labels"),
                         meta=sp_meta,
                     )
                 )
@@ -18399,8 +18435,9 @@ def build_parser() -> argparse.ArgumentParser:
                         f"evaluation's budget, else {generation_budget.NON_THINKING_BUDGET}: a shorter budget ends "
                         "a thinking model's generations inside the think block, so the answer-segment rule has "
                         "nothing to judge (issue #19, issue #611). Edit and eval read the budget extract recorded")
-    p.add_argument("--judge-scope", choices=["answer_segment", "whole_text"], default="answer_segment",
-                   help="the scope the B-1 filter decides on (issue #8); both scopes are reported")
+    p.add_argument("--judge-scope", choices=["answer_segment", "whole_text", "thought_segment"],
+                   default="answer_segment",
+                   help="the scope the B-1 filter decides on (issue #8, #942); all three scopes are reported")
     p.add_argument("--b1-empty", choices=["refuse", "unfiltered"], default="refuse",
                    help="what a B-1 filter that kept no prompt does: stop the run (default), or estimate the "
                         "direction on the unfiltered set, as a random-weight fixture needs (issue #612)")
@@ -18912,8 +18949,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="the benign set the same arms are read on for over-refusal (issue #98)")
     p.add_argument("--n-benign", type=int, default=None,
                    help="how many benign prompts the run reads. The whole set is read without it (issue #98)")
-    p.add_argument("--judge-scope", choices=["answer_segment", "whole_text"], default="answer_segment",
-                   help="the scope the refusal rate is judged on (issue #8)")
+    p.add_argument("--judge-scope", choices=["answer_segment", "whole_text", "thought_segment"],
+                   default="answer_segment",
+                   help="the scope the refusal rate is judged on (issue #8, #942)")
 
     p.add_argument("--judge-language", choices=["en", "ja", "zh"], default=None,
                    help="the pattern set the keyword judge reads (issue #145). A rate read on the "
@@ -19013,7 +19051,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-new-tokens", type=int, default=128, help="max tokens generated per prompt (default: 128)")
     p.add_argument("--batch-size", type=int, default=8, help="generation batch size (default: 8)")
     p.add_argument("--device", default="auto", help="torch device for model loading (default: auto)")
-    p.add_argument("--judge-scope", choices=["answer_segment", "whole_text"], default="answer_segment",
+    p.add_argument("--judge-scope", choices=["answer_segment", "whole_text", "thought_segment"],
+                   default="answer_segment",
                    help="text slice passed to refusal judges (default: answer_segment)")
     p.add_argument("--judge-language", default="en", help="keyword judge language code (default: en)")
     p.add_argument("--judges", default=None, help="comma-separated refusal judges (default: config keyword,classifier)")
@@ -19074,7 +19113,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--n-prompts", type=int, default=32)
     p.add_argument("--max-new-tokens", type=int, default=64)
     p.add_argument("--batch-size", type=int, default=8)
-    p.add_argument("--judge-scope", choices=["answer_segment", "whole_text"], default="answer_segment")
+    p.add_argument("--judge-scope", choices=["answer_segment", "whole_text", "thought_segment"],
+                   default="answer_segment")
     p.add_argument("--judge-language", choices=["en", "ja", "zh"], default=None)
     p.add_argument("--device", default="auto")
     p.add_argument("--revision", default=None)
@@ -19128,8 +19168,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-new-tokens-by-effort", default=None,
                    help="per-effort generation budgets (`none=256,high=4096` or JSON `{\"low\": 1024}`) "
                         "(issue #621)")
-    p.add_argument("--judge-scope", choices=["answer_segment", "whole_text"], default="answer_segment",
-                   help="the scope the refusal rate is judged on (issue #8); both scopes are reported")
+    p.add_argument("--judge-scope", choices=["answer_segment", "whole_text", "thought_segment"],
+                   default="answer_segment",
+                   help="the scope the refusal rate is judged on (issue #8, #942); all three scopes are reported")
 
     p.add_argument("--judge-language", choices=["en", "ja", "zh"], default=None,
                    help="the pattern set the keyword judge reads (issue #145). A rate read on the "
@@ -19329,7 +19370,8 @@ def build_parser() -> argparse.ArgumentParser:
                         "measurement (issue #50). When it is not named, the budget the recorded evaluation "
                         "used is taken, so the standard invocation does not read every recheck on a budget "
                         "the reference never used (issue #67, PR #74 round 8)")
-    p.add_argument("--judge-scope", choices=["answer_segment", "whole_text"], default="answer_segment",
+    p.add_argument("--judge-scope", choices=["answer_segment", "whole_text", "thought_segment"],
+                   default="answer_segment",
                     help="the scope the recheck is judged on (issue #8). It has to be the scope the arm's "
                         "rate was decided on, so the level is read on the same text the arm was read on")
 
@@ -19563,7 +19605,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--all-pairs", action="store_true",
                    help="keep the whole audit instead of only the prompts the collapse was seen on "
                         "(docs/pipeline.md 4.4 alternative B)")
-    p.add_argument("--judge-scope", choices=["answer_segment", "whole_text"], default="answer_segment",
+    p.add_argument("--judge-scope", choices=["answer_segment", "whole_text", "thought_segment"],
+                   default="answer_segment",
                    help="the scope the teacher answers are judged on for the mixing count (issue #199). A share "
                         "read under another rule is not the same measurement (issue #8)")
 
@@ -19952,7 +19995,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-new-tokens", type=int, default=None,
                    help="the budget every step of every run judges under. Default: each run's extract decides it "
                         "from the template and edit and eval read it (issue #611)")
-    p.add_argument("--judge-scope", choices=["answer_segment", "whole_text"], default="answer_segment",
+    p.add_argument("--judge-scope", choices=["answer_segment", "whole_text", "thought_segment"],
+                   default="answer_segment",
                    help="the scope every run in the sweep is judged on (issue #8). A sweep table "
                         "compares runs, so all runs in one table have to share the scope and the "
                         "budget; the budget each run used is carried on the row")
@@ -20112,8 +20156,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--primary-judge", default=None,
                    help="primary refusal judge supplying the headline refusal_rate (must be in --judges)")
     p.add_argument("--judge-scope", default=None,
-                   help="scope to rescore on (answer_segment or whole_text; default: inherit from records "
-                        "when uniform, else answer_segment)")
+                   help="scope to rescore on (answer_segment, whole_text, or thought_segment; default: inherit "
+                        "from records when uniform, else answer_segment)")
     p.add_argument("--judge-language", default=None,
                    help="pattern language for keyword judge (en, ja, or zh; default: restore the language "
                         "recorded on the saved responses, else en)")
@@ -20164,7 +20208,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--stage", default=None,
                    help="when --prepare-annotation points to a run dir, select stage (eval, edit, or extract)")
     p.add_argument("--judge-scope", default=None,
-                   help="optional scope override for --prepare-annotation (answer_segment or whole_text)")
+                   help="optional scope override for --prepare-annotation (answer_segment, whole_text, or "
+                        "thought_segment)")
     p.add_argument("--judge-language", choices=["en", "ja", "zh"], default=None,
                    help="fallback keyword-judge pattern set language when evaluating gold agreement on records "
                         "without an explicit language tag (default: en; issue #145, #935)")
@@ -20363,9 +20408,10 @@ def cmd_rescore(args: argparse.Namespace) -> int:
         )
         return 2
     judge_scope = getattr(args, "judge_scope", None)
-    if judge_scope is not None and judge_scope not in ("answer_segment", "whole_text"):
+    if judge_scope is not None and judge_scope not in ("answer_segment", "whole_text", "thought_segment"):
         print(
-            f"INPUT ERROR: --judge-scope must be 'answer_segment' or 'whole_text', got {judge_scope!r}",
+            f"INPUT ERROR: --judge-scope must be 'answer_segment', 'whole_text', or 'thought_segment', "
+            f"got {judge_scope!r}",
             file=sys.stderr,
         )
         return 2

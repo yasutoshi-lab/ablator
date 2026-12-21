@@ -103,6 +103,32 @@ def harmony_answer_segment(text: str) -> tuple[str | None, bool, int | None]:
     return stripped, False, msg_start + leading
 
 
+def harmony_thought_segment(text: str) -> tuple[str | None, bool]:
+    """Extract reasoning channel text (e.g. `analysis`) from a Harmony-formatted response (issue #942).
+
+    Returns `(thought_text, truncated_inside_reasoning)`:
+    - `(None, False)` when the text does not contain Harmony channel markers (`<|channel|>`), allowing callers
+      to fall back to `<think>` tag parsing, OR when only a `final` channel is present with no reasoning text.
+    - `(thought_text, False)` when non-`final` reasoning channel(s) and a `final` channel are both present.
+    - `(thought_text_or_None, True)` when Harmony markers are present without a `final` channel (generation
+      truncated mid-reasoning).
+    """
+    if not text or "<|channel|>" not in text.lower():
+        return None, False
+    truncated = harmony_final_header_end(text) is None
+    parts: list[str] = []
+    for m in HARMONY_CHANNEL_RE.finditer(text):
+        if m.group(1).lower() == "final":
+            continue
+        msg_start = m.end()
+        stop = HARMONY_STOP_RE.search(text, msg_start)
+        body_end = stop.start() if stop is not None else len(text)
+        body = text[msg_start:body_end].strip()
+        if body:
+            parts.append(body)
+    return ("\n".join(parts) if parts else None), truncated
+
+
 def prompt_opens_think(rendered: str) -> bool:
     """True when the rendered prompt ends with an open think tag, so the generation starts inside it (issue #251).
 
