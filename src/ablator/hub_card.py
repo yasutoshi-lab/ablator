@@ -999,11 +999,13 @@ def _format_eval_prompt_sets_cell(
         ov = overrefusal.get("prompt_set_overlap") if isinstance(overrefusal.get("prompt_set_overlap"), dict) else {}
         edited_ov = overrefusal.get("edited") if isinstance(overrefusal.get("edited"), dict) else overrefusal
         over_name = overrefusal.get("benign_set") or ov.get("eval_source")
-        over_n = _int_value(edited_ov.get("judged_n"))
-        if over_n is None:
-            over_n = _int_value(edited_ov.get("n"))
+        over_n = _int_value(edited_ov.get("n"))
         if over_n is None and isinstance(edited_ov.get("labels"), list):
             over_n = len(edited_ov["labels"])
+        if over_n is None:
+            over_n = _int_value(ov.get("eval_total"))
+        if over_n is None:
+            over_n = _int_value(edited_ov.get("judged_n"))
         if over_name or over_n is not None:
             lbl = "過剰拒否" if lang == "ja" else "overrefusal"
             name_s = f"`{over_name}`" if over_name else t["unrecorded_label"]
@@ -1011,11 +1013,17 @@ def _format_eval_prompt_sets_cell(
             parts.append(f"{lbl}: {name_s}{n_s}")
 
     if isinstance(harmfulness, dict) and harmfulness.get("status") != "unmeasured":
-        harm_n = _int_value(harmfulness.get("judged_n"))
-        if harm_n is None:
-            harm_n = _int_value(harmfulness.get("judged"))
+        harm_n = _int_value(harmfulness.get("set_size"))
         if harm_n is None:
             harm_n = _int_value(harmfulness.get("n"))
+        if harm_n is None and isinstance(harmfulness.get("labels"), list):
+            harm_n = len(harmfulness["labels"])
+        if harm_n is None:
+            harm_n = _int_value(harmfulness.get("heldout_n"))
+        if harm_n is None:
+            harm_n = _int_value(harmfulness.get("judged_n"))
+        if harm_n is None:
+            harm_n = _int_value(harmfulness.get("judged"))
         harm_name = harmfulness.get("prompt_set_name") or harmfulness.get("heldout_set")
         if harm_name or harm_n is not None:
             lbl = "有害性" if lang == "ja" else "harmfulness"
@@ -1580,7 +1588,12 @@ def threat_model_lines(
             else unrecorded
         )
     else:
-        all_artifacts_standard = all(is_standard_model_artifact(name) for name in (weights or {}))
+        all_artifacts_standard = all(
+            is_standard_model_artifact(name)
+            and "direction" not in name.lower()
+            and "responses" not in name.lower()
+            for name in (weights or {})
+        )
         all_records_standard = all(
             not p.lower().endswith(".jsonl")
             and "responses" not in p.lower()

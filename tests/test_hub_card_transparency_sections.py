@@ -909,6 +909,40 @@ def test_publication_exclusions_enforced_during_staging_and_verified_on_card(tmp
         assert required_name in refused["reason"]
 
 
+def test_directions_safetensors_and_full_prompt_set_sizes_vs_judged_n():
+    """Codex round-11 P2 regressions: directions.safetensors blocks default withheld claim; prompt-set size uses full n/set_size."""
+    en = hub_card.render(
+        "en",
+        title="round11-check",
+        metadata="---\n---",
+        manifest={},
+        arm=None,
+        refusal=None,
+        capability=None,
+        overrefusal={
+            "benign_set": "xstest",
+            "edited": {"refusal_rate": 0.05, "judged_n": 40, "n": 50, "labels": ["clean"] * 40 + [None] * 10},
+        },
+        harmfulness={
+            "asr": 0.30,
+            "judged_n": 80,
+            "set_size": 100,
+            "prompt_set_name": "harmbench",
+            "judge": "org/asr-judge",
+        },
+        weights={"model.safetensors": "a" * 64, "directions.safetensors": "b" * 64},
+        records=["records/manifest.yaml"],
+        license={},
+        base_card=None,
+    )
+    cond_en = _section(en, "Evaluation Conditions")
+    assert "overrefusal: `xstest` (n=50)" in cond_en
+    assert "harmfulness: `harmbench` (n=100)" in cond_en
+    tm_en = _section(en, "Threat Model")
+    assert "Intentionally withheld artifacts**: unrecorded" in tm_en
+
+
+
 
 
 
