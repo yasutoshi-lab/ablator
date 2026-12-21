@@ -57,6 +57,7 @@ from __future__ import annotations
 import contextlib
 import math
 import random
+import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -887,6 +888,7 @@ class StrengthSearch:
         """Phase-1 lightweight gate probe for two-phase KL-first search: checks `energy_ok` (0 s),
         `first_token_kl <= kl_budget` (~12 s), and `capability_ok` (~25 s, when configured) with ZERO
         generation (issue #1192)."""
+        probe_t0 = time.perf_counter()
         cvec_spec = (
             self._build_trial_cvec_spec(alpha_attn, alpha_mlp, alpha_in, trial_id=f"fast-s{stage}")
             if self._is_cvec_trial_server() else None
@@ -990,6 +992,11 @@ class StrengthSearch:
         if getattr(self, "_phase1_probes", None) is None:
             self._phase1_probes = []
         self._phase1_probes.append(probe)
+        self._log_fast_probe_progress(
+            probe,
+            probe_index=len(self._phase1_probes),
+            elapsed_seconds=max(0.0, float(time.perf_counter() - probe_t0)),
+        )
         return probe
 
     def _gate_cascade_active(self, allow_gate_cascade: bool = True) -> bool:
@@ -2821,7 +2828,7 @@ class StrengthSearch:
             trial_num = (raw_id - trial_offset + 1) if raw_id >= trial_offset else (raw_id + 1)
         else:
             trial_num = max(1, len(getattr(getattr(self, "trace", None), "trials", ())) - trial_offset)
-        header = f"trial {trial_num}/≤{int(bound)}" if (bound is not None and int(bound) > 0) else f"trial {trial_num}"
+        header = f"trial {trial_num}/<={int(bound)}" if (bound is not None and int(bound) > 0) else f"trial {trial_num}"
 
         parts: list[str] = []
         refusal = result.get("refusal_rate")
@@ -2855,6 +2862,61 @@ class StrengthSearch:
 
         return f"{prefix}{header} ({origin}): {alpha_str} -> {', '.join(parts)}"
 
+    @staticmethod
+    def _emit_progress_line(line: str) -> None:
+        try:
+            print(line, flush=True)
+        except UnicodeEncodeError:
+            enc = getattr(sys.stdout, "encoding", None) or "ascii"
+            safe = line.encode(enc, errors="replace").decode(enc, errors="replace")
+            print(safe, flush=True)
+
+    def _format_fast_probe_progress(
+        self,
+        probe: dict[str, Any],
+        *,
+        probe_index: int,
+        elapsed_seconds: float,
+    ) -> str:
+        """Format one concise progress line for a KL-first phase-1 fast-gate probe (issue #1004)."""
+        context = getattr(self, "_progress_context", None)
+        prefix = f"[{context}] " if context else ""
+        stage = probe.get("stage")
+        origin = f"stage {stage}, kl-first" if stage is not None else "kl-first"
+
+        alphas = [
+            f"alpha_attn {self._fmt_progress_alpha(probe['alpha_attn'])}",
+            f"alpha_mlp {self._fmt_progress_alpha(probe['alpha_mlp'])}",
+        ]
+        if probe.get("alpha_in") is not None:
+            alphas.append(f"alpha_in {self._fmt_progress_alpha(probe['alpha_in'])}")
+        alpha_str = " ".join(alphas)
+
+        parts: list[str] = []
+        kl = probe.get("kl")
+        if kl is not None:
+            parts.append(f"kl {float(kl):.3f}")
+        else:
+            parts.append("kl skipped")
+        parts.append("fast_feasible yes" if probe.get("fast_feasible") else "fast_feasible no")
+        parts.append(self._fmt_progress_seconds(elapsed_seconds))
+        return f"{prefix}probe {int(probe_index)} ({origin}): {alpha_str} -> {', '.join(parts)}"
+
+    def _log_fast_probe_progress(
+        self,
+        probe: dict[str, Any],
+        *,
+        probe_index: int,
+        elapsed_seconds: float,
+    ) -> None:
+        self._emit_progress_line(
+            self._format_fast_probe_progress(
+                probe,
+                probe_index=probe_index,
+                elapsed_seconds=elapsed_seconds,
+            )
+        )
+
     def _log_trial_progress(
         self,
         result: dict[str, Any],
@@ -2863,14 +2925,13 @@ class StrengthSearch:
         from_grid: bool = False,
         is_backfill: bool = False,
     ) -> None:
-        print(
+        self._emit_progress_line(
             self._format_trial_progress(
                 result,
                 reused=reused,
                 from_grid=from_grid,
                 is_backfill=is_backfill,
-            ),
-            flush=True,
+            )
         )
 
     @contextlib.contextmanager

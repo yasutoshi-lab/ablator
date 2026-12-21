@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import builtins
+import io
 import json
 import re
 import sys
@@ -24,8 +25,9 @@ from ablator.extract.residuals import collect_hidden_states
 
 DATA = PROJECT_ROOT / "data"
 
-_NEW_TRIAL_RE = re.compile(r"^(?:\[[^\]]+\]\s+)?trial\s+\d+(?:/≤\d+)?\s+\([^)]+\):")
+_NEW_TRIAL_RE = re.compile(r"^(?:\[[^\]]+\]\s+)?trial\s+\d+(?:/<=\d+)?\s+\([^)]+\):")
 _REUSED_TRIAL_RE = re.compile(r"^(?:\[[^\]]+\]\s+)?trial\s+reused\s+\([^)]+\):")
+_FAST_PROBE_RE = re.compile(r"^(?:\[[^\]]+\]\s+)?probe\s+\d+\s+\([^)]*kl-first[^)]*\):")
 
 
 def _sets():
@@ -98,7 +100,8 @@ def test_single_run_progress_logging_counts_fields_flush_and_trace_unchanged(
     assert len(reused) == n_reuses, (reused, n_reuses)
 
     for idx, line in enumerate(measured, start=1):
-        assert f"trial {idx}/≤{expected_bound}" in line, line
+        assert f"trial {idx}/<={expected_bound}" in line, line
+        assert line.isascii(), line
         assert "stage " in line and "binary" in line, line
         assert "alpha_attn " in line and "alpha_mlp " in line, line
         assert "alpha_in " not in line, line
@@ -278,7 +281,7 @@ def test_rank_search_includes_rank_context_and_per_rank_trial_counts(tiny_model_
         rank_measured = [line for line in measured if line.startswith(tag)]
         assert len(rank_measured) == len(rt["trials"]), (tag, rank_measured, rt["trials"])
         # Trial numbering resets to 1 within each rank.
-        assert f"{tag} trial 1/≤" in rank_measured[0], rank_measured[0]
+        assert f"{tag} trial 1/<=" in rank_measured[0], rank_measured[0]
 
 
 def test_shape_search_includes_shape_context_and_per_shape_trial_counts(tiny_model_and_tokenizer, capsys):
@@ -308,7 +311,7 @@ def test_shape_search_includes_shape_context_and_per_shape_trial_counts(tiny_mod
         prefix = f"[shape {idx}/2 "
         shape_measured = [line for line in measured if line.startswith(prefix)]
         assert len(shape_measured) == len(st["trials"]), (prefix, shape_measured, st["trials"])
-        assert " trial 1/≤" in shape_measured[0], shape_measured[0]
+        assert " trial 1/<=" in shape_measured[0], shape_measured[0]
 
 
 def test_direct_evaluate_trial_and_reused_line_outside_run(tiny_model_and_tokenizer, capsys):
@@ -367,9 +370,77 @@ def test_format_trial_progress_safe_on_uninitialized_instance():
     with s._progress_scope(bound=26), s._stage_progress_scope(1):
         line = s._format_trial_progress(trial)
     assert line == (
-        "trial 7/≤26 (stage 1, binary): alpha_attn 0.375 alpha_mlp 0 -> "
+        "trial 7/<=26 (stage 1, binary): alpha_attn 0.375 alpha_mlp 0 -> "
         "refusal 0.12, kl 0.080, over 0.03, feasible yes, 412 s"
     )
+    assert line.isascii()
+
+
+def test_ascii_only_stdout_never_raises_unicode_encode_error(monkeypatch):
+    buf = io.BytesIO()
+    ascii_out = io.TextIOWrapper(buf, encoding="ascii", errors="strict")
+    monkeypatch.setattr(sys, "stdout", ascii_out)
+
+    s = StrengthSearch.__new__(StrengthSearch)
+    s.degeneration_gate = None
+    trial = {
+        "trial_id": 0,
+        "alpha_attn": 0.5,
+        "alpha_mlp": 0.0,
+        "alpha_in": None,
+        "refusal_rate": 0.25,
+        "kl": 0.05,
+        "overrefusal": 0,
+        "overrefusal_judged_n": 4,
+        "overrefusal_decidable": True,
+        "kl_ok": True,
+        "over_ok": True,
+        "capability_ok": True,
+        "energy_ok": True,
+        "degeneration_ok": True,
+        "sampler": "binary",
+        "elapsed_seconds": 0.12,
+    }
+    with s._progress_scope(bound=10), s._stage_progress_scope(1):
+        s._log_trial_progress(trial)
+    # Even if a context string contains non-ASCII, _emit_progress_line degrades safely instead of aborting.
+    s._emit_progress_line("trial 1/≤10 (stage 1, binary): ok")
+    ascii_out.flush()
+    text = buf.getvalue().decode("ascii")
+    assert "trial 1/<=10" in text
+    assert "trial 1/?10" in text
+
+
+def test_kl_first_fast_gate_probes_emit_progress_lines(tiny_model_and_tokenizer, capsys):
+    model, base, tokenizer, sets, direction = _tiny_models_and_direction(tiny_model_and_tokenizer)
+    search = StrengthSearch(
+        model,
+        tokenizer,
+        kernel_weights=torch.ones(model.config.num_hidden_layers),
+        harmful_dev=sets[0],
+        harmless=sets[1],
+        benign=sets[2],
+        kl_budget=0.05,
+        overrefusal_gate=20,
+        kl_first_search=True,
+        max_new_tokens=6,
+        batch_size=4,
+    )
+    res = search.run(direction, base, alpha_max=1.0, iterations=2)
+    out = capsys.readouterr().out
+    probe_lines = [line for line in out.splitlines() if _FAST_PROBE_RE.match(line)]
+    probes = res["two_phase_kl_search"]["phase1_probes"]
+    assert len(probe_lines) == len(probes) and len(probes) >= 1
+    for line in probe_lines:
+        assert line.isascii(), line
+        assert "alpha_attn " in line and "alpha_mlp " in line, line
+        assert "kl " in line, line
+        assert "fast_feasible yes" in line or "fast_feasible no" in line, line
+        assert re.search(r"\b\d+(?:\.\d+)?\s+s$", line), line
+    # Probe schema is untouched.
+    for probe in probes:
+        assert "elapsed_seconds" not in probe
+        assert "progress_line" not in probe
 
 
 def test_reused_searcher_resets_progress_numbering_per_run(tiny_model_and_tokenizer, capsys):
@@ -394,7 +465,7 @@ def test_reused_searcher_resets_progress_numbering_per_run(tiny_model_and_tokeni
     measured1, _ = _split_progress_lines(out1)
     n1 = len(res1["trace"])
     assert len(measured1) == n1 and n1 >= 1
-    assert measured1[0].startswith(f"trial 1/≤{expected_bound} "), measured1[0]
+    assert measured1[0].startswith(f"trial 1/<={expected_bound} "), measured1[0]
 
     # Second run on the same StrengthSearch keeps prior trials in self.trace.trials,
     # but progress numbering resets to 1 and stays within the per-run bound.
@@ -404,7 +475,7 @@ def test_reused_searcher_resets_progress_numbering_per_run(tiny_model_and_tokeni
     n2 = len(res2["trace"]) - n1
     assert len(measured2) == n2 and n2 >= 1
     for idx, line in enumerate(measured2, start=1):
-        assert line.startswith(f"trial {idx}/≤{expected_bound} "), (idx, line)
+        assert line.startswith(f"trial {idx}/<={expected_bound} "), (idx, line)
         assert idx <= expected_bound
 
 
