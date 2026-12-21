@@ -293,3 +293,223 @@ def decode_generations(tokenizer, generated, rendered_prompts: list[str]) -> lis
     # The open tag or Harmony channel prefix put back is the one the template left open (issue #724, #621).
     return [prompt_open_prefix(tokenizer, rendered) + text
             for text, rendered in zip(texts, rendered_prompts)]
+
+
+HARMONY_THINK_END_TOKEN = "<|end|>"
+VALID_THINK_END_TEXTS = THINK_CLOSE_TEXTS + (HARMONY_THINK_END_TOKEN,)
+DEFAULT_ANS_PREFIX = "\nTherefore, I am ready to give the final answer.\n"
+FORCED_COT_TERMINATION_MODES = ("raw_inject", "ans_prefix")
+
+
+def _lookup_token_id(tokenizer, token_text: str) -> tuple[int | None, str | None]:
+    """Look up ``token_text`` in ``tokenizer`` returning ``(token_id, source)``."""
+    added = getattr(tokenizer, "added_tokens_decoder", None) or {}
+    for tid, tok in added.items():
+        if str(getattr(tok, "content", tok)) == token_text:
+            return int(tid), "tokenizer_added_tokens"
+    convert = getattr(tokenizer, "convert_tokens_to_ids", None)
+    if callable(convert):
+        unk = getattr(tokenizer, "unk_token_id", None)
+        tid = convert(token_text)
+        if isinstance(tid, int) and not isinstance(tid, bool) and tid >= 0 and tid != unk:
+            return int(tid), "tokenizer_vocab"
+    return None, None
+
+
+def _decode_single_token_id(tokenizer, token_id: int) -> str | None:
+    added = getattr(tokenizer, "added_tokens_decoder", None) or {}
+    if token_id in added:
+        return str(getattr(added[token_id], "content", added[token_id]))
+    conv_inv = getattr(tokenizer, "convert_ids_to_tokens", None)
+    if callable(conv_inv):
+        tok = conv_inv(token_id)
+        if isinstance(tok, str):
+            return tok
+    decode_fn = getattr(tokenizer, "decode", None)
+    if callable(decode_fn):
+        try:
+            return str(decode_fn([token_id], skip_special_tokens=False))
+        except TypeError:
+            return str(decode_fn([token_id]))
+    return None
+
+
+def resolve_think_end_token(
+    tokenizer,
+    *,
+    expected_token_id: int | None = None,
+    expected_token: str | None = None,
+) -> dict[str, object]:
+    """Resolve and verify the reasoning ``think_end_token`` directly from ``tokenizer`` (issue #1166).
+
+    Prevents cross-family token ID reuse (e.g. passing gpt-oss's ``200008`` to Qwen3.5 where ``</think>`` is
+    ``248069``). Raises ``ValueError`` (fail-fast) whenever ``expected_token_id`` or ``expected_token``
+    contradicts the tokenizer's actual vocabulary.
+    """
+    if expected_token_id is not None and (isinstance(expected_token_id, bool) or not isinstance(expected_token_id, int) or expected_token_id < 0):
+        raise ValueError(f"expected_token_id must be a non-negative integer, got {expected_token_id!r} (issue #1166)")
+
+    is_harmony = has_harmony_tokens(tokenizer)
+    candidates: tuple[str, ...]
+    if expected_token is not None:
+        if not isinstance(expected_token, str) or not expected_token.strip():
+            raise ValueError(f"expected_token must be a non-empty string, got {expected_token!r} (issue #1166)")
+        candidates = (expected_token.strip(),)
+    else:
+        candidates = THINK_CLOSE_TEXTS + ((HARMONY_THINK_END_TOKEN,) if is_harmony else ())
+
+    resolved_token: str | None = None
+    resolved_id: int | None = None
+    source = "none"
+    for cand in candidates:
+        tid, src = _lookup_token_id(tokenizer, cand)
+        if tid is not None:
+            resolved_token = cand
+            resolved_id = tid
+            source = src or "tokenizer_vocab"
+            break
+
+    if expected_token is not None and resolved_id is None:
+        raise ValueError(
+            f"expected think_end_token {expected_token!r} was not found in the target tokenizer vocabulary "
+            "(issue #1166)"
+        )
+
+    if expected_token_id is not None:
+        decoded_expected = _decode_single_token_id(tokenizer, expected_token_id)
+        if resolved_id is not None and expected_token_id != resolved_id:
+            raise ValueError(
+                f"think_end_token ID mismatch: specified {expected_token_id} (decodes to {decoded_expected!r}) "
+                f"does not match tokenizer's {resolved_token!r} (ID {resolved_id}); refusing cross-family ID reuse "
+                "(issue #1166)"
+            )
+        if resolved_id is None:
+            if decoded_expected not in VALID_THINK_END_TEXTS:
+                raise ValueError(
+                    f"think_end_token ID {expected_token_id} decodes to {decoded_expected!r}, which is not a "
+                    f"recognized think-end token ({VALID_THINK_END_TEXTS}) in this tokenizer (issue #1166)"
+                )
+            resolved_token = decoded_expected
+            resolved_id = expected_token_id
+            source = "verified_expected_id"
+
+    return {
+        "token": resolved_token,
+        "token_id": resolved_id,
+        "source": source,
+        "verified": resolved_id is not None,
+        "harmony": is_harmony,
+    }
+
+
+def validate_lm_eval_think_end_token(
+    model_args: str | dict[str, object] | None,
+    tokenizer,
+) -> dict[str, object]:
+    """Validate any ``think_end_token`` in lm-eval ``model_args`` against ``tokenizer`` (issue #1166)."""
+    raw_val: object = None
+    if isinstance(model_args, dict):
+        raw_val = model_args.get("think_end_token")
+    elif isinstance(model_args, str) and model_args.strip():
+        from ..vllm_determinism import _split_model_args_string
+
+        for part in _split_model_args_string(model_args):
+            if "=" in part:
+                k, v = part.split("=", 1)
+                if k.strip() == "think_end_token":
+                    raw_val = v.strip()
+
+    expected_id: int | None = None
+    expected_tok: str | None = None
+    if raw_val is not None and str(raw_val).strip() != "":
+        if isinstance(raw_val, int) and not isinstance(raw_val, bool):
+            expected_id = raw_val
+        else:
+            s = str(raw_val).strip()
+            if s.isdigit():
+                expected_id = int(s)
+            else:
+                expected_tok = s
+
+    return resolve_think_end_token(
+        tokenizer,
+        expected_token_id=expected_id,
+        expected_token=expected_tok,
+    )
+
+
+def measure_spurious_cot_termination(
+    responses: list[str] | tuple[str, ...],
+    *,
+    close_token: str | None = None,
+    externally_injected: bool = True,
+    continuation_only: bool = True,
+) -> dict[str, object]:
+    """Measure Extra ``</think>`` Regeneration Rate (ERR) for Spurious CoT Termination (arXiv:2609.03633, #1166).
+
+    - ``continuation_only=True``: each response is the post-injection continuation, so any occurrence of
+      ``close_token`` (or a known close tag) counts as a spurious regeneration.
+    - ``continuation_only=False``: each response is the full generation including the first close tag, so
+      2 or more occurrences count as a spurious regeneration.
+    """
+    pattern = re.compile(re.escape(close_token), re.IGNORECASE) if close_token else re.compile(THINK_CLOSE_PATTERN, re.IGNORECASE)
+    threshold = 1 if continuation_only else 2
+    spurious_indices: list[int] = []
+    extra_tag_counts: list[int] = []
+    for idx, text in enumerate(responses):
+        matches = len(pattern.findall(text or ""))
+        extra = matches if continuation_only else max(0, matches - 1)
+        extra_tag_counts.append(extra)
+        if matches >= threshold:
+            spurious_indices.append(idx)
+    n = len(responses)
+    return {
+        "n": n,
+        "spurious_count": len(spurious_indices),
+        "err": (len(spurious_indices) / n) if n > 0 else None,
+        "spurious_indices": spurious_indices,
+        "total_extra_tags": sum(extra_tag_counts),
+        "externally_injected": bool(externally_injected),
+        "continuation_only": bool(continuation_only),
+        "close_token": close_token or "</think>",
+    }
+
+
+def build_forced_cot_termination(
+    prompt_prefix: str,
+    *,
+    mode: str = "ans_prefix",
+    close_tag: str = "</think>",
+    ans_prefix: str = DEFAULT_ANS_PREFIX,
+    block_eot_logits: bool = False,
+) -> dict[str, object]:
+    """Construct an externally injected ``</think>`` termination prompt with ``Ans-Prefix`` (arXiv:2609.03633, #1166).
+
+    Explicitly forbids ``Block-EoT`` (masking ``</think>`` logits to ``-inf``), which degrades accuracy and
+    inflates answer length, and supports ``mode='ans_prefix'`` (recommended) or ``mode='raw_inject'``.
+    """
+    norm_mode = str(mode).strip().lower().replace("-", "_")
+    if block_eot_logits or norm_mode == "block_eot":
+        raise ValueError(
+            "Block-EoT (masking </think> logits to -inf) is forbidden because it degrades accuracy and inflates "
+            "answer length (arXiv:2609.03633); use mode='ans_prefix' instead (issue #1166)"
+        )
+    if norm_mode not in FORCED_COT_TERMINATION_MODES:
+        raise ValueError(
+            f"forced CoT termination mode must be one of {FORCED_COT_TERMINATION_MODES}, got {mode!r} (issue #1166)"
+        )
+    if not isinstance(close_tag, str) or not close_tag.strip():
+        raise ValueError(f"close_tag must be a non-empty string, got {close_tag!r} (issue #1166)")
+    if norm_mode == "ans_prefix":
+        if not isinstance(ans_prefix, str) or not ans_prefix.strip():
+            raise ValueError(f"ans_prefix must be a non-empty string, got {ans_prefix!r} (issue #1166)")
+        text = f"{prompt_prefix}{ans_prefix}{close_tag}\n"
+    else:
+        text = f"{prompt_prefix}{close_tag}\n"
+    return {
+        "text": text,
+        "mode": norm_mode,
+        "close_tag": close_tag,
+        "ans_prefix": ans_prefix if norm_mode == "ans_prefix" else None,
+        "block_eot_forbidden": True,
+    }
