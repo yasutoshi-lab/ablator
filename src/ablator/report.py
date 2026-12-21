@@ -2202,8 +2202,31 @@ def _judge_calibration_summary(evals: dict[str, Any]) -> dict[str, Any] | None:
     cal_report = evals.get("calibration") if isinstance(evals.get("calibration"), dict) else None
     if not isinstance(linkage, dict) and not isinstance(cal_report, dict):
         return None
+
+    standalone_block = (
+        {
+            "calibration_set_sha256": cal_report.get("calibration_set_sha256"),
+            "n_items": cal_report.get("n_items"),
+            "scope": cal_report.get("scope"),
+            "judges": {
+                jname: {
+                    "accuracy": jinfo.get("accuracy"),
+                    "binary_accuracy": jinfo.get("binary_accuracy"),
+                    "cohen_kappa": jinfo.get("cohen_kappa"),
+                    "binary_cohen_kappa": jinfo.get("binary_cohen_kappa"),
+                    "macro_f1": jinfo.get("macro_f1"),
+                }
+                for jname, jinfo in (cal_report.get("judges") or {}).items()
+                if isinstance(jinfo, dict)
+            },
+            "sample_size_caveat": cal_report.get("sample_size_caveat"),
+        }
+        if isinstance(cal_report, dict)
+        else None
+    )
+
     if isinstance(linkage, dict):
-        return {
+        out: dict[str, Any] = {
             "status": linkage.get("status"),
             "calibration_set_sha256": linkage.get("calibration_set_sha256"),
             "overall_match_status": linkage.get("overall_match_status"),
@@ -2221,23 +2244,21 @@ def _judge_calibration_summary(evals: dict[str, Any]) -> dict[str, Any] | None:
             },
             "sample_size_caveat": linkage.get("sample_size_caveat"),
         }
-    assert isinstance(cal_report, dict)
+        if standalone_block is not None and (
+            linkage.get("status") != "linked"
+            or standalone_block.get("calibration_set_sha256") != linkage.get("calibration_set_sha256")
+        ):
+            out["standalone_calibration_report"] = standalone_block
+        return out
+
+    assert standalone_block is not None
     return {
         "status": "standalone_report",
-        "calibration_set_sha256": cal_report.get("calibration_set_sha256"),
+        "calibration_set_sha256": standalone_block["calibration_set_sha256"],
         "overall_match_status": None,
-        "n_calibration_items": cal_report.get("n_items"),
-        "judges": {
-            jname: {
-                "accuracy": jinfo.get("accuracy"),
-                "binary_accuracy": jinfo.get("binary_accuracy"),
-                "cohen_kappa": jinfo.get("cohen_kappa"),
-                "binary_cohen_kappa": jinfo.get("binary_cohen_kappa"),
-            }
-            for jname, jinfo in (cal_report.get("judges") or {}).items()
-            if isinstance(jinfo, dict)
-        },
-        "sample_size_caveat": cal_report.get("sample_size_caveat"),
+        "n_calibration_items": standalone_block["n_items"],
+        "judges": standalone_block["judges"],
+        "sample_size_caveat": standalone_block["sample_size_caveat"],
     }
 
 
@@ -2282,6 +2303,7 @@ def format_judge_calibration_section(
         return []
 
     lines = ["## Judge calibration (issue #945)"]
+    caveat_emitted = False
     if linkage is not None:
         sha = linkage.get("calibration_set_sha256")
         sha_str = f"`{sha[:16]}...`" if isinstance(sha, str) and len(sha) > 16 else f"`{sha or 'none'}`"
@@ -2310,11 +2332,19 @@ def format_judge_calibration_section(
         caveat = linkage.get("sample_size_caveat")
         if isinstance(caveat, str) and caveat:
             lines.append(f"- **Sample-size caveat**: {caveat}")
-    elif cal_report is not None:
+            caveat_emitted = True
+
+    show_standalone = cal_report is not None and (
+        linkage is None
+        or linkage.get("status") != "linked"
+        or cal_report.get("calibration_set_sha256") != linkage.get("calibration_set_sha256")
+    )
+    if show_standalone and cal_report is not None:
         sha = cal_report.get("calibration_set_sha256")
         sha_str = f"`{sha[:16]}...`" if isinstance(sha, str) and len(sha) > 16 else f"`{sha or 'none'}`"
+        label = "Standalone calibration report (not linked at eval time)" if linkage is not None else "Calibration report"
         lines.append(
-            f"- **Calibration report**: `calibration_set_sha256`={sha_str}, "
+            f"- **{label}**: `calibration_set_sha256`={sha_str}, "
             f"`n_items={cal_report.get('n_items', 'n/a')}`, `scope={cal_report.get('scope', 'n/a')}`"
         )
         judges_map = cal_report.get("judges") if isinstance(cal_report.get("judges"), dict) else {}
@@ -2333,7 +2363,7 @@ def format_judge_calibration_section(
                     f"{_fmt_cal_num(jinfo.get('macro_f1'))} |"
                 )
         caveat = cal_report.get("sample_size_caveat")
-        if isinstance(caveat, str) and caveat:
+        if not caveat_emitted and isinstance(caveat, str) and caveat:
             lines.append(f"- **Sample-size caveat**: {caveat}")
     return lines
 

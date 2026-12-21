@@ -834,4 +834,34 @@ def test_blind_audit_rejects_mismatched_item_identity_on_duplicate_prompts(tmp_p
         load_paired_responses_for_blind_audit(base_file, edited_path=edited_file)
 
 
+def test_report_surfaces_post_eval_calibration_alongside_uncalibrated_linkage(tmp_path):
+    run_dir = tmp_path / "run_post_cal"
+    (run_dir / "eval").mkdir(parents=True)
+    manifest_mod.init_manifest(run_dir, model="stub/tiny", config="eval", seed=42)
+
+    # Eval ran first without calibration -> refusal.json has uncalibrated linkage.
+    uncal_linkage = link_judge_calibration({"scope": "answer_segment", "judge": "keyword"}, None)
+    (run_dir / "eval" / "refusal.json").write_text(
+        json.dumps({"refusal_rate": 0.2, "scope": "answer_segment", "judge_calibration": uncal_linkage}),
+        encoding="utf-8",
+    )
+
+    # Later, `calibrate-judges --run-dir` writes eval/calibration.json.
+    cal_set = validate_calibration_set(_sample_six_class_items())
+    cal_report = evaluate_judge_calibration(cal_set, {"keyword": KeywordJudge(language="en")})
+    write_calibration_report(run_dir / "eval" / "calibration.json", cal_report)
+
+    summary = summarize(run_dir)
+    assert summary["judge_calibration"]["status"] == "uncalibrated"
+    assert summary["judge_calibration"]["standalone_calibration_report"]["calibration_set_sha256"] == (
+        cal_report["calibration_set_sha256"]
+    )
+
+    card = render_model_card(run_dir)
+    assert "status=`uncalibrated`" in card
+    assert "Standalone calibration report (not linked at eval time)" in card
+    assert cal_report["calibration_set_sha256"][:16] in card
+
+
+
 
