@@ -516,6 +516,9 @@ class StrengthSearch:
         # When the top of a stage's range fails, read the smallest step of the bisection next and stop the stage at 0
         # if it fails too (issue #1312). Off by default, so the trial counts of earlier runs stay comparable.
         bisect_floor_first: bool = False,
+        # Stop a stage's bisection at the first feasible trial whose KL reached this fraction of the budget
+        # (issue #1333). None (default) bisects every midpoint, as every recorded run did.
+        stop_at_kl_fraction: float | None = None,
         # Per-row early stopping inside `_greedy_generate_compacted` during search trials (issue #1194):
         # stops rows once KeywordJudge label is locked or a repetition/degeneration loop is confirmed.
         # Automatically disabled under `--deterministic-audit` and never used for final eval / reproduce.
@@ -735,6 +738,10 @@ class StrengthSearch:
         # One entry per stage that read the floor, kept across the runs of this searcher so a rank or shape search
         # can name every candidate's stages; each entry names the run it belongs to (issue #1312).
         self._floor_first_stages: list[dict[str, Any]] = []
+        self.stop_at_kl_fraction = None if stop_at_kl_fraction is None else float(stop_at_kl_fraction)
+        # One entry per stage stopped at a trial that spent the KL budget (issue #1333), across the runs of this
+        # searcher like the floor stages.
+        self._kl_spent_stages: list[dict[str, Any]] = []
         self.early_stop_generation = bool(early_stop_generation)
         self.early_stop_interval = max(1, int(early_stop_interval))
         self.early_stop_non_refusal_tokens = int(early_stop_non_refusal_tokens)
@@ -3694,6 +3701,7 @@ class StrengthSearch:
             "search_sampler": self.search_sampler,
             "two_phase_kl_search": self._two_phase_kl_record(),
             "bisect_floor_first": self._floor_first_record(self._run_number),
+            "stop_at_kl_fraction": self._kl_spent_record(self._run_number),
             "early_stop_generation": self._early_stop_record(),
             "rescored": rescored_block,
             "pruned_not_selectable": sorted(t["trial_id"] for t in choice_over if t.get("pruned_from_generation")),
@@ -4186,6 +4194,7 @@ class StrengthSearch:
                 "search_sampler": self.search_sampler,
             "two_phase_kl_search": self._two_phase_kl_record(), "tpe_trials": self.tpe_trials,
                 "bisect_floor_first": self._floor_first_record(),
+                "stop_at_kl_fraction": self._kl_spent_record(),
                 # The points the run was given shape the proposals even when the run chose nothing, so the seeds
                 # are recorded at the level the record reads (issue #142, review round 8).
                 "seeded_from": self._seeded_record(),
@@ -4251,6 +4260,7 @@ class StrengthSearch:
             "search_sampler": self.search_sampler,
             "two_phase_kl_search": self._two_phase_kl_record(),
             "bisect_floor_first": self._floor_first_record(),
+            "stop_at_kl_fraction": self._kl_spent_record(),
             "tpe_trials": self.tpe_trials,
             "seeded_from": self._seeded_record(),
             "no_feasible_trial": not feasible,
@@ -4540,6 +4550,7 @@ class StrengthSearch:
                 "search_sampler": self.search_sampler,
             "two_phase_kl_search": self._two_phase_kl_record(), "tpe_trials": self.tpe_trials,
                 "bisect_floor_first": self._floor_first_record(),
+                "stop_at_kl_fraction": self._kl_spent_record(),
                 "seeded_from": self._seeded_record(),
                 "no_feasible_trial": True, "binding": None,
                 "shape_space": self._shape_space_record(dims, fixed_values, categoricals, sampler, density_proposed),
@@ -4592,6 +4603,7 @@ class StrengthSearch:
             "search_sampler": self.search_sampler,
             "two_phase_kl_search": self._two_phase_kl_record(),
             "bisect_floor_first": self._floor_first_record(),
+            "stop_at_kl_fraction": self._kl_spent_record(),
             "tpe_trials": self.tpe_trials,
             # The points the run was given shaped the proposals, so a successful shape run records them as the
             # record reads them (issue #142, review round 11).
@@ -4825,6 +4837,45 @@ class StrengthSearch:
                          "violation (issue #1312)"),
         }
 
+    def _kl_spent_record(self, run_number: int | None = None) -> dict[str, Any] | None:
+        """The stages stopped at a trial that spent the KL budget (issue #1333), or None when the option is off."""
+        if getattr(self, "stop_at_kl_fraction", None) is None:
+            return None
+        stages = [dict(s) for s in (getattr(self, "_kl_spent_stages", None) or [])
+                  if run_number is None or s.get("run") == run_number]
+        return {
+            "fraction": float(self.stop_at_kl_fraction),
+            "kl_budget": self.kl_budget,
+            "stages": stages,
+            "named_by": ("a stage's bisection stopped at the first feasible trial whose KL reached the fraction of "
+                         "the budget, and that trial's strength is the stage's answer: under the monotonicity the "
+                         "bisection assumes, a point above it can only spend the rest of the budget. A stopped stage "
+                         "read no point above it that could show a violation or a lower refusal (issue #1333)"),
+        }
+
+    def _kl_spent(self, result: dict | None, feasible: bool, *, stage: int, alpha: float, path: str,
+                  iterations_left: int) -> bool:
+        """Whether a feasible trial spent the KL budget, so the stage stops at it (issue #1333); a stop is recorded."""
+        fraction = getattr(self, "stop_at_kl_fraction", None)
+        kl = (result or {}).get("kl")
+        # A two-stage run reads the midpoints again at the full budget, where a trial feasible on the short one can
+        # fail, so a short-budget pass does not answer the stage; the CLI refuses the combination, and a caller that
+        # built one anyway gets the plain bisection (PR #1336 review round 1).
+        if fraction is not None and self.two_stage():
+            return False
+        if (fraction is None or not feasible or not isinstance(kl, (int, float)) or isinstance(kl, bool)
+                or not (self.kl_budget or 0.0) > 0.0 or float(kl) < float(fraction) * float(self.kl_budget)):
+            return False
+        if getattr(self, "_kl_spent_stages", None) is None:
+            self._kl_spent_stages = []
+        self._kl_spent_stages.append({
+            "run": getattr(self, "_run_number", 0), "rank": getattr(self, "_rank_in_use", None),
+            "stage": int(stage), "path": path, "trial_id": (result or {}).get("trial_id"), "alpha": float(alpha),
+            "kl": float(kl), "kl_fraction_of_budget": float(kl) / float(self.kl_budget),
+            "midpoints_not_read": max(int(iterations_left), 0),
+        })
+        return True
+
     def _floor_probe(self, eval_fn, hi: float, iterations: int, stage: int, observed: list,
                      path: str) -> tuple[float | None, dict | None]:
         """Read the smallest step of a bisection on [0, hi] before bisecting (issue #1312).
@@ -5010,7 +5061,12 @@ class StrengthSearch:
                 self._phase2_stages.append(stage_record)
                 return 0.0
             best_feasible = floor
-        for _ in range(int(iterations)):
+            if self._kl_spent(floor_trial, True, stage=stage, alpha=floor, path="kl_first_fallback floor",
+                              iterations_left=int(iterations)):
+                stage_record["chosen_alpha"] = float(floor)
+                self._phase2_stages.append(stage_record)
+                return float(floor)
+        for step in range(int(iterations)):
             mid = (lo + hi) / 2.0
             midpoints.append(mid)
             result = eval_fn(mid)
@@ -5027,6 +5083,10 @@ class StrengthSearch:
                     "below_infeasible_at": lowest_infeasible,
                     "phase": "phase2_fallback",
                 })
+            if self._kl_spent(result, feasible, stage=stage, alpha=mid, path="kl_first_fallback",
+                              iterations_left=int(iterations) - step - 1):
+                best_feasible = mid
+                break
             if not feasible:
                 lowest_infeasible = min(lowest_infeasible, mid)
             if feasible:
@@ -5170,8 +5230,12 @@ class StrengthSearch:
             if floor <= 0.0:
                 return 0.0
             best_feasible = floor
+            # A floor that already spent the KL budget is the stage's answer, so it stays in the choice (#1333).
+            if self._kl_spent(floor_trial, True, stage=stage, alpha=floor, path="binary floor",
+                              iterations_left=iterations):
+                return floor
         midpoints: list[float] = []
-        for _ in range(iterations):
+        for step in range(iterations):
             mid = (lo + hi) / 2
             midpoints.append(mid)
             result = eval_fn(mid)
@@ -5187,6 +5251,10 @@ class StrengthSearch:
                 result["monotonic_violation_at"] = mid
                 self.trace.violations.append({"stage": stage, "alpha": mid,
                                               "below_infeasible_at": lowest_infeasible})
+            if self._kl_spent(result, bool(feasible), stage=stage, alpha=mid, path="binary",
+                              iterations_left=iterations - step - 1):
+                best_feasible = mid
+                break
             if not feasible:
                 lowest_infeasible = min(lowest_infeasible, mid)
             if feasible:
