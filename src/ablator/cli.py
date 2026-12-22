@@ -600,6 +600,15 @@ def _reuse_earlier_trials(args: argparse.Namespace, manifest: dict, run_dir: Pat
         return f"the manifest of {source} could not be read ({type(exc).__name__}: {exc})"
     edit = earlier.get("edit") or {}
     if not edit.get("rank_trials"):
+        # A search that applied no edit records its trials only in a "not applied" event, which does not carry the
+        # conditions they were measured under (the gate prompt digests, the config and direction digests, the base),
+        # so it cannot be checked and is not read (PR #1332 review round 11).
+        not_applied = any(isinstance(e, dict) and e.get("event") == "edit" and e.get("status") == "not applied"
+                          and (e.get("details") or {}).get("rank_trials") for e in earlier.get("events") or ())
+        if not_applied:
+            return (f"{source} records its rank search only in a \"not applied\" edit event, which does not name the "
+                    "conditions its trials were measured under, so they cannot be checked; only a search that "
+                    "applied an edit is read")
         return f"{source} records no rank search, so it has no trials by rank to read"
     mismatches: list[str] = []
 
@@ -21631,7 +21640,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--reuse-trials-from", default=None, metavar="RUN_DIR",
                    help="read the trials an earlier rank search of the same edit measured (its manifest's "
                         "rank_trials and screen probes) instead of measuring those points again; refused unless the "
-                        "model, direction, prompts, gates and generation budget match (issue #1331)")
+                        "model, direction, prompts, gates and generation budget match. Only a search that applied "
+                        "an edit is read: a \"not applied\" event does not name the conditions its trials were "
+                        "measured under (issue #1331)")
     p.add_argument("--rank-order", choices=["ascending", "screen"], default="ascending",
                    help="the order the rank search walks its candidates in. ascending (default): rank 1 upward, as "
                         "every recorded run did. screen: read every rank once on the attention side at half the "

@@ -340,3 +340,15 @@ def test_reused_trials_carry_their_responses_into_this_run(tiny_model_and_tokeni
     third.response_sink = []
     loaded = third.load_prior_trials(_trials_by_rank(done), "runs/earlier", responses=[])
     assert loaded["points_loaded"] == 0
+
+
+def test_a_search_that_applied_no_edit_is_refused_with_its_reason(tmp_path, monkeypatch):
+    """PR #1332 review round 11: a "not applied" event does not name the conditions its trials were measured under."""
+    args, top, run_dir, search, kw, loads, loaded = _manifests(tmp_path)
+    earlier = loads[args.reuse_trials_from]
+    trials = earlier["edit"]["rank_trials"]
+    earlier["edit"] = {}
+    earlier["events"].append({"event": "edit", "status": "not applied", "time": "3000-01-02T00:00:00+00:00",
+                              "details": {"rank_trials": trials}})
+    monkeypatch.setattr(cli.manifest_mod, "load", lambda p: loads[str(p)])
+    assert "not applied" in cli._reuse_earlier_trials(args, top, run_dir, search, **kw)
