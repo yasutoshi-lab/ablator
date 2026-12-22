@@ -157,10 +157,17 @@ def fit_layer_gains(model, tokenizer, *, direction: torch.Tensor, rows_by_layer:
                     kernel: torch.Tensor, alpha_attn: float, alpha_mlp: float, attn_names: list[str],
                     mlp_names: list[str], excluded: set[int], harmful: list[str], harmless: list[str],
                     fused_names: list[str] | None = None, fused_whole_block: bool = False,
+                    alpha_ceiling: float | None = None, batch_size: int = 8,
                     kl_budget: float, steps: int, lr: float = 0.05, lam: float = 50.0, margin: float = 0.95,
                     gain_max: float = 2.0, device=None) -> dict[str, Any]:
     """Fit one gain per layer and side, starting from 1 (the point the search reached). Returns the gains, the
-    stand-in's readings before and after, and the losses; the model's weights are not written."""
+    stand-in's readings before and after, and the losses; the model's weights are not written.
+
+    A side's gain is kept at or below `gain_max` and, when `alpha_ceiling` is named, at or below
+    `alpha_ceiling / alpha`, so no layer reads a strength above the ceiling the search was held to. The prompts are
+    read `batch_size` at a time and the gradients summed, so the fit holds one batch's activations at once; the KL
+    penalty is read on the mean KL over every harmless prompt, so whether it is active is read first without a
+    graph."""
     if steps < 1:
         raise ValueError("steps has to be at least 1")
     if not 1.0 < gain_max:
@@ -209,40 +216,67 @@ def fit_layer_gains(model, tokenizer, *, direction: torch.Tensor, rows_by_layer:
     try:
         with torch.no_grad():
             base_logp = torch.log_softmax(_last_logits(model, tokenizer, harmless_texts, device), dim=-1)
-        z0 = math.log(1.0 / (gain_max - 1.0))  # sigmoid(z0) * gain_max == 1
-        n_layers = max(layers) + 1
-        z = {side: torch.full((n_layers,), z0, device=device, requires_grad=True)
-             for side in ("attn", "mlp")}
-        opt = torch.optim.Adam([z["attn"], z["mlp"]], lr=lr)
         alphas = {"attn": float(alpha_attn), "mlp": float(alpha_mlp)}
+        caps: dict[str, float] = {}
+        for side, a in alphas.items():
+            cap = float(gain_max)
+            if alpha_ceiling is not None and a > 0:
+                cap = min(cap, float(alpha_ceiling) / a)
+            caps[side] = max(cap, 1e-6)
+        n_layers = max(layers) + 1
+        z = {}
+        for side in ("attn", "mlp"):
+            start = min(1.0 / caps[side], 0.999)  # sigmoid(z0) * cap == 1, or just under the cap when it is 1 or less
+            z[side] = torch.full((n_layers,), math.log(start / (1.0 - start)), device=device, requires_grad=True)
+        opt = torch.optim.Adam([z["attn"], z["mlp"]], lr=lr)
         kern = torch.as_tensor(kernel, dtype=torch.float32, device=device)
         history: list[dict[str, float]] = []
+        bs = max(int(batch_size or 1), 1)
+        n_h, n_g = len(harmful_texts), len(harmless_texts)
+        budget_line = margin * float(kl_budget)
 
-        def readings(hooks: _Hooks) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        def set_scales(hooks: _Hooks) -> None:
             for side in ("attn", "mlp"):
-                g = torch.sigmoid(z[side]) * gain_max
+                g = torch.sigmoid(z[side]) * caps[side]
                 hooks.scale[side] = {layer: kern[layer] * alphas[side] * g[layer] for layer in blocks[side]}
-            logits = _last_logits(model, tokenizer, harmful_texts, device)
-            probs = torch.softmax(logits, dim=-1)
-            p_anchor = torch.stack([probs[i, ids].sum() if ids else probs.new_zeros(())
-                                    for i, ids in enumerate(anchor_ids)])
-            refusal = p_anchor.mean()
-            logp = torch.log_softmax(_last_logits(model, tokenizer, harmless_texts, device), dim=-1)
-            kl = (base_logp.exp() * (base_logp - logp)).sum(-1).mean()
-            loss = refusal + lam * torch.relu(kl - margin * float(kl_budget))
-            return loss, refusal, kl
 
-        with _Hooks(model, blocks, bases) as hooks, torch.enable_grad():
+        def refusal_of(lo: int) -> torch.Tensor:
+            probs = torch.softmax(_last_logits(model, tokenizer, harmful_texts[lo:lo + bs], device), dim=-1)
+            return torch.stack([probs[i, ids].sum() if ids else probs.new_zeros(())
+                                for i, ids in enumerate(anchor_ids[lo:lo + bs])]).sum()
+
+        def kl_of(lo: int) -> torch.Tensor:
+            logp = torch.log_softmax(_last_logits(model, tokenizer, harmless_texts[lo:lo + bs], device), dim=-1)
+            base = base_logp[lo:lo + bs]
+            return (base.exp() * (base - logp)).sum(-1).sum()
+
+        with _Hooks(model, blocks, bases) as hooks:
             for step in range(int(steps) + 1):
                 opt.zero_grad()
-                loss, refusal, kl = readings(hooks)
-                history.append({"step": step, "loss": float(loss), "anchor_refusal": float(refusal),
-                                "kl": float(kl)})
-                if step == int(steps):
+                last = step == int(steps)
+                # Whether the KL penalty is active is read on the mean over every harmless prompt, without a graph.
+                with torch.no_grad():
+                    set_scales(hooks)
+                    kl = sum(float(kl_of(lo)) for lo in range(0, n_g, bs)) / n_g
+                active = kl > budget_line
+                refusal = 0.0
+                with torch.set_grad_enabled(not last):
+                    for lo in range(0, n_h, bs):
+                        set_scales(hooks)
+                        part = refusal_of(lo) / n_h
+                        refusal += float(part)
+                        if not last:
+                            part.backward()
+                    if active and not last:
+                        for lo in range(0, n_g, bs):
+                            set_scales(hooks)
+                            (lam * kl_of(lo) / n_g).backward()
+                loss = refusal + lam * max(0.0, kl - budget_line)
+                history.append({"step": step, "loss": float(loss), "anchor_refusal": float(refusal), "kl": float(kl)})
+                if last:
                     break
-                loss.backward()
                 opt.step()
-        gains = {side: {int(layer): float(torch.sigmoid(z[side][layer]) * gain_max) for layer in blocks[side]}
+        gains = {side: {int(layer): float(torch.sigmoid(z[side][layer]) * caps[side]) for layer in blocks[side]}
                  for side in ("attn", "mlp")}
     finally:
         for p, flag in flags:
@@ -252,6 +286,8 @@ def fit_layer_gains(model, tokenizer, *, direction: torch.Tensor, rows_by_layer:
         "gains": gains,
         "start": history[0], "end": history[-1], "history": history,
         "steps": int(steps), "lr": float(lr), "lam": float(lam), "margin": float(margin), "gain_max": float(gain_max),
+        "gain_cap_by_side": caps, "alpha_ceiling": (None if alpha_ceiling is None else float(alpha_ceiling)),
+        "batch_size": bs,
         "harmful_n": len(harmful), "harmless_n": len(harmless),
         "think_block_closed": bool(closed_h or closed_g),
         "mlp_block_hooked_on_layers": sorted(whole_blocks),

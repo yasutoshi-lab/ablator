@@ -225,3 +225,23 @@ def test_fused_experts_under_the_all_scope_hook_the_block(tiny_model_and_tokeniz
                           harmful=list(harmful.prompts), harmless=list(harmless.prompts), kl_budget=1.0, steps=1,
                           fused_names=fused, fused_whole_block=True)
     assert fit["mlp_block_hooked_on_layers"] == [block_of(fused[0])[1]]
+
+
+def test_the_gains_stay_under_the_ceiling_and_the_batches_sum_to_the_whole(tiny_model_and_tokenizer):
+    """PR #1339 review round 3: a gain does not take a layer above the search's ceiling, and the fit read in batches
+    reads what one batch of every prompt reads."""
+    from ablator.edit.weights import find_edit_modules
+
+    model, base, tokenizer, harmful, harmless, benign, basis = _parts(tiny_model_and_tokenizer)
+    modules = find_edit_modules(model, "shared", targets="out")
+    kwargs = dict(direction=basis, rows_by_layer=None, kernel=torch.ones(model.config.num_hidden_layers),
+                  alpha_attn=0.5, alpha_mlp=0.5, attn_names=modules["attn"], mlp_names=modules["mlp"],
+                  excluded=set(), harmful=list(harmful.prompts), harmless=list(harmless.prompts), kl_budget=1e-6,
+                  steps=2, lr=0.5)
+    capped = fit_layer_gains(model, tokenizer, alpha_ceiling=0.6, **kwargs)
+    assert capped["gain_cap_by_side"] == {"attn": 1.2, "mlp": 1.2}
+    assert all(0.5 * g <= 0.6 + 1e-9 for side in ("attn", "mlp") for g in capped["gains"][side].values())
+    whole = fit_layer_gains(model, tokenizer, batch_size=64, **kwargs)
+    split = fit_layer_gains(model, tokenizer, batch_size=1, **kwargs)
+    for a, b in zip(whole["history"], split["history"]):
+        assert abs(a["loss"] - b["loss"]) < 1e-4 and abs(a["kl"] - b["kl"]) < 1e-5

@@ -4999,6 +4999,8 @@ class StrengthSearch:
                 attn_names=list(self.modules.get("attn") or []),
                 mlp_names=list(self.modules.get("mlp") or []),
                 fused_names=[e.get("parameter") for e in (self.modules.get("fused") or [])],
+                # No layer reads a strength above the ceiling the search was held to (PR #1339 review round 3).
+                alpha_ceiling=float(self._alpha_max), batch_size=int(getattr(self, "batch_size", 8) or 8),
                 # Every expert edited and every fused parameter written: the block's output is the edit (PR #1339).
                 fused_whole_block=(getattr(self, "moe_experts", None) == "all"
                                    and all(e.get("axis") is not None for e in (self.modules.get("fused") or []))),
