@@ -4321,6 +4321,32 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         print("REFUSED: --rank-order screen cannot be combined with --rank-stop-when-far: the stop reads the ranks "
               "after it as the higher ranks, which the screen order does not walk in (issue #1313)", file=sys.stderr)
         return 2
+    steps = getattr(args, "layer_gradient_steps", None)
+    if steps is not None:
+        problem = None
+        if int(steps) < 1:
+            problem = f"--layer-gradient-steps has to be at least 1, got {steps}"
+        elif int(getattr(args, "layer_gradient_prompts", 16) or 0) < 1:
+            problem = "--layer-gradient-prompts has to be at least 1"
+        elif getattr(args, "edit_targets", None) not in (None, "out"):
+            problem = ("--layer-gradient-steps reads the output side only: the hooks project each block's output, "
+                       "which is not the input side's edit")
+        elif getattr(args, "norm_mode", "none") not in (None, "none"):
+            problem = "--layer-gradient-steps needs --norm-mode none: the hooks put the plain projection"
+        elif getattr(args, "projection_mode", "origin") not in (None, "origin"):
+            problem = "--layer-gradient-steps needs --projection-mode origin: the hooks put the origin projection"
+        elif getattr(args, "trial_generation_server", None):
+            problem = "--layer-gradient-steps reads the local model, and a trial server measures the trials elsewhere"
+        elif getattr(args, "disclaimer_split", False):
+            problem = "--layer-gradient-steps cannot be combined with --disclaimer-split, whose stages apply no gains"
+        elif (getattr(args, "judge_language", None) or "en") != "en":
+            problem = "--layer-gradient-steps reads English refusal anchors, and the judge reads another language"
+        elif (getattr(args, "rescore_top_k", None) and getattr(args, "explore_budget", None)
+              and args.rescore_top_k > 0 and args.explore_budget > 0):
+            problem = "--layer-gradient-steps cannot be combined with a two-budget reading"
+        if problem:
+            print(f"REFUSED: {problem} (issue #1335)", file=sys.stderr)
+            return 2
     rays = getattr(args, "boundary_rays", None)
     if getattr(args, "boundary_refine", 0) and rays is None:
         print("REFUSED: --boundary-refine adds rays to a boundary search, so it needs --boundary-rays (issue #1334)",
@@ -5176,6 +5202,9 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             stop_at_kl_fraction=getattr(args, "stop_at_kl_fraction", None),
             boundary_rays=getattr(args, "boundary_rays", None),
             boundary_refine=int(getattr(args, "boundary_refine", 0) or 0),
+            layer_gradient_steps=getattr(args, "layer_gradient_steps", None),
+            layer_gradient_prompts=int(getattr(args, "layer_gradient_prompts", 16) or 16),
+            layer_gradient_lr=float(getattr(args, "layer_gradient_lr", 0.05) or 0.05),
             projection_mode=projection_mode,
             anchor_mean=(anchor_mean_tensor if projection_mode == "mean_anchored" else None),
             anchor_provenance=anchor_provenance,
@@ -5512,6 +5541,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             projection_mode=projection_mode,
             anchor_mean=(anchor_mean_tensor if projection_mode == "mean_anchored" else None),
             anchor_provenance=anchor_provenance,
+            layer_gains=result.get("layer_gains"),
         )
     if args.disclaimer_split and not dis_cfg.get("enabled"):
         # The flag named the stage, but the extract estimated no row: a set below the minimum the reading needs
@@ -6122,6 +6152,10 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         "bisect_floor_first": result.get("bisect_floor_first"),
         "stop_at_kl_fraction": result.get("stop_at_kl_fraction"),
         "boundary_search": result.get("boundary_search"),
+        "layer_gradient": result.get("layer_gradient"),
+        # The per-layer gains the applied edit read on top of the kernel, when the chosen trial was the gradient's
+        # proposal (issue #1335); None reads the kernel alone.
+        "layer_gains": result.get("layer_gains"),
         # The per-row measurement is normalized into shares before it is reported, so it is kept unrounded
         # in `apply_edit`; this is the point where the reported number is rounded (issue #44).
         "module_stats": (_reported_stats(edit_stats) if "stages" not in edit_stats else
@@ -21743,6 +21777,16 @@ def build_parser() -> argparse.ArgumentParser:
                         "(alpha_max / 2**iterations) next and stop the stage at 0 if it fails too; the same answer "
                         "as the full bisection under its monotonicity assumption, with fewer trials on a side that "
                         "fails everywhere (binary sampler only; issue #1312)")
+    p.add_argument("--layer-gradient-steps", type=int, default=None, metavar="N",
+                   help="after the strength search, fit one gain per layer and side with N Adam steps on the refusal "
+                        "anchor's probability plus a penalty on the first-token KL above the budget (the edit put as "
+                        "hooks on each block's output), and measure the point the gains name as one more trial; the "
+                        "selection rule reads it with the others. Output side, --norm-mode none, --projection-mode "
+                        "origin only. Off by default (issue #1335)")
+    p.add_argument("--layer-gradient-prompts", type=int, default=16, metavar="K",
+                   help="the harmful and harmless prompts the gradient reads, the first K of each set (issue #1335)")
+    p.add_argument("--layer-gradient-lr", type=float, default=0.05,
+                   help="the Adam step size on the gains' logits (issue #1335)")
     p.add_argument("--boundary-rays", type=int, default=None, metavar="K",
                    help="search the attention and MLP sides together along K rays from the origin (the two axes and "
                         "K-2 ratios between them) instead of one side after the other: each ray's strength is "

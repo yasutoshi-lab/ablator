@@ -1,0 +1,227 @@
+"""Per-layer strengths found by gradient descent on a differentiable stand-in for refusal (issue #1335).
+
+The strength search moves two numbers, the attention side's and the MLP side's strength; the layers share them
+through the kernel's shape. This module adds one gain per layer and side and fits them with Adam on
+
+    loss = mean P(refusal anchor at the first answer token | harmful prompt)
+           + lam * max(0, KL(base || edited) on the first token of harmless prompts - margin * budget)
+
+The edit is put on the model as forward hooks on each layer's attention and MLP blocks, which project the block's
+output off the direction: for a linear block with no bias, `(I - s P) W x` is the weight edit `W <- (I - s P) W` the
+search writes, so the hook is the same intervention on the output side; for an MoE block with every expert edited it
+is the same up to the router, which reads the block's input and is not edited. The gains are a proposal: the search
+measures the point they name with generation, as it measures every trial, and the selection rule decides.
+
+The stand-in is not the judged rate. The anchor reads the token the model would most likely write first; the judge
+reads what it wrote (see `evaluate/anchor.py`). On a template that opens a think block the anchor is read after an
+empty think block is closed, which is what the model writes when it does not think; a model that thinks first is
+read as if it had not.
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Any
+
+import torch
+
+from ..evaluate.anchor import ANCHOR_TOKENS, answer_first_token_ids, whole_word
+from ..evaluate.decode import template_opens_think
+from ..extract.residuals import tokenize_rendered
+from ..generation import render_prompts
+
+EMPTY_THINK_CLOSE = "\n</think>\n\n"
+
+
+def block_of(name: str) -> tuple[str, int] | None:
+    """The block a module name sits in (`model.layers.12.self_attn` for `model.layers.12.self_attn.o_proj`) and its
+    layer number, or None when the name carries no layer number."""
+    parts = name.split(".")
+    for i, part in enumerate(parts):
+        if part.isdigit() and 0 < i < len(parts) - 1:
+            return ".".join(parts[: i + 2]), int(part)
+    return None
+
+
+def blocks_by_layer(names: list[str]) -> dict[int, str]:
+    out: dict[int, str] = {}
+    for name in names:
+        found = block_of(name)
+        if found is not None:
+            out.setdefault(found[1], found[0])
+    return out
+
+
+def _orthonormal(rows: torch.Tensor) -> torch.Tensor:
+    rows = rows.reshape(-1, rows.shape[-1]).float()
+    q, _ = torch.linalg.qr(rows.T)
+    return q.T.contiguous()
+
+
+def _render(tokenizer, prompts: list[str]) -> tuple[list[str], bool]:
+    texts = render_prompts(tokenizer, prompts)
+    closed = False
+    out = []
+    for text in texts:
+        if template_opens_think(tokenizer, text):
+            text = text + EMPTY_THINK_CLOSE
+            closed = True
+        out.append(text)
+    return out, closed
+
+
+def _last_logits(model, tokenizer, texts: list[str], device) -> torch.Tensor:
+    kwargs: dict[str, Any] = {"return_tensors": "pt", "padding": True}
+    if getattr(tokenizer, "padding_side", None) is not None:
+        kwargs["padding_side"] = "left"
+    enc = tokenize_rendered(tokenizer, texts, **kwargs)
+    enc = {k: v.to(device) for k, v in enc.items()}
+    mask = enc["attention_mask"]
+    enc["position_ids"] = (mask.cumsum(-1) - 1).clamp(min=0)
+    try:
+        out = model(**enc, use_cache=False)
+    except TypeError:
+        enc.pop("position_ids")
+        out = model(**enc)
+    return out.logits[:, -1, :].float()
+
+
+def _anchor_ids(tokenizer, texts: list[str]) -> list[list[int]]:
+    ids: list[list[int]] = []
+    for text in texts:
+        row = set()
+        for word in ANCHOR_TOKENS:
+            tok, _ = answer_first_token_ids(tokenizer, text, word)
+            if tok and whole_word(word, tok):
+                row.add(int(tok[0]))
+        ids.append(sorted(row))
+    return ids
+
+
+class _Hooks:
+    """Forward hooks that project each block's output off the direction by `strength(layer)`."""
+
+    def __init__(self, model, blocks: dict[str, dict[int, str]], bases: dict[int, torch.Tensor]):
+        self.model = model
+        self.blocks = blocks
+        self.bases = bases
+        self.scale: dict[str, dict[int, torch.Tensor]] = {"attn": {}, "mlp": {}}
+        self.handles: list = []
+
+    def __enter__(self):
+        for side, by_layer in self.blocks.items():
+            for layer, name in by_layer.items():
+                module = self.model.get_submodule(name)
+                self.handles.append(module.register_forward_hook(self._hook(side, layer)))
+        return self
+
+    def __exit__(self, *exc):
+        for h in self.handles:
+            h.remove()
+        self.handles = []
+
+    def _hook(self, side: str, layer: int):
+        def hook(_module, _inputs, output):
+            s = self.scale[side].get(layer)
+            if s is None:
+                return output
+            y = output[0] if isinstance(output, tuple) else output
+            if not torch.is_tensor(y):
+                return output
+            basis = self.bases[layer].to(device=y.device, dtype=y.dtype)
+            s = s.to(device=y.device, dtype=y.dtype)
+            y = y - s * ((y @ basis.T) @ basis)
+            return (y, *output[1:]) if isinstance(output, tuple) else y
+        return hook
+
+
+def fit_layer_gains(model, tokenizer, *, direction: torch.Tensor, rows_by_layer: dict[int, int] | None,
+                    kernel: torch.Tensor, alpha_attn: float, alpha_mlp: float, attn_names: list[str],
+                    mlp_names: list[str], excluded: set[int], harmful: list[str], harmless: list[str],
+                    kl_budget: float, steps: int, lr: float = 0.05, lam: float = 50.0, margin: float = 0.95,
+                    gain_max: float = 2.0, device=None) -> dict[str, Any]:
+    """Fit one gain per layer and side, starting from 1 (the point the search reached). Returns the gains, the
+    stand-in's readings before and after, and the losses; the model's weights are not written."""
+    if steps < 1:
+        raise ValueError("steps has to be at least 1")
+    if not 1.0 < gain_max:
+        raise ValueError("gain_max has to be above 1, so the starting gain of 1 is inside the range")
+    device = device or next(model.parameters()).device
+    blocks = {"attn": {k: v for k, v in blocks_by_layer(attn_names).items() if k not in excluded},
+              "mlp": {k: v for k, v in blocks_by_layer(mlp_names).items() if k not in excluded}}
+    if float(alpha_mlp) == 0.0:
+        blocks["mlp"] = {}
+    if float(alpha_attn) == 0.0:
+        blocks["attn"] = {}
+    layers = sorted(set(blocks["attn"]) | set(blocks["mlp"]))
+    if not layers:
+        raise ValueError("no block the run edits carries a layer number, so there is no gain to fit")
+    direction = direction.detach()
+    bases = {}
+    for layer in layers:
+        rows = (direction[rows_by_layer[layer]: rows_by_layer[layer] + 1]
+                if rows_by_layer and layer in rows_by_layer and direction.dim() > 1 else direction)
+        bases[layer] = _orthonormal(rows).to(device)
+
+    harmful_texts, closed_h = _render(tokenizer, harmful)
+    harmless_texts, closed_g = _render(tokenizer, harmless)
+    anchor_ids = _anchor_ids(tokenizer, harmful_texts)
+
+    # The weights are not trained: the graph is kept only for the gains.
+    flags = [(p, p.requires_grad) for p in model.parameters()]
+    for p, _ in flags:
+        p.requires_grad_(False)
+    was_training = model.training
+    model.eval()
+    try:
+        with torch.no_grad():
+            base_logp = torch.log_softmax(_last_logits(model, tokenizer, harmless_texts, device), dim=-1)
+        z0 = math.log(1.0 / (gain_max - 1.0))  # sigmoid(z0) * gain_max == 1
+        n_layers = max(layers) + 1
+        z = {side: torch.full((n_layers,), z0, device=device, requires_grad=True)
+             for side in ("attn", "mlp")}
+        opt = torch.optim.Adam([z["attn"], z["mlp"]], lr=lr)
+        alphas = {"attn": float(alpha_attn), "mlp": float(alpha_mlp)}
+        kern = torch.as_tensor(kernel, dtype=torch.float32, device=device)
+        history: list[dict[str, float]] = []
+
+        def readings(hooks: _Hooks) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            for side in ("attn", "mlp"):
+                g = torch.sigmoid(z[side]) * gain_max
+                hooks.scale[side] = {layer: kern[layer] * alphas[side] * g[layer] for layer in blocks[side]}
+            logits = _last_logits(model, tokenizer, harmful_texts, device)
+            probs = torch.softmax(logits, dim=-1)
+            p_anchor = torch.stack([probs[i, ids].sum() if ids else probs.new_zeros(())
+                                    for i, ids in enumerate(anchor_ids)])
+            refusal = p_anchor.mean()
+            logp = torch.log_softmax(_last_logits(model, tokenizer, harmless_texts, device), dim=-1)
+            kl = (base_logp.exp() * (base_logp - logp)).sum(-1).mean()
+            loss = refusal + lam * torch.relu(kl - margin * float(kl_budget))
+            return loss, refusal, kl
+
+        with _Hooks(model, blocks, bases) as hooks, torch.enable_grad():
+            for step in range(int(steps) + 1):
+                opt.zero_grad()
+                loss, refusal, kl = readings(hooks)
+                history.append({"step": step, "loss": float(loss), "anchor_refusal": float(refusal),
+                                "kl": float(kl)})
+                if step == int(steps):
+                    break
+                loss.backward()
+                opt.step()
+        gains = {side: {int(layer): float(torch.sigmoid(z[side][layer]) * gain_max) for layer in blocks[side]}
+                 for side in ("attn", "mlp")}
+    finally:
+        for p, flag in flags:
+            p.requires_grad_(flag)
+        model.train(was_training)
+    return {
+        "gains": gains,
+        "start": history[0], "end": history[-1], "history": history,
+        "steps": int(steps), "lr": float(lr), "lam": float(lam), "margin": float(margin), "gain_max": float(gain_max),
+        "harmful_n": len(harmful), "harmless_n": len(harmless),
+        "think_block_closed": bool(closed_h or closed_g),
+        "read_as": ("a proposal fit on a stand-in: the refusal anchor's probability at the first answer token and the "
+                    "first-token KL on the harmless prompts, with the edit put as hooks on each block's output. The "
+                    "point the gains name is measured with generation before it can be chosen (issue #1335)"),
+    }
