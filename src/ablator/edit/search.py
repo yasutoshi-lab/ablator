@@ -3942,7 +3942,8 @@ class StrengthSearch:
             """The budget's result with its choice's KL decision read on `b` (PR #1340 review round 5): a choice that
             failed only the KL gate at its own budget passes it at a looser one."""
             c = r["chosen"]
-            kl_ok = float(c["kl"]) <= b + 1e-12
+            # The same gate a trial reads, with no tolerance (PR #1340 review round 7).
+            kl_ok = bool(float(c["kl"]) <= float(b))
             if bool(c.get("kl_ok")) == kl_ok:
                 return r
             view = {**c, "kl_ok": kl_ok, "kl_ok_read_again": {"earlier": c.get("kl_ok"), "now": kl_ok, "budget": b}}
@@ -3957,8 +3958,10 @@ class StrengthSearch:
                     "gate_status_read_again_at_budget": float(b)}
 
         def pooled(b: float) -> dict | None:
-            cands = [(bb, at_budget(r, b)) for bb, r in read.items() if bb <= b + 1e-12 and r.get("chosen")
-                     and r["chosen"].get("kl") is not None and float(r["chosen"]["kl"]) <= b + 1e-12]
+            # Every budget read so far, a looser one included: a refinement reads a budget below one already searched,
+            # and that budget's choice is a point within this budget when its KL is (PR #1340 review round 7).
+            cands = [(bb, at_budget(r, b)) for bb, r in read.items() if r.get("chosen")
+                     and r["chosen"].get("kl") is not None and float(r["chosen"]["kl"]) <= float(b)]
             if not cands:
                 return None
             # Reached first, then a choice that passes the gates (PR #1340 review round 1), then the mode's order:

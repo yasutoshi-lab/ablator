@@ -181,3 +181,21 @@ def test_a_choice_that_failed_only_kl_passes_at_a_looser_budget_and_compute_is_s
     assert done["no_feasible_trial"] is False and done["gate_status_read_again_at_budget"] == 0.2
     assert done["n_trials"] == 6 and done["search_elapsed_seconds"] == 20.0
     assert done["compute_of_the_chosen_budget"]["n_trials"] == 3
+
+
+def test_a_refined_budget_pools_a_looser_budgets_choice_within_it(tiny_model_and_tokenizer, monkeypatch):
+    """PR #1340 review round 7: the 0.3 budget's choice measured KL 0.21, so the 0.225 refinement reads it."""
+    search, basis, base = _searcher(tiny_model_and_tokenizer, refusal_target=0.05)
+
+    def fake_rank_search(directions, base_model, **kw):
+        b = search.kl_budget
+        if b >= 0.3:
+            chosen = {"trial_id": 3, "refusal_rate": 0.01, "kl": 0.21}
+        else:
+            chosen = {"trial_id": int(b * 1000), "refusal_rate": 0.5, "kl": b - 0.01}
+        chosen.update({"kl_ok": True, "over_ok": True, "capability_ok": True, "energy_ok": True, "at_ceiling": False})
+        return {"chosen": chosen, "rank": 1, "rank_trials": [], "rank_order": {}}
+
+    monkeypatch.setattr(search, "run_rank_search", fake_rank_search)
+    done = search.run_kl_budget_sweep(basis, base, budgets=[0.1, 0.2, 0.3], mode="minimal", refine_step=0.025)
+    assert done["kl_budget_sweep"]["final_budget"] == 0.225 and done["chosen"]["trial_id"] == 3
