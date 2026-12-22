@@ -747,6 +747,11 @@ class StrengthSearch:
         }
         self._rank_in_use = 1
         self._alpha_max = 1.0
+        # Trials an earlier run of the same edit measured, by point, read instead of measured again when the caller
+        # loaded them (issue #1331). They persist across this searcher's runs; each read is named in _prior_reads.
+        self._prior_points: dict[tuple, dict] = {}
+        self._prior_source: str | None = None
+        self._prior_reads: list[dict] = []
         self.trace = self._new_trace()
         # What the trials put the weights back from: the changes each write made, not a copy of the weights (issue
         # #1046).
@@ -869,6 +874,74 @@ class StrengthSearch:
         self._snapshot.restore()
 
     # -- trial ---------------------------------------------------------------------
+
+    def load_prior_trials(self, trials_by_rank: dict[int, list[dict]], source: str) -> dict:
+        """Load the trials an earlier run of the same edit measured, so a point it measured is read, not measured
+        again (issue #1331). The caller checks that the earlier run measured on the same model, direction, prompts,
+        gates and generation budget; the points are keyed as this run keys its own (rank, strengths, budget)."""
+        loaded = 0
+        for rank, trials in sorted(trials_by_rank.items()):
+            for t in trials or ():
+                if not isinstance(t, dict) or t.get("alpha_attn") is None or t.get("alpha_mlp") is None:
+                    continue
+                alpha_in = t.get("alpha_in")
+                key = self._prior_key((int(rank), round(float(t["alpha_attn"]), 12), round(float(t["alpha_mlp"]), 12),
+                                       (None if alpha_in is None else round(float(alpha_in), 12)),
+                                       int(self.max_new_tokens)))
+                if key in self._prior_points:
+                    continue
+                self._prior_points[key] = {**t, "_prior_rank": int(rank)}
+                loaded += 1
+        self._prior_source = str(source)
+        return {"source": str(source), "points_loaded": loaded}
+
+    @staticmethod
+    def _prior_key(key: tuple) -> tuple:
+        """A point as an earlier run's record names it: a trial that read no input side records its input strength
+        as None while the search asks at 0.0, and the two are the same edit (issue #1331)."""
+        rank, attn, mlp, alpha_in, budget = key
+        return (rank, attn, mlp, 0.0 if alpha_in is None else alpha_in, budget)
+
+    def _take_prior_trial(self, prior: dict, key: tuple, alpha_attn: float, alpha_mlp: float,
+                          alpha_in: float | None, from_grid: bool) -> dict:
+        """Put a trial an earlier run measured into this run's trace as the reading of the point (issue #1331).
+
+        It takes a new place in this trace, so the search reads it as it reads a trial it measured; the record names
+        the run and the trial it came from, and no time is counted for it."""
+        result = {k: v for k, v in prior.items()
+                  if k not in ("_prior_rank", "floor_probe_only", "floor_probe_only_named_by", "measured_again",
+                               "read_from_run", "read_as", "grid_visit")}
+        earlier_id, earlier_run = prior.get("trial_id"), prior.get("put_by_run")
+        result.update({
+            "trial_id": len(self.trace.trials),
+            "put_by_run": self._run_number,
+            "put_by_run_named_by": (f"run {self._run_number} of this searcher, which read it from the earlier run "
+                                    f"{self._prior_source}" if self._run_number else
+                                    f"a call outside a run, which read it from the earlier run {self._prior_source}"),
+            "grid": bool(from_grid),
+            "read_from_an_earlier_run": {"source": self._prior_source, "trial_id": earlier_id,
+                                         "put_by_run": earlier_run,
+                                         "elapsed_seconds_there": prior.get("elapsed_seconds")},
+            "elapsed_seconds": 0.0,
+        })
+        self.trace.trials.append(result)
+        self._measured_by_point[key] = result
+        self._prior_reads.append({"rank": int(key[0]), "point": [float(alpha_attn), float(alpha_mlp),
+                                                                (None if alpha_in is None else float(alpha_in))],
+                                  "earlier_trial_id": earlier_id, "trial_id": result["trial_id"],
+                                  "read_by_run": self._run_number})
+        self._log_trial_progress(result, reused=True, from_grid=from_grid)
+        return result
+
+    def _prior_trials_record(self) -> dict | None:
+        """What this search read from an earlier run (issue #1331), or None when it was given none."""
+        if self._prior_source is None:
+            return None
+        return {"source": self._prior_source, "points_loaded": len(self._prior_points),
+                "points_read": len(self._prior_reads), "reads": list(self._prior_reads),
+                "read_as": ("trials the earlier run measured on the same model, direction, prompts, gates and "
+                            "generation budget, read at the same point instead of measured again; they carry no "
+                            "time in this run (issue #1331)")}
 
     def _point_key(self, alpha_attn: float, alpha_mlp: float, alpha_in: float | None) -> tuple:
         """The point as the run can read it twice: the same strengths, on the rows the same rank put, at the same
@@ -1125,6 +1198,12 @@ class StrengthSearch:
             self._reuses_across_trials += 1
             self._log_trial_progress(reused, reused=True, from_grid=from_grid)
             return reused
+        prior = (None if force_remeasure or replace_trial_id is not None else
+                 (getattr(self, "_prior_points", None) or {}).get(self._prior_key(key)))
+        # A trial the gate cascade stopped before generation is not the full reading a call without the cascade asks
+        # for, so it is measured then (issue #1331).
+        if prior is not None and (allow_gate_cascade or not prior.get("gate_cascade_skipped")):
+            return self._take_prior_trial(prior, key, alpha_attn, alpha_mlp, alpha_in, from_grid)
         trial_t0 = time.perf_counter()
         cvec_spec = (
             self._build_trial_cvec_spec(
@@ -2892,6 +2971,13 @@ class StrengthSearch:
 
         trial_id = result.get("trial_id")
         if reused:
+            earlier = result.get("read_from_an_earlier_run")
+            if isinstance(earlier, dict):
+                rate, kl = result.get("refusal_rate"), result.get("kl")
+                return (f"{prefix}trial read from an earlier run ({origin}): {alpha_str} -> refusal "
+                        f"{'skipped' if rate is None else f'{float(rate):.2f}'}, kl "
+                        f"{'n/a' if kl is None else f'{float(kl):.3f}'} (its trial_id {earlier.get('trial_id')}, "
+                        "not re-measured)")
             orig_label = f"trial_id {trial_id}" if trial_id is not None else "cached trial"
             return f"{prefix}trial reused ({origin}): {alpha_str} -> reused {orig_label} (not re-measured)"
 
@@ -4031,6 +4117,7 @@ class StrengthSearch:
                 "seeded_from": self._seeded_record(),
                 "no_feasible_trial": True, "binding": None,
                 "rank_stop": rank_stop, "rank_order": order_record,
+                "trials_read_from_an_earlier_run": self._prior_trials_record(),
                 **self._scorer_record([]),
                 **self._search_compute_summary(
                     all_trials_from_search({"rank_trials": rank_trials}),
@@ -4070,6 +4157,7 @@ class StrengthSearch:
             "rank_stop": rank_stop,
             # The order the ranks were searched in and why (issue #1313).
             "rank_order": order_record,
+            "trials_read_from_an_earlier_run": self._prior_trials_record(),
             # The basis of the rank choice, kept next to the per-rank trials so an undecided
             # selection is readable as undecided (issue #18).
             "rank_decision": {k: v for k, v in decision.items() if k != "picked"},

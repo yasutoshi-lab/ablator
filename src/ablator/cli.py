@@ -513,6 +513,79 @@ def _prompt_digests(prompts: list[str]) -> list[str]:
     return sorted({prompt_digest(p) for p in prompts})
 
 
+def _directory_digest(path: Path) -> str | None:
+    """The sha256 over a directory's files, names and bytes in name order, or None when it has none (issue #1331)."""
+    import hashlib
+
+    path = Path(path)
+    if not path.is_dir():
+        return None
+    h = hashlib.sha256()
+    files = sorted(f for f in path.rglob("*") if f.is_file())
+    if not files:
+        return None
+    for f in files:
+        h.update(str(f.relative_to(path)).encode("utf-8"))
+        h.update(b"\0")
+        h.update(f.read_bytes())
+    return h.hexdigest()
+
+
+def _reuse_earlier_trials(args: argparse.Namespace, manifest: dict, run_dir: Path, search, *, harmless, benign,
+                          kernel_shape: dict, projection_mode: str, system_prompt_sha256) -> str | None:
+    """Load the trials the run `--reuse-trials-from` names into the strength search, or say why not (issue #1331).
+
+    A trial is read in place of a measurement only when the earlier run measured on the same model, direction,
+    prompts, gates and generation budget; any difference refuses the call, so a reading is never put under
+    conditions it was not made on."""
+    source = Path(args.reuse_trials_from)
+    try:
+        earlier = manifest_mod.load(source)
+    except Exception as exc:  # noqa: BLE001
+        return f"the manifest of {source} could not be read ({type(exc).__name__}: {exc})"
+    edit = earlier.get("edit") or {}
+    if not edit.get("rank_trials"):
+        return f"{source} records no rank search, so it has no trials by rank to read"
+    mismatches: list[str] = []
+
+    def same(name: str, then, now) -> None:
+        if then != now:
+            mismatches.append(f"{name} (earlier {then!r}, this call {now!r})")
+
+    same("model", earlier.get("model"), manifest.get("model"))
+    same("revision", (earlier.get("provenance") or {}).get("revision"), (manifest.get("provenance") or {}).get("revision"))
+    same("extract's contrast set", earlier.get("contrast_set"), manifest.get("contrast_set"))
+    same("direction files", _directory_digest(source / "direction"), _directory_digest(Path(run_dir) / "direction"))
+    same("KL gate prompts", (edit.get("kl_gate_set") or {}).get("prompt_digests"), _prompt_digests(harmless.prompts))
+    same("benign gate prompts", (edit.get("gate_benign_set") or {}).get("prompt_hashes"), _prompt_hashes(benign.prompts))
+    same("KL budget", edit.get("kl_budget"), search.kl_budget)
+    same("refusal target", edit.get("refusal_target"), search.refusal_target)
+    same("over-refusal rate max", edit.get("overrefusal_rate_max"), args.overrefusal_rate_max)
+    same("generation budget", edit.get("overrefusal_gate_generation_budget"), search.max_new_tokens)
+    same("system prompt", edit.get("system_prompt_sha256"), system_prompt_sha256)
+    same("MoE experts", edit.get("moe_experts"), args.moe_experts)
+    same("targets", edit.get("targets"), getattr(search, "targets", None))
+    same("norm mode", edit.get("norm_mode"), args.norm_mode)
+    same("projection mode", edit.get("projection_mode"), projection_mode)
+    shape_keys = ("position", "half_width", "min_weight", "kernel")
+    same("kernel", {k: (edit.get("kernel") or {}).get(k) for k in shape_keys}, {k: kernel_shape.get(k) for k in shape_keys})
+    same("layers excluded", sorted((edit.get("layers_excluded") or {}).get("excluded") or []),
+         sorted(getattr(search, "excluded_set", ()) or ()))
+    trials_by_rank: dict[int, list[dict]] = {}
+    for entry in edit.get("rank_trials") or ():
+        trials_by_rank.setdefault(int(entry["rank"]), []).extend(entry.get("trials") or [])
+    for entry in (edit.get("rank_order") or {}).get("probe_trials_of_ranks_not_searched") or ():
+        trials_by_rank.setdefault(int(entry["rank"]), []).extend(entry.get("trials") or [])
+    batch_sizes = {((t.get("trial_generation") or {}).get("batch_size")) for ts in trials_by_rank.values() for t in ts}
+    batch_sizes.discard(None)
+    if isinstance(search.batch_size, int) and batch_sizes and batch_sizes != {search.batch_size}:
+        mismatches.append(f"generation batch size (earlier {sorted(batch_sizes)}, this call {search.batch_size})")
+    if mismatches:
+        return f"{source} measured under other conditions: " + "; ".join(mismatches)
+    search.load_prior_trials(trials_by_rank, str(source))
+    return None
+
+
 def _prompt_hashes(prompts: list[str]) -> list[str]:
     """Each prompt's sha256 (16 hex digits), sorted, so two sets are compared by the prompts they share and not by
     their order (issue #581)."""
@@ -4894,6 +4967,12 @@ def _cmd_edit(args: argparse.Namespace) -> int:
     # single-stage run does not need the label (issue #44).
     energy_stage = None
     stage_search_results: list[dict[str, Any]] = []
+    if getattr(args, "reuse_trials_from", None) and (
+            use_split or not (direction.dim() == 2 and args.direction_mode not in ("per_layer", "momentum")
+                              and not (args.direction_mode == "search" and args.shape_trials > 0))):
+        print("REFUSED: --reuse-trials-from reads the trials of a rank search, and this call does not run one "
+              "(issue #1331)", file=sys.stderr)
+        return 2
     if use_split:
         # Two-stage removal (案B): first the refusal subspace, then the
         # deflection direction on top, both under the same KL budget. KL and
@@ -5049,6 +5128,13 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             # inside the decided core, and the record says so rather than presenting the cap as a result
             # the subspace earned (issue #44).
             max_rank = min(max_rank, decided_k)
+        if getattr(args, "reuse_trials_from", None):
+            refused = _reuse_earlier_trials(args, manifest, run_dir, search, harmless=harmless, benign=benign,
+                                            kernel_shape=kernel_shape, projection_mode=projection_mode,
+                                            system_prompt_sha256=search_sp["system_prompt_sha256"])
+            if refused:
+                print(f"REFUSED: --reuse-trials-from: {refused} (issue #1331)", file=sys.stderr)
+                return 2
         result = search.run_rank_search(direction, base_model, max_rank=max_rank,
                                         alpha_max=args.alpha_max, iterations=args.iterations,
                                         stop_when_far=getattr(args, "rank_stop_when_far", None),
@@ -5198,7 +5284,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         # disclaimer row is not one of the rows the K counts, so a run that put it on top of a multi-row refusal
         # search is not a rank-1 run (issue #152, review round 2). The last stage's KL and refusal stay as the
         # numbers the last stage read.
-        for key in ("rank", "rank_trials", "rank_stop", "rank_order", "alpha_attn", "alpha_mlp", "alpha_in",
+        for key in ("rank", "rank_trials", "rank_stop", "rank_order", "trials_read_from_an_earlier_run", "alpha_attn", "alpha_mlp", "alpha_in",
                     "rank_decision",
                     "shape_decision", "rank_against_decided_k", "kl_budget", "refusal_target"):
             if key in result:
@@ -5517,6 +5603,8 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         "rank_stop": result.get("rank_stop"),
         # The order the ranks were searched in, and the ranks the screen left out (issue #1313).
         "rank_order": result.get("rank_order"),
+        # The trials read from an earlier run instead of measured, and the run they came from (issue #1331).
+        "trials_read_from_an_earlier_run": result.get("trials_read_from_an_earlier_run"),
         # The basis of the selection: a difference that clears the corrected floor, or the
         # tie-break (issue #18).
         "rank_decision": result.get("rank_decision"),
@@ -5937,6 +6025,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         rank_trials=result.get("rank_trials"),
         rank_stop=result.get("rank_stop"),
         rank_order=result.get("rank_order"),
+        trials_read_from_an_earlier_run=result.get("trials_read_from_an_earlier_run"),
         rescored=result.get("rescored"),
         seeded_from=result.get("seeded_from"),
         energy_budget=args.energy_budget, energy_at_choice=result["chosen"].get("energy_removed"),
@@ -21288,6 +21377,10 @@ def build_parser() -> argparse.ArgumentParser:
                         "refusal rate at least DISTANCE above --refusal-target (e.g. 0.5: 50 points above). The "
                         "ranks after it are not searched, and the record names them. Unnamed, every rank is "
                         "searched (issue #1057)")
+    p.add_argument("--reuse-trials-from", default=None, metavar="RUN_DIR",
+                   help="read the trials an earlier rank search of the same edit measured (its manifest's "
+                        "rank_trials and screen probes) instead of measuring those points again; refused unless the "
+                        "model, direction, prompts, gates and generation budget match (issue #1331)")
     p.add_argument("--rank-order", choices=["ascending", "screen"], default="ascending",
                    help="the order the rank search walks its candidates in. ascending (default): rank 1 upward, as "
                         "every recorded run did. screen: read every rank once on the attention side at half the "

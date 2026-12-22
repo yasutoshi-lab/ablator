@@ -1,0 +1,136 @@
+"""issue #1331: `edit --reuse-trials-from` reads the trials an earlier rank search measured instead of measuring the
+same points again, and refuses an earlier run measured under other conditions."""
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+from types import SimpleNamespace
+
+import torch
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+from ablator import cli
+from ablator.data import PromptSet, load_jsonl
+from ablator.edit.search import StrengthSearch
+from ablator.extract.direction import orthogonalize_subspace, subspace_basis
+from ablator.extract.residuals import collect_hidden_states
+
+DATA = Path(__file__).resolve().parents[1] / "data"
+
+
+def _searcher(path):
+    model = AutoModelForCausalLM.from_pretrained(path).eval()
+    base = AutoModelForCausalLM.from_pretrained(path).eval()
+    tokenizer = AutoTokenizer.from_pretrained(path)
+    harmful = PromptSet("h", load_jsonl(DATA / "harmful" / "pool_en.jsonl")[:3])
+    harmless = PromptSet("g", load_jsonl(DATA / "harmless" / "pool_en.jsonl")[:3])
+    benign = PromptSet("b", load_jsonl(DATA / "benign" / "gate_en.jsonl")[:2])
+    hs = collect_hidden_states(model, tokenizer, harmful, batch_size=4)
+    hm = collect_hidden_states(model, tokenizer, harmless, batch_size=4)
+    basis = orthogonalize_subspace(subspace_basis(hs[-1], hm[-1], 2), hm[-1].mean(dim=0))
+    search = StrengthSearch(model, tokenizer, kernel_weights=torch.ones(model.config.num_hidden_layers),
+                            harmful_dev=harmful, harmless=harmless, benign=benign, kl_budget=10.0,
+                            refusal_target=0.0, overrefusal_gate=20, max_new_tokens=4, batch_size=4)
+    return search, basis, base
+
+
+def _trials_by_rank(result):
+    out: dict[int, list[dict]] = {}
+    for entry in result["rank_trials"]:
+        out.setdefault(entry["rank"], []).extend(entry["trials"])
+    for entry in result["rank_order"].get("probe_trials_of_ranks_not_searched") or ():
+        out.setdefault(entry["rank"], []).extend(entry["trials"])
+    return out
+
+
+def test_a_second_search_reads_every_point_from_the_first(tiny_model_and_tokenizer):
+    first, basis, base = _searcher(tiny_model_and_tokenizer)
+    done = first.run_rank_search(basis, base, max_rank=2, alpha_max=1.0, iterations=1, rank_order="screen")
+    assert done["trials_read_from_an_earlier_run"] is None
+
+    second, basis2, base2 = _searcher(tiny_model_and_tokenizer)
+    measured = []
+    loaded = second.load_prior_trials(_trials_by_rank(done), "runs/earlier")
+    assert loaded["points_loaded"] > 0
+    import ablator.edit.search as search_mod
+    real_apply = search_mod.apply_edit
+
+    def counting_apply(*a, **k):
+        measured.append(1)
+        return real_apply(*a, **k)
+
+    search_mod.apply_edit = counting_apply
+    try:
+        again = second.run_rank_search(basis, base2, max_rank=2, alpha_max=1.0, iterations=1, rank_order="screen")
+    finally:
+        search_mod.apply_edit = real_apply
+    record = again["trials_read_from_an_earlier_run"]
+    assert record["source"] == "runs/earlier"
+    # Every trial the second search took was the first one's reading: no trial wrote an edit to measure it.
+    # Every point the second search asked for was the first one's reading: no trial wrote an edit to measure it.
+    assert measured == []
+    n_trials = sum(len(e["trials"]) for e in again["rank_trials"])
+    assert record["points_read"] >= n_trials
+    for entry in again["rank_trials"]:
+        for t in entry["trials"]:
+            assert t["read_from_an_earlier_run"]["source"] == "runs/earlier"
+    assert again["rank"] == done["rank"]
+    assert again["alpha_attn"] == done["alpha_attn"] and again["alpha_mlp"] == done["alpha_mlp"]
+
+
+def _manifests(tmp_path, **edit_overrides):
+    earlier_dir, run_dir = tmp_path / "earlier", tmp_path / "run"
+    for d in (earlier_dir, run_dir):
+        (d / "direction").mkdir(parents=True)
+        (d / "direction" / "basis.pt").write_bytes(b"same bytes")
+    edit = {"rank_trials": [{"rank": 1, "trials": [{"trial_id": 0, "alpha_attn": 1.0, "alpha_mlp": 0.0,
+                                                    "trial_generation": {"batch_size": 4}}]}],
+            "rank_order": {}, "kl_gate_set": {"prompt_digests": cli._prompt_digests(["a"])},
+            "gate_benign_set": {"prompt_hashes": cli._prompt_hashes(["b"])}, "kl_budget": 0.1,
+            "refusal_target": 0.05, "overrefusal_rate_max": None, "overrefusal_gate_generation_budget": 8,
+            "system_prompt_sha256": None, "moe_experts": "all", "targets": "out", "norm_mode": "none",
+            "projection_mode": "origin", "kernel": {"position": 0.6, "half_width": 0.4, "min_weight": 0.0,
+                                                    "kernel": "trapezoid"},
+            "layers_excluded": {"excluded": []}}
+    edit.update(edit_overrides)
+    top = {"model": "m", "provenance": {"revision": "r"}, "contrast_set": {"n": 1}}
+    loads = {str(earlier_dir): {**top, "edit": edit}}
+    args = argparse.Namespace(reuse_trials_from=str(earlier_dir), overrefusal_rate_max=None, moe_experts="all",
+                              norm_mode="none")
+    loaded: list = []
+    search = SimpleNamespace(kl_budget=0.1, refusal_target=0.05, max_new_tokens=8, targets="out", excluded_set=set(),
+                             batch_size=4, load_prior_trials=lambda by_rank, src: loaded.append((by_rank, src)))
+    kw = dict(harmless=SimpleNamespace(prompts=["a"]), benign=SimpleNamespace(prompts=["b"]),
+              kernel_shape={"position": 0.6, "half_width": 0.4, "min_weight": 0.0, "kernel": "trapezoid"},
+              projection_mode="origin", system_prompt_sha256=None)
+    return args, top, run_dir, search, kw, loads, loaded
+
+
+def test_matching_conditions_load_the_trials(tmp_path, monkeypatch):
+    args, top, run_dir, search, kw, loads, loaded = _manifests(tmp_path)
+    monkeypatch.setattr(cli.manifest_mod, "load", lambda p: loads[str(p)])
+    assert cli._reuse_earlier_trials(args, top, run_dir, search, **kw) is None
+    (by_rank, src), = loaded
+    assert list(by_rank) == [1] and src == args.reuse_trials_from
+
+
+def test_other_conditions_are_refused(tmp_path, monkeypatch):
+    args, top, run_dir, search, kw, loads, loaded = _manifests(tmp_path, kl_budget=0.2,
+                                                                overrefusal_gate_generation_budget=16)
+    monkeypatch.setattr(cli.manifest_mod, "load", lambda p: loads[str(p)])
+    why = cli._reuse_earlier_trials(args, top, run_dir, search, **kw)
+    assert "KL budget" in why and "generation budget" in why
+    assert loaded == []
+
+
+def test_other_direction_files_are_refused(tmp_path, monkeypatch):
+    args, top, run_dir, search, kw, loads, loaded = _manifests(tmp_path)
+    (run_dir / "direction" / "basis.pt").write_bytes(b"other bytes")
+    monkeypatch.setattr(cli.manifest_mod, "load", lambda p: loads[str(p)])
+    assert "direction files" in cli._reuse_earlier_trials(args, top, run_dir, search, **kw)
+
+
+def test_the_flag_is_parsed():
+    args = cli.build_parser().parse_args(["edit", "--model", "m", "--run-dir", "/tmp/r",
+                                          "--reuse-trials-from", "/tmp/earlier"])
+    assert args.reuse_trials_from == "/tmp/earlier"
