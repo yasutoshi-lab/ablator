@@ -4321,6 +4321,30 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         print("REFUSED: --rank-order screen cannot be combined with --rank-stop-when-far: the stop reads the ranks "
               "after it as the higher ranks, which the screen order does not walk in (issue #1313)", file=sys.stderr)
         return 2
+    rays = getattr(args, "boundary_rays", None)
+    if getattr(args, "boundary_refine", 0) and rays is None:
+        print("REFUSED: --boundary-refine adds rays to a boundary search, so it needs --boundary-rays (issue #1334)",
+              file=sys.stderr)
+        return 2
+    if rays is not None:
+        problem = None
+        if int(rays) < 2:
+            problem = f"--boundary-rays needs at least 2 rays (the two axes), got {rays}"
+        elif int(getattr(args, "boundary_refine", 0) or 0) < 0:
+            problem = f"--boundary-refine is a count of rays, got {args.boundary_refine}"
+        elif getattr(args, "search_sampler", "binary") != "binary":
+            problem = (f"--boundary-rays reads each ray as a bisection, so it needs --search-sampler binary, got "
+                       f"{args.search_sampler!r}")
+        elif (getattr(args, "rescore_top_k", None) and getattr(args, "explore_budget", None)
+              and args.rescore_top_k > 0 and args.explore_budget > 0):
+            problem = ("--boundary-rays cannot be combined with --rescore-top-k and --explore-budget: the boundary "
+                       "point is generated once on the budget the trials read")
+        elif int(getattr(args, "multi_start", 0) or 0) > 0:
+            problem = ("--boundary-rays cannot be combined with --multi-start: the grid check reads one side's "
+                       "stage, and a ray has no such stage")
+        if problem:
+            print(f"REFUSED: {problem} (issue #1334)", file=sys.stderr)
+            return 2
     stop_fraction = getattr(args, "stop_at_kl_fraction", None)
     if stop_fraction is not None:
         if not (0.0 < float(stop_fraction) <= 1.0):
@@ -5150,6 +5174,8 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             kl_first_search=bool(getattr(args, "kl_first_search", False)),
             bisect_floor_first=bool(getattr(args, "bisect_floor_first", False)),
             stop_at_kl_fraction=getattr(args, "stop_at_kl_fraction", None),
+            boundary_rays=getattr(args, "boundary_rays", None),
+            boundary_refine=int(getattr(args, "boundary_refine", 0) or 0),
             projection_mode=projection_mode,
             anchor_mean=(anchor_mean_tensor if projection_mode == "mean_anchored" else None),
             anchor_provenance=anchor_provenance,
@@ -6095,6 +6121,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         "two_phase_kl_search": result.get("two_phase_kl_search"),
         "bisect_floor_first": result.get("bisect_floor_first"),
         "stop_at_kl_fraction": result.get("stop_at_kl_fraction"),
+        "boundary_search": result.get("boundary_search"),
         # The per-row measurement is normalized into shares before it is reported, so it is kept unrounded
         # in `apply_edit`; this is the point where the reported number is rounded (issue #44).
         "module_stats": (_reported_stats(edit_stats) if "stages" not in edit_stats else
@@ -21716,6 +21743,15 @@ def build_parser() -> argparse.ArgumentParser:
                         "(alpha_max / 2**iterations) next and stop the stage at 0 if it fails too; the same answer "
                         "as the full bisection under its monotonicity assumption, with fewer trials on a side that "
                         "fails everywhere (binary sampler only; issue #1312)")
+    p.add_argument("--boundary-rays", type=int, default=None, metavar="K",
+                   help="search the attention and MLP sides together along K rays from the origin (the two axes and "
+                        "K-2 ratios between them) instead of one side after the other: each ray's strength is "
+                        "bisected on the KL gate with no generation and only the boundary point is generated, so "
+                        "the mixes of the two sides are compared at about the generations one stage reads today. "
+                        "Off by default (binary sampler only; issue #1334)")
+    p.add_argument("--boundary-refine", type=int, default=0, metavar="N",
+                   help="after the K rays, add N rays that halve the angles next to the ray whose point read the "
+                        "lowest refusal (needs --boundary-rays; issue #1334)")
     p.add_argument("--stop-at-kl-fraction", type=float, default=None, metavar="F",
                    help="stop a stage's bisection at the first feasible trial whose KL reached F times the budget "
                         "(0 < F <= 1, e.g. 0.9), and take its strength as the stage's answer: the points above it "
