@@ -4858,6 +4858,11 @@ class StrengthSearch:
         """Whether a feasible trial spent the KL budget, so the stage stops at it (issue #1333); a stop is recorded."""
         fraction = getattr(self, "stop_at_kl_fraction", None)
         kl = (result or {}).get("kl")
+        # A two-stage run reads the midpoints again at the full budget, where a trial feasible on the short one can
+        # fail, so a short-budget pass does not answer the stage; the CLI refuses the combination, and a caller that
+        # built one anyway gets the plain bisection (PR #1336 review round 1).
+        if fraction is not None and self.two_stage():
+            return False
         if (fraction is None or not feasible or not isinstance(kl, (int, float)) or isinstance(kl, bool)
                 or not (self.kl_budget or 0.0) > 0.0 or float(kl) < float(fraction) * float(self.kl_budget)):
             return False

@@ -124,3 +124,12 @@ def test_the_flag_is_read_and_refused_out_of_range_or_with_tpe(tmp_path, capsys)
     assert "has to be in (0, 1]" in capsys.readouterr().err
     assert cli.main([*base, "--stop-at-kl-fraction", "0.9", "--search-sampler", "tpe"]) == 2
     assert "only applies to --search-sampler binary" in capsys.readouterr().err
+
+
+def test_a_two_stage_search_built_directly_bisects_as_usual():
+    """PR #1336 review round 1: a short-budget pass does not answer a stage the full budget reads again."""
+    s = _search(stop_at_kl_fraction=0.9, rescore_top_k=3, explore_budget=4)
+    assert s.two_stage()
+    calls: list[float] = []
+    s._binary_search_max(_kl_eval(calls), alpha_max=8.0, iterations=6, stage=1)
+    assert len(calls) == 7 and s._kl_spent_record(1)["stages"] == []
