@@ -3614,15 +3614,28 @@ class StrengthSearch:
                 ),
             )
             if fb.get("gate_cascade_skipped") is not None:
-                with self._stage_progress_scope("backfill"):
-                    completed = self._evaluate_trial(
-                        fb["alpha_attn"], fb["alpha_mlp"],
-                        from_grid=bool(fb.get("grid", False)),
-                        alpha_in=fb.get("alpha_in"),
-                        allow_gate_cascade=False,
-                        force_remeasure=True,
-                        replace_trial_id=fb["trial_id"],
-                    )
+                # A gradient proposal is measured again with its gains, so the backfill reads the candidate the
+                # gates read, not the plain point (issue #1335, PR #1339 review round 2).
+                fb_gains = fb.get("layer_gains")
+                self._layer_gains = fb_gains or None
+                try:
+                    with self._stage_progress_scope("backfill"):
+                        completed = self._evaluate_trial(
+                            fb["alpha_attn"], fb["alpha_mlp"],
+                            from_grid=bool(fb.get("grid", False)),
+                            alpha_in=fb.get("alpha_in"),
+                            allow_gate_cascade=False,
+                            force_remeasure=True,
+                            replace_trial_id=fb["trial_id"],
+                        )
+                finally:
+                    self._layer_gains = None
+                if fb_gains:
+                    completed["layer_gains"] = fb_gains
+                    completed["layer_gains_named_by"] = fb.get("layer_gains_named_by")
+                    key = self._point_key(fb["alpha_attn"], fb["alpha_mlp"], fb.get("alpha_in"))
+                    if self._measured_by_point.get(key) is completed:
+                        del self._measured_by_point[key]
                 if choice_over is not self.trace.trials:
                     choice_over = [completed if t.get("trial_id") == fb["trial_id"] else t for t in choice_over]
                 selectable = [t for t in choice_over
@@ -4986,6 +4999,9 @@ class StrengthSearch:
                 attn_names=list(self.modules.get("attn") or []),
                 mlp_names=list(self.modules.get("mlp") or []),
                 fused_names=[e.get("parameter") for e in (self.modules.get("fused") or [])],
+                # Every expert edited and every fused parameter written: the block's output is the edit (PR #1339).
+                fused_whole_block=(getattr(self, "moe_experts", None) == "all"
+                                   and all(e.get("axis") is not None for e in (self.modules.get("fused") or []))),
                 excluded=set(self.excluded_set), harmful=list(self.harmful_dev.prompts)[:n],
                 harmless=list(self.harmless.prompts)[:n], kl_budget=float(self.kl_budget),
                 steps=int(self.layer_gradient_steps), lr=float(getattr(self, "layer_gradient_lr", 0.05)))

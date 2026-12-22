@@ -153,3 +153,75 @@ def test_only_the_edited_modules_are_hooked_and_fused_experts_are_not_fit(tiny_m
         assert len(hooked) == len(modules["mlp"])
         block = model.get_submodule(block_of(modules["mlp"][0])[0])
         assert not block._forward_hooks
+
+
+def test_a_backfilled_gradient_proposal_keeps_its_gains(tiny_model_and_tokenizer, monkeypatch):
+    """PR #1339 review round 2: a gate-cascade fallback that was the gradient's proposal is measured again with its
+    gains, and the replacement trial carries them."""
+    import ablator.edit.layer_gradient as lg
+
+    model, base, tokenizer, harmful, harmless, benign, basis = _parts(tiny_model_and_tokenizer)
+    n = model.config.num_hidden_layers
+    gains = {"attn": {i: 0.0 for i in range(n)}, "mlp": {i: 0.0 for i in range(n)}}
+    monkeypatch.setattr(lg, "fit_layer_gains", lambda *a, **k: {
+        "gains": gains, "start": {"loss": 1.0}, "end": {"loss": 0.5}, "history": [{"loss": 1.0}, {"loss": 0.5}]})
+    search = StrengthSearch(model, tokenizer, kernel_weights=torch.ones(n), harmful_dev=harmful, harmless=harmless,
+                            benign=benign, kl_budget=10.0, refusal_target=0.0, overrefusal_gate=20,
+                            max_new_tokens=4, batch_size=4, layer_gradient_steps=1)
+    after = {"on": False}
+    real_candidate = search._layer_gradient_candidate
+
+    def candidate(*a, **k):
+        trial = real_candidate(*a, **k)
+        # The proposal reads as one the gate cascade stopped, and from here no trial passes the gates.
+        trial["gate_cascade_skipped"] = {"failed_gate": "kl_ok"}
+        after["on"] = True
+        return trial
+
+    monkeypatch.setattr(search, "_layer_gradient_candidate", candidate)
+    real_feasible = search._feasible
+    monkeypatch.setattr(search, "_feasible", lambda t: False if after["on"] else real_feasible(t))
+    seen = []
+    real_eval = search._evaluate_trial
+
+    def spy(*a, **k):
+        if k.get("replace_trial_id") is not None:
+            seen.append(search._layer_gains)
+        return real_eval(*a, **k)
+
+    monkeypatch.setattr(search, "_evaluate_trial", spy)
+    done = search.run(basis, base, alpha_max=1.0, iterations=1)
+    (entry,) = done["layer_gradient"]["read"]
+    assert seen == [gains], seen
+    replaced = next(t for t in search.trace.trials if t.get("trial_id") == entry["trial_id"])
+    assert replaced.get("gate_cascade_backfilled") and replaced["layer_gains"] == gains
+    assert done["chosen"]["trial_id"] == entry["trial_id"] and done["layer_gains"] == gains
+
+
+def test_every_reconstruction_reads_the_gains():
+    """PR #1339 review round 2: the clamp strengths and the shard export read the recorded gains."""
+    from ablator.cli import clamp_module_strengths
+
+    names = {"attn": ["model.layers.0.self_attn.o_proj", "model.layers.1.self_attn.o_proj"],
+             "mlp": ["model.layers.0.mlp.down_proj"], "attn_in": []}
+    out, _ = clamp_module_strengths(names, [1.0, 1.0], 0.5, 0.25, None,
+                                    layer_gains={"attn": {"1": 2.0}, "mlp": {0: 3.0}})
+    assert out["model.layers.0.self_attn.o_proj"] == {0: 0.5}
+    assert out["model.layers.1.self_attn.o_proj"] == {1: 1.0}
+    assert out["model.layers.0.mlp.down_proj"] == {0: 0.75}
+
+
+def test_fused_experts_under_the_all_scope_hook_the_block(tiny_model_and_tokenizer):
+    """When every expert is edited, the layer's MLP block output is the edit, so it is hooked in place of its
+    modules (PR #1339)."""
+    from ablator.edit.weights import find_edit_modules
+
+    model, base, tokenizer, harmful, harmless, benign, basis = _parts(tiny_model_and_tokenizer)
+    modules = find_edit_modules(model, "shared", targets="out")
+    fused = [m.replace("down_proj", "experts_fused") for m in modules["mlp"][:1]]
+    fit = fit_layer_gains(model, tokenizer, direction=basis, rows_by_layer=None,
+                          kernel=torch.ones(model.config.num_hidden_layers), alpha_attn=0.5, alpha_mlp=0.5,
+                          attn_names=modules["attn"], mlp_names=modules["mlp"], excluded=set(),
+                          harmful=list(harmful.prompts), harmless=list(harmless.prompts), kl_budget=1.0, steps=1,
+                          fused_names=fused, fused_whole_block=True)
+    assert fit["mlp_block_hooked_on_layers"] == [block_of(fused[0])[1]]

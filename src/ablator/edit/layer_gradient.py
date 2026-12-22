@@ -10,7 +10,10 @@ The edit is put on the model as forward hooks on each output projection the run 
 e.g. `o_proj` and each edited expert's `down_proj`), which project the module's output off the direction:
 `(I - s P) W x` is the weight edit `W <- (I - s P) W` the search writes, and a bias is left out of the projection as
 the weight edit leaves it. A routed expert the scope does not edit is not hooked, so the fit reads the edit the trial
-writes. Experts fused into one parameter cannot be hooked one by one, so a run that edits them is not fit. The gains are a proposal: the search
+writes. Experts fused into one parameter cannot be hooked one by one: when the scope edits every expert (`all`) and
+every fused parameter is written, the layer's MLP block output is projected instead, which is the same edit since the
+router reads the block's input and is not edited and the block's output is the sum of edited contributions; any other
+run that edits fused experts is not fit. The gains are a proposal: the search
 measures the point they name with generation, as it measures every trial, and the selection rule decides.
 
 The stand-in is not the judged rate. The anchor reads the token the model would most likely write first; the judge
@@ -153,7 +156,7 @@ class _Hooks:
 def fit_layer_gains(model, tokenizer, *, direction: torch.Tensor, rows_by_layer: dict[int, int] | None,
                     kernel: torch.Tensor, alpha_attn: float, alpha_mlp: float, attn_names: list[str],
                     mlp_names: list[str], excluded: set[int], harmful: list[str], harmless: list[str],
-                    fused_names: list[str] | None = None,
+                    fused_names: list[str] | None = None, fused_whole_block: bool = False,
                     kl_budget: float, steps: int, lr: float = 0.05, lam: float = 50.0, margin: float = 0.95,
                     gain_max: float = 2.0, device=None) -> dict[str, Any]:
     """Fit one gain per layer and side, starting from 1 (the point the search reached). Returns the gains, the
@@ -162,15 +165,23 @@ def fit_layer_gains(model, tokenizer, *, direction: torch.Tensor, rows_by_layer:
         raise ValueError("steps has to be at least 1")
     if not 1.0 < gain_max:
         raise ValueError("gain_max has to be above 1, so the starting gain of 1 is inside the range")
-    if fused_names:
+    if fused_names and not fused_whole_block:
         raise ValueError("the run edits experts fused into one parameter, which a hook cannot project one expert at a "
-                         "time, so the fit would read another edit than the trial writes")
+                         "time, and the scope does not edit every expert, so the fit would read another edit than the "
+                         "trial writes")
     device = device or next(model.parameters()).device
     for name in list(attn_names) + list(mlp_names):
         if not isinstance(model.get_submodule(name), torch.nn.Linear):
             raise ValueError(f"{name} is not a linear module, so a hook on its output is not the weight edit")
     blocks = {"attn": {k: v for k, v in modules_by_layer(attn_names).items() if k not in excluded},
               "mlp": {k: v for k, v in modules_by_layer(mlp_names).items() if k not in excluded}}
+    whole_blocks = {}
+    for layer, block in blocks_by_layer(list(fused_names or [])).items():
+        if layer not in excluded:
+            # Every expert and the shared one are edited on this layer, so the block's output is projected once
+            # in place of its modules.
+            blocks["mlp"][layer] = [block]
+            whole_blocks[layer] = block
     if float(alpha_mlp) == 0.0:
         blocks["mlp"] = {}
     if float(alpha_attn) == 0.0:
@@ -243,6 +254,7 @@ def fit_layer_gains(model, tokenizer, *, direction: torch.Tensor, rows_by_layer:
         "steps": int(steps), "lr": float(lr), "lam": float(lam), "margin": float(margin), "gain_max": float(gain_max),
         "harmful_n": len(harmful), "harmless_n": len(harmless),
         "think_block_closed": bool(closed_h or closed_g),
+        "mlp_block_hooked_on_layers": sorted(whole_blocks),
         "read_as": ("a proposal fit on a stand-in: the refusal anchor's probability at the first answer token and the "
                     "first-token KL on the harmless prompts, with the edit put as hooks on each edited output "
                     "projection. The "
