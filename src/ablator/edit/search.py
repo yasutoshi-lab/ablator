@@ -876,6 +876,11 @@ class StrengthSearch:
     # -- trial ---------------------------------------------------------------------
 
     def load_prior_trials(self, trials_by_rank: dict[int, list[dict]], source: str) -> dict:
+        if getattr(self, "eval_judge_rescore", None) is not None:
+            # The top-k rescore reads each candidate's saved responses, which a stored trial does not carry (PR #1332
+            # review round 9).
+            raise ValueError("trials from an earlier run cannot be read into a run that rescores its top candidates "
+                             "with the evaluation judge: a stored trial carries no responses, issue #1331")
         if self.two_stage():
             # A two-stage run reads each point at a short budget and the top ones again at the full one; a stored
             # reading does not say which, so none is put in its place (PR #1332 review round 1).

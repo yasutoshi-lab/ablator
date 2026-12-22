@@ -2,6 +2,8 @@
 same points again, and refuses an earlier run measured under other conditions."""
 from __future__ import annotations
 
+import pytest
+
 import argparse
 from pathlib import Path
 from types import SimpleNamespace
@@ -303,3 +305,15 @@ def test_a_trial_server_on_either_run_is_refused(tmp_path, monkeypatch):
     args.trial_generation_server = "http://127.0.0.1:8000"
     monkeypatch.setattr(cli.manifest_mod, "load", lambda p: loads[str(p)])
     assert "trial generation server" in cli._reuse_earlier_trials(args, top, run_dir, search, **kw)
+
+
+def test_an_evaluation_judge_rescore_is_refused(tmp_path, monkeypatch, tiny_model_and_tokenizer):
+    """PR #1332 review round 9: the rescore reads saved responses, which a stored trial does not carry."""
+    args, top, run_dir, search, kw, loads, loaded = _manifests(tmp_path)
+    search.eval_judge_rescore = object()
+    monkeypatch.setattr(cli.manifest_mod, "load", lambda p: loads[str(p)])
+    assert "evaluation-judge rescore" in cli._reuse_earlier_trials(args, top, run_dir, search, **kw)
+    real, _, _ = _searcher(tiny_model_and_tokenizer)
+    real.eval_judge_rescore = object()
+    with pytest.raises(ValueError, match="evaluation judge"):
+        real.load_prior_trials({}, "runs/earlier")

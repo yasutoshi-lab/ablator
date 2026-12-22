@@ -644,6 +644,9 @@ def _reuse_earlier_trials(args: argparse.Namespace, manifest: dict, run_dir: Pat
             same("capability count", edit.get("capability_n"), len(capability.prompts) if capability is not None else 0)
             same("seed", edit.get("seed"), args.seed)
     same("energy budget", edit.get("energy_budget"), args.energy_budget)
+    if getattr(search, "eval_judge_rescore", None) is not None:
+        mismatches.append("the evaluation-judge rescore of the top candidates on this run: it reads each "
+                          "candidate's responses, which a stored trial does not carry")
     if edit.get("rescored") or search.two_stage():
         mismatches.append("a two-budget reading (--rescore-top-k with --explore-budget) on either run: a stored "
                           "trial does not say which budget it was read at")
