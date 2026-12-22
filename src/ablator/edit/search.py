@@ -3777,8 +3777,8 @@ class StrengthSearch:
             return "no searched rank reached a point"
         feasible = [t for t in candidates if self._feasible(t["chosen"])]
         pool = feasible or candidates
-        if len(pool) < 2:
-            return None
+        # One candidate is not a decision either: the final choice records it as undecided with no runner-up, so it
+        # is read the same way here (PR #1330 review round 1).
         decision = self._margin_decision(pool, lambda t: t["chosen"],
                                          lambda t: (t["rank"], self._tie_kl(t["chosen"])),
                                          max(len(pool), m_tests))
