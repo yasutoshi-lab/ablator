@@ -10776,6 +10776,9 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 # at 0 on q/k/v, the way the reconstruction writes nothing there. A record read before issue #494 ran
                 # those modules at the output side's strength, so it holds another intervention and is not reused.
                 "alpha_in": edit_cfg.get("alpha_in"),
+                # The per-layer gains the hooks run at (issue #1335): another set of gains is another intervention
+                # at the same strengths (PR #1339 agy review round 3).
+                "layer_gains": edit_cfg.get("layer_gains"),
                 "input_side_rule": "no input-side strength named reaches the output side only (issue #494)",
                 # The level is read per module on the positions the set put; a record read before issue #479 pooled
                 # a layer's modules and its pad positions, so it holds another level and is not reused (PR #525
@@ -14181,6 +14184,12 @@ def _strengths_by_side(edit_cfg: dict, kernel) -> tuple[dict, dict]:
                                                   "alpha_mlp": edit_cfg.get("alpha_mlp") or 0.0}]
     attn = {i: sum(abs(float(st["alpha_attn"]) * float(k)) for st in stages) for i, k in enumerate(kernel)}
     mlp = {i: sum(abs(float(st["alpha_mlp"]) * float(k)) for st in stages) for i, k in enumerate(kernel)}
+    if edit_cfg.get("layer_gains") and not edit_cfg.get("taxonomy_stages"):
+        # The per-layer gains the chosen trial read (issue #1335, PR #1339 agy review round 3).
+        from .edit.search import _gain_of
+
+        attn = {i: v * _gain_of(edit_cfg["layer_gains"], "attn", i) for i, v in attn.items()}
+        mlp = {i: v * _gain_of(edit_cfg["layer_gains"], "mlp", i) for i, v in mlp.items()}
     return attn, mlp
 
 
@@ -14630,6 +14639,16 @@ def export_as_adapter(args: argparse.Namespace, run_dir: Path, manifest: dict) -
                                   format="adapter", loaded_by_this_call=False,
                                   reason="the run has no edit record to build a pair from")
         print("ERROR: no edit record in this run dir, so there is no pair to write (issue #149)")
+        return 1
+    if edit_cfg.get("layer_gains"):
+        # The adapter path writes one strength per side over the kernel; the recorded edit read per-layer gains
+        # (issue #1335, PR #1339 agy review round 3).
+        reason = ("the adapter export path writes one strength per side over the kernel, and the recorded edit read "
+                  "per-layer gains (layer_gains); use merged export so the gains are reproduced (issue #1335)")
+        manifest_mod.append_event(run_dir, manifest, "export", status="refused", arm=arm, path=str(out),
+                                  format="adapter", loaded_by_this_call=False,
+                                  reproduced_recorded_edit=False, reason=reason)
+        print(f"REFUSED: {reason}")
         return 1
     proj_mode = str(edit_cfg.get("projection_mode") or "origin")
     if proj_mode != "origin":

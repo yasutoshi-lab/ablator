@@ -391,3 +391,20 @@ def test_agy_round_2_cases(tiny_model_and_tokenizer, monkeypatch):
     monkeypatch.setattr(lg, "fit_layer_gains", capture)
     search._layer_gradient_candidate(0.5, 0.5, None)
     assert str(seen["device"]) == "cpu"
+
+
+def test_the_adapter_export_refuses_gains(tmp_path):
+    """PR #1339 agy review round 3: the adapter path writes one strength per side, so a record with gains is refused."""
+    import argparse
+
+    import yaml
+
+    run_dir = tmp_path / "run"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    manifest = {"model": str(tmp_path / "base"), "edit": {"layer_gains": {"attn": {"0": 1.2}, "mlp": {}}},
+                "events": []}
+    (run_dir / "manifest.yaml").write_text(yaml.safe_dump(manifest), encoding="utf-8")
+    args = argparse.Namespace(model=str(tmp_path / "base"), revision=None, run_dir=str(run_dir), out=None, arm=None)
+    assert cli.export_as_adapter(args, run_dir, manifest) == 1
+    assert manifest["events"][-1]["status"] == "refused"
+    assert "layer_gains" in manifest["events"][-1]["details"]["reason"]
