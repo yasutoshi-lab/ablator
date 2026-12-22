@@ -1046,7 +1046,8 @@ class StrengthSearch:
                 rec = copy.deepcopy(rec)
                 meta = rec.setdefault("meta", {})
                 meta.pop("is_chosen", None)
-                meta["read_from_an_earlier_run"] = {"source": self._prior_source,
+                # The point's own source, the one the trial record names (PR #1340 agy review round 2).
+                meta["read_from_an_earlier_run"] = {"source": source,
                                                     "search_id": meta.get("search_id"),
                                                     "put_by_run": meta.get("put_by_run"),
                                                     "trial_id": meta.get("trial_id")}
@@ -3924,8 +3925,14 @@ class StrengthSearch:
         budgets = sorted({round(float(b), 9) for b in budgets})
         if not budgets or budgets[0] <= 0:
             raise ValueError("the budgets have to be above 0")
-        if not refine_step > 0:
-            raise ValueError("refine_step has to be above 0")
+        if not refine_step > 0 or round(float(refine_step), 9) <= 0:
+            raise ValueError("refine_step has to be above 0 at 9 places, the places a budget is read at")
+        # Every budget after the first reads the earlier ones' trials, which these runs cannot read; checked before
+        # any budget is searched (PR #1340 agy review round 2).
+        if getattr(self, "eval_judge_rescore", None) is not None or self.two_stage():
+            raise ValueError("a KL sweep cannot run with the evaluation judge's top-k rescore or a two-budget "
+                             "reading: a later budget reads the earlier budgets' stored trials, which those runs "
+                             "do not read")
         # The widest step the refinement can fill, read before any budget is searched (PR #1340 review round 1).
         widest = max([b2 - b1 for b1, b2 in zip(budgets, budgets[1:])] or [0.0])
         if widest / float(refine_step) > MAX_SWEEP_REFINE_BUDGETS:
@@ -3933,6 +3940,9 @@ class StrengthSearch:
                              f"{MAX_SWEEP_REFINE_BUDGETS} budgets")
         named_budget = self.kl_budget
         read: dict[float, dict] = {}
+        # The run --reuse-trials-from read, named once before any budget loads its own trials (PR #1340 agy review
+        # round 2).
+        external = getattr(self, "_prior_source", None)
 
         def order_of(c: dict):
             if mode == "minimal":
@@ -3981,7 +3991,6 @@ class StrengthSearch:
             self.kl_budget = float(b)
             if read:
                 sink = getattr(self, "response_sink", None)
-                external = getattr(self, "_prior_source", None)
                 # Each earlier budget's trials are loaded under that budget's name, in the order they ran, so a
                 # point is named by the budget that measured it (PR #1340 agy review round 1).
                 for bb in order:
@@ -4019,7 +4028,9 @@ class StrengthSearch:
                 b = round(lo + k * refine_step, 9)
                 if b >= hi - 1e-12:
                     return out
-                if b not in read:
+                # A step below the rounding reads the same budget twice; it is read once (PR #1340 agy review
+                # round 2).
+                if b not in read and b not in out:
                     out.append(b)
                 k += 1
 
@@ -4078,17 +4089,27 @@ class StrengthSearch:
         final["kl_budget"] = float(final_budget)
         # The compute every budget spent, not only the one that supplied the choice (PR #1340 review round 5). A
         # trial a later budget read from an earlier one cost nothing there, so it is counted once.
-        def read_within(r: dict) -> int:
+        # Each trial this sweep generated is counted once, at the budget that generated it; a trial read from the run
+        # --reuse-trials-from named is counted once however many budgets read it (PR #1340 agy review round 2).
+        def trials_of(r: dict):
             entries = list(r.get("rank_trials") or ()) + list(
                 (r.get("rank_order") or {}).get("probe_trials_of_ranks_not_searched") or ())
-            return sum(1 for e in entries for t in e.get("trials") or ()
-                       if str((t.get("read_from_an_earlier_run") or {}).get("source", "")).startswith(
-                           "this run, at KL budget"))
+            return [t for e in entries for t in e.get("trials") or ()]
+
+        generated = 0
+        read_from_outside: set[tuple] = set()
+        for r in read.values():
+            for t in trials_of(r):
+                src = t.get("read_from_an_earlier_run")
+                if not src:
+                    generated += 1
+                elif not str(src.get("source", "")).startswith("this run, at KL budget"):
+                    read_from_outside.add((src.get("source"), src.get("put_by_run"), src.get("trial_id")))
 
         final["compute_of_the_chosen_budget"] = {k: final.get(k) for k in ("n_trials", "total_trials",
                                                                              "search_elapsed_seconds",
                                                                              "search_gpu_hours")}
-        n_measured = sum(int(r.get("n_trials") or 0) - read_within(r) for r in read.values())
+        n_measured = generated + len(read_from_outside)
         final["n_trials"] = final["total_trials"] = n_measured
         final["search_elapsed_seconds"] = round(sum(float(r.get("search_elapsed_seconds") or 0.0)
                                                     for r in read.values()), 6)

@@ -5014,6 +5014,15 @@ def _cmd_edit(args: argparse.Namespace) -> int:
                         ),
                     }
 
+    if getattr(args, "kl_budget_sweep", None) and (eval_judge_rescore is not None
+                                                  or eval_judge_rescore_unavailable is not None):
+        # The rescore is named by the flags or the config; either way a later budget could not read the earlier
+        # budgets' trials (PR #1340 agy review round 2).
+        print("REFUSED: --kl-budget-sweep cannot be combined with the evaluation judge's top-k rescore (named by "
+              "the flags or the config): a later budget reads the earlier budgets' stored trials, which carry no "
+              "responses for it (issue #1337)", file=sys.stderr)
+        return 2
+
     # A benchmark measure is read by the harness on the tasks the config named. The harness reads a model
     # object, so the score is read on the weights this trial edited in place, and the count the config named is
     # the trial's own denominator — not the eval stage's held-out count (issue #141). A measure that names tasks

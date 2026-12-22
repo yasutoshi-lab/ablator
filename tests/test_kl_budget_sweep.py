@@ -137,7 +137,7 @@ def test_a_feasible_choice_is_preferred_when_none_reaches_and_a_tiny_step_is_ref
         done = search.run_kl_budget_sweep(basis, base, budgets=[0.1, 0.2], mode=mode, refine_step=0.5)
         assert done["chosen"]["over_ok"] is True, mode
     with pytest.raises(ValueError, match="more than"):
-        search.run_kl_budget_sweep(basis, base, budgets=[0.1, 0.2], refine_step=1e-12)
+        search.run_kl_budget_sweep(basis, base, budgets=[0.1, 0.2], refine_step=1e-4)
 
 
 def test_thorough_keeps_the_capability_tie_through_the_pool(tiny_model_and_tokenizer, monkeypatch):
@@ -171,15 +171,24 @@ def test_a_choice_that_failed_only_kl_passes_at_a_looser_budget_and_compute_is_s
         else:
             chosen = {"trial_id": 2, "refusal_rate": 0.04, "kl": 0.18, "kl_ok": True, "over_ok": True, "at_ceiling": False,
                       "capability_ok": True, "energy_ok": True}
-        return {"chosen": chosen, "rank": 1, "rank_trials": [], "rank_order": {}, "n_trials": 3,
-                "total_trials": 3, "search_elapsed_seconds": 10.0, "search_gpu_hours": 0.01}
+        trials = [{"trial_id": i} for i in range(3)]
+        if b >= 0.15:
+            # Two of the three were read from the earlier budget, one from the run --reuse-trials-from named.
+            trials = [{"trial_id": 0, "read_from_an_earlier_run": {"source": "this run, at KL budget 0.1",
+                                                                   "trial_id": 0}},
+                      {"trial_id": 1, "read_from_an_earlier_run": {"source": "runs/prev", "put_by_run": 1,
+                                                                   "trial_id": 9}},
+                      {"trial_id": 2}]
+        return {"chosen": chosen, "rank": 1, "rank_trials": [{"rank": 1, "trials": trials}], "rank_order": {},
+                "n_trials": 3, "total_trials": 3, "search_elapsed_seconds": 10.0, "search_gpu_hours": 0.01}
 
     monkeypatch.setattr(search, "run_rank_search", fake_rank_search)
     done = search.run_kl_budget_sweep(basis, base, budgets=[0.1, 0.2], mode="thorough", refine_step=0.5)
     assert done["chosen"]["trial_id"] == 1 and done["chosen"]["kl_ok"] is True
     assert done["chosen"]["kl_ok_read_again"]["budget"] == 0.2
     assert done["no_feasible_trial"] is False and done["gate_status_read_again_at_budget"] == 0.2
-    assert done["n_trials"] == 6 and done["search_elapsed_seconds"] == 20.0
+    # 3 generated at 0.1, 1 generated at 0.2, 1 read from the earlier run.
+    assert done["n_trials"] == 5 and done["search_elapsed_seconds"] == 20.0
     assert done["compute_of_the_chosen_budget"]["n_trials"] == 3
 
 
@@ -227,3 +236,18 @@ def test_a_point_keeps_the_source_it_was_loaded_from_and_stages_count_every_budg
               "trace": []}
     combined = combine_stage_searches([stage, second])
     assert combined["n_trials"] == 35
+
+
+def test_agy_round_2_cases(tiny_model_and_tokenizer, monkeypatch):
+    """PR #1340 agy review round 2: a step below the rounding is refused, a rescore or two-budget searcher is refused
+    before any budget runs, and a refinement reads each budget once."""
+    search, basis, base = _searcher(tiny_model_and_tokenizer)
+    calls = []
+    monkeypatch.setattr(search, "run_rank_search", lambda *a, **k: calls.append(search.kl_budget) or {
+        "chosen": None, "rank_trials": [], "rank_order": {}})
+    with pytest.raises(ValueError, match="9 places"):
+        search.run_kl_budget_sweep(basis, base, budgets=[0.1, 0.100000002], refine_step=1e-10)
+    search.eval_judge_rescore = object()
+    with pytest.raises(ValueError, match="top-k rescore"):
+        search.run_kl_budget_sweep(basis, base, budgets=[0.1, 0.2])
+    assert calls == []
