@@ -3767,6 +3767,25 @@ class StrengthSearch:
             },
         }
 
+    def _rank_choice_undecided(self, rank_trials: list[dict], m_tests: int) -> str | None:
+        """Why the rank choice over the searched ranks cannot be decided yet, or None when it can (issue #1329).
+
+        It reads the pool and the margin rule the final choice reads, so a choice this calls decided is the one the
+        run returns."""
+        candidates = [t for t in rank_trials if t["chosen"]]
+        if not candidates:
+            return "no searched rank reached a point"
+        feasible = [t for t in candidates if self._feasible(t["chosen"])]
+        pool = feasible or candidates
+        if len(pool) < 2:
+            return None
+        decision = self._margin_decision(pool, lambda t: t["chosen"],
+                                         lambda t: (t["rank"], self._tie_kl(t["chosen"])),
+                                         max(len(pool), m_tests))
+        if decision.get("decidable_after_correction") is False:
+            return decision.get("reason") or "the difference is inside the corrected floor"
+        return None
+
     def _screen_passed(self, result: dict) -> bool:
         """A searched rank whose choice passes every gate and reaches the refusal target ends the screen order
         (issue #1313)."""
@@ -3854,14 +3873,9 @@ class StrengthSearch:
         not_searched: list[dict] = list(order_record.get("excluded") or [])
         stopped_after = None
         runs_before = 1 if screen else 0
-        for position, rank in enumerate(order):
-            # The fallback searches rank 1 upward because no probe read under the budget, so no probe is read as a
-            # reason to skip a rank there (review round 4).
-            if screen and rank_trials and not screen["record"]["fallback"]:
-                skip = self._screen_skip(screen, rank, rank_trials)
-                if skip:
-                    not_searched.append({"rank": rank, "reason": skip})
-                    continue
+        def _search_rank(rank: int) -> dict:
+            """One rank's strength search, appended to rank_trials (issue #1313)."""
+            nonlocal runs_before
             # The trace must be per rank. A pooled trace lets rank r's "best" be a trial
             # measured under rank r-1, so rank_trials would not show each rank's own best
             # (issue #7). The screen's probe was measured on this rank's rows, so it is part of this rank's trace.
@@ -3914,6 +3928,17 @@ class StrengthSearch:
                 # on rank 3's front is not on rank 2's.
                 "pareto_front": result.get("pareto_front"),
             })
+            return result
+
+        for position, rank in enumerate(order):
+            # The fallback searches rank 1 upward because no probe read under the budget, so no probe is read as a
+            # reason to skip a rank there (review round 4).
+            if screen and rank_trials and not screen["record"]["fallback"]:
+                skip = self._screen_skip(screen, rank, rank_trials)
+                if skip:
+                    not_searched.append({"rank": rank, "reason": skip})
+                    continue
+            result = _search_rank(rank)
             # The fallback is the rank-1-upward search every recorded run used, in full: neither the skip rule nor
             # the stop on the target applies there (review round 5).
             if screen and not screen["record"]["fallback"]:
@@ -3930,6 +3955,27 @@ class StrengthSearch:
             if stop is not None:
                 rank_stop = stop
                 break
+        # When the ranks the screen ordered are all searched and the rank choice cannot be decided, the ranks it left
+        # out are searched too, one at a time, until the choice is decided or none is left: the skipped ranks first,
+        # then the ranks whose probe read KL over the budget, the lowest probe KL first. A probe at half the ceiling
+        # over the budget does not mean no lower strength passes (issue #1329).
+        continued: list[dict] = []
+        if screen and not screen["record"]["fallback"] and stopped_after is None:
+            excluded_ranks = {e["rank"] for e in (order_record.get("excluded") or [])}
+            probes = screen.get("probes_by_rank") or {}
+            remaining = ([e["rank"] for e in not_searched if e["rank"] not in excluded_ranks]
+                         + sorted(excluded_ranks, key=lambda r: (float(probes.get(r, {}).get("kl") or math.inf), r)))
+            while remaining:
+                undecided = self._rank_choice_undecided(rank_trials, planned_m_tests)
+                if undecided is None:
+                    break
+                rank = remaining.pop(0)
+                not_searched = [e for e in not_searched if e["rank"] != rank]
+                continued.append({"rank": rank, "reason": (f"the ranks searched before it ({sorted(t['rank'] for t in rank_trials)}) "
+                                                          f"left the rank choice undecided ({undecided}), so the ranks "
+                                                          "the screen left out were searched too (issue #1329)")})
+                _search_rank(rank)
+            order_record["continued_after_an_undecided_choice"] = continued
         # The probes of the ranks the screen did not search were measured too, so the compute summary counts them
         # (PR review round 1); they are not rank candidates, so they stay out of rank_trials.
         screened_only: list[dict] = []
