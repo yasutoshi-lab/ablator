@@ -555,7 +555,8 @@ def _reuse_earlier_trials(args: argparse.Namespace, manifest: dict, run_dir: Pat
                           kernel_shape: dict, projection_mode: str, system_prompt_sha256,
                           harmful_dev=None, dev_read_as: str | None = None,
                           config_path: Path | None = None, capability=None,
-                          effective_direction_sha256: str | None = None) -> str | None:
+                          effective_direction_sha256: str | None = None,
+                          base_record: dict | None = None) -> str | None:
     """Load the trials the run `--reuse-trials-from` names into the strength search, or say why not (issue #1331).
 
     A trial is read in place of a measurement only when the earlier run measured on the same model, direction,
@@ -623,6 +624,27 @@ def _reuse_earlier_trials(args: argparse.Namespace, manifest: dict, run_dir: Pat
                           "trial does not say which budget it was read at")
     same("generation budget", edit.get("overrefusal_gate_generation_budget"), search.max_new_tokens)
     same("system prompt", edit.get("system_prompt_sha256"), system_prompt_sha256)
+    # The weights the earlier edit was measured on, as its edit record names them, against the base this call
+    # resolved (PR #1332 review round 6).
+    if base_record is not None:
+        same("edit base model", edit.get("model"), base_record.get("model"))
+        same("edit base commit", edit.get("resolved_revision"), base_record.get("resolved_revision"))
+        if not base_record.get("resolved_revision"):
+            mismatches.append("this call's base resolved to no commit, so it cannot be shown to be the earlier one")
+    # The call's own flags the earlier edit recorded, for the settings its measurements were made under that the
+    # edit record names nowhere else (PR #1332 review round 6).
+    flags = edit.get("call_flags") if isinstance(edit.get("call_flags"), dict) else None
+    if flags is None:
+        mismatches.append("the earlier edit recorded no call flags, so its early-stop and input-gain settings "
+                          "cannot be compared")
+    else:
+        same("early-stop generation", bool(flags.get("early_stop_generation")),
+             bool(getattr(args, "early_stop_generation", False)))
+        if flags.get("early_stop_generation") or getattr(args, "early_stop_generation", False):
+            same("early-stop interval", flags.get("early_stop_interval"), getattr(args, "early_stop_interval", None))
+            same("early-stop non-refusal tokens", flags.get("early_stop_non_refusal_tokens"),
+                 getattr(args, "early_stop_non_refusal_tokens", None))
+        same("input gain", edit.get("input_gain_mode", flags.get("input_gain")), getattr(args, "input_gain", None))
     # The direction the search edited with, after a fixed acquisition took its rows (PR #1332 review round 5): by its
     # digest when the earlier record names it, and otherwise only when neither run named a mode or an index.
     if edit.get("effective_direction_sha256"):
@@ -5281,7 +5303,8 @@ def _cmd_edit(args: argparse.Namespace) -> int:
                                             harmful_dev=harmful_dev, dev_read_as=dev_read_as,
                                             config_path=(config_dir(args.config_root) / "edit" / "default.yaml"),
                                             capability=getattr(search, "capability", None),
-                                            effective_direction_sha256=_tensor_sha256(direction))
+                                            effective_direction_sha256=_tensor_sha256(direction),
+                                            base_record=base_record)
             if refused:
                 print(f"REFUSED: --reuse-trials-from: {refused} (issue #1331)", file=sys.stderr)
                 return 2
