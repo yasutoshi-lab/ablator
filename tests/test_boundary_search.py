@@ -193,3 +193,15 @@ def test_tpe_or_a_two_budget_searcher_built_directly_reads_no_rays():
         s, _ = _search(boundary_rays=5, **kwargs)
         assert not s._boundary_active()
         assert "boundary_rays" not in s.trials_per_shape_bound(6)[1]
+
+
+def test_a_run_that_read_no_rays_is_not_recorded_as_one_that_did():
+    """agy review round 2 of PR #1338."""
+    s, _ = _search(boundary_rays=5, search_sampler="tpe", tpe_trials=10)
+    record = s._boundary_record(1)
+    assert record["used"] is False and record["read"] == [] and "TPE" in record["not_used_because"]
+    assert s._two_phase_kl_record() is None
+    s2, _ = _search(boundary_rays=5)
+    assert s2._boundary_record(1)["used"] is False and s2._two_phase_kl_record() is None
+    s2._boundary_search(8.0, 6, None)
+    assert s2._boundary_record(1)["used"] is True and s2._two_phase_kl_record()["enabled"] is True

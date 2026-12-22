@@ -5024,7 +5024,20 @@ class StrengthSearch:
             return None
         rays = [dict(r) for r in (getattr(self, "_boundary_rays_read", None) or [])
                 if run_number is None or r.get("run") == run_number]
+        if not self._boundary_active() or not rays:
+            # Rays were named but none was read: the searcher was built with TPE or a two-budget reading, or the
+            # MLP side reached no tensor, so the run took the one-side stages (agy review round 2 of PR #1338).
+            return {
+                "rays": int(self.boundary_rays), "refine": int(getattr(self, "boundary_refine", 0) or 0),
+                "read": [], "used": False,
+                "not_used_because": (
+                    "the sampler is TPE or the run reads at two budgets, which read no rays"
+                    if not self._boundary_active() else
+                    "the MLP side reaches no tensor under the scope the run named, so there was one side to search "
+                    "and the run took the one-side stages"),
+            }
         return {
+            "used": True,
             "rays": int(self.boundary_rays), "refine": int(getattr(self, "boundary_refine", 0) or 0),
             "read": rays,
             "named_by": ("the attention and MLP sides were searched together along rays from the origin: each ray's "
@@ -5096,7 +5109,8 @@ class StrengthSearch:
     def _two_phase_kl_record(self) -> dict[str, Any] | None:
         # A boundary search reads each ray as a KL-first stage, so its probes and stages are recorded here too
         # (issue #1334).
-        if not getattr(self, "kl_first_search", False) and not getattr(self, "boundary_rays", None):
+        rays_read = bool(getattr(self, "_boundary_rays_read", None)) and self._boundary_active()
+        if not getattr(self, "kl_first_search", False) and not rays_read:
             return None
         return {
             "enabled": True,
