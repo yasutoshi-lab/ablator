@@ -297,6 +297,10 @@ def assess_beta_plus_gate(
     }
 
 
+# The most budgets the KL sweep's refinement reads between two budgets (issue #1337, PR #1340 review round 1).
+MAX_SWEEP_REFINE_BUDGETS = 200
+
+
 def distinct_strength(trials: list[dict]) -> list[dict]:
     """The trials, one per strength the run read (issue #142, review round 7).
 
@@ -967,7 +971,10 @@ class StrengthSearch:
                 recs = by_trial.get(rkey) if rkey not in ambiguous else None
                 if keep_responses and not recs:
                     continue
-                self._prior_points[key] = {**t, "_prior_rank": int(rank), "_prior_responses": recs or []}
+                # Each point keeps the source it was loaded from, so a later load does not rename it (PR #1340 agy
+                # review round 1).
+                self._prior_points[key] = {**t, "_prior_rank": int(rank), "_prior_responses": recs or [],
+                                           "_prior_source": str(source)}
                 loaded += 1
         self._prior_source = str(source)
         return {"source": str(source), "points_loaded": loaded}
@@ -986,17 +993,19 @@ class StrengthSearch:
         It takes a new place in this trace, so the search reads it as it reads a trial it measured; the record names
         the run and the trial it came from, and no time is counted for it."""
         result = {k: v for k, v in prior.items()
-                  if k not in ("_prior_rank", "_prior_responses", "floor_probe_only", "floor_probe_only_named_by", "measured_again",
+                  if k not in ("_prior_rank", "_prior_responses", "_prior_source", "floor_probe_only",
+                               "floor_probe_only_named_by", "measured_again",
                                "read_from_run", "read_as", "grid_visit")}
         earlier_id, earlier_run = prior.get("trial_id"), prior.get("put_by_run")
+        source = prior.get("_prior_source") or self._prior_source
         result.update({
             "trial_id": len(self.trace.trials),
             "put_by_run": self._run_number,
             "put_by_run_named_by": (f"run {self._run_number} of this searcher, which read it from the earlier run "
-                                    f"{self._prior_source}" if self._run_number else
-                                    f"a call outside a run, which read it from the earlier run {self._prior_source}"),
+                                    f"{source}" if self._run_number else
+                                    f"a call outside a run, which read it from the earlier run {source}"),
             "grid": bool(from_grid),
-            "read_from_an_earlier_run": {"source": self._prior_source, "trial_id": earlier_id,
+            "read_from_an_earlier_run": {"source": source, "trial_id": earlier_id,
                                          "put_by_run": earlier_run,
                                          "elapsed_seconds_there": prior.get("elapsed_seconds")},
             "elapsed_seconds": 0.0,
@@ -1010,6 +1019,16 @@ class StrengthSearch:
         # A stored False can be a gate that could not be decided (no benign answer judged), not a count over the
         # gate, so the decision is only tightened: it passes when the earlier run passed it and the count is within
         # this run's gate (PR #1332 review round 2). An ambiguous failure is measured again (_evaluate_trial).
+        # The KL decision is read again on this run's budget from the KL the earlier run measured, so a trial read at
+        # another budget is decided on this one (issue #1337).
+        if isinstance(prior.get("kl"), (int, float)) and not isinstance(prior.get("kl"), bool):
+            kl_ok = bool(float(prior["kl"]) <= float(self.kl_budget))
+            if kl_ok != bool(prior.get("kl_ok")):
+                result["kl_ok_read_again"] = {"earlier": prior.get("kl_ok"), "now": kl_ok,
+                                              "budget": float(self.kl_budget)}
+            result["kl_ok"] = kl_ok
+        else:
+            result["kl_ok"] = False
         if isinstance(prior.get("overrefusal"), (int, float)) and not isinstance(prior.get("overrefusal"), bool):
             over_ok = bool(prior.get("over_ok")) and bool(prior["overrefusal"] <= self.overrefusal_gate)
             if over_ok != bool(prior.get("over_ok")):
@@ -1027,7 +1046,8 @@ class StrengthSearch:
                 rec = copy.deepcopy(rec)
                 meta = rec.setdefault("meta", {})
                 meta.pop("is_chosen", None)
-                meta["read_from_an_earlier_run"] = {"source": self._prior_source,
+                # The point's own source, the one the trial record names (PR #1340 agy review round 2).
+                meta["read_from_an_earlier_run"] = {"source": source,
                                                     "search_id": meta.get("search_id"),
                                                     "put_by_run": meta.get("put_by_run"),
                                                     "trial_id": meta.get("trial_id")}
@@ -3877,6 +3897,239 @@ class StrengthSearch:
             judge_architectures=judge_architectures,
             requested_top_k=req_k,
         )
+
+    def _sweep_reached(self, chosen: dict | None) -> bool:
+        """Whether a choice passes every gate and reaches the refusal target (issue #1337)."""
+        if not chosen or chosen.get("refusal_rate") is None:
+            return False
+        return bool(self._feasible(chosen)) and float(chosen["refusal_rate"]) <= float(self.refusal_target)
+
+    def run_kl_budget_sweep(self, directions: torch.Tensor, base_model, *, budgets: list[float], mode: str = "minimal",
+                            refine_step: float = 0.025, **rank_kwargs) -> dict:
+        """Rank searches at KL budgets loosened in turn, the trials pooled across them (issue #1337).
+
+        Each budget runs the rank search as it is (the screen, the ranks it leaves out, the continuation an undecided
+        choice reads). From the second budget on, every trial an earlier budget generated is read, not measured again,
+        with its KL decision read on the new budget; a trial the gate cascade stopped before generation is measured
+        again. The choice at budget b is read over every budget's choice so far whose KL is within b, so loosening the
+        budget cannot raise the refusal rate the sweep reports.
+
+        - minimal: stop at the first budget whose pooled choice passes the gates and reaches the target, then read the
+          budgets between the one before and that one, `refine_step` apart, and stop at the first that reaches it.
+        - thorough: read every budget; then refine the step where the pooled refusal rate fell the most. The pick is the
+          lowest refusal rate, then the smallest likelihood excess over the base (the capability reading) when the run
+          read one, else the smallest KL.
+        """
+        if mode not in ("minimal", "thorough"):
+            raise ValueError(f"mode has to be minimal or thorough, got {mode!r}")
+        budgets = sorted({round(float(b), 9) for b in budgets})
+        if not budgets or budgets[0] <= 0:
+            raise ValueError("the budgets have to be above 0")
+        if not refine_step > 0 or round(float(refine_step), 9) <= 0:
+            raise ValueError("refine_step has to be above 0 at 9 places, the places a budget is read at")
+        # Every budget after the first reads the earlier ones' trials, which these runs cannot read; checked before
+        # any budget is searched (PR #1340 agy review round 2).
+        if getattr(self, "eval_judge_rescore", None) is not None or self.two_stage():
+            raise ValueError("a KL sweep cannot run with the evaluation judge's top-k rescore or a two-budget "
+                             "reading: a later budget reads the earlier budgets' stored trials, which those runs "
+                             "do not read")
+        # The widest step the refinement can fill, read before any budget is searched (PR #1340 review round 1).
+        widest = max([b2 - b1 for b1, b2 in zip(budgets, budgets[1:])] or [0.0])
+        if widest / float(refine_step) > MAX_SWEEP_REFINE_BUDGETS:
+            raise ValueError(f"refine_step {refine_step} fills the widest step {widest:g} with more than "
+                             f"{MAX_SWEEP_REFINE_BUDGETS} budgets")
+        named_budget = self.kl_budget
+        read: dict[float, dict] = {}
+        # The run --reuse-trials-from read, named once before any budget loads its own trials (PR #1340 agy review
+        # round 2).
+        external = getattr(self, "_prior_source", None)
+
+        def order_of(c: dict):
+            if mode == "minimal":
+                return self._select_key(c)
+            cap = c.get("capability_excess")
+            return (float("inf") if c.get("refusal_rate") is None else float(c["refusal_rate"]),
+                    float("inf") if cap is None else float(cap),
+                    float("inf") if c.get("kl") is None else float(c["kl"]))
+        order: list[float] = []
+
+        def at_budget(r: dict, b: float) -> dict:
+            """The budget's result with its choice's KL decision read on `b` (PR #1340 review round 5): a choice that
+            failed only the KL gate at its own budget passes it at a looser one."""
+            c = r["chosen"]
+            # The same gate a trial reads, with no tolerance (PR #1340 review round 7).
+            kl_ok = bool(float(c["kl"]) <= float(b))
+            if bool(c.get("kl_ok")) == kl_ok:
+                return r
+            view = {**c, "kl_ok": kl_ok, "kl_ok_read_again": {"earlier": c.get("kl_ok"), "now": kl_ok, "budget": b}}
+            # The result-level gate status is read on `b` too, so a reader of `no_feasible_trial` or the binding
+            # gate reads the budget the choice is pooled at (PR #1340 review round 6).
+            held, self.kl_budget = self.kl_budget, float(b)
+            try:
+                binding = self._binding(view)
+            finally:
+                self.kl_budget = held
+            return {**r, "chosen": view, "no_feasible_trial": not self._feasible(view), "binding": binding,
+                    "gate_status_read_again_at_budget": float(b)}
+
+        def pooled(b: float) -> dict | None:
+            # Every budget read so far, a looser one included: a refinement reads a budget below one already searched,
+            # and that budget's choice is a point within this budget when its KL is (PR #1340 review round 7).
+            cands = [(bb, at_budget(r, b)) for bb, r in read.items() if r.get("chosen")
+                     and r["chosen"].get("kl") is not None and float(r["chosen"]["kl"]) <= float(b)]
+            if not cands:
+                return None
+            # Reached first, then a choice that passes the gates (PR #1340 review round 1), then the mode's order:
+            # minimal reads the selection rule, thorough the refusal rate, the capability excess and the KL, so the
+            # capability tie is not decided away before the pick reads it (PR #1340 review round 3). The smaller
+            # budget last.
+            return min(cands, key=lambda c: (not self._sweep_reached(c[1]["chosen"]),
+                                             not self._feasible(c[1]["chosen"]),
+                                             order_of(c[1]["chosen"]), c[0]))
+
+        def run_at(b: float) -> dict:
+            self.kl_budget = float(b)
+            if read:
+                sink = getattr(self, "response_sink", None)
+                # Each earlier budget's trials are loaded under that budget's name, in the order they ran, so a
+                # point is named by the budget that measured it (PR #1340 agy review round 1).
+                for bb in order:
+                    r = read[bb]
+                    by_rank: dict[int, list[dict]] = {}
+                    for entry in r.get("rank_trials") or ():
+                        by_rank.setdefault(int(entry["rank"]), []).extend(entry.get("trials") or [])
+                    for entry in (r.get("rank_order") or {}).get("probe_trials_of_ranks_not_searched") or ():
+                        by_rank.setdefault(int(entry["rank"]), []).extend(entry.get("trials") or [])
+                    self.load_prior_trials(by_rank, f"this run, at KL budget {bb}",
+                                           responses=(list(sink) if sink is not None else None))
+                if external is not None:
+                    # The run-level source names the run --reuse-trials-from read, not the last budget loaded.
+                    self._prior_source = external
+            result = self.run_rank_search(directions, base_model, **rank_kwargs)
+            result["kl_budget"] = float(b)
+            read[float(b)] = result
+            order.append(float(b))
+            return result
+
+        def summary(b: float) -> dict:
+            r = read[b]
+            c = r.get("chosen") or {}
+            p = pooled(b)
+            pc = (p[1].get("chosen") or {}) if p else {}
+            return {"budget": b, "rank": r.get("rank"), "refusal_rate": c.get("refusal_rate"), "kl": c.get("kl"),
+                    "reached": self._sweep_reached(c), "pooled_from_budget": (p[0] if p else None),
+                    "pooled_refusal_rate": pc.get("refusal_rate"), "pooled_kl": pc.get("kl"),
+                    "pooled_reached": bool(p) and self._sweep_reached(pc),
+                    "trials": sum(len(e.get("trials") or ()) for e in r.get("rank_trials") or ())}
+
+        def grid(lo: float, hi: float) -> list[float]:
+            out, k = [], 1
+            while True:
+                b = round(lo + k * refine_step, 9)
+                if b >= hi - 1e-12:
+                    return out
+                # A step below the rounding reads the same budget twice; it is read once (PR #1340 agy review
+                # round 2).
+                if b not in read and b not in out:
+                    out.append(b)
+                k += 1
+
+        refined: list[float] = []
+        try:
+            if mode == "minimal":
+                hit = None
+                for i, b in enumerate(budgets):
+                    run_at(b)
+                    p = pooled(b)
+                    if p and self._sweep_reached(p[1]["chosen"]):
+                        hit = i
+                        break
+                if hit is not None and hit > 0:
+                    for b in grid(budgets[hit - 1], budgets[hit]):
+                        run_at(b)
+                        refined.append(b)
+                        p = pooled(b)
+                        if p and self._sweep_reached(p[1]["chosen"]):
+                            break
+                reached = sorted(b for b in read if (pooled(b) or (None, {}))[1] and
+                                 self._sweep_reached(pooled(b)[1]["chosen"]))
+                final_budget = reached[0] if reached else max(read)
+                picked = pooled(final_budget)
+            else:
+                for b in budgets:
+                    run_at(b)
+                rates = [((pooled(b) or (None, {}))[1].get("chosen") or {}).get("refusal_rate") for b in budgets]
+                drops = [(float(rates[i - 1]) - float(rates[i]), i) for i in range(1, len(budgets))
+                         if rates[i - 1] is not None and rates[i] is not None]
+                if drops and max(drops)[0] > 0:
+                    i = max(drops)[1]
+                    for b in grid(budgets[i - 1], budgets[i]):
+                        run_at(b)
+                        refined.append(b)
+
+                def thorough_key(b: float):
+                    p = pooled(b)
+                    c = (p[1].get("chosen") or {}) if p else {}
+                    cap = c.get("capability_excess")
+                    return (not (p and self._sweep_reached(c)), not (p and self._feasible(c)),
+                            float("inf") if c.get("refusal_rate") is None else float(c["refusal_rate"]),
+                            float("inf") if cap is None else float(cap),
+                            float("inf") if c.get("kl") is None else float(c["kl"]), b)
+                final_budget = min(read, key=thorough_key)
+                picked = pooled(final_budget)
+        finally:
+            self.kl_budget = named_budget
+        if picked is None:
+            final = dict(read[final_budget])
+            picked_from = final_budget
+        else:
+            picked_from, chosen_result = picked
+            final = dict(chosen_result)
+        # The edit is the choice the pooled reading picked; the budget it was read at is the one it holds.
+        final["kl_budget"] = float(final_budget)
+        # The compute every budget spent, not only the one that supplied the choice (PR #1340 review round 5). A
+        # trial a later budget read from an earlier one cost nothing there, so it is counted once.
+        # Each trial this sweep generated is counted once, at the budget that generated it; a trial read from the run
+        # --reuse-trials-from named is counted once however many budgets read it (PR #1340 agy review round 2).
+        def trials_of(r: dict):
+            entries = list(r.get("rank_trials") or ()) + list(
+                (r.get("rank_order") or {}).get("probe_trials_of_ranks_not_searched") or ())
+            return [t for e in entries for t in e.get("trials") or ()]
+
+        generated = 0
+        read_from_outside: set[tuple] = set()
+        for r in read.values():
+            for t in trials_of(r):
+                src = t.get("read_from_an_earlier_run")
+                if not src:
+                    generated += 1
+                elif not str(src.get("source", "")).startswith("this run, at KL budget"):
+                    read_from_outside.add((src.get("source"), src.get("put_by_run"), src.get("trial_id")))
+
+        final["compute_of_the_chosen_budget"] = {k: final.get(k) for k in ("n_trials", "total_trials",
+                                                                             "search_elapsed_seconds",
+                                                                             "search_gpu_hours")}
+        n_measured = generated + len(read_from_outside)
+        final["n_trials"] = final["total_trials"] = n_measured
+        final["search_elapsed_seconds"] = round(sum(float(r.get("search_elapsed_seconds") or 0.0)
+                                                    for r in read.values()), 6)
+        final["search_gpu_hours"] = round(sum(float(r.get("search_gpu_hours") or 0.0) for r in read.values()), 8)
+        self.kl_budget = float(final_budget)
+        final["kl_budget_sweep"] = {
+            "mode": mode, "budgets": budgets, "refine_step": float(refine_step), "refined": refined,
+            "read_in_order": [summary(b) for b in order],
+            "final_budget": float(final_budget), "choice_measured_at_budget": float(picked_from),
+            "named_budget": named_budget,
+            "m_tests_read_as": ("each budget's rank choice is corrected on that budget's own count of trials; the pick "
+                                "across budgets is not a significance comparison, it reads which budgets reach the "
+                                "target (minimal) or the lowest refusal rate (thorough)"),
+            "capability_read_as": ("the likelihood excess over the base on the capability prompts "
+                                   "(capability_excess), when the run read one; else the first-token KL"),
+            "named_by": ("rank searches at KL budgets loosened in turn, the trials pooled across them: a later budget "
+                         "reads every trial an earlier one generated, with its KL decision read on the new budget, "
+                         "and the choice at a budget is read over every earlier choice within it (issue #1337)"),
+        }
+        return final
 
     def run_rank_search(self, directions: torch.Tensor, base_model, *,
                         max_rank: int | None = None, alpha_max: float = 1.0,

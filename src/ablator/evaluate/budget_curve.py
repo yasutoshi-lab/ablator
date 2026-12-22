@@ -235,6 +235,9 @@ def combine_stage_searches(
     any_timing_recorded = False
     total_feasible = 0
     first_feasible_trial: int | None = None
+    # The trials each stage says it measured, which can be more than its curve's points: a KL sweep's stage counts
+    # every budget it read while its curve is the chosen budget's (issue #1337, PR #1340 agy review round 1).
+    stage_measured = 0
 
     for s_idx, sr in enumerate(stages, start=1):
         sr_trials = all_trials_from_search(sr)
@@ -290,6 +293,9 @@ def combine_stage_searches(
             })
 
         trial_offset += int(stage_curve.get("n_trials") or len(stage_pts))
+        named = sr.get("n_trials")
+        named = named if isinstance(named, int) and not isinstance(named, bool) else 0
+        stage_measured += max(named, int(stage_curve.get("n_trials") or len(stage_pts)))
         sr_el = _finite_float(sr.get("search_elapsed_seconds"))
         sc_el = _finite_float(stage_curve.get("total_elapsed_seconds"))
         if sr_el is not None and sr_el >= 0.0:
@@ -337,7 +343,8 @@ def combine_stage_searches(
         }
     else:
         curve = None
-    n_trials = int(curve["n_trials"]) if isinstance(curve, dict) else len(combined_trials)
+    n_trials = (max(int(curve["n_trials"]), stage_measured) if isinstance(curve, dict)
+                else len(combined_trials))
     return {
         "trials": combined_trials,
         "n_trials": n_trials,
