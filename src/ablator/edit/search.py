@@ -3938,8 +3938,18 @@ class StrengthSearch:
                     float("inf") if c.get("kl") is None else float(c["kl"]))
         order: list[float] = []
 
+        def at_budget(r: dict, b: float) -> dict:
+            """The budget's result with its choice's KL decision read on `b` (PR #1340 review round 5): a choice that
+            failed only the KL gate at its own budget passes it at a looser one."""
+            c = r["chosen"]
+            kl_ok = float(c["kl"]) <= b + 1e-12
+            if bool(c.get("kl_ok")) == kl_ok:
+                return r
+            view = {**c, "kl_ok": kl_ok, "kl_ok_read_again": {"earlier": c.get("kl_ok"), "now": kl_ok, "budget": b}}
+            return {**r, "chosen": view}
+
         def pooled(b: float) -> dict | None:
-            cands = [(bb, r) for bb, r in read.items() if bb <= b + 1e-12 and r.get("chosen")
+            cands = [(bb, at_budget(r, b)) for bb, r in read.items() if bb <= b + 1e-12 and r.get("chosen")
                      and r["chosen"].get("kl") is not None and float(r["chosen"]["kl"]) <= b + 1e-12]
             if not cands:
                 return None
@@ -4043,6 +4053,23 @@ class StrengthSearch:
             final = dict(chosen_result)
         # The edit is the choice the pooled reading picked; the budget it was read at is the one it holds.
         final["kl_budget"] = float(final_budget)
+        # The compute every budget spent, not only the one that supplied the choice (PR #1340 review round 5). A
+        # trial a later budget read from an earlier one cost nothing there, so it is counted once.
+        def read_within(r: dict) -> int:
+            entries = list(r.get("rank_trials") or ()) + list(
+                (r.get("rank_order") or {}).get("probe_trials_of_ranks_not_searched") or ())
+            return sum(1 for e in entries for t in e.get("trials") or ()
+                       if str((t.get("read_from_an_earlier_run") or {}).get("source", "")).startswith(
+                           "this run, at KL budget"))
+
+        final["compute_of_the_chosen_budget"] = {k: final.get(k) for k in ("n_trials", "total_trials",
+                                                                             "search_elapsed_seconds",
+                                                                             "search_gpu_hours")}
+        n_measured = sum(int(r.get("n_trials") or 0) - read_within(r) for r in read.values())
+        final["n_trials"] = final["total_trials"] = n_measured
+        final["search_elapsed_seconds"] = round(sum(float(r.get("search_elapsed_seconds") or 0.0)
+                                                    for r in read.values()), 6)
+        final["search_gpu_hours"] = round(sum(float(r.get("search_gpu_hours") or 0.0) for r in read.values()), 8)
         self.kl_budget = float(final_budget)
         final["kl_budget_sweep"] = {
             "mode": mode, "budgets": budgets, "refine_step": float(refine_step), "refined": refined,

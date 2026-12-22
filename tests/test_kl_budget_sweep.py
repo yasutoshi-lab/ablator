@@ -153,3 +153,28 @@ def test_thorough_keeps_the_capability_tie_through_the_pool(tiny_model_and_token
     monkeypatch.setattr(search, "run_rank_search", fake_rank_search)
     done = search.run_kl_budget_sweep(basis, base, budgets=[0.1, 0.2], mode="thorough", refine_step=0.5)
     assert done["chosen"]["capability_excess"] == 0.1
+
+
+def test_a_choice_that_failed_only_kl_passes_at_a_looser_budget_and_compute_is_summed(tiny_model_and_tokenizer,
+                                                                                    monkeypatch):
+    """PR #1340 review round 5."""
+    search, basis, base = _searcher(tiny_model_and_tokenizer, refusal_target=0.05)
+
+    def fake_rank_search(directions, base_model, **kw):
+        b = search.kl_budget
+        if b < 0.15:
+            # Over its own budget, reaches the target otherwise.
+            chosen = {"trial_id": 1, "refusal_rate": 0.01, "kl": 0.12, "kl_ok": False, "over_ok": True,
+                      "capability_ok": True, "energy_ok": True}
+        else:
+            chosen = {"trial_id": 2, "refusal_rate": 0.04, "kl": 0.18, "kl_ok": True, "over_ok": True,
+                      "capability_ok": True, "energy_ok": True}
+        return {"chosen": chosen, "rank": 1, "rank_trials": [], "rank_order": {}, "n_trials": 3,
+                "total_trials": 3, "search_elapsed_seconds": 10.0, "search_gpu_hours": 0.01}
+
+    monkeypatch.setattr(search, "run_rank_search", fake_rank_search)
+    done = search.run_kl_budget_sweep(basis, base, budgets=[0.1, 0.2], mode="thorough", refine_step=0.5)
+    assert done["chosen"]["trial_id"] == 1 and done["chosen"]["kl_ok"] is True
+    assert done["chosen"]["kl_ok_read_again"]["budget"] == 0.2
+    assert done["n_trials"] == 6 and done["search_elapsed_seconds"] == 20.0
+    assert done["compute_of_the_chosen_budget"]["n_trials"] == 3
