@@ -561,6 +561,14 @@ def _reuse_earlier_trials(args: argparse.Namespace, manifest: dict, run_dir: Pat
     same("KL budget", edit.get("kl_budget"), search.kl_budget)
     same("refusal target", edit.get("refusal_target"), search.refusal_target)
     same("over-refusal rate max", edit.get("overrefusal_rate_max"), args.overrefusal_rate_max)
+    # The count gate is read again on each trial's own count (StrengthSearch._take_prior_trial); the gates a stored
+    # trial's decision cannot be read again from have to match (PR #1332 review round 1).
+    same("degeneration gate", edit.get("degeneration_gate"), args.degeneration_gate)
+    same("capability gate", edit.get("capability_gate"), args.capability_gate)
+    same("energy budget", edit.get("energy_budget"), args.energy_budget)
+    if edit.get("rescored") or search.two_stage():
+        mismatches.append("a two-budget reading (--rescore-top-k with --explore-budget) on either run: a stored "
+                          "trial does not say which budget it was read at")
     same("generation budget", edit.get("overrefusal_gate_generation_budget"), search.max_new_tokens)
     same("system prompt", edit.get("system_prompt_sha256"), system_prompt_sha256)
     same("MoE experts", edit.get("moe_experts"), args.moe_experts)
@@ -5656,6 +5664,8 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         "overrefusal_rate_max": args.overrefusal_rate_max,
         # The budget the over-refusal gate's benign set was generated on (issue #171).
         "overrefusal_gate_generation_budget": result.get("overrefusal_gate_generation_budget"),
+        # The count the over-refusal gate allowed, so a later run that reads these trials can name it (issue #1331).
+        "overrefusal_gate": result.get("overrefusal_gate"),
         # System prompt condition used during dev/search for parity checks against final eval (issue #943).
         "system_prompt_condition": search_sp["condition"],
         "system_prompt_sha256": search_sp["system_prompt_sha256"],

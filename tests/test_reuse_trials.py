@@ -96,10 +96,11 @@ def _manifests(tmp_path, **edit_overrides):
     top = {"model": "m", "provenance": {"revision": "r"}, "contrast_set": {"n": 1}}
     loads = {str(earlier_dir): {**top, "edit": edit}}
     args = argparse.Namespace(reuse_trials_from=str(earlier_dir), overrefusal_rate_max=None, moe_experts="all",
-                              norm_mode="none")
+                              norm_mode="none", degeneration_gate=None, capability_gate=None, energy_budget=None)
     loaded: list = []
     search = SimpleNamespace(kl_budget=0.1, refusal_target=0.05, max_new_tokens=8, targets="out", excluded_set=set(),
-                             batch_size=4, load_prior_trials=lambda by_rank, src: loaded.append((by_rank, src)))
+                             batch_size=4, two_stage=lambda: False,
+                             load_prior_trials=lambda by_rank, src: loaded.append((by_rank, src)))
     kw = dict(harmless=SimpleNamespace(prompts=["a"]), benign=SimpleNamespace(prompts=["b"]),
               kernel_shape={"position": 0.6, "half_width": 0.4, "min_weight": 0.0, "kernel": "trapezoid"},
               projection_mode="origin", system_prompt_sha256=None)
@@ -134,3 +135,29 @@ def test_the_flag_is_parsed():
     args = cli.build_parser().parse_args(["edit", "--model", "m", "--run-dir", "/tmp/r",
                                           "--reuse-trials-from", "/tmp/earlier"])
     assert args.reuse_trials_from == "/tmp/earlier"
+
+
+def test_a_two_budget_earlier_run_and_other_gates_are_refused(tmp_path, monkeypatch):
+    """PR #1332 review round 1."""
+    args, top, run_dir, search, kw, loads, loaded = _manifests(tmp_path, rescored=[{"trial_id": 0}],
+                                                                degeneration_gate=0.2)
+    monkeypatch.setattr(cli.manifest_mod, "load", lambda p: loads[str(p)])
+    why = cli._reuse_earlier_trials(args, top, run_dir, search, **kw)
+    assert "two-budget" in why and "degeneration gate" in why
+
+
+def test_only_trials_that_finished_generation_are_loaded_and_over_refusal_is_read_again(tiny_model_and_tokenizer):
+    """PR #1332 review round 1: a pruned or cascade-stopped trial is measured again, and the over-refusal decision
+    is read on this run's gate from the earlier count."""
+    search, _, _ = _searcher(tiny_model_and_tokenizer)
+    base = {"alpha_mlp": 0.0, "alpha_in": None, "kl": 0.01, "kl_ok": True, "refusal_rate": 0.5, "over_ok": True}
+    loaded = search.load_prior_trials({1: [
+        {**base, "trial_id": 0, "alpha_attn": 1.0, "overrefusal": 30},
+        {**base, "trial_id": 1, "alpha_attn": 2.0, "refusal_rate": None, "gate_cascade_skipped": {"failed_gate": "kl"}},
+        {**base, "trial_id": 2, "alpha_attn": 3.0, "pruned_from_generation": {"kl": 9.0}},
+    ]}, "runs/earlier")
+    assert loaded["points_loaded"] == 1
+    search._rank_in_use = 1
+    key = search._point_key(1.0, 0.0, 0.0)
+    taken = search._take_prior_trial(search._prior_points[search._prior_key(key)], key, 1.0, 0.0, 0.0, False)
+    assert taken["over_ok"] is False and taken["over_ok_read_again"]["gate"] == 20

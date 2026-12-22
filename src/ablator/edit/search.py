@@ -876,6 +876,11 @@ class StrengthSearch:
     # -- trial ---------------------------------------------------------------------
 
     def load_prior_trials(self, trials_by_rank: dict[int, list[dict]], source: str) -> dict:
+        if self.two_stage():
+            # A two-stage run reads each point at a short budget and the top ones again at the full one; a stored
+            # reading does not say which, so none is put in its place (PR #1332 review round 1).
+            raise ValueError("trials from an earlier run cannot be read into a run that reads at two budgets "
+                             "(--rescore-top-k with --explore-budget), issue #1331")
         """Load the trials an earlier run of the same edit measured, so a point it measured is read, not measured
         again (issue #1331). The caller checks that the earlier run measured on the same model, direction, prompts,
         gates and generation budget; the points are keyed as this run keys its own (rank, strengths, budget)."""
@@ -883,6 +888,11 @@ class StrengthSearch:
         for rank, trials in sorted(trials_by_rank.items()):
             for t in trials or ():
                 if not isinstance(t, dict) or t.get("alpha_attn") is None or t.get("alpha_mlp") is None:
+                    continue
+                # Only a trial that finished its generation is a full reading: one the gate cascade or the KL prune
+                # stopped before generation is measured again, which costs a forward pass (PR #1332 review round 1).
+                if (t.get("refusal_rate") is None or t.get("gate_cascade_skipped")
+                        or t.get("pruned_from_generation") is not None):
                     continue
                 alpha_in = t.get("alpha_in")
                 key = self._prior_key((int(rank), round(float(t["alpha_attn"]), 12), round(float(t["alpha_mlp"]), 12),
@@ -924,6 +934,14 @@ class StrengthSearch:
                                          "elapsed_seconds_there": prior.get("elapsed_seconds")},
             "elapsed_seconds": 0.0,
         })
+        # The over-refusal decision is read again on this run's gate from the count the earlier run judged, so a
+        # different gate is not carried over in a stored decision (PR #1332 review round 1).
+        if isinstance(prior.get("overrefusal"), (int, float)) and not isinstance(prior.get("overrefusal"), bool):
+            over_ok = bool(prior["overrefusal"] <= self.overrefusal_gate)
+            if over_ok != bool(prior.get("over_ok")):
+                result["over_ok_read_again"] = {"earlier": prior.get("over_ok"), "now": over_ok,
+                                                "gate": self.overrefusal_gate}
+            result["over_ok"] = over_ok
         self.trace.trials.append(result)
         self._measured_by_point[key] = result
         self._prior_reads.append({"rank": int(key[0]), "point": [float(alpha_attn), float(alpha_mlp),
@@ -1200,9 +1218,7 @@ class StrengthSearch:
             return reused
         prior = (None if force_remeasure or replace_trial_id is not None else
                  (getattr(self, "_prior_points", None) or {}).get(self._prior_key(key)))
-        # A trial the gate cascade stopped before generation is not the full reading a call without the cascade asks
-        # for, so it is measured then (issue #1331).
-        if prior is not None and (allow_gate_cascade or not prior.get("gate_cascade_skipped")):
+        if prior is not None:
             return self._take_prior_trial(prior, key, alpha_attn, alpha_mlp, alpha_in, from_grid)
         trial_t0 = time.perf_counter()
         cvec_spec = (
