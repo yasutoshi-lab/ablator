@@ -36,7 +36,8 @@ def _searcher(path, **kw):
 def test_budgets_are_parsed_and_refused():
     assert cli._sweep_budgets("0.1:0.5:0.1") == [0.1, 0.2, 0.3, 0.4, 0.5]
     assert cli._sweep_budgets("0.2:0.2:0.1") == [0.2]
-    for bad in ("0.1:0.5", "0:0.5:0.1", "0.5:0.1:0.1", "a:b:c", "0.1:0.5:0"):
+    for bad in ("0.1:0.5", "0:0.5:0.1", "0.5:0.1:0.1", "a:b:c", "0.1:0.5:0", "1e-10:1e-10:1", "0.1:inf:0.1",
+                "0.1:0.5:nan"):
         with pytest.raises(ValueError):
             cli._sweep_budgets(bad)
     args = cli.build_parser().parse_args(["edit", "--model", "m", "--run-dir", "/tmp/r",

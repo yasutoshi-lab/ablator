@@ -591,8 +591,13 @@ def _sweep_budgets(text: str) -> list[float]:
         lo, hi, step = (float(p) for p in parts)
     except ValueError:
         raise ValueError(f"LO, HI and STEP have to be numbers, got {text!r}") from None
+    if not all(math.isfinite(v) for v in (lo, hi, step)):
+        raise ValueError(f"LO, HI and STEP have to be finite, got {text!r}")
     if not (lo > 0 and hi >= lo and step > 0):
         raise ValueError(f"LO has to be above 0, HI at least LO and STEP above 0, got {text!r}")
+    # The budgets are read rounded to 9 places, so a bound that rounds to 0 is not a budget (PR #1340 review round 2).
+    if round(lo, 9) <= 0:
+        raise ValueError(f"LO rounds to 0 at 9 places, got {text!r}")
     out, k = [], 0
     while True:
         b = round(lo + k * step, 9)
@@ -5358,6 +5363,16 @@ def _cmd_edit(args: argparse.Namespace) -> int:
                               and not (args.direction_mode == "search" and args.shape_trials > 0))):
         print("REFUSED: --reuse-trials-from reads the trials of a rank search, and this call does not run one "
               "(issue #1331)", file=sys.stderr)
+        return 2
+    rank_path = (not use_split and direction.dim() == 2
+                 and args.direction_mode not in ("per_layer", "momentum")
+                 and not (args.direction_mode == "search" and args.shape_trials > 0))
+    if getattr(args, "kl_budget_sweep", None) and not rank_path:
+        # The sweep runs the rank search; a path that does not reach it would search at --kl-budget alone (PR #1340
+        # review round 2).
+        print("REFUSED: --kl-budget-sweep runs the rank search, and this call takes another path (a taxonomy split, "
+              "a per-layer or momentum direction, one stored row, or a shape search), which would search at "
+              "--kl-budget alone (issue #1337)", file=sys.stderr)
         return 2
     if use_split:
         # Two-stage removal (案B): first the refusal subspace, then the
