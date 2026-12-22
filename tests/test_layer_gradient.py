@@ -359,3 +359,35 @@ def test_a_fused_parameter_the_edit_skips_keeps_the_block_unhooked(tiny_model_an
     search._fused_names = {"model.layers.0.mlp.experts.down_proj"}
     search._layer_gradient_candidate(0.5, 0.5, None)
     assert seen["fused_whole_block"] is True
+
+
+def test_agy_round_2_cases(tiny_model_and_tokenizer, monkeypatch):
+    """PR #1339 agy review round 2: a gained trial is not the plain point in the top-k pool, a trial server fits
+    nothing, and the fit runs on the device the forward runs on."""
+    import ablator.edit.layer_gradient as lg
+    from ablator.edit.search import distinct_strength
+
+    plain = {"alpha_attn": 1.0, "alpha_mlp": 0.5, "trial_id": 1}
+    gained = {"alpha_attn": 1.0, "alpha_mlp": 0.5, "trial_id": 2, "layer_gains": {"attn": {0: 1.2}, "mlp": {}}}
+    again = {"alpha_attn": 1.0, "alpha_mlp": 0.5, "trial_id": 3}
+    assert [t["trial_id"] for t in distinct_strength([plain, gained, again])] == [1, 2]
+
+    model, base, tokenizer, harmful, harmless, benign, basis = _parts(tiny_model_and_tokenizer)
+    search = StrengthSearch(model, tokenizer, kernel_weights=torch.ones(model.config.num_hidden_layers),
+                            harmful_dev=harmful, harmless=harmless, benign=benign, kl_budget=10.0,
+                            max_new_tokens=4, batch_size=4, layer_gradient_steps=1)
+    search.direction = basis
+    search._alpha_max = 1.0
+    search.trial_server = object()
+    assert search._layer_gradient_candidate(0.5, 0.5, None) is None
+    assert "trial server" in search._layer_gradient_read[-1]["not_fit"]
+    search.trial_server = None
+    seen = {}
+
+    def capture(*a, **k):
+        seen.update(k)
+        raise ValueError("stop")
+
+    monkeypatch.setattr(lg, "fit_layer_gains", capture)
+    search._layer_gradient_candidate(0.5, 0.5, None)
+    assert str(seen["device"]) == "cpu"

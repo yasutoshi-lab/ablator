@@ -309,7 +309,13 @@ def distinct_strength(trials: list[dict]) -> list[dict]:
     for t in trials:
         # The input side is part of the point: two trials that differ only in the strength on q/k/v are two
         # readings the run made, not one (issue #466).
-        point = (t["alpha_attn"], t["alpha_mlp"], t.get("alpha_in"))
+        # A trial that read per-layer gains is another edit than the plain point at its strengths (PR #1339 agy review
+        # round 2).
+        gains = t.get("layer_gains")
+        gains_key = (None if not gains else
+                     tuple((side, tuple(sorted((str(k), float(v)) for k, v in (gains.get(side) or {}).items())))
+                           for side in sorted(gains)))
+        point = (t["alpha_attn"], t["alpha_mlp"], t.get("alpha_in"), gains_key)
         if point in seen:
             continue
         seen.add(point)
@@ -4995,7 +5001,10 @@ class StrengthSearch:
                 "not_fit": "the run reads at two budgets, whose second reading measures the plain point"})
             return None
         if getattr(self, "targets", "out") != "out" or getattr(self, "norm_mode", "none") != "none" or \
-                getattr(self, "projection_mode", "origin") != "origin" or self._server_skips_local_weights():
+                getattr(self, "projection_mode", "origin") != "origin" or \
+                getattr(self, "trial_server", None) is not None:
+            # A trial server builds its spec from the strengths alone, so it would not measure the gains (PR #1339 agy
+            # review round 2).
             # The hooks put the plain origin projection on each edited output projection; a run reading the input side, a norm
             # mode, another projection or a trial server does not edit that way, so nothing is fit (issue #1335).
             self._layer_gradient_read.append({
@@ -5026,7 +5035,10 @@ class StrengthSearch:
                                            for e in (self.modules.get("fused") or []))),
                 excluded=set(self.excluded_set), harmful=list(self.harmful_dev.prompts)[:n],
                 harmless=list(self.harmless.prompts)[:n], kl_budget=float(self.kl_budget),
-                steps=int(self.layer_gradient_steps), lr=float(getattr(self, "layer_gradient_lr", 0.05)))
+                steps=int(self.layer_gradient_steps), lr=float(getattr(self, "layer_gradient_lr", 0.05)),
+                # The device the forward runs on, not the first parameter's, which is `meta` under an offload (PR
+                # #1339 agy review round 2).
+                device=real_device(self.model))
         except (ValueError, RuntimeError) as exc:
             entry["not_fit"] = f"{type(exc).__name__}: {exc}"
             self._layer_gradient_read.append(entry)
