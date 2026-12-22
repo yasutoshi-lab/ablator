@@ -519,6 +519,12 @@ class StrengthSearch:
         # Stop a stage's bisection at the first feasible trial whose KL reached this fraction of the budget
         # (issue #1333). None (default) bisects every midpoint, as every recorded run did.
         stop_at_kl_fraction: float | None = None,
+        # Search the attention and MLP sides together along K rays from the origin instead of one side after the
+        # other (issue #1334): each ray finds the strength the KL budget allows with no generation, and only the
+        # boundary point is generated. None (default) searches the two sides one after the other.
+        boundary_rays: int | None = None,
+        # Rays added between the best boundary ray and its neighbours after the first K (issue #1334).
+        boundary_refine: int = 0,
         # Per-row early stopping inside `_greedy_generate_compacted` during search trials (issue #1194):
         # stops rows once KeywordJudge label is locked or a repetition/degeneration loop is confirmed.
         # Automatically disabled under `--deterministic-audit` and never used for final eval / reproduce.
@@ -742,6 +748,10 @@ class StrengthSearch:
         # One entry per stage stopped at a trial that spent the KL budget (issue #1333), across the runs of this
         # searcher like the floor stages.
         self._kl_spent_stages: list[dict[str, Any]] = []
+        self.boundary_rays = None if boundary_rays is None else int(boundary_rays)
+        self.boundary_refine = max(int(boundary_refine or 0), 0)
+        # One entry per ray a boundary search read (issue #1334), across the runs of this searcher.
+        self._boundary_rays_read: list[dict[str, Any]] = []
         self.early_stop_generation = bool(early_stop_generation)
         self.early_stop_interval = max(1, int(early_stop_interval))
         self.early_stop_non_refusal_tokens = int(early_stop_non_refusal_tokens)
@@ -3375,34 +3385,46 @@ class StrengthSearch:
             {"fast_eval_fn": lambda a: self._evaluate_fast_gates(a, 0.0, alpha_in=fixed_in, stage=1)}
             if kl_first_active else {}
         )
-        with self._stage_progress_scope(1):
-            best_attn = self._stage_search(
-                lambda a: self._evaluate_trial(a, 0.0, alpha_in=fixed_in), effective_alpha_max, iterations, stage=1,
-                **stage1_kw,
-            )
-            best_attn = self._grid_check(1, effective_alpha_max, best_attn,
-                                         lambda a: self._evaluate_trial(a, 0.0, from_grid=True, alpha_in=fixed_in))
-            best = self._evaluate_trial(best_attn, 0.0, alpha_in=fixed_in)
-
-        # Stage 2: add MLP only if the refusal target is not met. A trial with nothing judged has no
-        # rate, so the target cannot be read as met (issue #8): the search keeps going, and the
-        # selection rule reports the choice as undecided rather than as a satisfied target.
-        best_mlp = 0.0
-        # The strength each side's search reached, for the sides this run searched (issue #1057, PR #1060 review
-        # round 1): the rank search stops only when every one of them stopped on the ceiling.
-        self._stages_searched = {"attn": float(best_attn)}
-        # A run whose MLP side reaches no tensor is not searched there: every strength would leave the weights as they
-        # were, and the search would record a strength that moved nothing (issue #976).
-        # A layer the run excluded is not written, so a side whose targets all sit in excluded layers reaches nothing
-        # either (review round 5).
         skip = set((getattr(self, "excluded", None) or {}).get("excluded") or [])
         mlp_reached = any(_decoder_layer_number(name) not in skip
                           for name in list((getattr(self, "modules", None) or {}).get("mlp") or [])
                           + list(getattr(self, "_fused_names", None) or []))
+        # The two output sides searched together along rays (issue #1334). A run whose MLP side reaches no tensor
+        # has one side to search, so it takes the one-side path below.
+        boundary = bool(getattr(self, "boundary_rays", None)) and mlp_reached
+        if boundary:
+            best_attn, best_mlp = self._boundary_search(effective_alpha_max, iterations, fixed_in)
+            best = self._evaluate_trial(best_attn, best_mlp, alpha_in=fixed_in)
+        else:
+            with self._stage_progress_scope(1):
+                best_attn = self._stage_search(
+                    lambda a: self._evaluate_trial(a, 0.0, alpha_in=fixed_in), effective_alpha_max, iterations,
+                    stage=1, **stage1_kw,
+                )
+                best_attn = self._grid_check(1, effective_alpha_max, best_attn,
+                                             lambda a: self._evaluate_trial(a, 0.0, from_grid=True,
+                                                                           alpha_in=fixed_in))
+                best = self._evaluate_trial(best_attn, 0.0, alpha_in=fixed_in)
+
+        # Stage 2: add MLP only if the refusal target is not met. A trial with nothing judged has no
+        # rate, so the target cannot be read as met (issue #8): the search keeps going, and the
+        # selection rule reports the choice as undecided rather than as a satisfied target.
+        if not boundary:
+            best_mlp = 0.0
+        # The strength each side's search reached, for the sides this run searched (issue #1057, PR #1060 review
+        # round 1): the rank search stops only when every one of them stopped on the ceiling.
+        self._stages_searched = {"attn": float(best_attn)}
+        if boundary:
+            self._stages_searched["mlp"] = float(best_mlp)
+        # A run whose MLP side reaches no tensor is not searched there: every strength would leave the weights as they
+        # were, and the search would record a strength that moved nothing (issue #976).
+        # A layer the run excluded is not written, so a side whose targets all sit in excluded layers reaches nothing
+        # either (review round 5).
         self._mlp_side_searched = (None if mlp_reached else
                                    "not searched: the MLP side reaches no tensor under the scope the run named, so "
                                    "every strength there would leave the weights as they were (issue #976)")
-        if mlp_reached and (best["refusal_rate"] is None or best["refusal_rate"] > self.refusal_target):
+        if (not boundary and mlp_reached
+                and (best["refusal_rate"] is None or best["refusal_rate"] > self.refusal_target)):
             stage2_kw = (
                 {"fast_eval_fn": lambda m: self._evaluate_fast_gates(best_attn, m, alpha_in=fixed_in, stage=2)}
                 if kl_first_active else {}
@@ -3702,6 +3724,7 @@ class StrengthSearch:
             "two_phase_kl_search": self._two_phase_kl_record(),
             "bisect_floor_first": self._floor_first_record(self._run_number),
             "stop_at_kl_fraction": self._kl_spent_record(self._run_number),
+            "boundary_search": self._boundary_record(self._run_number),
             "early_stop_generation": self._early_stop_record(),
             "rescored": rescored_block,
             "pruned_not_selectable": sorted(t["trial_id"] for t in choice_over if t.get("pruned_from_generation")),
@@ -4195,6 +4218,7 @@ class StrengthSearch:
             "two_phase_kl_search": self._two_phase_kl_record(), "tpe_trials": self.tpe_trials,
                 "bisect_floor_first": self._floor_first_record(),
                 "stop_at_kl_fraction": self._kl_spent_record(),
+                "boundary_search": self._boundary_record(),
                 # The points the run was given shape the proposals even when the run chose nothing, so the seeds
                 # are recorded at the level the record reads (issue #142, review round 8).
                 "seeded_from": self._seeded_record(),
@@ -4261,6 +4285,7 @@ class StrengthSearch:
             "two_phase_kl_search": self._two_phase_kl_record(),
             "bisect_floor_first": self._floor_first_record(),
             "stop_at_kl_fraction": self._kl_spent_record(),
+            "boundary_search": self._boundary_record(),
             "tpe_trials": self.tpe_trials,
             "seeded_from": self._seeded_record(),
             "no_feasible_trial": not feasible,
@@ -4551,6 +4576,7 @@ class StrengthSearch:
             "two_phase_kl_search": self._two_phase_kl_record(), "tpe_trials": self.tpe_trials,
                 "bisect_floor_first": self._floor_first_record(),
                 "stop_at_kl_fraction": self._kl_spent_record(),
+                "boundary_search": self._boundary_record(),
                 "seeded_from": self._seeded_record(),
                 "no_feasible_trial": True, "binding": None,
                 "shape_space": self._shape_space_record(dims, fixed_values, categoricals, sampler, density_proposed),
@@ -4604,6 +4630,7 @@ class StrengthSearch:
             "two_phase_kl_search": self._two_phase_kl_record(),
             "bisect_floor_first": self._floor_first_record(),
             "stop_at_kl_fraction": self._kl_spent_record(),
+            "boundary_search": self._boundary_record(),
             "tpe_trials": self.tpe_trials,
             # The points the run was given shaped the proposals, so a successful shape run records them as the
             # record reads them (issue #142, review round 11).
@@ -4682,6 +4709,25 @@ class StrengthSearch:
         reads the final point once. The second reading at the full budget reads `rescore_top_k` more trials.
         """
         tpe = getattr(self, "search_sampler", None) == "tpe"
+        rays = getattr(self, "boundary_rays", None)
+        if rays and not tpe:
+            # A boundary search reads each ray as a KL-first stage: the boundary point once, the floor and the
+            # midpoints of the fallback bisection, and the point handed on (issue #1334). The fast probes generate
+            # nothing and are not trials.
+            floor_probe = 1 if getattr(self, "bisect_floor_first", False) else 0
+            per_ray = 1 + floor_probe + int(iterations) + 1
+            n_rays = int(rays) + int(getattr(self, "boundary_refine", 0) or 0)
+            input_side = getattr(self, "targets", "out") == "out+qkv"
+            alpha_in = getattr(self, "alpha_in", None)
+            grid = max(int(getattr(self, "multi_start", 0) or 0), 0)
+            input_stage = (1 + int(iterations) + floor_probe + grid + 1) if (input_side and alpha_in is None) else 0
+            fixed_input_reading = 1 if (input_side and alpha_in is not None) else 0
+            total = n_rays * per_ray + input_stage + fixed_input_reading + 1
+            return total, {
+                "sampler": "binary", "boundary_rays": n_rays, "trials_per_ray": per_ray,
+                "floor_probe_per_ray": floor_probe, "input_stage": input_stage,
+                "fixed_input_side_reading": fixed_input_reading, "handed_on": 1, "rescored_at_full_budget": 0,
+            }
         # The floor-first reading adds one point per stage to the binary sampler (issue #1312).
         floor_probe = 0 if tpe or not getattr(self, "bisect_floor_first", False) else 1
         sampled = int(getattr(self, "tpe_trials", 0) or 0) if tpe else 1 + int(iterations) + floor_probe
@@ -4876,6 +4922,95 @@ class StrengthSearch:
         })
         return True
 
+    @staticmethod
+    def _ray_weights(angle: float) -> tuple[float, float]:
+        """The (attention, MLP) weights of a ray at `angle` radians from the attention axis, scaled so the larger is
+        1: a strength t on the ray is the point (t * w_attn, t * w_mlp), and both sides reach alpha_max on it."""
+        a, m = math.cos(angle), math.sin(angle)
+        a, m = (0.0 if abs(a) < 1e-12 else a), (0.0 if abs(m) < 1e-12 else m)
+        top = max(a, m)
+        return a / top, m / top
+
+    def _boundary_search(self, alpha_max: float, iterations: int, fixed_in: float | None) -> tuple[float, float]:
+        """Search the attention and MLP sides together along rays from the origin (issue #1334).
+
+        Each ray is read as the KL-first search reads a stage (issue #1192): the strength the fast gates allow is
+        found with no generation, the boundary point is generated once, and the ray falls back to a bisection with
+        generation below it only when that point fails a gate the fast probe does not read. The first K rays split
+        the quarter plane evenly; `boundary_refine` more rays bisect the angles next to the ray whose point read the
+        lowest refusal. Returns the strengths of that point (the run's choice is still made by the selection rule
+        over every trial)."""
+        k = max(int(self.boundary_rays or 0), 2)
+        if getattr(self, "_phase1_probes", None) is None:
+            self._phase1_probes = []
+        if getattr(self, "_phase2_stages", None) is None:
+            self._phase2_stages = []
+        read: list[dict[str, Any]] = []
+
+        def _ray(angle: float, refined: bool) -> dict[str, Any]:
+            index = len(read)
+            wa, wm = self._ray_weights(angle)
+            stage = 100 + index
+            with self._stage_progress_scope(f"ray {index + 1} attn:mlp {wa:.3g}:{wm:.3g}"):
+                t = self._kl_first_binary_search_max(
+                    lambda x: self._evaluate_trial(x * wa, x * wm, alpha_in=fixed_in),
+                    lambda x: self._evaluate_fast_gates(x * wa, x * wm, alpha_in=fixed_in, stage=stage),
+                    alpha_max, iterations, stage=stage)
+                point = (self._evaluate_trial(t * wa, t * wm, alpha_in=fixed_in) if t > 0.0 else None)
+            entry = {
+                "run": getattr(self, "_run_number", 0), "rank": getattr(self, "_rank_in_use", None),
+                "ray": index + 1, "stage": stage, "angle_degrees": math.degrees(angle), "weights": [wa, wm],
+                "refined": refined, "strength": float(t), "alpha_attn": float(t * wa), "alpha_mlp": float(t * wm),
+                "trial_id": (point or {}).get("trial_id"), "refusal_rate": (point or {}).get("refusal_rate"),
+                "kl": (point or {}).get("kl"), "feasible": bool(point is not None and self._feasible(point)),
+            }
+            read.append(entry)
+            self._boundary_rays_read.append(entry)
+            return entry
+
+        angles = [i * (math.pi / 2) / (k - 1) for i in range(k)]
+        for angle in angles:
+            _ray(angle, False)
+
+        def _rank_key(e: dict[str, Any]) -> tuple:
+            rate = e.get("refusal_rate")
+            return (not e["feasible"], float("inf") if rate is None else float(rate), e.get("kl") or 0.0)
+
+        done = sorted(angles)
+        for _ in range(int(getattr(self, "boundary_refine", 0) or 0)):
+            best = min(read, key=_rank_key)
+            here = math.radians(best["angle_degrees"])
+            pos = min(range(len(done)), key=lambda i: abs(done[i] - here))
+            # The wider of the two gaps next to the best ray is halved first, so the refinement walks toward the side
+            # the first rays read the least.
+            gaps = [(done[pos] - done[pos - 1], (done[pos - 1] + done[pos]) / 2) if pos > 0 else None,
+                    (done[pos + 1] - done[pos], (done[pos] + done[pos + 1]) / 2) if pos + 1 < len(done) else None]
+            gaps = [g for g in gaps if g is not None]
+            if not gaps:
+                break
+            angle = max(gaps)[1]
+            _ray(angle, True)
+            done = sorted(done + [angle])
+        best = min(read, key=_rank_key)
+        if best["strength"] <= 0.0:
+            return 0.0, 0.0
+        return float(best["alpha_attn"]), float(best["alpha_mlp"])
+
+    def _boundary_record(self, run_number: int | None = None) -> dict[str, Any] | None:
+        """The rays a boundary search read (issue #1334), or None when the option is off."""
+        if not getattr(self, "boundary_rays", None):
+            return None
+        rays = [dict(r) for r in (getattr(self, "_boundary_rays_read", None) or [])
+                if run_number is None or r.get("run") == run_number]
+        return {
+            "rays": int(self.boundary_rays), "refine": int(getattr(self, "boundary_refine", 0) or 0),
+            "read": rays,
+            "named_by": ("the attention and MLP sides were searched together along rays from the origin: each ray's "
+                         "strength was bisected on the fast gates with no generation, the boundary point was "
+                         "generated once, and a bisection with generation ran below it only when that point failed. "
+                         "The stages are numbered 100 and up, one per ray (issue #1334)"),
+        }
+
     def _floor_probe(self, eval_fn, hi: float, iterations: int, stage: int, observed: list,
                      path: str) -> tuple[float | None, dict | None]:
         """Read the smallest step of a bisection on [0, hi] before bisecting (issue #1312).
@@ -4937,7 +5072,9 @@ class StrengthSearch:
                 entry["kept_out_of_the_choice"] = True
 
     def _two_phase_kl_record(self) -> dict[str, Any] | None:
-        if not getattr(self, "kl_first_search", False):
+        # A boundary search reads each ray as a KL-first stage, so its probes and stages are recorded here too
+        # (issue #1334).
+        if not getattr(self, "kl_first_search", False) and not getattr(self, "boundary_rays", None):
             return None
         return {
             "enabled": True,
