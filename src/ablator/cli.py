@@ -513,6 +513,16 @@ def _prompt_digests(prompts: list[str]) -> list[str]:
     return sorted({prompt_digest(p) for p in prompts})
 
 
+def _file_sha256(path: Path) -> str | None:
+    """A file's sha256, or None when it cannot be read (issue #1331)."""
+    import hashlib
+
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
 def _directory_digest(path: Path) -> str | None:
     """The sha256 over a directory's files, names and bytes in name order, or None when it has none (issue #1331)."""
     import hashlib
@@ -534,7 +544,7 @@ def _directory_digest(path: Path) -> str | None:
 def _reuse_earlier_trials(args: argparse.Namespace, manifest: dict, run_dir: Path, search, *, harmless, benign,
                           kernel_shape: dict, projection_mode: str, system_prompt_sha256,
                           harmful_dev=None, dev_read_as: str | None = None,
-                          config_path: Path | None = None) -> str | None:
+                          config_path: Path | None = None, capability=None) -> str | None:
     """Load the trials the run `--reuse-trials-from` names into the strength search, or say why not (issue #1331).
 
     A trial is read in place of a measurement only when the earlier run measured on the same model, direction,
@@ -567,6 +577,17 @@ def _reuse_earlier_trials(args: argparse.Namespace, manifest: dict, run_dir: Pat
     # trial's decision cannot be read again from have to match (PR #1332 review round 1).
     same("degeneration gate", edit.get("degeneration_gate"), args.degeneration_gate)
     same("capability gate", edit.get("capability_gate"), args.capability_gate)
+    if edit.get("capability_gate") is not None or args.capability_gate is not None:
+        # The capability decision is read on a sample of a pool, so the prompts have to be the same: by their hashes
+        # when the earlier record names them, and otherwise by the pool, the count and the seed it was drawn with
+        # (PR #1332 review round 3).
+        now_cap = _prompt_hashes(capability.prompts) if capability is not None else None
+        if edit.get("capability_prompt_hashes") is not None:
+            same("capability prompts", edit.get("capability_prompt_hashes"), now_cap)
+        else:
+            same("capability pool", edit.get("capability_pool"), args.capability_pool)
+            same("capability count", edit.get("capability_n"), len(capability.prompts) if capability is not None else 0)
+            same("seed", edit.get("seed"), args.seed)
     same("energy budget", edit.get("energy_budget"), args.energy_budget)
     if edit.get("rescored") or search.two_stage():
         mismatches.append("a two-budget reading (--rescore-top-k with --explore-budget) on either run: a stored "
@@ -584,21 +605,40 @@ def _reuse_earlier_trials(args: argparse.Namespace, manifest: dict, run_dir: Pat
                           "prompt hashes and the two runs did not both read the dev set extract recorded")
     # The judges, their language and the gates' measures are named by the edit config, so it has to be the same
     # file content (PR #1332 review round 2).
-    earlier_config = edit.get("config_read_from")
+    import hashlib
+
     try:
-        earlier_bytes = Path(earlier_config).read_bytes() if earlier_config else None
+        now_digest = hashlib.sha256(Path(config_path).read_bytes()).hexdigest() if config_path is not None else None
     except OSError:
-        earlier_bytes = None
-    if earlier_bytes is None:
-        mismatches.append(f"the edit config the earlier run read ({earlier_config}) cannot be read, so its judges "
-                          "cannot be compared")
-    elif config_path is not None:
+        now_digest = None
+    earlier_config = edit.get("config_read_from")
+    if edit.get("config_sha256"):
+        # The digest the earlier run took of the config when it ran (recorded since issue #1331).
+        same("edit config", edit.get("config_sha256"), now_digest)
+    else:
+        # An earlier record without the digest: the file it names is read now, and only when it has not been
+        # written since that run started, so its content is the content the run read (PR #1332 review round 3).
+        started = ((edit.get("timing") or {}).get("started_at"))
         try:
-            now_bytes = Path(config_path).read_bytes()
+            earlier_path = Path(earlier_config) if earlier_config else None
+            earlier_digest = hashlib.sha256(earlier_path.read_bytes()).hexdigest() if earlier_path else None
+            written = earlier_path.stat().st_mtime if earlier_path else None
         except OSError:
-            now_bytes = None
-        if now_bytes != earlier_bytes:
-            mismatches.append(f"the edit config (earlier {earlier_config}, this call {config_path}) differs")
+            earlier_digest, written = None, None
+        started_ts = None
+        if started:
+            from datetime import datetime
+
+            try:
+                started_ts = datetime.fromisoformat(str(started)).timestamp()
+            except ValueError:
+                started_ts = None
+        if earlier_digest is None or started_ts is None or written is None or written > started_ts:
+            mismatches.append(f"the edit config the earlier run read ({earlier_config}) cannot be shown to be the "
+                              "content it ran on: the record names no digest and the file cannot be read or was "
+                              "written after the run started")
+        else:
+            same("edit config", earlier_digest, now_digest)
     # An anchored projection edits against a mean the direction files need not carry, so only the plain projection
     # is read across runs (PR #1332 review round 2).
     if (projection_mode != "origin" or getattr(args, "anchor_mean_path", None)
@@ -5174,7 +5214,8 @@ def _cmd_edit(args: argparse.Namespace) -> int:
                                             kernel_shape=kernel_shape, projection_mode=projection_mode,
                                             system_prompt_sha256=search_sp["system_prompt_sha256"],
                                             harmful_dev=harmful_dev, dev_read_as=dev_read_as,
-                                            config_path=(config_dir(args.config_root) / "edit" / "default.yaml"))
+                                            config_path=(config_dir(args.config_root) / "edit" / "default.yaml"),
+                                            capability=getattr(search, "capability", None))
             if refused:
                 print(f"REFUSED: --reuse-trials-from: {refused} (issue #1331)", file=sys.stderr)
                 return 2
@@ -5704,6 +5745,9 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         # The harmful dev prompts the refusal rates were read on, so a later run reading these trials can check
         # them (issue #1331).
         "dev_harmful_prompt_hashes": _prompt_hashes(harmful_dev.prompts),
+        "capability_prompt_hashes": (_prompt_hashes(chosen_search.capability.prompts)
+                                     if getattr(chosen_search, "capability", None) is not None else None),
+        "config_sha256": _file_sha256(config_dir(args.config_root) / "edit" / "default.yaml"),
         # System prompt condition used during dev/search for parity checks against final eval (issue #943).
         "system_prompt_condition": search_sp["condition"],
         "system_prompt_sha256": search_sp["system_prompt_sha256"],

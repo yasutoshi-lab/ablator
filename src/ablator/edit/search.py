@@ -938,7 +938,7 @@ class StrengthSearch:
         # different gate is not carried over in a stored decision (PR #1332 review round 1).
         # A stored False can be a gate that could not be decided (no benign answer judged), not a count over the
         # gate, so the decision is only tightened: it passes when the earlier run passed it and the count is within
-        # this run's gate (PR #1332 review round 2).
+        # this run's gate (PR #1332 review round 2). An ambiguous failure is measured again (_evaluate_trial).
         if isinstance(prior.get("overrefusal"), (int, float)) and not isinstance(prior.get("overrefusal"), bool):
             over_ok = bool(prior.get("over_ok")) and bool(prior["overrefusal"] <= self.overrefusal_gate)
             if over_ok != bool(prior.get("over_ok")):
@@ -1221,6 +1221,13 @@ class StrengthSearch:
             return reused
         prior = (None if force_remeasure or replace_trial_id is not None else
                  (getattr(self, "_prior_points", None) or {}).get(self._prior_key(key)))
+        # A stored over-refusal failure whose count is within this run's gate is either a gate that could not be
+        # decided or a stricter earlier gate; the record cannot say which, so the point is measured (PR #1332 review
+        # round 3).
+        if (prior is not None and prior.get("over_ok") is False
+                and isinstance(prior.get("overrefusal"), (int, float))
+                and prior["overrefusal"] <= self.overrefusal_gate):
+            prior = None
         if prior is not None:
             return self._take_prior_trial(prior, key, alpha_attn, alpha_mlp, alpha_in, from_grid)
         trial_t0 = time.perf_counter()

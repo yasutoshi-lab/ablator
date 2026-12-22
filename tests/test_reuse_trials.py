@@ -92,7 +92,8 @@ def _manifests(tmp_path, **edit_overrides):
             "projection_mode": "origin", "kernel": {"position": 0.6, "half_width": 0.4, "min_weight": 0.0,
                                                     "kernel": "trapezoid"},
             "layers_excluded": {"excluded": []}, "dev_harmful_prompt_hashes": cli._prompt_hashes(["h"]),
-            "config_read_from": str(tmp_path / "earlier.yaml")}
+            "config_read_from": str(tmp_path / "earlier.yaml"),
+            "config_sha256": __import__("hashlib").sha256(b"search: {}\n").hexdigest()}
     (tmp_path / "earlier.yaml").write_text("search: {}\n", encoding="utf-8")
     (tmp_path / "now.yaml").write_text("search: {}\n", encoding="utf-8")
     edit.update(edit_overrides)
@@ -100,7 +101,7 @@ def _manifests(tmp_path, **edit_overrides):
     loads = {str(earlier_dir): {**top, "edit": edit}}
     args = argparse.Namespace(reuse_trials_from=str(earlier_dir), overrefusal_rate_max=None, moe_experts="all",
                               norm_mode="none", degeneration_gate=None, capability_gate=None, energy_budget=None,
-                              anchor_mean_path=None)
+                              anchor_mean_path=None, capability_pool="pool_en", seed=0)
     loaded: list = []
     search = SimpleNamespace(kl_budget=0.1, refusal_target=0.05, max_new_tokens=8, targets="out", excluded_set=set(),
                              batch_size=4, two_stage=lambda: False,
@@ -188,3 +189,39 @@ def test_other_dev_prompts_config_or_an_anchor_are_refused(tmp_path, monkeypatch
     monkeypatch.setattr(cli.manifest_mod, "load", lambda p: loads[str(p)])
     why = cli._reuse_earlier_trials(args, top, run_dir, search, **kw)
     assert "harmful dev prompts" in why and "edit config" in why and "anchored projection" in why
+
+
+def test_an_earlier_config_without_a_digest_written_after_the_run_is_refused(tmp_path, monkeypatch):
+    """PR #1332 review round 3: an old record names no digest, and its config file was written after it ran."""
+    args, top, run_dir, search, kw, loads, loaded = _manifests(tmp_path)
+    edit = loads[args.reuse_trials_from]["edit"]
+    del edit["config_sha256"]
+    edit["timing"] = {"started_at": "2020-01-01T00:00:00+00:00"}
+    monkeypatch.setattr(cli.manifest_mod, "load", lambda p: loads[str(p)])
+    assert "cannot be shown to be the content it ran on" in cli._reuse_earlier_trials(args, top, run_dir, search, **kw)
+    edit["timing"] = {"started_at": "2999-01-01T00:00:00+00:00"}
+    assert cli._reuse_earlier_trials(args, top, run_dir, search, **kw) is None
+
+
+def test_other_capability_prompts_are_refused(tmp_path, monkeypatch):
+    """PR #1332 review round 3."""
+    args, top, run_dir, search, kw, loads, loaded = _manifests(tmp_path, capability_gate=1.0,
+                                                                capability_prompt_hashes=cli._prompt_hashes(["c"]))
+    args.capability_gate = 1.0
+    kw["capability"] = SimpleNamespace(prompts=["d"])
+    monkeypatch.setattr(cli.manifest_mod, "load", lambda p: loads[str(p)])
+    assert "capability prompts" in cli._reuse_earlier_trials(args, top, run_dir, search, **kw)
+
+
+def test_an_ambiguous_over_refusal_failure_is_measured_again(tiny_model_and_tokenizer):
+    """PR #1332 review round 3: a stored over_ok of False with a count within this run's gate is measured."""
+    first, basis, base = _searcher(tiny_model_and_tokenizer)
+    done = first.run_rank_search(basis, base, max_rank=2, alpha_max=1.0, iterations=1, rank_order="screen")
+    by_rank = _trials_by_rank(done)
+    for trials in by_rank.values():
+        for t in trials:
+            t["over_ok"], t["overrefusal"] = False, 0
+    second, _, base2 = _searcher(tiny_model_and_tokenizer)
+    second.load_prior_trials(by_rank, "runs/earlier")
+    again = second.run_rank_search(basis, base2, max_rank=2, alpha_max=1.0, iterations=1, rank_order="screen")
+    assert again["trials_read_from_an_earlier_run"]["points_read"] == 0
