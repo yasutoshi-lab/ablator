@@ -3946,7 +3946,15 @@ class StrengthSearch:
             if bool(c.get("kl_ok")) == kl_ok:
                 return r
             view = {**c, "kl_ok": kl_ok, "kl_ok_read_again": {"earlier": c.get("kl_ok"), "now": kl_ok, "budget": b}}
-            return {**r, "chosen": view}
+            # The result-level gate status is read on `b` too, so a reader of `no_feasible_trial` or the binding
+            # gate reads the budget the choice is pooled at (PR #1340 review round 6).
+            held, self.kl_budget = self.kl_budget, float(b)
+            try:
+                binding = self._binding(view)
+            finally:
+                self.kl_budget = held
+            return {**r, "chosen": view, "no_feasible_trial": not self._feasible(view), "binding": binding,
+                    "gate_status_read_again_at_budget": float(b)}
 
         def pooled(b: float) -> dict | None:
             cands = [(bb, at_budget(r, b)) for bb, r in read.items() if bb <= b + 1e-12 and r.get("chosen")

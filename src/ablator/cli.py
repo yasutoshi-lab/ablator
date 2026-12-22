@@ -601,7 +601,8 @@ def _sweep_budgets(text: str) -> list[float]:
     out, k = [], 0
     while True:
         b = round(lo + k * step, 9)
-        if b > hi + 1e-9:
+        # The rounded point against the rounded bound, so no budget above HI is read (PR #1340 review round 6).
+        if b > round(hi, 9):
             break
         out.append(b)
         k += 1

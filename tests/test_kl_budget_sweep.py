@@ -36,6 +36,8 @@ def _searcher(path, **kw):
 def test_budgets_are_parsed_and_refused():
     assert cli._sweep_budgets("0.1:0.5:0.1") == [0.1, 0.2, 0.3, 0.4, 0.5]
     assert cli._sweep_budgets("0.2:0.2:0.1") == [0.2]
+    assert cli._sweep_budgets("0.1:0.1:0.000000001") == [0.1]
+    assert max(cli._sweep_budgets("0.1:0.3:0.1")) == 0.3
     for bad in ("0.1:0.5", "0:0.5:0.1", "0.5:0.1:0.1", "a:b:c", "0.1:0.5:0", "1e-10:1e-10:1", "0.1:inf:0.1",
                 "0.1:0.5:nan"):
         with pytest.raises(ValueError):
@@ -164,10 +166,10 @@ def test_a_choice_that_failed_only_kl_passes_at_a_looser_budget_and_compute_is_s
         b = search.kl_budget
         if b < 0.15:
             # Over its own budget, reaches the target otherwise.
-            chosen = {"trial_id": 1, "refusal_rate": 0.01, "kl": 0.12, "kl_ok": False, "over_ok": True,
+            chosen = {"trial_id": 1, "refusal_rate": 0.01, "kl": 0.12, "kl_ok": False, "over_ok": True, "at_ceiling": False,
                       "capability_ok": True, "energy_ok": True}
         else:
-            chosen = {"trial_id": 2, "refusal_rate": 0.04, "kl": 0.18, "kl_ok": True, "over_ok": True,
+            chosen = {"trial_id": 2, "refusal_rate": 0.04, "kl": 0.18, "kl_ok": True, "over_ok": True, "at_ceiling": False,
                       "capability_ok": True, "energy_ok": True}
         return {"chosen": chosen, "rank": 1, "rank_trials": [], "rank_order": {}, "n_trials": 3,
                 "total_trials": 3, "search_elapsed_seconds": 10.0, "search_gpu_hours": 0.01}
@@ -176,5 +178,6 @@ def test_a_choice_that_failed_only_kl_passes_at_a_looser_budget_and_compute_is_s
     done = search.run_kl_budget_sweep(basis, base, budgets=[0.1, 0.2], mode="thorough", refine_step=0.5)
     assert done["chosen"]["trial_id"] == 1 and done["chosen"]["kl_ok"] is True
     assert done["chosen"]["kl_ok_read_again"]["budget"] == 0.2
+    assert done["no_feasible_trial"] is False and done["gate_status_read_again_at_budget"] == 0.2
     assert done["n_trials"] == 6 and done["search_elapsed_seconds"] == 20.0
     assert done["compute_of_the_chosen_budget"]["n_trials"] == 3
