@@ -176,3 +176,20 @@ def test_the_rays_are_ranked_by_the_selection_rule():
     read = s._boundary_record(1)["read"]
     lowest_kl = min(read, key=lambda r: r["kl"])
     assert (attn, mlp) == (lowest_kl["alpha_attn"], lowest_kl["alpha_mlp"])
+
+
+def test_each_ray_is_named_in_the_monotonicity_record():
+    """agy review of PR #1338: a run that read rays is not a run that checked every stage."""
+    s, _ = _search(boundary_rays=3)
+    s._monotonicity_by_stage = {}
+    s._boundary_search(8.0, 6, None)
+    assert sorted(s._monotonicity_by_stage) == [100, 101, 102]
+    assert all(v.startswith("not checked") for v in s._monotonicity_by_stage.values())
+
+
+def test_tpe_or_a_two_budget_searcher_built_directly_reads_no_rays():
+    """agy review of PR #1338: the run and its trial bound agree."""
+    for kwargs in ({"search_sampler": "tpe", "tpe_trials": 10}, {"rescore_top_k": 3, "explore_budget": 16}):
+        s, _ = _search(boundary_rays=5, **kwargs)
+        assert not s._boundary_active()
+        assert "boundary_rays" not in s.trials_per_shape_bound(6)[1]

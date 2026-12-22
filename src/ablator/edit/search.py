@@ -3391,7 +3391,7 @@ class StrengthSearch:
                           + list(getattr(self, "_fused_names", None) or []))
         # The two output sides searched together along rays (issue #1334). A run whose MLP side reaches no tensor
         # has one side to search, so it takes the one-side path below.
-        boundary = bool(getattr(self, "boundary_rays", None)) and mlp_reached
+        boundary = self._boundary_active() and mlp_reached
         if boundary:
             best_attn, best_mlp = self._boundary_search(effective_alpha_max, iterations, fixed_in)
             best = self._evaluate_trial(best_attn, best_mlp, alpha_in=fixed_in)
@@ -4710,13 +4710,13 @@ class StrengthSearch:
         """
         tpe = getattr(self, "search_sampler", None) == "tpe"
         rays = getattr(self, "boundary_rays", None)
-        if rays and not tpe:
+        if self._boundary_active():
             # A boundary search reads each ray as a KL-first stage: the boundary point once, the floor and the
             # midpoints of the fallback bisection, and the point handed on (issue #1334). The fast probes generate
             # nothing and are not trials.
             floor_probe = 1 if getattr(self, "bisect_floor_first", False) else 0
             per_ray = 1 + floor_probe + int(iterations) + 1
-            n_rays = int(rays) + int(getattr(self, "boundary_refine", 0) or 0)
+            n_rays = max(int(rays), 2) + int(getattr(self, "boundary_refine", 0) or 0)
             input_side = getattr(self, "targets", "out") == "out+qkv"
             alpha_in = getattr(self, "alpha_in", None)
             grid = max(int(getattr(self, "multi_start", 0) or 0), 0)
@@ -4922,6 +4922,13 @@ class StrengthSearch:
         })
         return True
 
+    def _boundary_active(self) -> bool:
+        """Whether this searcher reads rays (issue #1334). The CLI refuses TPE and a two-budget reading with rays; a
+        searcher built with them anyway reads its stages as before, so the run and its trial bound agree (agy review
+        of PR #1338)."""
+        return (bool(getattr(self, "boundary_rays", None)) and getattr(self, "search_sampler", "binary") != "tpe"
+                and not self.two_stage())
+
     @staticmethod
     def _ray_weights(angle: float) -> tuple[float, float]:
         """The (attention, MLP) weights of a ray at `angle` radians from the attention axis, scaled so the larger is
@@ -4966,6 +4973,15 @@ class StrengthSearch:
                 "kl": (point or {}).get("kl"), "feasible": bool(point is not None and self._feasible(point)),
             }
             points[index + 1] = point
+            # A ray is bisected with no grid, so a violation could only show if a midpoint passed above a failed
+            # one; the ray is named either way, so the run is not read as one that checked every stage (agy review
+            # of PR #1338).
+            if getattr(self, "_monotonicity_by_stage", None) is not None:
+                violated = any(v.get("stage") == stage for v in getattr(self.trace, "violations", ()) or ())
+                self._monotonicity_by_stage[stage] = (
+                    "checked: a violation was read" if violated else
+                    "not checked: a boundary ray is bisected with no point placed independently of the outcomes "
+                    "(issue #1334)")
             read.append(entry)
             self._boundary_rays_read.append(entry)
             return entry
