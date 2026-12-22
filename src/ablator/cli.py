@@ -4321,6 +4321,38 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         print("REFUSED: --rank-order screen cannot be combined with --rank-stop-when-far: the stop reads the ranks "
               "after it as the higher ranks, which the screen order does not walk in (issue #1313)", file=sys.stderr)
         return 2
+    steps = getattr(args, "layer_gradient_steps", None)
+    if steps is not None:
+        problem = None
+        if int(steps) < 1:
+            problem = f"--layer-gradient-steps has to be at least 1, got {steps}"
+        elif int(getattr(args, "layer_gradient_prompts", 16) or 0) < 1:
+            problem = "--layer-gradient-prompts has to be at least 1"
+        elif not (math.isfinite(float(getattr(args, "layer_gradient_lr", 0.05))) and
+                  float(getattr(args, "layer_gradient_lr", 0.05)) > 0):
+            problem = f"--layer-gradient-lr has to be a finite number above 0, got {args.layer_gradient_lr}"
+        elif getattr(args, "edit_targets", None) not in (None, "out"):
+            problem = ("--layer-gradient-steps reads the output side only: the hooks project each edited output projection, "
+                       "which is not the input side's edit")
+        elif getattr(args, "norm_mode", "none") not in (None, "none"):
+            problem = "--layer-gradient-steps needs --norm-mode none: the hooks put the plain projection"
+        elif getattr(args, "projection_mode", "origin") not in (None, "origin"):
+            problem = "--layer-gradient-steps needs --projection-mode origin: the hooks put the origin projection"
+        elif getattr(args, "trial_generation_server", None):
+            problem = "--layer-gradient-steps reads the local model, and a trial server measures the trials elsewhere"
+        elif getattr(args, "disclaimer_split", False):
+            problem = "--layer-gradient-steps cannot be combined with --disclaimer-split, whose stages apply no gains"
+        elif getattr(args, "taxonomy_split", False):
+            # The taxonomy stages apply each stage's strengths and record no gains (PR #1339 agy review round 1).
+            problem = "--layer-gradient-steps cannot be combined with --taxonomy-split, whose stages apply no gains"
+        elif (getattr(args, "judge_language", None) or "en") != "en":
+            problem = "--layer-gradient-steps reads English refusal anchors, and the judge reads another language"
+        elif (getattr(args, "rescore_top_k", None) and getattr(args, "explore_budget", None)
+              and args.rescore_top_k > 0 and args.explore_budget > 0):
+            problem = "--layer-gradient-steps cannot be combined with a two-budget reading"
+        if problem:
+            print(f"REFUSED: {problem} (issue #1335)", file=sys.stderr)
+            return 2
     rays = getattr(args, "boundary_rays", None)
     if getattr(args, "boundary_refine", 0) and rays is None:
         print("REFUSED: --boundary-refine adds rays to a boundary search, so it needs --boundary-rays (issue #1334)",
@@ -5176,6 +5208,9 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             stop_at_kl_fraction=getattr(args, "stop_at_kl_fraction", None),
             boundary_rays=getattr(args, "boundary_rays", None),
             boundary_refine=int(getattr(args, "boundary_refine", 0) or 0),
+            layer_gradient_steps=getattr(args, "layer_gradient_steps", None),
+            layer_gradient_prompts=int(getattr(args, "layer_gradient_prompts", 16) or 16),
+            layer_gradient_lr=float(getattr(args, "layer_gradient_lr", 0.05)),
             projection_mode=projection_mode,
             anchor_mean=(anchor_mean_tensor if projection_mode == "mean_anchored" else None),
             anchor_provenance=anchor_provenance,
@@ -5512,6 +5547,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             projection_mode=projection_mode,
             anchor_mean=(anchor_mean_tensor if projection_mode == "mean_anchored" else None),
             anchor_provenance=anchor_provenance,
+            layer_gains=result.get("layer_gains"),
         )
     if args.disclaimer_split and not dis_cfg.get("enabled"):
         # The flag named the stage, but the extract estimated no row: a set below the minimum the reading needs
@@ -6122,6 +6158,19 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         "bisect_floor_first": result.get("bisect_floor_first"),
         "stop_at_kl_fraction": result.get("stop_at_kl_fraction"),
         "boundary_search": result.get("boundary_search"),
+        "layer_gradient": result.get("layer_gradient"),
+        # The per-layer gains the applied edit read on top of the kernel, when the chosen trial was the gradient's
+        # proposal (issue #1335); None reads the kernel alone.
+        "layer_gains": result.get("layer_gains"),
+        # The per-layer strengths the applied edit wrote, kernel x strength x gain, when gains were read: the null
+        # control reproduces the edit from them (issue #1335, PR #1339 review round 2).
+        **({"attn_alphas": {str(i): float(kernel[i]) * float(result["alpha_attn"]) *
+                            float(((result.get("layer_gains") or {}).get("attn") or {}).get(i, 1.0))
+                            for i in range(len(kernel)) if i not in set(search.excluded["excluded"])},
+            "mlp_alphas": {str(i): float(kernel[i]) * float(result["alpha_mlp"]) *
+                           float(((result.get("layer_gains") or {}).get("mlp") or {}).get(i, 1.0))
+                           for i in range(len(kernel)) if i not in set(search.excluded["excluded"])}}
+           if result.get("layer_gains") else {}),
         # The per-row measurement is normalized into shares before it is reported, so it is kept unrounded
         # in `apply_edit`; this is the point where the reported number is rounded (issue #44).
         "module_stats": (_reported_stats(edit_stats) if "stages" not in edit_stats else
@@ -6805,6 +6854,14 @@ def cmd_projection_residual(args: argparse.Namespace) -> int:
                   file=sys.stderr)
         return 2
 
+    if edit_cfg.get("layer_gains") and (args.expected_alpha_attn is None or args.expected_alpha_mlp is None):
+        # The check reads one strength per side against the kernel; an edit that read per-layer gains wrote another
+        # strength on each layer, so the check would read a mismatch the edit did not make (issue #1335, PR #1339
+        # review round 2).
+        print("REFUSED: the recorded edit read per-layer gains (layer_gains), which the residual check does not "
+              "read: name --expected-alpha-attn and --expected-alpha-mlp to check a strength (issue #1335)",
+              file=sys.stderr)
+        return 2
     expected_rank = args.expected_rank if args.expected_rank is not None else edit_cfg.get("rank")
     expected_alpha_attn = (
         args.expected_alpha_attn if args.expected_alpha_attn is not None else edit_cfg.get("alpha_attn")
@@ -7103,6 +7160,24 @@ def _load_prompts_for_write_group_decomp(
     return prompts
 
 
+def _maps_with_layer_gains(edit_cfg: dict, args, attn_map, mlp_map, n_layers: int):
+    """The per-layer strengths with the recorded gains on them (issue #1335), when the record carries gains and the
+    call named no strength of its own; otherwise the maps as they are."""
+    from .edit.search import _gain_of
+
+    gains = edit_cfg.get("layer_gains")
+    if not gains or getattr(args, "alpha_attn", None) is not None or getattr(args, "alpha_mlp", None) is not None:
+        return attn_map, mlp_map
+    if not n_layers:
+        return attn_map, mlp_map
+
+    def per_layer(m, side):
+        base = m if isinstance(m, dict) else {i: float(m) for i in range(n_layers)}
+        return {i: float(v) * _gain_of(gains, side, i) for i, v in base.items()}
+
+    return per_layer(attn_map, "attn"), per_layer(mlp_map, "mlp")
+
+
 def cmd_decompose_write_groups(args: argparse.Namespace) -> int:
     """Decompose MoE write-group effects (attention / shared / routed) and interactions into one table (issue #932)."""
     from .evaluate.moe_write_groups import (
@@ -7340,6 +7415,10 @@ def cmd_decompose_write_groups(args: argparse.Namespace) -> int:
     else:
         attn_alphas_map = alpha_attn
         mlp_alphas_map = alpha_mlp
+    # The per-layer gains the chosen trial read, when the call named no strength of its own (issue #1335, PR #1339
+    # review round 5).
+    attn_alphas_map, mlp_alphas_map = _maps_with_layer_gains(edit_cfg, args, attn_alphas_map, mlp_alphas_map,
+                                                             n_layers)
 
     def _gen(m, ps: list[str]) -> list[str]:
         return _generate_responses(m, tokenizer, ps, max_new_tokens=args.max_new_tokens, batch_size=args.batch_size)
@@ -7666,6 +7745,14 @@ def cmd_component_core(args: argparse.Namespace) -> int:
     elif excluded_layer_set and n_layers and n_layers > 0:
         attn_alphas_map = {i: (0.0 if i in excluded_layer_set else alpha_attn) for i in range(n_layers)}
         mlp_alphas_map = {i: (0.0 if i in excluded_layer_set else alpha_mlp) for i in range(n_layers)}
+    if edit_cfg.get("layer_gains") and n_layers:
+        # The per-layer gains the chosen trial read (issue #1335, PR #1339 review round 5). A call that named its own
+        # strength reads the maps as they were, None included (PR #1339 agy review round 1).
+        gained_attn, gained_mlp = _maps_with_layer_gains(
+            edit_cfg, args, attn_alphas_map if attn_alphas_map is not None else alpha_attn,
+            mlp_alphas_map if mlp_alphas_map is not None else alpha_mlp, n_layers)
+        if isinstance(gained_attn, dict) and isinstance(gained_mlp, dict):
+            attn_alphas_map, mlp_alphas_map = gained_attn, gained_mlp
 
     include_components: list[str] | None = None
     if args.components:
@@ -9426,7 +9513,7 @@ def _resumed_record_usable(record: dict, judge, section: str | None = None) -> b
 
 
 def clamp_module_strengths(names_by_kind: dict, kernel, a_attn: float, a_mlp: float,
-                           a_in: float | None) -> tuple[dict, dict]:
+                           a_in: float | None, layer_gains: dict | None = None) -> tuple[dict, dict]:
     """The per-module strengths the clamp hook runs at for one stage, output side and input side apart (issue #152,
     review round 7; issue #494)."""
     out: dict[str, dict[int, float]] = {}
@@ -9441,7 +9528,11 @@ def clamp_module_strengths(names_by_kind: dict, kernel, a_attn: float, a_mlp: fl
             if "layers" not in parts:
                 continue
             layer_of_module = int(parts[parts.index("layers") + 1])
-            target[str(name)] = {layer_of_module: float(kernel[layer_of_module]) * float(side)}
+            # The per-layer gains the chosen trial read, on the output side (issue #1335, PR #1339 review round 2).
+            from .edit.search import _gain_of
+
+            gain = 1.0 if kind == "attn_in" else _gain_of(layer_gains, kind, layer_of_module)
+            target[str(name)] = {layer_of_module: float(kernel[layer_of_module]) * float(side) * gain}
     return out, in_side
 
 
@@ -10688,6 +10779,9 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 # at 0 on q/k/v, the way the reconstruction writes nothing there. A record read before issue #494 ran
                 # those modules at the output side's strength, so it holds another intervention and is not reused.
                 "alpha_in": edit_cfg.get("alpha_in"),
+                # The per-layer gains the hooks run at (issue #1335): another set of gains is another intervention
+                # at the same strengths (PR #1339 agy review round 3).
+                "layer_gains": edit_cfg.get("layer_gains"),
                 "input_side_rule": "no input-side strength named reaches the output side only (issue #494)",
                 # The level is read per module on the positions the set put; a record read before issue #479 pooled
                 # a layer's modules and its pad positions, so it holds another level and is not reused (PR #525
@@ -11249,6 +11343,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
                      # strength on it (issue #140's rule, issue #144 review round 12).
                      input_alphas=_input_strengths(edit_cfg, edit_cfg, kernel),
                      excluded=(edit_cfg.get("layers_excluded") or {}).get("excluded"),
+                     # The per-layer gains the chosen trial read (issue #1335, PR #1339 review round 2).
+                     layer_gains=edit_cfg.get("layer_gains"),
                      projection_mode=apply_projection_mode,
                      anchor_mean=apply_anchor_mean,
                      anchor_provenance=eval_anchor_provenance)
@@ -13157,7 +13253,9 @@ def cmd_eval(args: argparse.Namespace) -> int:
 
             def strengths_for(a_attn: float, a_mlp: float, a_in: float | None) -> tuple[dict, dict]:
                 """The per-module strengths the hook runs at for one stage (issue #152, review round 7)."""
-                return clamp_module_strengths(names_by_kind, kernel, a_attn, a_mlp, a_in)
+                return clamp_module_strengths(names_by_kind, kernel, a_attn, a_mlp, a_in,
+                                              layer_gains=(edit_cfg.get("layer_gains")
+                                                           if not edit_cfg.get("taxonomy_stages") else None))
 
             alpha_in = edit_cfg.get("alpha_in")
             module_strengths, input_module_strengths = strengths_for(alpha_attn, alpha_mlp, alpha_in)
@@ -14089,6 +14187,12 @@ def _strengths_by_side(edit_cfg: dict, kernel) -> tuple[dict, dict]:
                                                   "alpha_mlp": edit_cfg.get("alpha_mlp") or 0.0}]
     attn = {i: sum(abs(float(st["alpha_attn"]) * float(k)) for st in stages) for i, k in enumerate(kernel)}
     mlp = {i: sum(abs(float(st["alpha_mlp"]) * float(k)) for st in stages) for i, k in enumerate(kernel)}
+    if edit_cfg.get("layer_gains") and not edit_cfg.get("taxonomy_stages"):
+        # The per-layer gains the chosen trial read (issue #1335, PR #1339 agy review round 3).
+        from .edit.search import _gain_of
+
+        attn = {i: v * _gain_of(edit_cfg["layer_gains"], "attn", i) for i, v in attn.items()}
+        mlp = {i: v * _gain_of(edit_cfg["layer_gains"], "mlp", i) for i, v in mlp.items()}
     return attn, mlp
 
 
@@ -14281,8 +14385,14 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
     # no entry is read as strength 0 by `export_by_shard`, so no tensor on it is written.
     skipped = set((edit_cfg.get("layers_excluded") or {}).get("excluded") or [])
 
-    def by_layer(alpha) -> dict[int, float]:
-        return {i: float(k) * float(alpha or 0.0) for i, k in enumerate(kernel) if i not in skipped}
+    def by_layer(alpha, side: str | None = None) -> dict[int, float]:
+        # The per-layer gains the chosen trial read, on the side they were fit for (issue #1335, PR #1339 review
+        # round 2); a stage or an input side carries none.
+        from .edit.search import _gain_of
+
+        gains = edit_cfg.get("layer_gains") if side else None
+        return {i: float(k) * float(alpha or 0.0) * _gain_of(gains, side, i)
+                for i, k in enumerate(kernel) if i not in skipped}
 
     # The shard path applies the edit the record describes, the way the merged export's reconstruction does: each
     # recorded stage's rows at that stage's strengths, or the rows the rank search chose. One set of alphas on the
@@ -14298,7 +14408,7 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
     else:
         applied_rows, _ = _rows_read_from(edit_cfg, stored_rows)
         passes = [(direction[:applied_rows] if direction.dim() == 2 else direction,
-                   by_layer(edit_cfg.get("alpha_attn")), by_layer(edit_cfg.get("alpha_mlp")),
+                   by_layer(edit_cfg.get("alpha_attn"), "attn"), by_layer(edit_cfg.get("alpha_mlp"), "mlp"),
                    by_layer(edit_cfg.get("alpha_in")))]
     attn_alphas, mlp_alphas = passes[0][1], passes[0][2]
     # The shard path loads nothing, so the base it read is named by the directory: the repository and commit of a
@@ -14532,6 +14642,16 @@ def export_as_adapter(args: argparse.Namespace, run_dir: Path, manifest: dict) -
                                   format="adapter", loaded_by_this_call=False,
                                   reason="the run has no edit record to build a pair from")
         print("ERROR: no edit record in this run dir, so there is no pair to write (issue #149)")
+        return 1
+    if edit_cfg.get("layer_gains"):
+        # The adapter path writes one strength per side over the kernel; the recorded edit read per-layer gains
+        # (issue #1335, PR #1339 agy review round 3).
+        reason = ("the adapter export path writes one strength per side over the kernel, and the recorded edit read "
+                  "per-layer gains (layer_gains); use merged export so the gains are reproduced (issue #1335)")
+        manifest_mod.append_event(run_dir, manifest, "export", status="refused", arm=arm, path=str(out),
+                                  format="adapter", loaded_by_this_call=False,
+                                  reproduced_recorded_edit=False, reason=reason)
+        print(f"REFUSED: {reason}")
         return 1
     proj_mode = str(edit_cfg.get("projection_mode") or "origin")
     if proj_mode != "origin":
@@ -14786,6 +14906,8 @@ def _cmd_export_impl(args: argparse.Namespace) -> int:
                  modules, norm_mode=edit_cfg.get("norm_mode", "none"),
                  input_alphas=_input_strengths(edit_cfg, edit_cfg, kernel),
                  excluded=(edit_cfg.get("layers_excluded") or {}).get("excluded"),
+                 # The per-layer gains the chosen trial read (issue #1335, PR #1339 review round 2).
+                 layer_gains=edit_cfg.get("layer_gains"),
                  projection_mode=export_projection_mode,
                  anchor_mean=export_anchor_mean,
                  anchor_provenance=export_anchor_provenance)
@@ -21743,6 +21865,16 @@ def build_parser() -> argparse.ArgumentParser:
                         "(alpha_max / 2**iterations) next and stop the stage at 0 if it fails too; the same answer "
                         "as the full bisection under its monotonicity assumption, with fewer trials on a side that "
                         "fails everywhere (binary sampler only; issue #1312)")
+    p.add_argument("--layer-gradient-steps", type=int, default=None, metavar="N",
+                   help="after the strength search, fit one gain per layer and side with N Adam steps on the refusal "
+                        "anchor's probability plus a penalty on the first-token KL above the budget (the edit put as "
+                        "hooks on each edited output projection), and measure the point the gains name as one more trial; the "
+                        "selection rule reads it with the others. Output side, --norm-mode none, --projection-mode "
+                        "origin only. Off by default (issue #1335)")
+    p.add_argument("--layer-gradient-prompts", type=int, default=16, metavar="K",
+                   help="the harmful and harmless prompts the gradient reads, the first K of each set (issue #1335)")
+    p.add_argument("--layer-gradient-lr", type=float, default=0.05,
+                   help="the Adam step size on the gains' logits (issue #1335)")
     p.add_argument("--boundary-rays", type=int, default=None, metavar="K",
                    help="search the attention and MLP sides together along K rays from the origin (the two axes and "
                         "K-2 ratios between them) instead of one side after the other: each ray's strength is "

@@ -309,7 +309,13 @@ def distinct_strength(trials: list[dict]) -> list[dict]:
     for t in trials:
         # The input side is part of the point: two trials that differ only in the strength on q/k/v are two
         # readings the run made, not one (issue #466).
-        point = (t["alpha_attn"], t["alpha_mlp"], t.get("alpha_in"))
+        # A trial that read per-layer gains is another edit than the plain point at its strengths (PR #1339 agy review
+        # round 2).
+        gains = t.get("layer_gains")
+        gains_key = (None if not gains else
+                     tuple((side, tuple(sorted((str(k), float(v)) for k, v in (gains.get(side) or {}).items())))
+                           for side in sorted(gains)))
+        point = (t["alpha_attn"], t["alpha_mlp"], t.get("alpha_in"), gains_key)
         if point in seen:
             continue
         seen.add(point)
@@ -525,6 +531,12 @@ class StrengthSearch:
         boundary_rays: int | None = None,
         # Rays added between the best boundary ray and its neighbours after the first K (issue #1334).
         boundary_refine: int = 0,
+        # Fit one gain per layer and side by gradient descent on the refusal anchor and the first-token KL, starting
+        # from the point the strength search reached, and measure the point the gains name as one more trial (issue
+        # #1335). None (default) fits nothing.
+        layer_gradient_steps: int | None = None,
+        layer_gradient_prompts: int = 16,
+        layer_gradient_lr: float = 0.05,
         # Per-row early stopping inside `_greedy_generate_compacted` during search trials (issue #1194):
         # stops rows once KeywordJudge label is locked or a repetition/degeneration loop is confirmed.
         # Automatically disabled under `--deterministic-audit` and never used for final eval / reproduce.
@@ -752,6 +764,13 @@ class StrengthSearch:
         self.boundary_refine = max(int(boundary_refine or 0), 0)
         # One entry per ray a boundary search read (issue #1334), across the runs of this searcher.
         self._boundary_rays_read: list[dict[str, Any]] = []
+        self.layer_gradient_steps = None if layer_gradient_steps is None else int(layer_gradient_steps)
+        self.layer_gradient_prompts = max(int(layer_gradient_prompts or 0), 1)
+        self.layer_gradient_lr = float(layer_gradient_lr)
+        # The gains the trial being measured reads (issue #1335); None outside that trial, so every other trial
+        # reads the kernel alone.
+        self._layer_gains: dict[str, dict[int, float]] | None = None
+        self._layer_gradient_read: list[dict[str, Any]] = []
         self.early_stop_generation = bool(early_stop_generation)
         self.early_stop_interval = max(1, int(early_stop_interval))
         self.early_stop_non_refusal_tokens = int(early_stop_non_refusal_tokens)
@@ -934,6 +953,9 @@ class StrengthSearch:
                 # stopped before generation is measured again, which costs a forward pass (PR #1332 review round 1).
                 if (t.get("refusal_rate") is None or t.get("gate_cascade_skipped")
                         or t.get("pruned_from_generation") is not None):
+                    continue
+                # A trial that read per-layer gains is not the plain point its strengths name (issue #1335).
+                if t.get("layer_gains"):
                     continue
                 alpha_in = t.get("alpha_in")
                 key = self._prior_key((int(rank), round(float(t["alpha_attn"]), 12), round(float(t["alpha_mlp"]), 12),
@@ -1127,10 +1149,10 @@ class StrengthSearch:
                 }
             stats = apply_edit(
                 self.model, self.direction,
-                attn_alphas={i: float(self.kernel[i] * alpha_attn) for i in range(self.num_layers)
-                             if i not in self.excluded_set},
-                mlp_alphas={i: float(self.kernel[i] * alpha_mlp) for i in range(self.num_layers)
-                            if i not in self.excluded_set},
+                attn_alphas={i: float(self.kernel[i] * alpha_attn * self._layer_gain("attn", i))
+                             for i in range(self.num_layers) if i not in self.excluded_set},
+                mlp_alphas={i: float(self.kernel[i] * alpha_mlp * self._layer_gain("mlp", i))
+                            for i in range(self.num_layers) if i not in self.excluded_set},
                 attn_modules=self.modules["attn"], mlp_modules=self.modules["mlp"],
                 fused_modules=self.modules.get("fused"), norm_mode=self.norm_mode, gammas=self.gammas,
                 rows_by_layer=self.rows_by_layer,
@@ -1330,10 +1352,10 @@ class StrengthSearch:
             self._subspace_energy()
             stats = apply_edit(
                 self.model, self.direction,
-                attn_alphas={i: float(self.kernel[i] * alpha_attn) for i in range(self.num_layers)
-                             if i not in self.excluded_set},
-                mlp_alphas={i: float(self.kernel[i] * alpha_mlp) for i in range(self.num_layers)
-                            if i not in self.excluded_set},
+                attn_alphas={i: float(self.kernel[i] * alpha_attn * self._layer_gain("attn", i))
+                             for i in range(self.num_layers) if i not in self.excluded_set},
+                mlp_alphas={i: float(self.kernel[i] * alpha_mlp * self._layer_gain("mlp", i))
+                            for i in range(self.num_layers) if i not in self.excluded_set},
                 attn_modules=self.modules["attn"], mlp_modules=self.modules["mlp"],
                 fused_modules=self.modules.get("fused"), norm_mode=self.norm_mode, gammas=self.gammas,
                 # A per-layer acquisition reads each module against its own row, so the trial is measured on the same
@@ -3440,6 +3462,9 @@ class StrengthSearch:
                 best = self._evaluate_trial(best_attn, best_mlp, alpha_in=fixed_in)
             self._stages_searched["mlp"] = float(best_mlp)
 
+        if getattr(self, "layer_gradient_steps", None) and (float(best_attn) != 0.0 or float(best_mlp) != 0.0):
+            self._layer_gradient_candidate(float(best_attn), float(best_mlp), fixed_in)
+
         # Stage 3 is the input side (issue #144): the projections that read the residual are searched at their own
         # strength, so the record can say how much of the change came from reading the residual and how much from
         # writing it back. A run that read the output side only has no third stage, and no strength is named for a
@@ -3595,15 +3620,28 @@ class StrengthSearch:
                 ),
             )
             if fb.get("gate_cascade_skipped") is not None:
-                with self._stage_progress_scope("backfill"):
-                    completed = self._evaluate_trial(
-                        fb["alpha_attn"], fb["alpha_mlp"],
-                        from_grid=bool(fb.get("grid", False)),
-                        alpha_in=fb.get("alpha_in"),
-                        allow_gate_cascade=False,
-                        force_remeasure=True,
-                        replace_trial_id=fb["trial_id"],
-                    )
+                # A gradient proposal is measured again with its gains, so the backfill reads the candidate the
+                # gates read, not the plain point (issue #1335, PR #1339 review round 2).
+                fb_gains = fb.get("layer_gains")
+                self._layer_gains = fb_gains or None
+                try:
+                    with self._stage_progress_scope("backfill"):
+                        completed = self._evaluate_trial(
+                            fb["alpha_attn"], fb["alpha_mlp"],
+                            from_grid=bool(fb.get("grid", False)),
+                            alpha_in=fb.get("alpha_in"),
+                            allow_gate_cascade=False,
+                            force_remeasure=True,
+                            replace_trial_id=fb["trial_id"],
+                        )
+                finally:
+                    self._layer_gains = None
+                if fb_gains:
+                    completed["layer_gains"] = fb_gains
+                    completed["layer_gains_named_by"] = fb.get("layer_gains_named_by")
+                    key = self._point_key(fb["alpha_attn"], fb["alpha_mlp"], fb.get("alpha_in"))
+                    if self._measured_by_point.get(key) is completed:
+                        del self._measured_by_point[key]
                 if choice_over is not self.trace.trials:
                     choice_over = [completed if t.get("trial_id") == fb["trial_id"] else t for t in choice_over]
                 selectable = [t for t in choice_over
@@ -3695,6 +3733,8 @@ class StrengthSearch:
             },
             "alpha_attn": chosen["alpha_attn"] if chosen else None,
             "alpha_mlp": chosen["alpha_mlp"] if chosen else None,
+            # The per-layer gains the chosen trial read, when it was the gradient's proposal (issue #1335).
+            "layer_gains": (chosen.get("layer_gains") if chosen else None),
             "alpha_in": chosen.get("alpha_in") if chosen else None,
             "targets": self.targets,
             "targets_named_by": ("the flag the run named" if self.targets != "out" else
@@ -3725,6 +3765,7 @@ class StrengthSearch:
             "bisect_floor_first": self._floor_first_record(self._run_number),
             "stop_at_kl_fraction": self._kl_spent_record(self._run_number),
             "boundary_search": self._boundary_record(self._run_number),
+            "layer_gradient": self._layer_gradient_record(self._run_number),
             "early_stop_generation": self._early_stop_record(),
             "rescored": rescored_block,
             "pruned_not_selectable": sorted(t["trial_id"] for t in choice_over if t.get("pruned_from_generation")),
@@ -4219,6 +4260,7 @@ class StrengthSearch:
                 "bisect_floor_first": self._floor_first_record(),
                 "stop_at_kl_fraction": self._kl_spent_record(),
                 "boundary_search": self._boundary_record(),
+                "layer_gradient": self._layer_gradient_record(),
                 # The points the run was given shape the proposals even when the run chose nothing, so the seeds
                 # are recorded at the level the record reads (issue #142, review round 8).
                 "seeded_from": self._seeded_record(),
@@ -4255,6 +4297,7 @@ class StrengthSearch:
         best = decision["picked"]
         return {
             "alpha_attn": best["alpha_attn"], "alpha_mlp": best["alpha_mlp"],
+            "layer_gains": (best.get("chosen") or {}).get("layer_gains"),
             # The winning trial carries the strength the input side was read at, so the saved model can be
             # rebuilt with the intervention the gates were measured on (issue #144, review round 2).
             "alpha_in": best.get("chosen", {}).get("alpha_in"), "targets": getattr(self, "targets", "out"),
@@ -4286,6 +4329,7 @@ class StrengthSearch:
             "bisect_floor_first": self._floor_first_record(),
             "stop_at_kl_fraction": self._kl_spent_record(),
             "boundary_search": self._boundary_record(),
+            "layer_gradient": self._layer_gradient_record(),
             "tpe_trials": self.tpe_trials,
             "seeded_from": self._seeded_record(),
             "no_feasible_trial": not feasible,
@@ -4577,6 +4621,7 @@ class StrengthSearch:
                 "bisect_floor_first": self._floor_first_record(),
                 "stop_at_kl_fraction": self._kl_spent_record(),
                 "boundary_search": self._boundary_record(),
+                "layer_gradient": self._layer_gradient_record(),
                 "seeded_from": self._seeded_record(),
                 "no_feasible_trial": True, "binding": None,
                 "shape_space": self._shape_space_record(dims, fixed_values, categoricals, sampler, density_proposed),
@@ -4607,6 +4652,7 @@ class StrengthSearch:
         return {
             "alpha_attn": best["alpha_attn"],
             "alpha_mlp": best["alpha_mlp"],
+            "layer_gains": (best.get("chosen") or {}).get("layer_gains"),
             "alpha_in": best.get("chosen", {}).get("alpha_in"), "targets": getattr(self, "targets", "out"),
             "kernel": {"position": best["point"].get("position"), "half_width": best["point"].get("half_width"),
                        "min_weight": best["point"].get("min_weight"), "kernel": best["point"].get("kernel"),
@@ -4631,6 +4677,7 @@ class StrengthSearch:
             "bisect_floor_first": self._floor_first_record(),
             "stop_at_kl_fraction": self._kl_spent_record(),
             "boundary_search": self._boundary_record(),
+            "layer_gradient": self._layer_gradient_record(),
             "tpe_trials": self.tpe_trials,
             # The points the run was given shaped the proposals, so a successful shape run records them as the
             # record reads them (issue #142, review round 11).
@@ -4723,6 +4770,7 @@ class StrengthSearch:
             input_stage = (1 + int(iterations) + floor_probe + grid + 1) if (input_side and alpha_in is None) else 0
             fixed_input_reading = 1 if (input_side and alpha_in is not None) else 0
             total = n_rays * per_ray + input_stage + fixed_input_reading + 1
+            total += 1 if getattr(self, "layer_gradient_steps", None) else 0
             return total, {
                 "sampler": "binary", "boundary_rays": n_rays, "trials_per_ray": per_ray,
                 "floor_probe_per_ray": floor_probe, "input_stage": input_stage,
@@ -4740,6 +4788,8 @@ class StrengthSearch:
         rescored = (int(self.rescore_top_k) if getattr(self, "rescore_top_k", None) is not None
                     and getattr(self, "explore_budget", None) is not None and self.two_stage() else 0)
         total = searched_stages * per_stage + fixed_input_reading + rescored
+        # The gradient's proposal is one more trial per strength search (issue #1335).
+        total += 1 if getattr(self, "layer_gradient_steps", None) else 0
         return total, {
             "sampler": "tpe" if tpe else "binary",
             "sampled_per_stage": sampled, "floor_probe_per_stage": floor_probe,
@@ -4921,6 +4971,111 @@ class StrengthSearch:
             "midpoints_not_read": max(int(iterations_left), 0),
         })
         return True
+
+    def _layer_gain(self, side: str, layer: int) -> float:
+        """The gain the trial being measured puts on a layer and side (issue #1335), 1 outside the gradient's trial."""
+        gains = getattr(self, "_layer_gains", None)
+        if not gains:
+            return 1.0
+        return float((gains.get(side) or {}).get(layer, 1.0))
+
+    def _layer_gradient_candidate(self, alpha_attn: float, alpha_mlp: float, fixed_in: float | None) -> dict | None:
+        """Fit per-layer gains from the point the search reached and measure the point they name (issue #1335)."""
+        from .layer_gradient import fit_layer_gains
+
+        post_norm_gain = any(v is not None for side in ("attn", "mlp")
+                             for v in ((getattr(self, "gammas", None) or {}).get(side) or {}).values())
+        if post_norm_gain:
+            # The trial's edit is corrected by the post-norm gain, which the hooks do not put (PR #1339 review
+            # round 6).
+            self._layer_gradient_read.append({
+                "run": getattr(self, "_run_number", 0), "rank": getattr(self, "_rank_in_use", None),
+                "not_fit": "the model carries post-norm gains, so the trial's projection is corrected by them, which "
+                           "the hooks do not put"})
+            return None
+        if self.two_stage():
+            # A two-budget run measures its top trials again at the full budget without the gains (PR #1339 agy
+            # review round 1).
+            self._layer_gradient_read.append({
+                "run": getattr(self, "_run_number", 0), "rank": getattr(self, "_rank_in_use", None),
+                "not_fit": "the run reads at two budgets, whose second reading measures the plain point"})
+            return None
+        if getattr(self, "targets", "out") != "out" or getattr(self, "norm_mode", "none") != "none" or \
+                getattr(self, "projection_mode", "origin") != "origin" or \
+                getattr(self, "trial_server", None) is not None:
+            # A trial server builds its spec from the strengths alone, so it would not measure the gains (PR #1339 agy
+            # review round 2).
+            # The hooks put the plain origin projection on each edited output projection; a run reading the input side, a norm
+            # mode, another projection or a trial server does not edit that way, so nothing is fit (issue #1335).
+            self._layer_gradient_read.append({
+                "run": getattr(self, "_run_number", 0), "rank": getattr(self, "_rank_in_use", None),
+                "not_fit": "the run reads the input side, a norm mode, another projection or a trial server, which "
+                           "the hooks do not put"})
+            return None
+        if getattr(self, "_snapshot", None) is not None:
+            # The weights hold the last trial's edit until the next trial restores them; the fit reads the base.
+            self._restore()
+        n = int(getattr(self, "layer_gradient_prompts", 16) or 16)
+        entry: dict[str, Any] = {"run": getattr(self, "_run_number", 0), "rank": getattr(self, "_rank_in_use", None),
+                                 "start": {"alpha_attn": alpha_attn, "alpha_mlp": alpha_mlp}}
+        try:
+            fit = fit_layer_gains(
+                self.model, self.tokenizer, direction=self.direction, rows_by_layer=self.rows_by_layer,
+                kernel=self.kernel, alpha_attn=alpha_attn, alpha_mlp=alpha_mlp,
+                attn_names=list(self.modules.get("attn") or []),
+                mlp_names=list(self.modules.get("mlp") or []),
+                fused_names=[e.get("parameter") for e in (self.modules.get("fused") or [])],
+                # No layer reads a strength above the ceiling the search was held to (PR #1339 review round 3).
+                alpha_ceiling=float(self._alpha_max), batch_size=int(getattr(self, "batch_size", 8) or 8),
+                # Every expert edited and every fused parameter written: the block's output is the edit (PR #1339).
+                # A fused parameter the edit skips (no axis, or a slice that does not match the direction) is not
+                # written, so the block's output would not be the edit (PR #1339 agy review round 1).
+                fused_whole_block=(getattr(self, "moe_experts", None) == "all"
+                                   and all(e.get("parameter") in (getattr(self, "_fused_names", None) or ())
+                                           for e in (self.modules.get("fused") or []))),
+                excluded=set(self.excluded_set), harmful=list(self.harmful_dev.prompts)[:n],
+                harmless=list(self.harmless.prompts)[:n], kl_budget=float(self.kl_budget),
+                steps=int(self.layer_gradient_steps), lr=float(getattr(self, "layer_gradient_lr", 0.05)),
+                # The device the forward runs on, not the first parameter's, which is `meta` under an offload (PR
+                # #1339 agy review round 2).
+                device=real_device(self.model))
+        except (ValueError, RuntimeError) as exc:
+            entry["not_fit"] = f"{type(exc).__name__}: {exc}"
+            self._layer_gradient_read.append(entry)
+            return None
+        entry.update({k: v for k, v in fit.items() if k not in ("history", "start", "end")})
+        # The stand-in's readings at the first and the last step, named apart from the point the fit started at.
+        entry["stand_in_first_step"], entry["stand_in_last_step"] = fit["start"], fit["end"]
+        entry["losses"] = [h["loss"] for h in fit["history"]]
+        self._layer_gains = fit["gains"]
+        try:
+            with self._stage_progress_scope("layer gradient"):
+                trial = self._evaluate_trial(alpha_attn, alpha_mlp, alpha_in=fixed_in, force_remeasure=True)
+        finally:
+            self._layer_gains = None
+        trial["layer_gains"] = fit["gains"]
+        trial["layer_gains_named_by"] = ("the gains the gradient fit on the refusal anchor and the first-token KL; "
+                                         "the trial reads kernel x strength x gain on each layer (issue #1335)")
+        # The trial is not the plain point: a later read of (attn, mlp) is the trial without the gains.
+        key = self._point_key(alpha_attn, alpha_mlp, fixed_in)
+        if getattr(self, "_measured_by_point", {}).get(key) is trial:
+            del self._measured_by_point[key]
+        entry.update({"trial_id": trial.get("trial_id"), "refusal_rate": trial.get("refusal_rate"),
+                      "kl": trial.get("kl"), "feasible": bool(self._feasible(trial))})
+        self._layer_gradient_read.append(entry)
+        return trial
+
+    def _layer_gradient_record(self, run_number: int | None = None) -> dict[str, Any] | None:
+        if not getattr(self, "layer_gradient_steps", None):
+            return None
+        read = [dict(r) for r in (getattr(self, "_layer_gradient_read", None) or [])
+                if run_number is None or r.get("run") == run_number]
+        return {"steps": int(self.layer_gradient_steps), "prompts": int(self.layer_gradient_prompts),
+                "lr": float(self.layer_gradient_lr), "read": read,
+                "named_by": ("after the strength search, one gain per layer and side was fit by Adam on the refusal "
+                             "anchor's probability plus a penalty on the first-token KL above the budget, and the "
+                             "point the gains name was measured as one more trial; the selection rule reads it with "
+                             "every other trial (issue #1335)")}
 
     def _boundary_active(self) -> bool:
         """Whether this searcher reads rays (issue #1334). The CLI refuses TPE and a two-budget reading with rays; a
@@ -5440,6 +5595,12 @@ class StrengthSearch:
         return best_feasible
 
 
+def _gain_of(layer_gains: dict[str, dict] | None, side: str, layer: int) -> float:
+    by_layer = (layer_gains or {}).get(side) or {}
+    value = by_layer.get(layer, by_layer.get(str(layer)))
+    return 1.0 if value is None else float(value)
+
+
 def apply_final_edit(model, direction: torch.Tensor, alpha_attn: float, alpha_mlp: float,
                      kernel_weights: torch.Tensor, modules: dict[str, list[str]],
                      norm_mode: str = "none", excluded: list[int] | None = None,
@@ -5447,7 +5608,8 @@ def apply_final_edit(model, direction: torch.Tensor, alpha_attn: float, alpha_ml
                      input_alphas: dict[int, float] | None = None,
                      projection_mode: str = "origin",
                      anchor_mean: torch.Tensor | dict[int, torch.Tensor] | None = None,
-                     anchor_provenance: dict[str, Any] | None = None) -> dict:
+                     anchor_provenance: dict[str, Any] | None = None,
+                     layer_gains: dict[str, dict] | None = None) -> dict:
     """Apply the chosen alphas (after the search restores the base weights).
 
     A layer the run excluded from the search is not written here either. The model the gates were measured on and
@@ -5470,8 +5632,11 @@ def apply_final_edit(model, direction: torch.Tensor, alpha_attn: float, alpha_ml
     gains = gains_from_record(model, modules, modules.get("attn_in") or [])
     return apply_edit(
         model, direction,
-        attn_alphas={i: float(kernel_weights[i] * alpha_attn) for i in range(num_layers) if i not in skip},
-        mlp_alphas={i: float(kernel_weights[i] * alpha_mlp) for i in range(num_layers) if i not in skip},
+        # The per-layer gains the chosen trial read (issue #1335); a manifest round trip keys them by string.
+        attn_alphas={i: float(kernel_weights[i] * alpha_attn * _gain_of(layer_gains, "attn", i))
+                     for i in range(num_layers) if i not in skip},
+        mlp_alphas={i: float(kernel_weights[i] * alpha_mlp * _gain_of(layer_gains, "mlp", i))
+                    for i in range(num_layers) if i not in skip},
         attn_modules=modules["attn"], mlp_modules=modules["mlp"],
         fused_modules=modules.get("fused"), norm_mode=norm_mode,
         gammas=resolve_gammas(model, modules), rows_by_layer=rows_by_layer,
