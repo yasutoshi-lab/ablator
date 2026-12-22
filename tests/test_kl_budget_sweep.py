@@ -115,3 +115,23 @@ def test_the_cli_refuses_a_sweep_it_cannot_read(tmp_path, capsys):
                         (["--kl-budget-sweep", "0.1:0.5:0.1", "--search-sampler", "tpe"], "TPE")):
         assert cli.main([*base, *extra]) == 2
         assert said in capsys.readouterr().err
+
+
+def test_a_feasible_choice_is_preferred_when_none_reaches_and_a_tiny_step_is_refused(tiny_model_and_tokenizer,
+                                                                                      monkeypatch):
+    """PR #1340 review round 1."""
+    search, basis, base = _searcher(tiny_model_and_tokenizer)
+
+    def fake_rank_search(directions, base_model, **kw):
+        b = search.kl_budget
+        # The looser budget's choice refuses less but fails the over-refusal gate.
+        chosen = {"trial_id": int(b * 10), "refusal_rate": 0.3 if b < 0.15 else 0.1, "kl": b,
+                  "kl_ok": True, "over_ok": b < 0.15, "capability_ok": True, "energy_ok": True}
+        return {"chosen": chosen, "rank": 1, "rank_trials": [], "rank_order": {}}
+
+    monkeypatch.setattr(search, "run_rank_search", fake_rank_search)
+    for mode in ("minimal", "thorough"):
+        done = search.run_kl_budget_sweep(basis, base, budgets=[0.1, 0.2], mode=mode, refine_step=0.5)
+        assert done["chosen"]["over_ok"] is True, mode
+    with pytest.raises(ValueError, match="more than"):
+        search.run_kl_budget_sweep(basis, base, budgets=[0.1, 0.2], refine_step=1e-12)

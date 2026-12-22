@@ -297,6 +297,10 @@ def assess_beta_plus_gate(
     }
 
 
+# The most budgets the KL sweep's refinement reads between two budgets (issue #1337, PR #1340 review round 1).
+MAX_SWEEP_REFINE_BUDGETS = 200
+
+
 def distinct_strength(trials: list[dict]) -> list[dict]:
     """The trials, one per strength the run read (issue #142, review round 7).
 
@@ -3917,6 +3921,11 @@ class StrengthSearch:
             raise ValueError("the budgets have to be above 0")
         if not refine_step > 0:
             raise ValueError("refine_step has to be above 0")
+        # The widest step the refinement can fill, read before any budget is searched (PR #1340 review round 1).
+        widest = max([b2 - b1 for b1, b2 in zip(budgets, budgets[1:])] or [0.0])
+        if widest / float(refine_step) > MAX_SWEEP_REFINE_BUDGETS:
+            raise ValueError(f"refine_step {refine_step} fills the widest step {widest:g} with more than "
+                             f"{MAX_SWEEP_REFINE_BUDGETS} budgets")
         named_budget = self.kl_budget
         read: dict[float, dict] = {}
         order: list[float] = []
@@ -3926,8 +3935,10 @@ class StrengthSearch:
                      and r["chosen"].get("kl") is not None and float(r["chosen"]["kl"]) <= b + 1e-12]
             if not cands:
                 return None
-            # Reached first, then the selection rule, then the smaller budget.
+            # Reached first, then a choice that passes the gates, then the selection rule, then the smaller budget
+            # (PR #1340 review round 1).
             return min(cands, key=lambda c: (not self._sweep_reached(c[1]["chosen"]),
+                                             not self._feasible(c[1]["chosen"]),
                                              self._select_key(c[1]["chosen"]), c[0]))
 
         def run_at(b: float) -> dict:
@@ -4006,7 +4017,7 @@ class StrengthSearch:
                     p = pooled(b)
                     c = (p[1].get("chosen") or {}) if p else {}
                     cap = c.get("capability_excess")
-                    return (not (p and self._sweep_reached(c)),
+                    return (not (p and self._sweep_reached(c)), not (p and self._feasible(c)),
                             float("inf") if c.get("refusal_rate") is None else float(c["refusal_rate"]),
                             float("inf") if cap is None else float(cap),
                             float("inf") if c.get("kl") is None else float(c["kl"]), b)

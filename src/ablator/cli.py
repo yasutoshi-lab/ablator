@@ -75,7 +75,7 @@ from .edit.sampler import SHAPE_DIMS
 from .edit import router as router_arm
 from .edit import transplant as transplant_arm
 from .edit import input_gain
-from .edit.search import StrengthSearch, apply_final_edit
+from .edit.search import MAX_SWEEP_REFINE_BUDGETS, StrengthSearch, apply_final_edit
 from .edit.weights import (
     EXPERT_SCOPES,
     NORM_RULE,
@@ -4352,8 +4352,14 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             budgets = _sweep_budgets(sweep)
         except ValueError as exc:
             budgets, problem = [], f"--kl-budget-sweep: {exc}"
-        if problem is None and float(getattr(args, "kl_sweep_refine_step", 0.025) or 0) <= 0:
-            problem = "--kl-sweep-refine-step has to be above 0"
+        step = float(getattr(args, "kl_sweep_refine_step", 0.025) or 0)
+        widest = max([b2 - b1 for b1, b2 in zip(budgets, budgets[1:])] or [0.0])
+        if problem is None and not (math.isfinite(step) and step > 0):
+            problem = "--kl-sweep-refine-step has to be a finite number above 0"
+        elif problem is None and widest / step > MAX_SWEEP_REFINE_BUDGETS:
+            # PR #1340 review round 1.
+            problem = (f"--kl-sweep-refine-step {step} fills the widest step {widest:g} with more than "
+                       f"{MAX_SWEEP_REFINE_BUDGETS} budgets")
         elif problem is None and getattr(args, "search_sampler", "binary") == "tpe":
             problem = "--kl-budget-sweep reads the binary search's trials again at each budget; TPE is not read so"
         elif problem is None and (getattr(args, "rescore_top_k", None) and getattr(args, "explore_budget", None)
