@@ -360,3 +360,14 @@ def test_another_anchor_measure_is_refused(tmp_path, monkeypatch):
     args.anchor_measure = True
     monkeypatch.setattr(cli.manifest_mod, "load", lambda p: loads[str(p)])
     assert "--anchor-measure" in cli._reuse_earlier_trials(args, top, run_dir, search, **kw)
+
+
+def test_a_two_budget_rank_search_recorded_per_rank_is_refused(tmp_path, monkeypatch):
+    """PR #1332 review round 13: a rank search records its rescores on each rank's entry, and the call's flags name it."""
+    args, top, run_dir, search, kw, loads, loaded = _manifests(tmp_path)
+    earlier = loads[args.reuse_trials_from]
+    earlier["edit"]["rank_trials"][0]["rescored"] = [{"trial_id": 0}]
+    earlier["events"][0]["details"]["call_flags"].update(explore_budget=64, rescore_top_k=3)
+    monkeypatch.setattr(cli.manifest_mod, "load", lambda p: loads[str(p)])
+    why = cli._reuse_earlier_trials(args, top, run_dir, search, **kw)
+    assert "two-budget" in why and "--explore-budget" in why

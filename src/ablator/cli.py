@@ -662,7 +662,8 @@ def _reuse_earlier_trials(args: argparse.Namespace, manifest: dict, run_dir: Pat
     if getattr(search, "eval_judge_rescore", None) is not None:
         mismatches.append("the evaluation-judge rescore of the top candidates on this run: it reads each "
                           "candidate's responses, which a stored trial does not carry")
-    if edit.get("rescored") or search.two_stage():
+    if (edit.get("rescored") or search.two_stage()
+            or any(isinstance(e, dict) and e.get("rescored") for e in edit.get("rank_trials") or ())):
         mismatches.append("a two-budget reading (--rescore-top-k with --explore-budget) on either run: a stored "
                           "trial does not say which budget it was read at")
     same("generation budget", edit.get("overrefusal_gate_generation_budget"), search.max_new_tokens)
@@ -794,6 +795,10 @@ def _reuse_earlier_trials(args: argparse.Namespace, manifest: dict, run_dir: Pat
     # trial batch the card halved is not read as another setting (PR #1332 review round 7).
     if flags is not None:
         same("trial batch size", flags.get("trial_batch_size"), getattr(args, "trial_batch_size", None))
+        # A two-budget reading is named by the call's own flags, since a rank search records its rescores on each
+        # rank's entry and not on the edit record (PR #1332 review round 13).
+        if flags.get("explore_budget") is not None and flags.get("rescore_top_k") not in (None, 0):
+            mismatches.append("the earlier call read at two budgets (--explore-budget with --rescore-top-k)")
         # The anchor measurements a trial carries are read only when the search asks for them, so the anchor
         # settings have to match: a run asking for them would otherwise read trials without them (PR #1332 review
         # round 12).
