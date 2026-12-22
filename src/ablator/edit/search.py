@@ -936,8 +936,11 @@ class StrengthSearch:
         })
         # The over-refusal decision is read again on this run's gate from the count the earlier run judged, so a
         # different gate is not carried over in a stored decision (PR #1332 review round 1).
+        # A stored False can be a gate that could not be decided (no benign answer judged), not a count over the
+        # gate, so the decision is only tightened: it passes when the earlier run passed it and the count is within
+        # this run's gate (PR #1332 review round 2).
         if isinstance(prior.get("overrefusal"), (int, float)) and not isinstance(prior.get("overrefusal"), bool):
-            over_ok = bool(prior["overrefusal"] <= self.overrefusal_gate)
+            over_ok = bool(prior.get("over_ok")) and bool(prior["overrefusal"] <= self.overrefusal_gate)
             if over_ok != bool(prior.get("over_ok")):
                 result["over_ok_read_again"] = {"earlier": prior.get("over_ok"), "now": over_ok,
                                                 "gate": self.overrefusal_gate}

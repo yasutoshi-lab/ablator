@@ -91,19 +91,24 @@ def _manifests(tmp_path, **edit_overrides):
             "system_prompt_sha256": None, "moe_experts": "all", "targets": "out", "norm_mode": "none",
             "projection_mode": "origin", "kernel": {"position": 0.6, "half_width": 0.4, "min_weight": 0.0,
                                                     "kernel": "trapezoid"},
-            "layers_excluded": {"excluded": []}}
+            "layers_excluded": {"excluded": []}, "dev_harmful_prompt_hashes": cli._prompt_hashes(["h"]),
+            "config_read_from": str(tmp_path / "earlier.yaml")}
+    (tmp_path / "earlier.yaml").write_text("search: {}\n", encoding="utf-8")
+    (tmp_path / "now.yaml").write_text("search: {}\n", encoding="utf-8")
     edit.update(edit_overrides)
     top = {"model": "m", "provenance": {"revision": "r"}, "contrast_set": {"n": 1}}
     loads = {str(earlier_dir): {**top, "edit": edit}}
     args = argparse.Namespace(reuse_trials_from=str(earlier_dir), overrefusal_rate_max=None, moe_experts="all",
-                              norm_mode="none", degeneration_gate=None, capability_gate=None, energy_budget=None)
+                              norm_mode="none", degeneration_gate=None, capability_gate=None, energy_budget=None,
+                              anchor_mean_path=None)
     loaded: list = []
     search = SimpleNamespace(kl_budget=0.1, refusal_target=0.05, max_new_tokens=8, targets="out", excluded_set=set(),
                              batch_size=4, two_stage=lambda: False,
                              load_prior_trials=lambda by_rank, src: loaded.append((by_rank, src)))
     kw = dict(harmless=SimpleNamespace(prompts=["a"]), benign=SimpleNamespace(prompts=["b"]),
               kernel_shape={"position": 0.6, "half_width": 0.4, "min_weight": 0.0, "kernel": "trapezoid"},
-              projection_mode="origin", system_prompt_sha256=None)
+              projection_mode="origin", system_prompt_sha256=None, harmful_dev=SimpleNamespace(prompts=["h"]),
+              dev_read_as="the dev set extract recorded", config_path=tmp_path / "now.yaml")
     return args, top, run_dir, search, kw, loads, loaded
 
 
@@ -161,3 +166,25 @@ def test_only_trials_that_finished_generation_are_loaded_and_over_refusal_is_rea
     key = search._point_key(1.0, 0.0, 0.0)
     taken = search._take_prior_trial(search._prior_points[search._prior_key(key)], key, 1.0, 0.0, 0.0, False)
     assert taken["over_ok"] is False and taken["over_ok_read_again"]["gate"] == 20
+
+
+def test_an_undecided_over_refusal_gate_stays_failed(tiny_model_and_tokenizer):
+    """PR #1332 review round 2: a stored over_ok of False with a count of 0 (no benign answer judged) stays False."""
+    search, _, _ = _searcher(tiny_model_and_tokenizer)
+    search.load_prior_trials({1: [{"trial_id": 0, "alpha_attn": 1.0, "alpha_mlp": 0.0, "alpha_in": None, "kl": 0.01,
+                                   "refusal_rate": 0.5, "overrefusal": 0, "over_ok": False}]}, "runs/earlier")
+    search._rank_in_use = 1
+    key = search._point_key(1.0, 0.0, 0.0)
+    taken = search._take_prior_trial(search._prior_points[search._prior_key(key)], key, 1.0, 0.0, 0.0, False)
+    assert taken["over_ok"] is False
+
+
+def test_other_dev_prompts_config_or_an_anchor_are_refused(tmp_path, monkeypatch):
+    """PR #1332 review round 2."""
+    args, top, run_dir, search, kw, loads, loaded = _manifests(tmp_path)
+    (tmp_path / "now.yaml").write_text("search: {judge: other}\n", encoding="utf-8")
+    kw["harmful_dev"] = SimpleNamespace(prompts=["other"])
+    args.anchor_mean_path = "mu.pt"
+    monkeypatch.setattr(cli.manifest_mod, "load", lambda p: loads[str(p)])
+    why = cli._reuse_earlier_trials(args, top, run_dir, search, **kw)
+    assert "harmful dev prompts" in why and "edit config" in why and "anchored projection" in why

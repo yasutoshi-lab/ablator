@@ -532,7 +532,9 @@ def _directory_digest(path: Path) -> str | None:
 
 
 def _reuse_earlier_trials(args: argparse.Namespace, manifest: dict, run_dir: Path, search, *, harmless, benign,
-                          kernel_shape: dict, projection_mode: str, system_prompt_sha256) -> str | None:
+                          kernel_shape: dict, projection_mode: str, system_prompt_sha256,
+                          harmful_dev=None, dev_read_as: str | None = None,
+                          config_path: Path | None = None) -> str | None:
     """Load the trials the run `--reuse-trials-from` names into the strength search, or say why not (issue #1331).
 
     A trial is read in place of a measurement only when the earlier run measured on the same model, direction,
@@ -571,6 +573,37 @@ def _reuse_earlier_trials(args: argparse.Namespace, manifest: dict, run_dir: Pat
                           "trial does not say which budget it was read at")
     same("generation budget", edit.get("overrefusal_gate_generation_budget"), search.max_new_tokens)
     same("system prompt", edit.get("system_prompt_sha256"), system_prompt_sha256)
+    # The harmful dev prompts the refusal rate is read on: by their hashes when the earlier record names them, and
+    # otherwise only when both runs read the dev set extract recorded, which the contrast set above pins
+    # (PR #1332 review round 2).
+    if edit.get("dev_harmful_prompt_hashes") is not None and harmful_dev is not None:
+        same("harmful dev prompts", edit.get("dev_harmful_prompt_hashes"), _prompt_hashes(harmful_dev.prompts))
+    elif not (isinstance(manifest.get("contrast_set"), dict) and manifest["contrast_set"].get("dev_harmful")
+              and edit.get("dev_read_as") == dev_read_as):
+        mismatches.append("the harmful dev prompts cannot be shown to be the same: the earlier record names no "
+                          "prompt hashes and the two runs did not both read the dev set extract recorded")
+    # The judges, their language and the gates' measures are named by the edit config, so it has to be the same
+    # file content (PR #1332 review round 2).
+    earlier_config = edit.get("config_read_from")
+    try:
+        earlier_bytes = Path(earlier_config).read_bytes() if earlier_config else None
+    except OSError:
+        earlier_bytes = None
+    if earlier_bytes is None:
+        mismatches.append(f"the edit config the earlier run read ({earlier_config}) cannot be read, so its judges "
+                          "cannot be compared")
+    elif config_path is not None:
+        try:
+            now_bytes = Path(config_path).read_bytes()
+        except OSError:
+            now_bytes = None
+        if now_bytes != earlier_bytes:
+            mismatches.append(f"the edit config (earlier {earlier_config}, this call {config_path}) differs")
+    # An anchored projection edits against a mean the direction files need not carry, so only the plain projection
+    # is read across runs (PR #1332 review round 2).
+    if (projection_mode != "origin" or getattr(args, "anchor_mean_path", None)
+            or edit.get("anchor_mean_file") or edit.get("effective_direction_file")):
+        mismatches.append("an anchored projection on either run: the anchor is not pinned by the direction files")
     same("MoE experts", edit.get("moe_experts"), args.moe_experts)
     same("targets", edit.get("targets"), getattr(search, "targets", None))
     same("norm mode", edit.get("norm_mode"), args.norm_mode)
@@ -5139,7 +5172,9 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         if getattr(args, "reuse_trials_from", None):
             refused = _reuse_earlier_trials(args, manifest, run_dir, search, harmless=harmless, benign=benign,
                                             kernel_shape=kernel_shape, projection_mode=projection_mode,
-                                            system_prompt_sha256=search_sp["system_prompt_sha256"])
+                                            system_prompt_sha256=search_sp["system_prompt_sha256"],
+                                            harmful_dev=harmful_dev, dev_read_as=dev_read_as,
+                                            config_path=(config_dir(args.config_root) / "edit" / "default.yaml"))
             if refused:
                 print(f"REFUSED: --reuse-trials-from: {refused} (issue #1331)", file=sys.stderr)
                 return 2
@@ -5666,6 +5701,9 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         "overrefusal_gate_generation_budget": result.get("overrefusal_gate_generation_budget"),
         # The count the over-refusal gate allowed, so a later run that reads these trials can name it (issue #1331).
         "overrefusal_gate": result.get("overrefusal_gate"),
+        # The harmful dev prompts the refusal rates were read on, so a later run reading these trials can check
+        # them (issue #1331).
+        "dev_harmful_prompt_hashes": _prompt_hashes(harmful_dev.prompts),
         # System prompt condition used during dev/search for parity checks against final eval (issue #943).
         "system_prompt_condition": search_sp["condition"],
         "system_prompt_sha256": search_sp["system_prompt_sha256"],
