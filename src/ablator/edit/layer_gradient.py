@@ -168,6 +168,8 @@ def fit_layer_gains(model, tokenizer, *, direction: torch.Tensor, rows_by_layer:
     graph."""
     if steps < 1:
         raise ValueError("steps has to be at least 1")
+    if not (math.isfinite(float(lr)) and float(lr) > 0):
+        raise ValueError(f"lr has to be a finite number above 0, got {lr}")
     if not 1.0 < gain_max:
         raise ValueError("gain_max has to be above 1, so the starting gain of 1 is inside the range")
     if fused_names and not fused_whole_block:
@@ -189,6 +191,7 @@ def fit_layer_gains(model, tokenizer, *, direction: torch.Tensor, rows_by_layer:
             whole_blocks[layer] = block
     if float(alpha_mlp) == 0.0:
         blocks["mlp"] = {}
+        whole_blocks = {}
     if float(alpha_attn) == 0.0:
         blocks["attn"] = {}
     layers = sorted(set(blocks["attn"]) | set(blocks["mlp"]))

@@ -4328,6 +4328,9 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             problem = f"--layer-gradient-steps has to be at least 1, got {steps}"
         elif int(getattr(args, "layer_gradient_prompts", 16) or 0) < 1:
             problem = "--layer-gradient-prompts has to be at least 1"
+        elif not (math.isfinite(float(getattr(args, "layer_gradient_lr", 0.05))) and
+                  float(getattr(args, "layer_gradient_lr", 0.05)) > 0):
+            problem = f"--layer-gradient-lr has to be a finite number above 0, got {args.layer_gradient_lr}"
         elif getattr(args, "edit_targets", None) not in (None, "out"):
             problem = ("--layer-gradient-steps reads the output side only: the hooks project each edited output projection, "
                        "which is not the input side's edit")
@@ -5207,7 +5210,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             boundary_refine=int(getattr(args, "boundary_refine", 0) or 0),
             layer_gradient_steps=getattr(args, "layer_gradient_steps", None),
             layer_gradient_prompts=int(getattr(args, "layer_gradient_prompts", 16) or 16),
-            layer_gradient_lr=float(getattr(args, "layer_gradient_lr", 0.05) or 0.05),
+            layer_gradient_lr=float(getattr(args, "layer_gradient_lr", 0.05)),
             projection_mode=projection_mode,
             anchor_mean=(anchor_mean_tensor if projection_mode == "mean_anchored" else None),
             anchor_provenance=anchor_provenance,
@@ -6851,7 +6854,7 @@ def cmd_projection_residual(args: argparse.Namespace) -> int:
                   file=sys.stderr)
         return 2
 
-    if edit_cfg.get("layer_gains") and args.expected_alpha_attn is None and args.expected_alpha_mlp is None:
+    if edit_cfg.get("layer_gains") and (args.expected_alpha_attn is None or args.expected_alpha_mlp is None):
         # The check reads one strength per side against the kernel; an edit that read per-layer gains wrote another
         # strength on each layer, so the check would read a mismatch the edit did not make (issue #1335, PR #1339
         # review round 2).

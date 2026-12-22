@@ -408,3 +408,32 @@ def test_the_adapter_export_refuses_gains(tmp_path):
     assert cli.export_as_adapter(args, run_dir, manifest) == 1
     assert manifest["events"][-1]["status"] == "refused"
     assert "layer_gains" in manifest["events"][-1]["details"]["reason"]
+
+
+def test_agy_round_4_cases(tiny_model_and_tokenizer, tmp_path, capsys):
+    """PR #1339 agy review round 4: the step size is checked up front, and an MLP side at 0 names no hooked block."""
+    import pytest
+    from ablator import manifest as manifest_mod
+    from ablator.edit.weights import find_edit_modules
+
+    run = tmp_path / "run"
+    manifest_mod.write(run, manifest_mod.init_manifest(run, model="m", config="edit"))
+    cfg = tmp_path / "configs"
+    (cfg / "edit").mkdir(parents=True, exist_ok=True)
+    (cfg / "edit" / "default.yaml").write_text("search: {}\n", encoding="utf-8")
+    for lr in ("0", "-0.05", "nan"):
+        assert cli.main(["edit", "--model", "m", "--run-dir", str(run), "--config-root", str(cfg),
+                         "--layer-gradient-steps", "5", "--layer-gradient-lr", lr]) == 2
+        assert "--layer-gradient-lr" in capsys.readouterr().err
+
+    model, base, tokenizer, harmful, harmless, benign, basis = _parts(tiny_model_and_tokenizer)
+    modules = find_edit_modules(model, "shared", targets="out")
+    kwargs = dict(direction=basis, rows_by_layer=None, kernel=torch.ones(model.config.num_hidden_layers),
+                  attn_names=modules["attn"], mlp_names=modules["mlp"], excluded=set(),
+                  harmful=list(harmful.prompts), harmless=list(harmless.prompts), kl_budget=1.0, steps=1)
+    with pytest.raises(ValueError, match="lr"):
+        fit_layer_gains(model, tokenizer, alpha_attn=0.5, alpha_mlp=0.5, lr=0.0, **kwargs)
+    fused = [m.replace("down_proj", "experts_fused") for m in modules["mlp"][:1]]
+    fit = fit_layer_gains(model, tokenizer, alpha_attn=0.5, alpha_mlp=0.0, fused_names=fused,
+                          fused_whole_block=True, **kwargs)
+    assert fit["mlp_block_hooked_on_layers"] == [] and fit["gains"]["mlp"] == {}
