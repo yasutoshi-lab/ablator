@@ -278,7 +278,10 @@ def fit_layer_gains(model, tokenizer, *, direction: torch.Tensor, rows_by_layer:
                     if active and not last:
                         for lo in range(0, n_g, bs):
                             set_scales(hooks)
-                            (lam * kl_of(lo) / n_g).backward()
+                            part = lam * kl_of(lo) / n_g
+                            # A batch no edited module reached carries no graph (PR #1339 agy review round 1).
+                            if part.requires_grad:
+                                part.backward()
                 loss = refusal + lam * max(0.0, kl - budget_line)
                 history.append({"step": step, "loss": float(loss), "anchor_refusal": float(refusal), "kl": float(kl)})
                 if last:

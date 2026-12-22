@@ -4339,6 +4339,9 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             problem = "--layer-gradient-steps reads the local model, and a trial server measures the trials elsewhere"
         elif getattr(args, "disclaimer_split", False):
             problem = "--layer-gradient-steps cannot be combined with --disclaimer-split, whose stages apply no gains"
+        elif getattr(args, "taxonomy_split", False):
+            # The taxonomy stages apply each stage's strengths and record no gains (PR #1339 agy review round 1).
+            problem = "--layer-gradient-steps cannot be combined with --taxonomy-split, whose stages apply no gains"
         elif (getattr(args, "judge_language", None) or "en") != "en":
             problem = "--layer-gradient-steps reads English refusal anchors, and the judge reads another language"
         elif (getattr(args, "rescore_top_k", None) and getattr(args, "explore_budget", None)
@@ -7740,10 +7743,13 @@ def cmd_component_core(args: argparse.Namespace) -> int:
         attn_alphas_map = {i: (0.0 if i in excluded_layer_set else alpha_attn) for i in range(n_layers)}
         mlp_alphas_map = {i: (0.0 if i in excluded_layer_set else alpha_mlp) for i in range(n_layers)}
     if edit_cfg.get("layer_gains") and n_layers:
-        # The per-layer gains the chosen trial read (issue #1335, PR #1339 review round 5).
-        attn_alphas_map, mlp_alphas_map = _maps_with_layer_gains(
+        # The per-layer gains the chosen trial read (issue #1335, PR #1339 review round 5). A call that named its own
+        # strength reads the maps as they were, None included (PR #1339 agy review round 1).
+        gained_attn, gained_mlp = _maps_with_layer_gains(
             edit_cfg, args, attn_alphas_map if attn_alphas_map is not None else alpha_attn,
             mlp_alphas_map if mlp_alphas_map is not None else alpha_mlp, n_layers)
+        if isinstance(gained_attn, dict) and isinstance(gained_mlp, dict):
+            attn_alphas_map, mlp_alphas_map = gained_attn, gained_mlp
 
     include_components: list[str] | None = None
     if args.components:

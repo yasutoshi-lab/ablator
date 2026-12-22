@@ -4987,6 +4987,13 @@ class StrengthSearch:
                 "not_fit": "the model carries post-norm gains, so the trial's projection is corrected by them, which "
                            "the hooks do not put"})
             return None
+        if self.two_stage():
+            # A two-budget run measures its top trials again at the full budget without the gains (PR #1339 agy
+            # review round 1).
+            self._layer_gradient_read.append({
+                "run": getattr(self, "_run_number", 0), "rank": getattr(self, "_rank_in_use", None),
+                "not_fit": "the run reads at two budgets, whose second reading measures the plain point"})
+            return None
         if getattr(self, "targets", "out") != "out" or getattr(self, "norm_mode", "none") != "none" or \
                 getattr(self, "projection_mode", "origin") != "origin" or self._server_skips_local_weights():
             # The hooks put the plain origin projection on each edited output projection; a run reading the input side, a norm
@@ -5012,8 +5019,11 @@ class StrengthSearch:
                 # No layer reads a strength above the ceiling the search was held to (PR #1339 review round 3).
                 alpha_ceiling=float(self._alpha_max), batch_size=int(getattr(self, "batch_size", 8) or 8),
                 # Every expert edited and every fused parameter written: the block's output is the edit (PR #1339).
+                # A fused parameter the edit skips (no axis, or a slice that does not match the direction) is not
+                # written, so the block's output would not be the edit (PR #1339 agy review round 1).
                 fused_whole_block=(getattr(self, "moe_experts", None) == "all"
-                                   and all(e.get("axis") is not None for e in (self.modules.get("fused") or []))),
+                                   and all(e.get("parameter") in (getattr(self, "_fused_names", None) or ())
+                                           for e in (self.modules.get("fused") or []))),
                 excluded=set(self.excluded_set), harmful=list(self.harmful_dev.prompts)[:n],
                 harmless=list(self.harmless.prompts)[:n], kl_budget=float(self.kl_budget),
                 steps=int(self.layer_gradient_steps), lr=float(getattr(self, "layer_gradient_lr", 0.05)))

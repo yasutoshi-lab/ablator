@@ -310,3 +310,52 @@ def test_the_hook_projects_the_bias_as_the_weight_edit_does():
     p = torch.eye(4) - 0.8 * r.T @ r
     expected = x @ (p @ lin.weight).T + p @ lin.bias
     assert torch.allclose(hooked, expected, atol=1e-6)
+
+
+def test_agy_round_1_cases(tiny_model_and_tokenizer, tmp_path, capsys):
+    """PR #1339 agy review round 1: a taxonomy split is refused, and a two-budget searcher fits nothing."""
+    from ablator import manifest as manifest_mod
+
+    run = tmp_path / "run"
+    manifest_mod.write(run, manifest_mod.init_manifest(run, model="m", config="edit"))
+    cfg = tmp_path / "configs"
+    (cfg / "edit").mkdir(parents=True, exist_ok=True)
+    (cfg / "edit" / "default.yaml").write_text("search: {}\n", encoding="utf-8")
+    assert cli.main(["edit", "--model", "m", "--run-dir", str(run), "--config-root", str(cfg),
+                     "--layer-gradient-steps", "5", "--taxonomy-split"]) == 2
+    assert "--taxonomy-split" in capsys.readouterr().err
+
+    model, base, tokenizer, harmful, harmless, benign, basis = _parts(tiny_model_and_tokenizer)
+    search = StrengthSearch(model, tokenizer, kernel_weights=torch.ones(model.config.num_hidden_layers),
+                            harmful_dev=harmful, harmless=harmless, benign=benign, kl_budget=10.0,
+                            refusal_target=0.0, overrefusal_gate=20, max_new_tokens=4, batch_size=4,
+                            layer_gradient_steps=1, rescore_top_k=2, explore_budget=2)
+    assert search._layer_gradient_candidate(0.5, 0.5, None) is None
+    assert "two budgets" in search._layer_gradient_read[-1]["not_fit"]
+
+
+def test_a_fused_parameter_the_edit_skips_keeps_the_block_unhooked(tiny_model_and_tokenizer, monkeypatch):
+    """PR #1339 agy review round 1."""
+    import ablator.edit.layer_gradient as lg
+
+    model, base, tokenizer, harmful, harmless, benign, basis = _parts(tiny_model_and_tokenizer)
+    search = StrengthSearch(model, tokenizer, kernel_weights=torch.ones(model.config.num_hidden_layers),
+                            harmful_dev=harmful, harmless=harmless, benign=benign, kl_budget=10.0,
+                            max_new_tokens=4, batch_size=4, layer_gradient_steps=1)
+    search.direction = basis
+    search._alpha_max = 1.0
+    search.moe_experts = "all"
+    search.modules = {**search.modules, "fused": [{"parameter": "model.layers.0.mlp.experts.down_proj", "axis": 0}]}
+    seen = {}
+
+    def capture(*a, **k):
+        seen.update(k)
+        raise ValueError("stop")
+
+    monkeypatch.setattr(lg, "fit_layer_gains", capture)
+    search._fused_names = set()
+    search._layer_gradient_candidate(0.5, 0.5, None)
+    assert seen["fused_whole_block"] is False
+    search._fused_names = {"model.layers.0.mlp.experts.down_proj"}
+    search._layer_gradient_candidate(0.5, 0.5, None)
+    assert seen["fused_whole_block"] is True
