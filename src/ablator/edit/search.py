@@ -3974,7 +3974,17 @@ class StrengthSearch:
                 continued.append({"rank": rank, "reason": (f"the ranks searched before it ({sorted(t['rank'] for t in rank_trials)}) "
                                                           f"left the rank choice undecided ({undecided}), so the ranks "
                                                           "the screen left out were searched too (issue #1329)")})
-                _search_rank(rank)
+                result = _search_rank(rank)
+                # A continued rank that reaches the target stops the search as an ordered one does, and the choice is
+                # then made among the ranks that reached it (PR #1330 review round 2).
+                if self._screen_passed(result):
+                    stopped_after = {"rank": rank, "reason": (
+                        "its choice passed every gate and reached the refusal target, so the candidates after it "
+                        "were not searched (issue #1313, issue #1329)")}
+                    not_searched = [e for e in not_searched if e["rank"] not in remaining]
+                    not_searched.extend({"rank": r, "reason": f"the search stopped after rank {rank} reached the "
+                                                              "refusal target (issue #1329)"} for r in remaining)
+                    break
             order_record["continued_after_an_undecided_choice"] = continued
         # The probes of the ranks the screen did not search were measured too, so the compute summary counts them
         # (PR review round 1); they are not rank candidates, so they stay out of rank_trials.

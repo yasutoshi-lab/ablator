@@ -353,3 +353,16 @@ def test_a_single_searched_rank_goes_on_to_the_ranks_left_out(tiny_model_and_tok
     order = result["rank_order"]
     assert order["order"] == [1]
     assert [e["rank"] for e in order["continued_after_an_undecided_choice"]][:1] == [2]
+
+
+def test_a_continued_rank_that_reaches_the_target_stops_and_is_chosen(tiny_model_and_tokenizer):
+    """PR #1330 review round 2: rank 3 is searched after an undecided choice and reaches the target, so the search
+    stops there and the choice is made among the ranks that reached it."""
+    search, basis, base, _ = _setup(tiny_model_and_tokenizer, rates={1: 0.6, 2: 0.58, 3: 0.1, 4: 0.5},
+                                    kl_scale={1: 0.001, 2: 0.002, 3: 0.15, 4: 0.2}, refusal_target=0.08)
+    result = search.run_rank_search(basis, base, max_rank=3, alpha_max=2.0, iterations=2, rank_order="screen")
+    order = result["rank_order"]
+    assert [e["rank"] for e in order["continued_after_an_undecided_choice"]] == [3]
+    assert order["stopped_after"]["rank"] == 3
+    assert result["rank"] == 3
+    assert result["chosen"]["refusal_rate"] <= 0.08
