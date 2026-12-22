@@ -4946,6 +4946,7 @@ class StrengthSearch:
         if getattr(self, "_phase2_stages", None) is None:
             self._phase2_stages = []
         read: list[dict[str, Any]] = []
+        points: dict[int, dict[str, Any] | None] = {}
 
         def _ray(angle: float, refined: bool) -> dict[str, Any]:
             index = len(read)
@@ -4964,6 +4965,7 @@ class StrengthSearch:
                 "trial_id": (point or {}).get("trial_id"), "refusal_rate": (point or {}).get("refusal_rate"),
                 "kl": (point or {}).get("kl"), "feasible": bool(point is not None and self._feasible(point)),
             }
+            points[index + 1] = point
             read.append(entry)
             self._boundary_rays_read.append(entry)
             return entry
@@ -4973,8 +4975,12 @@ class StrengthSearch:
             _ray(angle, False)
 
         def _rank_key(e: dict[str, Any]) -> tuple:
-            rate = e.get("refusal_rate")
-            return (not e["feasible"], float("inf") if rate is None else float(rate), e.get("kl") or 0.0)
+            # The rays are ranked by the rule the run selects with (PR #1338 review round 1), feasible points first;
+            # a ray whose strength fell to 0 read no point and orders last.
+            point = points.get(e["ray"])
+            if point is None:
+                return (True, 1, ())
+            return (not e["feasible"], 0, self._select_key(point))
 
         done = sorted(angles)
         for _ in range(int(getattr(self, "boundary_refine", 0) or 0)):

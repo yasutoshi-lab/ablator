@@ -166,3 +166,13 @@ def test_a_rank_search_on_a_tiny_model_reads_rays(tiny_model_and_tokenizer):
     assert record.get("rays") == 3
     assert {r["rank"] for r in record["read"]} == {1, 2} and len(record["read"]) == 6
     assert done["alpha_attn"] is not None and done["alpha_mlp"] is not None
+
+
+def test_the_rays_are_ranked_by_the_selection_rule():
+    """PR #1338 review round 1: a rule that reads another measure picks the ray it orders first."""
+    s, _ = _search(boundary_rays=3)
+    s._select_key = lambda t: (t["kl"],)  # a rule that prefers the lowest KL
+    attn, mlp = s._boundary_search(8.0, 6, None)
+    read = s._boundary_record(1)["read"]
+    lowest_kl = min(read, key=lambda r: r["kl"])
+    assert (attn, mlp) == (lowest_kl["alpha_attn"], lowest_kl["alpha_mlp"])
