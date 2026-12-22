@@ -206,6 +206,9 @@ def fit_layer_gains(model, tokenizer, *, direction: torch.Tensor, rows_by_layer:
     harmful_texts, closed_h = _render(tokenizer, harmful)
     harmless_texts, closed_g = _render(tokenizer, harmless)
     anchor_ids = _anchor_ids(tokenizer, harmful_texts)
+    if not any(anchor_ids):
+        raise ValueError("no refusal anchor is one token at the answer's first position on this tokenizer, so the "
+                         "stand-in reads nothing to descend on")
 
     # The weights are not trained: the graph is kept only for the gains.
     flags = [(p, p.requires_grad) for p in model.parameters()]
@@ -267,9 +270,12 @@ def fit_layer_gains(model, tokenizer, *, direction: torch.Tensor, rows_by_layer:
                 with torch.set_grad_enabled(not last):
                     for lo in range(0, n_h, bs):
                         set_scales(hooks)
+                        if not any(anchor_ids[lo:lo + bs]):
+                            # A batch with no one-token anchor reads nothing to descend on (PR #1339 review round 5).
+                            continue
                         part = refusal_of(lo) / n_h
                         refusal += float(part)
-                        if not last:
+                        if not last and part.requires_grad:
                             part.backward()
                     if active and not last:
                         for lo in range(0, n_g, bs):
@@ -294,6 +300,7 @@ def fit_layer_gains(model, tokenizer, *, direction: torch.Tensor, rows_by_layer:
         "batch_size": bs,
         "harmful_n": len(harmful), "harmless_n": len(harmless),
         "think_block_closed": bool(closed_h or closed_g),
+        "harmful_prompts_with_an_anchor": sum(1 for ids in anchor_ids if ids),
         "mlp_block_hooked_on_layers": sorted(whole_blocks),
         "read_as": ("a proposal fit on a stand-in: the refusal anchor's probability at the first answer token and the "
                     "first-token KL on the harmless prompts, with the edit put as hooks on each edited output "

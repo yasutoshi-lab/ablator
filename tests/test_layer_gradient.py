@@ -245,3 +245,35 @@ def test_the_gains_stay_under_the_ceiling_and_the_batches_sum_to_the_whole(tiny_
     split = fit_layer_gains(model, tokenizer, batch_size=1, **kwargs)
     for a, b in zip(whole["history"], split["history"]):
         assert abs(a["loss"] - b["loss"]) < 1e-4 and abs(a["kl"] - b["kl"]) < 1e-5
+
+
+def test_the_analyses_read_the_gains_and_a_batch_without_anchors_is_skipped(tiny_model_and_tokenizer, monkeypatch):
+    """PR #1339 review round 5."""
+    import argparse
+
+    import pytest
+    import ablator.edit.layer_gradient as lg
+    from ablator.cli import _maps_with_layer_gains
+    from ablator.edit.weights import find_edit_modules
+
+    args = argparse.Namespace(alpha_attn=None, alpha_mlp=None)
+    cfg = {"layer_gains": {"attn": {"1": 2.0}, "mlp": {0: 0.5}}}
+    a, m = _maps_with_layer_gains(cfg, args, 1.0, {0: 2.0, 1: 2.0}, 2)
+    assert a == {0: 1.0, 1: 2.0} and m == {0: 1.0, 1: 2.0}
+    named = argparse.Namespace(alpha_attn=3.0, alpha_mlp=None)
+    assert _maps_with_layer_gains(cfg, named, 1.0, 2.0, 2) == (1.0, 2.0)
+
+    model, base, tokenizer, harmful, harmless, benign, basis = _parts(tiny_model_and_tokenizer)
+    modules = find_edit_modules(model, "shared", targets="out")
+    kwargs = dict(direction=basis, rows_by_layer=None, kernel=torch.ones(model.config.num_hidden_layers),
+                  alpha_attn=0.5, alpha_mlp=0.5, attn_names=modules["attn"], mlp_names=modules["mlp"],
+                  excluded=set(), harmful=list(harmful.prompts), harmless=list(harmless.prompts), kl_budget=1.0,
+                  steps=1, batch_size=1)
+    real = lg._anchor_ids
+    monkeypatch.setattr(lg, "_anchor_ids", lambda tok, texts: [[] for _ in texts])
+    with pytest.raises(ValueError, match="no refusal anchor"):
+        fit_layer_gains(model, tokenizer, **kwargs)
+    monkeypatch.setattr(lg, "_anchor_ids", lambda tok, texts: [ids if i == 0 else [] for i, ids in
+                                                              enumerate(real(tok, texts))])
+    fit = fit_layer_gains(model, tokenizer, **kwargs)
+    assert fit["harmful_prompts_with_an_anchor"] <= 1

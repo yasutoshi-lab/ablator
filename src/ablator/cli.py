@@ -7154,6 +7154,24 @@ def _load_prompts_for_write_group_decomp(
     return prompts
 
 
+def _maps_with_layer_gains(edit_cfg: dict, args, attn_map, mlp_map, n_layers: int):
+    """The per-layer strengths with the recorded gains on them (issue #1335), when the record carries gains and the
+    call named no strength of its own; otherwise the maps as they are."""
+    from .edit.search import _gain_of
+
+    gains = edit_cfg.get("layer_gains")
+    if not gains or getattr(args, "alpha_attn", None) is not None or getattr(args, "alpha_mlp", None) is not None:
+        return attn_map, mlp_map
+    if not n_layers:
+        return attn_map, mlp_map
+
+    def per_layer(m, side):
+        base = m if isinstance(m, dict) else {i: float(m) for i in range(n_layers)}
+        return {i: float(v) * _gain_of(gains, side, i) for i, v in base.items()}
+
+    return per_layer(attn_map, "attn"), per_layer(mlp_map, "mlp")
+
+
 def cmd_decompose_write_groups(args: argparse.Namespace) -> int:
     """Decompose MoE write-group effects (attention / shared / routed) and interactions into one table (issue #932)."""
     from .evaluate.moe_write_groups import (
@@ -7391,6 +7409,10 @@ def cmd_decompose_write_groups(args: argparse.Namespace) -> int:
     else:
         attn_alphas_map = alpha_attn
         mlp_alphas_map = alpha_mlp
+    # The per-layer gains the chosen trial read, when the call named no strength of its own (issue #1335, PR #1339
+    # review round 5).
+    attn_alphas_map, mlp_alphas_map = _maps_with_layer_gains(edit_cfg, args, attn_alphas_map, mlp_alphas_map,
+                                                             n_layers)
 
     def _gen(m, ps: list[str]) -> list[str]:
         return _generate_responses(m, tokenizer, ps, max_new_tokens=args.max_new_tokens, batch_size=args.batch_size)
@@ -7717,6 +7739,11 @@ def cmd_component_core(args: argparse.Namespace) -> int:
     elif excluded_layer_set and n_layers and n_layers > 0:
         attn_alphas_map = {i: (0.0 if i in excluded_layer_set else alpha_attn) for i in range(n_layers)}
         mlp_alphas_map = {i: (0.0 if i in excluded_layer_set else alpha_mlp) for i in range(n_layers)}
+    if edit_cfg.get("layer_gains") and n_layers:
+        # The per-layer gains the chosen trial read (issue #1335, PR #1339 review round 5).
+        attn_alphas_map, mlp_alphas_map = _maps_with_layer_gains(
+            edit_cfg, args, attn_alphas_map if attn_alphas_map is not None else alpha_attn,
+            mlp_alphas_map if mlp_alphas_map is not None else alpha_mlp, n_layers)
 
     include_components: list[str] | None = None
     if args.components:
