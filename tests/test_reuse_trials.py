@@ -85,8 +85,8 @@ def _manifests(tmp_path, **edit_overrides):
         (d / "direction" / "basis.pt").write_bytes(b"same bytes")
     edit = {"rank_trials": [{"rank": 1, "trials": [{"trial_id": 0, "alpha_attn": 1.0, "alpha_mlp": 0.0,
                                                     "trial_generation": {"batch_size": 4}}]}],
-            "rank_order": {}, "kl_gate_set": {"prompt_digests": cli._prompt_digests(["a"])},
-            "gate_benign_set": {"prompt_hashes": cli._prompt_hashes(["b"])}, "kl_budget": 0.1,
+            "rank_order": {}, "kl_gate_set": {"prompt_digests": cli._prompt_digests(["a"]), "n": 1},
+            "gate_benign_set": {"prompt_hashes": cli._prompt_hashes(["b"]), "n": 1}, "kl_budget": 0.1,
             "refusal_target": 0.05, "overrefusal_rate_max": None, "overrefusal_gate_generation_budget": 8,
             "system_prompt_sha256": None, "moe_experts": "all", "targets": "out", "norm_mode": "none",
             "projection_mode": "origin", "kernel": {"position": 0.6, "half_width": 0.4, "min_weight": 0.0,
@@ -225,3 +225,26 @@ def test_an_ambiguous_over_refusal_failure_is_measured_again(tiny_model_and_toke
     second.load_prior_trials(by_rank, "runs/earlier")
     again = second.run_rank_search(basis, base2, max_rank=2, alpha_max=1.0, iterations=1, rank_order="screen")
     assert again["trials_read_from_an_earlier_run"]["points_read"] == 0
+
+
+def test_a_repeated_prompt_or_a_degeneration_gate_is_refused(tmp_path, monkeypatch):
+    """PR #1332 review round 4."""
+    args, top, run_dir, search, kw, loads, loaded = _manifests(tmp_path, degeneration_gate=0.2)
+    args.degeneration_gate = 0.2
+    kw["benign"] = SimpleNamespace(prompts=["b", "b"])
+    monkeypatch.setattr(cli.manifest_mod, "load", lambda p: loads[str(p)])
+    why = cli._reuse_earlier_trials(args, top, run_dir, search, **kw)
+    assert "degeneration gate on either run" in why and "repeats a prompt" in why and "benign gate prompts" in why
+
+
+def test_the_ceiling_is_read_against_this_run(tiny_model_and_tokenizer):
+    """PR #1332 review round 4: a point on the earlier run's ceiling is not on this run's when the ceiling differs."""
+    search, _, _ = _searcher(tiny_model_and_tokenizer)
+    search._alpha_max = 2.0
+    search.load_prior_trials({1: [{"trial_id": 0, "alpha_attn": 1.0, "alpha_mlp": 0.0, "alpha_in": None, "kl": 0.01,
+                                   "refusal_rate": 0.5, "over_ok": True, "at_ceiling": True,
+                                   "at_ceiling_sides": ["attn"]}]}, "runs/earlier")
+    search._rank_in_use = 1
+    key = search._point_key(1.0, 0.0, 0.0)
+    taken = search._take_prior_trial(search._prior_points[search._prior_key(key)], key, 1.0, 0.0, 0.0, False)
+    assert taken["at_ceiling"] is False and taken["at_ceiling_sides"] == []

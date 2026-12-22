@@ -934,6 +934,10 @@ class StrengthSearch:
                                          "elapsed_seconds_there": prior.get("elapsed_seconds")},
             "elapsed_seconds": 0.0,
         })
+        # Whether the point sits on the ceiling is read against this run's ceiling, not the earlier run's (PR #1332
+        # review round 4).
+        sides = self._ceiling_sides(alpha_attn, alpha_mlp, alpha_in)
+        result["at_ceiling"], result["at_ceiling_sides"] = bool(sides), sides
         # The over-refusal decision is read again on this run's gate from the count the earlier run judged, so a
         # different gate is not carried over in a stored decision (PR #1332 review round 1).
         # A stored False can be a gate that could not be decided (no benign answer judged), not a count over the

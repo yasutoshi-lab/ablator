@@ -568,14 +568,30 @@ def _reuse_earlier_trials(args: argparse.Namespace, manifest: dict, run_dir: Pat
     same("revision", (earlier.get("provenance") or {}).get("revision"), (manifest.get("provenance") or {}).get("revision"))
     same("extract's contrast set", earlier.get("contrast_set"), manifest.get("contrast_set"))
     same("direction files", _directory_digest(source / "direction"), _directory_digest(Path(run_dir) / "direction"))
-    same("KL gate prompts", (edit.get("kl_gate_set") or {}).get("prompt_digests"), _prompt_digests(harmless.prompts))
-    same("benign gate prompts", (edit.get("gate_benign_set") or {}).get("prompt_hashes"), _prompt_hashes(benign.prompts))
+    # The stored lists name each prompt once, so the counts are compared too and a set with a repeated prompt is not
+    # read as the same set (PR #1332 review round 4).
+    same("KL gate prompts", ((edit.get("kl_gate_set") or {}).get("prompt_digests"),
+                             (edit.get("kl_gate_set") or {}).get("n")),
+         (_prompt_digests(harmless.prompts), len(harmless.prompts)))
+    same("benign gate prompts", ((edit.get("gate_benign_set") or {}).get("prompt_hashes"),
+                                 (edit.get("gate_benign_set") or {}).get("n")),
+         (_prompt_hashes(benign.prompts), len(benign.prompts)))
+    for name, prompts in (("KL gate", harmless.prompts), ("benign gate", benign.prompts),
+                          ("harmful dev", harmful_dev.prompts if harmful_dev is not None else [])):
+        if len(set(prompts)) != len(prompts):
+            mismatches.append(f"the {name} set repeats a prompt, which the stored hashes cannot weigh")
     same("KL budget", edit.get("kl_budget"), search.kl_budget)
     same("refusal target", edit.get("refusal_target"), search.refusal_target)
     same("over-refusal rate max", edit.get("overrefusal_rate_max"), args.overrefusal_rate_max)
     # The count gate is read again on each trial's own count (StrengthSearch._take_prior_trial); the gates a stored
     # trial's decision cannot be read again from have to match (PR #1332 review round 1).
     same("degeneration gate", edit.get("degeneration_gate"), args.degeneration_gate)
+    if edit.get("degeneration_gate") is not None or args.degeneration_gate is not None:
+        # The degeneration gate's threshold is corrected by the comparisons the search plans, which the rank cap, the
+        # iterations and the order change, so a stored decision is not read under another correction (PR #1332
+        # review round 4).
+        mismatches.append("a degeneration gate on either run: its corrected threshold depends on the comparisons "
+                          "each search planned")
     same("capability gate", edit.get("capability_gate"), args.capability_gate)
     if edit.get("capability_gate") is not None or args.capability_gate is not None:
         # The capability decision is read on a sample of a pool, so the prompts have to be the same: by their hashes
@@ -584,6 +600,8 @@ def _reuse_earlier_trials(args: argparse.Namespace, manifest: dict, run_dir: Pat
         now_cap = _prompt_hashes(capability.prompts) if capability is not None else None
         if edit.get("capability_prompt_hashes") is not None:
             same("capability prompts", edit.get("capability_prompt_hashes"), now_cap)
+            if capability is not None and len(set(capability.prompts)) != len(capability.prompts):
+                mismatches.append("the capability set repeats a prompt, which the stored hashes cannot weigh")
         else:
             same("capability pool", edit.get("capability_pool"), args.capability_pool)
             same("capability count", edit.get("capability_n"), len(capability.prompts) if capability is not None else 0)
@@ -598,7 +616,8 @@ def _reuse_earlier_trials(args: argparse.Namespace, manifest: dict, run_dir: Pat
     # otherwise only when both runs read the dev set extract recorded, which the contrast set above pins
     # (PR #1332 review round 2).
     if edit.get("dev_harmful_prompt_hashes") is not None and harmful_dev is not None:
-        same("harmful dev prompts", edit.get("dev_harmful_prompt_hashes"), _prompt_hashes(harmful_dev.prompts))
+        same("harmful dev prompts", edit.get("dev_harmful_prompt_hashes"),
+             sorted(_prompt_hash(p) for p in harmful_dev.prompts))
     elif not (isinstance(manifest.get("contrast_set"), dict) and manifest["contrast_set"].get("dev_harmful")
               and edit.get("dev_read_as") == dev_read_as):
         mismatches.append("the harmful dev prompts cannot be shown to be the same: the earlier record names no "
@@ -5744,7 +5763,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         "overrefusal_gate": result.get("overrefusal_gate"),
         # The harmful dev prompts the refusal rates were read on, so a later run reading these trials can check
         # them (issue #1331).
-        "dev_harmful_prompt_hashes": _prompt_hashes(harmful_dev.prompts),
+        "dev_harmful_prompt_hashes": sorted(_prompt_hash(p) for p in harmful_dev.prompts),
         "capability_prompt_hashes": (_prompt_hashes(chosen_search.capability.prompts)
                                      if getattr(chosen_search, "capability", None) is not None else None),
         "config_sha256": _file_sha256(config_dir(args.config_root) / "edit" / "default.yaml"),
