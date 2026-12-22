@@ -3928,6 +3928,14 @@ class StrengthSearch:
                              f"{MAX_SWEEP_REFINE_BUDGETS} budgets")
         named_budget = self.kl_budget
         read: dict[float, dict] = {}
+
+        def order_of(c: dict):
+            if mode == "minimal":
+                return self._select_key(c)
+            cap = c.get("capability_excess")
+            return (float("inf") if c.get("refusal_rate") is None else float(c["refusal_rate"]),
+                    float("inf") if cap is None else float(cap),
+                    float("inf") if c.get("kl") is None else float(c["kl"]))
         order: list[float] = []
 
         def pooled(b: float) -> dict | None:
@@ -3935,11 +3943,13 @@ class StrengthSearch:
                      and r["chosen"].get("kl") is not None and float(r["chosen"]["kl"]) <= b + 1e-12]
             if not cands:
                 return None
-            # Reached first, then a choice that passes the gates, then the selection rule, then the smaller budget
-            # (PR #1340 review round 1).
+            # Reached first, then a choice that passes the gates (PR #1340 review round 1), then the mode's order:
+            # minimal reads the selection rule, thorough the refusal rate, the capability excess and the KL, so the
+            # capability tie is not decided away before the pick reads it (PR #1340 review round 3). The smaller
+            # budget last.
             return min(cands, key=lambda c: (not self._sweep_reached(c[1]["chosen"]),
                                              not self._feasible(c[1]["chosen"]),
-                                             self._select_key(c[1]["chosen"]), c[0]))
+                                             order_of(c[1]["chosen"]), c[0]))
 
         def run_at(b: float) -> dict:
             self.kl_budget = float(b)

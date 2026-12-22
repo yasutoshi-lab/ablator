@@ -5700,7 +5700,9 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         # numbers the last stage read.
         for key in ("rank", "rank_trials", "rank_stop", "rank_order", "trials_read_from_an_earlier_run", "alpha_attn", "alpha_mlp", "alpha_in",
                     "rank_decision",
-                    "shape_decision", "rank_against_decided_k", "kl_budget", "refusal_target"):
+                    "shape_decision", "rank_against_decided_k", "kl_budget", "refusal_target",
+                    # The KL sweep the rank stage ran (issue #1337, PR #1340 review round 3).
+                    "kl_budget_sweep"):
             if key in result:
                 dis_result[key] = result[key]
         dis_stage["kept_apart_from"] = ("the stage that searched the rank. The top-level rank, trials and strengths "

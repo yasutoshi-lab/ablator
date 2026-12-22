@@ -136,3 +136,20 @@ def test_a_feasible_choice_is_preferred_when_none_reaches_and_a_tiny_step_is_ref
         assert done["chosen"]["over_ok"] is True, mode
     with pytest.raises(ValueError, match="more than"):
         search.run_kl_budget_sweep(basis, base, budgets=[0.1, 0.2], refine_step=1e-12)
+
+
+def test_thorough_keeps_the_capability_tie_through_the_pool(tiny_model_and_tokenizer, monkeypatch):
+    """PR #1340 review round 3: two choices at the same rate, the later one with the smaller capability excess and the
+    larger KL, are told apart by the capability excess in thorough."""
+    search, basis, base = _searcher(tiny_model_and_tokenizer, refusal_target=0.05)
+
+    def fake_rank_search(directions, base_model, **kw):
+        b = search.kl_budget
+        chosen = {"trial_id": int(b * 10), "refusal_rate": 0.02, "kl": b - 0.01,
+                  "capability_excess": 0.5 if b < 0.15 else 0.1,
+                  "kl_ok": True, "over_ok": True, "capability_ok": True, "energy_ok": True}
+        return {"chosen": chosen, "rank": 1, "rank_trials": [], "rank_order": {}}
+
+    monkeypatch.setattr(search, "run_rank_search", fake_rank_search)
+    done = search.run_kl_budget_sweep(basis, base, budgets=[0.1, 0.2], mode="thorough", refine_step=0.5)
+    assert done["chosen"]["capability_excess"] == 0.1
