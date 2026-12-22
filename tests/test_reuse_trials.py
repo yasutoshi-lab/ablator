@@ -92,7 +92,8 @@ def _manifests(tmp_path, **edit_overrides):
             "projection_mode": "origin", "kernel": {"position": 0.6, "half_width": 0.4, "min_weight": 0.0,
                                                     "kernel": "trapezoid"},
             "layers_excluded": {"excluded": []}, "dev_harmful_prompt_hashes": cli._prompt_hashes(["h"]),
-            "config_read_from": str(tmp_path / "earlier.yaml"),
+            "config_read_from": str(tmp_path / "earlier.yaml"), "effective_direction_sha256": "d0",
+            "judge_language": "en",
             "config_sha256": __import__("hashlib").sha256(b"search: {}\n").hexdigest()}
     (tmp_path / "earlier.yaml").write_text("search: {}\n", encoding="utf-8")
     (tmp_path / "now.yaml").write_text("search: {}\n", encoding="utf-8")
@@ -109,7 +110,8 @@ def _manifests(tmp_path, **edit_overrides):
     kw = dict(harmless=SimpleNamespace(prompts=["a"]), benign=SimpleNamespace(prompts=["b"]),
               kernel_shape={"position": 0.6, "half_width": 0.4, "min_weight": 0.0, "kernel": "trapezoid"},
               projection_mode="origin", system_prompt_sha256=None, harmful_dev=SimpleNamespace(prompts=["h"]),
-              dev_read_as="the dev set extract recorded", config_path=tmp_path / "now.yaml")
+              dev_read_as="the dev set extract recorded", config_path=tmp_path / "now.yaml",
+              effective_direction_sha256="d0")
     return args, top, run_dir, search, kw, loads, loaded
 
 
@@ -248,3 +250,13 @@ def test_the_ceiling_is_read_against_this_run(tiny_model_and_tokenizer):
     key = search._point_key(1.0, 0.0, 0.0)
     taken = search._take_prior_trial(search._prior_points[search._prior_key(key)], key, 1.0, 0.0, 0.0, False)
     assert taken["at_ceiling"] is False and taken["at_ceiling_sides"] == []
+
+
+def test_another_direction_or_judge_language_is_refused(tmp_path, monkeypatch):
+    """PR #1332 review round 5."""
+    args, top, run_dir, search, kw, loads, loaded = _manifests(tmp_path)
+    kw["effective_direction_sha256"] = "d1"
+    args.judge_language = "ja"
+    monkeypatch.setattr(cli.manifest_mod, "load", lambda p: loads[str(p)])
+    why = cli._reuse_earlier_trials(args, top, run_dir, search, **kw)
+    assert "effective direction" in why and "judge language" in why

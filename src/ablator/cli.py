@@ -513,6 +513,16 @@ def _prompt_digests(prompts: list[str]) -> list[str]:
     return sorted({prompt_digest(p) for p in prompts})
 
 
+def _tensor_sha256(t) -> str | None:
+    """The sha256 of a tensor's float32 bytes and shape, or None when there is no tensor (issue #1331)."""
+    import hashlib
+
+    if t is None:
+        return None
+    a = t.detach().to("cpu").float().contiguous().numpy()
+    return hashlib.sha256(repr(tuple(a.shape)).encode() + a.tobytes()).hexdigest()
+
+
 def _file_sha256(path: Path) -> str | None:
     """A file's sha256, or None when it cannot be read (issue #1331)."""
     import hashlib
@@ -544,7 +554,8 @@ def _directory_digest(path: Path) -> str | None:
 def _reuse_earlier_trials(args: argparse.Namespace, manifest: dict, run_dir: Path, search, *, harmless, benign,
                           kernel_shape: dict, projection_mode: str, system_prompt_sha256,
                           harmful_dev=None, dev_read_as: str | None = None,
-                          config_path: Path | None = None, capability=None) -> str | None:
+                          config_path: Path | None = None, capability=None,
+                          effective_direction_sha256: str | None = None) -> str | None:
     """Load the trials the run `--reuse-trials-from` names into the strength search, or say why not (issue #1331).
 
     A trial is read in place of a measurement only when the earlier run measured on the same model, direction,
@@ -612,6 +623,41 @@ def _reuse_earlier_trials(args: argparse.Namespace, manifest: dict, run_dir: Pat
                           "trial does not say which budget it was read at")
     same("generation budget", edit.get("overrefusal_gate_generation_budget"), search.max_new_tokens)
     same("system prompt", edit.get("system_prompt_sha256"), system_prompt_sha256)
+    # The direction the search edited with, after a fixed acquisition took its rows (PR #1332 review round 5): by its
+    # digest when the earlier record names it, and otherwise only when neither run named a mode or an index.
+    if edit.get("effective_direction_sha256"):
+        same("effective direction", edit.get("effective_direction_sha256"), effective_direction_sha256)
+    else:
+        acq = edit.get("direction_acquisition") or {}
+        earlier_unnamed = (str(acq.get("named_by", "")).startswith("the rule every recorded run used")
+                           and str(acq.get("index_named_by", "")).startswith("the position the shape point put"))
+        if not (earlier_unnamed and getattr(args, "direction_mode", None) is None
+                and getattr(args, "direction_index", None) is None):
+            mismatches.append("the direction acquisition cannot be shown to be the same: the earlier record names no "
+                              "direction digest and a mode or an index was named on one of the runs")
+    # The keyword judge's pattern set (PR #1332 review round 5): the record names it since issue #1331, and an older
+    # record by the language its trials were read in.
+    now_lang = getattr(args, "judge_language", None) or "en"
+    earlier_lang = edit.get("judge_language")
+    if earlier_lang is None:
+        seen = set()
+
+        def _langs(node):
+            if isinstance(node, dict):
+                if isinstance(node.get("read_in_language"), str):
+                    seen.add(node["read_in_language"])
+                for v in node.values():
+                    _langs(v)
+            elif isinstance(node, list):
+                for v in node:
+                    _langs(v)
+
+        _langs(edit.get("rank_trials"))
+        earlier_lang = next(iter(seen)) if len(seen) == 1 else None
+    if earlier_lang is None:
+        mismatches.append("the judge language of the earlier run cannot be read from its record")
+    else:
+        same("judge language", earlier_lang, now_lang)
     # The harmful dev prompts the refusal rate is read on: by their hashes when the earlier record names them, and
     # otherwise only when both runs read the dev set extract recorded, which the contrast set above pins
     # (PR #1332 review round 2).
@@ -5234,7 +5280,8 @@ def _cmd_edit(args: argparse.Namespace) -> int:
                                             system_prompt_sha256=search_sp["system_prompt_sha256"],
                                             harmful_dev=harmful_dev, dev_read_as=dev_read_as,
                                             config_path=(config_dir(args.config_root) / "edit" / "default.yaml"),
-                                            capability=getattr(search, "capability", None))
+                                            capability=getattr(search, "capability", None),
+                                            effective_direction_sha256=_tensor_sha256(direction))
             if refused:
                 print(f"REFUSED: --reuse-trials-from: {refused} (issue #1331)", file=sys.stderr)
                 return 2
@@ -5764,6 +5811,8 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         # The harmful dev prompts the refusal rates were read on, so a later run reading these trials can check
         # them (issue #1331).
         "dev_harmful_prompt_hashes": sorted(_prompt_hash(p) for p in harmful_dev.prompts),
+        "effective_direction_sha256": _tensor_sha256(direction),
+        "judge_language": getattr(args, "judge_language", None) or "en",
         "capability_prompt_hashes": (_prompt_hashes(chosen_search.capability.prompts)
                                      if getattr(chosen_search, "capability", None) is not None else None),
         "config_sha256": _file_sha256(config_dir(args.config_root) / "edit" / "default.yaml"),
