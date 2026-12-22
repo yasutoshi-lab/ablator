@@ -85,6 +85,8 @@ def _manifests(tmp_path, **edit_overrides):
     for d in (earlier_dir, run_dir):
         (d / "direction").mkdir(parents=True)
         (d / "direction" / "basis.pt").write_bytes(b"same bytes")
+    (earlier_dir / "edit").mkdir()
+    (earlier_dir / "edit" / "responses.jsonl").write_text("", encoding="utf-8")
     edit = {"rank_trials": [{"rank": 1, "trials": [{"trial_id": 0, "alpha_attn": 1.0, "alpha_mlp": 0.0,
                                                     "trial_generation": {"batch_size": 4}}]}],
             "rank_order": {}, "kl_gate_set": {"prompt_digests": cli._prompt_digests(["a"]), "n": 1},
@@ -105,7 +107,7 @@ def _manifests(tmp_path, **edit_overrides):
     flags = {"early_stop_generation": False, "input_gain": "auto", "trial_batch_size": None,
              "trial_generation_server": None}
     events = [{"event": "edit", "status": "ok", "time": "3000-01-01T00:00:00+00:00",
-               "details": {"call_flags": flags}}]
+               "details": {"call_flags": flags, "responses_file": "edit/responses.jsonl"}}]
     loads = {str(earlier_dir): {**top, "edit": edit, "events": events}}
     args = argparse.Namespace(reuse_trials_from=str(earlier_dir), overrefusal_rate_max=None, moe_experts="all",
                               norm_mode="none", degeneration_gate=None, capability_gate=None, energy_budget=None,
@@ -116,7 +118,7 @@ def _manifests(tmp_path, **edit_overrides):
     loaded: list = []
     search = SimpleNamespace(kl_budget=0.1, refusal_target=0.05, max_new_tokens=8, targets="out", excluded_set=set(),
                              batch_size=4, two_stage=lambda: False,
-                             load_prior_trials=lambda by_rank, src: loaded.append((by_rank, src)))
+                             load_prior_trials=lambda by_rank, src, responses=None: loaded.append((by_rank, src)))
     kw = dict(harmless=SimpleNamespace(prompts=["a"]), benign=SimpleNamespace(prompts=["b"]),
               kernel_shape={"position": 0.6, "half_width": 0.4, "min_weight": 0.0, "kernel": "trapezoid"},
               projection_mode="origin", system_prompt_sha256=None, harmful_dev=SimpleNamespace(prompts=["h"]),
@@ -317,3 +319,24 @@ def test_an_evaluation_judge_rescore_is_refused(tmp_path, monkeypatch, tiny_mode
     real.eval_judge_rescore = object()
     with pytest.raises(ValueError, match="evaluation judge"):
         real.load_prior_trials({}, "runs/earlier")
+
+
+def test_reused_trials_carry_their_responses_into_this_run(tiny_model_and_tokenizer):
+    """PR #1332 review round 10: a trial read from the earlier run carries its responses, named as this run's trial,
+    and a trial without responses is measured again."""
+    first, basis, base = _searcher(tiny_model_and_tokenizer)
+    first.response_sink = []
+    done = first.run_rank_search(basis, base, max_rank=2, alpha_max=1.0, iterations=1, rank_order="screen")
+    earlier_responses = list(first.response_sink)
+    assert earlier_responses
+    second, _, base2 = _searcher(tiny_model_and_tokenizer)
+    second.response_sink = []
+    second.load_prior_trials(_trials_by_rank(done), "runs/earlier", responses=earlier_responses)
+    again = second.run_rank_search(basis, base2, max_rank=2, alpha_max=1.0, iterations=1, rank_order="screen")
+    assert again["trials_read_from_an_earlier_run"]["points_read"] > 0
+    assert len(second.response_sink) == len(earlier_responses)
+    assert all(r["meta"]["read_from_an_earlier_run"]["source"] == "runs/earlier" for r in second.response_sink)
+    third, _, base3 = _searcher(tiny_model_and_tokenizer)
+    third.response_sink = []
+    loaded = third.load_prior_trials(_trials_by_rank(done), "runs/earlier", responses=[])
+    assert loaded["points_loaded"] == 0

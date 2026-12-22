@@ -514,8 +514,14 @@ def _prompt_digests(prompts: list[str]) -> list[str]:
 
 
 def _edit_call_flags(earlier: dict, edit: dict) -> dict | None:
-    """The call flags of the edit whose record is `edit`: the first finished edit event written after it started
-    (issue #1331). None when the record names no start or no such event carries flags."""
+    """The call flags of the edit whose record is `edit` (issue #1331), or None."""
+    event = _edit_event(earlier, edit)
+    return (event.get("details") or {}).get("call_flags") if event is not None else None
+
+
+def _edit_event(earlier: dict, edit: dict) -> dict | None:
+    """The event of the edit whose record is `edit`: the first finished edit event written after it started that
+    carries call flags (issue #1331). None when the record names no start or no such event exists."""
     from datetime import datetime
 
     started = (edit.get("timing") or {}).get("started_at")
@@ -534,7 +540,7 @@ def _edit_call_flags(earlier: dict, edit: dict) -> dict | None:
             continue
         flags = (event.get("details") or {}).get("call_flags")
         if at >= started_ts and isinstance(flags, dict):
-            return flags
+            return event
     return None
 
 
@@ -797,7 +803,22 @@ def _reuse_earlier_trials(args: argparse.Namespace, manifest: dict, run_dir: Pat
             mismatches.append(f"generation batch size (earlier {sorted(batch_sizes)}, this call {search.batch_size})")
     if mismatches:
         return f"{source} measured under other conditions: " + "; ".join(mismatches)
-    search.load_prior_trials(trials_by_rank, str(source))
+    # The earlier run's responses, so a trial read from it carries them into this run's responses file (PR #1332
+    # review round 10).
+    responses = None
+    event = _edit_event(earlier, edit)
+    rel = ((event or {}).get("details") or {}).get("responses_file")
+    if rel:
+        from .evaluate.rescore import read_response_records
+
+        try:
+            responses = read_response_records(Path(source) / rel)
+        except (OSError, ValueError):
+            responses = None
+    if responses is None:
+        return (f"{source}: the earlier edit's responses file ({rel}) cannot be read, so the trials read from it "
+                "would carry no responses into this run's file")
+    search.load_prior_trials(trials_by_rank, str(source), responses=responses)
     return None
 
 

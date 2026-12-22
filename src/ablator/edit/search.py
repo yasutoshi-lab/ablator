@@ -875,7 +875,16 @@ class StrengthSearch:
 
     # -- trial ---------------------------------------------------------------------
 
-    def load_prior_trials(self, trials_by_rank: dict[int, list[dict]], source: str) -> dict:
+    def load_prior_trials(self, trials_by_rank: dict[int, list[dict]], source: str,
+                          responses: list[dict] | None = None) -> dict:
+        """Load the trials an earlier run of the same edit measured, so a point it measured is read, not measured
+        again (issue #1331). The caller checks that the earlier run measured on the same model, direction, prompts,
+        gates and generation budget; the points are keyed as this run keys its own (rank, strengths, budget).
+
+        `responses` are the earlier run's response records (its edit/responses.jsonl). When this run keeps response
+        records, a trial whose responses are not among them is measured again, so the run's own responses file names
+        every trial it reads (PR #1332 review round 10).
+        """
         if getattr(self, "eval_judge_rescore", None) is not None:
             # The top-k rescore reads each candidate's saved responses, which a stored trial does not carry (PR #1332
             # review round 9).
@@ -886,9 +895,19 @@ class StrengthSearch:
             # reading does not say which, so none is put in its place (PR #1332 review round 1).
             raise ValueError("trials from an earlier run cannot be read into a run that reads at two budgets "
                              "(--rescore-top-k with --explore-budget), issue #1331")
-        """Load the trials an earlier run of the same edit measured, so a point it measured is read, not measured
-        again (issue #1331). The caller checks that the earlier run measured on the same model, direction, prompts,
-        gates and generation budget; the points are keyed as this run keys its own (rank, strengths, budget)."""
+        by_trial: dict[tuple, list[dict]] = {}
+        ambiguous: set[tuple] = set()
+        searches_of: dict[tuple, set] = {}
+        for rec in responses or ():
+            meta = rec.get("meta") if isinstance(rec, dict) else None
+            if not isinstance(meta, dict) or meta.get("trial_id") is None:
+                continue
+            rkey = (meta.get("put_by_run"), meta.get("trial_id"))
+            searches_of.setdefault(rkey, set()).add(meta.get("search_id"))
+            by_trial.setdefault(rkey, []).append(rec)
+        # A trial named by two searches of the earlier run cannot be told apart from its records.
+        ambiguous = {k for k, ids in searches_of.items() if len(ids) > 1}
+        keep_responses = getattr(self, "response_sink", None) is not None
         loaded = 0
         for rank, trials in sorted(trials_by_rank.items()):
             for t in trials or ():
@@ -905,7 +924,11 @@ class StrengthSearch:
                                        int(self.max_new_tokens)))
                 if key in self._prior_points:
                     continue
-                self._prior_points[key] = {**t, "_prior_rank": int(rank)}
+                rkey = (t.get("put_by_run"), t.get("trial_id"))
+                recs = by_trial.get(rkey) if rkey not in ambiguous else None
+                if keep_responses and not recs:
+                    continue
+                self._prior_points[key] = {**t, "_prior_rank": int(rank), "_prior_responses": recs or []}
                 loaded += 1
         self._prior_source = str(source)
         return {"source": str(source), "points_loaded": loaded}
@@ -924,7 +947,7 @@ class StrengthSearch:
         It takes a new place in this trace, so the search reads it as it reads a trial it measured; the record names
         the run and the trial it came from, and no time is counted for it."""
         result = {k: v for k, v in prior.items()
-                  if k not in ("_prior_rank", "floor_probe_only", "floor_probe_only_named_by", "measured_again",
+                  if k not in ("_prior_rank", "_prior_responses", "floor_probe_only", "floor_probe_only_named_by", "measured_again",
                                "read_from_run", "read_as", "grid_visit")}
         earlier_id, earlier_run = prior.get("trial_id"), prior.get("put_by_run")
         result.update({
@@ -956,6 +979,22 @@ class StrengthSearch:
             result["over_ok"] = over_ok
         self.trace.trials.append(result)
         self._measured_by_point[key] = result
+        if getattr(self, "response_sink", None) is not None:
+            # The earlier run's responses for this trial, named as this run's trial so the chosen trial's responses
+            # are in this run's file (PR #1332 review round 10).
+            import copy
+
+            for rec in prior.get("_prior_responses") or ():
+                rec = copy.deepcopy(rec)
+                meta = rec.setdefault("meta", {})
+                meta.pop("is_chosen", None)
+                meta["read_from_an_earlier_run"] = {"source": self._prior_source,
+                                                    "search_id": meta.get("search_id"),
+                                                    "put_by_run": meta.get("put_by_run"),
+                                                    "trial_id": meta.get("trial_id")}
+                meta.update({"search_id": getattr(self, "search_id", None), "put_by_run": result["put_by_run"],
+                             "trial_id": result["trial_id"], "grid": bool(from_grid)})
+                self.response_sink.append(rec)
         self._prior_reads.append({"rank": int(key[0]), "point": [float(alpha_attn), float(alpha_mlp),
                                                                 (None if alpha_in is None else float(alpha_in))],
                                   "earlier_trial_id": earlier_id, "trial_id": result["trial_id"],
