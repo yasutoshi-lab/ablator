@@ -5639,6 +5639,10 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         # wrote. Its strength is searched on that row alone, so it is not read as a strength the rank decided
         # on the refusal rows (issue #152).
         dis_search = _make_search(None, row_offset=row)
+        if getattr(args, "kl_budget_sweep", None) and result.get("kl_budget_sweep"):
+            # The disclaimer stage is searched under the budget the sweep chose, the constraint the record reports
+            # (issue #1337, PR #1340 review round 4).
+            dis_search.kl_budget = float(result["kl_budget"])
         chosen_search = dis_search
         dis_result = dis_search.run(direction[row:row + 1], base_model, alpha_max=args.alpha_max,
                                     iterations=args.iterations)
