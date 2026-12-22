@@ -214,8 +214,13 @@ def fit_layer_gains(model, tokenizer, *, direction: torch.Tensor, rows_by_layer:
     was_training = model.training
     model.eval()
     try:
+        bs = max(int(batch_size or 1), 1)
         with torch.no_grad():
-            base_logp = torch.log_softmax(_last_logits(model, tokenizer, harmless_texts, device), dim=-1)
+            # Read in the same batches the edited passes read, so a batch pads the same way on both sides (PR #1339
+            # review round 4).
+            base_logp = torch.cat([torch.log_softmax(_last_logits(model, tokenizer, harmless_texts[lo:lo + bs],
+                                                                  device), dim=-1)
+                                   for lo in range(0, len(harmless_texts), bs)])
         alphas = {"attn": float(alpha_attn), "mlp": float(alpha_mlp)}
         caps: dict[str, float] = {}
         for side, a in alphas.items():
@@ -231,7 +236,6 @@ def fit_layer_gains(model, tokenizer, *, direction: torch.Tensor, rows_by_layer:
         opt = torch.optim.Adam([z["attn"], z["mlp"]], lr=lr)
         kern = torch.as_tensor(kernel, dtype=torch.float32, device=device)
         history: list[dict[str, float]] = []
-        bs = max(int(batch_size or 1), 1)
         n_h, n_g = len(harmful_texts), len(harmless_texts)
         budget_line = margin * float(kl_budget)
 
