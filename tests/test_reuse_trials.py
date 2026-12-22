@@ -140,7 +140,8 @@ def test_other_conditions_are_refused(tmp_path, monkeypatch):
                                                                 overrefusal_gate_generation_budget=16)
     monkeypatch.setattr(cli.manifest_mod, "load", lambda p: loads[str(p)])
     why = cli._reuse_earlier_trials(args, top, run_dir, search, **kw)
-    assert "KL budget" in why and "generation budget" in why
+    # The KL budget may differ: each trial's KL decision is read again on this run's budget (issue #1337).
+    assert "KL budget" not in why and "generation budget" in why
     assert loaded == []
 
 

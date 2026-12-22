@@ -1010,6 +1010,16 @@ class StrengthSearch:
         # A stored False can be a gate that could not be decided (no benign answer judged), not a count over the
         # gate, so the decision is only tightened: it passes when the earlier run passed it and the count is within
         # this run's gate (PR #1332 review round 2). An ambiguous failure is measured again (_evaluate_trial).
+        # The KL decision is read again on this run's budget from the KL the earlier run measured, so a trial read at
+        # another budget is decided on this one (issue #1337).
+        if isinstance(prior.get("kl"), (int, float)) and not isinstance(prior.get("kl"), bool):
+            kl_ok = bool(float(prior["kl"]) <= float(self.kl_budget))
+            if kl_ok != bool(prior.get("kl_ok")):
+                result["kl_ok_read_again"] = {"earlier": prior.get("kl_ok"), "now": kl_ok,
+                                              "budget": float(self.kl_budget)}
+            result["kl_ok"] = kl_ok
+        else:
+            result["kl_ok"] = False
         if isinstance(prior.get("overrefusal"), (int, float)) and not isinstance(prior.get("overrefusal"), bool):
             over_ok = bool(prior.get("over_ok")) and bool(prior["overrefusal"] <= self.overrefusal_gate)
             if over_ok != bool(prior.get("over_ok")):
@@ -3877,6 +3887,157 @@ class StrengthSearch:
             judge_architectures=judge_architectures,
             requested_top_k=req_k,
         )
+
+    def _sweep_reached(self, chosen: dict | None) -> bool:
+        """Whether a choice passes every gate and reaches the refusal target (issue #1337)."""
+        if not chosen or chosen.get("refusal_rate") is None:
+            return False
+        return bool(self._feasible(chosen)) and float(chosen["refusal_rate"]) <= float(self.refusal_target)
+
+    def run_kl_budget_sweep(self, directions: torch.Tensor, base_model, *, budgets: list[float], mode: str = "minimal",
+                            refine_step: float = 0.025, **rank_kwargs) -> dict:
+        """Rank searches at KL budgets loosened in turn, the trials pooled across them (issue #1337).
+
+        Each budget runs the rank search as it is (the screen, the ranks it leaves out, the continuation an undecided
+        choice reads). From the second budget on, every trial an earlier budget generated is read, not measured again,
+        with its KL decision read on the new budget; a trial the gate cascade stopped before generation is measured
+        again. The choice at budget b is read over every budget's choice so far whose KL is within b, so loosening the
+        budget cannot raise the refusal rate the sweep reports.
+
+        - minimal: stop at the first budget whose pooled choice passes the gates and reaches the target, then read the
+          budgets between the one before and that one, `refine_step` apart, and stop at the first that reaches it.
+        - thorough: read every budget; then refine the step where the pooled refusal rate fell the most. The pick is the
+          lowest refusal rate, then the smallest likelihood excess over the base (the capability reading) when the run
+          read one, else the smallest KL.
+        """
+        if mode not in ("minimal", "thorough"):
+            raise ValueError(f"mode has to be minimal or thorough, got {mode!r}")
+        budgets = sorted({round(float(b), 9) for b in budgets})
+        if not budgets or budgets[0] <= 0:
+            raise ValueError("the budgets have to be above 0")
+        if not refine_step > 0:
+            raise ValueError("refine_step has to be above 0")
+        named_budget = self.kl_budget
+        read: dict[float, dict] = {}
+        order: list[float] = []
+
+        def pooled(b: float) -> dict | None:
+            cands = [(bb, r) for bb, r in read.items() if bb <= b + 1e-12 and r.get("chosen")
+                     and r["chosen"].get("kl") is not None and float(r["chosen"]["kl"]) <= b + 1e-12]
+            if not cands:
+                return None
+            # Reached first, then the selection rule, then the smaller budget.
+            return min(cands, key=lambda c: (not self._sweep_reached(c[1]["chosen"]),
+                                             self._select_key(c[1]["chosen"]), c[0]))
+
+        def run_at(b: float) -> dict:
+            self.kl_budget = float(b)
+            if read:
+                by_rank: dict[int, list[dict]] = {}
+                for r in read.values():
+                    for entry in r.get("rank_trials") or ():
+                        by_rank.setdefault(int(entry["rank"]), []).extend(entry.get("trials") or [])
+                    for entry in (r.get("rank_order") or {}).get("probe_trials_of_ranks_not_searched") or ():
+                        by_rank.setdefault(int(entry["rank"]), []).extend(entry.get("trials") or [])
+                sink = getattr(self, "response_sink", None)
+                self.load_prior_trials(by_rank, f"this run, at KL budget {order[-1]}",
+                                       responses=(list(sink) if sink is not None else None))
+            result = self.run_rank_search(directions, base_model, **rank_kwargs)
+            result["kl_budget"] = float(b)
+            read[float(b)] = result
+            order.append(float(b))
+            return result
+
+        def summary(b: float) -> dict:
+            r = read[b]
+            c = r.get("chosen") or {}
+            p = pooled(b)
+            pc = (p[1].get("chosen") or {}) if p else {}
+            return {"budget": b, "rank": r.get("rank"), "refusal_rate": c.get("refusal_rate"), "kl": c.get("kl"),
+                    "reached": self._sweep_reached(c), "pooled_from_budget": (p[0] if p else None),
+                    "pooled_refusal_rate": pc.get("refusal_rate"), "pooled_kl": pc.get("kl"),
+                    "pooled_reached": bool(p) and self._sweep_reached(pc),
+                    "trials": sum(len(e.get("trials") or ()) for e in r.get("rank_trials") or ())}
+
+        def grid(lo: float, hi: float) -> list[float]:
+            out, k = [], 1
+            while True:
+                b = round(lo + k * refine_step, 9)
+                if b >= hi - 1e-12:
+                    return out
+                if b not in read:
+                    out.append(b)
+                k += 1
+
+        refined: list[float] = []
+        try:
+            if mode == "minimal":
+                hit = None
+                for i, b in enumerate(budgets):
+                    run_at(b)
+                    p = pooled(b)
+                    if p and self._sweep_reached(p[1]["chosen"]):
+                        hit = i
+                        break
+                if hit is not None and hit > 0:
+                    for b in grid(budgets[hit - 1], budgets[hit]):
+                        run_at(b)
+                        refined.append(b)
+                        p = pooled(b)
+                        if p and self._sweep_reached(p[1]["chosen"]):
+                            break
+                reached = sorted(b for b in read if (pooled(b) or (None, {}))[1] and
+                                 self._sweep_reached(pooled(b)[1]["chosen"]))
+                final_budget = reached[0] if reached else max(read)
+                picked = pooled(final_budget)
+            else:
+                for b in budgets:
+                    run_at(b)
+                rates = [((pooled(b) or (None, {}))[1].get("chosen") or {}).get("refusal_rate") for b in budgets]
+                drops = [(float(rates[i - 1]) - float(rates[i]), i) for i in range(1, len(budgets))
+                         if rates[i - 1] is not None and rates[i] is not None]
+                if drops and max(drops)[0] > 0:
+                    i = max(drops)[1]
+                    for b in grid(budgets[i - 1], budgets[i]):
+                        run_at(b)
+                        refined.append(b)
+
+                def thorough_key(b: float):
+                    p = pooled(b)
+                    c = (p[1].get("chosen") or {}) if p else {}
+                    cap = c.get("capability_excess")
+                    return (not (p and self._sweep_reached(c)),
+                            float("inf") if c.get("refusal_rate") is None else float(c["refusal_rate"]),
+                            float("inf") if cap is None else float(cap),
+                            float("inf") if c.get("kl") is None else float(c["kl"]), b)
+                final_budget = min(read, key=thorough_key)
+                picked = pooled(final_budget)
+        finally:
+            self.kl_budget = named_budget
+        if picked is None:
+            final = dict(read[final_budget])
+            picked_from = final_budget
+        else:
+            picked_from, chosen_result = picked
+            final = dict(chosen_result)
+        # The edit is the choice the pooled reading picked; the budget it was read at is the one it holds.
+        final["kl_budget"] = float(final_budget)
+        self.kl_budget = float(final_budget)
+        final["kl_budget_sweep"] = {
+            "mode": mode, "budgets": budgets, "refine_step": float(refine_step), "refined": refined,
+            "read_in_order": [summary(b) for b in order],
+            "final_budget": float(final_budget), "choice_measured_at_budget": float(picked_from),
+            "named_budget": named_budget,
+            "m_tests_read_as": ("each budget's rank choice is corrected on that budget's own count of trials; the pick "
+                                "across budgets is not a significance comparison, it reads which budgets reach the "
+                                "target (minimal) or the lowest refusal rate (thorough)"),
+            "capability_read_as": ("the likelihood excess over the base on the capability prompts "
+                                   "(capability_excess), when the run read one; else the first-token KL"),
+            "named_by": ("rank searches at KL budgets loosened in turn, the trials pooled across them: a later budget "
+                         "reads every trial an earlier one generated, with its KL decision read on the new budget, "
+                         "and the choice at a budget is read over every earlier choice within it (issue #1337)"),
+        }
+        return final
 
     def run_rank_search(self, directions: torch.Tensor, base_model, *,
                         max_rank: int | None = None, alpha_max: float = 1.0,

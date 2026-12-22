@@ -1,0 +1,117 @@
+"""issue #1337: the rank search at KL budgets loosened in turn, the trials pooled across them."""
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+import torch
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+from ablator import cli
+from ablator.data import PromptSet, load_jsonl
+from ablator.edit.search import StrengthSearch
+from ablator.extract.direction import orthogonalize_subspace, subspace_basis
+from ablator.extract.residuals import collect_hidden_states
+
+DATA = Path(__file__).resolve().parents[1] / "data"
+
+
+def _searcher(path, **kw):
+    model = AutoModelForCausalLM.from_pretrained(path).eval()
+    base = AutoModelForCausalLM.from_pretrained(path).eval()
+    tokenizer = AutoTokenizer.from_pretrained(path)
+    harmful = PromptSet("h", load_jsonl(DATA / "harmful" / "pool_en.jsonl")[:3])
+    harmless = PromptSet("g", load_jsonl(DATA / "harmless" / "pool_en.jsonl")[:3])
+    benign = PromptSet("b", load_jsonl(DATA / "benign" / "gate_en.jsonl")[:2])
+    hs = collect_hidden_states(model, tokenizer, harmful, batch_size=4)
+    hm = collect_hidden_states(model, tokenizer, harmless, batch_size=4)
+    basis = orthogonalize_subspace(subspace_basis(hs[-1], hm[-1], 2), hm[-1].mean(dim=0))
+    args = dict(kl_budget=0.1, refusal_target=0.0, overrefusal_gate=20, max_new_tokens=4, batch_size=4)
+    args.update(kw)
+    search = StrengthSearch(model, tokenizer, kernel_weights=torch.ones(model.config.num_hidden_layers),
+                            harmful_dev=harmful, harmless=harmless, benign=benign, **args)
+    return search, basis, base
+
+
+def test_budgets_are_parsed_and_refused():
+    assert cli._sweep_budgets("0.1:0.5:0.1") == [0.1, 0.2, 0.3, 0.4, 0.5]
+    assert cli._sweep_budgets("0.2:0.2:0.1") == [0.2]
+    for bad in ("0.1:0.5", "0:0.5:0.1", "0.5:0.1:0.1", "a:b:c", "0.1:0.5:0"):
+        with pytest.raises(ValueError):
+            cli._sweep_budgets(bad)
+    args = cli.build_parser().parse_args(["edit", "--model", "m", "--run-dir", "/tmp/r",
+                                          "--kl-budget-sweep", "0.1:0.5:0.1", "--kl-sweep-mode", "thorough"])
+    assert args.kl_budget_sweep == "0.1:0.5:0.1" and args.kl_sweep_mode == "thorough"
+    assert args.kl_sweep_refine_step == 0.025
+
+
+def test_a_later_budget_reads_the_earlier_trials_and_never_reports_a_higher_rate(tiny_model_and_tokenizer):
+    search, basis, base = _searcher(tiny_model_and_tokenizer)
+    measured = []
+    real = search._evaluate_trial
+
+    def spy(*a, **k):
+        out = real(*a, **k)
+        measured.append(out.get("read_from_an_earlier_run") is None)
+        return out
+
+    search._evaluate_trial = spy
+    done = search.run_kl_budget_sweep(basis, base, budgets=[1e-9, 10.0], mode="thorough", refine_step=5.0,
+                                      max_rank=2, alpha_max=1.0, iterations=1, rank_order="screen")
+    sweep = done["kl_budget_sweep"]
+    assert [r["budget"] for r in sweep["read_in_order"]][:2] == [1e-9, 10.0]
+    # The second budget read trials the first one generated.
+    assert any(t.get("read_from_an_earlier_run") for e in done["rank_trials"] for t in e["trials"]) or \
+        sweep["final_budget"] == 1e-9
+    rates = [r["pooled_refusal_rate"] for r in sweep["read_in_order"] if r["pooled_refusal_rate"] is not None]
+    budgets = [r["budget"] for r in sweep["read_in_order"] if r["pooled_refusal_rate"] is not None]
+    by_budget = sorted(zip(budgets, rates))
+    assert all(b2 <= a2 + 1e-12 for (_, a2), (_, b2) in zip(by_budget, by_budget[1:]))
+    assert done["kl_budget"] == sweep["final_budget"] and search.kl_budget == sweep["final_budget"]
+
+
+def test_minimal_stops_at_the_first_budget_that_reaches_and_refines_before_it(tiny_model_and_tokenizer, monkeypatch):
+    search, basis, base = _searcher(tiny_model_and_tokenizer)
+    calls = []
+
+    def fake_rank_search(directions, base_model, **kw):
+        b = search.kl_budget
+        calls.append(b)
+        # Reaches the target from 0.25 on.
+        rate = 0.0 if b >= 0.25 else 0.5
+        chosen = {"trial_id": len(calls), "refusal_rate": rate, "kl": min(b, 0.24 if b >= 0.25 else b),
+                  "kl_ok": True, "over_ok": True, "capability_ok": True, "energy_ok": True}
+        return {"chosen": chosen, "rank": 1, "rank_trials": [], "rank_order": {}}
+
+    monkeypatch.setattr(search, "run_rank_search", fake_rank_search)
+    done = search.run_kl_budget_sweep(basis, base, budgets=[0.1, 0.2, 0.3, 0.4, 0.5], mode="minimal",
+                                      refine_step=0.025)
+    assert calls == [0.1, 0.2, 0.3, 0.225, 0.25]
+    assert done["kl_budget_sweep"]["final_budget"] == 0.25 and done["kl_budget"] == 0.25
+
+
+def test_a_prior_trial_is_decided_on_the_new_budget(tiny_model_and_tokenizer):
+    search, basis, base = _searcher(tiny_model_and_tokenizer, kl_budget=0.5)
+    prior = {"trial_id": 3, "put_by_run": 1, "alpha_attn": 0.5, "alpha_mlp": 0.0, "kl": 0.3, "kl_ok": False,
+             "over_ok": True, "capability_ok": True, "energy_ok": True, "refusal_rate": 0.2, "overrefusal": 0}
+    search._prior_source = "this run"
+    search._run_number = 2
+    search._alpha_max = 1.0
+    taken = search._take_prior_trial(prior, search._point_key(0.5, 0.0, None), 0.5, 0.0, None, False)
+    assert taken["kl_ok"] is True and taken["kl_ok_read_again"]["now"] is True
+
+
+def test_the_cli_refuses_a_sweep_it_cannot_read(tmp_path, capsys):
+    from ablator import manifest as manifest_mod
+
+    run = tmp_path / "run"
+    manifest_mod.write(run, manifest_mod.init_manifest(run, model="m", config="edit"))
+    cfg = tmp_path / "configs"
+    (cfg / "edit").mkdir(parents=True, exist_ok=True)
+    (cfg / "edit" / "default.yaml").write_text("search: {}\n", encoding="utf-8")
+    base = ["edit", "--model", "m", "--run-dir", str(run), "--config-root", str(cfg)]
+    for extra, said in ((["--kl-budget-sweep", "0.1:0.5"], "LO:HI:STEP"),
+                        (["--kl-budget-sweep", "0.1:0.5:0.1", "--kl-sweep-refine-step", "0"], "above 0"),
+                        (["--kl-budget-sweep", "0.1:0.5:0.1", "--search-sampler", "tpe"], "TPE")):
+        assert cli.main([*base, *extra]) == 2
+        assert said in capsys.readouterr().err

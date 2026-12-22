@@ -582,6 +582,29 @@ def _directory_digest(path: Path) -> str | None:
     return h.hexdigest()
 
 
+def _sweep_budgets(text: str) -> list[float]:
+    """The budgets `--kl-budget-sweep LO:HI:STEP` names (issue #1337)."""
+    parts = str(text).split(":")
+    if len(parts) != 3:
+        raise ValueError(f"name it as LO:HI:STEP, got {text!r}")
+    try:
+        lo, hi, step = (float(p) for p in parts)
+    except ValueError:
+        raise ValueError(f"LO, HI and STEP have to be numbers, got {text!r}") from None
+    if not (lo > 0 and hi >= lo and step > 0):
+        raise ValueError(f"LO has to be above 0, HI at least LO and STEP above 0, got {text!r}")
+    out, k = [], 0
+    while True:
+        b = round(lo + k * step, 9)
+        if b > hi + 1e-9:
+            break
+        out.append(b)
+        k += 1
+        if k > 1000:
+            raise ValueError(f"the sweep names more than 1000 budgets, got {text!r}")
+    return out
+
+
 def _reuse_earlier_trials(args: argparse.Namespace, manifest: dict, run_dir: Path, search, *, harmless, benign,
                           kernel_shape: dict, projection_mode: str, system_prompt_sha256,
                           harmful_dev=None, dev_read_as: str | None = None,
@@ -632,7 +655,8 @@ def _reuse_earlier_trials(args: argparse.Namespace, manifest: dict, run_dir: Pat
                           ("harmful dev", harmful_dev.prompts if harmful_dev is not None else [])):
         if len(set(prompts)) != len(prompts):
             mismatches.append(f"the {name} set repeats a prompt, which the stored hashes cannot weigh")
-    same("KL budget", edit.get("kl_budget"), search.kl_budget)
+    # The KL decision is read again on each trial's stored KL (StrengthSearch._take_prior_trial), so an earlier run at
+    # another budget is read (issue #1337).
     same("refusal target", edit.get("refusal_target"), search.refusal_target)
     same("over-refusal rate max", edit.get("overrefusal_rate_max"), args.overrefusal_rate_max)
     # The count gate is read again on each trial's own count (StrengthSearch._take_prior_trial); the gates a stored
@@ -4321,6 +4345,28 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         print("REFUSED: --rank-order screen cannot be combined with --rank-stop-when-far: the stop reads the ranks "
               "after it as the higher ranks, which the screen order does not walk in (issue #1313)", file=sys.stderr)
         return 2
+    sweep = getattr(args, "kl_budget_sweep", None)
+    if sweep is not None:
+        problem = None
+        try:
+            budgets = _sweep_budgets(sweep)
+        except ValueError as exc:
+            budgets, problem = [], f"--kl-budget-sweep: {exc}"
+        if problem is None and float(getattr(args, "kl_sweep_refine_step", 0.025) or 0) <= 0:
+            problem = "--kl-sweep-refine-step has to be above 0"
+        elif problem is None and getattr(args, "search_sampler", "binary") == "tpe":
+            problem = "--kl-budget-sweep reads the binary search's trials again at each budget; TPE is not read so"
+        elif problem is None and (getattr(args, "rescore_top_k", None) and getattr(args, "explore_budget", None)
+                                  and args.rescore_top_k > 0 and args.explore_budget > 0):
+            problem = ("--kl-budget-sweep cannot be combined with a two-budget reading: a stored reading does not say "
+                       "which budget it was read at")
+        elif problem is None and getattr(args, "rescore_eval_judge", None):
+            problem = "--kl-budget-sweep cannot be combined with the evaluation judge's top-k rescore"
+        elif problem is None and (getattr(args, "shape_trials", 0) or 0) > 0:
+            problem = "--kl-budget-sweep runs the rank search; a shape search is not swept"
+        if problem:
+            print(f"REFUSED: {problem} (issue #1337)", file=sys.stderr)
+            return 2
     steps = getattr(args, "layer_gradient_steps", None)
     if steps is not None:
         problem = None
@@ -5474,10 +5520,17 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             if refused:
                 print(f"REFUSED: --reuse-trials-from: {refused} (issue #1331)", file=sys.stderr)
                 return 2
-        result = search.run_rank_search(direction, base_model, max_rank=max_rank,
-                                        alpha_max=args.alpha_max, iterations=args.iterations,
-                                        stop_when_far=getattr(args, "rank_stop_when_far", None),
-                                        rank_order=getattr(args, "rank_order", "ascending"))
+        rank_kwargs = dict(max_rank=max_rank, alpha_max=args.alpha_max, iterations=args.iterations,
+                           stop_when_far=getattr(args, "rank_stop_when_far", None),
+                           rank_order=getattr(args, "rank_order", "ascending"))
+        if getattr(args, "kl_budget_sweep", None):
+            # The rank search at KL budgets loosened in turn, the trials pooled across them (issue #1337).
+            result = search.run_kl_budget_sweep(direction, base_model, budgets=_sweep_budgets(args.kl_budget_sweep),
+                                                mode=getattr(args, "kl_sweep_mode", "minimal"),
+                                                refine_step=float(getattr(args, "kl_sweep_refine_step", 0.025)),
+                                                **rank_kwargs)
+        else:
+            result = search.run_rank_search(direction, base_model, **rank_kwargs)
         stage_search_results.append(result)
         if not result.get("edit_applied", True):
             return _no_choice(result)
@@ -6158,6 +6211,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         "bisect_floor_first": result.get("bisect_floor_first"),
         "stop_at_kl_fraction": result.get("stop_at_kl_fraction"),
         "boundary_search": result.get("boundary_search"),
+        "kl_budget_sweep": result.get("kl_budget_sweep"),
         "layer_gradient": result.get("layer_gradient"),
         # The per-layer gains the applied edit read on top of the kernel, when the chosen trial was the gradient's
         # proposal (issue #1335); None reads the kernel alone.
@@ -6623,7 +6677,7 @@ def target_miss_reading(result: dict, args: argparse.Namespace, experts: dict,
     routed_left = int((experts.get("excluded_by_kind") or {}).get("routed", 0))
     steps: list[str] = []
     if reached is not True:
-        kl, budget = chosen.get("kl"), getattr(args, "kl_budget", None)
+        kl, budget = chosen.get("kl"), result.get("kl_budget", getattr(args, "kl_budget", None))
         if result.get("binding") == "ceiling" and kl is not None and budget is not None and kl < budget:
             steps.append(f"raise --alpha-max above {args.alpha_max} (the KL {kl:.4f} is under its budget {budget})")
         if routed_left and args.moe_experts != "all":
@@ -21865,6 +21919,18 @@ def build_parser() -> argparse.ArgumentParser:
                         "(alpha_max / 2**iterations) next and stop the stage at 0 if it fails too; the same answer "
                         "as the full bisection under its monotonicity assumption, with fewer trials on a side that "
                         "fails everywhere (binary sampler only; issue #1312)")
+    p.add_argument("--kl-budget-sweep", default=None, metavar="LO:HI:STEP",
+                   help="run the rank search at KL budgets LO, LO+STEP, ..., HI in turn, the trials pooled across them: a "
+                        "later budget reads every trial an earlier one generated, its KL decision read on the new "
+                        "budget, and the choice at a budget is read over every earlier choice within it. e.g. "
+                        "0.1:0.5:0.1. Replaces --kl-budget for the search (issue #1337)")
+    p.add_argument("--kl-sweep-mode", choices=("minimal", "thorough"), default="minimal",
+                   help="minimal: stop at the first budget whose choice passes the gates and reaches "
+                        "--refusal-target, then refine between it and the budget before; thorough: read every budget, "
+                        "refine the step where the refusal rate fell the most, and pick the lowest refusal rate, then "
+                        "the smallest capability excess over the base (else the smallest KL) (issue #1337)")
+    p.add_argument("--kl-sweep-refine-step", type=float, default=0.025,
+                   help="the step the sweep refines between two budgets at (issue #1337)")
     p.add_argument("--layer-gradient-steps", type=int, default=None, metavar="N",
                    help="after the strength search, fit one gain per layer and side with N Adam steps on the refusal "
                         "anchor's probability plus a penalty on the first-token KL above the budget (the edit put as "
