@@ -776,6 +776,14 @@ def _reuse_earlier_trials(args: argparse.Namespace, manifest: dict, run_dir: Pat
     # trial batch the card halved is not read as another setting (PR #1332 review round 7).
     if flags is not None:
         same("trial batch size", flags.get("trial_batch_size"), getattr(args, "trial_batch_size", None))
+        # A trial server generates the trials and reads their KL on another path than the local model, with its own
+        # mode and KL settings, so only trials both runs measured locally are read across runs (PR #1332 review
+        # round 8).
+        if "trial_generation_server" not in flags:
+            mismatches.append("the earlier call flags do not say whether a trial server measured the trials")
+        elif flags.get("trial_generation_server") or getattr(args, "trial_generation_server", None):
+            mismatches.append("a trial generation server on either run: its generation and KL are another "
+                              "measurement path")
         batch_sizes = {((t.get("trial_generation") or {}).get("batch_size"))
                        for ts in trials_by_rank.values() for t in ts}
         batch_sizes.discard(None)

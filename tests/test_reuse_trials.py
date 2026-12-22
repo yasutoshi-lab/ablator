@@ -100,7 +100,8 @@ def _manifests(tmp_path, **edit_overrides):
     (tmp_path / "now.yaml").write_text("search: {}\n", encoding="utf-8")
     edit.update(edit_overrides)
     top = {"model": "m", "provenance": {"revision": "r"}, "contrast_set": {"n": 1}}
-    flags = {"early_stop_generation": False, "input_gain": "auto", "trial_batch_size": None}
+    flags = {"early_stop_generation": False, "input_gain": "auto", "trial_batch_size": None,
+             "trial_generation_server": None}
     events = [{"event": "edit", "status": "ok", "time": "3000-01-01T00:00:00+00:00",
                "details": {"call_flags": flags}}]
     loads = {str(earlier_dir): {**top, "edit": edit, "events": events}}
@@ -109,7 +110,7 @@ def _manifests(tmp_path, **edit_overrides):
                               anchor_mean_path=None, capability_pool="pool_en", seed=0,
                               early_stop_generation=False, early_stop_interval=16,
                               early_stop_non_refusal_tokens=128, input_gain="auto", batch_size=4,
-                              trial_batch_size=None)
+                              trial_batch_size=None, trial_generation_server=None)
     loaded: list = []
     search = SimpleNamespace(kl_budget=0.1, refusal_target=0.05, max_new_tokens=8, targets="out", excluded_set=set(),
                              batch_size=4, two_stage=lambda: False,
@@ -294,3 +295,11 @@ def test_the_call_flags_are_read_from_the_edit_event_after_the_run_started(tmp_p
     loads[args.reuse_trials_from]["events"][0]["time"] = "2025-01-01T00:00:00+00:00"
     monkeypatch.setattr(cli.manifest_mod, "load", lambda p: loads[str(p)])
     assert "recorded no call flags" in cli._reuse_earlier_trials(args, top, run_dir, search, **kw)
+
+
+def test_a_trial_server_on_either_run_is_refused(tmp_path, monkeypatch):
+    """PR #1332 review round 8."""
+    args, top, run_dir, search, kw, loads, loaded = _manifests(tmp_path)
+    args.trial_generation_server = "http://127.0.0.1:8000"
+    monkeypatch.setattr(cli.manifest_mod, "load", lambda p: loads[str(p)])
+    assert "trial generation server" in cli._reuse_earlier_trials(args, top, run_dir, search, **kw)
