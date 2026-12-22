@@ -4321,6 +4321,22 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         print("REFUSED: --rank-order screen cannot be combined with --rank-stop-when-far: the stop reads the ranks "
               "after it as the higher ranks, which the screen order does not walk in (issue #1313)", file=sys.stderr)
         return 2
+    stop_fraction = getattr(args, "stop_at_kl_fraction", None)
+    if stop_fraction is not None:
+        if not (0.0 < float(stop_fraction) <= 1.0):
+            print(f"REFUSED: --stop-at-kl-fraction has to be in (0, 1], got {stop_fraction} (issue #1333)",
+                  file=sys.stderr)
+            return 2
+        if getattr(args, "search_sampler", "binary") != "binary":
+            print(f"REFUSED: --stop-at-kl-fraction only applies to --search-sampler binary, got "
+                  f"{args.search_sampler!r}: TPE reads no bisection to stop (issue #1333)", file=sys.stderr)
+            return 2
+        if (getattr(args, "rescore_top_k", None) and getattr(args, "explore_budget", None)
+                and args.rescore_top_k > 0 and args.explore_budget > 0):
+            print("REFUSED: --stop-at-kl-fraction cannot be combined with --rescore-top-k and --explore-budget: a "
+                  "trial feasible on the short budget can fail the full one, so it does not answer the stage "
+                  "(issue #1333)", file=sys.stderr)
+            return 2
     if getattr(args, "bisect_floor_first", False) and getattr(args, "search_sampler", "binary") != "binary":
         print(f"REFUSED: --bisect-floor-first only applies to --search-sampler binary, got {args.search_sampler!r}: "
               "TPE reads no bisection whose floor could be read first (issue #1312)", file=sys.stderr)
@@ -5133,6 +5149,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             gate_cascade=(False if getattr(args, "no_gate_cascade", False) else None),
             kl_first_search=bool(getattr(args, "kl_first_search", False)),
             bisect_floor_first=bool(getattr(args, "bisect_floor_first", False)),
+            stop_at_kl_fraction=getattr(args, "stop_at_kl_fraction", None),
             projection_mode=projection_mode,
             anchor_mean=(anchor_mean_tensor if projection_mode == "mean_anchored" else None),
             anchor_provenance=anchor_provenance,
@@ -6077,6 +6094,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         "search_sampler": args.search_sampler, "tpe_trials": args.tpe_trials,
         "two_phase_kl_search": result.get("two_phase_kl_search"),
         "bisect_floor_first": result.get("bisect_floor_first"),
+        "stop_at_kl_fraction": result.get("stop_at_kl_fraction"),
         # The per-row measurement is normalized into shares before it is reported, so it is kept unrounded
         # in `apply_edit`; this is the point where the reported number is rounded (issue #44).
         "module_stats": (_reported_stats(edit_stats) if "stages" not in edit_stats else
@@ -21698,6 +21716,11 @@ def build_parser() -> argparse.ArgumentParser:
                         "(alpha_max / 2**iterations) next and stop the stage at 0 if it fails too; the same answer "
                         "as the full bisection under its monotonicity assumption, with fewer trials on a side that "
                         "fails everywhere (binary sampler only; issue #1312)")
+    p.add_argument("--stop-at-kl-fraction", type=float, default=None, metavar="F",
+                   help="stop a stage's bisection at the first feasible trial whose KL reached F times the budget "
+                        "(0 < F <= 1, e.g. 0.9), and take its strength as the stage's answer: the points above it "
+                        "can only spend the rest of the budget, at a generation each. Off by default (binary "
+                        "sampler only; issue #1333)")
     p.add_argument("--early-stop-generation", action="store_true",
                    help="enable per-row early stopping inside active-row compaction during search trials once "
                         "refusal/non-refusal is confirmed or a repetition loop is detected (off in final eval "
