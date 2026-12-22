@@ -199,3 +199,31 @@ def test_a_refined_budget_pools_a_looser_budgets_choice_within_it(tiny_model_and
     monkeypatch.setattr(search, "run_rank_search", fake_rank_search)
     done = search.run_kl_budget_sweep(basis, base, budgets=[0.1, 0.2, 0.3], mode="minimal", refine_step=0.025)
     assert done["kl_budget_sweep"]["final_budget"] == 0.225 and done["chosen"]["trial_id"] == 3
+
+
+def test_a_point_keeps_the_source_it_was_loaded_from_and_stages_count_every_budget(tiny_model_and_tokenizer):
+    """PR #1340 agy review round 1."""
+    from ablator.evaluate.budget_curve import combine_stage_searches
+
+    search, basis, base = _searcher(tiny_model_and_tokenizer, kl_budget=0.5)
+    search._alpha_max = 1.0
+    search._run_number = 1
+    external = {1: [{"trial_id": 7, "put_by_run": 1, "alpha_attn": 0.75, "alpha_mlp": 0.0, "kl": 0.15,
+                     "kl_ok": True, "over_ok": True, "capability_ok": True, "energy_ok": True,
+                     "refusal_rate": 0.2, "overrefusal": 0}]}
+    search.load_prior_trials(external, "runs/prev")
+    later = {1: [{"trial_id": 2, "put_by_run": 1, "alpha_attn": 0.5, "alpha_mlp": 0.0, "kl": 0.05,
+                  "kl_ok": True, "over_ok": True, "capability_ok": True, "energy_ok": True,
+                  "refusal_rate": 0.4, "overrefusal": 0}]}
+    search.load_prior_trials(later, "this run, at KL budget 0.1")
+    key = search._prior_key((1, 0.75, 0.0, None, int(search.max_new_tokens)))
+    taken = search._take_prior_trial(search._prior_points[key], search._point_key(0.75, 0.0, None), 0.75, 0.0,
+                                     None, False)
+    assert taken["read_from_an_earlier_run"]["source"] == "runs/prev"
+
+    stage = {"n_trials": 30, "budget_curve": {"n_trials": 10, "points": [{"trial_index": i} for i in range(10)]},
+             "rank_trials": []}
+    second = {"n_trials": 5, "budget_curve": {"n_trials": 5, "points": [{"trial_index": i} for i in range(5)]},
+              "trace": []}
+    combined = combine_stage_searches([stage, second])
+    assert combined["n_trials"] == 35

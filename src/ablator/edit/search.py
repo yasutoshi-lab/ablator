@@ -971,7 +971,10 @@ class StrengthSearch:
                 recs = by_trial.get(rkey) if rkey not in ambiguous else None
                 if keep_responses and not recs:
                     continue
-                self._prior_points[key] = {**t, "_prior_rank": int(rank), "_prior_responses": recs or []}
+                # Each point keeps the source it was loaded from, so a later load does not rename it (PR #1340 agy
+                # review round 1).
+                self._prior_points[key] = {**t, "_prior_rank": int(rank), "_prior_responses": recs or [],
+                                           "_prior_source": str(source)}
                 loaded += 1
         self._prior_source = str(source)
         return {"source": str(source), "points_loaded": loaded}
@@ -990,17 +993,19 @@ class StrengthSearch:
         It takes a new place in this trace, so the search reads it as it reads a trial it measured; the record names
         the run and the trial it came from, and no time is counted for it."""
         result = {k: v for k, v in prior.items()
-                  if k not in ("_prior_rank", "_prior_responses", "floor_probe_only", "floor_probe_only_named_by", "measured_again",
+                  if k not in ("_prior_rank", "_prior_responses", "_prior_source", "floor_probe_only",
+                               "floor_probe_only_named_by", "measured_again",
                                "read_from_run", "read_as", "grid_visit")}
         earlier_id, earlier_run = prior.get("trial_id"), prior.get("put_by_run")
+        source = prior.get("_prior_source") or self._prior_source
         result.update({
             "trial_id": len(self.trace.trials),
             "put_by_run": self._run_number,
             "put_by_run_named_by": (f"run {self._run_number} of this searcher, which read it from the earlier run "
-                                    f"{self._prior_source}" if self._run_number else
-                                    f"a call outside a run, which read it from the earlier run {self._prior_source}"),
+                                    f"{source}" if self._run_number else
+                                    f"a call outside a run, which read it from the earlier run {source}"),
             "grid": bool(from_grid),
-            "read_from_an_earlier_run": {"source": self._prior_source, "trial_id": earlier_id,
+            "read_from_an_earlier_run": {"source": source, "trial_id": earlier_id,
                                          "put_by_run": earlier_run,
                                          "elapsed_seconds_there": prior.get("elapsed_seconds")},
             "elapsed_seconds": 0.0,
@@ -3975,15 +3980,22 @@ class StrengthSearch:
         def run_at(b: float) -> dict:
             self.kl_budget = float(b)
             if read:
-                by_rank: dict[int, list[dict]] = {}
-                for r in read.values():
+                sink = getattr(self, "response_sink", None)
+                external = getattr(self, "_prior_source", None)
+                # Each earlier budget's trials are loaded under that budget's name, in the order they ran, so a
+                # point is named by the budget that measured it (PR #1340 agy review round 1).
+                for bb in order:
+                    r = read[bb]
+                    by_rank: dict[int, list[dict]] = {}
                     for entry in r.get("rank_trials") or ():
                         by_rank.setdefault(int(entry["rank"]), []).extend(entry.get("trials") or [])
                     for entry in (r.get("rank_order") or {}).get("probe_trials_of_ranks_not_searched") or ():
                         by_rank.setdefault(int(entry["rank"]), []).extend(entry.get("trials") or [])
-                sink = getattr(self, "response_sink", None)
-                self.load_prior_trials(by_rank, f"this run, at KL budget {order[-1]}",
-                                       responses=(list(sink) if sink is not None else None))
+                    self.load_prior_trials(by_rank, f"this run, at KL budget {bb}",
+                                           responses=(list(sink) if sink is not None else None))
+                if external is not None:
+                    # The run-level source names the run --reuse-trials-from read, not the last budget loaded.
+                    self._prior_source = external
             result = self.run_rank_search(directions, base_model, **rank_kwargs)
             result["kl_budget"] = float(b)
             read[float(b)] = result
