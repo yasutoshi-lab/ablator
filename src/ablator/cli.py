@@ -794,6 +794,12 @@ def _reuse_earlier_trials(args: argparse.Namespace, manifest: dict, run_dir: Pat
     # trial batch the card halved is not read as another setting (PR #1332 review round 7).
     if flags is not None:
         same("trial batch size", flags.get("trial_batch_size"), getattr(args, "trial_batch_size", None))
+        # The anchor measurements a trial carries are read only when the search asks for them, so the anchor
+        # settings have to match: a run asking for them would otherwise read trials without them (PR #1332 review
+        # round 12).
+        if bool(flags.get("anchor_measure")) or bool(getattr(args, "anchor_measure", False)):
+            for name in sorted(k for k in set(flags) | set(vars(args)) if k.startswith("anchor_")):
+                same(f"--{name.replace('_', '-')}", flags.get(name), getattr(args, name, None))
         # A trial server generates the trials and reads their KL on another path than the local model, with its own
         # mode and KL settings, so only trials both runs measured locally are read across runs (PR #1332 review
         # round 8).

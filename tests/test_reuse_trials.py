@@ -352,3 +352,11 @@ def test_a_search_that_applied_no_edit_is_refused_with_its_reason(tmp_path, monk
                               "details": {"rank_trials": trials}})
     monkeypatch.setattr(cli.manifest_mod, "load", lambda p: loads[str(p)])
     assert "not applied" in cli._reuse_earlier_trials(args, top, run_dir, search, **kw)
+
+
+def test_another_anchor_measure_is_refused(tmp_path, monkeypatch):
+    """PR #1332 review round 12: a run that asks for the anchor measurements does not read trials without them."""
+    args, top, run_dir, search, kw, loads, loaded = _manifests(tmp_path)
+    args.anchor_measure = True
+    monkeypatch.setattr(cli.manifest_mod, "load", lambda p: loads[str(p)])
+    assert "--anchor-measure" in cli._reuse_earlier_trials(args, top, run_dir, search, **kw)
