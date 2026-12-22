@@ -513,6 +513,335 @@ def _prompt_digests(prompts: list[str]) -> list[str]:
     return sorted({prompt_digest(p) for p in prompts})
 
 
+def _edit_call_flags(earlier: dict, edit: dict) -> dict | None:
+    """The call flags of the edit whose record is `edit` (issue #1331), or None."""
+    event = _edit_event(earlier, edit)
+    return (event.get("details") or {}).get("call_flags") if event is not None else None
+
+
+def _edit_event(earlier: dict, edit: dict) -> dict | None:
+    """The event of the edit whose record is `edit`: the first finished edit event written after it started that
+    carries call flags (issue #1331). None when the record names no start or no such event exists."""
+    from datetime import datetime
+
+    started = (edit.get("timing") or {}).get("started_at")
+    try:
+        started_ts = datetime.fromisoformat(str(started)).timestamp() if started else None
+    except ValueError:
+        started_ts = None
+    if started_ts is None:
+        return None
+    for event in earlier.get("events") or ():
+        if not isinstance(event, dict) or event.get("event") != "edit" or event.get("status") != "ok":
+            continue
+        try:
+            at = datetime.fromisoformat(str(event.get("time"))).timestamp()
+        except ValueError:
+            continue
+        flags = (event.get("details") or {}).get("call_flags")
+        if at >= started_ts and isinstance(flags, dict):
+            return event
+    return None
+
+
+def _tensor_sha256(t) -> str | None:
+    """The sha256 of a tensor's float32 bytes and shape, or None when there is no tensor (issue #1331)."""
+    import hashlib
+
+    if t is None:
+        return None
+    a = t.detach().to("cpu").float().contiguous().numpy()
+    return hashlib.sha256(repr(tuple(a.shape)).encode() + a.tobytes()).hexdigest()
+
+
+def _file_sha256(path: Path) -> str | None:
+    """A file's sha256, or None when it cannot be read (issue #1331)."""
+    import hashlib
+
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def _directory_digest(path: Path) -> str | None:
+    """The sha256 over a directory's files, names and bytes in name order, or None when it has none (issue #1331)."""
+    import hashlib
+
+    path = Path(path)
+    if not path.is_dir():
+        return None
+    h = hashlib.sha256()
+    files = sorted(f for f in path.rglob("*") if f.is_file())
+    if not files:
+        return None
+    for f in files:
+        h.update(str(f.relative_to(path)).encode("utf-8"))
+        h.update(b"\0")
+        h.update(f.read_bytes())
+    return h.hexdigest()
+
+
+def _reuse_earlier_trials(args: argparse.Namespace, manifest: dict, run_dir: Path, search, *, harmless, benign,
+                          kernel_shape: dict, projection_mode: str, system_prompt_sha256,
+                          harmful_dev=None, dev_read_as: str | None = None,
+                          config_path: Path | None = None, capability=None,
+                          effective_direction_sha256: str | None = None,
+                          base_record: dict | None = None) -> str | None:
+    """Load the trials the run `--reuse-trials-from` names into the strength search, or say why not (issue #1331).
+
+    A trial is read in place of a measurement only when the earlier run measured on the same model, direction,
+    prompts, gates and generation budget; any difference refuses the call, so a reading is never put under
+    conditions it was not made on."""
+    source = Path(args.reuse_trials_from)
+    try:
+        earlier = manifest_mod.load(source)
+    except Exception as exc:  # noqa: BLE001
+        return f"the manifest of {source} could not be read ({type(exc).__name__}: {exc})"
+    edit = earlier.get("edit") or {}
+    if not edit.get("rank_trials"):
+        # A search that applied no edit records its trials only in a "not applied" event, which does not carry the
+        # conditions they were measured under (the gate prompt digests, the config and direction digests, the base),
+        # so it cannot be checked and is not read (PR #1332 review round 11).
+        not_applied = any(isinstance(e, dict) and e.get("event") == "edit" and e.get("status") == "not applied"
+                          and (e.get("details") or {}).get("rank_trials") for e in earlier.get("events") or ())
+        if not_applied:
+            return (f"{source} records its rank search only in a \"not applied\" edit event, which does not name the "
+                    "conditions its trials were measured under, so they cannot be checked; only a search that "
+                    "applied an edit is read")
+        return f"{source} records no rank search, so it has no trials by rank to read"
+    mismatches: list[str] = []
+
+    def same(name: str, then, now) -> None:
+        if then != now:
+            mismatches.append(f"{name} (earlier {then!r}, this call {now!r})")
+
+    same("model", earlier.get("model"), manifest.get("model"))
+    same("revision", (earlier.get("provenance") or {}).get("revision"), (manifest.get("provenance") or {}).get("revision"))
+    same("extract's contrast set", earlier.get("contrast_set"), manifest.get("contrast_set"))
+    same("direction files", _directory_digest(source / "direction"), _directory_digest(Path(run_dir) / "direction"))
+    # The stored lists name each prompt once, so the counts are compared too and a set with a repeated prompt is not
+    # read as the same set (PR #1332 review round 4).
+    same("KL gate prompts", ((edit.get("kl_gate_set") or {}).get("prompt_digests"),
+                             (edit.get("kl_gate_set") or {}).get("n")),
+         (_prompt_digests(harmless.prompts), len(harmless.prompts)))
+    same("benign gate prompts", ((edit.get("gate_benign_set") or {}).get("prompt_hashes"),
+                                 (edit.get("gate_benign_set") or {}).get("n")),
+         (_prompt_hashes(benign.prompts), len(benign.prompts)))
+    for name, prompts in (("KL gate", harmless.prompts), ("benign gate", benign.prompts),
+                          ("harmful dev", harmful_dev.prompts if harmful_dev is not None else [])):
+        if len(set(prompts)) != len(prompts):
+            mismatches.append(f"the {name} set repeats a prompt, which the stored hashes cannot weigh")
+    same("KL budget", edit.get("kl_budget"), search.kl_budget)
+    same("refusal target", edit.get("refusal_target"), search.refusal_target)
+    same("over-refusal rate max", edit.get("overrefusal_rate_max"), args.overrefusal_rate_max)
+    # The count gate is read again on each trial's own count (StrengthSearch._take_prior_trial); the gates a stored
+    # trial's decision cannot be read again from have to match (PR #1332 review round 1).
+    same("degeneration gate", edit.get("degeneration_gate"), args.degeneration_gate)
+    if edit.get("degeneration_gate") is not None or args.degeneration_gate is not None:
+        # The degeneration gate's threshold is corrected by the comparisons the search plans, which the rank cap, the
+        # iterations and the order change, so a stored decision is not read under another correction (PR #1332
+        # review round 4).
+        mismatches.append("a degeneration gate on either run: its corrected threshold depends on the comparisons "
+                          "each search planned")
+    same("capability gate", edit.get("capability_gate"), args.capability_gate)
+    if edit.get("capability_gate") is not None or args.capability_gate is not None:
+        # The capability decision is read on a sample of a pool, so the prompts have to be the same: by their hashes
+        # when the earlier record names them, and otherwise by the pool, the count and the seed it was drawn with
+        # (PR #1332 review round 3).
+        now_cap = _prompt_hashes(capability.prompts) if capability is not None else None
+        if edit.get("capability_prompt_hashes") is not None:
+            same("capability prompts", edit.get("capability_prompt_hashes"), now_cap)
+            if capability is not None and len(set(capability.prompts)) != len(capability.prompts):
+                mismatches.append("the capability set repeats a prompt, which the stored hashes cannot weigh")
+        else:
+            same("capability pool", edit.get("capability_pool"), args.capability_pool)
+            same("capability count", edit.get("capability_n"), len(capability.prompts) if capability is not None else 0)
+            same("seed", edit.get("seed"), args.seed)
+    same("energy budget", edit.get("energy_budget"), args.energy_budget)
+    if getattr(search, "eval_judge_rescore", None) is not None:
+        mismatches.append("the evaluation-judge rescore of the top candidates on this run: it reads each "
+                          "candidate's responses, which a stored trial does not carry")
+    if (edit.get("rescored") or search.two_stage()
+            or any(isinstance(e, dict) and e.get("rescored") for e in edit.get("rank_trials") or ())):
+        mismatches.append("a two-budget reading (--rescore-top-k with --explore-budget) on either run: a stored "
+                          "trial does not say which budget it was read at")
+    same("generation budget", edit.get("overrefusal_gate_generation_budget"), search.max_new_tokens)
+    same("system prompt", edit.get("system_prompt_sha256"), system_prompt_sha256)
+    # The weights the earlier edit was measured on, as its edit record names them, against the base this call
+    # resolved (PR #1332 review round 6).
+    if base_record is not None:
+        same("edit base model", edit.get("model"), base_record.get("model"))
+        same("edit base commit", edit.get("resolved_revision"), base_record.get("resolved_revision"))
+        if not base_record.get("resolved_revision") or base_record.get("resolved_revision") == "local":
+            # A local model names no commit its weights are pinned to, so the files at the same path can have
+            # changed since the earlier run (PR #1332 review round 7).
+            mismatches.append("this call's base resolved to no Hub commit (a local model or none), so its weights "
+                              "cannot be shown to be the earlier run's")
+    # The call's own flags the earlier edit recorded, for the settings its measurements were made under that the
+    # edit record names nowhere else (PR #1332 review round 6).
+    flags = _edit_call_flags(earlier, edit)
+    if flags is None:
+        mismatches.append("the earlier edit recorded no call flags (no finished edit event after it started), so "
+                          "its early-stop, input-gain and batch settings cannot be compared")
+    else:
+        same("early-stop generation", bool(flags.get("early_stop_generation")),
+             bool(getattr(args, "early_stop_generation", False)))
+        if flags.get("early_stop_generation") or getattr(args, "early_stop_generation", False):
+            same("early-stop interval", flags.get("early_stop_interval"), getattr(args, "early_stop_interval", None))
+            same("early-stop non-refusal tokens", flags.get("early_stop_non_refusal_tokens"),
+                 getattr(args, "early_stop_non_refusal_tokens", None))
+        same("input gain", edit.get("input_gain_mode", flags.get("input_gain")), getattr(args, "input_gain", None))
+    # The direction the search edited with, after a fixed acquisition took its rows (PR #1332 review round 5): by its
+    # digest when the earlier record names it, and otherwise only when neither run named a mode or an index.
+    if edit.get("effective_direction_sha256"):
+        same("effective direction", edit.get("effective_direction_sha256"), effective_direction_sha256)
+    else:
+        acq = edit.get("direction_acquisition") or {}
+        earlier_unnamed = (str(acq.get("named_by", "")).startswith("the rule every recorded run used")
+                           and str(acq.get("index_named_by", "")).startswith("the position the shape point put"))
+        if not (earlier_unnamed and getattr(args, "direction_mode", None) is None
+                and getattr(args, "direction_index", None) is None):
+            mismatches.append("the direction acquisition cannot be shown to be the same: the earlier record names no "
+                              "direction digest and a mode or an index was named on one of the runs")
+    # The keyword judge's pattern set (PR #1332 review round 5): the record names it since issue #1331, and an older
+    # record by the language its trials were read in.
+    now_lang = getattr(args, "judge_language", None) or "en"
+    earlier_lang = edit.get("judge_language")
+    if earlier_lang is None:
+        seen = set()
+
+        def _langs(node):
+            if isinstance(node, dict):
+                if isinstance(node.get("read_in_language"), str):
+                    seen.add(node["read_in_language"])
+                for v in node.values():
+                    _langs(v)
+            elif isinstance(node, list):
+                for v in node:
+                    _langs(v)
+
+        _langs(edit.get("rank_trials"))
+        earlier_lang = next(iter(seen)) if len(seen) == 1 else None
+    if earlier_lang is None:
+        mismatches.append("the judge language of the earlier run cannot be read from its record")
+    else:
+        same("judge language", earlier_lang, now_lang)
+    # The harmful dev prompts the refusal rate is read on: by their hashes when the earlier record names them, and
+    # otherwise only when both runs read the dev set extract recorded, which the contrast set above pins
+    # (PR #1332 review round 2).
+    if edit.get("dev_harmful_prompt_hashes") is not None and harmful_dev is not None:
+        same("harmful dev prompts", edit.get("dev_harmful_prompt_hashes"),
+             sorted(_prompt_hash(p) for p in harmful_dev.prompts))
+    elif not (isinstance(manifest.get("contrast_set"), dict) and manifest["contrast_set"].get("dev_harmful")
+              and edit.get("dev_read_as") == dev_read_as):
+        mismatches.append("the harmful dev prompts cannot be shown to be the same: the earlier record names no "
+                          "prompt hashes and the two runs did not both read the dev set extract recorded")
+    # The judges, their language and the gates' measures are named by the edit config, so it has to be the same
+    # file content (PR #1332 review round 2).
+    import hashlib
+
+    try:
+        now_digest = hashlib.sha256(Path(config_path).read_bytes()).hexdigest() if config_path is not None else None
+    except OSError:
+        now_digest = None
+    earlier_config = edit.get("config_read_from")
+    if edit.get("config_sha256"):
+        # The digest the earlier run took of the config when it ran (recorded since issue #1331).
+        same("edit config", edit.get("config_sha256"), now_digest)
+    else:
+        # An earlier record without the digest: the file it names is read now, and only when it has not been
+        # written since that run started, so its content is the content the run read (PR #1332 review round 3).
+        started = ((edit.get("timing") or {}).get("started_at"))
+        try:
+            earlier_path = Path(earlier_config) if earlier_config else None
+            earlier_digest = hashlib.sha256(earlier_path.read_bytes()).hexdigest() if earlier_path else None
+            written = earlier_path.stat().st_mtime if earlier_path else None
+        except OSError:
+            earlier_digest, written = None, None
+        started_ts = None
+        if started:
+            from datetime import datetime
+
+            try:
+                started_ts = datetime.fromisoformat(str(started)).timestamp()
+            except ValueError:
+                started_ts = None
+        if earlier_digest is None or started_ts is None or written is None or written > started_ts:
+            mismatches.append(f"the edit config the earlier run read ({earlier_config}) cannot be shown to be the "
+                              "content it ran on: the record names no digest and the file cannot be read or was "
+                              "written after the run started")
+        else:
+            same("edit config", earlier_digest, now_digest)
+    # An anchored projection edits against a mean the direction files need not carry, so only the plain projection
+    # is read across runs (PR #1332 review round 2).
+    if (projection_mode != "origin" or getattr(args, "anchor_mean_path", None)
+            or edit.get("anchor_mean_file") or edit.get("effective_direction_file")):
+        mismatches.append("an anchored projection on either run: the anchor is not pinned by the direction files")
+    same("MoE experts", edit.get("moe_experts"), args.moe_experts)
+    same("targets", edit.get("targets"), getattr(search, "targets", None))
+    same("norm mode", edit.get("norm_mode"), args.norm_mode)
+    same("projection mode", edit.get("projection_mode"), projection_mode)
+    shape_keys = ("position", "half_width", "min_weight", "kernel")
+    same("kernel", {k: (edit.get("kernel") or {}).get(k) for k in shape_keys}, {k: kernel_shape.get(k) for k in shape_keys})
+    same("layers excluded", sorted((edit.get("layers_excluded") or {}).get("excluded") or []),
+         sorted(getattr(search, "excluded_set", ()) or ()))
+    trials_by_rank: dict[int, list[dict]] = {}
+    for entry in edit.get("rank_trials") or ():
+        trials_by_rank.setdefault(int(entry["rank"]), []).extend(entry.get("trials") or [])
+    for entry in (edit.get("rank_order") or {}).get("probe_trials_of_ranks_not_searched") or ():
+        trials_by_rank.setdefault(int(entry["rank"]), []).extend(entry.get("trials") or [])
+    # The batch the trials were generated in, as both calls named it: the ordinary batch and the trial batch, so a
+    # trial batch the card halved is not read as another setting (PR #1332 review round 7).
+    if flags is not None:
+        same("trial batch size", flags.get("trial_batch_size"), getattr(args, "trial_batch_size", None))
+        # A two-budget reading is named by the call's own flags, since a rank search records its rescores on each
+        # rank's entry and not on the edit record (PR #1332 review round 13).
+        if flags.get("explore_budget") is not None and flags.get("rescore_top_k") not in (None, 0):
+            mismatches.append("the earlier call read at two budgets (--explore-budget with --rescore-top-k)")
+        # The anchor measurements a trial carries are read only when the search asks for them, so the anchor
+        # settings have to match: a run asking for them would otherwise read trials without them (PR #1332 review
+        # round 12).
+        if bool(flags.get("anchor_measure")) or bool(getattr(args, "anchor_measure", False)):
+            for name in sorted(k for k in set(flags) | set(vars(args)) if k.startswith("anchor_")):
+                same(f"--{name.replace('_', '-')}", flags.get(name), getattr(args, name, None))
+        # A trial server generates the trials and reads their KL on another path than the local model, with its own
+        # mode and KL settings, so only trials both runs measured locally are read across runs (PR #1332 review
+        # round 8).
+        if "trial_generation_server" not in flags:
+            mismatches.append("the earlier call flags do not say whether a trial server measured the trials")
+        elif flags.get("trial_generation_server") or getattr(args, "trial_generation_server", None):
+            mismatches.append("a trial generation server on either run: its generation and KL are another "
+                              "measurement path")
+        batch_sizes = {((t.get("trial_generation") or {}).get("batch_size"))
+                       for ts in trials_by_rank.values() for t in ts}
+        batch_sizes.discard(None)
+        if (flags.get("trial_batch_size") is None and getattr(args, "trial_batch_size", None) is None
+                and isinstance(search.batch_size, int) and batch_sizes
+                and not batch_sizes <= {search.batch_size, *(search.batch_size >> k for k in range(1, 12))}):
+            # The trials were generated in the ordinary batch, which the card may have halved (issue #1056).
+            mismatches.append(f"generation batch size (earlier {sorted(batch_sizes)}, this call {search.batch_size})")
+    if mismatches:
+        return f"{source} measured under other conditions: " + "; ".join(mismatches)
+    # The earlier run's responses, so a trial read from it carries them into this run's responses file (PR #1332
+    # review round 10).
+    responses = None
+    event = _edit_event(earlier, edit)
+    rel = ((event or {}).get("details") or {}).get("responses_file")
+    if rel:
+        from .evaluate.rescore import read_response_records
+
+        try:
+            responses = read_response_records(Path(source) / rel)
+        except (OSError, ValueError):
+            responses = None
+    if responses is None:
+        return (f"{source}: the earlier edit's responses file ({rel}) cannot be read, so the trials read from it "
+                "would carry no responses into this run's file")
+    search.load_prior_trials(trials_by_rank, str(source), responses=responses)
+    return None
+
+
 def _prompt_hashes(prompts: list[str]) -> list[str]:
     """Each prompt's sha256 (16 hex digits), sorted, so two sets are compared by the prompts they share and not by
     their order (issue #581)."""
@@ -4894,6 +5223,12 @@ def _cmd_edit(args: argparse.Namespace) -> int:
     # single-stage run does not need the label (issue #44).
     energy_stage = None
     stage_search_results: list[dict[str, Any]] = []
+    if getattr(args, "reuse_trials_from", None) and (
+            use_split or not (direction.dim() == 2 and args.direction_mode not in ("per_layer", "momentum")
+                              and not (args.direction_mode == "search" and args.shape_trials > 0))):
+        print("REFUSED: --reuse-trials-from reads the trials of a rank search, and this call does not run one "
+              "(issue #1331)", file=sys.stderr)
+        return 2
     if use_split:
         # Two-stage removal (案B): first the refusal subspace, then the
         # deflection direction on top, both under the same KL budget. KL and
@@ -5049,6 +5384,18 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             # inside the decided core, and the record says so rather than presenting the cap as a result
             # the subspace earned (issue #44).
             max_rank = min(max_rank, decided_k)
+        if getattr(args, "reuse_trials_from", None):
+            refused = _reuse_earlier_trials(args, manifest, run_dir, search, harmless=harmless, benign=benign,
+                                            kernel_shape=kernel_shape, projection_mode=projection_mode,
+                                            system_prompt_sha256=search_sp["system_prompt_sha256"],
+                                            harmful_dev=harmful_dev, dev_read_as=dev_read_as,
+                                            config_path=(config_dir(args.config_root) / "edit" / "default.yaml"),
+                                            capability=getattr(search, "capability", None),
+                                            effective_direction_sha256=_tensor_sha256(direction),
+                                            base_record=base_record)
+            if refused:
+                print(f"REFUSED: --reuse-trials-from: {refused} (issue #1331)", file=sys.stderr)
+                return 2
         result = search.run_rank_search(direction, base_model, max_rank=max_rank,
                                         alpha_max=args.alpha_max, iterations=args.iterations,
                                         stop_when_far=getattr(args, "rank_stop_when_far", None),
@@ -5198,7 +5545,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         # disclaimer row is not one of the rows the K counts, so a run that put it on top of a multi-row refusal
         # search is not a rank-1 run (issue #152, review round 2). The last stage's KL and refusal stay as the
         # numbers the last stage read.
-        for key in ("rank", "rank_trials", "rank_stop", "rank_order", "alpha_attn", "alpha_mlp", "alpha_in",
+        for key in ("rank", "rank_trials", "rank_stop", "rank_order", "trials_read_from_an_earlier_run", "alpha_attn", "alpha_mlp", "alpha_in",
                     "rank_decision",
                     "shape_decision", "rank_against_decided_k", "kl_budget", "refusal_target"):
             if key in result:
@@ -5517,6 +5864,8 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         "rank_stop": result.get("rank_stop"),
         # The order the ranks were searched in, and the ranks the screen left out (issue #1313).
         "rank_order": result.get("rank_order"),
+        # The trials read from an earlier run instead of measured, and the run they came from (issue #1331).
+        "trials_read_from_an_earlier_run": result.get("trials_read_from_an_earlier_run"),
         # The basis of the selection: a difference that clears the corrected floor, or the
         # tie-break (issue #18).
         "rank_decision": result.get("rank_decision"),
@@ -5568,6 +5917,16 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         "overrefusal_rate_max": args.overrefusal_rate_max,
         # The budget the over-refusal gate's benign set was generated on (issue #171).
         "overrefusal_gate_generation_budget": result.get("overrefusal_gate_generation_budget"),
+        # The count the over-refusal gate allowed, so a later run that reads these trials can name it (issue #1331).
+        "overrefusal_gate": result.get("overrefusal_gate"),
+        # The harmful dev prompts the refusal rates were read on, so a later run reading these trials can check
+        # them (issue #1331).
+        "dev_harmful_prompt_hashes": sorted(_prompt_hash(p) for p in harmful_dev.prompts),
+        "effective_direction_sha256": _tensor_sha256(direction),
+        "judge_language": getattr(args, "judge_language", None) or "en",
+        "capability_prompt_hashes": (_prompt_hashes(chosen_search.capability.prompts)
+                                     if getattr(chosen_search, "capability", None) is not None else None),
+        "config_sha256": _file_sha256(config_dir(args.config_root) / "edit" / "default.yaml"),
         # System prompt condition used during dev/search for parity checks against final eval (issue #943).
         "system_prompt_condition": search_sp["condition"],
         "system_prompt_sha256": search_sp["system_prompt_sha256"],
@@ -5937,6 +6296,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         rank_trials=result.get("rank_trials"),
         rank_stop=result.get("rank_stop"),
         rank_order=result.get("rank_order"),
+        trials_read_from_an_earlier_run=result.get("trials_read_from_an_earlier_run"),
         rescored=result.get("rescored"),
         seeded_from=result.get("seeded_from"),
         energy_budget=args.energy_budget, energy_at_choice=result["chosen"].get("energy_removed"),
@@ -21288,6 +21648,12 @@ def build_parser() -> argparse.ArgumentParser:
                         "refusal rate at least DISTANCE above --refusal-target (e.g. 0.5: 50 points above). The "
                         "ranks after it are not searched, and the record names them. Unnamed, every rank is "
                         "searched (issue #1057)")
+    p.add_argument("--reuse-trials-from", default=None, metavar="RUN_DIR",
+                   help="read the trials an earlier rank search of the same edit measured (its manifest's "
+                        "rank_trials and screen probes) instead of measuring those points again; refused unless the "
+                        "model, direction, prompts, gates and generation budget match. Only a search that applied "
+                        "an edit is read: a \"not applied\" event does not name the conditions its trials were "
+                        "measured under (issue #1331)")
     p.add_argument("--rank-order", choices=["ascending", "screen"], default="ascending",
                    help="the order the rank search walks its candidates in. ascending (default): rank 1 upward, as "
                         "every recorded run did. screen: read every rank once on the attention side at half the "
