@@ -277,3 +277,36 @@ def test_the_analyses_read_the_gains_and_a_batch_without_anchors_is_skipped(tiny
                                                               enumerate(real(tok, texts))])
     fit = fit_layer_gains(model, tokenizer, **kwargs)
     assert fit["harmful_prompts_with_an_anchor"] <= 1
+
+
+def test_a_model_with_post_norm_gains_is_not_fit(tiny_model_and_tokenizer):
+    """PR #1339 review round 6: the trial's projection is corrected by the post-norm gain, which the hooks do not
+    put."""
+    model, base, tokenizer, harmful, harmless, benign, basis = _parts(tiny_model_and_tokenizer)
+    search = StrengthSearch(model, tokenizer, kernel_weights=torch.ones(model.config.num_hidden_layers),
+                            harmful_dev=harmful, harmless=harmless, benign=benign, kl_budget=10.0,
+                            refusal_target=0.0, overrefusal_gate=20, max_new_tokens=4, batch_size=4,
+                            layer_gradient_steps=1)
+    search.gammas = {"attn": {0: torch.ones(4)}, "mlp": {}}
+    assert search._layer_gradient_candidate(0.5, 0.5, None) is None
+    assert "post-norm" in search._layer_gradient_read[-1]["not_fit"]
+
+
+def test_the_hook_projects_the_bias_as_the_weight_edit_does():
+    """PR #1339 review round 6: `apply_edit` projects the bias with the weight, so the hook projects the whole
+    output."""
+    from ablator.edit.layer_gradient import _Hooks, _orthonormal
+
+    torch.manual_seed(0)
+    model = torch.nn.Module()
+    model.layers = torch.nn.ModuleList([torch.nn.Module()])
+    model.layers[0].o_proj = torch.nn.Linear(4, 4, bias=True)
+    r = _orthonormal(torch.randn(1, 4))
+    x = torch.randn(2, 4)
+    lin = model.layers[0].o_proj
+    with torch.no_grad(), _Hooks(model, {"attn": {0: ["layers.0.o_proj"]}, "mlp": {}}, {0: r}) as hooks:
+        hooks.scale["attn"] = {0: torch.tensor(0.8)}
+        hooked = lin(x)
+    p = torch.eye(4) - 0.8 * r.T @ r
+    expected = x @ (p @ lin.weight).T + p @ lin.bias
+    assert torch.allclose(hooked, expected, atol=1e-6)

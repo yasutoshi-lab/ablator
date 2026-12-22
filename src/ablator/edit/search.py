@@ -4977,6 +4977,16 @@ class StrengthSearch:
         """Fit per-layer gains from the point the search reached and measure the point they name (issue #1335)."""
         from .layer_gradient import fit_layer_gains
 
+        post_norm_gain = any(v is not None for side in ("attn", "mlp")
+                             for v in ((getattr(self, "gammas", None) or {}).get(side) or {}).values())
+        if post_norm_gain:
+            # The trial's edit is corrected by the post-norm gain, which the hooks do not put (PR #1339 review
+            # round 6).
+            self._layer_gradient_read.append({
+                "run": getattr(self, "_run_number", 0), "rank": getattr(self, "_rank_in_use", None),
+                "not_fit": "the model carries post-norm gains, so the trial's projection is corrected by them, which "
+                           "the hooks do not put"})
+            return None
         if getattr(self, "targets", "out") != "out" or getattr(self, "norm_mode", "none") != "none" or \
                 getattr(self, "projection_mode", "origin") != "origin" or self._server_skips_local_weights():
             # The hooks put the plain origin projection on each edited output projection; a run reading the input side, a norm

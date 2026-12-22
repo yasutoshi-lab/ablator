@@ -8,8 +8,8 @@ through the kernel's shape. This module adds one gain per layer and side and fit
 
 The edit is put on the model as forward hooks on each output projection the run edits (the modules the search names,
 e.g. `o_proj` and each edited expert's `down_proj`), which project the module's output off the direction:
-`(I - s P) W x` is the weight edit `W <- (I - s P) W` the search writes, and a bias is left out of the projection as
-the weight edit leaves it. A routed expert the scope does not edit is not hooked, so the fit reads the edit the trial
+`(I - s P) (W x + b)` is the weight edit `W <- (I - s P) W`, `b <- (I - s P) b` the search writes. A model with
+post-norm gains reads a gain-corrected projection, which the hooks do not put, so it is not fit. A routed expert the scope does not edit is not hooked, so the fit reads the edit the trial
 writes. Experts fused into one parameter cannot be hooked one by one: when the scope edits every expert (`all`) and
 every fused parameter is written, the layer's MLP block output is projected instead, which is the same edit since the
 router reads the block's input and is not edited and the block's output is the sum of edited contributions; any other
@@ -145,10 +145,8 @@ class _Hooks:
                 return output
             basis = self.bases[layer].to(device=y.device, dtype=y.dtype)
             s = s.to(device=y.device, dtype=y.dtype)
-            bias = getattr(module, "bias", None)
-            # The weight edit leaves the bias as it is, so only W x is projected.
-            wx = y - bias.to(dtype=y.dtype) if torch.is_tensor(bias) else y
-            y = y - s * ((wx @ basis.T) @ basis)
+            # The weight edit projects the bias with the weight (`edit_bias`), so the whole output is projected.
+            y = y - s * ((y @ basis.T) @ basis)
             return (y, *output[1:]) if isinstance(output, tuple) else y
         return hook
 
