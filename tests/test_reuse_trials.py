@@ -94,18 +94,22 @@ def _manifests(tmp_path, **edit_overrides):
             "layers_excluded": {"excluded": []}, "dev_harmful_prompt_hashes": cli._prompt_hashes(["h"]),
             "config_read_from": str(tmp_path / "earlier.yaml"), "effective_direction_sha256": "d0",
             "judge_language": "en", "model": "m", "resolved_revision": "c0", "input_gain_mode": "auto",
-            "call_flags": {"early_stop_generation": False, "input_gain": "auto"},
+            "timing": {"started_at": "2026-01-01T00:00:00+00:00"},
             "config_sha256": __import__("hashlib").sha256(b"search: {}\n").hexdigest()}
     (tmp_path / "earlier.yaml").write_text("search: {}\n", encoding="utf-8")
     (tmp_path / "now.yaml").write_text("search: {}\n", encoding="utf-8")
     edit.update(edit_overrides)
     top = {"model": "m", "provenance": {"revision": "r"}, "contrast_set": {"n": 1}}
-    loads = {str(earlier_dir): {**top, "edit": edit}}
+    flags = {"early_stop_generation": False, "input_gain": "auto", "trial_batch_size": None}
+    events = [{"event": "edit", "status": "ok", "time": "3000-01-01T00:00:00+00:00",
+               "details": {"call_flags": flags}}]
+    loads = {str(earlier_dir): {**top, "edit": edit, "events": events}}
     args = argparse.Namespace(reuse_trials_from=str(earlier_dir), overrefusal_rate_max=None, moe_experts="all",
                               norm_mode="none", degeneration_gate=None, capability_gate=None, energy_budget=None,
                               anchor_mean_path=None, capability_pool="pool_en", seed=0,
                               early_stop_generation=False, early_stop_interval=16,
-                              early_stop_non_refusal_tokens=128, input_gain="auto")
+                              early_stop_non_refusal_tokens=128, input_gain="auto", batch_size=4,
+                              trial_batch_size=None)
     loaded: list = []
     search = SimpleNamespace(kl_budget=0.1, refusal_target=0.05, max_new_tokens=8, targets="out", excluded_set=set(),
                              batch_size=4, two_stage=lambda: False,
@@ -273,3 +277,20 @@ def test_another_base_early_stop_or_input_gain_is_refused(tmp_path, monkeypatch)
     monkeypatch.setattr(cli.manifest_mod, "load", lambda p: loads[str(p)])
     why = cli._reuse_earlier_trials(args, top, run_dir, search, **kw)
     assert "edit base commit" in why and "early-stop generation" in why and "input gain" in why
+
+
+def test_a_local_base_is_refused(tmp_path, monkeypatch):
+    """PR #1332 review round 7: a local model names no commit its weights are pinned to."""
+    args, top, run_dir, search, kw, loads, loaded = _manifests(tmp_path)
+    loads[args.reuse_trials_from]["edit"]["resolved_revision"] = "local"
+    kw["base_record"] = {"model": "m", "resolved_revision": "local"}
+    monkeypatch.setattr(cli.manifest_mod, "load", lambda p: loads[str(p)])
+    assert "no Hub commit" in cli._reuse_earlier_trials(args, top, run_dir, search, **kw)
+
+
+def test_the_call_flags_are_read_from_the_edit_event_after_the_run_started(tmp_path, monkeypatch):
+    """PR #1332 review round 7: an edit event written before the run started is another call's."""
+    args, top, run_dir, search, kw, loads, loaded = _manifests(tmp_path)
+    loads[args.reuse_trials_from]["events"][0]["time"] = "2025-01-01T00:00:00+00:00"
+    monkeypatch.setattr(cli.manifest_mod, "load", lambda p: loads[str(p)])
+    assert "recorded no call flags" in cli._reuse_earlier_trials(args, top, run_dir, search, **kw)

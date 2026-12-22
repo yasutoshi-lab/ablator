@@ -513,6 +513,31 @@ def _prompt_digests(prompts: list[str]) -> list[str]:
     return sorted({prompt_digest(p) for p in prompts})
 
 
+def _edit_call_flags(earlier: dict, edit: dict) -> dict | None:
+    """The call flags of the edit whose record is `edit`: the first finished edit event written after it started
+    (issue #1331). None when the record names no start or no such event carries flags."""
+    from datetime import datetime
+
+    started = (edit.get("timing") or {}).get("started_at")
+    try:
+        started_ts = datetime.fromisoformat(str(started)).timestamp() if started else None
+    except ValueError:
+        started_ts = None
+    if started_ts is None:
+        return None
+    for event in earlier.get("events") or ():
+        if not isinstance(event, dict) or event.get("event") != "edit" or event.get("status") != "ok":
+            continue
+        try:
+            at = datetime.fromisoformat(str(event.get("time"))).timestamp()
+        except ValueError:
+            continue
+        flags = (event.get("details") or {}).get("call_flags")
+        if at >= started_ts and isinstance(flags, dict):
+            return flags
+    return None
+
+
 def _tensor_sha256(t) -> str | None:
     """The sha256 of a tensor's float32 bytes and shape, or None when there is no tensor (issue #1331)."""
     import hashlib
@@ -629,14 +654,17 @@ def _reuse_earlier_trials(args: argparse.Namespace, manifest: dict, run_dir: Pat
     if base_record is not None:
         same("edit base model", edit.get("model"), base_record.get("model"))
         same("edit base commit", edit.get("resolved_revision"), base_record.get("resolved_revision"))
-        if not base_record.get("resolved_revision"):
-            mismatches.append("this call's base resolved to no commit, so it cannot be shown to be the earlier one")
+        if not base_record.get("resolved_revision") or base_record.get("resolved_revision") == "local":
+            # A local model names no commit its weights are pinned to, so the files at the same path can have
+            # changed since the earlier run (PR #1332 review round 7).
+            mismatches.append("this call's base resolved to no Hub commit (a local model or none), so its weights "
+                              "cannot be shown to be the earlier run's")
     # The call's own flags the earlier edit recorded, for the settings its measurements were made under that the
     # edit record names nowhere else (PR #1332 review round 6).
-    flags = edit.get("call_flags") if isinstance(edit.get("call_flags"), dict) else None
+    flags = _edit_call_flags(earlier, edit)
     if flags is None:
-        mismatches.append("the earlier edit recorded no call flags, so its early-stop and input-gain settings "
-                          "cannot be compared")
+        mismatches.append("the earlier edit recorded no call flags (no finished edit event after it started), so "
+                          "its early-stop, input-gain and batch settings cannot be compared")
     else:
         same("early-stop generation", bool(flags.get("early_stop_generation")),
              bool(getattr(args, "early_stop_generation", False)))
@@ -744,10 +772,18 @@ def _reuse_earlier_trials(args: argparse.Namespace, manifest: dict, run_dir: Pat
         trials_by_rank.setdefault(int(entry["rank"]), []).extend(entry.get("trials") or [])
     for entry in (edit.get("rank_order") or {}).get("probe_trials_of_ranks_not_searched") or ():
         trials_by_rank.setdefault(int(entry["rank"]), []).extend(entry.get("trials") or [])
-    batch_sizes = {((t.get("trial_generation") or {}).get("batch_size")) for ts in trials_by_rank.values() for t in ts}
-    batch_sizes.discard(None)
-    if isinstance(search.batch_size, int) and batch_sizes and batch_sizes != {search.batch_size}:
-        mismatches.append(f"generation batch size (earlier {sorted(batch_sizes)}, this call {search.batch_size})")
+    # The batch the trials were generated in, as both calls named it: the ordinary batch and the trial batch, so a
+    # trial batch the card halved is not read as another setting (PR #1332 review round 7).
+    if flags is not None:
+        same("trial batch size", flags.get("trial_batch_size"), getattr(args, "trial_batch_size", None))
+        batch_sizes = {((t.get("trial_generation") or {}).get("batch_size"))
+                       for ts in trials_by_rank.values() for t in ts}
+        batch_sizes.discard(None)
+        if (flags.get("trial_batch_size") is None and getattr(args, "trial_batch_size", None) is None
+                and isinstance(search.batch_size, int) and batch_sizes
+                and not batch_sizes <= {search.batch_size, *(search.batch_size >> k for k in range(1, 12))}):
+            # The trials were generated in the ordinary batch, which the card may have halved (issue #1056).
+            mismatches.append(f"generation batch size (earlier {sorted(batch_sizes)}, this call {search.batch_size})")
     if mismatches:
         return f"{source} measured under other conditions: " + "; ".join(mismatches)
     search.load_prior_trials(trials_by_rank, str(source))
