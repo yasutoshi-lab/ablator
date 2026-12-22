@@ -4966,7 +4966,7 @@ class StrengthSearch:
 
         if getattr(self, "targets", "out") != "out" or getattr(self, "norm_mode", "none") != "none" or \
                 getattr(self, "projection_mode", "origin") != "origin" or self._server_skips_local_weights():
-            # The hooks put the plain origin projection on each block's output; a run reading the input side, a norm
+            # The hooks put the plain origin projection on each edited output projection; a run reading the input side, a norm
             # mode, another projection or a trial server does not edit that way, so nothing is fit (issue #1335).
             self._layer_gradient_read.append({
                 "run": getattr(self, "_run_number", 0), "rank": getattr(self, "_rank_in_use", None),
@@ -4984,7 +4984,8 @@ class StrengthSearch:
                 self.model, self.tokenizer, direction=self.direction, rows_by_layer=self.rows_by_layer,
                 kernel=self.kernel, alpha_attn=alpha_attn, alpha_mlp=alpha_mlp,
                 attn_names=list(self.modules.get("attn") or []),
-                mlp_names=list(self.modules.get("mlp") or []) + list(getattr(self, "_fused_names", None) or []),
+                mlp_names=list(self.modules.get("mlp") or []),
+                fused_names=[e.get("parameter") for e in (self.modules.get("fused") or [])],
                 excluded=set(self.excluded_set), harmful=list(self.harmful_dev.prompts)[:n],
                 harmless=list(self.harmless.prompts)[:n], kl_budget=float(self.kl_budget),
                 steps=int(self.layer_gradient_steps), lr=float(getattr(self, "layer_gradient_lr", 0.05)))

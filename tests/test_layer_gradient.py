@@ -7,7 +7,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from ablator import cli
 from ablator.data import PromptSet, load_jsonl
-from ablator.edit.layer_gradient import block_of, blocks_by_layer, fit_layer_gains
+from ablator.edit.layer_gradient import block_of, blocks_by_layer, fit_layer_gains, modules_by_layer
 from ablator.edit.search import StrengthSearch, apply_final_edit
 from ablator.extract.direction import orthogonalize_subspace, subspace_basis
 from ablator.extract.residuals import collect_hidden_states
@@ -46,7 +46,9 @@ def test_the_hooks_put_the_same_edit_as_the_weights(tiny_model_and_tokenizer):
     modules = find_edit_modules(model, "shared", targets="out")
     n = model.config.num_hidden_layers
     texts = ["Hello there", "How are you"]
-    blocks = {"attn": blocks_by_layer(modules["attn"]), "mlp": blocks_by_layer(modules["mlp"])}
+    from ablator.edit.layer_gradient import modules_by_layer
+
+    blocks = {"attn": modules_by_layer(modules["attn"]), "mlp": modules_by_layer(modules["mlp"])}
     bases = {layer: _orthonormal(basis) for layer in range(n)}
     with torch.no_grad(), _Hooks(model, blocks, bases) as hooks:
         for side in ("attn", "mlp"):
@@ -125,3 +127,29 @@ def test_the_flags_are_read_and_refused(tmp_path, capsys):
                         (["--layer-gradient-steps", "5", "--projection-mode", "mean_anchored"], "origin")):
         assert cli.main([*base, *extra]) == 2
         assert said in capsys.readouterr().err
+
+
+def test_only_the_edited_modules_are_hooked_and_fused_experts_are_not_fit(tiny_model_and_tokenizer):
+    """PR #1339 review round 1: on an MoE block the scope edits some experts, so the hook sits on each edited module,
+    not on the block; experts fused into one parameter are not fit."""
+    import pytest
+    from ablator.edit.weights import find_edit_modules
+
+    model, base, tokenizer, harmful, harmless, benign, basis = _parts(tiny_model_and_tokenizer)
+    modules = find_edit_modules(model, "shared", targets="out")
+    grouped = modules_by_layer(["model.layers.2.mlp.shared_expert.down_proj", "model.layers.2.mlp.experts.0.down_proj"])
+    assert grouped == {2: ["model.layers.2.mlp.shared_expert.down_proj", "model.layers.2.mlp.experts.0.down_proj"]}
+    kwargs = dict(direction=basis, rows_by_layer=None, kernel=torch.ones(model.config.num_hidden_layers),
+                  alpha_attn=0.5, alpha_mlp=0.5, attn_names=modules["attn"], mlp_names=modules["mlp"],
+                  excluded=set(), harmful=list(harmful.prompts), harmless=list(harmless.prompts), kl_budget=1.0,
+                  steps=1)
+    with pytest.raises(ValueError, match="fused"):
+        fit_layer_gains(model, tokenizer, fused_names=["model.layers.0.mlp.experts.down_proj"], **kwargs)
+    # Only the named modules carry a hook: the MLP block of layer 0 itself does not.
+    from ablator.edit.layer_gradient import _Hooks
+
+    with _Hooks(model, {"attn": {}, "mlp": modules_by_layer(modules["mlp"])}, {}) as hooks:
+        hooked = {id(h) for h in hooks.handles}
+        assert len(hooked) == len(modules["mlp"])
+        block = model.get_submodule(block_of(modules["mlp"][0])[0])
+        assert not block._forward_hooks

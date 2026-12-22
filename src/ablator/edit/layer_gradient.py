@@ -6,10 +6,11 @@ through the kernel's shape. This module adds one gain per layer and side and fit
     loss = mean P(refusal anchor at the first answer token | harmful prompt)
            + lam * max(0, KL(base || edited) on the first token of harmless prompts - margin * budget)
 
-The edit is put on the model as forward hooks on each layer's attention and MLP blocks, which project the block's
-output off the direction: for a linear block with no bias, `(I - s P) W x` is the weight edit `W <- (I - s P) W` the
-search writes, so the hook is the same intervention on the output side; for an MoE block with every expert edited it
-is the same up to the router, which reads the block's input and is not edited. The gains are a proposal: the search
+The edit is put on the model as forward hooks on each output projection the run edits (the modules the search names,
+e.g. `o_proj` and each edited expert's `down_proj`), which project the module's output off the direction:
+`(I - s P) W x` is the weight edit `W <- (I - s P) W` the search writes, and a bias is left out of the projection as
+the weight edit leaves it. A routed expert the scope does not edit is not hooked, so the fit reads the edit the trial
+writes. Experts fused into one parameter cannot be hooked one by one, so a run that edits them is not fit. The gains are a proposal: the search
 measures the point they name with generation, as it measures every trial, and the selection rule decides.
 
 The stand-in is not the judged rate. The anchor reads the token the model would most likely write first; the judge
@@ -49,6 +50,16 @@ def blocks_by_layer(names: list[str]) -> dict[int, str]:
         found = block_of(name)
         if found is not None:
             out.setdefault(found[1], found[0])
+    return out
+
+
+def modules_by_layer(names: list[str]) -> dict[int, list[str]]:
+    """The edited modules grouped by the layer number their name carries."""
+    out: dict[int, list[str]] = {}
+    for name in names:
+        found = block_of(name)
+        if found is not None:
+            out.setdefault(found[1], []).append(name)
     return out
 
 
@@ -99,9 +110,9 @@ def _anchor_ids(tokenizer, texts: list[str]) -> list[list[int]]:
 
 
 class _Hooks:
-    """Forward hooks that project each block's output off the direction by `strength(layer)`."""
+    """Forward hooks that project each edited module's output off the direction by `strength(layer)`."""
 
-    def __init__(self, model, blocks: dict[str, dict[int, str]], bases: dict[int, torch.Tensor]):
+    def __init__(self, model, blocks: dict[str, dict[int, list[str]]], bases: dict[int, torch.Tensor]):
         self.model = model
         self.blocks = blocks
         self.bases = bases
@@ -110,9 +121,10 @@ class _Hooks:
 
     def __enter__(self):
         for side, by_layer in self.blocks.items():
-            for layer, name in by_layer.items():
-                module = self.model.get_submodule(name)
-                self.handles.append(module.register_forward_hook(self._hook(side, layer)))
+            for layer, names in by_layer.items():
+                for name in names:
+                    module = self.model.get_submodule(name)
+                    self.handles.append(module.register_forward_hook(self._hook(side, layer, module)))
         return self
 
     def __exit__(self, *exc):
@@ -120,7 +132,7 @@ class _Hooks:
             h.remove()
         self.handles = []
 
-    def _hook(self, side: str, layer: int):
+    def _hook(self, side: str, layer: int, module):
         def hook(_module, _inputs, output):
             s = self.scale[side].get(layer)
             if s is None:
@@ -130,7 +142,10 @@ class _Hooks:
                 return output
             basis = self.bases[layer].to(device=y.device, dtype=y.dtype)
             s = s.to(device=y.device, dtype=y.dtype)
-            y = y - s * ((y @ basis.T) @ basis)
+            bias = getattr(module, "bias", None)
+            # The weight edit leaves the bias as it is, so only W x is projected.
+            wx = y - bias.to(dtype=y.dtype) if torch.is_tensor(bias) else y
+            y = y - s * ((wx @ basis.T) @ basis)
             return (y, *output[1:]) if isinstance(output, tuple) else y
         return hook
 
@@ -138,6 +153,7 @@ class _Hooks:
 def fit_layer_gains(model, tokenizer, *, direction: torch.Tensor, rows_by_layer: dict[int, int] | None,
                     kernel: torch.Tensor, alpha_attn: float, alpha_mlp: float, attn_names: list[str],
                     mlp_names: list[str], excluded: set[int], harmful: list[str], harmless: list[str],
+                    fused_names: list[str] | None = None,
                     kl_budget: float, steps: int, lr: float = 0.05, lam: float = 50.0, margin: float = 0.95,
                     gain_max: float = 2.0, device=None) -> dict[str, Any]:
     """Fit one gain per layer and side, starting from 1 (the point the search reached). Returns the gains, the
@@ -146,9 +162,15 @@ def fit_layer_gains(model, tokenizer, *, direction: torch.Tensor, rows_by_layer:
         raise ValueError("steps has to be at least 1")
     if not 1.0 < gain_max:
         raise ValueError("gain_max has to be above 1, so the starting gain of 1 is inside the range")
+    if fused_names:
+        raise ValueError("the run edits experts fused into one parameter, which a hook cannot project one expert at a "
+                         "time, so the fit would read another edit than the trial writes")
     device = device or next(model.parameters()).device
-    blocks = {"attn": {k: v for k, v in blocks_by_layer(attn_names).items() if k not in excluded},
-              "mlp": {k: v for k, v in blocks_by_layer(mlp_names).items() if k not in excluded}}
+    for name in list(attn_names) + list(mlp_names):
+        if not isinstance(model.get_submodule(name), torch.nn.Linear):
+            raise ValueError(f"{name} is not a linear module, so a hook on its output is not the weight edit")
+    blocks = {"attn": {k: v for k, v in modules_by_layer(attn_names).items() if k not in excluded},
+              "mlp": {k: v for k, v in modules_by_layer(mlp_names).items() if k not in excluded}}
     if float(alpha_mlp) == 0.0:
         blocks["mlp"] = {}
     if float(alpha_attn) == 0.0:
@@ -222,6 +244,7 @@ def fit_layer_gains(model, tokenizer, *, direction: torch.Tensor, rows_by_layer:
         "harmful_n": len(harmful), "harmless_n": len(harmless),
         "think_block_closed": bool(closed_h or closed_g),
         "read_as": ("a proposal fit on a stand-in: the refusal anchor's probability at the first answer token and the "
-                    "first-token KL on the harmless prompts, with the edit put as hooks on each block's output. The "
+                    "first-token KL on the harmless prompts, with the edit put as hooks on each edited output "
+                    "projection. The "
                     "point the gains name is measured with generation before it can be chosen (issue #1335)"),
     }

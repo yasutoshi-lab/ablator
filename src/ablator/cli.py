@@ -4329,7 +4329,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         elif int(getattr(args, "layer_gradient_prompts", 16) or 0) < 1:
             problem = "--layer-gradient-prompts has to be at least 1"
         elif getattr(args, "edit_targets", None) not in (None, "out"):
-            problem = ("--layer-gradient-steps reads the output side only: the hooks project each block's output, "
+            problem = ("--layer-gradient-steps reads the output side only: the hooks project each edited output projection, "
                        "which is not the input side's edit")
         elif getattr(args, "norm_mode", "none") not in (None, "none"):
             problem = "--layer-gradient-steps needs --norm-mode none: the hooks put the plain projection"
@@ -21780,7 +21780,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--layer-gradient-steps", type=int, default=None, metavar="N",
                    help="after the strength search, fit one gain per layer and side with N Adam steps on the refusal "
                         "anchor's probability plus a penalty on the first-token KL above the budget (the edit put as "
-                        "hooks on each block's output), and measure the point the gains name as one more trial; the "
+                        "hooks on each edited output projection), and measure the point the gains name as one more trial; the "
                         "selection rule reads it with the others. Output side, --norm-mode none, --projection-mode "
                         "origin only. Off by default (issue #1335)")
     p.add_argument("--layer-gradient-prompts", type=int, default=16, metavar="K",
