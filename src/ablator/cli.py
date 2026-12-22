@@ -4360,8 +4360,10 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             budgets, problem = [], f"--kl-budget-sweep: {exc}"
         step = float(getattr(args, "kl_sweep_refine_step", 0.025) or 0)
         widest = max([b2 - b1 for b1, b2 in zip(budgets, budgets[1:])] or [0.0])
-        if problem is None and not (math.isfinite(step) and step > 0):
-            problem = "--kl-sweep-refine-step has to be a finite number above 0"
+        if problem is None and not (math.isfinite(step) and step > 0 and round(step, 9) > 0):
+            # A step that rounds to 0 at the 9 places a budget is read at reads no new budget (PR #1340 agy review
+            # round 3).
+            problem = "--kl-sweep-refine-step has to be a finite number above 0 at 9 places"
         elif problem is None and widest / step > MAX_SWEEP_REFINE_BUDGETS:
             # PR #1340 review round 1.
             problem = (f"--kl-sweep-refine-step {step} fills the widest step {widest:g} with more than "

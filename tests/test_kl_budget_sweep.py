@@ -115,6 +115,7 @@ def test_the_cli_refuses_a_sweep_it_cannot_read(tmp_path, capsys):
     base = ["edit", "--model", "m", "--run-dir", str(run), "--config-root", str(cfg)]
     for extra, said in ((["--kl-budget-sweep", "0.1:0.5"], "LO:HI:STEP"),
                         (["--kl-budget-sweep", "0.1:0.5:0.1", "--kl-sweep-refine-step", "0"], "above 0"),
+                        (["--kl-budget-sweep", "0.1:0.1:0.1", "--kl-sweep-refine-step", "1e-10"], "9 places"),
                         (["--kl-budget-sweep", "0.1:0.5:0.1", "--search-sampler", "tpe"], "TPE")):
         assert cli.main([*base, *extra]) == 2
         assert said in capsys.readouterr().err
