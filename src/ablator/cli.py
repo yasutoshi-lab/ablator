@@ -674,6 +674,10 @@ def _reuse_earlier_trials(args: argparse.Namespace, manifest: dict, run_dir: Pat
         # review round 4).
         mismatches.append("a degeneration gate on either run: its corrected threshold depends on the comparisons "
                           "each search planned")
+    # A stored trial's answers were read on the base only when that run read them, so a gate on them is read again
+    # only on trials that carry the reading (issue #1341).
+    same("response NLL gate", edit.get("response_nll_gate"), getattr(args, "response_nll_gate", None))
+    same("response PMI gate", edit.get("response_pmi_gate"), getattr(args, "response_pmi_gate", None))
     same("capability gate", edit.get("capability_gate"), args.capability_gate)
     if edit.get("capability_gate") is not None or args.capability_gate is not None:
         # The capability decision is read on a sample of a pool, so the prompts have to be the same: by their hashes
@@ -3865,7 +3869,7 @@ def seed_trials_from_study(source: Path) -> list[dict]:
     the record keeps them apart. An event that read nothing seeds nothing.
     """
     events = manifest_mod.load(source).get("events") or []
-    gates = ("kl_ok", "over_ok", "capability_ok", "energy_ok", "degeneration_ok")
+    gates = ("kl_ok", "over_ok", "capability_ok", "energy_ok", "degeneration_ok", "response_quality_ok")
     # The points are read per event: trial ids restart at zero across events, ranks and candidates, so a set of
     # replaced ids built over the whole record would drop an unrelated trial that shares an id (issue #142, review
     # round 15).
@@ -4412,6 +4416,27 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             problem = "--layer-gradient-steps cannot be combined with a two-budget reading"
         if problem:
             print(f"REFUSED: {problem} (issue #1335)", file=sys.stderr)
+            return 2
+    for flag, value, low, high in (("--response-nll-gate", getattr(args, "response_nll_gate", None), 0.0, None),
+                                   ("--response-pmi-gate", getattr(args, "response_pmi_gate", None), 0.0, 1.0)):
+        if value is None:
+            continue
+        problem = None
+        if not math.isfinite(float(value)) or float(value) < low or (high is not None and float(value) > high):
+            problem = f"{flag} has to be a finite number from {low}" + (f" to {high}" if high is not None else "")
+        elif getattr(args, "no_response_quality", False):
+            problem = f"{flag} reads the answers on the base, which --no-response-quality switches off"
+        elif getattr(args, "trial_generation_server", None):
+            problem = f"{flag} reads the answers on the local base, and a trial server generates them elsewhere"
+        elif (getattr(args, "base_reading", "resident") == "precomputed"
+              and (getattr(args, "disclaimer_split", False) or getattr(args, "taxonomy_split", False))):
+            # The later stage holds only the weights the earlier stage wrote, so no answer of it could be read on the
+            # base (PR #1342 agy review round 2).
+            problem = (f"{flag} with --base-reading precomputed cannot read a later stage of --disclaimer-split or "
+                       "--taxonomy-split on the base: the earlier stage wrote the only copy of the weights; use "
+                       "--base-reading resident")
+        if problem:
+            print(f"REFUSED: {problem} (issue #1341)", file=sys.stderr)
             return 2
     rays = getattr(args, "boundary_rays", None)
     if getattr(args, "boundary_refine", 0) and rays is None:
@@ -5231,6 +5256,9 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             overrefusal_gate=args.overrefusal_gate,
             capability=capability, capability_gate=args.capability_gate,
             degeneration_gate=args.degeneration_gate, m_tests=args.m_tests,
+            response_quality=not getattr(args, "no_response_quality", False),
+            response_nll_gate=getattr(args, "response_nll_gate", None),
+            response_pmi_gate=getattr(args, "response_pmi_gate", None),
             energy_budget=args.energy_budget,
             multi_start=args.multi_start,
             search_sampler=args.search_sampler, tpe_trials=args.tpe_trials, tpe_seed=args.seed,
@@ -5458,6 +5486,9 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         # The row keeps its number in the stored basis, so the run that projects onto it alone cannot be
         # read as having acted on the rows the K was decided on (issue #44).
         search2 = _make_search(None, row_offset=defl_row)
+        # The stage above wrote its edit on the one copy of the weights; with no resident base, the base the answers
+        # are read on is not held, so they are named as not read (PR #1342 agy review round 1).
+        search2.base_weights_not_held = base_first
         chosen_search = search2
         result2 = search2.run(direction[defl_row:defl_row + 1], base_model,
                               alpha_max=args.alpha_max, iterations=args.iterations)
@@ -5651,6 +5682,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         # wrote. Its strength is searched on that row alone, so it is not read as a strength the rank decided
         # on the refusal rows (issue #152).
         dis_search = _make_search(None, row_offset=row)
+        dis_search.base_weights_not_held = base_first  # as for the deflection stage (PR #1342 agy review round 1)
         if getattr(args, "kl_budget_sweep", None) and result.get("kl_budget_sweep"):
             # The disclaimer stage is searched under the budget the sweep chose, the constraint the record reports
             # (issue #1337, PR #1340 review round 4).
@@ -6150,6 +6182,10 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         # fired the gate reads the same as a run whose trials passed it (issue #45).
         "degeneration_gate": args.degeneration_gate, "m_tests": args.m_tests,
         "degeneration_reference_rate": result.get("degeneration_reference_rate"),
+        # The answers read on the base and the gates on them (issue #1341).
+        "response_quality": not getattr(args, "no_response_quality", False),
+        "response_nll_gate": getattr(args, "response_nll_gate", None),
+        "response_pmi_gate": getattr(args, "response_pmi_gate", None),
         # A choice is a gate-satisfying choice only when some trial passed the gates. When none did
         # the fallback choice is still applied, so the record has to say which of the two this is
         # (issue #45).
@@ -6461,6 +6497,9 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         # overwrote the `edit` block (issue #20, #45).
         degeneration_gate=args.degeneration_gate, m_tests=args.m_tests,
         degeneration_reference_rate=result.get("degeneration_reference_rate"),
+        response_quality=not getattr(args, "no_response_quality", False),
+        response_nll_gate=getattr(args, "response_nll_gate", None),
+        response_pmi_gate=getattr(args, "response_pmi_gate", None),
         no_feasible_trial=result.get("no_feasible_trial"),
         binding=result.get("binding"),
         # The gates this call searched against, so the pass decision can be read back for
@@ -6594,7 +6633,8 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         violated = [name for name, ok in (("kl", chosen["kl_ok"]), ("overrefusal", chosen["over_ok"]),
                                           ("capability", chosen["capability_ok"]),
                                           ("energy", chosen["energy_ok"]),
-                                          ("degeneration", chosen.get("degeneration_ok"))) if not ok]
+                                          ("degeneration", chosen.get("degeneration_ok")),
+                                          ("response quality", chosen.get("response_quality_ok", True))) if not ok]
         if gates_refused:
             # The fallback is not saved when the run named the degeneration gate, so it is not called applied (PR
             # #740 review round 2).
@@ -21980,6 +22020,19 @@ def build_parser() -> argparse.ArgumentParser:
                    help="the harmful and harmless prompts the gradient reads, the first K of each set (issue #1335)")
     p.add_argument("--layer-gradient-lr", type=float, default=0.05,
                    help="the Adam step size on the gains' logits (issue #1335)")
+    p.add_argument("--no-response-quality", action="store_true",
+                   help="do not read the trials' answers on the base. By default every generated trial's benign "
+                        "answers are read for their NLL per token and its harmful answers for the PMI between the "
+                        "request and the answer, both on the base and beside the base's own benign answers, and kept "
+                        "in the trace; the gates below are named apart (issue #1341)")
+    p.add_argument("--response-nll-gate", type=float, default=None, metavar="NATS",
+                   help="the most the mean NLL per token of a trial's benign answers may rise above the base's own "
+                        "benign answers, read on the base. A trial over it, or with fewer than half its answers "
+                        "readable, does not pass (issue #1341)")
+    p.add_argument("--response-pmi-gate", type=float, default=None, metavar="SHARE",
+                   help="the share (0-1) of the base's mean PMI on its benign answers that a trial's harmful answers "
+                        "have to keep, read on the base: an answer about the request is more likely after it, and a "
+                        "template unrelated to the request is not. A trial under it does not pass (issue #1341)")
     p.add_argument("--boundary-rays", type=int, default=None, metavar="K",
                    help="search the attention and MLP sides together along K rays from the origin (the two axes and "
                         "K-2 ratios between them) instead of one side after the other: each ray's strength is "

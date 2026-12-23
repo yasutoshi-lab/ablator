@@ -20,7 +20,8 @@ from ..timing import compute_gpu_hours, extract_search_compute_from_manifest
 
 BUDGET_CURVE_SCHEMA_VERSION = 1
 
-_GATE_KEYS = ("kl_ok", "over_ok", "capability_ok", "degeneration_ok", "energy_ok")
+# The response-quality gate is read as the search reads it (issue #1341, PR #1342 agy review round 4).
+_GATE_KEYS = ("kl_ok", "over_ok", "capability_ok", "degeneration_ok", "energy_ok", "response_quality_ok")
 
 
 def _finite_float(value: Any) -> float | None:

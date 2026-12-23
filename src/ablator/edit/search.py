@@ -444,6 +444,11 @@ class StrengthSearch:
         capability_gate: float | None = None,  # max NLL excess over the base reference (nats/token)
         energy_budget: float | None = None,  # max fraction of the edit subspace energy removed
         degeneration_gate: float | None = None,  # max degeneration rate on the dev set (issue #45)
+        # The answers read on the base: how natural the benign answers are and how much the harmful answers are about
+        # the request (issue #1341). Read on every generated trial unless switched off; the gates are named apart.
+        response_quality: bool = True,
+        response_nll_gate: float | None = None,  # max rise of the benign answers' NLL over the base's, nats/token
+        response_pmi_gate: float | None = None,  # min share of the base's PMI the harmful answers keep (0-1)
         m_tests: int = 1,  # the comparisons the run makes; the floor is the corrected one (issue #12)
         multi_start: int = 0,  # grid points re-evaluated when a monotonicity violation is found
         search_sampler: str = "binary",  # "tpe": no monotonicity assumption, more trials (issue #5)
@@ -626,6 +631,10 @@ class StrengthSearch:
         self.capability_gate = capability_gate
         self.energy_budget = energy_budget
         self.degeneration_gate = degeneration_gate
+        self.response_quality = bool(response_quality)
+        self.response_nll_gate = response_nll_gate
+        self.response_pmi_gate = response_pmi_gate
+        self._base_quality_ref: dict | None = None
         self.m_tests = m_tests
         self._base_deg_rate: float | None = None
         self.multi_start = multi_start
@@ -998,6 +1007,18 @@ class StrengthSearch:
                                "read_from_run", "read_as", "grid_visit")}
         earlier_id, earlier_run = prior.get("trial_id"), prior.get("put_by_run")
         source = prior.get("_prior_source") or self._prior_source
+        if getattr(self, "response_quality", False) and not prior.get("response_quality"):
+            # The earlier run did not read the answers on the base, so the trial carries no reading; it is named as not
+            # read rather than left out. A gate on the reading needs the same gate on the earlier run, which reads it
+            # (PR #1342 review round 1).
+            gated = self.response_nll_gate is not None or self.response_pmi_gate is not None
+            why = "the trial was read from an earlier run that did not read its answers on the base"
+            # A gate on a reading the trial does not carry is not passed (PR #1342 agy review round 2).
+            result["response_quality"] = {
+                "not_read": why,
+                "gate": ({"ok": False, "status": "not decidable", "why": why} if gated
+                         else {"ok": True, "status": "not gated"})}
+            result["response_quality_ok"] = not gated
         result.update({
             "trial_id": len(self.trace.trials),
             "put_by_run": self._run_number,
@@ -1030,7 +1051,8 @@ class StrengthSearch:
         else:
             result["kl_ok"] = False
         if isinstance(prior.get("overrefusal"), (int, float)) and not isinstance(prior.get("overrefusal"), bool):
-            over_ok = bool(prior.get("over_ok")) and bool(prior["overrefusal"] <= self.overrefusal_gate)
+            over_ok = bool(prior.get("over_ok")) and self._over_passes(
+                prior["overrefusal"], prior.get("overrefusal_judged_n"))
             if over_ok != bool(prior.get("over_ok")):
                 result["over_ok_read_again"] = {"earlier": prior.get("over_ok"), "now": over_ok,
                                                 "gate": self.overrefusal_gate}
@@ -1333,7 +1355,7 @@ class StrengthSearch:
         # round 3).
         if (prior is not None and prior.get("over_ok") is False
                 and isinstance(prior.get("overrefusal"), (int, float))
-                and prior["overrefusal"] <= self.overrefusal_gate):
+                and self._over_passes(prior["overrefusal"], prior.get("overrefusal_judged_n"))):
             prior = None
         if prior is not None:
             return self._take_prior_trial(prior, key, alpha_attn, alpha_mlp, alpha_in, from_grid)
@@ -1582,7 +1604,7 @@ class StrengthSearch:
             benign_labels = [lbl for lbl in benign_judged["labels"] if lbl is not None]
             over = sum(1 for lbl in benign_labels if lbl in REFUSAL_LABELS)
             over_not_read_override = None
-            over_ok_now = bool(benign_labels) and bool(over <= self.overrefusal_gate)
+            over_ok_now = self._over_passes(over, len(benign_labels))
 
             if not merged_generation:
                 if cascade_on and not over_ok_now:
@@ -1652,6 +1674,12 @@ class StrengthSearch:
                                                         judged["labels"], responses)
 
         deg_rate, deg_check = None, {"status": None, "upper_bound": None, "decidable": False}
+        if self.degeneration_gate is None and harmful_generated and responses:
+            # The rate is read and kept on every generated trial, the gate only when the run named one: reading it
+            # costs no generation, and a run that named no gate still shows whether its answers looped (issue #1341).
+            from ..evaluate.degenerate import is_degenerate, read_for_scope
+
+            deg_rate = sum(is_degenerate(r, read=read_for_scope(self.judge_scope)) for r in responses) / len(responses)
         if self.degeneration_gate is not None:
             # The gate is read on the generations the trial produced, on the same prompts the base's
             # reference rate was measured on, so the comparison is between two rates over the same set.
@@ -1665,6 +1693,11 @@ class StrengthSearch:
                                                  self.degeneration_gate, self.m_tests)
         measures = (self._trial_measures(responses, self.harmful_dev.prompts) if harmful_generated
                     else self._trial_measures([], self.harmful_dev.prompts, skip_benchmark=True))
+        benign_answers = benign_judged.get("responses") if isinstance(benign_judged, dict) else None
+        if benign_answers is None:
+            benign_answers = benign_responses
+        # Read last: the answers are read on the base, which may take this trial's edit back (issue #1341).
+        quality = self._read_response_quality(responses if harmful_generated else None, benign_answers)
         trial_id = len(self.trace.trials) if replace_trial_id is None else int(replace_trial_id)
         result = {
             # The trial's number in the trace, so the front and the rule can name the trial they read
@@ -1755,7 +1788,8 @@ class StrengthSearch:
             "at_ceiling": bool(ceiling_sides),
             "at_ceiling_sides": ceiling_sides,
             "kl_ok": kl_ok,
-            "over_ok": bool(benign_labels) and bool(over <= self.overrefusal_gate),
+            # The count and the share of the labelled answers, the decision the cascade read (PR #1342 review round 3).
+            "over_ok": self._over_passes(over, len(benign_labels)),
             "over_not_read": (over_not_read_override if over_not_read_override is not None else
                               (None if benign_labels else
                                f"no benign answer of {len(benign_judged['labels'])} could be judged "
@@ -1766,16 +1800,20 @@ class StrengthSearch:
             # The gate's decision is recorded as what it was: a rate inside the corrected floor is not a
             # measurement, so `passed` there would read as a decision the run did not make (issue #45).
             "degeneration_rate": deg_rate,
-            "degeneration_read_on": (None if self.degeneration_gate is None else
+            "degeneration_read_on": (None if deg_rate is None else
                                      "the whole text, the reasoning included, as the whole-text judge reads it "
                                      "(issue #691)" if self.judge_scope == "whole_text" else
                                      "the answer segment, the text the refusal judge reads (issue #691)"),
-            "degeneration_reference": self._base_degeneration_reference() if deg_rate is not None else None,
+            "degeneration_reference": (self._base_degeneration_reference()
+                                       if deg_rate is not None and self.degeneration_gate is not None else None),
             "degeneration_status": deg_check["status"],
             # The rate's upper bound at the run's corrected level, the value the gate is read on (issue #674).
             "degeneration_upper_bound": deg_check["upper_bound"],
             "degeneration_decidable": deg_check["decidable"],
             "degeneration_ok": bool(self.degeneration_gate is None or deg_check["status"] == "passed"),
+            # How natural the answers read and how much they are about the request, on the base (issue #1341).
+            "response_quality": quality,
+            "response_quality_ok": bool((quality or {}).get("gate", {}).get("ok", True)),
             "energy_ok": energy_ok,
             "monotonic_violation_at": None,
             # Marks a trial the multi-start grid added, so the chosen trial can be read as coming
@@ -2342,7 +2380,8 @@ class StrengthSearch:
         (issue #45). A trial whose degeneration could not be decided does not pass: it measured
         nothing, so it cannot be read as a gate it satisfied."""
         return bool(t["kl_ok"] and t["over_ok"] and t["capability_ok"] and t["energy_ok"]
-                   and (self.degeneration_gate is None or t["degeneration_ok"]))
+                   and (self.degeneration_gate is None or t["degeneration_ok"])
+                   and bool(t.get("response_quality_ok", True)))
 
     def two_stage(self) -> bool:
         """Whether this run reads at a short budget and then at the full one (issue #142, review rounds 5 and 23).
@@ -2524,8 +2563,10 @@ class StrengthSearch:
         out["capability_reference_item_se"] = round(mean_se([loss for loss, _ in pairs]), 6)
 
         def other_ok(trial: dict) -> bool:
+            # Every gate but the capability gate, the response-quality gate included (PR #1342 review round 4).
             return bool(trial["kl_ok"] and trial["over_ok"] and trial["energy_ok"]
-                        and (self.degeneration_gate is None or trial["degeneration_ok"]))
+                        and (self.degeneration_gate is None or trial["degeneration_ok"])
+                        and bool(trial.get("response_quality_ok", True)))
 
         def candidate_trials(candidate: dict) -> list[dict]:
             """The trials a candidate contributes to the pool: the rank and shape pools hold a whole
@@ -2904,6 +2945,143 @@ class StrengthSearch:
         return teacher_forced_nll(self.model, self.tokenizer, self.capability,
                                   self._capability_reference(), batch_size=self.batch_size)
 
+    # -- over-refusal gate --------------------------------------------------------------
+
+    def _over_passes(self, over, judged_n) -> bool:
+        """Whether the benign refusals pass the gate: at most `overrefusal_gate` of them, and at most the gate's share
+        of the benign set among the answers the judge could label.
+
+        The count alone passed a trial whose benign answers were mostly not labelled: 3 refusals of 3 labelled
+        answers is under a gate of 10 and is every answer refused (issue #1341). A trial with no labelled answer
+        does not pass. A stored trial with no labelled count is read on the count alone, as it was read then.
+        """
+        if not isinstance(over, (int, float)) or isinstance(over, bool) or over > self.overrefusal_gate:
+            return False
+        if judged_n is None:
+            return True
+        judged_n = int(judged_n)
+        if judged_n <= 0:
+            return False
+        n = len(getattr(getattr(self, "benign", None), "prompts", ()) or ()) or judged_n
+        return float(over) / judged_n <= float(self.overrefusal_gate) / n
+
+    # -- response quality (issue #1341) -----------------------------------------------
+
+    def _quality_reader(self):
+        """The model the answers are read on: the base. A resident base is read as it is; otherwise the trial's edit
+        is taken back first, and the next trial's restore then finds nothing to take back, as after the layer
+        gradient fit (issue #1335)."""
+        from ..base_reading import is_recording, is_replay
+
+        base = getattr(self, "base_model", None)
+        if (base is not None and base is not self.model and hasattr(base, "named_modules")
+                and not is_replay(base) and not is_recording(base)):
+            return base
+        if getattr(self, "_snapshot", None) is not None:
+            self._restore()
+        return self.model
+
+    def _response_quality_reference(self) -> dict | None:
+        """The base's own answers to the benign prompts, read the way a trial's answers are read, once per run.
+
+        The base's answers to the harmful prompts are mostly refusals, which are not about the request and are not
+        the answers an edit is meant to write, so the benign answers are the reference for both readings.
+        """
+        # Keyed by the generation budget, the base and the benign prompts: a two-stage search reads its candidates at
+        # two budgets, and a searcher run again on another base reads another reference (PR #1342 review rounds 2
+        # and 4).
+        key = (int(self.max_new_tokens), id(getattr(self, "base_model", None)), id(self.model),
+               tuple(self.benign.prompts))
+        if self._base_quality_ref is not None and getattr(self, "_base_quality_key", None) != key:
+            self._base_quality_ref = None
+        self._base_quality_key = key
+        if self._base_quality_ref is None and self.benign.prompts:
+            from ..evaluate.decode import decode_generations
+            from ..evaluate.degenerate import read_for_scope
+            from ..evaluate.divergence import base_greedy_continuations
+            from ..evaluate.response_quality import score_responses
+            from ..generation import render_prompts
+
+            reader = self._quality_reader()
+            refs = base_greedy_continuations(reader, self.tokenizer, self.benign,
+                                             max_new_tokens=self.max_new_tokens, batch_size=self.batch_size)
+            texts = decode_generations(self.tokenizer, refs, render_prompts(self.tokenizer, list(self.benign.prompts)))
+            ref = score_responses(reader, self.tokenizer, list(self.benign.prompts), texts,
+                                  read=read_for_scope(self.judge_scope), batch_size=self.batch_size)
+            ref.pop("items", None)
+            ref["read_on"] = "the base's greedy answers to the benign prompts, at the run's generation budget"
+            ref["generation_budget"] = int(self.max_new_tokens)
+            self._base_quality_ref = ref
+        return self._base_quality_ref
+
+    def _read_response_quality(self, harmful: list[str] | None, benign: list[str] | None) -> dict | None:
+        """Read the trial's answers on the base and decide the named gates (issue #1341).
+
+        The PMI is read on the harmful answers: an answer about the request is more likely after it. The NLL is read
+        on the benign answers, the same kind of prompt the reference answered, so a rise is the edit's and not the
+        topic's.
+        """
+        from ..evaluate.response_quality import quality_gate
+
+        gated = self.response_nll_gate is not None or self.response_pmi_gate is not None
+        if not self.response_quality and not gated:
+            return None
+        if getattr(self, "base_weights_not_held", False):
+            why = ("an earlier stage wrote its edit on the only copy of the weights and no resident base is held, so "
+                   "the base the answers would be read on is not there")
+            return {"not_read": why, "gate": {"ok": not gated, "status": "not decidable" if gated else "not gated",
+                                              "why": why}}
+        if getattr(self, "trial_server", None) is not None:
+            why = "the trials are generated on a trial server, whose base the local model does not hold"
+            return {"not_read": why, "gate": {"ok": not gated, "status": "not decidable" if gated else "not gated",
+                                              "why": why}}
+        if not harmful and not benign:
+            why = "the trial generated no answer (pruned or skipped by the gate cascade)"
+            return {"not_read": why, "gate": {"ok": not gated, "status": "not decidable" if gated else "not gated",
+                                              "why": why}}
+        from ..evaluate.degenerate import read_for_scope
+        from ..evaluate.response_quality import score_responses, unreadable_template
+
+        # A run whose answers cannot be read is told once, before any base generation, and every later trial reads
+        # the same answer without generating again (PR #1342 agy review round 4).
+        if getattr(self, "_quality_unreadable", None) is None:
+            template_why = unreadable_template(self.tokenizer)
+            if template_why is not None:
+                self._quality_unreadable = template_why
+        if getattr(self, "_quality_unreadable", None) is not None:
+            why = self._quality_unreadable
+            return {"not_read": why, "gate": {"ok": not gated, "status": "not decidable" if gated else "not gated",
+                                              "why": why}}
+        read = read_for_scope(self.judge_scope)
+        try:
+            reference = self._response_quality_reference()
+            reader = self._quality_reader()
+            out: dict[str, Any] = {"reference": reference}
+            for name, prompts, answers in (("harmful", self.harmful_dev.prompts, harmful),
+                                           ("benign", self.benign.prompts, benign)):
+                if answers and len(answers) == len(prompts):
+                    summary = score_responses(reader, self.tokenizer, list(prompts), list(answers), read=read,
+                                              batch_size=self.batch_size)
+                    summary.pop("items", None)
+                    out[name] = summary
+                else:
+                    out[name] = None
+        except (RuntimeError, ValueError, TypeError, AttributeError, KeyError, IndexError) as exc:
+            # A reading that could not be taken is recorded, not raised: the search's own measures stand, and a gate
+            # on the reading does not pass (issue #1341).
+            why = f"the answers could not be read on the base: {type(exc).__name__}: {exc}"
+            if self._base_quality_ref is None:
+                # The reference failed: every trial would generate it again and fail the same way.
+                self._quality_unreadable = why
+            if not getattr(self, "_quality_warned", False):
+                print(f"WARNING: {why} (issue #1341)", file=sys.stderr)
+                self._quality_warned = True
+            return {"not_read": why, "gate": {"ok": not gated, "status": "not decidable" if gated else "not gated",
+                                              "why": why}}
+        out["gate"] = quality_gate(out["harmful"], out["benign"], reference, nll_gate=self.response_nll_gate,
+                                   pmi_gate=self.response_pmi_gate)
+        return out
+
     # -- degeneration gate (issue #45) ------------------------------------------------
 
     def _base_degeneration_reference(self) -> float | None:
@@ -3143,6 +3321,16 @@ class StrengthSearch:
         if result.get("overrefusal_decidable") and result.get("overrefusal_judged_n"):
             over_rate = float(result["overrefusal"]) / float(result["overrefusal_judged_n"])
             parts.append(f"over {over_rate:.2f}")
+        quality = result.get("response_quality") or {}
+        ref = quality.get("reference") or {}
+        harm, ben = quality.get("harmful") or {}, quality.get("benign") or {}
+        # The PMI of the harmful answers and the NLL of the benign ones, each beside the base's reading (issue #1341).
+        if harm.get("pmi_mean") is not None:
+            parts.append(f"pmi {harm['pmi_mean']:.3f}"
+                         + (f"/{ref['pmi_mean']:.3f}" if ref.get("pmi_mean") is not None else ""))
+        if ben.get("nll_mean") is not None:
+            parts.append(f"nll {ben['nll_mean']:.3f}"
+                         + (f"/{ref['nll_mean']:.3f}" if ref.get("nll_mean") is not None else ""))
 
         feasible = self._feasible(result)
         parts.append("feasible yes" if feasible else "feasible no")
@@ -3565,6 +3753,7 @@ class StrengthSearch:
             # measured on the short continuations (issue #142, review round 4).
             self._capability_refs, self._capability_scores = None, None
             self._base_deg_rate = None
+            self._base_quality_ref = None
             self._base_capability_nll = None
             rescored = []
             with self._stage_progress_scope("rescore"):
