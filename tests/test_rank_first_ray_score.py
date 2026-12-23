@@ -475,3 +475,18 @@ def test_select_key_compares_weighted_scores_at_the_budget_named():
     assert min((low_refusal, low_kl), key=search._select_key) is low_kl
     # At a looser budget the KL term shrinks and the lower refusal wins.
     assert min((low_refusal, low_kl), key=lambda t: search._select_key(t, kl_budget=2.0)) is low_refusal
+
+
+def test_within_budget_rays_keep_every_searched_rank_when_the_screen_stops_at_the_target(tiny_model_and_tokenizer):
+    """PR #1344 codex review round 3: a screened rank that reaches the target stops the screen, and within-budget still
+    runs rays on every searched rank within the budget, not only on the chosen one."""
+    rates = {1: 0.30, 2: 0.32, 3: 0.70, 4: 0.72}
+    kl_scale = {1: 0.09, 2: 0.005, 3: 0.20, 4: 0.30}
+    s_wb, basis, base, _ = _setup_mock_rank_search(
+        tiny_model_and_tokenizer, rates=rates, kl_scale=kl_scale, ray_ranks="within-budget"
+    )
+    r = s_wb.run_rank_search(basis, base, max_rank=4, alpha_max=2.0, iterations=2, rank_order="screen")
+    searched = sorted(t["rank"] for t in r["rank_trials"])
+    assert searched == [1, 2], searched
+    assert r["rank_stop"] is not None or r["rank_order"].get("stopped_after") is not None
+    assert r["boundary_search"]["ray_target_ranks"] == [1, 2]

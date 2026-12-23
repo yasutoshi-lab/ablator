@@ -4970,19 +4970,18 @@ class StrengthSearch:
                 elif eff_ray_ranks == "best":
                     ray_target_ranks = [rank_before_rays] if rank_before_rays is not None else []
                 else:  # "within-budget"
-                    if stopped_after is not None:
-                        ray_target_ranks = [rank_before_rays] if rank_before_rays is not None else []
+                    # Every searched rank within the budget, also when the screen stopped at a rank that reached the
+                    # target: the option names all of them (PR #1344 codex review round 3).
+                    if screen and not screen["record"]["fallback"]:
+                        within_ranks = [r for r, p in (screen.get("probes_by_rank") or {}).items()
+                                        if p.get("kl_ok") and r in searched_ranks]
                     else:
-                        if screen and not screen["record"]["fallback"]:
-                            within_ranks = [r for r, p in (screen.get("probes_by_rank") or {}).items()
-                                            if p.get("kl_ok") and r in searched_ranks]
-                        else:
-                            within_ranks = [t["rank"] for t in rank_trials
-                                            if t.get("chosen") and t["chosen"].get("kl_ok")]
-                        targets_set = set(within_ranks)
-                        if rank_before_rays is not None:
-                            targets_set.add(rank_before_rays)
-                        ray_target_ranks = sorted(targets_set)
+                        within_ranks = [t["rank"] for t in rank_trials
+                                        if t.get("chosen") and t["chosen"].get("kl_ok")]
+                    targets_set = set(within_ranks)
+                    if rank_before_rays is not None:
+                        targets_set.add(rank_before_rays)
+                    ray_target_ranks = sorted(targets_set)
                 if defer_rays:
                     for r in ray_target_ranks:
                         _search_rank(r, replace_existing=True, phase_label="rays")
