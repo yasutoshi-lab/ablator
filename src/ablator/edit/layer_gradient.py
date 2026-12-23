@@ -24,6 +24,7 @@ read as if it had not.
 
 from __future__ import annotations
 
+import gc
 import math
 from typing import Any
 
@@ -92,12 +93,60 @@ def _last_logits(model, tokenizer, texts: list[str], device) -> torch.Tensor:
     enc = {k: v.to(device) for k, v in enc.items()}
     mask = enc["attention_mask"]
     enc["position_ids"] = (mask.cumsum(-1) - 1).clamp(min=0)
+    # Only the last position's logits are read: a model that can keep only those does not build the whole
+    # (batch, length, vocabulary) tensor, which on a large vocabulary is held for the backward pass (issue #1345).
+    from ..evaluate.divergence import _nll_forward_kwargs
+
+    fwd = _nll_forward_kwargs(model, 1) or {"use_cache": False}
     try:
-        out = model(**enc, use_cache=False)
+        out = model(**enc, **fwd)
     except TypeError:
         enc.pop("position_ids")
         out = model(**enc)
     return out.logits[:, -1, :].float()
+
+
+def is_out_of_memory(exc: BaseException) -> bool:
+    """A CUDA allocation the card could not make, as torch raises it (issue #1345)."""
+    oom = getattr(getattr(torch, "cuda", None), "OutOfMemoryError", None)
+    if oom is not None and isinstance(exc, oom):
+        return True
+    return isinstance(exc, RuntimeError) and "out of memory" in str(exc).lower()
+
+
+def free_device_memory() -> None:
+    """Drop the cached blocks the allocator holds, so the fit starts on what the weights leave (issue #1345)."""
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+def fit_layer_gains_halving(model, tokenizer, *, batch_size: int, free=free_device_memory, **kwargs) -> dict[str, Any]:
+    """`fit_layer_gains`, read again with half the batch whenever the card runs out of memory (issue #1345).
+
+    The fit holds one batch's activations for the backward pass through every layer, far more than a generation
+    holds. The device's cached blocks are freed before each attempt; a batch that does not fit is halved and the fit
+    starts over from gain 1, so the gains do not depend on where it stopped. At a batch of 1 the error is raised,
+    and the caller records the fit as not made. The record names each halving and the batch that fit.
+    """
+    bs = max(int(batch_size or 1), 1)
+    halvings: list[dict[str, Any]] = []
+    while True:
+        free()
+        error = None
+        try:
+            fit = fit_layer_gains(model, tokenizer, batch_size=bs, **kwargs)
+        except Exception as exc:  # noqa: BLE001 - only an out-of-memory error is read again; any other is raised
+            if not is_out_of_memory(exc) or bs <= 1:
+                raise
+            # The message is kept, not the exception: its traceback holds the frames whose tensors are to be freed.
+            error = f"{type(exc).__name__}: {str(exc).splitlines()[0] if str(exc) else ''}"
+        if error is None:
+            fit["batch_size_asked"] = max(int(batch_size or 1), 1)
+            fit["out_of_memory_halvings"] = halvings
+            return fit
+        halvings.append({"batch_size": bs, "error": error})
+        bs = max(bs // 2, 1)
 
 
 def _anchor_ids(tokenizer, texts: list[str]) -> list[list[int]]:

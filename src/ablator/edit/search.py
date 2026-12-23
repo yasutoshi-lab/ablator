@@ -558,6 +558,7 @@ class StrengthSearch:
         layer_gradient_steps: int | None = None,
         layer_gradient_prompts: int = 16,
         layer_gradient_lr: float = 0.05,
+        layer_gradient_batch_size: int | None = None,
         # Per-row early stopping inside `_greedy_generate_compacted` during search trials (issue #1194):
         # stops rows once KeywordJudge label is locked or a repetition/degeneration loop is confirmed.
         # Automatically disabled under `--deterministic-audit` and never used for final eval / reproduce.
@@ -864,6 +865,12 @@ class StrengthSearch:
         self.layer_gradient_steps = None if layer_gradient_steps is None else int(layer_gradient_steps)
         self.layer_gradient_prompts = max(int(layer_gradient_prompts or 0), 1)
         self.layer_gradient_lr = float(layer_gradient_lr)
+        if layer_gradient_batch_size is not None and int(layer_gradient_batch_size) < 1:
+            raise ValueError(f"layer_gradient_batch_size has to be at least 1, got {layer_gradient_batch_size}")
+        # The batch the fit starts at; unnamed, the search's batch. A batch the card ran out of memory on is halved,
+        # and the batch that fit is where the next rank's fit starts (issue #1345).
+        self.layer_gradient_batch_size = None if layer_gradient_batch_size is None else int(layer_gradient_batch_size)
+        self._layer_gradient_batch_fit: int | None = None
         # The gains the trial being measured reads (issue #1335); None outside that trial, so every other trial
         # reads the kernel alone.
         self._layer_gains: dict[str, dict[int, float]] | None = None
@@ -5763,7 +5770,7 @@ class StrengthSearch:
 
     def _layer_gradient_candidate(self, alpha_attn: float, alpha_mlp: float, fixed_in: float | None) -> dict | None:
         """Fit per-layer gains from the point the search reached and measure the point they name (issue #1335)."""
-        from .layer_gradient import fit_layer_gains
+        from .layer_gradient import fit_layer_gains_halving
 
         post_norm_gain = any(v is not None for side in ("attn", "mlp")
                              for v in ((getattr(self, "gammas", None) or {}).get(side) or {}).values())
@@ -5801,14 +5808,18 @@ class StrengthSearch:
         entry: dict[str, Any] = {"run": getattr(self, "_run_number", 0), "rank": getattr(self, "_rank_in_use", None),
                                  "start": {"alpha_attn": alpha_attn, "alpha_mlp": alpha_mlp}}
         try:
-            fit = fit_layer_gains(
+            asked = getattr(self, "layer_gradient_batch_size", None)
+            start_bs = int(asked if asked is not None else (getattr(self, "batch_size", 8) or 8))
+            if getattr(self, "_layer_gradient_batch_fit", None) is not None:
+                start_bs = min(start_bs, int(self._layer_gradient_batch_fit))
+            fit = fit_layer_gains_halving(
                 self.model, self.tokenizer, direction=self.direction, rows_by_layer=self.rows_by_layer,
                 kernel=self.kernel, alpha_attn=alpha_attn, alpha_mlp=alpha_mlp,
                 attn_names=list(self.modules.get("attn") or []),
                 mlp_names=list(self.modules.get("mlp") or []),
                 fused_names=[e.get("parameter") for e in (self.modules.get("fused") or [])],
                 # No layer reads a strength above the ceiling the search was held to (PR #1339 review round 3).
-                alpha_ceiling=float(self._alpha_max), batch_size=int(getattr(self, "batch_size", 8) or 8),
+                alpha_ceiling=float(self._alpha_max), batch_size=max(start_bs, 1),
                 # Every expert edited and every fused parameter written: the block's output is the edit (PR #1339).
                 # A fused parameter the edit skips (no axis, or a slice that does not match the direction) is not
                 # written, so the block's output would not be the edit (PR #1339 agy review round 1).
@@ -5825,6 +5836,8 @@ class StrengthSearch:
             entry["not_fit"] = f"{type(exc).__name__}: {exc}"
             self._layer_gradient_read.append(entry)
             return None
+        if fit.get("out_of_memory_halvings"):
+            self._layer_gradient_batch_fit = int(fit["batch_size"])
         entry.update({k: v for k, v in fit.items() if k not in ("history", "start", "end")})
         # The stand-in's readings at the first and the last step, named apart from the point the fit started at.
         entry["stand_in_first_step"], entry["stand_in_last_step"] = fit["start"], fit["end"]
@@ -5853,7 +5866,9 @@ class StrengthSearch:
         read = [dict(r) for r in (getattr(self, "_layer_gradient_read", None) or [])
                 if run_number is None or r.get("run") == run_number]
         return {"steps": int(self.layer_gradient_steps), "prompts": int(self.layer_gradient_prompts),
-                "lr": float(self.layer_gradient_lr), "read": read,
+                "lr": float(self.layer_gradient_lr),
+                "batch_size_named": getattr(self, "layer_gradient_batch_size", None),
+                "read": read,
                 "named_by": ("after the strength search, one gain per layer and side was fit by Adam on the refusal "
                              "anchor's probability plus a penalty on the first-token KL above the budget, and the "
                              "point the gains name was measured as one more trial; the selection rule reads it with "

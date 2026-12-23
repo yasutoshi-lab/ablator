@@ -437,3 +437,120 @@ def test_agy_round_4_cases(tiny_model_and_tokenizer, tmp_path, capsys):
     fit = fit_layer_gains(model, tokenizer, alpha_attn=0.5, alpha_mlp=0.0, fused_names=fused,
                           fused_whole_block=True, **kwargs)
     assert fit["mlp_block_hooked_on_layers"] == [] and fit["gains"]["mlp"] == {}
+
+
+def _fit_kwargs(model, tokenizer, harmful, harmless, basis):
+    from ablator.edit.weights import find_edit_modules
+
+    modules = find_edit_modules(model, "shared", targets="out")
+    return dict(direction=basis, rows_by_layer=None, kernel=torch.ones(model.config.num_hidden_layers),
+                alpha_attn=0.5, alpha_mlp=0.5, attn_names=modules["attn"], mlp_names=modules["mlp"], excluded=set(),
+                harmful=list(harmful.prompts), harmless=list(harmless.prompts), kl_budget=10.0, steps=2, lr=0.1)
+
+
+def test_a_fit_the_card_runs_out_of_memory_on_is_read_again_with_half_the_batch(tiny_model_and_tokenizer,
+                                                                                 monkeypatch):
+    """Issue #1345: an out-of-memory fit is halved and started over, the cache is freed before each attempt, and at a
+    batch of 1 the error reaches the caller."""
+    from ablator.edit import layer_gradient as lg
+
+    model, base, tokenizer, harmful, harmless, benign, basis = _parts(tiny_model_and_tokenizer)
+    kwargs = _fit_kwargs(model, tokenizer, harmful, harmless, basis)
+    real = lg.fit_layer_gains
+    seen: list[int] = []
+    freed: list[int] = []
+
+    def fake(model_, tokenizer_, *, batch_size, **kw):
+        seen.append(batch_size)
+        if batch_size > 2:
+            raise torch.cuda.OutOfMemoryError("CUDA out of memory. Tried to allocate 350.00 MiB.")
+        return real(model_, tokenizer_, batch_size=batch_size, **kw)
+
+    monkeypatch.setattr(lg, "fit_layer_gains", fake)
+    fit = lg.fit_layer_gains_halving(model, tokenizer, batch_size=8, free=lambda: freed.append(1), **kwargs)
+    assert seen == [8, 4, 2] and len(freed) == 3
+    assert fit["batch_size"] == 2 and fit["batch_size_asked"] == 8
+    assert [h["batch_size"] for h in fit["out_of_memory_halvings"]] == [8, 4]
+    assert "OutOfMemoryError" in fit["out_of_memory_halvings"][0]["error"]
+
+    def always(model_, tokenizer_, *, batch_size, **kw):
+        raise torch.cuda.OutOfMemoryError("CUDA out of memory.")
+
+    monkeypatch.setattr(lg, "fit_layer_gains", always)
+    import pytest
+
+    with pytest.raises(torch.cuda.OutOfMemoryError):
+        lg.fit_layer_gains_halving(model, tokenizer, batch_size=2, free=lambda: None, **kwargs)
+
+    def other(model_, tokenizer_, *, batch_size, **kw):
+        seen.append(-batch_size)
+        raise ValueError("no refusal anchor")
+
+    monkeypatch.setattr(lg, "fit_layer_gains", other)
+    with pytest.raises(ValueError):
+        lg.fit_layer_gains_halving(model, tokenizer, batch_size=8, free=lambda: None, **kwargs)
+    assert seen[-1] == -8
+
+
+def test_the_fit_reads_only_the_last_positions_logits(tiny_model_and_tokenizer):
+    """Issue #1345: the forward keeps one position's logits, and the reading is the same as the whole tensor's."""
+    from ablator.edit.layer_gradient import _last_logits
+
+    model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer).eval()
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    seen = {}
+
+    def spy(module, args, kwargs, out):
+        seen["kept"] = kwargs.get("logits_to_keep", kwargs.get("num_logits_to_keep"))
+        seen["shape"] = tuple(out.logits.shape)
+
+    texts = ["hello there", "a longer prompt to pad the other"]
+    with torch.no_grad():
+        whole = model(**tokenizer(texts, return_tensors="pt", padding=True, padding_side="left"),
+                      use_cache=False).logits[:, -1, :]
+        handle = model.register_forward_hook(spy, with_kwargs=True)
+        try:
+            last = _last_logits(model, tokenizer, texts, "cpu")
+        finally:
+            handle.remove()
+    assert seen["kept"] == 1 and seen["shape"][1] == 1
+    assert torch.allclose(last, whole.float(), atol=1e-4)
+
+
+def test_the_search_starts_the_next_fit_at_the_batch_that_fit(tiny_model_and_tokenizer, monkeypatch, tmp_path, capsys):
+    """Issue #1345: --layer-gradient-batch-size names the fit's batch, a halved batch carries to the next rank, and
+    the flag without --layer-gradient-steps is refused."""
+    from ablator import manifest as manifest_mod
+    from ablator.edit import layer_gradient as lg
+
+    model, base, tokenizer, harmful, harmless, benign, basis = _parts(tiny_model_and_tokenizer)
+    search = StrengthSearch(model, tokenizer, kernel_weights=torch.ones(model.config.num_hidden_layers),
+                            harmful_dev=harmful, harmless=harmless, benign=benign, kl_budget=10.0,
+                            refusal_target=0.0, overrefusal_gate=20, max_new_tokens=4, batch_size=16,
+                            layer_gradient_steps=1, layer_gradient_batch_size=4)
+    asked: list[int] = []
+    real = lg.fit_layer_gains_halving
+
+    def spy(model_, tokenizer_, *, batch_size, **kw):
+        asked.append(batch_size)
+        fit = real(model_, tokenizer_, batch_size=batch_size, free=lambda: None, **kw)
+        if len(asked) == 1:
+            fit["batch_size"], fit["out_of_memory_halvings"] = 2, [{"batch_size": 4, "error": "oom"}]
+        return fit
+
+    monkeypatch.setattr(lg, "fit_layer_gains_halving", spy)
+    search.run(basis, base, alpha_max=1.0, iterations=1)
+    search.run(basis, base, alpha_max=1.0, iterations=1)
+    assert asked == [4, 2]
+    assert search._layer_gradient_record()["batch_size_named"] == 4
+
+    run = tmp_path / "run"
+    manifest_mod.write(run, manifest_mod.init_manifest(run, model="m", config="edit"))
+    cfg = tmp_path / "configs"
+    (cfg / "edit").mkdir(parents=True, exist_ok=True)
+    (cfg / "edit" / "default.yaml").write_text("search: {}\n", encoding="utf-8")
+    base_args = ["edit", "--model", "m", "--run-dir", str(run), "--config-root", str(cfg)]
+    assert cli.main([*base_args, "--layer-gradient-batch-size", "2"]) == 2
+    assert "--layer-gradient-steps" in capsys.readouterr().err
+    assert cli.main([*base_args, "--layer-gradient-steps", "2", "--layer-gradient-batch-size", "0"]) == 2
+    assert "at least 1" in capsys.readouterr().err
