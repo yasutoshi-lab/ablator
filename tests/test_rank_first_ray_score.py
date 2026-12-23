@@ -391,6 +391,16 @@ def test_cli_validates_ray_ranks_and_select_weights(tmp_path, capsys):
     assert rc == 2
     assert "--no-response-quality" in capsys.readouterr().err
 
+    # PR #1344 codex review round 1: weighted_score named as the config's first objective, with no rule, is the rule
+    # too, so --no-response-quality is refused the same way.
+    (cfg / "edit" / "default.yaml").write_text(
+        "search:\n  objective:\n    - name: weighted_score\n      direction: min\n", encoding="utf-8"
+    )
+    rc = cli.main(["edit", "--model", "m", "--run-dir", str(run), "--config-root", str(cfg),
+                   "--no-response-quality"])
+    assert rc == 2
+    assert "--no-response-quality" in capsys.readouterr().err
+
     # M4 (early refusal before model load): config-named keyword_refusal conflicts with --select-kl-weight.
     (cfg / "edit" / "default.yaml").write_text(
         "search:\n  selection_rule:\n    name: keyword_refusal\n", encoding="utf-8"

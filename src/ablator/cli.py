@@ -4465,6 +4465,13 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         print(f"REFUSED: --select-*-weight conflicts with config selection_rule {_cfg_rule_name!r} (issue #1343)",
               file=sys.stderr)
         return 2
+    if _cfg_rule is None and _early_obj_cfg.get("objective_named_by_the_config"):
+        # A config that names no rule chooses on its first objective that is not `none` (scorers.resolve_rule), so a
+        # weighted score named there is the rule too, and it is checked as one (PR #1344 codex review round 1).
+        _first_obj = next((o for o in (_early_obj_cfg.get("objective") or [])
+                           if isinstance(o, dict) and o.get("direction") != "none"), None)
+        if (_first_obj or {}).get("name") == "weighted_score":
+            _cfg_rule_name = "weighted_score"
     _weighted_active = _any_sel_w or _cfg_rule_name == "weighted_score"
     _weighted_needs_quality = False
     if _weighted_active:
