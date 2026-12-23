@@ -4428,6 +4428,13 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             problem = f"{flag} reads the answers on the base, which --no-response-quality switches off"
         elif getattr(args, "trial_generation_server", None):
             problem = f"{flag} reads the answers on the local base, and a trial server generates them elsewhere"
+        elif (getattr(args, "base_reading", "resident") == "precomputed"
+              and (getattr(args, "disclaimer_split", False) or getattr(args, "taxonomy_split", False))):
+            # The later stage holds only the weights the earlier stage wrote, so no answer of it could be read on the
+            # base (PR #1342 agy review round 2).
+            problem = (f"{flag} with --base-reading precomputed cannot read a later stage of --disclaimer-split or "
+                       "--taxonomy-split on the base: the earlier stage wrote the only copy of the weights; use "
+                       "--base-reading resident")
         if problem:
             print(f"REFUSED: {problem} (issue #1341)", file=sys.stderr)
             return 2
@@ -6490,6 +6497,9 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         # overwrote the `edit` block (issue #20, #45).
         degeneration_gate=args.degeneration_gate, m_tests=args.m_tests,
         degeneration_reference_rate=result.get("degeneration_reference_rate"),
+        response_quality=not getattr(args, "no_response_quality", False),
+        response_nll_gate=getattr(args, "response_nll_gate", None),
+        response_pmi_gate=getattr(args, "response_pmi_gate", None),
         no_feasible_trial=result.get("no_feasible_trial"),
         binding=result.get("binding"),
         # The gates this call searched against, so the pass decision can be read back for

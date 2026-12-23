@@ -92,6 +92,7 @@ def test_a_trial_keeps_its_reading_and_a_failed_gate_makes_it_not_feasible(tiny_
     (["--response-pmi-gate", "1.5"], "to 1.0"),
     (["--response-pmi-gate", "0.5", "--no-response-quality"], "switches off"),
     (["--response-nll-gate", "0.1", "--trial-generation-server", "http://x"], "trial server"),
+    (["--response-pmi-gate", "0.5", "--base-reading", "precomputed", "--disclaimer-split"], "resident"),
 ])
 def test_the_cli_refuses_a_gate_it_cannot_read(tmp_path, capsys, flags, needle):
     from ablator import manifest as manifest_mod
@@ -129,6 +130,10 @@ def test_a_reused_trial_with_no_reading_is_named_not_read(tiny_model_and_tokeniz
     search._prior_source = "runs/prev"
     taken = search._take_prior_trial(stored, search._point_key(0.5, 0.5, None), 0.5, 0.5, None, False)
     assert taken["response_quality"]["not_read"].startswith("the trial was read from an earlier run")
+    assert taken["response_quality_ok"] is True
+    search.response_pmi_gate = 0.5
+    again = search._take_prior_trial(stored, search._point_key(0.5, 0.5, None), 0.5, 0.5, None, False)
+    assert again["response_quality_ok"] is False
 
 
 def test_the_reference_is_read_again_at_another_budget(tiny_model_and_tokenizer):
