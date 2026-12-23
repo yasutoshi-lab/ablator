@@ -450,46 +450,94 @@ def _fit_kwargs(model, tokenizer, harmful, harmless, basis):
 
 def test_a_fit_the_card_runs_out_of_memory_on_is_read_again_with_half_the_batch(tiny_model_and_tokenizer,
                                                                                  monkeypatch):
-    """Issue #1345: an out-of-memory fit is halved and started over, the cache is freed before each attempt, and at a
-    batch of 1 the error reaches the caller."""
+    """Issue #1345: an out-of-memory fit is halved and started over, the weights a failed forward left are put back
+    and the cache is freed before each attempt, the batch starts no larger than the prompts, and at a batch of 1 the
+    error reaches the caller with the halvings."""
+    import pytest
+
     from ablator.edit import layer_gradient as lg
 
     model, base, tokenizer, harmful, harmless, benign, basis = _parts(tiny_model_and_tokenizer)
     kwargs = _fit_kwargs(model, tokenizer, harmful, harmless, basis)
+    kwargs["harmful"] = (kwargs["harmful"] * 3)[:8]
+    kwargs["harmless"] = (kwargs["harmless"] * 3)[:8]
     real = lg.fit_layer_gains
-    seen: list[int] = []
-    freed: list[int] = []
+    events: list[tuple[str, int]] = []
 
     def fake(model_, tokenizer_, *, batch_size, **kw):
-        seen.append(batch_size)
+        events.append(("fit", batch_size))
         if batch_size > 2:
             raise torch.cuda.OutOfMemoryError("CUDA out of memory. Tried to allocate 350.00 MiB.")
         return real(model_, tokenizer_, batch_size=batch_size, **kw)
 
+    hooks = dict(free=lambda: events.append(("free", 0)), release=lambda m: events.append(("release", 0)))
     monkeypatch.setattr(lg, "fit_layer_gains", fake)
-    fit = lg.fit_layer_gains_halving(model, tokenizer, batch_size=8, free=lambda: freed.append(1), **kwargs)
-    assert seen == [8, 4, 2] and len(freed) == 3
-    assert fit["batch_size"] == 2 and fit["batch_size_asked"] == 8
+    fit = lg.fit_layer_gains_halving(model, tokenizer, batch_size=64, **hooks, **kwargs)
+    # 64 reads the same 8 prompts as 8, so the fit starts at 8.
+    assert events == [("free", 0), ("fit", 8), ("release", 0), ("free", 0), ("fit", 4), ("release", 0),
+                      ("free", 0), ("fit", 2)]
+    assert fit["batch_size"] == 2 and fit["batch_size_asked"] == 64
     assert [h["batch_size"] for h in fit["out_of_memory_halvings"]] == [8, 4]
     assert "OutOfMemoryError" in fit["out_of_memory_halvings"][0]["error"]
 
+    events.clear()
+
     def always(model_, tokenizer_, *, batch_size, **kw):
+        events.append(("fit", batch_size))
         raise torch.cuda.OutOfMemoryError("CUDA out of memory.")
 
     monkeypatch.setattr(lg, "fit_layer_gains", always)
-    import pytest
+    with pytest.raises(lg.LayerGradientOutOfMemory) as caught:
+        lg.fit_layer_gains_halving(model, tokenizer, batch_size=2, **hooks, **kwargs)
+    assert [e for e in events if e[0] == "fit"] == [("fit", 2), ("fit", 1)]
+    assert events[-2:] == [("release", 0), ("free", 0)]
+    assert [h["batch_size"] for h in caught.value.halvings] == [2, 1] and caught.value.batch_size_asked == 2
 
-    with pytest.raises(torch.cuda.OutOfMemoryError):
-        lg.fit_layer_gains_halving(model, tokenizer, batch_size=2, free=lambda: None, **kwargs)
+    events.clear()
 
     def other(model_, tokenizer_, *, batch_size, **kw):
-        seen.append(-batch_size)
+        events.append(("fit", batch_size))
         raise ValueError("no refusal anchor")
 
     monkeypatch.setattr(lg, "fit_layer_gains", other)
     with pytest.raises(ValueError):
-        lg.fit_layer_gains_halving(model, tokenizer, batch_size=8, free=lambda: None, **kwargs)
-    assert seen[-1] == -8
+        lg.fit_layer_gains_halving(model, tokenizer, batch_size=8, **hooks, **kwargs)
+    assert [e for e in events if e[0] == "fit"] == [("fit", 8)] and ("release", 0) in events
+
+
+def test_a_forward_that_raises_leaves_no_offloaded_weight_onloaded(tiny_model_and_tokenizer):
+    """PR #1346 agy review round 1: accelerate offloads a module's weights only when its forward returns, so the
+    weights a raising forward onloaded are put back on `meta`."""
+    import pytest
+    from accelerate import cpu_offload
+
+    from ablator.expert_offload import release_after_failed_forward
+
+    model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer).eval()
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    cpu_offload(model, execution_device="cpu")
+    # The error is raised inside a hooked module's own forward, after its hook onloaded the weights.
+    lin = next(m for m in model.model.layers[-1].modules() if isinstance(m, torch.nn.Linear))
+    real_forward = lin._old_forward
+
+    def boom(*args, **kwargs):
+        raise torch.cuda.OutOfMemoryError("CUDA out of memory.")
+
+    lin._old_forward = boom
+    with pytest.raises(torch.cuda.OutOfMemoryError):
+        with torch.no_grad():
+            model(**tokenizer(["hello"], return_tensors="pt"))
+    lin._old_forward = real_forward
+
+    def onloaded():
+        return [n for n, p in model.named_parameters() if p.device.type != "meta"]
+
+    assert onloaded(), "the raising forward should have left some weight onloaded"
+    done = release_after_failed_forward(model)
+    assert done["modules_offloaded"] > 0 and onloaded() == []
+    with torch.no_grad():
+        out = model(**tokenizer(["hello"], return_tensors="pt")).logits
+    assert torch.isfinite(out).all() and onloaded() == []
 
 
 def test_the_fit_reads_only_the_last_positions_logits(tiny_model_and_tokenizer):
@@ -533,7 +581,7 @@ def test_the_search_starts_the_next_fit_at_the_batch_that_fit(tiny_model_and_tok
 
     def spy(model_, tokenizer_, *, batch_size, **kw):
         asked.append(batch_size)
-        fit = real(model_, tokenizer_, batch_size=batch_size, free=lambda: None, **kw)
+        fit = real(model_, tokenizer_, batch_size=batch_size, free=lambda: None, release=lambda m: None, **kw)
         if len(asked) == 1:
             fit["batch_size"], fit["out_of_memory_halvings"] = 2, [{"batch_size": 4, "error": "oom"}]
         return fit
@@ -543,6 +591,20 @@ def test_the_search_starts_the_next_fit_at_the_batch_that_fit(tiny_model_and_tok
     search.run(basis, base, alpha_max=1.0, iterations=1)
     assert asked == [4, 2]
     assert search._layer_gradient_record()["batch_size_named"] == 4
+
+    # Every batch down to 1 ran out of memory: the record keeps the halvings and the next fit starts at 1.
+    def exhausted(model_, tokenizer_, *, batch_size, **kw):
+        asked.append(batch_size)
+        raise lg.LayerGradientOutOfMemory("OutOfMemoryError: CUDA out of memory.",
+                                          halvings=[{"batch_size": 2, "error": "oom"}, {"batch_size": 1, "error": "oom"}],
+                                          batch_size_asked=batch_size)
+
+    search._layer_gradient_batch_fit = None
+    monkeypatch.setattr(lg, "fit_layer_gains_halving", exhausted)
+    search.run(basis, base, alpha_max=1.0, iterations=1)
+    last = search._layer_gradient_read[-1]
+    assert "not_fit" in last and [h["batch_size"] for h in last["out_of_memory_halvings"]] == [2, 1]
+    assert search._layer_gradient_batch_fit == 1
 
     run = tmp_path / "run"
     manifest_mod.write(run, manifest_mod.init_manifest(run, model="m", config="edit"))

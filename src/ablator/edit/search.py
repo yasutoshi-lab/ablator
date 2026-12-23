@@ -5834,6 +5834,12 @@ class StrengthSearch:
                 device=real_device(self.model))
         except (ValueError, RuntimeError) as exc:
             entry["not_fit"] = f"{type(exc).__name__}: {exc}"
+            if hasattr(exc, "halvings"):
+                # Every batch down to 1 ran out of memory: the record keeps the halvings, and the next rank's fit
+                # starts at 1 instead of walking the same batches down again (PR #1346 agy review round 1).
+                entry["out_of_memory_halvings"] = list(exc.halvings)
+                entry["batch_size_asked"] = exc.batch_size_asked
+                self._layer_gradient_batch_fit = 1
             self._layer_gradient_read.append(entry)
             return None
         if fit.get("out_of_memory_halvings"):

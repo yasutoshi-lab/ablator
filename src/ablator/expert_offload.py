@@ -862,6 +862,50 @@ class _DeviceStagingPool:
         return released
 
 
+def release_after_failed_forward(model: Any) -> dict[str, int]:
+    """Put back what a forward that raised left on the device (issue #1345, PR #1346 agy review round 1).
+
+    accelerate's hook onloads an offloaded module's weights before its forward and offloads them only when the
+    forward returns, so a forward that raises (a CUDA out-of-memory, for one) leaves them on the card: the cache
+    cannot free them, and a later edit would write the onloaded copy, which the next forward replaces from the
+    unedited weights map. Each offloaded module whose tensors are not on `meta` is offloaded the way its hook
+    offloads it, the hook's prefetched tensors are dropped, and every staging pool's prefetch is cleared. A module no
+    hook offloads is left as it is. Returns how many modules were offloaded and how many prefetches dropped.
+    """
+    try:
+        from accelerate.hooks import AlignDevicesHook
+        from accelerate.utils import named_module_tensors
+    except ImportError:  # pragma: no cover - accelerate is a dependency; a model without hooks needs nothing
+        return {"modules_offloaded": 0, "prefetches_dropped": 0}
+    offloaded = dropped = 0
+    for module in model.modules():
+        top = getattr(module, "_hf_hook", None)
+        if top is None:
+            continue
+        for hook in (list(getattr(top, "hooks", ()) or ()) or [top]):
+            if not isinstance(hook, AlignDevicesHook) or not getattr(hook, "offload", False):
+                continue
+            if getattr(hook, "_prefetched_tensors", None):
+                dropped += 1
+            if hasattr(hook, "_prefetched_tensors"):
+                hook._prefetched_tensors = None
+                hook._prefetch_stream = None
+            onloaded = any(
+                t is not None and getattr(t, "device", None) is not None and t.device.type != "meta"
+                for _, t in named_module_tensors(module, include_buffers=hook.offload_buffers,
+                                                 recurse=hook.place_submodules, remove_non_persistent=True))
+            if onloaded:
+                if not hasattr(hook, "tied_pointers_to_remove"):
+                    hook.tied_pointers_to_remove = set()
+                hook._offload_weights(module)
+                offloaded += 1
+    for pool in (getattr(model, "_ablator_staging_pools", None) or {}).values():
+        if getattr(pool, "prefetched", None):
+            dropped += 1
+        pool.clear_prefetch()
+    return {"modules_offloaded": offloaded, "prefetches_dropped": dropped}
+
+
 def requested_mode() -> str:
     """The mode the environment names: `hook` (accelerate's, the default), `pinned` (page-locked CPU weights,
     routed experts copied), or `pageable` (same routed-expert path without `pin_memory()`, issue #1071)."""

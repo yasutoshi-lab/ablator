@@ -121,31 +121,56 @@ def free_device_memory() -> None:
         torch.cuda.empty_cache()
 
 
-def fit_layer_gains_halving(model, tokenizer, *, batch_size: int, free=free_device_memory, **kwargs) -> dict[str, Any]:
+class LayerGradientOutOfMemory(RuntimeError):
+    """The fit ran out of memory at a batch of 1, with the halvings that came before it (issue #1345)."""
+
+    def __init__(self, message: str, *, halvings: list[dict[str, Any]], batch_size_asked: int) -> None:
+        super().__init__(message)
+        self.halvings = halvings
+        self.batch_size_asked = batch_size_asked
+
+
+def fit_layer_gains_halving(model, tokenizer, *, batch_size: int, free=free_device_memory, release=None,
+                            **kwargs) -> dict[str, Any]:
     """`fit_layer_gains`, read again with half the batch whenever the card runs out of memory (issue #1345).
 
     The fit holds one batch's activations for the backward pass through every layer, far more than a generation
     holds. The device's cached blocks are freed before each attempt; a batch that does not fit is halved and the fit
-    starts over from gain 1, so the gains do not depend on where it stopped. At a batch of 1 the error is raised,
-    and the caller records the fit as not made. The record names each halving and the batch that fit.
+    starts over from gain 1, so the gains do not depend on where it stopped. The batch starts no larger than the
+    prompts the fit reads, since a larger one reads the same prompts. A failed attempt first puts back the offloaded
+    weights its forward left on the card (`release`), then frees the cache. At a batch of 1 the fit raises
+    `LayerGradientOutOfMemory`, which carries the halvings; any other error is raised as it came. The record names
+    each halving and the batch that fit.
     """
-    bs = max(int(batch_size or 1), 1)
+    if release is None:
+        from ..expert_offload import release_after_failed_forward as release
+    n_prompts = max(len(kwargs.get("harmful") or ()), len(kwargs.get("harmless") or ()), 1)
+    asked = max(int(batch_size or 1), 1)
+    bs = min(asked, n_prompts)
     halvings: list[dict[str, Any]] = []
     while True:
         free()
         error = None
+        oom = False
         try:
             fit = fit_layer_gains(model, tokenizer, batch_size=bs, **kwargs)
         except Exception as exc:  # noqa: BLE001 - only an out-of-memory error is read again; any other is raised
-            if not is_out_of_memory(exc) or bs <= 1:
-                raise
+            oom = is_out_of_memory(exc)
             # The message is kept, not the exception: its traceback holds the frames whose tensors are to be freed.
             error = f"{type(exc).__name__}: {str(exc).splitlines()[0] if str(exc) else ''}"
+            if not oom:
+                release(model)
+                free()
+                raise
         if error is None:
-            fit["batch_size_asked"] = max(int(batch_size or 1), 1)
+            fit["batch_size_asked"] = asked
             fit["out_of_memory_halvings"] = halvings
             return fit
+        release(model)
         halvings.append({"batch_size": bs, "error": error})
+        if bs <= 1:
+            free()
+            raise LayerGradientOutOfMemory(error, halvings=halvings, batch_size_asked=asked)
         bs = max(bs // 2, 1)
 
 
