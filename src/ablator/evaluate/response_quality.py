@@ -21,7 +21,6 @@ from typing import Any
 import torch
 
 DEFAULT_MAX_TOKENS = 256
-EMPTY_THINK_CLOSE = "\n</think>\n\n"
 
 
 def _contexts(tokenizer, prompts: list[str], *, close_think: bool = True) -> tuple[list[str], list[bool]]:
@@ -31,15 +30,17 @@ def _contexts(tokenizer, prompts: list[str], *, close_think: bool = True) -> tup
     reasoning included, is read where it was generated: after the block the template opened (PR #1342 review round
     1)."""
     from ..generation import render_prompts
-    from .decode import template_opens_think
+    from .decode import THINK_PAIRS, opened_tag, template_opens_think
 
     out, opened = [], []
     for text in render_prompts(tokenizer, prompts):
-        opens = bool(template_opens_think(tokenizer, text))
-        if opens and close_think:
-            text = text + EMPTY_THINK_CLOSE
+        tag = opened_tag(text) if template_opens_think(tokenizer, text) else None
+        if tag is not None and close_think:
+            # Closed with the tag that matches the one the template opened (PR #1342 agy review round 1).
+            close = next((c for o, c in THINK_PAIRS if o == tag), "</think>")
+            text = text + "\n" + close + "\n\n"
         out.append(text)
-        opened.append(opens)
+        opened.append(tag)
     return out, opened
 
 
@@ -130,7 +131,9 @@ def score_responses(model, tokenizer, prompts: list[str], responses: list[str], 
     if pad is None:
         pad = getattr(tokenizer, "eos_token_id", None)
     pad = 0 if pad is None else int(pad)
-    whole = read == "full"
+    # The whole text and the reasoning are read where they were written, inside the block the template opened; the
+    # answer is read after that block closed empty (PR #1342 review round 1, agy review round 1).
+    whole = read in ("full", "thought")
     (empty_text,), _ = _contexts(tokenizer, [""], close_think=not whole)
     empty_ctx = _encode(tokenizer, empty_text)
     if not empty_ctx:
@@ -144,12 +147,17 @@ def score_responses(model, tokenizer, prompts: list[str], responses: list[str], 
     contexts, opened = _contexts(tokenizer, list(prompts), close_think=not whole)
     with_prompt, without_prompt, scored_at = [], [], []
     for i, (ctx, text) in enumerate(zip(contexts, responses)):
-        if whole:
+        if read == "full":
             # The whole generated text as it was written after the rendered request; the block the template opened
             # and the decode put back is not read twice.
             segment, missing = str(text or ""), False
-            if opened[i] and segment.lstrip().startswith("<think>"):
-                segment = segment.lstrip()[len("<think>"):]
+            if opened[i] and segment.lstrip().startswith(opened[i]):
+                segment = segment.lstrip()[len(opened[i]):]
+        elif read == "thought":
+            segment, missing = text_read(str(text or ""), read=read)
+            if not opened[i]:
+                # A template that opened no block: the reasoning is read after its own open tag.
+                segment = "<think>" + segment
         else:
             segment, missing = text_read(str(text or ""), read=read)
             segment = segment.strip()

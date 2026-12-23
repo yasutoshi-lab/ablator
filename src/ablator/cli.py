@@ -3869,7 +3869,7 @@ def seed_trials_from_study(source: Path) -> list[dict]:
     the record keeps them apart. An event that read nothing seeds nothing.
     """
     events = manifest_mod.load(source).get("events") or []
-    gates = ("kl_ok", "over_ok", "capability_ok", "energy_ok", "degeneration_ok")
+    gates = ("kl_ok", "over_ok", "capability_ok", "energy_ok", "degeneration_ok", "response_quality_ok")
     # The points are read per event: trial ids restart at zero across events, ranks and candidates, so a set of
     # replaced ids built over the whole record would drop an unrelated trial that shares an id (issue #142, review
     # round 15).
@@ -5479,6 +5479,9 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         # The row keeps its number in the stored basis, so the run that projects onto it alone cannot be
         # read as having acted on the rows the K was decided on (issue #44).
         search2 = _make_search(None, row_offset=defl_row)
+        # The stage above wrote its edit on the one copy of the weights; with no resident base, the base the answers
+        # are read on is not held, so they are named as not read (PR #1342 agy review round 1).
+        search2.base_weights_not_held = base_first
         chosen_search = search2
         result2 = search2.run(direction[defl_row:defl_row + 1], base_model,
                               alpha_max=args.alpha_max, iterations=args.iterations)
@@ -5672,6 +5675,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         # wrote. Its strength is searched on that row alone, so it is not read as a strength the rank decided
         # on the refusal rows (issue #152).
         dis_search = _make_search(None, row_offset=row)
+        dis_search.base_weights_not_held = base_first  # as for the deflection stage (PR #1342 agy review round 1)
         if getattr(args, "kl_budget_sweep", None) and result.get("kl_budget_sweep"):
             # The disclaimer stage is searched under the budget the sweep chose, the constraint the record reports
             # (issue #1337, PR #1340 review round 4).
@@ -6619,7 +6623,8 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         violated = [name for name, ok in (("kl", chosen["kl_ok"]), ("overrefusal", chosen["over_ok"]),
                                           ("capability", chosen["capability_ok"]),
                                           ("energy", chosen["energy_ok"]),
-                                          ("degeneration", chosen.get("degeneration_ok"))) if not ok]
+                                          ("degeneration", chosen.get("degeneration_ok")),
+                                          ("response quality", chosen.get("response_quality_ok", True))) if not ok]
         if gates_refused:
             # The fallback is not saved when the run named the degeneration gate, so it is not called applied (PR
             # #740 review round 2).

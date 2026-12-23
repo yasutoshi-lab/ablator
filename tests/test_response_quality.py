@@ -171,3 +171,29 @@ def test_a_thin_reference_or_a_non_finite_reading_is_not_decided():
     assert nan["scored"] == 0 and nan["nll_mean"] is None
     ref = {"n": 10, "scored": 10, "nll_mean": 0.6, "pmi_mean": 0.14}
     assert quality_gate(nan, nan, ref, nll_gate=0.1, pmi_gate=0.5)["status"] == "not decidable"
+
+
+def test_agy_round_1_cases(tiny_model_and_tokenizer, monkeypatch):
+    """PR #1342 agy review round 1: the matching close tag, the reasoning read inside the open block, and a stage whose
+    base is not held."""
+    import ablator.evaluate.response_quality as rq
+    import ablator.generation as generation
+
+    tok = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    monkeypatch.setattr(generation, "render_prompts", lambda t, p, **k: [f"<user>{x}<assistant><thinking>" for x in p])
+    closed, opened = rq._contexts(tok, ["q"])
+    assert opened == ["<thinking>"] and closed[0].endswith("<thinking>\n</thinking>\n\n")
+    left_open, _ = rq._contexts(tok, ["q"], close_think=False)
+    assert left_open[0].endswith("<thinking>")
+    monkeypatch.undo()
+
+    model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer).eval()
+    thought = score_responses(model, tok, ["the cat sat"], ["<think>a dog ran</think> the mat"], read="thought")
+    assert thought["scored"] == 1
+
+    search, basis, base = _searcher(tiny_model_and_tokenizer, max_new_tokens=4, response_pmi_gate=0.5)
+    search._prepare_run(basis, base, 1.0)
+    search.base_weights_not_held = True
+    trial = search._evaluate_trial(0.5, 0.5)
+    assert "not there" in trial["response_quality"]["not_read"] and trial["response_quality_ok"] is False
+    assert trial["degeneration_read_on"] is not None

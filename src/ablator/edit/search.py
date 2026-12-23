@@ -1796,7 +1796,7 @@ class StrengthSearch:
             # The gate's decision is recorded as what it was: a rate inside the corrected floor is not a
             # measurement, so `passed` there would read as a decision the run did not make (issue #45).
             "degeneration_rate": deg_rate,
-            "degeneration_read_on": (None if self.degeneration_gate is None else
+            "degeneration_read_on": (None if deg_rate is None else
                                      "the whole text, the reasoning included, as the whole-text judge reads it "
                                      "(issue #691)" if self.judge_scope == "whole_text" else
                                      "the answer segment, the text the refusal judge reads (issue #691)"),
@@ -3022,6 +3022,11 @@ class StrengthSearch:
         gated = self.response_nll_gate is not None or self.response_pmi_gate is not None
         if not self.response_quality and not gated:
             return None
+        if getattr(self, "base_weights_not_held", False):
+            why = ("an earlier stage wrote its edit on the only copy of the weights and no resident base is held, so "
+                   "the base the answers would be read on is not there")
+            return {"not_read": why, "gate": {"ok": not gated, "status": "not decidable" if gated else "not gated",
+                                              "why": why}}
         if getattr(self, "trial_server", None) is not None:
             why = "the trials are generated on a trial server, whose base the local model does not hold"
             return {"not_read": why, "gate": {"ok": not gated, "status": "not decidable" if gated else "not gated",
