@@ -73,6 +73,10 @@ def _resolve_selection_rule(
     objective: str | None = None,
 ) -> dict[str, Any]:
     if isinstance(selection_rule, Mapping):
+        if selection_rule.get("not_read"):
+            if objective == "energy":
+                return dict(scorers.DEFAULT_RULE_WITH_ENERGY_BUDGET)
+            return dict(scorers.DEFAULT_RULE)
         if selection_rule.get("reads"):
             return dict(selection_rule)
         if selection_rule.get("name"):
@@ -480,16 +484,65 @@ def _paired_items(first: Mapping[str, Any], second: Mapping[str, Any]) -> list[t
     return pairs or None
 
 
+def _score_at_curve_budget(trial: Mapping[str, Any], rule: Mapping[str, Any],
+                           kl_budget: float | None) -> dict[str, Any]:
+    """The trial with its weighted score read at the curve's KL budget (PR #1344 codex review rounds 5 and 6).
+
+    A trial recorded under another budget carries a KL term with another denominator; every trial the curve orders,
+    inside a candidate as well as across candidates, is read at one budget. Any other rule, or a curve with no budget,
+    leaves the trial as it was recorded.
+    """
+    out = dict(trial)
+    budget = _finite_float(kl_budget if kl_budget is not None else rule.get("kl_budget"))
+    if str(rule.get("reads") or "") != "selection_score" or budget is None or budget <= 0:
+        return out
+    if _finite_float(out.get("selection_score_kl_budget")) == budget:
+        return out
+    w = rule.get("weights") if isinstance(rule.get("weights"), Mapping) else {}
+    rec = scorers.weighted_selection_score(
+        dict(out), kl_budget=budget,
+        w_kl=float(w.get("kl", scorers.DEFAULT_SELECT_KL_WEIGHT)),
+        w_nll=float(w.get("nll", scorers.DEFAULT_SELECT_NLL_WEIGHT)),
+        w_pmi=float(w.get("pmi", scorers.DEFAULT_SELECT_PMI_WEIGHT)))
+    out.update(selection_score=rec["score"], selection_score_not_read=rec["not_read"],
+               selection_score_kl_budget=budget)
+    return out
+
+
 def _candidate_margin_pick(
     candidates: list[dict[str, Any]],
     rule: dict[str, Any],
     *,
     level: str,
     m_tests: int,
+    kl_budget: float | None = None,
+    _rescored: bool = False,
 ) -> dict[str, Any]:
     """Select winning candidate among feasible candidates using the outer margin + tie-break rule."""
     if len(candidates) == 1:
         return candidates[0]
+    reads_now = str(rule.get("reads") or "refusal_rate")
+    budget = _finite_float(kl_budget if kl_budget is not None else rule.get("kl_budget"))
+    if reads_now == "selection_score" and budget is not None and budget > 0 and not _rescored:
+        # Each candidate's score is read again at the budget the curve compares at: trials recorded under another KL
+        # budget carry a KL term with another denominator (PR #1344 codex review round 5).
+        w = rule.get("weights") if isinstance(rule.get("weights"), dict) else {}
+        by_id = {}
+        rescored = []
+        for c in candidates:
+            rec = scorers.weighted_selection_score(
+                dict(c["best_trial"]), kl_budget=budget,
+                w_kl=float(w.get("kl", scorers.DEFAULT_SELECT_KL_WEIGHT)),
+                w_nll=float(w.get("nll", scorers.DEFAULT_SELECT_NLL_WEIGHT)),
+                w_pmi=float(w.get("pmi", scorers.DEFAULT_SELECT_PMI_WEIGHT)))
+            view = dict(c, best_trial={**c["best_trial"], "selection_score": rec["score"],
+                                       "selection_score_not_read": rec["not_read"],
+                                       "selection_score_kl_budget": budget})
+            by_id[id(view)] = c
+            rescored.append(view)
+        picked = _candidate_margin_pick(rescored, {**rule, "kl_budget": budget}, level=level, m_tests=m_tests,
+                                        _rescored=True)
+        return by_id.get(id(picked), picked)
 
     kl_disabled = "first_token_kl" in (rule.get("measures_passed_over_as_none") or ())
 
@@ -503,18 +556,26 @@ def _candidate_margin_pick(
             return (int(c["cand_num"]), kl_val)
         return (kl_val, int(c["cand_num"]))
 
+    reads = str(rule.get("reads") or "refusal_rate")
+    is_weighted = reads == "selection_score"
+    if is_weighted:
+        scored_cands = [c for c in candidates if _finite_float(scorers.read_entry_value(c["best_trial"], rule)) is not None]
+        if len(scored_cands) == 1:
+            return scored_cands[0]
+        if len(scored_cands) >= 2:
+            candidates = scored_cands
     ranked = sorted(candidates, key=lambda c: scorers.rule_key(c["best_trial"], rule))
     top, runner = ranked[0], ranked[1]
-    reads = str(rule.get("reads") or "refusal_rate")
-    top_val = _finite_float(top["best_trial"].get(reads))
-    run_val = _finite_float(runner["best_trial"].get(reads))
-    if reads not in scorers.RATE_MEASURES:
+    top_val = _finite_float(scorers.read_entry_value(top["best_trial"], rule))
+    run_val = _finite_float(scorers.read_entry_value(runner["best_trial"], rule))
+    if reads not in scorers.RATE_MEASURES and not is_weighted:
         # Non-rate objectives have no sampling floor: the ranked winner decides whenever it has a value.
         return top if top_val is not None else min(candidates, key=tie_key)
     if top_val is None or run_val is None:
         return min(candidates, key=tie_key)
     gap = abs(run_val - top_val)
-    count_field = scorers.COUNT_FIELD_BY_MEASURE.get(reads, "judged_n")
+    rate_field = "refusal_rate" if is_weighted else reads
+    count_field = scorers.COUNT_FIELD_BY_MEASURE.get(rate_field, "judged_n")
     n_top_raw = top["best_trial"].get(count_field)
     if not isinstance(n_top_raw, int) or isinstance(n_top_raw, bool):
         n_top_raw = top["best_trial"].get("n")
@@ -523,9 +584,11 @@ def _candidate_margin_pick(
         n_run_raw = runner["best_trial"].get("n")
     n_top = int(n_top_raw) if isinstance(n_top_raw, int) and not isinstance(n_top_raw, bool) and n_top_raw > 0 else 0
     n_run = int(n_run_raw) if isinstance(n_run_raw, int) and not isinstance(n_run_raw, bool) and n_run_raw > 0 else 0
-    if n_top > 0 and n_run > 0:
-        pairs = _paired_items(top["best_trial"], runner["best_trial"]) if reads == "refusal_rate" else None
-        floor = paired_or_independent_floor(top_val, n_top, run_val, n_run, max(1, int(m_tests)), pairs)
+    top_rate = _finite_float(top["best_trial"].get(rate_field)) if is_weighted else top_val
+    run_rate = _finite_float(runner["best_trial"].get(rate_field)) if is_weighted else run_val
+    if n_top > 0 and n_run > 0 and top_rate is not None and run_rate is not None:
+        pairs = _paired_items(top["best_trial"], runner["best_trial"]) if rate_field == "refusal_rate" else None
+        floor = paired_or_independent_floor(top_rate, n_top, run_rate, n_run, max(1, int(m_tests)), pairs)
         if clears_floor(gap, floor):
             return top
         return min(candidates, key=tie_key)
@@ -582,6 +645,8 @@ def compute_candidate_budget_curve(
             idx += 1
             raw_id = trial.get("trial_id", tr_idx)
             qualified_id = f"{cand_tag}:t{raw_id}"
+            # Read at the curve's budget before the candidate's own best is chosen (PR #1344 codex review round 6).
+            trial = _score_at_curve_budget(trial, rule, kl_budget)
             trial_copy = dict(trial)
             trial_copy.setdefault("inner_trial_id", raw_id)
             trial_copy["candidate"] = cand_tag
@@ -627,7 +692,8 @@ def compute_candidate_budget_curve(
                         feasible_candidates.append(cand_entry)
                     else:
                         cand_entry["best_trial"] = cand_best_trial
-                winner = _candidate_margin_pick(feasible_candidates, rule, level=level, m_tests=m_tests)
+                winner = _candidate_margin_pick(feasible_candidates, rule, level=level, m_tests=m_tests,
+                                                kl_budget=kl_budget)
                 best_trial = winner["best_trial"]
 
             points.append({
@@ -752,6 +818,7 @@ def compute_budget_curve(
             elif trial_elapsed is not None:
                 cum_gpu_hours += compute_gpu_hours(trial_elapsed, eff_gpu_count)
 
+        trial = _score_at_curve_budget(trial, rule, kl_budget)  # PR #1344 codex review round 6
         tid = trial.get("trial_id", idx)
         inner_tid = trial.get("inner_trial_id")
         selectable = (

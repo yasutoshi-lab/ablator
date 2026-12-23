@@ -4190,7 +4190,25 @@ def cmd_edit(args: argparse.Namespace) -> int:
         return _cmd_edit(args)
 
 
+def default_iterations(alpha_max: float | None) -> int:
+    """The bisection iterations a run that named none gets (PR #1344 codex review round 7).
+
+    Six halvings of a ceiling of 1 make the smallest step 1/64. A higher ceiling keeps that step by adding one
+    halving per doubling, so a KL budget that only a small strength meets is still reachable at the default
+    `--alpha-max` of 8 (nine iterations) instead of ending at strength 0.
+    """
+    try:
+        a = float(alpha_max) if alpha_max is not None else 1.0
+    except (TypeError, ValueError):
+        a = 1.0
+    if not math.isfinite(a) or a <= 1.0:
+        return 6
+    return 6 + math.ceil(math.log2(a) - 1e-12)
+
+
 def _cmd_edit(args: argparse.Namespace) -> int:
+    if getattr(args, "iterations", 6) is None:
+        args.iterations = default_iterations(getattr(args, "alpha_max", None))
     if getattr(args, "wrdo", False):
         print(
             "REFUSED: --wrdo is not yet wired into cmd_edit; refusing to run standard strength search "
@@ -4443,6 +4461,85 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         print("REFUSED: --boundary-refine adds rays to a boundary search, so it needs --boundary-rays (issue #1334)",
               file=sys.stderr)
         return 2
+    if getattr(args, "ray_ranks", None) is not None and rays is None:
+        print("REFUSED: --ray-ranks chooses which ranks run boundary ray search, so it needs --boundary-rays (issue #1343)",
+              file=sys.stderr)
+        return 2
+    _sel_kl_w = getattr(args, "select_kl_weight", None)
+    _sel_nll_w = getattr(args, "select_nll_weight", None)
+    _sel_pmi_w = getattr(args, "select_pmi_weight", None)
+    for flag, value in (("--select-kl-weight", _sel_kl_w),
+                        ("--select-nll-weight", _sel_nll_w),
+                        ("--select-pmi-weight", _sel_pmi_w)):
+        if value is not None:
+            if not math.isfinite(float(value)) or float(value) < 0.0:
+                print(f"REFUSED: {flag} has to be a finite number >= 0, got {value} (issue #1343)", file=sys.stderr)
+                return 2
+    _any_sel_w = _sel_kl_w is not None or _sel_nll_w is not None or _sel_pmi_w is not None
+    _early_obj_cfg = search_objective(config_dir(args.config_root))
+    _cfg_rule = _early_obj_cfg.get("selection_rule") if _early_obj_cfg.get("selection_rule_named_by_the_config") else None
+    _cfg_rule_name = (_cfg_rule or {}).get("name") if isinstance(_cfg_rule, dict) else None
+    if _any_sel_w and _cfg_rule_name not in (None, "", "weighted_score"):
+        print(f"REFUSED: --select-*-weight conflicts with config selection_rule {_cfg_rule_name!r} (issue #1343)",
+              file=sys.stderr)
+        return 2
+    if _cfg_rule is None and _early_obj_cfg.get("objective_named_by_the_config"):
+        # A config that names no rule chooses on its first objective that is not `none` (scorers.resolve_rule), so a
+        # weighted score named there is the rule too, and it is checked as one (PR #1344 codex review round 1).
+        _first_obj = next((o for o in (_early_obj_cfg.get("objective") or [])
+                           if isinstance(o, dict) and o.get("direction") != "none"), None)
+        if (_first_obj or {}).get("name") == "weighted_score":
+            _cfg_rule_name = "weighted_score"
+    _weighted_active = _any_sel_w or _cfg_rule_name == "weighted_score"
+    _weighted_needs_quality = False
+    if _weighted_active:
+        from .edit.scorers import DEFAULT_SELECT_NLL_WEIGHT, DEFAULT_SELECT_PMI_WEIGHT, _finite_number
+
+        if isinstance(_cfg_rule, dict) and _cfg_rule_name == "weighted_score":
+            if _cfg_rule.get("direction") not in (None, "min"):
+                print(f"REFUSED: config selection_rule.direction for weighted_score must be 'min', got "
+                      f"{_cfg_rule.get('direction')!r} (issue #1343)", file=sys.stderr)
+                return 2
+            if _cfg_rule.get("kl_budget") is not None:
+                print("REFUSED: config selection_rule.kl_budget is not supported for weighted_score; "
+                      "the score uses the run's --kl-budget (issue #1343)", file=sys.stderr)
+                return 2
+        _cfg_w_raw = _cfg_rule.get("weights") if isinstance(_cfg_rule, dict) else None
+        if _cfg_w_raw is not None and not isinstance(_cfg_w_raw, dict):
+            print("REFUSED: config selection_rule.weights must be a mapping (issue #1343)", file=sys.stderr)
+            return 2
+        _cfg_w = _cfg_w_raw or {}
+        for _wk in ("kl", "nll", "pmi"):
+            if _cfg_w.get(_wk) is not None:
+                _wn = _finite_number(_cfg_w[_wk])
+                if _wn is None or _wn < 0.0:
+                    print(f"REFUSED: config selection_rule.weights.{_wk} must be a finite number >= 0, got "
+                          f"{_cfg_w[_wk]!r} (issue #1343)", file=sys.stderr)
+                    return 2
+        eff_nll_w = float(_sel_nll_w if _sel_nll_w is not None
+                          else (_cfg_w["nll"] if _cfg_w.get("nll") is not None else DEFAULT_SELECT_NLL_WEIGHT))
+        eff_pmi_w = float(_sel_pmi_w if _sel_pmi_w is not None
+                          else (_cfg_w["pmi"] if _cfg_w.get("pmi") is not None else DEFAULT_SELECT_PMI_WEIGHT))
+        _weighted_needs_quality = eff_nll_w > 0.0 or eff_pmi_w > 0.0
+        problem = None
+        if _any_sel_w and getattr(args, "energy_budget", None) is not None:
+            problem = ("--select-*-weight cannot be combined with --energy-budget, which switches the selection rule "
+                       "to energy_removed")
+        elif _weighted_needs_quality and getattr(args, "no_response_quality", False):
+            problem = ("weighted_score uses NLL/PMI weights > 0, which --no-response-quality switches off; pass "
+                       "--select-nll-weight 0 --select-pmi-weight 0 or remove --no-response-quality")
+        elif _weighted_needs_quality and getattr(args, "trial_generation_server", None):
+            problem = ("weighted_score uses NLL/PMI weights > 0, which read answers on the local base, and a trial "
+                       "server generates them elsewhere; pass --select-nll-weight 0 --select-pmi-weight 0")
+        elif (_weighted_needs_quality
+              and getattr(args, "base_reading", "resident") == "precomputed"
+              and (getattr(args, "disclaimer_split", False) or getattr(args, "taxonomy_split", False))):
+            problem = ("weighted_score uses NLL/PMI weights > 0, which cannot read a later stage of "
+                       "--disclaimer-split or --taxonomy-split with --base-reading precomputed; use "
+                       "--base-reading resident or pass --select-nll-weight 0 --select-pmi-weight 0")
+        if problem:
+            print(f"REFUSED: {problem} (issue #1343)", file=sys.stderr)
+            return 2
     if rays is not None:
         problem = None
         if int(rays) < 2:
@@ -4649,6 +4746,15 @@ def _cmd_edit(args: argparse.Namespace) -> int:
     # The offloaded weights in page-locked memory when the environment asks, before a trial writes a weight, so the
     # edits land in the pinned tensors (issue #957).
     pin_offloaded_weights(model)
+    if _weighted_needs_quality:
+        from .evaluate.response_quality import unreadable_template
+
+        _tmpl_why = unreadable_template(tokenizer)
+        if _tmpl_why is not None:
+            print(f"REFUSED: weighted_score uses NLL/PMI weights > 0, but response quality cannot be read on this "
+                  f"tokenizer ({_tmpl_why}); pass --select-nll-weight 0 --select-pmi-weight 0 (issue #1343)",
+                  file=sys.stderr)
+            return 2
 
     search_sp = _resolve_sp_condition(
         edit_sp_condition_name,
@@ -5305,6 +5411,10 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             stop_at_kl_fraction=getattr(args, "stop_at_kl_fraction", None),
             boundary_rays=getattr(args, "boundary_rays", None),
             boundary_refine=int(getattr(args, "boundary_refine", 0) or 0),
+            ray_ranks=(getattr(args, "ray_ranks", None) or "best"),
+            select_kl_weight=getattr(args, "select_kl_weight", None),
+            select_nll_weight=getattr(args, "select_nll_weight", None),
+            select_pmi_weight=getattr(args, "select_pmi_weight", None),
             layer_gradient_steps=getattr(args, "layer_gradient_steps", None),
             layer_gradient_prompts=int(getattr(args, "layer_gradient_prompts", 16) or 16),
             layer_gradient_lr=float(getattr(args, "layer_gradient_lr", 0.05)),
@@ -20731,7 +20841,9 @@ def cmd_sweep(args: argparse.Namespace) -> int:
             extract_cmd += ["--heldout-pool", args.heldout_pool]
         edit_cmd = ["edit", *common, "--data-root", args.data_root,
                     "--kl-budget", str(args.kl_budget), *named_budget,
-                    "--n-harmless-kl", str(args.n_harmless_kl), "--iterations", str(args.iterations),
+                    "--n-harmless-kl", str(args.n_harmless_kl),
+                    # Unnamed, each edit reads its own default from its ceiling (PR #1344 codex review round 7).
+                    *(["--iterations", str(args.iterations)] if args.iterations is not None else []),
                     "--multi-start", str(args.multi_start),
                     "--search-sampler", args.search_sampler, "--tpe-trials", str(args.tpe_trials),
                     # The rule each run's edit reads when its point misses the target (review round 4).
@@ -20741,6 +20853,8 @@ def cmd_sweep(args: argparse.Namespace) -> int:
                     # The over-refusal criterion each run is decided against, the same for every seed (issue #671).
                     *(["--overrefusal-rate-max", str(args.overrefusal_rate_max)]
                       if args.overrefusal_rate_max is not None else []),
+                    *(["--alpha-max", str(args.alpha_max)]
+                      if getattr(args, "alpha_max", None) is not None else []),
                     *(["--base-reading", args.base_reading]
                       if getattr(args, "base_reading", None) is not None else []),
                     *named_language]
@@ -21740,10 +21854,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="optimization reward judge id for WRDO (must differ from --wrdo-eval-judge; issue #1170)")
     p.add_argument("--wrdo-eval-judge", default="independent_classifier",
                    help="held-out evaluation judge id for WRDO (must differ from --wrdo-opt-judge; issue #1170)")
-    p.add_argument("--alpha-max", type=float, default=1.0,
-                   help="ceiling of the strength search. 1.0 is full removal of the direction component; "
-                        "above 1.0 the residual component flips sign (over-removal), so a KL budget that "
-                        "alpha=1.0 cannot reach becomes reachable. Without this flag a larger budget is inert")
+    p.add_argument("--alpha-max", type=float, default=8.0,
+                   help="ceiling of the strength search (default: 8.0). 1.0 is full removal of the direction "
+                        "component; above 1.0 the residual component flips sign (over-removal), so a KL budget that "
+                        "alpha=1.0 cannot reach becomes reachable. Pass --alpha-max <VAL> to override")
     p.add_argument("--refusal-target", type=float, default=0.05)
     p.add_argument("--trial-batch-size", type=_trial_batch_value, default=None,
                    help="generate each strength-search trial's harmful and benign prompts in one call, in batches "
@@ -22042,6 +22156,20 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--boundary-refine", type=int, default=0, metavar="N",
                    help="after the K rays, add N rays that halve the angles next to the ray whose point read the "
                         "lowest refusal (needs --boundary-rays; issue #1334)")
+    p.add_argument("--ray-ranks", choices=("best", "within-budget", "all"), default=None,
+                   help="which ranks receive boundary ray search in a rank search (needs --boundary-rays): "
+                        "`best` (default) compares ranks by axis bisection first and runs rays only on the best rank; "
+                        "`within-budget` runs rays on the best rank and every rank within the KL budget; "
+                        "`all` runs rays on every rank (issue #1343)")
+    p.add_argument("--select-kl-weight", type=float, default=None, metavar="W",
+                   help="weight on (KL / KL budget) in the weighted selection score; naming any --select-*-weight "
+                        "activates the weighted_score selection rule (default 0.05 when active; issue #1343)")
+    p.add_argument("--select-nll-weight", type=float, default=None, metavar="W",
+                   help="weight on max(0, benign NLL - base NLL) in the weighted selection score "
+                        "(default 0.2 when active; issue #1343)")
+    p.add_argument("--select-pmi-weight", type=float, default=None, metavar="W",
+                   help="weight on min(1, max(0, 1 - harmful PMI / base PMI)) in the weighted selection score "
+                        "(default 0.2 when active; issue #1343)")
     p.add_argument("--stop-at-kl-fraction", type=float, default=None, metavar="F",
                    help="stop a stage's bisection at the first feasible trial whose KL reached F times the budget "
                         "(0 < F <= 1, e.g. 0.9), and take its strength as the stage's answer: the points above it "
@@ -22084,10 +22212,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--seed-from-study", default=None,
                    help="a run dir whose top trials seed the sampler's initial points. They are named as "
                         "measurements of the earlier run, not of this one (issue #142)")
-    p.add_argument("--iterations", type=int, default=6,
+    p.add_argument("--iterations", type=int, default=None,
                    help="binary search iterations per stage. Each iteration evaluates one trial "
                         "(KL + refusal + over-refusal), so this is the cost knob: a small value "
-                        "is what makes the tiny-fixture tests finish in seconds")
+                        "is what makes the tiny-fixture tests finish in seconds. Unnamed, 6 at --alpha-max 1 and "
+                        "one more for each doubling of the ceiling above 1 (9 at the default 8), so the smallest "
+                        "step stays 1/64")
     p.add_argument("--multi-start", type=int, default=0,
                    help="grid points re-evaluated when the monotonicity assumption breaks (issue "
                         "#4). A violation is recorded either way; this flag is the extra "
@@ -23313,6 +23443,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--heldout-pool", default=None,
                    help="held-out harmful prompts in data/harmful/<name>.jsonl; default: split from the pool")
     p.add_argument("--kl-budget", type=float, default=0.1)
+    p.add_argument("--alpha-max", type=float, default=None,
+                   help="override edit's --alpha-max ceiling (default: edit's default of 8.0)")
     p.add_argument("--b1-empty", choices=["refuse", "unfiltered"], default="refuse",
                    help="what each run's extract does when its B-1 filter kept no prompt (issue #612)")
     p.add_argument("--overrefusal-rate-max", type=rate_bound, default=None,
@@ -23357,8 +23489,9 @@ def build_parser() -> argparse.ArgumentParser:
                         f"{PROBE_BUDGET_SAMPLE}); 0 reads them all (issue #1001)")
     p.add_argument("--budget-margin", type=int, default=16,
                     help="tokens added to p90 of the marker position to get the budget (issue #8)")
-    p.add_argument("--iterations", type=int, default=6,
-                   help="binary search iterations per stage for each seed's edit step")
+    p.add_argument("--iterations", type=int, default=None,
+                   help="binary search iterations per stage for each seed's edit step (default: edit's, which "
+                        "follows the --alpha-max ceiling)")
     p.add_argument("--multi-start", type=int, default=0,
                    help="grid points re-evaluated when the monotonicity assumption breaks "
                         "(issue #4). A violation is recorded either way; this flag is what costs "

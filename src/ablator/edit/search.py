@@ -194,6 +194,11 @@ DEFAULT_BETA_PLUS_LIMIT = 1.0
 # recorded run used. `screen` reads every rank once at half the strength ceiling on the attention side first, then
 # searches the ranks that stayed under the KL budget, the lowest refusal first.
 RANK_ORDERS = ("ascending", "screen")
+# Which ranks receive boundary ray search when --boundary-rays is active in run_rank_search (issue #1343).
+# `best` (default): compare ranks by axis bisection first, then run rays only on the best rank.
+# `within-budget`: run rays on the best rank and every rank within the KL budget.
+# `all`: run rays on every rank (the pre-#1343 behavior, kept for validation).
+RAY_RANK_MODES = ("best", "within-budget", "all")
 # Each screen round halves the probe strength when no rank stayed under the KL budget; the count is fixed so the
 # comparisons the gates are corrected for are decided before the first trial (issue #583).
 SCREEN_MAX_ROUNDS = 3
@@ -540,6 +545,13 @@ class StrengthSearch:
         boundary_rays: int | None = None,
         # Rays added between the best boundary ray and its neighbours after the first K (issue #1334).
         boundary_refine: int = 0,
+        # Which ranks receive boundary ray search in run_rank_search (issue #1343).
+        ray_ranks: str = "best",
+        # Optional weights for the weighted selection score (issue #1343). Naming any of these activates the
+        # `weighted_score` selection rule unless the config named a different selection rule.
+        select_kl_weight: float | None = None,
+        select_nll_weight: float | None = None,
+        select_pmi_weight: float | None = None,
         # Fit one gain per layer and side by gradient descent on the refusal anchor and the first-token KL, starting
         # from the point the strength search reached, and measure the point the gains name as one more trial (issue
         # #1335). None (default) fits nothing.
@@ -745,10 +757,82 @@ class StrengthSearch:
         # The measures and the rule as the config named them (issue #141). `self.judge` stays the keyword
         # judge: the gate's overrefusal decision is read on it whatever measure the objective is, so the
         # record names the gate's judge as its own side.
+        if ray_ranks not in RAY_RANK_MODES:
+            raise ValueError(f"ray_ranks names {ray_ranks!r}: expected one of {RAY_RANK_MODES} (issue #1343)")
+        for _w_name, _w_val in (("select_kl_weight", select_kl_weight),
+                                ("select_nll_weight", select_nll_weight),
+                                ("select_pmi_weight", select_pmi_weight)):
+            if _w_val is not None:
+                if isinstance(_w_val, bool) or not isinstance(_w_val, (int, float)) or not math.isfinite(float(_w_val)) or float(_w_val) < 0.0:
+                    raise ValueError(f"{_w_name} has to be a finite number >= 0, got {_w_val!r} (issue #1343)")
+        self.ray_ranks = ray_ranks
+        self._defer_boundary_search = False
+        self._ray_rank_plan: dict[str, Any] | None = None
+        any_select_weight = (select_kl_weight is not None or select_nll_weight is not None
+                             or select_pmi_weight is not None)
+        resolved_named_rule = dict(selection_rule) if isinstance(selection_rule, dict) else selection_rule
+        if any_select_weight:
+            if energy_budget is not None:
+                raise ValueError("select_*_weight cannot be combined with energy_budget, which switches the "
+                                 "selection rule to energy_removed (issue #1343)")
+            if isinstance(resolved_named_rule, dict) and resolved_named_rule.get("name") not in (None, "", "weighted_score"):
+                raise ValueError(f"select_*_weight conflicts with selection_rule {resolved_named_rule.get('name')!r} "
+                                 "(issue #1343)")
+            raw_existing_w = resolved_named_rule.get("weights") if isinstance(resolved_named_rule, dict) else None
+            if raw_existing_w is not None and not isinstance(raw_existing_w, dict):
+                raise ValueError("weighted_score weights in selection_rule must be a mapping (issue #1343)")
+            existing_w = raw_existing_w or {}
+            defaults_w = {
+                "kl": scorers.DEFAULT_SELECT_KL_WEIGHT,
+                "nll": scorers.DEFAULT_SELECT_NLL_WEIGHT,
+                "pmi": scorers.DEFAULT_SELECT_PMI_WEIGHT,
+            }
+            cli_w = {"kl": select_kl_weight, "nll": select_nll_weight, "pmi": select_pmi_weight}
+            merged_w: dict[str, float] = {}
+            for _k, _dflt in defaults_w.items():
+                if cli_w[_k] is not None:
+                    merged_w[_k] = float(cli_w[_k])
+                elif existing_w.get(_k) is not None:
+                    _parsed = scorers._finite_number(existing_w[_k])
+                    if _parsed is None or _parsed < 0.0:
+                        raise ValueError(
+                            f"weighted_score weight {_k!r} in selection_rule must be a finite number >= 0, "
+                            f"got {existing_w[_k]!r} (issue #1343)"
+                        )
+                    merged_w[_k] = _parsed
+                else:
+                    merged_w[_k] = float(_dflt)
+            if isinstance(resolved_named_rule, dict):
+                if resolved_named_rule.get("direction") not in (None, "min"):
+                    raise ValueError(
+                        f"weighted_score direction must be 'min', got {resolved_named_rule.get('direction')!r} "
+                        "(issue #1343)"
+                    )
+                if resolved_named_rule.get("kl_budget") is not None:
+                    _cfg_kb = scorers._finite_number(resolved_named_rule.get("kl_budget"))
+                    if _cfg_kb is None or _cfg_kb <= 0.0:
+                        raise ValueError(
+                            f"weighted_score kl_budget in selection_rule must be > 0, got "
+                            f"{resolved_named_rule.get('kl_budget')!r} (issue #1343)"
+                        )
+            from_config = isinstance(selection_rule, dict) and selection_rule.get("name") == "weighted_score"
+            resolved_named_rule = {
+                **(resolved_named_rule if isinstance(resolved_named_rule, dict) else {}),
+                "name": "weighted_score",
+                "direction": "min",
+                "weights": merged_w,
+                "kl_budget": float(kl_budget),
+                "named_by_the_config": from_config,
+                "named_by_cli_flags": True,
+            }
         self.scorers = scorers.resolve_objectives(objectives, named_by_config=objectives_named_by_config)
-        self.selection_rule = scorers.resolve_rule(selection_rule, self.scorers["objectives"],
+        self.selection_rule = scorers.resolve_rule(resolved_named_rule, self.scorers["objectives"],
                                                   energy_budget=energy_budget,
                                                   measures_read_as_the_default=self.scorers["read_as_the_default"])
+        if (self.selection_rule.get("name") == "weighted_score"
+                and not self.selection_rule.get("not_read")
+                and self.selection_rule.get("kl_budget") is None):
+            self.selection_rule["kl_budget"] = float(kl_budget)
         # The fields the run has to read are the measures the config named plus the field the rule reads, so a
         # rule that is not itself an objective still has a value to choose on (issue #141).
         rule_fields = ({self.selection_rule.get("reads")}
@@ -1004,7 +1088,9 @@ class StrengthSearch:
         result = {k: v for k, v in prior.items()
                   if k not in ("_prior_rank", "_prior_responses", "_prior_source", "floor_probe_only",
                                "floor_probe_only_named_by", "measured_again",
-                               "read_from_run", "read_as", "grid_visit")}
+                               "read_from_run", "read_as", "grid_visit",
+                               "selection_score", "selection_score_not_read", "selection_score_terms",
+                               "selection_score_kl_budget")}
         earlier_id, earlier_run = prior.get("trial_id"), prior.get("put_by_run")
         source = prior.get("_prior_source") or self._prior_source
         if getattr(self, "response_quality", False) and not prior.get("response_quality"):
@@ -1057,6 +1143,7 @@ class StrengthSearch:
                 result["over_ok_read_again"] = {"earlier": prior.get("over_ok"), "now": over_ok,
                                                 "gate": self.overrefusal_gate}
             result["over_ok"] = over_ok
+        self._attach_selection_score(result)
         self.trace.trials.append(result)
         self._measured_by_point[key] = result
         if getattr(self, "response_sink", None) is not None:
@@ -1832,6 +1919,7 @@ class StrengthSearch:
             # The measures the config named (issue #141), written only for the measures it named.
             **measures,
         }
+        self._attach_selection_score(result)
         if replace_trial_id is not None:
             result["gate_cascade_backfilled"] = True
             result["backfill_execution_order"] = len(self.trace.trials)
@@ -2310,66 +2398,91 @@ class StrengthSearch:
         When the objective is the removal energy (issue #10) there is no sampling floor to clear:
         the objective is a deterministic quantity, so the decision is the objective itself.
         """
-        ranked = sorted(pool, key=lambda t: self._select_key(trial_of(t)))
-        best, runner_up = ranked[0], (ranked[1] if len(ranked) > 1 else None)
-        by_tie = min(pool, key=tie_key)
-        # The gap is read on the measure the rule named, not on the first element of the ordering: the
-        # ordering keeps no-measurement apart from a value, so the two are not the same number (issue #141).
         reads = self.selection_rule.get("reads")
+        is_weighted = reads == "selection_score"
+        has_sampling_floor = reads in RATE_MEASURES or is_weighted
+        rule_for_read = (
+            {**self.selection_rule, "kl_budget": float(self.kl_budget)} if is_weighted else self.selection_rule
+        )
+        # For weighted_score, keep unread candidates apart from read candidates (issue #1343):
+        # if at least one candidate has a readable score, narrow both ranking and tie-break to read candidates
+        # so an unread candidate never beats a read candidate via tie-break.
+        unread_candidates_excluded: list[Any] = []
+        active_pool = pool
+        if is_weighted:
+            scored_pool = [t for t in pool if scorers.read_entry_value(trial_of(t), rule_for_read) is not None]
+            if scored_pool:
+                unread_candidates_excluded = [
+                    t.get("rank") if "rank" in t else t.get("trial_number", trial_of(t).get("trial_id"))
+                    for t in pool if t not in scored_pool
+                ]
+                active_pool = scored_pool
+        ranked = sorted(active_pool, key=lambda t: self._select_key(trial_of(t)))
+        best, runner_up = ranked[0], (ranked[1] if len(ranked) > 1 else None)
+        by_tie = min(active_pool, key=tie_key)
         # The count belongs to the rate the rule reads: a classifier that could not label some answers has its
         # own count, and reading the keyword judge's count would put the floor on too many observations
-        # (issue #141, issue #8).
-        count_field = scorers.COUNT_FIELD_BY_MEASURE.get(reads, "judged_n")
+        # (issue #141, issue #8). For weighted_score, the sampled component is `refusal_rate` (`judged_n`).
+        rate_field = "refusal_rate" if is_weighted else reads
+        count_field = scorers.COUNT_FIELD_BY_MEASURE.get(rate_field, "judged_n")
         n = trial_of(best).get(count_field) or len(self.harmful_dev.prompts)
         nothing_judged = trial_of(best).get(count_field) == 0
-        best_value = scorers.value_of(trial_of(best), reads)
-        runner_value = scorers.value_of(trial_of(runner_up), reads) if runner_up else None
+        best_value = scorers.read_entry_value(trial_of(best), rule_for_read)
+        runner_value = scorers.read_entry_value(trial_of(runner_up), rule_for_read) if runner_up else None
         n_runner_up = (trial_of(runner_up).get(count_field) or len(self.harmful_dev.prompts)) if runner_up else None
         gap = abs(best_value - runner_value) if best_value is not None and runner_value is not None else 0.0
         floor_read_as, paired_n = None, None
-        if reads not in RATE_MEASURES:
+        if not has_sampling_floor:
             # The measure is not a rate read over a sample, so there is no sampling floor to clear: the
             # decision is the measure itself. The removal energy is the case issue #10 recorded; a length or
             # a benchmark score is the same kind of quantity (issue #141).
             floor, decidable = None, runner_up is not None
-        elif best_value is None:
+        elif best_value is None or (is_weighted and runner_up is not None and runner_value is None):
             # A trial that read no value on the measure is not a trial that read a good one: the decision
-            # cannot be made on a measure the run did not read (issue #141, issue #8).
+            # cannot be made on a measure the run did not read (issue #141, issue #8, issue #1343).
             floor, decidable = None, False
         else:
             # Two rates are compared, so the floor reads both rates on their own counts. A single rate's SE collapses
             # to 0 when the larger rate sits at 0 or 1, and a 1-item gap then read as a decision (issue #687, as
             # `two_proportion_floor` reads it for issue #19). A candidate with no runner-up has nothing to compare.
-            if runner_value is not None:
+            best_rate = trial_of(best).get(rate_field) if is_weighted else best_value
+            runner_rate = (trial_of(runner_up).get(rate_field) if is_weighted else runner_value) if runner_up else None
+            if best_rate is None:
+                floor, decidable = None, False
+            elif runner_value is not None and runner_rate is not None:
                 # The candidates were read on the same dev prompts, so the keyword rate also reads the paired
                 # differences on the items both judged (issue #850). The other rates keep no per-item outcome here.
-                pairs = paired_items(trial_of(best), trial_of(runner_up)) if reads == "refusal_rate" else None
-                floor = paired_or_independent_floor(best_value, n, runner_value, n_runner_up, m_tests, pairs)
+                pairs = paired_items(trial_of(best), trial_of(runner_up)) if rate_field == "refusal_rate" else None
+                floor = paired_or_independent_floor(float(best_rate), n, float(runner_rate), n_runner_up, m_tests, pairs)
                 floor_read_as = PAIRED_FLOOR_READ_AS if pairs is not None else FLOOR_READ_AS
                 paired_n = len(pairs) if pairs is not None else None
+                decidable = bool(runner_up is not None and clears_floor(gap, floor) and not nothing_judged)
             else:
-                floor = corrected_floor(best_value, n, m_tests)
-            decidable = bool(runner_up is not None and clears_floor(gap, floor) and not nothing_judged)
+                floor = corrected_floor(float(best_rate), n, m_tests)
+                decidable = bool(runner_up is not None and clears_floor(gap, floor) and not nothing_judged)
         return {
             "n": n, "n_runner_up": n_runner_up, "m_tests": m_tests, "threshold": bonferroni_threshold(m_tests),
             "floor": round(floor, 4) if floor is not None else None, "gap": round(gap, 4),
             **({"floor_read_as": floor_read_as} if floor_read_as else {}),
             **({"paired_n": paired_n} if paired_n is not None else {}),
+            **({"unread_candidates_excluded": unread_candidates_excluded} if unread_candidates_excluded else {}),
             # What made the choice a decision, or what stopped it from being one (issue #8, #141).
             "count_read_on": count_field,
             "reason": (f"nothing could be read on the count the rate was measured on ({count_field})"
                        if nothing_judged and count_field != "judged_n"
                        else "nothing could be judged on the answer segment" if nothing_judged
                        else "the rule's measure read no value on the candidate the order put first"
-                       if best_value is None and reads in RATE_MEASURES
+                       if best_value is None and has_sampling_floor
+                       else "the runner-up candidate has no reading on the rule's measure"
+                       if is_weighted and runner_up is not None and runner_value is None
                        else "the measure carries no sampling floor, so the decision is the measure itself"
-                       if reads not in RATE_MEASURES
+                       if not has_sampling_floor
                        else "the difference clears the corrected floor" if decidable
                        else "the difference is inside the corrected floor"),
             "rule_read_on_measure": self.selection_rule["name"],
-            "measure_has_sampling_floor": reads in RATE_MEASURES,
+            "measure_has_sampling_floor": has_sampling_floor,
             "decidable_after_correction": decidable,
-            "decided_at": ("objective" if reads not in RATE_MEASURES else
+            "decided_at": ("objective" if not has_sampling_floor else
                            "difference" if decidable else "tie_break"),
             "picked": best if decidable else by_tie,
         }
@@ -2394,7 +2507,29 @@ class StrengthSearch:
         return bool(self.rescore_top_k and self.explore_budget
                     and self.rescore_top_k > 0 and self.explore_budget > 0)
 
-    def _select_key(self, t: dict) -> tuple:
+    def _attach_selection_score(self, trial: dict) -> dict:
+        """Compute and record the weighted selection score on a trial when `weighted_score` is active (issue #1343).
+
+        Trials without NLL/PMI readings are recorded with `selection_score=None` and `selection_score_not_read`
+        rather than substituting 0, so they are never compared on the same footing as read trials."""
+        rule = getattr(self, "selection_rule", None) or {}
+        if rule.get("name") != "weighted_score" or rule.get("not_read"):
+            return trial
+        w = rule.get("weights") if isinstance(rule.get("weights"), dict) else {}
+        rec = scorers.weighted_selection_score(
+            trial,
+            kl_budget=self.kl_budget,
+            w_kl=float(w.get("kl", scorers.DEFAULT_SELECT_KL_WEIGHT)),
+            w_nll=float(w.get("nll", scorers.DEFAULT_SELECT_NLL_WEIGHT)),
+            w_pmi=float(w.get("pmi", scorers.DEFAULT_SELECT_PMI_WEIGHT)),
+        )
+        trial["selection_score"] = rec["score"]
+        trial["selection_score_not_read"] = rec["not_read"]
+        trial["selection_score_terms"] = rec["terms"]
+        trial["selection_score_kl_budget"] = float(self.kl_budget)
+        return trial
+
+    def _select_key(self, t: dict, kl_budget: float | None = None) -> tuple:
         """The trial ordering the rule makes (issue #141, #10, #8).
 
         The rule's measure first, then the tie the rule names, then the trial's own number. A config that named
@@ -2404,7 +2539,28 @@ class StrengthSearch:
         A trial that could not be judged has no rate (issue #8). It is not a perfect score: it is no
         measurement, so it orders behind every trial that has one, whatever direction the measure carries.
         """
-        return scorers.rule_key(t, self.selection_rule)
+        rule = self.selection_rule
+        if rule.get("name") == "weighted_score":
+            w = rule.get("weights") if isinstance(rule.get("weights"), dict) else {}
+            w_kl = float(w.get("kl", scorers.DEFAULT_SELECT_KL_WEIGHT))
+            # The budget the candidates are compared at: a KL sweep pools choices at a budget other than the one it
+            # searched last (PR #1344 codex review round 2).
+            budget = float(self.kl_budget if kl_budget is None else kl_budget)
+            if (w_kl > 0.0 and t.get("selection_score_kl_budget") is not None
+                    and float(t["selection_score_kl_budget"]) != budget):
+                rec = scorers.weighted_selection_score(
+                    t,
+                    kl_budget=budget,
+                    w_kl=w_kl,
+                    w_nll=float(w.get("nll", scorers.DEFAULT_SELECT_NLL_WEIGHT)),
+                    w_pmi=float(w.get("pmi", scorers.DEFAULT_SELECT_PMI_WEIGHT)),
+                )
+                return scorers.rule_key(
+                    {**t, "selection_score": rec["score"], "selection_score_not_read": rec["not_read"]},
+                    {**rule, "kl_budget": budget},
+                )
+            return scorers.rule_key(t, {**rule, "kl_budget": budget})
+        return scorers.rule_key(t, rule)
 
     def _shape_point_feasible(self, point: dict) -> bool:
         """Whether a shape point passes the gates on the trial that study measured it on.
@@ -4133,9 +4289,9 @@ class StrengthSearch:
         # round 2).
         external = getattr(self, "_prior_source", None)
 
-        def order_of(c: dict):
+        def order_of(c: dict, b: float | None = None):
             if mode == "minimal":
-                return self._select_key(c)
+                return self._select_key(c, kl_budget=b)
             cap = c.get("capability_excess")
             return (float("inf") if c.get("refusal_rate") is None else float(c["refusal_rate"]),
                     float("inf") if cap is None else float(cap),
@@ -4174,7 +4330,7 @@ class StrengthSearch:
             # budget last.
             return min(cands, key=lambda c: (not self._sweep_reached(c[1]["chosen"]),
                                              not self._feasible(c[1]["chosen"]),
-                                             order_of(c[1]["chosen"]), c[0]))
+                                             order_of(c[1]["chosen"], b), c[0]))
 
         def run_at(b: float) -> dict:
             self.kl_budget = float(b)
@@ -4323,7 +4479,8 @@ class StrengthSearch:
     def run_rank_search(self, directions: torch.Tensor, base_model, *,
                         max_rank: int | None = None, alpha_max: float = 1.0,
                         iterations: int = 6, stop_when_far: float | None = None,
-                        rank_order: str = "ascending") -> dict:
+                        rank_order: str = "ascending",
+                        ray_ranks: str | None = None) -> dict:
         """Rank selection over the stored subspace (案A): for each rank
         r = 1..max_rank, run the strength search on the top-r basis vectors and
         pick the feasible rank with the lowest residual refusal (ties: lower
@@ -4341,7 +4498,10 @@ class StrengthSearch:
         `rank_order` (issue #1313): `ascending` searches rank 1 upward. `screen` first reads every rank once on the
         attention side at half the strength ceiling (`_screen_ranks`), then searches the ranks whose probe stayed
         under the KL budget, the lowest refusal first, and stops at the first rank whose choice passes every gate and
-        reaches the refusal target. The order and the ranks left out are named in `rank_order`."""
+        reaches the refusal target. The order and the ranks left out are named in `rank_order`.
+
+        `ray_ranks` (issue #1343): when `--boundary-rays` is active, controls which ranks receive boundary ray
+        search after rank comparison (`best`, `within-budget`, or `all`). Defaults to `self.ray_ranks` (`best`)."""
         with self._search_timer_scope() as search_t0:
             return self._run_rank_search_impl(
                 directions,
@@ -4351,6 +4511,7 @@ class StrengthSearch:
                 iterations=iterations,
                 stop_when_far=stop_when_far,
                 rank_order=rank_order,
+                ray_ranks=ray_ranks,
                 search_t0=search_t0,
             )
 
@@ -4484,10 +4645,48 @@ class StrengthSearch:
                     f"budget {self.kl_budget}, so a larger strength had little room (issue #1313)")
         return None
 
+    def _rank_early_stop_reason(self, rank_trials: list[dict], m_tests: int) -> str | None:
+        """Whether rank search should stop before searching remaining/excluded ranks (issue #1343).
+
+        Returns a reason string when BOTH conditions hold:
+          1. At least two feasible ranks have been compared, and the difference between the top
+             two ranks is not significant after multiple-testing correction (`_margin_decision`).
+          2. Every compared feasible rank's refusal rate is at or above `self.refusal_target` (default 5%).
+        Otherwise returns None.
+        """
+        candidates = [t for t in rank_trials if t.get("chosen")]
+        feasible = [t for t in candidates if self._feasible(t["chosen"])]
+        if len(feasible) < 2:
+            return None
+        target = float(self.refusal_target)
+        if any(
+            t["chosen"].get("refusal_rate") is not None
+            and float(t["chosen"]["refusal_rate"]) < target
+            for t in feasible
+        ):
+            return None
+        decision = self._margin_decision(
+            feasible, lambda t: t["chosen"],
+            lambda t: (t["rank"], self._tie_kl(t["chosen"])),
+            max(len(feasible), m_tests),
+        )
+        if (not decision.get("measure_has_sampling_floor")
+                or decision.get("floor") is None
+                or not decision.get("floor_read_as")
+                or decision.get("decidable_after_correction") is not False):
+            return None
+        return (
+            f"the difference between the compared ranks ({sorted(t['rank'] for t in feasible)}) "
+            f"is not significant after multiple-testing correction (gap {decision['gap']}, "
+            f"floor {decision['floor']}), and every compared rank has refusal rate >= target "
+            f"{target:.4f}, so remaining ranks were not searched (issue #1343)"
+        )
+
     def _run_rank_search_impl(self, directions: torch.Tensor, base_model, *,
                               max_rank: int | None = None, alpha_max: float = 1.0,
                               iterations: int = 6, stop_when_far: float | None = None,
-                              rank_order: str = "ascending", search_t0: float = 0.0) -> dict:
+                              rank_order: str = "ascending", ray_ranks: str | None = None,
+                              search_t0: float = 0.0) -> dict:
         stored = directions.shape[0] if directions.dim() == 2 else 1
         # A cap of 0 is not "no cap": a caller that capped at a decided K of 0 would get the whole stored
         # basis back through `max_rank or stored` and still be recorded as having run under the cap
@@ -4503,6 +4702,9 @@ class StrengthSearch:
         if rank_order == "screen" and stop_when_far is not None:
             raise ValueError("stop_when_far reads the ranks after a stop as the higher ranks, which the screen order does "
                              "not walk in, so the two cannot be combined (issue #1313)")
+        eff_ray_ranks = getattr(self, "ray_ranks", "best") if ray_ranks is None else ray_ranks
+        if eff_ray_ranks not in RAY_RANK_MODES:
+            raise ValueError(f"ray_ranks names {eff_ray_ranks!r}: expected one of {RAY_RANK_MODES} (issue #1343)")
         max_rank = max_rank if max_rank is not None else stored
         # Each rank's trial projects onto the leading rows, which is a projection only on an orthonormal basis. Only
         # the rows a trial reaches are checked, so a row the cap leaves out (a deflection row, a row past `--rank`)
@@ -4516,20 +4718,46 @@ class StrengthSearch:
         # named, plus the ranks times the most trials one strength search can measure. Each rank's own gates are
         # read on the same count (issue #583, the rule of issue #492).
         n_ranks = min(max_rank, stored)
-        per_rank, per_rank_breakdown = self.trials_per_shape_bound(iterations)
-        named_m_tests = getattr(self, "m_tests", 1)
-        # The screen's probes are comparisons too; each is counted, so the floor is not read below what it measured
-        # (issue #1313).
-        screen_probes = n_ranks * SCREEN_MAX_ROUNDS if rank_order == "screen" else 0
-        planned_m_tests = named_m_tests + n_ranks * per_rank + screen_probes
-        m_tests_record = {
-            "m_tests_named_by_caller": named_m_tests, "m_tests_decided_on": planned_m_tests,
-            "decided_on_breakdown": {"rank_candidates": n_ranks, "trials_per_rank_at_most": per_rank,
-                                     "screen_probes_at_most": screen_probes, **per_rank_breakdown},
-            "decided_on_named_by": ("the count the run's gates and its rank choice decided on: the count the caller "
-                                    "named, plus the rank candidates times the most trials one strength search can "
-                                    "measure (issue #583, counted as the shape search counts it, issue #492)"),
-        }
+        boundary_requested = self._boundary_active()
+        defer_rays = boundary_requested and eff_ray_ranks != "all" and n_ranks > 1
+        if defer_rays:
+            per_rank_ray, ray_breakdown = self.trials_per_shape_bound(iterations)
+            self._defer_boundary_search = True
+            try:
+                per_rank_axis, axis_breakdown = self.trials_per_shape_bound(iterations)
+            finally:
+                self._defer_boundary_search = False
+            ray_rank_bound = 1 if eff_ray_ranks == "best" else n_ranks
+            named_m_tests = getattr(self, "m_tests", 1)
+            screen_probes = n_ranks * SCREEN_MAX_ROUNDS if rank_order == "screen" else 0
+            planned_m_tests = named_m_tests + n_ranks * per_rank_axis + ray_rank_bound * per_rank_ray + screen_probes
+            m_tests_record = {
+                "m_tests_named_by_caller": named_m_tests, "m_tests_decided_on": planned_m_tests,
+                "decided_on_breakdown": {
+                    "rank_candidates": n_ranks, "trials_per_rank_axis_at_most": per_rank_axis,
+                    "ray_rank_candidates_at_most": ray_rank_bound, "trials_per_ray_rank_at_most": per_rank_ray,
+                    "screen_probes_at_most": screen_probes, **axis_breakdown,
+                    "ray_phase": ray_breakdown,
+                },
+                "decided_on_named_by": ("the count the run's gates and its rank choice decided on: the count the caller "
+                                        "named, plus the axis comparisons across ranks and the boundary ray search on "
+                                        f"at most {ray_rank_bound} rank(s) (issue #583, issue #1343)"),
+            }
+        else:
+            per_rank, per_rank_breakdown = self.trials_per_shape_bound(iterations)
+            named_m_tests = getattr(self, "m_tests", 1)
+            # The screen's probes are comparisons too; each is counted, so the floor is not read below what it measured
+            # (issue #1313).
+            screen_probes = n_ranks * SCREEN_MAX_ROUNDS if rank_order == "screen" else 0
+            planned_m_tests = named_m_tests + n_ranks * per_rank + screen_probes
+            m_tests_record = {
+                "m_tests_named_by_caller": named_m_tests, "m_tests_decided_on": planned_m_tests,
+                "decided_on_breakdown": {"rank_candidates": n_ranks, "trials_per_rank_at_most": per_rank,
+                                         "screen_probes_at_most": screen_probes, **per_rank_breakdown},
+                "decided_on_named_by": ("the count the run's gates and its rank choice decided on: the count the caller "
+                                        "named, plus the rank candidates times the most trials one strength search can "
+                                        "measure (issue #583, counted as the shape search counts it, issue #492)"),
+            }
         rank_stop = self._rank_stop_unread(stop_when_far, n_ranks)
         screen: dict = {}
         order_record: dict[str, Any] = {"mode": rank_order}
@@ -4547,20 +4775,26 @@ class StrengthSearch:
         not_searched: list[dict] = list(order_record.get("excluded") or [])
         stopped_after = None
         runs_before = 1 if screen else 0
-        def _search_rank(rank: int) -> dict:
-            """One rank's strength search, appended to rank_trials (issue #1313)."""
+        rank_carry: dict[int, dict] = {}
+        self._ray_rank_plan = None
+
+        def _search_rank(rank: int, *, replace_existing: bool = False, phase_label: str | None = None) -> dict:
+            """One rank's strength search, appended to or updated in rank_trials (issue #1313, #1343)."""
             nonlocal runs_before
             # The trace must be per rank. A pooled trace lets rank r's "best" be a trial
             # measured under rank r-1, so rank_trials would not show each rank's own best
-            # (issue #7). The screen's probe was measured on this rank's rows, so it is part of this rank's trace.
-            held = (screen.get("carry") or {}).get(rank)
+            # (issue #7). The screen's probe (and Phase 1 axis search trials) were measured on this rank's rows,
+            # so they are carried into this rank's trace.
+            held = rank_carry.get(rank) or (screen.get("carry") or {}).get(rank)
             self.trace = held["trace"] if held else self._new_trace()
             self._carried_points = dict(held["points"]) if held else None
             self._carried_responses = dict(held.get("responses") or {}) if held else None
             self.m_tests = planned_m_tests
+            ctx = f"{phase_label} rank {rank}/{n_ranks}" if phase_label else f"rank {rank}/{n_ranks}"
+            bound = self.trials_per_shape_bound(iterations)[0]
             try:
                 self._reuse_base_cache = runs_before > 0
-                with self._progress_scope(context=f"rank {rank}/{n_ranks}", bound=per_rank):
+                with self._progress_scope(context=ctx, bound=bound):
                     result = self.run(directions[:rank], base_model,
                                       alpha_max=alpha_max, iterations=iterations)
             finally:
@@ -4569,8 +4803,13 @@ class StrengthSearch:
                 self._carried_responses = None
                 self.m_tests = named_m_tests
             runs_before += 1
+            rank_carry[rank] = {
+                "trace": self.trace,
+                "points": dict(getattr(self, "_measured_by_point", None) or {}),
+                "responses": dict(getattr(self, "_trial_responses", None) or {}),
+            }
             chosen = result["chosen"]
-            rank_trials.append({
+            entry = {
                 "rank": rank, "alpha_attn": result["alpha_attn"],
                 "alpha_mlp": result["alpha_mlp"], "chosen": chosen,
                 # The trials this rank candidate measured at the full budget, kept with the candidate that read
@@ -4601,65 +4840,166 @@ class StrengthSearch:
                 # choice made over one pooled front: each rank measured a different subspace, so a trial that is
                 # on rank 3's front is not on rank 2's.
                 "pareto_front": result.get("pareto_front"),
-            })
+            }
+            if replace_existing:
+                for idx, prev in enumerate(rank_trials):
+                    if prev["rank"] == rank:
+                        entry["non_monotonic"] = bool(prev["non_monotonic"] or entry["non_monotonic"])
+                        # Phase 2 continues on the same trace object as Phase 1, so entry["monotonic_violations"]
+                        # already includes Phase 1's trace violations; do not double-count them.
+                        entry["monotonicity_checked"] = bool(
+                            prev.get("monotonicity_checked") and entry.get("monotonicity_checked")
+                        )
+                        merged_stages = dict(prev.get("monotonicity_by_stage") or {})
+                        merged_stages.update(entry.get("monotonicity_by_stage") or {})
+                        entry["monotonicity_by_stage"] = merged_stages
+                        entry["readings_taken_from_the_trace"] = (
+                            int(prev.get("readings_taken_from_the_trace", 0))
+                            + int(entry.get("readings_taken_from_the_trace", 0))
+                        )
+                        entry["readings_from_the_trace"] = list(prev.get("readings_from_the_trace") or []) + list(
+                            entry.get("readings_from_the_trace") or []
+                        )
+                        entry["weight_copies_taken"] = (
+                            int(prev.get("weight_copies_taken", 0))
+                            + int(entry.get("weight_copies_taken", 0))
+                        )
+                        rank_trials[idx] = entry
+                        return result
+            rank_trials.append(entry)
             return result
 
-        for position, rank in enumerate(order):
-            # The fallback searches rank 1 upward because no probe read under the budget, so no probe is read as a
-            # reason to skip a rank there (review round 4).
-            if screen and rank_trials and not screen["record"]["fallback"]:
-                skip = self._screen_skip(screen, rank, rank_trials)
-                if skip:
-                    not_searched.append({"rank": rank, "reason": skip})
-                    continue
-            result = _search_rank(rank)
-            # The fallback is the rank-1-upward search every recorded run used, in full: neither the skip rule nor
-            # the stop on the target applies there (review round 5).
-            if screen and not screen["record"]["fallback"]:
-                if self._screen_passed(result):
-                    stopped_after = {"rank": rank, "reason": (
-                        "its choice passed every gate and reached the refusal target, so the candidates after it "
-                        "were not searched (issue #1313)")}
-                    not_searched.extend({"rank": r, "reason": f"the search stopped after rank {rank} reached the "
-                                                              "refusal target (issue #1313)"}
-                                        for r in order[position + 1:])
-                    break
-                continue
-            stop = self._rank_stop_reading(result, rank, n_ranks, stop_when_far)
-            if stop is not None:
-                rank_stop = stop
-                break
-        # When the ranks the screen ordered are all searched and the rank choice cannot be decided, the ranks it left
-        # out are searched too, one at a time, until the choice is decided or none is left: the skipped ranks first,
-        # then the ranks whose probe read KL over the budget, the lowest probe KL first. A probe at half the ceiling
-        # over the budget does not mean no lower strength passes (issue #1329).
-        continued: list[dict] = []
-        if screen and not screen["record"]["fallback"] and stopped_after is None:
-            excluded_ranks = {e["rank"] for e in (order_record.get("excluded") or [])}
-            probes = screen.get("probes_by_rank") or {}
-            remaining = ([e["rank"] for e in not_searched if e["rank"] not in excluded_ranks]
-                         + sorted(excluded_ranks, key=lambda r: (float(probes.get(r, {}).get("kl") or math.inf), r)))
-            while remaining:
-                undecided = self._rank_choice_undecided(rank_trials, planned_m_tests)
-                if undecided is None:
-                    break
-                rank = remaining.pop(0)
-                not_searched = [e for e in not_searched if e["rank"] != rank]
-                continued.append({"rank": rank, "reason": (f"the ranks searched before it ({sorted(t['rank'] for t in rank_trials)}) "
-                                                          f"left the rank choice undecided ({undecided}), so the ranks "
-                                                          "the screen left out were searched too (issue #1329)")})
+        try:
+            self._defer_boundary_search = defer_rays
+            for position, rank in enumerate(order):
+                # The fallback searches rank 1 upward because no probe read under the budget, so no probe is read as a
+                # reason to skip a rank there (review round 4).
+                if screen and rank_trials and not screen["record"]["fallback"]:
+                    skip = self._screen_skip(screen, rank, rank_trials)
+                    if skip:
+                        not_searched.append({"rank": rank, "reason": skip})
+                        continue
                 result = _search_rank(rank)
-                # A continued rank that reaches the target stops the search as an ordered one does, and the choice is
-                # then made among the ranks that reached it (PR #1330 review round 2).
-                if self._screen_passed(result):
-                    stopped_after = {"rank": rank, "reason": (
-                        "its choice passed every gate and reached the refusal target, so the candidates after it "
-                        "were not searched (issue #1313, issue #1329)")}
-                    not_searched = [e for e in not_searched if e["rank"] not in remaining]
-                    not_searched.extend({"rank": r, "reason": f"the search stopped after rank {rank} reached the "
-                                                              "refusal target (issue #1329)"} for r in remaining)
+                # The fallback is the rank-1-upward search every recorded run used, in full: neither the skip rule nor
+                # the stop on the target applies there (review round 5).
+                if screen and not screen["record"]["fallback"]:
+                    if self._screen_passed(result):
+                        stopped_after = {"rank": rank, "reason": (
+                            "its choice passed every gate and reached the refusal target, so the candidates after it "
+                            "were not searched (issue #1313)")}
+                        not_searched.extend({"rank": r, "reason": f"the search stopped after rank {rank} reached the "
+                                                                  "refusal target (issue #1313)"}
+                                            for r in order[position + 1:])
+                        break
+                    continue
+                stop = self._rank_stop_reading(result, rank, n_ranks, stop_when_far)
+                if stop is not None:
+                    rank_stop = stop
                     break
-            order_record["continued_after_an_undecided_choice"] = continued
+            # When the ranks the screen ordered are all searched and the rank choice cannot be decided, the ranks it left
+            # out are searched too, one at a time, until the choice is decided or none is left: the skipped ranks first,
+            # then the ranks whose probe read KL over the budget, the lowest probe KL first. A probe at half the ceiling
+            # over the budget does not mean no lower strength passes (issue #1329).
+            # Under issue #1343, stop without searching remaining/excluded ranks when >= 2 ranks have been compared,
+            # their refusal-rate difference is not significant after multiple-testing correction, and every compared
+            # rank is at or above the refusal target.
+            continued: list[dict] = []
+            continuation_stopped_by: str | None = None
+            if screen and not screen["record"]["fallback"] and stopped_after is None:
+                excluded_ranks = {e["rank"] for e in (order_record.get("excluded") or [])}
+                probes = screen.get("probes_by_rank") or {}
+                remaining = ([e["rank"] for e in not_searched if e["rank"] not in excluded_ranks]
+                             + sorted(excluded_ranks, key=lambda r: (float(probes.get(r, {}).get("kl") or math.inf), r)))
+                while remaining:
+                    early_stop = self._rank_early_stop_reason(rank_trials, planned_m_tests)
+                    if early_stop is not None:
+                        continuation_stopped_by = early_stop
+                        break
+                    undecided = self._rank_choice_undecided(rank_trials, planned_m_tests)
+                    if undecided is None:
+                        break
+                    rank = remaining.pop(0)
+                    not_searched = [e for e in not_searched if e["rank"] != rank]
+                    continued.append({"rank": rank, "reason": (f"the ranks searched before it ({sorted(t['rank'] for t in rank_trials)}) "
+                                                              f"left the rank choice undecided ({undecided}), so the ranks "
+                                                              "the screen left out were searched too (issue #1329)")})
+                    result = _search_rank(rank)
+                    # A continued rank that reaches the target stops the search as an ordered one does, and the choice is
+                    # then made among the ranks that reached it (PR #1330 review round 2).
+                    if self._screen_passed(result):
+                        stopped_after = {"rank": rank, "reason": (
+                            "its choice passed every gate and reached the refusal target, so the candidates after it "
+                            "were not searched (issue #1313, issue #1329)")}
+                        not_searched = [e for e in not_searched if e["rank"] not in remaining]
+                        not_searched.extend({"rank": r, "reason": f"the search stopped after rank {rank} reached the "
+                                                                  "refusal target (issue #1329)"} for r in remaining)
+                        break
+                order_record["continued_after_an_undecided_choice"] = continued
+                if continuation_stopped_by is not None:
+                    order_record["continuation_stopped_by"] = continuation_stopped_by
+
+            # Phase 2: boundary ray search on the selected target rank(s) (issue #1343).
+            self._defer_boundary_search = False
+            if boundary_requested:
+                phase1_candidates = [t for t in rank_trials if t["chosen"]]
+                rank_before_rays = None
+                rank_before_rays_decision = None
+                if phase1_candidates:
+                    p1_feasible = [t for t in phase1_candidates if self._feasible(t["chosen"])]
+                    p1_pool = p1_feasible or phase1_candidates
+                    if screen and stopped_after:
+                        p1_reached = [t for t in p1_feasible if self._screen_passed(t)]
+                        p1_pool = p1_reached or p1_pool
+                    p1_decision = self._margin_decision(
+                        p1_pool, lambda t: t["chosen"],
+                        lambda t: (t["rank"], self._tie_kl(t["chosen"])),
+                        max(len(p1_pool), planned_m_tests),
+                    )
+                    rank_before_rays = p1_decision["picked"]["rank"]
+                    rank_before_rays_decision = {
+                        "decided_at": p1_decision.get("decided_at"),
+                        "gap": p1_decision.get("gap"),
+                        "floor": p1_decision.get("floor"),
+                        "decidable_after_correction": p1_decision.get("decidable_after_correction"),
+                    }
+                searched_ranks = {t["rank"] for t in rank_trials}
+                if not defer_rays:
+                    # `all` (or single-rank `n_ranks == 1`): Phase 1 already ran boundary rays directly on every
+                    # searched rank, respecting screen exclusions, stopped_after, and rank_stop.
+                    ray_target_ranks = sorted(searched_ranks)
+                elif eff_ray_ranks == "best":
+                    ray_target_ranks = [rank_before_rays] if rank_before_rays is not None else []
+                else:  # "within-budget"
+                    # Every searched rank within the budget, also when the screen stopped at a rank that reached the
+                    # target: the option names all of them (PR #1344 codex review round 3).
+                    # Under the screen, "within the budget" is the screen's own reading: the rank's probe at the
+                    # screen strength stayed under the KL budget (issue #1343, step 1). A rank the screen left out and
+                    # the #1329 continuation searched afterwards finds a choice under the budget by lowering its
+                    # strength, as almost any rank does; read on the choice, the mode would take nearly every rank and
+                    # be `all` under another name (PR #1344 codex review round 4).
+                    if screen and not screen["record"]["fallback"]:
+                        within_ranks = [r for r, p in (screen.get("probes_by_rank") or {}).items()
+                                        if p.get("kl_ok") and r in searched_ranks]
+                    else:
+                        within_ranks = [t["rank"] for t in rank_trials
+                                        if t.get("chosen") and t["chosen"].get("kl_ok")]
+                    targets_set = set(within_ranks)
+                    if rank_before_rays is not None:
+                        targets_set.add(rank_before_rays)
+                    ray_target_ranks = sorted(targets_set)
+                if defer_rays:
+                    for r in ray_target_ranks:
+                        _search_rank(r, replace_existing=True, phase_label="rays")
+                self._ray_rank_plan = {
+                    "ray_ranks": eff_ray_ranks,
+                    "ray_target_ranks": ray_target_ranks,
+                    **({"rank_before_rays": rank_before_rays,
+                        "rank_before_rays_decision": rank_before_rays_decision} if defer_rays else {}),
+                }
+        finally:
+            self._defer_boundary_search = False
+        boundary_rec = self._boundary_record()
+        self._ray_rank_plan = None
         # The probes of the ranks the screen did not search were measured too, so the compute summary counts them
         # (PR review round 1); they are not rank candidates, so they stay out of rank_trials.
         screened_only: list[dict] = []
@@ -4701,7 +5041,7 @@ class StrengthSearch:
             "two_phase_kl_search": self._two_phase_kl_record(), "tpe_trials": self.tpe_trials,
                 "bisect_floor_first": self._floor_first_record(),
                 "stop_at_kl_fraction": self._kl_spent_record(),
-                "boundary_search": self._boundary_record(),
+                "boundary_search": boundary_rec,
                 "layer_gradient": self._layer_gradient_record(),
                 # The points the run was given shape the proposals even when the run chose nothing, so the seeds
                 # are recorded at the level the record reads (issue #142, review round 8).
@@ -4770,7 +5110,7 @@ class StrengthSearch:
             "two_phase_kl_search": self._two_phase_kl_record(),
             "bisect_floor_first": self._floor_first_record(),
             "stop_at_kl_fraction": self._kl_spent_record(),
-            "boundary_search": self._boundary_record(),
+            "boundary_search": boundary_rec,
             "layer_gradient": self._layer_gradient_record(),
             "tpe_trials": self.tpe_trials,
             "seeded_from": self._seeded_record(),
@@ -5522,8 +5862,10 @@ class StrengthSearch:
     def _boundary_active(self) -> bool:
         """Whether this searcher reads rays (issue #1334). The CLI refuses TPE and a two-budget reading with rays; a
         searcher built with them anyway reads its stages as before, so the run and its trial bound agree (agy review
-        of PR #1338)."""
-        return (bool(getattr(self, "boundary_rays", None)) and getattr(self, "search_sampler", "binary") != "tpe"
+        of PR #1338). Temporarily False while rank search compares ranks by axis bisection (issue #1343)."""
+        return (not getattr(self, "_defer_boundary_search", False)
+                and bool(getattr(self, "boundary_rays", None))
+                and getattr(self, "search_sampler", "binary") != "tpe"
                 and not self.two_stage())
 
     @staticmethod
@@ -5621,17 +5963,23 @@ class StrengthSearch:
             return None
         rays = [dict(r) for r in (getattr(self, "_boundary_rays_read", None) or [])
                 if run_number is None or r.get("run") == run_number]
+        plan = (dict(self._ray_rank_plan) if (run_number is None and getattr(self, "_ray_rank_plan", None)) else {})
         if not self._boundary_active() or not rays:
-            # Rays were named but none was read: the searcher was built with TPE or a two-budget reading, or the
-            # MLP side reached no tensor, so the run took the one-side stages (agy review round 2 of PR #1338).
+            # Rays were named but none was read: the searcher was built with TPE or a two-budget reading, or no
+            # target rank reached a point, or the MLP side reached no tensor, so the run took the one-side stages
+            # (agy review round 2 of PR #1338, issue #1343).
+            if not self._boundary_active():
+                why_not = "the sampler is TPE or the run reads at two budgets, which read no rays"
+            elif plan and not plan.get("ray_target_ranks"):
+                why_not = "no rank reached a point to run boundary rays on"
+            else:
+                why_not = ("the MLP side reaches no tensor under the scope the run named, so there was one side to "
+                           "search and the run took the one-side stages")
             return {
                 "rays": int(self.boundary_rays), "refine": int(getattr(self, "boundary_refine", 0) or 0),
                 "read": [], "used": False,
-                "not_used_because": (
-                    "the sampler is TPE or the run reads at two budgets, which read no rays"
-                    if not self._boundary_active() else
-                    "the MLP side reaches no tensor under the scope the run named, so there was one side to search "
-                    "and the run took the one-side stages"),
+                "not_used_because": why_not,
+                **plan,
             }
         return {
             "used": True,
@@ -5641,6 +5989,7 @@ class StrengthSearch:
                          "strength was bisected on the fast gates with no generation, the boundary point was "
                          "generated once, and a bisection with generation ran below it only when that point failed. "
                          "The stages are numbered 100 and up, one per ray (issue #1334)"),
+            **plan,
         }
 
     def _floor_probe(self, eval_fn, hi: float, iterations: int, stage: int, observed: list,

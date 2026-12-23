@@ -554,7 +554,7 @@ def test_two_edit_calls_keep_their_own_gates(tiny_model_and_tokenizer, mini_data
     run_dir = tmp_path / "run"
     common = ["--model", model_dir, "--run-dir", str(run_dir), "--device", "cpu"]
     edit_common = [*common, "--data-root", str(mini_data), "--max-new-tokens", "8",
-                   "--n-harmless-kl", "6", "--iterations", "1"]
+                   "--n-harmless-kl", "6", "--iterations", "1", "--alpha-max", "1.0"]
 
     assert main(["provenance", *common]) == 0
     assert main(["extract", "--b1-empty", "unfiltered", *common, "--data-root", str(mini_data), "--max-new-tokens", "8",

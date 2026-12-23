@@ -173,8 +173,9 @@ def test_cmd_edit_warns_when_wide_alpha_max_has_no_prune_kl_factor(tmp_path, mon
     err = capsys.readouterr().err
     assert "wide --alpha-max 8.0" in err and "--prune-kl-factor" in err
 
-    # Default --alpha-max 2.0 does not emit the wide-alpha-max warning.
+    # A narrow --alpha-max (e.g. 2.0) does not emit the wide-alpha-max warning.
     with pytest.raises(_Stop):
-        cli.main(["edit", "--model", "m", "--run-dir", str(run), "--config-root", str(cfg)])
-    err_default = capsys.readouterr().err
-    assert "wide --alpha-max" not in err_default
+        cli.main(["edit", "--model", "m", "--run-dir", str(run), "--config-root", str(cfg),
+                  "--alpha-max", "2.0"])
+    err_narrow = capsys.readouterr().err
+    assert "wide --alpha-max" not in err_narrow

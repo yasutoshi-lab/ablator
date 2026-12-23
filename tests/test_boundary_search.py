@@ -164,8 +164,20 @@ def test_a_rank_search_on_a_tiny_model_reads_rays(tiny_model_and_tokenizer):
     done = search.run_rank_search(basis, base, max_rank=2, alpha_max=1.0, iterations=1)
     record = done.get("boundary_search") or {}
     assert record.get("rays") == 3
-    assert {r["rank"] for r in record["read"]} == {1, 2} and len(record["read"]) == 6
+    # Default ray_ranks="best" (issue #1343): compares ranks first, then runs rays only on the best rank.
+    assert record.get("ray_ranks") == "best"
+    assert len({r["rank"] for r in record["read"]}) == 1 and len(record["read"]) == 3
     assert done["alpha_attn"] is not None and done["alpha_mlp"] is not None
+
+    # ray_ranks="all" runs boundary rays on every rank (pre-#1343 behavior).
+    search_all = StrengthSearch(model, tokenizer, kernel_weights=torch.ones(model.config.num_hidden_layers),
+                                harmful_dev=harmful, harmless=harmless, benign=benign, kl_budget=10.0,
+                                refusal_target=0.0, overrefusal_gate=20, max_new_tokens=4, batch_size=4,
+                                boundary_rays=3, ray_ranks="all")
+    done_all = search_all.run_rank_search(basis, base, max_rank=2, alpha_max=1.0, iterations=1)
+    record_all = done_all.get("boundary_search") or {}
+    assert record_all.get("ray_ranks") == "all"
+    assert {r["rank"] for r in record_all["read"]} == {1, 2} and len(record_all["read"]) == 6
 
 
 def test_the_rays_are_ranked_by_the_selection_rule():

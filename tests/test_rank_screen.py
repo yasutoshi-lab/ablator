@@ -105,9 +105,12 @@ def test_screen_halves_the_probe_when_every_rank_is_over_the_kl_budget(tiny_mode
     assert {p["alpha_attn"] for p in order["rounds"][1]} == {0.5}
     assert order["order"] == [1]
     assert sorted(e["rank"] for e in order["excluded"]) == [2, 3]
-    # Rank 1 alone is not a decided choice, so the ranks left out follow, the lowest probe KL first (issue #1329).
-    assert order["searched_in_order"] == [1, 2, 3]
-    assert [e["rank"] for e in order["continued_after_an_undecided_choice"]] == [2, 3]
+    # Rank 1 alone is not a decided choice, so rank 2 (the lowest probe KL among excluded) follows (issue #1329).
+    # Once ranks 1 and 2 are compared with no significant difference and refusal >= target, rank 3 is not searched
+    # (issue #1343).
+    assert order["searched_in_order"] == [1, 2]
+    assert [e["rank"] for e in order["continued_after_an_undecided_choice"]] == [2]
+    assert order.get("continuation_stopped_by")
 
 
 def test_screen_falls_back_to_ascending_when_no_rank_stays_under_the_budget(tiny_model_and_tokenizer):
@@ -304,18 +307,18 @@ def test_the_fallback_does_not_stop_at_the_target(tiny_model_and_tokenizer):
     assert order["searched_in_order"] == [1, 2, 3]
 
 
-def test_an_undecided_choice_goes_on_to_the_ranks_the_screen_left_out(tiny_model_and_tokenizer):
-    """Issue #1329: rank 3's probe reads KL over the budget, ranks 1 and 2 are searched and too close to decide, so
-    rank 3 is searched too."""
+def test_an_undecided_choice_stops_before_excluded_ranks_when_all_miss_target(tiny_model_and_tokenizer):
+    """Issue #1343: ranks 1 and 2 are compared with no significant difference after multiple-testing correction and
+    both miss the refusal target, so the excluded over-budget rank 3 is NOT searched."""
     search, basis, base, _ = _setup(tiny_model_and_tokenizer, rates={1: 0.6, 2: 0.58, 3: 0.5},
-                                    kl_scale={1: 0.001, 2: 0.002, 3: 0.15}, refusal_target=0.0)
+                                    kl_scale={1: 0.001, 2: 0.002, 3: 0.15}, refusal_target=0.05)
     result = search.run_rank_search(basis, base, max_rank=3, alpha_max=2.0, iterations=2, rank_order="screen")
     order = result["rank_order"]
     assert [e["rank"] for e in order["excluded"]] == [3]
-    assert [e["rank"] for e in order["continued_after_an_undecided_choice"]] == [3]
-    assert order["searched_in_order"][-1] == 3
-    assert order["not_searched"] == []
-    assert sorted(t["rank"] for t in result["rank_trials"]) == [1, 2, 3]
+    assert order["continued_after_an_undecided_choice"] == []
+    assert order.get("continuation_stopped_by")
+    assert [e["rank"] for e in order["not_searched"]] == [3]
+    assert sorted(t["rank"] for t in result["rank_trials"]) == [1, 2]
 
 
 def test_a_decided_choice_does_not_go_on(tiny_model_and_tokenizer):
@@ -356,13 +359,13 @@ def test_a_single_searched_rank_goes_on_to_the_ranks_left_out(tiny_model_and_tok
 
 
 def test_a_continued_rank_that_reaches_the_target_stops_and_is_chosen(tiny_model_and_tokenizer):
-    """PR #1330 review round 2: rank 3 is searched after an undecided choice and reaches the target, so the search
-    stops there and the choice is made among the ranks that reached it."""
-    search, basis, base, _ = _setup(tiny_model_and_tokenizer, rates={1: 0.6, 2: 0.58, 3: 0.1, 4: 0.5},
-                                    kl_scale={1: 0.001, 2: 0.002, 3: 0.15, 4: 0.2}, refusal_target=0.08)
+    """PR #1330 review round 2 (updated for issue #1343): when only rank 1 stayed under the screen budget, rank 2
+    is searched via continuation and reaches the target, so the search stops there and chooses rank 2."""
+    search, basis, base, _ = _setup(tiny_model_and_tokenizer, rates={1: 0.6, 2: 0.1, 3: 0.5},
+                                    kl_scale={1: 0.001, 2: 0.15, 3: 0.2}, refusal_target=0.08)
     result = search.run_rank_search(basis, base, max_rank=3, alpha_max=2.0, iterations=2, rank_order="screen")
     order = result["rank_order"]
-    assert [e["rank"] for e in order["continued_after_an_undecided_choice"]] == [3]
-    assert order["stopped_after"]["rank"] == 3
-    assert result["rank"] == 3
+    assert [e["rank"] for e in order["continued_after_an_undecided_choice"]] == [2]
+    assert order["stopped_after"]["rank"] == 2
+    assert result["rank"] == 2
     assert result["chosen"]["refusal_rate"] <= 0.08
