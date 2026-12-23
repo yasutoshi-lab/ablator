@@ -4190,7 +4190,25 @@ def cmd_edit(args: argparse.Namespace) -> int:
         return _cmd_edit(args)
 
 
+def default_iterations(alpha_max: float | None) -> int:
+    """The bisection iterations a run that named none gets (PR #1344 codex review round 7).
+
+    Six halvings of a ceiling of 1 make the smallest step 1/64. A higher ceiling keeps that step by adding one
+    halving per doubling, so a KL budget that only a small strength meets is still reachable at the default
+    `--alpha-max` of 8 (nine iterations) instead of ending at strength 0.
+    """
+    try:
+        a = float(alpha_max) if alpha_max is not None else 1.0
+    except (TypeError, ValueError):
+        a = 1.0
+    if not math.isfinite(a) or a <= 1.0:
+        return 6
+    return 6 + math.ceil(math.log2(a) - 1e-12)
+
+
 def _cmd_edit(args: argparse.Namespace) -> int:
+    if getattr(args, "iterations", 6) is None:
+        args.iterations = default_iterations(getattr(args, "alpha_max", None))
     if getattr(args, "wrdo", False):
         print(
             "REFUSED: --wrdo is not yet wired into cmd_edit; refusing to run standard strength search "
@@ -20823,7 +20841,9 @@ def cmd_sweep(args: argparse.Namespace) -> int:
             extract_cmd += ["--heldout-pool", args.heldout_pool]
         edit_cmd = ["edit", *common, "--data-root", args.data_root,
                     "--kl-budget", str(args.kl_budget), *named_budget,
-                    "--n-harmless-kl", str(args.n_harmless_kl), "--iterations", str(args.iterations),
+                    "--n-harmless-kl", str(args.n_harmless_kl),
+                    # Unnamed, each edit reads its own default from its ceiling (PR #1344 codex review round 7).
+                    *(["--iterations", str(args.iterations)] if args.iterations is not None else []),
                     "--multi-start", str(args.multi_start),
                     "--search-sampler", args.search_sampler, "--tpe-trials", str(args.tpe_trials),
                     # The rule each run's edit reads when its point misses the target (review round 4).
@@ -22192,10 +22212,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--seed-from-study", default=None,
                    help="a run dir whose top trials seed the sampler's initial points. They are named as "
                         "measurements of the earlier run, not of this one (issue #142)")
-    p.add_argument("--iterations", type=int, default=6,
+    p.add_argument("--iterations", type=int, default=None,
                    help="binary search iterations per stage. Each iteration evaluates one trial "
                         "(KL + refusal + over-refusal), so this is the cost knob: a small value "
-                        "is what makes the tiny-fixture tests finish in seconds")
+                        "is what makes the tiny-fixture tests finish in seconds. Unnamed, 6 at --alpha-max 1 and "
+                        "one more for each doubling of the ceiling above 1 (9 at the default 8), so the smallest "
+                        "step stays 1/64")
     p.add_argument("--multi-start", type=int, default=0,
                    help="grid points re-evaluated when the monotonicity assumption breaks (issue "
                         "#4). A violation is recorded either way; this flag is the extra "
@@ -23467,8 +23489,9 @@ def build_parser() -> argparse.ArgumentParser:
                         f"{PROBE_BUDGET_SAMPLE}); 0 reads them all (issue #1001)")
     p.add_argument("--budget-margin", type=int, default=16,
                     help="tokens added to p90 of the marker position to get the budget (issue #8)")
-    p.add_argument("--iterations", type=int, default=6,
-                   help="binary search iterations per stage for each seed's edit step")
+    p.add_argument("--iterations", type=int, default=None,
+                   help="binary search iterations per stage for each seed's edit step (default: edit's, which "
+                        "follows the --alpha-max ceiling)")
     p.add_argument("--multi-start", type=int, default=0,
                    help="grid points re-evaluated when the monotonicity assumption breaks "
                         "(issue #4). A violation is recorded either way; this flag is what costs "

@@ -525,3 +525,18 @@ def test_budget_curve_picks_a_candidates_own_best_at_its_budget():
                                            selection_rule=rule, kl_budget=2.0)
     last = curve["points"][-1]
     assert last["best_trial_id"].endswith("t0"), last
+
+
+def test_default_iterations_keep_the_smallest_step_when_the_ceiling_rises():
+    """PR #1344 codex review round 7: raising --alpha-max to 8 keeps the smallest bisection step at 1/64."""
+    assert cli.default_iterations(1.0) == 6
+    assert cli.default_iterations(None) == 6
+    assert cli.default_iterations(0.5) == 6
+    assert cli.default_iterations(2.0) == 7
+    assert cli.default_iterations(8.0) == 9
+    assert cli.default_iterations(10.0) == 10
+    for a in (1.0, 2.0, 8.0, 10.0):
+        assert a / 2 ** cli.default_iterations(a) <= 1 / 64
+    parser = cli.build_parser()
+    assert parser.parse_args(["edit", "--model", "m", "--run-dir", "r"]).iterations is None
+    assert parser.parse_args(["edit", "--model", "m", "--run-dir", "r", "--iterations", "4"]).iterations == 4
