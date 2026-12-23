@@ -82,7 +82,9 @@ IDENTITY_FIELDS = ("model", "model_backend", "model_loading", "seed", "generatio
                    # read the same items (issue #831)
                    "sample",
                    # the Harbor time limits the trials ran under (issue #912)
-                   "timeouts")
+                   "timeouts",
+                   # the evalscope repeat count (issue #920)
+                   "repeats")
 
 
 def identity_mismatch(first: dict, second: dict) -> list[str]:
@@ -101,6 +103,12 @@ def identity_mismatch(first: dict, second: dict) -> list[str]:
             parts.append(f"{field} is named by neither of the two Harbor records")
             continue
         if left is None and right is None:
+            continue
+        if field == "repeats":
+            left_rep = 1 if left is None else left
+            right_rep = 1 if right is None else right
+            if left_rep != right_rep:
+                parts.append(f"{field} ({left_rep} against {right_rep})")
             continue
         if left is None or right is None:
             parts.append(f"{field} is named by only one of the two records")

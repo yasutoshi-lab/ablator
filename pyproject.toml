@@ -10,7 +10,7 @@ license = "Apache-2.0"
 requires-python = ">=3.10"
 dependencies = [
     "torch>=2.1",
-    "transformers>=4.44",
+    "transformers>=4.48",
     "datasets>=2.19",
     "safetensors>=0.4",
     "numpy>=1.26",
@@ -37,6 +37,9 @@ ablator = "ablator.cli:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+ablator = ["profiles/*.yaml", "profiles/*.yml", "profiles/*.json"]
+
 # ablator's own scripts around the vendored engines live in plugin/ as a package of their own (issue #778). It is a
 # dependency group rather than part of the dev extra: the path it is installed from is a uv source, which pip does
 # not read, so `pip install -e '.[dev]'` stays installable. `uv sync` installs the dev group by default, so the suite
@@ -61,3 +64,6 @@ testpaths = ["tests", "plugin/tests"]
 # The repo root is on the path in every process, so a test that reads a helper of another test as `tests.<module>`
 # finds it whether it runs alone, in the whole suite or on any xdist worker (issue #739).
 pythonpath = ["."]
+
+[tool.ruff]
+target-version = "py310"

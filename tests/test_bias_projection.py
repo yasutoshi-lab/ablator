@@ -67,8 +67,9 @@ def test_the_search_restores_the_bias_it_projected():
     bias = model.model.layers[0].self_attn.o_proj.bias
     before = bias.detach().clone()
     search._save()
+    # The trial's edit writes into the record the search started, as `_evaluate_trial` does (issue #1046).
     apply_edit(model, torch.randn(8), attn_alphas={0: 1.0}, mlp_alphas={0: 1.0}, attn_modules=modules["attn"],
-               mlp_modules=modules["mlp"])
+               mlp_modules=modules["mlp"], undo=search._snapshot)
     assert not torch.equal(bias, before)
     search._restore()
     assert torch.equal(bias, before)

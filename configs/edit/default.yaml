@@ -9,7 +9,7 @@ search:
   overrefusal_gate: 10 # max benign keyword refusals on the gate set
   # The eval's over-refusal pass criterion is a rate, named with --overrefusal-rate-max. The gate above is a count on
   # the edit's own gate set and is not read as that criterion (issue #671).
-  alpha_max: 1.0
+  alpha_max: 8.0
   iterations: 6
   # Which measure the search optimizes, and which measure the choice is read on (issue #141). A block this file
   # does not name is read as the default, so a run that names nothing here runs the rule every recorded run used,

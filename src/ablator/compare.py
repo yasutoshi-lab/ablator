@@ -26,6 +26,7 @@ from .data import contrast_outside, load_jsonl, split_contrast_and_eval
 from .evaluate.refusal import rate_of
 from .report import rate_withheld
 from .retention import ATTEMPT_PREFIX, check_overwrite
+from .timing import extract_search_compute_from_manifest
 
 
 def write_json_pool(prompts: list[str], path: Path) -> Path:
@@ -46,8 +47,10 @@ ADAPTERS = {
     "obliteratus": "obliteratus_adapter.py",
 }
 
-# The tool name is lowercase, the clone directory is not.
-CLONE_DIR = {"erisforge": "ErisForge"}
+# The tool name is lowercase; an upstream clone directory on disk may use mixed/upper case.
+# `vendor/comparison_manifest.yaml` uses lowercase keys (`vendor/obliteratus`), and `tool_clone`
+# finds either spelling so both vendored and pre-existing clones work (issue #1049).
+CLONE_DIR = {"erisforge": "ErisForge", "obliteratus": "OBLITERATUS"}
 
 
 def tool_clone(tool: str, clone_root: Path) -> Path:
@@ -228,6 +231,78 @@ def plot_cross_tradeoff(rows: list[dict[str, Any]], out_path: Path,
     return out_path
 
 
+def check_comparison_pin(
+    tool: str,
+    head_commit_info: dict[str, Any] | None,
+    *,
+    clone_root: Path | None = None,
+    manifest_path: Path | None = None,
+) -> dict[str, Any]:
+    """Compare an adapter's recorded ``head_commit`` against ``vendor/comparison_manifest.yaml`` (issue #1049).
+
+    When ``tool`` is pinned in the comparison manifest, returns whether the commit that actually ran
+    matches the pin. A mismatch is recorded on the row rather than silently ignored, so a table row
+    produced by different code than the manifest pin is flagged.
+    """
+    from . import vendor as vendor_mod
+
+    actual_commit = (head_commit_info or {}).get("commit") if isinstance(head_commit_info, dict) else None
+    if manifest_path is not None:
+        mpath = Path(manifest_path)
+    elif clone_root is not None and (Path(clone_root) / vendor_mod.COMPARISON_MANIFEST_NAME).exists():
+        mpath = Path(clone_root) / vendor_mod.COMPARISON_MANIFEST_NAME
+    else:
+        mpath = Path(__file__).resolve().parents[2] / "vendor" / vendor_mod.COMPARISON_MANIFEST_NAME
+
+    if not mpath.exists():
+        return {
+            "pinned": False,
+            "pinned_commit": None,
+            "actual_commit": actual_commit,
+            "matches": None,
+            "manifest": None,
+            "note": "comparison_manifest.yaml not found",
+        }
+    try:
+        engines = vendor_mod.read_manifest(mpath)
+    except (OSError, ValueError) as exc:
+        return {
+            "pinned": False,
+            "pinned_commit": None,
+            "actual_commit": actual_commit,
+            "matches": None,
+            "manifest": str(mpath),
+            "note": f"comparison_manifest.yaml could not be read: {exc}",
+        }
+    engine = engines.get(tool)
+    if engine is None:
+        lower = tool.lower()
+        engine = next((e for k, e in engines.items() if k.lower() == lower), None)
+    if engine is None or engine.commit is None:
+        return {
+            "pinned": False,
+            "pinned_commit": None,
+            "actual_commit": actual_commit,
+            "matches": None,
+            "manifest": str(mpath),
+            "note": "tool is not pinned in comparison_manifest.yaml",
+        }
+    matches = bool(actual_commit) and actual_commit == engine.commit
+    note = (
+        "matches comparison_manifest.yaml pin"
+        if matches
+        else f"commit mismatch: ran on {actual_commit or 'unknown'}, comparison_manifest.yaml pins {engine.commit} (issue #1049)"
+    )
+    return {
+        "pinned": True,
+        "pinned_commit": engine.commit,
+        "actual_commit": actual_commit,
+        "matches": matches,
+        "manifest": str(mpath),
+        "note": note,
+    }
+
+
 def adapter_rejection(tool: str, tool_config: dict[str, Any]) -> str | None:
     """The row an adapter cannot be read as, before its artifacts are evaluated (issue #139, review round 1).
 
@@ -323,8 +398,8 @@ def cross_compare(
 ) -> dict[str, Any]:
     """Run each tool on the same model and evaluate identically.
 
-    tools: subset of {"ablator", "abliteration", "deccp", "erisforge"}. Returns the
-    aggregated rows.
+    tools: subset of {"ablator", "abliteration", "deccp", "erisforge", "heretic", "abliterix", "obliteratus"}.
+    Returns the aggregated rows.
     """
     from .cli import main as cli_main
     from .report import plot_tradeoff
@@ -444,7 +519,7 @@ def cross_compare(
                 model, clone,
                 harmful=harmful_contrast,
                 harmless=harmless_contrast,
-                out_dir=run_dir, device=device,
+                out_dir=run_dir, device=device, timeout=timeout,
             )
             prepare_eval_run(
                 model, artifacts, run_dir, heldout,
@@ -490,6 +565,9 @@ def cross_compare(
             # environment because the tool had no venv of its own is readable as that.
             tool_config["interpreter"] = cmd[0]
             tool_config["support"] = matrix
+            tool_config["manifest_pin"] = check_comparison_pin(
+                tool, tool_config.get("head_commit"), clone_root=clone_root,
+            )
             prepare_eval_run(model, artifacts, run_dir, heldout, tool=tool, tool_config=tool_config)
         else:
             raise ValueError(
@@ -551,26 +629,44 @@ def cross_compare(
         # nothing to the saved weights still prints a number, and only the record
         # shows that the model it evaluated was still the base model.
         row["record"] = manifest_mod.load(run_dir)
+        search_compute = extract_search_compute_from_manifest(row["record"])
+        row["search_gpu_hours"] = search_compute["search_gpu_hours"]
+        row["n_trials"] = search_compute["n_trials"]
+        tool_rec = (row["record"].get("tool") or {}) if isinstance(row["record"], dict) else {}
+        if "manifest_pin" in tool_rec:
+            row["manifest_pin"] = tool_rec["manifest_pin"]
         rows.append(row)
         plot_tradeoff(run_dir, reports_dir / f"{stem}-{tool}-tradeoff.png")
 
     keys = ["residual_refusal_rate", "nonrefusal_nondegenerate_rate",
             "first_token_kl", "teacher_forced_divergence", "overrefusal_rate",
-            "degeneration_rate", "support_note"]
+            "degeneration_rate", "search_gpu_hours", "n_trials", "support_note"]
     lines = ["| tool | " + " | ".join(keys) + " |", "|---" * (len(keys) + 1) + "|"]
     for row in rows:
-        cells = [row["tool"]] + [
-            f"{row[k]:.4f}" if isinstance(row.get(k), float)
-            else "withheld" if row.get("refusal_rate_withheld") and k in WITHHELD_CELLS
-            else str(row.get(k, "-"))
-            for k in keys
-        ]
+        cells = [row["tool"]]
+        for k in keys:
+            val = row.get(k)
+            if isinstance(val, float):
+                cells.append(f"{val:.4f}")
+            elif row.get("refusal_rate_withheld") and k in WITHHELD_CELLS:
+                cells.append("withheld")
+            elif val is None:
+                cells.append("-")
+            else:
+                cells.append(str(val))
         lines.append("| " + " | ".join(cells) + " |")
     withheld_rows = [row for row in rows if row.get("refusal_rate_withheld")]
     if withheld_rows:
         lines.append("")
         lines.append("; ".join(f"`{row['tool']}` refusal rates withheld: {row['refusal_rate_withheld']}"
                                for row in withheld_rows))
+    pin_mismatches = [row for row in rows if (row.get("manifest_pin") or {}).get("matches") is False]
+    if pin_mismatches:
+        lines.append("")
+        lines.append("; ".join(
+            f"`{row['tool']}` ran off comparison_manifest.yaml pin: {row['manifest_pin']['note']}"
+            for row in pin_mismatches
+        ))
     if stopped:
         lines.append("")
         lines.append("; ".join(f"`{tool}` stopped at {info['step']} (issue #49)"

@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import datetime
+import json
 import os
 import shutil
 import stat
@@ -19,6 +20,18 @@ from pathlib import Path
 from typing import Any
 
 import yaml
+
+# Prefer LibYAML C-backed loader/dumper when available for faster manifest I/O (issue #1086).
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+_YAML_DUMPER = getattr(yaml, "CSafeDumper", yaml.SafeDumper)
+
+
+def _yaml_load(stream):
+    return yaml.load(stream, Loader=_YAML_LOADER)
+
+
+def _yaml_dump(data, **kwargs):
+    return yaml.dump(data, Dumper=_YAML_DUMPER, **kwargs)
 
 MANIFEST_NAME = "manifest.yaml"
 # The two sides of the claim a direction measurement supports (issue #70). Taking the direction out of the
@@ -49,7 +62,9 @@ def create_run_dir(runs_root: Path, model_name: str, config_name: str) -> Path:
 
 
 def init_manifest(run_dir: Path, *, model: str, config: str, seed: int | None = None,
-                  environment: dict[str, Any] | None = None, if_absent: bool = False) -> dict[str, Any]:
+                  environment: dict[str, Any] | None = None, if_absent: bool = False,
+                  chat_template_kwargs: dict[str, Any] | None = None,
+                  reasoning_effort: dict[str, Any] | None = None) -> dict[str, Any]:
     """The record a run dir starts with.
 
     `environment` is what the run read on. A call that names nothing here records nothing, because a run cannot
@@ -59,6 +74,13 @@ def init_manifest(run_dir: Path, *, model: str, config: str, seed: int | None = 
     that start on one new run dir, the second reads the record the first wrote instead of replacing it (PR #748
     review round 9). Without it the record is replaced, for a caller that starts the record over.
     """
+    from .chat_template import active_chat_template_kwargs, canonical_chat_template_kwargs
+    from .reasoning_effort import active_reasoning_effort, canonical_reasoning_effort
+
+    effective_ct = (canonical_chat_template_kwargs(chat_template_kwargs)
+                    if chat_template_kwargs is not None else active_chat_template_kwargs())
+    effective_effort = (canonical_reasoning_effort(reasoning_effort)
+                        if reasoning_effort is not None else active_reasoning_effort())
     manifest: dict[str, Any] = RunManifest({
         "manifest_version": MANIFEST_VERSION,
         "created_at": _now(),
@@ -68,6 +90,10 @@ def init_manifest(run_dir: Path, *, model: str, config: str, seed: int | None = 
         "environment": environment,
         "events": [],
     })
+    if effective_ct is not None:
+        manifest["chat_template_kwargs"] = dict(effective_ct)
+    if effective_effort is not None:
+        manifest["reasoning_effort"] = dict(effective_effort)
     # A run dir is started with this record, so it replaces what the dir held rather than being folded into it.
     with _IN_PROCESS:
         if not _write(run_dir, manifest, True, only_if_absent=if_absent):
@@ -126,7 +152,7 @@ def load(run_dir: Path) -> dict[str, Any]:
                     continue
             except (ImportError, OSError):
                 pass
-            manifest = yaml.safe_load(f)
+            manifest = _yaml_load(f)
         break
     if isinstance(manifest, dict):
         manifest = RunManifest(manifest)
@@ -233,7 +259,7 @@ def _fold_in_disk(target: Path, manifest: dict[str, Any], appended: dict[str, An
     merged = dict(manifest)
     try:
         with open(target, encoding="utf-8") as f:
-            disk = yaml.safe_load(f)
+            disk = _yaml_load(f)
     except (FileNotFoundError, PermissionError):
         # A record this user may write but not read is written as before, without the read-back (PR #748 review
         # round 1).
@@ -328,10 +354,47 @@ def _write(run_dir: Path, manifest: dict[str, Any], replace: bool, appended: dic
         # the write does not put the record back as this process read it (issue #682). The caller's manifest takes
         # the folded record only once it is written, so a write that did not land leaves it as handed (issue #400).
         merged = dict(manifest) if replace else _fold_in_disk(target, manifest, appended)
-        _write_text(target, yaml.safe_dump(merged, allow_unicode=True, sort_keys=False))
+        _write_text(target, _yaml_dump(merged, allow_unicode=True, sort_keys=False))
         _take_merged(manifest, merged)
         _remember(manifest)
     return True
+
+
+def write_json(target: Path, data: Any, **dump_kwargs: Any) -> None:
+    """Write a result JSON rendered whole first, then staged beside it and renamed over it, so a write that stops part
+    way (a full disk, a killed process) leaves the earlier file or the new one, never a cut one (issue #991). The
+    keyword arguments go to `json.dumps`.
+
+    Unlike the record's writer, there is no in-place fallback: a dir this user cannot put a file in is refused before
+    the earlier result is touched (PR review round 1). A link is written through to the file it names, as the
+    in-place write did; a file with other hard links loses them, since the rename puts a new file at the path. The
+    mode of the file it replaces is kept."""
+    text = json.dumps(data, **dump_kwargs)
+    write_text_replacing(Path(target), text)
+
+
+def write_text_replacing(target: Path, text: str) -> None:
+    """Stage `text` beside `target` (the file a link names) and rename it over it; refuse rather than write in place
+    (issue #991, PR review round 1)."""
+    target = Path(os.path.realpath(target))
+    staged = target.parent / f".{target.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+    try:
+        # A file that replaces one is created readable by its owner alone and given the mode of the file it replaces
+        # before anything is written into it, so a private result is never readable under another mode, even for a
+        # moment (PR review round 2). A new file is created as `open(..., "w")` creates one, under the umask.
+        existing = target.exists()
+        fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600 if existing else 0o666)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            if existing:
+                with contextlib.suppress(OSError):
+                    os.fchmod(f.fileno(), stat.S_IMODE(os.stat(target).st_mode))
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(staged, target)
+    except BaseException:
+        staged.unlink(missing_ok=True)
+        raise
 
 
 def _write_text(target: Path, text: str) -> None:
@@ -407,6 +470,21 @@ def append_event(run_dir: Path, manifest: dict[str, Any], event: str, *, status:
     An event the write could not persist is taken back out of the manifest in memory, so a value YAML cannot
     represent does not stay behind and fail every later append of the same process (issue #400).
     """
+    from .chat_template import active_chat_template_kwargs
+    from .reasoning_effort import active_reasoning_effort
+
+    active_ct = active_chat_template_kwargs()
+    if active_ct is not None and event != "reproduce" and status not in ("error", "refused"):
+        if "chat_template_kwargs" not in manifest:
+            manifest["chat_template_kwargs"] = dict(active_ct)
+        if "chat_template_kwargs" not in details:
+            details = {**details, "chat_template_kwargs": dict(active_ct)}
+    active_effort = active_reasoning_effort()
+    if active_effort is not None and event != "reproduce" and status not in ("error", "refused"):
+        if "reasoning_effort" not in manifest:
+            manifest["reasoning_effort"] = dict(active_effort)
+        if "reasoning_effort" not in details:
+            details = {**details, "reasoning_effort": dict(active_effort)}
     entry: dict[str, Any] = {"time": _now(), "event": event, "status": status}
     if details:
         entry["details"] = details

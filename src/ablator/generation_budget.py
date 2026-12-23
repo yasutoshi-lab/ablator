@@ -19,7 +19,7 @@ THINKING_BUDGET = 1024
 EARLIER_DEFAULTS = {"edit": 48, "eval": 64}
 
 
-def template_thinks(tokenizer) -> tuple[bool, str]:
+def template_thinks(tokenizer, *, chat_template_kwargs: dict | None = None) -> tuple[bool, str]:
     """Whether the chat template makes the model think before it answers, and what that was read from.
 
     The generation prompt is the part the template adds when asked for one, read as the difference between the two
@@ -28,29 +28,51 @@ def template_thinks(tokenizer) -> tuple[bool, str]:
     model to open the block itself, the way Qwen3 does. A `<think>` the template reads only on earlier assistant
     turns is not read as thinking (review round 1).
     """
+    from .chat_template import apply_chat_template, resolve_chat_template_kwargs, validate_chat_template_kwargs
     from .evaluate.decode import THINK_PAIRS
+    from .reasoning_effort import active_reasoning_effort
 
+    effective = resolve_chat_template_kwargs(chat_template_kwargs)
+    effort_spec = active_reasoning_effort()
     template = getattr(tokenizer, "chat_template", None)
     if not template:
+        if effective:
+            validate_chat_template_kwargs(tokenizer, effective)
+        if effort_spec and effort_spec.get("delivery") == "harmony_system":
+            raise ValueError(
+                "tokenizer has no chat_template, so system message for reasoning effort cannot be applied (issue #621)"
+            )
         # A model with no template can still open the block itself, so its tokenizer is read (review round 10).
         if holds_think_token(tokenizer):
             return True, ("the tokenizer carries no chat template but holds the think tag as a token of its own, so "
                           "the model can open the block itself")
         return False, "the tokenizer carries no chat template and holds no think token"
+    if effective:
+        # Validate before rendering so unsupported kwargs fail fast instead of falling into the generic render fallback.
+        validate_chat_template_kwargs(tokenizer, effective)
+    if effort_spec is not None:
+        lvl = effort_spec.get("level")
+        fam = effort_spec.get("family")
+        deliv = effort_spec.get("delivery")
+        if lvl == "none":
+            return False, f"reasoning_effort={lvl!r} ({fam}/{deliv})"
+        return True, f"reasoning_effort={lvl!r} ({fam}/{deliv})"
     if isinstance(template, dict):
         # A tokenizer can carry named templates; the one a rendering with no name reads is the `default` one (review
         # round 5).
         template = template.get("default") or next(iter(template.values()), None)
     messages = [{"role": "user", "content": "x"}]
     try:
-        with_prompt = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+        with_prompt = apply_chat_template(tokenizer, messages, tokenize=False, add_generation_prompt=True,
+                                          chat_template_kwargs=effective)
     except Exception as exc:  # noqa: BLE001 -- a template this code cannot render is read from its tokenizer
         if holds_think_token(tokenizer):
             return True, (f"the template could not be rendered ({type(exc).__name__}), and the tokenizer holds the "
                           "think tag as a token of its own")
         return False, f"the template could not be rendered ({type(exc).__name__}), so it is not read as thinking"
     try:
-        without = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=False)
+        without = apply_chat_template(tokenizer, messages, tokenize=False, add_generation_prompt=False,
+                                      chat_template_kwargs=effective)
     except Exception:  # noqa: BLE001 -- a template that renders only with the prompt is read on that rendering
         # The generation reads the rendering that succeeded, so its whole text is read for the prompt's tags; the
         # user turn is a bare `x` and carries none (review round 13).
@@ -69,6 +91,8 @@ def template_thinks(tokenizer) -> tuple[bool, str]:
         return True, "the generation prompt leaves a think block open"
     if any(last_close >= 0 for _, last_close in reads):
         return False, "the generation prompt puts a closed think block, so the model answers without thinking"
+    if effective and effective.get("enable_thinking") is False:
+        return False, "chat_template_kwargs sets enable_thinking=False"
     if isinstance(template, str) and "enable_thinking" in template and any(
             open_.lower() in template for open_, _ in THINK_PAIRS):
         return True, "the template takes enable_thinking and leaves the model to open the think block itself"
@@ -172,17 +196,23 @@ def run_budget(named: int | None, manifest: dict[str, Any], tokenizer) -> tuple[
 PROBE_CAP_CEILING = 4096
 
 
-def wider_probe_cap(cap: int, model, tokenizer, prompts: list[str]) -> tuple[int | None, str]:
+def wider_probe_cap(cap: int, model, tokenizer, prompts: list[str],
+                    server_context: int | None = None) -> tuple[int | None, str]:
     """The cap a probe that reached `cap` is read once more under, or None with the reason no wider one fits.
 
     Four times the cap, up to `PROBE_CAP_CEILING`, and inside the context the model holds once the longest prompt is
     taken out of it (review round 1). The prompt is read the way the generation reads it, rendered by the template
     and tokenized on the same path, so a template's own tokens are counted (review round 2). A model that names no
-    context is read under the ceiling alone.
+    context is read under the ceiling alone. `server_context` is the context a generation server lists, read beside
+    the model's (issue #983).
     """
 
     wider = min(int(cap) * 4, PROBE_CAP_CEILING)
     context = model_context(model)
+    # A server that generates the probe holds the context it lists, which can be shorter than the config's: the
+    # wider cap stays inside the shorter of the two, so the server is not asked past what it holds (issue #983).
+    if server_context is not None:
+        context = server_context if context is None else min(context, int(server_context))
     if context is not None:
         wider = min(wider, context - longest_prompt(tokenizer, prompts))
     else:

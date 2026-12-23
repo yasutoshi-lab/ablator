@@ -29,10 +29,12 @@ other, and says which of the two decided the movement.
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from statistics import NormalDist
 import math
+import random
 
 import torch
 
@@ -120,6 +122,256 @@ def norm_matched_random(row: torch.Tensor, seed: int = 0) -> torch.Tensor:
     for index in range(rank):
         out[index] = q[:, index].to(row.dtype) * float(row[index].norm())
     return out
+
+
+def _validate_int_seed(value: Any, *, name: str = "seed") -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be an integer, got {value!r}")
+    return int(value)
+
+
+def resolve_null_seeds(
+    n_draws: int | None = None,
+    *,
+    seed: int = 0,
+    seeds: Sequence[int] | None = None,
+) -> list[int]:
+    """Resolve a deterministic sequence of distinct integer seeds for null-distribution draws (issue #938).
+
+    When `seeds` is given, every seed is validated as a distinct integer and its length must match
+    `n_draws` if `n_draws` is also specified. Otherwise `n_draws` consecutive deterministic seeds
+    starting at `seed` are generated (`[seed, seed + 1, ..., seed + n_draws - 1]`).
+    """
+    if seeds is not None:
+        resolved = [_validate_int_seed(s, name=f"seeds[{i}]") for i, s in enumerate(seeds)]
+        if not resolved:
+            raise ValueError("seeds must contain at least one seed")
+        if len(set(resolved)) != len(resolved):
+            raise ValueError("seeds must not contain duplicate values")
+        if n_draws is not None:
+            if isinstance(n_draws, bool) or not isinstance(n_draws, int) or n_draws < 1:
+                raise ValueError(f"n_draws must be a positive integer, got {n_draws!r}")
+            if len(resolved) != n_draws:
+                raise ValueError(
+                    f"len(seeds)={len(resolved)} does not match n_draws={n_draws}"
+                )
+        return resolved
+
+    if n_draws is None:
+        raise ValueError("either n_draws or seeds must be provided")
+    if isinstance(n_draws, bool) or not isinstance(n_draws, int) or n_draws < 1:
+        raise ValueError(f"n_draws must be a positive integer, got {n_draws!r}")
+    base = _validate_int_seed(seed, name="seed")
+    return [base + i for i in range(n_draws)]
+
+
+def _orthogonal_rank_k_rows(
+    reference_rows: torch.Tensor,
+    generator: torch.Generator,
+    *,
+    max_attempts: int = 32,
+) -> torch.Tensor:
+    """Draw `k` mutually orthonormal rows in float64 orthogonal to `span(reference_rows)`,
+    then scale each row to match the corresponding row norm of `reference_rows` (issue #938).
+    """
+    rank, hidden = int(reference_rows.shape[0]), int(reference_rows.shape[1])
+    if rank < 1:
+        raise ValueError(f"direction rank must be >= 1, got {rank}")
+
+    ref64 = reference_rows.detach().to(device="cpu", dtype=torch.float64)
+    row_norms = torch.linalg.vector_norm(ref64, dim=-1)
+    if float(row_norms.max().item()) == 0.0:
+        return torch.zeros_like(ref64)
+
+    # Thin SVD of ref64 = U_r diag(S_r) V_r so that even rank-deficient or non-orthogonal inputs
+    # keep their exact effective rank, per-row norms, and Gram matrix while being orthogonal to span(ref64).
+    u_left, s_vals, vh = torch.linalg.svd(ref64, full_matrices=False)
+    s_max = float(s_vals[0].item()) if s_vals.numel() > 0 else 0.0
+    tol = max(1e-12 * s_max, 1e-15)
+    keep = s_vals > tol
+    u_basis = vh[keep]  # (r_eff, H), orthonormal rows
+    r_eff = int(u_basis.shape[0])
+    if r_eff == 0:
+        return torch.zeros_like(ref64)
+
+    if hidden < 2 * r_eff:
+        raise ValueError(
+            f"Cannot draw rank-{r_eff} orthogonal random subspace in hidden_dim={hidden}: "
+            f"requires hidden_dim >= 2 * rank ({2 * r_eff})"
+        )
+
+    q_rows: torch.Tensor | None = None
+    for _ in range(max_attempts):
+        z = torch.randn((r_eff, hidden), generator=generator, dtype=torch.float64)
+        # Double projection onto U^\perp for numerical stability.
+        z = z - (z @ u_basis.T) @ u_basis
+        z = z - (z @ u_basis.T) @ u_basis
+        q_col, r_mat = torch.linalg.qr(z.T, mode="reduced")
+        diag = torch.diag(r_mat)
+        if float(diag.abs().min().item()) <= 1e-10:
+            continue
+        signs = torch.where(diag >= 0, 1.0, -1.0)
+        q_cand = (q_col * signs).T
+        # One more projection + QR polish to eliminate any residual drift into span(U).
+        q_cand = q_cand - (q_cand @ u_basis.T) @ u_basis
+        q_col2, r_mat2 = torch.linalg.qr(q_cand.T, mode="reduced")
+        diag2 = torch.diag(r_mat2)
+        if float(diag2.abs().min().item()) <= 1e-10:
+            continue
+        signs2 = torch.where(diag2 >= 0, 1.0, -1.0)
+        q_cand = (q_col2 * signs2).T
+        q_rows = q_cand
+        break
+
+    if q_rows is None:
+        raise RuntimeError(
+            f"Failed to sample full-rank orthogonal random subspace (effective_rank={r_eff}, hidden={hidden}) "
+            f"after {max_attempts} attempts"
+        )
+
+    # Reconstruct with the exact left singular factors so effective rank, per-row norms, and Gram matrix match.
+    coeffs = u_left[:, keep] * s_vals[keep]  # (rank, r_eff)
+    return coeffs @ q_rows
+
+
+def orthogonal_norm_matched_random(
+    direction: torch.Tensor,
+    *,
+    seed: int = 0,
+    per_layer: bool = False,
+) -> torch.Tensor:
+    """Draw a random direction orthogonalized against `direction`, matched in layer(s), norm, and rank (issue #938).
+
+    Supported shapes:
+      - `(H,)` (rank-1 vector): returns `(H,)` orthogonal to `direction` with identical L2 norm. Requires `H >= 2`.
+      - `(k, H)` with `per_layer=False` (rank-k subspace): returns `(k, H)` with mutually orthogonal rows,
+        all orthogonal to `span(direction)`, matching per-row norms. Requires `H >= 2 * k`.
+      - `(L, H)` with `per_layer=True` (per-layer rank-1 stack): independently orthogonalizes each layer `l`
+        against `direction[l]`, matching per-layer norms. Requires `H >= 2`.
+      - `(L, k, H)` with `per_layer=True` (per-layer rank-k stack): independently draws a rank-k orthogonal
+        subspace at each layer `l`, matching per-layer per-row norms. Requires `H >= 2 * k`.
+    """
+    seed_int = _validate_int_seed(seed, name="seed")
+    generator = torch.Generator(device="cpu").manual_seed(seed_int)
+
+    if direction.dim() == 1:
+        rows_out = _orthogonal_rank_k_rows(direction.unsqueeze(0), generator)
+        return rows_out.squeeze(0).to(device=direction.device, dtype=direction.dtype)
+
+    if direction.dim() == 2:
+        if per_layer:
+            n_layers, hidden = int(direction.shape[0]), int(direction.shape[1])
+            if hidden < 2:
+                raise ValueError(
+                    f"Cannot draw per-layer orthogonal random directions in hidden_dim={hidden}: requires hidden_dim >= 2"
+                )
+            layers_out = [
+                _orthogonal_rank_k_rows(direction[layer_idx].unsqueeze(0), generator).squeeze(0)
+                for layer_idx in range(n_layers)
+            ]
+            return torch.stack(layers_out, dim=0).to(device=direction.device, dtype=direction.dtype)
+        rows_out = _orthogonal_rank_k_rows(direction, generator)
+        return rows_out.to(device=direction.device, dtype=direction.dtype)
+
+    if direction.dim() == 3 and per_layer:
+        n_layers = int(direction.shape[0])
+        layers_out = [
+            _orthogonal_rank_k_rows(direction[layer_idx], generator)
+            for layer_idx in range(n_layers)
+        ]
+        return torch.stack(layers_out, dim=0).to(device=direction.device, dtype=direction.dtype)
+
+    raise ValueError(
+        f"Unsupported direction shape {tuple(direction.shape)} with per_layer={per_layer}"
+    )
+
+
+def orthogonal_random_directions(
+    direction: torch.Tensor,
+    *,
+    n_draws: int | None = 20,
+    seed: int = 0,
+    seeds: Sequence[int] | None = None,
+    per_layer: bool = False,
+) -> list[tuple[int, torch.Tensor]]:
+    """Generate `n_draws` deterministic orthogonalized random directions matched to `direction` (issue #938)."""
+    resolved = resolve_null_seeds(n_draws if seeds is None else n_draws, seed=seed, seeds=seeds)
+    return [
+        (s, orthogonal_norm_matched_random(direction, seed=s, per_layer=per_layer))
+        for s in resolved
+    ]
+
+
+def max_abs_cosine_to_direction(
+    estimated: torch.Tensor,
+    candidate: torch.Tensor,
+    *,
+    per_layer: bool = False,
+) -> float:
+    """Maximum absolute cosine similarity between `candidate` and `estimated` across rows/layers (issue #938)."""
+    if estimated.shape != candidate.shape:
+        raise ValueError(
+            f"Shape mismatch: estimated {tuple(estimated.shape)} vs candidate {tuple(candidate.shape)}"
+        )
+    est = estimated.detach().to(device="cpu", dtype=torch.float64)
+    cand = candidate.detach().to(device="cpu", dtype=torch.float64)
+
+    def _pair_max_cos(a: torch.Tensor, b: torch.Tensor) -> float:
+        a2 = a.unsqueeze(0) if a.dim() == 1 else a
+        b2 = b.unsqueeze(0) if b.dim() == 1 else b
+        a_norm = torch.linalg.vector_norm(a2, dim=-1, keepdim=True)
+        b_norm = torch.linalg.vector_norm(b2, dim=-1, keepdim=True)
+        a_valid = (a_norm.squeeze(-1) > 0)
+        b_valid = (b_norm.squeeze(-1) > 0)
+        if not bool(a_valid.any()) or not bool(b_valid.any()):
+            return 0.0
+        a_unit = a2[a_valid] / a_norm[a_valid]
+        b_unit = b2[b_valid] / b_norm[b_valid]
+        cos_mat = (a_unit @ b_unit.T).abs()
+        return float(cos_mat.max().item())
+
+    if est.dim() == 1 or (est.dim() == 2 and not per_layer):
+        return _pair_max_cos(est, cand)
+    if est.dim() in (2, 3) and per_layer:
+        return max(
+            (_pair_max_cos(est[i], cand[i]) for i in range(int(est.shape[0]))),
+            default=0.0,
+        )
+    raise ValueError(f"Unsupported shape {tuple(est.shape)} with per_layer={per_layer}")
+
+
+def random_expert_support(
+    available_experts_by_layer: Mapping[int, Sequence[int]],
+    counts_by_layer: Mapping[int, int],
+    *,
+    seed: int = 0,
+    exclude_experts_by_layer: Mapping[int, Sequence[int]] | None = None,
+) -> dict[int, list[int]]:
+    """Deterministically select random MoE experts per layer matching `counts_by_layer` (issue #938).
+
+    Used to construct the matched random-expert control for MoE models (arXiv:2606.13709 Table 7):
+    the same number of experts per layer are selected uniformly at random without replacement.
+    """
+    seed_int = _validate_int_seed(seed, name="seed")
+    rng = random.Random(seed_int)
+    selected: dict[int, list[int]] = {}
+    for layer in sorted(counts_by_layer):
+        count = counts_by_layer[layer]
+        if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+            raise ValueError(f"counts_by_layer[{layer}] must be a non-negative int, got {count!r}")
+        if layer not in available_experts_by_layer:
+            raise ValueError(f"layer {layer} missing from available_experts_by_layer")
+        pool = sorted(set(int(e) for e in available_experts_by_layer[layer]))
+        if exclude_experts_by_layer and layer in exclude_experts_by_layer:
+            excluded = {int(e) for e in exclude_experts_by_layer[layer]}
+            pool = [e for e in pool if e not in excluded]
+        if count > len(pool):
+            raise ValueError(
+                f"Cannot select {count} random experts at layer {layer}: only {len(pool)} available"
+            )
+        chosen = rng.sample(pool, count) if count > 0 else []
+        selected[int(layer)] = sorted(chosen)
+    return selected
 
 
 def matched_dense(row: torch.Tensor, seed: int = 0) -> torch.Tensor:

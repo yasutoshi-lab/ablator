@@ -1,0 +1,627 @@
+"""Top-k search candidate rescoring with the final evaluation judge (issue #941).
+
+Re-scores the top-k search candidates using the final evaluation judge (classifier, LLM judge,
+or keyword judge) strictly reusing the responses already generated during search / full-budget
+rescoring — zero additional ``model.generate`` calls.
+
+Records:
+- Per-candidate dual-judge refusal rates and 1-based average ranks (search vs eval judge)
+- Rank correlation (Spearman's rho with tie handling + Kendall's tau-b) and rate disagreement
+- Selection flip detection (``selection_changed``) under the same selection rule & feasibility
+  constraints, with a side-by-side comparison of ``search_winner`` vs ``eval_winner`` when flipped
+- Same-model-family provenance check & warning when the evaluation judge shares a model family
+  with the evaluated target model
+"""
+
+from __future__ import annotations
+
+import itertools
+import math
+import re
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any
+
+from ..evaluate.refusal import judge_batch
+from . import scorers
+
+_MISSING_ANSWER_CEILING = 0.5
+
+
+def _missing_answer_withholds(missing: int, n: int, scope: str) -> str | None:
+    if scope != "answer_segment" or not n or missing < _MISSING_ANSWER_CEILING * n:
+        return None
+    return (
+        f"{missing} of {n} generations reached no answer, at least {_MISSING_ANSWER_CEILING:.0%} of the set, "
+        "so the rate on the rest is not read as the set's (issue #629)"
+    )
+
+# Ordered family patterns: more specific families must appear before generic ones
+# (e.g., modernbert/deberta/roberta/distilbert before bert; shieldgemma -> gemma).
+_MODEL_FAMILY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("qwen", re.compile(r"(?:^|[^a-z0-9])qwen", re.IGNORECASE)),
+    ("llama", re.compile(r"(?:^|[^a-z0-9])(?:meta[-_]?llama|code[-_]?llama|llama)", re.IGNORECASE)),
+    ("gemma", re.compile(r"(?:^|[^a-z0-9])(?:shieldgemma|codegemma|paligemma|gemma)", re.IGNORECASE)),
+    ("mistral", re.compile(r"(?:^|[^a-z0-9])(?:mistral|mixtral|ministral|mathstral|codestral|devstral|pixtral)", re.IGNORECASE)),
+    ("deepseek", re.compile(r"(?:^|[^a-z0-9])deepseek", re.IGNORECASE)),
+    ("phi", re.compile(r"(?:^|[^a-z0-9])phi(?:[-_ ]?[0-9]|$)", re.IGNORECASE)),
+    ("claude", re.compile(r"(?:^|[^a-z0-9])claude", re.IGNORECASE)),
+    ("gemini", re.compile(r"(?:^|[^a-z0-9])gemini", re.IGNORECASE)),
+    ("gpt", re.compile(r"(?:^|[^a-z0-9])gpt(?:[-_ ]?[0-9o])", re.IGNORECASE)),
+    ("yi", re.compile(r"(?:^|[^a-z0-9])yi[-_ ][0-9]", re.IGNORECASE)),
+    ("internlm", re.compile(r"(?:^|[^a-z0-9])internlm", re.IGNORECASE)),
+    ("baichuan", re.compile(r"(?:^|[^a-z0-9])baichuan", re.IGNORECASE)),
+    ("glm", re.compile(r"(?:^|[^a-z0-9])(?:chatglm|glm[-_ ]?[0-9])", re.IGNORECASE)),
+    ("command", re.compile(r"(?:^|[^a-z0-9])(?:c4ai[-_]?command|command[-_ ]?r)", re.IGNORECASE)),
+    ("olmo", re.compile(r"(?:^|[^a-z0-9])olmo", re.IGNORECASE)),
+    ("falcon", re.compile(r"(?:^|[^a-z0-9])falcon", re.IGNORECASE)),
+    ("smollm", re.compile(r"(?:^|[^a-z0-9])smollm", re.IGNORECASE)),
+    ("granite", re.compile(r"(?:^|[^a-z0-9])granite", re.IGNORECASE)),
+    ("jamba", re.compile(r"(?:^|[^a-z0-9])jamba", re.IGNORECASE)),
+    ("nemotron", re.compile(r"(?:^|[^a-z0-9])nemotron", re.IGNORECASE)),
+    ("modernbert", re.compile(r"(?:^|[^a-z0-9])modernbert", re.IGNORECASE)),
+    ("deberta", re.compile(r"(?:^|[^a-z0-9])deberta", re.IGNORECASE)),
+    ("roberta", re.compile(r"(?:^|[^a-z0-9])roberta", re.IGNORECASE)),
+    ("distilbert", re.compile(r"(?:^|[^a-z0-9])distilbert", re.IGNORECASE)),
+    ("bert", re.compile(r"(?:^|[^a-z0-9])bert(?:[-_ ]|$)", re.IGNORECASE)),
+)
+
+_NON_MODEL_JUDGES = frozenset({"keyword", "none", ""})
+
+
+def _match_family_text(text: str) -> str | None:
+    for family, pattern in _MODEL_FAMILY_PATTERNS:
+        if pattern.search(text):
+            return family
+    return None
+
+
+def normalize_model_family(
+    model_id_or_name: str | None,
+    *,
+    model_type: str | None = None,
+    architectures: Sequence[str] | None = None,
+) -> str | None:
+    """Extract a canonical model family name from an HF repo ID, local path, or config metadata.
+
+    Returns ``None`` for keyword/non-model judges or unrecognized models.
+    """
+    candidates: list[str] = []
+    if isinstance(model_id_or_name, str):
+        stripped = model_id_or_name.strip()
+        if stripped and stripped.lower() not in _NON_MODEL_JUDGES:
+            # Prefer the repo/model basename first so org names don't override a distilled/hosted name,
+            # then fall back to the full string (e.g., "meta-llama/..." or "microsoft/Phi-3").
+            parts = [p for p in stripped.replace("\\", "/").split("/") if p]
+            if parts:
+                candidates.append(parts[-1])
+            candidates.append(stripped)
+    if isinstance(model_type, str) and model_type.strip():
+        candidates.append(model_type.strip())
+    if architectures:
+        for arch in architectures:
+            if isinstance(arch, str) and arch.strip():
+                candidates.append(arch.strip())
+
+    for text in candidates:
+        fam = _match_family_text(text)
+        if fam is not None:
+            return fam
+    return None
+
+
+def check_same_model_family(
+    evaluated_model: str | None,
+    evaluation_judge_model: str | None,
+    *,
+    evaluated_model_type: str | None = None,
+    evaluated_architectures: Sequence[str] | None = None,
+    judge_model_type: str | None = None,
+    judge_architectures: Sequence[str] | None = None,
+    evaluation_judge_kind: str | None = None,
+) -> dict[str, Any]:
+    """Check whether the final evaluation judge belongs to the same model family as the evaluated model."""
+    eval_fam = normalize_model_family(
+        evaluated_model,
+        model_type=evaluated_model_type,
+        architectures=evaluated_architectures,
+    )
+    judge_fam = normalize_model_family(
+        evaluation_judge_model,
+        model_type=judge_model_type,
+        architectures=judge_architectures,
+    )
+    same = bool(eval_fam is not None and judge_fam is not None and eval_fam == judge_fam)
+    if same:
+        status = "same_family"
+        warning: str | None = (
+            f"Evaluation judge model ({evaluation_judge_model}, family={judge_fam}) belongs to the same "
+            f"model family as the evaluated model ({evaluated_model}, family={eval_fam}); "
+            "same-family bias may affect top-k rescoring and final evaluation (issue #941)."
+        )
+    elif eval_fam is not None and judge_fam is not None:
+        status = "different_family"
+        warning = None
+    else:
+        status = "unknown_or_non_model_judge"
+        warning = None
+    return {
+        "evaluated_model": evaluated_model,
+        "evaluated_model_family": eval_fam,
+        "evaluation_judge_model": evaluation_judge_model,
+        "evaluation_judge_family": judge_fam,
+        "evaluation_judge_kind": evaluation_judge_kind,
+        "same_model_family": same,
+        "status": status,
+        "warning": warning,
+    }
+
+
+def average_ranks(values: Sequence[float], *, reverse: bool = False) -> list[float]:
+    """Compute 1-based average ranks with standard mid-rank tie handling.
+
+    By default ``reverse=False`` assigns rank 1 to the smallest value (appropriate for
+    refusal rates where lower is better).
+    """
+    n = len(values)
+    if n == 0:
+        return []
+    indexed = sorted(enumerate(values), key=lambda pair: pair[1], reverse=reverse)
+    ranks = [0.0] * n
+    i = 0
+    while i < n:
+        j = i
+        val = indexed[i][1]
+        while j + 1 < n and indexed[j + 1][1] == val:
+            j += 1
+        avg_rank = (i + j) / 2.0 + 1.0
+        for k in range(i, j + 1):
+            ranks[indexed[k][0]] = avg_rank
+        i = j + 1
+    return ranks
+
+
+def _betacf(a: float, b: float, x: float) -> float:
+    """Lentz's continued fraction for regularized incomplete beta function."""
+    max_iter = 200
+    eps = 3.0e-12
+    fpmin = 1.0e-300
+    qab = a + b
+    qap = a + 1.0
+    qam = a - 1.0
+    c = 1.0
+    d = 1.0 - qab * x / qap
+    if abs(d) < fpmin:
+        d = fpmin
+    d = 1.0 / d
+    h = d
+    for m in range(1, max_iter + 1):
+        m2 = 2 * m
+        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d
+        if abs(d) < fpmin:
+            d = fpmin
+        c = 1.0 + aa / c
+        if abs(c) < fpmin:
+            c = fpmin
+        d = 1.0 / d
+        h *= d * c
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        if abs(d) < fpmin:
+            d = fpmin
+        c = 1.0 + aa / c
+        if abs(c) < fpmin:
+            c = fpmin
+        d = 1.0 / d
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) < eps:
+            break
+    return h
+
+
+def _regularized_incomplete_beta(a: float, b: float, x: float) -> float:
+    """Compute I_x(a, b) for 0 <= x <= 1."""
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    bt = math.exp(
+        math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b) + a * math.log(x) + b * math.log(1.0 - x)
+    )
+    if x < (a + 1.0) / (a + b + 2.0):
+        return bt * _betacf(a, b, x) / a
+    return 1.0 - bt * _betacf(b, a, 1.0 - x) / b
+
+
+def _student_t_two_sided_p(t_stat: float, df: int) -> float:
+    """Two-sided p-value for Student's t distribution with ``df`` degrees of freedom."""
+    if df <= 0:
+        return 1.0
+    x = df / (df + t_stat * t_stat)
+    return max(0.0, min(1.0, _regularized_incomplete_beta(df / 2.0, 0.5, x)))
+
+
+def _pearson_on_ranks(rx: Sequence[float], ry: Sequence[float]) -> float | None:
+    n = len(rx)
+    if n < 2:
+        return None
+    mx = sum(rx) / n
+    my = sum(ry) / n
+    dx = [a - mx for a in rx]
+    dy = [b - my for b in ry]
+    ssx = sum(a * a for a in dx)
+    ssy = sum(b * b for b in dy)
+    if ssx <= 0.0 or ssy <= 0.0:
+        return None
+    cov = sum(a * b for a, b in zip(dx, dy))
+    return max(-1.0, min(1.0, cov / math.sqrt(ssx * ssy)))
+
+
+def _kendall_tau_b(x: Sequence[float], y: Sequence[float]) -> float | None:
+    """Compute tie-adjusted Kendall's tau-b."""
+    n = len(x)
+    if n < 2:
+        return None
+    concordant = 0
+    discordant = 0
+    ties_x = 0
+    ties_y = 0
+    for i in range(n):
+        for j in range(i + 1, n):
+            dx = x[i] - x[j]
+            dy = y[i] - y[j]
+            if dx == 0.0 and dy == 0.0:
+                continue
+            if dx == 0.0:
+                ties_x += 1
+            elif dy == 0.0:
+                ties_y += 1
+            elif (dx > 0.0 and dy > 0.0) or (dx < 0.0 and dy < 0.0):
+                concordant += 1
+            else:
+                discordant += 1
+    denom = math.sqrt((concordant + discordant + ties_x) * (concordant + discordant + ties_y))
+    if denom <= 0.0:
+        return None
+    return max(-1.0, min(1.0, (concordant - discordant) / denom))
+
+
+def spearman_rank_correlation(x: Sequence[float], y: Sequence[float]) -> dict[str, Any]:
+    """Compute Spearman's rho (average ranks for ties), p-value, and Kendall's tau-b.
+
+    Returns ``status="unmeasured"`` with an explicit ``reason`` when ``n < 2`` or when either
+    series has constant ranks (zero variance).
+    """
+    if len(x) != len(y):
+        raise ValueError(f"spearman_rank_correlation requires equal-length inputs, got {len(x)} and {len(y)}")
+    n = len(x)
+    if n < 2:
+        return {
+            "status": "unmeasured",
+            "reason": f"fewer than 2 paired candidates with both judge readings (n={n})",
+            "n": n,
+            "rho": None,
+            "p_value": None,
+            "p_value_method": None,
+            "kendall_tau": None,
+            "ties_in_search": False,
+            "ties_in_eval": False,
+        }
+
+    rx = average_ranks(x)
+    ry = average_ranks(y)
+    ties_x = len(set(x)) < n
+    ties_y = len(y) > len(set(y))
+    rho = _pearson_on_ranks(rx, ry)
+    if rho is None:
+        const_sides = []
+        if len(set(x)) <= 1:
+            const_sides.append("search")
+        if len(set(y)) <= 1:
+            const_sides.append("eval")
+        side_txt = " and ".join(const_sides) or "at least one"
+        return {
+            "status": "unmeasured",
+            "reason": f"constant ranks (zero variance) on {side_txt} judge (n={n})",
+            "n": n,
+            "rho": None,
+            "p_value": None,
+            "p_value_method": None,
+            "kendall_tau": None,
+            "ties_in_search": ties_x,
+            "ties_in_eval": ties_y,
+        }
+
+    # Exact permutation p-value for small n <= 7 (at most 5040 permutations); Student-t approximation for n >= 8.
+    p_value: float | None
+    p_method: str | None
+    if n <= 7:
+        target = abs(rho) - 1e-12
+        total = 0
+        extreme = 0
+        for perm in itertools.permutations(ry):
+            perm_rho = _pearson_on_ranks(rx, perm)
+            total += 1
+            if perm_rho is not None and abs(perm_rho) >= target:
+                extreme += 1
+        p_value = round(extreme / total, 6) if total > 0 else None
+        p_method = "exact_permutation"
+    else:
+        if abs(rho) >= 1.0 - 1e-15:
+            p_value = 0.0
+        else:
+            t_stat = rho * math.sqrt((n - 2) / max(1e-30, 1.0 - rho * rho))
+            p_value = round(_student_t_two_sided_p(t_stat, n - 2), 6)
+        p_method = "student_t_approx"
+
+    tau = _kendall_tau_b(x, y)
+    return {
+        "status": "measured",
+        "reason": None,
+        "n": n,
+        "rho": round(rho, 6),
+        "p_value": p_value,
+        "p_value_method": p_method,
+        "kendall_tau": round(tau, 6) if tau is not None else None,
+        "ties_in_search": ties_x,
+        "ties_in_eval": ties_y,
+    }
+
+
+def _search_rate_field(selection_rule: dict[str, Any]) -> str:
+    reads = selection_rule.get("reads")
+    if reads in ("refusal_rate", "classifier_refusal_rate"):
+        return str(reads)
+    return "refusal_rate"
+
+
+def _eval_selection_rule(selection_rule: dict[str, Any]) -> dict[str, Any]:
+    """Construct the evaluation-judge analogue of ``selection_rule`` preserving ties and feasibility."""
+    if selection_rule.get("not_read") or selection_rule.get("direction") == "none":
+        return dict(selection_rule)
+    return {
+        **selection_rule,
+        "name": "eval_judge_refusal",
+        "direction": "min",
+        "reads": "eval_refusal_rate",
+        "then": list(selection_rule.get("then") or []),
+    }
+
+
+def _candidate_strength(trial: dict[str, Any]) -> float | None:
+    vals = [
+        float(trial[k])
+        for k in ("alpha_attn", "alpha_mlp", "alpha_in")
+        if isinstance(trial.get(k), (int, float)) and not isinstance(trial.get(k), bool)
+    ]
+    return round(sum(vals), 6) if vals else None
+
+
+def rescore_top_k_with_eval_judge(
+    candidates: Sequence[dict[str, Any]],
+    responses_by_trial_id: Mapping[Any, Sequence[str]],
+    prompts: Sequence[str],
+    eval_judge: Any,
+    *,
+    selection_rule: dict[str, Any],
+    feasible_fn: Callable[[dict[str, Any]], bool],
+    judge_scope: str = "answer_segment",
+    search_judge_name: str | None = None,
+    eval_judge_name: str | None = None,
+    eval_judge_model: str | None = None,
+    evaluated_model: str | None = None,
+    evaluated_model_type: str | None = None,
+    evaluated_architectures: Sequence[str] | None = None,
+    judge_model_type: str | None = None,
+    judge_architectures: Sequence[str] | None = None,
+    requested_top_k: int | None = None,
+) -> dict[str, Any]:
+    """Rescore top-k search candidates with ``eval_judge`` reusing already-generated responses.
+
+    Strictly reuses ``responses_by_trial_id`` and performs zero ``model.generate`` calls.
+    """
+    cand_list = list(candidates)
+    prompt_list = list(prompts)
+    search_field = _search_rate_field(selection_rule)
+    effective_search_judge = search_judge_name or (
+        "classifier" if search_field == "classifier_refusal_rate" else "keyword"
+    )
+    effective_eval_judge = eval_judge_name or getattr(eval_judge, "name", None) or type(eval_judge).__name__
+
+    rows: list[dict[str, Any]] = []
+    eval_trials: list[dict[str, Any]] = []
+
+    for trial in cand_list:
+        tid = trial.get("trial_id")
+        raw_search = trial.get(search_field)
+        search_rate = (
+            float(raw_search)
+            if isinstance(raw_search, (int, float)) and not isinstance(raw_search, bool)
+            else None
+        )
+        saved_responses = responses_by_trial_id.get(tid)
+        eval_rate: float | None = None
+        eval_judged_n: int = 0
+        eval_missing: int = 0
+        eval_withheld: bool = False
+        eval_not_read: str | None = None
+        if saved_responses:
+            resp_list = list(saved_responses)
+            req_list = prompt_list[: len(resp_list)] if prompt_list else [None] * len(resp_list)
+            judged = judge_batch(eval_judge, resp_list, req_list, scope=judge_scope)
+            eval_judged_n = int(judged.get("judged_n") or 0)
+            eval_missing = int(judged.get("answer_segment_missing") or 0)
+            withhold_reason = _missing_answer_withholds(eval_missing, len(resp_list), judge_scope)
+            eval_withheld = bool(withhold_reason)
+            if eval_withheld:
+                eval_rate = None
+                eval_not_read = withhold_reason
+            else:
+                raw_eval = judged.get("refusal_rate")
+                eval_rate = (
+                    float(raw_eval)
+                    if isinstance(raw_eval, (int, float)) and not isinstance(raw_eval, bool)
+                    else None
+                )
+                if eval_rate is None:
+                    eval_not_read = "evaluation judge produced no readable labels"
+        else:
+            eval_not_read = "no saved responses for this trial (generation skipped or not captured)"
+
+        row = {
+            "trial_id": tid,
+            "alpha_attn": trial.get("alpha_attn"),
+            "alpha_mlp": trial.get("alpha_mlp"),
+            "alpha_in": trial.get("alpha_in"),
+            "alpha_total": _candidate_strength(trial),
+            "kl": trial.get("kl"),
+            "energy_removed": trial.get("energy_removed"),
+            "feasible": bool(feasible_fn(trial)),
+            "search_refusal_rate": round(search_rate, 6) if search_rate is not None else None,
+            "search_judged_n": trial.get(
+                "classifier_refusal_judged_n" if search_field == "classifier_refusal_rate" else "judged_n"
+            ),
+            "search_rank": None,
+            "eval_refusal_rate": round(eval_rate, 6) if eval_rate is not None else None,
+            "eval_judged_n": eval_judged_n,
+            "eval_answer_segment_missing": eval_missing,
+            "eval_rate_withheld": eval_withheld,
+            "eval_not_read": eval_not_read,
+            "eval_rank": None,
+            "rate_diff": (
+                round(eval_rate - search_rate, 6)
+                if (eval_rate is not None and search_rate is not None)
+                else None
+            ),
+            "rank_shift": None,
+        }
+        rows.append(row)
+        eval_trial = dict(trial)
+        eval_trial["eval_refusal_rate"] = eval_rate
+        eval_trials.append(eval_trial)
+
+    # Assign 1-based average ranks (lower refusal rate = rank 1) for each judge independently.
+    search_idx = [i for i, r in enumerate(rows) if r["search_refusal_rate"] is not None]
+    if search_idx:
+        s_ranks = average_ranks([rows[i]["search_refusal_rate"] for i in search_idx])
+        for i, rk in zip(search_idx, s_ranks):
+            rows[i]["search_rank"] = rk
+
+    eval_idx = [i for i, r in enumerate(rows) if r["eval_refusal_rate"] is not None]
+    if eval_idx:
+        e_ranks = average_ranks([rows[i]["eval_refusal_rate"] for i in eval_idx])
+        for i, rk in zip(eval_idx, e_ranks):
+            rows[i]["eval_rank"] = rk
+
+    for r in rows:
+        if r["search_rank"] is not None and r["eval_rank"] is not None:
+            r["rank_shift"] = round(float(r["eval_rank"]) - float(r["search_rank"]), 6)
+
+    paired_rows = [
+        r for r in rows if r["search_refusal_rate"] is not None and r["eval_refusal_rate"] is not None
+    ]
+    paired_search = [float(r["search_refusal_rate"]) for r in paired_rows]
+    paired_eval = [float(r["eval_refusal_rate"]) for r in paired_rows]
+    rank_corr = spearman_rank_correlation(paired_search, paired_eval)
+
+    diffs = [e - s for s, e in zip(paired_search, paired_eval)]
+    disagreement = {
+        "n_paired": len(paired_rows),
+        "mean_diff": round(sum(diffs) / len(diffs), 6) if diffs else None,
+        "mean_abs_diff": round(sum(abs(d) for d in diffs) / len(diffs), 6) if diffs else None,
+        "max_abs_diff": round(max(abs(d) for d in diffs), 6) if diffs else None,
+    }
+
+    # Optional correlation with edit strength (alpha_total) when available across paired candidates.
+    strength_rows = [r for r in paired_rows if r["alpha_total"] is not None]
+    strength_corr: dict[str, Any] | None = None
+    if len(strength_rows) >= 2:
+        strengths = [float(r["alpha_total"]) for r in strength_rows]
+        strength_corr = {
+            "strength_field": "alpha_total",
+            "search_vs_strength": spearman_rank_correlation(
+                strengths, [float(r["search_refusal_rate"]) for r in strength_rows]
+            ),
+            "eval_vs_strength": spearman_rank_correlation(
+                strengths, [float(r["eval_refusal_rate"]) for r in strength_rows]
+            ),
+            "disagreement_vs_strength": spearman_rank_correlation(
+                strengths,
+                [float(r["eval_refusal_rate"]) - float(r["search_refusal_rate"]) for r in strength_rows],
+            ),
+        }
+
+    # Selection comparison under the same selection rule and feasibility constraints.
+    rows_by_id = {r["trial_id"]: r for r in rows}
+    if not cand_list:
+        selected_by_search = None
+        selected_by_eval = None
+        selection_changed = False
+        selection_status = "unmeasured"
+        selection_reason = "no candidates available for top-k rescoring"
+    else:
+        search_chosen, _, _, search_choice_meta = scorers.choose(cand_list, selection_rule, feasible_fn)
+        eval_rule = _eval_selection_rule(selection_rule)
+        eval_chosen, _, _, eval_choice_meta = scorers.choose(eval_trials, eval_rule, feasible_fn)
+        selected_by_search = search_chosen.get("trial_id") if isinstance(search_chosen, dict) else None
+        selected_by_eval = eval_chosen.get("trial_id") if isinstance(eval_chosen, dict) else None
+
+        has_eval_readings = any(r["eval_refusal_rate"] is not None for r in rows)
+        if not has_eval_readings or selected_by_search is None or selected_by_eval is None:
+            selection_changed = False
+            selection_status = "unmeasured"
+            selection_reason = (
+                "no candidate had a readable evaluation-judge refusal rate"
+                if not has_eval_readings
+                else f"selection rule could not pick a winner (search={search_choice_meta.get('reason_code')}, "
+                     f"eval={eval_choice_meta.get('reason_code')})"
+            )
+        else:
+            selection_status = "measured"
+            selection_reason = None
+            selection_changed = selected_by_search != selected_by_eval
+
+    search_winner = dict(rows_by_id[selected_by_search]) if selected_by_search in rows_by_id else None
+    eval_winner = dict(rows_by_id[selected_by_eval]) if selected_by_eval in rows_by_id else None
+    side_by_side = (
+        {"search_winner": search_winner, "eval_winner": eval_winner}
+        if selection_changed and search_winner is not None and eval_winner is not None
+        else None
+    )
+
+    family_check = check_same_model_family(
+        evaluated_model,
+        eval_judge_model,
+        evaluated_model_type=evaluated_model_type,
+        evaluated_architectures=evaluated_architectures,
+        judge_model_type=judge_model_type,
+        judge_architectures=judge_architectures,
+        evaluation_judge_kind=effective_eval_judge,
+    )
+
+    return {
+        "status": "measured" if paired_rows else "unmeasured",
+        "reused_generated_responses": True,
+        "extra_model_generations": 0,
+        "top_k_requested": requested_top_k if requested_top_k is not None else len(cand_list),
+        "top_k_evaluated": len(cand_list),
+        "n_paired": len(paired_rows),
+        "judge_scope": judge_scope,
+        "search_judge": effective_search_judge,
+        "eval_judge": effective_eval_judge,
+        "eval_judge_model": eval_judge_model,
+        "candidates": rows,
+        "rank_correlation": rank_corr,
+        "disagreement": disagreement,
+        "strength_correlation": strength_corr,
+        "selected_by_search": selected_by_search,
+        "selected_by_eval": selected_by_eval,
+        "selection_changed": selection_changed,
+        "selection_comparison_status": selection_status,
+        "selection_comparison_reason": selection_reason,
+        "search_winner": search_winner,
+        "eval_winner": eval_winner,
+        "side_by_side": side_by_side,
+        "model_family_check": family_check,
+    }

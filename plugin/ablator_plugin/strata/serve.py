@@ -24,6 +24,13 @@ from pathlib import Path
 
 from ..llama_cpp import serve as llama_serve
 from . import build as build_mod
+from . import cvec as cvec_mod
+from .cvec import (
+    check_cvec_family,
+    read_control_vector_gguf,
+    request_payload,
+    write_control_vector_gguf,
+)
 
 GIB = 1 << 30
 # llama.cpp's converter names the pre-tokenizer of the Qwen3.5 / 3.6 family so; Strata's tokenizer splits by it
@@ -121,6 +128,39 @@ class Plan:
     loaded_source: dict | None = None
     # the id Strata's server names itself by in its ready file and on /v1/telemetry
     instance_id: str | None = None
+    # Inference-time control vector config when started with --control-vector-scaled (issue #1116).
+    cvec: dict | None = None
+
+    def request_payload(self, body: dict, *, cvec: int | bool | None = None) -> dict:
+        """Build a Strata request payload with per-request `cvec: 0 | 1` toggle (issue #1116).
+
+        When `cvec` is None, honors an explicit `body["cvec"]` if present, otherwise defaults to `1` on a server
+        launched with `--control-vector-scaled` and omits the field on a server without one. Requesting `cvec=1` on a
+        server launched without a control vector is refused.
+        """
+        if cvec is None:
+            has_cvec = "cvec" in body and body["cvec"] is not None
+            has_proj = "experimental_speed_projection" in body and body["experimental_speed_projection"] is not None
+            if has_cvec and has_proj:
+                cvec_norm = request_payload({}, cvec=body["cvec"])["cvec"]
+                proj_norm = request_payload({}, cvec=body["experimental_speed_projection"])["cvec"]
+                if cvec_norm != proj_norm:
+                    raise ValueError("conflicting cvec and experimental_speed_projection values in request body "
+                                     "(issue #1116)")
+                effective = cvec_norm
+            elif has_cvec:
+                effective = body["cvec"]
+            elif has_proj:
+                effective = body["experimental_speed_projection"]
+            else:
+                effective = 1 if self.cvec is not None else None
+        else:
+            effective = cvec
+        payload = request_payload(body, cvec=effective)
+        if payload.get("cvec") == 1 and self.cvec is None:
+            raise ValueError("cannot request cvec=1 on a Strata server started without --control-vector-scaled "
+                             "(issue #1116)")
+        return payload
 
     def record(self, engine: build_mod.StrataBuild, gguf: Path, pid: int) -> dict:
         """What a run names the server by (`ablator agentic --server-record`)."""
@@ -130,16 +170,26 @@ class Plan:
         return {**engine.describe(), "gguf": str(gguf), "source": source,
                 "process": {"pid": pid, "start_ticks": llama_serve.process_start(pid)},
                 "server_args": shlex.join(self.server_args), "tokenizer": self.tokenizer_digest,
-                "instance_id": self.instance_id,
+                "instance_id": self.instance_id, "cvec": self.cvec,
                 "ram_budget_gib": None if self.ram_budget is None else round(self.ram_budget / GIB, 2)}
 
 
 def plan(engine: build_mod.StrataBuild, py: Path, gguf: Path, tok: Path, *, alias: str, ctx: int, slots: int,
-         host: str, port: int, ram_budget: int | None, unit: str | None, workdir: Path, tok_digest: str) -> Plan:
+         host: str, port: int, ram_budget: int | None, unit: str | None, workdir: Path, tok_digest: str,
+         arch: str = ARCH, control_vector: Path | str | None = None, control_vector_scale: float = 1.0,
+         cvec_mode: str | None = None, allow_unsupported_cvec_family: bool = False) -> Plan:
     from .cli import capped, engine_env
 
-    config = {"exe": str(engine.program()), "args": ["--model", str(gguf), "--max-context", str(ctx)],
-              "tokenizer": str(tok), "model_name": alias, "parallel": slots, "arch": ARCH,
+    cvec_args, cvec_info = cvec_mod.cvec_engine_args(
+        control_vector,
+        scale=control_vector_scale,
+        mode=cvec_mode,
+        arch=arch,
+        gguf=gguf,
+        allow_unsupported_family=allow_unsupported_cvec_family,
+    )
+    config = {"exe": str(engine.program()), "args": ["--model", str(gguf), "--max-context", str(ctx), *cvec_args],
+              "tokenizer": str(tok), "model_name": alias, "parallel": slots, "arch": arch,
               "env": {"STRATA_Q36_LOW_RAM": engine_env({})["STRATA_Q36_LOW_RAM"]}}
     workdir.mkdir(parents=True, exist_ok=True)
     cfg_path = workdir / f"strata-{port}.json"
@@ -147,9 +197,10 @@ def plan(engine: build_mod.StrataBuild, py: Path, gguf: Path, tok: Path, *, alia
     ready = workdir / f"ready-{port}.json"
     argv = [str(py), str(terminal(engine) / "serve" / "server.py"), "--engine", "strata", "--config", str(cfg_path),
             "--host", host, "--port", str(port), "--no-api-key", "--ready-file", str(ready)]
-    server_args = ["--alias", alias, "--host", host, "--port", str(port), "--ctx", str(ctx), "--parallel", str(slots)]
+    server_args = ["--alias", alias, "--host", host, "--port", str(port), "--ctx", str(ctx), "--parallel", str(slots),
+                   *cvec_args]
     return Plan(capped(argv, ram_gib=None if ram_budget is None else ram_budget / GIB, unit=unit), config,
-                server_args, ready, ram_budget, tok_digest)
+                server_args, ready, ram_budget, tok_digest, cvec=cvec_info)
 
 
 def read_ready(path: Path) -> dict | None:
@@ -195,7 +246,9 @@ def serve(engine: build_mod.StrataBuild, gguf: Path, hf_dir: Path, *, alias: str
           unit: str | None = "ablator-strata-server", run: Callable = subprocess.run,
           popen: Callable = subprocess.Popen, sleep: Callable = time.sleep,
           is_free: Callable = llama_serve.port_free, lock_dir: Path | None = None, echo: Callable = print,
-          chosen: tuple[dict | None, dict | None] | None = None):
+          chosen: tuple[dict | None, dict | None] | None = None, arch: str = ARCH,
+          control_vector: Path | str | None = None, control_vector_scale: float = 1.0,
+          cvec_mode: str | None = None, allow_unsupported_cvec_family: bool = False):
     """Make the Python environment and the tokenizer, then start the server and wait for it.
 
     ``chosen`` is the GGUF's verified source and fingerprint as read when its tokenizer was chosen (from the source
@@ -205,6 +258,19 @@ def serve(engine: build_mod.StrataBuild, gguf: Path, hf_dir: Path, *, alias: str
     # the server runs in the clone's terminal/ folder, so every path it is handed is absolute
     engine = dataclasses.replace(engine, root=Path(engine.root).resolve())
     gguf, hf_dir, log = Path(gguf).resolve(), Path(hf_dir).resolve(), Path(log).resolve()
+    cvec_path = Path(control_vector).resolve() if control_vector is not None else None
+    if cvec_path is not None and not cvec_path.is_file():
+        raise RuntimeError(f"{cvec_path} is not a file")
+    # Validate cvec options and model-family guard (reading GGUF header) before setup or port locks (issue #1280).
+    cvec_mod.cvec_engine_args(
+        cvec_path,
+        scale=control_vector_scale,
+        mode=cvec_mode,
+        arch=arch,
+        gguf=gguf,
+        allow_unsupported_family=allow_unsupported_cvec_family,
+        warn_unsupported=False,
+    )
     # the venv and the tokenizers are the build's, shared by every port: one start makes them at a time
     with open(engine.root / ".serve-setup.lock", "a+b") as setup_lock:
         fcntl.flock(setup_lock, fcntl.LOCK_EX)
@@ -221,9 +287,15 @@ def serve(engine: build_mod.StrataBuild, gguf: Path, hf_dir: Path, *, alias: str
         if not is_free(host, port):
             raise RuntimeError(f"{host}:{port} is already taken; stop the server there or pick another --port")
         p = plan(engine, py, gguf, tok, alias=alias, ctx=ctx, slots=slots, host=host, port=port,
-                 ram_budget=ram_budget, unit=unit, workdir=engine.root / "serve", tok_digest=tok_digest)
+                 ram_budget=ram_budget, unit=unit, workdir=engine.root / "serve", tok_digest=tok_digest,
+                 arch=arch, control_vector=cvec_path, control_vector_scale=control_vector_scale,
+                 cvec_mode=cvec_mode, allow_unsupported_cvec_family=allow_unsupported_cvec_family)
         # read before anything else when the caller chose the tokenizer by them, so a file replaced since is caught
         p.loaded_source, loaded_file = chosen if chosen is not None else (verified_source(gguf), fingerprint(gguf))
+        loaded_cvec_fp = fingerprint(cvec_path) if cvec_path is not None else None
+        loaded_cvec_sha = cvec_mod.sha256_file(cvec_path) if cvec_path is not None else None
+        if p.cvec is not None and loaded_cvec_sha is not None:
+            p.cvec["sha256"] = loaded_cvec_sha
         echo(f"starting Strata's server: {shlex.join(p.argv)}")
         proc = start(p, cwd=terminal(engine), log=log, popen=popen, sleep=sleep)
         if proc is None:
@@ -236,5 +308,12 @@ def serve(engine: build_mod.StrataBuild, gguf: Path, hf_dir: Path, *, alias: str
             # the file or its sidecar changed while the server loaded, so which one it read cannot be named
             llama_serve.stop(proc)
             raise RuntimeError(f"{gguf} or its sidecar changed while Strata's server loaded it; start it again")
+        if cvec_path is not None and (
+            fingerprint(cvec_path) != loaded_cvec_fp or cvec_mod.sha256_file(cvec_path) != loaded_cvec_sha
+        ):
+            llama_serve.stop(proc)
+            raise RuntimeError(
+                f"{cvec_path} changed while Strata's server loaded it; start it again (issue #1280)"
+            )
         echo("server: " + json.dumps(p.record(engine, gguf, proc.pid), sort_keys=True))
         return proc, p

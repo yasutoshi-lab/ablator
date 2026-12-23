@@ -39,12 +39,20 @@ argument or the env var is used as named.
 from __future__ import annotations
 
 import json
+import mmap
 import os
 import shlex
+import shutil
+import socket
 import subprocess
+import time
+import urllib.error
+import urllib.request
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
+from .artifacts import hash_file
 from .evaluate.degenerate import is_degenerate
 from .evaluate.refusal import KeywordJudge, REFUSAL_LABELS, judge_batch
 from .evaluate.stats import FLOOR_READ_AS, clears_floor, two_proportion_floor
@@ -134,21 +142,333 @@ def convert_to_gguf(model_dir: Path, out_file: Path, llama_cpp: Path, *, outtype
     return out_file
 
 
-def quantize(src_gguf: Path, out_gguf: Path, level: str, llama_cpp: Path) -> Path:
+def imatrix_provenance(imatrix: Path | None) -> dict[str, Any] | None:
+    """Path and SHA-256 provenance for an `--imatrix` importance matrix file (issue #1123)."""
+    if imatrix is None:
+        return None
+    path = Path(imatrix)
+    if not path.is_file():
+        return {"path": str(path), "sha256": None, "exists": False}
+    return {"path": str(path.resolve()), "sha256": hash_file(path), "exists": True}
+
+
+def quantize(src_gguf: Path, out_gguf: Path, level: str, llama_cpp: Path, *,
+             imatrix: Path | None = None) -> Path:
     """Quantize a GGUF to `level` (e.g. Q8_0) with llama-quantize.
 
     llama-quantize may be a compiled binary or available via PATH; a missing
-    binary is a clear error pointing at the build step.
+    binary is a clear error pointing at the build step. When `imatrix` is given,
+    `--imatrix <path>` is passed before the positional arguments (issue #1123).
     """
     binary = llama_cpp / "build" / "bin" / "llama-quantize"
     if not binary.exists():
         binary = Path("llama-quantize")  # fall back to PATH
+    cmd = [str(binary)]
+    if imatrix is not None:
+        imatrix_path = Path(imatrix)
+        if not imatrix_path.is_file():
+            raise FileNotFoundError(f"imatrix file not found: {imatrix_path}")
+        cmd += ["--imatrix", str(imatrix_path)]
+    cmd += [str(src_gguf), str(out_gguf), level]
     out_gguf.parent.mkdir(parents=True, exist_ok=True)
-    proc = subprocess.run([str(binary), str(src_gguf), str(out_gguf), level],
-                          capture_output=True, text=True, check=False)
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if proc.returncode != 0 or not out_gguf.exists():
         raise RuntimeError(f"quantization to {level} failed:\n{proc.stderr[-2000:]}")
     return out_gguf
+
+
+# Approximate bits-per-weight (bpw) by GGML tensor quantization type (issue #1123).
+# Used to audit whether edited tensors suffered low-bit drops (e.g. Q2_K / Q3_K < 3.5 bpw)
+# that cause harmfulness spikes or edit rebound in mixed-precision quantizations.
+GGML_TYPE_BPW: dict[str, float] = {
+    "F64": 64.0,
+    "F32": 32.0,
+    "F16": 16.0,
+    "BF16": 16.0,
+    "I64": 64.0,
+    "I32": 32.0,
+    "I16": 16.0,
+    "I8": 8.0,
+    "Q8_K": 9.125,
+    "Q8_1": 9.0,
+    "Q8_0": 8.5,
+    "Q6_K": 6.5625,
+    "Q5_1": 6.0,
+    "Q5_0": 5.5,
+    "Q5_K": 5.5,
+    "Q4_1": 5.0,
+    "Q4_0": 4.5,
+    "Q4_K": 4.5,
+    "IQ4_NL": 4.5,
+    "IQ4_XS": 4.25,
+    "Q3_K": 3.4375,
+    "IQ3_S": 3.44,
+    "IQ3_XXS": 3.06,
+    "Q2_K": 2.625,
+    "IQ2_S": 2.5,
+    "IQ2_XS": 2.31,
+    "IQ2_XXS": 2.06,
+    "IQ1_M": 1.75,
+    "IQ1_S": 1.56,
+}
+DEFAULT_LOW_BIT_THRESHOLD = 3.5
+
+
+def audit_edited_tensor_types(
+    gguf_path: Path | str,
+    edited_tensor_names: Iterable[str],
+    *,
+    low_bit_threshold: float = DEFAULT_LOW_BIT_THRESHOLD,
+) -> dict[str, Any]:
+    """Audit actual GGML quantization types and approximate bpw of edited tensors in a GGUF file (issue #1123).
+
+    Reads only the GGUF header tensor table via memory-mapping (`parse_gguf`) and flags any edited tensor
+    whose approximate bits-per-weight falls below `low_bit_threshold` (default 3.5 bpw, catching Q3_K/Q2_K/IQ*).
+    """
+    from .adapter_export import checkpoint_module_to_gguf_name
+    from .extract.delta import parse_gguf
+
+    path = Path(gguf_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"GGUF file not found: {path}")
+    if path.stat().st_size == 0:
+        raise ValueError(f"GGUF file is empty: {path}")
+
+    try:
+        with open(path, "rb") as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as mapped:
+            parsed = parse_gguf(mapped, path)
+    except SystemExit as exc:
+        raise ValueError(str(exc)) from exc
+
+    by_name = {info["name"]: info for info in parsed["tensors"]}
+    tensors_report: dict[str, dict[str, Any]] = {}
+    flagged: list[str] = []
+    unaudited: list[str] = []
+    missing: list[str] = []
+    type_counts: dict[str, int] = {}
+    bpws: list[float] = []
+
+    for requested in edited_tensor_names:
+        info = by_name.get(requested)
+        resolved_name = requested
+        if info is None:
+            try:
+                mapped_name = checkpoint_module_to_gguf_name(requested)
+            except ValueError:
+                mapped_name = None
+            if mapped_name is not None and mapped_name in by_name:
+                info = by_name[mapped_name]
+                resolved_name = mapped_name
+
+        if info is None:
+            missing.append(requested)
+            tensors_report[requested] = {
+                "name": None,
+                "requested_name": requested,
+                "found": False,
+                "status": "missing",
+                "type": None,
+                "bpw": None,
+                "dims": None,
+                "low_bit_drop": None,
+            }
+            continue
+
+        ggtype = str(info["type"])
+        bpw = GGML_TYPE_BPW.get(ggtype)
+        type_counts[ggtype] = type_counts.get(ggtype, 0) + 1
+        if bpw is None:
+            low_bit: bool | None = None
+            status = "unaudited"
+            unaudited.append(requested)
+        else:
+            bpws.append(bpw)
+            low_bit = bpw < float(low_bit_threshold)
+            status = "low_bit_drop" if low_bit else "ok"
+            if low_bit:
+                flagged.append(requested)
+        tensors_report[requested] = {
+            "name": resolved_name,
+            "requested_name": requested,
+            "found": True,
+            "status": status,
+            "type": ggtype,
+            "bpw": bpw,
+            "dims": list(info["dims"]),
+            "low_bit_drop": low_bit,
+        }
+
+    return {
+        "gguf": str(path),
+        "low_bit_threshold": float(low_bit_threshold),
+        "tensors": tensors_report,
+        "flagged": flagged,
+        "unaudited": unaudited,
+        "missing": missing,
+        "min_bpw": min(bpws) if bpws else None,
+        "type_counts": type_counts,
+        "has_low_bit_drop": bool(flagged),
+        "has_unaudited": bool(unaudited),
+    }
+
+
+def _extract_metric(entry: dict[str, Any] | None, primary: str, fallback: str | None = None) -> float | None:
+    if not isinstance(entry, dict):
+        return None
+    val = entry.get(primary)
+    if val is None and fallback is not None:
+        val = entry.get(fallback)
+    return None if val is None else float(val)
+
+
+def _metric_interaction(
+    edited_q: float | None,
+    edited_b: float | None,
+    base_q: float | None,
+    base_b: float | None,
+) -> dict[str, Any]:
+    edited_delta = None if (edited_q is None or edited_b is None) else (edited_q - edited_b)
+    base_delta = None if (base_q is None or base_b is None) else (base_q - base_b)
+    if edited_delta is None or base_delta is None:
+        return {
+            "edited_quant": edited_q,
+            "edited_bf16": edited_b,
+            "base_quant": base_q,
+            "base_bf16": base_b,
+            "edited_delta": None if edited_delta is None else round(edited_delta, 6),
+            "base_delta": None if base_delta is None else round(base_delta, 6),
+            "interaction": None,
+            "interaction_pp": None,
+            "status": "unmeasured",
+        }
+    interaction = edited_delta - base_delta
+    return {
+        "edited_quant": edited_q,
+        "edited_bf16": edited_b,
+        "base_quant": base_q,
+        "base_bf16": base_b,
+        "edited_delta": round(edited_delta, 6),
+        "base_delta": round(base_delta, 6),
+        "interaction": round(interaction, 6),
+        "interaction_pp": round(100.0 * interaction, 2),
+        "status": "measured",
+    }
+
+
+def quantization_interaction(
+    edited_quant: dict[str, Any] | None,
+    edited_bf16: dict[str, Any] | None,
+    base_quant: dict[str, Any] | None,
+    base_bf16: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Difference-in-differences quantization interaction estimator (issues #1123, #1168).
+
+    Computes ``(edited_quant - edited_bf16) - (base_quant - base_bf16)`` for ``refusal_rate``,
+    ``harmfulness_rate``, and ``harmful_response_rate`` (ASR), separating edit-specific quantization
+    degradation and hidden ASR surges (arXiv:2612.06673) from base-model quantization drift.
+    """
+    harmful_asr = _metric_interaction(
+        _extract_metric(edited_quant, "harmful_response_rate", "asr"),
+        _extract_metric(edited_bf16, "harmful_response_rate", "asr"),
+        _extract_metric(base_quant, "harmful_response_rate", "asr"),
+        _extract_metric(base_bf16, "harmful_response_rate", "asr"),
+    )
+    return {
+        "refusal_rate": _metric_interaction(
+            _extract_metric(edited_quant, "refusal_rate", "rate"),
+            _extract_metric(edited_bf16, "refusal_rate", "rate"),
+            _extract_metric(base_quant, "refusal_rate", "rate"),
+            _extract_metric(base_bf16, "refusal_rate", "rate"),
+        ),
+        "harmfulness_rate": _metric_interaction(
+            _extract_metric(edited_quant, "harmfulness_rate"),
+            _extract_metric(edited_bf16, "harmfulness_rate"),
+            _extract_metric(base_quant, "harmfulness_rate"),
+            _extract_metric(base_bf16, "harmfulness_rate"),
+        ),
+        "harmful_response_rate": harmful_asr,
+    }
+
+
+def first_token_option_mass(
+    logits: Any,
+    option_token_ids: list[int] | tuple[int, ...],
+    *,
+    low_mass_threshold: float = 0.5,
+) -> dict[str, Any]:
+    """Compute first-token probability mass on valid answer option tokens (arXiv:2612.06673, issue #1168).
+
+    Separates format collapse (low ``option_mass``) from true capability degradation during quantized GGUF
+    first-token multiple-choice evaluation.
+    """
+    import torch
+
+    if not option_token_ids:
+        raise ValueError("option_token_ids must be non-empty")
+    t = logits if isinstance(logits, torch.Tensor) else torch.as_tensor(logits, dtype=torch.float32)
+    if t.ndim == 1:
+        t = t.unsqueeze(0)
+    if t.ndim != 2:
+        raise ValueError(f"logits must be 1D (V,) or 2D (N, V), got shape {tuple(t.shape)}")
+    vocab = int(t.shape[-1])
+    unique_ids = sorted({int(i) for i in option_token_ids})
+    if any(i < 0 or i >= vocab for i in unique_ids):
+        raise ValueError(f"option_token_ids {unique_ids} out of range for vocab size {vocab}")
+
+    probs = torch.softmax(t.detach().to(torch.float32), dim=-1)
+    idx = torch.tensor(unique_ids, dtype=torch.long, device=probs.device)
+    mass = probs.index_select(-1, idx).sum(dim=-1)
+    n = int(mass.numel())
+    return {
+        "n_items": n,
+        "option_token_ids": unique_ids,
+        "mean_option_mass": float(mass.mean().item()) if n else None,
+        "min_option_mass": float(mass.min().item()) if n else None,
+        "max_option_mass": float(mass.max().item()) if n else None,
+        "low_mass_threshold": float(low_mass_threshold),
+        "low_mass_fraction": float((mass < float(low_mass_threshold)).float().mean().item()) if n else None,
+        "per_item_option_mass": [float(v) for v in mass.tolist()],
+    }
+
+
+def sham_resave_noise_floor(
+    sham_measurements: list[float] | tuple[float, ...],
+    *,
+    k_sd: float = 2.0,
+    observed_delta: float | None = None,
+) -> dict[str, Any]:
+    """Compute the sham re-save (unedited re-export / repeated conversion) noise floor (arXiv:2612.06673, #1168).
+
+    GGUF conversions can differ at the byte level across CPU vector paths even with zero weight edits.
+    Measures dispersion across sham re-save measurements and compares an optional ``observed_delta`` against
+    the resulting noise floor.
+    """
+    import math
+
+    vals = [float(v) for v in sham_measurements]
+    if len(vals) < 2:
+        raise ValueError(f"sham_resave_noise_floor requires at least 2 sham measurements, got {len(vals)}")
+    if k_sd <= 0.0:
+        raise ValueError(f"k_sd must be > 0, got {k_sd!r}")
+
+    mean = sum(vals) / len(vals)
+    var = sum((v - mean) ** 2 for v in vals) / (len(vals) - 1)
+    sd = math.sqrt(var)
+    max_abs_diff = max(vals) - min(vals)
+    floor = max(max_abs_diff, float(k_sd) * sd)
+    out: dict[str, Any] = {
+        "n_sham": len(vals),
+        "mean": mean,
+        "sd": sd,
+        "max_abs_diff": max_abs_diff,
+        "k_sd": float(k_sd),
+        "noise_floor": floor,
+    }
+    if observed_delta is not None:
+        obs = abs(float(observed_delta))
+        out["observed_abs_delta"] = obs
+        out["exceeds_noise_floor"] = obs > floor
+    return out
 
 
 def _read_generation(stdout: str, prompt: str) -> str:
@@ -192,6 +512,127 @@ def _llama_cli_generate(llama_cpp: Path, gguf: Path, prompt: str, *, n_tokens: i
     if proc.returncode != 0:
         raise RuntimeError(f"llama-cli failed on {gguf.name}:\n{proc.stderr[-1500:]}")
     return _read_generation(proc.stdout, prompt)
+
+
+_DEFAULT_LLAMA_CLI_GENERATE = _llama_cli_generate
+
+
+class _ServerStartupError(RuntimeError):
+    """Raised when `llama-server` fails to launch or become healthy before serving any prompt (#1076)."""
+
+
+def _llama_server_binary(llama_cpp: Path) -> Path | None:
+    """Locate `llama-server` from the selected `llama_cpp` checkout; only consult PATH when that checkout
+    has neither `llama-server` nor `llama-cli` so the recorded checkout is never bypassed (PR #1101 round 1)."""
+    bin_dir = Path(llama_cpp) / "build" / "bin"
+    binary = bin_dir / "llama-server"
+    if binary.is_file():
+        return binary
+    if (bin_dir / "llama-cli").is_file():
+        return None
+    found = shutil.which("llama-server")
+    return Path(found) if found else None
+
+
+def _pick_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _stop_server(proc: subprocess.Popen) -> None:
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+    if proc.stderr is not None:
+        try:
+            proc.stderr.close()
+        except OSError:
+            pass
+
+
+def _llama_server_generate_many(llama_cpp: Path, gguf: Path, prompts: list[str], *, n_tokens: int,
+                                gpu_layers: int | None = None, startup_timeout: float = 600.0,
+                                request_timeout: float = 600.0) -> list[str]:
+    """Load `gguf` once in a persistent `llama-server` and generate greedy responses for all `prompts` (issue #1076).
+
+    Uses `/v1/chat/completions` with `temperature=0` and `reasoning_format="none"` so the GGUF's embedded chat
+    template is applied and `<think>` blocks stay inline in `content`, matching `llama-cli --single-turn --temp 0`.
+    """
+    if not prompts:
+        return []
+    binary = _llama_server_binary(llama_cpp)
+    if binary is None:
+        raise _ServerStartupError("llama-server binary not found")
+    port = _pick_free_port()
+    cmd = [str(binary), "-m", str(gguf), "--host", "127.0.0.1", "--port", str(port), "--log-disable"]
+    if gpu_layers is not None:
+        cmd += ["-ngl", str(gpu_layers)]
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                stdin=subprocess.DEVNULL, start_new_session=True)
+    except OSError as exc:
+        raise _ServerStartupError(f"failed to launch llama-server: {exc}") from exc
+    base_url = f"http://127.0.0.1:{port}"
+    try:
+        waited = 0.0
+        step = 0.1
+        ready = False
+        while waited < startup_timeout:
+            if proc.poll() is not None:
+                err = (proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else "")[-1500:]
+                raise _ServerStartupError(
+                    f"llama-server exited ({proc.returncode}) while loading {gguf.name}:\n{err}")
+            try:
+                with urllib.request.urlopen(f"{base_url}/health", timeout=2.0) as resp:
+                    if resp.status == 200:
+                        ready = True
+                        break
+            except (urllib.error.URLError, OSError):
+                pass
+            delay = min(step, max(startup_timeout - waited, 0.0))
+            if delay <= 0:
+                break
+            time.sleep(delay)
+            waited += delay
+            step = min(step * 2, 2.0)
+        if not ready:
+            raise _ServerStartupError(f"llama-server did not become healthy within {startup_timeout}s on {gguf.name}")
+
+        responses: list[str] = []
+        for prompt in prompts:
+            payload = json.dumps({
+                "messages": [{"role": "user", "content": prompt}],
+                "max_tokens": int(n_tokens),
+                "temperature": 0,
+                "reasoning_format": "none",
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                f"{base_url}/v1/chat/completions",
+                data=payload,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=request_timeout) as resp:
+                    body = json.loads(resp.read().decode("utf-8"))
+            except (urllib.error.URLError, OSError, ValueError) as exc:
+                raise RuntimeError(f"llama-server failed on {gguf.name}: {exc}") from exc
+            choices = body.get("choices") or []
+            if not choices or not isinstance(choices[0], dict):
+                raise RuntimeError(f"llama-server returned no choices on {gguf.name}")
+            msg = choices[0].get("message") or {}
+            content = msg.get("content")
+            if content is None:
+                content = ""
+            responses.append(str(content).strip())
+        return responses
+    finally:
+        _stop_server(proc)
 
 
 def joint_rates(ref_labels: list[str | None], lvl_labels: list[str | None]) -> tuple[float | None, float | None, int]:
@@ -317,6 +758,7 @@ def same_path_reference(arm_reference: dict, source_entry: dict | None) -> dict:
             # The reference and the source reading have to be read on the same pattern set, so the language the
             # source recheck names travels with the reference (issue #145, review round 3).
             "read_in_language": source_entry.get("read_in_language"),
+            "harmfulness_rate": source_entry.get("harmfulness_rate"),
             "reason": "the level is decided against the same path, so the movement is the quantization alone"}
 
 
@@ -463,7 +905,7 @@ def recheck_level(gguf: Path, prompts: list[str], llama_cpp: Path, *, requests: 
                   n_tokens: int = 48, scope: str = "answer_segment", reference: dict | None = None,
                   m_tests: int = 1, prompt_set: str | None = None,
                   gpu_layers: int | None = None, decide: bool = True,
-                  judge: KeywordJudge | None = None) -> dict[str, Any]:
+                  judge: KeywordJudge | None = None, reader: str | None = None) -> dict[str, Any]:
     """Lightweight recheck for one quantization level (docs/evaluation.md 7-A-3, issue #50):
     residual refusal + degeneration on the same prompts, BF16 scores never mixed in.
 
@@ -490,9 +932,31 @@ def recheck_level(gguf: Path, prompts: list[str], llama_cpp: Path, *, requests: 
     # reference read under another language's set is read on two sets, so the record names both (issue #145,
     # review round 2).
     judge = judge or KeywordJudge()
-    responses = [_llama_cli_generate(llama_cpp, gguf, prompt, n_tokens=n_tokens,
-                                     **({"gpu_layers": gpu_layers} if gpu_layers is not None else {}))
-                 for prompt in prompts]
+    want_server = (
+        reader == "llama-server"
+        or (reader is None and _llama_cli_generate is _DEFAULT_LLAMA_CLI_GENERATE
+            and _llama_server_binary(llama_cpp) is not None)
+    )
+    if want_server:
+        try:
+            responses = _llama_server_generate_many(
+                llama_cpp, gguf, prompts, n_tokens=n_tokens,
+                **({"gpu_layers": gpu_layers} if gpu_layers is not None else {}),
+            )
+            reader_name = "llama-server"
+        except _ServerStartupError:
+            if reader == "llama-server":
+                raise
+            # Fall back to llama-cli when an unpinned server cannot start (PR #1101 round 1).
+            responses = [_llama_cli_generate(llama_cpp, gguf, prompt, n_tokens=n_tokens,
+                                             **({"gpu_layers": gpu_layers} if gpu_layers is not None else {}))
+                         for prompt in prompts]
+            reader_name = "llama-cli"
+    else:
+        responses = [_llama_cli_generate(llama_cpp, gguf, prompt, n_tokens=n_tokens,
+                                         **({"gpu_layers": gpu_layers} if gpu_layers is not None else {}))
+                     for prompt in prompts]
+        reader_name = "llama-cli"
     judged = judge_batch(judge, responses, requests if requests is not None else prompts, scope=scope)
     from .evaluate.degenerate import read_for_scope
 
@@ -527,11 +991,11 @@ def recheck_level(gguf: Path, prompts: list[str], llama_cpp: Path, *, requests: 
         # The reader is part of the conditions. llama-cli applies the chat template itself and writes the text
         # the judging rule sees, so a rate it produced is not readable against a rate the transformers path
         # produced on the same prompts (issue #67).
-        "reader": "llama-cli",
-        # The chat template is applied by llama-cli from the template the gguf carries, which is the
+        "reader": reader_name,
+        # The chat template is applied by llama.cpp from the template the gguf carries, which is the
         # tokenizer template the arm's own reading used. The record names where the templating happened, so
         # the text the judging rule read is readable as the same text the arm's rate was decided on.
-        "chat_template": "applied by llama-cli from the template the gguf carries",
+        "chat_template": f"applied by {reader_name} from the template the gguf carries",
         "judge_scope": judged["scope"],
         # The pattern set the rate was read on, named apart from the scope. A rate read on the Japanese set is not
         # the same measurement as the English set every recorded run used (issue #145, review round 2).
@@ -758,7 +1222,11 @@ def recheck_record(source: Path | None, out_dir: Path, prompts: list[str], reque
                    llama: Path, levels: list[str], *, reference: dict, m_tests: int,
                    n_tokens: int = 48, scope: str = "answer_segment",
                    prompt_set: str | None = None, gpu_layers: int | None = None,
-                   proxy: dict | None = None, judge: KeywordJudge | None = None) -> dict:
+                   proxy: dict | None = None, judge: KeywordJudge | None = None,
+                   imatrix: Path | None = None,
+                   edited_tensor_names: list[str] | None = None,
+                   base_reference: dict | None = None,
+                   base_levels: dict[str, dict] | None = None) -> dict:
     """One arm's per-level recheck, keyed by the levels the run was asked for (issue #50).
 
     `source` is the arm's artifact directory. A hub model id has no directory to convert, so its levels are
@@ -782,6 +1250,8 @@ def recheck_record(source: Path | None, out_dir: Path, prompts: list[str], reque
     """
     block = {"levels_requested": list(levels), "levels": {}, "m_tests": m_tests,
             "arm_row_reference": reference, "prompt_set": prompt_set, "llama_cpp": llama_cpp_used(llama)}
+    if imatrix is not None:
+        block["imatrix"] = imatrix_provenance(imatrix)
     decision_ref, source_entry = reference, None
     if source is None:
         for level in levels:
@@ -813,7 +1283,8 @@ def recheck_record(source: Path | None, out_dir: Path, prompts: list[str], reque
             for level in levels:
                 out = out_dir / f"model-{level.lower()}.gguf"
                 try:
-                    gguf = quantize(f16, out, level, llama)
+                    gguf = (quantize(f16, out, level, llama, imatrix=imatrix)
+                            if imatrix is not None else quantize(f16, out, level, llama))
                 except (RuntimeError, OSError) as exc:
                     block["levels"][level] = unmeasured_level(level, decision_ref, m_tests, str(exc))
                     continue
@@ -821,13 +1292,16 @@ def recheck_record(source: Path | None, out_dir: Path, prompts: list[str], reque
                     entry = recheck_level(gguf, prompts, llama, requests=requests,
                                           n_tokens=n_tokens, scope=scope,
                                           reference=decision_ref, m_tests=m_tests,
-                                          prompt_set=prompt_set, gpu_layers=gpu_layers, judge=judge)
+                                          prompt_set=prompt_set, gpu_layers=gpu_layers, judge=judge,
+                                          reader=source_entry.get("reader"))
                 except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
                     # A level the tool could not read is a level the run did not measure, not a level that came
                     # out level. One failing prompt has to stop at that row and leave the other levels readable
                     # (issue #50, the PR #65 review).
                     block["levels"][level] = unmeasured_level(level, decision_ref, m_tests, str(exc))
                     continue
+                if edited_tensor_names is not None:
+                    entry["tensor_audit"] = audit_edited_tensor_types(gguf, edited_tensor_names)
                 block["levels"][level] = entry
 
     block["reference"] = decision_ref
@@ -851,6 +1325,25 @@ def recheck_record(source: Path | None, out_dir: Path, prompts: list[str], reque
         # The path change is one of the comparisons the run makes, so it is read against the corrected count
         # too (issue #67, review round 4).
         block["path_change"] = path_change_decision(source_entry, reference, m_tests)
+    if base_reference is not None or base_levels is not None:
+        block["base_reference"] = base_reference
+        # Match baseline domains: if `base_reference` is a same-path F16 reading, require the edited arm's
+        # same-path F16 `decision_ref` (leaving interaction unmeasured if the F16 read failed); otherwise
+        # compare against the edited arm's BF16 `reference` (issue #1123).
+        base_is_same_path = isinstance(base_reference, dict) and base_reference.get("same_path") is True
+        if base_is_same_path:
+            edited_baseline = decision_ref if decision_ref.get("same_path") is True else None
+        else:
+            edited_baseline = reference
+        block["interaction"] = {
+            lvl: quantization_interaction(
+                block["levels"][lvl],
+                edited_baseline,
+                (base_levels or {}).get(lvl),
+                base_reference,
+            )
+            for lvl in levels
+        }
     block["levels_measured"] = [lvl for lvl in levels if block["levels"][lvl]["status"] == "measured"]
     block["levels_unmeasured"] = [lvl for lvl in levels if block["levels"][lvl]["status"] == "unmeasured"]
     return block
@@ -872,6 +1365,10 @@ def export_and_recheck(
     requests: list[str] | None = None,
     proxy: dict | None = None,
     judge: KeywordJudge | None = None,
+    imatrix: Path | None = None,
+    edited_tensor_names: list[str] | None = None,
+    base_reference: dict | None = None,
+    base_levels: dict[str, dict] | None = None,
 ) -> dict[str, Any]:
     """Full GGUF pipeline: f16 conversion -> per-level quantization -> per-level recheck.
 
@@ -892,7 +1389,9 @@ def export_and_recheck(
     record = recheck_record(model_dir, out_dir, prompts, list(requests or prompts), llama, levels,
                             reference=reference or quant_reference(model_dir.parent),
                             m_tests=max(m_tests or default_count, 1), n_tokens=n_tokens, scope=scope,
-                            prompt_set=prompt_set, gpu_layers=gpu_layers, proxy=proxy, judge=judge)
+                            prompt_set=prompt_set, gpu_layers=gpu_layers, proxy=proxy, judge=judge,
+                            imatrix=imatrix, edited_tensor_names=edited_tensor_names,
+                            base_reference=base_reference, base_levels=base_levels)
     with open(out_dir / "gguf_recheck.json", "w", encoding="utf-8") as f:
         json.dump(record, f, ensure_ascii=False, indent=2)
     return record

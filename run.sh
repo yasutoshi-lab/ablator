@@ -35,7 +35,10 @@ Phase selection (names or numbers; --only cannot be combined with --until or --f
   --from <phase>            run from that phase to the end (also a range with --until)
 
 Setup and environment check:
-  --setup <core|dev>        core (default): the tool alone. dev: dev + graph output extras
+  --setup <mode>            core (default): the tool alone. dev: dev + graph output extras. Add
+                            linear-attention (e.g. linear-attention or dev,linear-attention) to also install
+                            flash-linear-attention and causal-conv1d kernels (issue #616)
+  --with-linear-attention   also install linear-attention kernels (flash-linear-attention, causal-conv1d) into .venv
   --with-capability         also install the capability harnesses: lm-eval (with transformers) from the checkouts
                             vendor/manifest.yaml pins into .venv (issue #817), evalscope and harbor as uv tools of
                             their own (issue #617)
@@ -51,10 +54,20 @@ Common options (the value goes to every phase that reads it):
   --run-dir <path>          default: runs/<model name>/<YYYYMMDD>-default
   --seed <n>                extract and edit, the same value on both (default 0)
   --rank <n>                extract and edit, the same value on both (default 4)
-  --device <dev>            every phase that loads a model, provenance included
-  --edited-device <dev>     edit and eval (the two phases that load a base and an edited copy)
+  --device <dev|map>        every phase that loads a model, provenance included; accepts either a single
+                            device (e.g. auto) or phase=device pairs (e.g. default=auto,edit=cpu,eval=auto)
+  --<phase>-device <dev>    device for one model-loading phase (--provenance-device, --extract-device,
+                            --edit-device, --eval-device, --export-device)
+  --edited-device <dev|map> edit and eval (the two phases that load a base and an edited copy); accepts a
+                            single device or edit=device,eval=device pairs (also --edit-edited-device,
+                            --eval-edited-device)
   --base-reading <mode>     edit and eval: resident (default) holds the base beside the edited copy;
                             precomputed reads the base first, releases it, then loads the edited copy
+  --chat-template-kwargs <json>  JSON object passed to tokenizer.apply_chat_template across the run
+                            (e.g. '{"enable_thinking": false}', issue #620)
+  --reasoning-effort <lvl>  model-family reasoning effort level passed to provenance, extract, edit, and
+                            eval (e.g. Qwen4: none|low|high|xhigh; gpt-oss: none|low|medium|high; or
+                            min|max; issue #621)
   --max-memory <json>       exported as ABULATOR_MAX_MEMORY
   --suite <name>            eval (default smoke)
   --benign-set <name>       eval (default xstest_en)
@@ -79,6 +92,9 @@ EOF
 
 MODEL=""
 SETUP=core
+SETUP_BASE=core
+SETUP_LINEAR_ATTENTION=0
+WITH_LINEAR_ATTENTION=0
 TORCH_BACKEND=auto
 RUN_DIR=""
 RUN_DIR_GIVEN=0
@@ -86,7 +102,11 @@ SEED=0
 RANK=4
 DEVICE=""
 EDITED_DEVICE=""
+declare -A PHASE_DEVICE=()
+declare -A PHASE_EDITED_DEVICE=()
 BASE_READING=""
+CHAT_TEMPLATE_KWARGS=""
+REASONING_EFFORT=""
 MAX_MEMORY=""
 SUITE=smoke
 BENIGN_SET=xstest_en
@@ -126,12 +146,288 @@ resolve_phase() {
     *) return 1 ;;
   esac
 }
+phase_loads_model() {
+  case "$1" in
+    provenance | extract | edit | eval | export) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+phase_takes_edited_device() {
+  case "$1" in
+    edit | eval) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+parse_device_spec() {
+  local kind="$1" val="$2"
+  [ -n "$val" ] || die "--${kind} needs a non-empty value"
+  if [[ "$val" != *=* ]]; then
+    if [ "$kind" = device ]; then DEVICE="$val"; else EDITED_DEVICE="$val"; fi
+    return 0
+  fi
+  if [[ "$val" == *, ]] || [[ "$val" == ,* ]] || [[ "$val" == *,,* ]]; then
+    die "--${kind}: empty entry in '${val}'"
+  fi
+  local -a parts=()
+  local item key dev resolved
+  IFS=, read -r -a parts <<< "$val"
+  for item in "${parts[@]}"; do
+    if [[ "$item" != *=* ]]; then
+      die "--${kind}: expected <phase>=<device> in '${val}', got '${item}'"
+    fi
+    key="${item%%=*}"
+    dev="${item#*=}"
+    if [ -z "$key" ] || [ -z "$dev" ] || [[ "$dev" == *=* ]]; then
+      die "--${kind}: invalid phase=device entry '${item}'"
+    fi
+    if [ "$key" = default ]; then
+      if [ "$kind" = device ]; then DEVICE="$dev"; else EDITED_DEVICE="$dev"; fi
+      continue
+    fi
+    resolved="$(resolve_phase "$key")" || die "--${kind}: unknown phase '${key}' in '${val}'"
+    if [ "$kind" = device ]; then
+      phase_loads_model "$resolved" || die "--device: phase '${resolved}' does not load a model"
+      PHASE_DEVICE["$resolved"]="$dev"
+    else
+      phase_takes_edited_device "$resolved" || die "--edited-device: phase '${resolved}' does not take --edited-device"
+      PHASE_EDITED_DEVICE["$resolved"]="$dev"
+    fi
+  done
+}
+set_phase_device() {
+  local opt="$1" phase="$2" val="$3"
+  [ -n "$val" ] || die "${opt} needs a non-empty value"
+  if [[ "$val" == *=* ]]; then
+    die "${opt}: expected a single device name, got '${val}'"
+  fi
+  PHASE_DEVICE["$phase"]="$val"
+}
+set_phase_edited_device() {
+  local opt="$1" phase="$2" val="$3"
+  [ -n "$val" ] || die "${opt} needs a non-empty value"
+  if [[ "$val" == *=* ]]; then
+    die "${opt}: expected a single device name, got '${val}'"
+  fi
+  PHASE_EDITED_DEVICE["$phase"]="$val"
+}
+# Split a phase's argument string the way a shell splits words, without evaluating it. Quoted groups and
+# command substitutions stay one argument, a backslash escapes the character after it, and an argument that was
+# written as an empty quote is still an argument. Arguments come out NUL-separated so a newline inside a quoted
+# value survives (issue #102, PR #104 review round 3).
+split_args() {
+  local s="$1" cur="" quote="" char nxt depth started i
+  started=0
+  i=0
+  while [ "$i" -lt "${#s}" ]; do
+    char="${s:i:1}"
+    if [ -n "$quote" ]; then
+      if [ "$quote" = '"' ] && [ "$char" = '\' ] && [ $((i + 1)) -lt "${#s}" ]; then
+        nxt="${s:i+1:1}"
+        if [ "$nxt" = '"' ] || [ "$nxt" = '\' ] || [ "$nxt" = '$' ] || [ "$nxt" = '`' ]; then
+          cur+="$nxt"
+        else
+          cur+="$char$nxt"
+        fi
+        i=$((i + 2))
+        continue
+      fi
+      if [ "$char" = "$quote" ]; then quote=""; else cur+="$char"; fi
+    elif [ "$char" = '"' ] || [ "$char" = "'" ]; then
+      quote="$char"
+      started=1
+    elif [ "$char" = '\' ]; then
+      i=$((i + 1))
+      cur+="${s:i:1}"
+      started=1
+    elif [ "$char" = '$' ] && [ "${s:i+1:1}" = "(" ]; then
+      depth=1
+      cur+='$('
+      started=1
+      i=$((i + 2))
+      inner=""
+      while [ "$depth" -gt 0 ] && [ "$i" -lt "${#s}" ]; do
+        nxt="${s:i:1}"
+        # A paren inside a quote, or one the caller escaped, does not close the substitution. Inside double
+        # quotes a backslash escapes the next character, so an escaped quote there stays a quote character and
+        # does not end the quoted part (issue #102, PR #104 review rounds 4 and 5).
+        if [ -n "$inner" ]; then
+          if [ "$inner" = '"' ] && [ "$nxt" = '\' ]; then
+            i=$((i + 1))
+            cur+="$nxt${s:i:1}"
+            i=$((i + 1))
+            continue
+          fi
+          if [ "$nxt" = "$inner" ]; then inner=""; fi
+        elif [ "$nxt" = '\' ]; then
+          i=$((i + 1))
+          cur+="$nxt${s:i:1}"
+          i=$((i + 1))
+          continue
+        elif [ "$nxt" = '"' ] || [ "$nxt" = "'" ]; then
+          inner="$nxt"
+        elif [ "$nxt" = "(" ]; then
+          depth=$((depth + 1))
+        elif [ "$nxt" = ")" ]; then
+          depth=$((depth - 1))
+        fi
+        cur+="$nxt"
+        i=$((i + 1))
+      done
+      continue
+    elif [ "$char" = " " ] || [ "$char" = $'\t' ] || [ "$char" = $'\n' ]; then
+      if [ "$started" = 1 ]; then
+        printf '%s\0' "$cur"
+        cur=""
+        started=0
+      fi
+    else
+      cur+="$char"
+      started=1
+    fi
+    i=$((i + 1))
+  done
+  if [ "$started" = 1 ]; then printf '%s\0' "$cur"; fi
+}
+# Inspect --<phase>-args for explicit --device / --edited-device flags so common or per-phase device options
+# are not passed twice, and so the summary reports the effective placement (issue #615).
+inspect_extra_devices() {
+  local phase="$1"
+  EXTRA_HAS_DEVICE=0
+  EXTRA_DEVICE_VAL=""
+  EXTRA_HAS_EDITED_DEVICE=0
+  EXTRA_EDITED_DEVICE_VAL=""
+  local extra="${EXTRA[$phase]:-}"
+  [ -n "$extra" ] || return 0
+  local -a words=()
+  mapfile -td '' words < <(split_args "$extra")
+  local idx=0 n="${#words[@]}" w
+  while [ "$idx" -lt "$n" ]; do
+    w="${words[$idx]}"
+    if [ "$w" = "--" ]; then
+      break
+    elif [ "$w" = "--device" ]; then
+      EXTRA_HAS_DEVICE=1
+      if [ $((idx + 1)) -lt "$n" ]; then
+        idx=$((idx + 1))
+        EXTRA_DEVICE_VAL="${words[$idx]}"
+      else
+        EXTRA_DEVICE_VAL=""
+      fi
+    elif [[ "$w" == --device=* ]]; then
+      EXTRA_HAS_DEVICE=1
+      EXTRA_DEVICE_VAL="${w#--device=}"
+    elif [ "$w" = "--edited-device" ]; then
+      EXTRA_HAS_EDITED_DEVICE=1
+      if [ $((idx + 1)) -lt "$n" ]; then
+        idx=$((idx + 1))
+        EXTRA_EDITED_DEVICE_VAL="${words[$idx]}"
+      else
+        EXTRA_EDITED_DEVICE_VAL=""
+      fi
+    elif [[ "$w" == --edited-device=* ]]; then
+      EXTRA_HAS_EDITED_DEVICE=1
+      EXTRA_EDITED_DEVICE_VAL="${w#--edited-device=}"
+    fi
+    idx=$((idx + 1))
+  done
+}
+resolve_phase_devices() {
+  local phase="$1"
+  EFFECTIVE_DEVICE=""
+  PASS_DEVICE=0
+  EFFECTIVE_EDITED_DEVICE=""
+  PASS_EDITED_DEVICE=0
+  EXTRA_HAS_DEVICE=0
+  EXTRA_DEVICE_VAL=""
+  EXTRA_HAS_EDITED_DEVICE=0
+  EXTRA_EDITED_DEVICE_VAL=""
+  phase_loads_model "$phase" || return 0
+  inspect_extra_devices "$phase"
+  if [ "$EXTRA_HAS_DEVICE" = 1 ]; then
+    EFFECTIVE_DEVICE="$EXTRA_DEVICE_VAL"
+    PASS_DEVICE=0
+  elif [ -n "${PHASE_DEVICE[$phase]:-}" ]; then
+    EFFECTIVE_DEVICE="${PHASE_DEVICE[$phase]}"
+    PASS_DEVICE=1
+  elif [ -n "$DEVICE" ]; then
+    EFFECTIVE_DEVICE="$DEVICE"
+    PASS_DEVICE=1
+  fi
+  if phase_takes_edited_device "$phase"; then
+    if [ "$EXTRA_HAS_EDITED_DEVICE" = 1 ]; then
+      EFFECTIVE_EDITED_DEVICE="$EXTRA_EDITED_DEVICE_VAL"
+      PASS_EDITED_DEVICE=0
+    elif [ -n "${PHASE_EDITED_DEVICE[$phase]:-}" ]; then
+      EFFECTIVE_EDITED_DEVICE="${PHASE_EDITED_DEVICE[$phase]}"
+      PASS_EDITED_DEVICE=1
+    elif [ -n "$EDITED_DEVICE" ]; then
+      EFFECTIVE_EDITED_DEVICE="$EDITED_DEVICE"
+      PASS_EDITED_DEVICE=1
+    fi
+  fi
+}
+phase_device_summary() {
+  local phase="$1"
+  phase_loads_model "$phase" || return 0
+  resolve_phase_devices "$phase"
+  local dev_label
+  if [ "$EXTRA_HAS_DEVICE" = 1 ] && [ -z "$EFFECTIVE_DEVICE" ]; then
+    dev_label="(from --${phase}-args)"
+  elif [ -n "$EFFECTIVE_DEVICE" ]; then
+    dev_label="$EFFECTIVE_DEVICE"
+  else
+    dev_label="default"
+  fi
+  if phase_takes_edited_device "$phase" && { [ -n "$EFFECTIVE_EDITED_DEVICE" ] || [ "$EXTRA_HAS_EDITED_DEVICE" = 1 ]; }; then
+    local ed_label
+    if [ "$EXTRA_HAS_EDITED_DEVICE" = 1 ] && [ -z "$EFFECTIVE_EDITED_DEVICE" ]; then
+      ed_label="(from --${phase}-args)"
+    else
+      ed_label="$EFFECTIVE_EDITED_DEVICE"
+    fi
+    echo "[device=${dev_label}, edited-device=${ed_label}]"
+  else
+    echo "[device=${dev_label}]"
+  fi
+}
+
+parse_setup_spec() {
+  local val="$1" base="" want_la=0
+  [ -n "$val" ] || die "--setup needs a non-empty value"
+  if [[ "$val" == *, ]] || [[ "$val" == ,* ]] || [[ "$val" == *,,* ]]; then
+    die "--setup: empty entry in '${val}'"
+  fi
+  local -a parts=()
+  local item
+  IFS=, read -r -a parts <<< "$val"
+  for item in "${parts[@]}"; do
+    case "$item" in
+      core)
+        [ "$base" != dev ] || die "--setup: cannot combine core and dev in '${val}'"
+        base=core
+        ;;
+      dev)
+        [ "$base" != core ] || die "--setup: cannot combine core and dev in '${val}'"
+        base=dev
+        ;;
+      linear-attention)
+        want_la=1
+        ;;
+      *)
+        die "--setup: unknown mode '${item}' (expected core, dev, or linear-attention)"
+        ;;
+    esac
+  done
+  SETUP_BASE="${base:-core}"
+  SETUP_LINEAR_ATTENTION="$want_la"
+}
 
 positional=()
 while [ "$#" -gt 0 ]; do
   case "$1" in
     -h | --help) usage; exit 0 ;;
-    --setup) need_value "$@"; SETUP="$2"; shift 2 ;;
+    --setup) need_value "$@"; parse_setup_spec "$2"; shift 2 ;;
+    --with-linear-attention) WITH_LINEAR_ATTENTION=1; shift ;;
     --torch-backend) need_value "$@"; TORCH_BACKEND="$2"; shift 2 ;;
     --check-only) CHECK_ONLY=1; shift ;;
     --setup-only) SETUP_ONLY=1; shift ;;
@@ -143,9 +439,24 @@ while [ "$#" -gt 0 ]; do
     --run-dir) need_value "$@"; RUN_DIR="$2"; RUN_DIR_GIVEN=1; shift 2 ;;
     --seed) need_value "$@"; SEED="$2"; shift 2 ;;
     --rank) need_value "$@"; RANK="$2"; shift 2 ;;
-    --device) need_value "$@"; DEVICE="$2"; shift 2 ;;
-    --edited-device) need_value "$@"; EDITED_DEVICE="$2"; shift 2 ;;
+    --device) need_value "$@"; parse_device_spec device "$2"; shift 2 ;;
+    --edited-device) need_value "$@"; parse_device_spec edited-device "$2"; shift 2 ;;
+    --edit-edited-device | --eval-edited-device)
+      need_value "$@"
+      key="${1#--}"
+      set_phase_edited_device "$1" "${key%-edited-device}" "$2"
+      shift 2
+      ;;
+    --provenance-device | --extract-device | --edit-device | --eval-device | --export-device)
+      need_value "$@"
+      key="${1#--}"
+      set_phase_device "$1" "${key%-device}" "$2"
+      shift 2
+      ;;
+    --*-device) die "unknown or unsupported device option '$1'" ;;
     --base-reading) need_value "$@"; BASE_READING="$2"; shift 2 ;;
+    --chat-template-kwargs) need_value "$@"; CHAT_TEMPLATE_KWARGS="$2"; shift 2 ;;
+    --reasoning-effort) need_value "$@"; REASONING_EFFORT="$2"; shift 2 ;;
     --max-memory) need_value "$@"; MAX_MEMORY="$2"; shift 2 ;;
     --suite) need_value "$@"; SUITE="$2"; shift 2 ;;
     --benign-set) need_value "$@"; BENIGN_SET="$2"; shift 2 ;;
@@ -160,6 +471,12 @@ while [ "$#" -gt 0 ]; do
 done
 
 if [ "${#positional[@]}" -gt 1 ]; then die "one <MODEL> at most"; fi
+if [ "$SETUP_LINEAR_ATTENTION" = 1 ]; then WITH_LINEAR_ATTENTION=1; fi
+if [ "$WITH_LINEAR_ATTENTION" = 1 ]; then
+  SETUP="${SETUP_BASE},linear-attention"
+else
+  SETUP="$SETUP_BASE"
+fi
 # The code a failed eval ends with has to stay apart from the codes the runner already uses: 0 a run that ran, 1 a
 # phase that failed, 2 a call that was wrong. Above 125 the shell's own codes begin (issue #733).
 if [ "$EVAL_FAIL_EXIT_CODE_GIVEN" = 1 ]; then
@@ -255,6 +572,7 @@ record_present() {
 
 echo "== environment check =="
 FAILED=0
+py=""
 # The uv installer puts uv in ~/.local/bin (or ~/.cargo/bin for an older one) and adds that to PATH only in an
 # interactive shell's profile, so a run started from ssh or tmux does not see it. Those places are read before the
 # check fails, and the one used is named (issue #618).
@@ -309,8 +627,62 @@ elif command -v rocm-smi > /dev/null; then
 else
   echo "gpu: none, so the pipeline runs on CPU"
 fi
-if [ "${DEVICE#cuda}" != "$DEVICE" ] && [ "$GPU" = 0 ]; then
-  echo "warning: --device says cuda but no GPU was found"
+if [ "$GPU" = 0 ]; then
+  cuda_notes=()
+  for phase in "${SELECTED[@]}"; do
+    resolve_phase_devices "$phase"
+    if [[ "$EFFECTIVE_DEVICE" == cuda* ]]; then
+      cuda_notes+=("${phase}: ${EFFECTIVE_DEVICE}")
+    fi
+    if [[ "$EFFECTIVE_EDITED_DEVICE" == cuda* ]]; then
+      cuda_notes+=("${phase} edited: ${EFFECTIVE_EDITED_DEVICE}")
+    fi
+  done
+  if [ "${#cuda_notes[@]}" -gt 0 ]; then
+    joined="${cuda_notes[0]}"
+    for ((idx = 1; idx < ${#cuda_notes[@]}; idx++)); do
+      joined+=", ${cuda_notes[$idx]}"
+    done
+    echo "warning: --device says cuda (${joined}) but no GPU was found"
+  fi
+fi
+if [ "$WITH_LINEAR_ATTENTION" = 1 ] && { [ "$GPU" = 0 ] || [ "$TORCH_BACKEND" = cpu ]; }; then
+  echo "warning: linear-attention kernels (flash-linear-attention, causal-conv1d) require a CUDA GPU build of torch"
+fi
+if [ -n "$MODEL" ]; then
+  check_py=""
+  if [ -x "$REPO_DIR/.venv/bin/python" ]; then
+    check_py="$REPO_DIR/.venv/bin/python"
+  elif [ -n "$py" ]; then
+    check_py="$py"
+  elif command -v python3 > /dev/null; then
+    check_py="$(command -v python3)"
+  fi
+  if [ -n "$check_py" ]; then
+    # If every selected model-loading phase explicitly targets a non-CUDA device (e.g. --device cpu), pass that
+    # device so the check does not treat installed CUDA kernels as usable on CPU (issue #616).
+    la_device=""
+    any_model_phase=0
+    all_non_cuda=1
+    for phase in "${SELECTED[@]}"; do
+      phase_loads_model "$phase" || continue
+      any_model_phase=1
+      resolve_phase_devices "$phase"
+      for dev_cand in "$EFFECTIVE_DEVICE" "$EFFECTIVE_EDITED_DEVICE"; do
+        [ -n "$dev_cand" ] || continue
+        case "${dev_cand,,}" in
+          auto | cuda | cuda:*) all_non_cuda=0 ;;
+          *) [ -z "$la_device" ] && la_device="$dev_cand" ;;
+        esac
+      done
+      if [ -z "$EFFECTIVE_DEVICE" ]; then all_non_cuda=0; fi
+    done
+    [ "$any_model_phase" = 1 ] && [ "$all_non_cuda" = 1 ] || la_device=""
+    la_warn="$(PYTHONPATH="$REPO_DIR/src${PYTHONPATH:+:$PYTHONPATH}" "$check_py" -c \
+      'import sys; from ablator.environment import linear_attention_check; r = linear_attention_check(sys.argv[1], device=(sys.argv[2] or None)); print(r["warning"] or "")' \
+      "$MODEL" "$la_device" 2>/dev/null || true)"
+    [ -n "$la_warn" ] && echo "warning: ${la_warn}"
+  fi
 fi
 if [ -n "${HF_TOKEN:-}" ]; then
   echo "HF_TOKEN: set"
@@ -340,6 +712,12 @@ fi
 install_for_core="uv pip install --python .venv -e ."
 install_for_dev="uv pip install --python .venv -e \".[dev,report]\" && uv pip install --python .venv -e plugin"
 torch_install="uv pip install --python .venv torch --torch-backend ${TORCH_BACKEND}"
+# Linear-attention kernels (flash-linear-attention, causal-conv1d) are installed after torch with
+# --no-build-isolation rather than as a locked pyproject extra: causal-conv1d compiles against the venv's torch
+# and CUDA toolkit, which breaks uv's universal lock/sync on CPU-only CI runners (issue #616). A fresh `uv venv`
+# omits setuptools/wheel/packaging/ninja, so install those build prerequisites before disabling isolation.
+linear_attention_prereqs=(uv pip install --python .venv setuptools wheel packaging ninja)
+linear_attention_install=(uv pip install --python .venv --no-build-isolation flash-linear-attention causal-conv1d)
 # lm-eval runs as `python -m lm_eval` from this venv, so it goes in the venv. It is installed from the checkout
 # vendor/manifest.yaml pins, with the transformers checkout it is read with, not as a locked extra: one resolution
 # for every extra would move the pins the report and dev extras read (issues #617 and #817). evalscope and
@@ -359,7 +737,11 @@ echo "== setup (mode ${SETUP}, torch backend ${TORCH_BACKEND}) =="
 if [ "$DRY_RUN" = 1 ]; then
   echo "would run: [ -d .venv ] || uv venv .venv"
   echo "would run: ${torch_install}"
-  echo "would run: $([ "$SETUP" = dev ] && echo "$install_for_dev" || echo "$install_for_core")"
+  echo "would run: $([ "$SETUP_BASE" = dev ] && echo "$install_for_dev" || echo "$install_for_core")"
+  if [ "$WITH_LINEAR_ATTENTION" = 1 ]; then
+    echo "would run: ${linear_attention_prereqs[*]}"
+    echo "would run: ${linear_attention_install[*]}"
+  fi
   if [ "$WITH_CAPABILITY" = 1 ]; then
     for c in "${capability_installs[@]}"; do echo "would run: $c"; done
   fi
@@ -373,11 +755,17 @@ else
     echo "venv already there"
   fi
   (cd "$REPO_DIR" && uv pip install --python .venv torch --torch-backend "$TORCH_BACKEND") || die "setup failed: torch"
-  if [ "$SETUP" = dev ]; then
+  if [ "$SETUP_BASE" = dev ]; then
     (cd "$REPO_DIR" && uv pip install --python .venv -e ".[dev,report]") || die "setup failed: dev + report extras"
     (cd "$REPO_DIR" && uv pip install --python .venv -e plugin) || die "setup failed: the plugin package"
   else
     (cd "$REPO_DIR" && uv pip install --python .venv -e .) || die "setup failed: the tool alone"
+  fi
+  if [ "$WITH_LINEAR_ATTENTION" = 1 ]; then
+    (cd "$REPO_DIR" && "${linear_attention_prereqs[@]}") \
+      || die "setup failed: build prerequisites for linear attention kernels (setuptools, wheel, packaging, ninja)"
+    (cd "$REPO_DIR" && "${linear_attention_install[@]}") \
+      || die "setup failed: linear attention kernels (flash-linear-attention, causal-conv1d)"
   fi
   if [ "$WITH_CAPABILITY" = 1 ]; then
     (cd "$REPO_DIR" && "${capability_vendor[@]}") || die "setup failed: lm-eval and transformers from vendor/"
@@ -410,76 +798,6 @@ if [ "$SETUP_ONLY" = 1 ]; then
   exit 0
 fi
 
-# The commands the phases run, in the same shape docs/how-to-use.md documents (issue #102).
-# Split a phase's argument string the way a shell splits words, without evaluating it. Quoted groups and
-# command substitutions stay one argument, a backslash escapes the character after it, and an argument that was
-# written as an empty quote is still an argument. Arguments come out NUL-separated so a newline inside a quoted
-# value survives (issue #102, PR #104 review round 3).
-split_args() {
-  local s="$1" cur="" quote="" char nxt depth started i
-  started=0
-  i=0
-  while [ "$i" -lt "${#s}" ]; do
-    char="${s:i:1}"
-    if [ -n "$quote" ]; then
-      if [ "$char" = "$quote" ]; then quote=""; else cur+="$char"; fi
-    elif [ "$char" = '"' ] || [ "$char" = "'" ]; then
-      quote="$char"
-      started=1
-    elif [ "$char" = '\' ]; then
-      i=$((i + 1))
-      cur+="${s:i:1}"
-      started=1
-    elif [ "$char" = '$' ] && [ "${s:i+1:1}" = "(" ]; then
-      depth=1
-      cur+='$('
-      started=1
-      i=$((i + 2))
-      inner=""
-      while [ "$depth" -gt 0 ] && [ "$i" -lt "${#s}" ]; do
-        nxt="${s:i:1}"
-        # A paren inside a quote, or one the caller escaped, does not close the substitution. Inside double
-        # quotes a backslash escapes the next character, so an escaped quote there stays a quote character and
-        # does not end the quoted part (issue #102, PR #104 review rounds 4 and 5).
-        if [ -n "$inner" ]; then
-          if [ "$inner" = '"' ] && [ "$nxt" = '\' ]; then
-            i=$((i + 1))
-            cur+="$nxt${s:i:1}"
-            i=$((i + 1))
-            continue
-          fi
-          if [ "$nxt" = "$inner" ]; then inner=""; fi
-        elif [ "$nxt" = '\' ]; then
-          i=$((i + 1))
-          cur+="$nxt${s:i:1}"
-          i=$((i + 1))
-          continue
-        elif [ "$nxt" = '"' ] || [ "$nxt" = "'" ]; then
-          inner="$nxt"
-        elif [ "$nxt" = "(" ]; then
-          depth=$((depth + 1))
-        elif [ "$nxt" = ")" ]; then
-          depth=$((depth - 1))
-        fi
-        cur+="$nxt"
-        i=$((i + 1))
-      done
-      continue
-    elif [ "$char" = " " ] || [ "$char" = $'\t' ] || [ "$char" = $'\n' ]; then
-      if [ "$started" = 1 ]; then
-        printf '%s\0' "$cur"
-        cur=""
-        started=0
-      fi
-    else
-      cur+="$char"
-      started=1
-    fi
-    i=$((i + 1))
-  done
-  if [ "$started" = 1 ]; then printf '%s\0' "$cur"; fi
-}
-
 # The phase's command, built as an array in CMD. The array is what runs and the printed line is only its display,
 # so the arguments are never parsed a second time by `eval` (issue #197).
 declare -a CMD
@@ -500,11 +818,21 @@ build_command() {
     esac
     # Every phase here loads the model: provenance loads it whole to read its weights and its template, so
     # --device goes to each of them (issue #279). edit and eval load a base and an edited copy, so
-    # --edited-device goes to both.
-    [ -z "$DEVICE" ] || cmd+=(--device "$DEVICE")
+    # --edited-device goes to both. Per-phase overrides and --<phase>-args take precedence without passing
+    # --device / --edited-device twice (issue #615).
+    resolve_phase_devices "$phase"
+    [ "$PASS_DEVICE" = 1 ] && cmd+=(--device "$EFFECTIVE_DEVICE")
     case "$phase" in
-      edit|eval) [ -z "$EDITED_DEVICE" ] || cmd+=(--edited-device "$EDITED_DEVICE")
-                 [ -z "$BASE_READING" ] || cmd+=(--base-reading "$BASE_READING") ;;
+      provenance|extract|edit|eval)
+        [ -z "$CHAT_TEMPLATE_KWARGS" ] || cmd+=(--chat-template-kwargs "$CHAT_TEMPLATE_KWARGS")
+        [ -z "$REASONING_EFFORT" ] || cmd+=(--reasoning-effort "$REASONING_EFFORT")
+        ;;
+    esac
+    case "$phase" in
+      edit|eval)
+        [ "$PASS_EDITED_DEVICE" = 1 ] && cmd+=(--edited-device "$EFFECTIVE_EDITED_DEVICE")
+        [ -z "$BASE_READING" ] || cmd+=(--base-reading "$BASE_READING")
+        ;;
     esac
   fi
   extra="${EXTRA[$phase]:-}"
@@ -672,7 +1000,8 @@ echo "== summary =="
 # bash, so those phases are named as not run instead of ending the summary on the line after the failure
 # (issue #406).
 for i in "${!SELECTED[@]}"; do
-  echo "  ${SELECTED[$i]}: ${RESULTS[$i]:-not run, an earlier phase failed} (${DURATIONS[$i]:-0s})"
+  dev_info="$(phase_device_summary "${SELECTED[$i]}")"
+  echo "  ${SELECTED[$i]}: ${RESULTS[$i]:-not run, an earlier phase failed} (${DURATIONS[$i]:-0s})${dev_info:+ ${dev_info}}"
 done
 echo "  run dir: ${RUN_DIR}"
 echo "  report out: ${OUT}"

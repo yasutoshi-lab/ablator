@@ -8,25 +8,60 @@ averaged into the hidden state the collection reads.
 
 from __future__ import annotations
 
+import inspect
 from typing import Callable
 
 import torch
+
+def forward_no_cache_kwargs(model, *, keep_last_logit: bool = True) -> dict:
+    """Extra kwargs for forward-only calls: disable KV cache and keep only the final-position logit when the
+    model's `forward` explicitly accepts those parameters (issue #1069, PR #1093 review round 1)."""
+    out: dict = {}
+    try:
+        params = inspect.signature(model.forward).parameters
+    except (TypeError, ValueError, AttributeError):
+        params = {}
+    if "use_cache" in params:
+        out["use_cache"] = False
+    if keep_last_logit:
+        if "logits_to_keep" in params:
+            out["logits_to_keep"] = 1
+        elif "num_logits_to_keep" in params:
+            out["num_logits_to_keep"] = 1
+    return out
 
 from ..provenance import real_device
 from ..data import PromptSet
 
 
-def render_pair(tokenizer, prompt: str) -> tuple[str, str]:
+def render_pair(tokenizer, prompt: str, *, chat_template_kwargs: dict[str, Any] | None = None) -> tuple[str, str]:
     """The item as the model is handed it, rendered twice: without the generation prompt and with it (issue #100).
 
     The first render ends where the user turn ends, which is the end-of-turn marker the template wrote rather than
     the last word of the content. The second ends where the model begins generating. A tokenizer with no chat
     template writes the prompt as it is, so the two renders are the same text and the two positions are one place.
     """
+    from ..chat_template import (
+        active_system_message,
+        apply_chat_template,
+        resolve_chat_template_kwargs,
+        validate_chat_template_kwargs,
+    )
+
+    effective = resolve_chat_template_kwargs(chat_template_kwargs)
+    effective_sys = active_system_message()
     messages = [{"role": "user", "content": prompt}]
     if getattr(tokenizer, "chat_template", None):
-        return (tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=False),
-                tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True))
+        return (apply_chat_template(tokenizer, messages, tokenize=False, add_generation_prompt=False,
+                                    chat_template_kwargs=effective, system_message=effective_sys),
+                apply_chat_template(tokenizer, messages, tokenize=False, add_generation_prompt=True,
+                                    chat_template_kwargs=effective, system_message=effective_sys))
+    if effective:
+        validate_chat_template_kwargs(tokenizer, effective)
+    if effective_sys:
+        raise ValueError(
+            "tokenizer has no chat_template, so system message for reasoning effort cannot be applied (issue #621)"
+        )
     return prompt, prompt
 
 
@@ -118,22 +153,27 @@ def collect_hidden_states(
         handle = norm.register_forward_pre_hook(keep)
 
     try:
+        fwd_kw = forward_no_cache_kwargs(model)
         for start in range(0, len(prompts), batch_size):
             batch = prompts[start : start + batch_size]
             inputs = _build_inputs(tokenizer, batch, device)
             captured.clear()
-            outputs = model(**inputs, output_hidden_states=True)
-            # hidden_states: tuple of (L+1) tensors [batch, seq, hidden]
-            last_token = [
-                h[:, -1, :].to(torch.float32).cpu() for h in outputs.hidden_states
-            ]
+            outputs = model(**inputs, output_hidden_states=True, **fwd_kw)
+            # hidden_states: tuple of (L+1) tensors [batch, seq, hidden]. When every layer sits on the same device,
+            # stack on device first so only one host transfer runs per batch; across multi-GPU splits move each slice
+            # to CPU before stacking (issue #1069, PR #1093 review round 1).
+            slices = [h[:, -1, :] for h in outputs.hidden_states]
+            if len({s.device for s in slices}) == 1:
+                stacked = torch.stack(slices).to(torch.float32).cpu()
+            else:
+                stacked = torch.stack([s.to(torch.float32).cpu() for s in slices])
             if last_row_before_norm:
                 if len(captured) != 1:
                     raise ValueError(f"the final norm ran {len(captured)} times in one forward, so its input "
                                      "cannot be read as the one residual it reads (issue #382)")
-                last_token[-1] = captured[0].to(torch.float32).cpu()
+                stacked[-1] = captured[0].to(torch.float32).cpu()
             # (L+1, batch, hidden)
-            all_states.append(torch.stack(last_token))
+            all_states.append(stacked)
             if progress is not None:
                 progress(min(start + batch_size, len(prompts)), len(prompts))
     finally:

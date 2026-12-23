@@ -18,9 +18,14 @@ routed experts are left untouched unless the run names a scope that reaches them
 
 from __future__ import annotations
 
-from typing import Any
+import math
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Any
 
 import torch
+
+if TYPE_CHECKING:
+    from ..extract.nullspace import NullSpaceBasis
 
 # The weight dtypes an edit projects on. A float8 or an integer weight holds a quantized checkpoint's values, not the
 # weights, so a projection on it ignores the scales they are stored with (issue #965).
@@ -98,7 +103,15 @@ GAIN_FLOOR = 1e-12
 GAIN_BLOCK = 4096
 
 
-EXPERT_SCOPES = ("none", "shared", "all")
+EXPERT_SCOPES = ("none", "shared", "all", "top_aligned")
+# Projection modes for weight-space ablation (issue #940):
+# - 'origin': standard origin-anchored projection (I - alpha R^T R) W
+# - 'orthogonalized': direction orthogonalized against mu_safe, then origin projection
+# - 'mean_anchored': origin projection plus a constant residual-stream anchor bias term
+#   + alpha * D^-1 (R^T R mu_safe) added once per edited layer (ACE / RDA)
+PROJECTION_MODES = ("origin", "orthogonalized", "mean_anchored")
+# Input-side projections of routed experts edited when `edit_support_gate_up=True` (LoMC, issue #1129).
+EXPERT_GATE_UP_SUFFIXES = ("gate_up_proj", "gate_proj", "up_proj")
 
 
 def is_mlp_output(module_name: str) -> bool:
@@ -167,8 +180,10 @@ def reaches(kind: str, scope: str) -> bool:
     `none` reaches no expert: a dense MLP is not an expert, so a run that names none still edits the dense
     down_proj the arm names. `shared` reaches the shared expert and the dense modules, which is what the path
     did before the scope existed. `all` reaches every expert, the EGA-style set the issue asks for.
+    `top_aligned` reaches routed experts as candidates so `apply_edit` can gate them to the LoMC top-E
+    weight-aligned support per layer (issue #1129).
     """
-    if scope == "all":
+    if scope in ("all", "top_aligned"):
         return True
     if scope == "shared":
         return kind in ("dense", "shared")
@@ -772,6 +787,15 @@ def _layer_index(module_name: str) -> int:
     raise ValueError(f"Cannot parse layer index from module name: {module_name}")
 
 
+def _expert_index(module_name: str) -> int | None:
+    """Extract the routed expert index from a name like 'model.layers.0.mlp.experts.3.down_proj' (issue #1129)."""
+    parts = module_name.split(".")
+    for i, part in enumerate(parts[:-1]):
+        if (part == "experts" or part.startswith("routed_expert")) and parts[i + 1].isdigit():
+            return int(parts[i + 1])
+    return None
+
+
 def _row_norms(W: torch.Tensor, chunk_rows: int = 256) -> torch.Tensor:
     """Per-row L2 norms reduced in float32, without materializing the whole weight in float32 (issue #44).
 
@@ -967,6 +991,103 @@ def project_out_vector(b: torch.Tensor, r: torch.Tensor, alpha: float,
     return project_out_rows(b.unsqueeze(-1), r.to(projection_compute_dtype(b, gamma)), alpha, gamma).squeeze(-1)
 
 
+def _anchor_bias_shift_f64(
+    mu_safe: torch.Tensor,
+    rows: torch.Tensor,
+    alpha: float,
+    gamma: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Compute the constant residual-stream anchor term `alpha * D^-1 (R^T R mu_safe)` in float64 (issue #940)."""
+    if mu_safe.dim() != 1:
+        raise ValueError(f"anchor_mean (mu_safe) must be a 1D tensor (hidden,), got shape {tuple(mu_safe.shape)}")
+    r2d = rows if rows.dim() == 2 else rows.unsqueeze(0)
+    if int(mu_safe.shape[0]) != int(r2d.shape[-1]):
+        raise ValueError(
+            f"anchor_mean width {int(mu_safe.shape[0])} does not match direction width {int(r2d.shape[-1])}"
+        )
+    if not torch.isfinite(mu_safe).all():
+        raise ValueError("anchor_mean (mu_safe) contains non-finite values")
+    mu64 = mu_safe.detach().to(device=r2d.device, dtype=torch.float64)
+    r64 = r2d.detach().to(dtype=torch.float64)
+    # R^T (R mu_safe) for orthonormal rows R (k, hidden); reduces to (mu_safe . r) r for rank-1.
+    proj = (r64 @ mu64) @ r64
+    shift = float(alpha) * proj
+    if gamma is not None:
+        g64 = gamma.detach().to(device=shift.device, dtype=torch.float64)
+        shift = shift / safe_gain(g64)
+    return shift
+
+
+def anchor_bias_shift(
+    mu_safe: torch.Tensor,
+    rows: torch.Tensor,
+    alpha: float,
+    gamma: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Constant residual-stream bias shift `+ alpha * D^-1 (R^T R mu_safe)` for mean-anchored projection (issue #940).
+
+    For a single unit direction `r`, this equals `+ alpha * (mu_safe . r) * (D^-1 r)`.
+    For a rank-k orthonormal basis `R` of shape `(k, hidden)`, this equals `+ alpha * D^-1 (R^T (R mu_safe))`.
+    Adding this shift once per edited layer to an unconditional residual-writing bias turns origin-anchored weight
+    projection `(I - alpha R^T R) W` into exact mean-anchored projection `y <- y - alpha R^T R (y - mu_safe)`.
+    """
+    out_dtype = mu_safe.dtype if mu_safe.is_floating_point() else torch.float32
+    return _anchor_bias_shift_f64(mu_safe, rows, alpha, gamma).to(device=mu_safe.device, dtype=out_dtype)
+
+
+def _resolve_anchor_mean_for_layer(
+    anchor_mean: torch.Tensor | Mapping[int, torch.Tensor] | None,
+    layer: int,
+    hidden: int,
+    num_layers: int | None,
+) -> torch.Tensor | None:
+    """Resolve the per-layer harmless mean vector `mu_safe` (shape `(hidden,)`) for `layer` (issue #940)."""
+    if anchor_mean is None:
+        return None
+    if isinstance(anchor_mean, Mapping):
+        vec = anchor_mean.get(layer)
+        if vec is None:
+            vec = anchor_mean.get(str(layer))
+        if vec is None:
+            return None
+        if not isinstance(vec, torch.Tensor) or vec.dim() != 1 or int(vec.shape[0]) != int(hidden):
+            raise ValueError(
+                f"anchor_mean[{layer}] must be a 1D tensor of length {hidden}, "
+                f"got {tuple(vec.shape) if isinstance(vec, torch.Tensor) else type(vec).__name__}"
+            )
+        if not torch.isfinite(vec).all():
+            raise ValueError(f"anchor_mean[{layer}] contains non-finite values")
+        return vec
+    if not isinstance(anchor_mean, torch.Tensor):
+        raise ValueError(
+            f"anchor_mean must be a torch.Tensor or Mapping[int, torch.Tensor], got {type(anchor_mean).__name__}"
+        )
+    if anchor_mean.dim() == 1:
+        if int(anchor_mean.shape[0]) != int(hidden):
+            raise ValueError(
+                f"anchor_mean width {int(anchor_mean.shape[0])} does not match direction width {int(hidden)}"
+            )
+        if not torch.isfinite(anchor_mean).all():
+            raise ValueError("anchor_mean contains non-finite values")
+        return anchor_mean
+    if anchor_mean.dim() == 2:
+        if int(anchor_mean.shape[1]) != int(hidden):
+            raise ValueError(
+                f"anchor_mean width {int(anchor_mean.shape[1])} does not match direction width {int(hidden)}"
+            )
+        if num_layers is not None and int(anchor_mean.shape[0]) == int(num_layers) + 1:
+            idx = int(layer) + 1
+        else:
+            idx = int(layer)
+        if idx < 0 or idx >= int(anchor_mean.shape[0]):
+            return None
+        vec = anchor_mean[idx]
+        if not torch.isfinite(vec).all():
+            raise ValueError(f"anchor_mean[{idx}] (layer {layer}) contains non-finite values")
+        return vec
+    raise ValueError(f"anchor_mean must be 1D or 2D tensor, got shape {tuple(anchor_mean.shape)}")
+
+
 def bias_energy_by_row(b: torch.Tensor, rows: torch.Tensor, alpha: float, gamma: torch.Tensor | None) -> list[float]:
     """`alpha^2 * ||D^-1 r_j||^2 * (r_j^T D b)^2` per basis row: what the projection takes from the bias."""
     r32 = rows.to(device=b.device, dtype=torch.float32)
@@ -979,8 +1100,18 @@ def bias_energy_by_row(b: torch.Tensor, rows: torch.Tensor, alpha: float, gamma:
     return (float(alpha) ** 2 * (left ** 2).sum(dim=1) * along ** 2).tolist()
 
 
+def _sync_model_hot_experts(model, undo=None, *, module: str | None = None) -> None:
+    """Keep GPU-resident hot-expert pools synchronized with in-place CPU weight edits and undo restores (issue #1112)."""
+    from ..expert_offload import sync_hot_experts
+
+    sync_hot_experts(model, module=module)
+    if undo is not None and hasattr(undo, "add_post_restore"):
+        undo.add_post_restore(lambda m=model: sync_hot_experts(m), key=("hot_experts", id(model)))
+
+
 def fused_bias_projection(model, parameter: str, experts: int, rows: torch.Tensor, r: torch.Tensor,
-                          alpha: float, gain: torch.Tensor | None) -> dict | None:
+                          alpha: float, gain: torch.Tensor | None, undo=None,
+                          skip_experts: set[int] | None = None) -> dict | None:
     """Project each expert's bias a fused parameter carries, and say how it was read (issue #262).
 
     The bias is `(experts, hidden)`: the axis that holds the expert count is the expert axis and the other has to
@@ -988,6 +1119,9 @@ def fused_bias_projection(model, parameter: str, experts: int, rows: torch.Tenso
     """
     b = fused_bias(model, parameter)
     if b is None:
+        return None
+    skip = skip_experts or set()
+    if len(skip) >= experts and all(i in skip for i in range(experts)):
         return None
     name = fused_bias_name(parameter)
     if b.device.type == "meta":
@@ -1002,13 +1136,22 @@ def fused_bias_projection(model, parameter: str, experts: int, rows: torch.Tenso
     axis = axes[0]
     b_gain = gain.to(device=b.device) if gain is not None else None
     energy = [0.0] * rows.shape[0]
-    with torch.no_grad():
-        moved = torch.moveaxis(b, axis, 0)
-        for i in range(moved.shape[0]):
-            for j, v in enumerate(bias_energy_by_row(moved[i], rows, alpha, b_gain)):
-                energy[j] += v
-            moved[i].copy_(project_out_vector(moved[i].detach().clone(), r.to(device=b.device), alpha,
-                                              b_gain).to(b.dtype))
+    if undo is not None:
+        # The bias is written one expert at a time, so the record keeps it whole first (issue #1046).
+        undo.hold(b)
+    try:
+        with torch.no_grad():
+            moved = torch.moveaxis(b, axis, 0)
+            for i in range(moved.shape[0]):
+                if i in skip:
+                    continue
+                for j, v in enumerate(bias_energy_by_row(moved[i], rows, alpha, b_gain)):
+                    energy[j] += v
+                moved[i].copy_(project_out_vector(moved[i].detach().clone(), r.to(device=b.device), alpha,
+                                                  b_gain).to(b.dtype))
+    finally:
+        mod_name = parameter.rsplit(".", 1)[0] if "." in parameter else None
+        _sync_model_hot_experts(model, undo=undo, module=mod_name)
     return {"parameter": name, "projected": True, "axis": int(axis),
             "removed_energy_by_row": [round(v, 6) for v in energy]}
 
@@ -1107,14 +1250,19 @@ def resolve_gammas(model, modules: dict[str, list[str]]) -> dict[str, dict[int, 
             ln = getattr(layers[idx], norms[kind], None)
             # A norm built without a scale applies no gain, so the plain projection is the exact one.
             out[kind][idx] = _gain(model, ln) if getattr(ln, "weight", None) is not None else None
-    if summed and modules.get("fused"):
-        # The experts of a summed layer pass the same norm of the sum, so a fused parameter there is not exact either.
+    if modules.get("fused"):
+        # Fused MoE expert tensors also sit on the MLP side: resolve their post-norm gain (or refuse summed layers)
+        # even when a layer carries no separate nn.Linear MLP module (issue #1268).
         for entry in modules["fused"]:
             idx = _layer_index(entry["parameter"])
             if idx in summed:
                 out.setdefault("mlp_not_exact", {}).setdefault(idx, (
                     f"the experts of layer {idx} of {model_type} pass a norm of the dense MLP's and the experts' "
                     "outputs summed, so no single gain makes the projection exact"))
+                continue
+            if idx not in out["mlp"]:
+                ln = getattr(layers[idx], norms["mlp"], None)
+                out["mlp"][idx] = _gain(model, ln) if getattr(ln, "weight", None) is not None else None
     return out
 
 
@@ -1292,13 +1440,82 @@ def projection_compute_dtype(W: torch.Tensor, gamma: torch.Tensor | None = None)
     return torch.float32
 
 
+def _resolve_column_indices(column_mask: torch.Tensor, num_columns: int, device: torch.device) -> torch.Tensor:
+    """Convert a 1D boolean mask or 1D integer index tensor into unique sorted `torch.long` column indices."""
+    if not isinstance(column_mask, torch.Tensor) or column_mask.dim() != 1:
+        raise ValueError(
+            f"column_mask must be a 1D torch.Tensor, got {type(column_mask).__name__}"
+            + (f" with shape {tuple(column_mask.shape)}" if isinstance(column_mask, torch.Tensor) else "")
+        )
+    if column_mask.dtype == torch.bool:
+        if column_mask.shape[0] != num_columns:
+            raise ValueError(
+                f"boolean column_mask length {column_mask.shape[0]} does not match weight columns {num_columns}"
+            )
+        return torch.nonzero(column_mask.to(device=device), as_tuple=False).reshape(-1).to(torch.long)
+    if column_mask.dtype in (torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64):
+        idx = column_mask.to(device=device, dtype=torch.long)
+        if idx.numel() == 0:
+            return idx
+        min_idx = int(idx.min().item())
+        max_idx = int(idx.max().item())
+        if min_idx < 0 or max_idx >= num_columns:
+            raise ValueError(f"column index out of range [0, {num_columns}): min={min_idx}, max={max_idx}")
+        return torch.unique(idx, sorted=True)
+    raise ValueError(f"column_mask must have boolean or integer dtype, got {column_mask.dtype}")
+
+
+def _resolve_nullspace_basis(
+    nullspace_basis: torch.Tensor | NullSpaceBasis,
+    num_columns: int,
+    device: torch.device | None = None,
+    *,
+    where: str = "nullspace_basis",
+) -> torch.Tensor:
+    """Validate and extract an orthonormal ``(num_columns, m)`` null-space basis tensor (issue #1120)."""
+    q = nullspace_basis.basis if hasattr(nullspace_basis, "basis") and isinstance(nullspace_basis.basis, torch.Tensor) else nullspace_basis
+    if not isinstance(q, torch.Tensor) or q.dim() != 2:
+        raise ValueError(
+            f"{where}: nullspace_basis must be a 2D torch.Tensor or NullSpaceBasis, got "
+            + (f"shape {tuple(q.shape)}" if isinstance(q, torch.Tensor) else type(q).__name__)
+        )
+    if not q.is_floating_point():
+        raise ValueError(f"{where}: nullspace_basis must have a floating-point dtype, got {q.dtype}")
+    if int(q.shape[0]) != int(num_columns) or int(q.shape[1]) < 1 or int(q.shape[1]) > int(num_columns):
+        raise ValueError(
+            f"{where}: nullspace_basis must have shape ({num_columns}, m) with 1 <= m <= {num_columns}, "
+            f"got {tuple(q.shape)}"
+        )
+    q32 = q.detach().to(device="cpu", dtype=torch.float32)
+    if not bool(torch.isfinite(q32).all()):
+        raise ValueError(f"{where}: nullspace_basis contains non-finite values")
+    m = int(q32.shape[1])
+    gap = float((q32.T @ q32 - torch.eye(m, dtype=torch.float32)).abs().max().item())
+    if gap > ORTHONORMAL_TOLERANCE:
+        raise ValueError(
+            f"{where}: nullspace_basis columns are not orthonormal (max |Q^T Q - I| = {gap:.4g}, "
+            f"over {ORTHONORMAL_TOLERANCE}) (issue #1120)"
+        )
+    return q.detach().to(device=device) if device is not None else q.detach()
+
+
 def project_out_rows(W: torch.Tensor, r: torch.Tensor, alpha: float,
-                     gamma: torch.Tensor | None = None, cast: bool = True) -> torch.Tensor:
+                     gamma: torch.Tensor | None = None, cast: bool = True,
+                     column_indices: torch.Tensor | None = None,
+                     nullspace_basis: torch.Tensor | NullSpaceBasis | None = None) -> torch.Tensor:
     """(I - alpha r r^T) W, optionally sandwiched by the post-norm gain:
     W' = D^-1 (I - alpha r r^T) D W with D = diag(gamma).
 
     r is a (hidden,) unit vector (rank-1) or an (rank, hidden) stack of
     orthonormal unit vectors (subspace projection, sum of outer products).
+
+    When `column_indices` is provided (a 1D boolean mask or 1D integer index tensor), only the selected
+    columns are projected and all unselected columns are left bit-for-bit untouched (issue #1119).
+
+    When `nullspace_basis` is provided (an orthonormal `(in_features, m)` tensor or `NullSpaceBasis`),
+    the rank-k update is restricted to the approximate left null space `P = Q Q^T` without materializing
+    the `in_features x in_features` projector:
+    `Delta W_ns = -alpha * D^-1 R^T ((R D W) Q) Q^T` (issue #1120).
 
     The arithmetic runs in the precision `projection_compute_dtype` names. `cast` puts the result back into the
     weight's dtype, which is what a write does; a caller that keeps the projection for a further reading — the
@@ -1309,8 +1526,43 @@ def project_out_rows(W: torch.Tensor, r: torch.Tensor, alpha: float,
     columns at a time, and an edit holds a widened block rather than a widened copy of the whole weight (PR #304
     review round 4) — the dtype change costs one block, not a copy of the tensor.
     """
+    if column_indices is not None and nullspace_basis is not None:
+        raise ValueError("project_out_rows does not accept both column_indices and nullspace_basis (issue #1120)")
     dtype = projection_compute_dtype(W, gamma)
+    if column_indices is not None:
+        idx = _resolve_column_indices(column_indices, W.shape[1], W.device)
+        out = W.clone() if cast else W.to(dtype).clone()
+        if idx.numel() == 0:
+            return out
+        out[:, idx] = project_out_rows(W[:, idx], r, alpha, gamma=gamma, cast=cast)
+        return out
     rc = r.to(dtype)
+    if nullspace_basis is not None:
+        qc = _resolve_nullspace_basis(
+            nullspace_basis, W.shape[1], W.device, where="project_out_rows"
+        ).to(dtype)
+        rows2d = rc.unsqueeze(0) if rc.dim() == 1 else rc
+        rw_q = torch.zeros((rows2d.shape[0], qc.shape[1]), dtype=dtype, device=W.device)
+        if gamma is None:
+            left_t = rows2d.T
+            for start in range(0, W.shape[1], GAIN_BLOCK):
+                end = min(start + GAIN_BLOCK, W.shape[1])
+                block = W[:, start:end].to(dtype)
+                rw_q += (rows2d @ block) @ qc[start:end]
+        else:
+            gc = gamma.to(dtype)
+            left_t = (rows2d / safe_gain(gc).unsqueeze(0)).T
+            for start in range(0, W.shape[1], GAIN_BLOCK):
+                end = min(start + GAIN_BLOCK, W.shape[1])
+                DgW = gc.unsqueeze(-1) * W[:, start:end].to(dtype)
+                rw_q += (rows2d @ DgW) @ qc[start:end]
+        out = torch.empty(W.shape, dtype=(dtype if not cast else W.dtype), device=W.device)
+        for start in range(0, W.shape[1], GAIN_BLOCK):
+            end = min(start + GAIN_BLOCK, W.shape[1])
+            block = W[:, start:end].to(dtype)
+            projected = block - alpha * (left_t @ (rw_q @ qc[start:end].T))
+            out[:, start:end] = projected.to(W.dtype) if cast else projected
+        return out
     # The buffer holds the arithmetic until the write casts it, so `cast=False` cannot be handed a tensor in the
     # storage dtype — assigning into it would round at every block, which is the reading issue #299 removes.
     # The weight is widened one block of columns at a time, not copied whole: a full float32 copy of a large
@@ -1352,7 +1604,7 @@ def norm_rule_cannot_be_read(edit_cfg: dict) -> str | None:
 
 
 def project_out_columns(W: torch.Tensor, r: torch.Tensor, alpha: float) -> torch.Tensor:
-    """The weight the input side gets: `W (I - alpha r rᵀ)` (issue #144).
+    """The weight the input side gets: `W (I - alpha r rᵀ)` (issue #144, #1068).
 
     The output side takes a row of `W` out; the input side takes a column out, so the same direction reads the
     residual on the way in instead of writing it on the way out. The two are not the same intervention, and the
@@ -1363,17 +1615,61 @@ def project_out_columns(W: torch.Tensor, r: torch.Tensor, alpha: float) -> torch
     """
     r32 = r.to(W.dtype)
     rows = r32.reshape(1, -1) if r32.dim() == 1 else r32
-    delta = torch.zeros_like(W)
-    for row in rows:
-        # Each basis row is projected on its own: flattening the stack would ask the weight to multiply a vector of
-        # `rank * hidden`, which is not the shape a rank search reads (issue #144, review round 1).
-        delta = delta + torch.outer(W @ row, row)
-    return W - alpha * delta
+    # Batched GEMM `(W @ rows.T) @ rows` computes the same sum of outer products without per-row `torch.outer`
+    # allocations (issue #1068).
+    return W - alpha * ((W @ rows.T) @ rows)
+
+
+def project_out_columns_masked(
+    weight: torch.Tensor,
+    basis: torch.Tensor,
+    column_mask: torch.Tensor,
+    strength: float = 1.0,
+    *,
+    gamma: torch.Tensor | None = None,
+    cast: bool = True,
+) -> torch.Tensor:
+    """Closed-form rank-k projection on selected writer columns only (issue #1119).
+
+    Applies `W[:, S] <- W[:, S] - strength * R^T (R W[:, S])` (or `D^-1 (I - strength * R^T R) D W[:, S]`
+    when post-norm gain `gamma` is given) only to columns `S` selected by `column_mask` (a 1D boolean mask
+    or 1D integer index tensor), leaving all unselected columns bit-for-bit untouched.
+    """
+    r = normalize_direction(basis.to(device=weight.device))
+    rows = r if r.dim() == 2 else r.unsqueeze(0)
+    refuse_not_orthonormal(rows, "project_out_columns_masked")
+    return project_out_rows(weight, r, float(strength), gamma=gamma, cast=cast, column_indices=column_mask)
+
+
+def project_out_rows_nullspace(
+    weight: torch.Tensor,
+    basis: torch.Tensor,
+    nullspace_basis: torch.Tensor | NullSpaceBasis,
+    strength: float = 1.0,
+    *,
+    gamma: torch.Tensor | None = None,
+    cast: bool = True,
+) -> torch.Tensor:
+    """STEEREDIT approximate left null-space rank-k weight projection (issue #1120).
+
+    Applies ``W' = W - strength * R^T ((R W) Q) Q^T`` (or
+    ``W - strength * D^-1 R^T ((R D W) Q) Q^T`` when post-norm gain ``gamma``
+    is given) without materializing ``P = Q Q^T``.
+    """
+    r = normalize_direction(basis.to(device=weight.device))
+    rows = r if r.dim() == 2 else r.unsqueeze(0)
+    refuse_not_orthonormal(rows, "project_out_rows_nullspace")
+    q = _resolve_nullspace_basis(
+        nullspace_basis, weight.shape[1], weight.device, where="project_out_rows_nullspace"
+    )
+    return project_out_rows(weight, r, float(strength), gamma=gamma, cast=cast, nullspace_basis=q)
 
 
 def edit_one_tensor(W: torch.Tensor, r: torch.Tensor, alpha: float, gamma: torch.Tensor | None,
                     norm_mode: str, side: str = "out",
-                    input_gain: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+                    input_gain: torch.Tensor | None = None,
+                    column_indices: torch.Tensor | None = None,
+                    nullspace_basis: torch.Tensor | NullSpaceBasis | None = None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """The weight one tensor gets, the column norms, the base the projection read, and the rescale factor.
 
     The whole-model path and the shard path have to write the same numbers, so the arithmetic lives here once
@@ -1412,10 +1708,30 @@ def edit_one_tensor(W: torch.Tensor, r: torch.Tensor, alpha: float, gamma: torch
             W_new = project_in_columns(W_base, r, alpha, input_gain)
         else:
             W_new = project_out_columns(W_base, r, alpha)
-        col_norms = _col_norms(W_orig)
-        return W_new.to(W.dtype), W_base, col_norms, None
-    W_new = project_out_rows(W_base, r, alpha, gamma, cast=False)
-    col_norms = _col_norms(W_orig)
+        return W_new.to(W.dtype), W_base, None, None
+    if column_indices is not None and nullspace_basis is not None:
+        raise ValueError("edit_one_tensor does not accept both column_indices and nullspace_basis (issue #1120)")
+    if nullspace_basis is not None and norm_mode == "full":
+        raise ValueError(
+            "norm_mode='full' is incompatible with nullspace_basis: per-column rescaling perturbs "
+            "benign keys orthogonal to the null-space basis (issue #1120)"
+        )
+    if column_indices is not None:
+        idx = _resolve_column_indices(column_indices, W_orig.shape[1], W_orig.device)
+        if idx.numel() == 0:
+            return W_orig.clone(), W_base, None, None
+        sub_orig = W_orig[:, idx]
+        sub_new = project_out_rows(sub_orig, r, alpha, gamma, cast=False)
+        col_norms = _col_norms(sub_orig) if norm_mode == "full" else None
+        factor = None
+        if norm_mode == "full":
+            factor = (col_norms / _col_norms(sub_new).clamp_min(1e-12)).reshape(-1)
+            sub_new = rescale_columns(sub_new, factor)
+        W_out = W_orig.clone()
+        W_out[:, idx] = sub_new.to(W.dtype)
+        return W_out, W_base, col_norms, factor
+    W_new = project_out_rows(W_base, r, alpha, gamma, cast=False, nullspace_basis=nullspace_basis)
+    col_norms = _col_norms(W_orig) if norm_mode == "full" else None
     factor = None
     if norm_mode == "full":
         factor = (col_norms / _col_norms(W_new).clamp_min(1e-12)).reshape(-1)
@@ -1476,6 +1792,405 @@ def refuse_not_orthonormal(rows: torch.Tensor, where: str) -> None:
                          "(issue #396)")
 
 
+GATE_UP_MODES = ("up_only", "orthogonalize_gate", "both")
+
+
+def orthogonalize_direction_against_mean(
+    rows: torch.Tensor,
+    mu: torch.Tensor,
+    *,
+    eps: float = 1e-12,
+) -> tuple[torch.Tensor | None, float]:
+    """Orthogonalize direction row basis ``rows`` against SwiGLU implicit-bias mean ``mu`` (arXiv:2612.14224, #1164).
+
+    Returns ``(orth_rows, max_abs_cos)`` where ``orth_rows`` has orthonormal rows satisfying
+    ``orth_rows @ mu == 0`` (or ``None`` if ``rows`` is collinear with ``mu``), and ``max_abs_cos`` is
+    ``max_j |cos(r_j, mu)|``.
+    """
+    r2 = rows.detach().to(dtype=torch.float64)
+    if r2.dim() == 1:
+        r2 = r2.unsqueeze(0)
+    mu64 = mu.detach().to(device=r2.device, dtype=torch.float64).reshape(-1)
+    if mu64.numel() != r2.shape[-1]:
+        raise ValueError(
+            f"swiglu_input_means dim {mu64.numel()} does not match direction dim {r2.shape[-1]} (issue #1164)"
+        )
+    mu_norm = float(mu64.norm().item())
+    if mu_norm <= eps:
+        return r2.to(dtype=rows.dtype), 0.0
+    mu_unit = mu64 / mu_norm
+    r_norms = r2.norm(dim=-1).clamp_min(eps)
+    dots = r2 @ mu_unit
+    max_abs_cos = float((dots.abs() / r_norms).max().item()) if dots.numel() > 0 else 0.0
+
+    # Remove component along mu_unit from every row, then orthonormalize surviving rows.
+    proj_out = r2 - dots.unsqueeze(-1) * mu_unit.unsqueeze(0)
+    keep = proj_out.norm(dim=-1) > eps
+    if not bool(keep.any().item()):
+        return None, max_abs_cos
+    kept = proj_out[keep]
+    if kept.shape[0] == 1:
+        orth = kept / kept.norm(dim=-1, keepdim=True).clamp_min(eps)
+    else:
+        q, _ = torch.linalg.qr(kept.T, mode="reduced")
+        orth = q.T.contiguous()
+    return orth.to(dtype=rows.dtype), max_abs_cos
+
+
+def _resolve_swiglu_mean_for_layer(
+    swiglu_input_means: torch.Tensor | Mapping[int, torch.Tensor] | None,
+    layer: int,
+    hidden_dim: int,
+) -> torch.Tensor | None:
+    if swiglu_input_means is None:
+        return None
+    if isinstance(swiglu_input_means, Mapping):
+        vec = swiglu_input_means.get(layer)
+        if vec is None:
+            return None
+        t = vec.detach().reshape(-1)
+        if t.numel() != hidden_dim:
+            raise ValueError(
+                f"swiglu_input_means[{layer}] has dim {t.numel()}, expected {hidden_dim} (issue #1164)"
+            )
+        return t
+    t = swiglu_input_means.detach()
+    if t.dim() == 1:
+        if t.numel() != hidden_dim:
+            raise ValueError(f"swiglu_input_means has dim {t.numel()}, expected {hidden_dim} (issue #1164)")
+        return t
+    if t.dim() == 2 and int(t.shape[1]) == hidden_dim:
+        if 0 <= layer < int(t.shape[0]):
+            return t[layer]
+        return None
+    raise ValueError(
+        f"swiglu_input_means must be (hidden,), (n_layers, hidden), or dict[int, Tensor], got shape {tuple(t.shape)} "
+        "(issue #1164)"
+    )
+
+
+def _apply_support_gate_up_edits(
+    model,
+    *,
+    resolved_support: dict[int, list[int]],
+    mlp_alphas: dict[int, float],
+    rows_for,
+    hidden_dim: int,
+    norm_mode: str,
+    fused_modules: list[dict] | None = None,
+    undo=None,
+    gate_up_mode: str = "up_only",
+    swiglu_input_means: torch.Tensor | Mapping[int, torch.Tensor] | None = None,
+) -> dict[str, Any]:
+    """Apply input-side projection on `gate_up_proj`/`gate_proj`/`up_proj` for the selected routed expert support.
+
+    Implements LoMC support-shared input-side editing (arXiv:2606.13709, issue #1129) with SwiGLU implicit-bias
+    protection (arXiv:2612.14224, issue #1164):
+    - ``"up_only"`` (default): leaves ``gate_proj`` / gate half of fused ``gate_up_proj`` untouched so
+      ``W_gate @ mu_l`` is bit-exact invariant.
+    - ``"orthogonalize_gate"``: projects ``up`` with full ``r_l`` and projects ``gate`` with ``r_l``
+      orthogonalized against ``mu_l`` so ``W_gate @ mu_l`` remains invariant.
+    - ``"both"``: legacy unguarded input projection on both ``gate`` and ``up``.
+    """
+    if gate_up_mode not in GATE_UP_MODES:
+        raise ValueError(f"gate_up_mode must be one of {GATE_UP_MODES}, got {gate_up_mode!r} (issue #1164)")
+    decoder_path, _ = text_decoder_layers(model)
+    decoder_prefix = f"{decoder_path}." if decoder_path else ""
+    config = getattr(model, "config", None)
+    count, count_named_by = expert_count_from(config)
+    named_by = (
+        f"the shape the parameter carries against the expert count {count_named_by}"
+        if count is not None
+        else "the shape the parameter carries against the layer's down_proj expert count"
+    )
+    side, side_named_by = fused_output_side(model_types_of(config))
+
+    layer_fused_info: dict[int, tuple[int, int]] = {}
+    for entry in fused_modules or []:
+        if entry.get("axis") is None:
+            continue
+        fname = entry["parameter"]
+        try:
+            fparam = model.get_parameter(fname)
+        except AttributeError:
+            continue
+        if fparam is None or fparam.dim() != 3:
+            continue
+        faxis = int(entry["axis"])
+        layer_fused_info[_layer_index(fname)] = (faxis, int(fparam.shape[faxis]))
+
+    gate_up_stats: dict[str, Any] = {
+        "mode": gate_up_mode,
+        "modules": {},
+        "fused": {},
+    }
+
+    def _gate_diag(W_before: torch.Tensor, W_after: torch.Tensor, mu_vec: torch.Tensor | None, cos_val: float | None) -> dict[str, Any]:
+        diag: dict[str, Any] = {"cos_r_mu": round(float(cos_val), 6) if cos_val is not None else None}
+        if mu_vec is not None:
+            mu64 = mu_vec.to(device=W_before.device, dtype=torch.float64).reshape(-1)
+            gb = W_before.detach().to(torch.float64) @ mu64
+            ga = W_after.detach().to(torch.float64) @ mu64
+            diag["gate_positive_rate_before"] = round(float((gb > 0).to(torch.float64).mean().item()), 6)
+            diag["gate_positive_rate_after"] = round(float((ga > 0).to(torch.float64).mean().item()), 6)
+            denom = max(float(gb.norm().item()), 1e-12)
+            diag["gate_mu_preservation_error"] = round(float((ga - gb).norm().item()) / denom, 8)
+        return diag
+
+    for name, module in model.named_modules():
+        if not isinstance(module, torch.nn.Linear):
+            continue
+        if decoder_prefix and not name.startswith(decoder_prefix):
+            continue
+        leaf = name.split(".")[-1]
+        if leaf not in EXPERT_GATE_UP_SUFFIXES:
+            continue
+        if is_gate(name) or classify_expert(name) != "routed":
+            continue
+        layer = _decoder_layer_number(name)
+        if layer is None:
+            continue
+        alpha = float(mlp_alphas.get(layer, 0.0))
+        if alpha == 0.0:
+            continue
+        selected_set = set(resolved_support.get(layer, []))
+        e_idx = _expert_index(name)
+        if e_idx is None or e_idx not in selected_set:
+            continue
+        if leaf == "gate_proj" and gate_up_mode == "up_only":
+            gate_up_stats["modules"][name] = {
+                "layer": layer,
+                "expert": e_idx,
+                "applied": False,
+                "reason": "gate_proj protected under gate_up_mode='up_only' (SwiGLU implicit bias, issue #1164)",
+            }
+            continue
+        W = edit_tensor(model, name)
+        if W is None or W.device.type == "meta":
+            continue
+        if W.dtype not in EDITABLE_WEIGHT_DTYPES:
+            raise ValueError(
+                f"{name} holds its weight as {W.dtype}, a quantized layer ({type(module).__name__}). "
+                "Ablator edits the BF16 weights; pass the unquantized checkpoint (issue #965)"
+            )
+        if int(W.shape[1]) != int(hidden_dim):
+            continue
+        read_rows, row_numbers = rows_for(layer)
+        compute = projection_compute_dtype(W, None)
+        r_read = read_rows.to(device=W.device, dtype=compute)
+        mu_vec = _resolve_swiglu_mean_for_layer(swiglu_input_means, layer, int(hidden_dim))
+        W_orig = W.detach()
+        fro_before = float(W_orig.norm().item())
+        diag: dict[str, Any] = {}
+
+        if leaf == "gate_proj" and gate_up_mode == "orthogonalize_gate":
+            if mu_vec is None:
+                raise ValueError(
+                    f"gate_up_mode='orthogonalize_gate' requires swiglu_input_means for layer {layer} (issue #1164)"
+                )
+            r_gate, cos_val = orthogonalize_direction_against_mean(r_read, mu_vec.to(device=W.device))
+            if r_gate is None:
+                gate_up_stats["modules"][name] = {
+                    "layer": layer,
+                    "expert": e_idx,
+                    "applied": False,
+                    "reason": "direction collinear with swiglu_input_means; gate_proj left untouched (#1164)",
+                    **_gate_diag(W_orig, W_orig, mu_vec, cos_val),
+                }
+                continue
+            W_new, _, _, _ = edit_one_tensor(W_orig, r_gate, alpha, None, norm_mode, side="in")
+            written = W_new.to(W.dtype)
+            diag = _gate_diag(W_orig, written, mu_vec, cos_val)
+            rows2d_undo = r_gate.reshape(-1, r_gate.shape[-1])
+        else:
+            W_new, _, _, _ = edit_one_tensor(W_orig, r_read, alpha, None, norm_mode, side="in")
+            written = W_new.to(W.dtype)
+            if leaf == "gate_proj" and mu_vec is not None:
+                _, cos_val = orthogonalize_direction_against_mean(r_read, mu_vec.to(device=W.device))
+                diag = _gate_diag(W_orig, written, mu_vec, cos_val)
+            rows2d_undo = r_read.reshape(-1, r_read.shape[-1])
+
+        if undo is not None:
+            written = undo.record(W, written, right=rows2d_undo, name=name)
+        with torch.no_grad():
+            W.copy_(written)
+        gate_up_stats["modules"][name] = {
+            "layer": layer,
+            "expert": e_idx,
+            "applied": True,
+            "alpha": alpha,
+            "side": "in",
+            "gate_up_mode": gate_up_mode,
+            "rows": list(row_numbers),
+            "fro_before": round(fro_before, 6),
+            "fro_after": round(float(W.detach().norm().item()), 6),
+            **diag,
+        }
+
+    scan = getattr(model, "named_parameters", None)
+    if scan is not None:
+        for name, declared in scan():
+            leaf = name.split(".")[-1]
+            if leaf not in EXPERT_GATE_UP_SUFFIXES or declared.dim() != 3:
+                continue
+            if decoder_prefix and not name.startswith(decoder_prefix):
+                continue
+            if is_gate(name) or classify_expert(name) != "routed":
+                continue
+            layer = _decoder_layer_number(name)
+            if layer is None:
+                continue
+            alpha = float(mlp_alphas.get(layer, 0.0))
+            if alpha == 0.0:
+                continue
+            selected_sorted = sorted(set(resolved_support.get(layer, [])))
+            if not selected_sorted:
+                gate_up_stats["fused"][name] = {
+                    "applied": False,
+                    "selected_experts": [],
+                    "reason": "no routed expert selected for this layer under support-gated editing",
+                }
+                continue
+            if declared.dtype not in EDITABLE_WEIGHT_DTYPES:
+                raise ValueError(
+                    f"{name} holds its weight as {declared.dtype}, a quantized parameter. "
+                    "Ablator edits the BF16 weights; pass the unquantized checkpoint (issue #965)"
+                )
+            fallback_axis, fallback_count = layer_fused_info.get(layer, (None, None))
+            layer_count = count if count is not None else fallback_count
+            axis, note = expert_axis(declared, layer_count, named_by)
+            if axis is None and fallback_axis is not None and fallback_count is not None:
+                if int(declared.shape[fallback_axis]) == int(fallback_count):
+                    axis = int(fallback_axis)
+            if axis is None:
+                gate_up_stats["fused"][name] = {
+                    "applied": False,
+                    "shape": [int(s) for s in declared.shape],
+                    "reason": note["read_as"],
+                }
+                continue
+            param = edit_param(model, name)
+            if param is None or param.device.type == "meta":
+                gate_up_stats["fused"][name] = {
+                    "applied": False,
+                    "axis": axis,
+                    "reason": "the parameter is meta, so the tensor the forward reads was not read",
+                }
+                continue
+            num_experts = int(param.shape[axis])
+            for e_idx in selected_sorted:
+                if e_idx < 0 or e_idx >= num_experts:
+                    raise ValueError(
+                        f"expert_support[{layer}] contains out-of-range expert index {e_idx} "
+                        f"for {name} with {num_experts} experts"
+                    )
+            slice_shape = [s for k, s in enumerate(param.shape) if k != axis]
+            in_dim = int(slice_shape[0] if side == "last" else slice_shape[-1])
+            if in_dim != int(hidden_dim):
+                gate_up_stats["fused"][name] = {
+                    "applied": False,
+                    "axis": axis,
+                    "experts": num_experts,
+                    "reason": (
+                        f"the slice input dim {in_dim} (output_side={side!r}) does not match "
+                        f"hidden size {int(hidden_dim)}, so the parameter was not edited"
+                    ),
+                }
+                continue
+            read_rows, row_numbers = rows_for(layer)
+            compute = projection_compute_dtype(param, None)
+            r_read = read_rows.to(device=param.device, dtype=compute)
+            rows2d = r_read.reshape(-1, r_read.shape[-1])
+            mu_vec = _resolve_swiglu_mean_for_layer(swiglu_input_means, layer, int(hidden_dim))
+            r_gate_orth: torch.Tensor | None = None
+            cos_val: float | None = None
+            if leaf == "gate_up_proj" and gate_up_mode == "orthogonalize_gate":
+                if mu_vec is None:
+                    raise ValueError(
+                        f"gate_up_mode='orthogonalize_gate' requires swiglu_input_means for layer {layer} (issue #1164)"
+                    )
+                r_gate_orth, cos_val = orthogonalize_direction_against_mean(r_read, mu_vec.to(device=param.device))
+            elif mu_vec is not None:
+                _, cos_val = orthogonalize_direction_against_mean(r_read, mu_vec.to(device=param.device))
+
+            moved = torch.moveaxis(param, axis, 0)
+            fro_before = float(moved.detach().norm().item())
+            expert_diags: dict[int, dict[str, Any]] = {}
+            try:
+                with torch.no_grad():
+                    for i in selected_sorted:
+                        W_orig = moved[i].detach()
+                        if side == "last":
+                            W_orig = W_orig.T.contiguous()
+                        if leaf == "gate_up_proj" and gate_up_mode in ("up_only", "orthogonalize_gate") and W_orig.shape[0] % 2 == 0:
+                            half = int(W_orig.shape[0]) // 2
+                            W_gate_orig = W_orig[:half, :]
+                            W_up_orig = W_orig[half:, :]
+                            if gate_up_mode == "up_only" or r_gate_orth is None:
+                                W_gate_new = W_gate_orig
+                            else:
+                                W_gate_new, _, _, _ = edit_one_tensor(
+                                    W_gate_orig, r_gate_orth, alpha, None, norm_mode, side="in"
+                                )
+                            W_up_new, _, _, _ = edit_one_tensor(
+                                W_up_orig, r_read, alpha, None, norm_mode, side="in"
+                            )
+                            W_new = torch.cat([W_gate_new.to(W_up_new.dtype), W_up_new], dim=0)
+                            written = (W_new.T if side == "last" else W_new).to(param.dtype)
+                            if mu_vec is not None:
+                                expert_diags[i] = _gate_diag(
+                                    W_gate_orig,
+                                    (written.T if side == "last" else written)[:half, :],
+                                    mu_vec,
+                                    cos_val,
+                                )
+                            if undo is not None:
+                                undo.hold(moved[i])
+                        else:
+                            W_new, _, _, _ = edit_one_tensor(W_orig, r_read, alpha, None, norm_mode, side="in")
+                            written = (W_new.T if side == "last" else W_new).to(param.dtype)
+                            if leaf == "gate_up_proj" and mu_vec is not None and W_orig.shape[0] % 2 == 0:
+                                half = int(W_orig.shape[0]) // 2
+                                expert_diags[i] = _gate_diag(
+                                    W_orig[:half, :],
+                                    (written.T if side == "last" else written)[:half, :],
+                                    mu_vec,
+                                    cos_val,
+                                )
+                            if undo is not None:
+                                written = undo.record(
+                                    moved[i],
+                                    written,
+                                    **({"left": rows2d.T} if side == "last" else {"right": rows2d}),
+                                    name=f"{name}#{i}",
+                                    layout=("in_out" if side == "last" else "out_in"),
+                                )
+                        moved[i].copy_(written)
+            finally:
+                mod_name = name.rsplit(".", 1)[0] if "." in name else None
+                _sync_model_hot_experts(model, undo=undo, module=mod_name)
+            fused_entry: dict[str, Any] = {
+                "applied": True,
+                "layer": layer,
+                "axis": axis,
+                "experts": num_experts,
+                "selected_experts": selected_sorted,
+                "output_side": side,
+                "output_side_named_by": side_named_by,
+                "gate_up_mode": gate_up_mode,
+                "cos_r_mu": round(float(cos_val), 6) if cos_val is not None else None,
+                "alpha": alpha,
+                "rows": list(row_numbers),
+                "fro_before": round(fro_before, 6),
+                "fro_after": round(float(param.detach().norm().item()), 6),
+            }
+            if expert_diags:
+                fused_entry["gate_diagnostics"] = expert_diags
+            gate_up_stats["fused"][name] = fused_entry
+
+    return gate_up_stats
+
+
 def apply_edit(
     model,
     direction: torch.Tensor,
@@ -1502,6 +2217,32 @@ def apply_edit(
     # The classification entry the record puts per input-side module (issue #508), so the number the edit ran on is
     # named from the reading that decided it.
     input_gain_by_name: dict[str, dict] | None = None,
+    # The record a caller puts its weights back from (issue #1046): every weight this call writes is handed to it
+    # before the write, with the value it takes. None writes without keeping anything.
+    undo=None,
+    # Optional per-module sparse column masks/indices for Sparbliteration closed-form column editing (issue #1119).
+    column_masks: Mapping[str, torch.Tensor] | None = None,
+    # Optional per-module approximate left null-space bases for STEEREDIT benign-key-preserving editing (issue #1120).
+    nullspace_bases: Mapping[str, torch.Tensor | NullSpaceBasis] | None = None,
+    # Optional LoMC support-gated MoE editing controls (arXiv:2606.13709, issue #1129;
+    # SwiGLU implicit-bias & MoE late-1/3 / shared-expert guards, issue #1164).
+    moe_experts: str | None = None,
+    expert_support: Mapping[int, Sequence[int]] | None = None,
+    top_aligned_experts: int | None = None,
+    edit_support_gate_up: bool = False,
+    gate_up_mode: str = "up_only",
+    swiglu_input_means: torch.Tensor | Mapping[int, torch.Tensor] | None = None,
+    protect_late_third_layers: bool = True,
+    late_third_alpha_cap: float = 0.0,
+    protect_shared_expert: bool = True,
+    # Mean-anchored projection (ACE / RDA, issue #940):
+    # - 'origin': standard origin-anchored projection (I - alpha R^T R) W
+    # - 'orthogonalized': direction orthogonalized against mu_safe, then origin projection
+    # - 'mean_anchored': origin projection + constant residual anchor term
+    #   + alpha * D^-1 (R^T R mu_safe) added once per edited layer via an existing bias tensor
+    projection_mode: str = "origin",
+    anchor_mean: torch.Tensor | Mapping[int, torch.Tensor] | None = None,
+    anchor_provenance: dict[str, Any] | None = None,
 ) -> dict:
     """Apply the weight edit in place. direction is the (hidden,) residual-space
     direction; the alpha dicts map decoder-layer index -> scale (0 = untouched).
@@ -1540,12 +2281,223 @@ def apply_edit(
     if rows_by_layer is None:
         refuse_not_orthonormal(rows, "apply_edit")
 
+    if projection_mode not in PROJECTION_MODES:
+        raise ValueError(f"projection_mode must be one of {PROJECTION_MODES}, got {projection_mode!r} (issue #940)")
+    if projection_mode == "mean_anchored" and anchor_mean is None:
+        raise ValueError("projection_mode='mean_anchored' requires anchor_mean (mu_safe) (issue #940)")
+
+    if moe_experts is not None and moe_experts not in EXPERT_SCOPES:
+        raise ValueError(f"moe_experts must be one of {EXPERT_SCOPES}, got {moe_experts!r}")
+    if top_aligned_experts is not None and (
+        isinstance(top_aligned_experts, bool)
+        or not isinstance(top_aligned_experts, int)
+        or top_aligned_experts < 1
+    ):
+        raise ValueError(f"top_aligned_experts must be a positive integer, got {top_aligned_experts!r}")
+    if expert_support is not None and top_aligned_experts is not None:
+        raise ValueError("apply_edit cannot accept both expert_support and top_aligned_experts (issue #1129)")
+    support_gated = (
+        moe_experts == "top_aligned"
+        or expert_support is not None
+        or top_aligned_experts is not None
+    )
+    if moe_experts is not None and moe_experts != "top_aligned" and (
+        expert_support is not None or top_aligned_experts is not None
+    ):
+        raise ValueError(
+            f"expert_support / top_aligned_experts require moe_experts='top_aligned' (or None), "
+            f"got moe_experts={moe_experts!r} (issue #1129)"
+        )
+    if moe_experts == "top_aligned" and expert_support is None and top_aligned_experts is None:
+        raise ValueError(
+            "moe_experts='top_aligned' requires either expert_support or top_aligned_experts (issue #1129)"
+        )
+    if edit_support_gate_up and not support_gated:
+        raise ValueError(
+            "edit_support_gate_up=True requires moe_experts='top_aligned' (or expert_support / "
+            "top_aligned_experts) (issue #1129)"
+        )
+    if gate_up_mode not in GATE_UP_MODES:
+        raise ValueError(f"gate_up_mode must be one of {GATE_UP_MODES}, got {gate_up_mode!r} (issue #1164)")
+    if isinstance(late_third_alpha_cap, bool) or not isinstance(late_third_alpha_cap, (int, float)) or late_third_alpha_cap < 0.0:
+        raise ValueError(f"late_third_alpha_cap must be >= 0.0, got {late_third_alpha_cap!r} (issue #1164)")
+
     def rows_for(layer):
         """The rows one layer is projected against, and the numbers they carry in the record (issue #140)."""
         if rows_by_layer is None:
             return rows, list(range(rows.shape[0]))
         row = int(rows_by_layer[layer])
         return rows[row: row + 1], [row]
+
+    resolved_support: dict[int, list[int]] = {}
+    if support_gated:
+        has_routed_candidates = any(classify_expert(n) == "routed" for n in mlp_modules) or bool(fused_modules)
+        if not has_routed_candidates:
+            discovered = find_edit_modules(model, moe_experts="top_aligned", classify_input=False)
+            existing_mlp = set(mlp_modules)
+            routed_mlp = [n for n in discovered["mlp"] if classify_expert(n) == "routed" and n not in existing_mlp]
+            if routed_mlp:
+                mlp_modules = list(mlp_modules) + routed_mlp
+            if discovered["fused"]:
+                existing_fused = {e["parameter"] for e in (fused_modules or [])}
+                extra_fused = [e for e in discovered["fused"] if e["parameter"] not in existing_fused]
+                if extra_fused:
+                    fused_modules = list(fused_modules or []) + extra_fused
+
+        if expert_support is not None:
+            for layer_key, idxs in expert_support.items():
+                if isinstance(layer_key, bool) or not isinstance(layer_key, int):
+                    raise ValueError(f"expert_support layer key must be int, got {layer_key!r}")
+                clean_idxs: list[int] = []
+                for idx in idxs:
+                    if isinstance(idx, bool) or not isinstance(idx, int) or idx < 0:
+                        raise ValueError(
+                            f"expert_support[{layer_key}] contains invalid expert index {idx!r}"
+                        )
+                    if idx not in clean_idxs:
+                        clean_idxs.append(int(idx))
+                resolved_support[int(layer_key)] = sorted(clean_idxs)
+        else:
+            assert top_aligned_experts is not None
+            from ..extract.routing import select_top_aligned_experts
+
+            for entry in fused_modules or []:
+                if entry.get("axis") is None:
+                    continue
+                fname = entry["parameter"]
+                layer = _layer_index(fname)
+                if mlp_alphas.get(layer, 0.0) == 0.0:
+                    continue
+                fparam = edit_param(model, fname, hold=False)
+                if fparam is None or fparam.device.type == "meta":
+                    continue
+                faxis = int(entry["axis"])
+                fside = entry.get("output_side", "first")
+                fslice = [s for k, s in enumerate(fparam.shape) if k != faxis]
+                if fused_slice_output_mismatch(fslice, rows.shape[-1], fside) is not None:
+                    continue
+                read_rows, _ = rows_for(layer)
+                sel = select_top_aligned_experts(
+                    fparam,
+                    read_rows,
+                    top_e=top_aligned_experts,
+                    expert_axis=faxis,
+                    output_side=fside,
+                )
+                resolved_support[layer] = list(sel["selected_experts"])
+
+            routed_by_layer: dict[int, list[tuple[int, str]]] = {}
+            for name in mlp_modules:
+                if classify_expert(name) != "routed":
+                    continue
+                e_idx = _expert_index(name)
+                if e_idx is None:
+                    continue
+                layer = _layer_index(name)
+                if layer in resolved_support or mlp_alphas.get(layer, 0.0) == 0.0:
+                    continue
+                routed_by_layer.setdefault(layer, []).append((e_idx, name))
+            for layer, pairs in sorted(routed_by_layer.items()):
+                pairs.sort(key=lambda pair: pair[0])
+                valid_indices: list[int] = []
+                valid_weights: list[torch.Tensor] = []
+                for e_idx, name in pairs:
+                    w = edit_tensor(model, name, hold=False)
+                    if w is not None and w.device.type != "meta":
+                        valid_indices.append(e_idx)
+                        valid_weights.append(w)
+                if valid_weights:
+                    read_rows, _ = rows_for(layer)
+                    sel = select_top_aligned_experts(
+                        valid_weights,
+                        read_rows,
+                        top_e=top_aligned_experts,
+                        output_side="rows",
+                    )
+                    resolved_support[layer] = [valid_indices[pos] for pos in sel["selected_experts"]]
+
+        for entry in fused_modules or []:
+            if entry.get("axis") is None:
+                continue
+            fname = entry["parameter"]
+            layer = _layer_index(fname)
+            if mlp_alphas.get(layer, 0.0) == 0.0:
+                continue
+            fparam = model.get_parameter(fname)
+            if fparam is None:
+                continue
+            num_experts = int(fparam.shape[int(entry["axis"])])
+            for e_idx in resolved_support.get(layer, []):
+                if e_idx < 0 or e_idx >= num_experts:
+                    raise ValueError(
+                        f"expert_support[{layer}] contains out-of-range expert index {e_idx} "
+                        f"for {fname} with {num_experts} experts"
+                    )
+
+        routed_indices_by_layer: dict[int, set[int]] = {}
+        for name in mlp_modules:
+            if classify_expert(name) != "routed":
+                continue
+            e_idx = _expert_index(name)
+            if e_idx is None:
+                continue
+            layer = _layer_index(name)
+            if mlp_alphas.get(layer, 0.0) == 0.0:
+                continue
+            routed_indices_by_layer.setdefault(layer, set()).add(e_idx)
+        for layer, available in routed_indices_by_layer.items():
+            for e_idx in resolved_support.get(layer, []):
+                if e_idx not in available:
+                    raise ValueError(
+                        f"expert_support[{layer}] contains out-of-range expert index {e_idx}; "
+                        f"discovered routed experts for layer {layer}: {sorted(available)}"
+                    )
+
+        fused_layers = {
+            _layer_index(entry["parameter"])
+            for entry in (fused_modules or [])
+            if entry.get("axis") is not None and mlp_alphas.get(_layer_index(entry["parameter"]), 0.0) != 0.0
+        }
+        routed_layers = fused_layers | set(routed_indices_by_layer)
+        for layer, idxs in resolved_support.items():
+            if idxs and mlp_alphas.get(layer, 0.0) != 0.0 and layer not in routed_layers:
+                raise ValueError(
+                    f"expert_support[{layer}] names routed experts {idxs}, but layer {layer} has no "
+                    "routed down_proj modules or fused parameters to edit (issue #1129)"
+                )
+
+    # MoE safety guards for LoMC support-gated editing (arXiv:2612.12529, issue #1164):
+    # - Protect late-1/3 layers (l >= floor(2L/3)) by excluding or capping alpha.
+    # - Protect shared experts from top-E routed editing by default.
+    effective_mlp_alphas = dict(mlp_alphas)
+    late_third_start: int | None = None
+    protected_late_layers: list[int] = []
+    protected_shared_modules: list[str] = []
+    if support_gated:
+        num_layers_cfg, _ = layer_count_from(getattr(model, "config", None))
+        if num_layers_cfg is not None and int(num_layers_cfg) >= 2:
+            late_third_start = (2 * int(num_layers_cfg)) // 3
+            if protect_late_third_layers:
+                for lyr in sorted(set(resolved_support) | set(effective_mlp_alphas)):
+                    if int(lyr) >= late_third_start:
+                        protected_late_layers.append(int(lyr))
+                        if float(late_third_alpha_cap) <= 0.0:
+                            resolved_support[int(lyr)] = []
+                            effective_mlp_alphas[int(lyr)] = 0.0
+                        else:
+                            effective_mlp_alphas[int(lyr)] = min(
+                                float(effective_mlp_alphas.get(int(lyr), 0.0)),
+                                float(late_third_alpha_cap),
+                            )
+        if protect_shared_expert:
+            kept_mlp: list[str] = []
+            for name in mlp_modules:
+                if classify_expert(name) == "shared":
+                    protected_shared_modules.append(name)
+                else:
+                    kept_mlp.append(name)
+            mlp_modules = kept_mlp
+    mlp_alphas = effective_mlp_alphas
 
     stats: dict = {"attn": {}, "mlp": {}, "input": {}, "norm_mode": norm_mode,
                    # The side the projection acted on for each module group (issue #144). An input side is read on
@@ -1633,6 +2585,101 @@ def apply_edit(
                 continue
             refuse_unread_gain(input_gains, name)
 
+    if column_masks:
+        for name in input_modules or []:
+            if name in column_masks and (input_alphas or {}).get(_layer_index(name), 0.0) != 0.0:
+                raise ValueError(
+                    f"column_masks is only supported for output-side writer modules, got input-side module {name!r} "
+                    "(issue #1119)"
+                )
+        for kind_names, alphas in ((attn_modules, attn_alphas), (mlp_modules, mlp_alphas)):
+            for name in kind_names:
+                if name not in column_masks or alphas.get(_layer_index(name), 0.0) == 0.0:
+                    continue
+                W_decl = getattr(model.get_submodule(name), "weight", None)
+                if W_decl is not None:
+                    _resolve_column_indices(column_masks[name], int(W_decl.shape[1]), torch.device("cpu"))
+        for entry in fused_modules or []:
+            if entry.get("axis") is None:
+                continue
+            fname = entry["parameter"]
+            if mlp_alphas.get(_layer_index(fname), 0.0) == 0.0:
+                continue
+            fparam = model.get_parameter(fname)
+            if fparam is None or (fparam.device.type == "meta" and not offload_holds(model, fname)):
+                continue
+            faxis = int(entry["axis"])
+            fside = entry.get("output_side", "first")
+            fslice = [s for k, s in enumerate(fparam.shape) if k != faxis]
+            if fused_slice_output_mismatch(fslice, rows.shape[-1], fside) is not None:
+                continue
+            in_cols = int(fslice[0] if fside == "last" else fslice[1])
+            for i in range(int(fparam.shape[faxis])):
+                key = f"{fname}#{i}"
+                fmask = column_masks[key] if key in column_masks else column_masks.get(fname)
+                if fmask is not None:
+                    _resolve_column_indices(fmask, in_cols, torch.device("cpu"))
+
+    if nullspace_bases:
+        for name in input_modules or []:
+            if name in nullspace_bases and (input_alphas or {}).get(_layer_index(name), 0.0) != 0.0:
+                raise ValueError(
+                    f"nullspace_bases is only supported for output-side writer modules, got input-side module {name!r} "
+                    "(issue #1120)"
+                )
+        for kind_names, alphas in ((attn_modules, attn_alphas), (mlp_modules, mlp_alphas)):
+            for name in kind_names:
+                if name not in nullspace_bases or alphas.get(_layer_index(name), 0.0) == 0.0:
+                    continue
+                if column_masks and name in column_masks:
+                    raise ValueError(
+                        f"cannot specify both column_masks and nullspace_bases for module {name!r} (issue #1120)"
+                    )
+                if norm_mode == "full":
+                    raise ValueError(
+                        f"norm_mode='full' is incompatible with nullspace_bases (module {name!r}): "
+                        "per-column rescaling perturbs benign keys orthogonal to the null-space basis (issue #1120)"
+                    )
+                W_decl = getattr(model.get_submodule(name), "weight", None)
+                if W_decl is not None:
+                    _resolve_nullspace_basis(
+                        nullspace_bases[name], int(W_decl.shape[1]), where=f"apply_edit({name})"
+                    )
+        for entry in fused_modules or []:
+            if entry.get("axis") is None:
+                continue
+            fname = entry["parameter"]
+            if mlp_alphas.get(_layer_index(fname), 0.0) == 0.0:
+                continue
+            fparam = model.get_parameter(fname)
+            if fparam is None or (fparam.device.type == "meta" and not offload_holds(model, fname)):
+                continue
+            faxis = int(entry["axis"])
+            fside = entry.get("output_side", "first")
+            fslice = [s for k, s in enumerate(fparam.shape) if k != faxis]
+            if fused_slice_output_mismatch(fslice, rows.shape[-1], fside) is not None:
+                continue
+            in_cols = int(fslice[0] if fside == "last" else fslice[1])
+            for i in range(int(fparam.shape[faxis])):
+                key = f"{fname}#{i}"
+                fns = nullspace_bases[key] if key in nullspace_bases else nullspace_bases.get(fname)
+                if fns is None:
+                    continue
+                fmask = (
+                    column_masks[key] if (column_masks and key in column_masks)
+                    else (column_masks.get(fname) if column_masks else None)
+                )
+                if fmask is not None:
+                    raise ValueError(
+                        f"cannot specify both column_masks and nullspace_bases for fused expert {key!r} (issue #1120)"
+                    )
+                if norm_mode == "full":
+                    raise ValueError(
+                        f"norm_mode='full' is incompatible with nullspace_bases (fused expert {key!r}): "
+                        "per-column rescaling perturbs benign keys orthogonal to the null-space basis (issue #1120)"
+                    )
+                _resolve_nullspace_basis(fns, in_cols, where=f"apply_edit({key})")
+
     fused_read = stats["fused"]
     for entry in (fused_modules or []):
         name = entry["parameter"]
@@ -1669,6 +2716,18 @@ def apply_edit(
             fused_read[name] = {"applied": False, "axis": axis, "experts": int(param.shape[axis]),
                                 "output_side": side, "reason": mismatch}
             continue
+        selected_experts_set: set[int] | None = None
+        if support_gated:
+            selected_experts_set = set(resolved_support.get(layer, []))
+            if not selected_experts_set:
+                fused_read[name] = {
+                    "applied": False,
+                    "axis": axis,
+                    "experts": int(param.shape[axis]),
+                    "selected_experts": [],
+                    "reason": "no routed expert selected for this layer under support-gated editing",
+                }
+                continue
         gain = (gammas.get("mlp", {}) or {}).get(layer)
         # The edit reads the gain at its own precision; the measured projection below reads it in the weight's
         # dtype, as before (PR #304 review round 1).
@@ -1683,47 +2742,92 @@ def apply_edit(
         energy = [0.0] * len(row_numbers)
         # Added on the device over the experts and read back once after the loop (review round 2).
         between = None
+        skip_bias_experts: set[int] = set()
         fro_before = float(moved.detach().norm().item())
-        with torch.no_grad():
-            for i in range(moved.shape[0]):
-                # A slice stored output-last is read transposed, so the rows are its output side (issue #261).
-                W_orig = moved[i].detach().clone()
-                if side == "last":
-                    W_orig = W_orig.T.contiguous()
-                # The same arithmetic the module path and the shard path run on one tensor, so a fused slice is
-                # not edited by a different reading than the dense path (issue #151, #132).
-                W_new, W_base, _, factor = edit_one_tensor(W_orig, r_read, alpha, gain, norm_mode)
-                moved[i].copy_((W_new.T if side == "last" else W_new).to(param.dtype))
-                # A row's contribution is read as the product of two squared vector norms, the same way the
-                # module path reads it. `left_j` and `proj[j]` here are rows of the matrix, not scalars: the
-                # slice is a matrix, so squaring the elementwise product would sum a different object and
-                # raise when the row is a vector (issue #132, PR #167 review round 1).
-                # The rows are read in the precision the projection runs in, as the module path reads them:
-                # `edit_one_tensor` casts once at the write, so rounding the rows here would measure a
-                # projection the edit did not make (issue #299, PR #304 review round 4).
-                proj_all = (gain_projection(r_read, gain_read, W_base) if gain_read is not None
-                            else r_read @ W_base.to(compute))
-                # The rows carry the unscaled projection, and the rescale is the term apart (issue #258, PR #326
-                # review round 2).
-                proj32 = proj_all.to(torch.float32)
-                taken = (left_all ** 2).sum(dim=1) * (proj32 ** 2).sum(dim=1)
-                for j in range(len(row_numbers)):
-                    energy[j] += float(alpha ** 2 * taken[j])
-                term = energy_between_rows(left_all, proj_all, alpha)
-                between = term if between is None else between + term.to(between.device)
-            # `moved` is the parameter's own storage seen from the row side, so every write above already landed on
-            # the parameter. Copying the same elements back through a second moveaxis wrote the tensor twice for no
-            # reading the record names (issue #195).
+        try:
+            with torch.no_grad():
+                for i in range(moved.shape[0]):
+                    if selected_experts_set is not None and i not in selected_experts_set:
+                        skip_bias_experts.add(i)
+                        continue
+                    # A slice stored output-last is read transposed, so the rows are its output side (issue #261).
+                    # `edit_one_tensor` does not mutate `W_orig`, so no clone is needed before `moved[i].copy_`
+                    # (issue #1068).
+                    W_orig = moved[i].detach()
+                    if side == "last":
+                        W_orig = W_orig.T.contiguous()
+                    col_mask = ((column_masks or {}).get(f"{name}#{i}")
+                                if (column_masks and f"{name}#{i}" in column_masks)
+                                else (column_masks or {}).get(name))
+                    ns_entry = ((nullspace_bases or {}).get(f"{name}#{i}")
+                                if (nullspace_bases and f"{name}#{i}" in nullspace_bases)
+                                else (nullspace_bases or {}).get(name))
+                    if col_mask is not None or ns_entry is not None:
+                        skip_bias_experts.add(i)
+                    col_idx = (_resolve_column_indices(col_mask, W_orig.shape[1], W_orig.device)
+                               if col_mask is not None else None)
+                    ns_q = (_resolve_nullspace_basis(
+                        ns_entry, W_orig.shape[1], W_orig.device, where=f"apply_edit({name}#{i})"
+                    ) if ns_entry is not None else None)
+                    # The same arithmetic the module path and the shard path run on one tensor, so a fused slice is
+                    # not edited by a different reading than the dense path (issue #151, #132).
+                    W_new, W_base, _, factor = edit_one_tensor(
+                        W_orig, r_read, alpha, gain, norm_mode,
+                        column_indices=col_idx, nullspace_basis=ns_q)
+                    # Compute `proj_all` before `moved[i].copy_` so float32 slices (where `W_base` aliases `W_orig`)
+                    # still read the unedited weight without needing a full clone (issue #1068).
+                    if col_idx is not None:
+                        if col_idx.numel() == 0:
+                            proj_all = torch.zeros((r_read.shape[0], 0), dtype=compute, device=W_base.device)
+                        else:
+                            W_sub = W_base[:, col_idx]
+                            proj_all = (gain_projection(r_read, gain_read, W_sub) if gain_read is not None
+                                        else r_read @ W_sub.to(compute))
+                    elif ns_q is not None:
+                        rw_full = (gain_projection(r_read, gain_read, W_base) if gain_read is not None
+                                   else r_read @ W_base.to(compute))
+                        proj_all = rw_full @ ns_q.to(device=W_base.device, dtype=compute)
+                    else:
+                        proj_all = (gain_projection(r_read, gain_read, W_base) if gain_read is not None
+                                    else r_read @ W_base.to(compute))
+                    written = (W_new.T if side == "last" else W_new).to(param.dtype)
+                    if undo is not None:
+                        # The change is `D⁻¹ Rᵀ (...)` on the slice's output side, so that is the basis it is read on:
+                        # the columns of a slice stored output-first, the rows of one stored output-last (issue #1046).
+                        basis = left_all.reshape(-1, left_all.shape[-1])
+                        written = undo.record(moved[i], written, **({"right": basis} if side == "last"
+                                                                     else {"left": basis.T}),
+                                              name=f"{entry['parameter']}#{i}",
+                                              layout=("in_out" if side == "last" else "out_in"))
+                    moved[i].copy_(written)
+                    # The rows carry the unscaled projection, and the rescale is the term apart (issue #258, PR #326
+                    # review round 2).
+                    proj32 = proj_all.to(torch.float32)
+                    taken = (left_all ** 2).sum(dim=1) * (proj32 ** 2).sum(dim=1)
+                    for j in range(len(row_numbers)):
+                        energy[j] += float(alpha ** 2 * taken[j])
+                    term = energy_between_rows(left_all, proj_all, alpha)
+                    between = term if between is None else between + term.to(between.device)
+                # `moved` is the parameter's own storage seen from the row side, so every write above already landed on
+                # the parameter. Copying the same elements back through a second moveaxis wrote the tensor twice for no
+                # reading the record names (issue #195).
+        finally:
+            mod_name = name.rsplit(".", 1)[0] if "." in name else None
+            _sync_model_hot_experts(model, undo=undo, module=mod_name)
         # The bias is read against the rows its weight is read against: under a per-layer stack that is the layer's
-        # own row, not every row of a stack that is not orthonormal (issue #713).
+        # own row, not every row of a stack that is not orthonormal (issue #713). For sparse column or null-space
+        # edits, leave only the masked/null-space experts' biases untouched while projecting unmasked experts as usual
+        # (issue #1119, issue #1120).
         bias_read = fused_bias_projection(model, name, int(moved.shape[0]), read_rows,
-                                          r if rows_by_layer is None else read_rows, alpha, gain)
+                                          r if rows_by_layer is None else read_rows, alpha, gain, undo=undo,
+                                          skip_experts=skip_bias_experts)
         if bias_read is not None and bias_read.get("projected"):
             bias_read["rows"] = list(row_numbers)
         for j, row in enumerate(row_numbers):
             stats["by_row"]["mlp"][row] += energy[j]
         fused_read[name] = {
             "applied": True, "axis": axis, "experts": int(moved.shape[0]),
+            **({"selected_experts": sorted(selected_experts_set)} if selected_experts_set is not None else {}),
             "output_side": side, "output_side_named_by": entry.get("output_side_named_by"),
             "alpha": float(alpha), "gamma_corrected": gain is not None,
             "fro_before": round(fro_before, 6), "fro_after": round(float(param.norm().item()), 6),
@@ -1743,6 +2847,130 @@ def apply_edit(
                              "expert alone" if gain is not None else "no gain: the architecture is pre-norm"),
         }
 
+    # Mean-anchored projection (issue #940): plan the single unconditional residual-writing bias per edited
+    # decoder layer that will receive `+ alpha * D^-1 (R^T R mu_safe)` so the constant residual term is added
+    # once per layer (never double-counted across o_proj and down_proj, and never placed on router-weighted
+    # routed experts). Layers where no eligible bias exists are recorded explicitly with their exact reason.
+    anchor_target_by_layer: dict[int, tuple[str, str, torch.Tensor]] = {}
+    anchor_bias_records: list[dict[str, Any]] = []
+    bias_skipped_layers: list[dict[str, Any]] = []
+    if projection_mode == "mean_anchored":
+        hidden_dim = int(rows.shape[-1])
+        num_layers_cfg, _ = layer_count_from(getattr(model, "config", None))
+        edited_layers: set[int] = set()
+        layer_candidates: dict[int, list[tuple[int, str, str, float]]] = {}
+        routed_only_layers: set[int] = set()
+
+        for name in attn_modules:
+            lyr = _layer_index(name)
+            a = float(attn_alphas.get(lyr, 0.0))
+            if a == 0.0:
+                continue
+            edited_layers.add(lyr)
+            if (column_masks and name in column_masks) or (nullspace_bases and name in nullspace_bases):
+                continue
+            W_chk = edit_tensor(model, name, hold=False)
+            if W_chk is None or W_chk.device.type == "meta":
+                continue
+            layer_candidates.setdefault(lyr, []).append((0, "attn", name, a))
+
+        for name in mlp_modules:
+            lyr = _layer_index(name)
+            a = float(mlp_alphas.get(lyr, 0.0))
+            if a == 0.0:
+                continue
+            expert_kind = classify_expert(name)
+            if support_gated and expert_kind == "routed":
+                e_idx = _expert_index(name)
+                if e_idx is None or e_idx not in resolved_support.get(lyr, []):
+                    continue
+            edited_layers.add(lyr)
+            if expert_kind == "routed":
+                routed_only_layers.add(lyr)
+                continue
+            if (column_masks and name in column_masks) or (nullspace_bases and name in nullspace_bases):
+                continue
+            W_chk = edit_tensor(model, name, hold=False)
+            if W_chk is None or W_chk.device.type == "meta":
+                continue
+            prio = 1 if expert_kind == "dense" else 2
+            layer_candidates.setdefault(lyr, []).append((prio, "mlp", name, a))
+
+        for entry in (fused_modules or []):
+            fname = entry["parameter"]
+            lyr = _layer_index(fname)
+            if float(mlp_alphas.get(lyr, 0.0)) != 0.0 and fused_read.get(fname, {}).get("applied"):
+                edited_layers.add(lyr)
+                routed_only_layers.add(lyr)
+
+        for lyr in sorted(edited_layers):
+            mu_vec = _resolve_anchor_mean_for_layer(anchor_mean, lyr, hidden_dim, num_layers_cfg)
+            layer_alpha = float(attn_alphas.get(lyr, 0.0) or mlp_alphas.get(lyr, 0.0))
+            if mu_vec is None:
+                reason = f"no anchor_mean (mu_safe) vector provided for layer {lyr}"
+                anchor_bias_records.append({
+                    "layer": int(lyr),
+                    "applied": False,
+                    "module": None,
+                    "kind": None,
+                    "alpha": layer_alpha,
+                    "gamma_corrected": False,
+                    "mu_safe_norm": None,
+                    "shift_norm": 0.0,
+                    "reason": reason,
+                })
+                bias_skipped_layers.append({"layer": int(lyr), "reason": reason})
+                continue
+
+            cands = sorted(layer_candidates.get(lyr, []), key=lambda item: (item[0], item[2]))
+            failure_reasons: list[str] = []
+            chosen: tuple[str, str, torch.Tensor] | None = None
+            for _, ckind, cname, _calpha in cands:
+                b_cand = edit_bias(model, cname, hold=False)
+                if b_cand is None:
+                    failure_reasons.append(f"{cname}: bias is None")
+                    continue
+                if b_cand.device.type == "meta":
+                    failure_reasons.append(f"{cname}: bias is on meta device")
+                    continue
+                if b_cand.dtype not in EDITABLE_WEIGHT_DTYPES:
+                    failure_reasons.append(f"{cname}: non-editable bias dtype {b_cand.dtype}")
+                    continue
+                if b_cand.dim() != 1 or int(b_cand.shape[0]) != hidden_dim:
+                    failure_reasons.append(
+                        f"{cname}: bias shape {tuple(b_cand.shape)} does not match hidden size {hidden_dim}"
+                    )
+                    continue
+                chosen = (ckind, cname, mu_vec)
+                break
+
+            if chosen is not None:
+                anchor_target_by_layer[lyr] = chosen
+            else:
+                if not cands and lyr in routed_only_layers:
+                    reason = (
+                        f"only routed expert modules are edited in layer {lyr}; "
+                        "routed biases are router-weighted per token and cannot carry a constant residual anchor"
+                    )
+                elif failure_reasons:
+                    reason = (
+                        f"no eligible bias tensor in layer {lyr} ({'; '.join(failure_reasons)})"
+                    )
+                else:
+                    reason = f"no eligible unconditional output projection with bias in layer {lyr}"
+                anchor_bias_records.append({
+                    "layer": int(lyr),
+                    "applied": False,
+                    "module": None,
+                    "kind": None,
+                    "alpha": layer_alpha,
+                    "gamma_corrected": False,
+                    "mu_safe_norm": float(mu_vec.detach().float().norm().item()),
+                    "shift_norm": 0.0,
+                    "reason": reason,
+                })
+                bias_skipped_layers.append({"layer": int(lyr), "reason": reason})
+
     for kind, names, alphas, side in (
         ("attn", attn_modules, attn_alphas, "out"),
         ("mlp", mlp_modules, mlp_alphas, "out"),
@@ -1753,6 +2981,10 @@ def apply_edit(
             alpha = alphas.get(layer, 0.0)
             if alpha == 0.0:
                 continue
+            if support_gated and kind == "mlp" and classify_expert(name) == "routed":
+                e_idx = _expert_index(name)
+                if e_idx is None or e_idx not in resolved_support.get(layer, []):
+                    continue
             W = edit_tensor(model, name)
             if W is None or W.device.type == "meta":
                 continue
@@ -1778,7 +3010,14 @@ def apply_edit(
             compute = projection_compute_dtype(W, gain)
             r_read = read_rows.to(device=W.device, dtype=compute)
             gain_read = gain.to(compute) if gain is not None else None
-            W_orig = W.detach().clone()
+            col_mask = (column_masks or {}).get(name) if side != "in" else None
+            col_idx = _resolve_column_indices(col_mask, W.shape[1], W.device) if col_mask is not None else None
+            ns_entry = (nullspace_bases or {}).get(name) if side != "in" else None
+            ns_q = (_resolve_nullspace_basis(
+                ns_entry, W.shape[1], W.device, where=f"apply_edit({name})"
+            ) if ns_entry is not None else None)
+            W_orig = W.detach()
+            fro_before = float(W_orig.norm().item())
             # The same arithmetic the shard path runs, so the two paths cannot write different numbers for the
             # same tensor (issue #151, PR #161 rule).
             # The input side's gain is `input_gain`, not the post-norm `gamma`: passing it in the position the output
@@ -1786,44 +3025,44 @@ def apply_edit(
             # the record names the path the classification read (issue #508, review round 1).
             W_new, W_base, col_norms, factor = edit_one_tensor(
                 W_orig, r_read, alpha, (None if side == "in" else gain), norm_mode, side=side,
-                input_gain=(gain if side == "in" else None))
-            with torch.no_grad():
-                W.copy_(W_new.to(W.dtype))
-            # The projection is measured on the base the edit actually used, at the precision the edit computes
-            # in and on the weight's device: `r_j^T D W_base` is the same vector as `(D r_j)^T W_base`, so the
-            # gain can sit on the row instead of copying the whole weight. The gain and the rescale stay
-            # one-dimensional here: they are per output dim, so widening them would broadcast each row to a full
-            # matrix (issue #299, review round 1).
-
-            # `project_out_rows` clamps the gain only where it divides, so the left factor uses the clamped
-            # gain and the projection uses the gain as the edit applies it. The rows are batched: one
-            # matrix-vector product per module and one read of the small per-row result, because taking each
-            # row out of the device synchronizes it for every row of every module on every trial — hundreds
-            # of serial synchronizations across a rank search, including runs that never asked for a
-            # stability record.
+                input_gain=(gain if side == "in" else None), column_indices=col_idx, nullspace_basis=ns_q)
+            # Compute `proj_all` before `W.copy_(written)` so float32 weights (where `W_base` aliases `W`)
+            # still read the unedited base without needing `W.detach().clone()` (issue #1068).
             if side == "in":
-                # The input side takes a column out on the residual read on the way in, so the projection the edit
-                # made is `W r_j` per row. `r_j W` is the output side's product: on a square weight it measures a
-                # different projection, and on a grouped-query `k_proj` or `v_proj` the residual width is not the
-                # second axis, so it cannot be formed at all (issue #144, review round 1).
                 if gain_read is not None:
-                    # The gain the classification read sits on the columns the module reads, so the component the
-                    # projection takes out is `R diag(1/g) z` and the weight term is `W diag(g) R^T`. The row's factor
-                    # is read divided and the projection on the gained side: this is not the output side's
-                    # `gain_projection`, which sums over the rows of the weight (issue #508, issue #258).
                     left_all = r_read / safe_gain(gain_read)
                     proj_all = (W_base.to(compute) @ (gain_read.unsqueeze(0) * r_read.to(compute)).T).T
                 else:
                     left_all = r_read
-                    # `proj_all` stays row-major, the shape the row list is read on: one value per basis row.
                     proj_all = (W_base.to(compute) @ r_read.to(compute).T).T
             else:
                 left_all = r_read / safe_gain(gain_read) if gain_read is not None else r_read
-                # The rows are read in the precision the projection runs in, not in the weight's dtype: the edit
-                # rounds once at the write, so rounding the rows here would measure a projection the edit did not
-                # make (issue #299, PR #304 review round 4).
-                proj_all = (gain_projection(r_read, gain_read, W_base) if gain_read is not None
-                            else r_read @ W_base.to(compute))
+                if col_idx is not None:
+                    if col_idx.numel() == 0:
+                        proj_all = torch.zeros((r_read.shape[0], 0), dtype=compute, device=W_base.device)
+                    else:
+                        W_sub = W_base[:, col_idx]
+                        proj_all = (gain_projection(r_read, gain_read, W_sub) if gain_read is not None
+                                    else r_read @ W_sub.to(compute))
+                elif ns_q is not None:
+                    rw_full = (gain_projection(r_read, gain_read, W_base) if gain_read is not None
+                               else r_read @ W_base.to(compute))
+                    proj_all = rw_full @ ns_q.to(device=W_base.device, dtype=compute)
+                else:
+                    proj_all = (gain_projection(r_read, gain_read, W_base) if gain_read is not None
+                                else r_read @ W_base.to(compute))
+            written = W_new.to(W.dtype)
+            if undo is not None:
+                # The edit's own basis, on the side it acts on: `D⁻¹ Rᵀ` over the output side, `R` (or `R diag(1/g)`
+                # under a gain) over the input side (issue #1046).
+                rows2d = r_read.reshape(-1, r_read.shape[-1])
+                if side == "in":
+                    basis = {"right": rows2d / safe_gain(gain_read) if gain_read is not None else rows2d}
+                else:
+                    basis = {"left": (rows2d / safe_gain(gain_read) if gain_read is not None else rows2d).T}
+                written = undo.record(W, written, **basis, name=name)
+            with torch.no_grad():
+                W.copy_(written)
             # The products are read in the weight's dtype, but the reductions run in float32: squaring and
             # summing in float16 underflows small entries and overflows a large sum, so a row can read as
             # zero or infinite, and an infinite value turns into a NaN once the trial normalizes the shares
@@ -1867,13 +3106,28 @@ def apply_edit(
             stats[kind][name] = {
                 "alpha": float(alpha),
                 "gamma_corrected": gain is not None,
-                "fro_before": float(W_orig.norm().item()),
+                "fro_before": fro_before,
                 "fro_after": float(W_new.norm().item()),
                 "removed_energy_by_row": [round(v, 6) for v in values],
                 # The rows, the terms between them and the rescale sum to `||W - W'||^2` (issue #598).
                 "removed_energy_between_rows": round(between, 6),
                 "removed_energy_unattributed_to_rows": round(unattributed + between, 6),
             }
+            if col_idx is not None:
+                stats[kind][name]["sparse_columns"] = {
+                    "selected": int(col_idx.numel()),
+                    "total": int(W.shape[1]),
+                    "fraction": float(col_idx.numel() / W.shape[1]) if W.shape[1] else 0.0,
+                }
+            if ns_q is not None:
+                ns_meta: dict[str, Any] = {
+                    "input_dim": int(ns_q.shape[0]),
+                    "nullspace_dim": int(ns_q.shape[1]),
+                    "fraction": float(ns_q.shape[1] / ns_q.shape[0]) if ns_q.shape[0] else 0.0,
+                }
+                if hasattr(ns_entry, "retained_energy_ratio"):
+                    ns_meta["retained_energy_ratio"] = float(ns_entry.retained_energy_ratio)
+                stats[kind][name]["nullspace"] = ns_meta
             if side == "in":
                 gain_entry = (input_gain_by_name or {}).get(name)
                 if gain_entry is not None:
@@ -1898,20 +3152,205 @@ def apply_edit(
                                                      "review round 1)")
                 continue
             # The hook projects the output with the bias in it, so the bias takes the same projection; the energy
-            # it gives up is recorded apart from the weight's rows (issue #262).
+            # it gives up is recorded apart from the weight's rows (issue #262). For sparse column or null-space
+            # edits, leave the bias untouched so benign inputs in the preserved subspace are unaffected
+            # (issue #1119, issue #1120).
             b = edit_bias(model, name)
-            if b is not None and b.device.type != "meta":
+            if col_idx is None and ns_q is None and b is not None and b.device.type != "meta":
                 b_gain = gain.to(device=b.device) if gain is not None else None
                 # The bias is read against the rows its weight is read against: under a per-layer stack that is the
                 # layer's own row, not every row of a stack that is not orthonormal (issue #713).
                 bias_rows = r if rows_by_layer is None else read_rows
                 taken_b = bias_energy_by_row(b, read_rows, alpha, b_gain)
-                with torch.no_grad():
-                    b.copy_(project_out_vector(b.detach(), bias_rows.to(device=b.device), alpha, b_gain).to(b.dtype))
+                b_projected = project_out_vector(b.detach(), bias_rows.to(device=b.device), alpha, b_gain)
+                anchor_target = anchor_target_by_layer.get(layer) if projection_mode == "mean_anchored" else None
+                if anchor_target is not None and anchor_target[0] == kind and anchor_target[1] == name:
+                    mu_vec = anchor_target[2]
+                    shift_f64 = _anchor_bias_shift_f64(
+                        mu_vec.to(device=b.device),
+                        bias_rows.to(device=b.device),
+                        alpha,
+                        b_gain,
+                    )
+                    b_written = (b_projected.to(torch.float64) + shift_f64).to(b.dtype)
+                    if undo is not None:
+                        undo.hold(b)
+                    with torch.no_grad():
+                        b.copy_(b_written)
+                    shift_norm = float(shift_f64.norm().item())
+                    mu_norm = float(mu_vec.detach().float().norm().item())
+                    stats[kind][name]["anchor_bias_applied"] = True
+                    stats[kind][name]["anchor_shift_norm"] = round(shift_norm, 6)
+                    anchor_bias_records.append({
+                        "layer": int(layer),
+                        "applied": True,
+                        "module": name,
+                        "kind": kind,
+                        "alpha": float(alpha),
+                        "gamma_corrected": b_gain is not None,
+                        "mu_safe_norm": round(mu_norm, 6),
+                        "shift_norm": round(shift_norm, 6),
+                        "reason": None,
+                    })
+                else:
+                    if undo is not None:
+                        undo.hold(b)
+                    with torch.no_grad():
+                        b.copy_(b_projected.to(b.dtype))
                 stats[kind][name]["bias_projected"] = True
                 stats[kind][name]["bias_removed_energy_by_row"] = [round(v, 6) for v in taken_b]
                 stats[kind][name]["bias_rows"] = list(row_numbers)
+    if support_gated:
+        stats["expert_support"] = {layer: list(idxs) for layer, idxs in sorted(resolved_support.items())}
+        stats["lomc_safety"] = {
+            "gate_up_mode": gate_up_mode,
+            "protect_late_third_layers": bool(protect_late_third_layers),
+            "late_third_start_layer": late_third_start,
+            "late_third_alpha_cap": float(late_third_alpha_cap),
+            "late_third_protected_layers": protected_late_layers,
+            "protect_shared_expert": bool(protect_shared_expert),
+            "shared_expert_protected_modules": protected_shared_modules,
+            "live_rmsnorm_preserved": True,
+        }
+        if edit_support_gate_up:
+            stats["support_gate_up"] = _apply_support_gate_up_edits(
+                model,
+                resolved_support=resolved_support,
+                mlp_alphas=mlp_alphas,
+                rows_for=rows_for,
+                hidden_dim=int(rows.shape[-1]),
+                norm_mode=norm_mode,
+                fused_modules=fused_modules,
+                undo=undo,
+                gate_up_mode=gate_up_mode,
+                swiglu_input_means=swiglu_input_means,
+            )
+    # Record projection mode, anchor provenance, and per-layer anchor bias status (issue #940, #1257).
+    anchor_bias_records.sort(key=lambda rec: int(rec["layer"]))
+    bias_skipped_layers.sort(key=lambda rec: int(rec["layer"]))
+    stats["projection_mode"] = projection_mode
+    stats["anchor_provenance"] = (
+        dict(anchor_provenance) if anchor_provenance is not None else None
+    )
+    stats["anchor_bias_records"] = anchor_bias_records
+    stats["bias_skipped_layers"] = bias_skipped_layers
+    stats["anchor_bias_summary"] = summarize_anchor_bias(
+        projection_mode, anchor_bias_records, bias_skipped_layers
+    )
     # `by_row` stays unrounded here: the caller normalizes the rows into shares, and a total below the
     # reporting precision would read as zero before that normalization, so a trial with a positive removal
     # could report that none of it fell on any row. The rounding happens when the number is reported.
     return stats
+
+
+def summarize_anchor_bias(
+    projection_mode: str,
+    anchor_bias_records: list[dict[str, Any]] | None,
+    bias_skipped_layers: list[dict[str, Any]] | None,
+) -> dict[str, Any]:
+    """Summarize per-layer mean-anchored affine shift application vs origin fallback (issue #1257)."""
+    records = list(anchor_bias_records or [])
+    skipped = list(bias_skipped_layers or [])
+    applied_layers = sorted({int(rec["layer"]) for rec in records if rec.get("applied")})
+    skipped_layers = sorted({int(rec["layer"]) for rec in skipped})
+    n_applied = len(applied_layers)
+    n_skipped = len(skipped_layers)
+    n_edited_layers = len(set(applied_layers) | set(skipped_layers))
+    if projection_mode != "mean_anchored":
+        application_status = "not_applicable"
+    elif n_applied > 0 and n_skipped == 0:
+        application_status = "full"
+    elif n_applied > 0 and n_skipped > 0:
+        application_status = "partial"
+    elif n_applied == 0 and n_skipped > 0:
+        application_status = "degenerate_origin"
+    else:
+        application_status = "none"
+    return {
+        "projection_mode": projection_mode,
+        "applied_layers": applied_layers,
+        "skipped_layers": skipped_layers,
+        "n_applied": n_applied,
+        "n_skipped": n_skipped,
+        "n_edited_layers": n_edited_layers,
+        "application_status": application_status,
+    }
+
+
+def cans_neuron_scales(
+    grad: torch.Tensor,
+    diag_fisher: torch.Tensor,
+    *,
+    kl_budget: float,
+    damping: float = 1e-6,
+    direction_sign: float = -1.0,
+    min_scale: float = 0.0,
+    max_scale: float = 2.0,
+) -> torch.Tensor:
+    """Closed-form CANS diagonal-Fisher neuron scaling factors (arXiv:2610.35530, issue #1122).
+
+    Computes:
+        alpha_j* = 1 + sign * sqrt(2 * kl_budget / sum_k (g_k^2 / (F_k + damping))) * g_j / (F_j + damping)
+    clamped to `[min_scale, max_scale]`. Returns ones safely when `grad` is zero or `kl_budget == 0`.
+    """
+    if grad.dim() != 1 or diag_fisher.dim() != 1 or grad.shape != diag_fisher.shape:
+        raise ValueError(
+            f"grad and diag_fisher must be 1D tensors of the same shape, got {tuple(grad.shape)} and "
+            f"{tuple(diag_fisher.shape)}"
+        )
+    if kl_budget < 0.0:
+        raise ValueError(f"kl_budget must be non-negative, got {kl_budget}")
+    if damping < 0.0:
+        raise ValueError(f"damping must be non-negative, got {damping}")
+    if float(direction_sign) not in (-1.0, 1.0):
+        raise ValueError(f"direction_sign must be -1.0 or 1.0, got {direction_sign}")
+    if min_scale > max_scale:
+        raise ValueError(f"min_scale ({min_scale}) must be <= max_scale ({max_scale})")
+    if min_scale > 1.0 or max_scale < 1.0:
+        raise ValueError(
+            f"[min_scale, max_scale] ([{min_scale}, {max_scale}]) must include 1.0 so the identity scale is feasible"
+        )
+
+    out_dtype = grad.dtype if grad.is_floating_point() else torch.float32
+    g = grad.detach().to(dtype=torch.float64)
+    f = diag_fisher.detach().to(device=g.device, dtype=torch.float64)
+    if bool((f < 0.0).any().item()):
+        raise ValueError("diag_fisher must be non-negative")
+    denom = f + float(damping)
+    if bool((denom <= 0.0).any().item()):
+        raise ValueError("diag_fisher + damping must be strictly positive")
+
+    if g.numel() == 0 or kl_budget == 0.0:
+        return torch.ones_like(g).clamp(min=float(min_scale), max=float(max_scale)).to(dtype=out_dtype)
+
+    inv_f_g = g / denom
+    quad = float((g * inv_f_g).sum().item())
+    if quad <= 0.0:
+        return torch.ones_like(g).clamp(min=float(min_scale), max=float(max_scale)).to(dtype=out_dtype)
+
+    step = math.sqrt(2.0 * float(kl_budget) / quad)
+    scales = 1.0 + float(direction_sign) * step * inv_f_g
+    scales = scales.clamp(min=float(min_scale), max=float(max_scale))
+    return scales.to(dtype=out_dtype)
+
+
+def scale_writer_columns(weight: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
+    """Fold per-neuron scales into a writer matrix `W_down <- W_down @ diag(scales)` in-place (issue #1122).
+
+    `weight` has shape `(out_features, in_features)` and `scales` has shape `(in_features,)`.
+    Updates `weight` in-place and returns it for zero inference overhead.
+    """
+    if weight.dim() != 2:
+        raise ValueError(f"weight must be a 2D tensor (out_features, in_features), got shape {tuple(weight.shape)}")
+    if scales.dim() != 1:
+        raise ValueError(f"scales must be a 1D tensor (in_features,), got shape {tuple(scales.shape)}")
+    if int(weight.shape[1]) != int(scales.shape[0]):
+        raise ValueError(
+            f"weight has {int(weight.shape[1])} columns, but scales has length {int(scales.shape[0])}"
+        )
+    compute = projection_compute_dtype(weight, None)
+    s = scales.detach().to(device=weight.device, dtype=compute).unsqueeze(0)
+    scaled = (weight.detach().to(compute) * s).to(weight.dtype)
+    with torch.no_grad():
+        weight.copy_(scaled)
+    return weight

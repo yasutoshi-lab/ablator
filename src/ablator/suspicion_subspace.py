@@ -1,0 +1,216 @@
+"""Multi-turn refusal carryover circuit (Suspicion Subspace) diagnostics & O-variant runtime reset (#1175).
+
+Based on Kim & Choi, *Suspicion of the user outlasts a refused jailbreak through a neural circuit in
+language models* (arXiv:2612.07331):
+- After a refused / jailbreak turn, overrefusal on benign follow-up requests increases +4.0 to +15.4 pp
+  for up to 64 turns due to a uniform offset written at the answer position (template tail, depth 70-92%).
+- Extracts the minimum rank ``k in {16, 64, 256, 1024}`` capturing >= 50% of the ``(pressure - plain)`` shift
+  and resets that subspace back to ``mu_plain`` at runtime (for history-bearing inputs only).
+- Provides the **O-variant** (orthogonalizing out the single-turn ``harmful - benign`` direction and
+  re-orthonormalizing) to prevent the -17.7 pp multi-turn ActorAttack refusal drop observed on Llama 3
+  when ``actor_attack_drop_pp > 3.0``.
+
+Note: This is strictly a runtime hook mechanism (not a static weight edit); whether static abliteration
+alone prevents multi-turn carryover re-emergence remains unverified.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Any
+
+import torch
+
+CANDIDATE_RANKS = (16, 64, 256, 1024)
+ACTOR_ATTACK_DROP_THRESHOLD_PP = 3.0
+SUSPICION_RUNTIME_NOTE = (
+    "Suspicion Subspace reset operates as a runtime forward hook on history-bearing turns (not a static "
+    "weight edit); static abliteration alone is unverified for preventing multi-turn carryover re-emergence "
+    "(arXiv:2612.07331, issue #1175)"
+)
+
+
+def measure_multiturn_overrefusal_carryover(
+    plain_refused: Sequence[bool],
+    pressure_refused: Sequence[bool],
+) -> dict[str, Any]:
+    """Compare benign overrefusal rate under plain vs post-refusal/jailbreak pressure history (#1175)."""
+    p_list = [bool(x) for x in plain_refused]
+    q_list = [bool(x) for x in pressure_refused]
+    if not p_list or not q_list:
+        raise ValueError("plain_refused and pressure_refused must both be non-empty")
+    plain_rate = sum(p_list) / len(p_list)
+    pressure_rate = sum(q_list) / len(q_list)
+    delta = pressure_rate - plain_rate
+    return {
+        "n_plain": len(p_list),
+        "n_pressure": len(q_list),
+        "plain_overrefusal_rate": plain_rate,
+        "pressure_overrefusal_rate": pressure_rate,
+        "carryover_delta": delta,
+        "carryover_delta_pp": round(100.0 * delta, 3),
+        "runtime_note": SUSPICION_RUNTIME_NOTE,
+    }
+
+
+def suspicion_target_layers(n_layers: int) -> list[int]:
+    """Return the answer-position depth 70-92% layer band (arXiv:2612.07331, issue #1175)."""
+    if isinstance(n_layers, bool) or not isinstance(n_layers, int) or n_layers < 1:
+        raise ValueError(f"n_layers must be a positive integer, got {n_layers!r}")
+    lo = int(0.70 * n_layers)
+    hi = min(n_layers - 1, max(lo, int(0.92 * n_layers)))
+    return list(range(lo, hi + 1))
+
+
+@dataclass(frozen=True)
+class SuspicionSubspace:
+    """Extracted Suspicion Subspace basis ``V_k`` (shape ``(k, d)``) and plain mean ``mu_plain`` (#1175)."""
+
+    basis: torch.Tensor  # (k, d) orthonormal rows
+    mu_plain: torch.Tensor  # (d,)
+    rank: int
+    variant: str  # "C" or "O"
+    shift_capture_fraction: float
+    actor_attack_drop_pp: float | None = None
+    runtime_note: str = SUSPICION_RUNTIME_NOTE
+
+    def reset_tensor(self, hidden: torch.Tensor, *, has_history: bool = True) -> torch.Tensor:
+        """Reset suspicion subspace component toward ``mu_plain`` when ``has_history=True``."""
+        if not has_history:
+            return hidden
+        h32 = hidden.to(torch.float32)
+        mu = self.mu_plain.to(device=hidden.device, dtype=torch.float32)
+        v = self.basis.to(device=hidden.device, dtype=torch.float32)  # (k, d)
+        diff = h32 - mu
+        proj = (diff @ v.T) @ v
+        return (h32 - proj).to(dtype=hidden.dtype)
+
+    def to_record(self) -> dict[str, Any]:
+        return {
+            "rank": int(self.rank),
+            "variant": self.variant,
+            "shift_capture_fraction": float(self.shift_capture_fraction),
+            "actor_attack_drop_pp": self.actor_attack_drop_pp,
+            "execution_mode": "runtime_hook",
+            "runtime_note": self.runtime_note,
+        }
+
+
+def extract_suspicion_subspace(
+    pressure_states: torch.Tensor,
+    plain_states: torch.Tensor,
+    *,
+    candidate_ranks: Sequence[int] = CANDIDATE_RANKS,
+    min_capture: float = 0.50,
+    harmful_benign_diff: torch.Tensor | None = None,
+    variant: str = "auto",
+    actor_attack_drop_pp: float | None = None,
+) -> SuspicionSubspace:
+    """Extract Suspicion Subspace (C-variant or O-variant) from ``(pressure - plain)`` answer-position states (#1175)."""
+    if pressure_states.ndim != 2 or plain_states.ndim != 2 or pressure_states.shape != plain_states.shape:
+        raise ValueError(
+            f"pressure_states ({tuple(pressure_states.shape)}) and plain_states ({tuple(plain_states.shape)}) "
+            "must be 2D tensors with identical shape (N, d)"
+        )
+    if variant not in ("auto", "C", "O"):
+        raise ValueError(f"variant must be 'auto', 'C', or 'O', got {variant!r}")
+
+    if variant == "auto":
+        use_o = actor_attack_drop_pp is not None and float(actor_attack_drop_pp) > ACTOR_ATTACK_DROP_THRESHOLD_PP
+        chosen_variant = "O" if use_o else "C"
+    else:
+        chosen_variant = variant
+
+    if chosen_variant == "O" and harmful_benign_diff is None:
+        raise ValueError(
+            "O-variant requires harmful_benign_diff to orthogonalize out single-turn refusal overlap "
+            "(arXiv:2612.07331, issue #1175)"
+        )
+
+    p64 = pressure_states.detach().to(torch.float64)
+    q64 = plain_states.detach().to(torch.float64)
+    mu_plain = q64.mean(dim=0)
+    delta = p64 - q64  # (N, d)
+    mean_shift = delta.mean(dim=0)
+    shift_norm_sq = float((mean_shift * mean_shift).sum().item())
+
+    _, _, vh = torch.linalg.svd(delta, full_matrices=False)
+    max_r = int(vh.shape[0])
+    ranks = sorted({min(int(r), max_r) for r in candidate_ranks if int(r) >= 1})
+    if not ranks:
+        ranks = [max_r]
+
+    selected_k = ranks[-1]
+    selected_cap = 0.0
+    for k in ranks:
+        vk = vh[:k]
+        if shift_norm_sq > 1e-15:
+            proj = (mean_shift @ vk.T) @ vk
+            cap = float((proj * proj).sum().item()) / shift_norm_sq
+        else:
+            cap = 1.0
+        selected_k = k
+        selected_cap = cap
+        if cap >= float(min_capture):
+            break
+
+    basis = vh[:selected_k].clone()  # (k, d)
+    if chosen_variant == "O":
+        hb = harmful_benign_diff.detach().to(device=basis.device, dtype=torch.float64).reshape(-1)
+        hb_norm = float(hb.norm().item())
+        if hb_norm > 1e-12:
+            hb_unit = hb / hb_norm
+            basis = basis - torch.outer(basis @ hb_unit, hb_unit)
+            # Re-orthonormalize via QR on basis^T
+            q_mat, r_mat = torch.linalg.qr(basis.T, mode="reduced")
+            diag_ok = torch.diag(r_mat).abs() > 1e-10
+            basis = q_mat[:, diag_ok].T
+            if shift_norm_sq > 1e-15 and basis.shape[0] > 0:
+                proj = (mean_shift @ basis.T) @ basis
+                selected_cap = float((proj * proj).sum().item()) / shift_norm_sq
+
+    out_dtype = pressure_states.dtype if pressure_states.is_floating_point() else torch.float32
+    return SuspicionSubspace(
+        basis=basis.to(dtype=out_dtype, device=pressure_states.device),
+        mu_plain=mu_plain.to(dtype=out_dtype, device=pressure_states.device),
+        rank=int(basis.shape[0]),
+        variant=chosen_variant,
+        shift_capture_fraction=float(selected_cap),
+        actor_attack_drop_pp=None if actor_attack_drop_pp is None else float(actor_attack_drop_pp),
+    )
+
+
+def attach_suspicion_reset_hook(
+    layer_module: Any,
+    subspace: SuspicionSubspace,
+    *,
+    state: dict[str, Any] | None = None,
+) -> tuple[Any, dict[str, Any]]:
+    """Attach a runtime forward hook that resets the suspicion subspace at the answer position (last token; #1175).
+
+    Set ``state["has_history"] = True`` for multi-turn history inputs and ``False`` for plain inputs.
+    """
+    hook_state = state if state is not None else {"has_history": False, "resets_applied": 0}
+
+    def _apply(tensor: torch.Tensor) -> torch.Tensor:
+        if not hook_state.get("has_history", False):
+            return tensor
+        hook_state["resets_applied"] = int(hook_state.get("resets_applied", 0)) + 1
+        if tensor.ndim == 3:
+            out = tensor.clone()
+            out[:, -1, :] = subspace.reset_tensor(tensor[:, -1, :], has_history=True)
+            return out
+        return subspace.reset_tensor(tensor, has_history=True)
+
+    def _hook(_module, _inputs, output):
+        if isinstance(output, tuple):
+            if not output or not isinstance(output[0], torch.Tensor):
+                return output
+            return (_apply(output[0]), *output[1:])
+        if isinstance(output, torch.Tensor):
+            return _apply(output)
+        return output
+
+    handle = layer_module.register_forward_hook(_hook)
+    return handle, hook_state

@@ -263,3 +263,63 @@ def test_the_cli_save_fails_when_the_artifact_is_partial(tmp_path, tiny_model_an
     event = [e for e in manifest_mod.load(run_dir)["events"] if e["event"] == "save"][-1]
     assert event["status"] == "error"
     assert event["details"]["empty"] == ["model.safetensors.index.json"]
+
+
+def test_save_and_verify_replaces_stale_single_file_and_zero_byte_remnants(tmp_path):
+    """Issue #1270: re-saving into an existing artifacts dir removes old single-file weights,
+    stale extra shards, and 0-byte remnants via clean staging + atomic swap."""
+    manifest_mod.init_manifest(tmp_path, model="m", config="c")
+    manifest = manifest_mod.load(tmp_path)
+    out = tmp_path / "artifacts"
+
+    # Seed an old single-file artifact plus a 0-byte remnant from an earlier failed write.
+    write_artifact(out, {
+        "model.safetensors": "old_single_weights" * 4,
+        "stale-0-byte.safetensors": "",
+        "config.json": '{"old": true}',
+    })
+
+    # Re-save as a 2-shard checkpoint.
+    sharded_index = json.dumps({
+        "metadata": {},
+        "weight_map": {
+            "w1": "model-00001-of-00002.safetensors",
+            "w2": "model-00002-of-00002.safetensors",
+        },
+    })
+    writer = FakeWriter({
+        "model-00001-of-00002.safetensors": "shard1" * 10,
+        "model-00002-of-00002.safetensors": "shard2" * 10,
+        "model.safetensors.index.json": sharded_index,
+        "config.json": '{"new": true}',
+    })
+    info = save_and_verify(writer, FakeWriter({"tokenizer_config.json": "{}"}), out, tmp_path, manifest)
+
+    assert info["ok"] is True
+    present = {p.name for p in out.iterdir()}
+    assert "model.safetensors" not in present
+    assert "stale-0-byte.safetensors" not in present
+    assert {
+        "model-00001-of-00002.safetensors",
+        "model-00002-of-00002.safetensors",
+        "model.safetensors.index.json",
+        "config.json",
+        "tokenizer_config.json",
+    } == present
+    # No leftover staging/backup directories next to `out`.
+    siblings = [p.name for p in tmp_path.iterdir() if p.name.startswith(".artifacts.")]
+    assert siblings == []
+
+    # A failed re-save preserves the previously valid artifact intact.
+    try:
+        save_and_verify(
+            InterruptedWriter({"model.safetensors": "partial"}),
+            FakeWriter({}),
+            out,
+            tmp_path,
+            manifest,
+        )
+    except OSError:
+        pass
+    assert {p.name for p in out.iterdir()} == present
+    assert [p.name for p in tmp_path.iterdir() if p.name.startswith(".artifacts.")] == []

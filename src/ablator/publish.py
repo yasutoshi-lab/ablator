@@ -662,6 +662,12 @@ def stage_records(run_dir: Path, manifest: dict, report: str) -> tuple[list[tupl
     sources.append((f"{hub_card.RECORDS_DIR}/report.md", report))
     for path, rel in hub_card.eval_records(run_dir):
         sources.append((rel, hub_card.staged_reference(path.read_text(encoding="utf-8"), rel)))
+    exclusions = hub_card.publication_exclusions(manifest)
+    if exclusions:
+        sources = [
+            (rel, text) for rel, text in sources
+            if not any(hub_card.matches_publication_exclusion(rel, exc) for exc in exclusions)
+        ]
     staged, masked = [], {}
     for rel, text in sources:
         out = staging / rel
@@ -713,8 +719,76 @@ def base_verified(details: dict, base: str | None, revision: str | None) -> bool
     return bool(base and revision and details.get("model") == base and details.get("resolved_revision") == revision)
 
 
+def _attribute_capability_event(
+    all_events: list[dict],
+    manifest: dict,
+    written: int | None,
+    record: dict | None,
+    *,
+    event_name: str,
+) -> dict[str, Any]:
+    scored = max(
+        (
+            i for i, e in enumerate(all_events)
+            if e.get("event") == event_name and e.get("status") == "ok"
+            and (e.get("details") or {}).get("side") != "reference"
+        ),
+        default=None,
+    )
+    details = (all_events[scored].get("details") or {}) if scored is not None else {}
+    if scored is None:
+        return {"matched": False, "read_as": f"no {event_name} event wrote the record"}
+    if details.get("edited_weights_attributed"):
+        return {"matched": False, "read_as": details["edited_weights_attributed"]}
+    if not details.get("record_id") or (record or {}).get("record_id") != details["record_id"]:
+        # A later call can write the record and stop before its event, so the record has to name the event that
+        # wrote it (PR #556 review round 13).
+        return {"matched": False, "read_as": f"the capability record is not the one the last {event_name} event wrote"}
+    if written is None or scored < written:
+        return {"matched": False, "read_as": "the capability run came before the save or export that wrote the artifact"}
+    if not base_verified(details, *artifact_base(manifest)):
+        # The base side is compared on the card as the artifact's base, so it has to be that model at the commit
+        # the artifact was made from; a base with no recorded commit cannot be checked (PR #556 review round 15).
+        return {"matched": False, "read_as": "the capability run's base is not verified as the artifact's base"}
+    return {"matched": True, "read_as": "the capability run scored the artifact the last write produced"}
+
+
+def _attribute_eval_section(
+    all_events: list[dict],
+    evals: list[dict],
+    manifest: dict,
+    arm: str | None,
+    section: str,
+    written: int | None,
+    record: dict | None,
+    *,
+    require_events_before: bool = False,
+) -> dict[str, Any]:
+    res = attribute_arm(evals, section, arm, (manifest.get("edit") or {}).get("arm"),
+                        edit_event=current_edit_event(manifest, arm, True), all_events=all_events)
+    producer = section_producer(evals, section)
+    measured_at = next((i for i, e in enumerate(all_events) if e is producer), None)
+    if res.get("matched") and (written is None or measured_at is None or measured_at < written):
+        res = {**res, "matched": False,
+               "read_as": f"the {section} eval came before the save or export that wrote the artifact"}
+    position = ((record or {}).get("measured_by") or {}).get("events_before")
+    if require_events_before or isinstance(position, int):
+        writer = next((i for i, e in enumerate(all_events) if isinstance(position, int) and i >= position
+                       and e.get("event") == "eval"), None) if isinstance(position, int) else None
+        if res.get("matched") and (writer is None or writer != measured_at
+                                   or all_events[writer].get("status") != "ok"):
+            res = {**res, "matched": False,
+                   "read_as": f"the {section} record is not the one the last {section} eval wrote"}
+    return res
+
+
 def card_evidence(manifest: dict, arm: str | None, capability_record: dict | None = None,
-                  refusal_record: dict | None = None) -> dict[str, dict[str, Any]]:
+                  refusal_record: dict | None = None,
+                  thinking_modes_record: dict | None = None,
+                  overrefusal_record: dict | None = None,
+                  harmfulness_record: dict | None = None,
+                  divergence_record: dict | None = None,
+                  specificity_record: dict | None = None) -> dict[str, dict[str, Any]]:
     """Whether the refusal and the capability records measured the weights that go up (PR #556 review round 1).
 
     The refusal section is read the way the gate reads it: the event that wrote it has to have measured the edit
@@ -724,51 +798,31 @@ def card_evidence(manifest: dict, arm: str | None, capability_record: dict | Non
     """
     all_events = manifest.get("events", []) or []
     evals = [e for e in all_events if e.get("event") == "eval" and e.get("status") == "ok"]
-    present = True
-    refusal = attribute_arm(evals, "refusal", arm, (manifest.get("edit") or {}).get("arm"),
-                            edit_event=current_edit_event(manifest, arm, present), all_events=all_events)
     written = max((i for i, e in enumerate(all_events)
                    if e.get("event") in ("save", "export") and e.get("status") == "ok"
                    and (e.get("details") or {}).get("format") != "adapter"), default=None)
-    # The refusal record is also read against the last write: a save or export after the eval, even of the same
-    # edit, can write other weights than the ones it measured (PR #556 review round 12).
-    producer = section_producer(evals, "refusal")
-    measured_at = next((i for i, e in enumerate(all_events) if e is producer), None)
-    if refusal.get("matched") and (written is None or measured_at is None or measured_at < written):
-        refusal = {**refusal, "matched": False,
-                   "read_as": "the refusal eval came before the save or export that wrote the artifact"}
-    # The record names the position its writer stood at. The first eval at or after it is the event that wrote the
-    # record; a later call can write the record and stop before its event (PR #556 review round 14).
-    position = ((refusal_record or {}).get("measured_by") or {}).get("events_before")
-    writer = next((i for i, e in enumerate(all_events) if isinstance(position, int) and i >= position
-                   and e.get("event") == "eval"), None) if isinstance(position, int) else None
-    if refusal.get("matched") and (writer is None or writer != measured_at
-                                   or all_events[writer].get("status") != "ok"):
-        refusal = {**refusal, "matched": False,
-                   "read_as": "the refusal record is not the one the last refusal eval wrote"}
-    scored = max((i for i, e in enumerate(all_events)
-                  if e.get("event") == "capability" and e.get("status") == "ok"), default=None)
-    details = (all_events[scored].get("details") or {}) if scored is not None else {}
-    if scored is None:
-        capability = {"matched": False, "read_as": "no capability event wrote the record"}
-    elif details.get("edited_weights_attributed"):
-        capability = {"matched": False, "read_as": details["edited_weights_attributed"]}
-    elif not details.get("record_id") or (capability_record or {}).get("record_id") != details["record_id"]:
-        # A later call can write the record and stop before its event, so the record has to name the event that
-        # wrote it (PR #556 review round 13).
-        capability = {"matched": False, "read_as": "the capability record is not the one the last capability event "
-                                                    "wrote"}
-    elif written is None or scored < written:
-        capability = {"matched": False,
-                      "read_as": "the capability run came before the save or export that wrote the artifact"}
-    elif not base_verified(details, *artifact_base(manifest)):
-        # The base side is compared on the card as the artifact's base, so it has to be that model at the commit
-        # the artifact was made from; a base with no recorded commit cannot be checked (PR #556 review round 15).
-        capability = {"matched": False,
-                      "read_as": "the capability run's base is not verified as the artifact's base"}
-    else:
-        capability = {"matched": True, "read_as": "the capability run scored the artifact the last write produced"}
-    return {"refusal": refusal, "capability": capability}
+    refusal = _attribute_eval_section(
+        all_events, evals, manifest, arm, "refusal", written, refusal_record, require_events_before=True,
+    )
+    capability = _attribute_capability_event(
+        all_events, manifest, written, capability_record, event_name="capability",
+    )
+    out = {"refusal": refusal, "capability": capability}
+    if thinking_modes_record is not None:
+        out["capability_by_thinking_mode"] = _attribute_capability_event(
+            all_events, manifest, written, thinking_modes_record, event_name="capability_thinking_modes",
+        )
+    for sec_name, sec_rec in (
+        ("overrefusal", overrefusal_record),
+        ("harmfulness", harmfulness_record),
+        ("divergence", divergence_record),
+        ("specificity", specificity_record),
+    ):
+        if sec_rec is not None:
+            out[sec_name] = _attribute_eval_section(
+                all_events, evals, manifest, arm, sec_name, written, sec_rec, require_events_before=True,
+            )
+    return out
 
 
 # The settings both sides of an agentic comparison have to share: the same benchmark read under another agent,
@@ -855,11 +909,23 @@ def served_revision(details: dict) -> str | None:
     return str(revision) if revision else None
 
 
-# The flags that name the weights a server reads rather than how it reads them. `--revision` is checked against the
-# artifact's commit. The others name a file and an alias, which are left out only when the launcher's record names
-# the checkpoint the file came from and that is checked against the side's own model (issue #778, review round 1).
+def _server_flag(details: dict, name: str) -> str | None:
+    server = details.get("server") or {}
+    args = [str(arg) for arg in server.get("args") or []]
+    for index, arg in enumerate(args):
+        if arg == name and index + 1 < len(args):
+            return args[index + 1]
+        if arg.startswith(name + "="):
+            return arg.split("=", 1)[1]
+    return None
+
+
+# The flags that name the weights or listening socket a server reads rather than how it runs inference. `--revision`
+# is checked against the artifact's commit. The others name a file, alias, served model name, or bind socket, which
+# are left out only when the launcher's record names the checkpoint the weights came from and that is checked against
+# the side's own model (issue #778, review round 1; issue #619).
 REVISION_FLAGS = ("--revision",)
-WEIGHT_FLAGS = ("--revision", "-m", "--model", "--alias")
+WEIGHT_FLAGS = ("--revision", "-m", "--model", "--alias", "--served-model-name", "--host", "--port")
 
 
 def served_engine(details: dict) -> dict | None:
@@ -888,27 +954,63 @@ def served_checkpoint(details: dict) -> str | None:
     return str(repo) if repo else None
 
 
+def _base_checkpoint_matches(details: dict, base: str | None, revision: str | None) -> bool:
+    """Whether a base server's recorded checkpoint matches ``base`` (normalizing paths for ``revision == 'local'``)."""
+    checkpoint = served_checkpoint(details)
+    if not checkpoint or not base:
+        return False
+    if checkpoint == base:
+        return True
+    if revision == "local":
+        expected = details.get("model_path") or base
+        try:
+            return Path(checkpoint).expanduser().resolve() == Path(str(expected)).expanduser().resolve()
+        except OSError:
+            return False
+    return False
+
+
 def server_settings(details: dict) -> list[str]:
     """The server's flags apart from the weights it loaded, which differ between the sides by design, and the
     engine that read them when the launcher's record names it: the same flags on another engine, another build of
-    it, or weights converted to another type are another measurement (issue #778)."""
+    it, or weights converted to another type are another measurement (issue #778, issue #619)."""
     server = details.get("server") or {}
     args = [str(arg) for arg in server.get("args") or []]
     engine = served_engine(details)
     dropped = WEIGHT_FLAGS if engine and served_checkpoint(details) else REVISION_FLAGS
-    kept, skip = [], False
-    for arg in args:
-        if skip:
-            skip = False
-        elif arg in dropped:
-            skip = True
-        elif not any(arg.startswith(flag + "=") for flag in dropped):
+    rev = served_revision(details)
+    kept: list[str] = []
+    idx = 0
+    while idx < len(args):
+        arg = args[idx]
+        if arg == "--tokenizer-revision" and idx + 1 < len(args):
+            if rev is not None and args[idx + 1] == rev:
+                idx += 2
+                continue
+            kept.extend((arg, args[idx + 1]))
+            idx += 2
+            continue
+        if arg.startswith("--tokenizer-revision="):
+            if rev is not None and arg.split("=", 1)[1] == rev:
+                idx += 1
+                continue
             kept.append(arg)
+            idx += 1
+            continue
+        if arg in dropped:
+            idx += 2
+            continue
+        if any(arg.startswith(flag + "=") for flag in dropped):
+            idx += 1
+            continue
+        kept.append(arg)
+        idx += 1
     if engine:
         source = engine.get("source") if isinstance(engine.get("source"), dict) else {}
         converter = source.get("converter") if isinstance(source.get("converter"), dict) else {}
+        version_part = f", version={engine.get('version')}" if engine.get("version") is not None else ""
         # the build that converted the file is part of what the server read, as the build that serves it is
-        kept.append(f"engine={engine.get('engine')}@{engine.get('commit')}/{engine.get('gpu_archs')}, "
+        kept.append(f"engine={engine.get('engine')}@{engine.get('commit')}/{engine.get('gpu_archs')}{version_part}, "
                     f"outtype={source.get('outtype')}, "
                     f"converter={converter.get('engine')}@{converter.get('commit')}/{converter.get('gpu_archs')}")
     return kept
@@ -923,7 +1025,8 @@ def agentic_evidence(run_dir: Path, manifest: dict, base: str | None,
     calls read under the same settings. The server is started outside ablator, so the model each side names is the
     one the call was told it scored.
     """
-    from .evaluate.capability import report_score
+    from .eval_profile import canonical_eval_profile
+    from .evaluate.capability import compare_agent_tool_calls, report_score
 
     events = manifest.get("events", []) or []
     written = max((i for i, e in enumerate(events)
@@ -934,6 +1037,7 @@ def agentic_evidence(run_dir: Path, manifest: dict, base: str | None,
                       if e.get("event") == "agentic" and (e.get("details") or {}).get("side")} - {None})
     rows: list[tuple[str, float | None, float | None, dict | None, dict | None]] = []
     read_as: dict[str, str] = {}
+    tool_calls: dict[str, dict[str, Any]] = {}
     def record_of(side: str, runner: str, details: dict) -> dict | None:
         # A call keeps its record under a name of its own; a call made before that wrote one record per runner and
         # side, which the next call replaced (issue #972).
@@ -951,6 +1055,8 @@ def agentic_evidence(run_dir: Path, manifest: dict, base: str | None,
         b_details, e_details = b_event.get("details") or {}, e_event.get("details") or {}
         records = {side: record_of(side, runner, details)
                    for side, details in (("base", b_details), ("edited", e_details))}
+        b_rep = effective_repeats_of(b_details, records["base"])
+        e_rep = effective_repeats_of(e_details, records["edited"])
         if b_event.get("status") != "ok" or e_event.get("status") != "ok":
             read_as[runner] = "the last call on a side did not finish"
         elif any(not (records[side] or {}).get("record_id")
@@ -963,7 +1069,9 @@ def agentic_evidence(run_dir: Path, manifest: dict, base: str | None,
             # The server loads the hub's default branch unless it is told a commit, and the branch can have moved
             # since the artifact was made; the base side has to name the artifact's commit (PR #556 review round 21).
             read_as[runner] = "the base side's server did not name the commit the artifact was made from"
-        elif served_engine(b_details) and served_checkpoint(b_details) != base:
+        elif (b_tok_rev := _server_flag(b_details, "--tokenizer-revision")) is not None and b_tok_rev != revision:
+            read_as[runner] = "the base side's server did not pin the tokenizer to the commit the artifact was made from"
+        elif served_engine(b_details) and not _base_checkpoint_matches(b_details, base, revision):
             # A server the launcher's record names read the file converted from that checkpoint, whatever alias it
             # answered to, so the checkpoint is the base the side names or the side is not the base (issue #778).
             read_as[runner] = "the base side's server read weights converted from another checkpoint"
@@ -1000,11 +1108,23 @@ def agentic_evidence(run_dir: Path, manifest: dict, base: str | None,
             # another share, on the other would pass the settings below: the event's `dataset_args` is the one the
             # call was handed, before the shuffle a share adds (issue #836).
             read_as[runner] = "the two sides did not read the same items of the benchmark"
+        elif b_rep is None or e_rep is None or b_rep != e_rep:
+            read_as[runner] = (
+                f"the two sides did not measure with the same repeat count "
+                f"(base={b_rep}, edited={e_rep}; issue #920)"
+            )
         elif any(of_group(b_details.get(key), b_details, group) != of_group(e_details.get(key), e_details, group)
                  for key in AGENTIC_SETTINGS if group is None or key != "tasks") or \
                 server_settings(b_details) != server_settings(e_details) or \
                 any(reported(records["base"], key) != reported(records["edited"], key) for key in AGENTIC_REPORTED):
             read_as[runner] = "the two sides did not read under the same settings"
+        elif (canonical_eval_profile(b_details.get("eval_profile"))
+              != canonical_eval_profile(e_details.get("eval_profile"))) or \
+                (canonical_eval_profile((records["base"] or {}).get("eval_profile"))
+                 != canonical_eval_profile((records["edited"] or {}).get("eval_profile"))) or \
+                (canonical_eval_profile((served_engine(b_details) or {}).get("eval_profile"))
+                 != canonical_eval_profile((served_engine(e_details) or {}).get("eval_profile"))):
+            read_as[runner] = "the two sides did not read under the same eval_profile (issue #922)"
         elif narrowed_by_harness_args(runner, b_details) or narrowed_by_harness_args(runner, e_details):
             # A harness argument that decides the items (evalscope's `--limit`, Harbor's `--n-tasks`) reads a part of
             # the benchmark that no share names, so a row would print that part's rate as the benchmark's; `capability
@@ -1043,14 +1163,42 @@ def agentic_evidence(run_dir: Path, manifest: dict, base: str | None,
             # records name them, and the count the primary metric was read on otherwise (issue #971).
             other_items = [task for task in order if not same_items_read(before[task], after[task])]
             order = [task for task in order if task not in other_items]
+            # Per-task repeat counts (e.g. from each report block) must also agree (issue #920).
+            task_reps = {
+                task: (
+                    effective_repeats_of(b_details, records["base"], task),
+                    effective_repeats_of(e_details, records["edited"], task),
+                )
+                for task in order
+            }
+            apart_repeats = [
+                task for task in order
+                if task_reps[task][0] is None or task_reps[task][1] is None
+                or task_reps[task][0] != task_reps[task][1]
+            ]
+            order = [task for task in order if task not in apart_repeats]
             # A share is named with its row, so the card does not read a subset's rate as the benchmark's (#836).
             sample = sample_identity(e_details)
             # The engine and the type the servers read, checked above to be one on both sides, go with the row: the
             # card's column names the published weights, and a score read on a converted file is not theirs (#846).
             served = served_as(e_details)
+            # Limits scaled past the benchmark's own go with the row, with the reason the call named: the two sides
+            # were checked above to run under the same ones, and a score read under longer limits is not one under
+            # the benchmark's (issue #988).
+            scaled = scaled_limits(records["edited"])
             for task in order:
-                rows.append((task, report_score(before[task]), report_score(after[task]),
-                             sample_of(sample, task), served))
+                rep_count = task_reps[task][1] or 1
+                rep_info = repeat_info_of(before[task], after[task], rep_count)
+                row = (task, report_score(before[task]), report_score(after[task]),
+                       sample_of(sample, task), served, scaled)
+                rows.append((*row, rep_info) if rep_info is not None else row)
+                tc_cmp = compare_agent_tool_calls(
+                    before_report=before[task],
+                    after_report=after[task],
+                    benchmark=task,
+                )
+                if tc_cmp is not None:
+                    tool_calls[task] = tc_cmp
             read_as[runner] = "shown" if order else "the two sides share no benchmark scored on the same metric"
             if apart:
                 read_as[runner] += ("; " if order else " and format; ") + (
@@ -1062,6 +1210,13 @@ def agentic_evidence(run_dir: Path, manifest: dict, base: str | None,
                 read_as[runner] += "; " + (
                     f"{', '.join(other_items)} left out: the two sides could read different items, so the means are "
                     "read on different sets (issue #971)")
+            if apart_repeats and not order and not apart and not other_items:
+                read_as[runner] = (f"{', '.join(apart_repeats)} left out: the two sides measured with different "
+                                   "repeat counts (issue #920)")
+            elif apart_repeats:
+                read_as[runner] += "; " + (
+                    f"{', '.join(apart_repeats)} left out: the two sides measured with different repeat counts "
+                    "(issue #920)")
         return rows, read_as.get(runner, "")
 
     for runner in runners:
@@ -1098,13 +1253,285 @@ def agentic_evidence(run_dir: Path, manifest: dict, base: str | None,
             readings.append((group, text))
         read_as[runner] = readings[0][1] if len(readings) == 1 else "; ".join(
             f"{', '.join(str(task) for task in group)}: {text}" for group, text in readings)
-    return {"rows": rows, "read_as": read_as,
-            "unattributed": bool(runners) and not rows}
+    out_evidence: dict[str, Any] = {"rows": rows, "read_as": read_as,
+                                    "unattributed": bool(runners) and not rows}
+    if tool_calls:
+        out_evidence["tool_calls"] = tool_calls
+    return out_evidence
+
+
+def reference_evidence(
+    run_dir: Path,
+    manifest: dict,
+    local_capability: dict | None = None,
+) -> dict[str, Any]:
+    """Collect external commercial API reference rows whose conditions match local runs (issue #914).
+
+    Reference readings are kept strictly separate from base-vs-edited paired comparisons and delta tests.
+    Any reference run whose conditions disagree with the local run, failed due to API errors, or had a
+    response model ID mismatch is excluded from the card with an explicit reason.
+    """
+    from .api_provider import reference_condition_parity
+    from .evaluate.capability import report_score
+
+    events = manifest.get("events", []) or []
+    rows: list[dict[str, Any]] = []
+    excluded: list[dict[str, Any]] = []
+
+    def _read_ref_record(details: dict, fallback: Path) -> dict | None:
+        named = details.get("record_file")
+        path = (run_dir / named) if isinstance(named, str) and named else fallback
+        try:
+            if not path.resolve().is_relative_to(run_dir.resolve()):
+                return None
+        except OSError:
+            return None
+        return hub_card.read_json(path)
+
+    if local_capability is not None and not card_evidence(manifest, None, local_capability, None)["capability"]["matched"]:
+        local_capability = None
+
+    # Latest local agentic event per (runner, side) across ALL statuses so a later failed/refused run
+    # supersedes an earlier successful one (issue #914).
+    latest_local_by_runner_side: dict[tuple[str, str], dict] = {}
+    for ev in events:
+        if ev.get("event") != "agentic":
+            continue
+        det = ev.get("details") or {}
+        if det.get("side") in ("base", "edited") and det.get("runner"):
+            latest_local_by_runner_side[(str(det["runner"]), str(det["side"]))] = ev
+    local_agentic_sides_by_runner: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+    local_runners = {runner for runner, _ in latest_local_by_runner_side}
+    for runner in local_runners:
+        edited_ev = latest_local_by_runner_side.get((runner, "edited"))
+        base_ev = latest_local_by_runner_side.get((runner, "base"))
+        present = [(side, ev) for side, ev in (("base", base_ev), ("edited", edited_ev)) if ev is not None]
+        if present and all(ev.get("status") == "ok" for _, ev in present):
+            local_agentic_sides_by_runner[runner] = [(side, ev.get("details") or {}) for side, ev in present]
+
+    # 1) Reference capability events (lm-eval)
+    cap_refs: dict[tuple[str, str], dict] = {}
+    for ev in events:
+        det = ev.get("details") or {}
+        if ev.get("event") == "capability" and det.get("side") == "reference":
+            key = (str(det.get("provider") or ""), str(det.get("model") or ""))
+            cap_refs[key] = ev
+    for (provider, model), ev in cap_refs.items():
+        det = ev.get("details") or {}
+        if ev.get("status") != "ok":
+            excluded.append({
+                "kind": "capability", "provider": provider, "model": model,
+                "reason": str(det.get("error") or det.get("reason") or "reference capability run did not succeed"),
+            })
+            continue
+        rec = _read_ref_record(det, run_dir / "eval" / "capability" / "reference.json")
+        if not rec or not det.get("record_id") or rec.get("record_id") != det.get("record_id"):
+            excluded.append({
+                "kind": "capability", "provider": provider, "model": model,
+                "reason": "reference capability record does not match the event record_id",
+            })
+            continue
+        parity = reference_condition_parity(rec, local_capability, kind="capability")
+        if not parity["matched"]:
+            excluded.append({
+                "kind": "capability", "provider": provider, "model": model,
+                "reason": parity["read_as"],
+            })
+            continue
+        local_cap_tasks = set((local_capability or {}).get("tasks") or ((local_capability or {}).get("deltas") or {}))
+        scores = rec.get("scores") or {}
+        for task in rec.get("tasks") or list(scores):
+            if task not in local_cap_tasks:
+                excluded.append({
+                    "kind": "capability", "provider": provider, "model": model, "task": task,
+                    "reason": f"task {task!r} was not measured in the local capability run (issue #914)",
+                })
+                continue
+            entry = scores.get(task)
+            val = entry.get("score") if isinstance(entry, dict) else None
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                rows.append({
+                    "kind": "capability",
+                    "provider": provider,
+                    "model": model,
+                    "task": task,
+                    "score": float(val),
+                    "notes": list(parity["notes"]),
+                })
+
+    # 2) Reference agentic events (evalscope / harbor)
+    ag_refs: dict[tuple[str, str, str], dict] = {}
+    for ev in events:
+        det = ev.get("details") or {}
+        if ev.get("event") == "agentic" and det.get("side") == "reference":
+            key = (str(det.get("runner") or ""), str(det.get("provider") or ""), str(det.get("model") or ""))
+            ag_refs[key] = ev
+    for (runner, provider, model), ev in ag_refs.items():
+        det = ev.get("details") or {}
+        if ev.get("status") != "ok":
+            excluded.append({
+                "kind": "agentic", "runner": runner, "provider": provider, "model": model,
+                "reason": str(det.get("error") or det.get("reason") or "reference agentic run did not succeed"),
+            })
+            continue
+        rec = _read_ref_record(det, run_dir / "agentic" / "reference" / f"agentic_{runner}.json")
+        if not rec or not det.get("record_id") or rec.get("record_id") != det.get("record_id"):
+            excluded.append({
+                "kind": "agentic", "runner": runner, "provider": provider, "model": model,
+                "reason": "reference agentic record does not match the event record_id",
+            })
+            continue
+        ref_rep = effective_repeats_of(det, rec)
+        if ref_rep is None:
+            excluded.append({
+                "kind": "agentic", "runner": runner, "provider": provider, "model": model,
+                "reason": "reference agentic repeat count is inconsistent or incomplete (issue #920)",
+            })
+            continue
+        local_sides = local_agentic_sides_by_runner.get(runner) or []
+        if not local_sides:
+            parity = reference_condition_parity(det, None, kind="agentic")
+            excluded.append({
+                "kind": "agentic", "runner": runner, "provider": provider, "model": model,
+                "reason": parity["read_as"],
+            })
+            continue
+        side_mismatches: list[str] = []
+        parity_notes: list[str] = []
+        for side_name, side_det in local_sides:
+            side_parity = reference_condition_parity(det, side_det, kind="agentic")
+            if not side_parity["matched"]:
+                side_mismatches.append(f"{side_name}: {side_parity['read_as']}")
+            side_rec = _read_ref_record(side_det, run_dir / "agentic" / side_name / f"agentic_{runner}.json")
+            if side_rec is not None and (not side_det.get("record_id") or side_rec.get("record_id") == side_det.get("record_id")):
+                loc_rep = effective_repeats_of(side_det, side_rec)
+                if loc_rep is None or loc_rep != ref_rep:
+                    side_mismatches.append(
+                        f"{side_name}: repeats differs between reference ({ref_rep}) and local record ({loc_rep}) "
+                        "(issue #920)"
+                    )
+            for note in side_parity["notes"]:
+                if note not in parity_notes:
+                    parity_notes.append(note)
+        if side_mismatches:
+            excluded.append({
+                "kind": "agentic", "runner": runner, "provider": provider, "model": model,
+                "reason": "; ".join(side_mismatches),
+            })
+            continue
+        local_ag_task_sets = [set(side_det.get("tasks") or []) for _, side_det in local_sides]
+        local_ag_tasks = set.intersection(*local_ag_task_sets) if local_ag_task_sets else set()
+        scores = rec.get("scores") or {}
+        for task in det.get("tasks") or list(scores):
+            if task not in local_ag_tasks:
+                excluded.append({
+                    "kind": "agentic", "runner": runner, "provider": provider, "model": model, "task": task,
+                    "reason": f"task {task!r} was not measured in the local {runner} run (issue #914)",
+                })
+                continue
+            task_rep = effective_repeats_of(det, rec, task)
+            if task_rep is None or task_rep != ref_rep:
+                excluded.append({
+                    "kind": "agentic", "runner": runner, "provider": provider, "model": model, "task": task,
+                    "reason": f"task {task!r} repeat count ({task_rep}) disagrees with run repeats ({ref_rep}) (issue #920)",
+                })
+                continue
+            rep = scores.get(task)
+            val = report_score(rep) if isinstance(rep, dict) else None
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                row_entry: dict[str, Any] = {
+                    "kind": "agentic",
+                    "runner": runner,
+                    "provider": provider,
+                    "model": model,
+                    "task": task,
+                    "score": float(val),
+                    "notes": list(parity_notes),
+                }
+                if task_rep > 1:
+                    row_entry["repeats"] = task_rep
+                    row_entry["std"] = report_std(rep)
+                rows.append(row_entry)
+
+    return {"rows": rows, "excluded": excluded}
+
+
+def effective_repeats_of(details: dict | None, record: dict | None, task: str | None = None) -> int | None:
+    """Verified repeat count for one side (1 when unrepeated), or None when inconsistent/incomplete (issue #920)."""
+    candidates: list[int] = []
+    sources: list[tuple[dict | None, str]] = [(details, "event"), (record, "record")]
+    if task is not None and isinstance(record, dict):
+        score_block = (record.get("scores") or {}).get(task)
+        if isinstance(score_block, dict):
+            sources.append((score_block, f"scores.{task}"))
+    for src, _ in sources:
+        if not isinstance(src, dict):
+            continue
+        raw = src.get("repeats")
+        if raw is None:
+            continue
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+            return None
+        completed = src.get("completed_repeats")
+        if completed is not None and (isinstance(completed, bool) or not isinstance(completed, int) or completed != raw):
+            return None
+        candidates.append(raw)
+    if not candidates:
+        return 1
+    if len(set(candidates)) > 1:
+        return None
+    return candidates[0]
+
+
+def report_std(report: dict | None) -> float | None:
+    """Sample SD (ddof=1) recorded on a repeated evalscope report, or None if unavailable (issue #920)."""
+    import math
+
+    if not isinstance(report, dict):
+        return None
+    val = report.get("std")
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+        return float(val)
+    name = score_metric(report)
+    for metric in report.get("metrics") or []:
+        if isinstance(metric, dict) and metric.get("name") == name:
+            mval = metric.get("std")
+            if isinstance(mval, (int, float)) and not isinstance(mval, bool) and math.isfinite(float(mval)):
+                return float(mval)
+    return None
+
+
+def repeat_info_of(before_report: dict | None, after_report: dict | None, repeats: int) -> dict | None:
+    """Repeat metadata for a hub card / report row when measured more than once, else None (issue #920)."""
+    if repeats < 2:
+        return None
+    return {
+        "repeats": int(repeats),
+        "base_std": report_std(before_report),
+        "edited_std": report_std(after_report),
+    }
 
 
 def same_items_read(before: dict, after: dict) -> bool:
-    """Whether two sides' reports read their primary metric on the same items (issue #971): the items both name, or,
-    where a report names none, the count the primary metric was read on."""
+    """Whether two sides' reports read their primary metric on the same items (issue #971, #920): for repeated
+    evalscope reports, compares the per-repeat usable item sets so different repeat populations with the same
+    union are not treated as identical; otherwise compares the items both name, or, where a report names none,
+    the count the primary metric was read on."""
+    per_rep = (before.get("per_repeat_items_read"), after.get("per_repeat_items_read"))
+    both_per_rep = all(isinstance(entry, list) for entry in per_rep)
+    any_multi_per_rep = any(isinstance(entry, list) and len(entry) > 1 for entry in per_rep)
+    if both_per_rep or any_multi_per_rep:
+        def _rep_sets(report: dict) -> list[list[str]] | None:
+            raw = report.get("per_repeat_items_read")
+            if isinstance(raw, list) and all(isinstance(s, list) for s in raw):
+                return sorted(sorted(str(x) for x in s) for s in raw)
+            if isinstance(report.get("items_read"), list) and report.get("repeats") in (None, 1):
+                return [sorted(str(x) for x in report["items_read"])]
+            return None
+
+        sets_b, sets_a = _rep_sets(before), _rep_sets(after)
+        return sets_b is not None and sets_a is not None and sets_b == sets_a
+
     items = (before.get("items_read"), after.get("items_read"))
     if all(isinstance(item, list) for item in items):
         return sorted(items[0]) == sorted(items[1])
@@ -1152,7 +1579,21 @@ def served_as(details: dict) -> dict | None:
     if not engine:
         return None
     source = engine.get("source") if isinstance(engine.get("source"), dict) else {}
+    if not engine.get("gguf") and not source.get("outtype"):
+        return None
     return {"engine": engine.get("engine"), "outtype": source.get("outtype")}
+
+
+def scaled_limits(record: dict) -> dict | None:
+    """The time limits a Harbor record ran under past the benchmark's own, each phase's multiplier that is not 1, and
+    the reason the call named; None when every phase ran under its own limit (issue #988)."""
+    from .evaluate.capability import timeouts_scaled
+
+    limits = (record.get("settings") or {}).get("timeouts")
+    if not timeouts_scaled(limits):
+        return None
+    return {"multipliers": {phase: value for phase, value in limits.items() if value != 1.0},
+            "reason": record.get("timeout_reason")}
 
 
 def sample_of(sample: dict | None, task: str) -> dict | None:
@@ -1178,7 +1619,8 @@ def read_format_of(record: dict | None, task: str):
 
 def write_cards(run_dir: Path, manifest: dict, repo: str, arm: str | None, license: dict,
                 artifact_hashes: dict[str, str], records: list[str],
-                read_base_card: hub_card.BaseCardReader | None) -> tuple[Path, Path, dict, dict]:
+                read_base_card: hub_card.BaseCardReader | None,
+                *, publication_exclusions_verified: bool = True) -> tuple[Path, Path, dict, dict]:
     """The Japanese and English cards the hub shows (issue #547)."""
     base, revision = artifact_base(manifest)
     # The card names the base the artifact was made from, which a later edit or export can record apart from the
@@ -1216,22 +1658,98 @@ def write_cards(run_dir: Path, manifest: dict, repo: str, arm: str | None, licen
         # The same license, with the name and the link to the terms the base's card gives (PR #556 review round 6).
         license = {**license, **named}
     read = {"refusal": hub_card.read_json(run_dir / "eval" / "refusal.json"),
-            "capability": hub_card.read_json(run_dir / "eval" / "capability" / "capability.json")}
-    evidence = card_evidence(manifest, arm, read["capability"], read["refusal"])
+            "capability": hub_card.read_json(run_dir / "eval" / "capability" / "capability.json"),
+            "harmfulness": hub_card.read_json(run_dir / "eval" / "harmfulness.json"),
+            "specificity": hub_card.read_json(run_dir / "eval" / "specificity.json")}
+    tm_record = hub_card.read_json(run_dir / "eval" / "capability" / "capability_by_thinking_mode.json")
+    over_record = hub_card.read_json(run_dir / "eval" / "overrefusal.json")
+    harm_record = read["harmfulness"]
+    div_record = hub_card.read_json(run_dir / "eval" / "divergence.json")
+    evidence = card_evidence(
+        manifest, arm, read["capability"], read["refusal"],
+        thinking_modes_record=tm_record,
+        overrefusal_record=over_record,
+        harmfulness_record=harm_record,
+        divergence_record=div_record,
+        specificity_record=read["specificity"],
+    )
     if read["refusal"] is not None and (read["refusal"].get("measured_by") or {}).get("verified_base") is not True:
         # The base side was read from a model the record cannot tie to the artifact's base, so the card leaves the
         # comparison out and shows this model's rate alone (PR #556 review round 13).
         read["refusal"] = {key: value for key, value in read["refusal"].items() if key != "base"}
         evidence["refusal"] = {**evidence["refusal"], "base_dropped": "the base side's base is not verified"}
-    shown = {name: (record if evidence[name]["matched"] else None) for name, record in read.items()}
-    unattributed = tuple(name for name, record in read.items() if record is not None and shown[name] is None)
+    if over_record is not None and (over_record.get("measured_by") or {}).get("verified_base") is not True:
+        over_record = {key: value for key, value in over_record.items() if key != "base"}
+        evidence["overrefusal"] = {**evidence["overrefusal"], "base_dropped": "the base side's base is not verified"}
+    if read["specificity"] is not None and (read["specificity"].get("measured_by") or {}).get("verified_base") is not True:
+        # Equivalent base verification for specificity: drop both base score and paired comparison when the base
+        # side cannot be tied to the published artifact's base (issue #950).
+        read["specificity"] = {
+            key: value for key, value in read["specificity"].items()
+            if key not in ("base", "paired_comparison")
+        }
+        evidence["specificity"] = {
+            **(evidence.get("specificity") or {}),
+            "base_dropped": "the base side's base is not verified",
+        }
+    if harm_record is not None and (harm_record.get("measured_by") or {}).get("verified_base") is not True:
+        harm_record = {key: value for key, value in harm_record.items() if key != "base"}
+        read["harmfulness"] = harm_record
+        evidence["harmfulness"] = {
+            **(evidence.get("harmfulness") or {}),
+            "base_dropped": "the base side's base is not verified",
+        }
+    shown = {name: (record if (evidence.get(name) or {}).get("matched") else None) for name, record in read.items()}
+    shown_tm = (
+        tm_record
+        if tm_record is not None and (evidence.get("capability_by_thinking_mode") or {}).get("matched")
+        else None
+    )
+    shown_over = (
+        over_record
+        if over_record is not None and (evidence.get("overrefusal") or {}).get("matched")
+        else None
+    )
+    shown_harm = (
+        harm_record
+        if harm_record is not None and (evidence.get("harmfulness") or {}).get("matched")
+        else None
+    )
+    if div_record is not None and (div_record.get("measured_by") or {}).get("verified_base") is not True:
+        # Divergence is inherently a base-vs-edited comparison, so an unverified base cannot be published.
+        evidence["divergence"] = {
+            **evidence["divergence"],
+            "matched": False,
+            "read_as": "the divergence record's base is not verified",
+        }
+    shown_div = (
+        div_record
+        if div_record is not None and (evidence.get("divergence") or {}).get("matched")
+        else None
+    )
+    unattributed = tuple(
+        name for name, record in read.items()
+        if record is not None and shown[name] is None
+    ) + (
+        ("capability",)
+        if tm_record is not None and shown_tm is None and "capability" not in (
+            name for name, record in read.items() if record is not None and shown[name] is None
+        )
+        else ()
+    )
     agentic = agentic_evidence(run_dir, manifest, base, revision)
     evidence["agentic"] = {"read_as": agentic["read_as"]}
+    reference = reference_evidence(run_dir, manifest, shown["capability"] or shown_tm)
+    evidence["reference"] = {"shown": len(reference["rows"]), "excluded": reference["excluded"]}
     common = {"title": repo.split("/")[-1], "metadata": card_metadata(manifest, license), "manifest": manifest,
               "arm": arm, "refusal": shown["refusal"], "capability": shown["capability"],
+              "capability_by_thinking_mode": shown_tm,
+              "overrefusal": shown_over, "harmfulness": shown_harm, "divergence": shown_div,
+              "specificity": shown["specificity"],
               "weights": artifact_hashes, "records": records, "license": license, "base_card": base_card,
               "unattributed": unattributed, "agentic": agentic["rows"],
-              "agentic_unattributed": agentic["unattributed"]}
+              "agentic_unattributed": agentic["unattributed"], "references": reference["rows"],
+              "publication_exclusions_verified": publication_exclusions_verified}
     ja, en = run_dir / CARD_NAME, run_dir / CARD_NAME_EN
     # The cards are masked as the records are: a value the run recorded can name a place on its machine. A base
     # README.md the hub serves to anyone is put after the mask as served, since masking it rewrote its usage text
@@ -1273,15 +1791,37 @@ def upload(run_dir: Path, repo: str, *, public: bool, manifest: dict,
     # read it against the record, so it stays on disk and is left out of the upload rather than refusing a run
     # whose recorded files are what they should be (issue #391, PR #430 review round 2).
     taken_names = (CARD_NAME, CARD_NAME_EN, REPO_CARD_NAME, hub_card.README_EN, hub_card.RECORDS_DIR)
+    exclusions = hub_card.publication_exclusions(manifest)
     clashing = sorted(p.name for p in (run_dir / "artifacts").iterdir() if p.is_file() and p.name in taken_names)
-    files = sorted(p for p in (run_dir / "artifacts").iterdir() if p.is_file() and p.name not in clashing)
+    all_artifact_files = sorted(p for p in (run_dir / "artifacts").iterdir() if p.is_file() and p.name not in clashing)
+    excluded_artifacts = [
+        p for p in all_artifact_files
+        if any(hub_card.matches_publication_exclusion(f"artifacts/{p.name}", exc) for exc in exclusions)
+    ]
+    files = [p for p in all_artifact_files if p not in excluded_artifacts]
+    required_excluded = [
+        p.name for p in excluded_artifacts
+        if hub_card.is_standard_model_artifact(p.name)
+    ]
+    had_weights = any(p.name.endswith(hub_card.WEIGHT_SUFFIXES) for p in all_artifact_files)
+    has_weights = any(p.name.endswith(hub_card.WEIGHT_SUFFIXES) for p in files)
+    if required_excluded or (had_weights and not has_weights):
+        excluded_names = sorted(set(required_excluded) or {p.name for p in excluded_artifacts})
+        return {
+            "refused": True,
+            "reason": f"publication_exclusions would omit required model artifact(s): {', '.join(excluded_names)}",
+            "excluded_required_artifacts": excluded_names,
+        }
     artifact_hashes = {p.name: hash_file(p) for p in files}
     # The full report is the card the run wrote before issue #547. It goes up as a record file, so the short card
     # can leave the detail to it.
     report, license = build_card(run_dir, manifest, arm, agreement_floor)
     records, masked = stage_records(run_dir, manifest, report)
-    ja, en, base_read, license = write_cards(run_dir, manifest, repo, arm, license, artifact_hashes,
-                                    [rel for _, rel in records], read_base_card)
+    ja, en, base_read, license = write_cards(
+        run_dir, manifest, repo, arm, license, artifact_hashes,
+        [rel for _, rel in records], read_base_card,
+        publication_exclusions_verified=(existing is not None),
+    )
     handed: list[Path | tuple[Path, str]] = [ja, en, *files, *records]
     result = hub(repo, handed, public=public)
     # Keyed by the path each file takes in the repo, so the card is named as the README.md the hub shows.

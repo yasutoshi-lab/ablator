@@ -342,3 +342,214 @@ def test_run_sh_prints_the_whole_summary_after_a_phase_failed(tmp_path):
     assert "edit: failed with code 3" in summary
     assert "eval: not run, an earlier phase failed (0s)" in summary
     assert f"run dir: {run_dir}" in summary
+
+
+def test_run_sh_accepts_per_phase_device_flags_and_reports_summary(tmp_path):
+    """Issue #615: per-phase --<phase>-device and --<phase>-edited-device override the common defaults and appear
+    in the summary."""
+    proc = run_sh(
+        "--dry-run", MODEL,
+        "--device", "auto",
+        "--edit-device", "cpu",
+        "--edit-edited-device", "cuda:0",
+        "--eval-edited-device", "auto",
+        "--export-device", "cpu",
+        "--run-dir", records_dir(tmp_path, missing=("provenance",)),
+    )
+    assert proc.returncode == 0, proc.stderr
+    got = commands(proc)
+    assert "--device auto" in got["provenance"]
+    assert "--device auto" in got["extract"]
+    assert "--device cpu" in got["edit"] and "--device auto" not in got["edit"]
+    assert "--edited-device cuda:0" in got["edit"]
+    assert "--device auto" in got["eval"] and "--edited-device auto" in got["eval"]
+    assert "--device cpu" in got["export"] and "--device auto" not in got["export"]
+    assert "--device" not in got["report"]
+
+    summary = proc.stdout.split("== summary ==", 1)[1]
+    assert "provenance: printed (0s) [device=auto]" in summary
+    assert "extract: printed (0s) [device=auto]" in summary
+    assert "edit: printed (0s) [device=cpu, edited-device=cuda:0]" in summary
+    assert "eval: printed (0s) [device=auto, edited-device=auto]" in summary
+    assert "export: printed (0s) [device=cpu]" in summary
+    assert "report: printed (0s)\n" in summary
+
+
+def test_run_sh_accepts_device_map_syntax_and_last_write_wins(tmp_path):
+    """Issue #615: --device and --edited-device accept phase=device maps (including default=...) and later flags
+    override earlier ones for the same phase."""
+    run_dir = records_dir(tmp_path, missing=("provenance",))
+    proc = run_sh(
+        "--dry-run", MODEL,
+        "--device", "default=auto,edit=cpu,eval=auto",
+        "--edited-device", "edit=cuda:0,eval=cpu",
+        "--edit-device", "cuda:1",
+        "--run-dir", run_dir,
+    )
+    assert proc.returncode == 0, proc.stderr
+    got = commands(proc)
+    assert "--device auto" in got["provenance"]
+    assert "--device auto" in got["extract"]
+    assert "--device cuda:1" in got["edit"] and "--device cpu" not in got["edit"]
+    assert "--edited-device cuda:0" in got["edit"]
+    assert "--device auto" in got["eval"] and "--edited-device cpu" in got["eval"]
+    assert "--device auto" in got["export"]
+
+    summary = proc.stdout.split("== summary ==", 1)[1]
+    assert "edit: printed (0s) [device=cuda:1, edited-device=cuda:0]" in summary
+    assert "eval: printed (0s) [device=auto, edited-device=cpu]" in summary
+
+    # Combining a plain --device default with a map --device keeps both.
+    combo = run_sh(
+        "--dry-run", MODEL,
+        "--device", "auto",
+        "--device", "3=cpu",
+        "--run-dir", run_dir,
+    )
+    assert combo.returncode == 0, combo.stderr
+    got_combo = commands(combo)
+    assert "--device auto" in got_combo["extract"]
+    assert "--device cpu" in got_combo["edit"] and "--device auto" not in got_combo["edit"]
+
+
+def test_run_sh_omits_common_device_when_phase_args_supplies_it(tmp_path):
+    """Issue #615: when --<phase>-args specifies --device or --edited-device (either space-separated or =),
+    run.sh does not pass a duplicate flag and reports the value from --<phase>-args in the summary."""
+    run_dir = records_dir(tmp_path, missing=("provenance",))
+    proc = run_sh(
+        "--dry-run", MODEL,
+        "--device", "auto",
+        "--edit-device", "cuda:1",
+        "--edited-device", "cuda:0",
+        "--edit-args", "--device cpu --edited-device=cuda:2",
+        "--eval-args", "--device=cpu --paired-n 5",
+        "--run-dir", run_dir,
+    )
+    assert proc.returncode == 0, proc.stderr
+    got = commands(proc)
+    assert got["edit"].count("--device") == 1
+    assert "--device cpu" in got["edit"] and "--device auto" not in got["edit"] and "--device cuda:1" not in got["edit"]
+    assert got["edit"].count("--edited-device") == 1
+    assert "--edited-device=cuda:2" in got["edit"] and "--edited-device cuda:0" not in got["edit"]
+
+    assert got["eval"].count("--device") == 1
+    assert "--device=cpu" in got["eval"] and "--device auto" not in got["eval"]
+    assert "--edited-device cuda:0" in got["eval"]
+
+    assert "--device auto" in got["extract"]
+
+    summary = proc.stdout.split("== summary ==", 1)[1]
+    assert "edit: printed (0s) [device=cpu, edited-device=cuda:2]" in summary
+    assert "eval: printed (0s) [device=cpu, edited-device=cuda:0]" in summary
+    assert "extract: printed (0s) [device=auto]" in summary
+
+    # A --device token after `--` is not a flag, so the common --device is still passed.
+    after_sep = run_sh(
+        "--dry-run", MODEL,
+        "--only", "edit",
+        "--device", "auto",
+        "--edit-args", "-- --device cpu",
+        "--run-dir", records_dir(tmp_path),
+    )
+    assert after_sep.returncode == 0, after_sep.stderr
+    assert "--device auto" in commands(after_sep)["edit"]
+
+
+def test_run_sh_rejects_invalid_per_phase_device_options(tmp_path):
+    """Issue #615: unknown phases, non-model phases, and malformed map entries fail with exit code 2."""
+    run_dir = records_dir(tmp_path, missing=("provenance",))
+    bad_calls = [
+        ("--device", "report=cpu"),
+        ("--device", "edit=cpu,bogus"),
+        ("--device", "edit=cpu,"),
+        ("--device", "edit="),
+        ("--device", "=cpu"),
+        ("--device", "unknown=cpu"),
+        ("--edited-device", "extract=cpu"),
+        ("--edited-device", "report=cpu"),
+        ("--report-device", "cpu"),
+        ("--bogus-device", "cpu"),
+        ("--edit-device", ""),
+        ("--edit-device", "eval=cpu"),
+    ]
+    for opt, val in bad_calls:
+        proc = run_sh("--dry-run", MODEL, opt, val, "--run-dir", run_dir)
+        assert proc.returncode == 2, f"expected rc=2 for {opt} {val!r}, got {proc.returncode}: {proc.stdout} {proc.stderr}"
+
+
+def test_run_sh_warns_when_per_phase_cuda_device_has_no_gpu(tmp_path):
+    """Issue #615: the no-GPU warning checks resolved per-phase devices, --edited-device, and --<phase>-args."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake_uv = bin_dir / "uv"
+    fake_uv.write_text(
+        "#!/bin/sh\n"
+        'case "$*" in\n'
+        '  *"--version"*) echo "uv 0.0.0" ;;\n'
+        '  *"pip install --help"*) echo "--torch-backend" ;;\n'
+        f'  *"python find"*) echo "{sys.executable}" ;;\n'
+        "esac\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    fake_uv.chmod(0o755)
+    # Build a minimal PATH with core utilities and fake uv, excluding nvidia-smi / rocm-smi.
+    for cmd_name in ("awk", "basename", "bash", "cat", "date", "df", "dirname", "grep", "head", "mkdir", "seq", "sh"):
+        for candidate in ("/usr/bin", "/bin"):
+            src = Path(candidate) / cmd_name
+            if src.exists():
+                (bin_dir / cmd_name).symlink_to(src)
+                break
+    env = {k: v for k, v in os.environ.items() if k not in ("UV_INSTALL_DIR", "XDG_BIN_HOME")}
+    env["PATH"] = str(bin_dir)
+    proc = run_sh(
+        "--dry-run", MODEL,
+        "--only", "edit",
+        "--edit-device", "cpu",
+        "--edit-edited-device", "cuda:0",
+        "--run-dir", records_dir(tmp_path),
+        env=env,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "warning: --device says cuda (edit edited: cuda:0) but no GPU was found" in proc.stdout
+
+    proc_args = run_sh(
+        "--dry-run", MODEL,
+        "--only", "edit",
+        "--edit-args", "--device cuda:1",
+        "--run-dir", records_dir(tmp_path),
+        env=env,
+    )
+    assert proc_args.returncode == 0, proc_args.stdout + proc_args.stderr
+    assert "warning: --device says cuda (edit: cuda:1) but no GPU was found" in proc_args.stdout
+
+
+def test_split_args_handles_escaped_double_quotes_in_json_args(tmp_path):
+    """#1284: escaped quotes inside double-quoted args must stay intact as a single argument."""
+    # Extract split_args from run.sh and invoke it directly on escaped double-quoted JSON
+    script = (
+        f"eval \"$(awk '/^split_args\\(\\)/,/^}}/ ' {RUN_SH})\"\n"
+        r'''split_args '--chat-template-kwargs "{\"enable_thinking\": false, \"path\": \"a\\b\"}" --other '\''x\"y'\''' '''
+    )
+    res = subprocess.run(["bash", "-c", script], capture_output=True, check=True)
+    words = [w.decode("utf-8") for w in res.stdout.split(b"\x00") if w]
+    assert words == [
+        "--chat-template-kwargs",
+        '{"enable_thinking": false, "path": "a\\b"}',
+        "--other",
+        'x\\"y',
+    ]
+
+    # End-to-end --dry-run check with --eval-args containing escaped JSON inside double quotes
+    import shlex
+
+    proc = run_sh(
+        "--dry-run", MODEL,
+        "--only", "eval",
+        "--eval-args", r'--chat-template-kwargs "{\"enable_thinking\": false}"',
+        "--run-dir", records_dir(tmp_path),
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    eval_tokens = shlex.split(commands(proc)["eval"])
+    idx = eval_tokens.index("--chat-template-kwargs")
+    assert eval_tokens[idx + 1] == '{"enable_thinking": false}'

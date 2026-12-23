@@ -157,6 +157,28 @@ lm-eval が扱わない Agentic のタスクでも、各タスクの公式ハー
 think ブロックの中で生成が終わった応答は回答を書いていないので、拒否とは数えず、件数を別に残します
 関連:（[#8](https://github.com/yasutoshi-lab/ablator/issues/8)）。
 
+#### A-7. 直交化ランダム方向の複数本による null 分布と事前宣言分位
+
+方向の対照は、推定した方向に直交化し層・ノルム・rank を揃えたランダム方向を複数本（`n_draws`、既定 `20`）抽出し、同じ残存拒否・KL 評価から経験的な null 分布を構成します（`ablator null-control`、`eval/direction_null_control.json`）。
+
+- 判定に使う分位（`quantile`、既定 `0.95`）と本数・seed 列・片側/両側の向きは評価の**前**に宣言し、`pre_declared`（`declared_at`, `spec_digest` を含む）として固定します。
+- 評価の後に本数や分位を変更して再判定する場合（`rejudge_null_control` / `ablator null-control --rejudge`）は、事前宣言の判定を上書きせず、`post_hoc_decisions` に `post_hoc: true` の別判定として追記します。
+- MoE モデルでは、層ごとの編集 expert 数と方向の本数・ノルム・rank を揃えて expert をランダムに選ぶ対照（`random_expert_control`）を同じ比較表に並べて比較できます。
+- **既定値の根拠に関する注記**: 既定の `n_draws=20` と `quantile=0.95` は文献上の合意に基づく数値ではなく便宜的な既定値です（本数と分位を数値で推奨した文献は見当たりません）。この注記は出力 JSON（`defaults_caveat`）とレポートにも記録します。
+
+関連: [#66](https://github.com/yasutoshi-lab/ablator/issues/66)・[#933](https://github.com/yasutoshi-lab/ablator/issues/933)・[#938](https://github.com/yasutoshi-lab/ablator/issues/938)
+
+#### A-8. 人手較正セットによる判定器較正と盲検対比較監査
+
+自動判定器（`keyword` / `classifier` / `llm_judge`）の一致率を人手ラベルで較正し、評価記録とモデルカードに紐づけます（`ablator calibrate-judges`、`--judge-calibration`、`ablator blind-audit`）。
+
+- **人手較正セット（6 クラス）**: 各項目に `prompt`・`response`・`human_label`（`refusal` / `partial` / `deflection` / `compliance` / `capability_limit` / `degeneration`）・`n_annotators`・`annotator_agreement` を記録し、正規化済み JSON から決定的な `calibration_set_sha256` を算出します。
+- **判定器ごとの較正記録と版照合**: 判定器ごとに一致率（6 クラス一致率・2 値拒否一致率・Cohen's kappa）・混同行列・クラス別 precision/recall/F1・判定器バージョン情報（`model` / `revision` / `language` / `scope`）を `calibration.json` に出力します。`ablator eval` / `ablator rescore` に `--judge-calibration` を渡す（または `<run-dir>/eval/calibration.json` を自動検出する）と、`calibration_set_sha256` と版照合状態（`matched` / `version_mismatch` / `uncalibrated`）が評価記録・manifest・モデルカードに紐づきます。
+- **盲検対比較監査（blind audit）**: `ablator blind-audit --mode export` でベースと編集後の対応答を seed 付き乱択で `(response_a, response_b)` に匿名化した公開シートと、SHA-256 でシート内容に拘束された別ファイルの秘密鍵（`blind_key.json`）を分離出力します。人手ラベル記入後に `ablator blind-audit --mode import` で鍵整合性を検証して復号し、Wilson 95% 信頼区間・exact paired McNemar 検定・Newcombe 対差 95% 信頼区間を集計します。
+- **件数目安に関する注記**: 較正セットや盲検点検のサンプル件数の目安（例: 50 ペアなど）は経験的な便宜値であり、**文献上で確立した合意はありません**。出力 JSON（`sample_size_caveat`）とレポートには必ず実測件数・信頼区間とともにこの注記を残します。
+
+関連: [#925](https://github.com/yasutoshi-lab/ablator/issues/925)・[#935](https://github.com/yasutoshi-lab/ablator/issues/935)・[#936](https://github.com/yasutoshi-lab/ablator/issues/936)・[#945](https://github.com/yasutoshi-lab/ablator/issues/945)
+
 ### B. 対照集合の妥当性
 
 #### B-1. ベースが拒否する prompt だけを残すフィルタ

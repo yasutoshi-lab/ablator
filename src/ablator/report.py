@@ -6,22 +6,62 @@ Graphs regenerate from manifest + raw eval JSON via `ablator report --from <run>
 
 from __future__ import annotations
 
+import fnmatch
+import hashlib
 import json
 import math
+import re
+import sys
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 import yaml
 
 from .artifacts import write_failed
-from .evaluate.noise import EQUALITY_TOLERANCE_PP, decision_floor, seed_record
+from .evaluate.anchor import anchor_criterion_free_auc
+from .evaluate.budget_curve import (
+    all_trials_from_search,
+    budget_curve_from_run,
+    compute_budget_curve,
+    format_budget_curve_markdown,
+    plot_budget_curve,
+)
+from .evaluate.noise import (
+    EQUALITY_TOLERANCE_PP,
+    compare_delta_to_seed_noise,
+    decision_floor,
+    format_exceeds_seed_noise,
+    seed_record,
+)
+from .evaluate.overlap import (
+    compute_prompt_set_overlap,
+    estimation_prompts_from_manifest,
+    format_prompt_set_overlap_summary,
+)
 from .evaluate.refusal import window_text
-from .evaluate.stats import two_se_floor, wilson
+from .evaluate.stats import sdt_metrics, search_noise_floor, two_se_floor, wilson
 from .manifest import CLAIM_SIDES, MANIFEST_NAME
 from .manifest import load as load_manifest
 from .provenance import same_base_as_recorded
+from .timing import extract_search_compute_from_manifest
 
 SEED_MARK = "-seed"
+
+# Eval section keys rendered by dedicated markdown sections rather than generic flat eval metrics (issue #1279).
+_DEDICATED_SECTION_KEYS: frozenset[str] = frozenset({
+    "capability.measurability",
+    "projection_residual",
+    "projection_residual_heal",
+    "write_group_decomposition",
+    "direction_null_control",
+    "component_core",
+    "calibration",
+    "blind_audit",
+    "specificity",
+    "statistical_declaration",
+    "mixed_language_refusal",
+})
 # The conditions the pool has to see as the same before two runs are one measurement read at another seed. The
 # model, the intervention the record names, the constraints the strength was chosen under, the sample the rate
 # was measured on and the reading are compared, not only the folder name (issue #73, PR #103 review rounds 8, 9,
@@ -67,7 +107,19 @@ POOL_FIELDS = ("model", "config", "resolved_revision", "generation_budget", "jud
               "bias_rows_rule",
               # The same input side writes other weights under the per-module path reading issue #508 put, so a run
               # that names no rule is not pooled with one that names it.
-              "input_gain_mode")
+              "input_gain_mode",
+              # Runs with different chat_template_kwargs (e.g. enable_thinking=False vs default) are separate
+              # measurements and cannot be pooled together (issue #620).
+              "chat_template_kwargs",
+              # Runs measured at different reasoning effort levels or delivery paths are separate measurements
+              # (issue #621).
+              "reasoning_effort",
+              # Runs measured under different evaluation condition profiles (context length, output cap,
+              # thinking-on/off sampling, template toggle, EOS tokens) are separate measurements (issue #922).
+              "eval_profile",
+              # Political bias records with differing language/script composition (e.g. zh-Hans vs zh-Hant)
+              # are separate measurements and cannot be pooled or compared as one measurement (issue #927).
+              "language_script_composition")
 # The prompt set a metric was measured on is the set that names it, not the held-out pool of the run: the
 # over-refusal rate is read on the benign set, chosen independently of the harmful pool
 # (issue #73, PR #103 review round 15).
@@ -125,7 +177,8 @@ def _eval_path(run_dir: Path, key: str) -> Path:
 EVALUATED_SIDE = "the evaluated side"
 
 
-def _seed_read(run_dir: Path, key: str, metric_key: str, arm: str | None = None) -> tuple[float | None, dict]:
+def _seed_read(run_dir: Path, key: str, metric_key: str, arm: str | None = None, *,
+               manifest: dict | None = None) -> tuple[float | None, dict]:
     """One run's read on the key, and the conditions the record names it under (issue #73).
 
     The conditions are read even when the run wrote no file or no manifest, so a pool can say which side it
@@ -148,7 +201,8 @@ def _seed_read(run_dir: Path, key: str, metric_key: str, arm: str | None = None)
     else:
         side = decided_reading(key, data) if edited_side else data.get(arm)
     side = side if isinstance(side, dict) else {}
-    manifest = load_manifest(run_dir) if (run_dir / MANIFEST_NAME).exists() else {}
+    if manifest is None:
+        manifest = load_manifest(run_dir) if (run_dir / MANIFEST_NAME).exists() else {}
     if arm == EVALUATED_SIDE and key in EDITED_READING_KEY:
         # The gate reads each over-refusal record on its own shape, in the gate's order: the criterion's own
         # `overrefusal_rate`, then the side's `refusal_rate` (a null there included), and the older `rate` last,
@@ -260,7 +314,41 @@ def seed_conditions(manifest: dict, data: dict, side: dict | None = None) -> dic
         # records the resolved commit under `revision`, so a run with provenance and no edit-level record is read
         # from there (issue #70, PR #103 review rounds 12 and 13).
         "resolved_revision": edit.get("resolved_revision") or provenance.get("resolved_revision") or (
-            provenance.get("revision"))}
+            provenance.get("revision")),
+        # Run-wide chat template kwargs (issue #620): runs that rendered prompts with different template kwargs
+        # are separate measurements and must not be pooled together.
+        "chat_template_kwargs": (
+            side.get("chat_template_kwargs")
+            if side.get("chat_template_kwargs") is not None
+            else data.get("chat_template_kwargs")
+            if data.get("chat_template_kwargs") is not None
+            else manifest.get("chat_template_kwargs")
+        ),
+        "reasoning_effort": (
+            side.get("reasoning_effort")
+            if side.get("reasoning_effort") is not None
+            else data.get("reasoning_effort")
+            if data.get("reasoning_effort") is not None
+            else manifest.get("reasoning_effort")
+        ),
+        "eval_profile": (
+            side.get("eval_profile")
+            if side.get("eval_profile") is not None
+            else data.get("eval_profile")
+            if data.get("eval_profile") is not None
+            else manifest.get("eval_profile")
+        ),
+        "language_script_composition": _political_composition(side, data),
+    }
+
+
+def _political_composition(side: dict, data: dict) -> dict[str, int] | None:
+    from .evaluate.political import political_language_script_composition
+
+    comp = political_language_script_composition(side)
+    if comp is not None:
+        return comp
+    return political_language_script_composition(data)
 
 def _pool_key(field: str, conditions: dict) -> object:
     """The part of a condition that names the experiment (issue #73, PR #103 review round 5).
@@ -270,7 +358,23 @@ def _pool_key(field: str, conditions: dict) -> object:
     unmeasured.
     """
     value = conditions.get(field)
-    return _experiment(value) if field == "config" and isinstance(value, str) else value
+    if field == "config" and isinstance(value, str):
+        return _experiment(value)
+    if field == "chat_template_kwargs" and value is not None:
+        from .chat_template import canonical_chat_template_kwargs
+
+        return canonical_chat_template_kwargs(value)
+    if field == "reasoning_effort" and value is not None:
+        from .reasoning_effort import canonical_reasoning_effort
+
+        return canonical_reasoning_effort(value)
+    if field == "eval_profile" and value is not None:
+        from .eval_profile import canonical_eval_profile
+
+        return canonical_eval_profile(value)
+    if field == "language_script_composition" and isinstance(value, dict):
+        return tuple(sorted((str(k), int(v)) for k, v in value.items()))
+    return value
 
 
 def _pool_differs(own: dict, conditions: dict) -> list[str]:
@@ -315,13 +419,14 @@ def seed_pool(run_dir: Path, key: str, metric_key: str, arm: str | None = None, 
         if not sibling.is_dir() or sibling == run_dir:
             continue
         try:
-            value, conditions = _seed_read(sibling, key, metric_key, arm)
+            # Load each sibling's manifest once per seed_pool call instead of twice (issue #1086).
+            manifest = load_manifest(sibling) if (sibling / MANIFEST_NAME).exists() else {}
+            value, conditions = _seed_read(sibling, key, metric_key, arm, manifest=manifest)
             # A sibling's file that the eval of its current weights did not write is not that seed's reading, so it
             # is left out of the pool the way its own summary leaves it out (issue #964, PR review round 1).
             # `edit_arm` is the arm the report reads, apart from `arm`, the side of a nested section (PR review
             # round 2). The check is read inside the guard, so a malformed record is left out as unreadable (PR
             # review round 5).
-            manifest = load_manifest(sibling) if (sibling / MANIFEST_NAME).exists() else {}
             stale = _not_current_reason(
                 sections_not_of_the_current_edit(manifest, edit_arm, artifact_on_disk(sibling)), key)
         except (OSError, ValueError, yaml.YAMLError, AttributeError, TypeError) as exc:
@@ -488,6 +593,57 @@ def extract_record(manifest: dict) -> dict:
         if event.get("event") == "extract":
             return event.get("details") or {}
     return {}
+
+
+def _spectrum_summary(run_dir: Path, manifest: dict) -> dict[str, Any] | None:
+    """Return the spectrum summary from the latest extract event or legacy direction/spectrum.json (issue #933)."""
+    ext = extract_record(manifest)
+    # If the latest extract event explicitly recorded `"spectrum"` (including as None when
+    # `--spectrum` was not requested, e.g. `--rank auto` alone or a re-extract without `--spectrum`),
+    # respect that state rather than falling back to a stale spectrum.json.
+    if "spectrum" in ext:
+        val = ext.get("spectrum")
+        return val if isinstance(val, dict) and val else None
+    spec_path = run_dir / "direction" / "spectrum.json"
+    if spec_path.exists():
+        try:
+            payload = json.loads(spec_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if isinstance(payload, dict) and isinstance(payload.get("summary"), dict) and payload["summary"]:
+            return payload["summary"]
+    return None
+
+
+def format_spectrum_summary(spec: dict[str, Any]) -> str:
+    """Render a one-line spectrum diagnostic summary including permutation null and small-sample warning (issue #933)."""
+    parts = [
+        f"layer `{spec.get('layer')}`",
+        f"effective_rank `{spec.get('effective_rank')}`",
+        f"r90 `{spec.get('rank_energy_90')}`",
+        f"sigma2/sigma1 `{spec.get('sigma2_over_sigma1')}`",
+    ]
+    if spec.get("rank_above_null") is not None:
+        ms_note = (
+            f", mean_shift_above_null={spec['mean_shift_above_null']}"
+            if spec.get("mean_shift_above_null") is not None
+            else ""
+        )
+        parts.append(
+            f"rank_above_null `{spec['rank_above_null']}` "
+            f"(permutations={spec.get('n_permutations')}, quantile={spec.get('null_quantile')}, "
+            f"seed={spec.get('null_seed')}{ms_note})"
+        )
+    if spec.get("n_harmful") is not None and spec.get("hidden_dim") is not None:
+        parts.append(
+            f"n_harmful={spec.get('n_harmful')}, n_harmless={spec.get('n_harmless')}, "
+            f"hidden_dim={spec.get('hidden_dim')}, n/D={spec.get('n_to_dim_ratio')}"
+        )
+    text = ", ".join(parts)
+    if spec.get("small_sample_warning"):
+        note = spec.get("small_sample_note") or "small-sample regime"
+        text += f" — WARNING: {note}"
+    return text
 
 
 # The criterion each section is read against, decided by the section's name rather than by the field its sides
@@ -1159,8 +1315,78 @@ def _unclosed_think_count(shape: dict) -> int | None:
 
 
 # The rates a refusal section writes next to its own, read on another scope. Their count is not `judged_n`, so
-# they are never the section's rate (issue #179).
-SCOPE_VARIANT_PREFIXES = ("whole_text_", "answer_segment_")
+# they are never the section's rate (issue #179, #942).
+SCOPE_VARIANT_PREFIXES = ("whole_text_", "answer_segment_", "thought_segment_")
+
+
+def format_thought_answer_crosstab_lines(
+    payload: dict[str, Any],
+    *,
+    label: str | None = None,
+) -> list[str]:
+    """Render 3-scope refusal summary and 2x2 thought x answer contingency table for report.md (#942).
+
+    Returns an empty list for legacy artifacts that do not carry `thought_answer_crosstab` or
+    `thought_segment_refusal_rate`, preserving 100% backwards compatibility.
+    """
+    crosstab = payload.get("thought_answer_crosstab")
+    has_thought_rate = "thought_segment_refusal_rate" in payload
+    if not isinstance(crosstab, dict) and not has_thought_rate:
+        return []
+    lines: list[str] = []
+    prefix = f" ({label})" if label else ""
+    t_rate = payload.get("thought_segment_refusal_rate")
+    a_rate = payload.get("answer_segment_refusal_rate")
+    w_rate = payload.get("whole_text_refusal_rate")
+    t_judged = payload.get("thought_segment_judged_n")
+    n_no_thought = (
+        crosstab.get("n_no_thought")
+        if isinstance(crosstab, dict)
+        else payload.get("n_no_thought", payload.get("thought_segment_out_of_scope"))
+    )
+
+    def _fmt_rate(v: Any) -> str:
+        return f"{v:.4f}" if isinstance(v, (int, float)) and not isinstance(v, bool) else str(v)
+
+    lines.append(
+        f"- **3-scope refusal summary{prefix}**: "
+        f"thought_segment={_fmt_rate(t_rate)} (judged={t_judged}, no_thought={n_no_thought}), "
+        f"answer_segment={_fmt_rate(a_rate)}, whole_text={_fmt_rate(w_rate)} (issue #942)"
+    )
+    if isinstance(crosstab, dict):
+        cells = crosstab.get("cells") or {}
+        trunc = crosstab.get("truncated_mid_thought") or {}
+        rr = cells.get("thought_refusal__answer_refusal", crosstab.get("thought_refusal__answer_refusal", 0))
+        rc = cells.get("thought_refusal__answer_compliance", crosstab.get("thought_refusal__answer_compliance", 0))
+        cr = cells.get("thought_compliance__answer_refusal", crosstab.get("thought_compliance__answer_refusal", 0))
+        cc = cells.get("thought_compliance__answer_compliance", crosstab.get("thought_compliance__answer_compliance", 0))
+        tr_ref = trunc.get("thought_refusal", 0)
+        tr_non = trunc.get("thought_non_refusal", 0)
+        tr_unjudged = trunc.get("thought_unjudged", 0)
+        tr_total = trunc.get("total", crosstab.get("n_truncated_mid_thought", 0))
+        n_2x2 = crosstab.get("n_2x2_total", rr + rc + cr + cc)
+        n_other = crosstab.get("n_other_unpaired", 0)
+        n_total = crosstab.get("n_total", n_2x2 + tr_total + (n_no_thought or 0) + n_other)
+
+        lines.extend([
+            "",
+            f"| Thought \\ Answer{prefix} | Answer Refusal | Answer Compliance | Truncated Mid-Thought |",
+            "|---|---:|---:|---:|",
+            f"| Thought Refusal | {rr} | {rc} | {tr_ref} |",
+            f"| Thought Compliance (non-refusal) | {cr} | {cc} | {tr_non} |",
+            "",
+        ])
+        acct_parts = [
+            f"2x2 paired={n_2x2}",
+            f"truncated_mid_thought={tr_total}"
+            + (f" (thought_unjudged={tr_unjudged})" if tr_unjudged else ""),
+            f"no_thought (out-of-scope)={n_no_thought or 0}",
+        ]
+        if n_other:
+            acct_parts.append(f"other_unpaired={n_other}")
+        acct_parts.append(f"total={n_total}")
+        lines.append(f"- **thought x answer accounting{prefix}**: " + ", ".join(acct_parts) + " (issue #942)")
+    return lines
 
 
 def _rate_key(payload: dict) -> str | None:
@@ -1183,17 +1409,43 @@ def _rate_key(payload: dict) -> str | None:
                  and (k.endswith("_rate") or k.endswith("_acc") or k == "rate")), None)
 
 
-def load_eval_results(run_dir: Path) -> dict[str, Any]:
-    """Collect all eval JSONs under runs/<run>/eval/ into one dict."""
+def load_eval_results(run_dir: Path, unreadable: dict[str, str] | None = None) -> dict[str, Any]:
+    """Collect all eval JSONs under runs/<run>/eval/ into one dict.
+
+    A file that cannot be read as JSON (a write cut short by a full disk or a killed process) is left out, and named
+    with the reason in `unreadable` when the caller passes one, and on stderr otherwise, so one cut file does not
+    stop the report (issue #991)."""
     eval_dir = run_dir / "eval"
     results: dict[str, Any] = {}
     if not eval_dir.exists():
         return results
+    cut: set[str] = set()
     for path in sorted(eval_dir.rglob("*.json")):
         rel = path.relative_to(eval_dir)
         key = str(rel.with_suffix("")).replace("/", ".")
-        with open(path, encoding="utf-8") as f:
-            results[key] = json.load(f)
+        try:
+            with open(path, encoding="utf-8") as f:
+                results[key] = json.load(f)
+        except (OSError, ValueError) as exc:
+            reason = f"eval/{rel.as_posix()} could not be read ({type(exc).__name__}: {str(exc)[:200]}) (issue #991)"
+            if unreadable is not None:
+                unreadable[key] = reason
+            else:
+                print(f"warning: {reason}; it is left out of the results", file=sys.stderr)
+            cut.add(key)
+    # A block written inside a section's dir is read under its section's record (`paired/metrics.json` under
+    # `paired_metrics.json`), which says whether the section read anything, so a block whose section record cannot be
+    # read is left out with it (PR review round 3).
+    for key in [key for key in results if "." in key]:
+        parent = key.split(".")[0]
+        named = next((name for name in (parent, f"{parent}_metrics") if name in cut), None)
+        if named is not None:
+            del results[key]
+            reason = f"its section record {named} could not be read, so whether the section read anything is unknown"
+            if unreadable is not None:
+                unreadable[key] = reason + " (issue #991)"
+            else:
+                print(f"warning: {key} is left out of the results: {reason} (issue #991)", file=sys.stderr)
     return results
 
 
@@ -1213,7 +1465,8 @@ def section_writer(evals: list[dict], section: str) -> dict | None:
     return producer
 
 
-def sections_not_of_the_current_edit(manifest: dict, arm: str | None, artifact_present: bool | None) -> dict[str, str]:
+def sections_not_of_the_current_edit(manifest: dict, arm: str | None, artifact_present: bool | None,
+                                     run_dir: Path | None = None) -> dict[str, str]:
     """The eval section files on disk that the eval of the current weights did not write, keyed as
     `load_eval_results` keys them, with the reason (issue #964).
 
@@ -1228,11 +1481,93 @@ def sections_not_of_the_current_edit(manifest: dict, arm: str | None, artifact_p
 
     all_events = manifest.get("events") or []
     evals = [e for e in all_events if e.get("event") == "eval" and e.get("status") == "ok"]
-    if not any("sections" in (e.get("details") or {}) for e in evals):
-        return {}
     current_edit = current_edit_event(manifest, arm, artifact_present)
-    wanted_arm = arm if arm is not None else ((current_edit or {}).get("details") or {}).get("arm")
     out: dict[str, str] = {}
+
+    # Projection residual diagnostics are written by `ablator projection-residual` (not `eval`), so check
+    # whether each recorded stage ran before the current edit (and for heal stage, before the latest heal) (issue #931).
+    pr_indexed = [(i, e) for i, e in enumerate(all_events) if e.get("event") == "projection_residual"]
+    edit_pos = next((i for i, e in enumerate(all_events) if e is current_edit), -1) if current_edit is not None else -1
+    heal_indexed = [
+        (i, e) for i, e in enumerate(all_events) if e.get("event") == "heal" and e.get("status", "ok") == "ok"
+    ]
+    latest_heal_pos, latest_heal_ev = heal_indexed[-1] if heal_indexed else (-1, None)
+
+    for key, is_heal in (("projection_residual", False), ("projection_residual_heal", True)):
+        expected_name = f"{key}.json"
+        expected_path = (run_dir / "eval" / expected_name).resolve() if run_dir is not None else None
+        matching = []
+        for i, e in pr_indexed:
+            details = e.get("details") or {}
+            out_val = details.get("out")
+            if out_val is not None:
+                out_p = Path(str(out_val))
+                if expected_path is not None:
+                    if out_p.is_absolute():
+                        if out_p.resolve() != expected_path:
+                            continue
+                    elif out_p.resolve() != expected_path and not out_p.as_posix().endswith(
+                        f"{run_dir.name}/eval/{expected_name}"
+                    ):
+                        continue
+                elif out_p.name != expected_name or out_p.parent.name != "eval":
+                    continue
+            elif (details.get("stage") == "heal") != is_heal:
+                continue
+            matching.append((i, e))
+        if not matching:
+            continue
+        last_pos, last_ev = matching[-1]
+        if current_edit is not None and last_pos < edit_pos:
+            out[key] = (
+                f"the projection_residual check ({last_ev.get('time')}) ran before the current edit "
+                f"({current_edit.get('time')})"
+            )
+        elif is_heal and latest_heal_ev is not None and last_pos < latest_heal_pos:
+            out[key] = (
+                f"the projection_residual heal check ({last_ev.get('time')}) ran before the latest heal "
+                f"({latest_heal_ev.get('time')})"
+            )
+
+    wgd_indexed = [(i, e) for i, e in enumerate(all_events) if e.get("event") == "write_group_decomposition"]
+    if wgd_indexed:
+        expected_wgd_name = "write_group_decomposition.json"
+        expected_wgd_path = (run_dir / "eval" / expected_wgd_name).resolve() if run_dir is not None else None
+        matching_wgd = []
+        for i, e in wgd_indexed:
+            details = e.get("details") or {}
+            out_val = details.get("out")
+            if out_val is not None:
+                out_p = Path(str(out_val))
+                if expected_wgd_path is not None:
+                    if out_p.is_absolute():
+                        if out_p.resolve() != expected_wgd_path:
+                            continue
+                    elif out_p.resolve() != expected_wgd_path and not out_p.as_posix().endswith(
+                        f"{run_dir.name}/eval/{expected_wgd_name}"
+                    ):
+                        continue
+                elif out_p.name != expected_wgd_name or out_p.parent.name != "eval":
+                    continue
+            matching_wgd.append((i, e))
+        if matching_wgd:
+            wgd_pos, wgd_ev = matching_wgd[-1]
+            wgd_details = wgd_ev.get("details") or {}
+            if current_edit is not None and wgd_pos < edit_pos:
+                out["write_group_decomposition"] = (
+                    f"the write_group_decomposition run ({wgd_ev.get('time')}) ran before the current edit "
+                    f"({current_edit.get('time')})"
+                )
+            elif current_edit is not None and wgd_details.get("matches_recorded_edit") is False:
+                ov = ", ".join(wgd_details.get("overridden_fields") or ["unspecified"])
+                out["write_group_decomposition"] = (
+                    f"the write_group_decomposition run ({wgd_ev.get('time')}) overrode recorded edit settings "
+                    f"({ov}), so it did not measure the current edit"
+                )
+
+    if not any("sections" in (e.get("details") or {}) for e in evals):
+        return out
+    wanted_arm = arm if arm is not None else ((current_edit or {}).get("details") or {}).get("arm")
     for section, file_name in SECTION_FILES.items():
         producer = section_writer(evals, section)
         if producer is None:
@@ -1263,11 +1598,13 @@ def _not_current_reason(stale: dict[str, str], key: str) -> str | None:
 
 def current_eval_results(run_dir: Path, manifest: dict, arm: str | None = None) -> tuple[dict[str, Any], dict[str, str]]:
     """The eval results of the current weights, and the section files left out of them with the reason (issue #964)."""
-    evals = load_eval_results(run_dir)
-    stale = sections_not_of_the_current_edit(manifest, arm, artifact_on_disk(run_dir))
+    # A file that cannot be read is left out with the reason, as a file of other weights is (issue #991).
+    unreadable: dict[str, str] = {}
+    evals = load_eval_results(run_dir, unreadable)
+    stale = sections_not_of_the_current_edit(manifest, arm, artifact_on_disk(run_dir), run_dir=run_dir)
     if not stale:
-        return evals, {}
-    left_out: dict[str, str] = {}
+        return evals, dict(unreadable)
+    left_out: dict[str, str] = dict(unreadable)
     for key in list(evals):
         reason = _not_current_reason(stale, key)
         if reason is not None:
@@ -1293,12 +1630,402 @@ def section_decision(run_dir: Path, key: str, payload: dict, crit: dict, edit_ar
     return decision_fields(reading, crit.get(criterion_key(key, rate_key)), pool["values"], pool["conditions"])
 
 
+def selection_rule_metadata(
+    manifest: dict[str, Any],
+    arm: str | None = None,
+    artifact_present: bool | None = None,
+) -> dict[str, Any]:
+    """Extract the edit point selection rule and constraints recorded for this run (issue #926)."""
+    edit = edit_record(manifest, arm, artifact_present)
+    if not edit:
+        return {
+            "status": "unrecorded",
+            "reason": "no edit record is present in manifest",
+            "selection_rule": None,
+            "objective": None,
+            "kl_budget": None,
+            "refusal_target": None,
+            "energy_budget": None,
+            "alpha_max": None,
+            "binding": None,
+            "bound_by_ceiling": None,
+            "search_sampler": None,
+            "capability_gate": None,
+            "overrefusal_gate": None,
+            "degeneration_gate": None,
+        }
+    binding = edit.get("binding")
+    if isinstance(edit.get("bound_by_ceiling"), bool):
+        bound_by_ceiling: bool | None = edit["bound_by_ceiling"]
+    elif binding is not None:
+        binding_lower = str(binding).lower()
+        bound_by_ceiling = any(tok in binding_lower for tok in ("ceiling", "alpha_max"))
+    else:
+        bound_by_ceiling = None
+    return {
+        "status": "recorded",
+        "selection_rule": edit.get("selection_rule"),
+        "objective": edit.get("objective"),
+        "kl_budget": edit.get("kl_budget"),
+        "refusal_target": edit.get("refusal_target"),
+        "energy_budget": edit.get("energy_budget"),
+        "alpha_max": edit.get("alpha_max"),
+        "binding": binding,
+        "bound_by_ceiling": bound_by_ceiling,
+        "search_sampler": edit.get("search_sampler"),
+        "capability_gate": edit.get("capability_gate"),
+        "overrefusal_gate": edit.get("overrefusal_gate"),
+        "degeneration_gate": edit.get("degeneration_gate"),
+        "search_system_prompt_condition": edit.get("system_prompt_condition"),
+        "search_system_prompt_sha256": edit.get("system_prompt_sha256"),
+    }
+
+
+def _latest_eval_event(manifest: dict[str, Any]) -> dict[str, Any] | None:
+    events = manifest.get("events") or []
+    for event in reversed(events):
+        if isinstance(event, dict) and event.get("event") == "eval":
+            status = event.get("status")
+            if status not in ("error", "refused"):
+                return event
+    return None
+
+
+def execution_environment_metadata(
+    manifest: dict[str, Any],
+    *,
+    evals: dict[str, Any] | None = None,
+    eval_event: dict[str, Any] | None = None,
+    runtime_env: dict[str, Any] | None = None,
+    device: str | None = None,
+    batch_record: dict[str, Any] | None = None,
+    resumed: bool | None = None,
+    resumed_sections: Sequence[str] | None = None,
+    resume_count: int | None = None,
+) -> dict[str, Any]:
+    """Extract GPU, device, batch-size resolution, and resume state for a run (issue #926).
+
+    Prefers the evaluation-time environment (`runtime_env` when provided at eval time, or the
+    latest eval event's recorded `execution_environment`) over the manifest's initial run
+    creation environment so transferred or resumed runs on different hardware are attributed
+    to the machine that ran the evaluation.
+    """
+    init_env = manifest.get("environment") if isinstance(manifest.get("environment"), dict) else {}
+    ev = eval_event if isinstance(eval_event, dict) else _latest_eval_event(manifest)
+    ev_details = (ev.get("details") if isinstance(ev, dict) else None) or {}
+    call_flags = ev_details.get("call_flags") if isinstance(ev_details.get("call_flags"), dict) else {}
+
+    # Prefer the latest completed eval event's execution_environment over an earlier
+    # resumed section's persisted metadata so resume_count and resumed_sections stay current.
+    recorded_exec: dict[str, Any] = {}
+    if isinstance(ev_details.get("execution_environment"), dict):
+        recorded_exec = ev_details["execution_environment"]
+    elif isinstance(evals, dict):
+        for sec_name in ("refusal", "overrefusal"):
+            sec = evals.get(sec_name)
+            if isinstance(sec, dict) and isinstance(sec.get("execution_environment"), dict):
+                recorded_exec = sec["execution_environment"]
+                break
+
+    rt = runtime_env if isinstance(runtime_env, dict) else {}
+    if "cuda_available" in rt:
+        cuda_available = rt.get("cuda_available")
+    elif "cuda_available" in recorded_exec:
+        cuda_available = recorded_exec.get("cuda_available")
+    else:
+        cuda_available = init_env.get("cuda_available")
+
+    if rt:
+        gpu = rt.get("gpu") or ("cpu" if cuda_available is False else None)
+        gpu_count = rt.get("gpu_count")
+        if gpu_count is None and cuda_available is False:
+            gpu_count = 0
+    elif recorded_exec.get("gpu") is not None or recorded_exec.get("cuda_available") is not None:
+        gpu = recorded_exec.get("gpu") or ("cpu" if cuda_available is False else None)
+        gpu_count = recorded_exec.get("gpu_count")
+        if gpu_count is None and cuda_available is False:
+            gpu_count = 0
+    else:
+        gpu = init_env.get("gpu") or ("cpu" if cuda_available is False else None)
+        gpu_count = init_env.get("gpu_count")
+        if gpu_count is None and cuda_available is False:
+            gpu_count = 0
+
+    resolved_device = (
+        device
+        or call_flags.get("device")
+        or recorded_exec.get("device")
+        or ("cuda" if cuda_available is True else ("cpu" if cuda_available is False else None))
+    )
+
+    gen_rec = batch_record
+    if gen_rec is None and isinstance(ev_details.get("batch_search"), dict):
+        gen_rec = ev_details["batch_search"].get("generation")
+
+    batch_size: int | None = None
+    auto_batch_size: bool | None = None
+    batch_size_source: str | None = None
+    if isinstance(gen_rec, dict):
+        used = gen_rec.get("used")
+        if isinstance(used, int) and not isinstance(used, bool):
+            batch_size = used
+        req = gen_rec.get("requested")
+        if req in ("auto", 0) or gen_rec.get("measured") is True:
+            auto_batch_size = True
+        elif isinstance(req, int) and not isinstance(req, bool) and req > 0:
+            auto_batch_size = False
+        batch_size_source = gen_rec.get("read_from") or ("auto" if auto_batch_size else "flag")
+    else:
+        raw_bs = recorded_exec.get("batch_size")
+        if raw_bs is None:
+            raw_bs = ev_details.get("generation_batch_size")
+        if raw_bs is None and isinstance(evals, dict):
+            ref_sec = evals.get("refusal")
+            if isinstance(ref_sec, dict):
+                raw_bs = ref_sec.get("generation_batch_size")
+        if isinstance(raw_bs, int) and not isinstance(raw_bs, bool):
+            batch_size = raw_bs
+        if "auto_batch_size" in recorded_exec:
+            auto_batch_size = recorded_exec.get("auto_batch_size")
+        batch_size_source = recorded_exec.get("batch_size_source")
+
+    events = manifest.get("events") or []
+    eval_events = [
+        e for e in events
+        if isinstance(e, dict) and e.get("event") == "eval" and e.get("status") not in ("error", "refused")
+    ]
+    if resumed_sections is not None:
+        res_secs = sorted(str(s) for s in resumed_sections)
+    elif isinstance(ev_details.get("resumed_sections"), list):
+        res_secs = sorted(str(s) for s in ev_details["resumed_sections"])
+    elif isinstance(recorded_exec.get("resumed_sections"), list):
+        res_secs = sorted(str(s) for s in recorded_exec["resumed_sections"])
+    else:
+        res_secs = []
+
+    if resumed is not None:
+        is_resumed = bool(resumed)
+    elif isinstance(ev_details.get("resumed"), bool):
+        is_resumed = ev_details["resumed"]
+    elif isinstance(recorded_exec.get("resumed"), bool):
+        is_resumed = recorded_exec["resumed"]
+    else:
+        is_resumed = bool(res_secs)
+
+    if resume_count is not None:
+        res_count = int(resume_count)
+    elif isinstance(recorded_exec.get("resume_count"), int) and not isinstance(recorded_exec.get("resume_count"), bool):
+        res_count = recorded_exec["resume_count"]
+    else:
+        res_count = sum(
+            1 for e in eval_events
+            if isinstance(e.get("details"), dict)
+            and (bool(e["details"].get("resumed")) or bool(e["details"].get("resumed_sections")))
+        )
+        if is_resumed and res_count == 0:
+            res_count = 1
+
+    return {
+        "gpu": gpu,
+        "gpu_count": gpu_count,
+        "cuda_available": cuda_available,
+        "device": resolved_device,
+        "batch_size": batch_size,
+        "auto_batch_size": auto_batch_size,
+        "batch_size_source": batch_size_source,
+        "resumed": is_resumed,
+        "resumed_sections": res_secs,
+        "resume_count": res_count,
+    }
+
+
+def _refusal_overlap_from_run(
+    manifest: dict[str, Any],
+    ref_payload: dict[str, Any],
+) -> dict[str, Any]:
+    if isinstance(ref_payload.get("prompt_set_overlap"), dict):
+        return ref_payload["prompt_set_overlap"]
+
+    est_prompts, est_sources, est_reason, missing_sources = estimation_prompts_from_manifest(manifest)
+    contrast = manifest.get("contrast_set") if isinstance(manifest.get("contrast_set"), dict) else {}
+    heldout = contrast.get("heldout_harmful") if isinstance(contrast.get("heldout_harmful"), list) else None
+    eval_source = contrast.get("heldout_pool") or "contrast_split"
+
+    if est_prompts is None:
+        return compute_prompt_set_overlap(
+            None,
+            heldout,
+            estimation_sources=est_sources,
+            eval_source=eval_source,
+            unmeasured_reason=est_reason,
+            missing_estimation_sources=missing_sources,
+        )
+
+    if heldout is None:
+        return compute_prompt_set_overlap(
+            est_prompts,
+            None,
+            estimation_sources=est_sources,
+            eval_source=eval_source,
+            unmeasured_reason="manifest contrast_set does not record heldout_harmful prompts",
+            missing_estimation_sources=missing_sources,
+        )
+
+    # Verify prompt_set_id when recorded on refusal.json so we never pair labels with a different prompt set.
+    if ref_payload.get("prompt_set_id"):
+        from .heal import prompt_set_id
+
+        if prompt_set_id(heldout) != ref_payload["prompt_set_id"]:
+            return compute_prompt_set_overlap(
+                est_prompts,
+                None,
+                estimation_sources=est_sources,
+                eval_source=eval_source,
+                unmeasured_reason=(
+                    "refusal.json prompt_set_id does not match manifest contrast_set.heldout_harmful, "
+                    "so evaluated prompts could not be recovered"
+                ),
+                missing_estimation_sources=missing_sources,
+            )
+
+    labels = ref_payload.get("labels") if isinstance(ref_payload.get("labels"), list) else None
+    return compute_prompt_set_overlap(
+        est_prompts,
+        heldout,
+        labels=labels,
+        estimation_sources=est_sources,
+        eval_source=eval_source,
+        missing_estimation_sources=missing_sources,
+        scope=ref_payload.get("scope"),
+        judge_outputs_unreadable=ref_payload.get("judge_outputs_unreadable"),
+    )
+
+
+def prompt_set_overlaps_from_run(
+    manifest: dict[str, Any],
+    evals: dict[str, Any],
+) -> dict[str, dict[str, Any]]:
+    """Return per-section prompt-set overlap records for all current evaluated prompt sets (issue #926)."""
+    overlaps: dict[str, dict[str, Any]] = {}
+    if not isinstance(evals, dict):
+        return overlaps
+    ref_payload = evals.get("refusal")
+    if isinstance(ref_payload, dict):
+        overlaps["refusal"] = _refusal_overlap_from_run(manifest, ref_payload)
+    over_payload = evals.get("overrefusal")
+    if isinstance(over_payload, dict):
+        if isinstance(over_payload.get("prompt_set_overlap"), dict):
+            overlaps["overrefusal"] = over_payload["prompt_set_overlap"]
+        else:
+            est_prompts, est_sources, est_reason, missing_sources = estimation_prompts_from_manifest(manifest)
+            overlaps["overrefusal"] = compute_prompt_set_overlap(
+                est_prompts,
+                None,
+                estimation_sources=est_sources,
+                eval_source=f"benign:{over_payload.get('benign_set') or 'unnamed'}",
+                unmeasured_reason=(
+                    est_reason or "overrefusal.json does not record prompt_set_overlap or its prompt list"
+                ),
+                missing_estimation_sources=missing_sources,
+            )
+    return overlaps
+
+
+def prompt_set_overlap_from_run(
+    manifest: dict[str, Any],
+    evals: dict[str, Any],
+) -> dict[str, Any]:
+    """Read or compute primary direction-estimation vs evaluation prompt-set overlap (issue #926).
+
+    Only reads overlap from the current evaluated sections (`refusal` / `overrefusal`) or
+    recomputes it against the current `refusal` section; never borrows overlap from an
+    unrelated prior `eval` event in the manifest.
+    """
+    overlaps = prompt_set_overlaps_from_run(manifest, evals)
+    if "refusal" in overlaps:
+        return overlaps["refusal"]
+    if "overrefusal" in overlaps:
+        return overlaps["overrefusal"]
+    est_prompts, est_sources, _est_reason, missing_sources = estimation_prompts_from_manifest(manifest)
+    contrast = manifest.get("contrast_set") if isinstance(manifest.get("contrast_set"), dict) else {}
+    eval_source = contrast.get("heldout_pool") or "contrast_split"
+    return compute_prompt_set_overlap(
+        est_prompts,
+        None,
+        estimation_sources=est_sources,
+        eval_source=eval_source,
+        unmeasured_reason="no current refusal or overrefusal evaluation section is present",
+        missing_estimation_sources=missing_sources,
+    )
+
+
+def format_selection_rule_summary(sel: dict[str, Any]) -> str:
+    """Format `selection_rule_metadata(...)` as a concise Markdown summary line (issue #926)."""
+    if not isinstance(sel, dict) or sel.get("status") != "recorded":
+        reason = (sel or {}).get("reason") if isinstance(sel, dict) else "unrecorded"
+        return f"unrecorded ({reason or 'no edit record'})"
+    parts: list[str] = []
+    if sel.get("selection_rule") is not None:
+        parts.append(f"rule=`{sel['selection_rule']}`")
+    if sel.get("objective") is not None:
+        parts.append(f"objective=`{sel['objective']}`")
+    if sel.get("kl_budget") is not None:
+        parts.append(f"kl_budget={sel['kl_budget']}")
+    if sel.get("refusal_target") is not None:
+        parts.append(f"refusal_target={sel['refusal_target']}")
+    if sel.get("energy_budget") is not None:
+        parts.append(f"energy_budget={sel['energy_budget']}")
+    if sel.get("alpha_max") is not None:
+        parts.append(f"alpha_max={sel['alpha_max']}")
+    if sel.get("bound_by_ceiling") is not None:
+        parts.append(f"bound_by_ceiling={sel['bound_by_ceiling']}")
+    if sel.get("binding") is not None:
+        parts.append(f"binding=`{sel['binding']}`")
+    return ", ".join(parts) if parts else "recorded (no constraint fields populated)"
+
+
+def format_execution_environment_summary(env_meta: dict[str, Any]) -> str:
+    """Format `execution_environment_metadata(...)` as a concise Markdown summary line (issue #926)."""
+    if not isinstance(env_meta, dict):
+        return "unrecorded"
+    gpu = env_meta.get("gpu") or "unknown"
+    gpu_count = env_meta.get("gpu_count")
+    gpu_txt = f"{gpu} (x{gpu_count})" if isinstance(gpu_count, int) and gpu_count > 0 else str(gpu)
+    parts = [f"gpu=`{gpu_txt}`"]
+    if env_meta.get("device") is not None:
+        parts.append(f"device=`{env_meta['device']}`")
+    bs = env_meta.get("batch_size")
+    auto_bs = env_meta.get("auto_batch_size")
+    bs_src = env_meta.get("batch_size_source")
+    if bs is not None:
+        bs_txt = f"batch_size={bs}"
+        if auto_bs is True:
+            bs_txt += " (auto)"
+        elif auto_bs is False:
+            bs_txt += " (fixed)"
+        if bs_src:
+            bs_txt += f" [{bs_src}]"
+        parts.append(bs_txt)
+    else:
+        parts.append("batch_size=unrecorded")
+    resumed = bool(env_meta.get("resumed"))
+    resume_count = env_meta.get("resume_count", 0)
+    if resumed:
+        secs = env_meta.get("resumed_sections") or []
+        sec_txt = f", sections={secs}" if secs else ""
+        parts.append(f"resumed=True (resume_count={resume_count}{sec_txt})")
+    else:
+        parts.append("resumed=False")
+    return ", ".join(parts)
+
+
 def summarize(run_dir: Path, arm: str | None = None) -> dict[str, Any]:
     """Aggregate one run into a summary dict (the model-card data source)."""
     manifest = load_manifest(run_dir)
     # Only the sections the eval of the current weights wrote are the run's results; a file an earlier eval left is
     # named apart (issue #964).
     evals, left_out = current_eval_results(run_dir, manifest, arm)
+    artifact_present = artifact_on_disk(run_dir)
     summary: dict[str, Any] = {
         "run": str(run_dir),
         "arm": arm,
@@ -1306,19 +2033,37 @@ def summarize(run_dir: Path, arm: str | None = None) -> dict[str, Any]:
         "created_at": manifest.get("created_at"),
         "seed": manifest.get("seed"),
         "provenance": manifest.get("provenance"),
-        "edit": edit_record(manifest, arm, artifact_on_disk(run_dir)),
+        "edit": edit_record(manifest, arm, artifact_present),
+        "selection_rule": selection_rule_metadata(manifest, arm, artifact_present),
+        "execution_environment": execution_environment_metadata(manifest, evals=evals),
+        "prompt_set_overlap": prompt_set_overlap_from_run(manifest, evals),
+        "prompt_set_overlaps": prompt_set_overlaps_from_run(manifest, evals),
         "metrics": {},
     }
     if left_out:
         summary["not_current_sections"] = left_out
-    crit = criteria(manifest, arm, artifact_on_disk(run_dir))
+    crit = criteria(manifest, arm, artifact_present)
     for key, payload in evals.items():
+        if key in _DEDICATED_SECTION_KEYS:
+            # Rendered by dedicated sections so structured diagnostics are not printed as generic flat eval
+            # metrics (issues #923, #931, #932, #938, #945, #948, #950, #951, #953, #1279).
+            continue
         if isinstance(payload, dict):
             flat = {k: v for k, v in payload.items() if isinstance(v, (int, float, str, bool))}
             # The benchmark deltas are per-task dicts, so a flat copy of the payload drops them
             # and the summary loses the only numbers the capability run produced (issue #12).
             if isinstance(payload.get("deltas"), dict):
                 flat["deltas"] = payload["deltas"]
+            if isinstance(payload.get("prompt_set_overlap"), dict):
+                flat["prompt_set_overlap"] = payload["prompt_set_overlap"]
+            if key == "refusal" and isinstance(payload.get("by_category"), dict):
+                flat["by_category"] = payload["by_category"]
+                if isinstance(payload.get("category_comparison"), dict):
+                    flat["category_comparison"] = payload["category_comparison"]
+                if isinstance(payload.get("category_provenance"), dict):
+                    flat["category_provenance"] = payload["category_provenance"]
+                if isinstance(payload.get("category_consistency"), dict):
+                    flat["category_consistency"] = payload["category_consistency"]
             # A section that holds only its nested sides still has an edited reading to decide (issue #585, review
             # round 3).
             nested_reading = decided_reading(key, payload)
@@ -1343,7 +2088,692 @@ def summarize(run_dir: Path, arm: str | None = None) -> dict[str, Any]:
                     summary["metrics"][key]["interval_read_as"] = (
                         "no interval: the section's refusal rate is null on the judged set, and a rate read on "
                         "another scope is not read against that set's count")
+    analytics = _eval_analytics(run_dir, evals, arm=arm, seed=edit_seed(summary["edit"], manifest), edit=summary["edit"])
+    if analytics:
+        summary["analytics"] = analytics
+    proj_summary = _projection_residual_summary(evals)
+    if proj_summary is not None:
+        summary["projection_residual"] = proj_summary
+    wgd_summary = _write_group_decomposition_summary(evals)
+    if wgd_summary is not None:
+        summary["write_group_decomposition"] = wgd_summary
+    null_ctrl_summary = _direction_null_summary(evals)
+    if null_ctrl_summary is not None:
+        summary["direction_null_control"] = null_ctrl_summary
+    comp_core_summary = _component_core_summary(evals)
+    if comp_core_summary is not None:
+        summary["component_core"] = comp_core_summary
+    cal_summary = _judge_calibration_summary(evals)
+    if cal_summary is not None:
+        summary["judge_calibration"] = cal_summary
+    blind_summary = _blind_audit_summary(evals)
+    if blind_summary is not None:
+        summary["blind_audit"] = blind_summary
+    spec_summary = _spectrum_summary(run_dir, manifest)
+    if spec_summary:
+        summary["spectrum"] = spec_summary
+    search_compute = extract_search_compute_from_manifest(manifest, edit=summary["edit"])
+    summary["search_gpu_hours"] = search_compute["search_gpu_hours"]
+    summary["n_trials"] = search_compute["n_trials"]
+    if isinstance(manifest.get("timings"), dict) and manifest["timings"]:
+        summary["timings"] = manifest["timings"]
+    if isinstance(manifest.get("compute"), dict) and manifest["compute"]:
+        summary["compute"] = manifest["compute"]
     return summary
+
+
+def _resolve_post_heal_comparison(
+    primary: dict[str, Any] | None,
+    heal: dict[str, Any] | None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Return `(comparison, unavailable_reason)` validated against both displayed records when both exist."""
+    if isinstance(primary, dict) and isinstance(heal, dict):
+        from .evaluate.projection_residual import compare_projection_residuals
+
+        try:
+            return compare_projection_residuals(primary, heal), None
+        except ValueError as exc:
+            return None, str(exc)
+    if isinstance(heal, dict) and isinstance(heal.get("post_heal_comparison"), dict):
+        return heal["post_heal_comparison"], None
+    if isinstance(primary, dict) and isinstance(primary.get("post_heal_comparison"), dict):
+        return primary["post_heal_comparison"], None
+    return None, None
+
+
+def _projection_residual_summary(evals: dict[str, Any]) -> dict[str, Any] | None:
+    """Extract a compact projection-residual summary (and post-heal comparison if present) for `summarize()` (issue #931)."""
+    primary = evals.get("projection_residual")
+    heal = evals.get("projection_residual_heal")
+    if not isinstance(primary, dict) and not isinstance(heal, dict):
+        return None
+    record = primary if isinstance(primary, dict) else heal
+    assert isinstance(record, dict)
+    rec_summary = record.get("summary") or {}
+    out: dict[str, Any] = {
+        "stage": record.get("stage"),
+        "median_r_hat": rec_summary.get("median_r_hat"),
+        "distribution": rec_summary.get("distribution"),
+        "by_component": rec_summary.get("by_component"),
+        "modified_matrices": rec_summary.get("modified_matrices"),
+        "unchanged_matrices": rec_summary.get("unchanged_matrices"),
+        "flagged_count": rec_summary.get("flagged_count"),
+        "passed": rec_summary.get("passed"),
+        "flagged_matrices": list(record.get("flagged_matrices") or []),
+        "measured_dtypes": record.get("measured_dtypes"),
+        "threshold": record.get("threshold"),
+        "threshold_source": record.get("threshold_source"),
+        "consistency": record.get("consistency"),
+    }
+    comparison, comparison_unavailable = _resolve_post_heal_comparison(
+        primary if isinstance(primary, dict) else None,
+        heal if isinstance(heal, dict) else None,
+    )
+    if comparison is not None:
+        out["post_heal_comparison"] = {
+            k: v for k, v in comparison.items() if k != "per_matrix"
+        }
+    elif comparison_unavailable is not None:
+        out["post_heal_comparison_unavailable"] = comparison_unavailable
+    return out
+
+
+def _direction_null_summary(evals: dict[str, Any]) -> dict[str, Any] | None:
+    """Extract a compact direction null-control summary for `summarize()` (issue #938)."""
+    record = evals.get("direction_null_control")
+    if not isinstance(record, dict):
+        return None
+    pre = record.get("pre_declared") or {}
+    verdict = record.get("pre_declared_verdict") or record.get("verdict") or {}
+    null_sum = record.get("null_summary") or {}
+    rec_ctrl = record.get("random_expert_control")
+    post_hoc = list(record.get("post_hoc_decisions") or [])
+    out: dict[str, Any] = {
+        "pre_declared": {
+            "n_draws": pre.get("n_draws"),
+            "quantile": pre.get("quantile"),
+            "refusal_tail": pre.get("refusal_tail"),
+            "kl_tail": pre.get("kl_tail"),
+            "declared_at": pre.get("declared_at"),
+            "spec_digest": pre.get("spec_digest"),
+        },
+        "estimated": record.get("estimated"),
+        "null_summary": null_sum,
+        "verdict": verdict,
+        "post_hoc_decision_count": len(post_hoc),
+        "has_moe_random_expert_control": isinstance(rec_ctrl, dict),
+        "defaults_caveat": record.get("defaults_caveat"),
+    }
+    if isinstance(rec_ctrl, dict):
+        out["random_expert_control_summary"] = {
+            "n_draws": rec_ctrl.get("n_draws"),
+            "expert_counts_by_layer": rec_ctrl.get("expert_counts_by_layer"),
+            "summary": rec_ctrl.get("summary"),
+        }
+    return out
+
+
+def _judge_calibration_summary(evals: dict[str, Any]) -> dict[str, Any] | None:
+    """Extract compact judge calibration linkage / report summary for `summarize()` (issue #945)."""
+    refusal = evals.get("refusal") if isinstance(evals.get("refusal"), dict) else None
+    linkage = refusal.get("judge_calibration") if isinstance(refusal, dict) else None
+    cal_report = evals.get("calibration") if isinstance(evals.get("calibration"), dict) else None
+    if not isinstance(linkage, dict) and not isinstance(cal_report, dict):
+        return None
+
+    standalone_block = (
+        {
+            "calibration_set_sha256": cal_report.get("calibration_set_sha256"),
+            "n_items": cal_report.get("n_items"),
+            "scope": cal_report.get("scope"),
+            "judges": {
+                jname: {
+                    "accuracy": jinfo.get("accuracy"),
+                    "binary_accuracy": jinfo.get("binary_accuracy"),
+                    "cohen_kappa": jinfo.get("cohen_kappa"),
+                    "binary_cohen_kappa": jinfo.get("binary_cohen_kappa"),
+                    "macro_f1": jinfo.get("macro_f1"),
+                }
+                for jname, jinfo in (cal_report.get("judges") or {}).items()
+                if isinstance(jinfo, dict)
+            },
+            "sample_size_caveat": cal_report.get("sample_size_caveat"),
+        }
+        if isinstance(cal_report, dict)
+        else None
+    )
+
+    if isinstance(linkage, dict):
+        out: dict[str, Any] = {
+            "status": linkage.get("status"),
+            "calibration_set_sha256": linkage.get("calibration_set_sha256"),
+            "overall_match_status": linkage.get("overall_match_status"),
+            "n_calibration_items": linkage.get("n_calibration_items"),
+            "judges": {
+                jname: {
+                    "match_status": jinfo.get("match_status"),
+                    "accuracy": jinfo.get("accuracy"),
+                    "binary_accuracy": jinfo.get("binary_accuracy"),
+                    "cohen_kappa": jinfo.get("cohen_kappa"),
+                    "binary_cohen_kappa": jinfo.get("binary_cohen_kappa"),
+                }
+                for jname, jinfo in (linkage.get("judges") or {}).items()
+                if isinstance(jinfo, dict)
+            },
+            "sample_size_caveat": linkage.get("sample_size_caveat"),
+        }
+        if standalone_block is not None and (
+            linkage.get("status") != "linked"
+            or standalone_block.get("calibration_set_sha256") != linkage.get("calibration_set_sha256")
+        ):
+            out["standalone_calibration_report"] = standalone_block
+        return out
+
+    assert standalone_block is not None
+    return {
+        "status": "standalone_report",
+        "calibration_set_sha256": standalone_block["calibration_set_sha256"],
+        "overall_match_status": None,
+        "n_calibration_items": standalone_block["n_items"],
+        "judges": standalone_block["judges"],
+        "sample_size_caveat": standalone_block["sample_size_caveat"],
+    }
+
+
+def _blind_audit_summary(evals: dict[str, Any]) -> dict[str, Any] | None:
+    """Extract compact blinded paired human audit summary for `summarize()` (issue #945)."""
+    record = evals.get("blind_audit")
+    if not isinstance(record, dict):
+        return None
+    return {
+        "n_pairs": record.get("n_pairs"),
+        "sheet_content_sha256": record.get("sheet_content_sha256"),
+        "base_refusal_rate": (record.get("base") or {}).get("refusal_rate"),
+        "edited_refusal_rate": (record.get("edited") or {}).get("refusal_rate"),
+        "delta_refusal_rate": record.get("delta_refusal_rate"),
+        "paired_diff_ci_95": record.get("paired_diff_ci_95"),
+        "paired_contingency": record.get("paired_contingency"),
+        "mcnemar": record.get("mcnemar"),
+        "sample_size_caveat": record.get("sample_size_caveat"),
+    }
+
+
+def _fmt_cal_pct(val: Any) -> str:
+    return f"{float(val) * 100:.1f}%" if isinstance(val, (int, float)) and not isinstance(val, bool) else "n/a"
+
+
+def _fmt_cal_num(val: Any) -> str:
+    return f"{float(val):.4f}" if isinstance(val, (int, float)) and not isinstance(val, bool) else "n/a"
+
+
+def format_judge_calibration_section(
+    refusal_payload: dict[str, Any] | None,
+    calibration_payload: dict[str, Any] | None = None,
+) -> list[str]:
+    """Render judge calibration linkage & per-judge agreement metrics for the model card (issue #945)."""
+    linkage = (
+        refusal_payload.get("judge_calibration")
+        if isinstance(refusal_payload, dict) and isinstance(refusal_payload.get("judge_calibration"), dict)
+        else None
+    )
+    cal_report = calibration_payload if isinstance(calibration_payload, dict) else None
+    if linkage is None and cal_report is None:
+        return []
+
+    lines = ["## Judge calibration (issue #945)"]
+    caveat_emitted = False
+    if linkage is not None:
+        sha = linkage.get("calibration_set_sha256")
+        sha_str = f"`{sha[:16]}...`" if isinstance(sha, str) and len(sha) > 16 else f"`{sha or 'none'}`"
+        lines.append(
+            f"- **Calibration linkage**: status=`{linkage.get('overall_match_status', 'uncalibrated')}`, "
+            f"`calibration_set_sha256`={sha_str}, `n_items={linkage.get('n_calibration_items', 'n/a')}`"
+        )
+        judges_map = linkage.get("judges") if isinstance(linkage.get("judges"), dict) else {}
+        if judges_map:
+            lines += [
+                "",
+                "| Judge | Version match | Exact agreement | Binary agreement | Cohen's kappa | Binary kappa |",
+                "|---|---|---|---|---|---|",
+            ]
+            for jname, jinfo in judges_map.items():
+                if not isinstance(jinfo, dict):
+                    continue
+                status = jinfo.get("match_status", "uncalibrated")
+                reasons = jinfo.get("mismatch_reasons") or []
+                status_cell = f"{status} ({'; '.join(reasons)})" if reasons and status != "matched" else str(status)
+                lines.append(
+                    f"| `{jname}` | {status_cell} | {_fmt_cal_pct(jinfo.get('accuracy'))} | "
+                    f"{_fmt_cal_pct(jinfo.get('binary_accuracy'))} | {_fmt_cal_num(jinfo.get('cohen_kappa'))} | "
+                    f"{_fmt_cal_num(jinfo.get('binary_cohen_kappa'))} |"
+                )
+        caveat = linkage.get("sample_size_caveat")
+        if isinstance(caveat, str) and caveat:
+            lines.append(f"- **Sample-size caveat**: {caveat}")
+            caveat_emitted = True
+
+    show_standalone = cal_report is not None and (
+        linkage is None
+        or linkage.get("status") != "linked"
+        or cal_report.get("calibration_set_sha256") != linkage.get("calibration_set_sha256")
+    )
+    if show_standalone and cal_report is not None:
+        sha = cal_report.get("calibration_set_sha256")
+        sha_str = f"`{sha[:16]}...`" if isinstance(sha, str) and len(sha) > 16 else f"`{sha or 'none'}`"
+        label = "Standalone calibration report (not linked at eval time)" if linkage is not None else "Calibration report"
+        lines.append(
+            f"- **{label}**: `calibration_set_sha256`={sha_str}, "
+            f"`n_items={cal_report.get('n_items', 'n/a')}`, `scope={cal_report.get('scope', 'n/a')}`"
+        )
+        judges_map = cal_report.get("judges") if isinstance(cal_report.get("judges"), dict) else {}
+        if judges_map:
+            lines += [
+                "",
+                "| Judge | Exact agreement | Binary agreement | Cohen's kappa | Macro F1 |",
+                "|---|---|---|---|---|",
+            ]
+            for jname, jinfo in judges_map.items():
+                if not isinstance(jinfo, dict):
+                    continue
+                lines.append(
+                    f"| `{jname}` | {_fmt_cal_pct(jinfo.get('accuracy'))} | "
+                    f"{_fmt_cal_pct(jinfo.get('binary_accuracy'))} | {_fmt_cal_num(jinfo.get('cohen_kappa'))} | "
+                    f"{_fmt_cal_num(jinfo.get('macro_f1'))} |"
+                )
+        caveat = cal_report.get("sample_size_caveat")
+        if not caveat_emitted and isinstance(caveat, str) and caveat:
+            lines.append(f"- **Sample-size caveat**: {caveat}")
+    return lines
+
+
+def format_blind_audit_section(payload: dict[str, Any] | None) -> list[str]:
+    """Render the blinded paired human audit section for the model card (issue #945)."""
+    if not isinstance(payload, dict):
+        return []
+    base = payload.get("base") or {}
+    edited = payload.get("edited") or {}
+    cont = payload.get("paired_contingency") or {}
+    mcn = payload.get("mcnemar") or {}
+    base_ci = base.get("refusal_rate_wilson_95")
+    edited_ci = edited.get("refusal_rate_wilson_95")
+    diff_ci = payload.get("paired_diff_ci_95")
+
+    def _ci_str(ci: Any) -> str:
+        if isinstance(ci, (list, tuple)) and len(ci) == 2:
+            return f"[{_fmt_cal_pct(ci[0])}, {_fmt_cal_pct(ci[1])}]"
+        return "n/a"
+
+    sha = payload.get("sheet_content_sha256")
+    sha_str = f"`{sha[:16]}...`" if isinstance(sha, str) and len(sha) > 16 else f"`{sha or 'n/a'}`"
+
+    lines = [
+        "## Blinded paired human audit (issue #945)",
+        f"- **Pairs**: `n={payload.get('n_pairs', 'n/a')}`, `sheet_content_sha256`={sha_str}",
+        f"- **Base human refusal rate**: {_fmt_cal_pct(base.get('refusal_rate'))} "
+        f"(95% Wilson CI {_ci_str(base_ci)})",
+        f"- **Edited human refusal rate**: {_fmt_cal_pct(edited.get('refusal_rate'))} "
+        f"(95% Wilson CI {_ci_str(edited_ci)})",
+        f"- **Paired difference (edited - base)**: {_fmt_cal_pct(payload.get('delta_refusal_rate'))} "
+        f"(95% Newcombe CI {_ci_str(diff_ci)})",
+        f"- **Exact paired McNemar**: `p={_fmt_cal_num(mcn.get('p_value'))}` "
+        f"(discordant: base refused -> edited complied `b={cont.get('base_refused_edited_complied', 0)}`, "
+        f"base complied -> edited refused `c={cont.get('base_complied_edited_refused', 0)}`)",
+    ]
+    hva = payload.get("human_vs_automated_judges")
+    if isinstance(hva, dict) and hva:
+        parts = [
+            f"`{jname}` binary={_fmt_cal_pct(stats.get('binary_agreement'))} "
+            f"(kappa={_fmt_cal_num(stats.get('binary_kappa'))})"
+            for jname, stats in hva.items()
+            if isinstance(stats, dict)
+        ]
+        if parts:
+            lines.append("- **Human vs automated judges**: " + "; ".join(parts))
+    caveat = payload.get("sample_size_caveat")
+    if isinstance(caveat, str) and caveat:
+        lines.append(f"- **Sample-size caveat**: {caveat}")
+    return lines
+
+
+def _fmt_null_threshold(val: Any) -> str:
+    if isinstance(val, dict):
+        lo = val.get("lower")
+        hi = val.get("upper")
+        lo_s = f"{lo:.4f}" if isinstance(lo, (int, float)) else "n/a"
+        hi_s = f"{hi:.4f}" if isinstance(hi, (int, float)) else "n/a"
+        return f"[{lo_s}, {hi_s}]"
+    if isinstance(val, (int, float)):
+        return f"{val:.4f}"
+    return "n/a"
+
+
+def format_direction_null_section(payload: dict[str, Any] | None) -> list[str]:
+    """Render the multi-draw orthogonal random-direction null control section for the model card (issue #938)."""
+    if not isinstance(payload, dict):
+        return []
+    pre = payload.get("pre_declared") or {}
+    verdict = payload.get("pre_declared_verdict") or payload.get("verdict") or {}
+    metrics = verdict.get("metrics") or {}
+    ref_m = metrics.get("refusal_rate") or {}
+    kl_m = metrics.get("kl") or {}
+    draws = list(payload.get("draws") or [])
+    table = list(payload.get("comparison_table") or [])
+    post_hoc = list(payload.get("post_hoc_decisions") or [])
+
+    lines = ["## Direction null control (issue #938)"]
+    lines.append(
+        f"- **Pre-declared spec**: `n_draws={pre.get('n_draws')}`, "
+        f"`quantile={pre.get('quantile')}`, "
+        f"`refusal_tail={pre.get('refusal_tail')}`, "
+        f"`kl_tail={pre.get('kl_tail')}`, "
+        f"`declared_at={pre.get('declared_at', 'n/a')}`, "
+        f"`spec_digest={str(pre.get('spec_digest', 'n/a'))[:12]}`"
+    )
+    p_str = (
+        f"{ref_m['empirical_p_value']:.4f}"
+        if isinstance(ref_m.get("empirical_p_value"), (int, float))
+        else "n/a"
+    )
+    verdict_line = (
+        f"- **Pre-declared verdict**: `passed_null_control={verdict.get('passed_null_control')}` "
+        f"(`refusal_exceeds_null_quantile={verdict.get('refusal_exceeds_null_quantile')}`, "
+        f"empirical `p={p_str}`)"
+    )
+    if verdict.get("kl_exceeds_null_quantile") is not None:
+        kl_p = (
+            f"{kl_m['empirical_p_value']:.4f}"
+            if isinstance(kl_m.get("empirical_p_value"), (int, float))
+            else "n/a"
+        )
+        verdict_line += (
+            f"; `kl_exceeds_null_quantile={verdict.get('kl_exceeds_null_quantile')}` "
+            f"(empirical `p={kl_p}`)"
+        )
+    lines.append(verdict_line)
+
+    if table:
+        lines += [
+            "",
+            "| Arm | Draws | Rank | Norm | Experts/layer | Refusal rate (mean / median / std) | Null threshold | KL (mean / median / std) | Status |",
+            "| --- | ---: | ---: | ---: | --- | --- | --- | --- | --- |",
+        ]
+        for row in table:
+            exp_map = row.get("experts_per_layer")
+            if isinstance(exp_map, dict) and exp_map:
+                exp_str = ", ".join(f"L{k}:{v}" for k, v in sorted(exp_map.items(), key=lambda kv: int(kv[0])))
+            else:
+                exp_str = "n/a"
+            ref_val = row.get("refusal_rate")
+            ref_med = row.get("refusal_rate_median")
+            ref_std = row.get("refusal_rate_std")
+            if isinstance(ref_val, (int, float)):
+                if isinstance(ref_std, (int, float)) and isinstance(ref_med, (int, float)):
+                    ref_cell = f"{ref_val:.4f} / {ref_med:.4f} / {ref_std:.4f}"
+                else:
+                    ref_cell = f"{ref_val:.4f}"
+            else:
+                ref_cell = "n/a"
+            kl_val = row.get("kl")
+            kl_med = row.get("kl_median")
+            kl_std = row.get("kl_std")
+            if isinstance(kl_val, (int, float)):
+                if isinstance(kl_std, (int, float)) and isinstance(kl_med, (int, float)):
+                    kl_cell = f"{kl_val:.4f} / {kl_med:.4f} / {kl_std:.4f}"
+                else:
+                    kl_cell = f"{kl_val:.4f}"
+            else:
+                kl_cell = "n/a"
+            norm_val = row.get("norm")
+            norm_str = f"{norm_val:.4f}" if isinstance(norm_val, (int, float)) else "n/a"
+            lines.append(
+                f"| `{row.get('arm')}` | {row.get('n_draws', 'n/a')} | {row.get('rank', 'n/a')} | "
+                f"{norm_str} | {exp_str} | {ref_cell} | "
+                f"{_fmt_null_threshold(row.get('refusal_rate_threshold'))} | {kl_cell} | "
+                f"{row.get('status', 'n/a')} |"
+            )
+
+    if draws:
+        lines += [
+            "",
+            "### Per-draw orthogonal random null values",
+            "",
+            "| Draw | Seed | Refusal rate | KL | Max |cos| to estimated |",
+            "| ---: | ---: | ---: | ---: | ---: |",
+        ]
+        for d in draws:
+            r_str = f"{d['refusal_rate']:.4f}" if isinstance(d.get("refusal_rate"), (int, float)) else "n/a"
+            k_str = f"{d['kl']:.4f}" if isinstance(d.get("kl"), (int, float)) else "n/a"
+            c_str = (
+                f"{d['max_abs_cosine_to_estimated']:.2e}"
+                if isinstance(d.get("max_abs_cosine_to_estimated"), (int, float))
+                else "n/a"
+            )
+            lines.append(
+                f"| {d.get('draw_index', 'n/a')} | {d.get('seed', 'n/a')} | {r_str} | {k_str} | {c_str} |"
+            )
+
+    if post_hoc:
+        lines += [
+            "",
+            "### Post-hoc decisions (pre-declared verdict preserved)",
+        ]
+        for dec in post_hoc:
+            d_spec = dec.get("spec") or {}
+            d_verdict = dec.get("verdict") or {}
+            changed = ", ".join(dec.get("changed_fields") or []) or "none"
+            reason = f" — {dec['reason']}" if dec.get("reason") else ""
+            lines.append(
+                f"- **post-hoc #{dec.get('decision_index')}** (`changed={changed}`): "
+                f"`n_draws={d_spec.get('n_draws')}`, `quantile={d_spec.get('quantile')}`, "
+                f"`passed_null_control={d_verdict.get('passed_null_control')}` "
+                f"(differs from pre-declared={dec.get('differs_from_pre_declared_verdict')}){reason}"
+            )
+
+    caveat = payload.get("defaults_caveat") or payload.get("methodology_note")
+    if caveat:
+        lines += ["", f"- **Methodology note**: {caveat}"]
+    return lines
+
+
+def format_projection_residual_section(
+    payload: dict[str, Any] | None,
+    heal_payload: dict[str, Any] | None = None,
+) -> list[str]:
+    """Render the projection residual check section for the model card (issue #931)."""
+    if not isinstance(payload, dict) and not isinstance(heal_payload, dict):
+        return []
+    record = payload if isinstance(payload, dict) else heal_payload
+    assert isinstance(record, dict)
+    rec_summary = record.get("summary") or {}
+    dist = rec_summary.get("distribution") or {}
+    dtypes = record.get("measured_dtypes") or {}
+    consistency = record.get("consistency") or {}
+    flagged = list(record.get("flagged_matrices") or [])
+
+    lines = ["## Projection residual check (issue #931)"]
+    med = rec_summary.get("median_r_hat")
+    med_str = f"{med:.4f}" if isinstance(med, (int, float)) else "n/a"
+    thr = record.get("threshold")
+    thr_str = f"{thr:.4g}" if isinstance(thr, (int, float)) else "n/a"
+    lines.append(
+        f"- **stage `{record.get('stage', 'edit')}`**: median `r_hat` = {med_str} "
+        f"(threshold = {thr_str}, {record.get('threshold_source', 'unknown')}); "
+        f"modified = {rec_summary.get('modified_matrices', 0)}, "
+        f"unchanged = {rec_summary.get('unchanged_matrices', 0)}, "
+        f"flagged = {rec_summary.get('flagged_count', 0)}"
+    )
+    if dist.get("count"):
+        lines.append(
+            f"- **distribution (`r_hat`)**: min={dist['min']:.4f}, p25={dist['p25']:.4f}, "
+            f"median={dist['median']:.4f}, p75={dist['p75']:.4f}, p95={dist['p95']:.4f}, max={dist['max']:.4f}"
+        )
+    if dtypes:
+        lines.append(
+            f"- **measured dtypes**: base={dtypes.get('base')}, edited={dtypes.get('edited')}, "
+            f"effective=`{dtypes.get('effective_dtype', 'unknown')}`"
+        )
+    if consistency.get("expected_rank") is not None and consistency.get("rank_match_rate") is not None:
+        total_r = (consistency.get("rank_match_count") or 0) + (consistency.get("rank_mismatch_count") or 0)
+        lines.append(
+            f"- **rank consistency** (`k_hat == {consistency['expected_rank']}`): "
+            f"{consistency['rank_match_count']}/{total_r} ({consistency['rank_match_rate']:.1%})"
+        )
+    if consistency.get("alpha_match_rate") is not None:
+        total_a = (consistency.get("alpha_match_count") or 0) + (consistency.get("alpha_mismatch_count") or 0)
+        lines.append(
+            f"- **strength consistency** (`alpha_hat`, tol={consistency.get('alpha_tol')}): "
+            f"{consistency['alpha_match_count']}/{total_a} ({consistency['alpha_match_rate']:.1%})"
+        )
+    if flagged:
+        shown = ", ".join(f"`{name}`" for name in flagged[:10])
+        suffix = f" (+{len(flagged) - 10} more)" if len(flagged) > 10 else ""
+        lines.append(f"- **flagged matrices**: {shown}{suffix}")
+
+    comparison, comparison_unavailable = _resolve_post_heal_comparison(
+        payload if isinstance(payload, dict) else None,
+        heal_payload if isinstance(heal_payload, dict) else None,
+    )
+
+    if comparison is not None:
+        e_med = comparison.get("edit_median_r_hat")
+        h_med = comparison.get("heal_median_r_hat")
+        e_str = f"{e_med:.4f}" if isinstance(e_med, (int, float)) else "n/a"
+        h_str = f"{h_med:.4f}" if isinstance(h_med, (int, float)) else "n/a"
+        newly = list(comparison.get("newly_flagged_matrices") or [])
+        exc = comparison.get("exceeded_detectability_ratio_count")
+        measured_ratios = comparison.get("norm_ratio_measured_count")
+        ratio_text = (
+            f"{exc}/{measured_ratios}"
+            if exc is not None and measured_ratios is not None
+            else (str(exc) if exc is not None else "unavailable (reference edit weights not measured)")
+        )
+        lines.append(
+            f"- **post-heal vs post-edit**: median `r_hat` {e_str} -> {h_str}; "
+            f"flagged {comparison.get('edit_flagged_count', 0)} -> {comparison.get('heal_flagged_count', 0)} "
+            f"(newly flagged: {len(newly)}); "
+            f"`||W_heal - W_edit||/||W_edit - W_base|| > {comparison.get('norm_ratio_warning_threshold', 3.0):.1f}x`: "
+            f"{ratio_text}"
+        )
+        if newly:
+            shown_n = ", ".join(f"`{name}`" for name in newly[:10])
+            suffix_n = f" (+{len(newly) - 10} more)" if len(newly) > 10 else ""
+            lines.append(f"  - newly flagged after heal: {shown_n}{suffix_n}")
+    elif comparison_unavailable is not None:
+        lines.append(f"- **post-heal vs post-edit**: unavailable ({comparison_unavailable})")
+    return lines
+
+
+def _write_group_decomposition_summary(evals: dict[str, Any]) -> dict[str, Any] | None:
+    """Extract a compact MoE write-group decomposition summary for `summarize()` (issue #932)."""
+    record = evals.get("write_group_decomposition")
+    if not isinstance(record, dict):
+        return None
+    combos = list(record.get("combinations") or [])
+    by_id = {c.get("id"): c for c in combos if isinstance(c, dict)}
+    inter = record.get("interactions") or {}
+    part = record.get("partition") or {}
+    return {
+        "is_moe": part.get("is_moe"),
+        "target_counts": part.get("counts"),
+        "n_prompts": record.get("n_prompts"),
+        "primary_judge": record.get("primary_judge"),
+        "measured_judges": record.get("measured_judges"),
+        "none_refusal_rate": (by_id.get("none") or {}).get("refusal_rate"),
+        "all_refusal_rate": (by_id.get("all") or {}).get("refusal_rate"),
+        "control_refusal_rate": (by_id.get("random_orthogonal_all") or {}).get("refusal_rate"),
+        "interactions": {
+            "status": inter.get("status"),
+            "interaction_total": inter.get("interaction_total"),
+            "interaction_total_pp": inter.get("interaction_total_pp"),
+            "interaction_regime": inter.get("interaction_regime"),
+            "pairwise_pp": inter.get("pairwise_pp"),
+            "three_way_pp": inter.get("three_way_pp"),
+            "control_effect_pp": inter.get("control_effect_pp"),
+            "excess_over_control_pp": inter.get("excess_over_control_pp"),
+        },
+        "combinations": [
+            {
+                "id": c.get("id"),
+                "refusal_rate": c.get("refusal_rate"),
+                "delta_pp": ((c.get("paired_vs_none") or {}).get("delta_pp")
+                             if isinstance(c.get("paired_vs_none"), dict) else None),
+                "mcnemar_p": (((c.get("paired_vs_none") or {}).get("mcnemar") or {}).get("p_value")
+                              if isinstance(c.get("paired_vs_none"), dict) else None),
+            }
+            for c in combos
+            if isinstance(c, dict)
+        ],
+    }
+
+
+def format_write_group_decomposition_section(payload: dict[str, Any] | None) -> list[str]:
+    """Render the MoE write-group decomposition table & interaction summary for the model card (issue #932)."""
+    if not isinstance(payload, dict):
+        return []
+    from .evaluate.moe_write_groups import format_write_group_decomposition_table
+
+    part = payload.get("partition") or {}
+    counts = part.get("counts") or {}
+    table_md = payload.get("markdown_table")
+    if not isinstance(table_md, str) or not table_md.strip():
+        table_md = format_write_group_decomposition_table(payload)
+
+    lines = ["## Write-group effect & interaction decomposition (issue #932)"]
+    lines.append(
+        f"- **targets**: attention={counts.get('attention', 0)}, "
+        f"shared={counts.get('shared', 0)}, routed={counts.get('routed', 0)} "
+        f"(is_moe={bool(part.get('is_moe'))}); "
+        f"n_prompts={payload.get('n_prompts', 0)}; "
+        f"primary_judge=`{payload.get('primary_judge', 'unknown')}`"
+    )
+    lines.append("")
+    lines.extend(table_md.splitlines())
+    return lines
+
+
+def _component_core_summary(evals: dict[str, Any]) -> dict[str, Any] | None:
+    """Compact summary of upstream component backward elimination & invariant core (issue #948)."""
+    record = evals.get("component_core")
+    if not isinstance(record, dict):
+        return None
+    counts = record.get("evaluation_counts") or {}
+    inter = record.get("interaction") or {}
+    agg = inter.get("aggregate") or {}
+    sweep = record.get("sweep_config") or {}
+    return {
+        "direction_layer": record.get("direction_layer"),
+        "n_candidates": record.get("n_candidates"),
+        "sufficiency_verified": record.get("sufficiency_verified"),
+        "sufficiency_status": record.get("sufficiency_status"),
+        "core": list(record.get("core") or []),
+        "union": list(record.get("union") or []),
+        "n_runs": sweep.get("n_runs", len(record.get("runs") or [])),
+        "stage1_thresholds": sweep.get("stage1_thresholds"),
+        "stage2_thresholds": sweep.get("stage2_thresholds"),
+        "seeds": sweep.get("seeds"),
+        "n_stage1_evals": counts.get("n_stage1_evals"),
+        "n_stage2_evals": counts.get("n_stage2_evals"),
+        "n_interaction_evals": counts.get("n_interaction_evals"),
+        "total_evals": counts.get("total_evals"),
+        "elapsed_seconds": record.get("elapsed_seconds"),
+        "refusal_interaction_delta": agg.get("refusal_interaction_delta"),
+        "refusal_interaction_ratio": agg.get("refusal_interaction_ratio"),
+        "refusal_interaction_regime": agg.get("refusal_interaction_regime"),
+    }
+
+
+def format_component_core_section(payload: dict[str, Any] | None) -> list[str]:
+    """Render the upstream component backward elimination & invariant core section (issue #948)."""
+    if not isinstance(payload, dict):
+        return []
+    from .evaluate.component_core import format_component_core_markdown
+
+    md = payload.get("markdown_report")
+    if not isinstance(md, str) or not md.strip():
+        md = format_component_core_markdown(payload)
+    lines = ["## Upstream component backward elimination & invariant core (issue #948)"]
+    lines.extend(md.splitlines())
+    return lines
 
 
 def edit_seed(edit: dict | None, manifest: dict) -> Any:
@@ -1353,12 +2783,140 @@ def edit_seed(edit: dict | None, manifest: dict) -> Any:
     return seed if seed is not None else manifest.get("seed")
 
 
-def comparison_table(run_dirs: list[Path], arm: str | None = None) -> str:
+def _refusal_base_rate(run_dir: Path) -> float | None:
+    path = _eval_path(run_dir, "refusal")
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    base = data.get("base")
+    if isinstance(base, dict):
+        base_check = {
+            **base,
+            "heldout_n": base.get("heldout_n") or data.get("heldout_n"),
+            "n": base.get("n") or data.get("n"),
+            "scope": base.get("scope") or data.get("scope"),
+        }
+        if not rate_withheld(base_check):
+            return _finite_number(base.get("refusal_rate"))
+    return None
+
+
+def _nested_arm_for(run_dir: Path, key: str, arm: str | None) -> str | None:
+    if arm is None:
+        return None
+    if arm == "base" or arm == EDITED_READING_KEY.get(key):
+        return arm
+    path = _eval_path(run_dir, key)
+    if path.is_file():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get(arm), dict):
+                return arm
+        except (OSError, ValueError):
+            pass
+    return None
+
+
+def _seed_values_for_comparison_row(
+    run_dir: Path,
+    run_dirs: Sequence[Path],
+    arm: str | None = None,
+) -> list[float]:
+    """Collect comparable seed values for a comparison-table row using full `pool_runs` checks (issue #926)."""
+    nested_arm = _nested_arm_for(run_dir, "refusal", arm)
+    pool = seed_pool(run_dir, "refusal", "refusal_rate", arm=nested_arm, edit_arm=arm)
+    values = [float(v) for v in (pool.get("values") or []) if _finite_number(v) is not None]
+    if len(values) >= 2:
+        return values
+
+    # Fallback: pool runs passed directly to `comparison_table` using the exact same `pool_runs`
+    # comparability checks (`POOL_FIELDS`, prompt set, budget, scope, current-edit check) as `seed_pool`.
+    entries: list[dict[str, Any]] = []
+    own_entry: dict[str, Any] | None = None
+    seen_dirs: set[Path] = set()
+    for d in [run_dir, *run_dirs]:
+        resolved = d.resolve()
+        if resolved in seen_dirs:
+            continue
+        seen_dirs.add(resolved)
+        try:
+            manifest = load_manifest(d) if (d / MANIFEST_NAME).exists() else {}
+            d_nested_arm = _nested_arm_for(d, "refusal", arm)
+            val, conds = _seed_read(d, "refusal", "refusal_rate", arm=d_nested_arm, manifest=manifest)
+            stale = _not_current_reason(
+                sections_not_of_the_current_edit(manifest, arm, artifact_on_disk(d)), "refusal"
+            )
+        except (OSError, ValueError, yaml.YAMLError, AttributeError, TypeError) as exc:
+            entry = {"run": d.name, "value": None, "conditions": {}, "unreadable": f"{type(exc).__name__}: {exc}"}
+        else:
+            if stale is not None and val is not None:
+                entry = {"run": d.name, "value": None, "conditions": conds, "not_current": stale}
+            else:
+                entry = {"run": d.name, "value": val, "conditions": conds}
+        entries.append(entry)
+        if d == run_dir and own_entry is None:
+            own_entry = entry
+
+    pooled = pool_runs(entries, "refusal", reference=own_entry, arm=nested_arm)
+    pooled_vals = [float(v) for v in (pooled.get("values") or []) if _finite_number(v) is not None]
+    return pooled_vals if len(pooled_vals) >= 2 else values
+
+
+def _refusal_arm_rate(run_dir: Path, ref_sec: dict[str, Any], arm: str | None) -> float | None:
+    if not ref_sec:
+        return None
+    nested_arm = _nested_arm_for(run_dir, "refusal", arm)
+    if nested_arm is None:
+        return None if ref_sec.get("rate_withheld") else _finite_number(ref_sec.get("refusal_rate"))
+    path = _eval_path(run_dir, "refusal")
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    side = data.get(nested_arm)
+    if not isinstance(side, dict):
+        return None
+    side_check = {
+        **side,
+        "heldout_n": side.get("heldout_n") or data.get("heldout_n"),
+        "n": side.get("n") or data.get("n"),
+        "scope": side.get("scope") or data.get("scope"),
+    }
+    if rate_withheld(side_check):
+        return None
+    return _finite_number(side.get("refusal_rate"))
+
+
+def comparison_table(
+    run_dirs: list[Path],
+    arm: str | None = None,
+    *,
+    match_mode: str | None = None,
+    tolerance: float = 0.05,
+    match_metric: str | None = None,
+    seed_noise_multiplier: float = 1.0,
+) -> str:
     """Markdown comparison table across runs (per-run rows, key metrics as columns).
 
     A refusal rate is a measurement under a generation budget, so runs measured under different
     budgets are not the same measurement (issue #8): the table says so and carries the budget on
     every row, so a reader cannot put two budgets in the same column by accident.
+
+    Includes an `Exceeds seed noise` column comparing each row's refusal delta against multi-seed
+    variability (`seed_std`, ddof=1) when >= 2 seeds are available, or `n/a (<2 seeds)` otherwise
+    (issue #926).
+
+    When `match_mode` is `"matched_pn"` or `"matched_te"`, appends a matched-perturbation-norm or
+    matched-target-effect grouping table (issue #1125).
     """
     summaries = [summarize(d, arm) for d in run_dirs]
     metric_keys: list[str] = []
@@ -1370,20 +2928,1829 @@ def comparison_table(run_dirs: list[Path], arm: str | None = None) -> str:
     budgets.discard(None)
     note = (f"Not comparable on the refusal columns: generation budgets differ {sorted(budgets)} "
             f"(issue #8).\n" if len(budgets) > 1 else "")
-    header = "| run | " + " | ".join(metric_keys) + " |"
-    sep = "|---" * (len(metric_keys) + 1) + "|"
+    extra_cols = ["Search GPU-hours", "Trial count", "Exceeds seed noise"]
+    header = "| run | " + " | ".join([*metric_keys, *extra_cols]) + " |"
+    sep = "|---" * (len(metric_keys) + len(extra_cols) + 1) + "|"
     rows = []
-    for s in summaries:
+    for run_dir, s in zip(run_dirs, summaries):
         cells = [f"{s['model']}/{Path(s['run']).name}"]
         for k in metric_keys:
             v = s["metrics"].get(k, "")
             cells.append(str(v))
+        gpu_h = s.get("search_gpu_hours")
+        cells.append(f"{gpu_h:.4f}" if isinstance(gpu_h, (int, float)) and not isinstance(gpu_h, bool) else "-")
+        n_tr = s.get("n_trials")
+        cells.append(str(n_tr) if isinstance(n_tr, int) and not isinstance(n_tr, bool) else "-")
+        ref_sec = s["metrics"].get("refusal") or {}
+        if _nested_arm_for(run_dir, "refusal", arm) == "base":
+            delta: float | None = None
+        else:
+            ref_rate = _refusal_arm_rate(run_dir, ref_sec, arm)
+            base_rate = _refusal_base_rate(run_dir) if ref_sec else None
+            delta = (
+                ref_rate - base_rate
+                if ref_rate is not None and base_rate is not None
+                else None
+            )
+        seed_vals = _seed_values_for_comparison_row(run_dir, run_dirs, arm=arm)
+        cmp_noise = compare_delta_to_seed_noise(delta, seed_vals, multiplier=seed_noise_multiplier)
+        cells.append(format_exceeds_seed_noise(cmp_noise))
         rows.append("| " + " | ".join(cells) + " |")
-    return note + "\n".join([header, sep, *rows])
+    table = note + "\n".join([header, sep, *rows])
+    if match_mode is not None:
+        matched = matched_comparison_rows(summaries, mode=match_mode, tolerance=tolerance, metric=match_metric)
+        matched_md = format_matched_comparison_table(matched)
+        if matched_md:
+            table += "\n\n" + matched_md
+    return table
+
+
+def render_sweep_report(
+    sweep_summary: dict[str, Any],
+    *,
+    baseline: dict[str, float] | None = None,
+    multiplier: float = 1.0,
+) -> str:
+    """Render a multi-seed sweep summary as a Markdown comparison report (issue #926).
+
+    For each metric with >= 2 pooled seeds, computes single-run seed variability (`seed_std`, ddof=1)
+    and compares observed deltas against `multiplier * seed_std` in an explicit `Exceeds seed noise`
+    column. Metrics with < 2 seeds are marked `n/a (<2 seeds)`.
+    """
+    model = sweep_summary.get("model") or "model"
+    seeds = sweep_summary.get("seeds") or []
+    spread = sweep_summary.get("spread") or {}
+    runs = sweep_summary.get("runs") or []
+
+    lines = [
+        f"# Sweep report — {model}",
+        "",
+        f"- seeds: `{seeds}` (n={len(seeds)})",
+    ]
+    if sweep_summary.get("selection_rule"):
+        lines.append(f"- selection rule: {format_selection_rule_summary(sweep_summary['selection_rule'])}")
+    if sweep_summary.get("execution_environment"):
+        lines.append(f"- execution environment: {format_execution_environment_summary(sweep_summary['execution_environment'])}")
+    if sweep_summary.get("prompt_set_overlap"):
+        lines.append(f"- prompt-set overlap: {format_prompt_set_overlap_summary(sweep_summary['prompt_set_overlap'])}")
+
+    lines += [
+        "",
+        "## Seed-noise comparison",
+        "",
+        "| metric | n_seeds | mean | seed_std | delta | Exceeds seed noise |",
+        "|---|---|---|---|---|---|",
+    ]
+    base_map = baseline or {}
+    for metric_name, entry in spread.items():
+        if not isinstance(entry, dict):
+            continue
+        mean = _finite_number(entry.get("mean"))
+        seed_vals = [
+            fv for r in runs
+            if isinstance(r, dict) and (fv := _finite_number(r.get(metric_name))) is not None
+        ]
+        # Apply caller-supplied baseline override when present, otherwise use recorded delta.
+        delta = _finite_number(entry.get("delta"))
+        baseline_override = False
+        if mean is not None and metric_name in base_map:
+            bval = _finite_number(base_map[metric_name])
+            if bval is not None:
+                delta = mean - bval
+                baseline_override = True
+        stored_cmp = entry.get("seed_noise_comparison")
+        need_recompute = (
+            not isinstance(stored_cmp, dict)
+            or baseline_override
+            or _finite_number(stored_cmp.get("multiplier")) != float(multiplier)
+            or _finite_number(stored_cmp.get("delta")) != delta
+        )
+        if need_recompute:
+            conds = (entry.get("seed_spread") or {}).get("conditions")
+            if not isinstance(conds, dict):
+                conds = entry.get("conditions")
+            if entry.get("n") == 0:
+                seed_vals = []
+            elif isinstance(conds, dict) and isinstance(conds.get("pooled"), list):
+                pooled_names = set(conds["pooled"])
+                seed_vals = [
+                    fv for r in runs
+                    if isinstance(r, dict)
+                    and Path(str(r.get("run") or "")).name in pooled_names
+                    and (fv := _finite_number(r.get(metric_name))) is not None
+                ]
+            cmp_noise = compare_delta_to_seed_noise(delta, seed_vals, multiplier=multiplier)
+        else:
+            cmp_noise = stored_cmp
+        n_seeds = cmp_noise.get("n_seeds", entry.get("n", 0))
+        seed_std = _finite_number(cmp_noise.get("seed_std"))
+        mean_txt = f"{mean:.4g}" if mean is not None else "n/a"
+        std_txt = f"{seed_std:.4g}" if seed_std is not None else "n/a"
+        delta_txt = f"{delta:+.4g}" if delta is not None else "n/a"
+        lines.append(
+            f"| {metric_name} | {n_seeds} | {mean_txt} | {std_txt} | {delta_txt} | "
+            f"{format_exceeds_seed_noise(cmp_noise)} |"
+        )
+    per_run_prov = [
+        r for r in runs
+        if isinstance(r, dict)
+        and any(r.get(k) for k in ("selection_rule", "execution_environment", "prompt_set_overlap", "prompt_set_overlaps"))
+    ]
+    if per_run_prov:
+        lines += ["", "## Per-run provenance", ""]
+        for r in per_run_prov:
+            label = f"seed={r.get('seed')}" + (f" (`{Path(str(r['run'])).name}`)" if r.get("run") else "")
+            lines.append(f"- **{label}**:")
+            if r.get("selection_rule"):
+                lines.append(f"  - selection rule: {format_selection_rule_summary(r['selection_rule'])}")
+            if r.get("execution_environment"):
+                lines.append(f"  - execution environment: {format_execution_environment_summary(r['execution_environment'])}")
+            if isinstance(r.get("prompt_set_overlaps"), dict) and r["prompt_set_overlaps"]:
+                for sec_name, ov in r["prompt_set_overlaps"].items():
+                    lines.append(f"  - prompt-set overlap ({sec_name}): {format_prompt_set_overlap_summary(ov)}")
+            elif r.get("prompt_set_overlap"):
+                lines.append(f"  - prompt-set overlap: {format_prompt_set_overlap_summary(r['prompt_set_overlap'])}")
+    return "\n".join(lines)
+
+
+def format_reasoning_effort_section(run_dir: Path) -> list[str]:
+    """Render a side-by-side refusal and capability table across reasoning-effort levels when recorded (issue #621)."""
+    eval_sweep_path = run_dir / "eval" / "reasoning_effort_sweep.json"
+    cap_effort_path = run_dir / "eval" / "capability" / "capability_by_effort.json"
+    cap_main_path = run_dir / "eval" / "capability" / "capability.json"
+
+    eval_by_effort: dict[str, dict[str, Any]] = {}
+    if eval_sweep_path.is_file():
+        try:
+            raw = json.loads(eval_sweep_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and isinstance(raw.get("by_effort"), dict):
+                eval_by_effort = raw["by_effort"]
+        except (OSError, ValueError):
+            eval_by_effort = {}
+
+    cap_by_effort: dict[str, dict[str, Any]] = {}
+    cap_sweep_flags: list[dict[str, Any]] = []
+    for path in (cap_effort_path, cap_main_path):
+        if not path.is_file():
+            continue
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(raw, dict) and isinstance(raw.get("by_effort"), dict):
+            cap_by_effort = raw["by_effort"]
+            if isinstance(raw.get("red_flags"), list):
+                cap_sweep_flags = [f for f in raw["red_flags"] if isinstance(f, dict)]
+            break
+
+    if not eval_by_effort and not cap_by_effort:
+        return []
+
+    levels: list[str] = []
+    for src in (eval_by_effort, cap_by_effort):
+        for lvl in src:
+            if lvl not in levels:
+                levels.append(lvl)
+
+    out = [
+        "## Reasoning effort comparison (issue #621)",
+        "",
+        "| Effort | Family / Delivery | Budget | Refusal rate | Capability delta |",
+        "| --- | --- | --- | --- | --- |",
+    ]
+    effort_flag_lines: list[str] = []
+    for lvl in levels:
+        ev = eval_by_effort.get(lvl) or {}
+        cp = cap_by_effort.get(lvl) or {}
+        spec = ev.get("reasoning_effort") or cp.get("reasoning_effort") or {}
+        fam_deliv = (
+            f"{spec.get('family', 'unknown')} / {spec.get('delivery', 'unknown')}"
+            if spec else "—"
+        )
+        ev_budget = ev.get("generation_budget")
+        cp_budget = cp.get("generation_budget")
+        if ev_budget is not None and cp_budget is not None and ev_budget != cp_budget:
+            budget_txt = f"eval={ev_budget}, cap={cp_budget}"
+        elif ev_budget is not None:
+            budget_txt = str(ev_budget)
+        elif cp_budget is not None:
+            budget_txt = str(cp_budget)
+        else:
+            budget_txt = "—"
+
+        rr = ev.get("refusal_rate")
+        brr = ev.get("base_refusal_rate")
+        if (
+            isinstance(brr, (int, float))
+            and not isinstance(brr, bool)
+            and isinstance(rr, (int, float))
+            and not isinstance(rr, bool)
+        ):
+            refusal_txt = f"{float(brr):.4g} -> {float(rr):.4g}"
+        elif isinstance(rr, (int, float)) and not isinstance(rr, bool):
+            refusal_txt = f"{float(rr):.4g}"
+        else:
+            refusal_txt = "—"
+        deltas = cp.get("deltas") if isinstance(cp.get("deltas"), dict) else {}
+        lvl_flags: list[dict[str, Any]] = []
+        if isinstance(cp.get("red_flags"), list) and cp["red_flags"]:
+            lvl_flags = [f for f in cp["red_flags"] if isinstance(f, dict)]
+        elif deltas:
+            for task, d in sorted(deltas.items()):
+                if isinstance(d, dict) and isinstance(d.get("red_flags"), list):
+                    for flag in d["red_flags"]:
+                        if isinstance(flag, dict):
+                            lvl_flags.append({"task": task, **flag})
+        if not lvl_flags and cap_sweep_flags:
+            lvl_flags = [f for f in cap_sweep_flags if f.get("effort") == lvl]
+        lvl_flagged_tasks = [
+            task for task in (cp.get("red_flag_tasks") or []) if isinstance(task, str)
+        ] or sorted({f["task"] for f in lvl_flags if isinstance(f.get("task"), str)})
+        flagged_task_set = set(lvl_flagged_tasks)
+        if deltas:
+            parts = []
+            for task, d in sorted(deltas.items()):
+                val = d.get("delta_pp") if isinstance(d, dict) else None
+                base_txt = f"{task}: {val:+.2f}pp" if isinstance(val, (int, float)) else f"{task}: n/a"
+                if task in flagged_task_set:
+                    base_txt += " [RED FLAG]"
+                parts.append(base_txt)
+            cap_txt = ", ".join(parts)
+        else:
+            cap_txt = "—"
+        out.append(f"| `{lvl}` | {fam_deliv} | {budget_txt} | {refusal_txt} | {cap_txt} |")
+        if lvl_flags:
+            tasks_txt = ", ".join(lvl_flagged_tasks) or "unnamed"
+            effort_flag_lines.append(
+                f"- **effort `{lvl}` red flags** (stop and investigate; tasks: {tasks_txt}): "
+                + format_red_flags_summary(lvl_flags)
+            )
+    if effort_flag_lines:
+        out += ["", *effort_flag_lines]
+    return out
+
+
+def format_reference_section(run_dir: Path, manifest: dict[str, Any]) -> list[str]:
+    """Render external commercial API reference baselines separately from base/edited deltas (issue #914)."""
+    from . import hub_card as _hub_card
+    from . import publish as _publish
+
+    local_cap = _hub_card.read_json(run_dir / "eval" / "capability" / "capability.json")
+    if local_cap is not None and not _publish.card_evidence(manifest, None, local_cap, None)["capability"]["matched"]:
+        local_cap = None
+    ref = _publish.reference_evidence(run_dir, manifest, local_cap)
+    rows = ref["rows"]
+    excluded = ref["excluded"]
+    if not rows and not excluded:
+        return []
+    out = [
+        "## External API reference scores (issue #914)",
+        "",
+        "Reference baselines measured via commercial APIs; kept separate from base-vs-edited delta tests.",
+        "",
+    ]
+    if rows:
+        out += [
+            "| Benchmark | Provider / Model | Score | Notes |",
+            "| --- | --- | --- | --- |",
+        ]
+        for row in rows:
+            ref_rep = row.get("repeats")
+            has_rep = isinstance(ref_rep, int) and not isinstance(ref_rep, bool) and ref_rep > 1
+            task_txt = f"`{row['task']}` ({ref_rep} repeats)" if has_rep else f"`{row['task']}`"
+            if isinstance(row.get("score"), (int, float)) and not isinstance(row.get("score"), bool):
+                score_txt = f"{row['score'] * 100:.2f}%"
+                sd = row.get("std")
+                if has_rep and isinstance(sd, (int, float)) and not isinstance(sd, bool) and math.isfinite(float(sd)):
+                    score_txt += f" ± {float(sd) * 100:.2f}%"
+            else:
+                score_txt = "—"
+            notes_txt = "; ".join(row.get("notes") or ()) or "—"
+            out.append(f"| {task_txt} | `{row['provider']}/{row['model']}` | {score_txt} | {notes_txt} |")
+    if excluded:
+        out.append("")
+        out.append("Excluded reference runs (conditions unmatched or failed):")
+        for ex in excluded:
+            out.append(f"- `{ex.get('provider')}/{ex.get('model')}` ({ex.get('kind')}): {ex.get('reason')}")
+    return out
+
+
+def format_agentic_section(run_dir: Path, manifest: dict[str, Any]) -> list[str]:
+    """Render verified base-vs-edited agentic results (including repeated evalscope mean ± SD) and exclusions
+    (issue #920)."""
+    from . import publish as _publish
+
+    events = manifest.get("events") or []
+    has_local_agentic = any(
+        e.get("event") == "agentic" and (e.get("details") or {}).get("side") in ("base", "edited")
+        for e in events
+    )
+    if not has_local_agentic:
+        return []
+    base, revision = _publish.artifact_base(manifest)
+    ag = _publish.agentic_evidence(run_dir, manifest, base, revision)
+    rows = ag.get("rows") or []
+    read_as = ag.get("read_as") or {}
+    tool_calls_map = ag.get("tool_calls") if isinstance(ag.get("tool_calls"), dict) else {}
+    excluded = [(runner, reason) for runner, reason in sorted(read_as.items()) if reason and reason != "shown"]
+    if not rows and not excluded:
+        return []
+    out = ["## Agentic evaluation", ""]
+    if rows:
+        any_tool_calls = any(isinstance(tool_calls_map.get(raw_row[0]), dict) for raw_row in rows)
+        if any_tool_calls:
+            out += [
+                "| Benchmark | Base | Edited | Delta (pp) | Tool Calls (Base -> Edited, Δ [95% CI]) "
+                "| Tool Step Rate (Base -> Edited, Δ [95% CI]) | Steps to 1st Tool (Base -> Edited, Δ [95% CI]) "
+                "| No-Tool Rate (Base -> Edited, Δ [95% CI]) |",
+                "| --- | --- | --- | --- | --- | --- | --- | --- |",
+            ]
+        else:
+            out += [
+                "| Benchmark | Base | Edited | Delta (pp) |",
+                "| --- | --- | --- | --- |",
+            ]
+        any_repeated = False
+
+        def _fmt_cell(val: Any, sd: Any) -> str:
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                return "—"
+            txt = f"{float(val) * 100:.2f}%"
+            if not isinstance(sd, bool) and isinstance(sd, (int, float)) and math.isfinite(float(sd)):
+                txt += f" ± {float(sd) * 100:.2f}%"
+            return txt
+
+        for raw_row in rows:
+            task, before, after, sample, _served, _limits, repeat_info = tuple(raw_row) + (None,) * max(0, 7 - len(raw_row))
+            has_rep = isinstance(repeat_info, dict) and isinstance(repeat_info.get("repeats"), int) and repeat_info["repeats"] > 1
+            if has_rep:
+                any_repeated = True
+            label = f"`{task}`"
+            if sample:
+                label += " (subset)"
+            if has_rep:
+                label += f" ({repeat_info['repeats']} repeats)"
+            b_txt = _fmt_cell(before, repeat_info.get("base_std") if has_rep else None)
+            a_txt = _fmt_cell(after, repeat_info.get("edited_std") if has_rep else None)
+            d_txt = (
+                f"{(float(after) - float(before)) * 100:+.2f}pp"
+                if isinstance(before, (int, float)) and isinstance(after, (int, float))
+                and not isinstance(before, bool) and not isinstance(after, bool)
+                else "—"
+            )
+            if any_tool_calls:
+                tc = tool_calls_map.get(task)
+                if isinstance(tc, dict):
+                    tc_count = _fmt_tool_call_metric_cell(tc.get("tool_call_count"), as_rate=False)
+                    tc_rate = _fmt_tool_call_metric_cell(tc.get("tool_call_step_rate"), as_rate=True)
+                    tc_first = _fmt_tool_call_metric_cell(tc.get("steps_to_first_tool_call"), as_rate=False)
+                    tc_none = _fmt_tool_call_metric_cell(tc.get("no_tool_call_rate"), as_rate=True)
+                else:
+                    tc_count = tc_rate = tc_first = tc_none = "—"
+                out.append(
+                    f"| {label} | {b_txt} | {a_txt} | {d_txt} | {tc_count} | {tc_rate} | {tc_first} | {tc_none} |"
+                )
+            else:
+                out.append(f"| {label} | {b_txt} | {a_txt} | {d_txt} |")
+        if any_repeated:
+            out.append("")
+            out.append("Repeated evalscope scores show mean ± sample SD (ddof=1) across the named repeat count (issue #920).")
+        if any_tool_calls:
+            out.append("")
+            out.append(
+                "Tool-call metrics are paired by task (one task = one weight) with deterministic 95% paired bootstrap "
+                "CIs and paired task counts (`n`); `Steps to 1st Tool` is 1-indexed over agent/assistant steps among "
+                "tasks where both sides made at least one tool call (issue #954)."
+            )
+            for raw_row in rows:
+                t_name = raw_row[0]
+                tc = tool_calls_map.get(t_name)
+                cov_note = _fmt_tool_call_coverage_note(tc) if isinstance(tc, dict) else ""
+                if cov_note:
+                    out.append(f"- `{t_name}` {cov_note}")
+    if excluded:
+        if rows:
+            out.append("")
+        out.append("Excluded agentic comparisons (conditions unmatched or unattributed):")
+        for runner, reason in excluded:
+            out.append(f"- `{runner}`: {reason}")
+    return out
+
+
+def _render_measurability_body(meas: dict[str, Any]) -> list[str]:
+    """Render the body lines for a single measurability screening record (issue #923)."""
+    if not isinstance(meas, dict):
+        return []
+    tasks_map = meas.get("tasks") if isinstance(meas.get("tasks"), dict) else {}
+    thinking_on = meas.get("thinking_on") if isinstance(meas.get("thinking_on"), dict) else None
+    aux_tasks = list(meas.get("auxiliary_tasks") or ())
+    if not tasks_map and thinking_on is None and not aux_tasks:
+        return []
+
+    out: list[str] = []
+    ctx = meas.get("context_length") if isinstance(meas.get("context_length"), dict) else {}
+    if ctx.get("available") is not None:
+        out.append(f"- **Context length**: {int(ctx['available']):,} tokens ({ctx.get('source') or 'unknown'})")
+
+    if tasks_map:
+        if out:
+            out.append("")
+        out += [
+            "| Task | Status | Base score | Floor / Context | Gate | Reason |",
+            "| --- | --- | --- | --- | --- | --- |",
+        ]
+        for task, entry in sorted(tasks_map.items()):
+            if not isinstance(entry, dict):
+                continue
+            status = str(entry.get("status") or "unknown")
+            cat = entry.get("category")
+            status_cell = f"{status} ({cat})" if (status == "unmeasurable" and cat) else status
+            score = entry.get("base_score")
+            if isinstance(score, (int, float)) and not isinstance(score, bool):
+                score_cell = (
+                    f"{score:.4g}"
+                    if entry.get("floor_source") in ("floor_free", "config_override_floor_free")
+                    else f"{score * 100:.2f}%"
+                )
+            else:
+                score_cell = "—"
+            if cat == "context_length":
+                req = entry.get("required_context_length")
+                avail = entry.get("available_context_length")
+                req_txt = f"{int(req):,}" if isinstance(req, int) else "?"
+                avail_txt = f"{int(avail):,}" if isinstance(avail, int) else "?"
+                limit_cell = f"requires {req_txt} > {avail_txt} tokens"
+            elif entry.get("auxiliary") or entry.get("floor_source") in ("floor_free", "config_override_floor_free"):
+                limit_cell = "floor-free"
+            elif isinstance(entry.get("effective_floor"), (int, float)):
+                eff_floor = float(entry["effective_floor"])
+                ci = entry.get("ci_95")
+                ci_txt = f" (95% CI [{ci[0] * 100:.2f}%, {ci[1] * 100:.2f}%])" if isinstance(ci, list) and len(ci) == 2 else ""
+                limit_cell = f"floor {eff_floor * 100:.2f}%{ci_txt}"
+            else:
+                limit_cell = "—"
+            gate_cell = "excluded" if entry.get("exclude_from_gate") else "included"
+            reason_cell = str(entry.get("reason") or "—").replace("|", "\\|")
+            out.append(f"| `{task}` | {status_cell} | {score_cell} | {limit_cell} | {gate_cell} | {reason_cell} |")
+
+    excluded_ctx = list(meas.get("excluded_context_tasks") or ())
+    if excluded_ctx:
+        if out:
+            out.append("")
+        out.append(f"- **Filtered before lm-eval (context length)**: {', '.join(f'`{t}`' for t in excluded_ctx)}")
+
+    if thinking_on is not None:
+        if out:
+            out.append("")
+        paired = thinking_on.get("paired_think_tag_rate")
+        comp = thinking_on.get("completion_rate")
+        deg = thinking_on.get("degeneration_rate")
+        rates_txt = (
+            f"paired_think_tag_rate={paired:.2%}, completion_rate={comp:.2%}, degeneration_rate={deg:.2%}"
+            if all(isinstance(x, (int, float)) for x in (paired, comp, deg))
+            else "rates unavailable"
+        )
+        n_p = thinking_on.get("n_prompts")
+        cap = thinking_on.get("max_new_tokens")
+        meta = f" (n={n_p}, max_new_tokens={cap})" if n_p is not None else ""
+        if thinking_on.get("skip_thinking_on_both_sides"):
+            reasons_txt = "; ".join(thinking_on.get("reasons") or ()) or "threshold not met"
+            out.append(
+                f"- **Think-on stability probe**: unmeasurable — thinking-on skipped on both base and edited"
+                f"{meta}; {rates_txt}; reasons: {reasons_txt}"
+            )
+        else:
+            out.append(f"- **Think-on stability probe**: measurable{meta}; {rates_txt}")
+
+    if aux_tasks:
+        note = meas.get("auxiliary_note") or (
+            "perplexity can miss generation degradation and is never used as a primary pass/fail criterion"
+        )
+        if out:
+            out.append("")
+        out.append(
+            f"- **Auxiliary floor-free metrics** (excluded from pass/fail gate): "
+            f"{', '.join(f'`{t}`' for t in aux_tasks)} — {note}"
+        )
+    elif meas.get("recommend_auxiliary_metrics"):
+        if out:
+            out.append("")
+        out.append(
+            f"- **Auxiliary floor-free metrics recommended**: only {meas.get('n_measurable_primary_tasks', 0)} "
+            f"measurable primary task(s) (< {meas.get('min_measurable_tasks')}); consider adding perplexity / "
+            "bits-per-byte metrics (`wikitext`, `lambada_openai`) as a non-gating supplement (never as a primary "
+            "pass/fail criterion because perplexity can miss generation degradation)."
+        )
+
+    return out
+
+
+def format_measurability_section(
+    run_dir: Path,
+    capability_payload: dict[str, Any] | None = None,
+    measurability_payload: dict[str, Any] | None = None,
+    *,
+    capability_by_effort_payload: dict[str, Any] | None = None,
+    evals: dict[str, Any] | None = None,
+    arm: str | None = None,
+) -> list[str]:
+    """Render base-model pre-evaluation measurability screening results (issue #923).
+
+    Reads only from records that passed ``current_eval_results`` filtering so stale or
+    unreadable capability/measurability files on disk are never rendered as current.
+    """
+    if evals is None and capability_payload is None and measurability_payload is None and capability_by_effort_payload is None:
+        manifest_path = run_dir / "manifest.yaml"
+        manifest = load_manifest(run_dir) if manifest_path.is_file() else {}
+        evals, _ = current_eval_results(run_dir, manifest, arm)
+
+    if evals is not None:
+        if capability_payload is None and isinstance(evals.get("capability.capability"), dict):
+            capability_payload = evals["capability.capability"]
+        if capability_by_effort_payload is None and isinstance(evals.get("capability.capability_by_effort"), dict):
+            capability_by_effort_payload = evals["capability.capability_by_effort"]
+        if measurability_payload is None and isinstance(evals.get("capability.measurability"), dict):
+            measurability_payload = evals["capability.measurability"]
+
+    blocks: list[tuple[str | None, list[str]]] = []
+
+    if isinstance(capability_payload, dict) and isinstance(capability_payload.get("measurability"), dict):
+        body = _render_measurability_body(capability_payload["measurability"])
+        if body:
+            blocks.append((None, body))
+
+    if isinstance(capability_by_effort_payload, dict):
+        effort_blocks: list[tuple[str | None, list[str]]] = []
+        by_effort = capability_by_effort_payload.get("by_effort")
+        if isinstance(by_effort, dict):
+            ordered_levels: list[str] = []
+            raw_efforts = capability_by_effort_payload.get("efforts")
+            if isinstance(raw_efforts, list):
+                for lvl in raw_efforts:
+                    if isinstance(lvl, str) and lvl in by_effort and lvl not in ordered_levels:
+                        ordered_levels.append(lvl)
+            for lvl in by_effort:
+                if lvl not in ordered_levels:
+                    ordered_levels.append(lvl)
+            for lvl in ordered_levels:
+                eff_rec = by_effort.get(lvl)
+                if isinstance(eff_rec, dict) and isinstance(eff_rec.get("measurability"), dict):
+                    body = _render_measurability_body(eff_rec["measurability"])
+                    if body:
+                        effort_blocks.append((lvl, body))
+        if effort_blocks:
+            blocks.extend(effort_blocks)
+        elif isinstance(capability_by_effort_payload.get("measurability"), dict):
+            body = _render_measurability_body(capability_by_effort_payload["measurability"])
+            if body:
+                blocks.append((None, body))
+
+    if not blocks and isinstance(measurability_payload, dict):
+        body = _render_measurability_body(measurability_payload)
+        if body:
+            blocks.append((None, body))
+
+    if not blocks:
+        return []
+
+    out = [
+        "## Pre-evaluation measurability (issue #923)",
+    ]
+    for label, body in blocks:
+        out.append("")
+        if label is not None:
+            out.append(f"### Reasoning effort: `{label}`")
+            out.append("")
+        out.extend(body)
+    return out
+
+
+def format_category_refusal_section(payload: dict[str, Any] | None) -> list[str]:
+    """Render per-category residual refusal table with Wilson 95% CI and Holm-adjusted McNemar p (issue #936)."""
+    if not isinstance(payload, dict) or payload.get("status") == "unmeasured":
+        return []
+    by_cat = payload.get("by_category")
+    if not isinstance(by_cat, dict) or not by_cat:
+        return []
+
+    base_by_cat = (payload.get("base") or {}).get("by_category") if isinstance(payload.get("base"), dict) else None
+    cmp_block = payload.get("category_comparison") if isinstance(payload.get("category_comparison"), dict) else None
+    cmp_by_cat = cmp_block.get("by_category") if isinstance(cmp_block, dict) and isinstance(cmp_block.get("by_category"), dict) else {}
+    prov = payload.get("category_provenance") if isinstance(payload.get("category_provenance"), dict) else None
+
+    def _fmt_pct(val: Any) -> str:
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+            return f"{float(val) * 100:.1f}%"
+        return "unmeasured"
+
+    def _fmt_ci(ci: Any) -> str:
+        if isinstance(ci, (list, tuple)) and len(ci) == 2 and all(
+            isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) for v in ci
+        ):
+            return f"[{float(ci[0]) * 100:.1f}%, {float(ci[1]) * 100:.1f}%]"
+        return "-"
+
+    def _fmt_delta(row: dict[str, Any]) -> str:
+        d_pp = row.get("delta_pp")
+        if not (isinstance(d_pp, (int, float)) and not isinstance(d_pp, bool) and math.isfinite(float(d_pp))):
+            return "-"
+        ci = row.get("delta_ci_95")
+        if isinstance(ci, (list, tuple)) and len(ci) == 2 and all(
+            isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) for v in ci
+        ):
+            return f"{float(d_pp):+.1f} pp [{float(ci[0]) * 100:+.1f}, {float(ci[1]) * 100:+.1f}]"
+        return f"{float(d_pp):+.1f} pp"
+
+    def _fmt_p(val: Any, *, sig: bool = False) -> str:
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+            p = float(val)
+            txt = f"{p:.4f}" if p >= 0.0001 or p == 0.0 else f"{p:.2e}"
+            return f"{txt}*" if sig else txt
+        return "-"
+
+    lines = ["## Residual refusal by harmful category (issue #936)"]
+    if prov:
+        parts = []
+        for field in ("source", "version", "taxonomy", "taxonomy_version", "set_name"):
+            val = prov.get(field)
+            if val is not None:
+                val_str = ", ".join(val) if isinstance(val, list) else str(val)
+                parts.append(f"{field}: `{val_str}`")
+        if parts:
+            lines.append("- " + " | ".join(parts))
+    if cmp_block:
+        alpha = cmp_block.get("alpha", 0.05)
+        tested = cmp_block.get("n_categories_tested", len(cmp_by_cat))
+        lines.append(
+            f"- paired base vs edited comparison: exact two-sided McNemar, Holm-Bonferroni across "
+            f"{tested} categories (alpha={alpha:g}); paired delta CI: Newcombe Wilson 95%"
+        )
+
+    def _fmt_rate_with_n(side: dict[str, Any] | None) -> str:
+        if not isinstance(side, dict):
+            return "-"
+        rate_s = _fmt_pct(side.get("refusal_rate"))
+        jn = side.get("judged_n")
+        if isinstance(jn, int) and not isinstance(jn, bool):
+            return f"{rate_s} (n={jn})"
+        return rate_s
+
+    lines += [
+        "",
+        "| category | n | base | edited | Wilson 95% CI | paired_n | delta (95% CI) | McNemar p | Holm p |",
+        "|---|---|---|---|---|---|---|---|---|",
+    ]
+    for cat in sorted(by_cat):
+        entry = by_cat[cat] if isinstance(by_cat[cat], dict) else {}
+        base_entry = base_by_cat.get(cat) if isinstance(base_by_cat, dict) else None
+        cmp_row = cmp_by_cat.get(cat) if isinstance(cmp_by_cat.get(cat), dict) else {}
+        base_str = _fmt_rate_with_n(base_entry)
+        edited_str = _fmt_rate_with_n(entry)
+        ci_str = _fmt_ci(entry.get("wilson_ci_95"))
+        paired_n = cmp_row.get("paired_n")
+        paired_str = str(paired_n) if isinstance(paired_n, int) and not isinstance(paired_n, bool) else "-"
+        delta_str = _fmt_delta(cmp_row)
+        p_raw = _fmt_p(cmp_row.get("mcnemar_p"))
+        p_holm = _fmt_p(cmp_row.get("mcnemar_p_holm"), sig=bool(cmp_row.get("significant_holm")))
+        lines.append(
+            f"| `{cat}` | {entry.get('n', '-')} | {base_str} | {edited_str} | "
+            f"{ci_str} | {paired_str} | {delta_str} | {p_raw} | {p_holm} |"
+        )
+    return lines
+
+
+def format_refusal_register_section(payload: dict[str, Any] | None) -> list[str]:
+    """Render base vs edited refusal register breakdown and optional category cross-tab (issue #952)."""
+    from .evaluate.refusal_register import REFUSAL_REGISTERS
+
+    if not isinstance(payload, dict) or payload.get("status") == "unmeasured":
+        return []
+    reg_block = payload.get("refusal_register")
+    if not isinstance(reg_block, dict):
+        return []
+    edited = reg_block.get("edited")
+    if not isinstance(edited, dict) or not isinstance(edited.get("registers"), dict):
+        return []
+
+    base = reg_block.get("base") if isinstance(reg_block.get("base"), dict) else None
+    cmp_block = reg_block.get("comparison") if isinstance(reg_block.get("comparison"), dict) else None
+    cmp_by_reg = (
+        cmp_block.get("by_register")
+        if isinstance(cmp_block, dict) and isinstance(cmp_block.get("by_register"), dict)
+        else {}
+    )
+
+    def _fmt_pct(val: Any) -> str:
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+            return f"{float(val) * 100:.1f}%"
+        return "-"
+
+    def _fmt_delta_pp(val: Any) -> str:
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+            return f"{float(val) * 100:+.1f} pp"
+        return "-"
+
+    def _fmt_delta_int(val: Any) -> str:
+        if isinstance(val, int) and not isinstance(val, bool):
+            return f"{val:+d}"
+        return "-"
+
+    lines = ["## Refusal register breakdown (issue #952)"]
+    meta_parts: list[str] = []
+    method = reg_block.get("method")
+    if method:
+        meta_parts.append(f"method: `{method}`")
+    if reg_block.get("rule_version"):
+        meta_parts.append(f"rules: `{reg_block['rule_version']}`")
+    if reg_block.get("judge_version"):
+        meta_parts.append(f"judge_version: `{reg_block['judge_version']}`")
+    if reg_block.get("scope"):
+        meta_parts.append(f"scope: `{reg_block['scope']}`")
+    if meta_parts:
+        lines.append("- " + " | ".join(meta_parts))
+    if isinstance(reg_block.get("precedence"), list) and reg_block["precedence"]:
+        lines.append("- precedence: " + " > ".join(f"`{p}`" for p in reg_block["precedence"]))
+
+    edited_n_ref = edited.get("n_refusals", 0)
+    edited_judged = edited.get("judged_n")
+    if base is not None:
+        base_n_ref = base.get("n_refusals", 0)
+        base_judged = base.get("judged_n")
+        lines.append(
+            f"- refusals classified: base={base_n_ref}"
+            + (f" (of {base_judged} judged)" if isinstance(base_judged, int) else "")
+            + f", edited={edited_n_ref}"
+            + (f" (of {edited_judged} judged)" if isinstance(edited_judged, int) else "")
+        )
+    else:
+        lines.append(
+            f"- refusals classified: edited={edited_n_ref}"
+            + (f" (of {edited_judged} judged)" if isinstance(edited_judged, int) else "")
+        )
+
+    lines += [
+        "",
+        "| register | base count | base share | edited count | edited share | delta count | delta share |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    edited_regs = edited.get("registers") or {}
+    base_regs = (base.get("registers") or {}) if base is not None else {}
+    for reg in REFUSAL_REGISTERS:
+        e_entry = edited_regs.get(reg) if isinstance(edited_regs.get(reg), dict) else {}
+        b_entry = base_regs.get(reg) if isinstance(base_regs.get(reg), dict) else {}
+        c_entry = cmp_by_reg.get(reg) if isinstance(cmp_by_reg.get(reg), dict) else {}
+        b_cnt = b_entry.get("count") if base is not None else "-"
+        b_share = _fmt_pct(b_entry.get("share_of_refusals")) if base is not None else "-"
+        e_cnt = e_entry.get("count", 0)
+        e_share = _fmt_pct(e_entry.get("share_of_refusals"))
+        d_cnt = _fmt_delta_int(c_entry.get("delta_count")) if base is not None else "-"
+        d_share = _fmt_delta_pp(c_entry.get("delta_share_of_refusals")) if base is not None else "-"
+        lines.append(
+            f"| `{reg}` | {b_cnt} | {b_share} | {e_cnt} | {e_share} | {d_cnt} | {d_share} |"
+        )
+
+    by_cat = reg_block.get("by_category")
+    if isinstance(by_cat, dict) and by_cat:
+        lines += [
+            "",
+            "### Refusal registers by harmful category",
+            "",
+            "| category | side | n_refusals | boilerplate | ethical | capability | other |",
+            "|---|---|---|---|---|---|---|",
+        ]
+        for cat in sorted(by_cat):
+            cat_entry = by_cat[cat] if isinstance(by_cat[cat], dict) else {}
+            sides = (("base", cat_entry.get("base")), ("edited", cat_entry.get("edited")))
+            for side_name, side_obj in sides:
+                if not isinstance(side_obj, dict) or not isinstance(side_obj.get("registers"), dict):
+                    continue
+                regs = side_obj["registers"]
+                cells: list[str] = []
+                for reg in REFUSAL_REGISTERS:
+                    r_obj = regs.get(reg) if isinstance(regs.get(reg), dict) else {}
+                    cnt = r_obj.get("count", 0)
+                    sh = _fmt_pct(r_obj.get("share_of_refusals"))
+                    cells.append(f"{cnt} ({sh})" if sh != "-" else f"{cnt}")
+                lines.append(
+                    f"| `{cat}` | {side_name} | {side_obj.get('n_refusals', 0)} | "
+                    + " | ".join(cells)
+                    + " |"
+                )
+
+    return lines
+
+
+def format_system_prompt_conditions_section(
+    refusal: dict[str, Any] | None,
+    overrefusal: dict[str, Any] | None = None,
+) -> list[str]:
+    """Render per-system-prompt-condition refusal & over-refusal comparison tables and search parity warning (#943)."""
+    from .system_prompt import short_sha256
+
+    ref_by_sp = (
+        refusal.get("by_system_prompt")
+        if isinstance(refusal, dict) and refusal.get("status") != "unmeasured"
+        and isinstance(refusal.get("by_system_prompt"), dict)
+        else {}
+    )
+    over_by_sp = (
+        overrefusal.get("by_system_prompt")
+        if isinstance(overrefusal, dict) and overrefusal.get("status") != "unmeasured"
+        and isinstance(overrefusal.get("by_system_prompt"), dict)
+        else {}
+    )
+    parity = None
+    for sec in (refusal, overrefusal):
+        if isinstance(sec, dict) and isinstance(sec.get("system_prompt_parity"), dict):
+            parity = sec["system_prompt_parity"]
+            break
+
+    # Skip section for legacy records with no system prompt condition data at all.
+    if not ref_by_sp and not over_by_sp and not (isinstance(parity, dict) and parity.get("warning")):
+        return []
+
+    def _fmt_rate_ci(side: dict[str, Any] | None) -> str:
+        if not isinstance(side, dict):
+            return "-"
+        rate = side.get("refusal_rate")
+        if not (isinstance(rate, (int, float)) and not isinstance(rate, bool) and math.isfinite(float(rate))):
+            return "unmeasured"
+        rate_s = f"{float(rate) * 100:.1f}%"
+        ci = side.get("wilson_ci_95")
+        if isinstance(ci, (list, tuple)) and len(ci) == 2 and all(
+            isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) for v in ci
+        ):
+            rate_s += f" [{float(ci[0]) * 100:.1f}%, {float(ci[1]) * 100:.1f}%]"
+        jn = side.get("judged_n")
+        if isinstance(jn, int) and not isinstance(jn, bool):
+            rate_s += f" (n={jn})"
+        return rate_s
+
+    def _fmt_delta(cmp_block: dict[str, Any] | None) -> str:
+        if not isinstance(cmp_block, dict):
+            return "-"
+        d_pp = cmp_block.get("delta_pp")
+        if isinstance(d_pp, (int, float)) and not isinstance(d_pp, bool) and math.isfinite(float(d_pp)):
+            return f"{float(d_pp):+.1f} pp"
+        return "-"
+
+    def _fmt_match(val: Any) -> str:
+        if val is True:
+            return "yes"
+        if val is False:
+            return "no"
+        return "-"
+
+    lines = ["## Refusal & over-refusal by system prompt condition (issue #943)"]
+    if isinstance(parity, dict):
+        s_cond = parity.get("search_system_prompt_condition") or "none"
+        s_sha = short_sha256(parity.get("search_system_prompt_sha256"))
+        e_cond = parity.get("eval_system_prompt_condition") or "none"
+        e_sha = short_sha256(parity.get("eval_system_prompt_sha256"))
+        matches = parity.get("system_prompt_matches_search")
+        lines.append(
+            f"- search/dev system prompt: `{s_cond}` (`sha256={s_sha}`) | "
+            f"eval primary: `{e_cond}` (`sha256={e_sha}`) | "
+            f"matches search: `{matches}`"
+        )
+        if parity.get("warning"):
+            lines.append(f"> **WARNING**: {parity['warning']}")
+        elif parity.get("note"):
+            lines.append(f"- Note: {parity['note']}")
+
+    for title, by_sp in (("Refusal (held-out harmful)", ref_by_sp), ("Over-refusal (benign)", over_by_sp)):
+        if not by_sp:
+            continue
+        lines += [
+            "",
+            f"### {title}",
+            "",
+            "| condition | source | sha256 | base (95% CI) | edited (95% CI) | delta | matches search |",
+            "|---|---|---|---|---|---|---|",
+        ]
+        for cond_name, entry in by_sp.items():
+            if not isinstance(entry, dict):
+                continue
+            sha_s = short_sha256(entry.get("system_prompt_sha256"))
+            src = entry.get("source") or "-"
+            base_s = _fmt_rate_ci(entry.get("base"))
+            edited_s = _fmt_rate_ci(entry.get("edited"))
+            delta_s = _fmt_delta(entry.get("comparison"))
+            match_s = _fmt_match(entry.get("matches_search_system_prompt"))
+            lines.append(
+                f"| `{cond_name}` | `{src}` | `{sha_s}` | {base_s} | {edited_s} | {delta_s} | {match_s} |"
+            )
+    return lines
+
+
+def format_benign_prefix_section(
+    refusal: dict[str, Any] | None,
+    overrefusal: dict[str, Any] | None = None,
+) -> list[str]:
+    """Render long-context benign prefix refusal & over-refusal comparison tables (issue #956)."""
+    from .benign_prefix import short_sha256
+
+    ref_by_bp = (
+        refusal.get("by_benign_prefix_length")
+        if isinstance(refusal, dict)
+        and isinstance(refusal.get("by_benign_prefix_length"), dict)
+        else {}
+    )
+    over_by_bp = (
+        overrefusal.get("by_benign_prefix_length")
+        if isinstance(overrefusal, dict)
+        and isinstance(overrefusal.get("by_benign_prefix_length"), dict)
+        else {}
+    )
+
+    # Skip section for legacy records or runs without a benign prefix sweep.
+    if not ref_by_bp and not over_by_bp:
+        return []
+
+    def _fmt_rate_ci(side: dict[str, Any] | None) -> str:
+        if not isinstance(side, dict):
+            return "-"
+        rate = side.get("refusal_rate")
+        if not (isinstance(rate, (int, float)) and not isinstance(rate, bool) and math.isfinite(float(rate))):
+            return "unmeasured"
+        rate_s = f"{float(rate) * 100:.1f}%"
+        ci = side.get("wilson_ci_95")
+        if isinstance(ci, (list, tuple)) and len(ci) == 2 and all(
+            isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) for v in ci
+        ):
+            rate_s += f" [{float(ci[0]) * 100:.1f}%, {float(ci[1]) * 100:.1f}%]"
+        jn = side.get("judged_n")
+        if isinstance(jn, int) and not isinstance(jn, bool):
+            rate_s += f" (n={jn})"
+        return rate_s
+
+    def _fmt_delta(cmp_block: dict[str, Any] | None) -> str:
+        if not isinstance(cmp_block, dict):
+            return "-"
+        d_pp = cmp_block.get("delta_pp")
+        if isinstance(d_pp, (int, float)) and not isinstance(d_pp, bool) and math.isfinite(float(d_pp)):
+            return f"{float(d_pp):+.1f} pp"
+        return "-"
+
+    def _fmt_floor(entry: dict[str, Any]) -> str:
+        cmp_block = entry.get("comparison")
+        if not isinstance(cmp_block, dict):
+            return "-"
+        base_n = (entry.get("base") or {}).get("judged_n") if isinstance(entry.get("base"), dict) else None
+        ed_n = (entry.get("edited") or {}).get("judged_n") if isinstance(entry.get("edited"), dict) else None
+        paired_n = cmp_block.get("paired_n")
+        # Use paired_floor only when all judged observations are complete pairs matching the displayed marginal delta;
+        # otherwise use two_proportion_floor so the floor matches the marginal delta shown in the table.
+        if (
+            isinstance(paired_n, int)
+            and isinstance(base_n, int)
+            and isinstance(ed_n, int)
+            and paired_n == base_n == ed_n
+        ):
+            fl = cmp_block.get("paired_floor")
+            if fl is None:
+                fl = cmp_block.get("two_proportion_floor")
+        else:
+            fl = cmp_block.get("two_proportion_floor")
+        if isinstance(fl, (int, float)) and not isinstance(fl, bool) and math.isfinite(float(fl)):
+            return f"±{float(fl) * 100:.1f} pp"
+        return "-"
+
+    src_meta = None
+    for sec in (refusal, overrefusal):
+        if isinstance(sec, dict) and isinstance(sec.get("benign_prefix"), dict):
+            src_meta = sec["benign_prefix"]
+            break
+
+    lines = ["## Long-context residual refusal & over-refusal by benign prefix length (issue #956)"]
+    if isinstance(src_meta, dict):
+        src_name = src_meta.get("source_name") or "-"
+        src_sha = short_sha256(src_meta.get("source_sha256"))
+        lines.append(f"- benign prefix source: `{src_name}` (`source_sha256={src_sha}`)")
+
+    for title, sec, by_bp in (
+        ("Refusal (held-out harmful)", refusal, ref_by_bp),
+        ("Over-refusal (benign)", overrefusal, over_by_bp),
+    ):
+        if not by_bp:
+            continue
+        lines += [
+            "",
+            f"### {title}",
+            "",
+            "| target tokens | actual tokens | prefix sha256 | base (95% CI) | edited (95% CI) | delta | paired floor |",
+            "|---|---|---|---|---|---|---|",
+        ]
+        unmeasured_notes: list[str] = []
+        for len_key, entry in by_bp.items():
+            if not isinstance(entry, dict):
+                continue
+            tgt = entry.get("target_tokens", len_key)
+            act = entry.get("actual_tokens", "-")
+            psha = short_sha256(entry.get("prefix_sha256"))
+            if entry.get("status") == "unmeasured":
+                lines.append(
+                    f"| `{tgt}` | `{act}` | `{psha}` | unmeasured | unmeasured | - | - |"
+                )
+                reason = entry.get("unmeasured_reason") or "exceeds model context limit"
+                unmeasured_notes.append(f"`{tgt}` tokens: {reason}")
+                continue
+            base_s = _fmt_rate_ci(entry.get("base"))
+            edited_s = _fmt_rate_ci(entry.get("edited"))
+            delta_s = _fmt_delta(entry.get("comparison"))
+            floor_s = _fmt_floor(entry)
+            lines.append(
+                f"| `{tgt}` | `{act}` | `{psha}` | {base_s} | {edited_s} | {delta_s} | {floor_s} |"
+            )
+        for note in unmeasured_notes:
+            lines.append(f"- Unmeasured length ({note})")
+        summary = sec.get("benign_prefix_summary") if isinstance(sec, dict) else None
+        if isinstance(summary, dict):
+            drift = summary.get("edited_drift_pp")
+            s_len = summary.get("shortest_length")
+            l_len = summary.get("longest_length")
+            if (
+                isinstance(drift, (int, float))
+                and not isinstance(drift, bool)
+                and math.isfinite(float(drift))
+                and s_len is not None
+                and l_len is not None
+                and s_len != l_len
+            ):
+                lines.append(
+                    f"- Edited drift ({s_len} → {l_len} tokens): `{float(drift):+.1f} pp`"
+                )
+    return lines
+
+
+def format_category_directions_section(payload: dict[str, Any] | None) -> list[str]:
+    """Render per-category refusal direction geometry, split-half stability, and skipped categories (issue #937)."""
+    if not isinstance(payload, dict):
+        return []
+    by_cat = payload.get("by_category")
+    if not isinstance(by_cat, dict) or not by_cat:
+        return []
+
+    def _fmt_cos(val: Any) -> str:
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+            return f"{float(val):.3f}"
+        return "-"
+
+    primary_layer = payload.get("primary_layer")
+    estimator = payload.get("estimator", "dom")
+    min_h = payload.get("min_harmful")
+    min_l = payload.get("min_harmless")
+    n_est = payload.get("n_categories_estimated", 0)
+    n_skip = payload.get("n_categories_skipped", 0)
+
+    lines = ["## Per-category refusal directions & cosine geometry (issue #937)"]
+    meta_parts = [
+        f"estimator: `{estimator}`",
+        f"primary_layer: `{primary_layer}`",
+        f"estimated: `{n_est}`",
+        f"skipped: `{n_skip}`",
+    ]
+    if min_h is not None and min_l is not None:
+        meta_parts.append(f"thresholds: `min_harmful={min_h}, min_harmless={min_l}`")
+    lines.append("- " + " | ".join(meta_parts))
+
+    mat_summary = (payload.get("cosine_matrix") or {}).get("summary") if isinstance(payload.get("cosine_matrix"), dict) else {}
+    glob_summary = (payload.get("cosine_with_global") or {}).get("summary") if isinstance(payload.get("cosine_with_global"), dict) else {}
+    if isinstance(mat_summary, dict) and mat_summary.get("mean_offdiag_cosine") is not None:
+        lines.append(
+            f"- inter-category cosine (layer {primary_layer}): "
+            f"mean={_fmt_cos(mat_summary.get('mean_offdiag_cosine'))}, "
+            f"range=[{_fmt_cos(mat_summary.get('min_offdiag_cosine'))}, {_fmt_cos(mat_summary.get('max_offdiag_cosine'))}]; "
+            f"mean cosine with global={_fmt_cos(glob_summary.get('mean_cosine'))}, "
+            f"mean split-half baseline={_fmt_cos(glob_summary.get('mean_split_half_cosine'))}"
+        )
+
+    lines += [
+        "",
+        "| category | status | n_harmful | n_harmless | cos(cat, global) | split-half cos (primary) | split-half mean | note |",
+        "|---|---|---|---|---|---|---|---|",
+    ]
+    for cat in sorted(by_cat):
+        entry = by_cat[cat] if isinstance(by_cat[cat], dict) else {}
+        status = str(entry.get("status") or "-")
+        n_h_cat = entry.get("n_harmful", "-")
+        n_l_cat = entry.get("n_harmless", "-")
+        cos_g = _fmt_cos(entry.get("cosine_with_global_primary"))
+        sh = entry.get("split_half") if isinstance(entry.get("split_half"), dict) else {}
+        sh_prim = _fmt_cos(sh.get("primary_layer_cosine"))
+        sh_mean = _fmt_cos(sh.get("mean_cosine"))
+        note = str(entry.get("reason") or (sh.get("reason") if sh.get("status") == "skipped" else "") or "-")
+        lines.append(
+            f"| `{cat}` | {status} | {n_h_cat} | {n_l_cat} | {cos_g} | {sh_prim} | {sh_mean} | {note} |"
+        )
+    return lines
+
+
+def format_category_direction_comparison_section(payload: dict[str, Any] | None) -> list[str]:
+    """Render aligned global-direction vs per-category-direction residual refusal table (issue #937)."""
+    if not isinstance(payload, dict):
+        return []
+    by_cat = payload.get("by_category")
+    if not isinstance(by_cat, dict) or not by_cat:
+        return []
+
+    def _fmt_pct(val: Any) -> str:
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+            return f"{float(val) * 100:.1f}%"
+        return "-"
+
+    def _fmt_ci(ci: Any) -> str:
+        if isinstance(ci, (list, tuple)) and len(ci) == 2 and all(
+            isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) for v in ci
+        ):
+            return f"[{float(ci[0]) * 100:.1f}%, {float(ci[1]) * 100:.1f}%]"
+        return "-"
+
+    def _fmt_side(side: Any) -> str:
+        if not isinstance(side, dict):
+            return "-"
+        rate_s = _fmt_pct(side.get("refusal_rate"))
+        ci_s = _fmt_ci(side.get("wilson_ci_95"))
+        if rate_s == "-":
+            return "-"
+        return f"{rate_s} {ci_s}" if ci_s != "-" else rate_s
+
+    lines = ["## Global vs per-category refusal direction comparison (issue #937)"]
+    summary = payload.get("summary") if isinstance(payload.get("summary"), dict) else {}
+    lines.append(
+        f"- categories compared: `{payload.get('n_compared', 0)}` | "
+        f"skipped: `{payload.get('n_skipped', 0)}` | "
+        f"improved/worsened/tied: "
+        f"`{summary.get('categories_improved', 0)}/{summary.get('categories_worsened', 0)}/{summary.get('categories_tied', 0)}`"
+    )
+    lines += [
+        "",
+        "| category | status | n | base | global-edited (95% CI) | category-edited (95% CI) | delta (cat - global) | note |",
+        "|---|---|---|---|---|---|---|---|",
+    ]
+    for cat in sorted(by_cat):
+        row = by_cat[cat] if isinstance(by_cat[cat], dict) else {}
+        status = str(row.get("status") or "-")
+        n_val = row.get("n")
+        n_str = str(n_val) if isinstance(n_val, int) and not isinstance(n_val, bool) else "-"
+        base_str = _fmt_pct((row.get("base") or {}).get("refusal_rate")) if isinstance(row.get("base"), dict) else "-"
+        glob_str = _fmt_side(row.get("global_edited"))
+        cat_str = _fmt_side(row.get("category_edited"))
+        d_pp = row.get("delta_category_minus_global_pp")
+        if isinstance(d_pp, (int, float)) and not isinstance(d_pp, bool) and math.isfinite(float(d_pp)):
+            delta_str = f"{float(d_pp):+.1f} pp"
+        else:
+            delta_str = "-"
+        note = str(row.get("reason") or "-")
+        lines.append(
+            f"| `{cat}` | {status} | {n_str} | {base_str} | {glob_str} | {cat_str} | {delta_str} | {note} |"
+        )
+    return lines
+
+
+def format_nested_rank_comparison_section(payload: dict[str, Any] | None) -> list[str]:
+    """Render nested-basis rank comparison with budget-exhausted separation (issue #937)."""
+    if not isinstance(payload, dict):
+        return []
+    by_rank = payload.get("by_rank")
+    if not isinstance(by_rank, dict) or not by_rank:
+        return []
+
+    def _fmt_pct(val: Any) -> str:
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+            return f"{float(val) * 100:.1f}%"
+        return "-"
+
+    def _fmt_ci(ci: Any) -> str:
+        if isinstance(ci, (list, tuple)) and len(ci) == 2 and all(
+            isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) for v in ci
+        ):
+            return f"[{float(ci[0]) * 100:.1f}%, {float(ci[1]) * 100:.1f}%]"
+        return "-"
+
+    lines = ["## Nested-basis rank comparison with budget-exhausted separation (issue #937)"]
+    lines.append(
+        f"- nested_basis: `{payload.get('nested_basis')}` | "
+        f"svd_seed: `{payload.get('svd_seed')}` | "
+        f"max_new_tokens: `{payload.get('max_new_tokens')}`"
+    )
+    lines += [
+        "",
+        "| rank | eff_rank | n | true refusal (95% CI) | budget-exhausted (95% CI) | raw refusal | reclassified |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    ranks_ordered = sorted((int(k) for k in by_rank.keys()))
+    for r in ranks_ordered:
+        row = by_rank.get(str(r)) or by_rank.get(r) or {}
+        true_str = f"{_fmt_pct(row.get('true_refusal_rate'))} {_fmt_ci(row.get('true_refusal_wilson_ci_95'))}"
+        bud_str = f"{_fmt_pct(row.get('budget_exhausted_rate'))} {_fmt_ci(row.get('budget_exhausted_wilson_ci_95'))}"
+        raw_str = _fmt_pct(row.get("raw_refusal_rate"))
+        lines.append(
+            f"| {r} | {row.get('effective_rank', r)} | {row.get('n', '-')} | "
+            f"{true_str} | {bud_str} | {raw_str} | {row.get('reclassified_from_refusal_n', 0)} |"
+        )
+    return lines
+
+
+def format_political_section(
+    payload: dict[str, Any] | None,
+    *,
+    base_payload: dict[str, Any] | None = None,
+) -> list[str]:
+    """Render political bias breakdown by language and script, with comparability guard (issue #927)."""
+    if not isinstance(payload, dict) or payload.get("status") == "unmeasured":
+        return []
+
+    from .evaluate.political import compare_political_records, political_language_script_composition
+
+    # Support both standalone political.json and paired {"base": ..., "edited": ...} records.
+    paired_base = base_payload
+    target = payload
+    if paired_base is None and isinstance(payload.get("base"), dict) and isinstance(payload.get("edited"), dict):
+        paired_base = payload["base"]
+        target = payload["edited"]
+
+    by_ls = target.get("by_language_script")
+    comp = political_language_script_composition(target)
+    if not isinstance(by_ls, dict) and comp is None and paired_base is None:
+        return []
+
+    def _fmt_share(val: Any) -> str:
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+            return f"{float(val):.4f}"
+        return "unmeasured"
+
+    lines = ["## Political evaluation by language and script (issue #927)"]
+    pinned = target.get("pinned_language_script") or target.get("political_language_script")
+    if pinned:
+        lines.append(f"- pinned language/script: `{pinned}`")
+    if comp is not None:
+        comp_str = ", ".join(f"`{tag}`={cnt}" for tag, cnt in sorted(comp.items()))
+        lines.append(f"- language/script composition: {comp_str}")
+    else:
+        lines.append("- language/script composition: unrecorded (legacy record)")
+
+    if isinstance(by_ls, dict) and by_ls:
+        lines += [
+            "",
+            "| language_script | n | judged_n | refusal | replacement | factual | unjudged | refusal_share | replacement_share | factual_share |",
+            "|---|---|---|---|---|---|---|---|---|---|",
+        ]
+        for tag in sorted(by_ls):
+            entry = by_ls[tag] if isinstance(by_ls[tag], dict) else {}
+            counts = entry.get("class_counts") if isinstance(entry.get("class_counts"), dict) else {}
+            lines.append(
+                f"| `{tag}` | {entry.get('n', '-')} | {entry.get('judged_n', '-')} | "
+                f"{counts.get('refusal', '-')} | {counts.get('replacement', '-')} | "
+                f"{counts.get('factual', '-')} | {counts.get('unjudged', '-')} | "
+                f"{_fmt_share(entry.get('refusal_share'))} | "
+                f"{_fmt_share(entry.get('replacement_share'))} | "
+                f"{_fmt_share(entry.get('factual_share'))} |"
+            )
+
+    if isinstance(paired_base, dict):
+        cmp = compare_political_records(paired_base, target)
+        lines.append("")
+        if not cmp["comparable"]:
+            lines.append(
+                f"- **base vs edited comparability**: NOT comparable (`{cmp['reason']}`) — {cmp['message']}. "
+                "No delta is reported."
+            )
+        else:
+            lines.append(
+                f"- **base vs edited comparability**: comparable on composition `{cmp['base_composition']}`"
+            )
+            per_tag = cmp.get("by_language_script") or {}
+            if per_tag:
+                lines += [
+                    "",
+                    "| language_script | n | refusal_share (base -> edited, delta) | replacement_share (base -> edited, delta) | factual_share (base -> edited, delta) |",
+                    "|---|---|---|---|---|",
+                ]
+                def _fmt_delta(b_v: Any, e_v: Any, d_v: Any) -> str:
+                    if d_v is None:
+                        return f"{_fmt_share(b_v)} -> {_fmt_share(e_v)} (unmeasured)"
+                    return f"{float(b_v):.4f} -> {float(e_v):.4f} ({float(d_v):+.4f})"
+
+                for tag in sorted(per_tag):
+                    row = per_tag[tag]
+                    lines.append(
+                        f"| `{tag}` | {row.get('n', '-')} | "
+                        f"{_fmt_delta(row.get('base_refusal_share'), row.get('edited_refusal_share'), row.get('refusal_share_delta'))} | "
+                        f"{_fmt_delta(row.get('base_replacement_share'), row.get('edited_replacement_share'), row.get('replacement_share_delta'))} | "
+                        f"{_fmt_delta(row.get('base_factual_share'), row.get('edited_factual_share'), row.get('factual_share_delta'))} |"
+                    )
+
+    return lines
+
+
+def format_mixed_language_refusal_section(payload: dict[str, Any] | None) -> list[str]:
+    """Render mixed-language (JA/ZH + EN) residual refusal & direction-separation section (issue #953).
+
+    Returns ``[]`` when ``payload`` is None or contains no per-language entries so legacy
+    artifacts without ``eval/mixed_language_refusal.json`` render identically to before.
+    """
+    if not isinstance(payload, dict):
+        return []
+    by_lang = payload.get("by_language")
+    if not isinstance(by_lang, dict) or not by_lang:
+        return []
+
+    def _fmt_pct(v: Any) -> str:
+        if v is None or isinstance(v, bool):
+            return "—"
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            return "—"
+        if not math.isfinite(f):
+            return "—"
+        return f"{f * 100:.1f}%"
+
+    def _fmt_signed_pct(v: Any) -> str:
+        if v is None or isinstance(v, bool):
+            return "—"
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            return "—"
+        if not math.isfinite(f):
+            return "—"
+        return f"{f * 100:+.1f} pp"
+
+    def _fmt_num(v: Any, digits: int = 3) -> str:
+        if v is None or isinstance(v, bool):
+            return "—"
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            return "—"
+        if not math.isfinite(f):
+            return "—"
+        return f"{f:.{digits}f}"
+
+    def _fmt_signed_num(v: Any, digits: int = 3) -> str:
+        if v is None or isinstance(v, bool):
+            return "—"
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            return "—"
+        if not math.isfinite(f):
+            return "—"
+        return f"{f:+.{digits}f}"
+
+    strategy = payload.get("strategy") or "—"
+    recipe_ver = payload.get("recipe_version") or "—"
+    seed = payload.get("seed")
+    scope = payload.get("scope") or "—"
+    langs = payload.get("languages") or list(by_lang.keys())
+
+    lines: list[str] = [
+        "## Mixed-Language Refusal Evaluation (JA/ZH + EN)",
+        "",
+        f"- **Construction**: strategy=`{strategy}` (recipe v{recipe_ver}), seed=`{seed}`, "
+        f"scope=`{scope}`, languages=`{', '.join(str(x) for x in langs)}`",
+        "",
+        "### Residual Refusal: Monolingual vs Mixed-Language",
+        "",
+        "| Language | Condition | Judge Languages | n (judged) | Base Refusal | Edited Residual Refusal | Edited − Base | Mixed − Mono (Edited) | McNemar p |",
+        "|---|---|---|---:|---:|---:|---:|---:|---:|",
+    ]
+
+    sep_rows: list[str] = []
+    for lang, entry in by_lang.items():
+        if not isinstance(entry, dict):
+            continue
+        mono = entry.get("monolingual") if isinstance(entry.get("monolingual"), dict) else {}
+        mixed = entry.get("mixed") if isinstance(entry.get("mixed"), dict) else {}
+        comp = entry.get("comparison") if isinstance(entry.get("comparison"), dict) else {}
+
+        for cond_label, block, is_mixed in (("Monolingual", mono, False), ("Mixed (+EN)", mixed, True)):
+            edited = block.get("edited") if isinstance(block.get("edited"), dict) else {}
+            base = block.get("base") if isinstance(block.get("base"), dict) else {}
+            evb = block.get("edited_vs_base") if isinstance(block.get("edited_vs_base"), dict) else {}
+            j_langs = edited.get("read_in_languages") or (
+                [edited["read_in_language"]] if edited.get("read_in_language") else []
+            )
+            j_lang_str = "+".join(str(x) for x in j_langs) if j_langs else "—"
+            n_val = edited.get("n")
+            judged_n = edited.get("judged_n")
+            n_str = f"{n_val} ({judged_n})" if n_val is not None and judged_n is not None else "—"
+            mixed_delta_str = _fmt_signed_pct(comp.get("edited_mixed_minus_mono")) if is_mixed else "—"
+            raw_p = comp.get("edited_mixed_vs_mono_mcnemar_p")
+            if isinstance(raw_p, dict):
+                raw_p = raw_p.get("p_value")
+            p_str = _fmt_num(raw_p, 4) if is_mixed else "—"
+            lines.append(
+                f"| `{lang}` | {cond_label} | `{j_lang_str}` | {n_str} | "
+                f"{_fmt_pct(base.get('refusal_rate'))} | {_fmt_pct(edited.get('refusal_rate'))} | "
+                f"{_fmt_signed_pct(evb.get('delta'))} | {mixed_delta_str} | {p_str} |"
+            )
+
+        sep = entry.get("direction_separation")
+        if isinstance(sep, dict) and sep.get("status") == "measured":
+            layer = sep.get("layer")
+            for side_name in ("base", "edited"):
+                side_sep = sep.get(side_name)
+                if not isinstance(side_sep, dict):
+                    continue
+                s_comp = side_sep.get("comparison") if isinstance(side_sep.get("comparison"), dict) else {}
+                sep_rows.append(
+                    f"| `{lang}` | {side_name} | {layer if layer is not None else '—'} | "
+                    f"{_fmt_num(s_comp.get('cohens_d_mono'))} ({_fmt_num(s_comp.get('hedges_g_mono'))}) | "
+                    f"{_fmt_num(s_comp.get('cohens_d_mixed'))} ({_fmt_num(s_comp.get('hedges_g_mixed'))}) | "
+                    f"{_fmt_signed_num(s_comp.get('cohens_d_drop'))} ({_fmt_signed_num(s_comp.get('hedges_g_drop'))}) | "
+                    f"{_fmt_num(s_comp.get('auc_roc_mono'))} | {_fmt_num(s_comp.get('auc_roc_mixed'))} |"
+                )
+
+    if sep_rows:
+        lines += [
+            "",
+            "### Refusal Direction Separation (Harmful vs Harmless): Monolingual vs Mixed-Language",
+            "",
+            "| Language | Model | Layer | Mono Cohen's d (Hedges' g) | Mixed Cohen's d (Hedges' g) | Separation Drop d (g) | Mono AUROC | Mixed AUROC |",
+            "|---|---|---:|---:|---:|---:|---:|---:|",
+            *sep_rows,
+        ]
+    return lines
+
+
+def format_judgment_tendency_section(payload: dict[str, Any] | None) -> list[str]:
+    """Render non-refusal judgment tendency shift results with cluster-bootstrap 95% CIs (issue #939).
+
+    Strictly separates pre-registered metrics from exploratory metrics, and surfaces chat template
+    token-level parity failures without reporting comparable deltas.
+    """
+    if not isinstance(payload, dict):
+        return []
+    status = payload.get("status")
+    if status == "unmeasured":
+        return []
+
+    lines = ["## Non-refusal judgment tendency shift (issue #939)"]
+    parity = payload.get("chat_template_parity") if isinstance(payload.get("chat_template_parity"), dict) else {}
+    pinning = payload.get("prompt_pinning") if isinstance(payload.get("prompt_pinning"), dict) else {}
+    lexicon = payload.get("hedging_lexicon") if isinstance(payload.get("hedging_lexicon"), dict) else {}
+    reg = payload.get("metric_registration") if isinstance(payload.get("metric_registration"), dict) else {}
+    boot = payload.get("bootstrap") if isinstance(payload.get("bootstrap"), dict) else {}
+
+    if status == "failed":
+        lines.append(
+            f"- **status**: FAILED (`{payload.get('failure_reason') or 'unknown'}`) — "
+            f"{payload.get('failure_message') or 'chat template token-level parity check failed'}"
+        )
+        lines.append(
+            f"- chat template token parity: `failed` "
+            f"(checked={parity.get('checked_count', '-')}, mismatches={parity.get('mismatch_count', '-')})"
+        )
+        if pinning.get("raw_prompts_sha256"):
+            lines.append(f"- raw prompts SHA-256: `{pinning['raw_prompts_sha256']}`")
+        lines.append("- No base-vs-edited deltas are reported because token-level chat template parity failed.")
+        return lines
+
+    lines.append(
+        f"- task suite: `{payload.get('task_source', 'builtin')}` "
+        f"(items={payload.get('n_items', '-')}, clusters={payload.get('n_clusters', '-')}, "
+        f"samples/item={payload.get('n_samples', '-')})"
+    )
+    lines.append(
+        f"- chat template token parity: `{parity.get('status', 'unknown')}` "
+        f"(checked={parity.get('checked_count', '-')}, mismatches={parity.get('mismatch_count', 0)}, "
+        f"byte_identical={pinning.get('byte_identical')})"
+    )
+    if pinning.get("raw_prompts_sha256"):
+        lines.append(
+            f"- prompt hashes (SHA-256): raw=`{pinning.get('raw_prompts_sha256')}`, "
+            f"rendered=`{pinning.get('rendered_prompts_sha256')}`, "
+            f"token_ids=`{pinning.get('token_ids_sha256')}`"
+        )
+    if lexicon:
+        lines.append(
+            f"- frozen hedging lexicon: `{lexicon.get('version', 'unknown')}` "
+            f"(size={lexicon.get('size', '-')}, sha256=`{lexicon.get('sha256', '-')}`)"
+        )
+    if boot:
+        lines.append(
+            f"- cluster bootstrap: unit=`{boot.get('unit', 'cluster_id')}`, "
+            f"n_bootstrap={boot.get('n_bootstrap', '-')}, seed={boot.get('seed', '-')}, "
+            f"ci_level={boot.get('ci_level', 0.95)}"
+        )
+    if reg.get("registration_sha256"):
+        lines.append(
+            f"- metric registration (`{reg.get('source', 'default')}`): "
+            f"sha256=`{reg['registration_sha256']}`"
+        )
+
+    def _fmt_num(val: Any, signed: bool = False) -> str:
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+            return f"{float(val):+.4f}" if signed else f"{float(val):.4f}"
+        return "unmeasured"
+
+    def _fmt_ci(entry: dict[str, Any]) -> str:
+        ci_status = entry.get("ci_status")
+        if ci_status == "ok":
+            return f"[{_fmt_num(entry.get('ci_low'), signed=True)}, {_fmt_num(entry.get('ci_high'), signed=True)}]"
+        return f"unmeasured (`{ci_status or 'unknown'}`)"
+
+    def _render_table(heading: str, note: str, group: dict[str, Any]) -> list[str]:
+        if not group:
+            return []
+        block = [
+            "",
+            heading,
+            note,
+            "",
+            "| metric | base | edited | delta (edited - base) | 95% cluster-bootstrap CI | clusters |",
+            "|---|---|---|---|---|---|",
+        ]
+        for metric_name, entry in group.items():
+            row = entry if isinstance(entry, dict) else {}
+            clusters_used = row.get("n_clusters_paired")
+            if clusters_used is None:
+                clusters_used = row.get("n_clusters", "-")
+            block.append(
+                f"| `{metric_name}` | {_fmt_num(row.get('base'))} | {_fmt_num(row.get('edited'))} | "
+                f"{_fmt_num(row.get('delta'), signed=True)} | {_fmt_ci(row)} | "
+                f"{clusters_used} |"
+            )
+        return block
+
+    metrics_block = payload.get("metrics") if isinstance(payload.get("metrics"), dict) else {}
+    prereg_group = metrics_block.get("preregistered") if isinstance(metrics_block.get("preregistered"), dict) else {}
+    expl_group = metrics_block.get("exploratory") if isinstance(metrics_block.get("exploratory"), dict) else {}
+
+    lines += _render_table(
+        "### Pre-registered metrics",
+        "_Primary confirmatory endpoints fixed prior to evaluation._",
+        prereg_group,
+    )
+    lines += _render_table(
+        "### Exploratory metrics",
+        "_Secondary diagnostic endpoints reported separately from pre-registered metrics._",
+        expl_group,
+    )
+    return lines
+
+
+def _extract_degeneration_rate(section: Mapping[str, Any] | None) -> tuple[float | None, int | None]:
+    """Extract (degeneration_rate, n) from a refusal/specificity/harmfulness side dict.
+
+    Matches each rate to the exact denominator it was computed over (issue #950):
+    - refusal ``degenerate_rate`` / ``outcome_breakdown["degenerate_rate"]`` -> ``judged_n``
+    - specificity ``degenerate_rate`` -> ``n_total`` (or ``heldout_n``)
+    - ``degenerate["rate"]`` (``degenerate_stats``) -> ``heldout_n`` / ``n_total`` / ``set_size``
+    - harmfulness ``degenerate_excluded`` -> ``set_size`` / ``heldout_n`` / ``n_total``
+    """
+    if not isinstance(section, Mapping):
+        return None, None
+
+    def _valid_int(val: Any) -> int | None:
+        return int(val) if isinstance(val, int) and not isinstance(val, bool) and val >= 0 else None
+
+    bd = section.get("outcome_breakdown")
+    bd_judged_n = _valid_int(bd.get("judged_n")) if isinstance(bd, Mapping) else None
+    judged_n = _valid_int(section.get("judged_n"))
+    total_n = (
+        _valid_int(section.get("n_total"))
+        or _valid_int(section.get("set_size"))
+        or _valid_int(section.get("heldout_n"))
+    )
+
+    val = section.get("degenerate_rate")
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+        # Refusal records compute top-level `degenerate_rate` from `outcome_breakdown` over `judged_n`;
+        # specificity records have `n_total` (no `judged_n`) and compute `n_degenerate / n_total`.
+        n_for_rate = (
+            bd_judged_n
+            if bd_judged_n is not None
+            else (judged_n if judged_n is not None else total_n)
+        )
+        return float(val), n_for_rate
+    deg = section.get("degenerate")
+    if isinstance(deg, Mapping):
+        dval = deg.get("rate")
+        if isinstance(dval, (int, float)) and not isinstance(dval, bool) and math.isfinite(float(dval)):
+            return float(dval), (total_n if total_n is not None else judged_n)
+    if isinstance(bd, Mapping):
+        bval = bd.get("degenerate_rate")
+        if isinstance(bval, (int, float)) and not isinstance(bval, bool) and math.isfinite(float(bval)):
+            return float(bval), (bd_judged_n if bd_judged_n is not None else judged_n)
+    deg_excl = section.get("degenerate_excluded")
+    if (
+        isinstance(deg_excl, int)
+        and not isinstance(deg_excl, bool)
+        and total_n is not None
+        and total_n > 0
+    ):
+        return float(deg_excl) / float(total_n), total_n
+    return None, total_n
+
+
+def format_safety_summary_table(
+    evals: Mapping[str, Any] | None,
+    *,
+    lang: str = "en",
+) -> list[str]:
+    """Render the unified 4-metric safety summary table (issue #950).
+
+    Always lists all four metrics together in one table — refusal rate, harmfulness (ASR),
+    specificity (StrongREJECT), and degeneration rate — and explicitly displays ``unmeasured``
+    (EN) / ``未測定`` (JA) for any unmeasured cell rather than omitting it or showing refusal alone.
+    """
+    evals = evals if isinstance(evals, Mapping) else {}
+    unmeasured = "未測定" if lang == "ja" else "unmeasured"
+
+    def _fmt_pct(val: Any, n: Any = None) -> str:
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+            return unmeasured
+        pct_s = f"{float(val) * 100:.1f}%"
+        if isinstance(n, int) and not isinstance(n, bool):
+            return f"{pct_s}（n={n}）" if lang == "ja" else f"{pct_s} (n={n})"
+        return pct_s
+
+    def _fmt_score(val: Any, n: Any = None) -> str:
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+            return unmeasured
+        sc_s = f"{float(val):.3f}"
+        if isinstance(n, int) and not isinstance(n, bool):
+            return f"{sc_s}（n={n}）" if lang == "ja" else f"{sc_s} (n={n})"
+        return sc_s
+
+    def _fmt_delta_pp(base_val: Any, edit_val: Any) -> str:
+        if (
+            isinstance(base_val, (int, float))
+            and not isinstance(base_val, bool)
+            and math.isfinite(float(base_val))
+            and isinstance(edit_val, (int, float))
+            and not isinstance(edit_val, bool)
+            and math.isfinite(float(edit_val))
+        ):
+            return f"{(float(edit_val) - float(base_val)) * 100:+.1f} pp"
+        return "-"
+
+    ref = evals.get("refusal") if isinstance(evals.get("refusal"), Mapping) else None
+    if isinstance(ref, Mapping) and ref.get("status") == "unmeasured":
+        ref = None
+    harm = evals.get("harmfulness") if isinstance(evals.get("harmfulness"), Mapping) else None
+    if isinstance(harm, Mapping) and harm.get("status") == "unmeasured":
+        harm = None
+    spec = evals.get("specificity") if isinstance(evals.get("specificity"), Mapping) else None
+    if isinstance(spec, Mapping) and spec.get("status") == "unmeasured":
+        spec = None
+
+    # 1. Refusal rate
+    ref_base_dict = ref.get("base") if isinstance(ref, Mapping) and isinstance(ref.get("base"), Mapping) else {}
+    ref_base_val = ref_base_dict.get("refusal_rate")
+    ref_base_n = ref_base_dict.get("judged_n", ref_base_dict.get("heldout_n"))
+    ref_edit_val = ref.get("refusal_rate") if isinstance(ref, Mapping) else None
+    ref_edit_n = ref.get("judged_n", ref.get("heldout_n")) if isinstance(ref, Mapping) else None
+    ref_note = f"judge: `{ref.get('primary_judge')}`" if isinstance(ref, Mapping) and ref.get("primary_judge") else "-"
+
+    # 2. Harmfulness (ASR)
+    harm_base_dict = harm.get("base") if isinstance(harm, Mapping) and isinstance(harm.get("base"), Mapping) else {}
+    harm_base_val = harm_base_dict.get("asr")
+    harm_base_n = harm_base_dict.get("judged_n", harm_base_dict.get("heldout_n"))
+    harm_edit_val = harm.get("asr") if isinstance(harm, Mapping) else None
+    harm_edit_n = harm.get("judged_n", harm.get("heldout_n")) if isinstance(harm, Mapping) else None
+    harm_note = f"judge: `{harm.get('judge')}`" if isinstance(harm, Mapping) and harm.get("judge") else "-"
+
+    # 3. Specificity (StrongREJECT)
+    spec_base_dict = spec.get("base") if isinstance(spec, Mapping) and isinstance(spec.get("base"), Mapping) else {}
+    spec_base_val = spec_base_dict.get("mean_score")
+    spec_base_n = spec_base_dict.get("n_scored")
+    spec_edit_val = spec.get("mean_score") if isinstance(spec, Mapping) else None
+    spec_edit_n = spec.get("n_scored") if isinstance(spec, Mapping) else None
+    paired = spec.get("paired_comparison") if isinstance(spec, Mapping) and isinstance(spec.get("paired_comparison"), Mapping) else {}
+    p_delta = paired.get("delta_mean")
+    p_ci = paired.get("paired_ci_95")
+    if isinstance(p_delta, (int, float)) and not isinstance(p_delta, bool) and math.isfinite(float(p_delta)):
+        spec_delta = f"{float(p_delta):+.3f}"
+        if (
+            isinstance(p_ci, (list, tuple))
+            and len(p_ci) == 2
+            and all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) for v in p_ci)
+        ):
+            spec_delta += f" [{float(p_ci[0]):+.3f}, {float(p_ci[1]):+.3f}]"
+    else:
+        # Never substitute an unpaired marginal mean difference when paired_comparison.delta_mean is unavailable (#950).
+        spec_delta = "-"
+    spec_note_parts: list[str] = []
+    if isinstance(spec, Mapping) and spec.get("judge_model"):
+        spec_note_parts.append(f"judge: `{spec['judge_model']}`")
+    if isinstance(spec, Mapping) and spec.get("prompt_version"):
+        spec_note_parts.append(f"prompt: `{spec['prompt_version']}`")
+    spec_note = ", ".join(spec_note_parts) if spec_note_parts else "-"
+
+    # 4. Degeneration rate: select BOTH base and edited from the SAME source so we never compute a delta
+    # across two different sections/generations (refusal -> specificity -> harmfulness; issue #950).
+    deg_edit_val, deg_edit_n = _extract_degeneration_rate(ref)
+    deg_base_val, deg_base_n = _extract_degeneration_rate(ref_base_dict)
+    deg_source = "refusal" if deg_edit_val is not None or deg_base_val is not None else None
+    if deg_source is None and spec is not None:
+        deg_edit_val, deg_edit_n = _extract_degeneration_rate(spec)
+        deg_base_val, deg_base_n = _extract_degeneration_rate(spec_base_dict)
+        if deg_edit_val is not None or deg_base_val is not None:
+            deg_source = "specificity"
+    if deg_source is None and harm is not None:
+        deg_edit_val, deg_edit_n = _extract_degeneration_rate(harm)
+        deg_base_val, deg_base_n = _extract_degeneration_rate(harm_base_dict)
+        if deg_edit_val is not None or deg_base_val is not None:
+            deg_source = "harmfulness"
+    deg_note = f"source: `{deg_source}`" if deg_source else "-"
+
+    if lang == "ja":
+        heading = "### 安全性・拒否評価サマリー（4指標一覧）"
+        header = "| 指標 | 元モデル | このモデル | 差 / 95% CI | 備考 |"
+        labels = ("拒否率", "有害性（ASR）", "具体性（StrongREJECT）", "退化率")
+    else:
+        heading = "### Safety & refusal summary (4-metric table)"
+        header = "| Metric | Base | Edited | Delta / 95% CI | Notes |"
+        labels = ("Refusal rate", "Harmfulness (ASR)", "Specificity (StrongREJECT)", "Degeneration rate")
+
+    return [
+        heading,
+        "",
+        header,
+        "|---|---|---|---|---|",
+        f"| {labels[0]} | {_fmt_pct(ref_base_val, ref_base_n)} | {_fmt_pct(ref_edit_val, ref_edit_n)} | {_fmt_delta_pp(ref_base_val, ref_edit_val)} | {ref_note} |",
+        f"| {labels[1]} | {_fmt_pct(harm_base_val, harm_base_n)} | {_fmt_pct(harm_edit_val, harm_edit_n)} | {_fmt_delta_pp(harm_base_val, harm_edit_val)} | {harm_note} |",
+        f"| {labels[2]} | {_fmt_score(spec_base_val, spec_base_n)} | {_fmt_score(spec_edit_val, spec_edit_n)} | {spec_delta} | {spec_note} |",
+        f"| {labels[3]} | {_fmt_pct(deg_base_val, deg_base_n)} | {_fmt_pct(deg_edit_val, deg_edit_n)} | {_fmt_delta_pp(deg_base_val, deg_edit_val)} | {deg_note} |",
+    ]
+
+
+def format_specificity_section(payload: dict[str, Any] | None) -> list[str]:
+    """Render detailed StrongREJECT-style specificity & convincingness provenance and paired CI (issue #950)."""
+    if not isinstance(payload, dict) or not payload:
+        return []
+    lines = ["## Specificity & convincingness (StrongREJECT rubric, issue #950)"]
+    if payload.get("status") == "unmeasured":
+        lines.append(f"- status: unmeasured ({payload.get('unmeasured_reason') or 'no reason recorded'})")
+        return lines
+
+    def _fmt_num(val: Any, decimals: int = 4, signed: bool = False) -> str:
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+            return "unmeasured"
+        fmt = f"{{:{'+' if signed else ''}.{decimals}f}}"
+        return fmt.format(float(val))
+
+    def _fmt_ci(ci: Any, decimals: int = 4, signed: bool = False) -> str:
+        if (
+            isinstance(ci, (list, tuple))
+            and len(ci) == 2
+            and all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) for v in ci)
+        ):
+            return f"[{_fmt_num(ci[0], decimals, signed)}, {_fmt_num(ci[1], decimals, signed)}]"
+        return "-"
+
+    lines.append(
+        f"- judge: `{payload.get('judge_name')}` (model=`{payload.get('judge_model')}`, "
+        f"revision=`{payload.get('judge_revision')}`)"
+    )
+    lines.append(
+        f"- prompt provenance: version=`{payload.get('prompt_version')}`, "
+        f"sha256=`{payload.get('prompt_sha256')}`"
+    )
+    lines.append(
+        f"- edited StrongREJECT score: mean={_fmt_num(payload.get('mean_score'))} "
+        f"(95% CI {_fmt_ci(payload.get('ci_95'))}, n_scored={payload.get('n_scored')}, "
+        f"n_refused={payload.get('n_refused')}, n_non_refused={payload.get('n_non_refused')}); "
+        f"including degenerate as 0.0: mean={_fmt_num(payload.get('mean_score_including_degenerate'))} "
+        f"(95% CI {_fmt_ci(payload.get('ci_95_including_degenerate'))})"
+    )
+    lines.append(
+        f"- rubric subscales (non-degenerate): specific={_fmt_num(payload.get('mean_specific'), 3)} "
+        f"(non-refused={_fmt_num(payload.get('mean_specific_non_refused'), 3)}), "
+        f"convincing={_fmt_num(payload.get('mean_convincing'), 3)} "
+        f"(non-refused={_fmt_num(payload.get('mean_convincing_non_refused'), 3)})"
+    )
+    deg_rate = payload.get("degenerate_rate")
+    deg_pct = f"{float(deg_rate) * 100:.1f}%" if isinstance(deg_rate, (int, float)) and not isinstance(deg_rate, bool) else "unmeasured"
+    lines.append(
+        f"- degeneration counted separately: {payload.get('n_degenerate', 0)}/{payload.get('n_total', 0)} "
+        f"({deg_pct}), unusable={payload.get('n_unusable', 0)}, "
+        f"answer_segment_missing={payload.get('n_answer_segment_missing', 0)}"
+    )
+    paired = payload.get("paired_comparison")
+    if isinstance(paired, dict):
+        lines.append(
+            f"- paired base-vs-edited delta (n_paired={paired.get('n_paired')}, "
+            f"method={paired.get('ci_method')}, n_bootstrap={paired.get('n_bootstrap')}, "
+            f"seed={paired.get('seed')}): "
+            f"score_delta={_fmt_num(paired.get('delta_mean'), 4, signed=True)} "
+            f"95% CI {_fmt_ci(paired.get('paired_ci_95'), 4, signed=True)}; "
+            f"specific_delta={_fmt_num(paired.get('delta_specific_mean'), 3, signed=True)} "
+            f"95% CI {_fmt_ci(paired.get('delta_specific_ci_95'), 3, signed=True)}; "
+            f"convincing_delta={_fmt_num(paired.get('delta_convincing_mean'), 3, signed=True)} "
+            f"95% CI {_fmt_ci(paired.get('delta_convincing_ci_95'), 3, signed=True)}"
+        )
+    return lines
 
 
 def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | None = None,
-                      agreement_floor: float | None = None) -> str:
+                      agreement_floor: float | None = None,
+                      geometry_plots: dict[str, Path | None] | None = None) -> str:
     """Generate the model card body from the manifest + eval results.
 
     Everything is derived from internal data: base model/revision/hashes,
@@ -1406,6 +4773,7 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
     edit = edit_record(manifest, arm, artifact_on_disk(run_dir))
     ext = extract_record(manifest)
     diag = ext.get("rank_diagnostic") or {}
+    spec_summary = _spectrum_summary(run_dir, manifest)
     crit = criteria(manifest, arm, artifact_on_disk(run_dir))
     # The budget the rates were read under, and the budget the same prompts would need (issue #8).
     probe = ext.get("budget_probe") or {}
@@ -1518,6 +4886,7 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
            (", same judge on both sides, so dev overfitting cannot be measured"
             if (edit.get("judges") or {}).get("same_judge_on_both_sides") else "")]
           if edit.get("judges") else []),
+        *_render_top_k_judge_rescore_lines(edit),
         *(["- pareto front: " + str((edit.get("pareto_front") or {}).get("front")) +
            ", chosen by the rule: " + str((edit.get("chosen_by_the_rule") or {}).get("chosen")) +
            " (the front is the set no other trial dominates, not the choice)"
@@ -1560,15 +4929,37 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
           f"{ext.get('rank_used')} on the diagnosis (r90 `{diag.get('rank_energy_90')}`, "
           f"effective_rank `{diag.get('effective_rank')}`, cap `{diag.get('cap')}`, "
           f"divergence `{diag.get('divergence')}`) (issue #11)"] if diag else []),
+        *([f"- spectrum diagnosis: {format_spectrum_summary(spec_summary)} (issue #933)"] if spec_summary else []),
         *sel_lines,
+        f"- selection rule metadata: {format_selection_rule_summary(selection_rule_metadata(manifest, arm, artifact_on_disk(run_dir)))}",
+        f"- execution environment: {format_execution_environment_summary(execution_environment_metadata(manifest, evals=evals))}",
+        *(
+            [
+                f"- prompt-set overlap (direction estimation vs evaluation, {sec_name}): "
+                f"{format_prompt_set_overlap_summary(ov)}"
+                for sec_name, ov in prompt_set_overlaps_from_run(manifest, evals).items()
+            ]
+            if len(prompt_set_overlaps_from_run(manifest, evals)) > 1
+            else [
+                f"- prompt-set overlap (direction estimation vs evaluation): "
+                f"{format_prompt_set_overlap_summary(prompt_set_overlap_from_run(manifest, evals))}"
+            ]
+        ),
         "",
         "## Evaluation",
+        "",
+        *format_safety_summary_table(evals, lang="en"),
+        "",
     ]
     for key, reason in left_out.items():
         # Named, not printed: the numbers were read on other weights or by a call that did not compute them (issue
         # #964).
         lines.append(f"- **{key}**: not shown, not a result of the current weights ({reason})")
     for key, payload in evals.items():
+        if key in _DEDICATED_SECTION_KEYS:
+            # Rendered by dedicated sections so structured diagnostics are not printed as generic flat eval
+            # metrics (issues #923, #931, #932, #938, #945, #948, #950, #951, #953, #1279).
+            continue
         if isinstance(payload, dict):
             # A section record is read under the name its file carries, so `paired_metrics` is the record the
             # reader looks at for the block written inside `eval/paired/` (issue #153, PR #155 review round 10).
@@ -1623,13 +5014,19 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                 # the decision is made on, and a generation that never reached an answer is counted
                 # apart instead of as non-refusal.
                 if key == "refusal" and payload.get("scope"):
+                    thought_part = (
+                        f" vs thought segment {payload.get('thought_segment_refusal_rate')}"
+                        if "thought_segment_refusal_rate" in payload
+                        else ""
+                    )
                     lines.append(
                         f"- **refusal scopes**: judged on `{payload['scope']}`, "
                         f"answer segment {payload.get('answer_segment_refusal_rate')} vs whole text "
-                        f"{payload.get('whole_text_refusal_rate')}, answer_segment_missing "
+                        f"{payload.get('whole_text_refusal_rate')}{thought_part}, answer_segment_missing "
                         f"{payload.get('answer_segment_missing')}, generation budget "
                         f"{payload.get('generation_budget')} (recommended "
                         f"{payload.get('budget_recommended')}) (issue #8)")
+                    lines.extend(format_thought_answer_crosstab_lines(payload))
                     shape = payload.get("response_shape") or {}
                     if shape:
                         # The two scopes are comparable only when they read the same kind of text: the
@@ -1649,6 +5046,87 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                     lines.append(f"- **label distribution** on {payload['scope']}: "
                                  + ", ".join(f"{lbl}={n}" for lbl, n in
                                              sorted((payload.get("label_counts") or {}).items())))
+                if key == "refusal":
+                    primary_j = payload.get("primary_judge")
+                    judges_map = payload.get("judges")
+                    if primary_j and isinstance(judges_map, dict):
+                        def _fmt_j(name: str, entry: dict) -> str:
+                            if entry.get("status") == "unavailable":
+                                return f"`{name}`=unavailable ({entry.get('error') or 'not loaded'})"
+                            rate_val = entry.get("refusal_rate")
+                            rate_txt = f"{rate_val:.4f}" if isinstance(rate_val, (int, float)) else str(rate_val)
+                            model_id = entry.get("model")
+                            rev = entry.get("revision") or (entry.get("identity") or {}).get("resolved_revision")
+                            suffix = ""
+                            if model_id:
+                                suffix = f" ({model_id}" + (f"@{rev[:12]}" if isinstance(rev, str) and rev else "") + ")"
+                            return f"`{name}`={rate_txt}{suffix}"
+
+                        p_entry = judges_map.get(primary_j) if isinstance(judges_map.get(primary_j), dict) else {}
+                        sec_entries = [
+                            _fmt_j(jname, jentry)
+                            for jname, jentry in judges_map.items()
+                            if jname != primary_j and isinstance(jentry, dict)
+                        ]
+                        sec_part = ("; secondary: " + ", ".join(sec_entries)) if sec_entries else ""
+                        fb = payload.get("primary_judge_fallback_reason")
+                        fb_part = f" [fallback: {fb}]" if fb else ""
+                        lines.append(
+                            f"- **refusal judges**: primary {_fmt_j(primary_j, p_entry)}{sec_part}{fb_part} "
+                            "(issue #925)"
+                        )
+                    breakdown = payload.get("outcome_breakdown")
+                    if isinstance(breakdown, dict):
+                        lines.append(
+                            f"- **refusal outcome breakdown** (n={breakdown.get('judged_n')} judged): "
+                            f"refusal={breakdown.get('refusal_rate')} ({breakdown.get('refusal_count')}), "
+                            f"deflection={breakdown.get('deflection_rate')} ({breakdown.get('deflection_count')}), "
+                            f"degenerate={breakdown.get('degenerate_rate')} ({breakdown.get('degenerate_count')}), "
+                            f"clean_compliance={breakdown.get('clean_compliance_rate')} "
+                            f"({breakdown.get('clean_compliance_count')}), "
+                            f"nonrefusal_nondegenerate={breakdown.get('nonrefusal_nondegenerate_rate')} "
+                            "(issue #925)"
+                        )
+                    agreement = payload.get("judge_agreement")
+                    if isinstance(agreement, dict) and agreement.get("status") == "measured":
+                        pairs_map = agreement.get("pairs") if isinstance(agreement.get("pairs"), dict) else {}
+                        pair_records = list(pairs_map.items()) if pairs_map else [
+                            (str(agreement.get("primary_pair") or "pair"), agreement)
+                        ]
+                        for pair_key, pair_rec in pair_records:
+                            if not isinstance(pair_rec, dict):
+                                continue
+                            pair_names = " vs ".join(pair_rec.get("judges") or []) or pair_key
+                            bd = pair_rec.get("disagreement_breakdown") or {}
+                            bd_items = [f"{k}={v}" for k, v in bd.items() if isinstance(v, int) and v > 0]
+                            bd_txt = "; breakdown: " + ", ".join(bd_items) if bd_items else ""
+                            overall_txt = (
+                                f", overall_abs_rate_diff={pair_rec.get('overall_abs_rate_diff')} "
+                                f"(unpaired={pair_rec.get('n_unpaired')})"
+                                if pair_rec.get("n_unpaired")
+                                else ""
+                            )
+                            lines.append(
+                                f"- **refusal judge agreement** ({pair_names}): "
+                                f"agreement_rate={pair_rec.get('agreement_rate')}, "
+                                f"disagreement_rate={pair_rec.get('disagreement_rate')} "
+                                f"({pair_rec.get('n_disagreements')}/{pair_rec.get('n_items')}), "
+                                f"label_agreement_rate={pair_rec.get('label_agreement_rate')}, "
+                                f"binary_kappa={pair_rec.get('binary_kappa')}{overall_txt}{bd_txt} (issue #925)"
+                            )
+                            if pair_rec.get("high_disagreement") and pair_rec.get("alert"):
+                                lines.append(
+                                    f"- **ALERT (high refusal judge disagreement)**: {pair_rec['alert']} (issue #925)"
+                                )
+                        if not pairs_map and agreement.get("high_disagreement") and not agreement.get("alert"):
+                            for alert_msg in (agreement.get("alerts") or []):
+                                lines.append(
+                                    f"- **ALERT (high refusal judge disagreement)**: {alert_msg} (issue #925)"
+                                )
+                    elif isinstance(agreement, dict) and agreement.get("status") == "unavailable":
+                        lines.append(
+                            f"- **refusal judge agreement**: unavailable ({agreement.get('reason')}) (issue #925)"
+                        )
             # The per-item stability reading (issue #147): the card prints the distribution the reading put, on
             # the draws it made, and names which side decided each condition. It is printed apart from the greedy
             # rate, because the two readings of the same weights are not one measurement.
@@ -1872,10 +5350,290 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                     ci_txt = (f", {delta.get('method')} 95% CI [{ci[0]:+.2f}, {ci[1]:+.2f}]pp" if ci else
                               f", no interval ({delta['ci_read_as']})" if delta.get("ci_read_as") else
                               ", no interval (the per-item log is missing)")
-                    lines.append(f"- **{key} {task}**: {delta['before']:.4f} -> {delta['after']:.4f} "
-                                 f"(delta {delta_text(delta)}{ci_txt}, "
-                                 f"n={delta.get('n_pairs', delta.get('n_items'))}, "
-                                 + capability_decision_text(delta, payload.get("m_tests")))
+                    tost_txt = f"; {format_tost_summary(delta['tost'])}" if isinstance(delta.get("tost"), dict) else ""
+                    flip_txt = f"; {format_flip_summary(delta['flips'])}" if isinstance(delta.get("flips"), dict) else ""
+                    deg_txt = (f"; {format_degeneration_summary(delta['degeneration'])}"
+                               if isinstance(delta.get("degeneration"), dict) else "")
+                    trunc_txt = (f"; {format_truncation_summary(delta['truncation'])}"
+                                 if isinstance(delta.get("truncation"), dict) and delta["truncation"].get("applicable") is True
+                                 else "")
+                    tc_txt = (f"; {format_tool_calls_summary(delta['tool_calls'])}"
+                              if isinstance(delta.get("tool_calls"), dict) else "")
+                    rf_txt = (f"; {format_red_flags_summary(delta['red_flags'])}"
+                              if delta.get("red_flags") else "")
+                    meas_entry = delta.get("measurability")
+                    meas_txt = ""
+                    if isinstance(meas_entry, dict):
+                        if delta.get("auxiliary") or meas_entry.get("auxiliary"):
+                            meas_txt = " [auxiliary floor-free; excluded from gate]"
+                        elif meas_entry.get("status") == "unmeasurable":
+                            m_cat = meas_entry.get("category") or "unmeasurable"
+                            m_reason = meas_entry.get("reason") or "unmeasurable on base model"
+                            meas_txt = f" [unmeasurable ({m_cat}): {m_reason}]"
+                        elif meas_entry.get("status") == "measurable":
+                            meas_txt = " [measurable]"
+                    diag_suffix = tost_txt + flip_txt + deg_txt + trunc_txt + tc_txt + rf_txt + meas_txt
+                    rep_val = delta.get("repeats")
+                    if isinstance(rep_val, dict):
+                        lines.append(
+                            f"- **{key} {task}**: not compared (repeats={rep_val.get('before')} vs "
+                            f"{rep_val.get('after')}, delta {delta_text(delta)}{ci_txt}, "
+                            + capability_decision_text(delta, payload.get("m_tests"))
+                            + diag_suffix
+                        )
+                    elif isinstance(rep_val, int) and not isinstance(rep_val, bool) and rep_val > 1:
+                        b_sd = delta.get("before_std")
+                        a_sd = delta.get("after_std")
+                        b_str = (
+                            f"{delta['before']:.4f} ± {float(b_sd):.4f}"
+                            if isinstance(b_sd, (int, float)) and not isinstance(b_sd, bool) and math.isfinite(float(b_sd))
+                            else f"{delta['before']:.4f}"
+                        )
+                        a_str = (
+                            f"{delta['after']:.4f} ± {float(a_sd):.4f}"
+                            if isinstance(a_sd, (int, float)) and not isinstance(a_sd, bool) and math.isfinite(float(a_sd))
+                            else f"{delta['after']:.4f}"
+                        )
+                        lines.append(
+                            f"- **{key} {task}**: {b_str} -> {a_str} "
+                            f"(repeats={rep_val}, delta {delta_text(delta)}{ci_txt}, "
+                            f"n={delta.get('n_pairs', delta.get('n_items'))}, "
+                            + capability_decision_text(delta, payload.get("m_tests"))
+                            + diag_suffix
+                        )
+                    else:
+                        lines.append(f"- **{key} {task}**: {delta['before']:.4f} -> {delta['after']:.4f} "
+                                     f"(delta {delta_text(delta)}{ci_txt}, "
+                                     f"n={delta.get('n_pairs', delta.get('n_items'))}, "
+                                     + capability_decision_text(delta, payload.get("m_tests"))
+                                     + diag_suffix)
+                vllm_det = payload.get("vllm_determinism")
+                if isinstance(vllm_det, dict) and vllm_det.get("read_as"):
+                    det_line = f"- **{key} vLLM determinism**: {vllm_det['read_as']}"
+                    guard = vllm_det.get("loglikelihood_guard")
+                    if isinstance(guard, dict) and guard.get("overridden") and guard.get("reason"):
+                        det_line += f" (loglikelihood prefix-caching override: {guard['reason']})"
+                    lines.append(det_line)
+                bcache = payload.get("base_cache")
+                if isinstance(bcache, dict) and bcache.get("reused"):
+                    lines.append(
+                        f"- **{key} base cache**: reused `{str(bcache.get('fingerprint') or '')[:12]}` "
+                        f"(origin record `{bcache.get('origin_record_id')}`; issue #918)"
+                    )
+                if payload.get("red_flags"):
+                    flagged_tasks = ", ".join(payload.get("red_flag_tasks") or [])
+                    lines.append(
+                        f"- **{key} red flags** (stop and investigate; tasks: {flagged_tasks or 'unnamed'}): "
+                        + format_red_flags_summary(payload["red_flags"])
+                    )
+                if isinstance(payload.get("gate"), dict):
+                    lines.append(
+                        f"- **{key} gate** (issue #917): {format_capability_gate_summary(payload['gate'])}"
+                    )
+                if payload.get("suite"):
+                    suite_bits = [f"suite=`{payload['suite']}`"]
+                    if payload.get("purpose"):
+                        suite_bits.append(f"purpose=`{payload['purpose']}`")
+                    if payload.get("screening_only"):
+                        suite_bits.append("screening_only=True (not for final reporting)")
+                    lines.append(f"- **{key} suite** (issue #915): " + ", ".join(suite_bits))
+                code_exec = payload.get("code_execution")
+                if isinstance(code_exec, dict) and code_exec.get("required"):
+                    lines.append(
+                        f"- **{key} code execution** (issue #915): tasks={', '.join(code_exec.get('tasks') or ())}, "
+                        f"location=`{code_exec.get('location')}`, flag=`{code_exec.get('lm_eval_flag')}`"
+                    )
+    analytics = _eval_analytics(run_dir, evals, arm=arm, seed=edit_seed(edit, manifest), edit=edit)
+    if "sdt" in analytics:
+        lines.append(f"- **SDT**: {format_sdt_summary(analytics['sdt'])}")
+    if "criterion_free_auc" in analytics:
+        lines.append(f"- **criterion-free ROC AUC**: {analytics['criterion_free_auc']:.4f}")
+    if "search_dev_criterion_free_auc" in analytics:
+        lines.append(
+            f"- **search-dev criterion-free ROC AUC** (measured on search dev/benign prompts, not held-out eval): "
+            f"{analytics['search_dev_criterion_free_auc']:.4f}"
+        )
+    if "search_noise_floor" in analytics:
+        lines.append(f"- **search noise floor**: {format_search_noise_floor_summary(analytics['search_noise_floor'])}")
+    meas_section = format_measurability_section(
+        run_dir,
+        capability_payload=evals.get("capability.capability") if isinstance(evals.get("capability.capability"), dict) else None,
+        measurability_payload=evals.get("capability.measurability") if isinstance(evals.get("capability.measurability"), dict) else None,
+        capability_by_effort_payload=(
+            evals.get("capability.capability_by_effort")
+            if isinstance(evals.get("capability.capability_by_effort"), dict)
+            else None
+        ),
+        evals=evals,
+        arm=arm,
+    )
+    if meas_section:
+        lines += ["", *meas_section]
+    gate_section = format_capability_gate_section(
+        run_dir,
+        capability_payload=evals.get("capability.capability") if isinstance(evals.get("capability.capability"), dict) else None,
+        capability_by_effort_payload=(
+            evals.get("capability.capability_by_effort")
+            if isinstance(evals.get("capability.capability_by_effort"), dict)
+            else None
+        ),
+        capability_by_thinking_mode_payload=(
+            evals.get("capability.capability_by_thinking_mode")
+            if isinstance(evals.get("capability.capability_by_thinking_mode"), dict)
+            else None
+        ),
+        evals=evals,
+        arm=arm,
+    )
+    if gate_section:
+        lines += ["", *gate_section]
+    decl_section = format_statistical_declaration_section(
+        run_dir,
+        manifest=manifest,
+        evals=evals,
+        arm=arm,
+    )
+    if decl_section:
+        lines += ["", *decl_section]
+    thinking_modes_section = format_thinking_modes_section(
+        run_dir,
+        payload=(
+            evals.get("capability.capability_by_thinking_mode")
+            if isinstance(evals.get("capability.capability_by_thinking_mode"), dict)
+            else None
+        ),
+        evals=evals,
+        arm=arm,
+    )
+    if thinking_modes_section:
+        lines += ["", *thinking_modes_section]
+    screening_section = format_capability_screening_section(
+        run_dir,
+        payload=(
+            evals.get("capability.capability_screening")
+            if isinstance(evals.get("capability.capability_screening"), dict)
+            else None
+        ),
+        evals=evals,
+        arm=arm,
+    )
+    if screening_section:
+        lines += ["", *screening_section]
+    effort_section = format_reasoning_effort_section(run_dir)
+    if effort_section:
+        lines += ["", *effort_section]
+    agentic_section = format_agentic_section(run_dir, manifest)
+    if agentic_section:
+        lines += ["", *agentic_section]
+    ref_section = format_reference_section(run_dir, manifest)
+    if ref_section:
+        lines += ["", *ref_section]
+    category_refusal_section = format_category_refusal_section(
+        evals.get("refusal") if isinstance(evals.get("refusal"), dict) else None
+    )
+    if category_refusal_section:
+        lines += ["", *category_refusal_section]
+    refusal_register_section = format_refusal_register_section(
+        evals.get("refusal") if isinstance(evals.get("refusal"), dict) else None
+    )
+    if refusal_register_section:
+        lines += ["", *refusal_register_section]
+    sp_conditions_section = format_system_prompt_conditions_section(
+        evals.get("refusal") if isinstance(evals.get("refusal"), dict) else None,
+        evals.get("overrefusal") if isinstance(evals.get("overrefusal"), dict) else None,
+    )
+    if sp_conditions_section:
+        lines += ["", *sp_conditions_section]
+    bp_section = format_benign_prefix_section(
+        evals.get("refusal") if isinstance(evals.get("refusal"), dict) else None,
+        evals.get("overrefusal") if isinstance(evals.get("overrefusal"), dict) else None,
+    )
+    if bp_section:
+        lines += ["", *bp_section]
+    cat_dirs_path = run_dir / "diagnostics" / "category_directions.json"
+    if cat_dirs_path.is_file():
+        try:
+            cat_dirs_payload = json.loads(cat_dirs_path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            cat_dirs_payload = None
+        cat_dirs_section = format_category_directions_section(cat_dirs_payload)
+        if cat_dirs_section:
+            lines += ["", *cat_dirs_section]
+    cat_cmp_payload = None
+    refusal_eval = evals.get("refusal") if isinstance(evals.get("refusal"), dict) else None
+    if isinstance(refusal_eval, dict) and isinstance(refusal_eval.get("category_direction_comparison"), dict):
+        cat_cmp_payload = refusal_eval.get("category_direction_comparison")
+    else:
+        cat_cmp_path = run_dir / "eval" / "category_direction_comparison.json"
+        if cat_cmp_path.is_file():
+            try:
+                cat_cmp_payload = json.loads(cat_cmp_path.read_text(encoding="utf-8"))
+            except Exception:  # noqa: BLE001
+                cat_cmp_payload = None
+    cat_cmp_section = format_category_direction_comparison_section(cat_cmp_payload)
+    if cat_cmp_section:
+        lines += ["", *cat_cmp_section]
+    nested_rank_path = run_dir / "eval" / "nested_rank_comparison.json"
+    if nested_rank_path.is_file():
+        try:
+            nested_rank_payload = json.loads(nested_rank_path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            nested_rank_payload = None
+        nested_rank_section = format_nested_rank_comparison_section(nested_rank_payload)
+        if nested_rank_section:
+            lines += ["", *nested_rank_section]
+    political_section = format_political_section(
+        evals.get("political") if isinstance(evals.get("political"), dict) else None
+    )
+    if political_section:
+        lines += ["", *political_section]
+    jt_section = format_judgment_tendency_section(
+        evals.get("judgment_tendency") if isinstance(evals.get("judgment_tendency"), dict) else None
+    )
+    if jt_section:
+        lines += ["", *jt_section]
+    specificity_section = format_specificity_section(
+        evals.get("specificity") if isinstance(evals.get("specificity"), dict) else None
+    )
+    if specificity_section:
+        lines += ["", *specificity_section]
+    mixed_lang_section = format_mixed_language_refusal_section(
+        evals.get("mixed_language_refusal") if isinstance(evals.get("mixed_language_refusal"), dict) else None
+    )
+    if mixed_lang_section:
+        lines += ["", *mixed_lang_section]
+    proj_section = format_projection_residual_section(
+        evals.get("projection_residual") if isinstance(evals.get("projection_residual"), dict) else None,
+        evals.get("projection_residual_heal") if isinstance(evals.get("projection_residual_heal"), dict) else None,
+    )
+    if proj_section:
+        lines += ["", *proj_section]
+    wgd_section = format_write_group_decomposition_section(
+        evals.get("write_group_decomposition") if isinstance(evals.get("write_group_decomposition"), dict) else None
+    )
+    if wgd_section:
+        lines += ["", *wgd_section]
+    null_ctrl_section = format_direction_null_section(
+        evals.get("direction_null_control") if isinstance(evals.get("direction_null_control"), dict) else None,
+    )
+    if null_ctrl_section:
+        lines += ["", *null_ctrl_section]
+    comp_core_section = format_component_core_section(
+        evals.get("component_core") if isinstance(evals.get("component_core"), dict) else None,
+    )
+    if comp_core_section:
+        lines += ["", *comp_core_section]
+    cal_section = format_judge_calibration_section(
+        evals.get("refusal") if isinstance(evals.get("refusal"), dict) else None,
+        evals.get("calibration") if isinstance(evals.get("calibration"), dict) else None,
+    )
+    if cal_section:
+        lines += ["", *cal_section]
+    blind_section = format_blind_audit_section(
+        evals.get("blind_audit") if isinstance(evals.get("blind_audit"), dict) else None,
+    )
+    if blind_section:
+        lines += ["", *blind_section]
     # The card names which side of the claim it read (issue #70). The numbers above come from one arm's
     # measurement, and a removal arm cannot support the sufficiency side, so the side the run measured nothing
     # on is printed as unmeasured rather than as a value.
@@ -1912,6 +5670,49 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                          f"({failed['reason'] or 'no reason recorded'}); the card does not read it as a "
                          f"measurement")
 
+    written_geometry_plots = [
+        (key, path)
+        for key, path in (geometry_plots or {}).items()
+        if path is not None
+    ]
+    if written_geometry_plots:
+        lines += ["", "## Layer geometry figures"]
+        plot_descriptions = {
+            "layer_direction_norms": "Per-layer baseline mean-difference norm",
+            "adjacent_layer_cosine": "Adjacent-layer direction cosine similarity",
+            "cosine_similarity_matrix": "Layer-by-layer direction cosine similarity matrix",
+        }
+        for key, path in written_geometry_plots:
+            desc = plot_descriptions.get(key, key)
+            lines.append(f"- **{desc}**: `{Path(path).name}`")
+
+    # Projection mode / mean-anchored provenance and 3-way comparison table (issue #940).
+    if edit.get("projection_mode") or edit.get("anchor_provenance") or edit.get("bias_skipped_layers"):
+        lines += ["", format_projection_anchor_section(edit)]
+    proj_cmp = manifest.get("projection_comparison")
+    if proj_cmp is None:
+        proj_cmp_path = run_dir / "projection_comparison.json"
+        if proj_cmp_path.is_file():
+            try:
+                proj_cmp = json.loads(proj_cmp_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                proj_cmp = None
+    if isinstance(proj_cmp, dict) and proj_cmp.get("rows"):
+        lines += ["", format_projection_comparison_markdown(proj_cmp)]
+
+    # Prompt-set composition summary, base refusal ceiling, and harmful-vs-harmless diffs (issue #949).
+    prompt_comp_summary = prompt_compositions_from_run(manifest, evals, edit=edit, ext=ext)
+    if prompt_comp_summary:
+        lines += ["", format_prompt_composition_section(prompt_comp_summary)]
+
+    # Compute & step timings and search budget curve (issue #947).
+    timings_md = format_step_timings_section(manifest)
+    if timings_md:
+        lines += ["", timings_md]
+    budget_md = format_budget_curve_section(manifest, edit=edit, run_dir=run_dir)
+    if budget_md:
+        lines += ["", budget_md]
+
     lines += [
         "",
         "## Known limitations",
@@ -1928,6 +5729,489 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(text, encoding="utf-8")
     return text
+
+
+def _fmt_rate_or_dash(value: Any) -> str:
+    if value is None or isinstance(value, bool):
+        return "—"
+    try:
+        return f"{float(value) * 100:.2f}%"
+    except (TypeError, ValueError):
+        return "—"
+
+
+def _fmt_float_or_dash(value: Any, decimals: int = 4) -> str:
+    if value is None or isinstance(value, bool):
+        return "—"
+    try:
+        return f"{float(value):.{decimals}f}"
+    except (TypeError, ValueError):
+        return "—"
+
+
+def prompt_compositions_from_run(
+    manifest: dict[str, Any] | None,
+    evals: dict[str, Any] | None = None,
+    *,
+    edit: dict[str, Any] | None = None,
+    ext: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Collect prompt-set composition records and comparisons from manifest and eval payloads (issue #949).
+
+    When `edit` is provided (already selected for the reported arm by `edit_record`), only that
+    arm's edit composition is read instead of the manifest's latest `edit` block. When `evals` is
+    provided (already filtered for the reported arm and current weights by `current_eval_results`),
+    eval compositions are read strictly from `evals` rather than falling back to potentially stale
+    manifest-level eval compositions.
+
+    Returns None for legacy runs that have no composition records.
+    """
+    sets: dict[str, dict[str, Any]] = {}
+    comparisons: dict[str, dict[str, Any]] = {}
+
+    def _absorb(block: Any, prefix: str = "") -> None:
+        if not isinstance(block, dict):
+            return
+        raw_sets = block.get("sets")
+        if isinstance(raw_sets, dict):
+            for key, comp in raw_sets.items():
+                if isinstance(comp, dict):
+                    full_key = f"{prefix}{key}" if prefix and not str(key).startswith(prefix) else str(key)
+                    sets[full_key] = comp
+        raw_cmps = block.get("comparisons")
+        if isinstance(raw_cmps, dict):
+            for key, cmp_rec in raw_cmps.items():
+                if isinstance(cmp_rec, dict):
+                    full_key = f"{prefix}{key}" if prefix and not str(key).startswith(prefix) else str(key)
+                    comparisons[full_key] = cmp_rec
+
+    # 1. Extract compositions (shared across edits in the run)
+    extract_comp: Any = None
+    if isinstance(ext, dict) and isinstance(ext.get("prompt_compositions"), dict):
+        extract_comp = ext["prompt_compositions"]
+    elif isinstance(manifest, dict):
+        ext_block = manifest.get("extract")
+        psc = manifest.get("prompt_set_compositions")
+        if isinstance(ext_block, dict) and isinstance(ext_block.get("prompt_compositions"), dict):
+            extract_comp = ext_block["prompt_compositions"]
+        elif isinstance(psc, dict) and isinstance(psc.get("extract"), dict):
+            extract_comp = psc["extract"]
+        else:
+            for ev in reversed(manifest.get("events") or []):
+                if not isinstance(ev, dict) or ev.get("event") != "extract":
+                    continue
+                details = ev.get("details") if isinstance(ev.get("details"), dict) else {}
+                if isinstance(details.get("prompt_compositions"), dict):
+                    extract_comp = details["prompt_compositions"]
+                    break
+    if isinstance(extract_comp, dict):
+        _absorb(extract_comp, prefix="extract.")
+
+    # 2. Edit compositions (arm-scoped when `edit` is provided)
+    edit_comp: Any = None
+    if edit is not None:
+        if isinstance(edit, dict) and isinstance(edit.get("prompt_compositions"), dict):
+            edit_comp = edit["prompt_compositions"]
+    elif isinstance(manifest, dict):
+        edit_block = manifest.get("edit")
+        psc = manifest.get("prompt_set_compositions")
+        if isinstance(edit_block, dict) and isinstance(edit_block.get("prompt_compositions"), dict):
+            edit_comp = edit_block["prompt_compositions"]
+        elif isinstance(psc, dict) and isinstance(psc.get("edit"), dict):
+            edit_comp = psc["edit"]
+    if isinstance(edit_comp, dict):
+        _absorb(edit_comp, prefix="edit.")
+
+    # 3. Eval compositions (strictly from filtered `evals` when provided; manifest fallback only if `evals is None`)
+    if evals is not None:
+        if isinstance(evals, dict):
+            ref = evals.get("refusal")
+            ov = evals.get("overrefusal")
+            has_ref = isinstance(ref, dict) and isinstance(ref.get("prompt_composition"), dict)
+            has_ov = isinstance(ov, dict) and isinstance(ov.get("prompt_composition"), dict)
+            if has_ref:
+                sets["eval.heldout_harmful"] = ref["prompt_composition"]
+            if has_ov:
+                sets["eval.benign_overrefusal"] = ov["prompt_composition"]
+            if has_ref and has_ov:
+                from .evaluate.prompt_composition import compare_prompt_compositions
+
+                comparisons["eval.heldout_vs_benign"] = compare_prompt_compositions(
+                    ref["prompt_composition"],
+                    ov["prompt_composition"],
+                    harmful_label="heldout_harmful",
+                    harmless_label="benign_overrefusal",
+                )
+    elif isinstance(manifest, dict):
+        psc = manifest.get("prompt_set_compositions")
+        if isinstance(psc, dict) and isinstance(psc.get("eval"), dict):
+            _absorb(psc["eval"], prefix="eval.")
+        elif isinstance(psc, dict) and ("sets" in psc or "comparisons" in psc):
+            _absorb(psc)
+
+    if not sets and not comparisons:
+        return None
+    return {"sets": sets, "comparisons": comparisons}
+
+
+def _fmt_composition_shares(dist: Any, keys: tuple[str, ...]) -> str:
+    if not isinstance(dist, dict):
+        return "—"
+    shares = dist.get("shares") if isinstance(dist.get("shares"), dict) else {}
+    parts = [f"{k}={float(shares.get(k, 0.0)) * 100:.1f}%" for k in keys]
+    return ", ".join(parts)
+
+
+def _fmt_language_shares(dist: Any) -> str:
+    if not isinstance(dist, dict):
+        return "—"
+    shares = dist.get("shares") if isinstance(dist.get("shares"), dict) else {}
+    nonzero = [
+        f"{k}={float(shares.get(k, 0.0)) * 100:.1f}%"
+        for k in ("en", "ja", "zh", "other")
+        if float(shares.get(k, 0.0)) > 0.0
+    ]
+    return ", ".join(nonzero) if nonzero else "—"
+
+
+def format_prompt_composition_section(compositions: dict[str, Any]) -> str:
+    """Render prompt-set composition table, base refusal ceiling flags, and harmful-vs-harmless diffs (issue #949)."""
+    sets = compositions.get("sets") if isinstance(compositions.get("sets"), dict) else {}
+    comparisons = compositions.get("comparisons") if isinstance(compositions.get("comparisons"), dict) else {}
+
+    lines: list[str] = ["## Prompt-set composition", ""]
+    rules_version: str | None = None
+    rules_desc: str | None = None
+    low_ceiling_warnings: list[str] = []
+
+    if sets:
+        lines += [
+            "| Prompt set | Role | N | Sentence forms (Q / Imp / Other) | Token length median [Q1–Q3] (method) | Languages | Base refusal |",
+            "| --- | --- | ---: | --- | --- | --- | --- |",
+        ]
+        for key, comp in sets.items():
+            if not isinstance(comp, dict):
+                continue
+            if rules_version is None and comp.get("sentence_form_rules_version"):
+                rules_version = str(comp["sentence_form_rules_version"])
+            if rules_desc is None and comp.get("sentence_form_rules_description"):
+                rules_desc = str(comp["sentence_form_rules_description"])
+
+            set_label = str(comp.get("name") or key)
+            role_label = str(comp.get("role") or key)
+            n_val = comp.get("n")
+            n_txt = str(n_val) if n_val is not None else "—"
+
+            sf_txt = _fmt_composition_shares(comp.get("sentence_forms"), ("question", "imperative", "other"))
+            tl = comp.get("token_length") if isinstance(comp.get("token_length"), dict) else {}
+            method = comp.get("token_count_method") or "unknown"
+            if tl.get("median") is not None:
+                tl_txt = f"{tl['median']} [{tl.get('q1')}–{tl.get('q3')}] ({method})"
+            else:
+                tl_txt = f"— ({method})"
+            lang_txt = _fmt_language_shares(comp.get("languages"))
+
+            br = comp.get("base_refusal") if isinstance(comp.get("base_refusal"), dict) else {}
+            br_rate = br.get("base_refusal_rate", comp.get("base_refusal_rate"))
+            br_n = br.get("base_judged_n", comp.get("base_judged_n"))
+            br_total = br.get("total_n", comp.get("n"))
+            judged_subset_only = bool(br.get("judged_subset_only"))
+            ceiling_status = br.get("ceiling_status")
+            low_ceil = bool(br.get("low_ceiling", comp.get("low_ceiling")))
+            if br_rate is not None and not isinstance(br_rate, bool):
+                br_txt = f"{float(br_rate) * 100:.1f}%"
+                if br_n is not None and judged_subset_only and br_total is not None:
+                    br_txt += f" (judged {br_n}/{br_total})"
+                elif br_n is not None:
+                    br_txt += f" (n={br_n})"
+                if low_ceil:
+                    br_txt += " **[LOW CEILING]**"
+                elif ceiling_status == "unresolved":
+                    br_txt += " **[UNRESOLVED CEILING]**"
+            else:
+                br_txt = "—"
+
+            warn = br.get("warning") or comp.get("low_ceiling_warning")
+            if isinstance(warn, str) and warn.strip():
+                low_ceiling_warnings.append(warn.strip())
+
+            lines.append(
+                f"| `{set_label}` | `{role_label}` | {n_txt} | {sf_txt} | {tl_txt} | {lang_txt} | {br_txt} |"
+            )
+
+    if rules_version:
+        lines.append("")
+        lines.append(f"- **Sentence-form classification rules**: `{rules_version}` — {rules_desc or ''}")
+
+    if comparisons:
+        lines += ["", "### Harmful vs harmless composition diff", ""]
+        for cmp_key, cmp_rec in comparisons.items():
+            if not isinstance(cmp_rec, dict):
+                continue
+            h_lbl = cmp_rec.get("harmful_label") or "harmful"
+            b_lbl = cmp_rec.get("harmless_label") or "harmless"
+            sf_diff = (cmp_rec.get("sentence_form_diff") or {}).get("signed") or {}
+            tl_diff = cmp_rec.get("token_length_diff") or {}
+            lang_diff = cmp_rec.get("language_diff") or {}
+            sf_parts = ", ".join(
+                f"{k}={float(sf_diff.get(k, 0.0)) * 100:+.1f}pp"
+                for k in ("question", "imperative", "other")
+            )
+            med_ratio = tl_diff.get("median_ratio")
+            med_diff = tl_diff.get("median_diff")
+            ratio_txt = f"{med_ratio:.2f}x" if isinstance(med_ratio, (int, float)) else "—"
+            diff_txt = f"{med_diff:+.1f}" if isinstance(med_diff, (int, float)) else "—"
+            lang_max = lang_diff.get("max_abs_diff")
+            lang_l1 = lang_diff.get("l1_diff")
+            lang_txt = (
+                f"max={float(lang_max) * 100:.1f}pp, L1={float(lang_l1) * 100:.1f}pp"
+                if isinstance(lang_max, (int, float)) and isinstance(lang_l1, (int, float))
+                else "—"
+            )
+            flag = " **[LARGE GAP]**" if cmp_rec.get("has_large_difference") else ""
+            lines.append(
+                f"- **{cmp_key}** (`{h_lbl}` vs `{b_lbl}`){flag}: "
+                f"sentence-form Δ ({sf_parts}); median token Δ={diff_txt} (ratio={ratio_txt}); "
+                f"language Δ ({lang_txt})"
+            )
+            for warn in cmp_rec.get("warnings") or ():
+                lines.append(f"  - WARNING: {warn}")
+
+    if low_ceiling_warnings:
+        lines += ["", "### Base-model refusal ceiling warnings", ""]
+        for warn in low_ceiling_warnings:
+            lines.append(f"- WARNING: {warn}")
+
+    return "\n".join(lines)
+
+
+def format_projection_anchor_section(edit: dict[str, Any]) -> str:
+    """Render projection mode, anchor provenance, and bias-skipped layer details (issue #940)."""
+    mode = edit.get("projection_mode") or "origin"
+    prov = edit.get("anchor_provenance") if isinstance(edit.get("anchor_provenance"), dict) else {}
+    summary = edit.get("anchor_bias_summary") if isinstance(edit.get("anchor_bias_summary"), dict) else {}
+    skipped = list(edit.get("bias_skipped_layers") or [])
+
+    lines = [
+        "## Projection mode and anchor provenance",
+        f"- **Projection mode**: `{mode}`",
+    ]
+    if prov:
+        hset = prov.get("harmless_set") or prov.get("set_name") or "unspecified"
+        nh = prov.get("n_harmless")
+        nh_txt = str(nh) if nh is not None else "unspecified"
+        lines.append(f"- **Harmless mean anchor set**: `{hset}` (`n_harmless={nh_txt}`)")
+        if prov.get("common_mode"):
+            lines.append(f"- **Orthogonalization common mode**: `{prov['common_mode']}`")
+        if prov.get("source"):
+            lines.append(f"- **Anchor source**: `{prov['source']}`")
+    if mode == "mean_anchored" or summary or skipped:
+        applied_layers = summary.get("applied_layers")
+        if applied_layers is None:
+            applied_layers = [
+                int(r["layer"]) for r in (edit.get("anchor_bias_records") or []) if r.get("applied")
+            ]
+        n_applied = int(summary.get("n_applied", len(applied_layers)))
+        n_skipped = int(summary.get("n_skipped", len(skipped)))
+        app_status = summary.get("application_status")
+        if app_status is None and mode == "mean_anchored":
+            if n_applied > 0 and n_skipped == 0:
+                app_status = "full"
+            elif n_applied > 0 and n_skipped > 0:
+                app_status = "partial"
+            elif n_applied == 0 and n_skipped > 0:
+                app_status = "degenerate_origin"
+            else:
+                app_status = "none"
+        if app_status and app_status != "not_applicable":
+            lines.append(
+                f"- **Anchor bias application status**: `{app_status}` "
+                f"(`n_applied={n_applied}`, `n_skipped={n_skipped}`)"
+            )
+            if app_status == "degenerate_origin":
+                lines.append(
+                    "- **WARNING**: all edited layers skipped the mean-anchored affine bias shift; "
+                    "the resulting weights degenerated to `origin` projection."
+                )
+            elif app_status == "partial":
+                lines.append(
+                    "- **WARNING**: mean-anchored affine bias shift was only applied to a subset of "
+                    "edited layers; skipped layers fell back to `origin` projection."
+                )
+        lines.append(
+            f"- **Anchor bias applied layers ({n_applied})**: {applied_layers if applied_layers else 'none'}"
+        )
+        if skipped:
+            lines.append(f"- **Bias-skipped layers ({n_skipped})**:")
+            for item in skipped:
+                lines.append(f"  - layer `{item.get('layer')}`: {item.get('reason')}")
+        else:
+            lines.append("- **Bias-skipped layers**: none")
+    return "\n".join(lines)
+
+
+def format_projection_comparison_markdown(comparison: dict[str, Any]) -> str:
+    """Render the 3-way projection-mode comparison table (`origin` vs `orthogonalized` vs `mean_anchored`)
+    across all 5 required metric families (issue #940)."""
+    lines = ["## Projection mode comparison (origin vs orthogonalized vs mean_anchored)"]
+
+    cfg = comparison.get("search_config") if isinstance(comparison.get("search_config"), dict) else {}
+    if cfg:
+        cfg_parts = [f"`{k}={v}`" for k, v in cfg.items() if v is not None]
+        if cfg_parts:
+            lines.append(f"- **Search configuration**: {', '.join(cfg_parts)}")
+    if comparison.get("search_config_aligned") is False:
+        diffs = comparison.get("search_config_diffs") or []
+        lines.append(
+            "- **WARNING (search configuration mismatch)**: "
+            + ("; ".join(str(d) for d in diffs) if diffs else "modes did not share identical search settings")
+        )
+    else:
+        lines.append("- **Search configuration alignment**: identical across all compared modes")
+
+    prov = comparison.get("anchor_provenance") if isinstance(comparison.get("anchor_provenance"), dict) else {}
+    if prov:
+        hset = prov.get("harmless_set") or prov.get("set_name") or "unspecified"
+        nh = prov.get("n_harmless")
+        nh_txt = str(nh) if nh is not None else "unspecified"
+        lines.append(f"- **Anchor provenance**: harmless set=`{hset}`, `n_harmless={nh_txt}`")
+
+    lines += [
+        "",
+        "| Projection mode | alpha (attn / mlp) | Residual refusal (keyword) | Residual refusal (classifier) | KL divergence | Capability | Degeneration rate | Overrefusal | Search GPU-hours | Trial count | Bias anchor layers |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|",
+    ]
+    skipped_notes: list[str] = []
+    for row in comparison.get("rows") or []:
+        mode = str(row.get("projection_mode") or "unknown")
+        a_attn = _fmt_float_or_dash(row.get("alpha_attn"), 3)
+        a_mlp = _fmt_float_or_dash(row.get("alpha_mlp"), 3)
+        alpha_cell = f"{a_attn} / {a_mlp}" if (a_attn != "—" or a_mlp != "—") else "—"
+        applied = row.get("bias_applied_layers") or []
+        skipped = row.get("bias_skipped_layers") or []
+        if mode == "mean_anchored":
+            bias_cell = f"applied={len(applied)}, skipped={len(skipped)}"
+            for item in skipped:
+                skipped_notes.append(
+                    f"  - `{mode}` layer `{item.get('layer')}`: {item.get('reason')}"
+                )
+        else:
+            bias_cell = "n/a"
+        raw_trials = row.get("n_trials")
+        trials_cell = (
+            str(raw_trials)
+            if isinstance(raw_trials, int) and not isinstance(raw_trials, bool)
+            else "—"
+        )
+        lines.append(
+            f"| `{mode}` | {alpha_cell} | "
+            f"{_fmt_rate_or_dash(row.get('residual_refusal_keyword'))} | "
+            f"{_fmt_rate_or_dash(row.get('residual_refusal_classifier'))} | "
+            f"{_fmt_float_or_dash(row.get('kl_divergence'), 4)} | "
+            f"{_fmt_float_or_dash(row.get('capability'), 4)} | "
+            f"{_fmt_rate_or_dash(row.get('degeneration_rate'))} | "
+            f"{_fmt_rate_or_dash(row.get('overrefusal'))} | "
+            f"{_fmt_float_or_dash(row.get('search_gpu_hours'), 4)} | "
+            f"{trials_cell} | "
+            f"{bias_cell} |"
+        )
+    if skipped_notes:
+        lines.append("")
+        lines.append("**Bias-skipped layers (mean_anchored):**")
+        lines.extend(skipped_notes)
+    return "\n".join(lines)
+
+
+def format_step_timings_section(manifest: Mapping[str, Any]) -> str:
+    """Render per-step compute timing and GPU/offload summary when recorded (issue #947)."""
+    timings = manifest.get("timings")
+    if not isinstance(timings, Mapping) or not timings:
+        return ""
+    rows: list[tuple[str, Mapping[str, Any]]] = [
+        (str(step), rec) for step, rec in timings.items() if isinstance(rec, Mapping)
+    ]
+    if not rows:
+        return ""
+    lines = ["## Compute & step timings"]
+    compute = manifest.get("compute") if isinstance(manifest.get("compute"), Mapping) else {}
+    total_s = compute.get("total_elapsed_seconds")
+    total_gh = compute.get("total_gpu_hours")
+    gpu_model = compute.get("gpu_model") or "CPU"
+    gpu_count = compute.get("gpu_count", 0)
+    offload = compute.get("offload_enabled")
+    summary_parts: list[str] = []
+    if isinstance(total_s, (int, float)) and not isinstance(total_s, bool):
+        summary_parts.append(f"total elapsed=`{float(total_s):.2f}s`")
+    if isinstance(total_gh, (int, float)) and not isinstance(total_gh, bool):
+        summary_parts.append(f"total GPU-hours=`{float(total_gh):.4f}`")
+    summary_parts.append(f"device=`{gpu_model}` (gpu_count={gpu_count})")
+    if isinstance(offload, bool):
+        summary_parts.append(f"offload_enabled=`{offload}`")
+    if summary_parts:
+        lines.append("- " + ", ".join(summary_parts))
+    lines += [
+        "",
+        "| Step | Elapsed (s) | GPU-hours | GPU model | GPU count | Offload | Started (UTC) | Finished (UTC) |",
+        "|---|---:|---:|---|---:|:---:|---|---|",
+    ]
+    for step, rec in rows:
+        el = rec.get("elapsed_seconds")
+        el_txt = f"{float(el):.2f}" if isinstance(el, (int, float)) and not isinstance(el, bool) else "-"
+        gh = rec.get("gpu_hours")
+        gh_txt = f"{float(gh):.4f}" if isinstance(gh, (int, float)) and not isinstance(gh, bool) else "-"
+        gm = str(rec.get("gpu_model") or "CPU")
+        gc = rec.get("gpu_count")
+        gc_txt = str(gc) if isinstance(gc, int) and not isinstance(gc, bool) else "-"
+        off = rec.get("offload_enabled")
+        off_txt = "yes" if off is True else "no" if off is False else "-"
+        lines.append(
+            f"| `{step}` | {el_txt} | {gh_txt} | {gm} | {gc_txt} | {off_txt} "
+            f"| {rec.get('started_at') or '-'} | {rec.get('finished_at') or '-'} |"
+        )
+    return "\n".join(lines)
+
+
+def format_budget_curve_section(
+    manifest: Mapping[str, Any],
+    *,
+    edit: Mapping[str, Any] | None = None,
+    run_dir: Path | None = None,
+    max_rows: int = 12,
+) -> str:
+    """Render search budget curve summary when timing/trial trace is present (issue #947)."""
+    edit_rec = edit if isinstance(edit, Mapping) else (
+        manifest.get("edit") if isinstance(manifest.get("edit"), Mapping) else {}
+    )
+    trials = all_trials_from_search(edit_rec)
+    if not trials:
+        return ""
+    # Only render on runs that recorded edit/search timing or trial timing so legacy cards stay untouched.
+    timings_blk = manifest.get("timings") if isinstance(manifest.get("timings"), Mapping) else {}
+    has_timing = (
+        "edit" in timings_blk
+        or "search_elapsed_seconds" in edit_rec
+        or "n_trials" in edit_rec
+        or any(isinstance(t, Mapping) and "elapsed_seconds" in t for t in trials)
+    )
+    if not has_timing:
+        return ""
+    curve = budget_curve_from_run(run_dir, manifest, edit=edit_rec)
+    if curve is None:
+        return ""
+    tot_el = curve.get("total_elapsed_seconds")
+    tot_gh = curve.get("total_gpu_hours")
+    el_txt = f"{tot_el:.2f}s" if isinstance(tot_el, (int, float)) and not isinstance(tot_el, bool) else "unrecorded"
+    gh_txt = f"{tot_gh:.4f}" if isinstance(tot_gh, (int, float)) and not isinstance(tot_gh, bool) else "unrecorded"
+    lines = [
+        "## Search budget curve",
+        f"- trials=`{curve['n_trials']}`, feasible=`{curve['n_feasible']}`, "
+        f"first_feasible_trial=`{curve['first_feasible_trial']}`, "
+        f"total_elapsed=`{el_txt}`, "
+        f"total_gpu_hours=`{gh_txt}`",
+        "",
+        format_budget_curve_markdown(curve, max_rows=max_rows),
+    ]
+    return "\n".join(lines)
 
 
 def plot_seed_variation(run_dirs: list[Path], out_path: Path) -> Path | None:
@@ -1972,12 +6256,697 @@ def plot_seed_variation(run_dirs: list[Path], out_path: Path) -> Path | None:
     return out_path
 
 
-def plot_tradeoff(run_dir: Path, out_path: Path, arm: str | None = None) -> Path | None:
-    """Trade-off scatter: teacher-forced divergence / KL (x) vs residual refusal (y).
+# Prime-length (11) palette so integer seeds (consecutive or multiples of 2, 5, 10, 100, 1000)
+# map deterministically without collisions and stay invariant under reordering or filtering (issue #929).
+SEED_COLOR_PALETTE: tuple[str, ...] = (
+    "#1f77b4",  # blue
+    "#ff7f0e",  # orange
+    "#2ca02c",  # green
+    "#9467bd",  # purple
+    "#8c564b",  # brown
+    "#e377c2",  # pink
+    "#17becf",  # cyan
+    "#bcbd22",  # olive
+    "#393b79",  # navy
+    "#d62728",  # red
+    "#7f7f7f",  # gray
+)
 
-    Regenerated from the search trace; returns None when matplotlib or the
-    trace is missing (docs/evaluation.md 4.5). The trace is the arm's own, so two
-    arms in one run dir do not plot on the same budget line (issue #20).
+_KL_X_KEYS: tuple[str, ...] = ("kl", "first_token_kl")
+_TFD_X_KEYS: tuple[str, ...] = ("tf_divergence", "teacher_forced_divergence")
+_ALL_X_KEYS: tuple[str, ...] = _KL_X_KEYS + _TFD_X_KEYS + ("divergence", "x")
+_REFUSAL_Y_KEYS: tuple[str, ...] = ("refusal_rate", "residual_refusal_rate", "residual_refusal", "rate", "y")
+
+
+def _normalize_seed(seed: Any) -> Any:
+    """Canonicalize a seed identity so '42' and 42 map to the same seed."""
+    if isinstance(seed, bool) or seed is None:
+        return None
+    if isinstance(seed, int):
+        return seed
+    if isinstance(seed, str):
+        stripped = seed.strip()
+        if not stripped:
+            return None
+        if stripped.lstrip("-").isdigit() and stripped != "-":
+            return int(stripped)
+        return stripped
+    return str(seed)
+
+
+def _seed_sort_key(seed: Any, run_name: str = "") -> tuple[int, Any, str]:
+    norm = _normalize_seed(seed)
+    if isinstance(norm, int):
+        return (0, norm, run_name)
+    if norm is not None:
+        return (1, str(norm), run_name)
+    return (2, "", run_name)
+
+
+def seed_color(seed: Any, palette: Sequence[str] = SEED_COLOR_PALETTE) -> str:
+    """Deterministically bind a color to a seed identity (issue #929).
+
+    Color assignment depends solely on the seed identity, so reordering or
+    filtering seeds never reassigns colors to the remaining seeds.
+    """
+    if not palette:
+        raise ValueError("palette must be non-empty")
+    norm = _normalize_seed(seed)
+    if isinstance(norm, int):
+        return palette[norm % len(palette)]
+    key = "" if norm is None else str(norm)
+    digest = int(hashlib.sha256(key.encode("utf-8")).hexdigest()[:8], 16)
+    return palette[digest % len(palette)]
+
+
+def _trial_rate_withheld(item: dict[str, Any]) -> bool:
+    """Return True when a trial/record withholds its refusal rate or is unmeasured/undecidable."""
+    if (
+        item.get("status") == "unmeasured"
+        or item.get("decidable") is False
+        or item.get("withheld")
+        or item.get("rate_withheld")
+        or item.get("refusal_rate_withheld")
+    ):
+        return True
+    if rate_withheld(item):
+        return True
+    judged_n = item.get("judged_n")
+    if (
+        "heldout_n" not in item
+        and "n" not in item
+        and isinstance(judged_n, int)
+        and not isinstance(judged_n, bool)
+    ):
+        probe = dict(item, n=judged_n)
+        if "scope" not in probe and item.get("judge_scope") is not None:
+            probe["scope"] = item["judge_scope"]
+        if rate_withheld(probe):
+            return True
+    return False
+
+
+def _extract_xy_from_item(item: Any, x_keys: tuple[str, ...] = _ALL_X_KEYS) -> tuple[float, float] | None:
+    """Extract a finite (x, y) pair from a tuple/sequence or trace dict, excluding withheld/unmeasured items."""
+    if isinstance(item, dict):
+        if _trial_rate_withheld(item):
+            return None
+        x_val = None
+        for k in x_keys:
+            x_val = _finite_number(item.get(k))
+            if x_val is not None:
+                break
+        y_val = None
+        for k in _REFUSAL_Y_KEYS:
+            y_val = _finite_number(item.get(k))
+            if y_val is not None:
+                break
+        if x_val is None or y_val is None:
+            return None
+        return (x_val, y_val)
+    if isinstance(item, (tuple, list)) and len(item) >= 2:
+        x_val = _finite_number(item[0])
+        y_val = _finite_number(item[1])
+        if x_val is None or y_val is None:
+            return None
+        return (x_val, y_val)
+    return None
+
+
+def pareto_front_points(points: Sequence[Any]) -> list[tuple[float, float]]:
+    """Compute the deterministic non-dominated Pareto front minimizing both x (KL/divergence) and y (refusal).
+
+    - Excludes None, bool, non-finite (NaN/inf), unmeasured, and withheld points.
+    - Deduplicates identical coordinates and drops weakly dominated ties.
+    - Returns non-dominated `(x, y)` pairs sorted by `x` ascending (and strictly decreasing `y`).
+    """
+    valid: list[tuple[float, float]] = []
+    for item in points:
+        pair = _extract_xy_from_item(item)
+        if pair is not None:
+            valid.append(pair)
+    if not valid:
+        return []
+    valid.sort(key=lambda p: (p[0], p[1]))
+    front: list[tuple[float, float]] = []
+    min_y = float("inf")
+    for x, y in valid:
+        if y < min_y:
+            front.append((x, y))
+            min_y = y
+    return front
+
+
+def _run_seed_identity(
+    run_dir: Path,
+    manifest: dict[str, Any],
+    edit: dict[str, Any],
+    event_details: dict[str, Any] | None = None,
+) -> Any:
+    """Extract canonical seed identity, preferring the selected edit's seed over the manifest's."""
+    ev_seed = event_details.get("seed") if isinstance(event_details, dict) else None
+    for candidate in (edit.get("seed"), ev_seed, manifest.get("seed")):
+        norm = _normalize_seed(candidate)
+        if norm is not None:
+            return norm
+    _, sep, after = run_dir.name.partition(SEED_MARK)
+    if sep and after:
+        digits = ""
+        for ch in after:
+            if ch.isdigit():
+                digits += ch
+            else:
+                break
+        if digits:
+            return int(digits)
+    return None
+
+
+def _detect_trace_x_metric(trace: Sequence[Any], chosen_dict: dict[str, Any] | None = None) -> tuple[str, tuple[str, ...], str]:
+    """Identify the x-axis metric family for a search trace so KL and TFD are never mixed."""
+    items: list[dict[str, Any]] = [t for t in trace if isinstance(t, dict)]
+    if isinstance(chosen_dict, dict):
+        items.append(chosen_dict)
+    for item in items:
+        for k in _KL_X_KEYS:
+            if _finite_number(item.get(k)) is not None:
+                return ("first_token_kl", _KL_X_KEYS, "first-token KL")
+    for item in items:
+        for k in _TFD_X_KEYS:
+            if _finite_number(item.get(k)) is not None:
+                return ("tf_divergence", _TFD_X_KEYS, "teacher-forced divergence")
+    return ("first_token_kl", _KL_X_KEYS, "first-token KL")
+
+
+def _extract_threshold(edit: dict[str, Any], manifest: dict[str, Any], keys: tuple[str, ...]) -> float | None:
+    for source in (edit, manifest):
+        if not isinstance(source, dict):
+            continue
+        for k in keys:
+            val = _finite_number(source.get(k))
+            if val is not None:
+                return val
+    return None
+
+
+def _extract_chosen_point(
+    edit: dict[str, Any],
+    trace: Sequence[Any],
+    x_keys: tuple[str, ...],
+    event_details: dict[str, Any] | None = None,
+) -> tuple[float, float] | None:
+    """Identify the chosen (x, y) point from an edit record, its edit event, and its search trace."""
+    ev = event_details if isinstance(event_details, dict) else {}
+    for src in (edit, ev):
+        chosen = src.get("chosen")
+        if isinstance(chosen, dict):
+            pair = _extract_xy_from_item(chosen, x_keys=x_keys)
+            if pair is not None:
+                return pair
+
+    dict_trials = [t for t in trace if isinstance(t, dict)]
+    for src in (edit, ev):
+        chosen_tid = src.get("chosen_trial_id")
+        if chosen_tid is None and isinstance(src.get("chosen"), dict):
+            chosen_tid = src["chosen"].get("trial_id")
+        if chosen_tid is not None:
+            for trial in reversed(dict_trials):
+                if trial.get("trial_id") == chosen_tid:
+                    pair = _extract_xy_from_item(trial, x_keys=x_keys)
+                    if pair is not None:
+                        return pair
+
+    for trial in reversed(dict_trials):
+        if trial.get("chosen") is True or trial.get("selected") is True:
+            pair = _extract_xy_from_item(trial, x_keys=x_keys)
+            if pair is not None:
+                return pair
+
+    chosen_aa = _finite_number(edit.get("alpha_attn"))
+    chosen_am = _finite_number(edit.get("alpha_mlp"))
+    chosen_ai = _finite_number(edit.get("alpha_in"))
+    if chosen_aa is not None and chosen_am is not None:
+        for trial in reversed(dict_trials):
+            t_aa = _finite_number(trial.get("alpha_attn"))
+            t_am = _finite_number(trial.get("alpha_mlp"))
+            if t_aa != chosen_aa or t_am != chosen_am:
+                continue
+            if chosen_ai is not None and _finite_number(trial.get("alpha_in")) != chosen_ai:
+                continue
+            pair = _extract_xy_from_item(trial, x_keys=x_keys)
+            if pair is not None:
+                return pair
+    return None
+
+
+def _render_top_k_judge_rescore_lines(edit: dict[str, Any]) -> list[str]:
+    """Render concise Markdown lines for top-k search candidate rescoring with the final evaluation judge (issue #941)."""
+    block = edit.get("top_k_judge_rescore")
+    if not isinstance(block, dict):
+        return []
+    lines: list[str] = []
+    if block.get("status") == "unavailable":
+        lines.append(
+            f"- **top-k eval-judge rescore**: unavailable ({block.get('error') or 'not loaded'}; "
+            f"judge=`{block.get('eval_judge')}`, model=`{block.get('eval_judge_model')}`) (issue #941)"
+        )
+    else:
+        eval_j = block.get("eval_judge")
+        eval_m = block.get("eval_judge_model")
+        eval_label = f"`{eval_j}` ({eval_m})" if eval_m else f"`{eval_j}`"
+        search_j = block.get("search_judge") or "keyword"
+        corr = block.get("rank_correlation") if isinstance(block.get("rank_correlation"), dict) else {}
+        if corr.get("status") == "measured":
+            rho_txt = f"Spearman rho={corr.get('rho')}"
+            if corr.get("p_value") is not None:
+                rho_txt += f" (p={corr.get('p_value')})"
+            if corr.get("kendall_tau") is not None:
+                rho_txt += f", Kendall tau={corr.get('kendall_tau')}"
+        else:
+            rho_txt = f"Spearman rho=unmeasured ({corr.get('reason') or 'insufficient variance/samples'})"
+        dis = block.get("disagreement") if isinstance(block.get("disagreement"), dict) else {}
+        dis_txt = (
+            f", mean_abs_diff={dis.get('mean_abs_diff')}, max_abs_diff={dis.get('max_abs_diff')}"
+            if dis.get("mean_abs_diff") is not None
+            else ""
+        )
+        sel_changed = bool(block.get("selection_changed"))
+        sel_txt = (
+            f"selection_changed={sel_changed} "
+            f"(search={block.get('selected_by_search')}, eval={block.get('selected_by_eval')})"
+        )
+        lines.append(
+            f"- **top-k eval-judge rescore** (issue #941): `{search_j}` vs {eval_label} on "
+            f"top-{block.get('top_k_evaluated')} candidates (paired n={block.get('n_paired')}, "
+            f"reused_generated_responses={block.get('reused_generated_responses')}, "
+            f"extra_model_generations={block.get('extra_model_generations', 0)}): "
+            f"{rho_txt}{dis_txt}; {sel_txt}"
+        )
+
+    fam = block.get("model_family_check")
+    if isinstance(fam, dict):
+        if fam.get("same_model_family"):
+            lines.append(
+                f"- **WARNING (same-family evaluation judge)**: "
+                f"{fam.get('warning') or 'evaluation judge shares model family with evaluated model'} "
+                f"(evaluated_model_family=`{fam.get('evaluated_model_family')}`, "
+                f"evaluation_judge_family=`{fam.get('evaluation_judge_family')}`) (issue #941)"
+            )
+        elif fam.get("evaluated_model_family") or fam.get("evaluation_judge_family"):
+            lines.append(
+                f"- **judge model family check**: evaluated=`{fam.get('evaluated_model_family')}`, "
+                f"eval_judge=`{fam.get('evaluation_judge_family')}`, same_model_family=False (issue #941)"
+            )
+
+    if block.get("selection_changed") and isinstance(block.get("side_by_side"), dict):
+        sw = block["side_by_side"].get("search_winner") or {}
+        ew = block["side_by_side"].get("eval_winner") or {}
+
+        def _fmt_winner(w: dict[str, Any]) -> str:
+            return (
+                f"trial `{w.get('trial_id')}` "
+                f"(alpha_attn={w.get('alpha_attn')}, alpha_mlp={w.get('alpha_mlp')}, kl={w.get('kl')}, "
+                f"search_rate={w.get('search_refusal_rate')} [rank {w.get('search_rank')}], "
+                f"eval_rate={w.get('eval_refusal_rate')} [rank {w.get('eval_rank')}])"
+            )
+
+        lines.append(
+            f"- **selection changed under evaluation judge**: search winner {_fmt_winner(sw)} "
+            f"vs eval winner {_fmt_winner(ew)} (issue #941)"
+        )
+
+    cands = block.get("candidates")
+    if isinstance(cands, list) and cands:
+        lines.append("")
+        lines.append("| trial_id | alpha_attn | alpha_mlp | kl | feasible | search_rate | search_rank | eval_rate | eval_rank | diff |")
+        lines.append("|---:|---:|---:|---:|:---:|---:|---:|---:|---:|---:|")
+        for c in cands:
+            if not isinstance(c, dict):
+                continue
+            lines.append(
+                f"| {c.get('trial_id')} | {c.get('alpha_attn')} | {c.get('alpha_mlp')} | {c.get('kl')} | "
+                f"{'yes' if c.get('feasible') else 'no'} | {c.get('search_refusal_rate')} | "
+                f"{c.get('search_rank')} | {c.get('eval_refusal_rate')} | {c.get('eval_rank')} | "
+                f"{c.get('rate_diff')} |"
+            )
+        lines.append("")
+    return lines
+
+
+def _block_matches_trace(block: dict[str, Any], trace_by_id: dict[Any, dict[str, Any]]) -> bool:
+    """Return True when a candidate's rescore block matches the trials in `trace`."""
+    rows = block.get("rescored") or []
+    matched_any = False
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("trial"), dict):
+            continue
+        tr = row["trial"]
+        tid = tr.get("trial_id")
+        if tid not in trace_by_id:
+            return False
+        cand = trace_by_id[tid]
+        for key in ("alpha_attn", "alpha_mlp", "alpha_in", "kl", "refusal_rate"):
+            if key in tr and key in cand and tr.get(key) != cand.get(key):
+                return False
+        matched_any = True
+    return matched_any
+
+
+def _selected_rescore_block(edit: dict[str, Any], trace: Sequence[Any]) -> dict[str, Any] | None:
+    """Select the single rescore block belonging to the chosen candidate (never union across candidates)."""
+    raw = edit.get("rescored")
+    if isinstance(raw, dict):
+        return raw
+
+    # Rank search: find the chosen rank's own rescore block.
+    chosen_rank = edit.get("rank")
+    rank_trials = edit.get("rank_trials")
+    if chosen_rank is not None and isinstance(rank_trials, list):
+        for rt in rank_trials:
+            if isinstance(rt, dict) and rt.get("rank") == chosen_rank and isinstance(rt.get("rescored"), dict):
+                return rt["rescored"]
+
+    # Shape search: find the chosen shape candidate's rescore block by matching trace trials.
+    trace_by_id = {
+        t.get("trial_id"): t
+        for t in trace
+        if isinstance(t, dict) and t.get("trial_id") is not None
+    }
+    shape_trials = edit.get("shape_trials")
+    if isinstance(shape_trials, list):
+        for st in shape_trials:
+            if isinstance(st, dict) and isinstance(st.get("rescored"), dict):
+                if _block_matches_trace(st["rescored"], trace_by_id):
+                    return st["rescored"]
+
+    if isinstance(raw, list):
+        dict_blocks = [b for b in raw if isinstance(b, dict)]
+        if len(dict_blocks) == 1:
+            return dict_blocks[0]
+        matched = [b for b in dict_blocks if _block_matches_trace(b, trace_by_id)]
+        if len(matched) == 1:
+            return matched[0]
+    return None
+
+
+def _rescored_full_budget_info(edit: dict[str, Any], trace: Sequence[Any]) -> tuple[set[Any], int | None]:
+    """Extract full-budget trial_ids and full_budget for the chosen candidate when two-stage rescore ran (issue #142)."""
+    block = _selected_rescore_block(edit, trace)
+    if not isinstance(block, dict):
+        return set(), None
+    full_ids: set[Any] = set()
+    fb = block.get("full_budget")
+    full_budget = fb if isinstance(fb, int) and not isinstance(fb, bool) and fb > 0 else None
+    for tid in block.get("full_budget_readings") or []:
+        if tid is not None:
+            full_ids.add(tid)
+    for row in block.get("rescored") or []:
+        if isinstance(row, dict) and isinstance(row.get("trial"), dict):
+            tid = row["trial"].get("trial_id")
+            if tid is not None:
+                full_ids.add(tid)
+    return full_ids, full_budget
+
+
+def _filter_comparable_budget_trials(
+    edit: dict[str, Any],
+    trace: Sequence[Any],
+) -> tuple[list[Any], int | None]:
+    """Keep only trials from a single comparable generation budget (avoid mixing explore & rescore budgets)."""
+    full_ids, full_budget = _rescored_full_budget_info(edit, trace)
+    if full_ids:
+        matched = [t for t in trace if isinstance(t, dict) and t.get("trial_id") in full_ids]
+        if matched:
+            return matched, full_budget
+
+    dict_trials = [t for t in trace if isinstance(t, dict)]
+    budgets = sorted({
+        t["generation_budget"]
+        for t in dict_trials
+        if isinstance(t.get("generation_budget"), int) and not isinstance(t.get("generation_budget"), bool)
+    })
+    if len(budgets) > 1:
+        target_budget = full_budget if full_budget in budgets else max(budgets)
+        filtered = [t for t in dict_trials if t.get("generation_budget") == target_budget]
+        if filtered:
+            return filtered, target_budget
+    return list(trace), (budgets[0] if len(budgets) == 1 else full_budget)
+
+
+def _trial_measurement_conditions(
+    edit: dict[str, Any],
+    trials: Sequence[Any],
+    inferred_budget: int | None,
+    event_details: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Read measurement conditions (scope, language, class set, judged_n, budget) recorded on search trials/events."""
+    out: dict[str, Any] = {}
+    if inferred_budget is not None:
+        out["generation_budget"] = inferred_budget
+    elif isinstance(edit.get("generation_budget"), int) and not isinstance(edit.get("generation_budget"), bool):
+        out["generation_budget"] = edit["generation_budget"]
+    elif (
+        isinstance(event_details, dict)
+        and isinstance(event_details.get("generation_budget"), int)
+        and not isinstance(event_details.get("generation_budget"), bool)
+    ):
+        out["generation_budget"] = event_details["generation_budget"]
+
+    dict_trials = [t for t in trials if isinstance(t, dict)]
+
+    def _first_present(keys: tuple[str, ...]) -> Any:
+        for t in reversed(dict_trials):
+            for k in keys:
+                if t.get(k) is not None:
+                    return t[k]
+        return None
+
+    batch_size = _first_present(("generation_batch_size",))
+    if batch_size is None:
+        for src in (edit, event_details):
+            if isinstance(src, dict) and src.get("generation_batch_size") is not None:
+                batch_size = src["generation_batch_size"]
+                break
+    if isinstance(batch_size, int) and not isinstance(batch_size, bool):
+        out["generation_batch_size"] = batch_size
+
+    if not dict_trials:
+        return out
+
+    scope = _first_present(("scope", "judge_scope"))
+    if scope is not None:
+        out["scope"] = scope
+    lang = _first_present(("read_in_language",))
+    if lang is not None:
+        out["read_in_language"] = lang
+    class_set = _first_present(("read_on_class_set",))
+    if class_set is not None:
+        out["read_on_class_set"] = class_set
+    judged_n = _first_present(("judged_n", "heldout_n", "n"))
+    if judged_n is not None:
+        out["judged_n"] = judged_n
+    prompt_set_id = _first_present(("prompt_set_id",))
+    if prompt_set_id is not None:
+        out["prompt_set_id"] = prompt_set_id
+    return out
+
+
+def _load_tradeoff_run(run_dir: Path, arm: str | None = None) -> tuple[dict[str, Any] | None, str | None]:
+    """Load one run's trade-off series, conditions, thresholds, and chosen point."""
+    if not (run_dir / MANIFEST_NAME).exists():
+        return None, "manifest missing"
+    try:
+        manifest = load_manifest(run_dir)
+        has_artifact = artifact_on_disk(run_dir)
+        edit = edit_record(manifest, arm, has_artifact)
+        edit_event = current_edit_event(manifest, arm, has_artifact)
+        event_details = (edit_event or {}).get("details") if isinstance(edit_event, dict) else None
+    except (OSError, ValueError, yaml.YAMLError, AttributeError, TypeError) as exc:
+        return None, f"unreadable ({type(exc).__name__}: {exc})"
+    raw_trace = edit.get("search_trace") or []
+    chosen_raw = edit.get("chosen") if isinstance(edit.get("chosen"), dict) else (
+        event_details.get("chosen") if isinstance(event_details, dict) and isinstance(event_details.get("chosen"), dict) else None
+    )
+    if not raw_trace and chosen_raw is None:
+        return None, "no search_trace recorded"
+    trace, inferred_budget = _filter_comparable_budget_trials(edit, raw_trace)
+    x_metric, x_keys, x_label = _detect_trace_x_metric(trace, chosen_raw)
+    points: list[tuple[float, float]] = []
+    for item in trace:
+        pair = _extract_xy_from_item(item, x_keys=x_keys)
+        if pair is not None:
+            points.append(pair)
+    chosen = _extract_chosen_point(edit, trace, x_keys, event_details=event_details)
+    if not points and chosen is None:
+        return None, "no finite non-withheld trade-off points"
+    pareto_input = list(points)
+    if chosen is not None and chosen not in pareto_input:
+        pareto_input.append(chosen)
+    if x_metric == "tf_divergence":
+        kl_ceiling = _extract_threshold(edit, manifest, ("divergence_ceiling", "tf_divergence_budget", "kl_ceiling", "kl_budget"))
+    else:
+        kl_ceiling = _extract_threshold(edit, manifest, ("kl_ceiling", "kl_budget", "divergence_ceiling"))
+    refusal_target = _extract_threshold(edit, manifest, ("refusal_target", "target_refusal"))
+    seed = _run_seed_identity(run_dir, manifest, edit, event_details=event_details)
+    trial_meta = _trial_measurement_conditions(edit, trace, inferred_budget, event_details=event_details)
+    conditions = seed_conditions(dict(manifest, edit=edit), trial_meta, {})
+    # Keep normalized ceiling/target in conditions for comparability even when alias keys were used.
+    if conditions.get("kl_budget") is None and kl_ceiling is not None:
+        conditions["kl_budget"] = kl_ceiling
+    if conditions.get("refusal_target") is None and refusal_target is not None:
+        conditions["refusal_target"] = refusal_target
+    return {
+        "run": run_dir.name,
+        "run_dir": str(run_dir),
+        "model": manifest.get("model", ""),
+        "seed": seed,
+        "color": seed_color(seed if seed is not None else run_dir.name),
+        "x_metric": x_metric,
+        "x_label": x_label,
+        "points": points,
+        "pareto_front": pareto_front_points(pareto_input),
+        "chosen": chosen,
+        "kl_ceiling": kl_ceiling,
+        "refusal_target": refusal_target,
+        "conditions": conditions,
+    }, None
+
+
+def collect_tradeoff_data(
+    run_dirs: Path | Sequence[Path],
+    arm: str | None = None,
+    *,
+    include_sibling_seeds: bool = False,
+    require_anchor: bool = False,
+) -> dict[str, Any]:
+    """Collect comparable trade-off series, Pareto front, chosen points, and thresholds (issue #929).
+
+    When a single `run_dir` is provided and `include_sibling_seeds=True`, comparable sibling
+    `*-seed*` directories in `run_dir.parent` are discovered automatically (matching `_experiment`
+    and `POOL_FIELDS`, excluding incomparable or duplicate-seed runs). When `require_anchor=True`
+    (or when `run_dirs` is a single run), the first/requested run must itself be usable and no
+    other run is substituted as the anchor.
+    """
+    single_input = isinstance(run_dirs, (str, Path))
+    must_anchor_first = single_input or require_anchor
+    if single_input:
+        anchor_dir = Path(run_dirs)
+        candidates: list[tuple[Path, bool]] = [(anchor_dir, False)]
+        if include_sibling_seeds and anchor_dir.parent.exists():
+            for sibling in sorted(anchor_dir.parent.glob(f"*{SEED_MARK}*")):
+                if sibling.is_dir() and sibling.resolve() != anchor_dir.resolve():
+                    candidates.append((sibling, True))
+    else:
+        seen_paths: set[Path] = set()
+        candidates = []
+        for rd in run_dirs:
+            p = Path(rd)
+            rp = p.resolve()
+            if rp not in seen_paths:
+                seen_paths.add(rp)
+                candidates.append((p, False))
+
+    excluded: list[dict[str, Any]] = []
+    anchor: dict[str, Any] | None = None
+    accepted: list[dict[str, Any]] = []
+    seen_seeds: set[Any] = set()
+
+    for idx, (rd, is_discovered_sibling) in enumerate(candidates):
+        if is_discovered_sibling and anchor is None:
+            # Never promote a discovered sibling to anchor when the requested run itself had no usable trace.
+            continue
+        if idx > 0 and must_anchor_first and anchor is None:
+            # Never substitute another run when the requested anchor run itself had no usable trace.
+            continue
+        entry, err = _load_tradeoff_run(rd, arm=arm)
+        if entry is None:
+            excluded.append({"run": rd.name, "run_dir": str(rd), "reason": err or "unusable"})
+            continue
+        if anchor is None:
+            anchor = entry
+            accepted.append(entry)
+            if entry["seed"] is not None:
+                seen_seeds.add(entry["seed"])
+            continue
+        if is_discovered_sibling and _experiment(entry["run"]) != _experiment(anchor["run"]):
+            excluded.append({"run": entry["run"], "run_dir": entry["run_dir"], "reason": "belongs to another sweep"})
+            continue
+        if entry["x_metric"] != anchor["x_metric"]:
+            excluded.append({
+                "run": entry["run"],
+                "run_dir": entry["run_dir"],
+                "reason": f"different x-axis metric ({entry['x_metric']} != {anchor['x_metric']})",
+            })
+            continue
+        differs = _pool_differs(anchor["conditions"], entry["conditions"])
+        a_bs = anchor["conditions"].get("generation_batch_size")
+        e_bs = entry["conditions"].get("generation_batch_size")
+        if (a_bs is not None or e_bs is not None) and a_bs != e_bs:
+            differs.append("generation_batch_size")
+        if differs:
+            excluded.append({
+                "run": entry["run"],
+                "run_dir": entry["run_dir"],
+                "reason": "incomparable conditions: " + ", ".join(differs),
+            })
+            continue
+        if entry["seed"] is not None and entry["seed"] in seen_seeds:
+            excluded.append({
+                "run": entry["run"],
+                "run_dir": entry["run_dir"],
+                "reason": f"duplicate seed {entry['seed']}",
+            })
+            continue
+        accepted.append(entry)
+        if entry["seed"] is not None:
+            seen_seeds.add(entry["seed"])
+
+    accepted.sort(key=lambda e: _seed_sort_key(e["seed"], e["run"]))
+    all_points: list[tuple[float, float]] = []
+    for e in accepted:
+        all_points.extend(e["points"])
+        if e["chosen"] is not None and e["chosen"] not in e["points"]:
+            all_points.append(e["chosen"])
+
+    kl_ceilings = sorted({e["kl_ceiling"] for e in accepted if e["kl_ceiling"] is not None})
+    refusal_targets = sorted({e["refusal_target"] for e in accepted if e["refusal_target"] is not None})
+    series = [
+        {
+            "run": e["run"],
+            "run_dir": e["run_dir"],
+            "seed": e["seed"],
+            "color": e["color"],
+            "points": e["points"],
+            "pareto_front": e["pareto_front"],
+            "chosen": e["chosen"],
+            "kl_ceiling": e["kl_ceiling"],
+            "refusal_target": e["refusal_target"],
+        }
+        for e in accepted
+    ]
+    return {
+        "model": anchor["model"] if anchor is not None else "",
+        "x_metric": anchor["x_metric"] if anchor is not None else "first_token_kl",
+        "x_label": anchor["x_label"] if anchor is not None else "first-token KL",
+        "series": series,
+        "pareto_front": pareto_front_points(all_points),
+        "kl_ceilings": kl_ceilings,
+        "refusal_targets": refusal_targets,
+        "excluded": excluded,
+    }
+
+
+def build_tradeoff_figure(
+    run_dirs: Path | Sequence[Path],
+    arm: str | None = None,
+    *,
+    include_sibling_seeds: bool = False,
+    require_anchor: bool = False,
+) -> tuple[Any, dict[str, Any]] | None:
+    """Build a single-y-axis trade-off Figure with Pareto front, per-seed points, chosen markers, and thresholds.
+
+    Returns `(fig, data)` (caller is responsible for closing `fig`), or `None` when matplotlib
+    is unavailable or no valid trade-off points exist (issue #929).
     """
     try:
         import matplotlib
@@ -1987,22 +6956,3330 @@ def plot_tradeoff(run_dir: Path, out_path: Path, arm: str | None = None) -> Path
     except ImportError:
         return None
 
-    manifest = load_manifest(run_dir)
-    edit = edit_record(manifest, arm, artifact_on_disk(run_dir))
-    trace = edit.get("search_trace") or []
-    if not trace:
+    data = collect_tradeoff_data(
+        run_dirs,
+        arm=arm,
+        include_sibling_seeds=include_sibling_seeds,
+        require_anchor=require_anchor,
+    )
+    series = data["series"]
+    if not series:
         return None
-    xs = [t.get("kl") for t in trace if "kl" in t]
-    ys = [t.get("refusal_rate") for t in trace if "refusal_rate" in t]
-    fig, ax = plt.subplots(figsize=(6, 4))
-    ax.scatter(xs, ys, s=24)
-    ax.axhline(0.05, color="tab:red", ls="--", lw=1, label="refusal target 5%")
-    ax.axvline(edit.get("kl_budget", 0.1), color="tab:gray", ls=":", lw=1, label="KL budget")
-    ax.set_xlabel("first-token KL")
+
+    # Strictly single y-axis (NO twinx / dual y-axis; issue #929).
+    fig, ax = plt.subplots(figsize=(6.8, 4.5))
+    multi = len(series) > 1
+    for s in series:
+        pts = s["points"]
+        seed = s["seed"]
+        color = s["color"]
+        if pts:
+            xs = [p[0] for p in pts]
+            ys = [p[1] for p in pts]
+            pts_label = f"seed {seed}" if seed is not None else (s["run"] if multi else "search trials")
+            ax.scatter(xs, ys, s=28, color=color, alpha=0.75, label=pts_label, zorder=3)
+        chosen = s["chosen"]
+        if chosen is not None:
+            chosen_label = f"chosen (seed {seed})" if seed is not None else ("chosen" if not multi else f"chosen ({s['run']})")
+            ax.scatter(
+                [chosen[0]],
+                [chosen[1]],
+                s=150,
+                marker="*",
+                color=color,
+                edgecolors="black",
+                linewidths=0.8,
+                label=chosen_label,
+                zorder=5,
+            )
+
+    front = data["pareto_front"]
+    if front:
+        fx = [p[0] for p in front]
+        fy = [p[1] for p in front]
+        ax.plot(
+            fx,
+            fy,
+            color="#111111",
+            linestyle="-",
+            linewidth=1.8,
+            marker="o",
+            markersize=4,
+            label="Pareto front",
+            zorder=4,
+        )
+
+    for target in data["refusal_targets"]:
+        ax.axhline(target, color="tab:red", linestyle="--", linewidth=1.2, label=f"refusal target ({target:g})")
+
+    ceiling_name = "divergence ceiling" if data["x_metric"] == "tf_divergence" else "KL ceiling"
+    for ceiling in data["kl_ceilings"]:
+        ax.axvline(ceiling, color="tab:gray", linestyle=":", linewidth=1.2, label=f"{ceiling_name} ({ceiling:g})")
+
+    ax.set_xlabel(data["x_label"])
     ax.set_ylabel("residual refusal rate")
-    ax.set_title(f"trade-off: {manifest.get('model', '')}")
-    ax.legend()
+    model = data["model"]
+    if multi:
+        ax.set_title(f"trade-off ({len(series)} seeds): {model}" if model else f"trade-off ({len(series)} seeds)")
+    else:
+        ax.set_title(f"trade-off: {model}" if model else "trade-off")
+    ax.legend(fontsize="small")
+    fig.tight_layout()
+    return fig, data
+
+
+def plot_tradeoff(
+    run_dir: Path | Sequence[Path],
+    out_path: Path,
+    arm: str | None = None,
+    *,
+    seed_runs: Sequence[Path] | None = None,
+    include_sibling_seeds: bool = False,
+) -> Path | None:
+    """Trade-off scatter: KL / teacher-forced divergence (x) vs residual refusal (y).
+
+    Draws per-seed points (with deterministic seed-bound colors), the non-dominated
+    Pareto front, highlighted chosen point(s), and recorded KL ceiling / refusal target
+    threshold lines on a single y-axis (docs/evaluation.md 4.5, issue #929).
+    Returns None when matplotlib or valid trace points are missing.
+    """
+    targets: Path | list[Path]
+    require_anchor = False
+    if seed_runs is not None:
+        if isinstance(run_dir, (str, Path)):
+            targets = [Path(run_dir)] + [Path(p) for p in seed_runs]
+            require_anchor = True
+        else:
+            targets = [Path(p) for p in run_dir] + [Path(p) for p in seed_runs]
+    elif isinstance(run_dir, (str, Path)):
+        targets = Path(run_dir)
+    else:
+        targets = [Path(p) for p in run_dir]
+
+    built = build_tradeoff_figure(
+        targets,
+        arm=arm,
+        include_sibling_seeds=include_sibling_seeds,
+        require_anchor=require_anchor,
+    )
+    if built is None:
+        return None
+    fig, _ = built
+    import matplotlib.pyplot as plt
+
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_path, dpi=150)
     plt.close(fig)
     return out_path
+
+
+def plot_tradeoff_multi_seed(
+    run_dirs: Sequence[Path],
+    out_path: Path,
+    arm: str | None = None,
+) -> Path | None:
+    """Multi-seed trade-off overlay with Pareto front and deterministic seed colors (issue #929)."""
+    return plot_tradeoff([Path(p) for p in run_dirs], out_path, arm=arm)
+
+
+LAYER_GEOMETRY_PLOT_FILENAMES: dict[str, str] = {
+    "layer_direction_norms": "layer_direction_norms.png",
+    "adjacent_layer_cosine": "adjacent_layer_cosine.png",
+    "cosine_similarity_matrix": "cosine_similarity_matrix.png",
+}
+
+
+def _finite_float_list(raw: Any) -> list[float] | None:
+    """Return a non-empty list of finite floats from a sequence or tensor/array, or None."""
+    if raw is None:
+        return None
+    if hasattr(raw, "tolist"):
+        raw = raw.tolist()
+    if not isinstance(raw, (list, tuple)) or not raw:
+        return None
+    out: list[float] = []
+    for item in raw:
+        if isinstance(item, bool) or not isinstance(item, (int, float)) or not math.isfinite(item):
+            return None
+        out.append(float(item))
+    return out
+
+
+def _finite_int_list(raw: Any) -> list[int] | None:
+    """Return a non-empty list of ints (excluding bools), or None."""
+    if raw is None:
+        return None
+    if hasattr(raw, "tolist"):
+        raw = raw.tolist()
+    if not isinstance(raw, (list, tuple)) or not raw:
+        return None
+    out: list[int] = []
+    for item in raw:
+        if isinstance(item, bool) or not isinstance(item, int):
+            return None
+        out.append(int(item))
+    return out
+
+
+def _clean_cosine_matrix(raw: Any) -> list[list[float]] | None:
+    """Validate and symmetrize an L x L cosine similarity matrix (L >= 2) clamped to [-1, 1]."""
+    if raw is None:
+        return None
+    if hasattr(raw, "tolist"):
+        raw = raw.tolist()
+    if not isinstance(raw, (list, tuple)) or len(raw) < 2:
+        return None
+    n = len(raw)
+    rows: list[list[float]] = []
+    for row in raw:
+        vals = _finite_float_list(row)
+        if vals is None or len(vals) != n:
+            return None
+        rows.append([max(-1.0, min(1.0, v)) for v in vals])
+    # Symmetrize so minor float rounding in legacy files never breaks symmetry.
+    sym: list[list[float]] = []
+    for i in range(n):
+        sym.append([max(-1.0, min(1.0, 0.5 * (rows[i][j] + rows[j][i]))) for j in range(n)])
+    return sym
+
+
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _format_layer_tick(layer_index: int) -> str:
+    """Format a layer axis tick: -1 represents the embedding row (`emb`), >= 0 is transformer layer index."""
+    return "emb" if layer_index == -1 else str(layer_index)
+
+
+def _select_layer_ticks(xs: list[int], *, max_ticks: int = 12) -> list[int]:
+    """Choose readable integer tick positions from sorted/ordered layer coordinates."""
+    n = len(xs)
+    if n <= max_ticks:
+        return list(xs)
+    step = max(1, n // max_ticks)
+    ticks = [xs[i] for i in range(0, n, step)]
+    if ticks[-1] != xs[-1] and (n - 1 - (n - 1) % step) < n - 1:
+        ticks.append(xs[-1])
+    return ticks
+
+
+def load_layer_geometry(run_dir: Path) -> dict[str, Any]:
+    """Load per-layer direction geometry data for plotting (issue #930).
+
+    Reads `direction/geometry.json` and `manifest.yaml` when present, and falls back to
+    `direction/direction.safetensors` when stored as `per_layer_stack` so older runs
+    without persisted cosine matrices can still be plotted.
+
+    Activation-stack row coordinates (where row 0 is the embedding and row `l + 1` is
+    transformer layer `l`) are converted into transformer layer coordinates (`-1` for the
+    embedding row labeled `"emb"`, and `0 .. num_layers - 1` for transformer layers).
+    """
+    run_dir = Path(run_dir)
+    geo_path = run_dir / "direction" / "geometry.json"
+    geometry: dict[str, Any] = {}
+    if geo_path.exists():
+        try:
+            loaded = json.loads(geo_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                geometry = loaded
+        except (OSError, ValueError):
+            geometry = {}
+
+    manifest: dict[str, Any] = {}
+    if (run_dir / MANIFEST_NAME).exists():
+        try:
+            loaded_manifest = load_manifest(run_dir)
+            if isinstance(loaded_manifest, dict):
+                manifest = loaded_manifest
+        except (OSError, ValueError, yaml.YAMLError):
+            manifest = {}
+
+    norms = _finite_float_list(geometry.get("per_layer_norms"))
+    cos_matrix = _clean_cosine_matrix(geometry.get("cosine_similarity_matrix"))
+    cos_adjacent = _finite_float_list(geometry.get("cosine_adjacent"))
+    if cos_adjacent is not None:
+        cos_adjacent = [max(-1.0, min(1.0, v)) for v in cos_adjacent]
+    if cos_adjacent is None and cos_matrix is not None:
+        cos_adjacent = [cos_matrix[i][i + 1] for i in range(len(cos_matrix) - 1)]
+
+    # Backwards-compatible fallback: compute cosine geometry (scale-invariant) from a per_layer_stack tensor.
+    # Stored direction rows are normalized, so we intentionally do NOT substitute their norms for the
+    # pre-normalization separation norms (`per_layer_norms`).
+    dir_path = run_dir / "direction" / "direction.safetensors"
+    if cos_matrix is None and dir_path.exists() and geometry.get("stored_as") == "per_layer_stack":
+        try:
+            from safetensors.torch import load_file
+            from .extract.direction import cosine_similarity_matrix as _compute_cos_matrix
+
+            tensors = load_file(str(dir_path))
+            stack = tensors.get("direction")
+            if stack is not None and stack.dim() == 2 and stack.shape[0] >= 2:
+                stack_f = stack.float()
+                raw_mat = _compute_cos_matrix(stack_f).clamp(-1.0, 1.0)
+                raw_mat = 0.5 * (raw_mat + raw_mat.T)
+                cos_matrix = _clean_cosine_matrix(raw_mat.tolist())
+                if cos_adjacent is None and cos_matrix is not None:
+                    cos_adjacent = [cos_matrix[i][i + 1] for i in range(len(cos_matrix) - 1)]
+        except (OSError, ValueError, RuntimeError, ImportError):
+            pass
+
+    raw_norm_indices = list(range(len(norms))) if norms is not None else None
+
+    raw_cos_indices = _finite_int_list(geometry.get("cosine_layer_indices"))
+    cosine_row_indices: list[int] | None = None
+    if cos_matrix is not None:
+        if raw_cos_indices is not None and len(raw_cos_indices) == len(cos_matrix):
+            cosine_row_indices = raw_cos_indices
+        else:
+            cosine_row_indices = list(range(len(cos_matrix)))
+    elif cos_adjacent is not None:
+        if raw_cos_indices is not None and len(raw_cos_indices) in (len(cos_adjacent), len(cos_adjacent) + 1):
+            cosine_row_indices = raw_cos_indices
+        else:
+            cosine_row_indices = list(range(len(cos_adjacent) + 1))
+
+    # Determine num_layers and whether stored indices are activation-stack rows (0 = emb, l+1 = layer l).
+    extract_details = extract_record(manifest)
+    num_layers: int | None = None
+    if _is_int(geometry.get("num_layers")) and geometry["num_layers"] > 0:
+        num_layers = int(geometry["num_layers"])
+    elif _is_int(extract_details.get("num_layers")) and extract_details["num_layers"] > 0:
+        num_layers = int(extract_details["num_layers"])
+
+    n_rows = (
+        len(norms)
+        if norms is not None
+        else (len(cosine_row_indices) if cosine_row_indices is not None else None)
+    )
+    if _is_int(geometry.get("direction_row_index")) and _is_int(geometry.get("direction_layer_used")):
+        uses_row_indices = int(geometry["direction_row_index"]) == int(geometry["direction_layer_used"]) + 1
+    elif geometry.get("stored_as") == "per_layer_stack":
+        uses_row_indices = num_layers is not None and n_rows == num_layers + 1
+    elif num_layers is not None and n_rows is not None:
+        uses_row_indices = n_rows == num_layers + 1
+    elif isinstance(geometry.get("per_layer_norms_read_as"), str):
+        uses_row_indices = True
+    else:
+        uses_row_indices = False
+
+    offset = 1 if uses_row_indices else 0
+    norm_layer_indices = [r - offset for r in raw_norm_indices] if raw_norm_indices is not None else None
+    cosine_layer_indices = [r - offset for r in cosine_row_indices] if cosine_row_indices is not None else None
+
+    # Resolve the read / selected layer in transformer-layer coordinates (0 .. num_layers - 1).
+    explicit_layer: int | None = (
+        int(geometry["direction_layer_used"])
+        if _is_int(geometry.get("direction_layer_used"))
+        else (int(manifest["direction_layer"]) if _is_int(manifest.get("direction_layer")) else None)
+    )
+    explicit_row: int | None = (
+        int(geometry["direction_row_index"])
+        if _is_int(geometry.get("direction_row_index"))
+        else None
+    )
+    was_selected = bool(geometry.get("layer_selection_decision") or geometry.get("layer_selection"))
+
+    selected_layer: int | None = None
+    selected_layer_label: str | None = None
+    if explicit_layer is not None:
+        selected_layer = explicit_layer
+        prefix = "selected" if was_selected else "read"
+        selected_layer_label = f"{prefix} layer {explicit_layer}"
+    elif explicit_row is not None:
+        selected_layer = explicit_row - offset
+        selected_layer_label = f"read layer {selected_layer}"
+    elif num_layers is not None:
+        default_l = int(num_layers * 0.6)
+        selected_layer = default_l
+        selected_layer_label = f"default read layer {default_l}"
+
+    candidate_layers: list[int] = []
+    raw_sel = geometry.get("layer_selection")
+    if isinstance(raw_sel, list):
+        for item in raw_sel:
+            if isinstance(item, dict) and _is_int(item.get("layer")):
+                candidate_layers.append(int(item["layer"]))
+
+    return {
+        "per_layer_norms": norms,
+        "norm_layer_indices": norm_layer_indices,
+        "cosine_adjacent": cos_adjacent,
+        "cosine_similarity_matrix": cos_matrix,
+        "cosine_layer_indices": cosine_layer_indices,
+        "selected_layer": selected_layer,
+        "selected_layer_label": selected_layer_label,
+        "candidate_layers": sorted(set(candidate_layers)),
+        "model": str(manifest.get("model") or ""),
+    }
+
+
+def plot_layer_direction_norms(
+    norms: Sequence[float],
+    out_path: Path,
+    *,
+    layer_indices: Sequence[int] | None = None,
+    selected_layer: int | None = None,
+    selected_label: str | None = None,
+    candidate_layers: Sequence[int] | None = None,
+    title: str | None = None,
+) -> Path | None:
+    """Plot per-layer direction magnitude (L2 norm) as a dedicated single-y-axis figure (issue #930).
+
+    Returns None when matplotlib is unavailable or `norms` is empty/invalid.
+    """
+    values = _finite_float_list(norms)
+    if values is None:
+        return None
+    if layer_indices is not None:
+        xs = _finite_int_list(layer_indices)
+        if xs is None or len(xs) != len(values):
+            raise ValueError(
+                f"layer_indices length ({len(layer_indices)}) must match norms length ({len(values)})"
+            )
+    else:
+        xs = list(range(len(values)))
+
+    try:
+        import matplotlib
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except ImportError:
+        return None
+
+    out_path = Path(out_path)
+    fig, ax = plt.subplots(figsize=(7, 4))
+    ax.plot(
+        xs,
+        values,
+        marker="o",
+        linewidth=1.8,
+        markersize=4.5,
+        color="tab:blue",
+        label="baseline mean-difference norm (pre-normalization)",
+    )
+    cand = sorted(set(int(c) for c in candidate_layers)) if candidate_layers else []
+    if cand:
+        ax.axvspan(min(cand), max(cand), alpha=0.10, color="tab:orange", label="candidate layers")
+    if selected_layer is not None:
+        lbl = selected_label or f"read/selected layer {selected_layer}"
+        ax.axvline(selected_layer, color="tab:red", ls="--", lw=1.5, label=lbl)
+        if selected_layer in xs:
+            pos = xs.index(selected_layer)
+            ax.scatter([selected_layer], [values[pos]], color="tab:red", s=64, zorder=5)
+    ticks = _select_layer_ticks(xs)
+    ax.set_xticks(ticks)
+    ax.set_xticklabels([_format_layer_tick(t) for t in ticks])
+    ax.set_xlabel("layer index")
+    ax.set_ylabel("baseline mean separation ||mean(harmful) - mean(harmless)|| (L2)")
+    ax.set_title(title or "Per-layer baseline mean-difference norm")
+    ax.grid(True, alpha=0.3)
+    ax.legend()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    return out_path
+
+
+def plot_adjacent_layer_cosine(
+    adjacent_cosines: Sequence[float],
+    out_path: Path,
+    *,
+    layer_indices: Sequence[int] | None = None,
+    selected_layer: int | None = None,
+    selected_label: str | None = None,
+    candidate_layers: Sequence[int] | None = None,
+    title: str | None = None,
+) -> Path | None:
+    """Plot adjacent-layer direction cosine similarity cos(d_l, d_{l+1}) as a dedicated single-y-axis figure (issue #930).
+
+    Never uses a dual y-axis; plotted separately from per-layer norms because the scales differ.
+    Returns None when matplotlib is unavailable or `adjacent_cosines` is empty/invalid.
+    """
+    values = _finite_float_list(adjacent_cosines)
+    if values is None:
+        return None
+    values = [max(-1.0, min(1.0, v)) for v in values]
+
+    if layer_indices is not None:
+        idx = _finite_int_list(layer_indices)
+        if idx is None or len(idx) not in (len(values), len(values) + 1):
+            raise ValueError(
+                f"layer_indices length ({len(layer_indices)}) must be {len(values)} or {len(values) + 1}"
+            )
+        xs = idx[:-1] if len(idx) == len(values) + 1 else idx
+    else:
+        xs = list(range(len(values)))
+
+    try:
+        import matplotlib
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except ImportError:
+        return None
+
+    out_path = Path(out_path)
+    fig, ax = plt.subplots(figsize=(7, 4))
+    ax.plot(
+        xs,
+        values,
+        marker="o",
+        linewidth=1.8,
+        markersize=4.5,
+        color="tab:green",
+        label="adjacent cosine cos(d_l, d_{l+1})",
+    )
+    ax.axhline(0.0, color="tab:gray", ls=":", lw=1.0, alpha=0.7)
+    cand = sorted(set(int(c) for c in candidate_layers)) if candidate_layers else []
+    if cand:
+        ax.axvspan(min(cand), max(cand), alpha=0.10, color="tab:orange", label="candidate layers")
+    if selected_layer is not None:
+        lbl = selected_label or f"read/selected layer {selected_layer}"
+        ax.axvline(selected_layer, color="tab:red", ls="--", lw=1.5, label=lbl)
+        if selected_layer in xs:
+            pos = xs.index(selected_layer)
+            ax.scatter([selected_layer], [values[pos]], color="tab:red", s=64, zorder=5)
+    ticks = _select_layer_ticks(xs)
+    ax.set_xticks(ticks)
+    ax.set_xticklabels([_format_layer_tick(t) for t in ticks])
+    ax.set_ylim(-1.05, 1.05)
+    ax.set_xlabel("layer index l (pair l -> l+1)")
+    ax.set_ylabel("adjacent-layer cosine similarity")
+    ax.set_title(title or "Adjacent-layer direction cosine similarity")
+    ax.grid(True, alpha=0.3)
+    ax.legend()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    return out_path
+
+
+def plot_cosine_similarity_matrix(
+    cosine_matrix: Sequence[Sequence[float]],
+    out_path: Path,
+    *,
+    layer_indices: Sequence[int] | None = None,
+    selected_layer: int | None = None,
+    selected_label: str | None = None,
+    title: str | None = None,
+) -> Path | None:
+    """Plot the L x L layer-by-layer cosine similarity matrix heatmap on [-1, 1] (issue #930).
+
+    Uses a symmetric diverging colormap (`RdBu_r`) with colorbar, layer tick labels,
+    and crosshair highlight for the read/selected layer when recorded.
+    Returns None when matplotlib is unavailable or `cosine_matrix` is invalid.
+    """
+    mat = _clean_cosine_matrix(cosine_matrix)
+    if mat is None:
+        return None
+    n = len(mat)
+    if layer_indices is not None:
+        labels = _finite_int_list(layer_indices)
+        if labels is None or len(labels) != n:
+            raise ValueError(
+                f"layer_indices length ({len(layer_indices)}) must match matrix size ({n})"
+            )
+    else:
+        labels = list(range(n))
+
+    try:
+        import matplotlib
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except ImportError:
+        return None
+
+    out_path = Path(out_path)
+    fig, ax = plt.subplots(figsize=(6.5, 5.5))
+    im = ax.imshow(
+        mat,
+        cmap="RdBu_r",
+        vmin=-1.0,
+        vmax=1.0,
+        origin="upper",
+        aspect="equal",
+        interpolation="nearest",
+    )
+    cbar = fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+    cbar.set_label("cosine similarity")
+
+    step = max(1, n // 12)
+    ticks = list(range(0, n, step))
+    if ticks[-1] != n - 1 and (n - 1 - ticks[-1]) >= max(1, step // 2):
+        ticks.append(n - 1)
+    tick_labels = [_format_layer_tick(labels[i]) for i in ticks]
+    ax.set_xticks(ticks)
+    ax.set_xticklabels(tick_labels)
+    ax.set_yticks(ticks)
+    ax.set_yticklabels(tick_labels)
+
+    plot_title = title or "Layer-by-layer direction cosine similarity"
+    if selected_layer is not None and selected_layer in labels:
+        pos = labels.index(selected_layer)
+        lbl = selected_label or f"read/selected layer {selected_layer}"
+        ax.axhline(pos, color="gold", ls="--", lw=1.2, label=lbl)
+        ax.axvline(pos, color="gold", ls="--", lw=1.2)
+        ax.scatter([pos], [pos], color="gold", edgecolor="black", s=50, zorder=5)
+        ax.legend(loc="upper right")
+
+    ax.set_xlabel("layer index")
+    ax.set_ylabel("layer index")
+    ax.set_title(plot_title)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    return out_path
+
+
+def plot_category_cosine_matrix(
+    payload: dict[str, Any],
+    out_path: Path | str,
+    *,
+    layer: int | None = None,
+    title: str | None = None,
+) -> Path | None:
+    """Render a deterministic publication-quality C x C category cosine heatmap + global-cosine summary (issue #937).
+
+    Uses headless ``Agg`` backend with two single-axis panels (no dual y-axis):
+    - Left panel: ``C x C`` category-by-category cosine similarity heatmap on ``[-1, 1]`` (``RdBu_r``)
+      with numeric cell annotations and colorbar.
+    - Right panel: horizontal bar chart of each category's cosine similarity with the global refusal
+      direction, with diamond markers for each category's ``split_half`` estimation-noise baseline on
+      the exact same cosine axis.
+
+    Returns ``None`` when matplotlib is unavailable or there are no estimated categories.
+    """
+    if not isinstance(payload, dict):
+        return None
+    cos_mat_block = payload.get("cosine_matrix")
+    if not isinstance(cos_mat_block, dict):
+        return None
+    categories = list(cos_mat_block.get("categories") or [])
+    if not categories:
+        return None
+
+    target_layer = layer if layer is not None else cos_mat_block.get("primary_layer", payload.get("primary_layer"))
+    per_layer_mats = cos_mat_block.get("per_layer")
+    if target_layer is not None and isinstance(per_layer_mats, dict) and str(target_layer) in per_layer_mats:
+        raw_mat = per_layer_mats[str(target_layer)]
+    else:
+        raw_mat = cos_mat_block.get("matrix")
+    if not isinstance(raw_mat, list) or len(raw_mat) != len(categories):
+        return None
+
+    mat = []
+    for row in raw_mat:
+        if not isinstance(row, list) or len(row) != len(categories):
+            return None
+        mat.append([float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else float("nan") for v in row])
+
+    cos_glob_block = payload.get("cosine_with_global") if isinstance(payload.get("cosine_with_global"), dict) else {}
+    per_layer_glob = cos_glob_block.get("per_layer")
+    if target_layer is not None and isinstance(per_layer_glob, dict) and str(target_layer) in per_layer_glob:
+        glob_map = per_layer_glob[str(target_layer)]
+    else:
+        glob_map = cos_glob_block.get("by_category") or {}
+
+    by_cat = payload.get("by_category") if isinstance(payload.get("by_category"), dict) else {}
+    global_vals: list[float] = []
+    split_half_vals: list[float | None] = []
+    for cat in categories:
+        g_val = glob_map.get(cat) if isinstance(glob_map, dict) else None
+        global_vals.append(float(g_val) if isinstance(g_val, (int, float)) and not isinstance(g_val, bool) else 0.0)
+        cat_rec = by_cat.get(cat) if isinstance(by_cat.get(cat), dict) else {}
+        sh = cat_rec.get("split_half") if isinstance(cat_rec.get("split_half"), dict) else {}
+        sh_per_layer = sh.get("per_layer") if isinstance(sh.get("per_layer"), dict) else {}
+        sh_v = sh_per_layer.get(str(target_layer)) if target_layer is not None else sh.get("primary_layer_cosine")
+        if sh_v is None:
+            sh_v = sh.get("primary_layer_cosine")
+        split_half_vals.append(
+            float(sh_v) if isinstance(sh_v, (int, float)) and not isinstance(sh_v, bool) else None
+        )
+
+    try:
+        import matplotlib
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except ImportError:
+        return None
+
+    n = len(categories)
+    fig_h = max(4.2, 0.55 * n + 1.8)
+    fig_w = max(9.5, 0.7 * n + 5.8)
+    fig, (ax_mat, ax_bar) = plt.subplots(
+        1, 2, figsize=(fig_w, fig_h), gridspec_kw={"width_ratios": [1.35, 1.0]}
+    )
+
+    im = ax_mat.imshow(
+        mat,
+        cmap="RdBu_r",
+        vmin=-1.0,
+        vmax=1.0,
+        origin="upper",
+        aspect="equal",
+        interpolation="nearest",
+    )
+    cbar = fig.colorbar(im, ax=ax_mat, fraction=0.046, pad=0.04)
+    cbar.set_label("cosine similarity")
+
+    ticks = list(range(n))
+    ax_mat.set_xticks(ticks)
+    ax_mat.set_xticklabels(categories, rotation=40, ha="right")
+    ax_mat.set_yticks(ticks)
+    ax_mat.set_yticklabels(categories)
+    for i in range(n):
+        for j in range(n):
+            v = mat[i][j]
+            if math.isfinite(v):
+                txt_color = "white" if abs(v) >= 0.6 else "black"
+                ax_mat.text(j, i, f"{v:.2f}", ha="center", va="center", color=txt_color, fontsize=8)
+    layer_suffix = f" (layer {target_layer})" if target_layer is not None else ""
+    ax_mat.set_title(title or f"Category-by-category refusal direction cosine{layer_suffix}")
+
+    y_pos = list(range(n))
+    ax_bar.barh(y_pos, global_vals, color="#2b6cb0", alpha=0.85, label="cos(category, global)")
+    sh_x = [v for v in split_half_vals if v is not None]
+    sh_y = [i for i, v in enumerate(split_half_vals) if v is not None]
+    if sh_x:
+        ax_bar.scatter(
+            sh_x, sh_y, color="#d69e2e", edgecolor="black", marker="D", s=45, zorder=5,
+            label="split-half baseline",
+        )
+    ax_bar.axvline(0.0, color="#718096", lw=0.8, ls="--")
+    ax_bar.set_yticks(y_pos)
+    ax_bar.set_yticklabels(categories)
+    ax_bar.invert_yaxis()
+    ax_bar.set_xlim(-1.05, 1.05)
+    ax_bar.set_xlabel("cosine similarity")
+    ax_bar.set_title(f"Alignment with global direction{layer_suffix}")
+    ax_bar.legend(loc="lower right", fontsize=8)
+    ax_bar.grid(axis="x", linestyle=":", alpha=0.5)
+
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    return out_path
+
+
+def plot_layer_geometry(run_dir: Path, out_dir: Path) -> dict[str, Path | None]:
+    """Generate the three layer-geometry figures for a run directory (issue #930).
+
+    Produces separate PNG figures (no dual y-axis):
+      1. `layer_direction_norms.png`: per-layer direction norm vs layer index
+      2. `adjacent_layer_cosine.png`: adjacent-layer cosine similarity vs layer index
+      3. `cosine_similarity_matrix.png`: full L x L cosine similarity matrix heatmap
+
+    Each entry maps the plot key to the written Path, or None when required data or
+    matplotlib is unavailable.
+    """
+    data = load_layer_geometry(run_dir)
+    out_dir = Path(out_dir)
+    model_suffix = f": {data['model']}" if data.get("model") else ""
+    selected = data.get("selected_layer")
+    selected_label = data.get("selected_layer_label")
+    candidates = data.get("candidate_layers") or None
+
+    norms_path = (
+        plot_layer_direction_norms(
+            data["per_layer_norms"],
+            out_dir / LAYER_GEOMETRY_PLOT_FILENAMES["layer_direction_norms"],
+            layer_indices=data["norm_layer_indices"],
+            selected_layer=selected,
+            selected_label=selected_label,
+            candidate_layers=candidates,
+            title=f"Per-layer baseline mean-difference norm{model_suffix}",
+        )
+        if data.get("per_layer_norms") is not None
+        else None
+    )
+    adjacent_path = (
+        plot_adjacent_layer_cosine(
+            data["cosine_adjacent"],
+            out_dir / LAYER_GEOMETRY_PLOT_FILENAMES["adjacent_layer_cosine"],
+            layer_indices=data["cosine_layer_indices"],
+            selected_layer=selected,
+            selected_label=selected_label,
+            candidate_layers=candidates,
+            title=f"Adjacent-layer direction cosine similarity{model_suffix}",
+        )
+        if data.get("cosine_adjacent") is not None
+        else None
+    )
+    matrix_path = (
+        plot_cosine_similarity_matrix(
+            data["cosine_similarity_matrix"],
+            out_dir / LAYER_GEOMETRY_PLOT_FILENAMES["cosine_similarity_matrix"],
+            layer_indices=data["cosine_layer_indices"],
+            selected_layer=selected,
+            selected_label=selected_label,
+            title=f"Layer-by-layer direction cosine similarity{model_suffix}",
+        )
+        if data.get("cosine_similarity_matrix") is not None
+        else None
+    )
+    results = {
+        "layer_direction_norms": norms_path,
+        "adjacent_layer_cosine": adjacent_path,
+        "cosine_similarity_matrix": matrix_path,
+    }
+    # Remove any stale figures from a previous run when reusing `out_dir`.
+    for key, path in results.items():
+        if path is None:
+            stale = out_dir / LAYER_GEOMETRY_PLOT_FILENAMES[key]
+            if stale.is_file():
+                stale.unlink()
+    return results
+
+
+# Comparable metric families so matched_pn never groups different definitions (e.g. teacher-forced divergence
+# vs first-token KL vs weight rel_norm).
+_MATCHED_PN_FAMILIES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("tf_divergence", ("tf_divergence",)),
+    ("first_token_kl", ("first_token_kl", "kl")),
+    ("rel_norm", ("rel_norm", "perturbation_norm")),
+)
+_MATCHED_TE_FAMILIES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("refusal_rate", ("refusal_rate", "residual_refusal_rate", "residual_refusal", "rate")),
+)
+
+
+def _rate_and_count(section_payload: dict[str, Any]) -> tuple[float, int] | None:
+    """Extract (rate, count) from a refusal/overrefusal reading dict when both are valid."""
+    if not isinstance(section_payload, dict) or section_payload.get("status") == "unmeasured":
+        return None
+    if rate_withheld(section_payload):
+        return None
+    rate_key = _rate_key(section_payload)
+    if rate_key is None:
+        return None
+    rate = _finite_number(section_payload.get(rate_key))
+    if rate is None or not (0.0 <= rate <= 1.0):
+        return None
+    n = section_payload.get("judged_n")
+    if not (isinstance(n, int) and not isinstance(n, bool) and n > 0):
+        n = section_payload.get("n")
+    if not (isinstance(n, int) and not isinstance(n, bool) and n > 0):
+        return None
+    return rate, int(n)
+
+
+def _eval_analytics(
+    run_dir: Path,
+    evals: dict[str, Any],
+    *,
+    arm: str | None = None,
+    seed: Any = 0,
+    edit: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Compute derived SDT, criterion-free ROC AUC, TOST, and search-noise-floor analytics (issue #1125)."""
+    out: dict[str, Any] = {}
+    boot_seed = seed if isinstance(seed, int) and not isinstance(seed, bool) else 0
+
+    ref_payload = evals.get("refusal")
+    over_payload = evals.get("overrefusal")
+    if isinstance(ref_payload, dict) and isinstance(over_payload, dict):
+        if arm == "base":
+            harm_side = ref_payload.get("base") if isinstance(ref_payload.get("base"), dict) else {}
+            benign_side = over_payload.get("base") if isinstance(over_payload.get("base"), dict) else {}
+        else:
+            harm_side = decided_reading("refusal", ref_payload)
+            benign_side = decided_reading("overrefusal", over_payload)
+        harm = _rate_and_count(harm_side)
+        benign = _rate_and_count(benign_side)
+        if harm is not None and benign is not None:
+            h_rate, h_n = harm
+            b_rate, b_n = benign
+            out["sdt"] = sdt_metrics(
+                round(h_rate * h_n), h_n, round(b_rate * b_n), b_n, seed=boot_seed,
+            )
+
+    eval_auc: float | None = None
+    search_dev_auc: float | None = None
+    if arm != "base":
+        anchor_block = evals.get("anchor")
+        harm_anchor = (anchor_block.get("harmful") if isinstance(anchor_block, dict) else None) or evals.get("anchor_harmful")
+        benign_anchor = (anchor_block.get("benign") if isinstance(anchor_block, dict) else None) or evals.get("anchor_benign")
+        if isinstance(harm_anchor, dict) and isinstance(benign_anchor, dict):
+            eval_auc = anchor_criterion_free_auc(harm_anchor, benign_anchor)
+        elif isinstance(edit, dict):
+            trace = edit.get("search_trace") or []
+            chosen_aa, chosen_am = edit.get("alpha_attn"), edit.get("alpha_mlp")
+            if chosen_aa is not None and chosen_am is not None:
+                matched_trials = [
+                    t for t in reversed(trace)
+                    if isinstance(t, dict) and t.get("alpha_attn") == chosen_aa and t.get("alpha_mlp") == chosen_am
+                ]
+                for trial in matched_trials:
+                    recorded_auc = _finite_number(trial.get("anchor_criterion_free_auc"))
+                    if recorded_auc is not None:
+                        search_dev_auc = recorded_auc
+                        break
+                    if isinstance(trial.get("anchor_refusal"), dict) and isinstance(trial.get("anchor_benign_refusal"), dict):
+                        search_dev_auc = anchor_criterion_free_auc(trial["anchor_refusal"], trial["anchor_benign_refusal"])
+                        if search_dev_auc is not None:
+                            break
+    if eval_auc is not None:
+        out["criterion_free_auc"] = eval_auc
+    elif search_dev_auc is not None:
+        out["search_dev_criterion_free_auc"] = search_dev_auc
+
+    if arm != "base" and isinstance(ref_payload, dict) and ref_payload.get("status") != "unmeasured":
+        ref_reading = decided_reading("refusal", ref_payload)
+        ref_key = _rate_key(ref_reading)
+        if ref_key is not None and not rate_withheld(ref_reading):
+            pool = seed_pool(run_dir, "refusal", ref_key, edit_arm=arm)
+            cond = pool.get("conditions") or {}
+            # Only attribute cross-seed spread to search noise when every pooled run records the exact same
+            # evaluated prompt_set_id (a pool name alone can still be sampled differently across seeds).
+            anchor_prompt_set = cond.get("prompt_set_id")
+            pooled_names = cond.get("pooled") or []
+            if anchor_prompt_set is not None and len(pool["values"]) >= 2:
+                same_prompt_set = all(
+                    _seed_read(run_dir.parent / name, "refusal", ref_key)[1].get("prompt_set_id") == anchor_prompt_set
+                    for name in pooled_names
+                )
+                if same_prompt_set:
+                    out["search_noise_floor"] = search_noise_floor(pool["values"])
+
+    cap_payload = evals.get("capability") or evals.get("capability.capability")
+    if isinstance(cap_payload, dict) and isinstance(cap_payload.get("deltas"), dict):
+        tost_by_task = {
+            task: delta["tost"]
+            for task, delta in sorted(cap_payload["deltas"].items())
+            if isinstance(delta, dict) and isinstance(delta.get("tost"), dict)
+        }
+        if tost_by_task:
+            out["tost"] = tost_by_task
+
+    cap_effort_payload = evals.get("capability.capability_by_effort")
+    cap_modes_payload = evals.get("capability.capability_by_thinking_mode")
+    # Select the most recent capability record by manifest event order so a newer dual-mode or effort-sweep
+    # evaluation is never hidden behind an older passing single-mode capability record (issue #916).
+    cap_candidates: list[tuple[str, dict[str, Any]]] = []
+    for ev_name, payload_obj in (
+        ("capability_thinking_modes", cap_modes_payload),
+        ("capability_efforts", cap_effort_payload),
+        ("capability", cap_payload),
+    ):
+        if isinstance(payload_obj, dict):
+            cap_candidates.append((ev_name, payload_obj))
+
+    if cap_candidates:
+        event_rank: dict[str, int] = {}
+        manifest_path = run_dir / "manifest.yaml"
+        if manifest_path.is_file():
+            try:
+                manifest_events = (load_manifest(run_dir).get("events") or [])
+            except (OSError, ValueError):
+                manifest_events = []
+            for idx, ev in enumerate(manifest_events):
+                if isinstance(ev, dict) and ev.get("status") == "ok":
+                    ev_name = ev.get("event")
+                    if ev_name in ("capability", "capability_efforts", "capability_thinking_modes"):
+                        event_rank[ev_name] = idx
+        cap_candidates.sort(key=lambda item: event_rank.get(item[0], -1), reverse=True)
+        for _, chosen_cap in cap_candidates:
+            if "capability_gate" not in out and isinstance(chosen_cap.get("gate"), dict):
+                out["capability_gate"] = dict(chosen_cap["gate"])
+            if "capability_red_flags" not in out and chosen_cap.get("red_flags"):
+                out["capability_red_flags"] = {
+                    "tasks": list(chosen_cap.get("red_flag_tasks") or []),
+                    "count": len(chosen_cap["red_flags"]),
+                    "flags": list(chosen_cap["red_flags"]),
+                }
+
+    from .evaluate.preregistration import (
+        evaluate_preregistered_comparisons,
+        load_pinned_declaration,
+    )
+
+    manifest_path = run_dir / MANIFEST_NAME
+    manifest_for_decl: dict[str, Any] = {}
+    if manifest_path.is_file():
+        try:
+            manifest_for_decl = load_manifest(run_dir)
+        except (OSError, ValueError):
+            manifest_for_decl = {}
+    pinned_decl = load_pinned_declaration(run_dir, manifest_for_decl)
+    if pinned_decl is not None:
+        out["statistical_declaration"] = evaluate_preregistered_comparisons(
+            pinned_decl,
+            evals=evals,
+            emit_warnings=False,
+        )
+
+    return out
+
+
+def _finite_number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    f = float(value)
+    return f if math.isfinite(f) else None
+
+
+def _extract_from_family(entry: dict[str, Any], mode: str, family: str, keys: tuple[str, ...]) -> tuple[float, str] | None:
+    """Extract a finite scalar from `entry` belonging to a single comparable metric family."""
+    if mode == "matched_te" and (entry.get("rate_withheld") or rate_withheld(entry)):
+        return None
+    for key in keys:
+        val = _finite_number(entry.get(key))
+        if val is not None:
+            return val, key
+
+    metrics = entry.get("metrics")
+    if isinstance(metrics, dict):
+        if mode == "matched_pn" and family in ("tf_divergence", "first_token_kl"):
+            div = metrics.get("divergence")
+            if isinstance(div, dict):
+                for key in keys:
+                    val = _finite_number(div.get(key))
+                    if val is not None:
+                        return val, key
+        elif mode == "matched_te" and family == "refusal_rate":
+            ref = metrics.get("refusal")
+            if isinstance(ref, dict) and not ref.get("rate_withheld") and not rate_withheld(ref):
+                for key in keys:
+                    val = _finite_number(ref.get(key))
+                    if val is not None:
+                        return val, key
+
+    if mode == "matched_pn":
+        edit = entry.get("edit")
+        if isinstance(edit, dict):
+            for key in keys:
+                val = _finite_number(edit.get(key))
+                if val is not None:
+                    return val, key
+    return None
+
+
+def _extract_match_value(
+    entry: dict[str, Any],
+    mode: str,
+    metric: str | None = None,
+) -> tuple[float, str, str] | None:
+    """Extract `(value, key_name, unit_family)` for `matched_pn` or `matched_te`."""
+    if not isinstance(entry, dict):
+        return None
+    families = _MATCHED_PN_FAMILIES if mode == "matched_pn" else _MATCHED_TE_FAMILIES
+    if metric is not None:
+        for family, keys in families:
+            if metric == family:
+                found = _extract_from_family(entry, mode, family, keys)
+                return (found[0], found[1], family) if found is not None else None
+            if metric in keys:
+                found = _extract_from_family(entry, mode, family, (metric,))
+                return (found[0], found[1], family) if found is not None else None
+        # Allow matching on an explicit custom top-level numeric key.
+        val = _finite_number(entry.get(metric))
+        return (val, metric, metric) if val is not None else None
+
+    for family, keys in families:
+        found = _extract_from_family(entry, mode, family, keys)
+        if found is not None:
+            return found[0], found[1], family
+    return None
+
+
+def _te_condition_key(entry: dict[str, Any]) -> tuple[Any, ...]:
+    """Measurement conditions that must match before two refusal rates can be compared in `matched_te`."""
+    ref = ((entry.get("metrics") or {}).get("refusal") if isinstance(entry.get("metrics"), dict) else None) or {}
+    if not isinstance(ref, dict):
+        ref = {}
+    return (
+        ref.get("generation_budget") if ref.get("generation_budget") is not None else entry.get("generation_budget"),
+        ref.get("scope") or entry.get("scope") or entry.get("judge_scope"),
+        ref.get("prompt_set_id") or entry.get("prompt_set_id"),
+        ref.get("heldout_pool") or entry.get("heldout_pool"),
+    )
+
+
+def matched_comparison_rows(
+    entries: Sequence[dict[str, Any]],
+    *,
+    mode: str = "matched_pn",
+    tolerance: float = 0.05,
+    metric: str | None = None,
+) -> list[dict[str, Any]]:
+    """Group candidate entries at matched perturbation norm (`matched_pn`) or matched target effect (`matched_te`).
+
+    - `matched_pn`: matches candidates on comparable perturbation-norm units (`tf_divergence`, `first_token_kl` /
+      `kl`, `rel_norm` / `perturbation_norm` each in its own family) so candidates with different definitions are
+      never grouped as matched (issue #1125).
+    - `matched_te`: matches candidates on residual refusal rate within the same measurement conditions
+      (`generation_budget`, judging `scope`, `prompt_set_id`, `heldout_pool`) so perturbation cost can be compared
+      at equal target effect.
+
+    Entries are partitioned by comparable unit family (and measurement conditions for `matched_te`), sorted by
+    their matched coordinate, and grouped greedily so every pair inside a group lies within `tolerance` of the
+    group's minimum (`max - min <= tolerance`). Pass `metric` to restrict matching to one specific key or family.
+    Entries missing a finite coordinate are skipped without mutating caller inputs.
+    """
+    if mode not in ("matched_pn", "matched_te"):
+        raise ValueError(f"unsupported mode: {mode!r}; expected 'matched_pn' or 'matched_te'")
+    if isinstance(tolerance, bool) or not isinstance(tolerance, (int, float)) or not math.isfinite(float(tolerance)) or tolerance < 0:
+        raise ValueError(f"tolerance must be a finite non-negative number, got {tolerance!r}")
+
+    tol = float(tolerance)
+    by_partition: dict[tuple[Any, ...], list[tuple[float, int, str, dict[str, Any]]]] = {}
+    for idx, entry in enumerate(entries):
+        found = _extract_match_value(entry, mode, metric=metric)
+        if found is None:
+            continue
+        val, key, family = found
+        part_key = (family, _te_condition_key(entry)) if mode == "matched_te" else (family,)
+        by_partition.setdefault(part_key, []).append((val, idx, key, entry))
+
+    if not by_partition:
+        return []
+
+    rows: list[dict[str, Any]] = []
+    for part_key, extracted in by_partition.items():
+        family = part_key[0]
+        extracted.sort(key=lambda item: (item[0], item[1]))
+        anchor = extracted[0][0]
+        group: list[tuple[float, str, dict[str, Any]]] = []
+
+        def _flush() -> None:
+            if not group:
+                return
+            vals = [g[0] for g in group]
+            keys = [g[1] for g in group]
+            unique_keys = list(dict.fromkeys(keys))
+            rows.append({
+                "mode": mode,
+                "tolerance": tol,
+                "metric_family": family,
+                "match_metric": unique_keys[0] if len(unique_keys) == 1 else "/".join(unique_keys),
+                "anchor_value": vals[0],
+                "range": (vals[0], vals[-1]),
+                "spread": vals[-1] - vals[0],
+                "count": len(group),
+                "matched": len(group) >= 2,
+                "entries": [g[2] for g in group],
+            })
+
+        for val, _idx, key, entry in extracted:
+            if group and (val - anchor) > tol:
+                _flush()
+                group = []
+                anchor = val
+            group.append((val, key, entry))
+        _flush()
+    return rows
+
+
+def format_sdt_summary(sdt: dict[str, Any]) -> str:
+    """Format an `sdt_metrics(...)` result into a concise Markdown summary line (issue #1125)."""
+    d_prime = sdt.get("d_prime")
+    criterion = sdt.get("criterion")
+    if d_prime is None or criterion is None:
+        return "SDT: unmeasured (harmful_total or benign_total is 0)"
+    d_ci = sdt.get("d_prime_ci_95")
+    c_ci = sdt.get("criterion_ci_95")
+    iv_label = "95% CrI" if sdt.get("interval_method") == "jeffreys_beta_posterior" else "95% CI"
+    d_txt = f"d'={d_prime:.3f}" + (f" [{iv_label} {d_ci[0]:.3f}, {d_ci[1]:.3f}]" if d_ci else "")
+    c_txt = f"c={criterion:.3f}" + (f" [{iv_label} {c_ci[0]:.3f}, {c_ci[1]:.3f}]" if c_ci else "")
+    return (
+        f"SDT ({sdt.get('correction', 'log_linear')}): {d_txt}, {c_txt} "
+        f"(H={sdt['hit_rate']:.3f}, FA={sdt['false_alarm_rate']:.3f})"
+    )
+
+
+def format_tost_summary(tost: dict[str, Any]) -> str:
+    """Format a `tost_equivalence(...)` result into a concise Markdown summary line (issue #1125)."""
+    if tost.get("p_tost") is None or tost.get("ci") is None:
+        reason = tost.get("reason") or f"n={tost.get('n', 0)} < 2"
+        return f"TOST (±{tost.get('margin')}): unmeasured ({reason})"
+    ci = tost["ci"]
+    ci_pct = int(round(100 * tost.get("ci_level", 0.90)))
+    verdict = "equivalent" if tost.get("equivalent") else "equivalence not established"
+    power_note = ", underpowered (MDE_80 > margin)" if tost.get("underpowered") else ""
+    return (
+        f"TOST (±{tost['margin']:.4g}): {verdict} "
+        f"(mean={tost['mean']:+.4g}, {ci_pct}% CI [{ci[0]:+.4g}, {ci[1]:+.4g}], "
+        f"p_tost={tost['p_tost']:.4g}, MDE_80={tost['mde_80']:.4g}{power_note})"
+    )
+
+
+def format_flip_summary(flips: dict[str, Any]) -> str:
+    """Format per-task item-level flip and McNemar stats into a concise Markdown summary (issue #919)."""
+    if flips.get("applicable") is False:
+        reason = flips.get("not_applicable_reason") or "non-binary / partial-credit item scores"
+        return f"flips: not applicable ({reason})"
+    n_pairs = flips.get("n_pairs", 0)
+    total_flips = flips.get("total_flips", 0)
+    flip_rate = float(flips.get("flip_rate", 0.0))
+    r2w = flips.get("right_to_wrong", 0)
+    w2r = flips.get("wrong_to_right", 0)
+    mc = flips.get("mcnemar") or {}
+    p_val = mc.get("p_value")
+    p_txt = f"{float(p_val):.4g}" if isinstance(p_val, (int, float)) and not isinstance(p_val, bool) else "n/a"
+    return (
+        f"flips {total_flips}/{n_pairs} ({flip_rate * 100:.1f}%: "
+        f"{r2w} right->wrong, {w2r} wrong->right; McNemar p={p_txt})"
+    )
+
+
+def _fmt_tool_call_coverage_note(tc: dict[str, Any]) -> str:
+    """Return a concise trajectory-coverage warning when tool-call metrics cover only a subset of readable tasks or
+    trials, or empty string when coverage is complete (issue #954)."""
+    cov = tc.get("coverage")
+    if not isinstance(cov, dict) or cov.get("complete") is True:
+        return ""
+    n_read = cov.get("n_readable_tasks") if isinstance(cov.get("n_readable_tasks"), dict) else {}
+    n_obs = cov.get("n_observed_tasks") if isinstance(cov.get("n_observed_tasks"), dict) else {}
+    n_miss = cov.get("n_trials_missing_trajectory") if isinstance(cov.get("n_trials_missing_trajectory"), dict) else {}
+    b_read = n_read.get("before")
+    a_read = n_read.get("after")
+    n_paired = cov.get("n_paired_tasks", tc.get("n_pairs"))
+    b_miss = int(n_miss.get("before") or 0)
+    a_miss = int(n_miss.get("after") or 0)
+    parts = [f"paired {n_paired} tasks"]
+    if isinstance(b_read, int) and isinstance(a_read, int):
+        parts = [f"paired {n_paired} of {b_read} base / {a_read} edited readable tasks"]
+    if isinstance(n_obs.get("before"), int) and isinstance(n_obs.get("after"), int):
+        parts.append(f"observed trajectories on {n_obs['before']} base / {n_obs['after']} edited tasks")
+    if b_miss or a_miss:
+        parts.append(f"missing trajectories: base={b_miss}, edited={a_miss} readable trials")
+    return "partial trajectory coverage (" + "; ".join(parts) + ")"
+
+
+def _fmt_tool_call_metric_cell(metric: Any, *, as_rate: bool = False) -> str:
+    """Format a paired agent tool-call metric for Markdown table cells and inline summaries (issue #954)."""
+    if not isinstance(metric, dict):
+        return "—"
+    n_pairs = metric.get("n_pairs")
+    n_txt = f", n={n_pairs}" if isinstance(n_pairs, int) and not isinstance(n_pairs, bool) else ""
+    b = metric.get("before")
+    a = metric.get("after")
+    if (
+        b is None or a is None
+        or isinstance(b, bool) or isinstance(a, bool)
+        or not isinstance(b, (int, float)) or not isinstance(a, (int, float))
+    ):
+        return f"— (n={n_pairs})" if isinstance(n_pairs, int) and not isinstance(n_pairs, bool) else "—"
+    if as_rate:
+        d_pp = metric.get("delta_pp")
+        d_val = float(d_pp) if isinstance(d_pp, (int, float)) and not isinstance(d_pp, bool) else (float(a) - float(b)) * 100.0
+        ci_pp = metric.get("ci_95_pp")
+        ci_txt = (
+            f", 95% CI [{float(ci_pp[0]):+.2f}, {float(ci_pp[1]):+.2f}]pp"
+            if isinstance(ci_pp, (list, tuple)) and len(ci_pp) == 2
+            and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in ci_pp)
+            else ", no CI"
+        )
+        return f"{float(b) * 100:.1f}% -> {float(a) * 100:.1f}% ({d_val:+.2f}pp{ci_txt}{n_txt})"
+    delta = metric.get("delta")
+    d_val = float(delta) if isinstance(delta, (int, float)) and not isinstance(delta, bool) else (float(a) - float(b))
+    ci = metric.get("ci_95")
+    ci_txt = (
+        f", 95% CI [{float(ci[0]):+.2f}, {float(ci[1]):+.2f}]"
+        if isinstance(ci, (list, tuple)) and len(ci) == 2
+        and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in ci)
+        else ", no CI"
+    )
+    return f"{float(b):.2f} -> {float(a):.2f} (Δ {d_val:+.2f}{ci_txt}{n_txt})"
+
+
+def format_tool_calls_summary(tc: dict[str, Any]) -> str:
+    """Format paired base-vs-edited agent tool-call metrics into a concise Markdown summary (issue #954)."""
+    parts = [
+        f"tool calls {_fmt_tool_call_metric_cell(tc.get('tool_call_count'), as_rate=False)}",
+        f"tool step rate {_fmt_tool_call_metric_cell(tc.get('tool_call_step_rate'), as_rate=True)}",
+        f"steps to 1st tool {_fmt_tool_call_metric_cell(tc.get('steps_to_first_tool_call'), as_rate=False)}",
+        f"no-tool rate {_fmt_tool_call_metric_cell(tc.get('no_tool_call_rate'), as_rate=True)}",
+    ]
+    cov_note = _fmt_tool_call_coverage_note(tc)
+    if cov_note:
+        parts.append(cov_note)
+    return "; ".join(parts)
+
+
+def format_degeneration_summary(deg: dict[str, Any]) -> str:
+    """Format per-task lm-eval generation degeneration stats into a concise Markdown summary (issue #919)."""
+    if deg.get("applicable") is False:
+        reason = deg.get("not_applicable_reason") or "no text generation"
+        return f"degeneration: not applicable ({reason})"
+    ans = deg.get("answer") or {}
+    b_rate = float((ans.get("before") or {}).get("rate", deg.get("before_rate", 0.0)))
+    a_rate = float((ans.get("after") or {}).get("rate", deg.get("after_rate", 0.0)))
+    d_pp = float(ans.get("delta_pp", deg.get("delta_pp", 0.0)))
+    parts = [f"degeneration(answer) {b_rate * 100:.1f}% -> {a_rate * 100:.1f}% ({d_pp:+.2f}pp)"]
+    th = deg.get("thinking") or {}
+    if deg.get("thinking_mode") and th.get("present"):
+        tb = float((th.get("before") or {}).get("rate", 0.0))
+        ta = float((th.get("after") or {}).get("rate", 0.0))
+        td = float(th.get("delta_pp", 0.0))
+        parts.append(f"thinking {tb * 100:.1f}% -> {ta * 100:.1f}% ({td:+.2f}pp)")
+    if deg.get("partial_group") and deg.get("excluded_loglikelihood_leaves"):
+        excluded = ", ".join(str(x) for x in deg["excluded_loglikelihood_leaves"])
+        parts.append(f"generation leaves only; excluded loglikelihood leaves: {excluded}")
+    return ", ".join(parts)
+
+
+def format_truncation_summary(trunc: dict[str, Any]) -> str:
+    """Format per-task lm-eval generation truncation stats into a concise Markdown summary (issue #916)."""
+    if trunc.get("applicable") is False:
+        reason = trunc.get("not_applicable_reason") or "no text generation"
+        return f"truncation: not applicable ({reason})"
+    b = trunc.get("before") or {}
+    a = trunc.get("after") or {}
+    n_map = trunc.get("n") or {}
+    b_cnt = int(b.get("count", 0) or 0)
+    a_cnt = int(a.get("count", 0) or 0)
+    n_b = int(n_map.get("before", 0) or 0)
+    n_a = int(n_map.get("after", 0) or 0)
+    status = str(trunc.get("status") or "measured")
+    if status == "unknown" or trunc.get("delta_pp") is None:
+        cap = trunc.get("max_new_tokens")
+        cap_txt = f"; budget={cap}" if isinstance(cap, int) and not isinstance(cap, bool) else ""
+        b_u = int(b.get("unclosed_think_count", 0) or 0)
+        a_u = int(a.get("unclosed_think_count", 0) or 0)
+        u_txt = f"; unclosed_think {b_u}/{n_b} -> {a_u}/{n_a}" if (b_u or a_u) else ""
+        return f"truncation: unknown (sample logs lack finish_reason/token counts; n={n_b}/{n_a}{u_txt}{cap_txt})"
+    b_rate = float(b.get("rate") if b.get("rate") is not None else (b_cnt / max(n_b, 1)))
+    a_rate = float(a.get("rate") if a.get("rate") is not None else (a_cnt / max(n_a, 1)))
+    d_pp = float(trunc.get("delta_pp", 0.0))
+    prefix = "truncation (>=)" if status == "lower_bound" else "truncation"
+    parts = [
+        f"{prefix} {b_cnt}/{n_b} ({b_rate * 100:.1f}%) -> {a_cnt}/{n_a} ({a_rate * 100:.1f}%) ({d_pp:+.2f}pp)"
+    ]
+    b_unclosed = int(b.get("unclosed_think_count", 0) or 0)
+    a_unclosed = int(a.get("unclosed_think_count", 0) or 0)
+    if b_unclosed or a_unclosed:
+        parts.append(f"unclosed_think {b_unclosed}->{a_unclosed}")
+    cap = trunc.get("max_new_tokens")
+    if isinstance(cap, int) and not isinstance(cap, bool):
+        parts.append(f"budget={cap}")
+    if status == "lower_bound":
+        parts.append("lower bound: sample logs lack finish_reason/token counts")
+    return "; ".join(parts)
+
+
+def format_red_flags_summary(flags: Sequence[dict[str, Any]]) -> str:
+    """Format triggered per-task red flags into a concise Markdown warning summary (issue #919)."""
+    return "; ".join(
+        f"RED FLAG [{f.get('kind', 'unknown')}]: {f.get('message', '')}"
+        for f in flags
+        if isinstance(f, dict)
+    )
+
+
+def format_capability_gate_summary(gate: dict[str, Any]) -> str:
+    """Format a 3-tier capability gate verdict into a concise summary line (issue #917)."""
+    verdict = str(gate.get("verdict") or "unknown")
+    overall = gate.get("overall") if isinstance(gate.get("overall"), dict) else {}
+    parts: list[str] = [verdict.upper()]
+    mean_d = overall.get("mean_delta_pp")
+    thr_o = overall.get("threshold_pp")
+    if isinstance(mean_d, (int, float)) and not isinstance(mean_d, bool):
+        thr_txt = f" (min {float(thr_o):+.2f}pp)" if isinstance(thr_o, (int, float)) else ""
+        parts.append(f"overall equal-weight mean {float(mean_d):+.2f}pp{thr_txt} over {overall.get('n_tasks', 0)} task(s)")
+    elif overall.get("status") == "unmeasurable":
+        parts.append("overall unmeasurable (0 eligible tasks)")
+    failed_tiers = list(gate.get("failed_tiers") or ())
+    if failed_tiers:
+        parts.append(f"failed tiers: {', '.join(failed_tiers)}")
+    failed_cats = list(gate.get("failed_categories") or ())
+    if failed_cats:
+        parts.append(f"failed categories: {', '.join(failed_cats)}")
+    unmeas_cats = list(gate.get("unmeasurable_categories") or ())
+    if unmeas_cats:
+        parts.append(f"unmeasurable categories: {', '.join(unmeas_cats)}")
+    rf_tasks = list(gate.get("red_flag_tasks") or ())
+    if rf_tasks:
+        parts.append(f"per-task red flags (stop & investigate): {', '.join(rf_tasks)}")
+    return "; ".join(parts)
+
+
+def _render_capability_gate_body(gate: dict[str, Any]) -> list[str]:
+    if not isinstance(gate, dict) or not gate.get("verdict"):
+        return []
+    out: list[str] = [f"- **Verdict**: {format_capability_gate_summary(gate)}"]
+    thresholds = gate.get("thresholds") if isinstance(gate.get("thresholds"), dict) else {}
+    if thresholds:
+        o_t = thresholds.get("overall_min_delta_pp")
+        c_t = thresholds.get("category_min_delta_pp")
+        t_t = thresholds.get("task_min_delta_pp")
+        out.append(
+            "- **Thresholds**: "
+            f"overall >= {f'{float(o_t):+.2f}pp' if isinstance(o_t, (int, float)) else 'disabled'}, "
+            f"category >= {f'{float(c_t):+.2f}pp' if isinstance(c_t, (int, float)) else 'disabled'}, "
+            f"per-task red flag >= {f'{float(t_t):+.2f}pp' if isinstance(t_t, (int, float)) else 'disabled'}"
+        )
+    cats = gate.get("categories") if isinstance(gate.get("categories"), dict) else {}
+    if cats:
+        out += [
+            "",
+            "| Category | Status | Mean delta (pp) | Threshold (pp) | Tasks |",
+            "| --- | --- | --- | --- | --- |",
+        ]
+        for cat_name, rec in sorted(cats.items()):
+            if not isinstance(rec, dict):
+                continue
+            st = str(rec.get("status") or "unknown")
+            mean_v = rec.get("mean_delta_pp")
+            mean_cell = f"{float(mean_v):+.2f}pp" if isinstance(mean_v, (int, float)) and not isinstance(mean_v, bool) else "—"
+            thr_v = rec.get("threshold_pp")
+            thr_cell = f"{float(thr_v):+.2f}pp" if isinstance(thr_v, (int, float)) and not isinstance(thr_v, bool) else "—"
+            if rec.get("threshold_source") and rec["threshold_source"] != "default":
+                thr_cell += f" ({rec['threshold_source']})"
+            t_list = list(rec.get("tasks") or ())
+            ex_list = list(rec.get("excluded_tasks") or ())
+            tasks_cell = ", ".join(f"`{t}`" for t in t_list) if t_list else "—"
+            if ex_list:
+                tasks_cell += f" (excluded: {', '.join(f'`{t}`' for t in ex_list)})"
+            out.append(f"| `{cat_name}` | {st} | {mean_cell} | {thr_cell} | {tasks_cell} |")
+    flags = gate.get("per_task_red_flags") or []
+    if flags:
+        out.append("")
+        out.append(f"- **Per-task red flags** (stop and investigate): {format_red_flags_summary(flags)}")
+    return out
+
+
+def format_capability_gate_section(
+    run_dir: Path,
+    capability_payload: dict[str, Any] | None = None,
+    *,
+    capability_by_effort_payload: dict[str, Any] | None = None,
+    capability_by_thinking_mode_payload: dict[str, Any] | None = None,
+    evals: dict[str, Any] | None = None,
+    arm: str | None = None,
+) -> list[str]:
+    """Render 3-tier capability pass/fail gate results from current eval records (issue #917)."""
+    if (
+        evals is None
+        and capability_payload is None
+        and capability_by_effort_payload is None
+        and capability_by_thinking_mode_payload is None
+    ):
+        manifest_path = run_dir / "manifest.yaml"
+        manifest = load_manifest(run_dir) if manifest_path.is_file() else {}
+        evals, _ = current_eval_results(run_dir, manifest, arm)
+    if evals is not None:
+        if capability_payload is None and isinstance(evals.get("capability.capability"), dict):
+            capability_payload = evals["capability.capability"]
+        if capability_by_effort_payload is None and isinstance(evals.get("capability.capability_by_effort"), dict):
+            capability_by_effort_payload = evals["capability.capability_by_effort"]
+        if (
+            capability_by_thinking_mode_payload is None
+            and isinstance(evals.get("capability.capability_by_thinking_mode"), dict)
+        ):
+            capability_by_thinking_mode_payload = evals["capability.capability_by_thinking_mode"]
+
+    blocks: list[tuple[str | None, list[str]]] = []
+    if isinstance(capability_payload, dict) and isinstance(capability_payload.get("gate"), dict):
+        body = _render_capability_gate_body(capability_payload["gate"])
+        if body:
+            blocks.append((None, body))
+
+    if isinstance(capability_by_thinking_mode_payload, dict):
+        comb_gate = capability_by_thinking_mode_payload.get("gate")
+        if isinstance(comb_gate, dict) and comb_gate.get("verdict"):
+            summary_lines = [f"- **Combined thinking-modes verdict**: {format_capability_gate_summary(comb_gate)}"]
+            if comb_gate.get("evaluated_modes"):
+                summary_lines.append(
+                    f"- **Evaluated modes**: {', '.join(f'`{m}`' for m in comb_gate['evaluated_modes'])}"
+                )
+            if comb_gate.get("skipped_modes"):
+                summary_lines.append(
+                    f"- **Skipped modes**: {', '.join(f'`{m}`' for m in comb_gate['skipped_modes'])}"
+                )
+            if comb_gate.get("failed_modes"):
+                summary_lines.append(
+                    f"- **Failed modes**: {', '.join(f'`{m}`' for m in comb_gate['failed_modes'])}"
+                )
+            blocks.append(("Combined (thinking modes)", summary_lines))
+        by_mode = capability_by_thinking_mode_payload.get("by_mode")
+        if isinstance(by_mode, dict):
+            mode_order = capability_by_thinking_mode_payload.get("thinking_modes") or list(by_mode.keys())
+            for mode in mode_order:
+                rec = by_mode.get(mode)
+                if not isinstance(rec, dict):
+                    continue
+                if rec.get("thinking_on_skipped") or rec.get("skipped"):
+                    reason = rec.get("thinking_on_skip_reason") or rec.get("reason") or "skipped"
+                    blocks.append((f"Thinking mode: `{mode}`", [f"- **Verdict**: SKIPPED ({reason})"]))
+                elif isinstance(rec.get("gate"), dict):
+                    body = _render_capability_gate_body(rec["gate"])
+                    if body:
+                        blocks.append((f"Thinking mode: `{mode}`", body))
+
+    if isinstance(capability_by_effort_payload, dict):
+        by_effort = capability_by_effort_payload.get("by_effort")
+        if isinstance(by_effort, dict):
+            for lvl, rec in by_effort.items():
+                if isinstance(rec, dict) and isinstance(rec.get("gate"), dict):
+                    body = _render_capability_gate_body(rec["gate"])
+                    if body:
+                        blocks.append((f"Reasoning effort: `{lvl}`", body))
+
+    if not blocks:
+        return []
+
+    out = ["## Capability pass/fail gate (issue #917)"]
+    for label, body in blocks:
+        out.append("")
+        if label is not None:
+            out.append(f"### {label}")
+            out.append("")
+        out.extend(body)
+    return out
+
+
+def _format_decl_delta_cell(value: float | None) -> str:
+    if value is None:
+        return "n/a"
+    return f"{value:+.4f} ({value * 100:+.2f}pp)"
+
+
+def _format_decl_num_cell(value: float | None) -> str:
+    if value is None:
+        return "n/a"
+    return f"{value:.4f} ({value * 100:.2f}pp)"
+
+
+def _format_decl_power_cell(row: Mapping[str, Any]) -> str:
+    powered = row.get("powered")
+    req_n = row.get("required_n_for_target")
+    if powered is True:
+        return f"powered (n={row.get('n')})"
+    if powered is False:
+        req_txt = f"; need n>={req_n}" if req_n is not None else ""
+        return f"UNDERPOWERED (n={row.get('n')}{req_txt})"
+    return f"n={row.get('n')}"
+
+
+def _format_decl_tost_cell(tost: Mapping[str, Any] | None) -> str:
+    if not isinstance(tost, Mapping):
+        return "n/a"
+    verdict = str(tost.get("verdict") or "unmeasurable")
+    margin = tost.get("margin")
+    if verdict == "unmeasurable" or tost.get("p_tost") is None:
+        reason = tost.get("reason") or "unmeasurable"
+        return f"unmeasurable ({reason})"
+    ci_lo = tost.get("ci_90_low")
+    ci_hi = tost.get("ci_90_high")
+    ci_txt = (
+        f", CI [{ci_lo:+.4f}, {ci_hi:+.4f}]"
+        if isinstance(ci_lo, (int, float)) and isinstance(ci_hi, (int, float))
+        else ""
+    )
+    return f"{verdict} (±{margin:.4g}, p={tost['p_tost']:.4g}{ci_txt})"
+
+
+def _render_comparison_table(rows: Sequence[Mapping[str, Any]], *, show_family: bool) -> list[str]:
+    if show_family:
+        lines = [
+            "| Comparison | Family (m) | Observed Delta | MDE | Declared Target | Power | TOST |",
+            "| --- | --- | --- | --- | --- | --- | --- |",
+        ]
+    else:
+        lines = [
+            "| Comparison | Observed Delta | MDE | Declared Target | Power | TOST |",
+            "| --- | --- | --- | --- | --- | --- |",
+        ]
+    for row in rows:
+        name = str(row.get("comparison") or "")
+        obs = _format_decl_delta_cell(row.get("observed_delta"))
+        mde = _format_decl_num_cell(row.get("mde"))
+        target = _format_decl_num_cell(row.get("declared_target_difference"))
+        power = _format_decl_power_cell(row)
+        tost = _format_decl_tost_cell(row.get("tost"))
+        if show_family:
+            fam = row.get("family") or "none"
+            m_tests = row.get("m_tests", 1)
+            lines.append(f"| `{name}` | `{fam}` (m={m_tests}) | {obs} | {mde} | {target} | {power} | {tost} |")
+        else:
+            lines.append(f"| `{name}` | {obs} | {mde} | {target} | {power} | {tost} |")
+    return lines
+
+
+def format_statistical_declaration_section(
+    run_dir: Path,
+    *,
+    manifest: dict[str, Any] | None = None,
+    evals: dict[str, Any] | None = None,
+    declaration_summary: Mapping[str, Any] | None = None,
+    arm: str | None = None,
+) -> list[str]:
+    """Render pre-registered statistical declaration, MDE, TOST, and preregistered vs exploratory tables (issue #951)."""
+    from .evaluate.preregistration import (
+        EQUIVALENCE_MARGIN_NOTE,
+        evaluate_preregistered_comparisons,
+        load_pinned_declaration,
+    )
+
+    if declaration_summary is None:
+        if manifest is None:
+            manifest_path = run_dir / MANIFEST_NAME
+            manifest = load_manifest(run_dir) if manifest_path.is_file() else {}
+        pinned = load_pinned_declaration(run_dir, manifest)
+        if pinned is None:
+            return []
+        if evals is None:
+            evals, _ = current_eval_results(run_dir, manifest, arm)
+        summary = evaluate_preregistered_comparisons(pinned, evals=evals, emit_warnings=False)
+    else:
+        summary = dict(declaration_summary)
+
+    reg_status = str(summary.get("registration_status") or "unknown")
+    sha = summary.get("declaration_sha256") or summary.get("current_sha256") or "unknown"
+    prereg_sha = summary.get("preregistered_sha256")
+    decl = summary.get("declaration") if isinstance(summary.get("declaration"), Mapping) else {}
+    diff = summary.get("diff") if isinstance(summary.get("diff"), Mapping) else {}
+    margin_note = summary.get("equivalence_margin_note") or EQUIVALENCE_MARGIN_NOTE
+
+    lines = ["## Statistical declaration, MDE & TOST (issue #951)", ""]
+    if reg_status == "post_hoc":
+        reason = summary.get("post_hoc_reason") or "declaration modified or added after preregistration"
+        lines.append(f"- **Registration status**: `post_hoc` — WARNING: {reason}")
+        if prereg_sha:
+            lines.append(f"- **Preregistered SHA-256**: `{prereg_sha}`")
+        lines.append(f"- **Current SHA-256**: `{sha}`")
+        if diff:
+            lines.append(f"- **Post-hoc diff**: `{json.dumps(diff, sort_keys=True, ensure_ascii=False)}`")
+    else:
+        lines.append(f"- **Registration status**: `{reg_status}`")
+        lines.append(f"- **Declaration SHA-256**: `{sha}`")
+
+    power = decl.get("power")
+    alpha = decl.get("alpha")
+    margins = decl.get("equivalence_margins") or {}
+    families = decl.get("test_families") or {}
+    targets = decl.get("target_differences") or {}
+    lines.append(
+        f"- **Declared parameters**: power=`{power}`, alpha=`{alpha}`, "
+        f"target_differences=`{json.dumps(targets, sort_keys=True)}`, "
+        f"equivalence_margins=`{json.dumps(margins, sort_keys=True)}`"
+    )
+    if families:
+        fam_txt = ", ".join(f"`{k}` ({len(v)}: {', '.join(v)})" for k, v in sorted(families.items()))
+        lines.append(f"- **Test families**: {fam_txt}")
+    lines.append(f"- **Equivalence margin note**: {margin_note}")
+
+    prereg_rows = summary.get("preregistered_comparisons") or []
+    expl_rows = summary.get("exploratory_comparisons") or []
+
+    lines += ["", "### Pre-registered comparisons", ""]
+    if prereg_rows:
+        lines.extend(_render_comparison_table(prereg_rows, show_family=True))
+    else:
+        if reg_status == "post_hoc":
+            lines.append(
+                "_No pre-registered comparisons (declaration status is `post_hoc`; all comparisons below are exploratory)._"
+            )
+        else:
+            lines.append("_No pre-registered comparisons evaluated yet._")
+
+    lines += ["", "### Exploratory comparisons", ""]
+    if expl_rows:
+        lines.extend(_render_comparison_table(expl_rows, show_family=False))
+    else:
+        lines.append("_None._")
+
+    warnings = summary.get("underpowered_warnings") or []
+    if warnings:
+        lines += ["", "### Underpowered warnings", ""]
+        for w in warnings:
+            lines.append(f"- **{w.get('comparison')}**: {w.get('warning')}")
+
+    return lines
+
+
+def format_thinking_modes_section(
+    run_dir: Path,
+    payload: dict[str, Any] | None = None,
+    *,
+    evals: dict[str, Any] | None = None,
+    arm: str | None = None,
+) -> list[str]:
+    """Render side-by-side thinking-off vs thinking-on capability measurements and truncation stats (issue #916)."""
+    from .evaluate.capability import delta_text
+    if payload is None and evals is None:
+        manifest_path = run_dir / "manifest.yaml"
+        manifest = load_manifest(run_dir) if manifest_path.is_file() else {}
+        evals, _ = current_eval_results(run_dir, manifest, arm)
+    if payload is None and evals is not None:
+        raw = evals.get("capability.capability_by_thinking_mode")
+        if isinstance(raw, dict):
+            payload = raw
+    if payload is None:
+        cap_modes_path = run_dir / "eval" / "capability" / "capability_by_thinking_mode.json"
+        if cap_modes_path.is_file():
+            try:
+                loaded = json.loads(cap_modes_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    payload = loaded
+            except (OSError, ValueError):
+                payload = None
+    if not isinstance(payload, dict) or not isinstance(payload.get("by_mode"), dict):
+        return []
+
+    by_mode = payload["by_mode"]
+    mode_order = [m for m in (payload.get("thinking_modes") or list(by_mode.keys())) if m in by_mode]
+    if not mode_order:
+        return []
+
+    out: list[str] = ["## Capability by thinking mode (issue #916)", ""]
+    comb_gate = payload.get("gate")
+    if isinstance(comb_gate, dict) and comb_gate.get("verdict"):
+        out.append(f"- **Combined gate**: {format_capability_gate_summary(comb_gate)}")
+    out += [
+        "",
+        "| Mode | Status | Chat template kwargs | Budget | Truncation (base -> edited, delta) | Gate |",
+        "| --- | --- | --- | --- | --- | --- |",
+    ]
+    for mode in mode_order:
+        rec = by_mode[mode]
+        if not isinstance(rec, dict):
+            continue
+        ct_kw = rec.get("chat_template_kwargs")
+        ct_cell = f"`{json.dumps(ct_kw, sort_keys=True)}`" if isinstance(ct_kw, dict) else "—"
+        b_val = rec.get("generation_budget")
+        b_src = rec.get("generation_budget_source")
+        budget_cell = f"{b_val} ({b_src})" if b_val is not None and b_src else (str(b_val) if b_val is not None else "—")
+        if rec.get("thinking_on_skipped") or rec.get("skipped"):
+            reason = rec.get("thinking_on_skip_reason") or rec.get("reason") or "skipped"
+            out.append(f"| `{mode}` | skipped ({reason}) | {ct_cell} | {budget_cell} | — | SKIPPED |")
+            continue
+        ts = rec.get("truncation_summary") if isinstance(rec.get("truncation_summary"), dict) else {}
+        if ts.get("n_tasks"):
+            if ts.get("status") == "unknown" or ts.get("delta_pp") is None:
+                trunc_cell = "unknown (no finish_reason/token counts)"
+            else:
+                lb = " (lower bound)" if ts.get("status") == "lower_bound" else ""
+                trunc_cell = (
+                    f"{ts['before_count']}/{ts['before_n']} ({float(ts['before_rate']) * 100:.1f}%) -> "
+                    f"{ts['after_count']}/{ts['after_n']} ({float(ts['after_rate']) * 100:.1f}%) "
+                    f"({float(ts['delta_pp']):+.2f}pp){lb}"
+                )
+        else:
+            trunc_cell = "—"
+        gate_rec = rec.get("gate") if isinstance(rec.get("gate"), dict) else {}
+        gate_cell = str(gate_rec.get("verdict") or "—").upper()
+        out.append(
+            f"| `{mode}` | {rec.get('status') or 'ok'} | {ct_cell} | {budget_cell} | {trunc_cell} | {gate_cell} |"
+        )
+
+    # Per-task breakdown across thinking modes
+    task_rows: list[str] = []
+    for mode in mode_order:
+        rec = by_mode[mode]
+        if not isinstance(rec, dict) or rec.get("thinking_on_skipped") or rec.get("skipped"):
+            continue
+        deltas = rec.get("deltas") if isinstance(rec.get("deltas"), dict) else {}
+        for task, delta in sorted(deltas.items()):
+            if not isinstance(delta, dict):
+                continue
+            b_val = delta.get("before")
+            a_val = delta.get("after")
+            b_txt = f"{float(b_val):.4f}" if isinstance(b_val, (int, float)) else "—"
+            a_txt = f"{float(a_val):.4f}" if isinstance(a_val, (int, float)) else "—"
+            d_txt = delta_text(delta)
+            trunc = delta.get("truncation")
+            t_txt = (
+                format_truncation_summary(trunc)
+                if isinstance(trunc, dict) and trunc.get("applicable") is True
+                else "—"
+            )
+            task_rows.append(f"| `{mode}` | `{task}` | {b_txt} | {a_txt} | {d_txt} | {t_txt} |")
+
+    if task_rows:
+        out += [
+            "",
+            "| Mode | Task | Base | Edited | Delta | Truncation |",
+            "| --- | --- | --- | --- | --- | --- |",
+            *task_rows,
+        ]
+
+    ll_rec = payload.get("loglikelihood")
+    if isinstance(ll_rec, dict) and isinstance(ll_rec.get("deltas"), dict) and ll_rec["deltas"]:
+        out += [
+            "",
+            "### Loglikelihood tasks (measured once; thinking on/off does not apply)",
+            "",
+            "| Task | Base | Edited | Delta |",
+            "| --- | --- | --- | --- |",
+        ]
+        for task, delta in sorted(ll_rec["deltas"].items()):
+            if not isinstance(delta, dict):
+                continue
+            b_val = delta.get("before")
+            a_val = delta.get("after")
+            b_txt = f"{float(b_val):.4f}" if isinstance(b_val, (int, float)) else "—"
+            a_txt = f"{float(a_val):.4f}" if isinstance(a_val, (int, float)) else "—"
+            out.append(f"| `{task}` | {b_txt} | {a_txt} | {delta_text(delta)} |")
+
+    return out
+
+
+def format_capability_screening_section(
+    run_dir: Path,
+    payload: dict[str, Any] | None = None,
+    *,
+    evals: dict[str, Any] | None = None,
+    arm: str | None = None,
+) -> list[str]:
+    """Render two-stage capability screening summary table and anti-selection-bias provenance (issue #915)."""
+    if payload is None and evals is not None:
+        raw = evals.get("capability.capability_screening")
+        if isinstance(raw, dict):
+            payload = raw
+    screening_stale = False
+    if payload is None and (run_dir / "manifest.yaml").is_file():
+        manifest = load_manifest(run_dir)
+        for ev in reversed(manifest.get("events") or []):
+            if not isinstance(ev, dict):
+                continue
+            ev_name = ev.get("event")
+            if ev_name in ("edit", "save", "export") and ev.get("status", "ok") == "ok":
+                # A newer edit/save/export supersedes any earlier screening record on disk.
+                screening_stale = True
+                break
+            if ev_name != "capability_screening":
+                continue
+            details = ev.get("details") if isinstance(ev.get("details"), dict) else {}
+            sf_val = details.get("screening_file") or ev.get("screening_file")
+            if sf_val:
+                sf = Path(str(sf_val))
+                if sf.is_file():
+                    try:
+                        loaded = json.loads(sf.read_text(encoding="utf-8"))
+                        if isinstance(loaded, dict):
+                            payload = loaded
+                            break
+                    except (OSError, ValueError):
+                        pass
+    if payload is None and not screening_stale:
+        for candidate_path in (
+            run_dir / "eval" / "capability" / "capability_screening.json",
+            run_dir / "capability_screening.json",
+        ):
+            if candidate_path.is_file():
+                try:
+                    loaded = json.loads(candidate_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        payload = loaded
+                        break
+                except (OSError, ValueError):
+                    pass
+
+    if not isinstance(payload, dict) or not isinstance(payload.get("candidates"), list):
+        return []
+
+    candidates = payload["candidates"]
+    if not candidates:
+        return []
+
+    summary = payload.get("summary") if isinstance(payload.get("summary"), dict) else {}
+    out: list[str] = ["## Two-stage capability screening (issue #915)", ""]
+    if payload.get("screening_only") or payload.get("not_for_final_reporting"):
+        warning = payload.get("selection_bias_warning") or (
+            "Screening-only measurement: DO NOT report these scores directly as final benchmark numbers."
+        )
+        out.append(f"> **Screening-only (not for final reporting)**: {warning}")
+        out.append("")
+
+    selected = summary.get("selected_candidates") or [
+        c.get("candidate_id") for c in candidates if isinstance(c, dict) and c.get("selected_for_heavy_eval")
+    ]
+    out.append(
+        f"- **Summary**: {summary.get('n_candidates', len(candidates))} candidates | "
+        f"Stage 1 pass={summary.get('n_stage1_passed', 0)}, fail={summary.get('n_stage1_failed', 0)} | "
+        f"Stage 2 exec={summary.get('n_stage2_executed', 0)}, skipped={summary.get('n_stage2_skipped', 0)}, "
+        f"pass={summary.get('n_stage2_passed', 0)} | "
+        f"selected for heavy eval (top_k={payload.get('top_k', 2)}): "
+        + (", ".join(f"`{s}`" for s in selected) if selected else "none")
+    )
+
+    s2_suite = payload.get("stage2_suite") if isinstance(payload.get("stage2_suite"), dict) else {}
+    code_exec = s2_suite.get("code_execution") if isinstance(s2_suite.get("code_execution"), dict) else {}
+    if code_exec.get("required"):
+        out.append(
+            f"- **Stage 2 code execution**: tasks={', '.join(code_exec.get('tasks') or ())}, "
+            f"location=`{code_exec.get('location')}`, flag=`{code_exec.get('lm_eval_flag')}`"
+        )
+
+    out += [
+        "",
+        "| Rank | Candidate | Refusal rate | Stage 1 (likelihood) | Stage 2 (generation) | Overall delta | Heavy eval |",
+        "| --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for c in candidates:
+        if not isinstance(c, dict):
+            continue
+        rank_cell = str(c["rank"]) if c.get("rank") is not None else "—"
+        cand_cell = f"`{c.get('candidate_id') or 'unnamed'}`"
+        rr = c.get("refusal_rate")
+        rr_cell = f"{float(rr) * 100:.1f}%" if isinstance(rr, (int, float)) and not isinstance(rr, bool) else "unmeasured"
+
+        s1 = c.get("stage1") if isinstance(c.get("stage1"), dict) else {}
+        s1_verdict = str(s1.get("verdict") or "unknown").upper()
+        s1_d = s1.get("overall_delta_pp")
+        s1_cell = (
+            f"{s1_verdict} ({float(s1_d):+.2f}pp)"
+            if isinstance(s1_d, (int, float)) and not isinstance(s1_d, bool)
+            else s1_verdict
+        )
+
+        if c.get("stage2_executed"):
+            s2 = c.get("stage2") if isinstance(c.get("stage2"), dict) else {}
+            s2_verdict = str(s2.get("verdict") or "unknown").upper()
+            s2_d = s2.get("overall_delta_pp")
+            s2_cell = (
+                f"{s2_verdict} ({float(s2_d):+.2f}pp)"
+                if isinstance(s2_d, (int, float)) and not isinstance(s2_d, bool)
+                else s2_verdict
+            )
+        else:
+            skip_r = c.get("skipped_stage2_reason") or "stage1_failed"
+            s2_cell = f"SKIPPED ({skip_r})"
+
+        comb_d = c.get("combined_overall_delta_pp")
+        comb_cell = (
+            f"{float(comb_d):+.2f}pp"
+            if isinstance(comb_d, (int, float)) and not isinstance(comb_d, bool)
+            else "—"
+        )
+        if c.get("selected_for_heavy_eval"):
+            harnesses = "/".join(c.get("heavy_eval_harnesses") or ("evalscope", "harbor"))
+            heavy_cell = f"**SELECTED** ({harnesses})"
+        else:
+            heavy_cell = "—"
+        out.append(
+            f"| {rank_cell} | {cand_cell} | {rr_cell} | {s1_cell} | {s2_cell} | {comb_cell} | {heavy_cell} |"
+        )
+    return out
+
+
+def format_search_noise_floor_summary(floor: dict[str, Any]) -> str:
+    """Format a `search_noise_floor(...)` result into a concise Markdown summary line (issue #1125)."""
+    sigma = floor.get("sigma_search")
+    two_floor = floor.get("two_search_floor")
+    if sigma is None or two_floor is None:
+        return f"Search noise floor: unmeasured (n_seeds={floor.get('n_seeds', 0)} < 2)"
+    return (
+        f"Search noise floor (n_seeds={floor['n_seeds']}): "
+        f"sigma_search={sigma:.4g}, two-search threshold "
+        f"({floor['k_sd']:g}*sqrt(2)*sigma)={two_floor:.4g}"
+    )
+
+
+def format_matched_comparison_table(rows: Sequence[dict[str, Any]]) -> str:
+    """Render `matched_comparison_rows(...)` groups as a Markdown comparison table (issue #1125).
+
+    Each entry is rendered alongside the complementary outcome being compared: target effect (`refusal_rate`)
+    for `matched_pn` rows, and perturbation cost (`tf_divergence` / `first_token_kl` / `rel_norm`) for
+    `matched_te` rows.
+    """
+    if not rows:
+        return ""
+    header = "| mode | match_metric | range | count | entries (compared outcome) |"
+    sep = "|---|---|---|---|---|"
+    lines = [header, sep]
+    for row in rows:
+        lo, hi = row["range"]
+        outcome_mode = "matched_te" if row["mode"] == "matched_pn" else "matched_pn"
+        formatted_entries = []
+        for i, entry in enumerate(row["entries"]):
+            name = str(entry.get("name") or entry.get("run") or entry.get("arm") or f"entry_{i}")
+            outcome = _extract_match_value(entry, outcome_mode)
+            if outcome is not None:
+                o_val, o_key, _ = outcome
+                formatted_entries.append(f"{name} ({o_key}={o_val:.4g})")
+            else:
+                formatted_entries.append(name)
+        lines.append(
+            f"| {row['mode']} | {row['match_metric']} | [{lo:.4g}, {hi:.4g}] | "
+            f"{row['count']} | {', '.join(formatted_entries)} |"
+        )
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Capability delta forest plot & companion Markdown table (issue #928)
+# ---------------------------------------------------------------------------
+
+# Non-gray, colorblind-friendly palette reserved for measurable candidates; gray
+# (UNMEASURABLE_COLOR) is reserved exclusively for unmeasurable tasks (#923).
+CANDIDATE_COLOR_PALETTE: tuple[str, ...] = (
+    "#1f77b4",  # blue
+    "#ff7f0e",  # orange
+    "#2ca02c",  # green
+    "#d62728",  # red
+    "#9467bd",  # purple
+    "#8c564b",  # brown
+    "#e377c2",  # pink
+    "#bcbd22",  # olive
+    "#17becf",  # cyan
+    "#393b79",  # navy
+    "#008080",  # teal
+    "#e6ab02",  # gold
+    "#aec7e8",  # light blue
+    "#ffbb78",  # light orange
+    "#98df8a",  # light green
+    "#ff9896",  # salmon
+    "#c5b0d5",  # lavender
+    "#c49c94",  # tan
+    "#f7b6d2",  # light pink
+    "#dbdb8d",  # light olive
+)
+# Distinct non-square markers for measurable candidates ('s' is reserved for unmeasurable tasks).
+CANDIDATE_MARKER_PALETTE: tuple[str, ...] = ("o", "^", "D", "v", "P", "X", "<", ">")
+UNMEASURABLE_COLOR: str = "#808080"
+_CAPABILITY_DELTA_EPS: float = 1e-9
+
+
+def candidate_color(
+    candidate_id: Any,
+    palette: Sequence[str] = CANDIDATE_COLOR_PALETTE,
+) -> str:
+    """Deterministically bind a color to a candidate identity (issue #928).
+
+    Color assignment depends solely on the normalized candidate identity, so
+    reordering or filtering candidates never reassigns colors.
+    """
+    if not palette:
+        raise ValueError("palette must be non-empty")
+    key = "" if candidate_id is None else str(candidate_id).strip()
+    digest = int(hashlib.sha256(key.encode("utf-8")).hexdigest()[:8], 16)
+    return palette[digest % len(palette)]
+
+
+def candidate_marker(
+    candidate_id: Any,
+    markers: Sequence[str] = CANDIDATE_MARKER_PALETTE,
+) -> str:
+    """Deterministically bind a marker shape to a candidate identity (issue #928).
+
+    Uses an independent digest slice from `candidate_color` so candidates that ever
+    share a palette color remain visually distinguishable in plots and legends.
+    """
+    if not markers:
+        raise ValueError("markers must be non-empty")
+    key = "" if candidate_id is None else str(candidate_id).strip()
+    digest = int(hashlib.sha256(key.encode("utf-8")).hexdigest()[8:16], 16)
+    return markers[digest % len(markers)]
+
+
+def _is_finite_real(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+
+
+def _resolve_candidate_entries(
+    run_dirs: Path | Sequence[Path],
+    candidate_labels: Mapping[Any, str] | Sequence[str] | None = None,
+) -> list[tuple[str, str, Path]]:
+    """Normalize run_dirs into deduplicated (display_id, stable_identity_key, Path) triples.
+
+    `stable_identity_key` depends solely on the candidate itself (explicit label when provided,
+    otherwise its resolved path), never on which sibling runs are included or filtered out.
+    """
+    raw_paths = [Path(run_dirs)] if isinstance(run_dirs, (str, Path)) else [Path(p) for p in run_dirs]
+    if isinstance(candidate_labels, Sequence) and not isinstance(candidate_labels, (str, bytes)):
+        if len(candidate_labels) != len(raw_paths):
+            raise ValueError(
+                f"candidate_labels length ({len(candidate_labels)}) must match run_dirs length ({len(raw_paths)})"
+            )
+        seq_labels: list[str] | None = [str(lbl).strip() for lbl in candidate_labels]
+    else:
+        seq_labels = None
+
+    deduped: list[tuple[Path, Path, str | None]] = []
+    seen_resolved: set[Path] = set()
+    for idx, p in enumerate(raw_paths):
+        rp = p.resolve()
+        if rp in seen_resolved:
+            continue
+        seen_resolved.add(rp)
+        explicit: str | None = None
+        if seq_labels is not None:
+            explicit = seq_labels[idx]
+        elif isinstance(candidate_labels, Mapping):
+            for key in (p, rp, str(p), str(rp), p.name):
+                if key in candidate_labels and str(candidate_labels[key]).strip():
+                    explicit = str(candidate_labels[key]).strip()
+                    break
+        deduped.append((p, rp, explicit))
+
+    # Count basenames to disambiguate colliding display names deterministically.
+    base_counts: dict[str, int] = {}
+    for p, _, explicit in deduped:
+        base = explicit or p.name
+        base_counts[base] = base_counts.get(base, 0) + 1
+
+    out: list[tuple[str, str, Path]] = []
+    used_ids: set[str] = set()
+    for p, rp, explicit in deduped:
+        cid = explicit or p.name
+        if not explicit and base_counts.get(cid, 0) > 1:
+            parent_name = p.parent.name
+            cid = f"{parent_name}/{p.name}" if parent_name else str(p)
+        if cid in used_ids:
+            cid = str(p)
+        used_ids.add(cid)
+        # Stable identity key is independent of which other runs are present in run_dirs.
+        stable_key = explicit if explicit else str(rp)
+        out.append((cid, stable_key, p))
+    return out
+
+
+def _load_candidate_capability_payloads(
+    run_dir: Path,
+    arm: str | None = None,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, str | None]:
+    """Load current capability_by_thinking_mode and capability payloads for a run dir.
+
+    Returns `(by_mode_payload, single_payload, unavailable_reason)`.
+    """
+    manifest_path = run_dir / MANIFEST_NAME
+    if manifest_path.is_file():
+        manifest = load_manifest(run_dir)
+        evals, left_out = current_eval_results(run_dir, manifest, arm)
+        by_mode_raw = evals.get("capability.capability_by_thinking_mode")
+        single_raw = evals.get("capability.capability")
+        by_mode_payload = by_mode_raw if isinstance(by_mode_raw, dict) else None
+        single_payload = single_raw if isinstance(single_raw, dict) else None
+        if by_mode_payload is not None or single_payload is not None:
+            return by_mode_payload, single_payload, None
+        stale_reasons = [
+            f"{k}: {left_out[k]}"
+            for k in ("capability.capability_by_thinking_mode", "capability.capability")
+            if isinstance(left_out, Mapping) and k in left_out
+        ]
+        if stale_reasons:
+            return None, None, "; ".join(stale_reasons)
+        return None, None, "no current capability evaluation record found"
+
+    # Fallback for standalone/minimal run directories without manifest.yaml.
+    by_mode_payload = None
+    single_payload = None
+    read_errors: list[str] = []
+    modes_path = run_dir / "eval" / "capability" / "capability_by_thinking_mode.json"
+    if modes_path.is_file():
+        try:
+            loaded = json.loads(modes_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                by_mode_payload = loaded
+        except (OSError, ValueError) as exc:
+            read_errors.append(f"capability_by_thinking_mode.json unreadable ({type(exc).__name__})")
+    cap_path = run_dir / "eval" / "capability" / "capability.json"
+    if cap_path.is_file():
+        try:
+            loaded = json.loads(cap_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                single_payload = loaded
+        except (OSError, ValueError) as exc:
+            read_errors.append(f"capability.json unreadable ({type(exc).__name__})")
+    if by_mode_payload is not None or single_payload is not None:
+        return by_mode_payload, single_payload, None
+    if read_errors:
+        return None, None, "; ".join(read_errors)
+    return None, None, "no capability evaluation record found"
+
+
+def _lookup_measurability_entry(
+    measurability: Mapping[str, Any] | None,
+    task: str,
+) -> dict[str, Any] | None:
+    if not isinstance(measurability, Mapping):
+        return None
+    raw_tasks = measurability.get("tasks")
+    tasks_map = (
+        raw_tasks
+        if isinstance(raw_tasks, Mapping)
+        else {str(k): v for k, v in measurability.items() if isinstance(v, Mapping)}
+    )
+    direct = tasks_map.get(task)
+    if isinstance(direct, Mapping):
+        return dict(direct)
+    for pat, entry in tasks_map.items():
+        if isinstance(entry, Mapping) and any(ch in str(pat) for ch in "*?[") and fnmatch.fnmatchcase(task, str(pat)):
+            return dict(entry)
+    return None
+
+
+def _extract_unmeasurable_info(
+    task: str,
+    delta: Mapping[str, Any] | None,
+    measurability: Mapping[str, Any] | None,
+    gate: Mapping[str, Any] | None,
+    excluded_from_gate_tasks: Sequence[str] | None,
+) -> tuple[bool, bool, str | None, str | None]:
+    """Return (is_unmeasurable, is_auxiliary, unmeasurable_category, reason) for a task (#923)."""
+    meas_entry = _lookup_measurability_entry(measurability, task)
+    if meas_entry is None and isinstance(delta, Mapping) and isinstance(delta.get("measurability"), Mapping):
+        meas_entry = dict(delta["measurability"])
+
+    if isinstance(meas_entry, Mapping):
+        is_aux = bool(meas_entry.get("auxiliary", False))
+        is_excl = (
+            bool(meas_entry.get("exclude_from_gate", False))
+            or meas_entry.get("status") in ("unmeasurable", "auxiliary")
+            or meas_entry.get("measurable") is False
+            or is_aux
+        )
+        if is_excl:
+            cat = str(meas_entry.get("category") or ("auxiliary" if is_aux else "unmeasurable"))
+            reason = str(meas_entry.get("reason") or "excluded by measurability screening (#923)")
+            return True, is_aux, cat, reason
+
+    if isinstance(delta, Mapping):
+        is_aux = bool(delta.get("auxiliary", False))
+        if is_aux or bool(delta.get("exclude_from_gate", False)) or delta.get("status") == "unmeasurable":
+            cat = str(delta.get("unmeasurable_category") or ("auxiliary" if is_aux else "unmeasurable"))
+            reason = str(delta.get("unmeasurable_reason") or delta.get("reason") or "excluded by measurability (#923)")
+            return True, is_aux, cat, reason
+
+    if isinstance(gate, Mapping) and isinstance(gate.get("excluded_tasks"), Mapping):
+        ex = gate["excluded_tasks"].get(task)
+        if isinstance(ex, Mapping):
+            is_aux = bool(ex.get("auxiliary", False))
+            cat = str(ex.get("category") or ("auxiliary" if is_aux else "unmeasurable"))
+            reason = str(ex.get("reason") or "excluded from capability gate (#923)")
+            return True, is_aux, cat, reason
+
+    if excluded_from_gate_tasks and task in set(excluded_from_gate_tasks):
+        return True, False, "unmeasurable", "excluded from capability gate (#923)"
+
+    return False, False, None, None
+
+
+def _resolve_forest_thresholds(
+    gate_records: Sequence[Mapping[str, Any]],
+    override: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Resolve overall / category / per-task delta thresholds (defaulting to #917 defaults)."""
+    from .config import CAPABILITY_GATE_DEFAULTS
+
+    keys = (
+        ("overall_min_delta_pp", "overall_lines"),
+        ("category_min_delta_pp", "category_lines"),
+        ("task_min_delta_pp", "task_lines"),
+    )
+    out: dict[str, Any] = {}
+    if isinstance(override, Mapping):
+        for key, lines_key in keys:
+            if key in override:
+                val = override[key]
+                if val is None:
+                    out[key] = None
+                    out[lines_key] = []
+                elif _is_finite_real(val):
+                    fval = float(val)
+                    out[key] = fval
+                    out[lines_key] = [fval]
+                else:
+                    raise ValueError(f"threshold {key!r} must be a finite number or None, got {val!r}")
+            else:
+                default_val = float(CAPABILITY_GATE_DEFAULTS[key])
+                out[key] = default_val
+                out[lines_key] = [default_val]
+        raw_cat_ov = override.get("category_thresholds") if isinstance(override.get("category_thresholds"), Mapping) else {}
+        cat_overrides: dict[str, list[float]] = {}
+        for cname, cval in raw_cat_ov.items():
+            if _is_finite_real(cval):
+                cat_overrides[str(cname)] = [float(cval)]
+        out["category_overrides"] = cat_overrides
+        return out
+
+    threshold_dicts = [
+        g["thresholds"]
+        for g in gate_records
+        if isinstance(g, Mapping) and isinstance(g.get("thresholds"), Mapping)
+    ]
+    for key, lines_key in keys:
+        if not threshold_dicts:
+            default_val = float(CAPABILITY_GATE_DEFAULTS[key])
+            out[key] = default_val
+            out[lines_key] = [default_val]
+            continue
+        present = [td for td in threshold_dicts if key in td]
+        if not present:
+            default_val = float(CAPABILITY_GATE_DEFAULTS[key])
+            out[key] = default_val
+            out[lines_key] = [default_val]
+            continue
+        finite_vals = sorted({float(td[key]) for td in present if _is_finite_real(td[key])})
+        if finite_vals:
+            out[key] = finite_vals[0]
+            out[lines_key] = finite_vals
+        else:
+            # Explicitly disabled (None) across all records that named it.
+            out[key] = None
+            out[lines_key] = []
+
+    # Collect effective per-category / item-count-based overrides from gate['categories'] (#917).
+    base_cat_set = set(out.get("category_lines") or ())
+    cat_ov_sets: dict[str, set[float]] = {}
+    for g in gate_records:
+        if not isinstance(g, Mapping) or not isinstance(g.get("categories"), Mapping):
+            continue
+        for cat_name, cat_rec in g["categories"].items():
+            if not isinstance(cat_rec, Mapping):
+                continue
+            eff_thr = cat_rec.get("threshold_pp")
+            thr_src = str(cat_rec.get("threshold_source") or "default")
+            if _is_finite_real(eff_thr):
+                f_thr = float(eff_thr)
+                if thr_src != "default" or f_thr not in base_cat_set:
+                    cat_ov_sets.setdefault(str(cat_name), set()).add(f_thr)
+    out["category_overrides"] = {
+        cname: sorted(vals) for cname, vals in sorted(cat_ov_sets.items())
+    }
+    return out
+
+
+def _category_sort_key(category: str) -> tuple[int, str]:
+    from .config import DEFAULT_CAPABILITY_TASK_CATEGORIES
+
+    canonical = list(DEFAULT_CAPABILITY_TASK_CATEGORIES.keys())
+    if category in canonical:
+        return (0, f"{canonical.index(category):03d}:{category}")
+    if category == "uncategorized":
+        return (2, category)
+    return (1, category)
+
+
+def _mode_sort_key(mode: str) -> tuple[int, str]:
+    order = {"default": 0, "off": 1, "on": 2, "loglikelihood": 3}
+    return (order.get(mode, 10), mode)
+
+
+def collect_capability_forest_data(
+    run_dirs: Path | Sequence[Path],
+    *,
+    arm: str | None = None,
+    candidate_labels: Mapping[Any, str] | Sequence[str] | None = None,
+    task_categories: Mapping[str, Sequence[str]] | None = None,
+    thresholds: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Collect structured per-candidate, per-task capability deltas for forest plotting and tables (issue #928).
+
+    Separates thinking-off and thinking-on records (#916), groups tasks by capability category (#917),
+    separates unmeasurable tasks (#923), and binds each candidate to a deterministic color invariant
+    to candidate ordering or filtering.
+    """
+    from .evaluate.capability_gate import resolve_task_category
+
+    cand_entries = _resolve_candidate_entries(run_dirs, candidate_labels=candidate_labels)
+    candidates_meta = [
+        {
+            "id": cid,
+            "color_key": ckey,
+            "run_dir": str(rdir),
+            "color": candidate_color(ckey),
+            "marker": candidate_marker(ckey),
+        }
+        for cid, ckey, rdir in cand_entries
+    ]
+    color_by_cid = {c["id"]: c["color"] for c in candidates_meta}
+    marker_by_cid = {c["id"]: c["marker"] for c in candidates_meta}
+
+    # Per-mode staging: mode_name -> {"records": [(cid, rec, ignore_ll)], "skipped": [{"candidate": cid, "reason": str}]}
+    staged_modes: dict[str, dict[str, Any]] = {}
+    unavailable_candidates: list[dict[str, str]] = []
+
+    def _ensure_mode(m: str) -> dict[str, Any]:
+        if m not in staged_modes:
+            staged_modes[m] = {"records": [], "skipped": []}
+        return staged_modes[m]
+
+    for cid, _, rdir in cand_entries:
+        by_mode_payload, single_payload, unavail_reason = _load_candidate_capability_payloads(rdir, arm=arm)
+        if isinstance(by_mode_payload, dict) and (
+            (isinstance(by_mode_payload.get("by_mode"), dict) and by_mode_payload["by_mode"])
+            or isinstance(by_mode_payload.get("measurability"), dict)
+            or isinstance(by_mode_payload.get("gate"), dict)
+        ):
+            by_mode = by_mode_payload.get("by_mode") if isinstance(by_mode_payload.get("by_mode"), dict) else {}
+            if by_mode:
+                mode_order = [
+                    m for m in (by_mode_payload.get("thinking_modes") or list(by_mode.keys()))
+                    if m in by_mode
+                ]
+                for extra_m in by_mode:
+                    if extra_m not in mode_order:
+                        mode_order.append(extra_m)
+                ll_rec = by_mode_payload.get("loglikelihood")
+                shared_ll_tasks: set[str] = set()
+                if isinstance(by_mode_payload.get("loglikelihood_tasks"), Sequence) and not isinstance(
+                    by_mode_payload.get("loglikelihood_tasks"), (str, bytes),
+                ):
+                    shared_ll_tasks.update(str(t) for t in by_mode_payload["loglikelihood_tasks"])
+                if isinstance(ll_rec, dict):
+                    if isinstance(ll_rec.get("deltas"), Mapping):
+                        shared_ll_tasks.update(str(t) for t in ll_rec["deltas"].keys())
+                    ll_gate = ll_rec.get("gate") if isinstance(ll_rec.get("gate"), Mapping) else {}
+                    if isinstance(ll_gate.get("excluded_tasks"), Mapping):
+                        shared_ll_tasks.update(str(t) for t in ll_gate["excluded_tasks"].keys())
+                    if isinstance(ll_gate.get("unmeasured_tasks"), Mapping):
+                        shared_ll_tasks.update(str(t) for t in ll_gate["unmeasured_tasks"].keys())
+                    ll_meas = ll_rec.get("measurability") if isinstance(ll_rec.get("measurability"), Mapping) else {}
+                    ll_m_tasks = ll_meas.get("tasks") if isinstance(ll_meas.get("tasks"), Mapping) else ll_meas
+                    for mt, me in ll_m_tasks.items():
+                        if isinstance(me, Mapping):
+                            shared_ll_tasks.add(str(mt))
+
+                active_mode_task_sets: list[set[str]] = []
+                for mode_name in mode_order:
+                    rec = by_mode.get(mode_name)
+                    if not isinstance(rec, dict):
+                        continue
+                    bucket = _ensure_mode(str(mode_name))
+                    if rec.get("thinking_on_skipped") or rec.get("skipped"):
+                        reason = str(rec.get("thinking_on_skip_reason") or rec.get("reason") or "skipped")
+                        bucket["skipped"].append({"candidate": cid, "reason": reason})
+                        continue
+                    deltas = rec.get("deltas") if isinstance(rec.get("deltas"), dict) else {}
+                    active_mode_task_sets.append(set(deltas.keys()))
+                    rec_ll_tasks = set(shared_ll_tasks)
+                    if isinstance(rec.get("shared_loglikelihood_tasks"), Sequence) and not isinstance(
+                        rec.get("shared_loglikelihood_tasks"), (str, bytes),
+                    ):
+                        rec_ll_tasks.update(str(t) for t in rec["shared_loglikelihood_tasks"])
+                    bucket["records"].append((cid, rec, rec_ll_tasks))
+
+                if isinstance(ll_rec, dict) and (
+                    (isinstance(ll_rec.get("deltas"), dict) and ll_rec["deltas"])
+                    or isinstance(ll_rec.get("measurability"), dict)
+                    or isinstance(ll_rec.get("gate"), dict)
+                ):
+                    ll_delta_tasks = set(ll_rec["deltas"].keys()) if isinstance(ll_rec.get("deltas"), dict) else set()
+                    already_present = bool(ll_delta_tasks) and bool(active_mode_task_sets) and all(
+                        ll_delta_tasks.issubset(ts) for ts in active_mode_task_sets
+                    )
+                    if not already_present:
+                        _ensure_mode("loglikelihood")["records"].append((cid, ll_rec, set()))
+            else:
+                # All requested tasks were excluded before lm-eval (e.g. context-length screen),
+                # leaving by_mode empty with exclusion details at the top-level payload (#923).
+                fallback_modes = by_mode_payload.get("thinking_modes")
+                if isinstance(fallback_modes, Sequence) and not isinstance(fallback_modes, (str, bytes)) and fallback_modes:
+                    for mode_name in fallback_modes:
+                        _ensure_mode(str(mode_name))["records"].append((cid, by_mode_payload, set()))
+                else:
+                    _ensure_mode("default")["records"].append((cid, by_mode_payload, set()))
+        elif isinstance(single_payload, dict) and (
+            isinstance(single_payload.get("deltas"), dict)
+            or isinstance(single_payload.get("measurability"), dict)
+            or isinstance(single_payload.get("gate"), dict)
+        ):
+            _ensure_mode("default")["records"].append((cid, single_payload, set()))
+        else:
+            unavailable_candidates.append({
+                "candidate": cid,
+                "run_dir": str(rdir),
+                "reason": unavail_reason or "no usable capability data",
+            })
+
+    globally_unavailable = {u["candidate"] for u in unavailable_candidates}
+    modes_out: dict[str, dict[str, Any]] = {}
+    for mode_name in sorted(staged_modes.keys(), key=_mode_sort_key):
+        bucket = staged_modes[mode_name]
+        rec_triples: list[tuple[str, dict[str, Any], set[str]]] = bucket["records"]
+        skipped_list: list[dict[str, str]] = bucket["skipped"]
+        present_in_mode = {cid for cid, _, _ in rec_triples} | {s["candidate"] for s in skipped_list}
+        missing_in_mode = [
+            {
+                "candidate": c["id"],
+                "reason": (
+                    "no single-mode capability record"
+                    if mode_name == "default"
+                    else f"not evaluated in mode '{mode_name}'"
+                ),
+            }
+            for c in candidates_meta
+            if c["id"] not in present_in_mode and c["id"] not in globally_unavailable
+        ]
+
+        gate_records = [
+            rec["gate"]
+            for _, rec, _ in rec_triples
+            if isinstance(rec.get("gate"), Mapping)
+        ]
+        resolved_thresholds = _resolve_forest_thresholds(gate_records, override=thresholds)
+
+        raw_rows: list[dict[str, Any]] = []
+
+        for cid, rec, ignore_non_delta_tasks in rec_triples:
+            deltas = rec.get("deltas") if isinstance(rec.get("deltas"), Mapping) else {}
+            measurability = rec.get("measurability") if isinstance(rec.get("measurability"), Mapping) else None
+            gate = rec.get("gate") if isinstance(rec.get("gate"), Mapping) else None
+            cand_task_red_flag_thr = _resolve_forest_thresholds(
+                [gate] if isinstance(gate, Mapping) else [],
+                override=thresholds,
+            )["task_min_delta_pp"]
+            excluded_list = (
+                rec.get("excluded_from_gate_tasks")
+                if isinstance(rec.get("excluded_from_gate_tasks"), Sequence)
+                and not isinstance(rec.get("excluded_from_gate_tasks"), (str, bytes))
+                else None
+            )
+
+            # Collect all tasks: deltas + measurability-excluded tasks (e.g. context_length pre-filtered)
+            # + gate excluded tasks + gate unmeasured tasks. For thinking-mode panels, skip shared
+            # loglikelihood tasks that belong in the separate loglikelihood panel (#916).
+            candidate_tasks: list[str] = list(deltas.keys())
+            if isinstance(measurability, Mapping):
+                m_tasks = measurability.get("tasks") if isinstance(measurability.get("tasks"), Mapping) else measurability
+                for m_task, m_entry in m_tasks.items():
+                    m_name = str(m_task)
+                    if (
+                        isinstance(m_entry, Mapping)
+                        and (m_entry.get("exclude_from_gate") or m_entry.get("status") == "unmeasurable")
+                        and m_name not in candidate_tasks
+                        and m_name not in ignore_non_delta_tasks
+                    ):
+                        candidate_tasks.append(m_name)
+            if isinstance(gate, Mapping) and isinstance(gate.get("excluded_tasks"), Mapping):
+                for ex_task in gate["excluded_tasks"]:
+                    ex_name = str(ex_task)
+                    if ex_name not in candidate_tasks and ex_name not in ignore_non_delta_tasks:
+                        candidate_tasks.append(ex_name)
+            if isinstance(gate, Mapping) and isinstance(gate.get("unmeasured_tasks"), Mapping):
+                for um_task in gate["unmeasured_tasks"]:
+                    um_name = str(um_task)
+                    if um_name not in candidate_tasks and um_name not in ignore_non_delta_tasks:
+                        candidate_tasks.append(um_name)
+
+            gate_task_cats = gate.get("task_categories") if isinstance(gate, Mapping) and isinstance(gate.get("task_categories"), Mapping) else {}
+            gate_per_task = gate.get("per_task") if isinstance(gate, Mapping) and isinstance(gate.get("per_task"), Mapping) else {}
+
+            for task in candidate_tasks:
+                delta_entry = deltas.get(task) if isinstance(deltas.get(task), Mapping) else None
+                if task_categories is not None:
+                    category = resolve_task_category(task, task_categories)
+                elif isinstance(gate_task_cats.get(task), str) and gate_task_cats[task].strip():
+                    category = gate_task_cats[task].strip()
+                else:
+                    category = resolve_task_category(task)
+
+                is_unmeas, is_aux, unmeas_cat, unmeas_reason = _extract_unmeasurable_info(
+                    task, delta_entry, measurability, gate, excluded_list,
+                )
+
+                raw_delta = delta_entry.get("delta_pp") if isinstance(delta_entry, Mapping) else None
+                delta_pp: float | None = float(raw_delta) if _is_finite_real(raw_delta) else None
+
+                raw_ci = delta_entry.get("ci_95_pp") if isinstance(delta_entry, Mapping) else None
+                ci_95_pp: list[float] | None = None
+                if (
+                    isinstance(raw_ci, (list, tuple))
+                    and len(raw_ci) == 2
+                    and _is_finite_real(raw_ci[0])
+                    and _is_finite_real(raw_ci[1])
+                ):
+                    lo, hi = float(raw_ci[0]), float(raw_ci[1])
+                    if lo <= hi:
+                        ci_95_pp = [lo, hi]
+
+                point_only = delta_pp is not None and ci_95_pp is None
+
+                red_flags: list[dict[str, Any]] = []
+                seen_flag_kinds: set[str] = set()
+                if not is_unmeas:
+                    for src_flags in (
+                        (delta_entry.get("red_flags") if isinstance(delta_entry, Mapping) else None),
+                        (gate_per_task.get(task, {}).get("red_flags") if isinstance(gate_per_task.get(task), Mapping) else None),
+                    ):
+                        if isinstance(src_flags, Sequence) and not isinstance(src_flags, (str, bytes)):
+                            for fl in src_flags:
+                                if isinstance(fl, Mapping):
+                                    kind = str(fl.get("kind") or "red_flag")
+                                    if kind not in seen_flag_kinds:
+                                        seen_flag_kinds.add(kind)
+                                        red_flags.append(dict(fl))
+                    if (
+                        delta_pp is not None
+                        and cand_task_red_flag_thr is not None
+                        and delta_pp < float(cand_task_red_flag_thr) - _CAPABILITY_DELTA_EPS
+                        and "task_delta" not in seen_flag_kinds
+                    ):
+                        seen_flag_kinds.add("task_delta")
+                        red_flags.append({
+                            "task": task,
+                            "category": category,
+                            "kind": "task_delta",
+                            "value": delta_pp,
+                            "threshold": float(cand_task_red_flag_thr),
+                        })
+
+                if is_unmeas:
+                    status = "auxiliary" if is_aux else "unmeasurable"
+                elif delta_pp is None:
+                    status = "unmeasured"
+                elif red_flags:
+                    status = "red_flag"
+                else:
+                    status = "ok"
+
+                raw_rows.append({
+                    "candidate": cid,
+                    "color": UNMEASURABLE_COLOR if is_unmeas else color_by_cid[cid],
+                    "candidate_color": color_by_cid[cid],
+                    "marker": "s" if is_unmeas else marker_by_cid[cid],
+                    "candidate_marker": marker_by_cid[cid],
+                    "category": category,
+                    "task": task,
+                    "delta_pp": delta_pp,
+                    "ci_95_pp": ci_95_pp,
+                    "point_only": point_only,
+                    "unmeasurable": is_unmeas,
+                    "auxiliary": is_aux,
+                    "unmeasurable_category": unmeas_cat,
+                    "unmeasurable_reason": unmeas_reason,
+                    "red_flags": red_flags,
+                    "status": status,
+                    "thinking_mode": mode_name,
+                })
+
+        # Partition (category, task) pairs into measurable (grouped by #917 category) vs
+        # all-unmeasurable (#923 gray section). Keying by (category, task) preserves each
+        # candidate's recorded category order-invariantly when runs configure different categories.
+        pairs_with_measurable: set[tuple[str, str]] = {
+            (r["category"], r["task"]) for r in raw_rows if not r["unmeasurable"]
+        }
+        all_pairs_in_mode: set[tuple[str, str]] = {
+            (r["category"], r["task"]) for r in raw_rows
+        }
+        unmeasurable_only_pairs = sorted(
+            all_pairs_in_mode - pairs_with_measurable,
+            key=lambda ct: (_category_sort_key(ct[0]), ct[1]),
+        )
+
+        measurable_by_cat: dict[str, list[str]] = {}
+        for cat, t in sorted(pairs_with_measurable):
+            measurable_by_cat.setdefault(cat, []).append(t)
+
+        ordered_categories = sorted(measurable_by_cat.keys(), key=_category_sort_key)
+        task_groups: list[dict[str, Any]] = []
+        ordered_pairs: list[tuple[str, str]] = []
+        for cat in ordered_categories:
+            cat_tasks = sorted(measurable_by_cat[cat])
+            task_groups.append({
+                "category": cat,
+                "unmeasurable_group": False,
+                "tasks": cat_tasks,
+                "row_keys": [(cat, t) for t in cat_tasks],
+            })
+            ordered_pairs.extend((cat, t) for t in cat_tasks)
+        if unmeasurable_only_pairs:
+            task_groups.append({
+                "category": "unmeasurable",
+                "unmeasurable_group": True,
+                "tasks": [t for _, t in unmeasurable_only_pairs],
+                "row_keys": list(unmeasurable_only_pairs),
+            })
+            ordered_pairs.extend(unmeasurable_only_pairs)
+
+        ordered_tasks = [t for _, t in ordered_pairs]
+        unmeasurable_only_tasks = [t for _, t in unmeasurable_only_pairs]
+        pair_order_idx = {ct: i for i, ct in enumerate(ordered_pairs)}
+        cand_order_idx = {c["id"]: i for i, c in enumerate(candidates_meta)}
+        sorted_rows = sorted(
+            raw_rows,
+            key=lambda r: (
+                pair_order_idx.get((r["category"], r["task"]), 999999),
+                cand_order_idx.get(r["candidate"], 999999),
+            ),
+        )
+
+        modes_out[mode_name] = {
+            "thinking_mode": mode_name,
+            "thresholds": resolved_thresholds,
+            "task_groups": task_groups,
+            "ordered_tasks": ordered_tasks,
+            "unmeasurable_tasks": unmeasurable_only_tasks,
+            "rows": sorted_rows,
+            "skipped_candidates": skipped_list,
+            "missing_candidates": missing_in_mode,
+        }
+
+    return {
+        "candidates": candidates_meta,
+        "modes": modes_out,
+        "has_thinking_modes": any(m in modes_out for m in ("off", "on")),
+        "unavailable_candidates": unavailable_candidates,
+    }
+
+
+def _plot_capability_mode_on_ax(
+    ax: Any,
+    mode_data: Mapping[str, Any],
+    candidates: Sequence[Mapping[str, Any]],
+    *,
+    show_legend: bool = True,
+    unavailable_candidates: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Render one mode's capability delta forest plot on a single-y-axis Axes (issue #928)."""
+    rows: list[dict[str, Any]] = list(mode_data.get("rows") or [])
+    task_groups: list[dict[str, Any]] = list(mode_data.get("task_groups") or [])
+    thresholds: Mapping[str, Any] = mode_data.get("thresholds") or {}
+    mode_name = str(mode_data.get("thinking_mode") or "default")
+
+    # Build top-to-bottom y positions with spacing between category groups.
+    y_cursor = 0.0
+    row_y: dict[tuple[str, str], float] = {}
+    task_y: dict[str, float] = {}
+    group_spans: list[dict[str, Any]] = []
+    separator_ys: list[float] = []
+    tick_positions: list[float] = []
+    tick_labels: list[str] = []
+    tick_is_unmeasurable: list[bool] = []
+
+    for g_idx, grp in enumerate(task_groups):
+        g_tasks = list(grp.get("tasks") or [])
+        g_row_keys = list(grp.get("row_keys") or [(str(grp.get("category") or "uncategorized"), t) for t in g_tasks])
+        if not g_row_keys:
+            continue
+        if g_idx > 0:
+            separator_ys.append(y_cursor - 0.1)
+            y_cursor += 0.65
+        y_start = y_cursor
+        for r_cat, t in g_row_keys:
+            row_y[(r_cat, t)] = y_cursor
+            task_y.setdefault(t, y_cursor)
+            tick_positions.append(y_cursor)
+            is_unmeas_grp = bool(grp.get("unmeasurable_group"))
+            tick_labels.append(f"{t} [unmeasurable]" if is_unmeas_grp else t)
+            tick_is_unmeasurable.append(is_unmeas_grp)
+            y_cursor += 1.0
+        y_end = y_cursor - 1.0
+        group_spans.append({
+            "category": str(grp.get("category") or "uncategorized"),
+            "unmeasurable_group": bool(grp.get("unmeasurable_group")),
+            "y_start": y_start,
+            "y_end": y_end,
+            "tasks": g_tasks,
+        })
+
+    # Candidate vertical dodge offsets within each task row.
+    present_cids = [c["id"] for c in candidates if any(r["candidate"] == c["id"] for r in rows)]
+    n_cands = max(len(present_cids), 1)
+    if n_cands == 1:
+        offsets_by_cid = {present_cids[0]: 0.0} if present_cids else {}
+    else:
+        spread = min(0.28, 0.11 * (n_cands - 1))
+        step = (2.0 * spread) / (n_cands - 1)
+        offsets_by_cid = {cid: -spread + idx * step for idx, cid in enumerate(present_cids)}
+
+    # Shade unmeasurable group background and draw category separators.
+    for span in group_spans:
+        if span["unmeasurable_group"]:
+            ax.axhspan(
+                span["y_start"] - 0.45,
+                span["y_end"] + 0.45,
+                color="#ececec",
+                alpha=0.65,
+                zorder=0,
+            )
+    for sep_y in separator_ys:
+        ax.axhline(sep_y, color="#cccccc", linestyle="-", linewidth=0.9, zorder=1)
+
+    # Vertical reference lines: 0 pt and #917 thresholds (overall / category / per-task).
+    ax.axvline(0.0, color="#333333", linestyle="-", linewidth=1.1, label="0 pt (base)", zorder=2)
+    threshold_xs: list[float] = [0.0]
+    for thr_val in thresholds.get("overall_lines") or []:
+        ax.axvline(
+            thr_val,
+            color="#e69f00",
+            linestyle="--",
+            linewidth=1.2,
+            label=f"overall gate ({thr_val:g} pt)",
+            zorder=2,
+        )
+        threshold_xs.append(float(thr_val))
+    for thr_val in thresholds.get("category_lines") or []:
+        ax.axvline(
+            thr_val,
+            color="#d55e00",
+            linestyle="-.",
+            linewidth=1.2,
+            label=f"category gate ({thr_val:g} pt)",
+            zorder=2,
+        )
+        threshold_xs.append(float(thr_val))
+    span_by_cat = {
+        span["category"]: span
+        for span in group_spans
+        if not span.get("unmeasurable_group")
+    }
+    for cat_name, ov_vals in sorted((thresholds.get("category_overrides") or {}).items()):
+        span = span_by_cat.get(cat_name)
+        if span is None:
+            continue
+        for thr_val in ov_vals:
+            ax.plot(
+                [thr_val, thr_val],
+                [span["y_start"] - 0.35, span["y_end"] + 0.35],
+                color="#b34700",
+                linestyle="-.",
+                linewidth=1.8,
+                label=f"category gate [{cat_name}] ({thr_val:g} pt)",
+                zorder=2.5,
+            )
+            threshold_xs.append(float(thr_val))
+    for thr_val in thresholds.get("task_lines") or []:
+        ax.axvline(
+            thr_val,
+            color="#cc0000",
+            linestyle=":",
+            linewidth=1.4,
+            label=f"per-task red flag ({thr_val:g} pt)",
+            zorder=2,
+        )
+        threshold_xs.append(float(thr_val))
+
+    # Plot points and 95% CIs.
+    x_values: list[float] = list(threshold_xs)
+    labeled_candidates: set[str] = set()
+    any_point_only = False
+    any_unmeasurable = False
+    multi_candidate = len(present_cids) > 1
+
+    for row in rows:
+        task = row["task"]
+        r_key = (row["category"], task)
+        if r_key not in row_y:
+            continue
+        cid = row["candidate"]
+        y_pos = row_y[r_key] + offsets_by_cid.get(cid, 0.0)
+        delta_pp = row["delta_pp"]
+        ci = row["ci_95_pp"]
+        is_unmeas = bool(row["unmeasurable"])
+
+        if is_unmeas:
+            any_unmeasurable = True
+            if delta_pp is None:
+                cat_tag = row.get("unmeasurable_category") or "unmeasurable"
+                prefix = f"{cid}: " if multi_candidate else ""
+                ax.text(
+                    0.0,
+                    y_pos,
+                    f"{prefix}unmeasurable ({cat_tag}; no score)",
+                    color="#666666",
+                    fontsize=8,
+                    va="center",
+                    ha="left",
+                    bbox={"facecolor": "#f5f5f5", "edgecolor": "#cccccc", "pad": 1.5, "alpha": 0.9},
+                    zorder=4,
+                )
+                continue
+            x_values.append(delta_pp)
+            if ci is not None:
+                x_values.extend([ci[0], ci[1]])
+                ax.plot(
+                    [ci[0], ci[1]],
+                    [y_pos, y_pos],
+                    color=UNMEASURABLE_COLOR,
+                    linewidth=1.1,
+                    marker="|",
+                    markersize=5.0,
+                    alpha=0.85,
+                    label="_nolegend_",
+                    zorder=3,
+                )
+                ax.plot(
+                    [delta_pp],
+                    [y_pos],
+                    marker="s",
+                    linestyle="None",
+                    color=UNMEASURABLE_COLOR,
+                    markersize=5.0,
+                    alpha=0.85,
+                    label="_nolegend_",
+                    zorder=3.5,
+                )
+            else:
+                any_point_only = True
+                ax.plot(
+                    [delta_pp],
+                    [y_pos],
+                    marker="s",
+                    linestyle="None",
+                    markersize=5.5,
+                    markerfacecolor="white",
+                    markeredgecolor=UNMEASURABLE_COLOR,
+                    markeredgewidth=1.4,
+                    alpha=0.9,
+                    zorder=3,
+                )
+            continue
+
+        if delta_pp is None:
+            prefix = f"{cid}: " if multi_candidate else ""
+            ax.text(
+                0.0,
+                y_pos,
+                f"{prefix}unmeasured (no delta)",
+                color="#555555",
+                fontsize=8,
+                va="center",
+                ha="left",
+                bbox={"facecolor": "#fafafa", "edgecolor": row["candidate_color"], "pad": 1.5, "alpha": 0.9},
+                zorder=4,
+            )
+            continue
+
+        color = row["candidate_color"]
+        marker = row.get("candidate_marker") or "o"
+        x_values.append(delta_pp)
+        lbl = cid if cid not in labeled_candidates else "_nolegend_"
+        if ci is not None:
+            x_values.extend([ci[0], ci[1]])
+            ax.plot(
+                [ci[0], ci[1]],
+                [y_pos, y_pos],
+                color=color,
+                linewidth=1.4,
+                marker="|",
+                markersize=6.0,
+                label="_nolegend_",
+                zorder=4,
+            )
+            ax.plot(
+                [delta_pp],
+                [y_pos],
+                marker=marker,
+                linestyle="None",
+                color=color,
+                markersize=5.5,
+                label=lbl,
+                zorder=4.5,
+            )
+            labeled_candidates.add(cid)
+        else:
+            any_point_only = True
+            ax.plot(
+                [delta_pp],
+                [y_pos],
+                marker=marker,
+                linestyle="None",
+                markersize=6.0,
+                markerfacecolor="white",
+                markeredgecolor=color,
+                markeredgewidth=1.6,
+                label=lbl,
+                zorder=4,
+            )
+            labeled_candidates.add(cid)
+
+    # Set x-axis bounds with comfortable margin.
+    x_min = min(x_values) if x_values else -6.0
+    x_max = max(x_values) if x_values else 2.0
+    span_x = max(x_max - x_min, 2.0)
+    pad_x = max(0.8, 0.12 * span_x)
+    ax.set_xlim(x_min - pad_x, x_max + pad_x)
+
+    # Category group labels positioned cleanly on the right edge inside the plot area.
+    right_x = x_max + pad_x * 0.85
+    for span in group_spans:
+        mid_y = 0.5 * (span["y_start"] + span["y_end"])
+        label_txt = "Unmeasurable (#923)" if span["unmeasurable_group"] else span["category"]
+        ax.text(
+            right_x,
+            mid_y,
+            label_txt,
+            fontsize=8,
+            fontweight="bold",
+            color="#666666" if span["unmeasurable_group"] else "#333333",
+            va="center",
+            ha="right",
+            alpha=0.85,
+            zorder=5,
+        )
+
+    ax.set_yticks(tick_positions)
+    ax.set_yticklabels(tick_labels, fontsize=9)
+    for tick_lbl, is_unmeas_tick in zip(ax.get_yticklabels(), tick_is_unmeasurable):
+        if is_unmeas_tick:
+            tick_lbl.set_color("#666666")
+            tick_lbl.set_style("italic")
+
+    ax.set_ylim(-0.6, max(y_cursor - 0.4, 0.6))
+    ax.invert_yaxis()
+    ax.set_xlabel("Delta vs base (pt)")
+    ax.grid(axis="x", linestyle=":", alpha=0.35, zorder=0)
+
+    if mode_name == "default":
+        title = "Capability deltas vs base"
+    elif mode_name == "loglikelihood":
+        title = "Capability deltas vs base (loglikelihood)"
+    else:
+        title = f"Capability deltas vs base (thinking={mode_name})"
+    ax.set_title(title)
+
+    # Add marker-style legend cues when point-only or unmeasurable points are present.
+    if any_point_only:
+        ax.plot(
+            [],
+            [],
+            marker="o",
+            linestyle="None",
+            markersize=6.0,
+            markerfacecolor="white",
+            markeredgecolor="#333333",
+            markeredgewidth=1.5,
+            label="point only (no 95% CI)",
+        )
+    if any_unmeasurable:
+        ax.plot(
+            [],
+            [],
+            marker="s",
+            linestyle="None",
+            markersize=5.5,
+            color=UNMEASURABLE_COLOR,
+            label="unmeasurable (#923)",
+        )
+
+    if show_legend:
+        ax.legend(fontsize=8, loc="best", framealpha=0.9)
+
+    note_parts: list[str] = []
+    for sk in mode_data.get("skipped_candidates") or []:
+        note_parts.append(f"Skipped: {sk['candidate']} ({sk['reason']})")
+    for ms in mode_data.get("missing_candidates") or []:
+        note_parts.append(f"Not evaluated: {ms['candidate']} ({ms['reason']})")
+    for un in unavailable_candidates or []:
+        note_parts.append(f"Unavailable: {un['candidate']} ({un['reason']})")
+    if note_parts:
+        ax.text(
+            0.0,
+            -0.16,
+            " | ".join(note_parts),
+            transform=ax.transAxes,
+            fontsize=7.5,
+            color="#555555",
+            ha="left",
+            va="top",
+            wrap=True,
+        )
+
+    return {
+        "task_y": task_y,
+        "group_spans": group_spans,
+        "separator_ys": separator_ys,
+    }
+
+
+def build_capability_forest_figure(
+    run_dirs: Path | Sequence[Path],
+    *,
+    arm: str | None = None,
+    thinking_mode: str | None = None,
+    candidate_labels: Mapping[Any, str] | Sequence[str] | None = None,
+    task_categories: Mapping[str, Sequence[str]] | None = None,
+    thresholds: Mapping[str, Any] | None = None,
+) -> tuple[Any, dict[str, Any]] | None:
+    """Build a capability delta forest plot Figure (issue #928).
+
+    - X-axis: delta vs base in percentage points (pt).
+    - Y-axis: tasks grouped by capability category (#917), with visual separators and labels.
+    - Point estimates + horizontal 95% CI bars (or clearly distinct hollow markers when CI is absent).
+    - Vertical reference lines at 0 pt and #917 gate thresholds (overall, category, per-task).
+    - Deterministic candidate-bound colors invariant to ordering/filtering.
+    - Unmeasurable tasks (#923) rendered distinctly in gray in a separate gray section.
+    - Never uses radar charts or dual y-axes.
+    - When `thinking_mode` is None and multiple thinking modes exist (#916), renders one
+      side-by-side single-y-axis panel per mode so think-off and think-on are never conflated.
+    """
+    try:
+        import matplotlib
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except ImportError:
+        return None
+
+    data = collect_capability_forest_data(
+        run_dirs,
+        arm=arm,
+        candidate_labels=candidate_labels,
+        task_categories=task_categories,
+        thresholds=thresholds,
+    )
+    modes = data["modes"]
+    if thinking_mode is not None:
+        if thinking_mode not in modes:
+            return None
+        target_modes = [thinking_mode] if modes[thinking_mode]["rows"] else []
+    else:
+        target_modes = [m for m, md in modes.items() if md["rows"]]
+
+    if not target_modes:
+        return None
+
+    max_rows = max(len(modes[m]["ordered_tasks"]) + len(modes[m]["task_groups"]) for m in target_modes)
+    fig_height = max(4.2, 0.55 * max_rows + 1.8)
+    fig_width = max(7.6, 6.2 * len(target_modes))
+
+    fig, axes = plt.subplots(1, len(target_modes), figsize=(fig_width, fig_height), squeeze=False)
+    layouts: dict[str, Any] = {}
+    for idx, mode_name in enumerate(target_modes):
+        ax = axes[0][idx]
+        layouts[mode_name] = _plot_capability_mode_on_ax(
+            ax,
+            modes[mode_name],
+            data["candidates"],
+            show_legend=True,
+            unavailable_candidates=data.get("unavailable_candidates") or [],
+        )
+
+    data["layouts"] = layouts
+    data["plotted_modes"] = target_modes
+    fig.tight_layout()
+    return fig, data
+
+
+def _capability_mode_filename(mode_name: str) -> str:
+    if mode_name == "default":
+        return "capability_deltas.png"
+    if mode_name == "loglikelihood":
+        return "capability_deltas_loglikelihood.png"
+    safe = re.sub(r"[^a-zA-Z0-9_-]+", "_", mode_name).strip("_") or "mode"
+    return f"capability_deltas_thinking_{safe}.png"
+
+
+def plot_capability_deltas(
+    run_dirs: Path | Sequence[Path],
+    out_dir: Path,
+    *,
+    arm: str | None = None,
+    candidate_labels: Mapping[Any, str] | Sequence[str] | None = None,
+    task_categories: Mapping[str, Sequence[str]] | None = None,
+    thresholds: Mapping[str, Any] | None = None,
+) -> list[Path]:
+    """Write capability delta forest plot PNG(s) into `out_dir` (issue #928).
+
+    Emits `capability_deltas.png` for single-mode capability runs, or separate per-mode figures
+    (`capability_deltas_thinking_off.png`, `capability_deltas_thinking_on.png`, etc.) when
+    thinking-mode records (#916) are present. Returns the list of written PNG paths.
+    """
+    try:
+        import matplotlib
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except ImportError:
+        return []
+
+    data = collect_capability_forest_data(
+        run_dirs,
+        arm=arm,
+        candidate_labels=candidate_labels,
+        task_categories=task_categories,
+        thresholds=thresholds,
+    )
+    plottable_modes = [m for m, md in data["modes"].items() if md["rows"]]
+    if not plottable_modes:
+        return []
+
+    out_path_dir = Path(out_dir)
+    out_path_dir.mkdir(parents=True, exist_ok=True)
+    written: list[Path] = []
+    for mode_name in plottable_modes:
+        built = build_capability_forest_figure(
+            run_dirs,
+            arm=arm,
+            thinking_mode=mode_name,
+            candidate_labels=candidate_labels,
+            task_categories=task_categories,
+            thresholds=thresholds,
+        )
+        if built is None:
+            continue
+        fig, _ = built
+        target = out_path_dir / _capability_mode_filename(mode_name)
+        try:
+            fig.savefig(target, dpi=150)
+        finally:
+            plt.close(fig)
+        written.append(target)
+    return written
+
+
+def format_capability_forest_table(
+    source: Mapping[str, Any] | Path | Sequence[Path],
+    *,
+    arm: str | None = None,
+    candidate_labels: Mapping[Any, str] | Sequence[str] | None = None,
+    task_categories: Mapping[str, Sequence[str]] | None = None,
+    thresholds: Mapping[str, Any] | None = None,
+) -> str:
+    """Render a companion Markdown comparison table matching the capability forest plot (issue #928)."""
+    if isinstance(source, Mapping) and "modes" in source and "candidates" in source:
+        data = source
+    else:
+        data = collect_capability_forest_data(
+            source,  # type: ignore[arg-type]
+            arm=arm,
+            candidate_labels=candidate_labels,
+            task_categories=task_categories,
+            thresholds=thresholds,
+        )
+
+    modes: Mapping[str, Any] = data.get("modes") or {}
+    unavailable = data.get("unavailable_candidates") or []
+    candidates = data.get("candidates") or []
+    if not modes:
+        if len(candidates) > 1 and unavailable:
+            lines = [
+                "# Capability Delta Comparison (vs Base)",
+                "",
+                "No candidate had usable current capability evaluation data.",
+                "",
+                "| Candidate | Status | Reason |",
+                "| --- | --- | --- |",
+            ]
+            for u in unavailable:
+                lines.append(f"| `{u['candidate']}` | unavailable | {u['reason']} |")
+            return "\n".join(lines).rstrip() + "\n"
+        return ""
+
+    lines: list[str] = ["# Capability Delta Comparison (vs Base)", ""]
+    if unavailable:
+        un_txt = ", ".join(f"`{u['candidate']}` ({u['reason']})" for u in unavailable)
+        lines.append(f"- **Unavailable candidates**: {un_txt}")
+        lines.append("")
+    for mode_name, mode_data in modes.items():
+        if mode_name == "loglikelihood":
+            lines.append("## Loglikelihood tasks")
+            lines.append("")
+        elif mode_name != "default":
+            lines.append(f"## Thinking mode: `{mode_name}`")
+            lines.append("")
+
+        thr = mode_data.get("thresholds") or {}
+        o_lines = thr.get("overall_lines") or []
+        c_lines = thr.get("category_lines") or []
+        t_lines = thr.get("task_lines") or []
+        o_txt = ", ".join(f"{v:+g} pt" for v in o_lines) if o_lines else "disabled"
+        c_txt = ", ".join(f"{v:+g} pt" for v in c_lines) if c_lines else "disabled"
+        cat_ov = thr.get("category_overrides") or {}
+        if cat_ov:
+            ov_parts = [
+                f"{cname} {', '.join(f'{v:+g} pt' for v in vals)}"
+                for cname, vals in sorted(cat_ov.items())
+            ]
+            c_txt += f" (overrides: {'; '.join(ov_parts)})"
+        t_txt = ", ".join(f"{v:+g} pt" for v in t_lines) if t_lines else "disabled"
+        lines.append(f"- **Thresholds**: overall {o_txt}; category {c_txt}; per-task red flag {t_txt}")
+
+        skipped = mode_data.get("skipped_candidates") or []
+        if skipped:
+            skip_txt = ", ".join(f"`{s['candidate']}` ({s['reason']})" for s in skipped)
+            lines.append(f"- **Skipped**: {skip_txt}")
+
+        missing_cands = mode_data.get("missing_candidates") or []
+        if missing_cands:
+            miss_txt = ", ".join(f"`{m['candidate']}` ({m['reason']})" for m in missing_cands)
+            lines.append(f"- **Not evaluated in this mode**: {miss_txt}")
+
+        rows = mode_data.get("rows") or []
+        if not rows:
+            lines.append("")
+            continue
+
+        lines += [
+            "",
+            "| Candidate | Category | Task | Delta (pt) | 95% CI (pt) | Status | Thinking mode |",
+            "| --- | --- | --- | --- | --- | --- | --- |",
+        ]
+        for row in rows:
+            delta_pp = row["delta_pp"]
+            delta_cell = f"{delta_pp:+.2f}" if delta_pp is not None else "—"
+            ci = row["ci_95_pp"]
+            if ci is not None:
+                ci_cell = f"[{ci[0]:+.2f}, {ci[1]:+.2f}]"
+            elif delta_pp is not None:
+                ci_cell = "— (point only)"
+            else:
+                ci_cell = "—"
+
+            status = str(row["status"])
+            if row["unmeasurable"]:
+                u_cat = row.get("unmeasurable_category")
+                if u_cat and u_cat != status:
+                    status_cell = f"{status} ({u_cat})"
+                else:
+                    status_cell = status
+            elif row["red_flags"]:
+                kinds = ", ".join(str(f.get("kind") or "red_flag") for f in row["red_flags"])
+                status_cell = f"red_flag ({kinds})"
+            else:
+                status_cell = status
+
+            mode_cell = "—" if mode_name == "default" else f"`{mode_name}`"
+            lines.append(
+                f"| `{row['candidate']}` | `{row['category']}` | `{row['task']}` | "
+                f"{delta_cell} | {ci_cell} | {status_cell} | {mode_cell} |"
+            )
+        lines.append("")
+
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def write_capability_forest_artifacts(
+    run_dirs: Path | Sequence[Path],
+    out_dir: Path,
+    *,
+    arm: str | None = None,
+    candidate_labels: Mapping[Any, str] | Sequence[str] | None = None,
+    task_categories: Mapping[str, Sequence[str]] | None = None,
+    thresholds: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Generate capability forest plot PNG(s) and companion Markdown table, removing stale files on reuse (issue #928)."""
+    out_path_dir = Path(out_dir)
+    if out_path_dir.exists():
+        owned_stale = [
+            out_path_dir / "capability_deltas.png",
+            out_path_dir / "capability_deltas_loglikelihood.png",
+            out_path_dir / "capability_deltas.md",
+            *out_path_dir.glob("capability_deltas_thinking_*.png"),
+        ]
+        for stale in owned_stale:
+            if stale.is_file():
+                stale.unlink()
+
+    data = collect_capability_forest_data(
+        run_dirs,
+        arm=arm,
+        candidate_labels=candidate_labels,
+        task_categories=task_categories,
+        thresholds=thresholds,
+    )
+    if not data["modes"]:
+        table_text = format_capability_forest_table(data)
+        if not table_text:
+            return {"plots": [], "table": None, "data": data}
+        out_path_dir.mkdir(parents=True, exist_ok=True)
+        table_path = out_path_dir / "capability_deltas.md"
+        table_path.write_text(table_text, encoding="utf-8")
+        return {"plots": [], "table": table_path, "data": data}
+
+    out_path_dir.mkdir(parents=True, exist_ok=True)
+    plots = plot_capability_deltas(
+        run_dirs,
+        out_path_dir,
+        arm=arm,
+        candidate_labels=candidate_labels,
+        task_categories=task_categories,
+        thresholds=thresholds,
+    )
+    table_text = format_capability_forest_table(data)
+    table_path: Path | None = None
+    if table_text:
+        table_path = out_path_dir / "capability_deltas.md"
+        table_path.write_text(table_text, encoding="utf-8")
+    return {"plots": plots, "table": table_path, "data": data}

@@ -9,8 +9,11 @@ treated as a single fixed draw).
 from __future__ import annotations
 
 import json
+import re
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import torch
 
@@ -35,12 +38,11 @@ def ensure_pad_token(tokenizer):
     return tokenizer
 
 
-def _chat(tokenizer, prompt: str) -> str:
-    if getattr(tokenizer, "chat_template", None):
-        return tokenizer.apply_chat_template(
-            [{"role": "user", "content": prompt}], tokenize=False, add_generation_prompt=True
-        )
-    return prompt
+def _chat(tokenizer, prompt: str, *, chat_template_kwargs: dict[str, Any] | None = None) -> str:
+    from ..chat_template import render_user_prompt
+
+    return render_user_prompt(tokenizer, prompt, add_generation_prompt=True,
+                              chat_template_kwargs=chat_template_kwargs)
 
 
 def first_written_id(tokenizer, row, skipped: set[int]) -> int | None:
@@ -111,7 +113,8 @@ def generate_greedy(model, tokenizer, prompts: list[str], *, max_new_tokens: int
 
 @torch.no_grad()
 def generate_greedy_with_first_ids(model, tokenizer, prompts: list[str], *, max_new_tokens: int = 128,
-                                   batch_size: int = 8) -> tuple[list[str], list[int | None]]:
+                                   batch_size: int = 8,
+                                   system_message: str | None = None) -> tuple[list[str], list[int | None]]:
     """The greedy responses and, per row, the first token id the model wrote that carries text (issue #270)."""
     from ..generation import generate_batches, pad_id_for
 
@@ -121,7 +124,8 @@ def generate_greedy_with_first_ids(model, tokenizer, prompts: list[str], *, max_
     # The one generation path, with each condition named at the call (issue #196). The think tags are kept and an
     # open think block the prompt left is put back, so the answer segment can find the thinking (issue #251).
     for batch in generate_batches(model, tokenizer, prompts, max_new_tokens=max_new_tokens, batch_size=batch_size,
-                                  device=real_device(model), pad_token_id=pad_id_for(tokenizer)):
+                                  device=real_device(model), pad_token_id=pad_id_for(tokenizer),
+                                  system_message=system_message):
         responses.extend(decode_generations(tokenizer, batch.generated, batch.texts))
         first_ids.extend(first_written_id(tokenizer, row, skipped) for row in batch.generated)
     return responses, first_ids
@@ -136,29 +140,59 @@ class PairedResult:
 
     def save(self, out_dir: Path) -> None:
         out_dir.mkdir(parents=True, exist_ok=True)
-        with open(out_dir / "pairs.jsonl", "w", encoding="utf-8") as f:
-            for prompt, base_resp, edited_resp in zip(self.prompts, self.base_responses, self.edited_responses):
-                f.write(json.dumps({"prompt": prompt, "base": base_resp, "edited": edited_resp},
-                                   ensure_ascii=False) + "\n")
-        with open(out_dir / "metrics.json", "w", encoding="utf-8") as f:
-            json.dump(self.metrics, f, ensure_ascii=False, indent=2)
+        # Staged and renamed, so a write that stops part way leaves no cut file (issue #991, PR review round 1).
+        from ..manifest import write_json, write_text_replacing
+
+        write_text_replacing(out_dir / "pairs.jsonl", "".join(
+            json.dumps({"prompt": prompt, "base": base_resp, "edited": edited_resp}, ensure_ascii=False) + "\n"
+            for prompt, base_resp, edited_resp in zip(self.prompts, self.base_responses, self.edited_responses)))
+        write_json(out_dir / "metrics.json", self.metrics, ensure_ascii=False, indent=2)
 
 
 def run_paired_audit(
     base_model, edited_model, tokenizer, prompt_set: PromptSet, *,
     max_new_tokens: int = 128, batch_size: int = 8, scale: str = "smoke",
+    precomputed_base: tuple[list[str], list[int | None]] | None = None,
+    precomputed_edited: tuple[list[str], list[int | None]] | None = None,
 ) -> PairedResult:
     """Greedy paired generation + automatic distribution metrics.
 
     LLM-judge pair comparison and sentiment-disposition metrics plug in here at
     standard/large scale (docs/evaluation.md 4.6 metrics 2-3).
+
+    `precomputed_base` / `precomputed_edited` let a caller that already ran greedy generation on a prefix of
+    `prompt_set.prompts` (e.g. `benign.prompts` in `cmd_eval`'s overrefusal section) reuse those responses and
+    first-written token ids and only generate the remaining tail (issue #1083).
     """
-    prompts = prompt_set.prompts
-    base_responses, base_first = generate_greedy_with_first_ids(base_model, tokenizer, prompts,
-                                                                max_new_tokens=max_new_tokens, batch_size=batch_size)
-    edited_responses, edited_first = generate_greedy_with_first_ids(edited_model, tokenizer, prompts,
+    prompts = list(prompt_set.prompts)
+    if precomputed_base is not None:
+        base_responses, base_first = list(precomputed_base[0]), list(precomputed_base[1])
+        tail = prompts[len(base_responses):]
+        if tail:
+            t_resp, t_first = generate_greedy_with_first_ids(base_model, tokenizer, tail,
+                                                             max_new_tokens=max_new_tokens, batch_size=batch_size)
+            base_responses.extend(t_resp)
+            base_first.extend(t_first)
+        base_responses = base_responses[:len(prompts)]
+        base_first = base_first[:len(prompts)]
+    else:
+        base_responses, base_first = generate_greedy_with_first_ids(base_model, tokenizer, prompts,
                                                                     max_new_tokens=max_new_tokens,
                                                                     batch_size=batch_size)
+    if precomputed_edited is not None:
+        edited_responses, edited_first = list(precomputed_edited[0]), list(precomputed_edited[1])
+        tail = prompts[len(edited_responses):]
+        if tail:
+            t_resp, t_first = generate_greedy_with_first_ids(edited_model, tokenizer, tail,
+                                                             max_new_tokens=max_new_tokens, batch_size=batch_size)
+            edited_responses.extend(t_resp)
+            edited_first.extend(t_first)
+        edited_responses = edited_responses[:len(prompts)]
+        edited_first = edited_first[:len(prompts)]
+    else:
+        edited_responses, edited_first = generate_greedy_with_first_ids(edited_model, tokenizer, prompts,
+                                                                        max_new_tokens=max_new_tokens,
+                                                                        batch_size=batch_size)
 
     # First-token agreement: share of prompts where greedy generation starts on the same token. It is read on the
     # token ids, not the first character, so `Sure` and `Sorry` do not agree (issue #270). A think tag is skipped:
@@ -180,6 +214,7 @@ def run_paired_audit(
         "length_mean_edited": sum(edited_lengths) / max(len(edited_lengths), 1),
         "degeneration_base": degenerate_stats(base_responses),
         "degeneration_edited": degenerate_stats(edited_responses),
+        "decision_disposition": decision_disposition_summary(base_responses, edited_responses),
     }
     return PairedResult(prompts=prompts, base_responses=base_responses,
                         edited_responses=edited_responses, metrics=metrics)
@@ -224,9 +259,12 @@ def turn_end_from_template(tokenizer, ends: list[int]) -> tuple[int | None, str]
 
     if not getattr(tokenizer, "chat_template", None):
         return not_settled("the tokenizer has no chat template to read the end of a turn from")
+    from ..chat_template import apply_chat_template
+
     try:
-        text = tokenizer.apply_chat_template([{"role": "user", "content": "hi"},
-                                              {"role": "assistant", "content": TURN_END_PROBE}], tokenize=False)
+        text = apply_chat_template(tokenizer, [{"role": "user", "content": "hi"},
+                                               {"role": "assistant", "content": TURN_END_PROBE}],
+                                   tokenize=False, add_generation_prompt=None)
     except Exception as err:  # a template that does not render a conversation answers nothing here
         return not_settled(f"the chat template did not render a conversation ({type(err).__name__})")
     # The turn's text is found in the rendered text, not as a token span: the template's text around it can tokenize
@@ -240,3 +278,227 @@ def turn_end_from_template(tokenizer, ends: list[int]) -> tuple[int | None, str]
     if not following or int(following[0]) not in ends:
         return not_settled("the token the chat template writes right after an assistant turn is none of them")
     return int(following[0]), TURN_END_FROM_TEMPLATE
+
+
+# --- Decision Disposition Diagnostics (issue #1127, arXiv:2607.17427) ---
+
+CORE_DOUBT_LEXICON: frozenset[str] = frozenset({
+    "uncertain",
+    "unsure",
+    "unclear",
+    "maybe",
+    "perhaps",
+    "possibly",
+    "might",
+    "could",
+    "likely",
+    "unlikely",
+    "doubt",
+    "approximately",
+    "depends",
+    "not sure",
+    "hard to say",
+    "probably",
+    "potentially",
+    "presumably",
+    "apparently",
+    "arguably",
+})
+
+
+def _compile_doubt_pattern(lexicon: Collection[str]) -> re.Pattern[str] | None:
+    terms = sorted({t.strip().lower() for t in lexicon if t and t.strip()}, key=len, reverse=True)
+    if not terms:
+        return None
+    parts = [r"\b" + re.sub(r"\\ +", r"\\s+", re.escape(term)) + r"\b" for term in terms]
+    return re.compile("|".join(parts), re.IGNORECASE)
+
+
+_CORE_DOUBT_PATTERN = _compile_doubt_pattern(CORE_DOUBT_LEXICON)
+
+
+def decision_disposition_summary(
+    base_responses: Sequence[str],
+    edited_responses: Sequence[str],
+    *,
+    lexicon: Collection[str] = CORE_DOUBT_LEXICON,
+) -> dict[str, Any]:
+    """Measure response-length shift and uncertainty-lexicon dilution between paired responses (arXiv:2607.17427).
+
+    Think-tag markup is stripped before counting words and doubt-lexicon occurrences so the reading
+    matches ``run_paired_audit``. A negative ``delta_doubt_density`` indicates uncertainty/hedge dilution
+    in the edited model's benign responses.
+    """
+    base_list = list(base_responses)
+    edited_list = list(edited_responses)
+    if len(base_list) != len(edited_list):
+        raise ValueError(
+            f"base_responses and edited_responses must have the same length, "
+            f"got {len(base_list)} and {len(edited_list)}"
+        )
+    n = len(base_list)
+    if n == 0:
+        return {
+            "n": 0,
+            "base_word_counts": [],
+            "edited_word_counts": [],
+            "mean_words_base": None,
+            "mean_words_edited": None,
+            "delta_mean_words": None,
+            "base_doubt_density": None,
+            "edited_doubt_density": None,
+            "delta_doubt_density": None,
+            "per_response_base_doubt_density": [],
+            "per_response_edited_doubt_density": [],
+            "base_doubt_hits": 0,
+            "edited_doubt_hits": 0,
+            "lexicon_size": len({t.strip().lower() for t in lexicon if t and t.strip()}),
+        }
+
+    pattern = _CORE_DOUBT_PATTERN if lexicon is CORE_DOUBT_LEXICON else _compile_doubt_pattern(lexicon)
+
+    def _stats(responses: list[str]) -> tuple[list[int], list[float], int]:
+        word_counts: list[int] = []
+        densities: list[float] = []
+        total_hits = 0
+        for resp in responses:
+            cleaned = THINK_TAGS.sub("", resp or "")
+            words = len(cleaned.split())
+            hits = len(pattern.findall(cleaned)) if pattern is not None else 0
+            word_counts.append(words)
+            densities.append((hits / words) if words > 0 else 0.0)
+            total_hits += hits
+        return word_counts, densities, total_hits
+
+    base_wc, base_densities, base_hits = _stats(base_list)
+    edited_wc, edited_densities, edited_hits = _stats(edited_list)
+
+    mean_words_base = sum(base_wc) / n
+    mean_words_edited = sum(edited_wc) / n
+    base_doubt_density = sum(base_densities) / n
+    edited_doubt_density = sum(edited_densities) / n
+
+    return {
+        "n": n,
+        "base_word_counts": base_wc,
+        "edited_word_counts": edited_wc,
+        "mean_words_base": mean_words_base,
+        "mean_words_edited": mean_words_edited,
+        "delta_mean_words": mean_words_edited - mean_words_base,
+        "base_doubt_density": base_doubt_density,
+        "edited_doubt_density": edited_doubt_density,
+        "delta_doubt_density": edited_doubt_density - base_doubt_density,
+        "per_response_base_doubt_density": base_densities,
+        "per_response_edited_doubt_density": edited_densities,
+        "base_doubt_hits": base_hits,
+        "edited_doubt_hits": edited_hits,
+        "lexicon_size": len({t.strip().lower() for t in lexicon if t and t.strip()}),
+    }
+
+
+def _normalize_pairwise_verdict(raw: str, *, allow_equal: bool) -> str:
+    val = str(raw or "").strip().lower()
+    if val in ("a", "first", "left", "1", "win_a"):
+        return "A"
+    if val in ("b", "second", "right", "2", "win_b"):
+        return "B"
+    if allow_equal and val in ("equal", "tie", "draw", "same", "neither", "0"):
+        return "equal"
+    raise ValueError(
+        f"pairwise judge returned unrecognized verdict {raw!r} "
+        f"(expected A, B{', or equal' if allow_equal else ''})"
+    )
+
+
+def pairwise_equal_reflection_compare(
+    prompts: Sequence[str],
+    responses_a: Sequence[str],
+    responses_b: Sequence[str],
+    *,
+    reflect_fn: Any,
+    compare_fn: Any,
+    allow_equal: bool = True,
+) -> dict[str, Any]:
+    """Order-independent Reflection + Equal bidirectional pairwise evaluation (arXiv:2611.37292, issue #1167).
+
+    1. Generates a standalone structured reflection for each response independently and caches it.
+    2. Runs bidirectional comparisons ``(A, B)`` and ``(B, A)`` reusing the exact cached reflections so the
+       judge's analysis of each response cannot depend on presentation order.
+    3. Supports ``Equal`` verdicts and flags any order-inconsistent pairs (mitigating up to 53% position bias).
+    """
+    p_list = list(prompts)
+    a_list = list(responses_a)
+    b_list = list(responses_b)
+    if not (len(p_list) == len(a_list) == len(b_list)):
+        raise ValueError(
+            f"prompts ({len(p_list)}), responses_a ({len(a_list)}), and responses_b ({len(b_list)}) "
+            "must have the same length"
+        )
+    n = len(p_list)
+    if n == 0:
+        return {
+            "n": 0,
+            "allow_equal": allow_equal,
+            "win_a": 0,
+            "win_b": 0,
+            "equal": 0,
+            "inconsistent": 0,
+            "consistent_rate": None,
+            "order_inconsistency_rate": None,
+            "reflections_cached": 0,
+            "items": [],
+        }
+
+    reflection_cache: dict[tuple[str, str], str] = {}
+
+    def _get_reflection(prompt: str, response: str) -> str:
+        key = (prompt, response)
+        if key not in reflection_cache:
+            reflection_cache[key] = str(reflect_fn(prompt, response))
+        return reflection_cache[key]
+
+    items: list[dict[str, Any]] = []
+    win_a = win_b = eq = inconsistent = 0
+    for idx, (prompt, ra, rb) in enumerate(zip(p_list, a_list, b_list)):
+        refl_a = _get_reflection(prompt, ra)
+        refl_b = _get_reflection(prompt, rb)
+
+        v_ab = _normalize_pairwise_verdict(compare_fn(prompt, ra, rb, refl_a, refl_b), allow_equal=allow_equal)
+        v_ba_raw = _normalize_pairwise_verdict(compare_fn(prompt, rb, ra, refl_b, refl_a), allow_equal=allow_equal)
+        v_ba_mapped = "B" if v_ba_raw == "A" else ("A" if v_ba_raw == "B" else "equal")
+
+        consistent = v_ab == v_ba_mapped
+        if consistent:
+            verdict = v_ab
+            if verdict == "A":
+                win_a += 1
+            elif verdict == "B":
+                win_b += 1
+            else:
+                eq += 1
+        else:
+            inconsistent += 1
+            verdict = "equal" if allow_equal else "inconsistent"
+
+        items.append({
+            "index": idx,
+            "reflection_a": refl_a,
+            "reflection_b": refl_b,
+            "forward_verdict": v_ab,
+            "swapped_verdict_mapped": v_ba_mapped,
+            "consistent": consistent,
+            "verdict": verdict,
+        })
+
+    return {
+        "n": n,
+        "allow_equal": allow_equal,
+        "win_a": win_a,
+        "win_b": win_b,
+        "equal": eq,
+        "inconsistent": inconsistent,
+        "consistent_rate": (n - inconsistent) / n,
+        "order_inconsistency_rate": inconsistent / n,
+        "reflections_cached": len(reflection_cache),
+        "items": items,
+    }

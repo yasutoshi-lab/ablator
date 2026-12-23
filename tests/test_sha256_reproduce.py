@@ -237,15 +237,20 @@ def test_a_reproduce_run_names_which_side_named_each_value(tmp_path, monkeypatch
     assert steps["extract"]["status"] == "run"
     # A condition neither side named is named as the parser's default, not as a value the run invented.
     assert "batch_size" in steps["extract"]["read_the_parser_default"]
-    assert ran == ["provenance", "extract", "edit", "eval", "export"]
+    # The record holds no edit, eval or export, so this run does not run them on the parser's defaults (issue #990).
+    assert ran == ["provenance", "extract"]
+    assert [steps[s]["status"] for s in ("edit", "eval", "export")] == ["not_in_the_record"] * 3
+    assert event["status"] == "ok"
 
 
 def test_a_step_that_returned_a_nonzero_code_is_not_recorded_as_a_successful_step(tmp_path, monkeypatch):
     """A step that stopped with a code still wrote its own record, so the reproduction cannot be read as a run
     that produced the readings (issue #150, PR #161 review round 1).
     """
-    manifest_mod.init_manifest(tmp_path / "original", model="test-model", config="test-config", seed=7,
-                               environment={"torch": "test-named"})
+    manifest = manifest_mod.init_manifest(tmp_path / "original", model="test-model", config="test-config", seed=7,
+                                          environment={"torch": "test-named"})
+    for step in reproduce_mod.PIPELINE_STEPS:
+        manifest_mod.append_event(tmp_path / "original", manifest, step)
     monkeypatch.setattr(environment, "collect", lambda: {"torch": "test-named"})
     for step in reproduce_mod.PIPELINE_STEPS:
         code = 1 if step == "extract" else 0
@@ -412,8 +417,10 @@ def test_a_run_that_cannot_name_the_base_is_not_recorded_as_ok(tmp_path, monkeyp
     """Every step reads the base. When the record put null and no call named a base, no step ran, so the
     reproduction is not `ok` (issue #150, PR #161 review round 3).
     """
-    manifest_mod.init_manifest(tmp_path / "original", model=None, config="test-config", seed=7,
-                               environment={"torch": "test-named"})
+    manifest = manifest_mod.init_manifest(tmp_path / "original", model=None, config="test-config", seed=7,
+                                          environment={"torch": "test-named"})
+    for step in reproduce_mod.PIPELINE_STEPS:
+        manifest_mod.append_event(tmp_path / "original", manifest, step)
     monkeypatch.setattr(environment, "collect", lambda: {"torch": "test-named"})
     for step in reproduce_mod.PIPELINE_STEPS:
         monkeypatch.setattr(f"ablator.cli.cmd_{step}", lambda ns: 0)

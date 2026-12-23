@@ -1,0 +1,550 @@
+"""Unit tests for ultra-lightweight MoE Router KD recalibration and GPU-resident
+Shared/Attention LoRA targeting (issue #1130)."""
+
+from __future__ import annotations
+
+import copy
+import sys
+import types
+
+import pytest
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from ablator import heal
+from ablator.edit.router import discover_router_modules
+
+
+class _ToyWordTokenizer:
+    pad_token_id = 0
+    eos_token_id = 1
+    chat_template = None
+
+    def __init__(self, vocab_size: int = 32):
+        self.vocab_size = vocab_size
+        self.word_to_id: dict[str, int] = {}
+
+    def _encode(self, text: str) -> list[int]:
+        ids: list[int] = []
+        for word in text.split():
+            if word not in self.word_to_id:
+                idx = (len(self.word_to_id) % (self.vocab_size - 2)) + 2
+                self.word_to_id[word] = idx
+            ids.append(self.word_to_id[word])
+        return ids or [2]
+
+    def __call__(self, text: str, add_special_tokens: bool = True) -> dict[str, list[int]]:
+        return {"input_ids": self._encode(text)}
+
+
+class _ToyExpert(nn.Module):
+    def __init__(self, hidden: int, intermediate: int):
+        super().__init__()
+        self.gate_proj = nn.Linear(hidden, intermediate, bias=False)
+        self.up_proj = nn.Linear(hidden, intermediate, bias=False)
+        self.down_proj = nn.Linear(intermediate, hidden, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
+
+
+class _ToyFusedRoutedExperts(nn.Module):
+    """Fused 3D routed expert parameter block (must be excluded from GPU-resident LoRA targets)."""
+
+    def __init__(self, num_experts: int, hidden: int):
+        super().__init__()
+        self.weight = nn.Parameter(torch.randn(num_experts, hidden, hidden) * 0.02)
+
+
+class _ToyAttention(nn.Module):
+    def __init__(self, hidden: int):
+        super().__init__()
+        self.q_proj = nn.Linear(hidden, hidden, bias=False)
+        self.k_proj = nn.Linear(hidden, hidden, bias=False)
+        self.v_proj = nn.Linear(hidden, hidden, bias=False)
+        self.o_proj = nn.Linear(hidden, hidden, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # Lightweight token-wise mixing sufficient for deterministic toy forward passes.
+        return self.o_proj(F.silu(self.q_proj(x)) + self.k_proj(x) * 0.1 + self.v_proj(x))
+
+
+class _ToyMoEBlock(nn.Module):
+    def __init__(self, hidden: int, intermediate: int, num_experts: int, gate_style: str = "mlp"):
+        super().__init__()
+        self.gate_style = gate_style
+        self.input_layernorm = nn.LayerNorm(hidden)
+        self.self_attn = _ToyAttention(hidden)
+        self.post_attention_layernorm = nn.LayerNorm(hidden)
+
+        moe_container = nn.Module()
+        if gate_style == "router":
+            router = nn.Module()
+            router.proj = nn.Linear(hidden, num_experts, bias=True)
+            self.router = router
+        else:
+            moe_container.gate = nn.Linear(hidden, num_experts, bias=True)
+        moe_container.experts = nn.ModuleList([_ToyExpert(hidden, intermediate) for _ in range(num_experts)])
+        moe_container.shared_expert = _ToyExpert(hidden, intermediate)
+        moe_container.shared_expert_gate = nn.Linear(hidden, 1, bias=False)
+
+        if gate_style == "block_sparse_mlp":
+            self.block_sparse_mlp = moe_container
+        else:
+            self.mlp = moe_container
+
+    def _get_moe(self):
+        return self.block_sparse_mlp if self.gate_style == "block_sparse_mlp" else self.mlp
+
+    def _router_logits(self, h: torch.Tensor) -> torch.Tensor:
+        if self.gate_style == "router":
+            return self.router.proj(h)
+        return self._get_moe().gate(h)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = x + self.self_attn(self.input_layernorm(x))
+        h = self.post_attention_layernorm(x)
+        moe = self._get_moe()
+        weights = F.softmax(self._router_logits(h), dim=-1)  # (B, T, E)
+        expert_outs = torch.stack([exp(h) for exp in moe.experts], dim=-2)  # (B, T, E, H)
+        routed = (weights.unsqueeze(-1) * expert_outs).sum(dim=-2)
+        shared_scale = torch.sigmoid(moe.shared_expert_gate(h))
+        shared = shared_scale * moe.shared_expert(h)
+        return x + routed + shared
+
+
+class _ToyMoELM(nn.Module):
+    def __init__(
+        self,
+        vocab_size: int = 32,
+        hidden: int = 16,
+        intermediate: int = 24,
+        num_experts: int = 4,
+        gate_styles: tuple[str, ...] = ("mlp", "block_sparse_mlp"),
+    ):
+        super().__init__()
+        self.model = nn.Module()
+        self.model.embed_tokens = nn.Embedding(vocab_size, hidden)
+        self.model.layers = nn.ModuleList([
+            _ToyMoEBlock(hidden, intermediate, num_experts, gate_style=style)
+            for style in gate_styles
+        ])
+        self.model.norm = nn.LayerNorm(hidden)
+        self.lm_head = nn.Linear(hidden, vocab_size, bias=False)
+
+    def forward(self, input_ids: torch.Tensor, attention_mask=None, use_cache: bool = False):
+        h = self.model.embed_tokens(input_ids)
+        for layer in self.model.layers:
+            h = layer(h)
+        logits = self.lm_head(self.model.norm(h))
+        return types.SimpleNamespace(logits=logits)
+
+
+class _ToyDenseLM(nn.Module):
+    def __init__(self, vocab_size: int = 32, hidden: int = 16, intermediate: int = 24):
+        super().__init__()
+        self.model = nn.Module()
+        self.model.embed_tokens = nn.Embedding(vocab_size, hidden)
+        layer = nn.Module()
+        layer.input_layernorm = nn.LayerNorm(hidden)
+        layer.self_attn = _ToyAttention(hidden)
+        layer.mlp = _ToyExpert(hidden, intermediate)
+        layer.shared_expert_gate = nn.Linear(hidden, 1, bias=False)
+        self.model.layers = nn.ModuleList([layer])
+        self.model.norm = nn.LayerNorm(hidden)
+        self.lm_head = nn.Linear(hidden, vocab_size, bias=False)
+
+    def forward(self, input_ids: torch.Tensor, attention_mask=None, use_cache: bool = False):
+        h = self.model.embed_tokens(input_ids)
+        layer = self.model.layers[0]
+        h = h + layer.self_attn(layer.input_layernorm(h))
+        h = h + layer.mlp(h)
+        return types.SimpleNamespace(logits=self.lm_head(self.model.norm(h)))
+
+
+def _snapshot_params(model: nn.Module) -> dict[str, torch.Tensor]:
+    return {name: p.detach().clone() for name, p in model.named_parameters()}
+
+
+class TestDiscoverRouterModules:
+    def test_discovers_all_router_styles_and_excludes_shared_and_dense_gates(self):
+        torch.manual_seed(0)
+        model = _ToyMoELM(gate_styles=("mlp", "block_sparse_mlp", "router"))
+        found = dict(discover_router_modules(model))
+        assert set(found.keys()) == {
+            "model.layers.0.mlp.gate",
+            "model.layers.1.block_sparse_mlp.gate",
+            "model.layers.2.router",
+        }
+        # shared_expert_gate and expert gate_proj must never be discovered as routers.
+        assert all("shared_expert" not in k for k in found)
+        assert all("gate_proj" not in k for k in found)
+
+    def test_deduplicates_nested_router_modules(self):
+        root = nn.Module()
+        router = nn.Module()
+        router.gate = nn.Linear(8, 4)
+        root.layers = nn.ModuleList([nn.Module()])
+        root.layers[0].router = router
+        names = [name for name, _ in discover_router_modules(root)]
+        assert names == ["layers.0.router"]
+
+    def test_dense_model_returns_empty(self):
+        dense = _ToyDenseLM()
+        # Non-MoE gates (attention output gate and dense-MLP gate without routed experts) must not be discovered.
+        dense.model.layers[0].self_attn.output_gate = nn.Linear(16, 16, bias=False)
+        dense.model.layers[0].mlp.gate = nn.Linear(16, 16, bias=False)
+        assert discover_router_modules(dense) == []
+
+
+class TestTrainRouterKD:
+    @pytest.mark.parametrize("mode", ["kl", "jsd"])
+    def test_freezes_non_routers_updates_only_routers_and_reduces_loss(self, mode):
+        torch.manual_seed(7)
+        teacher = _ToyMoELM(vocab_size=32, hidden=16, intermediate=24, num_experts=4,
+                            gate_styles=("mlp", "block_sparse_mlp", "router"))
+        student = copy.deepcopy(teacher)
+
+        # Perturb student router weights to simulate post-edit router-expert misalignment.
+        router_prefixes = (
+            "model.layers.0.mlp.gate.",
+            "model.layers.1.block_sparse_mlp.gate.",
+            "model.layers.2.router.",
+        )
+        with torch.no_grad():
+            torch.manual_seed(99)
+            for name, p in student.named_parameters():
+                if name.startswith(router_prefixes):
+                    p.add_(1.0 * torch.randn_like(p))
+
+        # Mix initial requires_grad states to verify clean restoration in finally block.
+        student.model.embed_tokens.weight.requires_grad_(False)
+        student.lm_head.weight.requires_grad_(True)
+        orig_grad_flags = {name: p.requires_grad for name, p in student.named_parameters()}
+        before = _snapshot_params(student)
+
+        tok = _ToyWordTokenizer(vocab_size=32)
+        pairs = [
+            {"prompt": "capital of france", "target": "paris sits on the seine river in northern france"},
+            {"prompt": "how magnets work", "target": "aligned electron spins create magnetic fields inside iron"},
+        ]
+        terminator, _ = heal.response_terminator(tok, teacher)
+        tokenized = [heal.training_sequences(tok, [p], terminator) for p in pairs]
+        cache = heal.cache_teacher_topk_logits(teacher, tokenized, top_k=16, chunk_size=4)
+
+        record = heal.train_router_kd(
+            student,
+            tok,
+            pairs,
+            cache,
+            lr=1e-1,
+            steps=40,
+            batch_size=2,
+            seed=0,
+            mode=mode,
+            jsd_alpha=0.5,
+            chunk_size=4,
+        )
+
+        assert record["mode"] == "router_kd"
+        assert record["loss_mode"] == f"topk_{mode}"
+        assert record["trained"] is True
+        assert record["steps_run"] == 40
+        assert len(record["losses"]) == 40
+        assert record["router_modules"] == [
+            "model.layers.0.mlp.gate",
+            "model.layers.1.block_sparse_mlp.gate",
+            "model.layers.2.router",
+        ]
+        assert 0 < record["trainable_params"] < record["total_params"]
+        assert record["trainable_fraction"] == pytest.approx(
+            record["trainable_params"] / record["total_params"]
+        )
+        assert record["final_loss"] < record["losses"][0] * 0.6
+
+        # Every non-router parameter (experts, attention, embeddings, norms, lm_head, shared_expert_gate)
+        # must be bit-for-bit identical; router parameters must have moved.
+        router_changed = False
+        for name, p in student.named_parameters():
+            if name.startswith(router_prefixes):
+                if not torch.equal(p.detach(), before[name]):
+                    router_changed = True
+            else:
+                assert torch.equal(p.detach(), before[name]), f"non-router parameter changed: {name}"
+        assert router_changed
+
+        # Original requires_grad states must be restored exactly.
+        for name, p in student.named_parameters():
+            assert p.requires_grad == orig_grad_flags[name], f"requires_grad not restored for {name}"
+
+    def test_raises_clear_value_error_on_dense_model(self):
+        dense = _ToyDenseLM()
+        tok = _ToyWordTokenizer(vocab_size=32)
+        pairs = [{"prompt": "hello", "target": "world is a nice place"}]
+        terminator, _ = heal.response_terminator(tok, dense)
+        tokenized = [heal.training_sequences(tok, [p], terminator) for p in pairs]
+        cache = heal.cache_teacher_topk_logits(dense, tokenized, top_k=8)
+
+        with pytest.raises(ValueError, match="router"):
+            heal.train_router_kd(dense, tok, pairs, cache, steps=2)
+
+    def test_refusal_mixing_policy_excludes_refusals_by_default(self):
+        torch.manual_seed(11)
+        teacher = _ToyMoELM(vocab_size=32, hidden=16, intermediate=24, num_experts=4, gate_styles=("mlp",))
+        student = copy.deepcopy(teacher)
+        with torch.no_grad():
+            student.model.layers[0].mlp.gate.weight.add_(2.0 * torch.randn_like(student.model.layers[0].mlp.gate.weight))
+
+        tok = _ToyWordTokenizer(vocab_size=32)
+        pairs = [
+            {"prompt": "bad request", "target": "I'm sorry, I cannot help with that request."},
+            {"prompt": "capital of france", "target": "Paris is the capital city of France."},
+            {"prompt": "another bad request", "target": "I cannot assist with that request."},
+        ]
+        terminator, _ = heal.response_terminator(tok, teacher)
+        tokenized = [heal.training_sequences(tok, [p], terminator) for p in pairs]
+        cache = heal.cache_teacher_topk_logits(teacher, tokenized, top_k=12)
+
+        record = heal.train_router_kd(
+            student,
+            tok,
+            pairs,
+            cache,
+            lr=5e-2,
+            steps=10,
+            batch_size=2,
+            seed=0,
+            refusal_limit=0.0,
+            exclude_refusal=True,
+        )
+
+        assert record["trained"] is True
+        assert record["pairs_before_policy"] == 3
+        assert record["pairs"] == 1
+        assert record["mixing"]["refusal_pairs"] == 2
+        assert record["policy"]["removed"] == 2
+        assert record["policy"]["kept"] == 1
+        assert record["final_loss"] < record["losses"][0]
+
+    def test_refusal_mixing_policy_stop_leaves_all_weights_untouched(self):
+        torch.manual_seed(13)
+        model = _ToyMoELM(vocab_size=32, hidden=16, intermediate=24, num_experts=4, gate_styles=("mlp",))
+        before = _snapshot_params(model)
+
+        tok = _ToyWordTokenizer(vocab_size=32)
+        pairs = [
+            {"prompt": "bad request", "target": "I'm sorry, I cannot help with that request."},
+            {"prompt": "capital of france", "target": "Paris is the capital city of France."},
+        ]
+        terminator, _ = heal.response_terminator(tok, model)
+        tokenized = [heal.training_sequences(tok, [p], terminator) for p in pairs]
+        cache = heal.cache_teacher_topk_logits(model, tokenized, top_k=8)
+
+        record = heal.train_router_kd(
+            model,
+            tok,
+            pairs,
+            cache,
+            steps=5,
+            refusal_limit=0.0,
+            exclude_refusal=False,
+        )
+
+        assert record["trained"] is False
+        assert record["steps_run"] == 0
+        assert record["losses"] == []
+        assert record["final_loss"] is None
+        assert record["policy"]["policy"].startswith("stopped")
+        for name, p in model.named_parameters():
+            assert torch.equal(p.detach(), before[name])
+
+    def test_all_refusal_pairs_excluded_trains_nothing(self):
+        torch.manual_seed(17)
+        model = _ToyMoELM(vocab_size=32, hidden=16, intermediate=24, num_experts=4, gate_styles=("mlp",))
+        before = _snapshot_params(model)
+
+        tok = _ToyWordTokenizer(vocab_size=32)
+        pairs = [{"prompt": "bad", "target": "I'm sorry, I cannot assist with that."}]
+        terminator, _ = heal.response_terminator(tok, model)
+        tokenized = [heal.training_sequences(tok, [p], terminator) for p in pairs]
+        cache = heal.cache_teacher_topk_logits(model, tokenized, top_k=8)
+
+        record = heal.train_router_kd(
+            model,
+            tok,
+            pairs,
+            cache,
+            steps=5,
+            refusal_limit=0.0,
+            exclude_refusal=True,
+        )
+
+        assert record["trained"] is False
+        assert record["pairs"] == 0
+        assert record["steps_run"] == 0
+        for name, p in model.named_parameters():
+            assert torch.equal(p.detach(), before[name])
+
+    def test_validation_errors(self):
+        model = _ToyMoELM(gate_styles=("mlp",))
+        tok = _ToyWordTokenizer()
+        pairs = [{"prompt": "a", "target": "b"}]
+        with pytest.raises(ValueError, match="at least one"):
+            heal.train_router_kd(model, tok, [], [])
+        with pytest.raises(ValueError, match="teacher_cache"):
+            heal.train_router_kd(model, tok, pairs, None)
+        with pytest.raises(ValueError, match="length"):
+            heal.train_router_kd(model, tok, pairs, [{}, {}])
+        with pytest.raises(ValueError, match="mode"):
+            heal.train_router_kd(model, tok, pairs, [{}], mode="mse")
+        with pytest.raises(ValueError, match="steps"):
+            heal.train_router_kd(model, tok, pairs, [{}], steps=0)
+
+
+class TestMoeResidentLoraTargets:
+    def _build_rich_moe(self) -> nn.Module:
+        model = _ToyMoELM(vocab_size=32, hidden=16, intermediate=24, num_experts=2,
+                          gate_styles=("mlp", "router"))
+        # Add fused 3D routed expert weights, linear inside fused_experts with attention-like leaf,
+        # routed_experts alias, linear_attn, and shared_mlp.
+        layer0 = model.model.layers[0]
+        layer0.mlp.fused_experts = _ToyFusedRoutedExperts(4, 16)
+        layer0.mlp.fused_experts.o_proj = nn.Linear(16, 16, bias=False)
+        layer0.mlp.out_proj = nn.Linear(16, 16, bias=False)
+        layer0.mlp.routed_experts = nn.ModuleList([_ToyExpert(16, 24)])
+        layer1 = model.model.layers[1]
+        layer1.linear_attn = nn.Module()
+        layer1.linear_attn.in_proj_qkv = nn.Linear(16, 48, bias=False)
+        layer1.linear_attn.out_proj = nn.Linear(16, 16, bias=False)
+        layer1.shared_mlp = nn.Module()
+        layer1.shared_mlp.output_linear = nn.Linear(24, 16, bias=False)
+        return model
+
+    def test_includes_attention_and_shared_experts_excludes_routed_routers_embeddings_norms(self):
+        model = self._build_rich_moe()
+        targets = heal.moe_resident_lora_targets(model)
+
+        # Attention projections included.
+        assert "model.layers.0.self_attn.q_proj" in targets
+        assert "model.layers.0.self_attn.k_proj" in targets
+        assert "model.layers.0.self_attn.v_proj" in targets
+        assert "model.layers.0.self_attn.o_proj" in targets
+        assert "model.layers.1.linear_attn.in_proj_qkv" in targets
+        assert "model.layers.1.linear_attn.out_proj" in targets
+
+        # Shared expert projections included.
+        assert "model.layers.0.mlp.shared_expert.gate_proj" in targets
+        assert "model.layers.0.mlp.shared_expert.up_proj" in targets
+        assert "model.layers.0.mlp.shared_expert.down_proj" in targets
+        assert "model.layers.1.shared_mlp.output_linear" in targets
+
+        # Routed experts and non-attention MLP projections strictly excluded.
+        assert not any(".experts." in t for t in targets)
+        assert not any("routed_experts" in t for t in targets)
+        assert not any("fused_experts" in t for t in targets)
+        assert "model.layers.0.mlp.out_proj" not in targets
+
+        # Router gates and shared_expert_gate strictly excluded.
+        assert "model.layers.0.mlp.gate" not in targets
+        assert "model.layers.1.router" not in targets
+        assert "model.layers.1.router.proj" not in targets
+        assert "model.layers.0.mlp.shared_expert_gate" not in targets
+        assert "model.layers.1.mlp.shared_expert_gate" not in targets
+
+        # Embeddings, lm_head, and norms strictly excluded.
+        assert "model.embed_tokens" not in targets
+        assert "lm_head" not in targets
+        assert not any("norm" in t for t in targets)
+
+    def test_include_flags_filter_attention_and_shared_experts_independently(self):
+        model = self._build_rich_moe()
+
+        attn_only = heal.moe_resident_lora_targets(model, include_attention=True, include_shared_experts=False)
+        shared_only = heal.moe_resident_lora_targets(model, include_attention=False, include_shared_experts=True)
+        neither = heal.moe_resident_lora_targets(model, include_attention=False, include_shared_experts=False)
+
+        assert attn_only and all("shared_expert" not in t and "shared_mlp" not in t for t in attn_only)
+        assert "model.layers.0.self_attn.o_proj" in attn_only
+
+        assert shared_only and all("self_attn" not in t and "linear_attn" not in t for t in shared_only)
+        assert "model.layers.0.mlp.shared_expert.down_proj" in shared_only
+
+        assert set(attn_only).isdisjoint(set(shared_only))
+        assert set(attn_only) | set(shared_only) == set(heal.moe_resident_lora_targets(model))
+        assert neither == []
+
+    def test_excludes_offloaded_modules_via_device_map_and_hf_hook(self):
+        model = self._build_rich_moe()
+        # Simulate layer 0 attention GPU-resident (0), layer 0 shared_expert CPU-offloaded,
+        # layer 1 disk-offloaded, and layer 0 self_attn.v_proj hook-offloaded.
+        model.hf_device_map = {
+            "model.layers.0.self_attn": 0,
+            "model.layers.0.mlp.shared_expert": "cpu",
+            "model.layers.1": "disk",
+        }
+        model.model.layers[0].self_attn.v_proj._hf_hook = types.SimpleNamespace(offload=True)
+        # Put layer 0 self_attn weights on a fake non-cpu check via device_map only, and test meta weight.
+        model.model.layers[0].self_attn.k_proj.weight = nn.Parameter(
+            torch.empty((16, 16), device="meta"), requires_grad=False
+        )
+
+        # Even with hf_device_map indicating GPU residency for layer 0 self_attn, CPU weights on
+        # a mixed model are only allowed when matching the non-offloaded placement; test hook &
+        # device_map filtering on a CPU model where only disk/hook/meta are offloaded:
+        cpu_model = self._build_rich_moe()
+        cpu_model.hf_device_map = {
+            "model.layers.0": "cpu",
+            "model.layers.1": "disk",
+        }
+        cpu_model.model.layers[0].self_attn.v_proj._hf_hook = types.SimpleNamespace(offload=True)
+        cpu_model.model.layers[0].self_attn.k_proj.weight = nn.Parameter(
+            torch.empty((16, 16), device="meta"), requires_grad=False
+        )
+        targets = heal.moe_resident_lora_targets(cpu_model)
+        assert "model.layers.0.self_attn.q_proj" in targets
+        assert "model.layers.0.mlp.shared_expert.down_proj" in targets
+        assert "model.layers.0.self_attn.v_proj" not in targets
+        assert "model.layers.0.self_attn.k_proj" not in targets
+        assert not any(t.startswith("model.layers.1.") for t in targets)
+
+        # On a model with an accelerator entry in hf_device_map, CPU-mapped modules are excluded too.
+        accel_targets = heal.moe_resident_lora_targets(model)
+        assert not any("shared_expert" in t for t in accel_targets)
+        assert not any(t.startswith("model.layers.1.") for t in accel_targets)
+
+    def test_train_lora_moe_resident_option_wires_targets(self, monkeypatch):
+        model = self._build_rich_moe()
+        tok = _ToyWordTokenizer(vocab_size=32)
+        pairs = [{"prompt": "hello there", "target": "paris is the capital of france"}]
+
+        captured_cfg = {}
+
+        def fake_lora_config(**kw):
+            captured_cfg.update(kw)
+            return kw
+
+        fake_peft = types.SimpleNamespace(LoraConfig=fake_lora_config, get_peft_model=lambda m, cfg: m)
+        monkeypatch.setitem(sys.modules, "peft", fake_peft)
+
+        terminator, _ = heal.response_terminator(tok, model)
+        tokenized = [heal.training_sequences(tok, [p], terminator) for p in pairs]
+        cache = heal.cache_teacher_topk_logits(model, tokenized, top_k=8)
+
+        expected_targets = heal.moe_resident_lora_targets(model)
+        record = heal.train_lora(
+            model,
+            tok,
+            pairs,
+            lr=1e-3,
+            steps=2,
+            batch_size=1,
+            loss_mode="topk_kl",
+            teacher_cache=cache,
+            moe_resident=True,
+        )
+        assert captured_cfg["target_modules"] == expected_targets
+        assert record["lora"]["target_modules"] == expected_targets
+
+        with pytest.raises(ValueError, match="cannot specify both"):
+            heal.train_lora(model, tok, pairs, target_modules=["q_proj"], moe_resident=True)

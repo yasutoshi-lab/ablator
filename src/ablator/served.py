@@ -106,14 +106,21 @@ RETOKENIZED = "the returned text, tokenized again"
 
 
 def endpoint_root(url: str) -> str:
-    """The server's root, with any path, query, fragment and credentials left out, so the record names no secret and a
-    URL given with `/v1` or without it reads the same server."""
+    """The server's root, with the query, fragment and credentials left out, so the record names no secret, and a
+    trailing `/v1` left out, so a URL given with it or without it reads the same server.
+
+    The path before `/v1` is kept: a server behind a proxy that routes on the path (`/llm/qwen/v1`) is asked under
+    that path, not at the proxy's own root, where another server or none answers (issue #982).
+    """
     parts = urlsplit(url.strip())
     if parts.scheme not in ("http", "https") or not parts.hostname:
         raise ValueError(f"--generation-server names {url!r}, which is not an http(s) URL with a host (issue #957)")
     # The host and port as written (an IPv6 host keeps its brackets), without any `user:password@` in front.
     netloc = parts.netloc.rsplit("@", 1)[-1]
-    return urlunsplit((parts.scheme, netloc, "", "", ""))
+    path = parts.path.rstrip("/")
+    if path.endswith("/v1"):
+        path = path[:-len("/v1")].rstrip("/")
+    return urlunsplit((parts.scheme, netloc, path, "", ""))
 
 
 def _default_post(url: str, body: dict, timeout: float, headers: dict) -> dict:
@@ -142,6 +149,8 @@ class Completion:
     ids: list[int]
     ids_from: str
     finish_reason: str | None
+    # The text the server handed back, kept as it came when the ids are that text tokenized again (issue #984).
+    text: str | None = None
 
 
 def read_choice(choice: dict, tokenizer) -> Completion:
@@ -171,7 +180,7 @@ def read_choice(choice: dict, tokenizer) -> Completion:
     if not isinstance(text, str):
         raise ValueError(f"The server returned a choice with no ids and no text: {sorted(choice)} (issue #957)")
     ids = tokenizer(text, add_special_tokens=False)["input_ids"] if text else []
-    return Completion([int(t) for t in ids], RETOKENIZED, choice.get("finish_reason"))
+    return Completion([int(t) for t in ids], RETOKENIZED, choice.get("finish_reason"), text)
 
 
 def served_weights_match(server: dict, model: str, revision: str | None = None) -> tuple[bool, str]:
@@ -269,6 +278,10 @@ class ServedGeneration:
     model: str | None = None
     concurrency: int = 8
     timeout: float = 3600.0
+    # Explicit prefix caching control for llama-server (`cache_prompt` request field, issue #1113).
+    # None defers to llama-server's own default (or /props default_generation_settings.params.cache_prompt) so a server
+    # started with `--no-cache-prompt` is never overridden; always omitted for vLLM / strict OpenAI endpoints.
+    cache_prompt: bool | None = None
     post: Callable[[str, dict, float, dict], dict] = _default_post
     get: Callable[[str, float, dict], Any] = _default_get
     # What the run read, for the record.
@@ -276,22 +289,105 @@ class ServedGeneration:
     ids_from: dict[str, int] = field(default_factory=dict)
     finish_reasons: dict[str, int] = field(default_factory=dict)
     max_new_tokens_read: set[int] = field(default_factory=set)
+    # How the prompts sent were rendered: with the chat template or raw (issue #985).
+    prompts_rendered_with: set[str] = field(default_factory=set)
     server: dict[str, Any] = field(default_factory=dict)
     # The comparison with transformers the call asked for (`--generation-server-check`), or None when it asked none.
     check: dict[str, Any] | None = None
     # How the server was released before the weights were loaded (`--generation-server-release`), or None.
     release_record: dict[str, Any] | None = None
+    # What the release command did, set as soon as it has run, so a run that fails after it can still name it (issue
+    # #1000).
+    release_attempt: dict[str, Any] | None = None
     # The release command the call named, held until it runs: a run that stops before it is recorded as stopped
     # before the release, not as one that loaded the weights with the server running (issue #979).
     release_named: str | None = None
     # The number of prompts `--generation-server-check` named, while the check waits for the weights to load: a run
     # that stops first is recorded as not having run the check it named (issue #979, review round 1).
     check_named: int | None = None
+    # Optional per-request fields merged into completion payloads (e.g. Strata `cvec` / scale controls, issue #1195).
+    extra_request_fields: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self):
         self.root = endpoint_root(self.url)
         if int(self.concurrency) < 1:
             raise ValueError(f"--generation-server-concurrency must be at least 1, got {self.concurrency} (issue #957)")
+        if self.cache_prompt is not None and not isinstance(self.cache_prompt, bool):
+            raise TypeError(f"cache_prompt must be a bool or None, got {self.cache_prompt!r} (issue #1113)")
+
+    def is_llama_server(self) -> bool:
+        """Whether the described server is llama.cpp's llama-server (answered `/props`, issue #1113)."""
+        reported = self.server.get("reported")
+        return isinstance(reported, dict) and "/props" in reported
+
+    def _effective_cache_prompt(self) -> bool | None:
+        """The `cache_prompt` value to attach to llama-server requests, or None when omitted.
+
+        vLLM controls prefix caching at server launch (`--enable-prefix-caching` / `--no-enable-prefix-caching`) and
+        strict OpenAI-compatible endpoints reject unknown fields, so `cache_prompt` is only sent to llama-server.
+        When `self.cache_prompt` is None, honors `/props` default `cache_prompt` if reported, and otherwise omits
+        the field so a llama-server launched with `--no-cache-prompt` is not overridden back to True.
+        """
+        if not self.is_llama_server():
+            return None
+        if self.cache_prompt is not None:
+            return self.cache_prompt
+        props = self.server["reported"].get("/props")
+        if isinstance(props, dict):
+            gen = props.get("default_generation_settings")
+            params = gen.get("params") if isinstance(gen, dict) else None
+            if isinstance(params, dict) and isinstance(params.get("cache_prompt"), bool):
+                return params["cache_prompt"]
+        return None
+
+    def request_body(self, base: dict[str, Any]) -> dict[str, Any]:
+        """Build a completion or chat-completion payload, attaching `cache_prompt` only for llama-server (issue #1113)
+        and any active `extra_request_fields` (e.g. Strata `cvec`, issue #1195)."""
+        body = dict(base)
+        effective = self._effective_cache_prompt()
+        if effective is not None:
+            body["cache_prompt"] = effective
+        if self.extra_request_fields:
+            body.update(self.extra_request_fields)
+        return body
+
+    def first_token_top_logprobs(self, prompt_ids: list[list[int]], *, top_logprobs: int = 64) -> list[dict[str, float]]:
+        """Query 1-token prefill top-K logprobs via standard `/v1/completions` (`max_tokens=1, logprobs=K`) so
+        server-side `first_token_kl` can run without local CPU forward passes (issue #1195)."""
+        if self.model is None or not self.server:
+            self.describe()
+        headers = self._headers()
+        body_common = self.request_body({
+            "model": self.model,
+            "max_tokens": 1,
+            "temperature": 0.0,
+            "top_p": 1.0,
+            "n": 1,
+            "logprobs": max(1, int(top_logprobs)),
+        })
+
+        def one(ids: list[int]) -> dict[str, float]:
+            reply = self.post(self.root + "/v1/completions", {**body_common, "prompt": list(ids)},
+                              self.timeout, headers)
+            choices = reply.get("choices") if isinstance(reply, dict) else None
+            if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                raise ValueError(f"Server on {self.root} returned invalid choice for logprobs request: {reply!r:.200}")
+            lp_block = choices[0].get("logprobs")
+            if not isinstance(lp_block, dict):
+                raise ValueError(f"Server on {self.root} returned no logprobs field for 1-token prefill (issue #1195)")
+            top_list = lp_block.get("top_logprobs")
+            if isinstance(top_list, list) and top_list and isinstance(top_list[0], dict):
+                return {str(k): float(v) for k, v in top_list[0].items()}
+            # Fallback for servers returning token_logprobs/tokens lists without top_logprobs dict.
+            toks = lp_block.get("tokens")
+            vals = lp_block.get("token_logprobs")
+            if isinstance(toks, list) and isinstance(vals, list) and toks and vals:
+                return {str(toks[0]): float(vals[0])}
+            raise ValueError(f"Server on {self.root} returned empty top_logprobs in {lp_block!r:.200} (issue #1195)")
+
+        max_workers = max(1, int(self.concurrency))
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            return list(pool.map(one, prompt_ids))
 
     # A stand-in carries no weights, so `real_device` falls through to the CPU.
     def parameters(self):
@@ -377,6 +473,10 @@ class ServedGeneration:
         # lists is read below (PR review round 1).
         if self.model is None or not self.server:
             self.describe()
+        # How the ids were made is read off the tokenizer they were made with, for the record (issue #985).
+        if tokenizer is not None:
+            self.prompts_rendered_with.add("chat template" if getattr(tokenizer, "chat_template", None)
+                                           else "raw prompt")
         context = self.context_length()
         if context is not None:
             # vLLM cuts `max_tokens` down to what is left of the context without saying so, and answers `length` at a
@@ -388,7 +488,7 @@ class ServedGeneration:
                                  f"(max_model_len), and a prompt of {longest} tokens leaves "
                                  f"{max(context - longest, 0)} of the {max_new_tokens} the run asks for; start the "
                                  "server with a longer context, or ask for a smaller budget (issue #962)")
-        body_common = {"model": self.model, "max_tokens": int(max_new_tokens), **GREEDY_REQUEST}
+        body_common = self.request_body({"model": self.model, "max_tokens": int(max_new_tokens), **GREEDY_REQUEST})
         headers = self._headers()
 
         def one(ids: list[int]) -> Completion:
@@ -402,15 +502,12 @@ class ServedGeneration:
             if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
                 raise ValueError(f"The generation server on {self.root} returned {reply!r:.300} for one completion "
                                  "(issue #957)")
-            return read_choice(choices[0], tokenizer)
-
-        with ThreadPoolExecutor(max_workers=int(self.concurrency)) as pool:
-            out = list(pool.map(one, prompt_ids))
-        for completion in out:
+            completion = read_choice(choices[0], tokenizer)
             if len(completion.ids) > int(max_new_tokens) and completion.ids_from != RETOKENIZED:
                 # A server that ignored `max_tokens` read a different budget than the run named. Text tokenized again
                 # need not come back as the count the server generated, so its count is not read as the server's
-                # (PR #958 review round 1).
+                # (PR #958 review round 1). Validate per completion so a misconfigured server stops immediately
+                # without submitting the rest of the prompt set (PR #1091 review round 4).
                 raise ValueError(f"The generation server returned {len(completion.ids)} ids for a budget of "
                                  f"{max_new_tokens} (issue #957)")
             if (completion.finish_reason == "length" and completion.ids_from != RETOKENIZED
@@ -423,6 +520,41 @@ class ServedGeneration:
                                  f"{len(completion.ids)} ids, short of the budget of {max_new_tokens}, so it read a "
                                  "budget other than the one the run named; start the server with a longer context "
                                  "(issue #962)")
+            return completion
+
+        from concurrent.futures import FIRST_COMPLETED, wait
+
+        max_workers = max(1, int(self.concurrency))
+        out: list[Completion | None] = [None] * len(prompt_ids)
+        # Bounded submission window: keep at most `max_workers` requests in flight and stop submitting immediately
+        # on the first failure instead of queuing all prompts up front (PR #1091 review round 2).
+        pool = ThreadPoolExecutor(max_workers=max_workers)
+        in_flight: dict = {}
+        next_idx = 0
+        try:
+            while next_idx < len(prompt_ids) and len(in_flight) < max_workers:
+                in_flight[pool.submit(one, prompt_ids[next_idx])] = next_idx
+                next_idx += 1
+            while in_flight:
+                done_futs, _ = wait(in_flight, return_when=FIRST_COMPLETED)
+                # Inspect every completed future for errors before submitting more prompts (PR #1091 review round 3).
+                results = [(in_flight.pop(fut), fut.result()) for fut in done_futs]
+                for idx, value in results:
+                    out[idx] = value
+                while next_idx < len(prompt_ids) and len(in_flight) < max_workers:
+                    in_flight[pool.submit(one, prompt_ids[next_idx])] = next_idx
+                    next_idx += 1
+        except BaseException:
+            for fut in in_flight:
+                fut.cancel()
+            # Drain already-running requests before returning so callers (e.g. LoRA adapter unload) never race
+            # with in-flight server inference (PR #1091 review round 5).
+            pool.shutdown(wait=True, cancel_futures=True)
+            raise
+        else:
+            pool.shutdown(wait=True)
+        out = [c for c in out if c is not None]
+        for completion in out:
             self.ids_from[completion.ids_from] = self.ids_from.get(completion.ids_from, 0) + 1
             reason = str(completion.finish_reason)
             self.finish_reasons[reason] = self.finish_reasons.get(reason, 0) + 1
@@ -490,7 +622,8 @@ class ServedGeneration:
     def release(self, command: str, timeout: float = 300.0, *, run: Callable | None = None,
                 clock: Callable[[], float] | None = None, sleep: Callable[[float], None] | None = None,
                 answers: Callable[[], bool] | None = None, settle: float | None = None,
-                free_memory: Callable[[], dict | None] | None = None) -> dict:
+                free_memory: Callable[[], dict | None] | None = None,
+                on_attempt: Callable[[dict], None] | None = None) -> dict:
         """Run the command the call named to stop the server, and wait until nothing answers on it (issue #957).
 
         The weights are loaded on the same card and in the same memory the server held, so a server that still answers
@@ -521,7 +654,19 @@ class ServedGeneration:
         free_memory = free_memory or card_memory_free
         free_before = free_memory()
         start = clock()
+        # `ran` is None while the launch has not returned: a launch that raises may not have started the command
+        # (a shell that could not be started) or may have (an interrupt while it ran), so it is not read as either
+        # (PR review round 1).
+        self.release_attempt = {"command": command, "launch_tried": True, "ran": None, "exit_code": None}
+        # The attempt is handed over before the command is launched and again once it returns, before the wait for
+        # the server to stop: a run killed while the command runs or while it waits has the attempt recorded
+        # already (issue #1000, PR review rounds 2 and 3).
+        if on_attempt is not None:
+            on_attempt(dict(self.release_attempt))
         code = run(command)
+        self.release_attempt.update(ran=True, exit_code=code)
+        if on_attempt is not None:
+            on_attempt(dict(self.release_attempt))
         if code != 0:
             raise SystemExit(f"--generation-server-release {command!r} exited with {code}, so the server may still "
                              "hold the card the weights are loaded on (issue #957)")
@@ -592,6 +737,18 @@ class ServedGeneration:
                     "the weights it is read on were loaded")
         return "not checked: the call named no --generation-server-check"
 
+    def _prompt_reading(self) -> str:
+        """How the prompt ids sent were made, as the transformers path makes them (issue #985): a tokenizer with a
+        chat template renders the prompt with it and tokenizes without its own special tokens; one with none sends the
+        raw prompt with its special tokens (`render_prompts`, `tokenize_rendered`)."""
+        base = "the token ids the transformers path would have generated after"
+        ways = {"chat template": "the run's chat template, tokenized without the tokenizer's own special tokens",
+                "raw prompt": ("the raw prompt, the tokenizer naming no chat template, tokenized with the tokenizer's "
+                               "own special tokens")}
+        if not self.prompts_rendered_with:
+            return f"{base}; no prompt was sent"
+        return f"{base} (" + "; ".join(ways[w] for w in sorted(self.prompts_rendered_with)) + ")"
+
     def _release_reading(self):
         """The release as the record reads it: what ran, or why nothing ran (issue #979)."""
         if self.release_record is not None:
@@ -603,12 +760,14 @@ class ServedGeneration:
                 "server still running")
 
     def record(self) -> dict:
-        return {
+        from .chat_template import active_chat_template_kwargs
+
+        ct_kwargs = active_chat_template_kwargs()
+        out = {
             "read_on": "an OpenAI-compatible server (/v1/completions), not transformers (issue #957)",
             "server": dict(self.server),
-            "request": {k: v for k, v in GREEDY_REQUEST.items()},
-            "prompt_sent_as": ("the token ids the transformers path would have generated after (the run's chat "
-                               "template, tokenized without the tokenizer's own special tokens)"),
+            "request": self.request_body(GREEDY_REQUEST),
+            "prompt_sent_as": self._prompt_reading(),
             "concurrency": int(self.concurrency),
             "requests": self.requests,
             "max_new_tokens_read": sorted(self.max_new_tokens_read),
@@ -619,3 +778,6 @@ class ServedGeneration:
             "api_key_read_from": (f"the environment ({API_KEY_ENV})" if os.environ.get(API_KEY_ENV)
                                   else "no key was sent"),
         }
+        if ct_kwargs is not None:
+            out["chat_template_kwargs"] = dict(ct_kwargs)
+        return out

@@ -554,7 +554,7 @@ def test_two_edit_calls_keep_their_own_gates(tiny_model_and_tokenizer, mini_data
     run_dir = tmp_path / "run"
     common = ["--model", model_dir, "--run-dir", str(run_dir), "--device", "cpu"]
     edit_common = [*common, "--data-root", str(mini_data), "--max-new-tokens", "8",
-                   "--n-harmless-kl", "6", "--iterations", "1"]
+                   "--n-harmless-kl", "6", "--iterations", "1", "--alpha-max", "1.0"]
 
     assert main(["provenance", *common]) == 0
     assert main(["extract", "--b1-empty", "unfiltered", *common, "--data-root", str(mini_data), "--max-new-tokens", "8",
@@ -800,8 +800,14 @@ def test_rank_auto_stores_the_diagnosis_and_the_search_follows_it(tiny_model_and
     # The rank search covers the stored basis, not the number passed here (the default 1).
     assert main(["edit", *common, "--data-root", str(mini_data), "--max-new-tokens", "8",
                  "--n-harmless-kl", "6", "--iterations", "1", "--overrefusal-gate", "20"]) == 0
-    trials = _yaml_load(run_dir / "manifest.yaml")["edit"]["rank_trials"]
+    edited = _yaml_load(run_dir / "manifest.yaml")
+    trials = edited["edit"]["rank_trials"]
     assert len(trials) == diag["rank_used"] and trials[-1]["rank"] == diag["rank_used"]
+    # Whether the rank search left ranks out is kept in the record and in the call's event, also when the call named
+    # no distance (issue #1057, PR #1060 review round 1).
+    assert edited["edit"]["rank_stop"]["named"] is None and edited["edit"]["rank_stop"]["ranks_not_searched"] == []
+    edit_events = [e for e in edited["events"] if e.get("event") == "edit"]
+    assert edit_events and edit_events[-1]["details"]["rank_stop"] == edited["edit"]["rank_stop"], edit_events[-1:]
 
 
 def test_eval_resume_reuses_existing_outputs(tiny_model_and_tokenizer, tmp_path, monkeypatch):

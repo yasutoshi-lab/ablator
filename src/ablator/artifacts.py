@@ -12,10 +12,15 @@ package.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+import os
 from pathlib import Path
+import shutil
+import tempfile
 from typing import Any
+import uuid
 
 # Both checkpoint formats `from_pretrained` accepts are checked, so a local model saved as
 # `pytorch_model.bin` is not reported as incomplete by a safetensors-only rule.
@@ -24,12 +29,24 @@ INDEX_NAMES = ("model.safetensors.index.json", "pytorch_model.bin.index.json")
 
 
 def hash_file(path: Path) -> str:
-    """SHA256 of one file, read in chunks so a 50 GB shard is not put in memory (issue #150, issue #26)."""
-    h = hashlib.sha256()
+    """SHA256 of one file, read in chunks so a 50 GB shard is not put in memory (issue #150, issue #26, #1077)."""
     with open(path, "rb") as f:
+        if hasattr(hashlib, "file_digest"):
+            return hashlib.file_digest(f, "sha256").hexdigest()
+        h = hashlib.sha256()
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
-    return h.hexdigest()
+        return h.hexdigest()
+
+
+def _hash_files_parallel(items: list[tuple[str, Path]]) -> dict[str, str]:
+    """Hash multiple `(key, path)` pairs in parallel (SHA256 releases the GIL) while preserving key order (#1077)."""
+    if len(items) <= 1:
+        return {k: hash_file(p) for k, p in items}
+    workers = min(8, len(items))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        digests = list(pool.map(hash_file, [p for _, p in items]))
+    return {k: d for (k, _), d in zip(items, digests)}
 
 
 def verify_artifact(path: Path, expected: dict[str, int] | None = None,
@@ -75,7 +92,8 @@ def verify_artifact(path: Path, expected: dict[str, int] | None = None,
 
     # The content is read only when a recorded hash asks for it, so a check that read no content cannot name a
     # hash (issue #150).
-    hashes = {name: hash_file(path / name) for name in sorted(expected_hashes or {}) if (path / name).is_file()}
+    to_hash = [(name, path / name) for name in sorted(expected_hashes or {}) if (path / name).is_file()]
+    hashes = _hash_files_parallel(to_hash)
     # A name the record put for content, with no file on disk, is a file the check could not read. The index alone
     # does not name it, so the content check names it (issue #150, PR #161 review round 1).
     missing += sorted(n for n in (expected_hashes or {}) if not (path / n).is_file() and n not in missing)
@@ -95,15 +113,22 @@ def verify_artifact(path: Path, expected: dict[str, int] | None = None,
             "hash_mismatch": mismatch}
 
 
-def artifact_hashes(path: Path) -> dict[str, str]:
+def artifact_hashes(path: Path, *, precomputed: dict[str, str] | None = None) -> dict[str, str]:
     """The content hash of every file the directory holds, read at the moment the check is asked for it.
 
     The weights are not the only files a reader loads: the config, the tokenizer and the chat template change what
     the weights compute, and publish uploads every file in the directory. A record that hashed the weights alone
     let a changed `config.json` or a leftover shard through the gate, so every file is named (issue #288).
+
+    `precomputed` lets a caller that just copied a file byte-for-byte supply the SHA256 computed during the copy
+    so unchanged shards are not read a second time from disk (issue #1077).
     """
     path = Path(path)
-    return {p.name: hash_file(p) for p in sorted(path.iterdir()) if p.is_file()}
+    files = [p for p in sorted(path.iterdir()) if p.is_file()]
+    known = precomputed or {}
+    missing = [(p.name, p) for p in files if p.name not in known]
+    computed = _hash_files_parallel(missing)
+    return {p.name: known[p.name] if p.name in known else computed[p.name] for p in files}
 
 
 def content_digest(hashes: dict[str, str]) -> str:
@@ -305,21 +330,39 @@ def save_and_verify(model_obj, tokenizer, out: Path, run_dir: Path | None = None
     from .manifest import append_event
 
     out = Path(out)
-    out.mkdir(parents=True, exist_ok=True)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    # Stage into a clean sibling temporary directory, verify, then atomically swap into `out` so stale files
+    # from previous runs (single-file vs sharded weights, extra shards, 0-byte remnants) never survive (#1270).
+    staging = Path(tempfile.mkdtemp(prefix=f".{out.name}.tmp.", dir=str(out.parent)))
     try:
-        model_obj.save_pretrained(out, safe_serialization=True)
-        tokenizer.save_pretrained(out)
+        model_obj.save_pretrained(staging, safe_serialization=True)
+        tokenizer.save_pretrained(staging)
     except Exception as exc:
-        info = verify_artifact(out)
-        info["hashes"] = artifact_hashes(out)
+        info = verify_artifact(staging)
+        info["hashes"] = artifact_hashes(staging)
         if manifest is not None:
             append_event(run_dir, manifest, event, status="error", path=str(out), error=str(exc),
                          sizes=info["sizes"], hashes=info["hashes"], empty=info["empty"],
                          missing=info["missing"], arm=arm, **comparison(compare_against, info["hashes"], event), **extra)
+        shutil.rmtree(staging, ignore_errors=True)
         raise
 
-    info = verify_artifact(out)
-    info["hashes"] = artifact_hashes(out)
+    info = verify_artifact(staging)
+    info["hashes"] = artifact_hashes(staging)
+    backup: Path | None = None
+    if out.exists():
+        backup = out.parent / f".{out.name}.old.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+        out.rename(backup)
+    try:
+        staging.rename(out)
+    except Exception:
+        if backup is not None and backup.exists() and not out.exists():
+            backup.rename(out)
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    if backup is not None:
+        shutil.rmtree(backup, ignore_errors=True)
+
     if manifest is not None:
         # The commit that wrote the weights, which the hub card names; the checkout can move after the run was
         # initialized (PR #556 review round 7).

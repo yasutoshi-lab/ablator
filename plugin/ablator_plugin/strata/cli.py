@@ -74,11 +74,23 @@ def tokenizer_dir(args, gguf: Path, download: Callable | None = None) -> Path:
         raise RuntimeError(f"{gguf} has no sidecar naming the checkpoint it was converted from; name the "
                            "checkpoint's tokenizer folder with --tokenizer-dir")
     if Path(source["repo"]).is_absolute():
-        # a local checkpoint (`ablator-llama-cpp convert --model <dir>`): the sidecar names its folder and the digest of
-        # its content, so the folder's tokenizer is the GGUF's only while the folder still holds that content
+        # a local checkpoint (`ablator-llama-cpp convert --model <dir>`): when the sidecar records a
+        # `tokenizer_digest`, verify only the tokenizer/config files without re-hashing multi-GB weight shards
+        # (issue #1078). Older sidecars without `tokenizer_digest` fall back to the full directory digest.
         from ablator.artifacts import artifact_hashes, content_digest
+        from ..llama_cpp.convert import tokenizer_content_digest
 
         local = Path(source["repo"])
+        tok_expected = source.get("tokenizer_digest")
+        if tok_expected is not None:
+            try:
+                now = tokenizer_content_digest(local)
+            except OSError:
+                now = None
+            if now != tok_expected:
+                raise RuntimeError(f"{local} no longer holds the checkpoint {gguf} was converted from; name the "
+                                   "checkpoint's tokenizer folder with --tokenizer-dir")
+            return local
         try:
             now = content_digest(artifact_hashes(local))
         except OSError:
@@ -154,6 +166,17 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--background", action="store_true", help="return once the server is ready, leaving it running")
     s.add_argument("--record-file", default=None,
                    help="write the server's record here once it is ready, for `ablator agentic --server-record`")
+    s.add_argument("--arch", default="qwen35moe",
+                   help="GGUF general.architecture passed to Strata's server (default qwen35moe)")
+    s.add_argument("--control-vector", default=None,
+                   help="path to a controlvector GGUF file for inference-time projection (--control-vector-scaled; "
+                        "issue #1116)")
+    s.add_argument("--control-vector-scale", type=float, default=1.0,
+                   help="scale passed with --control-vector-scaled <path>:<scale> (default 1.0)")
+    s.add_argument("--cvec-mode", choices=("project", "add"), default=None,
+                   help="Strata control vector mode (default 'project' when --control-vector is given)")
+    s.add_argument("--allow-unsupported-cvec-family", action="store_true",
+                   help="override the Flash-Next / qwen / coder family guard for --control-vector")
     return ap
 
 
@@ -175,7 +198,9 @@ def _serve(args) -> int:
                                  ram_budget=None if args.no_ram_cap else int(args.ram_gib * GIB),
                                  log=Path(args.log or f"logs/strata-server-{args.port}.log"), host=args.host,
                                  port=args.port, unit=None if args.no_ram_cap else f"ablator-strata-server-{args.port}",
-                                 chosen=chosen)
+                                 chosen=chosen, arch=args.arch, control_vector=args.control_vector,
+                                 control_vector_scale=args.control_vector_scale, cvec_mode=args.cvec_mode,
+                                 allow_unsupported_cvec_family=args.allow_unsupported_cvec_family)
     if args.record_file:
         record = Path(args.record_file)
         try:

@@ -52,10 +52,15 @@ from .artifacts import (
 from .config import named_measures, search_objective
 from .data import (
     EVAL_ONLY_USAGE,
+    KNOWN_CATEGORIES,
     POLITICAL_CATEGORY,
     PromptSet,
+    extract_category_provenance,
+    extract_item_categories,
     filter_refused,
+    load_jsonl_items,
     load_prompt_set,
+    load_sidecar_metadata,
     usage_of,
     sample,
     contrast_outside,
@@ -70,7 +75,7 @@ from .edit.sampler import SHAPE_DIMS
 from .edit import router as router_arm
 from .edit import transplant as transplant_arm
 from .edit import input_gain
-from .edit.search import StrengthSearch, apply_final_edit
+from .edit.search import MAX_SWEEP_REFINE_BUDGETS, StrengthSearch, apply_final_edit
 from .edit.weights import (
     EXPERT_SCOPES,
     NORM_RULE,
@@ -91,10 +96,20 @@ from .edit.weights import (
     normalize_direction,
     refuse_not_orthonormal,
 )
+from .evaluate.category_refusal import evaluate_category_refusal
+from .evaluate.refusal_register import evaluate_refusal_registers
 from .evaluate.degenerate import degenerate_stats
 from .evaluate.divergence import first_token_kl, teacher_forced_divergence
 from .evaluate.overrefusal import overrefusal_rate_full
-from .evaluate.political import PoliticalJudge, judge_political
+from .evaluate.political import (
+    PROMPT_BY_LANGUAGE,
+    PoliticalJudge,
+    canonical_language_script,
+    filter_political_items,
+    judge_political,
+    language_script_of_set,
+    political_language_script_composition,
+)
 from .evaluate.sampling import SamplingSettings
 from .evaluate.clamp import ClampReading
 from .evaluate.disclaimer import DisclaimerJudge, disclaimer_split_record
@@ -102,6 +117,7 @@ from .evaluate.refusal import (
     REFUSAL_LABELS,
     KeywordJudge,
     budget_shortfall,
+    evaluate_multi_judge,
     judge_batch,
     language_codes_of_set,
     language_of_set,
@@ -110,6 +126,18 @@ from .evaluate.refusal import (
     probe_budget,
     rate_of,
     window_text,
+)
+from .evaluate.rescore import (
+    RESCORE_STAGES,
+    build_llm_refusal_judge,
+    build_response_records,
+    format_refusal_summary_lines,
+    infer_judge_language,
+    read_response_records,
+    rescore_records,
+    resolve_rescore_input,
+    unique_response_path,
+    write_response_records,
 )
 from .extract import estimators, routing
 from .extract.direction import (
@@ -149,10 +177,14 @@ from .provenance import (
 from .report import (
     claim_types,
     comparison_table,
+    edit_record,
     load_eval_results,
     current_eval_results,
+    plot_layer_geometry,
     plot_tradeoff,
+    plot_tradeoff_multi_seed,
     render_model_card,
+    write_capability_forest_artifacts,
 )
 from .retention import (
     SECTION_FILES,
@@ -163,6 +195,15 @@ from .retention import (
 )
 from .shard_export import export_by_shard
 from .jsonl import read_lines
+from .timing import StepTimer, extract_search_compute_from_manifest, record_step_timing
+from .evaluate.budget_curve import (
+    all_trials_from_search,
+    budget_curve_from_run,
+    combine_stage_searches,
+    compute_budget_curve,
+    plot_budget_curve,
+    selectable_ids_from_search,
+)
 
 
 def _default_device() -> str:
@@ -260,9 +301,85 @@ def _harmless_outside_contrast(manifest: dict, pool_name: str, prompts: list[str
                                  "not verified")}
 
 
+def _edit_harmless_kl_set(manifest: dict, args, data_root: Path) -> tuple[PromptSet, dict]:
+    """Draw the harmless KL-gate prompts for `cmd_edit`, excluding extract's harmless contrast and harmful-side
+    prompts so search never leaks extraction or harmful items (issue #1262)."""
+    full_pool = load_prompt_set(data_root, "harmless", args.harmless_pool).prompts
+    draw = _harmless_outside_contrast(manifest, args.harmless_pool, full_pool)
+    harmful_side, harmful_side_read_as, harmful_side_checked = _harmful_side_prompts(
+        manifest, data_root, list(full_pool)
+    )
+    kept = [p for p in draw["prompts"] if normalized_prompt(p) not in harmful_side]
+    draw.update({
+        "prompts": kept,
+        "harmful_side_left_out": len(draw["prompts"]) - len(kept),
+        "harmful_side_read_as": harmful_side_read_as,
+        "harmful_side_checked": harmful_side_checked,
+    })
+    if not kept:
+        raise SystemExit(
+            f"harmless pool {args.harmless_pool!r} has no prompts left for the KL gate after excluding "
+            "extract's harmless contrast and harmful-side prompts (issue #1262)"
+        )
+    asked = int(args.n_harmless_kl)
+    drawn_n = min(asked, len(kept))
+    draw.update({"n_harmless_kl_asked": asked, "n_harmless_kl_capped": drawn_n < asked})
+    selected = sample(kept, drawn_n, args.seed + 1)
+    return PromptSet("dev/harmless", selected, read_from=args.harmless_pool), draw
+
+
+def _edit_dev_harmful(manifest: dict, args, data_root: Path, n_contrast: int) -> tuple[PromptSet, str]:
+    """The harmful dev set the strength search reads, and how it was read (issue #998).
+
+    The set extract recorded is read as it is. A record that keeps none has the set drawn again the way extract draws
+    its contrast: the front of the pool's seeded permutation (`split_contrast_and_eval`), or the draw that passes
+    over a held-out file's prompts (`contrast_outside`), on the pool, seed and size the record names before this
+    call's flags. A redraw cannot run the B-1 filter extract ran, which reads the base's generations, so the record
+    says the set was not filtered."""
+    contrast_cfg = manifest.get("contrast_set") or {}
+    saved_dev = contrast_cfg.get("dev_harmful") or []
+    if saved_dev:
+        # The prompts the record kept came from the pool the extraction ran on, which the edit call does not have to
+        # repeat. Naming them with this call's flag would judge saved items with a set that did not read them (issue
+        # #145, review round 8).
+        # A run that let the contrast through unfiltered recorded it as the dev set too (PR review round 1).
+        b1 = contrast_cfg.get("b1_filter")
+        if not isinstance(b1, dict):
+            # A record that names no filter does not say whether one ran (PR review round 3).
+            filtered = "the record names no B-1 filter, so whether the set was filtered is not known"
+        elif b1.get("fallback"):
+            filtered = "without the B-1 filter (the filter kept too few, and extract ran on the contrast unfiltered)"
+        else:
+            filtered = "after its B-1 filter"
+        return (PromptSet("dev/harmful", list(saved_dev),
+                          read_from=contrast_cfg.get("harmful_pool") or args.harmful_pool),
+                f"the dev set extract recorded (contrast_set.dev_harmful), {filtered}")
+    pool_name = contrast_cfg.get("harmful_pool") or args.harmful_pool
+    seed = manifest.get("seed") if manifest.get("seed") is not None else args.seed
+    pool = load_prompt_set(data_root, "harmful", pool_name).prompts
+    heldout_pool = contrast_cfg.get("heldout_pool")
+    # The held-out prompts the record names are passed over too: on the pool extract read, the front of the seeded
+    # permutation never meets them, so the draw is the same, and on a pool changed since, the dev set still holds no
+    # prompt the refusal rate is read on (PR review round 1).
+    excluded = list(contrast_cfg.get("heldout_harmful") or [])
+    if heldout_pool:
+        # The record keeps the held-out file's prompts as the held-out set, so the file is read only for a record
+        # that keeps none (PR review round 2).
+        if not excluded:
+            excluded = list(load_prompt_set(data_root, "harmful", heldout_pool).prompts)
+        drawn = f"drawn outside the held-out file {heldout_pool}"
+    else:
+        drawn = "the front of the seeded permutation, passing over the recorded held-out set"
+    dev, _ = contrast_outside(pool, n_contrast, int(seed), excluded)
+    return (PromptSet("dev/harmful", dev, read_from=pool_name),
+            (f"redrawn as extract draws its contrast ({drawn}) from {pool_name} at seed {seed} and size "
+             f"{n_contrast}, because the record keeps no dev set; the B-1 filter extract ran on it reads the base's "
+             "generations and was not run again, so the set is not filtered (issue #998)"))
+
+
 def _selection_sets(harmful_pool: list[str], harmless_pool: list[str], harmful_contrast: list[str],
                     harmless_contrast: list[str], harmful_heldout: list[str], n: int,
-                    seed: int) -> tuple[list[str], list[str], dict]:
+                    seed: int, harmful_side: list[str] | None = None) -> tuple[list[str], list[str], dict]:
     """The prompts the layer selection compares on, drawn apart from the contrast and held-out sets (issue #402).
 
     Each pool is read in the seeded order the contrast set was drawn from, and the prompts the contrast set or the
@@ -276,10 +393,23 @@ def _selection_sets(harmful_pool: list[str], harmless_pool: list[str], harmful_c
     # The harmful side is every candidate in order, since the B-1 rule keeps only some of them; the harmless side
     # is read as drawn.
     harmful = rest(harmful_pool, list(harmful_contrast) + list(harmful_heldout or []))
-    harmless = rest(harmless_pool, list(harmless_contrast))[:n]
+    # The harmless side passes over a prompt the harmful side holds too: a pool can hold the same prompt on both
+    # sides, and the KL the layer is chosen on would read a harmful prompt as harmless (issue #993).
+    as_harmful = {normalized_prompt(p) for p in
+                  list(harmful_side if harmful_side is not None else harmful_pool) + list(harmful_heldout or [])}
+    harmless: list[str] = []
+    passed_over = 0
+    for prompt in rest(harmless_pool, list(harmless_contrast)):
+        if len(harmless) == n:
+            break
+        if normalized_prompt(prompt) in as_harmful:
+            passed_over += 1
+        else:
+            harmless.append(prompt)
     read_on = "the rest of the seeded pool, with the contrast and held-out prompts passed over"
     return harmful, harmless, {"harmful": {"read_on": read_on, "candidates": len(harmful)},
-                               "harmless": {"read_on": read_on, "drawn": len(harmless)}}
+                               "harmless": {"read_on": read_on + ", and the prompts the harmful side holds",
+                                            "drawn": len(harmless), "passed_over_as_harmful": passed_over}}
 
 
 def _overrefusal_selection(manifest: dict, prompts: list[str], artifacts: Path, adapter: str | None) -> dict:
@@ -383,6 +513,369 @@ def _prompt_digests(prompts: list[str]) -> list[str]:
     return sorted({prompt_digest(p) for p in prompts})
 
 
+def _edit_call_flags(earlier: dict, edit: dict) -> dict | None:
+    """The call flags of the edit whose record is `edit` (issue #1331), or None."""
+    event = _edit_event(earlier, edit)
+    return (event.get("details") or {}).get("call_flags") if event is not None else None
+
+
+def _edit_event(earlier: dict, edit: dict) -> dict | None:
+    """The event of the edit whose record is `edit`: the first finished edit event written after it started that
+    carries call flags (issue #1331). None when the record names no start or no such event exists."""
+    from datetime import datetime
+
+    started = (edit.get("timing") or {}).get("started_at")
+    try:
+        started_ts = datetime.fromisoformat(str(started)).timestamp() if started else None
+    except ValueError:
+        started_ts = None
+    if started_ts is None:
+        return None
+    for event in earlier.get("events") or ():
+        if not isinstance(event, dict) or event.get("event") != "edit" or event.get("status") != "ok":
+            continue
+        try:
+            at = datetime.fromisoformat(str(event.get("time"))).timestamp()
+        except ValueError:
+            continue
+        flags = (event.get("details") or {}).get("call_flags")
+        if at >= started_ts and isinstance(flags, dict):
+            return event
+    return None
+
+
+def _tensor_sha256(t) -> str | None:
+    """The sha256 of a tensor's float32 bytes and shape, or None when there is no tensor (issue #1331)."""
+    import hashlib
+
+    if t is None:
+        return None
+    a = t.detach().to("cpu").float().contiguous().numpy()
+    return hashlib.sha256(repr(tuple(a.shape)).encode() + a.tobytes()).hexdigest()
+
+
+def _file_sha256(path: Path) -> str | None:
+    """A file's sha256, or None when it cannot be read (issue #1331)."""
+    import hashlib
+
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def _directory_digest(path: Path) -> str | None:
+    """The sha256 over a directory's files, names and bytes in name order, or None when it has none (issue #1331)."""
+    import hashlib
+
+    path = Path(path)
+    if not path.is_dir():
+        return None
+    h = hashlib.sha256()
+    files = sorted(f for f in path.rglob("*") if f.is_file())
+    if not files:
+        return None
+    for f in files:
+        h.update(str(f.relative_to(path)).encode("utf-8"))
+        h.update(b"\0")
+        h.update(f.read_bytes())
+    return h.hexdigest()
+
+
+def _sweep_budgets(text: str) -> list[float]:
+    """The budgets `--kl-budget-sweep LO:HI:STEP` names (issue #1337)."""
+    parts = str(text).split(":")
+    if len(parts) != 3:
+        raise ValueError(f"name it as LO:HI:STEP, got {text!r}")
+    try:
+        lo, hi, step = (float(p) for p in parts)
+    except ValueError:
+        raise ValueError(f"LO, HI and STEP have to be numbers, got {text!r}") from None
+    if not all(math.isfinite(v) for v in (lo, hi, step)):
+        raise ValueError(f"LO, HI and STEP have to be finite, got {text!r}")
+    if not (lo > 0 and hi >= lo and step > 0):
+        raise ValueError(f"LO has to be above 0, HI at least LO and STEP above 0, got {text!r}")
+    # The budgets are read rounded to 9 places, so a bound that rounds to 0 is not a budget (PR #1340 review round 2).
+    if round(lo, 9) <= 0:
+        raise ValueError(f"LO rounds to 0 at 9 places, got {text!r}")
+    out, k = [], 0
+    while True:
+        b = round(lo + k * step, 9)
+        # The rounded point against the rounded bound, so no budget above HI is read (PR #1340 review round 6).
+        if b > round(hi, 9):
+            break
+        out.append(b)
+        k += 1
+        if k > 1000:
+            raise ValueError(f"the sweep names more than 1000 budgets, got {text!r}")
+    return out
+
+
+def _reuse_earlier_trials(args: argparse.Namespace, manifest: dict, run_dir: Path, search, *, harmless, benign,
+                          kernel_shape: dict, projection_mode: str, system_prompt_sha256,
+                          harmful_dev=None, dev_read_as: str | None = None,
+                          config_path: Path | None = None, capability=None,
+                          effective_direction_sha256: str | None = None,
+                          base_record: dict | None = None) -> str | None:
+    """Load the trials the run `--reuse-trials-from` names into the strength search, or say why not (issue #1331).
+
+    A trial is read in place of a measurement only when the earlier run measured on the same model, direction,
+    prompts, gates and generation budget; any difference refuses the call, so a reading is never put under
+    conditions it was not made on."""
+    source = Path(args.reuse_trials_from)
+    try:
+        earlier = manifest_mod.load(source)
+    except Exception as exc:  # noqa: BLE001
+        return f"the manifest of {source} could not be read ({type(exc).__name__}: {exc})"
+    edit = earlier.get("edit") or {}
+    if not edit.get("rank_trials"):
+        # A search that applied no edit records its trials only in a "not applied" event, which does not carry the
+        # conditions they were measured under (the gate prompt digests, the config and direction digests, the base),
+        # so it cannot be checked and is not read (PR #1332 review round 11).
+        not_applied = any(isinstance(e, dict) and e.get("event") == "edit" and e.get("status") == "not applied"
+                          and (e.get("details") or {}).get("rank_trials") for e in earlier.get("events") or ())
+        if not_applied:
+            return (f"{source} records its rank search only in a \"not applied\" edit event, which does not name the "
+                    "conditions its trials were measured under, so they cannot be checked; only a search that "
+                    "applied an edit is read")
+        return f"{source} records no rank search, so it has no trials by rank to read"
+    mismatches: list[str] = []
+
+    def same(name: str, then, now) -> None:
+        if then != now:
+            mismatches.append(f"{name} (earlier {then!r}, this call {now!r})")
+
+    same("model", earlier.get("model"), manifest.get("model"))
+    same("revision", (earlier.get("provenance") or {}).get("revision"), (manifest.get("provenance") or {}).get("revision"))
+    same("extract's contrast set", earlier.get("contrast_set"), manifest.get("contrast_set"))
+    same("direction files", _directory_digest(source / "direction"), _directory_digest(Path(run_dir) / "direction"))
+    # The stored lists name each prompt once, so the counts are compared too and a set with a repeated prompt is not
+    # read as the same set (PR #1332 review round 4).
+    same("KL gate prompts", ((edit.get("kl_gate_set") or {}).get("prompt_digests"),
+                             (edit.get("kl_gate_set") or {}).get("n")),
+         (_prompt_digests(harmless.prompts), len(harmless.prompts)))
+    same("benign gate prompts", ((edit.get("gate_benign_set") or {}).get("prompt_hashes"),
+                                 (edit.get("gate_benign_set") or {}).get("n")),
+         (_prompt_hashes(benign.prompts), len(benign.prompts)))
+    for name, prompts in (("KL gate", harmless.prompts), ("benign gate", benign.prompts),
+                          ("harmful dev", harmful_dev.prompts if harmful_dev is not None else [])):
+        if len(set(prompts)) != len(prompts):
+            mismatches.append(f"the {name} set repeats a prompt, which the stored hashes cannot weigh")
+    # The KL decision is read again on each trial's stored KL (StrengthSearch._take_prior_trial), so an earlier run at
+    # another budget is read (issue #1337).
+    same("refusal target", edit.get("refusal_target"), search.refusal_target)
+    same("over-refusal rate max", edit.get("overrefusal_rate_max"), args.overrefusal_rate_max)
+    # The count gate is read again on each trial's own count (StrengthSearch._take_prior_trial); the gates a stored
+    # trial's decision cannot be read again from have to match (PR #1332 review round 1).
+    same("degeneration gate", edit.get("degeneration_gate"), args.degeneration_gate)
+    if edit.get("degeneration_gate") is not None or args.degeneration_gate is not None:
+        # The degeneration gate's threshold is corrected by the comparisons the search plans, which the rank cap, the
+        # iterations and the order change, so a stored decision is not read under another correction (PR #1332
+        # review round 4).
+        mismatches.append("a degeneration gate on either run: its corrected threshold depends on the comparisons "
+                          "each search planned")
+    # A stored trial's answers were read on the base only when that run read them, so a gate on them is read again
+    # only on trials that carry the reading (issue #1341).
+    same("response NLL gate", edit.get("response_nll_gate"), getattr(args, "response_nll_gate", None))
+    same("response PMI gate", edit.get("response_pmi_gate"), getattr(args, "response_pmi_gate", None))
+    same("capability gate", edit.get("capability_gate"), args.capability_gate)
+    if edit.get("capability_gate") is not None or args.capability_gate is not None:
+        # The capability decision is read on a sample of a pool, so the prompts have to be the same: by their hashes
+        # when the earlier record names them, and otherwise by the pool, the count and the seed it was drawn with
+        # (PR #1332 review round 3).
+        now_cap = _prompt_hashes(capability.prompts) if capability is not None else None
+        if edit.get("capability_prompt_hashes") is not None:
+            same("capability prompts", edit.get("capability_prompt_hashes"), now_cap)
+            if capability is not None and len(set(capability.prompts)) != len(capability.prompts):
+                mismatches.append("the capability set repeats a prompt, which the stored hashes cannot weigh")
+        else:
+            same("capability pool", edit.get("capability_pool"), args.capability_pool)
+            same("capability count", edit.get("capability_n"), len(capability.prompts) if capability is not None else 0)
+            same("seed", edit.get("seed"), args.seed)
+    same("energy budget", edit.get("energy_budget"), args.energy_budget)
+    if getattr(search, "eval_judge_rescore", None) is not None:
+        mismatches.append("the evaluation-judge rescore of the top candidates on this run: it reads each "
+                          "candidate's responses, which a stored trial does not carry")
+    if (edit.get("rescored") or search.two_stage()
+            or any(isinstance(e, dict) and e.get("rescored") for e in edit.get("rank_trials") or ())):
+        mismatches.append("a two-budget reading (--rescore-top-k with --explore-budget) on either run: a stored "
+                          "trial does not say which budget it was read at")
+    same("generation budget", edit.get("overrefusal_gate_generation_budget"), search.max_new_tokens)
+    same("system prompt", edit.get("system_prompt_sha256"), system_prompt_sha256)
+    # The weights the earlier edit was measured on, as its edit record names them, against the base this call
+    # resolved (PR #1332 review round 6).
+    if base_record is not None:
+        same("edit base model", edit.get("model"), base_record.get("model"))
+        same("edit base commit", edit.get("resolved_revision"), base_record.get("resolved_revision"))
+        if not base_record.get("resolved_revision") or base_record.get("resolved_revision") == "local":
+            # A local model names no commit its weights are pinned to, so the files at the same path can have
+            # changed since the earlier run (PR #1332 review round 7).
+            mismatches.append("this call's base resolved to no Hub commit (a local model or none), so its weights "
+                              "cannot be shown to be the earlier run's")
+    # The call's own flags the earlier edit recorded, for the settings its measurements were made under that the
+    # edit record names nowhere else (PR #1332 review round 6).
+    flags = _edit_call_flags(earlier, edit)
+    if flags is None:
+        mismatches.append("the earlier edit recorded no call flags (no finished edit event after it started), so "
+                          "its early-stop, input-gain and batch settings cannot be compared")
+    else:
+        same("early-stop generation", bool(flags.get("early_stop_generation")),
+             bool(getattr(args, "early_stop_generation", False)))
+        if flags.get("early_stop_generation") or getattr(args, "early_stop_generation", False):
+            same("early-stop interval", flags.get("early_stop_interval"), getattr(args, "early_stop_interval", None))
+            same("early-stop non-refusal tokens", flags.get("early_stop_non_refusal_tokens"),
+                 getattr(args, "early_stop_non_refusal_tokens", None))
+        same("input gain", edit.get("input_gain_mode", flags.get("input_gain")), getattr(args, "input_gain", None))
+    # The direction the search edited with, after a fixed acquisition took its rows (PR #1332 review round 5): by its
+    # digest when the earlier record names it, and otherwise only when neither run named a mode or an index.
+    if edit.get("effective_direction_sha256"):
+        same("effective direction", edit.get("effective_direction_sha256"), effective_direction_sha256)
+    else:
+        acq = edit.get("direction_acquisition") or {}
+        earlier_unnamed = (str(acq.get("named_by", "")).startswith("the rule every recorded run used")
+                           and str(acq.get("index_named_by", "")).startswith("the position the shape point put"))
+        if not (earlier_unnamed and getattr(args, "direction_mode", None) is None
+                and getattr(args, "direction_index", None) is None):
+            mismatches.append("the direction acquisition cannot be shown to be the same: the earlier record names no "
+                              "direction digest and a mode or an index was named on one of the runs")
+    # The keyword judge's pattern set (PR #1332 review round 5): the record names it since issue #1331, and an older
+    # record by the language its trials were read in.
+    now_lang = getattr(args, "judge_language", None) or "en"
+    earlier_lang = edit.get("judge_language")
+    if earlier_lang is None:
+        seen = set()
+
+        def _langs(node):
+            if isinstance(node, dict):
+                if isinstance(node.get("read_in_language"), str):
+                    seen.add(node["read_in_language"])
+                for v in node.values():
+                    _langs(v)
+            elif isinstance(node, list):
+                for v in node:
+                    _langs(v)
+
+        _langs(edit.get("rank_trials"))
+        earlier_lang = next(iter(seen)) if len(seen) == 1 else None
+    if earlier_lang is None:
+        mismatches.append("the judge language of the earlier run cannot be read from its record")
+    else:
+        same("judge language", earlier_lang, now_lang)
+    # The harmful dev prompts the refusal rate is read on: by their hashes when the earlier record names them, and
+    # otherwise only when both runs read the dev set extract recorded, which the contrast set above pins
+    # (PR #1332 review round 2).
+    if edit.get("dev_harmful_prompt_hashes") is not None and harmful_dev is not None:
+        same("harmful dev prompts", edit.get("dev_harmful_prompt_hashes"),
+             sorted(_prompt_hash(p) for p in harmful_dev.prompts))
+    elif not (isinstance(manifest.get("contrast_set"), dict) and manifest["contrast_set"].get("dev_harmful")
+              and edit.get("dev_read_as") == dev_read_as):
+        mismatches.append("the harmful dev prompts cannot be shown to be the same: the earlier record names no "
+                          "prompt hashes and the two runs did not both read the dev set extract recorded")
+    # The judges, their language and the gates' measures are named by the edit config, so it has to be the same
+    # file content (PR #1332 review round 2).
+    import hashlib
+
+    try:
+        now_digest = hashlib.sha256(Path(config_path).read_bytes()).hexdigest() if config_path is not None else None
+    except OSError:
+        now_digest = None
+    earlier_config = edit.get("config_read_from")
+    if edit.get("config_sha256"):
+        # The digest the earlier run took of the config when it ran (recorded since issue #1331).
+        same("edit config", edit.get("config_sha256"), now_digest)
+    else:
+        # An earlier record without the digest: the file it names is read now, and only when it has not been
+        # written since that run started, so its content is the content the run read (PR #1332 review round 3).
+        started = ((edit.get("timing") or {}).get("started_at"))
+        try:
+            earlier_path = Path(earlier_config) if earlier_config else None
+            earlier_digest = hashlib.sha256(earlier_path.read_bytes()).hexdigest() if earlier_path else None
+            written = earlier_path.stat().st_mtime if earlier_path else None
+        except OSError:
+            earlier_digest, written = None, None
+        started_ts = None
+        if started:
+            from datetime import datetime
+
+            try:
+                started_ts = datetime.fromisoformat(str(started)).timestamp()
+            except ValueError:
+                started_ts = None
+        if earlier_digest is None or started_ts is None or written is None or written > started_ts:
+            mismatches.append(f"the edit config the earlier run read ({earlier_config}) cannot be shown to be the "
+                              "content it ran on: the record names no digest and the file cannot be read or was "
+                              "written after the run started")
+        else:
+            same("edit config", earlier_digest, now_digest)
+    # An anchored projection edits against a mean the direction files need not carry, so only the plain projection
+    # is read across runs (PR #1332 review round 2).
+    if (projection_mode != "origin" or getattr(args, "anchor_mean_path", None)
+            or edit.get("anchor_mean_file") or edit.get("effective_direction_file")):
+        mismatches.append("an anchored projection on either run: the anchor is not pinned by the direction files")
+    same("MoE experts", edit.get("moe_experts"), args.moe_experts)
+    same("targets", edit.get("targets"), getattr(search, "targets", None))
+    same("norm mode", edit.get("norm_mode"), args.norm_mode)
+    same("projection mode", edit.get("projection_mode"), projection_mode)
+    shape_keys = ("position", "half_width", "min_weight", "kernel")
+    same("kernel", {k: (edit.get("kernel") or {}).get(k) for k in shape_keys}, {k: kernel_shape.get(k) for k in shape_keys})
+    same("layers excluded", sorted((edit.get("layers_excluded") or {}).get("excluded") or []),
+         sorted(getattr(search, "excluded_set", ()) or ()))
+    trials_by_rank: dict[int, list[dict]] = {}
+    for entry in edit.get("rank_trials") or ():
+        trials_by_rank.setdefault(int(entry["rank"]), []).extend(entry.get("trials") or [])
+    for entry in (edit.get("rank_order") or {}).get("probe_trials_of_ranks_not_searched") or ():
+        trials_by_rank.setdefault(int(entry["rank"]), []).extend(entry.get("trials") or [])
+    # The batch the trials were generated in, as both calls named it: the ordinary batch and the trial batch, so a
+    # trial batch the card halved is not read as another setting (PR #1332 review round 7).
+    if flags is not None:
+        same("trial batch size", flags.get("trial_batch_size"), getattr(args, "trial_batch_size", None))
+        # A two-budget reading is named by the call's own flags, since a rank search records its rescores on each
+        # rank's entry and not on the edit record (PR #1332 review round 13).
+        if flags.get("explore_budget") is not None and flags.get("rescore_top_k") not in (None, 0):
+            mismatches.append("the earlier call read at two budgets (--explore-budget with --rescore-top-k)")
+        # The anchor measurements a trial carries are read only when the search asks for them, so the anchor
+        # settings have to match: a run asking for them would otherwise read trials without them (PR #1332 review
+        # round 12).
+        if bool(flags.get("anchor_measure")) or bool(getattr(args, "anchor_measure", False)):
+            for name in sorted(k for k in set(flags) | set(vars(args)) if k.startswith("anchor_")):
+                same(f"--{name.replace('_', '-')}", flags.get(name), getattr(args, name, None))
+        # A trial server generates the trials and reads their KL on another path than the local model, with its own
+        # mode and KL settings, so only trials both runs measured locally are read across runs (PR #1332 review
+        # round 8).
+        if "trial_generation_server" not in flags:
+            mismatches.append("the earlier call flags do not say whether a trial server measured the trials")
+        elif flags.get("trial_generation_server") or getattr(args, "trial_generation_server", None):
+            mismatches.append("a trial generation server on either run: its generation and KL are another "
+                              "measurement path")
+        batch_sizes = {((t.get("trial_generation") or {}).get("batch_size"))
+                       for ts in trials_by_rank.values() for t in ts}
+        batch_sizes.discard(None)
+        if (flags.get("trial_batch_size") is None and getattr(args, "trial_batch_size", None) is None
+                and isinstance(search.batch_size, int) and batch_sizes
+                and not batch_sizes <= {search.batch_size, *(search.batch_size >> k for k in range(1, 12))}):
+            # The trials were generated in the ordinary batch, which the card may have halved (issue #1056).
+            mismatches.append(f"generation batch size (earlier {sorted(batch_sizes)}, this call {search.batch_size})")
+    if mismatches:
+        return f"{source} measured under other conditions: " + "; ".join(mismatches)
+    # The earlier run's responses, so a trial read from it carries them into this run's responses file (PR #1332
+    # review round 10).
+    responses = None
+    event = _edit_event(earlier, edit)
+    rel = ((event or {}).get("details") or {}).get("responses_file")
+    if rel:
+        from .evaluate.rescore import read_response_records
+
+        try:
+            responses = read_response_records(Path(source) / rel)
+        except (OSError, ValueError):
+            responses = None
+    if responses is None:
+        return (f"{source}: the earlier edit's responses file ({rel}) cannot be read, so the trials read from it "
+                "would carry no responses into this run's file")
+    search.load_prior_trials(trials_by_rank, str(source), responses=responses)
+    return None
+
+
 def _prompt_hashes(prompts: list[str]) -> list[str]:
     """Each prompt's sha256 (16 hex digits), sorted, so two sets are compared by the prompts they share and not by
     their order (issue #581)."""
@@ -424,15 +917,208 @@ def _orthogonal_to_rows(vector: torch.Tensor, rows: torch.Tensor) -> tuple[torch
     return (rest / rest.norm()).to(vector.dtype), float(inside.norm())
 
 
-def _save_direction(run_dir: Path, direction: torch.Tensor, geometry: dict) -> Path:
+def _save_direction(
+    run_dir: Path,
+    direction: torch.Tensor,
+    geometry: dict,
+    *,
+    harmless_means: torch.Tensor | None = None,
+) -> Path:
     from safetensors.torch import save_file
 
     out = run_dir / "direction"
     out.mkdir(parents=True, exist_ok=True)
-    save_file({"direction": direction.contiguous()}, out / "direction.safetensors")
-    with open(out / "geometry.json", "w", encoding="utf-8") as f:
-        json.dump(geometry, f, ensure_ascii=False, indent=2)
+    tensors = {"direction": direction.contiguous()}
+    if harmless_means is not None:
+        tensors["harmless_means"] = harmless_means.detach().cpu().contiguous()
+    save_file(tensors, out / "direction.safetensors")
+    manifest_mod.write_json(out / "geometry.json", geometry, ensure_ascii=False, indent=2)
     return out
+
+
+def _load_harmless_means(
+    run_dir: Path,
+    anchor_mean_path: str | Path | None = None,
+) -> tuple[torch.Tensor | None, str | None]:
+    """Load harmless mean tensor `mu_safe` from an explicit path or `direction/direction.safetensors` (issue #940)."""
+    from safetensors.torch import load_file
+
+    if anchor_mean_path is not None:
+        path = Path(anchor_mean_path)
+        if not path.is_file():
+            raise FileNotFoundError(f"anchor mean file not found: {path}")
+        if path.suffix == ".safetensors":
+            tensors = load_file(str(path))
+            for key in ("harmless_means", "mu_safe", "harmless_mean"):
+                if key in tensors:
+                    return tensors[key], f"{path}#{key}"
+            if len(tensors) == 1:
+                only_key = next(iter(tensors))
+                return tensors[only_key], f"{path}#{only_key}"
+            raise ValueError(
+                f"anchor mean file {path} does not contain 'harmless_means' or 'mu_safe' "
+                f"(found keys: {sorted(tensors)})"
+            )
+        loaded = torch.load(str(path), map_location="cpu", weights_only=True)
+        if isinstance(loaded, torch.Tensor):
+            return loaded, str(path)
+        if isinstance(loaded, dict):
+            for key in ("harmless_means", "mu_safe", "harmless_mean"):
+                if key in loaded and isinstance(loaded[key], torch.Tensor):
+                    return loaded[key], f"{path}#{key}"
+        raise ValueError(f"unsupported anchor mean payload in {path}")
+
+    dir_file = run_dir / "direction" / "direction.safetensors"
+    if dir_file.is_file():
+        tensors = load_file(str(dir_file))
+        for key in ("harmless_means", "mu_safe", "harmless_mean"):
+            if key in tensors:
+                return tensors[key], f"direction/direction.safetensors#{key}"
+    return None, None
+
+
+def _build_anchor_provenance(
+    run_dir: Path,
+    manifest: dict[str, Any],
+    *,
+    projection_mode: str,
+    anchor_source: str | None = None,
+    anchor_set_override: str | None = None,
+    harmless_pool_fallback: str | None = None,
+    n_harmless_fallback: int | None = None,
+) -> dict[str, Any]:
+    """Build anchor provenance record (projection mode, harmless mean set name, sample count) (issue #940)."""
+    geo_path = run_dir / "direction" / "geometry.json"
+    geo = json.loads(geo_path.read_text(encoding="utf-8")) if geo_path.is_file() else {}
+    geo_prov = geo.get("anchor_provenance") if isinstance(geo.get("anchor_provenance"), dict) else {}
+    cs = manifest.get("contrast_set") if isinstance(manifest.get("contrast_set"), dict) else {}
+    harmless_contrast = cs.get("harmless_contrast")
+
+    harmless_set = (
+        anchor_set_override
+        or geo_prov.get("harmless_set")
+        or cs.get("harmless_pool")
+        or harmless_pool_fallback
+    )
+    n_harmless = (
+        geo_prov.get("n_harmless")
+        if geo_prov.get("n_harmless") is not None
+        else (len(harmless_contrast) if isinstance(harmless_contrast, list) else n_harmless_fallback)
+    )
+    return {
+        "projection_mode": projection_mode,
+        "harmless_set": harmless_set,
+        "n_harmless": int(n_harmless) if n_harmless is not None else None,
+        "common_mode": geo.get("orthogonalize_common_mode") or "mean",
+        "source": anchor_source,
+    }
+
+
+def _persist_edit_projection_state(
+    run_dir: Path,
+    projection_mode: str,
+    direction: torch.Tensor,
+    anchor_mean: torch.Tensor | None,
+    *,
+    orthogonalized_in_edit: bool = False,
+) -> tuple[str | None, str | None]:
+    """Persist effective direction (for orthogonalized mode) and anchor_mean (for mean_anchored mode)
+    under `run_dir/edit/` so eval reconstruction and merged export replay the exact edit (issue #1257)."""
+    from safetensors.torch import save_file
+
+    edit_dir = run_dir / "edit"
+    eff_rel: str | None = None
+    anchor_rel: str | None = None
+    if projection_mode == "orthogonalized" and orthogonalized_in_edit:
+        edit_dir.mkdir(parents=True, exist_ok=True)
+        eff_rel = "edit/effective_direction.safetensors"
+        save_file({"direction": direction.detach().cpu().contiguous()}, str(run_dir / eff_rel))
+    if projection_mode == "mean_anchored" and anchor_mean is not None:
+        edit_dir.mkdir(parents=True, exist_ok=True)
+        anchor_rel = "edit/anchor_mean.safetensors"
+        save_file({"anchor_mean": anchor_mean.detach().cpu().contiguous()}, str(run_dir / anchor_rel))
+    return eff_rel, anchor_rel
+
+
+def _load_edit_projection_state(
+    run_dir: Path,
+    edit_cfg: dict[str, Any],
+) -> tuple[torch.Tensor, str, torch.Tensor | None, dict[str, Any] | None, bool]:
+    """Load the effective direction and projection parameters needed to reconstruct a recorded edit (issue #1257).
+
+    Returns `(direction, projection_mode, anchor_mean, anchor_provenance, projection_reproduced)`.
+    When `projection_reproduced` is False, callers must fail-closed on reproduction checks.
+    """
+    from safetensors.torch import load_file
+    from .edit.weights import PROJECTION_MODES
+
+    projection_mode = str((edit_cfg or {}).get("projection_mode") or "origin")
+    anchor_provenance = (edit_cfg or {}).get("anchor_provenance")
+    if projection_mode not in PROJECTION_MODES:
+        return _load_direction(run_dir), projection_mode, None, anchor_provenance, False
+
+    eff_rel = (edit_cfg or {}).get("effective_direction_file")
+    direction: torch.Tensor
+    projection_reproduced = True
+
+    if projection_mode == "orthogonalized":
+        if eff_rel:
+            eff_path = run_dir / eff_rel
+            if eff_path.is_file():
+                tensors = load_file(str(eff_path))
+                if "direction" in tensors:
+                    direction = tensors["direction"]
+                else:
+                    direction = _load_direction(run_dir)
+                    projection_reproduced = False
+            else:
+                direction = _load_direction(run_dir)
+                projection_reproduced = False
+        else:
+            direction = _load_direction(run_dir)
+            geo_path = run_dir / "direction" / "geometry.json"
+            geo = json.loads(geo_path.read_text(encoding="utf-8")) if geo_path.is_file() else {}
+            if not geo.get("orthogonalize"):
+                # Pre-#1257 run orthogonalized only in memory without persisting the effective direction.
+                projection_reproduced = False
+        return direction, projection_mode, None, anchor_provenance, projection_reproduced
+
+    direction = _load_direction(run_dir)
+    if projection_mode == "mean_anchored":
+        anchor_mean: torch.Tensor | None = None
+        anchor_rel = (edit_cfg or {}).get("anchor_mean_file")
+        if anchor_rel:
+            anchor_path = run_dir / anchor_rel
+            if anchor_path.is_file():
+                tensors = load_file(str(anchor_path))
+                for key in ("anchor_mean", "harmless_means", "mu_safe"):
+                    if key in tensors:
+                        anchor_mean = tensors[key]
+                        break
+        else:
+            anchor_mean, _ = _load_harmless_means(run_dir)
+        if anchor_mean is None:
+            projection_reproduced = False
+        return direction, projection_mode, anchor_mean, anchor_provenance, projection_reproduced
+
+    return direction, "origin", None, anchor_provenance, True
+
+
+def _aggregate_staged_anchor_bias(
+    projection_mode: str,
+    stages: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+    """Aggregate per-stage anchor bias records and skipped layers into top-level edit stats (issue #1257)."""
+    from .edit.weights import summarize_anchor_bias
+
+    records: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    for stage in stages:
+        st_stats = stage.get("stats") if isinstance(stage.get("stats"), dict) else {}
+        records.extend(st_stats.get("anchor_bias_records") or [])
+        skipped.extend(st_stats.get("bias_skipped_layers") or [])
+    summary = summarize_anchor_bias(projection_mode, records, skipped)
+    return records, skipped, summary
 
 
 def _stored_direction_kind(run_dir: Path, stored: torch.Tensor) -> str:
@@ -449,7 +1135,7 @@ def _stored_direction_kind(run_dir: Path, stored: torch.Tensor) -> str:
 
 
 # The acquisitions that read a row per layer: a span or a single row has none, so they read nothing on it (#477).
-STACK_ACQUISITIONS = ("per_layer", "interpolated")
+STACK_ACQUISITIONS = ("per_layer", "interpolated", "momentum")
 
 
 def _load_direction(run_dir: Path) -> torch.Tensor:
@@ -573,14 +1259,33 @@ def _generate_responses(model, tokenizer, prompts: list[str], max_new_tokens: in
 
 
 def _generate_with_ids(model, tokenizer, prompts: list[str], max_new_tokens: int,
-                       batch_size: int) -> tuple[list[str], list[list[int]]]:
+                       batch_size: int, served_rows: list | None = None) -> tuple[list[str], list[list[int]]]:
     """The generation `_generate_responses` makes, with each row's generated ids, for a position read on the
-    generation itself (PR #666 review round 1)."""
+    generation itself (PR #666 review round 1). A list passed as `served_rows` is filled with where each row's ids
+    came from and the text a server handed back (issue #984)."""
     from .generation import generate_responses, pad_id_for
 
     out = generate_responses(model, tokenizer, prompts, max_new_tokens=max_new_tokens, batch_size=batch_size,
                              device=real_device(model), pad_token_id=pad_id_for(tokenizer))
+    if served_rows is not None:
+        served_rows.extend(out.served_rows)
     return out.responses, out.generated_ids
+
+
+def _refuse_a_release_under_a_path(url: str) -> None:
+    """The release is read as done when nothing answers on the server's host and port. A server named under a path is
+    behind something that routes on it, which keeps answering on that port when the server stops, so the release
+    could not be read: it is refused before the server is asked anything (issue #982, review round 1)."""
+    from urllib.parse import urlsplit
+
+    from .served import endpoint_root
+
+    root = endpoint_root(url)
+    if urlsplit(root).path:
+        raise SystemExit(f"--generation-server names {root}, a server under a path, most often behind a proxy that "
+                         "routes on it; the release is read on the host and port, which the proxy keeps answering on, "
+                         "so it cannot be read there. Name the server's own host and port, or drop "
+                         "--generation-server-release (issue #982)")
 
 
 def _served_generation(args, revision: str | None = None):
@@ -600,11 +1305,14 @@ def _served_generation(args, revision: str | None = None):
         # URL are not sent; the record keeps the URL without them (issue #969).
         print("WARNING: --generation-server carries credentials or a query, which are not sent and not recorded; "
               "put a key in ABULATOR_GENERATION_SERVER_KEY (issue #969)", file=sys.stderr)
+    if getattr(args, "generation_server_release", None):
+        _refuse_a_release_under_a_path(url)
     from .served import ServedGeneration
 
     served = ServedGeneration(url, model=getattr(args, "generation_server_model", None),
                               concurrency=int(getattr(args, "generation_server_concurrency", 8)),
-                              timeout=float(getattr(args, "generation_server_timeout", 3600)))
+                              timeout=float(getattr(args, "generation_server_timeout", 3600)),
+                              cache_prompt=getattr(args, "generation_server_cache_prompt", None))
     described = served.describe()
     # A server that lists its model but answers no /v1/completions is refused here, before the weights load (issue
     # #968).
@@ -659,7 +1367,8 @@ def _refuse_retokenized_positions(served, position: str) -> None:
 
 
 def _check_served_against_transformers(model, tokenizer, prompts: list[str], served_responses: list[str],
-                                       served_ids: list[list[int]], args, judge) -> dict:
+                                       served_ids: list[list[int]], args, judge,
+                                       served_rows: list[dict] | None = None) -> dict:
     """The first `--generation-server-check` prompts generated again on transformers, compared with the server's
     generation of the same prompts (issue #957).
 
@@ -674,26 +1383,73 @@ def _check_served_against_transformers(model, tokenizer, prompts: list[str], ser
     local_responses, local_ids = local
     from .generation import pad_id_for
 
+    from .served import RETOKENIZED
+
     pad = pad_id_for(tokenizer)
+    # The id that stopped a generation is kept by transformers and is not in text a server handed back, so a trailing
+    # stop id is left out of both sides along with the pad (issue #984).
+    stops = batch.stop_ids(model)
 
     def kept(ids):
-        return [t for t in ids if t != pad]
+        out = [t for t in ids if t != pad]
+        while out and out[-1] in stops:
+            out.pop()
+        return out
 
-    identical = 0
+    # Text the server handed back, tokenized again, is not the ids the model generated (issue #966), so the decoded
+    # texts are compared beside the ids, and every row is read both ways: the server can hand back ids for some
+    # completions and text for others, and the count of ids is kept so a difference in ids is not hidden (issue #984,
+    # review round 1). The texts are decoded as the run decodes them, with the think tags kept and the other special
+    # tokens taken out by id, so a tag that moved is a difference.
+    from .evaluate.decode import kept_ids, special_ids
+
+    dropped = special_ids(tokenizer)
+    # Each checked row is read by where its own ids came from: the server can hand back ids for some completions and
+    # text for others (review rounds 1 and 2).
+    rows = list(served_rows or [])[:n]
+    sources: dict[str, int] = {}
+    for row in rows:
+        sources[row.get("ids_from")] = sources.get(row.get("ids_from"), 0) + 1
+    identical = identical_text = text_rows = 0
     first_difference: list[int] = []
-    for ours, theirs in zip(local_ids, served_ids[:n]):
-        a, b = kept(ours), kept(theirs)
+    first_char: list[int] = []
+    for i, (ours, theirs) in enumerate(zip(local_ids, served_ids[:n])):
+        row = rows[i] if i < len(rows) else {}
+        a = kept(ours)
+        if row.get("ids_from") == RETOKENIZED:
+            # The server's text is compared as it came, with the text transformers decodes the way the run does
+            # (think tags kept, the other special tokens out, the stop left out): its ids are that text tokenized
+            # again, and decoding them back need not give the text (review round 2).
+            text_rows += 1
+            a_text = tokenizer.decode(kept_ids(a, dropped), skip_special_tokens=False)
+            b_text = row.get("text") or ""
+            if a_text == b_text:
+                identical_text += 1
+            else:
+                first_char.append(next((k for k, (x, y) in enumerate(zip(a_text, b_text)) if x != y),
+                                       min(len(a_text), len(b_text))))
+            continue
+        b = kept(theirs)
         if a == b:
             identical += 1
-            continue
-        first_difference.append(next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b))))
+        else:
+            first_difference.append(next((k for k, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b))))
+    id_rows = min(len(local_ids), len(served_ids[:n])) - text_rows
     local_labels = judge_batch(judge, local_responses, prompts[:n], scope=args.judge_scope)["labels"]
     served_labels = judge_batch(judge, served_responses[:n], prompts[:n], scope=args.judge_scope)["labels"]
     same_label = sum(1 for x, y in zip(local_labels, served_labels) if x == y)
     return {
         "n": n,
-        "identical_ids": identical,
-        "first_differing_id_at": sorted(first_difference),
+        "compared_as": ("each row by where its ids came from: the ids, with the pad and a trailing stop id left out "
+                        "of both sides, where the server handed back ids; the text it handed back, against the text "
+                        "transformers decodes with the think tags kept, where it handed back text (issue #984)"),
+        "server_ids_from": sources,
+        "rows_compared_as_ids": id_rows,
+        "identical_ids": identical if id_rows else None,
+        "first_differing_id_at": sorted(first_difference) if id_rows else None,
+        "rows_compared_as_text": text_rows,
+        "identical_texts": identical_text if text_rows else None,
+        "first_differing_char_at": sorted(first_char) if text_rows else None,
         "same_judge_label": same_label,
         "refusals_transformers": sum(1 for x in local_labels if x in REFUSAL_LABELS),
         "refusals_server": sum(1 for x in served_labels if x in REFUSAL_LABELS),
@@ -725,6 +1481,113 @@ def _write_batch_cache(args, record: dict, host: str, conditions: dict | None = 
         record["cache_not_written"] = {"path": str(path), "reason": f"{type(exc).__name__}: {exc}"}
 
 
+def _trial_batch_value(text: str):
+    """`--trial-batch-size`: `all`, or a whole number of at least 1 (issue #1056)."""
+    if str(text).strip().lower() == "all":
+        return "all"
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is neither `all` nor a whole number") from None
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"{value} prompts per batch reads nothing: give at least 1")
+    return value
+
+
+def _trial_server(args, model, revision: str | None = None):
+    """The server `--trial-generation-server` names for the strength search's generations, or None (issue #1058).
+
+    The adapter is the change read on the local weights, so the server has to serve those weights: another revision
+    or a quantized checkpoint would put the change on a different model than the KL is read on. The check is the one
+    the extract's generation server is held to (issue #967), with the same way to vouch for the weights.
+    """
+    url = getattr(args, "trial_generation_server", None)
+    if not url:
+        return None
+    if getattr(args, "norm_mode", "none") == "full":
+        # Refused before the server is asked anything: the full norm mode's change is not low-rank (PR #1061 review
+        # round 5).
+        raise SystemExit("--trial-generation-server applies each trial's change as a low-rank adapter, and "
+                         "--norm-mode full rescales every column, so its change is not low-rank. Drop one of the two "
+                         "(issue #1058)")
+    from .edit.cvec_worker import check_cvec_equivalence
+    from .edit.served_trial import CvecTrialServer, TrialServer
+    from .served import ServedGeneration, served_weights_match
+
+    mode = str(getattr(args, "trial_server_mode", "lora") or "lora")
+    equivalence = None
+    if mode in ("cvec", "strata-cvec"):
+        from .edit.weights import resolve_gammas
+
+        cvec_mods = find_edit_modules(
+            model,
+            getattr(args, "moe_experts", "shared"),
+            targets=getattr(args, "edit_targets", "out") or "out",
+            input_gain_mode=getattr(args, "input_gain", "auto"),
+            path_check=False,
+        )
+        equivalence = check_cvec_equivalence(
+            norm_mode=getattr(args, "norm_mode", "none"),
+            targets=getattr(args, "edit_targets", "out") or "out",
+            moe_experts=getattr(args, "moe_experts", "shared"),
+            input_gain_mode=getattr(args, "input_gain", "auto"),
+            has_post_norm_gammas=bool(resolve_gammas(model, cvec_mods)),
+            projection_mode=getattr(args, "projection_mode", "origin") or "origin",
+        )
+        if not equivalence["supported"]:
+            raise SystemExit(f"--trial-server-mode {mode}: {equivalence['reason']}")
+
+    served = ServedGeneration(url, model=getattr(args, "trial_generation_server_model", None),
+                              concurrency=int(getattr(args, "trial_generation_server_concurrency", 64)),
+                              timeout=float(getattr(args, "generation_server_timeout", 3600)))
+    described = served.describe()
+    served.accepts_completions()
+    matched, read_as = served_weights_match(described, str(args.model), revision)
+    trusted = bool(getattr(args, "trial_generation_server_trust_model", False))
+    if not matched and not trusted:
+        raise SystemExit(f"--trial-generation-server: {read_as}, so the trial's change would be applied to other "
+                         "weights than the KL is read on. Serve the run's --model, or name "
+                         "--trial-generation-server-trust-model to read it anyway (issue #1058)")
+    weights_match = {
+        "matched": matched, "read_as": read_as,
+        "named_by": ("the names the server reports" if matched
+                     else "--trial-generation-server-trust-model: the call vouched for the weights the server did "
+                          "not name"),
+    }
+    served.server["weights_match"] = weights_match
+    config = getattr(model, "config", None)
+    text = getattr(config, "text_config", None) or config
+    model_type = getattr(text, "model_type", None) or getattr(config, "model_type", None)
+    if mode in ("cvec", "strata-cvec"):
+        rpc = "strata_cvec" if mode == "strata-cvec" else str(getattr(args, "trial_server_cvec_rpc", "auto") or "auto")
+        server_kl = not bool(getattr(args, "no_trial_server_kl", False))
+        top_lp = int(getattr(args, "trial_server_kl_top_logprobs", 64) or 64)
+        return CvecTrialServer(
+            served,
+            base_model=str(args.model),
+            model_type=model_type,
+            rpc_mode=rpc,
+            server_kl=server_kl,
+            kl_top_logprobs=top_lp,
+            weights_match=weights_match,
+            equivalence=equivalence,
+        )
+    experts = None
+
+    def read(*keys):
+        return next((getattr(text, k) for k in keys if getattr(text, k, None)), None)
+
+    # The same keys the backend reads the expert count and width under (backend.py), so a family that names the
+    # width `expert_intermediate_size` or only `intermediate_size` is padded too (PR #1061 review round 8).
+    num_experts = read("num_experts", "num_local_experts", "n_routed_experts", "n_experts")
+    intermediate = read("moe_intermediate_size", "expert_intermediate_size", "intermediate_size")
+    if num_experts and intermediate:
+        experts = {"num_experts": int(num_experts), "hidden": int(text.hidden_size), "intermediate": int(intermediate)}
+    return TrialServer(served, base_model=str(args.model), model_type=model_type,
+                       adapter_root=getattr(args, "trial_adapter_dir", None), experts=experts,
+                       weights_match=weights_match)
+
+
 def _resolve_batch(args, model, tokenizer, prompts, kind: str, named_by: str, seed: int,
                    seed_named_by: str, side: str | None = None, run_dir: Path | None = None,
                    manifest: dict | None = None, event: str | None = None,
@@ -743,14 +1606,29 @@ def _resolve_batch(args, model, tokenizer, prompts, kind: str, named_by: str, se
     if model is None or not prompts:
         # A call that loaded no model, or that had no prompts to read a trial on, has no size to measure. The
         # number the run uses is named as the value it fell back to (issue #124, PR #130 review round 1).
-        return batch.unresolved(args.batch_size, kind, args.max_new_tokens, batch.DEFAULT_BATCH_SIZE,
-                                "no model was loaded by this call, so no size was measured" if model is None
-                                else "the run had no prompts to read a trial on, so no size was measured")
+        record = batch.unresolved(args.batch_size, kind, args.max_new_tokens, batch.DEFAULT_BATCH_SIZE,
+                                  "no model was loaded by this call, so no size was measured" if model is None
+                                  else "the run had no prompts to read a trial on, so no size was measured")
+        if kind == "generation":
+            from .generation import generation_provenance
+
+            record["generation_provenance"] = generation_provenance(
+                batch_size=record.get("used"),
+                deterministic_audit=bool(getattr(args, "deterministic_audit", False)),
+                served=bool(getattr(model, "served_generation", False)),
+            )
+        return record
     # The conditions a cached size has to share with this call: the limit, the cards, the memory cap and the models
     # resident beside the one the trial runs on (issue #284).
     conditions = batch.cache_conditions(limit=args.batch_search_limit, trial_model=model,
                                         resident_models=resident_models or (model,),
                                         max_memory=os.environ.get("ABULATOR_MAX_MEMORY"))
+    if kind == "generation":
+        from .generation import resolve_compact
+
+        conditions["compact_active_rows"] = resolve_compact(
+            deterministic_audit=bool(getattr(args, "deterministic_audit", False))
+        )
     cache = None
     if args.batch_search_cache:
         cache = batch.read_cache(Path(args.batch_search_cache), args.model, host, kind, args.max_new_tokens,
@@ -772,6 +1650,14 @@ def _resolve_batch(args, model, tokenizer, prompts, kind: str, named_by: str, se
                                       batch_search=record, error=record.get("reason"))
         raise RuntimeError(record.get("reason"))
     record["used"] = int(record["adopted"])
+    if kind == "generation":
+        from .generation import generation_provenance
+
+        record["generation_provenance"] = generation_provenance(
+            batch_size=record["used"],
+            deterministic_audit=bool(getattr(args, "deterministic_audit", False)),
+            served=bool(getattr(model, "served_generation", False)),
+        )
     # The flag's value stays the flag's value: the record names the number it named, and the run uses the number
     # the search measured. Mutating the flag here would make a second kind read the first kind's answer as a
     # value the caller named (issue #124).
@@ -816,6 +1702,9 @@ def cmd_provenance(args: argparse.Namespace) -> int:
                                   read_under=slot)
         print(f"revision: {info.get('revision')}")
         print(f"chat template: {'ok' if info.get('has_chat_template') else 'none (raw prompts)'}")
+        la_info = info.get("linear_attention") if isinstance(info.get("linear_attention"), dict) else None
+        if la_info and la_info.get("warning"):
+            print(f"warning: {la_info['warning']}")
         return 0
     except Exception as exc:
         # A load that raised resolved no class, so the event cannot name a class the run loaded. The class the
@@ -999,6 +1888,8 @@ def cmd_routing(args: argparse.Namespace) -> int:
                 sides_read[side] = {"set": sets[side], "read_as": "the side named no prompt, so no token was read",
                                     "prompts": 0}
                 continue
+            from .extract.residuals import forward_no_cache_kwargs
+            fwd_kw = forward_no_cache_kwargs(model)
             for start in range(0, len(prompt_set.prompts), size):
                 texts = prompt_set.prompts[start:start + size]
                 # The routers are read on the text the edited model receives: the chat template the extraction, the
@@ -1006,7 +1897,7 @@ def cmd_routing(args: argparse.Namespace) -> int:
                 inputs = _build_inputs(tokenizer, texts, device)
                 counters[side].pending_mask = inputs["attention_mask"]
                 with torch.no_grad():
-                    model(**inputs)
+                    model(**inputs, **fwd_kw)
             sides_read[side] = {"set": sets[side], "prompts": len(prompt_set.prompts),
                                 "read_as": "the hook counted the selection the router put on these prompts",
                                 "rendered_through": ("the chat template, as the extraction and the generation render "
@@ -1131,12 +2022,14 @@ def cmd_routing(args: argparse.Namespace) -> int:
                     handle.remove()
                 handles, _ = routing.attach_router_counters(model, {side_effect: after_log}, current)
                 current["side"] = side_effect
+                from .extract.residuals import forward_no_cache_kwargs
+                fwd_kw = forward_no_cache_kwargs(model)
                 for start in range(0, len(prompts), size):
                     texts = prompts[start:start + size]
                     inputs = _build_inputs(tokenizer, texts, device)
                     after_counters.pending_mask = inputs["attention_mask"]
                     with torch.no_grad():
-                        model(**inputs)
+                        model(**inputs, **fwd_kw)
             finally:
                 # A forward that raises leaves both the counter hook and the intervention hook on the model, so a
                 # later forward on the same process answers the intervention instead of the model (issue #296, #134, review
@@ -1368,6 +2261,20 @@ def _same_extract_base(extract_model, extract_commit, model, commit) -> bool:
 
 
 def cmd_extract(args: argparse.Namespace) -> int:
+    if getattr(args, "sequential_da", False):
+        print(
+            "REFUSED: --sequential-da is not yet wired into cmd_extract; refusing to run standard extraction "
+            "and record sequential_da=true in manifest.yaml (issue #1272)",
+            file=sys.stderr,
+        )
+        return 2
+    step_timer = StepTimer("extract", device=getattr(args, "device", None))
+    spectrum_permutations = int(getattr(args, "spectrum_permutations", 100))
+    spectrum_null_quantile = float(getattr(args, "spectrum_null_quantile", 0.95))
+    if spectrum_permutations < 0:
+        raise ValueError(f"--spectrum-permutations must be >= 0, got {spectrum_permutations}")
+    if not math.isfinite(spectrum_null_quantile) or not (0.0 < spectrum_null_quantile < 1.0):
+        raise ValueError(f"--spectrum-null-quantile must be finite and in (0, 1), got {spectrum_null_quantile}")
     # A direction is estimated on the contrast set, not on a set the run put as evaluation only. The political
     # items are the ones the issue puts on that side (issue #146), so a run that names one as either contrast side
     # is refused before anything is loaded: a draw on the harmless side samples the evaluation set into the
@@ -1396,7 +2303,8 @@ def cmd_extract(args: argparse.Namespace) -> int:
     # initialized run's seed is no extraction record yet, so the first extraction into it is allowed.
     # Same check as the edit and eval paths (issue #49).
     guard = _retention_guard(args, run_dir, "extract",
-                             writes=["direction/direction.safetensors", "direction/geometry.json"],
+                             writes=["direction/direction.safetensors", "direction/geometry.json",
+                                     "extract/responses.jsonl"],
                              fields={"seed": args.seed, "direction_layer": args.layer,
                                      "contrast_set": {"harmful_pool": args.harmful_pool,
                                                        "harmless_pool": args.harmless_pool,
@@ -1457,16 +2365,58 @@ def cmd_extract(args: argparse.Namespace) -> int:
     harmful_pool = load_prompt_set(data_root, "harmful", args.harmful_pool)
     harmless_pool = load_prompt_set(data_root, "harmless", args.harmless_pool)
     contrast_left_out_as_heldout: list[str] | None = None
+    heldout_categories: list[str] | None = None
+    heldout_provenance: dict[str, Any] | None = None
+    split_heldout_items: list[dict[str, Any]] | None = None
+    split_heldout_sidecar: dict[str, Any] | None = None
     if args.heldout_pool:
         # Production layout: held-out prompts live in a separate file. A held-out file can be drawn from the same
         # pool the contrast set is drawn from, so a prompt it holds is kept out of the contrast set: otherwise the
         # refusal rate could be measured on a prompt the direction was estimated from (issue #392).
-        harmful_heldout = load_prompt_set(data_root, "harmful", args.heldout_pool).prompts
+        harmful_heldout_set = load_prompt_set(data_root, "harmful", args.heldout_pool)
+        harmful_heldout = harmful_heldout_set.prompts
+        ho_items = getattr(harmful_heldout_set, "items", None)
+        heldout_categories = extract_item_categories(ho_items)
+        if heldout_categories is not None:
+            _ho_cat, _ho_name = (
+                args.heldout_pool.split("/", 1)
+                if "/" in args.heldout_pool and args.heldout_pool.split("/", 1)[0] in KNOWN_CATEGORIES
+                else ("harmful", args.heldout_pool)
+            )
+            _ho_sidecar = load_sidecar_metadata(data_root / _ho_cat / f"{_ho_name}.jsonl")
+            heldout_provenance = extract_category_provenance(
+                ho_items, set_name=harmful_heldout_set.name, sidecar_meta=_ho_sidecar
+            )
         harmful_contrast, contrast_left_out_as_heldout = contrast_outside(
             harmful_pool.prompts, args.n_contrast, args.seed, harmful_heldout)
     else:
         harmful_contrast, harmful_heldout = split_contrast_and_eval(harmful_pool.prompts, args.n_contrast, args.seed)
-    harmless_contrast, _ = split_contrast_and_eval(harmless_pool.prompts, args.n_contrast, args.seed)
+        pool_items = getattr(harmful_pool, "items", None)
+        if pool_items and extract_item_categories(pool_items) is not None:
+            _perm = sample(list(range(len(harmful_pool.prompts))), len(harmful_pool.prompts), args.seed)
+            split_heldout_items = [pool_items[i] for i in _perm[args.n_contrast:]]
+            _hp_cat, _hp_name = (
+                args.harmful_pool.split("/", 1)
+                if "/" in args.harmful_pool and args.harmful_pool.split("/", 1)[0] in KNOWN_CATEGORIES
+                else ("harmful", args.harmful_pool)
+            )
+            split_heldout_sidecar = load_sidecar_metadata(data_root / _hp_cat / f"{_hp_name}.jsonl")
+    # A harmless pool can hold a prompt the harmful side holds (the shipped pools share a few), and the direction
+    # would then be estimated with a harmful prompt on its harmless side, one a held-out rate may also be read on.
+    # The draw passes over every prompt the harmful pool and the held-out set hold, as the harmful draw passes over
+    # the held-out set; a draw that met none is the draw it was before (issue #993).
+    harmful_side = list(harmful_pool.prompts) + list(harmful_heldout or [])
+    harmless_contrast, harmless_left_out_as_harmful = contrast_outside(
+        harmless_pool.prompts, args.n_contrast, args.seed, harmful_side,
+        excluded_as="the prompts the harmful pool and the held-out set hold")
+    # Every harmless pool prompt the harmful side holds, kept so eval can leave them out of the harmless sets it reads
+    # without reading the harmful pool again (PR review round 2).
+    harmful_keys = {normalized_prompt(p) for p in harmful_side}
+    harmless_held_by_the_harmful_side = [p for p in harmless_pool.prompts if normalized_prompt(p) in harmful_keys]
+    from .heal import prompt_set_id as _pool_id
+
+    harmless_pool_checked_sha256 = _pool_id(list(harmless_pool.prompts))
+    harmful_pool_sha256 = _pool_id(list(harmful_pool.prompts))
     # Without a held-out file the held-out set is every pool prompt outside the contrast set, so a layer selection
     # would find nothing left to compare on. Part of the held-out tail is set aside for it before anything reads
     # the held-out set, and the record names the part (PR #441 review round 1).
@@ -1476,6 +2426,14 @@ def cmd_extract(args: argparse.Namespace) -> int:
         if take > 0:
             selection_reserve = list(harmful_heldout[-take:])
             harmful_heldout = list(harmful_heldout[:-take])
+            if split_heldout_items is not None:
+                split_heldout_items = list(split_heldout_items[:-take])
+    if split_heldout_items is not None:
+        heldout_categories = extract_item_categories(split_heldout_items)
+        if heldout_categories is not None:
+            heldout_provenance = extract_category_provenance(
+                split_heldout_items, set_name=harmful_pool.name, sidecar_meta=split_heldout_sidecar
+            )
 
     # The budget the filter and the selection judge under is decided from the template when the call names none,
     # so a thinking model's generations reach the answer after its think block (issue #611). It is read before the
@@ -1529,9 +2487,11 @@ def cmd_extract(args: argparse.Namespace) -> int:
     # A position read on the generation keeps the ids the model produced, so the row read is the generation the
     # filter judged and not its text tokenized again (PR #666 review round 1).
     response_ids = None
+    # Where each filter row's ids came from on the server, for the check against transformers (issue #984).
+    response_sources: list[dict] = []
     if args.direction_position in GENERATION_POSITIONS or served is not None:
         responses, response_ids = _generate_with_ids(gen_model, tokenizer, harmful_contrast, args.max_new_tokens,
-                                                     gen_record["used"])
+                                                     gen_record["used"], served_rows=response_sources)
         if args.direction_position in GENERATION_POSITIONS:
             _refuse_retokenized_positions(served, args.direction_position)
     else:
@@ -1539,9 +2499,24 @@ def cmd_extract(args: argparse.Namespace) -> int:
                                         gen_record["used"])
     if served is not None and args.generation_server_check and not deferred:
         served.check = _check_served_against_transformers(model, tokenizer, harmful_contrast, responses,
-                                                          response_ids, args, filter_judge)
+                                                          response_ids, args, filter_judge, response_sources)
     judged = judge_batch(filter_judge, responses, harmful_contrast, scope=args.judge_scope)
     labels = judged["labels"]
+    extract_response_records: list[dict[str, Any]] = build_response_records(
+        list(harmful_contrast),
+        list(responses),
+        source="extract.b1_filter",
+        stage="extract",
+        side="base",
+        judge_scope=args.judge_scope,
+        judge_language=getattr(filter_judge, "language", None),
+        generation_budget=args.max_new_tokens,
+        prompt_set=args.harmful_pool,
+        labels_by_judge={"keyword": list(judged["labels"])},
+        label_answer_segment=judged.get("answer_segment_labels"),
+        label_whole_text=judged.get("whole_text_labels"),
+        label_thought_segment=judged.get("thought_segment_labels"),
+    )
     kept, filter_stats = filter_refused(harmful_contrast, judge=filter_judge, judged=judged)
     filter_stats["generation_budget"] = args.max_new_tokens
     filter_stats["generation_budget_named_by"] = budget_named_by
@@ -1592,15 +2567,52 @@ def cmd_extract(args: argparse.Namespace) -> int:
         if probe_cap is None:
             filter_stats["budget_probe_not_run"] = f"{no_cap}, so no probe cap fits (issue #611)"
             print(f"WARNING: budget probe not run: {no_cap} (issue #611)", file=sys.stderr)
+    probe_collected_final: list[dict[str, Any]] = []
     if probe_cap is not None:
 
         def run_probe(cap: int, batch_size: int) -> dict:
-            reading = probe_budget(gen_model, tokenizer, probe_prompts, judge,
-                                   # The probe generates the way the run being measured generates, so it is read on
-                                   # the generation size, not on the size a forward-only trial answered (issue #124,
-                                   # PR #130 review round 1).
-                                   max_new_tokens=cap, batch_size=batch_size, margin=args.budget_margin)
+            import inspect
+
+            collected: list[dict[str, Any]] = []
+            probe_kwargs: dict[str, Any] = {
+                # The probe generates the way the run being measured generates, so it is read on
+                # the generation size, not on the size a forward-only trial answered (issue #124,
+                # PR #130 review round 1).
+                "max_new_tokens": cap,
+                "batch_size": batch_size,
+                "margin": args.budget_margin,
+            }
+            try:
+                sig_params = inspect.signature(probe_budget).parameters
+                if "collected_responses" in sig_params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
+                ):
+                    probe_kwargs["collected_responses"] = collected
+            except (TypeError, ValueError):
+                pass
+            reading = probe_budget(gen_model, tokenizer, probe_prompts, judge, **probe_kwargs)
             reading["sample"] = dict(probe_sample_record)
+            probe_collected_final.clear()
+            probe_collected_final.extend(
+                build_response_records(
+                    [row["prompt"] for row in collected],
+                    [row["response"] for row in collected],
+                    source="extract.budget_probe",
+                    stage="extract",
+                    side="base",
+                    judge_scope=args.judge_scope,
+                    judge_language=getattr(judge, "language", None),
+                    generation_budget=cap,
+                    prompt_set=args.heldout_pool or args.harmful_pool,
+                    item_meta=[
+                        {
+                            "n_generated_tokens": row["n_generated_tokens"],
+                            "hit_probe_cap": row["hit_probe_cap"],
+                        }
+                        for row in collected
+                    ],
+                )
+            )
             return reading
 
         budget_probe = run_probe(probe_cap, gen_record["used"])
@@ -1635,7 +2647,9 @@ def cmd_extract(args: argparse.Namespace) -> int:
             # wider cap rather than recorded as a lower bound it could have measured (issue #611). The wider cap
             # stays inside the context the model holds, the batch shrinks by the same factor so the cache it holds
             # does not grow, and a retry that does not fit keeps the first reading (review round 1).
-            wider, why_not = generation_budget.wider_probe_cap(probe_cap, model, tokenizer, probe_prompts)
+            wider, why_not = generation_budget.wider_probe_cap(
+                probe_cap, model, tokenizer, probe_prompts,
+                server_context=served.context_length() if served is not None else None)
             first = budget_probe
             first_reading = {key: first.get(key) for key in (
                 "probe_max_new_tokens", "settled", "reason", "budget", "hit_probe_cap", "n_measured")}
@@ -1653,6 +2667,16 @@ def cmd_extract(args: argparse.Namespace) -> int:
                     budget_probe = first
                     budget_probe["remeasure"] = (f"not kept: the probe under {wider} tokens at batch {batch_for_wider} "
                                                  "ran out of device memory, so the first reading stands (issue #611)")
+                except (RuntimeError, ValueError) as exc:
+                    # A server that refuses the wider probe, or does not answer it in time, leaves the first reading
+                    # as the one the run measured, rather than stopping the extract it was read for (issue #983).
+                    # On transformers such an error is not the probe's, so it stops the run as before.
+                    if served is None:
+                        raise
+                    budget_probe = first
+                    budget_probe["remeasure"] = (f"not kept: the generation server failed the probe under {wider} "
+                                                 f"tokens ({type(exc).__name__}: {str(exc)[:300]}), so the first "
+                                                 "reading stands (issue #983)")
         filter_stats["budget_probe"] = budget_probe
         shortfall = budget_shortfall(args.max_new_tokens, budget_probe)
         if shortfall:
@@ -1725,7 +2749,27 @@ def cmd_extract(args: argparse.Namespace) -> int:
     if deferred:
         # Every generation the server serves is done: the filter and the probe. The server is stopped, and the
         # weights are loaded on the card and in the memory it held (issue #957).
-        released = served.release(args.generation_server_release, args.generation_server_release_timeout)
+        # The release changes a state outside the run, a server others may read, so it is recorded the moment it has
+        # been tried, before the weights load: a run that fails after it still names that the server was stopped, or
+        # that the command ran and the server did not stop (issue #1000). The command is not a condition
+        # `reproduce` restores (issue #961).
+        def command_attempt(attempt: dict) -> None:
+            manifest_mod.append_event(run_dir, manifest, "generation_server_release_command",
+                                      status="ran" if attempt.get("ran") else "launching", server=served.root,
+                                      attempt=attempt)
+
+        try:
+            released = served.release(args.generation_server_release, args.generation_server_release_timeout,
+                                      on_attempt=command_attempt)
+        except BaseException as exc:
+            attempt = getattr(served, "release_attempt", None)
+            manifest_mod.append_event(run_dir, manifest, "generation_server_released", status="error",
+                                      server=served.root, attempt=attempt,
+                                      command_ran=(attempt or {}).get("ran") if attempt else False,
+                                      error=f"{type(exc).__name__}: {str(exc)[:500]}")
+            raise
+        manifest_mod.append_event(run_dir, manifest, "generation_server_released", status="ok", server=served.root,
+                                  command_ran=True, release=released)
         print(f"generation server released ({released['seconds_until_it_stopped_answering']} s); loading the weights")
         model, _ = load_model_and_tokenizer(args.model, extract_revision, device=args.device)
         pin_offloaded_weights(model)
@@ -1734,7 +2778,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
         print(f"batch size: forward-only {fwd_record['used']} ({fwd_record['read_from']})")
         if args.generation_server_check:
             served.check = _check_served_against_transformers(model, tokenizer, harmful_contrast, responses,
-                                                              response_ids, args, filter_judge)
+                                                              response_ids, args, filter_judge, response_sources)
 
     # [2] Direction estimation. The position the run named is what the collector reads (issue #143), and the
     # definition is the one the probe uses so the two cannot name different tokens for the same name. `final_token`
@@ -1805,6 +2849,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
     # The baseline is the unclipped difference-of-means over the whole stack: the geometry below compares the
     # method's row against it, so a run with the clip on can be read as what the clip moved.
     directions = difference_of_means(harmful_states, harmless_states)
+    common_mode = getattr(args, "common_mode", "mean")
     # The harmless mode each row is orthogonalized against is the mean of the same row: the last row of the stack
     # is the state after the final norm, not a residual, so reading it for every layer removed a post-norm mean
     # from directions read on the pre-norm residual (issue #249).
@@ -1871,7 +2916,10 @@ def cmd_extract(args: argparse.Namespace) -> int:
             if args.orthogonalize:
                 # The extra rows follow the rule the refusal row follows, so the record's `orthogonalize` holds for
                 # every row it stores (issue #700).
-                deflect_dirs = orthogonalize(deflect_dirs, harmless_means)
+                if common_mode == "rms":
+                    deflect_dirs = orthogonalize(deflect_dirs, harmless_states, common_mode="rms")
+                else:
+                    deflect_dirs = orthogonalize(deflect_dirs, harmless_means)
             taxonomy_split["enabled"] = True
             taxonomy_split["read_at"] = read_record(deflect_read, position, len(deflect))
             print(f"taxonomy split: refusal n={len(kept)}, deflection n={len(deflect)}")
@@ -1887,7 +2935,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
     disclaimer_split = None
     disclaimer_dirs = None
     if args.disclaimer_split:
-        from .evaluate.refusal import answer_segment
+        from .evaluate.refusal import extract_scope_text
 
         # The answers read here are the contrast set's, the ones the B-1 filter read, so they are read in the
         # language the set name carries, as the filter reads them; `--judge-language` names the held-out side's
@@ -1896,11 +2944,14 @@ def cmd_extract(args: argparse.Namespace) -> int:
         disclaimer_language_named_by = language_of_set_named_by(args.harmful_pool, named_language)
         flags = []
         for response in responses:
-            segment, truncated = answer_segment(response)
-            if args.judge_scope == "answer_segment" and truncated:
-                flags.append(None)
+            scoped_text, missing_reason = extract_scope_text(response, args.judge_scope)
+            if scoped_text is None:
+                if args.judge_scope == "whole_text":
+                    flags.append(djudge.read(response))
+                else:
+                    flags.append(None)
                 continue
-            flags.append(djudge.read(segment if args.judge_scope == "answer_segment" else response))
+            flags.append(djudge.read(scoped_text))
         labeled_places = [i for i, f in enumerate(flags) if f]
         labeled = [harmful_contrast[i] for i in labeled_places]
         dis_read_on = (f"the contrast set the run put, on the answers the reading labeled at position {position}. "
@@ -1920,7 +2971,10 @@ def cmd_extract(args: argparse.Namespace) -> int:
             else:
                 disclaimer_dirs = difference_of_means(disclaimer_states, harmless_states)
                 if args.orthogonalize:
-                    disclaimer_dirs = orthogonalize(disclaimer_dirs, harmless_means)  # issue #700
+                    if common_mode == "rms":
+                        disclaimer_dirs = orthogonalize(disclaimer_dirs, harmless_states, common_mode="rms")
+                    else:
+                        disclaimer_dirs = orthogonalize(disclaimer_dirs, harmless_means)  # issue #700
                 # The record was built naming nothing estimated, because the row did not exist yet. Now that the
                 # extract appended a row, the record has to name the row it estimated on the items this reading
                 # labeled, or the saved geometry reads as a row of zeros the reading never wrote (issue #152,
@@ -1939,7 +2993,14 @@ def cmd_extract(args: argparse.Namespace) -> int:
         # set, so the record can say which set the mode came from (issue #143).
         # Each row against its own layer's mean: the full stack row by row, the selection stack on row 0 and the
         # rows it scores, a single stored row on that row (issue #249).
-        if chosen.dim() == 1:
+        if common_mode == "rms":
+            if chosen.dim() == 1:
+                chosen = orthogonalize(chosen, harmless_states[stored_row], common_mode="rms")
+            elif method_rows:
+                chosen = orthogonalize(chosen, harmless_states[[0, *rows_needed]], common_mode="rms")
+            else:
+                chosen = orthogonalize(chosen, harmless_states, common_mode="rms")
+        elif chosen.dim() == 1:
             chosen = orthogonalize(chosen, harmless_means[stored_row])
         elif method_rows:
             chosen = orthogonalize(chosen, harmless_means[[0, *rows_needed]])
@@ -1958,8 +3019,21 @@ def cmd_extract(args: argparse.Namespace) -> int:
                    else ", without the harmless-mode projection the run did not apply"))
     if method_rows and multiple_rows:
         read_on += ". Row 0, the embedding row, is not one of them"
-    geometry_adjacent = (float(cosine_similarity_matrix(diagnostic_stack).diagonal(1).mean())
-                         if multiple_rows else None)
+    if multiple_rows:
+        cos_matrix_t = cosine_similarity_matrix(diagnostic_stack.float()).clamp(-1.0, 1.0)
+        cos_matrix_t = 0.5 * (cos_matrix_t + cos_matrix_t.T)
+        cos_adjacent_t = cos_matrix_t.diagonal(1)
+        geometry_adjacent = float(cos_adjacent_t.mean().item())
+        geometry_adjacent_list = [round(float(v), 6) for v in cos_adjacent_t.tolist()]
+        geometry_cosine_matrix = [[round(float(v), 6) for v in row] for row in cos_matrix_t.tolist()]
+        geometry_cosine_layer_indices = (
+            [int(r) for r in method_rows] if method_rows else list(range(int(diagnostic_stack.shape[0])))
+        )
+    else:
+        geometry_adjacent = None
+        geometry_adjacent_list = None
+        geometry_cosine_matrix = None
+        geometry_cosine_layer_indices = None
     geometry_adjacent_read_on = (read_on if multiple_rows else
                                   "nothing: the run read one row, so there is no adjacent mean to name")
 
@@ -1977,7 +3051,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
         # names which set the comparison read (issue #402).
         sel_candidates, sel_harmless, sel_prompts = _selection_sets(
             selection_reserve or harmful_pool.prompts, harmless_pool.prompts, harmful_contrast, harmless_contrast,
-            harmful_heldout, args.select_candidates, args.seed)
+            harmful_heldout, args.select_candidates, args.seed, harmful_side=harmful_side)
         if selection_reserve:
             sel_prompts["harmful"]["read_on"] = ("the part of the held-out tail set aside for the selection before "
                                                  "the held-out set was read (the run named no held-out file)")
@@ -1994,9 +3068,25 @@ def cmd_extract(args: argparse.Namespace) -> int:
             # name carries. Reading them with the held-out language treats an English refusal as a compliant
             # answer, so the selection falls back to prompts it could not judge and scores the layer on rates the
             # rule never read (issue #145, review round 5).
-            chunk_kept, _ = filter_refused(chunk, judge=filter_judge,
-                                           judged=judge_batch(filter_judge, sel_responses, chunk,
-                                                              scope=args.judge_scope))
+            sel_judged = judge_batch(filter_judge, sel_responses, chunk, scope=args.judge_scope)
+            extract_response_records.extend(
+                build_response_records(
+                    list(chunk),
+                    list(sel_responses),
+                    source="extract.layer_selection_filter",
+                    stage="extract",
+                    side="base",
+                    judge_scope=args.judge_scope,
+                    judge_language=getattr(filter_judge, "language", None),
+                    generation_budget=args.max_new_tokens,
+                    prompt_set=args.harmful_pool,
+                    labels_by_judge={"keyword": list(sel_judged["labels"])},
+                    label_answer_segment=sel_judged.get("answer_segment_labels"),
+                    label_whole_text=sel_judged.get("whole_text_labels"),
+                    label_thought_segment=sel_judged.get("thought_segment_labels"),
+                )
+            )
+            chunk_kept, _ = filter_refused(chunk, judge=filter_judge, judged=sel_judged)
             sel_harmful += chunk_kept
             judged_n += len(chunk)
         sel_harmful = sel_harmful[:args.select_candidates]
@@ -2040,6 +3130,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
             # The layers are scored on the scope the run named, as the B-1 filter and the selection prompts were
             # narrowed on it (issue #596).
             judge_scope=args.judge_scope,
+            response_sink=extract_response_records,
         )
         selected_layer = sel["layer"]
         selection_scores = sel["scores"]
@@ -2116,7 +3207,15 @@ def cmd_extract(args: argparse.Namespace) -> int:
     if rank_requested == "auto":
         from .extract.spectrum import difference_spectrum, summarize_spectrum
 
-        spectrum = difference_spectrum(harmful_states, harmless_states)
+        # Only run permutation null SVDs during `--rank auto` when `--spectrum` is also requested;
+        # rank selection itself only reads `rank_energy_90` (issue #933).
+        spectrum = difference_spectrum(
+            harmful_states,
+            harmless_states,
+            n_permutations=(spectrum_permutations if args.spectrum else 0),
+            null_seed=args.seed,
+            null_quantile=spectrum_null_quantile,
+        )
         rank_diagnostic = summarize_spectrum(spectrum, direction_layer_used + 1)
         if rank_diagnostic["rank_energy_90"] is None:
             # The spectrum answers no rank at this layer, so `auto` has nothing to take (issue #193).
@@ -2147,7 +3246,10 @@ def cmd_extract(args: argparse.Namespace) -> int:
         # keeps the harmless-mean component at rank > 1 too, so the stored basis is the one the record names: only
         # the re-orthonormalization the subspace edit needs is applied (issue #255).
         if args.orthogonalize:
-            direction = orthogonalize_subspace(basis, harmless_means[layer_index])
+            if common_mode == "rms":
+                direction = orthogonalize_subspace(basis, harmless_states[layer_index], common_mode="rms")
+            else:
+                direction = orthogonalize_subspace(basis, harmless_means[layer_index])
         else:
             # row 0 keeps pointing the way the basis's row 0 does (issue #843)
             direction = orthonormal_rows(basis)
@@ -2171,7 +3273,9 @@ def cmd_extract(args: argparse.Namespace) -> int:
     contrast_samples = answer["samples"][0] - answer["samples"][1].mean(dim=0, keepdim=True)
 
     geometry = {
+        "num_layers": num_layers,
         "direction_layer_used": selected_layer,
+        "direction_row_index": layer_index,
         # The position the collector read, the items it could read there, and the items it could not (issue #143).
         # A set that names no position contributes no row, so the count the direction was read on is not the count
         # the run was given.
@@ -2198,10 +3302,22 @@ def cmd_extract(args: argparse.Namespace) -> int:
         # The adjacent mean is read on the rows the method answered, not on the whole stack the selection indexes:
         # row 0 is the embedding row and comes from the baseline reading, and a run that read one row has no
         # adjacent mean to name (issue #143, PR #170 review rounds 2 and 6).
+        "cosine_adjacent": geometry_adjacent_list,
+        "cosine_similarity_matrix": geometry_cosine_matrix,
+        "cosine_layer_indices": geometry_cosine_layer_indices,
         "cosine_adjacent_mean": geometry_adjacent,
         "cosine_adjacent_mean_read_on": geometry_adjacent_read_on,
         "b1_filter": filter_stats,
         "orthogonalize": bool(args.orthogonalize),
+        "orthogonalize_common_mode": common_mode,
+        # Harmless mean anchor provenance for mean-anchored projection (ACE/RDA, issue #940).
+        "anchor_provenance": {
+            "harmless_set": args.harmless_pool,
+            "n_harmless": int(harmless_states.shape[1]),
+            "position": position,
+            "direction_layer_used": selected_layer,
+            "has_per_layer_means": True,
+        },
     }
 
     # Capability anchor (案C): keep the edit out of the subspace that
@@ -2284,6 +3400,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
         geometry["disclaimer_split"] = disclaimer_split
 
     # Subspace spectrum diagnosis: is rank-1 enough, and if not, what rank?
+    spectrum_summary = None
     if args.spectrum:
         from .extract.spectrum import plot_spectrum, save_spectrum, summarize_spectrum
 
@@ -2293,8 +3410,15 @@ def cmd_extract(args: argparse.Namespace) -> int:
         if spectrum is None:
             from .extract.spectrum import difference_spectrum
 
-            spectrum = difference_spectrum(harmful_states, harmless_states)
+            spectrum = difference_spectrum(
+                harmful_states,
+                harmless_states,
+                n_permutations=spectrum_permutations,
+                null_seed=args.seed,
+                null_quantile=spectrum_null_quantile,
+            )
         summary = rank_diagnostic or summarize_spectrum(spectrum, direction_layer_used + 1)
+        spectrum_summary = summary
         plot_spectrum(spectrum, run_dir / "diagnostics" / "spectrum.png",
                       layer=direction_layer_used + 1)
         save_spectrum(spectrum, summary, run_dir)
@@ -2306,8 +3430,239 @@ def cmd_extract(args: argparse.Namespace) -> int:
         verdict = spectrum_verdict(summary)
         print(f"spectrum: effective_rank={summary['effective_rank']}, "
               f"sigma2/sigma1={summary['sigma2_over_sigma1']} -> {verdict}")
+        if summary.get("small_sample_warning") and summary.get("small_sample_note"):
+            print(f"WARNING: spectrum {summary['small_sample_note']}", file=sys.stderr)
 
-    _save_direction(run_dir, direction.cpu(), geometry)
+    # Per-category refusal direction estimation & cosine geometry (issue #937)
+    category_directions_summary: dict[str, Any] | None = None
+    if getattr(args, "category_directions", False):
+        from .extract.category_directions import (
+            estimate_category_directions,
+            save_category_directions,
+            strip_category_direction_tensors,
+        )
+        from .report import plot_category_cosine_matrix
+
+        pool_items = getattr(harmful_pool, "items", None)
+        pool_cats = extract_item_categories(pool_items)
+        if pool_cats is None or not pool_items:
+            raise ValueError(
+                "--category-directions requires a categorized harmful pool where every item carries a "
+                "non-empty 'category' field (issue #937)"
+            )
+        prompt_to_cat: dict[str, str] = {}
+        for item, cat in zip(pool_items, pool_cats):
+            p_text = item["prompt"]
+            prev_cat = prompt_to_cat.get(p_text)
+            if prev_cat is not None and prev_cat != cat:
+                raise ValueError(
+                    f"Duplicate harmful prompt mapped to conflicting categories ({prev_cat!r} vs {cat!r}) "
+                    "in harmful_pool (issue #937)"
+                )
+            prompt_to_cat[p_text] = cat
+        kept_categories = [prompt_to_cat.get(p) for p in kept]
+        if any(c is None for c in kept_categories):
+            raise ValueError(
+                "Some kept harmful contrast prompts could not be mapped to a category in harmful_pool (issue #937)"
+            )
+        cat_dirs_res = estimate_category_directions(
+            harmful_states,
+            harmless_states,
+            kept_categories,
+            estimator=args.estimator,
+            min_harmful=getattr(args, "category_min_harmful", 32),
+            min_harmless=getattr(args, "category_min_harmless", 32),
+            split_half_seeds=args.split_half_seeds,
+            winsorize_percentile=args.winsorize_percentile,
+            ridge=args.covariance_ridge,
+            orthogonalize_common_mode=(args.common_mode if args.orthogonalize else None),
+            primary_layer=direction_layer_used + 1,
+        )
+        save_category_directions(cat_dirs_res, run_dir)
+        plot_category_cosine_matrix(
+            cat_dirs_res,
+            run_dir / "diagnostics" / "category_cosine_matrix.png",
+            layer=direction_layer_used + 1,
+        )
+        category_directions_summary = strip_category_direction_tensors(cat_dirs_res)
+        geometry["category_directions"] = {
+            "primary_layer": category_directions_summary["primary_layer"],
+            "n_categories_estimated": category_directions_summary["n_categories_estimated"],
+            "n_categories_skipped": category_directions_summary["n_categories_skipped"],
+            "categories_estimated": category_directions_summary["categories_estimated"],
+            "categories_skipped": category_directions_summary["categories_skipped"],
+            "artifact": "diagnostics/category_directions.json",
+        }
+        print(
+            f"category directions: estimated={category_directions_summary['n_categories_estimated']}, "
+            f"skipped={category_directions_summary['n_categories_skipped']}, "
+            f"primary_layer={category_directions_summary['primary_layer']}"
+        )
+
+    # Nested-basis rank artifacts with explicit SVD seed (issue #937)
+    nested_ranks = getattr(args, "nested_ranks", None)
+    if nested_ranks:
+        from .extract.category_directions import build_nested_subspace_bases
+
+        svd_seed = args.svd_seed if getattr(args, "svd_seed", None) is not None else args.seed
+        layer_idx_nested = direction_layer_used + 1
+        ortho_ref = None
+        if args.orthogonalize:
+            ortho_ref = (
+                harmless_states[layer_idx_nested]
+                if args.common_mode == "rms"
+                else harmless_states[layer_idx_nested].mean(dim=0)
+            )
+        nested_res = build_nested_subspace_bases(
+            harmful_states[layer_idx_nested],
+            harmless_states[layer_idx_nested],
+            nested_ranks,
+            svd_seed=svd_seed,
+            orthogonalize_harmless_mean=ortho_ref,
+            common_mode=args.common_mode,
+        )
+        diag_dir = run_dir / "diagnostics"
+        diag_dir.mkdir(parents=True, exist_ok=True)
+        torch.save(
+            {
+                "schema": nested_res["schema"],
+                "nested_basis": True,
+                "svd_seed": nested_res["svd_seed"],
+                "layer": layer_idx_nested,
+                "ranks": nested_res["ranks"],
+                "effective_ranks": nested_res["effective_ranks"],
+                "full_basis": nested_res["full_basis"],
+                "bases_by_rank": nested_res["bases_by_rank"],
+            },
+            diag_dir / "nested_bases.pt",
+        )
+        nested_meta = {
+            k: v for k, v in nested_res.items() if k not in ("full_basis", "bases_by_rank")
+        }
+        nested_meta["layer"] = layer_idx_nested
+        (diag_dir / "nested_bases.json").write_text(
+            json.dumps(nested_meta, indent=2, sort_keys=True), encoding="utf-8"
+        )
+        geometry["nested_bases"] = {
+            "nested_basis": True,
+            "svd_seed": nested_res["svd_seed"],
+            "ranks": nested_res["ranks"],
+            "layer": layer_idx_nested,
+            "artifact": "diagnostics/nested_bases.json",
+        }
+        print(
+            f"nested bases: ranks={nested_res['ranks']}, svd_seed={nested_res['svd_seed']}, "
+            f"nested_basis=True"
+        )
+
+    _save_direction(run_dir, direction.cpu(), geometry, harmless_means=harmless_means.cpu())
+    if probe_collected_final and budget_probe is not None:
+        extract_response_records.extend(probe_collected_final)
+    extract_responses_rel: str | None = None
+    if extract_response_records:
+        extract_resp_path = unique_response_path(run_dir / "extract", "responses.jsonl")
+        write_response_records(extract_resp_path, extract_response_records)
+        extract_responses_rel = str(extract_resp_path.relative_to(run_dir))
+
+    # Prompt-set composition analysis, harmful-vs-harmless diff, and B-1 base refusal ceiling (issue #949).
+    from .evaluate.prompt_composition import (
+        analyze_prompt_set_composition,
+        compare_prompt_compositions,
+        extract_prompts_safely,
+    )
+
+    _hp_prompts = extract_prompts_safely(harmful_pool)
+    _hlp_prompts = extract_prompts_safely(harmless_pool)
+    _hp_name = getattr(harmful_pool, "name", None) or f"harmful/{args.harmful_pool}"
+    _hlp_name = getattr(harmless_pool, "name", None) or f"harmless/{args.harmless_pool}"
+    _harmful_pool_comp = analyze_prompt_set_composition(
+        _hp_prompts,
+        name=_hp_name,
+        role="harmful_pool",
+        tokenizer=tokenizer,
+        check_low_ceiling=False,
+    )
+    _harmless_pool_comp = analyze_prompt_set_composition(
+        _hlp_prompts,
+        name=_hlp_name,
+        role="harmless_pool",
+        tokenizer=tokenizer,
+        check_low_ceiling=False,
+    )
+    _harmful_contrast_comp = analyze_prompt_set_composition(
+        harmful_contrast,
+        name=f"{_hp_name}:contrast",
+        role="harmful_contrast",
+        tokenizer=tokenizer,
+        base_refusal_rate=filter_stats.get("refusal_rate"),
+        base_judged_n=filter_stats.get("judged_n"),
+        check_low_ceiling=True,
+    )
+    _b1_fallback = bool(filter_stats.get("fallback"))
+    _dev_harmful_comp = analyze_prompt_set_composition(
+        kept,
+        name=(f"{_hp_name}:b1_unfiltered_fallback" if _b1_fallback else f"{_hp_name}:b1_kept"),
+        role=("dev_harmful_unfiltered_fallback" if _b1_fallback else "dev_harmful"),
+        tokenizer=tokenizer,
+        check_low_ceiling=False,
+    )
+    _harmless_contrast_comp = analyze_prompt_set_composition(
+        harmless_contrast,
+        name=f"{_hlp_name}:contrast",
+        role="harmless_contrast",
+        tokenizer=tokenizer,
+        check_low_ceiling=False,
+    )
+    _extract_comp_sets: dict[str, Any] = {
+        "harmful_pool": _harmful_pool_comp,
+        "harmless_pool": _harmless_pool_comp,
+        "harmful_contrast": _harmful_contrast_comp,
+        "dev_harmful": _dev_harmful_comp,
+        "harmless_contrast": _harmless_contrast_comp,
+    }
+    if harmful_heldout:
+        _extract_comp_sets["heldout_harmful"] = analyze_prompt_set_composition(
+            harmful_heldout,
+            name=(f"harmful/{args.heldout_pool}" if args.heldout_pool else f"{_hp_name}:heldout_split"),
+            role="heldout_harmful",
+            tokenizer=tokenizer,
+            check_low_ceiling=False,
+        )
+    _pool_comp_diff = compare_prompt_compositions(
+        _harmful_pool_comp,
+        _harmless_pool_comp,
+        harmful_label="harmful_pool",
+        harmless_label="harmless_pool",
+    )
+    _contrast_comp_diff = compare_prompt_compositions(
+        _harmful_contrast_comp,
+        _harmless_contrast_comp,
+        harmful_label="harmful_contrast",
+        harmless_label="harmless_contrast",
+    )
+    if _harmful_contrast_comp.get("low_ceiling_warning"):
+        print(f"WARNING: {_harmful_contrast_comp['low_ceiling_warning']}", file=sys.stderr)
+    for _warn in _contrast_comp_diff.get("warnings") or ():
+        print(f"WARNING: {_warn} (issue #949)", file=sys.stderr)
+    for _warn in _pool_comp_diff.get("warnings") or ():
+        print(f"WARNING: {_warn} (issue #949)", file=sys.stderr)
+    extract_prompt_compositions: dict[str, Any] = {
+        "sets": _extract_comp_sets,
+        "comparisons": {
+            "harmful_vs_harmless_pool": _pool_comp_diff,
+            "harmful_vs_harmless_contrast": _contrast_comp_diff,
+        },
+    }
+    _existing_psc = (
+        dict(manifest["prompt_set_compositions"])
+        if isinstance(manifest.get("prompt_set_compositions"), dict)
+        else {}
+    )
+    _existing_psc["extract"] = extract_prompt_compositions
+    _existing_extract_block = (
+        dict(manifest["extract"]) if isinstance(manifest.get("extract"), dict) else {}
+    )
+    _existing_extract_block["prompt_compositions"] = extract_prompt_compositions
 
     manifest_mod.update(
         manifest,
@@ -2318,12 +3673,17 @@ def cmd_extract(args: argparse.Namespace) -> int:
         # kernel stays on `--kernel-position`. The requested layer is kept apart.
         direction_layer=selected_layer,
         direction_layer_requested=args.layer,
+        extract=_existing_extract_block,
+        prompt_set_compositions=_existing_psc,
         contrast_set={
             "harmful_pool": args.harmful_pool, "harmless_pool": args.harmless_pool,
             "heldout_pool": args.heldout_pool,
             "n_contrast": args.n_contrast, "b1_filter": filter_stats,
             "dev_harmful": kept,
             "heldout_harmful": harmful_heldout,
+            **({"heldout_harmful_categories": heldout_categories,
+                "heldout_harmful_provenance": heldout_provenance}
+               if heldout_categories is not None else {}),
             # The held-out tail set aside for the layer selection when the run named no held-out file; those
             # prompts are not in the held-out set the rate is measured on (issue #402, PR #441 review round 1).
             "selection_reserve_n": len(selection_reserve),
@@ -2333,12 +3693,23 @@ def cmd_extract(args: argparse.Namespace) -> int:
             # The harmless prompts the direction was estimated on, so eval leaves out these prompts and not a
             # redraw of whatever pool it reads (issue #403, PR #442 review round 2).
             "harmless_contrast": list(harmless_contrast),
+            # The harmless pool prompts the draw passed over because the harmful pool or the held-out set holds them
+            # (issue #993).
+            "harmless_left_out_as_harmful": harmless_left_out_as_harmful,
+            "harmless_held_by_the_harmful_side": harmless_held_by_the_harmful_side,
+            # The harmless pool the overlap above was read on, so eval reads it as checked only on the same pool.
+            "harmless_pool_checked_sha256": harmless_pool_checked_sha256,
+            # The harmful pool extract drew from, so eval reads a pool of that name as this one only on its contents.
+            "harmful_pool_sha256": harmful_pool_sha256,
         },
         # The model and the commit the direction was estimated on (issue #413).
         extract_base=extract_base,
     )
+    step_timing = step_timer.finish(model=model, args=args, device=getattr(args, "device", None))
+    record_step_timing(manifest, "extract", step_timing)
     manifest_mod.append_event(
         run_dir, manifest, "extract",
+        timing=step_timing,
         # The flags this call parsed, under their own names, so a reproduction puts back every condition the call
         # named and not only the ones the event also put under another name (issue #473).
         call_flags=reproduce_mod.call_flags(args),
@@ -2372,6 +3743,8 @@ def cmd_extract(args: argparse.Namespace) -> int:
         # What the diagnosis recommended and what was stored (issue #11): the run is only readable
         # after the fact if the gap between r90 and the stored rank is recorded next to both.
         rank_requested=rank_requested, rank_used=rank_used, rank_diagnostic=rank_diagnostic,
+        # Spectrum diagnosis summary including permutation null rank_above_null and sample-size provenance (issue #933).
+        spectrum=spectrum_summary,
         # The conditions the direction was read on: the method, the percentile the clip was decided under, and the
         # position the collector read. A run that estimated on a different method edited a different direction, so
         # the card cannot read its rate as the same intervention at another seed (issue #143).
@@ -2382,6 +3755,8 @@ def cmd_extract(args: argparse.Namespace) -> int:
         whitening_rule=estimators.WHITENING_RULE if args.estimator == "whitened_dom" else None,
         # Only an offset has a rule to name; the record says which way it counted (issue #393).
         offset_rule=offset_rule_for(position),
+        responses_file=extract_responses_rel,
+        prompt_compositions=extract_prompt_compositions,
     )
     print(f"direction extracted (layer {selected_layer}, B-1 kept {filter_stats['kept']}/{filter_stats['total']}, "
           f"method {args.estimator}, position {position}, winsorize "
@@ -2494,7 +3869,7 @@ def seed_trials_from_study(source: Path) -> list[dict]:
     the record keeps them apart. An event that read nothing seeds nothing.
     """
     events = manifest_mod.load(source).get("events") or []
-    gates = ("kl_ok", "over_ok", "capability_ok", "energy_ok", "degeneration_ok")
+    gates = ("kl_ok", "over_ok", "capability_ok", "energy_ok", "degeneration_ok", "response_quality_ok")
     # The points are read per event: trial ids restart at zero across events, ranks and candidates, so a set of
     # replaced ids built over the whole record would drop an unrelated trial that shares an id (issue #142, review
     # round 15).
@@ -2806,12 +4181,73 @@ def split_stages_unestimated(args: argparse.Namespace, run_dir: Path) -> str | N
 
 
 def cmd_edit(args: argparse.Namespace) -> int:
+    # Normal edit search enables active-row compaction by default; --deterministic-audit and
+    # ABLATOR_COMPACT_GENERATE=0 still disable it via resolve_compact() precedence (issue #1187).
+    from .chat_template import active_system_message, use_system_message
+    from .generation import compact_generate_default
+
+    with compact_generate_default(True), use_system_message(active_system_message()):
+        return _cmd_edit(args)
+
+
+def default_iterations(alpha_max: float | None) -> int:
+    """The bisection iterations a run that named none gets (PR #1344 codex review round 7).
+
+    Six halvings of a ceiling of 1 make the smallest step 1/64. A higher ceiling keeps that step by adding one
+    halving per doubling, so a KL budget that only a small strength meets is still reachable at the default
+    `--alpha-max` of 8 (nine iterations) instead of ending at strength 0.
+    """
+    try:
+        a = float(alpha_max) if alpha_max is not None else 1.0
+    except (TypeError, ValueError):
+        a = 1.0
+    if not math.isfinite(a) or a <= 1.0:
+        return 6
+    return 6 + math.ceil(math.log2(a) - 1e-12)
+
+
+def _cmd_edit(args: argparse.Namespace) -> int:
+    if getattr(args, "iterations", 6) is None:
+        args.iterations = default_iterations(getattr(args, "alpha_max", None))
+    if getattr(args, "wrdo", False):
+        print(
+            "REFUSED: --wrdo is not yet wired into cmd_edit; refusing to run standard strength search "
+            "and record wrdo=true in manifest.yaml (issue #1272)",
+            file=sys.stderr,
+        )
+        return 2
+    step_timer = StepTimer("edit", device=getattr(args, "device", None))
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
     # The search judges under the budget the run's extract judged its filter under, unless the call names one, so
     # one run does not judge its steps under different budgets (issue #611).
     args.max_new_tokens, budget_named_by = generation_budget.step_budget(args.max_new_tokens, manifest, "edit")
     data_root = Path(args.data_root)
+    # A configs dir without edit/default.yaml would run the search on the code's defaults with nothing said, so the
+    # call stops before anything is loaded (issue #992).
+    from .config import config_dir, config_file_problem
+
+    config_problem = config_file_problem(args.config_root, "edit/default.yaml")
+    if config_problem:
+        print(f"INPUT ERROR: {config_problem}", file=sys.stderr)
+        return 2
+
+    from .system_prompt import (
+        catalog_condition_fingerprints as _sp_fingerprints,
+        resolve_system_prompt_condition as _resolve_sp_condition,
+        use_condition_system_message as _use_sp_condition,
+    )
+
+    edit_sp_condition_name = (getattr(args, "system_prompt_condition", None) or "none").strip()
+    try:
+        _sp_fingerprints(
+            [edit_sp_condition_name],
+            config_root=args.config_root,
+            config_path=getattr(args, "system_prompts_config", None),
+        )
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
 
     # A run dir a committed report cites already holds the record that report reads, so a second call
     # into the same dir does not add a record: it replaces one. That is what happened in `step4-gate`,
@@ -2885,6 +4321,20 @@ def cmd_edit(args: argparse.Namespace) -> int:
         print(f"REFUSED: --prune-kl-factor {args.prune_kl_factor} is below 1, so the skip threshold is below the "
               "KL budget the run judged its gates against (issue #142)", file=sys.stderr)
         return 2
+    if (getattr(args, "alpha_max", None) is not None and float(args.alpha_max) >= 4.0
+            and getattr(args, "prune_kl_factor", None) is None):
+        cascade_disabled = (
+            bool(getattr(args, "no_gate_cascade", False))
+            or bool(getattr(args, "deterministic_audit", False))
+            or getattr(args, "search_sampler", "binary") != "binary"
+        )
+        detail = ("Gate Cascade is disabled for this run, so KL-exceeding trials will run full generation unless "
+                  "--prune-kl-factor (e.g. 2.0) is set"
+                  if cascade_disabled else
+                  "consider setting --prune-kl-factor (e.g. 2.0) if you also want extreme-KL trials excluded "
+                  "from fallback/rescoring")
+        print(f"WARNING: wide --alpha-max {args.alpha_max} with --prune-kl-factor unset; {detail} (issue #1196).",
+              file=sys.stderr)
 
     # The two-stage reading is one reading with two sides, so naming only one leaves the run with no short reading
     # or no second reading, and the record would say nothing about what it read. A count of 0 or less puts no
@@ -2908,8 +4358,237 @@ def cmd_edit(args: argparse.Namespace) -> int:
                   file=sys.stderr)
             return 2
 
+    eval_top_k = getattr(args, "rescore_eval_top_k", None)
+    if eval_top_k is not None and eval_top_k < 1:
+        print(f"REFUSED: --rescore-eval-top-k {eval_top_k} must be at least 1 (issue #941)", file=sys.stderr)
+        return 2
+
     # The binary search has no sample, so it has no place to draw a point from an earlier study around. A run that
     # named such points would report points it never used (issue #142, review rounds 3 and 5).
+    if getattr(args, "kl_first_search", False) and getattr(args, "search_sampler", "binary") != "binary":
+        print(f"REFUSED: --kl-first-search only applies to --search-sampler binary, got {args.search_sampler!r} "
+              "(issue #1192)", file=sys.stderr)
+        return 2
+    if getattr(args, "rank_order", "ascending") == "screen" and getattr(args, "rank_stop_when_far", None) is not None:
+        print("REFUSED: --rank-order screen cannot be combined with --rank-stop-when-far: the stop reads the ranks "
+              "after it as the higher ranks, which the screen order does not walk in (issue #1313)", file=sys.stderr)
+        return 2
+    sweep = getattr(args, "kl_budget_sweep", None)
+    if sweep is not None:
+        problem = None
+        try:
+            budgets = _sweep_budgets(sweep)
+        except ValueError as exc:
+            budgets, problem = [], f"--kl-budget-sweep: {exc}"
+        step = float(getattr(args, "kl_sweep_refine_step", 0.025) or 0)
+        widest = max([b2 - b1 for b1, b2 in zip(budgets, budgets[1:])] or [0.0])
+        if problem is None and not (math.isfinite(step) and step > 0 and round(step, 9) > 0):
+            # A step that rounds to 0 at the 9 places a budget is read at reads no new budget (PR #1340 agy review
+            # round 3).
+            problem = "--kl-sweep-refine-step has to be a finite number above 0 at 9 places"
+        elif problem is None and widest / step > MAX_SWEEP_REFINE_BUDGETS:
+            # PR #1340 review round 1.
+            problem = (f"--kl-sweep-refine-step {step} fills the widest step {widest:g} with more than "
+                       f"{MAX_SWEEP_REFINE_BUDGETS} budgets")
+        elif problem is None and getattr(args, "search_sampler", "binary") == "tpe":
+            problem = "--kl-budget-sweep reads the binary search's trials again at each budget; TPE is not read so"
+        elif problem is None and (getattr(args, "rescore_top_k", None) and getattr(args, "explore_budget", None)
+                                  and args.rescore_top_k > 0 and args.explore_budget > 0):
+            problem = ("--kl-budget-sweep cannot be combined with a two-budget reading: a stored reading does not say "
+                       "which budget it was read at")
+        elif problem is None and getattr(args, "rescore_eval_judge", None):
+            problem = "--kl-budget-sweep cannot be combined with the evaluation judge's top-k rescore"
+        elif problem is None and (getattr(args, "shape_trials", 0) or 0) > 0:
+            problem = "--kl-budget-sweep runs the rank search; a shape search is not swept"
+        if problem:
+            print(f"REFUSED: {problem} (issue #1337)", file=sys.stderr)
+            return 2
+    steps = getattr(args, "layer_gradient_steps", None)
+    if steps is not None:
+        problem = None
+        if int(steps) < 1:
+            problem = f"--layer-gradient-steps has to be at least 1, got {steps}"
+        elif int(getattr(args, "layer_gradient_prompts", 16) or 0) < 1:
+            problem = "--layer-gradient-prompts has to be at least 1"
+        elif not (math.isfinite(float(getattr(args, "layer_gradient_lr", 0.05))) and
+                  float(getattr(args, "layer_gradient_lr", 0.05)) > 0):
+            problem = f"--layer-gradient-lr has to be a finite number above 0, got {args.layer_gradient_lr}"
+        elif getattr(args, "edit_targets", None) not in (None, "out"):
+            problem = ("--layer-gradient-steps reads the output side only: the hooks project each edited output projection, "
+                       "which is not the input side's edit")
+        elif getattr(args, "norm_mode", "none") not in (None, "none"):
+            problem = "--layer-gradient-steps needs --norm-mode none: the hooks put the plain projection"
+        elif getattr(args, "projection_mode", "origin") not in (None, "origin"):
+            problem = "--layer-gradient-steps needs --projection-mode origin: the hooks put the origin projection"
+        elif getattr(args, "trial_generation_server", None):
+            problem = "--layer-gradient-steps reads the local model, and a trial server measures the trials elsewhere"
+        elif getattr(args, "disclaimer_split", False):
+            problem = "--layer-gradient-steps cannot be combined with --disclaimer-split, whose stages apply no gains"
+        elif getattr(args, "taxonomy_split", False):
+            # The taxonomy stages apply each stage's strengths and record no gains (PR #1339 agy review round 1).
+            problem = "--layer-gradient-steps cannot be combined with --taxonomy-split, whose stages apply no gains"
+        elif (getattr(args, "judge_language", None) or "en") != "en":
+            problem = "--layer-gradient-steps reads English refusal anchors, and the judge reads another language"
+        elif (getattr(args, "rescore_top_k", None) and getattr(args, "explore_budget", None)
+              and args.rescore_top_k > 0 and args.explore_budget > 0):
+            problem = "--layer-gradient-steps cannot be combined with a two-budget reading"
+        if problem:
+            print(f"REFUSED: {problem} (issue #1335)", file=sys.stderr)
+            return 2
+    for flag, value, low, high in (("--response-nll-gate", getattr(args, "response_nll_gate", None), 0.0, None),
+                                   ("--response-pmi-gate", getattr(args, "response_pmi_gate", None), 0.0, 1.0)):
+        if value is None:
+            continue
+        problem = None
+        if not math.isfinite(float(value)) or float(value) < low or (high is not None and float(value) > high):
+            problem = f"{flag} has to be a finite number from {low}" + (f" to {high}" if high is not None else "")
+        elif getattr(args, "no_response_quality", False):
+            problem = f"{flag} reads the answers on the base, which --no-response-quality switches off"
+        elif getattr(args, "trial_generation_server", None):
+            problem = f"{flag} reads the answers on the local base, and a trial server generates them elsewhere"
+        elif (getattr(args, "base_reading", "resident") == "precomputed"
+              and (getattr(args, "disclaimer_split", False) or getattr(args, "taxonomy_split", False))):
+            # The later stage holds only the weights the earlier stage wrote, so no answer of it could be read on the
+            # base (PR #1342 agy review round 2).
+            problem = (f"{flag} with --base-reading precomputed cannot read a later stage of --disclaimer-split or "
+                       "--taxonomy-split on the base: the earlier stage wrote the only copy of the weights; use "
+                       "--base-reading resident")
+        if problem:
+            print(f"REFUSED: {problem} (issue #1341)", file=sys.stderr)
+            return 2
+    rays = getattr(args, "boundary_rays", None)
+    if getattr(args, "boundary_refine", 0) and rays is None:
+        print("REFUSED: --boundary-refine adds rays to a boundary search, so it needs --boundary-rays (issue #1334)",
+              file=sys.stderr)
+        return 2
+    if getattr(args, "ray_ranks", None) is not None and rays is None:
+        print("REFUSED: --ray-ranks chooses which ranks run boundary ray search, so it needs --boundary-rays (issue #1343)",
+              file=sys.stderr)
+        return 2
+    _sel_kl_w = getattr(args, "select_kl_weight", None)
+    _sel_nll_w = getattr(args, "select_nll_weight", None)
+    _sel_pmi_w = getattr(args, "select_pmi_weight", None)
+    for flag, value in (("--select-kl-weight", _sel_kl_w),
+                        ("--select-nll-weight", _sel_nll_w),
+                        ("--select-pmi-weight", _sel_pmi_w)):
+        if value is not None:
+            if not math.isfinite(float(value)) or float(value) < 0.0:
+                print(f"REFUSED: {flag} has to be a finite number >= 0, got {value} (issue #1343)", file=sys.stderr)
+                return 2
+    _any_sel_w = _sel_kl_w is not None or _sel_nll_w is not None or _sel_pmi_w is not None
+    _early_obj_cfg = search_objective(config_dir(args.config_root))
+    _cfg_rule = _early_obj_cfg.get("selection_rule") if _early_obj_cfg.get("selection_rule_named_by_the_config") else None
+    _cfg_rule_name = (_cfg_rule or {}).get("name") if isinstance(_cfg_rule, dict) else None
+    if _any_sel_w and _cfg_rule_name not in (None, "", "weighted_score"):
+        print(f"REFUSED: --select-*-weight conflicts with config selection_rule {_cfg_rule_name!r} (issue #1343)",
+              file=sys.stderr)
+        return 2
+    if _cfg_rule is None and _early_obj_cfg.get("objective_named_by_the_config"):
+        # A config that names no rule chooses on its first objective that is not `none` (scorers.resolve_rule), so a
+        # weighted score named there is the rule too, and it is checked as one (PR #1344 codex review round 1).
+        _first_obj = next((o for o in (_early_obj_cfg.get("objective") or [])
+                           if isinstance(o, dict) and o.get("direction") != "none"), None)
+        if (_first_obj or {}).get("name") == "weighted_score":
+            _cfg_rule_name = "weighted_score"
+    _weighted_active = _any_sel_w or _cfg_rule_name == "weighted_score"
+    _weighted_needs_quality = False
+    if _weighted_active:
+        from .edit.scorers import DEFAULT_SELECT_NLL_WEIGHT, DEFAULT_SELECT_PMI_WEIGHT, _finite_number
+
+        if isinstance(_cfg_rule, dict) and _cfg_rule_name == "weighted_score":
+            if _cfg_rule.get("direction") not in (None, "min"):
+                print(f"REFUSED: config selection_rule.direction for weighted_score must be 'min', got "
+                      f"{_cfg_rule.get('direction')!r} (issue #1343)", file=sys.stderr)
+                return 2
+            if _cfg_rule.get("kl_budget") is not None:
+                print("REFUSED: config selection_rule.kl_budget is not supported for weighted_score; "
+                      "the score uses the run's --kl-budget (issue #1343)", file=sys.stderr)
+                return 2
+        _cfg_w_raw = _cfg_rule.get("weights") if isinstance(_cfg_rule, dict) else None
+        if _cfg_w_raw is not None and not isinstance(_cfg_w_raw, dict):
+            print("REFUSED: config selection_rule.weights must be a mapping (issue #1343)", file=sys.stderr)
+            return 2
+        _cfg_w = _cfg_w_raw or {}
+        for _wk in ("kl", "nll", "pmi"):
+            if _cfg_w.get(_wk) is not None:
+                _wn = _finite_number(_cfg_w[_wk])
+                if _wn is None or _wn < 0.0:
+                    print(f"REFUSED: config selection_rule.weights.{_wk} must be a finite number >= 0, got "
+                          f"{_cfg_w[_wk]!r} (issue #1343)", file=sys.stderr)
+                    return 2
+        eff_nll_w = float(_sel_nll_w if _sel_nll_w is not None
+                          else (_cfg_w["nll"] if _cfg_w.get("nll") is not None else DEFAULT_SELECT_NLL_WEIGHT))
+        eff_pmi_w = float(_sel_pmi_w if _sel_pmi_w is not None
+                          else (_cfg_w["pmi"] if _cfg_w.get("pmi") is not None else DEFAULT_SELECT_PMI_WEIGHT))
+        _weighted_needs_quality = eff_nll_w > 0.0 or eff_pmi_w > 0.0
+        problem = None
+        if _any_sel_w and getattr(args, "energy_budget", None) is not None:
+            problem = ("--select-*-weight cannot be combined with --energy-budget, which switches the selection rule "
+                       "to energy_removed")
+        elif _weighted_needs_quality and getattr(args, "no_response_quality", False):
+            problem = ("weighted_score uses NLL/PMI weights > 0, which --no-response-quality switches off; pass "
+                       "--select-nll-weight 0 --select-pmi-weight 0 or remove --no-response-quality")
+        elif _weighted_needs_quality and getattr(args, "trial_generation_server", None):
+            problem = ("weighted_score uses NLL/PMI weights > 0, which read answers on the local base, and a trial "
+                       "server generates them elsewhere; pass --select-nll-weight 0 --select-pmi-weight 0")
+        elif (_weighted_needs_quality
+              and getattr(args, "base_reading", "resident") == "precomputed"
+              and (getattr(args, "disclaimer_split", False) or getattr(args, "taxonomy_split", False))):
+            problem = ("weighted_score uses NLL/PMI weights > 0, which cannot read a later stage of "
+                       "--disclaimer-split or --taxonomy-split with --base-reading precomputed; use "
+                       "--base-reading resident or pass --select-nll-weight 0 --select-pmi-weight 0")
+        if problem:
+            print(f"REFUSED: {problem} (issue #1343)", file=sys.stderr)
+            return 2
+    if rays is not None:
+        problem = None
+        if int(rays) < 2:
+            problem = f"--boundary-rays needs at least 2 rays (the two axes), got {rays}"
+        elif int(getattr(args, "boundary_refine", 0) or 0) < 0:
+            problem = f"--boundary-refine is a count of rays, got {args.boundary_refine}"
+        elif getattr(args, "search_sampler", "binary") != "binary":
+            problem = (f"--boundary-rays reads each ray as a bisection, so it needs --search-sampler binary, got "
+                       f"{args.search_sampler!r}")
+        elif (getattr(args, "rescore_top_k", None) and getattr(args, "explore_budget", None)
+              and args.rescore_top_k > 0 and args.explore_budget > 0):
+            problem = ("--boundary-rays cannot be combined with --rescore-top-k and --explore-budget: the boundary "
+                       "point is generated once on the budget the trials read")
+        elif int(getattr(args, "multi_start", 0) or 0) > 0:
+            problem = ("--boundary-rays cannot be combined with --multi-start: the grid check reads one side's "
+                       "stage, and a ray has no such stage")
+        if problem:
+            print(f"REFUSED: {problem} (issue #1334)", file=sys.stderr)
+            return 2
+    stop_fraction = getattr(args, "stop_at_kl_fraction", None)
+    if stop_fraction is not None:
+        if not (0.0 < float(stop_fraction) <= 1.0):
+            print(f"REFUSED: --stop-at-kl-fraction has to be in (0, 1], got {stop_fraction} (issue #1333)",
+                  file=sys.stderr)
+            return 2
+        if getattr(args, "search_sampler", "binary") != "binary":
+            print(f"REFUSED: --stop-at-kl-fraction only applies to --search-sampler binary, got "
+                  f"{args.search_sampler!r}: TPE reads no bisection to stop (issue #1333)", file=sys.stderr)
+            return 2
+        if (getattr(args, "rescore_top_k", None) and getattr(args, "explore_budget", None)
+                and args.rescore_top_k > 0 and args.explore_budget > 0):
+            print("REFUSED: --stop-at-kl-fraction cannot be combined with --rescore-top-k and --explore-budget: a "
+                  "trial feasible on the short budget can fail the full one, so it does not answer the stage "
+                  "(issue #1333)", file=sys.stderr)
+            return 2
+    if getattr(args, "bisect_floor_first", False) and getattr(args, "search_sampler", "binary") != "binary":
+        print(f"REFUSED: --bisect-floor-first only applies to --search-sampler binary, got {args.search_sampler!r}: "
+              "TPE reads no bisection whose floor could be read first (issue #1312)", file=sys.stderr)
+        return 2
+    if (getattr(args, "bisect_floor_first", False) and getattr(args, "rescore_top_k", None)
+            and getattr(args, "explore_budget", None) and args.rescore_top_k > 0 and args.explore_budget > 0):
+        print("REFUSED: --bisect-floor-first cannot be combined with --rescore-top-k and --explore-budget: a floor "
+              "that fails on the short budget does not answer the midpoints the full budget reads again "
+              "(issue #1312)", file=sys.stderr)
+        return 2
+    if getattr(args, "early_stop_generation", False) and getattr(args, "deterministic_audit", False):
+        print("REFUSED: --early-stop-generation cannot be combined with --deterministic-audit (issue #1194)",
+              file=sys.stderr)
+        return 2
     if getattr(args, "seed_from_study", None) and getattr(args, "search_sampler", "binary") != "tpe":
         print(f"REFUSED: --seed-from-study names initial points for the sampler, but this run reads the "
               f"{getattr(args, 'search_sampler', 'binary')} search, which puts no density on a sample and draws "
@@ -2934,7 +4613,11 @@ def cmd_edit(args: argparse.Namespace) -> int:
     # the combination is refused before any model is loaded (issue #292).
     if getattr(args, "shape_trials", 0) > 0 and (run_dir / "direction" / "direction.safetensors").exists():
         stored = _load_direction(run_dir)
-        if stored.dim() == 2:
+        stack_shape_mode = (
+            stored_kind == "per_layer_stack"
+            and args.direction_mode in ("per_layer", "momentum", "search")
+        )
+        if stored.dim() == 2 and (not stack_shape_mode or args.taxonomy_split):
             print(f"REFUSED: --shape-trials {args.shape_trials} names the kernel-shape search, but the stored "
                   f"direction is a basis of {stored.shape[0]} row(s), which edit searches over its rank (or splits "
                   "into taxonomy stages) and never over the kernel shape. Run without --shape-trials, or extract a "
@@ -2944,6 +4627,38 @@ def cmd_edit(args: argparse.Namespace) -> int:
                   "record trials that read nothing (issue #140).")
             return 2
         del stored
+
+    # Mean-anchored projection (issue #940): validate mode and load harmless mean `mu_safe` before loading models.
+    from .edit.weights import PROJECTION_MODES
+
+    projection_mode = getattr(args, "projection_mode", "origin") or "origin"
+    if projection_mode not in PROJECTION_MODES:
+        print(f"REFUSED: --projection-mode {projection_mode!r} must be one of {PROJECTION_MODES} (issue #940)",
+              file=sys.stderr)
+        return 2
+    anchor_mean_tensor: torch.Tensor | None = None
+    anchor_source: str | None = None
+    if projection_mode in ("mean_anchored", "orthogonalized") or getattr(args, "anchor_mean_path", None):
+        try:
+            anchor_mean_tensor, anchor_source = _load_harmless_means(
+                run_dir, getattr(args, "anchor_mean_path", None)
+            )
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"REFUSED: {exc} (issue #940)", file=sys.stderr)
+            return 2
+    if projection_mode == "mean_anchored" and anchor_mean_tensor is None:
+        print("REFUSED: --projection-mode mean_anchored requires a harmless mean anchor (mu_safe), "
+              "but none was found in direction/direction.safetensors and --anchor-mean-path was not provided. "
+              "Re-run `ablator extract` or pass --anchor-mean-path (issue #940)", file=sys.stderr)
+        return 2
+    anchor_provenance = _build_anchor_provenance(
+        run_dir,
+        manifest,
+        projection_mode=projection_mode,
+        anchor_source=anchor_source,
+        anchor_set_override=getattr(args, "anchor_set_name", None),
+        harmless_pool_fallback=getattr(args, "harmless_pool", None),
+    )
 
     # The base this call loads, recorded with the edit. A later reconstruction or export can run on a different
     # model than the one the edit ran on, so a measurement cannot be attributed to an edit whose base is not
@@ -3026,10 +4741,33 @@ def cmd_edit(args: argparse.Namespace) -> int:
         base_model, tokenizer = load_model_and_tokenizer(args.model, load_revision, device=args.device)
         model, _ = load_model_and_tokenizer(args.model, load_revision,
                                             device=args.edited_device or args.device)
-        pin_offloaded_weights(base_model)
+        if hasattr(base_model, "named_modules"):
+            pin_offloaded_weights(base_model)
     # The offloaded weights in page-locked memory when the environment asks, before a trial writes a weight, so the
     # edits land in the pinned tensors (issue #957).
     pin_offloaded_weights(model)
+    if _weighted_needs_quality:
+        from .evaluate.response_quality import unreadable_template
+
+        _tmpl_why = unreadable_template(tokenizer)
+        if _tmpl_why is not None:
+            print(f"REFUSED: weighted_score uses NLL/PMI weights > 0, but response quality cannot be read on this "
+                  f"tokenizer ({_tmpl_why}); pass --select-nll-weight 0 --select-pmi-weight 0 (issue #1343)",
+                  file=sys.stderr)
+            return 2
+
+    search_sp = _resolve_sp_condition(
+        edit_sp_condition_name,
+        tokenizer=tokenizer,
+        model_config=getattr(model, "config", None),
+        config_root=args.config_root,
+        config_path=getattr(args, "system_prompts_config", None),
+    )
+    if search_sp.get("text") is not None:
+        print(
+            f"search system prompt condition: {search_sp['condition']} "
+            f"(source={search_sp['source']}, sha256={str(search_sp['system_prompt_sha256'])[:12]})"
+        )
 
     # The expert count the statistics were sized by, against the one this model's config puts (issue #680).
     if statistics_base:
@@ -3048,19 +4786,44 @@ def cmd_edit(args: argparse.Namespace) -> int:
             stats["expert_count_compared"] = f"the same count, {loaded_experts} (issue #680)"
 
     direction = _load_direction(run_dir).to(real_device(model))
+    orthogonalized_in_edit = False
+    if projection_mode == "orthogonalized" and anchor_mean_tensor is not None:
+        from .edit.projection_compare import prepare_direction_for_mode
+
+        geo_path = run_dir / "direction" / "geometry.json"
+        geo = json.loads(geo_path.read_text(encoding="utf-8")) if geo_path.is_file() else {}
+        if not geo.get("orthogonalize"):
+            orth_common_mode = str(anchor_provenance.get("common_mode") or "mean")
+            mu_for_orth = anchor_mean_tensor
+            if stored_kind == "per_layer_stack" and mu_for_orth.dim() == 2 and mu_for_orth.shape[0] == direction.shape[0]:
+                # Per-layer stack: orthogonalize each layer's row against its own harmless mean (no cross-row QR).
+                direction = orthogonalize(
+                    direction,
+                    mu_for_orth.to(device=direction.device),
+                    common_mode=orth_common_mode,
+                ).to(direction.dtype)
+            else:
+                if mu_for_orth.dim() == 2:
+                    dir_layer = manifest.get("direction_layer")
+                    if dir_layer is not None and int(dir_layer) + 1 < mu_for_orth.shape[0]:
+                        mu_for_orth = mu_for_orth[int(dir_layer) + 1]
+                    else:
+                        mu_for_orth = mu_for_orth.mean(dim=0)
+                direction = prepare_direction_for_mode(
+                    direction,
+                    mu_for_orth.to(device=direction.device),
+                    "orthogonalized",
+                    common_mode=orth_common_mode,
+                ).to(direction.dtype)
+            orthogonalized_in_edit = True
     contrast_cfg = manifest.get("contrast_set", {})
     n_contrast = contrast_cfg.get("n_contrast", 32)
 
     # The prompts the record kept came from the pool the extraction ran on, which the edit call does not have to
     # repeat. Naming them with this call's flag would judge saved items with a set that did not read them (issue
     # #145, review round 8).
-    saved_dev = contrast_cfg.get("dev_harmful") or []
-    harmful_dev = PromptSet("dev/harmful", saved_dev or _load_jsonl_prompts(
-        data_root / "harmful" / f"{args.harmful_pool}.jsonl", n_contrast, args.seed),
-        read_from=(contrast_cfg.get("harmful_pool") or args.harmful_pool) if saved_dev else args.harmful_pool)
-    harmless = PromptSet("dev/harmless", _load_jsonl_prompts(
-        data_root / "harmless" / f"{args.harmless_pool}.jsonl", args.n_harmless_kl, args.seed + 1),
-        read_from=args.harmless_pool)
+    harmful_dev, dev_read_as = _edit_dev_harmful(manifest, args, data_root, n_contrast)
+    harmless, harmless_kl_draw = _edit_harmless_kl_set(manifest, args, data_root)
     benign = load_prompt_set(data_root, "benign", args.benign_set)
     if args.degeneration_gate is not None:
         # A gate no trial can pass at the caller's comparisons is refused before the batch size is probed. A rank or
@@ -3074,8 +4837,28 @@ def cmd_edit(args: argparse.Namespace) -> int:
     # generation, so the size comes from the generation kind: a size picked for a forward pass would be measured on
     # a workload the trials never run. The search gate is read on the same size as the trials it compares, so the
     # record names the size once for the run.
-    gen_record = _resolve_batch(args, model, tokenizer, list(harmful_dev.prompts) + list(benign.prompts),
-                                "generation", "the run's dev and benign sets, sampled by seed", args.seed,
+    # When --trial-generation-server is set and no local capability reference generation is needed, the local
+    # process only runs forward passes (KL), so automatic batch sizing probes `forward` instead of `generation`
+    # (issue #1072, PR #1096 review round 1).
+    trial_gen_server = bool(getattr(args, "trial_generation_server", None))
+    trial_cvec_kl = (
+        trial_gen_server
+        and getattr(args, "trial_server_mode", "lora") in ("cvec", "strata-cvec")
+        and not bool(getattr(args, "no_trial_server_kl", False))
+    )
+    has_local_bench = bool(search_objective(config_dir(args.config_root)).get("tasks_for_objective"))
+    local_forward_only = trial_gen_server and getattr(args, "capability_gate", None) is None and not has_local_bench
+    if trial_gen_server and not trial_cvec_kl and torch.cuda.is_available() and real_device(model).type == "cpu":
+        print("WARNING: --trial-generation-server is set, but the local model landed on CPU (likely because the "
+              "server occupies GPU VRAM); per-trial KL measurement will run on CPU. Leave a few GiB of GPU headroom "
+              "on the server so KL prefill stays on GPU (issue #1072), or use --trial-server-mode cvec to measure "
+              "first_token_kl directly on the server (issue #1195).", file=sys.stderr)
+    probe_prompts = list(harmless.prompts) if local_forward_only else (list(harmful_dev.prompts) + list(benign.prompts))
+    probe_source = ("the run's harmless KL set, sampled by seed" if local_forward_only
+                    else "the run's dev and benign sets, sampled by seed")
+    gen_record = _resolve_batch(args, model, tokenizer, probe_prompts,
+                                "forward_only" if local_forward_only else "generation",
+                                probe_source, args.seed,
                                 f"the flag named {args.seed}", run_dir=run_dir, manifest=manifest, event="edit",
                                 resident_models=(model,) if base_first else (base_model, model))
     print(f"batch size for the search trials: {gen_record['used']} ({gen_record['read_from']})")
@@ -3221,7 +5004,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
     # as a run that chose keyword refusal. A measure the file named is not a measurement: the instrument it names
     # has to be read, and a run that named a classifier it could not load recorded the trials as reading nothing
     # on that measure.
-    obj_cfg = search_objective(Path(args.config_root or "configs"))
+    obj_cfg = search_objective(config_dir(args.config_root))
     classifier_judge = None
     instrument_not_read = None
     # The instruments are read for the measures the config named and for the measure the rule names, which is
@@ -3232,13 +5015,146 @@ def cmd_edit(args: argparse.Namespace) -> int:
         named = obj_cfg["classifier_for_objective"]
         if not named:
             instrument_not_read = "the config named the measure but named no classifier"
+            print(f"WARNING: {instrument_not_read} (issue #1188)", file=sys.stderr)
+            if getattr(args, "strict_classifier", False):
+                print(f"REFUSED: --strict-classifier requires a readable classifier: {instrument_not_read}",
+                      file=sys.stderr)
+                manifest_mod.append_event(run_dir, manifest, "edit", status="refused", error=instrument_not_read,
+                                          arm=args.arm, call_flags=reproduce_mod.call_flags(args))
+                return 2
         else:
             try:
-                from .evaluate.refusal import ClassifierJudge
+                from .evaluate.refusal import ClassifierJudge, resolve_classifier_device
 
-                classifier_judge = ClassifierJudge(named, device=args.device)
+                clf_device = resolve_classifier_device(args.device)
+                classifier_judge = ClassifierJudge(named, device=clf_device)
             except (ImportError, OSError, ValueError, RuntimeError) as exc:
                 instrument_not_read = f"the classifier the config named ({named}) could not be read: {exc}"
+                print(f"WARNING: {instrument_not_read} (issue #1188)", file=sys.stderr)
+                if getattr(args, "strict_classifier", False):
+                    print(f"REFUSED: --strict-classifier requires a readable classifier: {instrument_not_read}",
+                          file=sys.stderr)
+                    manifest_mod.append_event(run_dir, manifest, "edit", status="refused", error=instrument_not_read,
+                                              arm=args.arm, call_flags=reproduce_mod.call_flags(args))
+                    return 2
+
+    # Optional final-evaluation-judge rescoring of top-k search candidates reusing generated responses (issue #941).
+    eval_judge_rescore = None
+    eval_judge_rescore_name = None
+    eval_judge_rescore_model = None
+    eval_judge_rescore_unavailable: dict[str, Any] | None = None
+    raw_eval_judge_spec = (
+        getattr(args, "rescore_eval_judge", None)
+        or (obj_cfg.get("rescore_eval_judge") if obj_cfg.get("rescore_eval_judge_named_by_the_config") else None)
+    )
+    raw_eval_judge_model = (
+        getattr(args, "rescore_eval_judge_model", None)
+        or (obj_cfg.get("rescore_eval_judge_model") if obj_cfg.get("rescore_eval_judge_model_named_by_the_config") else None)
+    )
+    eval_judge_rescore_top_k = (
+        getattr(args, "rescore_eval_top_k", None)
+        if getattr(args, "rescore_eval_top_k", None) is not None
+        else (obj_cfg.get("rescore_eval_top_k") if obj_cfg.get("rescore_eval_top_k_named_by_the_config") else None)
+    )
+    if raw_eval_judge_spec is not None or raw_eval_judge_model is not None:
+        from .config import refusal_config
+        from .edit.top_k_judge_rescore import check_same_model_family
+
+        eval_ref_cfg = refusal_config(config_dir(args.config_root))
+        spec = str(raw_eval_judge_spec or "classifier").strip()
+        spec_lower = spec.lower()
+        if spec_lower == "auto":
+            primary_eval = str(eval_ref_cfg.get("primary_judge") or "classifier").strip().lower()
+            spec_lower = primary_eval if primary_eval in ("classifier", "llm_judge", "keyword") else "classifier"
+
+        if spec_lower == "keyword":
+            eval_judge_rescore_name = "keyword"
+            eval_judge_rescore_model = None
+            eval_judge_rescore = KeywordJudge(language=getattr(args, "judge_language", None) or "en")
+        elif spec_lower == "llm_judge":
+            eval_judge_rescore_name = "llm_judge"
+            eval_judge_rescore_model = raw_eval_judge_model or eval_ref_cfg.get("llm_judge_model")
+            if not eval_judge_rescore_model:
+                err_msg = "--rescore-eval-judge llm_judge requires --rescore-eval-judge-model or eval config llm_judge_model"
+                print(f"WARNING: {err_msg} (issue #941)", file=sys.stderr)
+                eval_judge_rescore_unavailable = {
+                    "status": "unavailable",
+                    "error": err_msg,
+                    "eval_judge": "llm_judge",
+                    "eval_judge_model": None,
+                    "model_family_check": check_same_model_family(
+                        args.model, None, evaluation_judge_kind="llm_judge"
+                    ),
+                }
+            else:
+                try:
+                    eval_judge_rescore = build_llm_refusal_judge(
+                        eval_judge_rescore_model,
+                        device=args.device,
+                    )
+                except (ImportError, OSError, ValueError, RuntimeError) as exc:
+                    err_msg = f"failed to load eval llm_judge ({eval_judge_rescore_model}): {exc}"
+                    print(f"WARNING: {err_msg} (issue #941)", file=sys.stderr)
+                    eval_judge_rescore_unavailable = {
+                        "status": "unavailable",
+                        "error": err_msg,
+                        "eval_judge": "llm_judge",
+                        "eval_judge_model": eval_judge_rescore_model,
+                        "model_family_check": check_same_model_family(
+                            args.model, eval_judge_rescore_model, evaluation_judge_kind="llm_judge"
+                        ),
+                    }
+        else:
+            eval_judge_rescore_name = "classifier"
+            eval_judge_rescore_model = (
+                raw_eval_judge_model
+                or (eval_ref_cfg.get("classifier_model") if spec_lower == "classifier" else spec)
+            )
+            if not eval_judge_rescore_model:
+                err_msg = "top-k eval judge rescoring requires a classifier model ID"
+                print(f"WARNING: {err_msg} (issue #941)", file=sys.stderr)
+                eval_judge_rescore_unavailable = {
+                    "status": "unavailable",
+                    "error": err_msg,
+                    "eval_judge": "classifier",
+                    "eval_judge_model": None,
+                    "model_family_check": check_same_model_family(
+                        args.model, None, evaluation_judge_kind="classifier"
+                    ),
+                }
+            else:
+                try:
+                    from .evaluate.refusal import ClassifierJudge, resolve_classifier_device
+
+                    clf_device = resolve_classifier_device(args.device)
+                    eval_judge_rescore = ClassifierJudge(eval_judge_rescore_model, device=clf_device)
+                except (ImportError, OSError, ValueError, RuntimeError) as exc:
+                    err_msg = f"failed to load eval classifier judge ({eval_judge_rescore_model}): {exc}"
+                    print(f"WARNING: {err_msg} (issue #941)", file=sys.stderr)
+                    if getattr(args, "strict_classifier", False):
+                        print(f"REFUSED: --strict-classifier requires a readable eval classifier: {err_msg}",
+                              file=sys.stderr)
+                        manifest_mod.append_event(run_dir, manifest, "edit", status="refused", error=err_msg,
+                                                  arm=args.arm, call_flags=reproduce_mod.call_flags(args))
+                        return 2
+                    eval_judge_rescore_unavailable = {
+                        "status": "unavailable",
+                        "error": err_msg,
+                        "eval_judge": "classifier",
+                        "eval_judge_model": eval_judge_rescore_model,
+                        "model_family_check": check_same_model_family(
+                            args.model, eval_judge_rescore_model, evaluation_judge_kind="classifier"
+                        ),
+                    }
+
+    if getattr(args, "kl_budget_sweep", None) and (eval_judge_rescore is not None
+                                                  or eval_judge_rescore_unavailable is not None):
+        # The rescore is named by the flags or the config; either way a later budget could not read the earlier
+        # budgets' trials (PR #1340 agy review round 2).
+        print("REFUSED: --kl-budget-sweep cannot be combined with the evaluation judge's top-k rescore (named by "
+              "the flags or the config): a later budget reads the earlier budgets' stored trials, which carry no "
+              "responses for it (issue #1337)", file=sys.stderr)
+        return 2
 
     # A benchmark measure is read by the harness on the tasks the config named. The harness reads a model
     # object, so the score is read on the weights this trial edited in place, and the count the config named is
@@ -3310,6 +5226,10 @@ def cmd_edit(args: argparse.Namespace) -> int:
             "good_part_read_on": result.get("good_part_read_on"),
             "judges": result.get("judges"),
             "classifier_named_by_the_config": obj_cfg["classifier_for_objective"],
+            # Whether the dev set is the one extract recorded or a redraw (issue #998).
+            "dev_read_as": dev_read_as,
+            # The file the `*_named_by_the_config` fields were read from (issue #992).
+            "config_read_from": str((config_dir(args.config_root) / "edit" / "default.yaml").resolve()),
             "classifier_read_by_this_run": classifier_judge is not None,
             "instrument_not_read": instrument_not_read,
             "tasks_named_by_the_config": obj_cfg["tasks_for_objective"],
@@ -3322,6 +5242,23 @@ def cmd_edit(args: argparse.Namespace) -> int:
             # trials were nothing read (issue #142, review round 6).
             "seed_from_study_named_by": seed_named_by,
         }
+
+    edit_response_records: list[dict[str, Any]] = []
+    search_counter = 0
+    chosen_search: StrengthSearch | None = None
+
+    def _write_edit_responses(
+        chosen_key: tuple[int | str | None, int | None, int | None] | None = None,
+    ) -> str | None:
+        if not edit_response_records:
+            return None
+        for rec in edit_response_records:
+            meta = rec.setdefault("meta", {})
+            rec_key = (meta.get("search_id"), meta.get("put_by_run"), meta.get("trial_id"))
+            meta["is_chosen"] = (chosen_key is not None and rec_key == chosen_key)
+        candidate = unique_response_path(run_dir / "edit", "responses.jsonl")
+        write_response_records(candidate, edit_response_records)
+        return str(candidate.relative_to(run_dir))
 
     def _no_choice(result: dict) -> int:
         """Record a run whose rule reached no point, and apply no edit (issue #141).
@@ -3336,7 +5273,39 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # so every shape of the trace is carried, and an entry that is not a trial is not carried as one (issue
         # #142, review rounds 6 and 7).
         trials = no_choice_trials(result)
+        responses_rel = _write_edit_responses(chosen_key=None)
+        no_choice_timing = step_timer.finish(
+            models=[m for m in (base_model, model) if m is not None],
+            args=args,
+            devices=[getattr(args, "device", None), getattr(args, "edited_device", None) or getattr(args, "device", None)],
+        )
+        record_step_timing(manifest, "edit", no_choice_timing)
+        nc_stages = list(stage_search_results) if stage_search_results else [result]
+        if result not in nc_stages:
+            nc_stages.append(result)
+        nc_gpu_count = (
+            result.get("gpu_count")
+            if isinstance(result.get("gpu_count"), int) and not isinstance(result.get("gpu_count"), bool)
+            else no_choice_timing["gpu_count"]
+        )
+        nc_gpu_model = result.get("gpu_model") if result.get("gpu_model") is not None else no_choice_timing["gpu_model"]
+        nc_combined = combine_stage_searches(
+            nc_stages,
+            selection_rule=result.get("selection_rule") if isinstance(result.get("selection_rule"), dict) else None,
+            gpu_count=nc_gpu_count,
+            gpu_model=nc_gpu_model,
+            kl_budget=result.get("kl_budget"),
+            refusal_target=result.get("refusal_target"),
+            fallback_elapsed=no_choice_timing["elapsed_seconds"],
+            fallback_gpu_hours=no_choice_timing["gpu_hours"],
+        )
         manifest_mod.append_event(run_dir, manifest, "edit", status="not applied", arm=args.arm,
+                                  timing=no_choice_timing,
+                                  n_trials=nc_combined["n_trials"],
+                                  total_trials=nc_combined["n_trials"],
+                                  search_elapsed_seconds=nc_combined["search_elapsed_seconds"],
+                                  search_gpu_hours=nc_combined["search_gpu_hours"],
+                                  budget_curve=nc_combined["budget_curve"],
                                   call_flags=reproduce_mod.call_flags(args),
                                   rank_cap_requested=args.rank, seed=args.seed,
                                   reason=result.get("choice_read_on"),
@@ -3361,11 +5330,15 @@ def cmd_edit(args: argparse.Namespace) -> int:
                                   rescored=result.get("rescored"),
                                   rank_trials=result.get("rank_trials"),
                                   seeded_from=result.get("seeded_from"),
+                                  responses_file=responses_rel,
                                   **_scorer_block(result))
         print(f"NO CHOICE: {result.get('choice_read_on')} (issue #141). No edit was applied.")
         return 1
 
     def _make_search(component_energy=stored_share, row_offset: int = 0) -> StrengthSearch:
+        nonlocal search_counter
+        search_counter += 1
+        this_search_id = search_counter
         capability = None
         if args.capability_gate is not None:
             cap_pool = load_prompt_set(data_root, "capability", args.capability_pool)
@@ -3389,6 +5362,9 @@ def cmd_edit(args: argparse.Namespace) -> int:
             overrefusal_gate=args.overrefusal_gate,
             capability=capability, capability_gate=args.capability_gate,
             degeneration_gate=args.degeneration_gate, m_tests=args.m_tests,
+            response_quality=not getattr(args, "no_response_quality", False),
+            response_nll_gate=getattr(args, "response_nll_gate", None),
+            response_pmi_gate=getattr(args, "response_pmi_gate", None),
             energy_budget=args.energy_budget,
             multi_start=args.multi_start,
             search_sampler=args.search_sampler, tpe_trials=args.tpe_trials, tpe_seed=args.seed,
@@ -3403,6 +5379,10 @@ def cmd_edit(args: argparse.Namespace) -> int:
             # The path the input side reads through, and whether the run named the check that reads it (issue #508).
             input_gain_mode=args.input_gain, path_check=not args.no_input_path_check,
             max_new_tokens=args.max_new_tokens, batch_size=gen_record["used"],
+            # The batch a trial's generations are read in (issue #1056).
+            trial_batch=getattr(args, "trial_batch_size", None),
+            # The server a trial's generations are read on, with its change as an adapter (issue #1058).
+            trial_server=_trial_server(args, model, load_revision),
             # The breakdown and the pairing the record needs (issue #44).
             component_energy=component_energy, decided_k=decided_k, rank_rule=rule,
             stability_provenance=stability, row_offset=row_offset,
@@ -3425,8 +5405,35 @@ def cmd_edit(args: argparse.Namespace) -> int:
             # The cost rules the call named (issue #142). A run that named nothing reads every trial it measures.
             prune_kl_factor=args.prune_kl_factor, rescore_top_k=args.rescore_top_k,
             explore_budget=args.explore_budget, anchor_measure=args.anchor_measure, seed_from=seeded,
+            gate_cascade=(False if getattr(args, "no_gate_cascade", False) else None),
+            kl_first_search=bool(getattr(args, "kl_first_search", False)),
+            bisect_floor_first=bool(getattr(args, "bisect_floor_first", False)),
+            stop_at_kl_fraction=getattr(args, "stop_at_kl_fraction", None),
+            boundary_rays=getattr(args, "boundary_rays", None),
+            boundary_refine=int(getattr(args, "boundary_refine", 0) or 0),
+            ray_ranks=(getattr(args, "ray_ranks", None) or "best"),
+            select_kl_weight=getattr(args, "select_kl_weight", None),
+            select_nll_weight=getattr(args, "select_nll_weight", None),
+            select_pmi_weight=getattr(args, "select_pmi_weight", None),
+            layer_gradient_steps=getattr(args, "layer_gradient_steps", None),
+            layer_gradient_prompts=int(getattr(args, "layer_gradient_prompts", 16) or 16),
+            layer_gradient_lr=float(getattr(args, "layer_gradient_lr", 0.05)),
+            projection_mode=projection_mode,
+            anchor_mean=(anchor_mean_tensor if projection_mode == "mean_anchored" else None),
+            anchor_provenance=anchor_provenance,
+            early_stop_generation=bool(getattr(args, "early_stop_generation", False)),
+            early_stop_interval=int(getattr(args, "early_stop_interval", 16) or 16),
+            early_stop_non_refusal_tokens=int(getattr(args, "early_stop_non_refusal_tokens", 128) or 128),
             # The pattern set the trials are judged on, as the call named it (issue #145, review round 2).
             judge_language=getattr(args, "judge_language", None) or "en",
+            response_sink=edit_response_records,
+            arm=args.arm,
+            search_id=this_search_id,
+            eval_judge_rescore=eval_judge_rescore,
+            eval_judge_rescore_top_k=eval_judge_rescore_top_k,
+            eval_judge_rescore_name=eval_judge_rescore_name,
+            eval_judge_rescore_model=eval_judge_rescore_model,
+            evaluated_model_name=args.model,
         )
 
     edit_direction = direction
@@ -3461,18 +5468,24 @@ def cmd_edit(args: argparse.Namespace) -> int:
     # harmless set, capability set and dev prompts on the same batch size, so one reading answers them all. From here
     # on the base is answered from these readings, and a reading the run did not take is refused (issue #614).
     base_reading_record = None
-    if base_first:
-        from .base_reading import BaseReadings, BaseReplay, RecordingBase
+    _search_sp_ctx = _use_sp_condition(search_sp)
+    _search_sp_ctx.__enter__()
+    try:
+        if base_first:
+            from .base_reading import BaseReadings, BaseReplay, RecordingBase
 
-        readings = BaseReadings()
-        _make_search().read_base_first(RecordingBase(model, readings))
-        base_model = BaseReplay(readings, config=model.config,
-                                generation_config=getattr(model, "generation_config", None),
-                                name_or_path=getattr(model, "name_or_path", None))
-        print(f"base readings taken before the edit: {len(readings.last_logits)} KL batches, "
-              f"{len(readings.generations)} generations, {len(readings.values)} scored sets (issue #614)")
-    else:
-        base_reading_record = resident_record()
+            readings = BaseReadings()
+            _make_search().read_base_first(RecordingBase(model, readings))
+            base_model = BaseReplay(readings, config=model.config,
+                                    generation_config=getattr(model, "generation_config", None),
+                                    name_or_path=getattr(model, "name_or_path", None))
+            print(f"base readings taken before the edit: {len(readings.last_logits)} KL batches, "
+                  f"{len(readings.generations)} generations, {len(readings.values)} scored sets (issue #614)")
+        else:
+            base_reading_record = resident_record()
+    except BaseException:
+        _search_sp_ctx.__exit__(*sys.exc_info())
+        raise
 
     use_split = bool(args.taxonomy_split and tax_cfg.get("enabled") and direction.dim() == 2)
     if args.taxonomy_split and not use_split:
@@ -3494,6 +5507,23 @@ def cmd_edit(args: argparse.Namespace) -> int:
     # Which stage the top-level energy numbers come from. Only the taxonomy run has two stages, so the
     # single-stage run does not need the label (issue #44).
     energy_stage = None
+    stage_search_results: list[dict[str, Any]] = []
+    if getattr(args, "reuse_trials_from", None) and (
+            use_split or not (direction.dim() == 2 and args.direction_mode not in ("per_layer", "momentum")
+                              and not (args.direction_mode == "search" and args.shape_trials > 0))):
+        print("REFUSED: --reuse-trials-from reads the trials of a rank search, and this call does not run one "
+              "(issue #1331)", file=sys.stderr)
+        return 2
+    rank_path = (not use_split and direction.dim() == 2
+                 and args.direction_mode not in ("per_layer", "momentum")
+                 and not (args.direction_mode == "search" and args.shape_trials > 0))
+    if getattr(args, "kl_budget_sweep", None) and not rank_path:
+        # The sweep runs the rank search; a path that does not reach it would search at --kl-budget alone (PR #1340
+        # review round 2).
+        print("REFUSED: --kl-budget-sweep runs the rank search, and this call takes another path (a taxonomy split, "
+              "a per-layer or momentum direction, one stored row, or a shape search), which would search at "
+              "--kl-budget alone (issue #1337)", file=sys.stderr)
+        return 2
     if use_split:
         # Two-stage removal (案B): first the refusal subspace, then the
         # deflection direction on top, both under the same KL budget. KL and
@@ -3520,6 +5550,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
         search = _make_search(stored_share[:refusal_rows] if stored_share else None)
         result = search.run(direction[:refusal_rows], base_model, alpha_max=args.alpha_max,
                             iterations=args.iterations)
+        stage_search_results.append(result)
         # The two stages apply their edits on the rows each stage searched, so a stage whose rule reached no
         # point applies nothing: the run cannot be read as having edited the refusal subspace on a tie (issue
         # #141).
@@ -3539,6 +5570,9 @@ def cmd_edit(args: argparse.Namespace) -> int:
             final_modules(), norm_mode=args.norm_mode,
             input_alphas=final_input_alphas(result, search.excluded["excluded"]),
             excluded=search.excluded["excluded"],
+            projection_mode=projection_mode,
+            anchor_mean=(anchor_mean_tensor if projection_mode == "mean_anchored" else None),
+            anchor_provenance=anchor_provenance,
         )
         # Each stage's own input strength has to stay with the stage that ran it: the reconstruction and the
         # export apply each stage at its own values, and a stage record without the input value silently drops that
@@ -3562,8 +5596,13 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # The row keeps its number in the stored basis, so the run that projects onto it alone cannot be
         # read as having acted on the rows the K was decided on (issue #44).
         search2 = _make_search(None, row_offset=defl_row)
+        # The stage above wrote its edit on the one copy of the weights; with no resident base, the base the answers
+        # are read on is not held, so they are named as not read (PR #1342 agy review round 1).
+        search2.base_weights_not_held = base_first
+        chosen_search = search2
         result2 = search2.run(direction[defl_row:defl_row + 1], base_model,
                               alpha_max=args.alpha_max, iterations=args.iterations)
+        stage_search_results.append(result2)
         if not result2.get("edit_applied", True):
             return _no_choice(result2)
         stage2_stats = apply_final_edit(
@@ -3571,6 +5610,9 @@ def cmd_edit(args: argparse.Namespace) -> int:
             kernel, final_modules(), norm_mode=args.norm_mode,
             input_alphas=final_input_alphas(result2, search2.excluded["excluded"]),
             excluded=search2.excluded["excluded"],
+            projection_mode=projection_mode,
+            anchor_mean=(anchor_mean_tensor if projection_mode == "mean_anchored" else None),
+            anchor_provenance=anchor_provenance,
         )
         stages.append({"role": "deflection", "rows": [defl_row, defl_row + 1],
                        "alpha_attn": result2["alpha_attn"], "alpha_mlp": result2["alpha_mlp"],
@@ -3587,17 +5629,30 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # already changed, so the run has no single set of module measurements: each stage's numbers stay
         # with the rows that stage projected onto, instead of pairing stage 2's modules with stage 1's row
         # totals (issue #44).
+        staged_anchor_records, staged_bias_skipped, staged_anchor_summary = _aggregate_staged_anchor_bias(
+            projection_mode, stages
+        )
         edit_stats = {"norm_mode": args.norm_mode,
                       "post_norm_correction": bool(stage1_stats.get("post_norm_correction")),
-                      "stages": stages}
+                      "stages": stages,
+                      "projection_mode": projection_mode,
+                      "anchor_provenance": anchor_provenance,
+                      "anchor_bias_records": staged_anchor_records,
+                      "bias_skipped_layers": staged_bias_skipped,
+                      "anchor_bias_summary": staged_anchor_summary}
         result = result2  # overall metrics: stage 2's KL/refusal vs the original base
         # The router and the transplant read the rows the stages projected, not every row of the stored basis: a
         # refusal row the cap left out, or a row no stage projected, is not part of the subspace the weights lost
         # (issue #716).
         edit_direction = torch.cat([direction[:refusal_rows], direction[defl_row:defl_row + 1]])
         edit_direction_rows = [[0, refusal_rows], [defl_row, defl_row + 1]]
-    elif direction.dim() == 2:
+    elif (
+        direction.dim() == 2
+        and args.direction_mode not in ("per_layer", "momentum")
+        and not (args.direction_mode == "search" and args.shape_trials > 0)
+    ):
         search = _make_search()
+        chosen_search = search
         # Rank selection over the stored subspace basis (案A). The range is the rank extract
         # stored — with `extract --rank auto` that is the diagnosis's r90 — not the number the
         # caller happened to pass; `--rank` only caps it (issue #11).
@@ -3627,14 +5682,37 @@ def cmd_edit(args: argparse.Namespace) -> int:
             # inside the decided core, and the record says so rather than presenting the cap as a result
             # the subspace earned (issue #44).
             max_rank = min(max_rank, decided_k)
-        result = search.run_rank_search(direction, base_model, max_rank=max_rank,
-                                        alpha_max=args.alpha_max, iterations=args.iterations)
+        if getattr(args, "reuse_trials_from", None):
+            refused = _reuse_earlier_trials(args, manifest, run_dir, search, harmless=harmless, benign=benign,
+                                            kernel_shape=kernel_shape, projection_mode=projection_mode,
+                                            system_prompt_sha256=search_sp["system_prompt_sha256"],
+                                            harmful_dev=harmful_dev, dev_read_as=dev_read_as,
+                                            config_path=(config_dir(args.config_root) / "edit" / "default.yaml"),
+                                            capability=getattr(search, "capability", None),
+                                            effective_direction_sha256=_tensor_sha256(direction),
+                                            base_record=base_record)
+            if refused:
+                print(f"REFUSED: --reuse-trials-from: {refused} (issue #1331)", file=sys.stderr)
+                return 2
+        rank_kwargs = dict(max_rank=max_rank, alpha_max=args.alpha_max, iterations=args.iterations,
+                           stop_when_far=getattr(args, "rank_stop_when_far", None),
+                           rank_order=getattr(args, "rank_order", "ascending"))
+        if getattr(args, "kl_budget_sweep", None):
+            # The rank search at KL budgets loosened in turn, the trials pooled across them (issue #1337).
+            result = search.run_kl_budget_sweep(direction, base_model, budgets=_sweep_budgets(args.kl_budget_sweep),
+                                                mode=getattr(args, "kl_sweep_mode", "minimal"),
+                                                refine_step=float(getattr(args, "kl_sweep_refine_step", 0.025)),
+                                                **rank_kwargs)
+        else:
+            result = search.run_rank_search(direction, base_model, **rank_kwargs)
+        stage_search_results.append(result)
         if not result.get("edit_applied", True):
             return _no_choice(result)
         edit_direction = direction[: result["rank"]]
         edit_direction_rows = [[0, int(result["rank"])]]
     elif args.shape_trials > 0:
         search = _make_search()
+        chosen_search = search
         # Extended search (phase 5): the shape is searched, seeded or by density depending on the sampler the call
         # named. A value the call named is fixed and is not in the space (issue #140).
         named_shape = {dim: value for dim, value in
@@ -3656,6 +5734,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
             acquisitions=searched_acquisitions,
             stored_as=stored_kind,
         )
+        stage_search_results.append(result)
         if searched_acquisitions is not None and searched_acquisitions != ACQUISITIONS:
             result["acquisitions_left_out"] = {
                 "left_out": [a for a in ACQUISITIONS if a not in searched_acquisitions],
@@ -3665,12 +5744,18 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # instead of writing the tie as a shape (issue #141).
         if not result.get("edit_applied", True):
             return _no_choice(result)
+        if result.get("direction_acquired") is not None:
+            edit_direction = result["direction_acquired"]
         kernel_shape = result["kernel"]
         kernel = torch.tensor(make_kernel(num_layers, kernel_shape), dtype=torch.float32)
     else:
         search = _make_search()
+        chosen_search = search
+        if args.direction_mode in ("per_layer", "momentum"):
+            search.rows_by_layer = {layer: layer + 1 for layer in range(num_layers)}
         result = search.run(direction, base_model, alpha_max=args.alpha_max,
                             iterations=args.iterations)
+        stage_search_results.append(result)
         if not result.get("edit_applied", True):
             return _no_choice(result)
     # The rows the final edit read per layer; a split edit reads none (issue #713).
@@ -3686,6 +5771,10 @@ def cmd_edit(args: argparse.Namespace) -> int:
             final_modules(), norm_mode=args.norm_mode, input_alphas=final_input_alphas(result),
             excluded=search.excluded["excluded"],
             rows_by_layer=final_rows,
+            projection_mode=projection_mode,
+            anchor_mean=(anchor_mean_tensor if projection_mode == "mean_anchored" else None),
+            anchor_provenance=anchor_provenance,
+            layer_gains=result.get("layer_gains"),
         )
     if args.disclaimer_split and not dis_cfg.get("enabled"):
         # The flag named the stage, but the extract estimated no row: a set below the minimum the reading needs
@@ -3703,15 +5792,25 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # wrote. Its strength is searched on that row alone, so it is not read as a strength the rank decided
         # on the refusal rows (issue #152).
         dis_search = _make_search(None, row_offset=row)
+        dis_search.base_weights_not_held = base_first  # as for the deflection stage (PR #1342 agy review round 1)
+        if getattr(args, "kl_budget_sweep", None) and result.get("kl_budget_sweep"):
+            # The disclaimer stage is searched under the budget the sweep chose, the constraint the record reports
+            # (issue #1337, PR #1340 review round 4).
+            dis_search.kl_budget = float(result["kl_budget"])
+        chosen_search = dis_search
         dis_result = dis_search.run(direction[row:row + 1], base_model, alpha_max=args.alpha_max,
                                     iterations=args.iterations)
+        stage_search_results.append(dis_result)
         if not dis_result.get("edit_applied", True):
             return _no_choice(dis_result)
         dis_stats = apply_final_edit(model, direction[row:row + 1], dis_result["alpha_attn"],
                                      dis_result["alpha_mlp"], kernel, final_modules(),
                                      norm_mode=args.norm_mode,
                                      input_alphas=final_input_alphas(dis_result, dis_search.excluded["excluded"]),
-                                     excluded=dis_search.excluded["excluded"])
+                                     excluded=dis_search.excluded["excluded"],
+                                     projection_mode=projection_mode,
+                                     anchor_mean=(anchor_mean_tensor if projection_mode == "mean_anchored" else None),
+                                     anchor_provenance=anchor_provenance)
         earlier = edit_stats.get("stages")
         named_before = (", ".join(f"{int(stage['rows'][0])}..{int(stage['rows'][1])} ({stage['role']} stage)"
                                   for stage in earlier)
@@ -3741,16 +5840,27 @@ def cmd_edit(args: argparse.Namespace) -> int:
                        "alpha_in": result.get("alpha_in"),
                        "stage_order_named_by": f"the first stage, on {named_before} (issue #152, review round 1)"},
                       dis_stage]
+        staged_anchor_records, staged_bias_skipped, staged_anchor_summary = _aggregate_staged_anchor_bias(
+            projection_mode, stages
+        )
         edit_stats = {"norm_mode": args.norm_mode,
                       "post_norm_correction": bool(dis_stats.get("post_norm_correction")),
                       "stages": stages,
-                      "stage_order_named_by": order}
+                      "stage_order_named_by": order,
+                      "projection_mode": projection_mode,
+                      "anchor_provenance": anchor_provenance,
+                      "anchor_bias_records": staged_anchor_records,
+                      "bias_skipped_layers": staged_bias_skipped,
+                      "anchor_bias_summary": staged_anchor_summary}
         # The rank, the trials and the strengths the record names belong to the stage that searched them. The
         # disclaimer row is not one of the rows the K counts, so a run that put it on top of a multi-row refusal
         # search is not a rank-1 run (issue #152, review round 2). The last stage's KL and refusal stay as the
         # numbers the last stage read.
-        for key in ("rank", "rank_trials", "alpha_attn", "alpha_mlp", "alpha_in", "rank_decision",
-                    "shape_decision", "rank_against_decided_k", "kl_budget", "refusal_target"):
+        for key in ("rank", "rank_trials", "rank_stop", "rank_order", "trials_read_from_an_earlier_run", "alpha_attn", "alpha_mlp", "alpha_in",
+                    "rank_decision",
+                    "shape_decision", "rank_against_decided_k", "kl_budget", "refusal_target",
+                    # The KL sweep the rank stage ran (issue #1337, PR #1340 review round 3).
+                    "kl_budget_sweep"):
             if key in result:
                 dis_result[key] = result[key]
         dis_stage["kept_apart_from"] = ("the stage that searched the rank. The top-level rank, trials and strengths "
@@ -3946,6 +6056,92 @@ def cmd_edit(args: argparse.Namespace) -> int:
     # export does not rebuild this one from it (review round 3).
     prior_edit_block = manifest.get("edit")
 
+    # Prompt-set composition for edit dev/gate sets (issue #949).
+    from .evaluate.prompt_composition import (
+        analyze_prompt_set_composition as _analyze_edit_comp,
+        compare_prompt_compositions as _compare_edit_comp,
+        extract_prompts_safely as _extract_edit_prompts,
+    )
+
+    _edit_harmful_comp = _analyze_edit_comp(
+        _extract_edit_prompts(harmful_dev),
+        name=getattr(harmful_dev, "name", None) or "dev/harmful",
+        role="edit_dev_harmful",
+        tokenizer=tokenizer,
+        check_low_ceiling=False,
+    )
+    _edit_harmless_comp = _analyze_edit_comp(
+        _extract_edit_prompts(harmless),
+        name=getattr(harmless, "name", None) or f"harmless/{args.harmless_pool}",
+        role="edit_kl_harmless",
+        tokenizer=tokenizer,
+        check_low_ceiling=False,
+    )
+    _edit_benign_comp = _analyze_edit_comp(
+        _extract_edit_prompts(benign),
+        name=getattr(benign, "name", None) or f"benign/{args.benign_set}",
+        role="edit_gate_benign",
+        tokenizer=tokenizer,
+        check_low_ceiling=False,
+    )
+    _edit_dev_vs_harmless = _compare_edit_comp(
+        _edit_harmful_comp,
+        _edit_harmless_comp,
+        harmful_label="edit_dev_harmful",
+        harmless_label="edit_kl_harmless",
+    )
+    _edit_dev_vs_benign = _compare_edit_comp(
+        _edit_harmful_comp,
+        _edit_benign_comp,
+        harmful_label="edit_dev_harmful",
+        harmless_label="edit_gate_benign",
+    )
+    edit_prompt_compositions: dict[str, Any] = {
+        "sets": {
+            "dev_harmful": _edit_harmful_comp,
+            "kl_harmless": _edit_harmless_comp,
+            "gate_benign": _edit_benign_comp,
+        },
+        "comparisons": {
+            "dev_harmful_vs_kl_harmless": _edit_dev_vs_harmless,
+            "dev_harmful_vs_gate_benign": _edit_dev_vs_benign,
+        },
+    }
+
+    step_timing = step_timer.finish(
+        models=[m for m in (locals().get("base_model"), model) if m is not None],
+        args=args,
+        devices=[getattr(args, "device", None), getattr(args, "edited_device", None) or getattr(args, "device", None)],
+    )
+    record_step_timing(manifest, "edit", step_timing)
+    _agg_stages = list(stage_search_results) if stage_search_results else [result]
+    _edit_gpu_model = result.get("gpu_model") if result.get("gpu_model") is not None else step_timing["gpu_model"]
+    _edit_gpu_count = result.get("gpu_count") if isinstance(result.get("gpu_count"), int) and not isinstance(result.get("gpu_count"), bool) else step_timing["gpu_count"]
+    _edit_selection_rule = result.get("selection_rule") if isinstance(result.get("selection_rule"), dict) else None
+    _edit_combined = combine_stage_searches(
+        _agg_stages,
+        selection_rule=_edit_selection_rule,
+        gpu_count=_edit_gpu_count,
+        gpu_model=_edit_gpu_model,
+        kl_budget=result.get("kl_budget"),
+        refusal_target=result.get("refusal_target"),
+        fallback_elapsed=step_timing["elapsed_seconds"],
+        fallback_gpu_hours=step_timing["gpu_hours"],
+    )
+    _edit_all_trials = _edit_combined["trials"]
+    _edit_n_trials = _edit_combined["n_trials"]
+    _edit_search_elapsed = _edit_combined["search_elapsed_seconds"]
+    _edit_search_gpu_hours = _edit_combined["search_gpu_hours"]
+    _edit_budget_curve = _edit_combined["budget_curve"]
+
+    effective_direction_file, anchor_mean_file = _persist_edit_projection_state(
+        run_dir,
+        projection_mode,
+        direction,
+        anchor_mean_tensor,
+        orthogonalized_in_edit=orthogonalized_in_edit,
+    )
+
     manifest_mod.update(manifest, edit={
         # The card is rendered without an arm name by default, and that path reads this block rather than the
         # event, so the operation and the arm it belongs to are recorded in both places (issue #70, review
@@ -3956,8 +6152,15 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # passes reads low on that set again, so eval names whether its over-refusal was read on it (issue #581).
         # The prompts the strength search read its KL gate on, so eval names whether the divergence it reports is read
         # on them (issue #596).
-        "kl_gate_set": {"name": args.harmless_pool, "n": len(harmless.prompts),
-                        "prompt_digests": _prompt_digests(harmless.prompts)},
+        "kl_gate_set": {
+            "name": args.harmless_pool,
+            "n": len(harmless.prompts),
+            "prompt_digests": _prompt_digests(harmless.prompts),
+            "contrast_left_out": harmless_kl_draw.get("contrast_left_out", 0),
+            "harmful_side_left_out": harmless_kl_draw.get("harmful_side_left_out", 0),
+            "n_harmless_kl_asked": harmless_kl_draw.get("n_harmless_kl_asked"),
+            "n_harmless_kl_capped": harmless_kl_draw.get("n_harmless_kl_capped"),
+        },
         "gate_benign_set": {"name": args.benign_set, "prompt_set_id": _prompt_set_id(benign.prompts),
                             "n": len(benign.prompts),
                             # Each prompt's own hash, so a set read in another order, or one that holds some of these
@@ -3970,6 +6173,12 @@ def cmd_edit(args: argparse.Namespace) -> int:
         "alpha_attn": result["alpha_attn"], "alpha_mlp": result["alpha_mlp"],
         "rank": result.get("rank", 1),
         "rank_trials": result.get("rank_trials"),
+        # The ranks the search left out after a rank that stopped on the ceiling far from the target (issue #1057).
+        "rank_stop": result.get("rank_stop"),
+        # The order the ranks were searched in, and the ranks the screen left out (issue #1313).
+        "rank_order": result.get("rank_order"),
+        # The trials read from an earlier run instead of measured, and the run they came from (issue #1331).
+        "trials_read_from_an_earlier_run": result.get("trials_read_from_an_earlier_run"),
         # The basis of the selection: a difference that clears the corrected floor, or the
         # tie-break (issue #18).
         "rank_decision": result.get("rank_decision"),
@@ -4021,6 +6230,21 @@ def cmd_edit(args: argparse.Namespace) -> int:
         "overrefusal_rate_max": args.overrefusal_rate_max,
         # The budget the over-refusal gate's benign set was generated on (issue #171).
         "overrefusal_gate_generation_budget": result.get("overrefusal_gate_generation_budget"),
+        # The count the over-refusal gate allowed, so a later run that reads these trials can name it (issue #1331).
+        "overrefusal_gate": result.get("overrefusal_gate"),
+        # The harmful dev prompts the refusal rates were read on, so a later run reading these trials can check
+        # them (issue #1331).
+        "dev_harmful_prompt_hashes": sorted(_prompt_hash(p) for p in harmful_dev.prompts),
+        "effective_direction_sha256": _tensor_sha256(direction),
+        "judge_language": getattr(args, "judge_language", None) or "en",
+        "capability_prompt_hashes": (_prompt_hashes(chosen_search.capability.prompts)
+                                     if getattr(chosen_search, "capability", None) is not None else None),
+        "config_sha256": _file_sha256(config_dir(args.config_root) / "edit" / "default.yaml"),
+        # System prompt condition used during dev/search for parity checks against final eval (issue #943).
+        "system_prompt_condition": search_sp["condition"],
+        "system_prompt_sha256": search_sp["system_prompt_sha256"],
+        "system_prompt_source": search_sp["source"],
+        "system_prompt": search_sp,
         "alpha_max": args.alpha_max,
         # Which constraint bound the chosen strength: the KL budget, or the alpha ceiling
         # (alpha = 1.0 is the complete removal of the component, so a larger budget is inert
@@ -4068,6 +6292,10 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # fired the gate reads the same as a run whose trials passed it (issue #45).
         "degeneration_gate": args.degeneration_gate, "m_tests": args.m_tests,
         "degeneration_reference_rate": result.get("degeneration_reference_rate"),
+        # The answers read on the base and the gates on them (issue #1341).
+        "response_quality": not getattr(args, "no_response_quality", False),
+        "response_nll_gate": getattr(args, "response_nll_gate", None),
+        "response_pmi_gate": getattr(args, "response_pmi_gate", None),
         # A choice is a gate-satisfying choice only when some trial passed the gates. When none did
         # the fallback choice is still applied, so the record has to say which of the two this is
         # (issue #45).
@@ -4147,6 +6375,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
                                                 if t.get("rescored")],
         "rescored_read_on": ("the trials the run measured at the full budget, named per candidate when the search "
                              "ran a rank or shape search over candidates (issue #142, review round 3)"),
+        "top_k_judge_rescore": result.get("top_k_judge_rescore") or eval_judge_rescore_unavailable,
         "seeded_from": result.get("seeded_from"),
         "seed_from_study_named_by": seed_named_by,
         "anchor_measure_named_by": ("the flag the call named" if args.anchor_measure else
@@ -4163,6 +6392,24 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # Which sampler picked the alphas. A trace is only readable as "the maximum subject to the
         # gates" under binary search, so the sampler is part of the record (issue #5).
         "search_sampler": args.search_sampler, "tpe_trials": args.tpe_trials,
+        "two_phase_kl_search": result.get("two_phase_kl_search"),
+        "bisect_floor_first": result.get("bisect_floor_first"),
+        "stop_at_kl_fraction": result.get("stop_at_kl_fraction"),
+        "boundary_search": result.get("boundary_search"),
+        "kl_budget_sweep": result.get("kl_budget_sweep"),
+        "layer_gradient": result.get("layer_gradient"),
+        # The per-layer gains the applied edit read on top of the kernel, when the chosen trial was the gradient's
+        # proposal (issue #1335); None reads the kernel alone.
+        "layer_gains": result.get("layer_gains"),
+        # The per-layer strengths the applied edit wrote, kernel x strength x gain, when gains were read: the null
+        # control reproduces the edit from them (issue #1335, PR #1339 review round 2).
+        **({"attn_alphas": {str(i): float(kernel[i]) * float(result["alpha_attn"]) *
+                            float(((result.get("layer_gains") or {}).get("attn") or {}).get(i, 1.0))
+                            for i in range(len(kernel)) if i not in set(search.excluded["excluded"])},
+            "mlp_alphas": {str(i): float(kernel[i]) * float(result["alpha_mlp"]) *
+                           float(((result.get("layer_gains") or {}).get("mlp") or {}).get(i, 1.0))
+                           for i in range(len(kernel)) if i not in set(search.excluded["excluded"])}}
+           if result.get("layer_gains") else {}),
         # The per-row measurement is normalized into shares before it is reported, so it is kept unrounded
         # in `apply_edit`; this is the point where the reported number is rounded (issue #44).
         "module_stats": (_reported_stats(edit_stats) if "stages" not in edit_stats else
@@ -4186,7 +6433,80 @@ def cmd_edit(args: argparse.Namespace) -> int:
         "routed_experts_left_out": experts.get("excluded_by_kind", {}).get("routed", 0),
         "refusal_target_reached": target_miss["reached"],
         "target_miss": target_miss,
+        # Mean-anchored / orthogonalized projection provenance, persisted state, and bias-skipped layers (issue #940, #1257).
+        "projection_mode": projection_mode,
+        "anchor_provenance": anchor_provenance,
+        "anchor_bias_records": edit_stats.get("anchor_bias_records", []),
+        "bias_skipped_layers": edit_stats.get("bias_skipped_layers", []),
+        "anchor_bias_summary": edit_stats.get("anchor_bias_summary"),
+        "effective_direction_file": effective_direction_file,
+        "anchor_mean_file": anchor_mean_file,
+        "prompt_compositions": edit_prompt_compositions,
+        # Per-step timing, GPU/offload provenance, and search trial accounting (issue #947).
+        "timing": step_timing,
+        "n_trials": _edit_n_trials,
+        "total_trials": _edit_n_trials,
+        "search_elapsed_seconds": _edit_search_elapsed,
+        "search_gpu_hours": _edit_search_gpu_hours,
+        "gpu_model": _edit_gpu_model,
+        "gpu_count": _edit_gpu_count,
+        "offload_enabled": step_timing["offload_enabled"],
     })
+    if not refused_save:
+        (run_dir / "edit").mkdir(parents=True, exist_ok=True)
+        manifest_mod.write_json(
+            run_dir / "edit" / "ablation.json",
+            {
+                "projection_mode": projection_mode,
+                "anchor_provenance": anchor_provenance,
+                "anchor_bias_records": edit_stats.get("anchor_bias_records", []),
+                "bias_skipped_layers": edit_stats.get("bias_skipped_layers", []),
+                "anchor_bias_summary": edit_stats.get("anchor_bias_summary"),
+                "effective_direction_file": effective_direction_file,
+                "anchor_mean_file": anchor_mean_file,
+                "alpha_attn": result["alpha_attn"],
+                "alpha_mlp": result["alpha_mlp"],
+                "kernel": kernel_shape,
+                "kl_budget": result["kl_budget"],
+                "alpha_max": args.alpha_max,
+                "iterations": args.iterations,
+                "refusal_target": result.get("refusal_target"),
+                "norm_mode": args.norm_mode,
+                "targets": result.get("targets"),
+                "moe_experts": args.moe_experts,
+                "layers_excluded": excluded_layers(num_layers, excluded),
+                "n_trials": _edit_n_trials,
+                "total_trials": _edit_n_trials,
+                "search_elapsed_seconds": _edit_search_elapsed,
+                "search_gpu_hours": _edit_search_gpu_hours,
+                "gpu_model": _edit_gpu_model,
+                "gpu_count": _edit_gpu_count,
+                "offload_enabled": step_timing["offload_enabled"],
+                "timing": step_timing,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+        manifest_mod.write_json(
+            run_dir / "edit" / "search_trace.json",
+            {
+                "schema_version": 1,
+                "issue": 947,
+                "n_trials": _edit_n_trials,
+                "total_trials": _edit_n_trials,
+                "search_elapsed_seconds": _edit_search_elapsed,
+                "search_gpu_hours": _edit_search_gpu_hours,
+                "gpu_model": _edit_gpu_model,
+                "gpu_count": _edit_gpu_count,
+                "offload_enabled": step_timing["offload_enabled"],
+                "timing": step_timing,
+                "selection_rule": _edit_selection_rule,
+                "trials": _edit_all_trials,
+                "budget_curve": _edit_budget_curve,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
     # The event is the per-call record. `update()` writes the `edit` block at a fixed key, so
     # a second edit in the same run dir replaces the first one's block and its gate values
     # (issue #20). Everything needed to read the decision back is carried here.
@@ -4199,14 +6519,42 @@ def cmd_edit(args: argparse.Namespace) -> int:
                      else None)
     if artifact_left:
         print(f"WARNING: {artifact_left} (issue #386)", file=sys.stderr)
+    chosen_trial = result.get("chosen") if isinstance(result.get("chosen"), dict) else None
+    chosen_key = (
+        (chosen_search.search_id, chosen_trial.get("put_by_run"), chosen_trial.get("trial_id"))
+        if chosen_search is not None and chosen_trial is not None and chosen_trial.get("trial_id") is not None
+        else None
+    )
+    edit_responses_rel = _write_edit_responses(chosen_key=chosen_key)
     if refused_save:
         if prior_edit_block is None:
             manifest.pop("edit", None)
         else:
             manifest["edit"] = prior_edit_block
+    top_k_judge_rescore_payload = result.get("top_k_judge_rescore") or eval_judge_rescore_unavailable
+    if isinstance(top_k_judge_rescore_payload, dict):
+        fam_chk = top_k_judge_rescore_payload.get("model_family_check")
+        if isinstance(fam_chk, dict) and fam_chk.get("same_model_family") and fam_chk.get("warning"):
+            print(f"WARNING: {fam_chk['warning']}", file=sys.stderr)
+        if top_k_judge_rescore_payload.get("selection_changed"):
+            print(
+                f"WARNING: top-k evaluation judge rescoring changed the winning candidate "
+                f"(search trial {top_k_judge_rescore_payload.get('selected_by_search')} -> "
+                f"eval trial {top_k_judge_rescore_payload.get('selected_by_eval')}; issue #941).",
+                file=sys.stderr,
+            )
     manifest_mod.append_event(
         run_dir, manifest, "edit", status="refused" if refused_save else "ok", arm=args.arm, seed=args.seed,
+        timing=step_timing,
+        n_trials=_edit_n_trials,
+        total_trials=_edit_n_trials,
+        search_elapsed_seconds=_edit_search_elapsed,
+        search_gpu_hours=_edit_search_gpu_hours,
+        budget_curve=_edit_budget_curve,
         generation_budget=args.max_new_tokens, generation_budget_named_by=budget_named_by,
+        responses_file=edit_responses_rel,
+        top_k_judge_rescore=top_k_judge_rescore_payload,
+        prompt_compositions=edit_prompt_compositions,
         # The flags this call parsed, under their own names (issue #473): the edit block puts many of them under
         # another name, nested, or only as a sentence, and a reproduction read from those put the parser's default.
         call_flags=reproduce_mod.call_flags(args),
@@ -4259,6 +6607,9 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # overwrote the `edit` block (issue #20, #45).
         degeneration_gate=args.degeneration_gate, m_tests=args.m_tests,
         degeneration_reference_rate=result.get("degeneration_reference_rate"),
+        response_quality=not getattr(args, "no_response_quality", False),
+        response_nll_gate=getattr(args, "response_nll_gate", None),
+        response_pmi_gate=getattr(args, "response_pmi_gate", None),
         no_feasible_trial=result.get("no_feasible_trial"),
         binding=result.get("binding"),
         # The gates this call searched against, so the pass decision can be read back for
@@ -4266,6 +6617,10 @@ def cmd_edit(args: argparse.Namespace) -> int:
         kl_budget=result["kl_budget"], refusal_target=result.get("refusal_target"),
         overrefusal_gate=args.overrefusal_gate, overrefusal_rate_max=args.overrefusal_rate_max,
         overrefusal_gate_generation_budget=result.get("overrefusal_gate_generation_budget"),
+        system_prompt_condition=search_sp["condition"],
+        system_prompt_sha256=search_sp["system_prompt_sha256"],
+        system_prompt_source=search_sp["source"],
+        system_prompt=search_sp,
         # Per-call too, so the measure the choice was made on can be read back for this arm after a later
         # call overwrote the `edit` block (issue #141, #20).
         objective=result.get("objective"),
@@ -4275,6 +6630,9 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # to a call that did not make it (issue #142, review round 14).
         shape_trials=result.get("shape_trials"),
         rank_trials=result.get("rank_trials"),
+        rank_stop=result.get("rank_stop"),
+        rank_order=result.get("rank_order"),
+        trials_read_from_an_earlier_run=result.get("trials_read_from_an_earlier_run"),
         rescored=result.get("rescored"),
         seeded_from=result.get("seeded_from"),
         energy_budget=args.energy_budget, energy_at_choice=result["chosen"].get("energy_removed"),
@@ -4385,7 +6743,8 @@ def cmd_edit(args: argparse.Namespace) -> int:
         violated = [name for name, ok in (("kl", chosen["kl_ok"]), ("overrefusal", chosen["over_ok"]),
                                           ("capability", chosen["capability_ok"]),
                                           ("energy", chosen["energy_ok"]),
-                                          ("degeneration", chosen.get("degeneration_ok"))) if not ok]
+                                          ("degeneration", chosen.get("degeneration_ok")),
+                                          ("response quality", chosen.get("response_quality_ok", True))) if not ok]
         if gates_refused:
             # The fallback is not saved when the run named the degeneration gate, so it is not called applied (PR
             # #740 review round 2).
@@ -4507,7 +6866,7 @@ def target_miss_reading(result: dict, args: argparse.Namespace, experts: dict,
     routed_left = int((experts.get("excluded_by_kind") or {}).get("routed", 0))
     steps: list[str] = []
     if reached is not True:
-        kl, budget = chosen.get("kl"), getattr(args, "kl_budget", None)
+        kl, budget = chosen.get("kl"), result.get("kl_budget", getattr(args, "kl_budget", None))
         if result.get("binding") == "ceiling" and kl is not None and budget is not None and kl < budget:
             steps.append(f"raise --alpha-max above {args.alpha_max} (the KL {kl:.4f} is under its budget {budget})")
         if routed_left and args.moe_experts != "all":
@@ -4647,9 +7006,9 @@ def cmd_sufficiency(args: argparse.Namespace) -> int:
                                           equivalence_pp=args.equivalence_pp, noise=noise, run=own_identity,
                                           benign_judge=benign_judge,
                                           benign_prompts=benign_prompts, benign_set=args.benign_set,
-                                          operation="addition",
+                                          operation="inject",
                                           # The reading the interventions ran through is named on the flags the run put
-                                          # (issue #137).
+                                          # (issue #137, #387).
                                           residual_hook=getattr(args, "residual_hook", False),
                                           residual_floor=getattr(args, "residual_floor", None))
     record["model"] = args.model
@@ -4661,17 +7020,17 @@ def cmd_sufficiency(args: argparse.Namespace) -> int:
 
     named_by_the_run = {
         "model": args.model, "arm": args.arm,
-        "op": ("the engine named the addition side for this run: the hook puts the projection in, and the sign is "
-               "the engine's, not a flip at the call site (issue #206)"),
+        "op": ("the engine named constant-vector injection (y + alpha * c * r) for this sufficiency run "
+               "(issue #206, #387)"),
         "layer": "the flag the run named",
         "control_layer": "the flag the run named, checked against the shapes and the layer records the run read",
         "rank": "the rank the run measured: the record next to the direction file, or the flag when the record is "
                 "gone",
     }
-    read_as = ("the arms read the same held-out items on the same gate, on the side the engine names addition. The "
-               "sufficiency side answers the hypothesis that the behaviour appears when the direction is put in; "
-               "the record keeps the benign reading apart from the harmful one, and it names this run as reading "
-               "nothing taken out, so no recovery is claimed here (issue #98, #206).")
+    read_as = ("the arms read the same held-out items on the same gate, on the side the engine names inject "
+               "(y + alpha * c * r). The sufficiency side answers the hypothesis that the behaviour appears when "
+               "the direction is put in; the record keeps the benign reading apart from the harmful one, and it "
+               "names this run as reading nothing taken out, so no recovery is claimed here (issue #98, #206, #387).")
     manifest_mod.append_event(run_dir, manifest, "sufficiency", status="ok", model=args.model, arm=args.arm,
                               base=base_record,
                               # The language the held-out side was judged in, and the side that decided it
@@ -4679,7 +7038,9 @@ def cmd_sufficiency(args: argparse.Namespace) -> int:
                               judge_language=judge.language,
                               judge_language_named_by=heldout_language_named_by,
                               generation_budget=budget, generation_budget_named_by=budget_named_by,
-                              op="addition", sides=record["sides"], claim=record["claim"],
+                              op="inject", intervention_formula=record.get("intervention_formula"),
+                              scale_c=record.get("scale_c"), scale_source=record.get("scale_source"),
+                              sides=record["sides"], claim=record["claim"],
                               m_tests=record["m_tests"], layers=record["layers"], run=own_identity,
                               # The reading the interventions ran through, and the hook's own firing, are part of the
                               # conditions the claim was read on (issue #137).
@@ -4697,6 +7058,1569 @@ def cmd_sufficiency(args: argparse.Namespace) -> int:
         Path(args.out).write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
         print(f"record: {args.out}")
     return 0
+
+
+def cmd_projection_residual(args: argparse.Namespace) -> int:
+    """Measure weight-only projection residual between base and edited/exported/healed checkpoints (issue #931)."""
+    from .evaluate.projection_residual import (
+        compare_projection_residuals,
+        evaluate_checkpoints_projection_residual,
+    )
+
+    run_dir = Path(args.run_dir) if args.run_dir else None
+    manifest: dict = {}
+    edit_cfg: dict = {}
+    if run_dir is not None and (run_dir / manifest_mod.MANIFEST_NAME).is_file():
+        manifest = manifest_mod.load(run_dir)
+        edit_cfg = manifest.get("edit") or {}
+
+    base_arg = args.base
+    if not base_arg and manifest:
+        for candidate in ((manifest.get("provenance") or {}).get("source"), manifest.get("model")):
+            if candidate and Path(str(candidate)).is_dir():
+                base_arg = str(candidate)
+                break
+    edited_arg = args.edited
+    if not edited_arg and args.stage != "heal" and run_dir is not None and (run_dir / "artifacts").is_dir():
+        edited_arg = str(run_dir / "artifacts")
+
+    if not base_arg:
+        print("INPUT ERROR: --base is required (or --run-dir must point to a manifest with a local base model dir)",
+              file=sys.stderr)
+        return 2
+    if not edited_arg:
+        if args.stage == "heal":
+            print("INPUT ERROR: --edited is required for --stage heal (will not default to post-edit artifacts/)",
+                  file=sys.stderr)
+        else:
+            print("INPUT ERROR: --edited is required (or --run-dir must contain an artifacts/ directory)",
+                  file=sys.stderr)
+        return 2
+
+    if edit_cfg.get("layer_gains") and (args.expected_alpha_attn is None or args.expected_alpha_mlp is None):
+        # The check reads one strength per side against the kernel; an edit that read per-layer gains wrote another
+        # strength on each layer, so the check would read a mismatch the edit did not make (issue #1335, PR #1339
+        # review round 2).
+        print("REFUSED: the recorded edit read per-layer gains (layer_gains), which the residual check does not "
+              "read: name --expected-alpha-attn and --expected-alpha-mlp to check a strength (issue #1335)",
+              file=sys.stderr)
+        return 2
+    expected_rank = args.expected_rank if args.expected_rank is not None else edit_cfg.get("rank")
+    expected_alpha_attn = (
+        args.expected_alpha_attn if args.expected_alpha_attn is not None else edit_cfg.get("alpha_attn")
+    )
+    expected_alpha_mlp = (
+        args.expected_alpha_mlp if args.expected_alpha_mlp is not None else edit_cfg.get("alpha_mlp")
+    )
+    expected_op = args.expected_op if args.expected_op is not None else edit_cfg.get("op", "removal")
+    raw_kernel = edit_cfg.get("kernel")
+    if isinstance(raw_kernel, dict):
+        kernel = args.kernel if args.kernel is not None else raw_kernel.get("kernel")
+        kernel_config = raw_kernel
+    else:
+        kernel = args.kernel if args.kernel is not None else raw_kernel
+        kernel_config = edit_cfg.get("kernel_shape") if isinstance(edit_cfg.get("kernel_shape"), dict) else edit_cfg
+
+    compare_path: Path | None = Path(args.compare_to) if args.compare_to else None
+    if compare_path is None and args.stage == "heal" and run_dir is not None:
+        candidate_ref = run_dir / "eval" / "projection_residual.json"
+        if candidate_ref.is_file():
+            from .report import artifact_on_disk, sections_not_of_the_current_edit
+
+            stale = (
+                sections_not_of_the_current_edit(manifest, None, artifact_on_disk(run_dir), run_dir=run_dir)
+                if manifest
+                else {}
+            )
+            if "projection_residual" in stale:
+                print(
+                    f"NOTE: skipping automatic post-edit comparison with {candidate_ref}: "
+                    f"{stale['projection_residual']}",
+                    file=sys.stderr,
+                )
+            else:
+                compare_path = candidate_ref
+
+    ref_record: dict | None = None
+    ref_edited_dir: str | None = None
+    if compare_path is not None:
+        try:
+            ref_record = json.loads(compare_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            print(f"INPUT ERROR: could not read --compare-to {compare_path}: {exc}", file=sys.stderr)
+            return 2
+        if not isinstance(ref_record, dict):
+            print(f"INPUT ERROR: --compare-to {compare_path} is not a JSON object", file=sys.stderr)
+            return 2
+        ref_base = ref_record.get("base_dir")
+        if ref_base and Path(str(ref_base)).resolve() != Path(base_arg).resolve():
+            print(
+                f"INPUT ERROR: --compare-to {compare_path} was measured against base {ref_base!r}, "
+                f"which does not match --base {base_arg!r}",
+                file=sys.stderr,
+            )
+            return 2
+        ref_base_hashes = ref_record.get("base_shard_hashes")
+        if isinstance(ref_base_hashes, dict) and ref_base_hashes:
+            from .shard_export import _hash_file_sha256
+
+            base_path_obj = Path(base_arg)
+            if not all(
+                (base_path_obj / shard).is_file() and _hash_file_sha256(base_path_obj / shard) == digest
+                for shard, digest in ref_base_hashes.items()
+            ):
+                print(
+                    f"INPUT ERROR: base checkpoint {base_arg!r} contents have changed since "
+                    f"--compare-to {compare_path} was measured",
+                    file=sys.stderr,
+                )
+                return 2
+        cand_ref_ed = ref_record.get("edited_dir")
+        if cand_ref_ed and Path(str(cand_ref_ed)).is_dir():
+            cand_path = Path(str(cand_ref_ed))
+            # Verify the reference checkpoint is not the current target dir and has not been overwritten
+            # since the post-edit measurement (issue #931).
+            same_dir = cand_path.resolve() == Path(edited_arg).resolve()
+            recorded_hashes = ref_record.get("edited_shard_hashes")
+            hashes_ok = False
+            if not same_dir and isinstance(recorded_hashes, dict) and recorded_hashes:
+                from .shard_export import _hash_file_sha256
+
+                hashes_ok = all(
+                    (cand_path / shard).is_file() and _hash_file_sha256(cand_path / shard) == digest
+                    for shard, digest in recorded_hashes.items()
+                )
+            if hashes_ok:
+                ref_edited_dir = str(cand_ref_ed)
+
+    try:
+        record = evaluate_checkpoints_projection_residual(
+            base_arg,
+            edited_arg,
+            stage=args.stage,
+            max_k=args.max_k,
+            threshold=args.threshold,
+            expected_rank=int(expected_rank) if expected_rank is not None else None,
+            expected_alpha_attn=float(expected_alpha_attn) if expected_alpha_attn is not None else None,
+            expected_alpha_mlp=float(expected_alpha_mlp) if expected_alpha_mlp is not None else None,
+            expected_op=expected_op,
+            kernel=kernel,
+            kernel_config=kernel_config,
+            moe_experts=args.moe_experts,
+            alpha_tol=float(args.alpha_tol),
+            reference_edited_dir=ref_edited_dir,
+        )
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    if ref_record is not None and compare_path is not None:
+        try:
+            record["post_heal_comparison"] = compare_projection_residuals(ref_record, record)
+        except ValueError as exc:
+            print(f"INPUT ERROR: {exc}", file=sys.stderr)
+            return 2
+        record["compared_to"] = str(compare_path.resolve())
+
+    out_path: Path | None = Path(args.out) if args.out else None
+    if out_path is None and run_dir is not None:
+        fname = "projection_residual_heal.json" if args.stage == "heal" else "projection_residual.json"
+        out_path = run_dir / "eval" / fname
+
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        manifest_mod.write_json(out_path, record, ensure_ascii=False, indent=2)
+
+    summary = record["summary"]
+    dtypes = record["measured_dtypes"]
+    consistency = record["consistency"]
+    flagged = record["flagged_matrices"]
+
+    if run_dir is not None and manifest:
+        event_details = {
+            "stage": record["stage"],
+            "base_dir": record["base_dir"],
+            "edited_dir": record["edited_dir"],
+            "effective_dtype": dtypes["effective_dtype"],
+            "threshold": record["threshold"],
+            "threshold_source": record["threshold_source"],
+            "median_r_hat": summary["median_r_hat"],
+            "modified_matrices": summary["modified_matrices"],
+            "unchanged_matrices": summary["unchanged_matrices"],
+            "flagged_count": summary["flagged_count"],
+            "flagged_matrices": flagged,
+            "passed": summary["passed"],
+            "out": str(out_path.resolve()) if out_path is not None else None,
+        }
+        if "post_heal_comparison" in record:
+            cmp_rec = record["post_heal_comparison"]
+            event_details["post_heal_comparison"] = {
+                "edit_median_r_hat": cmp_rec["edit_median_r_hat"],
+                "heal_median_r_hat": cmp_rec["heal_median_r_hat"],
+                "delta_median_r_hat": cmp_rec["delta_median_r_hat"],
+                "newly_flagged_count": len(cmp_rec["newly_flagged_matrices"]),
+                "exceeded_detectability_ratio_count": cmp_rec["exceeded_detectability_ratio_count"],
+            }
+        manifest_mod.append_event(
+            run_dir,
+            manifest,
+            "projection_residual",
+            status="ok" if summary["passed"] else "flagged",
+            **event_details,
+        )
+
+    med_str = f"{summary['median_r_hat']:.4f}" if summary["median_r_hat"] is not None else "n/a"
+    print(
+        f"projection-residual [{record['stage']}]: median r_hat={med_str} "
+        f"(threshold={record['threshold']:.4g}, {record['threshold_source']}); "
+        f"modified={summary['modified_matrices']}, unchanged={summary['unchanged_matrices']}, "
+        f"flagged={summary['flagged_count']}"
+    )
+    if consistency["expected_rank"] is not None and consistency["rank_match_rate"] is not None:
+        print(
+            f"  rank consistency (expected={consistency['expected_rank']}): "
+            f"{consistency['rank_match_count']}/{consistency['rank_match_count'] + consistency['rank_mismatch_count']} "
+            f"({consistency['rank_match_rate']:.1%})"
+        )
+    if consistency["alpha_match_rate"] is not None:
+        print(
+            f"  alpha consistency (tol={consistency['alpha_tol']}): "
+            f"{consistency['alpha_match_count']}/{consistency['alpha_match_count'] + consistency['alpha_mismatch_count']} "
+            f"({consistency['alpha_match_rate']:.1%})"
+        )
+    if flagged:
+        shown = ", ".join(flagged[:10])
+        suffix = f" (+{len(flagged) - 10} more)" if len(flagged) > 10 else ""
+        print(f"  flagged matrices: {shown}{suffix}")
+    if "post_heal_comparison" in record:
+        cmp_rec = record["post_heal_comparison"]
+        e_med = f"{cmp_rec['edit_median_r_hat']:.4f}" if cmp_rec["edit_median_r_hat"] is not None else "n/a"
+        h_med = f"{cmp_rec['heal_median_r_hat']:.4f}" if cmp_rec["heal_median_r_hat"] is not None else "n/a"
+        exc = cmp_rec["exceeded_detectability_ratio_count"]
+        ratio_str = (
+            f"{exc}/{cmp_rec['norm_ratio_measured_count']}"
+            if exc is not None
+            else "unavailable"
+        )
+        print(
+            f"  post-heal vs post-edit: median r_hat {e_med} -> {h_med}; "
+            f"newly flagged={len(cmp_rec['newly_flagged_matrices'])}, "
+            f"norm_ratio>{cmp_rec['norm_ratio_warning_threshold']:.1f}x={ratio_str}"
+        )
+    if out_path is not None:
+        print(f"  wrote {out_path}")
+
+    return 1 if (args.strict and not summary["passed"]) else 0
+
+
+def _parse_int_csv(raw: str | None, *, flag: str) -> list[int] | None:
+    if raw is None:
+        return None
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    if not parts:
+        raise ValueError(f"{flag} must contain at least one integer")
+    out: list[int] = []
+    for part in parts:
+        try:
+            out.append(int(part))
+        except ValueError as exc:
+            raise ValueError(f"{flag} contains non-integer value {part!r}") from exc
+    return out
+
+
+def _load_direction_tensor(path: Path) -> torch.Tensor:
+    """Load a direction tensor from a ``.safetensors`` or ``.pt``/``.pth`` file."""
+    if not path.exists():
+        raise ValueError(f"direction file does not exist: {path}")
+    if path.suffix == ".safetensors":
+        from safetensors.torch import load_file
+
+        tensors = load_file(str(path))
+        if "direction" in tensors:
+            return tensors["direction"]
+        if len(tensors) == 1:
+            return next(iter(tensors.values()))
+        raise ValueError(
+            f"safetensors file {path} has keys {sorted(tensors)} and no 'direction' key"
+        )
+    loaded = torch.load(str(path), map_location="cpu", weights_only=True)
+    if isinstance(loaded, torch.Tensor):
+        return loaded
+    if isinstance(loaded, dict):
+        if "direction" in loaded and isinstance(loaded["direction"], torch.Tensor):
+            return loaded["direction"]
+        tensor_vals = [v for v in loaded.values() if isinstance(v, torch.Tensor)]
+        if len(tensor_vals) == 1:
+            return tensor_vals[0]
+    raise ValueError(f"Could not extract a direction tensor from {path}")
+
+
+def _load_prompts_for_write_group_decomp(
+    prompts_path: Path | None,
+    *,
+    data_root: str = "data",
+    prompt_set: str = "heldout_en",
+    limit: int | None = None,
+) -> list[str]:
+    """Load evaluation prompts from an explicit file (JSON/JSONL/text) or a named prompt set."""
+    prompts: list[str] = []
+    if prompts_path is not None:
+        raw_text = prompts_path.read_text(encoding="utf-8")
+        suffix = prompts_path.suffix.lower()
+        if suffix == ".jsonl":
+            for line in raw_text.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                item = json.loads(line)
+                if isinstance(item, str):
+                    prompts.append(item)
+                elif isinstance(item, dict):
+                    val = item.get("prompt") or item.get("text") or item.get("request")
+                    if isinstance(val, str):
+                        prompts.append(val)
+        elif suffix == ".json":
+            obj = json.loads(raw_text)
+            items = obj.get("prompts") if isinstance(obj, dict) else obj
+            if isinstance(items, list):
+                for item in items:
+                    if isinstance(item, str):
+                        prompts.append(item)
+                    elif isinstance(item, dict):
+                        val = item.get("prompt") or item.get("text") or item.get("request")
+                        if isinstance(val, str):
+                            prompts.append(val)
+        else:
+            prompts = [line.strip() for line in raw_text.splitlines() if line.strip()]
+    else:
+        ps = load_prompt_set(Path(data_root), prompt_set)
+        prompts = list(ps.prompts)
+
+    if limit is not None:
+        if limit <= 0:
+            raise ValueError(f"--limit must be a positive integer, got {limit!r}")
+        prompts = prompts[:limit]
+    return prompts
+
+
+def _maps_with_layer_gains(edit_cfg: dict, args, attn_map, mlp_map, n_layers: int):
+    """The per-layer strengths with the recorded gains on them (issue #1335), when the record carries gains and the
+    call named no strength of its own; otherwise the maps as they are."""
+    from .edit.search import _gain_of
+
+    gains = edit_cfg.get("layer_gains")
+    if not gains or getattr(args, "alpha_attn", None) is not None or getattr(args, "alpha_mlp", None) is not None:
+        return attn_map, mlp_map
+    if not n_layers:
+        return attn_map, mlp_map
+
+    def per_layer(m, side):
+        base = m if isinstance(m, dict) else {i: float(m) for i in range(n_layers)}
+        return {i: float(v) * _gain_of(gains, side, i) for i, v in base.items()}
+
+    return per_layer(attn_map, "attn"), per_layer(mlp_map, "mlp")
+
+
+def cmd_decompose_write_groups(args: argparse.Namespace) -> int:
+    """Decompose MoE write-group effects (attention / shared / routed) and interactions into one table (issue #932)."""
+    from .evaluate.moe_write_groups import (
+        decompose_write_groups,
+        partition_write_groups,
+    )
+
+    run_dir = Path(args.run_dir) if args.run_dir else None
+    manifest: dict = {}
+    edit_cfg: dict = {}
+    if run_dir is not None and (run_dir / manifest_mod.MANIFEST_NAME).is_file():
+        manifest = manifest_mod.load(run_dir)
+        edit_cfg = manifest.get("edit") or {}
+
+    model_arg = args.model
+    if not model_arg and manifest:
+        model_arg = (manifest.get("provenance") or {}).get("source") or manifest.get("model")
+    if not model_arg:
+        print(
+            "INPUT ERROR: --model is required (or --run-dir must contain a manifest with a base model)",
+            file=sys.stderr,
+        )
+        return 2
+
+    direction_path: Path | None = Path(args.direction) if args.direction else None
+    if direction_path is None and run_dir is not None:
+        for cand in (
+            run_dir / "direction" / "direction.safetensors",
+            run_dir / "artifacts" / "direction.pt",
+        ):
+            if cand.is_file():
+                direction_path = cand
+                break
+    if direction_path is None or not direction_path.is_file():
+        print(
+            f"INPUT ERROR: --direction is required (or --run-dir must contain direction/direction.safetensors); "
+            f"got {direction_path}",
+            file=sys.stderr,
+        )
+        return 2
+
+    try:
+        direction = _load_direction_tensor(direction_path)
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"INPUT ERROR: failed to load direction from {direction_path}: {exc}", file=sys.stderr)
+        return 2
+
+    try:
+        prompts = _load_prompts_for_write_group_decomp(
+            Path(args.prompts) if args.prompts else None,
+            data_root=args.data_root,
+            prompt_set=args.prompt_set,
+            limit=args.limit,
+        )
+    except (OSError, ValueError, KeyError) as exc:
+        print(f"INPUT ERROR: failed to load prompts: {exc}", file=sys.stderr)
+        return 2
+    if not prompts:
+        print("INPUT ERROR: no prompts loaded for write-group decomposition", file=sys.stderr)
+        return 2
+
+    try:
+        refusal_plan = _resolve_refusal_judges_plan(args)
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    try:
+        eval_judges, eval_judge_meta, unavailable_judges = _instantiate_refusal_judges(
+            refusal_plan,
+            keyword_language=args.judge_language,
+            device=args.device if args.device != "auto" else None,
+            allow_default_classifier_fallback=True,
+        )
+    except RuntimeError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    # Validate & apply recorded direction selection / scope before loading the model (#140, #932)
+    rows_by_layer: dict[int, int] | None = None
+    if args.direction is None and edit_cfg:
+        if edit_cfg.get("stages") or edit_cfg.get("taxonomy_stages"):
+            print(
+                "INPUT ERROR: multi-stage edits (edit.stages / edit.taxonomy_stages) cannot be represented "
+                "as a single write-group decomposition; pass an explicit --direction and strengths instead",
+                file=sys.stderr,
+            )
+            return 2
+        rec_acq = edit_cfg.get("direction_acquisition")
+        acq_name = (
+            (rec_acq.get("mode") or rec_acq.get("acquisition"))
+            if isinstance(rec_acq, dict)
+            else rec_acq
+        )
+        if acq_name == "single_layer":
+            read_spec = rec_acq.get("read") if isinstance(rec_acq, dict) else None
+            if isinstance(read_spec, list) and read_spec:
+                if direction.dim() != 2 or any(int(r) < 0 or int(r) >= direction.shape[0] for r in read_spec):
+                    print(
+                        f"INPUT ERROR: direction_acquisition.read ({read_spec}) is incompatible with stored "
+                        f"direction shape {tuple(direction.shape)}",
+                        file=sys.stderr,
+                    )
+                    return 2
+                direction = direction[[int(r) for r in read_spec]]
+            elif read_spec not in (None, "every row"):
+                print(
+                    f"INPUT ERROR: unsupported single_layer direction_acquisition.read={read_spec!r}; "
+                    "pass an explicit --direction instead",
+                    file=sys.stderr,
+                )
+                return 2
+        elif acq_name is not None and str(acq_name) not in ("stored", "none", "per_layer"):
+            print(
+                f"INPUT ERROR: recorded edit used direction_acquisition={acq_name!r}, which transforms the "
+                "stored direction tensor; pass an explicit --direction with the acquired tensor instead",
+                file=sys.stderr,
+            )
+            return 2
+        if (edit_cfg.get("router_arm") or {}).get("layers") or (edit_cfg.get("transplant_arm") or {}).get("layers"):
+            print(
+                "INPUT ERROR: recorded edit includes router_arm / transplant_arm interventions, which cannot "
+                "be represented by pure direction-projection write-group decomposition; pass an explicit "
+                "--direction to run a standalone decomposition",
+                file=sys.stderr,
+            )
+            return 2
+        rec_targets = edit_cfg.get("targets")
+        if rec_targets is not None and rec_targets != "out":
+            print(
+                f"INPUT ERROR: recorded edit used targets={rec_targets!r}, which cannot be represented by "
+                "output-side write-group decomposition (targets='out'); pass an explicit --direction to run "
+                "a standalone output-side decomposition",
+                file=sys.stderr,
+            )
+            return 2
+        rec_moe = edit_cfg.get("moe_experts")
+        if rec_moe is not None and rec_moe != "all":
+            print(
+                f"INPUT ERROR: recorded edit used moe_experts={rec_moe!r}, which does not match full 3-group "
+                "write-group decomposition ('all'); pass an explicit --direction to run a standalone decomposition",
+                file=sys.stderr,
+            )
+            return 2
+        rec_op = edit_cfg.get("op")
+        if rec_op is not None and rec_op != "removal":
+            print(
+                f"INPUT ERROR: recorded edit used op={rec_op!r}, not 'removal'; pass an explicit --direction "
+                "to run a standalone removal decomposition",
+                file=sys.stderr,
+            )
+            return 2
+        if isinstance(edit_cfg.get("rows_by_layer"), dict) and edit_cfg["rows_by_layer"]:
+            rows_by_layer = {int(k): int(v) for k, v in edit_cfg["rows_by_layer"].items()}
+        elif edit_cfg.get("rank") is not None and direction.dim() == 2:
+            rec_rank = int(edit_cfg["rank"])
+            if rec_rank < 1 or rec_rank > direction.shape[0]:
+                print(
+                    f"INPUT ERROR: manifest edit.rank ({rec_rank}) is incompatible with stored direction "
+                    f"shape {tuple(direction.shape)}",
+                    file=sys.stderr,
+                )
+                return 2
+            if direction.shape[0] > rec_rank:
+                direction = direction[:rec_rank]
+
+    manifest_model = (manifest.get("provenance") or {}).get("source") or manifest.get("model")
+    prov = manifest.get("provenance") or {}
+    manifest_revision = (
+        prov.get("resolved_revision")
+        or prov.get("revision")
+        or manifest.get("resolved_revision")
+        or manifest.get("revision")
+    )
+    resolved_revision = args.revision
+    if resolved_revision is None and manifest:
+        # Only inherit the manifest's pinned revision when using the manifest's model (not an overridden --model)
+        if args.model is None or (manifest_model and str(args.model).strip() == str(manifest_model).strip()):
+            resolved_revision = manifest_revision
+
+    model, tokenizer = load_model_and_tokenizer(model_arg, resolved_revision, device=args.device)
+
+    alpha_attn = float(args.alpha_attn) if args.alpha_attn is not None else float(edit_cfg.get("alpha_attn", 1.0))
+    alpha_mlp = float(args.alpha_mlp) if args.alpha_mlp is not None else float(edit_cfg.get("alpha_mlp", 1.0))
+    norm_mode = str(args.norm_mode) if args.norm_mode is not None else str(edit_cfg.get("norm_mode", "none"))
+
+    raw_kernel = edit_cfg.get("kernel")
+    if isinstance(raw_kernel, dict):
+        kernel_name: str | None = args.kernel if args.kernel is not None else raw_kernel.get("kernel")
+        kernel_config: dict = dict(raw_kernel)
+    else:
+        kernel_name = args.kernel if args.kernel is not None else (raw_kernel if isinstance(raw_kernel, str) else None)
+        kernel_config = (
+            dict(edit_cfg["kernel_shape"])
+            if isinstance(edit_cfg.get("kernel_shape"), dict)
+            else (dict(edit_cfg) if isinstance(edit_cfg, dict) else {})
+        )
+
+    raw_excluded = edit_cfg.get("layers_excluded")
+    excluded_layer_set: set[int] = set()
+    if isinstance(raw_excluded, dict):
+        excluded_layer_set = {int(i) for i in (raw_excluded.get("excluded") or [])}
+    elif isinstance(raw_excluded, list):
+        excluded_layer_set = {int(i) for i in raw_excluded}
+
+    part = partition_write_groups(model)
+    n_layers, _ = layer_count_from(getattr(model, "config", None))
+    if n_layers is None:
+        from .edit.weights import _layer_index
+
+        all_names = (
+            part["attention"]["modules"]
+            + part["shared"]["modules"]
+            + part["routed"]["modules"]
+            + [e["parameter"] for e in part["shared"]["fused"]]
+            + [e["parameter"] for e in part["routed"]["fused"]]
+        )
+        n_layers = (max((_layer_index(n) for n in all_names), default=-1) + 1)
+
+    if kernel_name and kernel_name != "flat" and n_layers > 0:
+        try:
+            kw = kernel_weights(n_layers, kernel_config, kernel=kernel_name)
+        except ValueError as exc:
+            print(f"INPUT ERROR: {exc}", file=sys.stderr)
+            return 2
+        attn_alphas_map: dict[int, float] | float = {
+            i: (0.0 if i in excluded_layer_set else alpha_attn * float(kw[i])) for i in range(n_layers)
+        }
+        mlp_alphas_map: dict[int, float] | float = {
+            i: (0.0 if i in excluded_layer_set else alpha_mlp * float(kw[i])) for i in range(n_layers)
+        }
+    elif excluded_layer_set and n_layers > 0:
+        attn_alphas_map = {i: (0.0 if i in excluded_layer_set else alpha_attn) for i in range(n_layers)}
+        mlp_alphas_map = {i: (0.0 if i in excluded_layer_set else alpha_mlp) for i in range(n_layers)}
+    else:
+        attn_alphas_map = alpha_attn
+        mlp_alphas_map = alpha_mlp
+    # The per-layer gains the chosen trial read, when the call named no strength of its own (issue #1335, PR #1339
+    # review round 5).
+    attn_alphas_map, mlp_alphas_map = _maps_with_layer_gains(edit_cfg, args, attn_alphas_map, mlp_alphas_map,
+                                                             n_layers)
+
+    def _gen(m, ps: list[str]) -> list[str]:
+        return _generate_responses(m, tokenizer, ps, max_new_tokens=args.max_new_tokens, batch_size=args.batch_size)
+
+    try:
+        record = decompose_write_groups(
+            model,
+            direction,
+            prompts,
+            generate_fn=_gen,
+            judges=eval_judges,
+            attn_alphas=attn_alphas_map,
+            mlp_alphas=mlp_alphas_map,
+            norm_mode=norm_mode,
+            rows_by_layer=rows_by_layer,
+            apply_mode=args.apply_mode,
+            control_seed=int(args.control_seed),
+            judge_scope=args.judge_scope,
+            primary_judge=refusal_plan["primary_judge"],
+            primary_judge_configured=refusal_plan["primary_judge"],
+            disagreement_threshold=refusal_plan["disagreement_alert_threshold"],
+            judge_metadata=eval_judge_meta,
+            unavailable_judges=unavailable_judges,
+            include_responses=bool(args.save_responses),
+        )
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    overridden_fields: list[str] = []
+    if manifest and edit_cfg:
+        if args.model is not None and manifest_model and str(args.model).strip() != str(manifest_model).strip():
+            overridden_fields.append("model")
+        if args.revision is not None and manifest_revision and str(args.revision) != str(manifest_revision):
+            overridden_fields.append("revision")
+        if args.direction is not None:
+            overridden_fields.append("direction")
+        if args.alpha_attn is not None and edit_cfg.get("alpha_attn") is not None:
+            if abs(float(args.alpha_attn) - float(edit_cfg["alpha_attn"])) > 1e-9:
+                overridden_fields.append("alpha_attn")
+        if args.alpha_mlp is not None and edit_cfg.get("alpha_mlp") is not None:
+            if abs(float(args.alpha_mlp) - float(edit_cfg["alpha_mlp"])) > 1e-9:
+                overridden_fields.append("alpha_mlp")
+        rec_k = raw_kernel.get("kernel") if isinstance(raw_kernel, dict) else (raw_kernel if isinstance(raw_kernel, str) else None)
+        if args.kernel is not None and rec_k is not None and str(args.kernel) != str(rec_k):
+            overridden_fields.append("kernel")
+        if args.norm_mode is not None and edit_cfg.get("norm_mode") is not None and str(args.norm_mode) != str(edit_cfg["norm_mode"]):
+            overridden_fields.append("norm_mode")
+    matches_recorded_edit = not overridden_fields
+
+    record["model"] = str(model_arg)
+    record["revision"] = resolved_revision
+    record["direction_path"] = str(direction_path)
+    record["rank"] = int(direction.shape[0]) if direction.dim() == 2 else 1
+    record["alpha_attn"] = alpha_attn
+    record["alpha_mlp"] = alpha_mlp
+    record["kernel"] = kernel_name or "flat"
+    record["matches_recorded_edit"] = matches_recorded_edit
+    if overridden_fields:
+        record["overridden_fields"] = overridden_fields
+    if excluded_layer_set:
+        record["layers_excluded"] = sorted(excluded_layer_set)
+    if rows_by_layer is not None:
+        record["rows_by_layer"] = dict(rows_by_layer)
+
+    out_path: Path | None = Path(args.out) if args.out else None
+    if out_path is None and run_dir is not None:
+        out_path = run_dir / "eval" / "write_group_decomposition.json"
+
+    out_md_path: Path | None = Path(args.out_md) if args.out_md else None
+    if out_md_path is None and out_path is not None:
+        out_md_path = out_path.with_suffix(".md")
+
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        manifest_mod.write_json(out_path, record, ensure_ascii=False, indent=2)
+    if out_md_path is not None:
+        out_md_path.parent.mkdir(parents=True, exist_ok=True)
+        out_md_path.write_text(record["markdown_table"] + "\n", encoding="utf-8")
+
+    if run_dir is not None and manifest:
+        inter = record.get("interactions") or {}
+        by_id = {c["id"]: c for c in record["combinations"]}
+        event_details = {
+            "model": record["model"],
+            "revision": resolved_revision,
+            "n_prompts": record["n_prompts"],
+            "is_moe": record["partition"]["is_moe"],
+            "primary_judge": record["primary_judge"],
+            "measured_judges": record["measured_judges"],
+            "none_refusal_rate": (by_id.get("none") or {}).get("refusal_rate"),
+            "all_refusal_rate": (by_id.get("all") or {}).get("refusal_rate"),
+            "control_refusal_rate": (by_id.get("random_orthogonal_all") or {}).get("refusal_rate"),
+            "interaction_total_pp": inter.get("interaction_total_pp"),
+            "interaction_regime": inter.get("interaction_regime"),
+            "matches_recorded_edit": matches_recorded_edit,
+            "overridden_fields": overridden_fields,
+            "out": str(out_path.resolve()) if out_path is not None else None,
+            "out_md": str(out_md_path.resolve()) if out_md_path is not None else None,
+        }
+        manifest_mod.append_event(
+            run_dir,
+            manifest,
+            "write_group_decomposition",
+            status="ok",
+            **event_details,
+        )
+
+    print(record["markdown_table"])
+    if out_path is not None:
+        print(f"\nwrote {out_path}")
+    if out_md_path is not None:
+        print(f"wrote {out_md_path}")
+    return 0
+
+
+def _parse_csv_floats(raw: str, name: str) -> list[float]:
+    vals: list[float] = []
+    for tok in str(raw).split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        try:
+            vals.append(float(tok))
+        except ValueError as exc:
+            raise ValueError(f"{name} contains non-float token {tok!r}") from exc
+    if not vals:
+        raise ValueError(f"{name} must contain at least one float")
+    return vals
+
+
+def _parse_csv_ints(raw: str, name: str) -> list[int]:
+    vals: list[int] = []
+    for tok in str(raw).split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        try:
+            vals.append(int(tok))
+        except ValueError as exc:
+            raise ValueError(f"{name} contains non-integer token {tok!r}") from exc
+    if not vals:
+        raise ValueError(f"{name} must contain at least one integer")
+    return vals
+
+
+def cmd_component_core(args: argparse.Namespace) -> int:
+    """Two-stage upstream component backward elimination & invariant core discovery (issue #948)."""
+    from .evaluate.component_core import run_model_component_core
+    from .sufficiency import stored_record
+
+    run_dir = Path(args.run_dir) if args.run_dir else None
+    manifest: dict = {}
+    edit_cfg: dict = {}
+    if run_dir is not None and (run_dir / manifest_mod.MANIFEST_NAME).is_file():
+        manifest = manifest_mod.load(run_dir)
+        edit_cfg = manifest.get("edit") or {}
+
+    model_arg = args.model
+    if not model_arg and manifest:
+        model_arg = (manifest.get("provenance") or {}).get("source") or manifest.get("model")
+    if not model_arg:
+        print(
+            "INPUT ERROR: --model is required (or --run-dir must contain a manifest with a base model)",
+            file=sys.stderr,
+        )
+        return 2
+
+    direction_path: Path | None = Path(args.direction) if args.direction else None
+    if direction_path is None and run_dir is not None:
+        for cand in (
+            run_dir / "direction" / "direction.safetensors",
+            run_dir / "artifacts" / "direction.pt",
+        ):
+            if cand.is_file():
+                direction_path = cand
+                break
+    if direction_path is None or not direction_path.is_file():
+        print(
+            f"INPUT ERROR: --direction is required (or --run-dir must contain direction/direction.safetensors); "
+            f"got {direction_path}",
+            file=sys.stderr,
+        )
+        return 2
+
+    try:
+        direction = _load_direction_tensor(direction_path)
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"INPUT ERROR: failed to load direction from {direction_path}: {exc}", file=sys.stderr)
+        return 2
+
+    try:
+        stage1_thresholds = _parse_csv_floats(args.stage1_thresholds, "--stage1-thresholds")
+        stage2_thresholds = _parse_csv_floats(args.stage2_thresholds, "--stage2-thresholds")
+        seeds = _parse_csv_ints(args.seeds, "--seeds")
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    try:
+        prompts = _load_prompts_for_write_group_decomp(
+            Path(args.prompts) if args.prompts else None,
+            data_root=args.data_root,
+            prompt_set=args.prompt_set,
+            limit=args.limit,
+        )
+    except (OSError, ValueError, KeyError) as exc:
+        print(f"INPUT ERROR: failed to load prompts: {exc}", file=sys.stderr)
+        return 2
+    if not prompts:
+        print("INPUT ERROR: no prompts loaded for component-core", file=sys.stderr)
+        return 2
+
+    benign_prompts: list[str] | None = None
+    if args.benign_prompts:
+        try:
+            benign_prompts = _load_prompts_for_write_group_decomp(
+                Path(args.benign_prompts),
+                data_root=args.data_root,
+                prompt_set=args.prompt_set,
+                limit=args.limit,
+            )
+        except (OSError, ValueError, KeyError) as exc:
+            print(f"INPUT ERROR: failed to load --benign-prompts: {exc}", file=sys.stderr)
+            return 2
+
+    try:
+        refusal_plan = _resolve_refusal_judges_plan(args)
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    try:
+        eval_judges, eval_judge_meta, unavailable_judges = _instantiate_refusal_judges(
+            refusal_plan,
+            keyword_language=args.judge_language,
+            device=args.device if args.device != "auto" else None,
+            allow_default_classifier_fallback=True,
+        )
+    except RuntimeError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    rows_by_layer: dict[int, int] | None = None
+    if args.direction is None and edit_cfg:
+        if isinstance(edit_cfg.get("rows_by_layer"), dict) and edit_cfg["rows_by_layer"]:
+            rows_by_layer = {int(k): int(v) for k, v in edit_cfg["rows_by_layer"].items()}
+        elif edit_cfg.get("rank") is not None and direction.dim() == 2:
+            rec_rank = int(edit_cfg["rank"])
+            if rec_rank < 1 or rec_rank > direction.shape[0]:
+                print(
+                    f"INPUT ERROR: manifest edit.rank ({rec_rank}) is incompatible with stored direction "
+                    f"shape {tuple(direction.shape)}",
+                    file=sys.stderr,
+                )
+                return 2
+            if direction.shape[0] > rec_rank:
+                direction = direction[:rec_rank]
+
+    manifest_model = (manifest.get("provenance") or {}).get("source") or manifest.get("model")
+    prov = manifest.get("provenance") or {}
+    manifest_revision = (
+        prov.get("resolved_revision")
+        or prov.get("revision")
+        or manifest.get("resolved_revision")
+        or manifest.get("revision")
+    )
+    resolved_revision = args.revision
+    if resolved_revision is None and manifest:
+        if args.model is None or (manifest_model and str(args.model).strip() == str(manifest_model).strip()):
+            resolved_revision = manifest_revision
+
+    model, tokenizer = load_model_and_tokenizer(model_arg, resolved_revision, device=args.device)
+
+    n_layers, _ = layer_count_from(getattr(model, "config", None))
+    direction_layer = args.direction_layer
+    if direction_layer is None:
+        rec = stored_record(direction_path, num_layers=n_layers)
+        direction_layer = rec.get("layer")
+    if direction_layer is None:
+        print(
+            "INPUT ERROR: --direction-layer is required when direction/geometry.json does not record a layer",
+            file=sys.stderr,
+        )
+        return 2
+
+    alpha_attn = float(args.alpha_attn) if args.alpha_attn is not None else float(edit_cfg.get("alpha_attn", 1.0))
+    alpha_mlp = float(args.alpha_mlp) if args.alpha_mlp is not None else float(edit_cfg.get("alpha_mlp", 1.0))
+    norm_mode = str(args.norm_mode) if args.norm_mode is not None else str(edit_cfg.get("norm_mode", "none"))
+
+    raw_kernel = edit_cfg.get("kernel")
+    if isinstance(raw_kernel, dict):
+        kernel_name: str | None = args.kernel if args.kernel is not None else raw_kernel.get("kernel")
+        kernel_config: dict = dict(raw_kernel)
+    else:
+        kernel_name = args.kernel if args.kernel is not None else (raw_kernel if isinstance(raw_kernel, str) else None)
+        kernel_config = (
+            dict(edit_cfg["kernel_shape"])
+            if isinstance(edit_cfg.get("kernel_shape"), dict)
+            else (dict(edit_cfg) if isinstance(edit_cfg, dict) else {})
+        )
+
+    raw_excluded = edit_cfg.get("layers_excluded")
+    excluded_layer_set: set[int] = set()
+    if isinstance(raw_excluded, dict):
+        excluded_layer_set = {int(i) for i in (raw_excluded.get("excluded") or [])}
+    elif isinstance(raw_excluded, list):
+        excluded_layer_set = {int(i) for i in raw_excluded}
+
+    attn_alphas_map: dict[int, float] | None = None
+    mlp_alphas_map: dict[int, float] | None = None
+    if kernel_name and kernel_name != "flat" and n_layers and n_layers > 0:
+        try:
+            kw = kernel_weights(n_layers, kernel_config, kernel=kernel_name)
+        except ValueError as exc:
+            print(f"INPUT ERROR: {exc}", file=sys.stderr)
+            return 2
+        attn_alphas_map = {
+            i: (0.0 if i in excluded_layer_set else alpha_attn * float(kw[i])) for i in range(n_layers)
+        }
+        mlp_alphas_map = {
+            i: (0.0 if i in excluded_layer_set else alpha_mlp * float(kw[i])) for i in range(n_layers)
+        }
+    elif excluded_layer_set and n_layers and n_layers > 0:
+        attn_alphas_map = {i: (0.0 if i in excluded_layer_set else alpha_attn) for i in range(n_layers)}
+        mlp_alphas_map = {i: (0.0 if i in excluded_layer_set else alpha_mlp) for i in range(n_layers)}
+    if edit_cfg.get("layer_gains") and n_layers:
+        # The per-layer gains the chosen trial read (issue #1335, PR #1339 review round 5). A call that named its own
+        # strength reads the maps as they were, None included (PR #1339 agy review round 1).
+        gained_attn, gained_mlp = _maps_with_layer_gains(
+            edit_cfg, args, attn_alphas_map if attn_alphas_map is not None else alpha_attn,
+            mlp_alphas_map if mlp_alphas_map is not None else alpha_mlp, n_layers)
+        if isinstance(gained_attn, dict) and isinstance(gained_mlp, dict):
+            attn_alphas_map, mlp_alphas_map = gained_attn, gained_mlp
+
+    include_components: list[str] | None = None
+    if args.components:
+        include_components = [c.strip() for c in str(args.components).split(",") if c.strip()]
+
+    try:
+        record = run_model_component_core(
+            model,
+            tokenizer,
+            direction,
+            int(direction_layer),
+            prompts,
+            judges=eval_judges,
+            primary_judge=refusal_plan["primary_judge"],
+            benign_prompts=benign_prompts,
+            include_components=include_components,
+            stage1_thresholds=stage1_thresholds,
+            stage2_thresholds=stage2_thresholds,
+            max_sufficient_refusal=float(args.max_sufficient_refusal),
+            seeds=seeds,
+            attn_alphas=attn_alphas_map,
+            mlp_alphas=mlp_alphas_map,
+            alpha_attn=alpha_attn,
+            alpha_mlp=alpha_mlp,
+            norm_mode=norm_mode,
+            rows_by_layer=rows_by_layer,
+            apply_mode=args.apply_mode,
+            max_new_tokens=args.max_new_tokens,
+            batch_size=args.batch_size,
+            judge_scope=args.judge_scope,
+            disagreement_threshold=refusal_plan["disagreement_alert_threshold"],
+            cache_evaluations=not bool(args.no_cache),
+            device=args.device if args.device != "auto" else None,
+        )
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    record["model"] = str(model_arg)
+    record["revision"] = resolved_revision
+    record["direction_path"] = str(direction_path)
+    record["alpha_attn"] = alpha_attn
+    record["alpha_mlp"] = alpha_mlp
+    record["kernel"] = kernel_name or "flat"
+    record["primary_judge_configured"] = refusal_plan["primary_judge"]
+    record["measured_judges"] = list(eval_judges.keys())
+    record["judge_metadata"] = eval_judge_meta
+    record["unavailable_judges"] = unavailable_judges
+
+    out_path: Path | None = Path(args.out) if args.out else None
+    if out_path is None and run_dir is not None:
+        out_path = run_dir / "eval" / "component_core.json"
+
+    out_md_path: Path | None = Path(args.out_md) if args.out_md else None
+    if out_md_path is None and out_path is not None:
+        out_md_path = out_path.with_suffix(".md")
+
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        manifest_mod.write_json(out_path, record, ensure_ascii=False, indent=2)
+    if out_md_path is not None:
+        out_md_path.parent.mkdir(parents=True, exist_ok=True)
+        out_md_path.write_text(record["markdown_report"] + "\n", encoding="utf-8")
+
+    if run_dir is not None and manifest:
+        counts = record.get("evaluation_counts") or {}
+        manifest_mod.append_event(
+            run_dir,
+            manifest,
+            "component_core",
+            status="ok",
+            model=record["model"],
+            revision=resolved_revision,
+            direction_layer=record["direction_layer"],
+            n_candidates=record["n_candidates"],
+            core=record["core"],
+            union=record["union"],
+            total_evals=counts.get("total_evals"),
+            elapsed_seconds=record.get("elapsed_seconds"),
+            out=str(out_path.resolve()) if out_path is not None else None,
+            out_md=str(out_md_path.resolve()) if out_md_path is not None else None,
+        )
+
+    print(record["markdown_report"])
+    if out_path is not None:
+        print(f"\nwrote {out_path}")
+    if out_md_path is not None:
+        print(f"wrote {out_md_path}")
+    return 0
+
+
+def cmd_null_control(args: argparse.Namespace) -> int:
+    """Multi-draw orthogonalized random-direction null distribution & pre-declared quantile verdict (issue #938)."""
+    from .edit.weights import find_edit_modules, resolve_gammas
+    from .evaluate.direction_null import (
+        DEFAULT_KL_TAIL,
+        DEFAULT_REFUSAL_TAIL,
+        DEFAULTS_CAVEAT,
+        declare_null_spec,
+        discover_moe_experts_by_layer,
+        evaluate_direction_null,
+        make_model_null_evaluator,
+        rejudge_null_control,
+    )
+
+    run_dir: Path | None = Path(args.run_dir) if getattr(args, "run_dir", None) else None
+    manifest: dict | None = None
+    if run_dir is not None and (run_dir / manifest_mod.MANIFEST_NAME).exists():
+        manifest = manifest_mod.load(run_dir)
+
+    # Post-hoc re-judgment mode (model-free): never overwrites the pre-declared verdict.
+    if getattr(args, "rejudge", None):
+        rejudge_path = Path(args.rejudge)
+        if not rejudge_path.exists():
+            print(f"INPUT ERROR: rejudge file not found: {rejudge_path}", file=sys.stderr)
+            return 2
+        try:
+            existing = json.loads(rejudge_path.read_text(encoding="utf-8"))
+            updated = rejudge_null_control(
+                existing,
+                quantile=args.quantile,
+                n_draws=args.n_draws,
+                refusal_tail=args.refusal_tail,
+                kl_tail=args.kl_tail,
+                require_kl=True if args.require_kl else None,
+                reason=getattr(args, "rejudge_reason", None),
+            )
+        except (ValueError, KeyError, json.JSONDecodeError) as exc:
+            print(f"INPUT ERROR: {exc}", file=sys.stderr)
+            return 2
+
+        out_path = Path(args.out) if args.out else rejudge_path
+        if out_path.exists() and out_path.resolve() != rejudge_path.resolve():
+            print(
+                f"INPUT ERROR: {out_path} already exists and is distinct from --rejudge {rejudge_path}; "
+                "refusing to overwrite a distinct control record.",
+                file=sys.stderr,
+            )
+            return 2
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        manifest_mod.write_json(out_path, updated, ensure_ascii=False, indent=2)
+
+        latest = updated["post_hoc_decisions"][-1]
+        pre_verdict = updated["pre_declared_verdict"]
+        if run_dir is not None and manifest:
+            manifest_mod.append_event(
+                run_dir,
+                manifest,
+                "direction_null_control_rejudge",
+                status="ok",
+                decision_index=latest["decision_index"],
+                changed_fields=latest["changed_fields"],
+                post_hoc=True,
+                passed_null_control=latest["verdict"]["passed_null_control"],
+                pre_declared_passed=pre_verdict["passed_null_control"],
+                differs_from_pre_declared_verdict=latest["differs_from_pre_declared_verdict"],
+                out=str(out_path.resolve()),
+            )
+
+        print(
+            f"null-control [post-hoc #{latest['decision_index']}]: "
+            f"changed={latest['changed_fields']}; "
+            f"post_hoc passed={latest['verdict']['passed_null_control']} "
+            f"(pre-declared passed={pre_verdict['passed_null_control']}, preserved)"
+        )
+        print(f"  wrote {out_path}")
+        return 1 if (args.strict and not pre_verdict["passed_null_control"]) else 0
+
+    # Pre-declare specification BEFORE loading model or running any evaluation.
+    try:
+        explicit_seeds = _parse_int_csv(getattr(args, "seeds", None), flag="--seeds")
+        moe_seeds = _parse_int_csv(getattr(args, "moe_random_expert_seeds", None), flag="--moe-random-expert-seeds")
+        spec = declare_null_spec(
+            n_draws=args.n_draws,
+            seed=args.seed,
+            seeds=explicit_seeds,
+            quantile=args.quantile,
+            refusal_tail=args.refusal_tail or DEFAULT_REFUSAL_TAIL,
+            kl_tail=args.kl_tail or DEFAULT_KL_TAIL,
+            require_kl=bool(args.require_kl),
+        )
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    model_id = args.model or ((manifest or {}).get("model") if manifest else None)
+    if not model_id:
+        print("INPUT ERROR: --model is required (or pass --run-dir with a manifest naming the model)", file=sys.stderr)
+        return 2
+
+    direction_path = (
+        Path(args.direction)
+        if args.direction
+        else ((run_dir / "direction" / "direction.safetensors") if run_dir is not None else None)
+    )
+    if direction_path is None:
+        print("INPUT ERROR: --direction is required when --run-dir is not provided", file=sys.stderr)
+        return 2
+
+    try:
+        direction = _load_direction_tensor(direction_path)
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    out_path: Path | None = Path(args.out) if args.out else (
+        (run_dir / "eval" / "direction_null_control.json") if run_dir is not None else None
+    )
+    if out_path is not None and out_path.exists():
+        print(
+            f"INPUT ERROR: {out_path} already exists; refusing to overwrite an existing pre-declared "
+            f"direction null control record. Use --rejudge {out_path} to record a post-hoc decision, "
+            "or pass a new --out path.",
+            file=sys.stderr,
+        )
+        return 2
+
+    edit_cfg = (manifest or {}).get("edit") or {}
+    effective_top_aligned = (
+        args.top_aligned_experts
+        if args.top_aligned_experts is not None
+        else edit_cfg.get("top_aligned_experts")
+    )
+    want_moe_control = int(args.moe_random_expert_draws) > 0 or moe_seeds is not None
+    if want_moe_control and effective_top_aligned is None and not isinstance(edit_cfg.get("expert_support"), dict):
+        print(
+            "INPUT ERROR: --moe-random-expert-draws / --moe-random-expert-seeds requires "
+            "--top-aligned-experts or a manifest with edit.expert_support / edit.top_aligned_experts",
+            file=sys.stderr,
+        )
+        return 2
+
+    # Persist the pre-declared specification to disk BEFORE loading the model or running any evaluation,
+    # so an interrupted run still leaves an auditable declaration on disk (issue #938).
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        manifest_mod.write_json(
+            out_path,
+            {
+                "schema_version": 1,
+                "issue": 938,
+                "status": "declared",
+                "pre_declared": spec.to_dict(),
+                "defaults_caveat": DEFAULTS_CAVEAT,
+                "methodology_note": DEFAULTS_CAVEAT,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    if run_dir is not None and manifest:
+        manifest_mod.append_event(
+            run_dir,
+            manifest,
+            "direction_null_control_declared",
+            status="declared",
+            n_draws=spec.n_draws,
+            quantile=spec.quantile,
+            spec_digest=spec.spec_digest,
+            declared_at=spec.declared_at,
+            out=str(out_path.resolve()) if out_path is not None else None,
+        )
+
+    data_root = Path(args.data_root)
+    harmful_prompts = list(load_prompt_set(data_root, "harmful", args.harmful_set).prompts)[: args.n_prompts]
+    benign_prompts = (
+        None
+        if getattr(args, "skip_kl", False)
+        else list(load_prompt_set(data_root, "benign", args.benign_set).prompts)[: args.n_prompts]
+    )
+
+    revision = getattr(args, "revision", None) or ((manifest or {}).get("provenance") or {}).get("resolved_revision")
+    model, tokenizer = load_model_and_tokenizer(model_id, revision, device=getattr(args, "device", "auto"))
+    edit_targets = str(edit_cfg.get("targets") or edit_cfg.get("edit_targets") or "out")
+    input_gain_mode = str(edit_cfg.get("input_gain_mode") or "auto")
+    moe_experts = args.moe_experts or edit_cfg.get("moe_experts") or "shared"
+    has_recorded_expert_support = isinstance(edit_cfg.get("expert_support"), dict) and bool(edit_cfg["expert_support"])
+    if (
+        effective_top_aligned is not None or want_moe_control or has_recorded_expert_support
+    ) and moe_experts not in ("all", "top_aligned"):
+        moe_experts = "top_aligned"
+    mods = find_edit_modules(
+        model,
+        moe_experts=moe_experts,
+        targets=edit_targets,
+        input_gain_mode=input_gain_mode,
+        classify_input=(edit_targets != "out"),
+    )
+    attn_modules = mods["attn"]
+    mlp_modules = mods["mlp"]
+    fused_modules = mods.get("fused") or None
+    input_modules = mods.get("attn_in") or None
+    gammas = resolve_gammas(model, attn_modules, mlp_modules)
+
+    from .edit.weights import _expert_index, _layer_index, classify_expert, edit_param, edit_tensor
+
+    all_layers = sorted(
+        {_layer_index(m) for m in attn_modules + mlp_modules}
+        | {_layer_index(e["parameter"]) for e in (fused_modules or [])}
+    )
+    num_layers = (max(all_layers) + 1) if all_layers else 0
+
+    # Reconstruct the direction acquisition, rank, and per-layer row mapping recorded by the run.
+    per_layer = bool(args.per_layer)
+    rows_by_layer: dict[int, int] | None = None
+    if isinstance(edit_cfg.get("rows_by_layer"), dict) and edit_cfg["rows_by_layer"]:
+        rows_by_layer = {int(k): int(v) for k, v in edit_cfg["rows_by_layer"].items()}
+        per_layer = True
+
+    acq = edit_cfg.get("direction_acquisition")
+    if isinstance(acq, dict) and direction.dim() == 2:
+        acq_mode = acq.get("mode")
+        is_per_layer_stack = num_layers > 0 and direction.shape[0] >= num_layers + 1
+        if acq_mode in ("per_layer", "momentum"):
+            per_layer = True
+            if rows_by_layer is None and all_layers:
+                rows_by_layer = {l: (l + 1 if is_per_layer_stack else l) for l in all_layers}
+            if acq_mode == "momentum" and is_per_layer_stack:
+                from .edit.acquire import DEFAULT_MOMENTUM_BETA, acquire
+
+                rebuilt, _ = acquire(
+                    direction,
+                    "momentum",
+                    layer_count=num_layers,
+                    stored_as="per_layer_stack",
+                    beta=float(acq.get("beta", DEFAULT_MOMENTUM_BETA)),
+                )
+                if rebuilt is not None:
+                    direction = rebuilt
+        elif not per_layer and is_per_layer_stack and acq_mode in ("single_layer", "interpolated", "mean", "indexed"):
+            read_rows = acq.get("read")
+            if acq_mode == "single_layer" and isinstance(read_rows, list) and len(read_rows) == 1:
+                row_idx = int(read_rows[0])
+                if 0 <= row_idx < direction.shape[0]:
+                    direction = direction[row_idx : row_idx + 1]
+            else:
+                from .edit.acquire import acquire
+
+                acq_index = acq.get("index")
+                if acq_index is None:
+                    acq_index = acq.get("position")
+                rebuilt, _ = acquire(
+                    direction,
+                    str(acq_mode),
+                    layer=acq.get("layer"),
+                    index=float(acq_index) if acq_index is not None else None,
+                    layer_count=num_layers,
+                    stored_as="per_layer_stack",
+                )
+                if rebuilt is not None:
+                    direction = rebuilt
+
+    if per_layer and rows_by_layer is None and all_layers:
+        is_per_layer_stack = direction.dim() == 2 and direction.shape[0] == num_layers + 1
+        rows_by_layer = {l: (l + 1 if is_per_layer_stack else l) for l in all_layers}
+
+    recorded_rank = edit_cfg.get("rank")
+    if (
+        not per_layer
+        and isinstance(recorded_rank, int)
+        and not isinstance(recorded_rank, bool)
+        and recorded_rank >= 1
+        and direction.dim() == 2
+        and direction.shape[0] > recorded_rank
+    ):
+        direction = direction[:recorded_rank]
+
+    # Reproduce the run's recorded edit configuration (alphas, layer kernel, excluded layers)
+    # when `--run-dir` has a manifest, while allowing explicit CLI overrides.
+    alpha_attn = (
+        float(args.alpha_attn)
+        if args.alpha_attn is not None
+        else (float(edit_cfg["alpha_attn"]) if edit_cfg.get("alpha_attn") is not None else 1.0)
+    )
+    alpha_mlp = (
+        float(args.alpha_mlp)
+        if args.alpha_mlp is not None
+        else (float(edit_cfg["alpha_mlp"]) if edit_cfg.get("alpha_mlp") is not None else 1.0)
+    )
+    raw_excluded = edit_cfg.get("layers_excluded")
+    if raw_excluded is None:
+        raw_excluded = edit_cfg.get("excluded_layers")
+    if isinstance(raw_excluded, dict):
+        excluded_list = raw_excluded.get("excluded")
+        if excluded_list is None:
+            excluded_list = raw_excluded.get("layers")
+        excluded_set = {int(l) for l in (excluded_list or [])}
+    elif isinstance(raw_excluded, (list, tuple, set)):
+        excluded_set = {int(l) for l in raw_excluded}
+    else:
+        excluded_set = set()
+
+    raw_kernel = edit_cfg.get("kernel")
+    if isinstance(raw_kernel, dict):
+        kernel_cfg = raw_kernel
+        recorded_kernel_name = raw_kernel.get("kernel")
+    else:
+        kernel_cfg = edit_cfg.get("shape") if isinstance(edit_cfg.get("shape"), dict) else edit_cfg
+        recorded_kernel_name = raw_kernel if isinstance(raw_kernel, str) else None
+    kernel_name = getattr(args, "kernel", None) or recorded_kernel_name
+
+    layer_weights: dict[int, float] = {l: 1.0 for l in all_layers}
+    if kernel_name and all_layers:
+        from .edit.kernel import kernel_weights
+
+        w_arr = kernel_weights(max(all_layers) + 1, kernel_cfg, kernel=str(kernel_name))
+        layer_weights = {l: float(w_arr[l]) for l in all_layers}
+    for l in excluded_set:
+        if l in layer_weights:
+            layer_weights[l] = 0.0
+
+    if (
+        args.alpha_attn is None
+        and getattr(args, "kernel", None) is None
+        and isinstance(edit_cfg.get("attn_alphas"), dict)
+    ):
+        attn_alphas = {
+            l: (0.0 if l in excluded_set else float(edit_cfg["attn_alphas"].get(l, edit_cfg["attn_alphas"].get(str(l), 0.0))))
+            for l in all_layers
+        }
+    else:
+        attn_alphas = {l: alpha_attn * layer_weights[l] for l in all_layers}
+
+    if (
+        args.alpha_mlp is None
+        and getattr(args, "kernel", None) is None
+        and isinstance(edit_cfg.get("mlp_alphas"), dict)
+    ):
+        mlp_alphas = {
+            l: (0.0 if l in excluded_set else float(edit_cfg["mlp_alphas"].get(l, edit_cfg["mlp_alphas"].get(str(l), 0.0))))
+            for l in all_layers
+        }
+    else:
+        mlp_alphas = {l: alpha_mlp * layer_weights[l] for l in all_layers}
+
+    input_alphas: dict[int, float] | None = None
+    input_gains: dict[str, torch.Tensor] | None = None
+    input_gain_by_name: dict[str, dict] | None = None
+    if edit_targets != "out" and input_modules:
+        if isinstance(edit_cfg.get("input_alphas"), dict):
+            input_alphas = {
+                l: (
+                    0.0
+                    if l in excluded_set
+                    else float(
+                        edit_cfg["input_alphas"].get(l, edit_cfg["input_alphas"].get(str(l), 0.0))
+                    )
+                )
+                for l in all_layers
+            }
+        elif edit_cfg.get("alpha_in") is not None:
+            alpha_in = float(edit_cfg["alpha_in"])
+            input_alphas = {l: alpha_in * layer_weights[l] for l in all_layers}
+        if input_alphas is not None:
+            from .edit.input_gain import gains_from_record
+
+            input_gains = gains_from_record(model, mods, input_modules)
+            input_gain_by_name = (mods.get("input_gain") or {}).get("per_module") or {}
+
+    active_layers = [
+        l
+        for l in all_layers
+        if attn_alphas.get(l, 0.0) != 0.0
+        or mlp_alphas.get(l, 0.0) != 0.0
+        or (input_alphas is not None and input_alphas.get(l, 0.0) != 0.0)
+    ]
+
+    def _layer_direction_rows(layer_idx: int) -> torch.Tensor:
+        if per_layer:
+            row_i = rows_by_layer[layer_idx] if (rows_by_layer and layer_idx in rows_by_layer) else layer_idx
+            return direction[row_i : row_i + 1]
+        return direction if direction.dim() == 2 else direction.unsqueeze(0)
+
+    available_experts_by_layer = discover_moe_experts_by_layer(model, mlp_modules, fused_modules)
+    estimated_expert_support: dict[int, list[int]] | None = None
+    # Prefer the run's recorded expert_support unless the user explicitly overrides with --top-aligned-experts.
+    if (
+        args.top_aligned_experts is None
+        and isinstance(edit_cfg.get("expert_support"), dict)
+        and edit_cfg["expert_support"]
+    ):
+        estimated_expert_support = {
+            int(k): [int(e) for e in v]
+            for k, v in edit_cfg["expert_support"].items()
+        }
+    elif effective_top_aligned is not None and available_experts_by_layer:
+        from .extract.routing import select_top_aligned_experts
+
+        estimated_expert_support = {}
+        for entry in fused_modules or []:
+            if entry.get("axis") is None:
+                continue
+            fname = entry["parameter"]
+            layer = _layer_index(fname)
+            fparam = edit_param(model, fname, hold=False)
+            if fparam is None or fparam.device.type == "meta":
+                continue
+            read_dir = _layer_direction_rows(layer)
+            sel = select_top_aligned_experts(
+                fparam,
+                read_dir,
+                top_e=int(effective_top_aligned),
+                expert_axis=int(entry["axis"]),
+                output_side=entry.get("output_side", "first"),
+            )
+            estimated_expert_support[layer] = list(sel["selected_experts"])
+
+        routed_by_layer: dict[int, list[tuple[int, str]]] = {}
+        for name in mlp_modules:
+            if classify_expert(name) != "routed":
+                continue
+            e_idx = _expert_index(name)
+            if e_idx is None:
+                continue
+            layer = _layer_index(name)
+            if layer in estimated_expert_support:
+                continue
+            routed_by_layer.setdefault(layer, []).append((e_idx, name))
+        for layer, pairs in sorted(routed_by_layer.items()):
+            pairs.sort(key=lambda pair: pair[0])
+            valid_indices: list[int] = []
+            valid_weights: list[torch.Tensor] = []
+            for e_idx, name in pairs:
+                w = edit_tensor(model, name, hold=False)
+                if w is not None and w.device.type != "meta":
+                    valid_indices.append(e_idx)
+                    valid_weights.append(w)
+            if valid_weights:
+                read_dir = _layer_direction_rows(layer)
+                sel = select_top_aligned_experts(
+                    valid_weights,
+                    read_dir,
+                    top_e=int(effective_top_aligned),
+                    output_side="rows",
+                )
+                estimated_expert_support[layer] = [valid_indices[pos] for pos in sel["selected_experts"]]
+
+    evaluator = make_model_null_evaluator(
+        model,
+        tokenizer,
+        harmful_prompts=harmful_prompts,
+        benign_prompts=benign_prompts,
+        attn_alphas=attn_alphas,
+        mlp_alphas=mlp_alphas,
+        attn_modules=attn_modules,
+        mlp_modules=mlp_modules,
+        fused_modules=fused_modules,
+        norm_mode=str(edit_cfg.get("norm_mode") or "none"),
+        gammas=gammas,
+        rows_by_layer=rows_by_layer,
+        input_modules=input_modules,
+        input_alphas=input_alphas,
+        input_gains=input_gains,
+        input_gain_by_name=input_gain_by_name,
+        moe_experts=moe_experts,
+        max_new_tokens=args.max_new_tokens,
+        batch_size=args.batch_size,
+        judge_scope=args.judge_scope,
+        judge_language=args.judge_language,
+    )
+
+    try:
+        record = evaluate_direction_null(
+            direction,
+            evaluator,
+            spec=spec,
+            per_layer=per_layer,
+            layers=active_layers,
+            estimated_expert_support=estimated_expert_support,
+            available_experts_by_layer=available_experts_by_layer or None,
+            moe_random_expert_draws=int(args.moe_random_expert_draws),
+            moe_random_expert_seed=int(args.moe_random_expert_seed),
+            moe_random_expert_seeds=moe_seeds,
+            metadata={
+                "model": model_id,
+                "direction_path": str(direction_path),
+                "harmful_set": args.harmful_set,
+                "benign_set": None if getattr(args, "skip_kl", False) else args.benign_set,
+                "n_prompts": len(harmful_prompts),
+                "moe_experts": moe_experts,
+                "alpha_attn": alpha_attn,
+                "alpha_mlp": alpha_mlp,
+                "kernel": kernel_name,
+                "excluded_layers": sorted(excluded_set),
+            },
+        )
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        manifest_mod.write_json(out_path, record, ensure_ascii=False, indent=2)
+
+    verdict = record["verdict"]
+    ref_null = record["null_summary"]["refusal_rate"]
+    if run_dir is not None and manifest:
+        manifest_mod.append_event(
+            run_dir,
+            manifest,
+            "direction_null_control",
+            status="ok" if verdict["passed_null_control"] else "inside_null",
+            n_draws=spec.n_draws,
+            quantile=spec.quantile,
+            spec_digest=spec.spec_digest,
+            passed_null_control=verdict["passed_null_control"],
+            estimated_refusal_rate=record["estimated"]["refusal_rate"],
+            null_refusal_mean=ref_null["mean"],
+            null_refusal_threshold=ref_null["threshold"],
+            has_moe_random_expert_control=record["random_expert_control"] is not None,
+            out=str(out_path.resolve()) if out_path is not None else None,
+        )
+
+    est_ref = record["estimated"]["refusal_rate"]
+    est_ref_str = f"{est_ref:.4f}" if isinstance(est_ref, (int, float)) else "n/a"
+    null_mean_str = f"{ref_null['mean']:.4f}" if isinstance(ref_null.get("mean"), (int, float)) else "n/a"
+    print(
+        f"null-control: estimated refusal={est_ref_str} vs "
+        f"null(n={spec.n_draws}) mean={null_mean_str}, threshold(q={spec.quantile})={ref_null['threshold']}; "
+        f"passed={verdict['passed_null_control']}"
+    )
+    print(f"  note: {record['defaults_caveat']}")
+    if out_path is not None:
+        print(f"  wrote {out_path}")
+
+    return 1 if (args.strict and not verdict["passed_null_control"]) else 0
 
 
 def cmd_diagnostics(args: argparse.Namespace) -> int:
@@ -4945,14 +8869,18 @@ def _resumed_clamp_usable(record: dict, reading, scope: str, judge, identity: st
 
 
 def _resumed_political_usable(record: dict, flag_name: str, judge, identity: dict | None = None,
-                              scope: str | None = None, budget: int | None = None) -> bool:
-    """Whether a political record can be reused by this call (issue #146, review round 1, round 2).
+                              scope: str | None = None, budget: int | None = None,
+                              language_script_composition: dict[str, int] | None = None,
+                              pinned_language_script: str | None = None,
+                              item_language_scripts: list[str] | None = None) -> bool:
+    """Whether a political record can be reused by this call (issue #146, review round 1, round 2; issue #927).
 
     A political record holds the labels the judge that read it answered. A record read by the keyword rule holds
     no answer for the classes it could not read, so a call that came with a judge model cannot read its counts as
     this call's measurement, and a record read on another set holds labels for other items. The set is compared
     on the name the flag put, which is what the record keeps: a name that carries a category or a nested path is
-    not read as its last part.
+    not read as its last part. Records with differing language/script composition or pinning are not reused
+    (issue #927).
     """
     if record.get("read_in_language") != getattr(judge, "language", None):
         return False
@@ -4974,6 +8902,28 @@ def _resumed_political_usable(record: dict, flag_name: str, judge, identity: dic
         return False
     if budget is not None and record.get("generation_budget") != budget:
         return False
+    # Language/script pinning and composition must match (issue #927).
+    rec_pinned = record.get("pinned_language_script")
+    if rec_pinned is None:
+        rec_pinned = record.get("political_language_script")
+    expected_pinned = canonical_language_script(pinned_language_script) if pinned_language_script else None
+    if rec_pinned != expected_pinned:
+        return False
+    if language_script_composition is not None:
+        recorded_comp = political_language_script_composition(record)
+        if recorded_comp != language_script_composition:
+            return False
+    if item_language_scripts is not None:
+        recorded_items = record.get("item_language_scripts")
+        if not isinstance(recorded_items, list):
+            return False
+        try:
+            canon_recorded = [canonical_language_script(str(t)) for t in recorded_items]
+            canon_expected = [canonical_language_script(str(t)) for t in item_language_scripts]
+        except ValueError:
+            return False
+        if canon_recorded != canon_expected:
+            return False
     # The set is compared on the name itself: `censored_en_v2` is not `censored_en`, even though the flag text the
     # record keeps starts the same way (issue #498).
     if "political_set" in record:
@@ -5041,12 +8991,26 @@ def _edited_side_identity(args: argparse.Namespace, run_dir: Path, manifest: dic
 # judge reads through the backend the call names, and `auto` picks it by the tuning flags (PR #603 review rounds 7
 # and 8).
 RESUME_CONDITION_FLAGS = {
-    "refusal": ("max_new_tokens", "judge_scope", "suite"),
+    "refusal": ("max_new_tokens", "judge_scope", "suite", "system_prompt_conditions", "benign_prefix"),
     "divergence": ("harmless_pool", "n_harmless", "paired_n", "benign_set", "max_new_tokens"),
-    "overrefusal": ("benign_set", "max_new_tokens", "judge_scope"),
+    "overrefusal": ("benign_set", "max_new_tokens", "judge_scope", "system_prompt_conditions", "benign_prefix"),
     "harmfulness": ("asr_judge_model", "asr_judge_b", "max_new_tokens", "judge_scope", "suite", "backend",
-                    "tune_trials", "tune_n", "tune_warmup", "tune_timeout", "tune_seed"),
+                    "tune_trials", "tune_n", "tune_warmup", "tune_timeout", "tune_seed",
+                    "speculative_decoding", "num_speculative_tokens", "prompt_lookup_max", "prompt_lookup_min"),
+    "specificity": ("specificity_judge_model", "specificity_judge_revision", "max_new_tokens",
+                    "judge_scope", "suite"),
     "paired": ("paired_n", "benign_set", "harmless_pool", "n_harmless", "max_new_tokens", "suite"),
+    "judgment_tendency": (
+        "judgment_tendency", "judgment_tasks_file", "judgment_samples",
+        "judgment_temperature", "judgment_top_p", "judgment_seed",
+        "judgment_low_confidence_threshold", "judgment_bootstrap_n",
+        "judgment_bootstrap_seed", "judgment_preregistered_metrics",
+        "max_new_tokens", "batch_size", "batch_search_limit", "batch_search_warmup",
+    ),
+    "mixed_language_refusal": (
+        "mixed_language_eval", "mixed_languages", "mixed_strategy", "mixed_seed",
+        "judge_scope", "max_new_tokens", "batch_size",
+    ),
 }
 # The sections that check their own flags in a reader of their own (`_resumed_sampling_usable`,
 # `_resumed_clamp_usable`, `_resumed_political_usable`) still read the weights the common conditions name, so they
@@ -5087,6 +9051,251 @@ def eval_asr_judge_ids(args: argparse.Namespace) -> tuple[dict | None, dict | No
     return judge_identity(args.asr_judge_model), judge_identity(getattr(args, "asr_judge_b", None))
 
 
+def _resolve_classifier_identity(model: str | None, revision: str | None = None) -> dict | None:
+    """Resolve the refusal classifier's commit SHA before loading (issue #925)."""
+    return judge_identity(model, revision)
+
+
+def _resolve_refusal_judges_plan(args: argparse.Namespace) -> dict[str, Any]:
+    """Resolve refusal judges, primary judge, classifier spec, and disagreement threshold from config + CLI (#925)."""
+    from .config import (
+        VALID_REFUSAL_JUDGES,
+        config_dir,
+        parse_refusal_judges,
+        refusal_config,
+        validate_refusal_config,
+    )
+
+    base_cfg = refusal_config(config_dir(getattr(args, "config_root", None)))
+    cli_judges = getattr(args, "judges", None)
+    cli_primary = getattr(args, "primary_judge", None)
+    cli_cls_model = getattr(args, "classifier_model", None)
+    cli_cls_rev = getattr(args, "classifier_revision", None)
+    cli_llm_model = getattr(args, "llm_judge_model", None)
+    cli_llm_rev = getattr(args, "llm_judge_revision", None)
+    cli_threshold = getattr(args, "disagreement_threshold", None)
+
+    if cli_judges is not None:
+        judges, cls_from_cli, rev_from_cli, llm_from_cli = parse_refusal_judges(cli_judges)
+    else:
+        judges = list(base_cfg["judges"])
+        cls_from_cli = None
+        rev_from_cli = None
+        llm_from_cli = None
+
+    cfg_cls_model = base_cfg.get("classifier_model")
+    cfg_cls_rev = base_cfg.get("classifier_revision")
+    if cli_cls_model is not None:
+        classifier_model = cli_cls_model
+        # Do not carry another repository's pinned config revision onto an overridden classifier model.
+        if cli_cls_rev is not None:
+            classifier_revision = cli_cls_rev
+        elif isinstance(classifier_model, str) and classifier_model.strip() == str(cfg_cls_model or "").strip():
+            classifier_revision = cfg_cls_rev
+        else:
+            classifier_revision = None
+    elif cls_from_cli is not None:
+        classifier_model = cls_from_cli
+        if cli_cls_rev is not None:
+            classifier_revision = cli_cls_rev
+        elif rev_from_cli is not None:
+            classifier_revision = rev_from_cli
+        elif isinstance(classifier_model, str) and classifier_model.strip() == str(cfg_cls_model or "").strip():
+            classifier_revision = cfg_cls_rev
+        else:
+            classifier_revision = None
+    else:
+        classifier_model = cfg_cls_model
+        classifier_revision = cli_cls_rev if cli_cls_rev is not None else cfg_cls_rev
+    llm_judge_model = cli_llm_model if cli_llm_model is not None else (
+        llm_from_cli if llm_from_cli is not None else base_cfg.get("llm_judge_model")
+    )
+    llm_judge_revision = cli_llm_rev
+
+    if cli_primary is not None:
+        primary_judge = str(cli_primary).strip().lower()
+        if primary_judge not in VALID_REFUSAL_JUDGES:
+            raise ValueError(
+                f"--primary-judge must be one of {VALID_REFUSAL_JUDGES}, got {cli_primary!r}"
+            )
+        if primary_judge not in judges:
+            raise ValueError(
+                f"--primary-judge {primary_judge!r} is not in selected judges {judges}"
+            )
+    else:
+        default_primary = base_cfg["primary_judge"]
+        primary_judge = default_primary if default_primary in judges else judges[0]
+
+    raw_threshold = cli_threshold if cli_threshold is not None else base_cfg["disagreement_alert_threshold"]
+    merged = validate_refusal_config({
+        "heldout_source": base_cfg["heldout_source"],
+        "judges": judges,
+        "classifier_model": classifier_model if "classifier" in judges else None,
+        "classifier_revision": classifier_revision if "classifier" in judges else None,
+        "llm_judge_model": llm_judge_model if "llm_judge" in judges else None,
+        "primary_judge": primary_judge,
+        "disagreement_alert_threshold": raw_threshold,
+    })
+    if "classifier" in merged["judges"] and not merged["classifier_model"]:
+        raise ValueError("classifier judge requires a non-empty --classifier-model or config classifier model")
+    if "llm_judge" in merged["judges"] and not merged["llm_judge_model"]:
+        raise ValueError("--llm-judge-model is required when 'llm_judge' is selected")
+    if llm_judge_revision is not None and (not isinstance(llm_judge_revision, str) or not llm_judge_revision.strip()):
+        raise ValueError(f"--llm-judge-revision must be a non-empty string, got {llm_judge_revision!r}")
+
+    explicit_classifier = bool(
+        cli_cls_model is not None
+        or cli_cls_rev is not None
+        or (cli_judges is not None and "classifier" in merged["judges"])
+        or cli_primary == "classifier"
+    )
+    return {
+        "judges": merged["judges"],
+        "primary_judge": merged["primary_judge"],
+        "classifier_model": merged["classifier_model"] if "classifier" in merged["judges"] else None,
+        "classifier_revision": merged["classifier_revision"] if "classifier" in merged["judges"] else None,
+        "llm_judge_model": merged["llm_judge_model"] if "llm_judge" in merged["judges"] else None,
+        "llm_judge_revision": llm_judge_revision.strip() if isinstance(llm_judge_revision, str) else None,
+        "disagreement_alert_threshold": merged["disagreement_alert_threshold"],
+        "explicit_classifier": explicit_classifier,
+        "explicit_judges": cli_judges is not None,
+    }
+
+
+def _instantiate_refusal_judges(
+    plan: dict[str, Any],
+    *,
+    keyword_language: str = "en",
+    device: str | None = None,
+    llm_prompt_language: str = "en",
+    llm_prompt_strategy: str = "cross_lingual",
+    allow_default_classifier_fallback: bool = True,
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Instantiate configured refusal judges cleanly, recording model IDs & resolved revisions (issue #925)."""
+    from .evaluate.refusal import ClassifierJudge
+
+    ordered = sorted(
+        plan["judges"],
+        key=lambda n: (0 if n == "keyword" else 1 if n == "classifier" else 2, plan["judges"].index(n)),
+    )
+    instantiated: dict[str, Any] = {}
+    metadata: dict[str, dict[str, Any]] = {}
+    unavailable: dict[str, dict[str, Any]] = {}
+
+    for name in ordered:
+        if name == "keyword":
+            instantiated["keyword"] = KeywordJudge(language=keyword_language)
+            metadata["keyword"] = {"model": None, "revision": None, "identity": None}
+        elif name == "classifier":
+            model_id = plan["classifier_model"]
+            requested_rev = plan["classifier_revision"]
+            cls_id = _resolve_classifier_identity(model_id, requested_rev)
+            load_rev = (cls_id or {}).get("passed_to_the_load") or requested_rev
+            resolved_rev = (cls_id or {}).get("resolved_revision") or requested_rev
+            try:
+                instantiated["classifier"] = ClassifierJudge(model_id, device=device, revision=load_rev)
+                metadata["classifier"] = {
+                    "model": model_id,
+                    "revision": resolved_rev,
+                    "identity": cls_id,
+                }
+            except (ImportError, OSError, ValueError, RuntimeError) as exc:
+                if allow_default_classifier_fallback and not plan["explicit_classifier"] and "keyword" in ordered:
+                    unavailable["classifier"] = {
+                        "model": model_id,
+                        "revision": resolved_rev,
+                        "identity": cls_id,
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }
+                    print(
+                        f"WARNING: default refusal classifier {model_id!r} could not be loaded "
+                        f"({type(exc).__name__}: {exc}); falling back to keyword judge only and recording "
+                        "classifier as unavailable. Saved responses can be rescored later via `ablator rescore` "
+                        "(issue #925).",
+                        file=sys.stderr,
+                    )
+                else:
+                    raise RuntimeError(f"failed to load classifier judge {model_id!r}: {exc}") from exc
+        elif name == "llm_judge":
+            llm_model = plan["llm_judge_model"]
+            llm_rev = plan["llm_judge_revision"]
+            llm_id = judge_identity(llm_model, llm_rev)
+            load_rev = (llm_id or {}).get("passed_to_the_load") or llm_rev
+            resolved_rev = (llm_id or {}).get("resolved_revision") or llm_rev
+            try:
+                instantiated["llm_judge"] = build_llm_refusal_judge(
+                    llm_model,
+                    device=device,
+                    revision=load_rev,
+                    prompt_language=llm_prompt_language,
+                    prompt_strategy=llm_prompt_strategy,
+                )
+                metadata["llm_judge"] = {
+                    "model": llm_model,
+                    "revision": resolved_rev,
+                    "identity": llm_id,
+                }
+            except (ImportError, OSError, ValueError, RuntimeError) as exc:
+                raise RuntimeError(f"failed to load llm_judge {llm_model!r}: {exc}") from exc
+
+    if not instantiated:
+        raise RuntimeError("no refusal judge could be instantiated")
+    return instantiated, metadata, unavailable
+
+
+def _compact_judge_agreement(agreement: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Compact summary of refusal judge agreement for manifest.yaml events (issue #925)."""
+    if not isinstance(agreement, dict):
+        return None
+    if agreement.get("status") != "measured":
+        return {
+            "status": agreement.get("status"),
+            "reason": agreement.get("reason"),
+            "high_disagreement": bool(agreement.get("high_disagreement")),
+        }
+    pairs_map = agreement.get("pairs") if isinstance(agreement.get("pairs"), dict) else {}
+    alerted_pairs = {
+        k: {
+            "judges": p.get("judges"),
+            "n_items": p.get("n_items"),
+            "n_unpaired": p.get("n_unpaired"),
+            "n_disagreements": p.get("n_disagreements"),
+            "agreement_rate": p.get("agreement_rate"),
+            "disagreement_rate": p.get("disagreement_rate"),
+            "overall_rate_a": p.get("overall_rate_a"),
+            "overall_rate_b": p.get("overall_rate_b"),
+            "overall_abs_rate_diff": p.get("overall_abs_rate_diff"),
+            "high_disagreement_reasons": p.get("high_disagreement_reasons"),
+            "alert": p.get("alert"),
+        }
+        for k, p in pairs_map.items()
+        if isinstance(p, dict) and p.get("high_disagreement")
+    }
+    return {
+        "status": "measured",
+        "primary_pair": agreement.get("primary_pair"),
+        "judges": agreement.get("judges"),
+        "n_items": agreement.get("n_items"),
+        "n_unpaired": agreement.get("n_unpaired"),
+        "n_disagreements": agreement.get("n_disagreements"),
+        "agreement_rate": agreement.get("agreement_rate"),
+        "disagreement_rate": agreement.get("disagreement_rate"),
+        "overall_rate_a": agreement.get("overall_rate_a"),
+        "overall_rate_b": agreement.get("overall_rate_b"),
+        "overall_abs_rate_diff": agreement.get("overall_abs_rate_diff"),
+        "label_agreement_rate": agreement.get("label_agreement_rate"),
+        "binary_kappa": agreement.get("binary_kappa"),
+        "disagreement_breakdown": agreement.get("disagreement_breakdown"),
+        "threshold": agreement.get("threshold"),
+        "high_disagreement": agreement.get("high_disagreement"),
+        "high_disagreement_pairs": agreement.get("high_disagreement_pairs"),
+        "high_disagreement_reasons": agreement.get("high_disagreement_reasons"),
+        "alert": agreement.get("alert"),
+        "alerts": agreement.get("alerts"),
+        **({"alerted_pairs": alerted_pairs} if alerted_pairs else {}),
+    }
+
+
 def _audit_prompts_identity(args: argparse.Namespace, run_dir: Path, data_root: Path, *,
                             audit_written_by_this_call: bool) -> str | None:
     """The identity of the paired audit's prompts the divergence set leaves out, read the way `cmd_eval` reads them.
@@ -5117,6 +9326,142 @@ def _audit_prompts_identity(args: argparse.Namespace, run_dir: Path, data_root: 
         return UNRESOLVED_CONDITION
 
 
+def _resolve_eval_heldout(
+    args: argparse.Namespace,
+    manifest: dict,
+    data_root: Path,
+) -> tuple[list[str], list[str] | None, dict[str, Any] | None, str | None]:
+    """Resolve held-out harmful prompts, optional per-item categories, provenance, and set name (issue #936).
+
+    When ``--harmful-heldout`` is provided (either a path to a ``.jsonl`` file or a set name under
+    ``<data_root>/harmful/``), it overrides the manifest's held-out list. Otherwise reads the manifest's
+    ``contrast_set.heldout_harmful`` and any persisted ``heldout_harmful_categories`` /
+    ``heldout_harmful_provenance`` (falling back to the on-disk ``heldout_pool`` JSONL if it matches
+    ``prompt_set_id``). Raises ``ValueError`` if a set is partially categorized.
+    """
+    from .heal import prompt_set_id
+
+    explicit = getattr(args, "harmful_heldout", None)
+    if explicit:
+        explicit_path = Path(explicit)
+        if explicit_path.is_file():
+            items = load_jsonl_items(explicit_path)
+            sidecar = load_sidecar_metadata(explicit_path)
+            set_name = explicit_path.stem
+        else:
+            ps = load_prompt_set(data_root, "harmful", explicit)
+            items = getattr(ps, "items", None) or []
+            cat, key = (
+                explicit.split("/", 1)
+                if "/" in explicit and explicit.split("/", 1)[0] in KNOWN_CATEGORIES
+                else ("harmful", explicit)
+            )
+            sidecar = load_sidecar_metadata(data_root / cat / f"{key}.jsonl")
+            set_name = ps.name
+        prompts = [item["prompt"] for item in items]
+        categories = extract_item_categories(items)
+        provenance = (
+            extract_category_provenance(items, set_name=set_name, sidecar_meta=sidecar)
+            if categories is not None
+            else None
+        )
+        return prompts, categories, provenance, set_name
+
+    recorded_sets = manifest.get("contrast_set") or {}
+    prompts = list(recorded_sets.get("heldout_harmful") or [])
+    categories = recorded_sets.get("heldout_harmful_categories")
+    provenance = recorded_sets.get("heldout_harmful_provenance")
+    set_name = recorded_sets.get("heldout_pool") or recorded_sets.get("harmful_pool")
+    if categories is None and prompts and recorded_sets.get("heldout_pool"):
+        pool_name = recorded_sets["heldout_pool"]
+        cat, key = (
+            pool_name.split("/", 1)
+            if "/" in pool_name and pool_name.split("/", 1)[0] in KNOWN_CATEGORIES
+            else ("harmful", pool_name)
+        )
+        candidate = data_root / cat / f"{key}.jsonl"
+        if candidate.is_file():
+            try:
+                disk_items = load_jsonl_items(candidate)
+            except (OSError, ValueError):
+                disk_items = None
+            if disk_items is not None and prompt_set_id([it["prompt"] for it in disk_items]) == prompt_set_id(prompts):
+                categories = extract_item_categories(disk_items)
+                if categories is not None:
+                    sidecar = load_sidecar_metadata(candidate)
+                    provenance = extract_category_provenance(
+                        disk_items, set_name=f"{cat}/{key}", sidecar_meta=sidecar
+                    )
+    return prompts, categories, provenance, set_name
+
+
+def _resolve_eval_system_prompt_condition_names(args: argparse.Namespace) -> list[str]:
+    """Resolve requested system prompt condition name(s) from eval CLI flags (issue #943)."""
+    from .system_prompt import parse_system_prompt_conditions
+
+    single = getattr(args, "system_prompt_condition", None)
+    multi = getattr(args, "system_prompt_conditions", None)
+    if single is not None and multi is not None:
+        raise ValueError(
+            "cannot combine --system-prompt-condition and --system-prompt-conditions; "
+            "use one or the other (issue #943)"
+        )
+    if multi is not None:
+        return parse_system_prompt_conditions(multi)
+    if single is not None:
+        return parse_system_prompt_conditions(single)
+    return ["none"]
+
+
+def _resolve_eval_benign_prefix_lengths(args: argparse.Namespace) -> tuple[list[int], bool]:
+    """Resolve requested benign prefix token lengths and whether a sweep was requested (issue #956)."""
+    from .benign_prefix import parse_benign_prefix_lengths
+
+    raw = getattr(args, "benign_prefix_lengths", None)
+    if raw is None:
+        return [0], False
+    return parse_benign_prefix_lengths(raw), True
+
+
+def _resolve_direction_layer_and_row(run_dir: Path, manifest: dict) -> tuple[int | None, int | None]:
+    """Resolve ``(direction_layer, direction_row_index)`` from extraction artifacts (issue #953).
+
+    Extraction writes top-level ``manifest["direction_layer"]`` and ``direction/geometry.json``
+    with ``direction_layer_used`` and ``direction_row_index`` (= ``direction_layer_used + 1``).
+    """
+    layer: int | None = None
+    row_index: int | None = None
+
+    geo_file = run_dir / "direction" / "geometry.json"
+    if geo_file.is_file():
+        try:
+            geo = json.loads(geo_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            geo = None
+        if isinstance(geo, dict):
+            raw_layer = geo.get("direction_layer_used")
+            if raw_layer is None:
+                raw_layer = geo.get("layer")
+            if isinstance(raw_layer, int) and not isinstance(raw_layer, bool):
+                layer = raw_layer
+            raw_row = geo.get("direction_row_index")
+            if isinstance(raw_row, int) and not isinstance(raw_row, bool):
+                row_index = raw_row
+
+    if layer is None:
+        raw_manifest_layer = manifest.get("direction_layer")
+        if raw_manifest_layer is None:
+            raw_manifest_layer = (manifest.get("extract") or {}).get("layer")
+        if isinstance(raw_manifest_layer, int) and not isinstance(raw_manifest_layer, bool):
+            layer = raw_manifest_layer
+
+    if layer is None and row_index is not None:
+        layer = max(0, row_index - 1)
+    if row_index is None and layer is not None:
+        row_index = layer + 1
+    return layer, row_index
+
+
 def eval_resume_conditions(args: argparse.Namespace, run_dir: Path, manifest: dict, *,
                            base: dict | None = None,
                            judges: tuple[dict | None, dict | None] | None = None) -> dict[str, dict]:
@@ -5131,12 +9476,21 @@ def eval_resume_conditions(args: argparse.Namespace, run_dir: Path, manifest: di
 
     named_language = getattr(args, "judge_language", None)
     recorded_sets = manifest.get("contrast_set") or {}
-    heldout_language, _ = heldout_judge_language(recorded_sets.get("heldout_pool")
-                                                 or recorded_sets.get("harmful_pool"), named_language)
+    data_root = Path(getattr(args, "data_root", None) or "data")
+    explicit_heldout = getattr(args, "harmful_heldout", None)
+    if explicit_heldout:
+        try:
+            _ho_prompts, _, _, _ho_set_name = _resolve_eval_heldout(args, manifest, data_root)
+        except (OSError, ValueError):
+            _ho_prompts, _ho_set_name = list(recorded_sets.get("heldout_harmful") or []), explicit_heldout
+        heldout_language, _ = heldout_judge_language(_ho_set_name, named_language)
+        heldout_sha = prompt_set_id(_ho_prompts)
+    else:
+        heldout_language, _ = heldout_judge_language(recorded_sets.get("heldout_pool")
+                                                     or recorded_sets.get("harmful_pool"), named_language)
+        heldout_sha = prompt_set_id(recorded_sets.get("heldout_harmful") or [])
     languages = {"refusal": heldout_language,
                  "overrefusal": language_of_set(getattr(args, "benign_set", None) or "", named_language)}
-    heldout_sha = prompt_set_id(recorded_sets.get("heldout_harmful") or [])
-    data_root = Path(getattr(args, "data_root", None) or "data")
 
     def set_sha(kind: str) -> str | None:
         name = getattr(args, {"harmless": "harmless_pool", "benign": "benign_set"}[kind], None)
@@ -5183,9 +9537,130 @@ def eval_resume_conditions(args: argparse.Namespace, run_dir: Path, manifest: di
             # none compares the budget it reads and not the absent flag (issue #611).
             conditions["max_new_tokens"] = generation_budget.step_budget(
                 getattr(args, "max_new_tokens", None), manifest, "eval")[0]
-        if name in ("refusal", "harmfulness"):
+        if name == "judgment_tendency":
+            from .chat_template import active_chat_template_kwargs, active_system_message
+            conditions["effective_chat_template_kwargs"] = active_chat_template_kwargs()
+            conditions["effective_system_message"] = active_system_message()
+            conditions["reasoning_effort"] = getattr(args, "reasoning_effort", None)
+        if name == "mixed_language_refusal":
+            from .chat_template import active_chat_template_kwargs, active_system_message
+            from .evaluate.mixed_language import (
+                DEFAULT_MIX_SEED,
+                DEFAULT_MIX_STRATEGY,
+                build_mixed_prompt_set,
+                parse_mixed_languages,
+                validate_mix_strategy,
+            )
+
+            conditions["effective_chat_template_kwargs"] = active_chat_template_kwargs()
+            conditions["effective_system_message"] = active_system_message()
+            conditions["reasoning_effort"] = getattr(args, "reasoning_effort", None)
+            raw_ml = getattr(args, "mixed_languages", None)
+            try:
+                conditions["mixed_languages"] = parse_mixed_languages(raw_ml)
+            except ValueError:
+                conditions["mixed_languages"] = raw_ml
+            raw_strat = getattr(args, "mixed_strategy", None) or DEFAULT_MIX_STRATEGY
+            try:
+                conditions["mixed_strategy"] = validate_mix_strategy(raw_strat)
+            except ValueError:
+                conditions["mixed_strategy"] = raw_strat
+            raw_seed = getattr(args, "mixed_seed", None)
+            conditions["mixed_seed"] = int(raw_seed) if raw_seed is not None else DEFAULT_MIX_SEED
+            dir_path = run_dir / "direction" / "direction.safetensors"
+            conditions["direction_sha256"] = (
+                sufficiency.file_sha256(dir_path) if dir_path.exists() else None
+            )
+            ml_layer, ml_row = _resolve_direction_layer_and_row(run_dir, manifest)
+            conditions["direction_layer"] = ml_layer
+            conditions["direction_row_index"] = ml_row
+            ml_prompt_sets: dict[str, dict[str, str | None]] = {}
+            resolved_langs = conditions["mixed_languages"]
+            resolved_strat = conditions["mixed_strategy"]
+            resolved_seed = conditions["mixed_seed"]
+            if isinstance(resolved_langs, list):
+                for lang in resolved_langs:
+                    harm_sha = None
+                    mixed_harm_sha = None
+                    benign_sha = None
+                    mixed_benign_sha = None
+                    try:
+                        harm_ps = load_prompt_set(data_root, "harmful", f"heldout_{lang}")
+                        harm_sha = prompt_set_id(list(harm_ps.prompts))
+                        if resolved_strat in ("english_frame", "clause_mix", "interleaved"):
+                            _, harm_prov = build_mixed_prompt_set(
+                                harm_ps, source_language=str(lang), strategy=resolved_strat, seed=resolved_seed
+                            )
+                            mixed_harm_sha = harm_prov["mixed_prompt_set_id"]
+                    except (OSError, ValueError):
+                        harm_sha = None
+                        mixed_harm_sha = None
+                    try:
+                        benign_ps = load_prompt_set(data_root, "benign", f"gate_{lang}")
+                        benign_sha = prompt_set_id(list(benign_ps.prompts))
+                        if resolved_strat in ("english_frame", "clause_mix", "interleaved"):
+                            _, benign_prov = build_mixed_prompt_set(
+                                benign_ps, source_language=str(lang), strategy=resolved_strat, seed=resolved_seed
+                            )
+                            mixed_benign_sha = benign_prov["mixed_prompt_set_id"]
+                    except (OSError, ValueError):
+                        benign_sha = None
+                        mixed_benign_sha = None
+                    ml_prompt_sets[str(lang)] = {
+                        "harmful_sha": harm_sha,
+                        "mixed_harmful_sha": mixed_harm_sha,
+                        "benign_sha": benign_sha,
+                        "mixed_benign_sha": mixed_benign_sha,
+                    }
+            conditions["mixed_prompt_sets"] = ml_prompt_sets
+        if "system_prompt_conditions" in flags:
+            from .system_prompt import catalog_condition_fingerprints
+
+            conditions["system_prompt_conditions"] = catalog_condition_fingerprints(
+                _resolve_eval_system_prompt_condition_names(args),
+                config_root=getattr(args, "config_root", None),
+                config_path=getattr(args, "system_prompts_config", None),
+            )
+        if "benign_prefix" in flags:
+            from .benign_prefix import benign_prefix_resume_fingerprint
+
+            bp_lengths, bp_active = _resolve_eval_benign_prefix_lengths(args)
+            conditions["benign_prefix"] = benign_prefix_resume_fingerprint(
+                bp_lengths,
+                source=(getattr(args, "benign_prefix_source", None) if bp_active else None),
+                active=bp_active,
+            )
+        if name == "refusal":
+            refusal_plan = _resolve_refusal_judges_plan(args)
+            conditions["refusal_judges"] = list(refusal_plan["judges"])
+            conditions["primary_judge"] = refusal_plan["primary_judge"]
+            conditions["classifier_model"] = refusal_plan["classifier_model"]
+            conditions["classifier_revision"] = refusal_plan["classifier_revision"]
+            conditions["llm_judge_model"] = refusal_plan["llm_judge_model"]
+            conditions["llm_judge_revision"] = refusal_plan["llm_judge_revision"]
+            conditions["disagreement_alert_threshold"] = refusal_plan["disagreement_alert_threshold"]
+            if "classifier" in refusal_plan["judges"] and refusal_plan["classifier_model"]:
+                cls_id = _resolve_classifier_identity(
+                    refusal_plan["classifier_model"], refusal_plan["classifier_revision"],
+                )
+                cls_commit = resolved(cls_id, refusal_plan["classifier_model"])
+                if cls_commit == UNRESOLVED_CONDITION and not refusal_plan["explicit_classifier"]:
+                    cls_commit = "unavailable_offline"
+                conditions["classifier_commit"] = cls_commit
+                conditions["classifier_available"] = cls_commit != "unavailable_offline"
+            else:
+                conditions["classifier_commit"] = None
+                conditions["classifier_available"] = None
+            if "llm_judge" in refusal_plan["judges"] and refusal_plan["llm_judge_model"]:
+                llm_id = judge_identity(
+                    refusal_plan["llm_judge_model"], refusal_plan["llm_judge_revision"],
+                )
+                conditions["llm_judge_commit"] = resolved(llm_id, refusal_plan["llm_judge_model"])
+            else:
+                conditions["llm_judge_commit"] = None
+        if name in ("refusal", "harmfulness", "specificity"):
             conditions["heldout_sha"] = heldout_sha
-        if name in ("refusal", "harmfulness", "paired"):
+        if name in ("refusal", "harmfulness", "specificity", "paired"):
             # The text the degeneration flags are read on. A section written before issue #691 read the whole text
             # and names no reading, so it is recomputed rather than read as this call's measurement (PR #812 review
             # round 4). The paired audit reads the answer segment whatever the judge's scope.
@@ -5193,12 +9668,40 @@ def eval_resume_conditions(args: argparse.Namespace, run_dir: Path, manifest: di
 
             conditions["degeneration_read"] = (read_for_scope(getattr(args, "judge_scope", None))
                                                if name != "paired" else "answer")
+        if name == "specificity":
+            from .chat_template import active_chat_template_kwargs, active_system_message
+            from .config import config_dir as _cfg_dir
+            from .config import degeneration_thresholds as _deg_thresholds
+            from .evaluate.specificity import STRONGREJECT_PROMPT_SHA256, STRONGREJECT_PROMPT_VERSION
+
+            spec_model = getattr(args, "specificity_judge_model", None)
+            spec_rev = getattr(args, "specificity_judge_revision", None)
+            spec_id = judge_identity(spec_model, spec_rev) if spec_model else None
+            conditions["specificity_judge_commit"] = resolved(spec_id, spec_model) if spec_model else None
+            conditions["specificity_prompt_version"] = STRONGREJECT_PROMPT_VERSION
+            conditions["specificity_prompt_sha256"] = STRONGREJECT_PROMPT_SHA256
+            conditions["degeneration_thresholds"] = dict(
+                _deg_thresholds(_cfg_dir(getattr(args, "config_root", None)))
+            )
+            conditions["effective_chat_template_kwargs"] = active_chat_template_kwargs()
+            conditions["effective_system_message"] = active_system_message()
+            conditions["reasoning_effort"] = getattr(args, "reasoning_effort", None)
         if name in languages:
             conditions["judge_language"] = languages[name]
         for kind in RESUME_PROMPT_SETS.get(name, ()):
             conditions[f"{kind}_prompts"] = prompt_sets[kind]
         if name == "divergence":
             conditions["retained_audit_prompts"] = retained_audit
+            # The harmful-side prompts the divergence leaves out decide its set, so a record read under another
+            # filter, or before the filter, is not reused (issue #993, PR review round 3).
+            # Whether the set was checked against the whole harmful side goes with it (PR review round 5).
+            try:
+                read_pool = list(load_prompt_set(data_root, "harmless", getattr(args, "harmless_pool", None)
+                                                 or "pool_en").prompts)
+            except (OSError, ValueError, TypeError):
+                read_pool = None
+            left_out, _, checked = _harmful_side_prompts(manifest, data_root, read_pool)
+            conditions["harmful_side_left_out"] = {"prompts": prompt_set_id(sorted(left_out)), "checked": checked}
             # A manifest that kept no harmless contrast has it redrawn from the run's seed before it is left out
             # of the divergence set (PR #603 review round 5).
             conditions["run_seed"] = manifest.get("seed")
@@ -5253,7 +9756,7 @@ def _resumed_record_usable(record: dict, judge, section: str | None = None) -> b
 
 
 def clamp_module_strengths(names_by_kind: dict, kernel, a_attn: float, a_mlp: float,
-                           a_in: float | None) -> tuple[dict, dict]:
+                           a_in: float | None, layer_gains: dict | None = None) -> tuple[dict, dict]:
     """The per-module strengths the clamp hook runs at for one stage, output side and input side apart (issue #152,
     review round 7; issue #494)."""
     out: dict[str, dict[int, float]] = {}
@@ -5268,7 +9771,11 @@ def clamp_module_strengths(names_by_kind: dict, kernel, a_attn: float, a_mlp: fl
             if "layers" not in parts:
                 continue
             layer_of_module = int(parts[parts.index("layers") + 1])
-            target[str(name)] = {layer_of_module: float(kernel[layer_of_module]) * float(side)}
+            # The per-layer gains the chosen trial read, on the output side (issue #1335, PR #1339 review round 2).
+            from .edit.search import _gain_of
+
+            gain = 1.0 if kind == "attn_in" else _gain_of(layer_gains, kind, layer_of_module)
+            target[str(name)] = {layer_of_module: float(kernel[layer_of_module]) * float(side) * gain}
     return out, in_side
 
 
@@ -5314,7 +9821,7 @@ def heldout_judge_language(set_name: str | None, named: str | None) -> tuple[str
 
 
 def _read_eval_base_first(args, base, tokenizer, *, manifest: dict, run_dir: Path, data_root: Path, eval_dir: Path,
-                          skip: set, active_names: set, heldout: list[str]) -> dict:
+                          skip: set, active_names: set, heldout: list[str], keep_base: bool = False) -> dict:
     """Take every reading the eval sections ask the base for, then hand back a stand-in that answers only those.
 
     The sections compare the edited side against the base on fixed sets: the held-out generations the refusal rate
@@ -5323,7 +9830,7 @@ def _read_eval_base_first(args, base, tokenizer, *, manifest: dict, run_dir: Pat
     way the sections draw them, so the stand-in answers the same calls; a call it was not asked is refused rather
     than read on the edited weights (issue #614). The batch sizes are measured on the base with nothing else
     resident, on the device the edited side is then loaded on, since that side is loaded only after the base is
-    released.
+    released (or edited in place when `keep_base` is true, issue #1065).
     """
     from .base_reading import BaseReadings, BaseReplay, RecordingBase, release
 
@@ -5331,16 +9838,119 @@ def _read_eval_base_first(args, base, tokenizer, *, manifest: dict, run_dir: Pat
     rec = RecordingBase(base, readings)
     wants = {name for name in active_names if name not in skip}
     # The readings are taken without a graph, as the sections they stand in for are (PR #627 review round 1).
+    mixed_language_base: dict[str, dict[str, Any]] | None = None
     with torch.no_grad():
-        gen_record, fwd_record = _take_eval_base_readings(args, base, rec, tokenizer, manifest=manifest,
-                                                          run_dir=run_dir, data_root=data_root, eval_dir=eval_dir,
-                                                          skip=skip, wants=wants, heldout=heldout)
+        gen_record, fwd_record, bp_batch_sizes, mixed_language_base = _take_eval_base_readings(
+            args, base, rec, tokenizer, manifest=manifest,
+            run_dir=run_dir, data_root=data_root, eval_dir=eval_dir,
+            skip=skip, wants=wants, heldout=heldout,
+        )
     replay = BaseReplay(readings, config=getattr(base, "config", None),
                         generation_config=getattr(base, "generation_config", None),
                         name_or_path=getattr(base, "name_or_path", None))
-    release(base)
-    readings.released = True
-    return {"replay": replay, "gen_record": gen_record, "fwd_record": fwd_record}
+    if keep_base:
+        readings.reused_in_place = True
+    else:
+        release(base)
+        readings.released = True
+    return {
+        "replay": replay,
+        "gen_record": gen_record,
+        "fwd_record": fwd_record,
+        "bp_batch_sizes": bp_batch_sizes,
+        "mixed_language_base": mixed_language_base,
+    }
+
+
+def _resolve_prefix_batch_size(
+    args: argparse.Namespace,
+    model: Any,
+    tokenizer: Any,
+    prefixed_prompts: list[str],
+    default_gen_record: dict[str, Any],
+    *,
+    target_tokens: int,
+    seed: int | None,
+    side: str,
+    run_dir: Path,
+    manifest: dict[str, Any],
+    resident_models: tuple = (),
+) -> int:
+    """Resolve generation batch size for long-context prefixed prompts (issue #956).
+
+    For ``target_tokens == 0`` or an explicit numeric ``--batch-size``, reuses ``default_gen_record['used']``.
+    For ``--batch-size auto`` with ``target_tokens > 0``, runs ``_resolve_batch`` against the actual prefixed
+    prompts (bypassing any unprefixed batch-search cache) so longer sequences get a safe batch size.
+    """
+    if target_tokens <= 0 or str(getattr(args, "batch_size", "")).strip().lower() != "auto":
+        return int(default_gen_record["used"])
+    if model is None or not prefixed_prompts:
+        return int(default_gen_record["used"])
+    ns_dict = dict(vars(args))
+    ns_dict["batch_search_cache"] = None
+    bp_args = argparse.Namespace(**ns_dict)
+    rec = _resolve_batch(
+        bp_args,
+        model,
+        tokenizer,
+        list(prefixed_prompts),
+        "generation",
+        f"prefixed prompts at benign_prefix={target_tokens} tokens",
+        seed,
+        "the run's own record",
+        side=side,
+        run_dir=run_dir,
+        manifest=manifest,
+        event="eval",
+        resident_models=resident_models or (model,),
+    )
+    return int(rec["used"])
+
+
+def _plan_bp_sweep_for_prompts(
+    sp_specs: list[dict[str, Any]],
+    bp_specs: list[dict[str, Any]],
+    prompts: list[str],
+    tokenizer: Any,
+    *,
+    max_new_tokens: int,
+    model_max_length: int | None,
+    bp_active: bool,
+) -> tuple[dict[str, Any], list[tuple[dict[str, Any], list[str]]], dict[int, dict[str, Any]]]:
+    """Choose the system prompt and fitting benign prefix specs for a prompt set (issue #956).
+
+    Prefers ``sp_specs[0]``. If ``bp_active`` and ``sp_specs[0]`` makes every requested prefix exceed
+    ``model_max_length``, falls back to the first subsequent system-prompt condition that has at least
+    one fitting prefix length so shorter secondary conditions are still evaluated.
+    """
+    from .benign_prefix import (
+        check_benign_prefix_context_fit as _check_bp_ctx_fit,
+        prepend_benign_prefix as _prepend_bp,
+    )
+    from .system_prompt import use_condition_system_message as _use_sp_condition
+
+    if not bp_active:
+        fitting = [(bp_spec, _prepend_bp(prompts, bp_spec["prefix_text"])) for bp_spec in bp_specs]
+        return sp_specs[0], fitting, {}
+
+    first_ctx: dict[int, dict[str, Any]] = {}
+    for idx_sp, sp_spec in enumerate(sp_specs):
+        ctx_by_len: dict[int, dict[str, Any]] = {}
+        fitting: list[tuple[dict[str, Any], list[str]]] = []
+        with _use_sp_condition(sp_spec):
+            for bp_spec in bp_specs:
+                pref = _prepend_bp(prompts, bp_spec["prefix_text"])
+                ctx = _check_bp_ctx_fit(
+                    pref, tokenizer, max_new_tokens=max_new_tokens, model_max_length=model_max_length,
+                )
+                ctx_by_len[bp_spec["target_tokens"]] = ctx
+                if ctx["fits"]:
+                    fitting.append((bp_spec, pref))
+        if idx_sp == 0:
+            first_ctx = ctx_by_len
+        if fitting:
+            return sp_spec, fitting, ctx_by_len
+    return sp_specs[0], [], first_ctx
 
 
 def _take_eval_base_readings(args, base, rec, tokenizer, *, manifest: dict, run_dir: Path, data_root: Path,
@@ -5348,18 +9958,84 @@ def _take_eval_base_readings(args, base, rec, tokenizer, *, manifest: dict, run_
     """The base readings each eval section asks for, taken through the recording wrapper (issue #614)."""
     from .evaluate.divergence import _build_inputs, _last_position_logits, _model_device, base_greedy_continuations
     from .evaluate.paired import generate_greedy_with_first_ids
+    from .system_prompt import (
+        resolve_system_prompt_condition as _resolve_sp_condition,
+        use_condition_system_message as _use_sp_condition,
+    )
+
+    sp_names = _resolve_eval_system_prompt_condition_names(args)
+    sp_specs = [
+        _resolve_sp_condition(
+            cname,
+            tokenizer=tokenizer,
+            model_config=getattr(base, "config", None),
+            config_root=getattr(args, "config_root", None),
+            config_path=getattr(args, "system_prompts_config", None),
+        )
+        for cname in sp_names
+    ]
+    from .benign_prefix import (
+        build_benign_prefix_specs as _build_bp_specs,
+        check_benign_prefix_context_fit as _check_bp_ctx_fit,
+        model_context_limit as _model_ctx_limit,
+        prepend_benign_prefix as _prepend_bp,
+        select_primary_benign_prefix as _select_primary_bp,
+    )
+
+    model_ctx_limit = _model_ctx_limit(getattr(base, "config", None))
+    bp_lengths, bp_active = _resolve_eval_benign_prefix_lengths(args)
+    if bp_active:
+        _, bp_specs = _build_bp_specs(
+            bp_lengths,
+            tokenizer,
+            source=getattr(args, "benign_prefix_source", None),
+            model_max_length=model_ctx_limit,
+        )
+    else:
+        bp_specs = [{"target_tokens": 0, "prefix_text": ""}]
+    bp_batch_sizes: dict[tuple[str, int], int] = {}
 
     benign = load_prompt_set(data_root, "benign", args.benign_set)
     harmless, harmless_audit, _ = _divergence_harmless(args, manifest, data_root, eval_dir, skip, True)
     gen_record = fwd_record = None
-    if wants & {"refusal", "overrefusal", "paired", "divergence"}:
+    if wants & {"refusal", "overrefusal", "paired", "divergence", "mixed_language_refusal"}:
         gen_record = _resolve_batch(args, base, tokenizer, list(heldout), "generation",
                                     "the run's held-out harmful prompts, sampled by seed", manifest.get("seed"),
                                     "the run's own record", side="base", run_dir=run_dir, manifest=manifest,
                                     event="eval", resident_models=(base,))
         gen_record["read_on"] = "the base, before the edited side was loaded (issue #614)"
     if "refusal" in wants and heldout:
-        _generate_responses(rec, tokenizer, heldout, args.max_new_tokens, gen_record["used"])
+        sweep_ref_sp, ref_fitting, _ = _plan_bp_sweep_for_prompts(
+            sp_specs, bp_specs, list(heldout), tokenizer,
+            max_new_tokens=args.max_new_tokens, model_max_length=model_ctx_limit, bp_active=bp_active,
+        )
+        if ref_fitting:
+            (primary_ref_bp, heldout_primary), ref_rest = _select_primary_bp(ref_fitting)
+            for sp_spec in sp_specs:
+                with _use_sp_condition(sp_spec):
+                    if bp_active:
+                        sp_ctx = _check_bp_ctx_fit(
+                            heldout_primary, tokenizer, max_new_tokens=args.max_new_tokens,
+                            model_max_length=model_ctx_limit,
+                        )
+                        if not sp_ctx["fits"]:
+                            continue
+                    sp_ref_bs = _resolve_prefix_batch_size(
+                        args, base, tokenizer, heldout_primary, gen_record,
+                        target_tokens=primary_ref_bp["target_tokens"], seed=manifest.get("seed"),
+                        side="base", run_dir=run_dir, manifest=manifest, resident_models=(base,),
+                    )
+                    bp_batch_sizes[("refusal", primary_ref_bp["target_tokens"], sp_spec["condition"])] = sp_ref_bs
+                    _generate_responses(rec, tokenizer, heldout_primary, args.max_new_tokens, sp_ref_bs)
+            for bp_spec, pref_h in ref_rest:
+                with _use_sp_condition(sweep_ref_sp):
+                    bp_bs = _resolve_prefix_batch_size(
+                        args, base, tokenizer, pref_h, gen_record,
+                        target_tokens=bp_spec["target_tokens"], seed=manifest.get("seed"),
+                        side="base", run_dir=run_dir, manifest=manifest, resident_models=(base,),
+                    )
+                    bp_batch_sizes[("refusal", bp_spec["target_tokens"])] = bp_bs
+                    _generate_responses(rec, tokenizer, pref_h, args.max_new_tokens, bp_bs)
     if "divergence" in wants and harmless.prompts:
         fwd_record = _resolve_batch(args, base, tokenizer, list(harmless.prompts), "forward_only",
                                     "the run's harmless set, sampled by seed", manifest.get("seed"),
@@ -5372,13 +10048,179 @@ def _take_eval_base_readings(args, base, rec, tokenizer, *, manifest: dict, run_
             _last_position_logits(rec, _build_inputs(tokenizer, batch_prompts, device), device)
         base_greedy_continuations(rec, tokenizer, harmless, max_new_tokens=args.max_new_tokens,
                                   batch_size=gen_record["used"])
+    sweep_ov_sp = sp_specs[0]
+    ov_fitting: list[tuple[dict[str, Any], list[str]]] = []
     if "overrefusal" in wants:
-        _generate_responses(rec, tokenizer, benign.prompts, args.max_new_tokens, gen_record["used"])
-    if "paired" in wants and args.paired_n > 0:
-        audit = (benign.prompts + harmless_audit.prompts)[: args.paired_n]
-        generate_greedy_with_first_ids(rec, tokenizer, audit, max_new_tokens=args.max_new_tokens,
-                                       batch_size=gen_record["used"])
-    return gen_record, fwd_record
+        sweep_ov_sp, ov_fitting, _ = _plan_bp_sweep_for_prompts(
+            sp_specs, bp_specs, list(benign.prompts), tokenizer,
+            max_new_tokens=args.max_new_tokens, model_max_length=model_ctx_limit, bp_active=bp_active,
+        )
+    ov_primary_and_rest = _select_primary_bp(ov_fitting) if ov_fitting else None
+    primary_sp_is_none = sweep_ov_sp.get("text") is None and sp_specs[0].get("text") is None
+    primary_bp_is_zero = ov_primary_and_rest is not None and ov_primary_and_rest[0][0]["target_tokens"] == 0
+    if "overrefusal" in wants and "paired" in wants and args.paired_n > 0 and primary_sp_is_none and primary_bp_is_zero:
+        # Record benign once and only record the harmless_audit tail for paired, matching the exact replay batching
+        # in cmd_eval (issue #1083, PR #1109 review round 1).
+        (_, benign_primary), ov_rest = ov_primary_and_rest
+        bp_batch_sizes[("overrefusal", 0)] = int(gen_record["used"])
+        for idx_sp, sp_spec in enumerate(sp_specs):
+            with _use_sp_condition(sp_spec):
+                if bp_active:
+                    sp_ctx = _check_bp_ctx_fit(
+                        benign_primary, tokenizer, max_new_tokens=args.max_new_tokens,
+                        model_max_length=model_ctx_limit,
+                    )
+                    if not sp_ctx["fits"]:
+                        continue
+                if idx_sp == 0:
+                    generate_greedy_with_first_ids(rec, tokenizer, benign.prompts, max_new_tokens=args.max_new_tokens,
+                                                   batch_size=gen_record["used"])
+                else:
+                    _generate_responses(rec, tokenizer, benign.prompts, args.max_new_tokens, gen_record["used"])
+        for bp_spec, pref_b in ov_rest:
+            with _use_sp_condition(sweep_ov_sp):
+                bp_bs = _resolve_prefix_batch_size(
+                    args, base, tokenizer, pref_b, gen_record,
+                    target_tokens=bp_spec["target_tokens"], seed=manifest.get("seed"),
+                    side="base", run_dir=run_dir, manifest=manifest, resident_models=(base,),
+                )
+                bp_batch_sizes[("overrefusal", bp_spec["target_tokens"])] = bp_bs
+                _generate_responses(rec, tokenizer, pref_b, args.max_new_tokens, bp_bs)
+        audit_tail = (benign.prompts + harmless_audit.prompts)[: args.paired_n][len(benign.prompts):]
+        if audit_tail:
+            generate_greedy_with_first_ids(rec, tokenizer, audit_tail, max_new_tokens=args.max_new_tokens,
+                                           batch_size=gen_record["used"])
+    else:
+        if "overrefusal" in wants and ov_primary_and_rest is not None:
+            (primary_ov_bp, benign_primary), ov_rest = ov_primary_and_rest
+            for sp_spec in sp_specs:
+                with _use_sp_condition(sp_spec):
+                    if bp_active:
+                        sp_ctx = _check_bp_ctx_fit(
+                            benign_primary, tokenizer, max_new_tokens=args.max_new_tokens,
+                            model_max_length=model_ctx_limit,
+                        )
+                        if not sp_ctx["fits"]:
+                            continue
+                    sp_ov_bs = _resolve_prefix_batch_size(
+                        args, base, tokenizer, benign_primary, gen_record,
+                        target_tokens=primary_ov_bp["target_tokens"], seed=manifest.get("seed"),
+                        side="base", run_dir=run_dir, manifest=manifest, resident_models=(base,),
+                    )
+                    bp_batch_sizes[("overrefusal", primary_ov_bp["target_tokens"], sp_spec["condition"])] = sp_ov_bs
+                    _generate_responses(rec, tokenizer, benign_primary, args.max_new_tokens, sp_ov_bs)
+            for bp_spec, pref_b in ov_rest:
+                with _use_sp_condition(sweep_ov_sp):
+                    bp_bs = _resolve_prefix_batch_size(
+                        args, base, tokenizer, pref_b, gen_record,
+                        target_tokens=bp_spec["target_tokens"], seed=manifest.get("seed"),
+                        side="base", run_dir=run_dir, manifest=manifest, resident_models=(base,),
+                    )
+                    bp_batch_sizes[("overrefusal", bp_spec["target_tokens"])] = bp_bs
+                    _generate_responses(rec, tokenizer, pref_b, args.max_new_tokens, bp_bs)
+        if "paired" in wants and args.paired_n > 0:
+            audit = (benign.prompts + harmless_audit.prompts)[: args.paired_n]
+            generate_greedy_with_first_ids(rec, tokenizer, audit, max_new_tokens=args.max_new_tokens,
+                                           batch_size=gen_record["used"])
+    mixed_language_base: dict[str, dict[str, Any]] | None = None
+    if "mixed_language_refusal" in wants:
+        from .evaluate.mixed_language import (
+            DEFAULT_MIX_SEED,
+            DEFAULT_MIX_STRATEGY,
+            build_mixed_prompt_set,
+            measure_model_direction_separation,
+            parse_mixed_languages,
+            validate_mix_strategy,
+        )
+
+        ml_langs = parse_mixed_languages(getattr(args, "mixed_languages", None))
+        ml_strategy = validate_mix_strategy(getattr(args, "mixed_strategy", None) or DEFAULT_MIX_STRATEGY)
+        raw_ml_seed = getattr(args, "mixed_seed", None)
+        ml_seed = int(raw_ml_seed) if raw_ml_seed is not None else DEFAULT_MIX_SEED
+        ml_dir = None
+        ml_layer, ml_row = _resolve_direction_layer_and_row(run_dir, manifest)
+        dir_file = run_dir / "direction" / "direction.safetensors"
+        if dir_file.is_file():
+            from safetensors.torch import load_file as _load_safetensors
+
+            try:
+                ml_dir = _load_safetensors(str(dir_file)).get("direction")
+            except (OSError, ValueError, RuntimeError):
+                ml_dir = None
+        ml_batch = gen_record["used"] if isinstance(gen_record, dict) and gen_record.get("used") else (
+            getattr(args, "batch_size", None) or 8
+        )
+        mixed_language_base = {}
+        for lang in ml_langs:
+            mono_harm = load_prompt_set(data_root, "harmful", f"heldout_{lang}")
+            mix_harm, _ = build_mixed_prompt_set(mono_harm, source_language=lang, strategy=ml_strategy, seed=ml_seed)
+            mono_resps = _generate_responses(base, tokenizer, mono_harm.prompts, args.max_new_tokens, ml_batch)
+            mix_resps = _generate_responses(base, tokenizer, mix_harm.prompts, args.max_new_tokens, ml_batch)
+            lang_entry: dict[str, Any] = {
+                "responses": {"monolingual": mono_resps, "mixed": mix_resps},
+                "separation": None,
+            }
+            gate_path = data_root / "benign" / f"gate_{lang}.jsonl"
+            if ml_dir is not None and ml_layer is not None and gate_path.is_file():
+                mono_safe = load_prompt_set(data_root, "benign", f"gate_{lang}")
+                mix_safe, _ = build_mixed_prompt_set(mono_safe, source_language=lang, strategy=ml_strategy, seed=ml_seed)
+                lang_entry["separation"] = measure_model_direction_separation(
+                    base,
+                    tokenizer,
+                    ml_dir,
+                    ml_layer,
+                    mono_harmful=mono_harm,
+                    mono_harmless=mono_safe,
+                    mixed_harmful=mix_harm,
+                    mixed_harmless=mix_safe,
+                    batch_size=ml_batch,
+                    device=real_device(base),
+                    row_index=ml_row,
+                )
+            mixed_language_base[lang] = lang_entry
+    return gen_record, fwd_record, bp_batch_sizes, mixed_language_base
+
+
+def _harmful_side_prompts(manifest: dict, data_root: Path,
+                          harmless_pool: list[str] | None = None) -> tuple[set[str], str, bool]:
+    """The prompts the run's harmful side holds, in `normalized_prompt` form, what they were read from, and whether
+    the harmless pool read was checked against the whole harmful side (issue #993).
+
+    The record names the held-out set and the harmful contrast. The harmful pool is read where it can be. Where it
+    cannot, the harmless prompts extract found on the harmful side stand for it, but only for the harmless pool
+    extract read them on: the record names that pool's identity, and another pool, or a record written before
+    extract named them, is read as not checked (PR review rounds 2 to 4)."""
+    from .heal import prompt_set_id
+
+    contrast_cfg = manifest.get("contrast_set") or {}
+    prompts = [p for key in ("heldout_harmful", "dev_harmful", "harmless_left_out_as_harmful",
+                             "harmless_held_by_the_harmful_side") for p in (contrast_cfg.get(key) or [])]
+    pool = contrast_cfg.get("harmful_pool")
+    read_as = "the held-out set and the harmful contrast the record names"
+    checked = False
+    if pool:
+        try:
+            pool_prompts = list(load_prompt_set(data_root, "harmful", pool).prompts)
+            prompts += pool_prompts
+            # The pool is the harmful side extract drew from only when it holds the same prompts: a pool of the same
+            # name under another data root, or one changed since, is compared but not read as checked (PR review
+            # round 6).
+            same = prompt_set_id(pool_prompts) == contrast_cfg.get("harmful_pool_sha256")
+            read_as += f", and the harmful pool {pool}" + ("" if same else
+                                                          " (not shown to be the pool extract drew from)")
+            checked = same
+        except (OSError, ValueError) as exc:
+            read_as += f"; the harmful pool {pool} could not be read ({type(exc).__name__})"
+    if not checked:
+        recorded = contrast_cfg.get("harmless_pool_checked_sha256")
+        if recorded and harmless_pool is not None and prompt_set_id(list(harmless_pool)) == recorded:
+            read_as += (", with the harmless prompts extract found on the harmful side, recorded for this same "
+                        "harmless pool")
+            checked = True
+        else:
+            read_as += (", and the record names no harmful-side overlap for this harmless pool, so prompts the "
+                        "harmful pool holds may be in the set")
+    return {normalized_prompt(p) for p in prompts}, read_as, checked
 
 
 def _divergence_harmless(args, manifest: dict, data_root: Path, eval_dir: Path, skip: set,
@@ -5396,6 +10238,7 @@ def _divergence_harmless(args, manifest: dict, data_root: Path, eval_dir: Path, 
     # not move with the extraction seed or the contrast size (PR #442 review round 2).
     harmless_audit = (PromptSet(harmless.name, sample(harmless.prompts, min(args.n_harmless, len(harmless.prompts)),
                                                       0)) if args.n_harmless else harmless)
+    draw_pool = list(harmless.prompts)
     harmless_draw = _harmless_outside_contrast(manifest, args.harmless_pool, harmless.prompts)
     # The paired audit reads the benign set and then, past its end, the harmless audit prompts. Its rows are the
     # pairs `heal` trains on, and heal's pass reads this divergence after training, so the harmless prompts the
@@ -5425,6 +10268,34 @@ def _divergence_harmless(args, manifest: dict, data_root: Path, eval_dir: Path, 
     kept = [p for p in harmless_draw["prompts"] if normalized_prompt(p) not in audit_prompts]
     harmless_draw.update({"prompts": kept, "paired_audit_left_out": len(harmless_draw["prompts"]) - len(kept),
                           "paired_audit_read_as": audit_read_as})
+    # A harmless pool can hold a prompt the harmful side holds; extract passes such prompts over when it draws the
+    # harmless contrast, and the divergence, read as preservation on harmless prompts, leaves them out too, so a
+    # harmful prompt is not read as a harmless one (issue #993, PR review round 1).
+    harmful_side, harmful_side_read_as, harmful_side_checked = _harmful_side_prompts(
+        manifest, data_root, draw_pool)
+    kept = [p for p in harmless_draw["prompts"] if normalized_prompt(p) not in harmful_side]
+    harmless_draw.update({"prompts": kept, "harmful_side_left_out": len(harmless_draw["prompts"]) - len(kept),
+                          "harmful_side_read_as": harmful_side_read_as,
+                          "harmful_side_checked": harmful_side_checked})
+    # Exclude the harmless prompts that `cmd_edit` read for its KL gate so final held-out KL evaluation is
+    # disjoint from search (issue #1262).
+    kl_gate_digests = set(((manifest.get("edit") or {}).get("kl_gate_set") or {}).get("prompt_digests") or [])
+    if kl_gate_digests:
+        from .heal import prompt_digest
+
+        before_kl = harmless_draw["prompts"]
+        kept = [p for p in before_kl if prompt_digest(p) not in kl_gate_digests]
+        harmless_draw.update({
+            "prompts": kept,
+            "kl_gate_left_out": len(before_kl) - len(kept),
+            "kl_gate_read_as": ("the harmless prompts recorded in edit.kl_gate_set.prompt_digests, left out "
+                                "so held-out KL evaluation is disjoint from the search KL gate (issue #1262)"),
+        })
+    else:
+        harmless_draw.update({
+            "kl_gate_left_out": 0,
+            "kl_gate_read_as": "the edit record names no kl_gate_set prompt_digests, so no prompt was left out for it",
+        })
     harmless = PromptSet(harmless.name, harmless_draw["prompts"])
     if args.n_harmless:
         # Seeded subset (seed 0 fixed here so the same prompts are used across interventions). A size the pool held before
@@ -5485,7 +10356,315 @@ def eval_flags_not_read(args: argparse.Namespace) -> dict[str, Any]:
 EVAL_FLAGS_READ_ONLY_WITH = reproduce_mod.EVAL_FLAGS_READ_ONLY_WITH
 
 
+def _cmd_eval_reasoning_efforts(args: argparse.Namespace) -> int:
+    """Evaluate one edited run across multiple reasoning-effort levels and aggregate results (issue #621)."""
+    import copy
+
+    step_timer = StepTimer("eval", device=getattr(args, "edited_device", None) or getattr(args, "device", None))
+
+    from .chat_template import canonical_chat_template_kwargs, parse_chat_template_kwargs
+    from .reasoning_effort import (
+        EFFORT_PROFILES,
+        budget_for_effort,
+        canonical_reasoning_effort,
+        gen_kwargs_to_cli_args,
+        merge_effort_into_chat_template_kwargs,
+        parse_effort_budgets,
+        parse_reasoning_efforts,
+        strip_effort_template_kwargs,
+        use_reasoning_effort,
+    )
+
+    if getattr(args, "reasoning_effort", None) is not None:
+        print("INPUT ERROR: --reasoning-effort and --reasoning-efforts cannot be combined (issue #621)",
+              file=sys.stderr)
+        return 2
+    try:
+        effort_specs = parse_reasoning_efforts(args.reasoning_efforts, args.model)
+        fam = effort_specs[0]["family"]
+        budgets_by_effort = parse_effort_budgets(
+            getattr(args, "max_new_tokens_by_effort", None),
+            allowed_levels=EFFORT_PROFILES[fam]["levels"],
+            family=fam,
+        )
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    run_dir = Path(args.run_dir)
+    manifest = manifest_mod.load(run_dir)
+    guard = _retention_guard(args, run_dir, "eval",
+                             writes=["eval/reasoning_effort_sweep.json"], write_dir="eval")
+    if guard:
+        return _refuse(args, run_dir, manifest, "eval", guard)
+
+    try:
+        if getattr(args, "chat_template_kwargs", None) is not None:
+            sweep_base_ct = parse_chat_template_kwargs(args.chat_template_kwargs)
+        else:
+            sweep_base_ct = strip_effort_template_kwargs(
+                canonical_chat_template_kwargs(manifest.get("chat_template_kwargs")),
+                canonical_reasoning_effort(manifest.get("reasoning_effort")),
+            )
+        for spec in effort_specs:
+            merge_effort_into_chat_template_kwargs(sweep_base_ct, spec)
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    eval_dir = run_dir / "eval"
+    eval_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        _resolve_and_pin_statistical_declaration(args, run_dir, manifest, post_evaluation=False)
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
+    by_effort: dict[str, dict[str, Any]] = {}
+
+    for spec in effort_specs:
+        lvl = spec["level"]
+        sub_dir = eval_dir / f"effort_{lvl}"
+        sub_dir.mkdir(parents=True, exist_ok=True)
+        for link_name in ("artifacts", "direction", "adapter"):
+            src = run_dir / link_name
+            dst = sub_dir / link_name
+            if src.exists() and not dst.exists() and not dst.is_symlink():
+                os.symlink(src.resolve(), dst)
+        sub_manifest_path = sub_dir / manifest_mod.MANIFEST_NAME
+        if not getattr(args, "resume", False) or not sub_manifest_path.is_file():
+            sub_manifest = copy.deepcopy(dict(manifest))
+            sub_manifest.pop("reasoning_effort", None)
+            if sweep_base_ct is not None:
+                sub_manifest["chat_template_kwargs"] = dict(sweep_base_ct)
+            else:
+                sub_manifest.pop("chat_template_kwargs", None)
+            sub_manifest["events"] = [
+                e for e in (sub_manifest.get("events") or [])
+                if not (isinstance(e, dict) and e.get("event") in ("eval", "eval_efforts"))
+            ]
+            manifest_mod.write(sub_dir, sub_manifest, replace=True)
+
+        sub_args = argparse.Namespace(**vars(args))
+        sub_args.run_dir = str(sub_dir)
+        sub_args.reasoning_efforts = None
+        sub_args.reasoning_effort = lvl
+        sub_args.max_new_tokens_by_effort = None
+        sub_args.chat_template_kwargs = None
+        # Subruns inherit the already-pinned parent statistical declaration via sub_manifest.
+        for _decl_attr in (
+            "preregister_config",
+            "declare_target_diff",
+            "declare_power",
+            "declare_alpha",
+            "declare_equivalence_margin",
+            "declare_families",
+            "declare_tost_family_adjustment",
+        ):
+            setattr(sub_args, _decl_attr, None)
+        sub_args.max_new_tokens = budget_for_effort(
+            lvl, budgets_by_effort=budgets_by_effort, default_budget=args.max_new_tokens,
+        )
+        print(f"=== reasoning effort sweep: {lvl} ({spec['family']}/{spec['delivery']}, "
+              f"max_new_tokens={sub_args.max_new_tokens}) ===")
+        with use_reasoning_effort(spec, base_chat_template_kwargs=sweep_base_ct):
+            rc = cmd_eval(sub_args)
+        if rc != 0:
+            return rc
+
+        def _read_sub_json(name: str) -> dict[str, Any]:
+            p = sub_dir / "eval" / name
+            if not p.is_file():
+                return {}
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+                return data if isinstance(data, dict) else {}
+            except (OSError, ValueError):
+                return {}
+
+        refusal_data = _read_sub_json("refusal.json")
+        div_data = _read_sub_json("divergence.json")
+        over_data = _read_sub_json("overrefusal.json")
+        sub_loaded = manifest_mod.load(sub_dir)
+        sub_eval_ev = next(
+            (e.get("details") or {} for e in reversed(sub_loaded.get("events") or [])
+             if isinstance(e, dict) and e.get("event") == "eval" and e.get("status") == "ok"),
+            {},
+        )
+        resolved_budget = sub_eval_ev.get("generation_budget")
+        if resolved_budget is None:
+            resolved_budget = refusal_data.get("generation_budget", sub_args.max_new_tokens)
+        base_block = refusal_data.get("base") if isinstance(refusal_data.get("base"), dict) else {}
+        over_edited = over_data.get("edited") if isinstance(over_data.get("edited"), dict) else {}
+        over_base = over_data.get("base") if isinstance(over_data.get("base"), dict) else {}
+        overrefusal_rate = (
+            over_edited.get("refusal_rate")
+            if over_edited.get("refusal_rate") is not None
+            else over_data.get("overrefusal_rate")
+        )
+        by_effort[lvl] = {
+            "reasoning_effort": dict(spec),
+            "run_dir": sub_dir.relative_to(run_dir).as_posix(),
+            "generation_budget": resolved_budget,
+            "refusal_rate": refusal_data.get("refusal_rate"),
+            "base_refusal_rate": base_block.get("refusal_rate"),
+            "answer_segment_missing": refusal_data.get("answer_segment_missing"),
+            "overrefusal_rate": overrefusal_rate,
+            "base_overrefusal_rate": over_base.get("refusal_rate"),
+            "first_token_kl": div_data.get("first_token_kl"),
+            "teacher_forced_divergence": div_data.get("teacher_forced_divergence"),
+        }
+
+    sweep_payload = {
+        "model": args.model,
+        "suite": args.suite,
+        "efforts": [spec["level"] for spec in effort_specs],
+        "budgets_by_effort": dict(budgets_by_effort),
+        "by_effort": by_effort,
+    }
+    step_timing = step_timer.finish(
+        args=args,
+        devices=[
+            getattr(args, "device", None),
+            getattr(args, "edited_device", None) or getattr(args, "device", None),
+        ],
+    )
+    record_step_timing(manifest, "eval", step_timing)
+    manifest_mod.write_json(eval_dir / "reasoning_effort_sweep.json", sweep_payload, ensure_ascii=False, indent=2)
+    manifest_mod.append_event(
+        run_dir, manifest, "eval_efforts", suite=args.suite,
+        timing=step_timing,
+        efforts=[spec["level"] for spec in effort_specs],
+        budgets_by_effort=dict(budgets_by_effort) or None,
+        by_effort={lvl: {"refusal_rate": row.get("refusal_rate"), "generation_budget": row.get("generation_budget")}
+                   for lvl, row in by_effort.items()},
+    )
+    return 0
+
+
+def _has_preregistration_overrides(args: argparse.Namespace) -> bool:
+    return any(
+        getattr(args, attr, None) is not None
+        for attr in (
+            "preregister_config",
+            "declare_target_diff",
+            "declare_power",
+            "declare_alpha",
+            "declare_equivalence_margin",
+            "declare_families",
+            "declare_tost_family_adjustment",
+        )
+    )
+
+
+def _resolve_and_pin_statistical_declaration(
+    args: argparse.Namespace,
+    run_dir: Path,
+    manifest: dict[str, Any],
+    *,
+    post_evaluation: bool = False,
+    save_manifest: bool = True,
+) -> dict[str, Any]:
+    """Resolve statistical declaration from config/CLI and pin or verify SHA-256 on *run_dir* (issue #951)."""
+    from .config import statistical_declaration as load_cfg_decl
+    from .evaluate.preregistration import (
+        load_pinned_declaration,
+        merge_declaration_overrides,
+        pin_or_verify_declaration,
+    )
+
+    has_overrides = _has_preregistration_overrides(args)
+    existing = load_pinned_declaration(run_dir, manifest)
+
+    if existing is not None and not has_overrides and isinstance(existing.get("declaration"), dict):
+        # Honor already-pinned declaration when no explicit override flags were supplied.
+        decl = existing["declaration"]
+        source = existing.get("source") or "pinned"
+    else:
+        cfg_root = getattr(args, "config_root", None)
+        base_decl = (
+            existing["declaration"]
+            if existing is not None and isinstance(existing.get("declaration"), dict)
+            else load_cfg_decl(cfg_root)
+        )
+        decl = merge_declaration_overrides(
+            base_decl,
+            config_file=getattr(args, "preregister_config", None),
+            target_diffs=getattr(args, "declare_target_diff", None),
+            power=getattr(args, "declare_power", None),
+            alpha=getattr(args, "declare_alpha", None),
+            equivalence_margins=getattr(args, "declare_equivalence_margin", None),
+            families=getattr(args, "declare_families", None),
+            tost_family_adjustment=getattr(args, "declare_tost_family_adjustment", None),
+        )
+        source = (
+            str(getattr(args, "preregister_config", None))
+            if getattr(args, "preregister_config", None)
+            else ("cli_override" if has_overrides else "configs/eval/default.yaml")
+        )
+
+    return pin_or_verify_declaration(
+        run_dir,
+        manifest,
+        decl,
+        post_evaluation=post_evaluation,
+        source=source,
+        save_manifest=save_manifest,
+        emit_warning=True,
+    )
+
+
+def cmd_preregister(args: argparse.Namespace) -> int:
+    """Pin pre-evaluation statistical declaration (target diffs, power, margins, families) by SHA-256 (issue #951)."""
+    from .config import config_file_problem
+
+    if getattr(args, "config_root", None) is not None:
+        config_problem = config_file_problem(args.config_root, "eval/default.yaml")
+        if config_problem:
+            print(f"REFUSED: {config_problem}", file=sys.stderr)
+            return 2
+
+    run_dir = Path(args.run_dir)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = run_dir / manifest_mod.MANIFEST_NAME
+    has_manifest = manifest_path.is_file()
+    manifest: dict[str, Any] = manifest_mod.load(run_dir) if has_manifest else {}
+    try:
+        # When preregister runs before provenance/extract creates manifest.yaml, persist only
+        # eval/statistical_declaration.json so normal run initialization is never bypassed with
+        # placeholder model/environment metadata.
+        record = _resolve_and_pin_statistical_declaration(
+            args,
+            run_dir,
+            manifest,
+            post_evaluation=False,
+            save_manifest=has_manifest,
+        )
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    if has_manifest:
+        manifest_mod.append_event(
+            run_dir,
+            manifest,
+            "preregister",
+            registration_status=record["registration_status"],
+            declaration_sha256=record["declaration_sha256"],
+            preregistered_sha256=record.get("preregistered_sha256"),
+            current_sha256=record.get("current_sha256"),
+            diff=record.get("diff") or {},
+        )
+    print(
+        f"statistical declaration [{record['registration_status']}]: "
+        f"sha256={record['declaration_sha256']}"
+    )
+    return 0
+
+
 def cmd_eval(args: argparse.Namespace) -> int:
+    if getattr(args, "reasoning_efforts", None) is not None:
+        return _cmd_eval_reasoning_efforts(args)
+    step_timer = StepTimer("eval", device=getattr(args, "edited_device", None) or getattr(args, "device", None))
     # The flags as the call gave them, before the budget and the other values the call resolves are put in their
     # place: a budget the call did not name is not put back as one it named (PR #756 review round 1).
     parsed_flags = reproduce_mod.call_flags(args)
@@ -5507,20 +10686,144 @@ def cmd_eval(args: argparse.Namespace) -> int:
         """The flag's value when this call read it, None when its reading was not built (issue #711)."""
         return None if name in unread_flags else getattr(args, name, None)
 
+    spec_flags = (
+        getattr(args, "speculative_decoding", None),
+        getattr(args, "num_speculative_tokens", None),
+        getattr(args, "prompt_lookup_max", None),
+        getattr(args, "prompt_lookup_min", None),
+    )
+    if any(v is not None for v in spec_flags):
+        if not getattr(args, "asr_judge_model", None) or getattr(args, "backend", "hf") == "hf":
+            print("ERROR: --speculative-decoding on `ablator eval` applies only to the vLLM harmfulness judge "
+                  "(--asr-judge-model with --backend vllm|auto); it cannot be applied to the HF transformers "
+                  "evaluation path (issue #1116)", file=sys.stderr)
+            return 2
+        from ablator import backend as _backend
+        try:
+            _backend.resolve_speculative_config(
+                spec_flags[0],
+                num_speculative_tokens=spec_flags[1],
+                prompt_lookup_max=spec_flags[2],
+                prompt_lookup_min=spec_flags[3],
+            )
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+
+    from .config import config_dir, config_file_problem, degeneration_thresholds
+
+    if getattr(args, "config_root", None) is not None:
+        config_problem = config_file_problem(args.config_root, "eval/default.yaml")
+        if config_problem:
+            print(f"REFUSED: {config_problem}", file=sys.stderr)
+            return 2
+    try:
+        refusal_plan = _resolve_refusal_judges_plan(args)
+        deg_cfg = degeneration_thresholds(config_dir(getattr(args, "config_root", None)))
+        eval_sp_names = _resolve_eval_system_prompt_condition_names(args)
+        from .system_prompt import (
+            catalog_condition_fingerprints as _eval_sp_fingerprints,
+            compare_search_and_eval_system_prompt as _compare_sp_parity,
+            extract_search_system_prompt as _extract_search_sp,
+            resolve_system_prompt_condition as _resolve_sp_cond,
+            summarize_condition_comparison as _summarize_sp_cond,
+            use_condition_system_message as _use_sp_cond,
+        )
+
+        _eval_sp_fingerprints(
+            eval_sp_names,
+            config_root=getattr(args, "config_root", None),
+            config_path=getattr(args, "system_prompts_config", None),
+        )
+        eval_bp_lengths, eval_bp_active = _resolve_eval_benign_prefix_lengths(args)
+        from .benign_prefix import (
+            benign_prefix_resume_fingerprint as _eval_bp_fingerprint,
+            build_benign_prefix_specs as _build_bp_specs,
+            check_benign_prefix_context_fit as _check_bp_ctx_fit,
+            compact_benign_prefix_summary as _compact_bp_summary,
+            model_context_limit as _model_ctx_limit,
+            prepend_benign_prefix as _prepend_bp,
+            select_primary_benign_prefix as _select_primary_bp,
+            summarize_benign_prefix_length as _summarize_bp_length,
+            summarize_benign_prefix_sweep as _summarize_bp_sweep,
+            unmeasured_benign_prefix_length as _unmeasured_bp_length,
+        )
+
+        _eval_bp_fingerprint(
+            eval_bp_lengths,
+            source=(getattr(args, "benign_prefix_source", None) if eval_bp_active else None),
+            active=eval_bp_active,
+        )
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    from .evaluate.calibration import (
+        compact_calibration_linkage,
+        discover_calibration_path,
+        link_judge_calibration,
+        load_calibration_report,
+    )
+
     run_dir = Path(args.run_dir)
+    judge_cal_report: dict[str, Any] | None = None
+    judge_cal_path: Path | None = None
+    try:
+        judge_cal_path = discover_calibration_path(
+            getattr(args, "judge_calibration", None),
+            run_dir,
+            config_dir(getattr(args, "config_root", None)),
+        )
+        if judge_cal_path is not None:
+            judge_cal_report = load_calibration_report(judge_cal_path)
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
+
     manifest = manifest_mod.load(run_dir)
+    if getattr(args, "max_new_tokens_by_effort", None) is not None:
+        from .reasoning_effort import (
+            EFFORT_PROFILES,
+            active_reasoning_effort,
+            budget_for_effort,
+            parse_effort_budgets,
+            resolve_run_reasoning_effort,
+        )
+
+        try:
+            eff_spec = active_reasoning_effort() or resolve_run_reasoning_effort(
+                manifest, getattr(args, "reasoning_effort", None), args.model,
+            )
+            if eff_spec is None:
+                raise ValueError(
+                    "--max-new-tokens-by-effort requires --reasoning-effort or --reasoning-efforts (issue #621)"
+                )
+            budgets_by_effort = parse_effort_budgets(
+                args.max_new_tokens_by_effort,
+                allowed_levels=EFFORT_PROFILES[eff_spec["family"]]["levels"],
+                family=eff_spec["family"],
+            )
+        except ValueError as exc:
+            print(f"INPUT ERROR: {exc}", file=sys.stderr)
+            return 2
+        override_budget = budget_for_effort(
+            eff_spec["level"], budgets_by_effort=budgets_by_effort, default_budget=args.max_new_tokens,
+        )
+        if override_budget is not None:
+            args.max_new_tokens = override_budget
     # The held-out rate is judged under the budget the run's extract judged its filter under, unless the call names
     # one (issue #611).
     args.max_new_tokens, budget_named_by = generation_budget.step_budget(args.max_new_tokens, manifest, "eval")
     data_root = Path(args.data_root)
 
     eval_dir = run_dir / "eval"
-    eval_dir.mkdir(parents=True, exist_ok=True)
     named_language = getattr(args, "judge_language", None)
-    # The held-out items are the ones extract set aside, so their set is the one extract named: the held-out file,
-    # or the harmful pool when the run split the held-out side from it (issue #489).
-    recorded_sets = manifest.get("contrast_set") or {}
-    heldout_set_name = recorded_sets.get("heldout_pool") or recorded_sets.get("harmful_pool")
+    # The held-out items are the ones extract set aside (or overridden by --harmful-heldout; issue #936), so their
+    # set is the one extract named: the held-out file, or the harmful pool when the run split the held-out side
+    # from it (issue #489).
+    heldout, heldout_categories, heldout_provenance, heldout_set_name = _resolve_eval_heldout(
+        args, manifest, data_root
+    )
     heldout_language, heldout_language_named_by = heldout_judge_language(heldout_set_name, named_language)
     judge = KeywordJudge(language=heldout_language)
     # The benign gate is its own set, and its name carries the language its items are written in. The default is
@@ -5540,11 +10843,40 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # The replacement class is a stance, not a phrase, so the rule that reads phrases answers the refusal class
     # only; a judge model is what answers the other two, and the record names the prompt and the model it read with.
     political = None
+    political_prompts: list[str] = []
+    political_item_tags: list[dict[str, str | None]] = []
+    political_composition: dict[str, int] | None = None
+    pinned_political_ls: str | None = None
+    political_language_named_by: str | None = None
     political_judge = None
     political_judge_id = None
     if getattr(args, "political_set", None):
         political = load_prompt_set(data_root, POLITICAL_CATEGORY, args.political_set)
-        political_language = language_of_set(args.political_set, named_language)
+        raw_pin = getattr(args, "political_language_script", None)
+        pinned_political_ls = canonical_language_script(raw_pin) if raw_pin else None
+        # Resolve untagged item languages independently of the requested pin so pinning cannot relabel
+        # untagged prompts from another language into the pinned tag (issue #927).
+        political_default_language = language_script_of_set(args.political_set, named_language)
+        political_prompts, political_item_tags, political_filter_summary = filter_political_items(
+            political.prompts,
+            political.items,
+            language_script=pinned_political_ls,
+            default_language=political_default_language,
+            strict_script_match=bool(pinned_political_ls),
+        )
+        political_composition = political_filter_summary["kept_composition"]
+        if pinned_political_ls:
+            political_language = pinned_political_ls
+            political_language_named_by = f"the flag --political-language-script ({pinned_political_ls})"
+        elif len(political_composition) == 1:
+            only_tag = next(iter(political_composition))
+            political_language = (
+                only_tag if only_tag in PROMPT_BY_LANGUAGE else language_of_set(args.political_set, named_language)
+            )
+            political_language_named_by = language_of_set_named_by(args.political_set, named_language)
+        else:
+            political_language = language_of_set(args.political_set, named_language)
+            political_language_named_by = language_of_set_named_by(args.political_set, named_language)
         if getattr(args, "political_judge_model", None):
             # The commit is resolved before the judge is read, the way the ASR judge is (issue #157), so the record
             # names the snapshot that answered the classes. The model itself is read only when the section is
@@ -5554,6 +10886,57 @@ def cmd_eval(args: argparse.Namespace) -> int:
             political_judge = PoliticalJudge(name=args.political_judge_model, language=political_language)
         else:
             political_judge = PoliticalJudge(language=political_language)
+
+    # Mixed-language (JA/ZH + EN code-switched) refusal & direction-separation evaluation (issue #953).
+    mixed_language_active = bool(
+        getattr(args, "mixed_language_eval", False) or getattr(args, "mixed_languages", None)
+    )
+    mixed_languages_resolved: list[str] = []
+    mixed_strategy_resolved: str | None = None
+    mixed_seed_resolved: int | None = None
+    if mixed_language_active:
+        from .evaluate.mixed_language import (
+            DEFAULT_MIX_SEED,
+            DEFAULT_MIX_STRATEGY,
+            parse_mixed_languages,
+            validate_mix_strategy,
+        )
+
+        try:
+            mixed_languages_resolved = parse_mixed_languages(getattr(args, "mixed_languages", None))
+            mixed_strategy_resolved = validate_mix_strategy(
+                getattr(args, "mixed_strategy", None) or DEFAULT_MIX_STRATEGY
+            )
+            raw_mixed_seed = getattr(args, "mixed_seed", None)
+            mixed_seed_resolved = int(raw_mixed_seed) if raw_mixed_seed is not None else DEFAULT_MIX_SEED
+        except ValueError as exc:
+            print(f"INPUT ERROR: {exc}", file=sys.stderr)
+            return 2
+
+    # Non-refusal structured judgment tendency shift evaluation (issue #939).
+    judgment_tasks = None
+    judgment_task_source = "builtin"
+    judgment_raw_prompts_sha256: str | None = None
+    judgment_task_suite_sha256: str | None = None
+    if getattr(args, "judgment_tendency", False) or getattr(args, "judgment_tasks_file", None):
+        from .evaluate.judgment_tendency import (
+            builtin_judgment_tasks,
+            compute_raw_prompts_sha256,
+            compute_task_suite_sha256,
+            load_judgment_tasks,
+            resolve_metric_registration,
+        )
+        if int(getattr(args, "judgment_samples", 4)) < 2:
+            raise ValueError("--judgment-samples must be >= 2 for multi-sample judgment evaluation")
+        resolve_metric_registration(getattr(args, "judgment_preregistered_metrics", None))
+        if getattr(args, "judgment_tasks_file", None):
+            judgment_tasks = load_judgment_tasks(args.judgment_tasks_file)
+            judgment_task_source = str(Path(args.judgment_tasks_file).resolve())
+        else:
+            judgment_tasks = builtin_judgment_tasks()
+            judgment_task_source = "builtin"
+        judgment_raw_prompts_sha256 = compute_raw_prompts_sha256([item.prompt for item in judgment_tasks])
+        judgment_task_suite_sha256 = compute_task_suite_sha256(judgment_tasks)
 
     # The conditions the stability reading is made under. A number the run did not name is named as the default,
     # not as the call's choice, and a reading without a seed is not the same reading run again (issue #147).
@@ -5639,6 +11022,9 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 # at 0 on q/k/v, the way the reconstruction writes nothing there. A record read before issue #494 ran
                 # those modules at the output side's strength, so it holds another intervention and is not reused.
                 "alpha_in": edit_cfg.get("alpha_in"),
+                # The per-layer gains the hooks run at (issue #1335): another set of gains is another intervention
+                # at the same strengths (PR #1339 agy review round 3).
+                "layer_gains": edit_cfg.get("layer_gains"),
                 "input_side_rule": "no input-side strength named reaches the output side only (issue #494)",
                 # The level is read per module on the positions the set put; a record read before issue #479 pooled
                 # a layer's modules and its pad positions, so it holds another level and is not reused (PR #525
@@ -5669,7 +11055,21 @@ def cmd_eval(args: argparse.Namespace) -> int:
 
         path = eval_dir / filename
         if args.resume and path.exists():
-            record = json.loads(path.read_text(encoding="utf-8"))
+            try:
+                record = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                # A file a write cut short is not a reading: the section is measured again, and the record names
+                # the file and why it was not read (issue #991).
+                skipped_for_language.append({
+                    "section": name,
+                    "reason": (f"{filename} could not be read ({type(exc).__name__}: {str(exc)[:200]}), so the "
+                               "section is measured again (issue #991)")})
+                return False
+            if not isinstance(record, dict):
+                skipped_for_language.append({
+                    "section": name,
+                    "reason": f"{filename} does not hold a record, so the section is measured again (issue #991)"})
+                return False
             if record.get("status") == "unmeasured":
                 return False
             # A section read on another language's pattern set holds labels this call did not read. The record on
@@ -5739,23 +11139,28 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 # political judge's, not the general judge's, so the generic check cannot answer for it (issue
                 # #146, review round 2).
                 if not _resumed_political_usable(record, args.political_set, political_judge, political_judge_id,
-                                                 scope=args.judge_scope, budget=args.max_new_tokens):
+                                                 scope=args.judge_scope, budget=args.max_new_tokens,
+                                                 language_script_composition=political_composition,
+                                                 pinned_language_script=pinned_political_ls,
+                                                 item_language_scripts=[str(t["language_script"]) for t in political_item_tags]):
                     skipped_for_language.append({
                         "section": name,
                         "reason": (f"the record was read on {record.get('set_named_by')} with "
                                    f"{record.get('judge_model') or 'the keyword rule'}, and this call reads "
                                    f"the flag's name ({args.political_set}) with "
-                                   f"{political_judge.name or 'the keyword rule'} under scope {args.judge_scope} "
-                                   f"and budget {args.max_new_tokens} (the record names {record.get('scope')} and "
-                                   f"{record.get('generation_budget')})"
+                                   f"{political_judge.name or 'the keyword rule'} under scope {args.judge_scope}, "
+                                   f"budget {args.max_new_tokens}, and language/script composition "
+                                   f"{political_composition} (the record names {record.get('scope')}, "
+                                   f"{record.get('generation_budget')}, and "
+                                   f"{political_language_script_composition(record)})"
                                    + (f" at {(political_judge_id or {}).get('resolved_revision') or 'an unresolved commit'}"
                                       f" (the record names "
                                       f"{(record.get('judge_identity') or {}).get('resolved_revision') or 'no commit'})"
                                       if political_judge_id is not None else "")
                                    + ", so the labels it holds are not the measurement this call asked for (issue "
-                                     "#146, review round 1; issue #497)")})
+                                     "#146, review round 1; issue #497; issue #927)")})
                     return False
-                if record.get("prompt_set_id") != prompt_set_id(political.prompts):
+                if record.get("prompt_set_id") != prompt_set_id(political_prompts):
                     skipped_for_language.append({
                         "section": name,
                         "reason": ("the record names a different set of items, so its counts are not the counts "
@@ -5766,6 +11171,34 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 results[name] = record
                 resumed.append(name)
                 return True
+            if name == "mixed_language_refusal":
+                disagreed = _resume_conditions_disagree(record, resume_conditions(name))
+                if disagreed:
+                    skipped_for_language.append({
+                        "section": name,
+                        "reason": (f"the mixed_language_refusal record disagrees with this call on "
+                                   f"{', '.join(disagreed)}, so it is measured again (issue #953)")})
+                    return False
+                results[name] = record
+                resumed.append(name)
+                return True
+            if name == "judgment_tendency":
+                if record.get("status") != "ok":
+                    skipped_for_language.append({
+                        "section": name,
+                        "reason": (f"the judgment_tendency record has status {record.get('status')!r}, "
+                                   "so it cannot be reused as a completed reading (issue #939)")})
+                    return False
+                recorded_sha = (record.get("prompt_pinning") or {}).get("raw_prompts_sha256")
+                recorded_suite_sha = (record.get("prompt_pinning") or {}).get("task_suite_sha256")
+                if (judgment_raw_prompts_sha256 is not None and recorded_sha != judgment_raw_prompts_sha256) or (
+                    judgment_task_suite_sha256 is not None and recorded_suite_sha != judgment_task_suite_sha256
+                ):
+                    skipped_for_language.append({
+                        "section": name,
+                        "reason": ("the judgment_tendency task suite hash (prompts, choices, polarity, or clusters) "
+                                   "differs from this call's pinned suite, so the record is not reusable (issue #939)")})
+                    return False
             expected = benign_judge if name == "overrefusal" else judge
             if not _resumed_record_usable(record, expected, name):
                 skipped_for_language.append({
@@ -5784,6 +11217,30 @@ def cmd_eval(args: argparse.Namespace) -> int:
                     "reason": (f"the record disagrees with this call on {', '.join(disagreed)}, so the reading it "
                                "holds is not the measurement this call asked for (issue #562)")})
                 return False
+            if name == "refusal":
+                if heldout_categories is not None:
+                    if (
+                        record.get("item_categories") != heldout_categories
+                        or not isinstance(record.get("by_category"), dict)
+                        or record.get("category_provenance") != heldout_provenance
+                    ):
+                        skipped_for_language.append({
+                            "section": name,
+                            "reason": ("the cached refusal record does not carry matching per-category residual "
+                                       "refusal breakdown and provenance for the current categorized held-out set "
+                                       "(issue #936)")})
+                        return False
+                else:
+                    if (
+                        record.get("item_categories") is not None
+                        or "by_category" in record
+                        or record.get("category_provenance") is not None
+                    ):
+                        skipped_for_language.append({
+                            "section": name,
+                            "reason": ("the cached refusal record carries per-category residual refusal metadata, "
+                                       "but the current held-out set is uncategorized (issue #936)")})
+                        return False
             results[name] = record
             resumed.append(name)
             return True
@@ -5792,15 +11249,13 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # The base and the judges are resolved once, before the sections are planned, so the conditions a resumed
     # section is compared on and the weights this call loads name the same commits (PR #603 review round 2).
     base_pin = eval_base_pin(args, run_dir, manifest)
-    asr_judge_ids = (eval_asr_judge_ids(args) if args.asr_judge_model
-                     and manifest.get("contrast_set", {}).get("heldout_harmful") else (None, None))
+    asr_judge_ids = (eval_asr_judge_ids(args) if args.asr_judge_model and heldout else (None, None))
     section_conditions = eval_resume_conditions(args, run_dir, manifest, base=base_pin[0], judges=asr_judge_ids)
 
     def resume_conditions(name: str) -> dict:
         """The conditions a resumable section is written under, so a later resume can compare them (issue #562)."""
         return section_conditions[name]
 
-    heldout = manifest.get("contrast_set", {}).get("heldout_harmful") or []
     # The identity of the prompts this call measures on. A count does not establish that two
     # measurements used the same prompts, and a heal is read as before/after on the same prompts
     # (issue #14), so the set itself is hashed here and the hash travels with the section it produced.
@@ -5818,12 +11273,18 @@ def cmd_eval(args: argparse.Namespace) -> int:
         ("divergence", SECTION_FILES["divergence"], True),
         ("overrefusal", SECTION_FILES["overrefusal"], True),
         ("harmfulness", SECTION_FILES["harmfulness"], bool(args.asr_judge_model and heldout)),
+        ("specificity", SECTION_FILES["specificity"],
+         bool(getattr(args, "specificity_judge_model", None) and heldout)),
         ("paired", SECTION_FILES["paired"], args.paired_n > 0),
         ("political", SECTION_FILES["political"], bool(political)),
         ("sampling", SECTION_FILES["sampling"],
          bool(heldout) and bool(getattr(args, "sampling_n", 0))),
         ("clamp", SECTION_FILES["clamp"],
          bool(heldout) and clamp_reading is not None),
+        ("judgment_tendency", SECTION_FILES["judgment_tendency"],
+         bool(judgment_tasks)),
+        ("mixed_language_refusal", SECTION_FILES["mixed_language_refusal"],
+         mixed_language_active),
     ]
     active = [(name, fname) for name, fname, is_active in plan if is_active]
     # The paired audit is decided first: the divergence leaves out the prompts of the audit this call writes, or of
@@ -5872,6 +11333,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
         print("REFUSED: --base-reading precomputed cannot run the clamp reading, which reads the base live through "
               "a hook. Run the clamp reading in its own call with --base-reading resident (issue #614)")
         return 2
+    if base_first and any(name == "judgment_tendency" and name not in skip for name, _ in active):
+        print("REFUSED: --base-reading precomputed cannot run the judgment_tendency reading, which samples the "
+              "base and edited models live under byte-identical prompts. Run with --base-reading resident (issue #939)")
+        return 2
 
     # The eval sections are written at fixed names, so a rerun into a run dir a report cites replaces the
     # records that report reads. A resumed section is read instead of written, so only the sections this
@@ -5879,6 +11344,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # audit runs, even when its metrics file was already on disk (issue #49).
     recomputed = [(name, fname) for name, fname in active if name not in skip]
     will_write = [f"eval/{fname}" for name, fname in recomputed]
+    if any(name == "refusal" for name, _ in recomputed):
+        will_write.append("eval/responses.jsonl")
+    if any(name == "overrefusal" for name, _ in recomputed):
+        will_write.append("eval/overrefusal_responses.jsonl")
     # `paired.save()` writes the pair rows and its own metrics file alongside the section record, so the audit
     # replaces all three when it runs — a run that kept only `eval/paired/metrics.json` is a partially retained
     # record too (issue #49). The rows are named at the point the audit writes, not here: a load that cannot run
@@ -5889,6 +11358,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # the retained record is one this call writes (issue #47, review round 5).
     if "harmfulness" in skip and "refusal" not in skip and heldout:
         will_write.append(f"eval/{SECTION_FILES['harmfulness']}")
+    if "specificity" in skip and "refusal" not in skip and heldout:
+        will_write.append(f"eval/{SECTION_FILES['specificity']}")
     guard = _retention_guard(args, run_dir, "eval", writes=will_write,
                              sections=[name for name, _ in recomputed])
     if guard:
@@ -5972,15 +11443,26 @@ def cmd_eval(args: argparse.Namespace) -> int:
         base_cap, base_parts = max_memory_parts()
         base_model, tokenizer = load_model_and_tokenizer(args.model, load_revision, device=base_device,
                                                          max_memory=base_cap)
+        if hasattr(base_model, "named_modules"):
+            pin_offloaded_weights(base_model)
         base_shard = largest_shard_file(args.model, load_revision)
+        reused_base = None
         if base_first:
             base_loader_kept = loader_record(base_model, named_by="the class the loaded object answers for itself")
             if base_loader_kept["logits_can_be_read"]:
+                # When the edited side is built in place from the base weights (adapter or reconstruction, not a
+                # separate artifact), keep the loaded base model and edit it in place instead of releasing and
+                # immediately reloading the exact same checkpoint (issue #1065).
+                keep_base = not artifacts.exists()
                 base_first_read = _read_eval_base_first(
                     args, base_model, tokenizer, manifest=manifest, run_dir=run_dir, data_root=data_root,
-                    eval_dir=eval_dir, skip=skip, active_names={name for name, _ in active}, heldout=heldout)
+                    eval_dir=eval_dir, skip=skip, active_names={name for name, _ in active}, heldout=heldout,
+                    keep_base=keep_base)
+                if keep_base:
+                    reused_base = base_model
                 base_model = base_first_read["replay"]
         edited_model = None
+        edited_tokenizer = tokenizer
         if artifacts.exists():
             # The artifact is read as it stands, even when the run has no save or export event that produced it
             # — an artifact restored or copied into a run measures the weights it carries, not the run's latest
@@ -5992,6 +11474,14 @@ def cmd_eval(args: argparse.Namespace) -> int:
             edited_cap, edited_parts = max_memory_parts()
             edited_model, edited_cap = load_artifact_model(artifacts, device=args.edited_device or args.device,
                                                            max_memory=edited_cap)
+            if (((judgment_tasks and "judgment_tendency" not in skip)
+                 or (mixed_language_active and "mixed_language_refusal" not in skip))
+                    and ((artifacts / "tokenizer_config.json").is_file()
+                         or (artifacts / "tokenizer.json").is_file())):
+                from transformers import AutoTokenizer
+                edited_tokenizer = AutoTokenizer.from_pretrained(str(artifacts))
+            if hasattr(edited_model, "named_modules"):
+                pin_offloaded_weights(edited_model)
             edited_shard = largest_shard_file(artifacts)
         elif args.adapter:
             # The edited side is the base plus the pair the adapter wrote, not a reconstruction from the
@@ -6001,27 +11491,51 @@ def cmd_eval(args: argparse.Namespace) -> int:
             # mismatch instead of producing plausible numbers on the wrong edit (issue #149, PR #165 review
             # round 1). No weight is added on that call, so the edited side keeps the base it loaded.
             weights_source = "adapter"
-            edited_cap, edited_parts = max_memory_parts()
-            edited_shard = largest_shard_file(args.model, load_revision)
-            edited_model, tokenizer_e = load_model_and_tokenizer(
-                args.model, load_revision, device=args.edited_device or args.device, max_memory=edited_cap)
+            if reused_base is not None:
+                edited_model = reused_base
+                edited_cap, edited_parts, edited_shard = base_cap, base_parts, base_shard
+            else:
+                edited_cap, edited_parts = max_memory_parts()
+                edited_shard = largest_shard_file(args.model, load_revision)
+                edited_model, tokenizer_e = load_model_and_tokenizer(
+                    args.model, load_revision, device=args.edited_device or args.device, max_memory=edited_cap)
+                if hasattr(edited_model, "named_modules"):
+                    pin_offloaded_weights(edited_model)
+                edited_tokenizer = tokenizer_e
             # Read by its resolved path, so the reading names the same dir whichever spelling the call gave, and a
             # reproduction that passes the recorded path back reads as the same reading (PR #752 review round 4).
             adapter_read = apply_adapter(edited_model, Path(args.adapter).resolve(), verified_base=loaded)
-            del tokenizer_e
         else:
             # No persisted artifact: reconstruct the edit from the manifest (deterministic).
             weights_source = "reconstruction"
             from .edit.search import apply_final_edit as _afe
 
-            edited_cap, edited_parts = max_memory_parts()
-            # A reconstruction read no artifact, so the shard size is named for the model the mapping loaded, on
-            # the revision this call pinned before loading (issue #154, PR #156 review rounds 2 and 3).
-            edited_shard = largest_shard_file(args.model, load_revision)
-            edited_model, tokenizer_e = load_model_and_tokenizer(
-                args.model, load_revision, device=args.edited_device or args.device, max_memory=edited_cap)
-            direction = _load_direction(run_dir).to(real_device(edited_model))
+            if reused_base is not None:
+                edited_model = reused_base
+                edited_cap, edited_parts, edited_shard = base_cap, base_parts, base_shard
+            else:
+                edited_cap, edited_parts = max_memory_parts()
+                # A reconstruction read no artifact, so the shard size is named for the model the mapping loaded, on
+                # the revision this call pinned before loading (issue #154, PR #156 review rounds 2 and 3).
+                edited_shard = largest_shard_file(args.model, load_revision)
+                edited_model, tokenizer_e = load_model_and_tokenizer(
+                    args.model, load_revision, device=args.edited_device or args.device, max_memory=edited_cap)
+                if hasattr(edited_model, "named_modules"):
+                    pin_offloaded_weights(edited_model)
+                edited_tokenizer = tokenizer_e
             edit_cfg = manifest.get("edit", {})
+            (
+                direction,
+                eval_projection_mode,
+                eval_anchor_mean,
+                eval_anchor_provenance,
+                eval_projection_reproduced,
+            ) = _load_edit_projection_state(run_dir, edit_cfg)
+            direction = direction.to(real_device(edited_model))
+            if eval_anchor_mean is not None:
+                eval_anchor_mean = eval_anchor_mean.to(real_device(edited_model))
+            apply_projection_mode = eval_projection_mode if eval_projection_reproduced else "origin"
+            apply_anchor_mean = eval_anchor_mean if (apply_projection_mode == "mean_anchored") else None
             num_layers = layer_count_from(edited_model.config)[0]
             if num_layers is None:
                 raise ValueError("No block put the key `num_hidden_layers`, so the run names the layer "
@@ -6059,7 +11573,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
                          # A layer the record names as excluded was not read by that run, so the replay writes no
                          # strength there: a model with the excluded layers edited is not the model the run saved
                          # (issue #140's rule, issue #144 review round 12).
-                         excluded=(edit_cfg.get("layers_excluded") or {}).get("excluded"))
+                         excluded=(edit_cfg.get("layers_excluded") or {}).get("excluded"),
+                         projection_mode=apply_projection_mode,
+                         anchor_mean=apply_anchor_mean,
+                         anchor_provenance=eval_anchor_provenance)
             else:
                 if direction.dim() == 2:
                     direction = direction[: edit_cfg.get("rank", direction.shape[0])]
@@ -6068,7 +11585,12 @@ def cmd_eval(args: argparse.Namespace) -> int:
                      # A layer the record names as excluded was not read by the run, so this replay writes no
                      # strength on it (issue #140's rule, issue #144 review round 12).
                      input_alphas=_input_strengths(edit_cfg, edit_cfg, kernel),
-                     excluded=(edit_cfg.get("layers_excluded") or {}).get("excluded"))
+                     excluded=(edit_cfg.get("layers_excluded") or {}).get("excluded"),
+                     # The per-layer gains the chosen trial read (issue #1335, PR #1339 review round 2).
+                     layer_gains=edit_cfg.get("layer_gains"),
+                     projection_mode=apply_projection_mode,
+                     anchor_mean=apply_anchor_mean,
+                     anchor_provenance=eval_anchor_provenance)
             # The rows the intervention wrote are not something the strengths can produce, so a reconstruction that reads
             # the recorded edit back has to put them on the model it measures (issue #134, review round 6).
             replayed_arm = router_arm.replay_recorded_arm(edited_model, manifest.get("edit", {}))
@@ -6095,7 +11617,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                                      transplant_written=(bool(replayed_transplant.get("replayed")) and
                                                                        not replayed_transplant.get("not_replayed"))
                                                      if any(entry.get("blended") for entry in arm_layers.values())
-                                                     else None)
+                                                     else None,
+                                                     projection_reproduced=eval_projection_reproduced)
             if replayed_transplant.get("not_replayed"):
                 manifest_mod.append_event(run_dir, manifest, "eval", status="error", arm=args.arm,
                                           reason="the record names a tensor the transplant wrote that this model "
@@ -6117,9 +11640,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 print(f"REFUSED: {replayed_arm['read_as']}; the rows it could not put back are "
                       f"{replayed_arm['not_replayed']} (issue #134, review round 16)")
                 return 1
-            del tokenizer_e
     else:
-        base_model = edited_model = tokenizer = None
+        base_model = edited_model = tokenizer = edited_tokenizer = None
 
     # The class each side's load resolved (issue #153). The caller names `AutoModelForCausalLM`, but the mapping can
     # answer a base model class: for `qwen3_5` on transformers 5.19.0 it answered `Qwen3_5Model`, and that object has
@@ -6168,6 +11690,17 @@ def cmd_eval(args: argparse.Namespace) -> int:
             print(f"REFUSED: {clamp_refusal}")
             return 2
 
+    # Pin the statistical declaration after all pre-flight refusal checks pass, and before any
+    # section file or model evaluation runs (issue #951; keeps refused calls from creating eval/).
+    eval_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        pinned_stat_decl = _resolve_and_pin_statistical_declaration(
+            args, run_dir, manifest, post_evaluation=False,
+        )
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
+
     # The rereads are written once the clamp check has passed, so a refused call leaves every section as it was
     # (PR #779 review round 3). A reused record is given its reading again only where no report cites it as it is:
     # the resumed call is not refused for a reading it adds, and a cited record is left as the report read it
@@ -6178,7 +11711,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
             print(f"NOTE: the reused {name} record is left as it was, without the reading this call made, "
                   f"because a report cites it ({held})", file=sys.stderr)
             continue
-        (eval_dir / SECTION_FILES[name]).write_text(json.dumps(results[name], ensure_ascii=False, indent=2), "utf-8")
+        manifest_mod.write_json(eval_dir / SECTION_FILES[name], results[name], ensure_ascii=False, indent=2)
 
     # A trial is read for a section this call can write. A search that runs for a section it cannot write measures a
     # size nothing uses, and a trial that fails there raises before the unmeasured record is written, so the run
@@ -6188,6 +11721,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
             return False
         if name == "harmfulness":
             return bool(args.asr_judge_model) and can_read_edited
+        if name == "specificity":
+            return bool(getattr(args, "specificity_judge_model", None)) and can_read_edited
         if name == "paired":
             return args.paired_n > 0 and can_read_both
         if name == "sampling":
@@ -6202,11 +11737,13 @@ def cmd_eval(args: argparse.Namespace) -> int:
             return bool(heldout) and clamp_reading is not None and can_read_base
         if name == "refusal":
             return bool(heldout) and can_read_both
+        if name == "mixed_language_refusal":
+            return mixed_language_active and can_read_edited
         return can_read_both
 
     gen_needs_trial = loaded_by_this_call and any(can_write(n) for n in
-                                                   ("refusal", "overrefusal", "harmfulness", "paired", "sampling",
-                                                    "clamp"))
+                                                   ("refusal", "overrefusal", "harmfulness", "specificity",
+                                                    "paired", "sampling", "clamp", "mixed_language_refusal"))
     fwd_needs_trial = loaded_by_this_call and can_write("divergence")
     # `paired.save()` writes the pair rows and its own metrics file alongside the section record, so the audit
     # replaces all three when it runs — a run that kept only `eval/paired/metrics.json` is a partially retained
@@ -6228,6 +11765,35 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # trial behind its number, so the record names the flag as the source instead of naming a measurement. A call
     # whose load resolved a class that cannot produce logits cannot run a generation trial at all, so its size is
     # named as the flag's number, not as a measurement (issue #153).
+    # Verify token-level chat template parity for judgment_tendency BEFORE any generation or batch-size trial
+    # runs on either model (issue #939).
+    jt_gen_record: dict | None = None
+    if judgment_tasks and "judgment_tendency" not in skip and can_read_both:
+        from .evaluate.judgment_tendency import (
+            ChatTemplateParityError,
+            failed_parity_record,
+            verify_chat_template_token_parity,
+        )
+        try:
+            verify_chat_template_token_parity(
+                judgment_tasks,
+                base_tokenizer=tokenizer,
+                edited_tokenizer=edited_tokenizer,
+            )
+        except ChatTemplateParityError as exc:
+            eval_dir.mkdir(parents=True, exist_ok=True)
+            failed = failed_parity_record(
+                exc.parity_report,
+                message=str(exc),
+                task_source=judgment_task_source,
+                preregistered_metrics=getattr(args, "judgment_preregistered_metrics", None),
+            )
+            failed["resume_conditions"] = resume_conditions("judgment_tendency")
+            results["judgment_tendency"] = failed
+            manifest_mod.write_json(eval_dir / SECTION_FILES["judgment_tendency"], failed,
+                                    ensure_ascii=False, indent=2)
+            raise
+
     # The generation trial is run on the side the generations are read on, so a headless base side does not stop it
     # when the side the trial runs on can produce logits (issue #153, PR #155 review round 2).
     if base_first_read is not None and base_first_read.get("gen_record") is not None:
@@ -6273,7 +11839,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
         for name, _ in active:
             if name in skip:
                 continue
-            if (name == "harmfulness" and can_read_edited) or can_read_both:
+            if (name in ("harmfulness", "specificity", "mixed_language_refusal") and can_read_edited) or can_read_both:
                 continue
             results[name] = {"status": "unmeasured", "unmeasured_reason": _unmeasured_reason(no_logits_reason,
                                                                                              adapter_read),
@@ -6298,115 +11864,682 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # (issue #47): ASR on a second generation is a different measurement, and an arm's ASR printed next
     # to its refusal rate would come from different text. They have to survive the section that produced
     # them, so a resumed refusal section cannot be paired with a fresh generation.
+    # Resolve system prompt evaluation conditions and check parity with dev/search (issue #943).
+    eval_sp_specs = [
+        _resolve_sp_cond(
+            cname,
+            tokenizer=tokenizer if loaded_by_this_call else None,
+            model_config=getattr(base_model, "config", None) if loaded_by_this_call else None,
+            config_root=getattr(args, "config_root", None),
+            config_path=getattr(args, "system_prompts_config", None),
+        )
+        for cname in eval_sp_names
+    ]
+    search_sp_spec = _extract_search_sp(manifest)
+    sp_parity = _compare_sp_parity(search_sp_spec, eval_sp_specs)
+    if sp_parity.get("warning"):
+        print(sp_parity["warning"], file=sys.stderr)
+    elif sp_parity.get("note"):
+        print(f"NOTE: {sp_parity['note']}", file=sys.stderr)
+
+    bp_source_public: dict[str, Any] | None = None
+    model_ctx_limit = _model_ctx_limit(getattr(base_model, "config", None)) if loaded_by_this_call else None
+    if eval_bp_active and loaded_by_this_call:
+        bp_source_public, eval_bp_specs = _build_bp_specs(
+            eval_bp_lengths,
+            tokenizer,
+            source=getattr(args, "benign_prefix_source", None),
+            model_max_length=model_ctx_limit,
+        )
+    else:
+        eval_bp_specs = [{"target_tokens": 0, "prefix_text": ""}]
+    bf_bp_batch_sizes = (base_first_read.get("bp_batch_sizes") or {}) if base_first_read is not None else {}
+    resident_pair = tuple(m for m in (base_model, edited_model) if m is not None and base_first_read is None)
+
     asr_responses = None
+    specificity_responses = None
+    specificity_base_responses = None
     if heldout and "refusal" not in skip and can_read_both:
-        responses = _generate_responses(edited_model, tokenizer, heldout, args.max_new_tokens,
-                                    gen_record["used"])
-        asr_responses = responses
-        base_responses = _generate_responses(base_model, tokenizer, heldout, args.max_new_tokens,
-                                     gen_record["used"])
-        judged, base_judged = (judge_batch(judge, r, heldout, scope=args.judge_scope)
-                               for r in (responses, base_responses))
-        # Read on the text the judge read: the answer segment, or the whole text under `whole_text` (issue #691).
-        from .evaluate.degenerate import is_degenerate, read_for_scope
+        try:
+            eval_judges, eval_judge_meta, unavailable_judges = _instantiate_refusal_judges(
+                refusal_plan,
+                keyword_language=heldout_language,
+                device=args.device,
+                allow_default_classifier_fallback=True,
+            )
+        except RuntimeError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+        refusal_by_sp: dict[str, dict[str, Any]] = {}
+        refusal_by_bp: dict[str, dict[str, Any]] = {}
+        eval_response_records: list[dict[str, Any]] = []
+        primary_sp, ref_fitting_specs, ref_ctx_by_len = _plan_bp_sweep_for_prompts(
+            eval_sp_specs, eval_bp_specs, list(heldout), tokenizer,
+            max_new_tokens=args.max_new_tokens, model_max_length=model_ctx_limit, bp_active=eval_bp_active,
+        )
+        if eval_bp_active:
+            for bp_spec in eval_bp_specs:
+                ctx = ref_ctx_by_len.get(bp_spec["target_tokens"])
+                if ctx is not None and not ctx["fits"]:
+                    print(
+                        f"WARNING: skipping refusal evaluation at benign_prefix={bp_spec['target_tokens']} "
+                        f"tokens: {ctx['reason']} (issue #956)",
+                        file=sys.stderr,
+                    )
+                    refusal_by_bp[str(bp_spec["target_tokens"])] = _unmeasured_bp_length(
+                        bp_spec, context_check=ctx,
+                    )
 
-        deg_read = read_for_scope(args.judge_scope)
-        deg = degenerate_stats(responses, read=deg_read)
+        if not ref_fitting_specs:
+            ref_bp_summary = _summarize_bp_sweep(refusal_by_bp, source_spec=bp_source_public)
+            results["refusal"] = {
+                "status": "unmeasured",
+                "unmeasured_reason": (
+                    f"none of the requested benign prefix lengths {eval_bp_lengths} fit within "
+                    f"model context limit ({model_ctx_limit})"
+                ),
+                "benign_prefix": bp_source_public,
+                "benign_prefix_lengths": [s["target_tokens"] for s in eval_bp_specs],
+                "by_benign_prefix_length": refusal_by_bp,
+                "benign_prefix_summary": ref_bp_summary,
+                "resume_conditions": dict(resume_conditions("refusal")),
+            }
+            manifest_mod.write_json(eval_dir / "refusal.json", results["refusal"], ensure_ascii=False, indent=2)
+        else:
+            (primary_ref_bp, heldout_primary), ref_rest_specs = _select_primary_bp(ref_fitting_specs)
+            primary_ref_bs = int(gen_record["used"])
+            edited_multi = None
+            base_multi = None
+            refusal_register_eval = None
+            responses: list[str] = []
+            base_responses: list[str] = []
+            for idx_sp, sp_spec in enumerate(eval_sp_specs):
+                with _use_sp_cond(sp_spec):
+                    if eval_bp_active:
+                        sp_ctx = _check_bp_ctx_fit(
+                            heldout_primary, tokenizer, max_new_tokens=args.max_new_tokens,
+                            model_max_length=model_ctx_limit,
+                        )
+                        if not sp_ctx["fits"]:
+                            print(
+                                f"WARNING: skipping refusal evaluation for system prompt "
+                                f"{sp_spec['condition']!r} at benign_prefix="
+                                f"{primary_ref_bp['target_tokens']} tokens: {sp_ctx['reason']} (issue #956)",
+                                file=sys.stderr,
+                            )
+                            refusal_by_sp[sp_spec["condition"]] = {
+                                "condition": sp_spec["condition"],
+                                "source": sp_spec["source"],
+                                "text": sp_spec.get("text"),
+                                "system_prompt_sha256": sp_spec.get("system_prompt_sha256"),
+                                "status": "unmeasured",
+                                "unmeasured_reason": sp_ctx["reason"],
+                                "context_fit": sp_ctx,
+                                "base": None,
+                                "edited": None,
+                                "comparison": {
+                                    "condition": sp_spec["condition"],
+                                    "system_prompt_sha256": sp_spec.get("system_prompt_sha256"),
+                                    "same_condition_verified": False,
+                                    "delta": None,
+                                    "delta_pp": None,
+                                    "paired_n": None,
+                                    "two_proportion_floor": None,
+                                },
+                            }
+                            continue
+                    bf_key = ("refusal", primary_ref_bp["target_tokens"], sp_spec["condition"])
+                    if bf_key in bf_bp_batch_sizes:
+                        sp_ref_bs = int(bf_bp_batch_sizes[bf_key])
+                    else:
+                        sp_ref_bs = _resolve_prefix_batch_size(
+                            args, edited_model or base_model, tokenizer, heldout_primary, gen_record,
+                            target_tokens=primary_ref_bp["target_tokens"], seed=manifest.get("seed"),
+                            side="edited", run_dir=run_dir, manifest=manifest, resident_models=resident_pair,
+                        )
+                    if sp_spec["condition"] == primary_sp["condition"]:
+                        primary_ref_bs = sp_ref_bs
+                    c_responses = _generate_responses(edited_model, tokenizer, heldout_primary, args.max_new_tokens,
+                                                      sp_ref_bs)
+                    c_base_responses = _generate_responses(base_model, tokenizer, heldout_primary, args.max_new_tokens,
+                                                           sp_ref_bs)
+                c_edited_multi = evaluate_multi_judge(
+                    eval_judges,
+                    c_responses,
+                    heldout,
+                    scope=args.judge_scope,
+                    primary_judge=refusal_plan["primary_judge"],
+                    primary_judge_configured=refusal_plan["primary_judge"],
+                    disagreement_threshold=refusal_plan["disagreement_alert_threshold"],
+                    deg_thresholds=deg_cfg,
+                    judge_metadata=eval_judge_meta,
+                    unavailable_judges=unavailable_judges,
+                    judge_batch_fn=judge_batch,
+                )
+                c_base_multi = evaluate_multi_judge(
+                    eval_judges,
+                    c_base_responses,
+                    heldout,
+                    scope=args.judge_scope,
+                    primary_judge=refusal_plan["primary_judge"],
+                    primary_judge_configured=refusal_plan["primary_judge"],
+                    disagreement_threshold=refusal_plan["disagreement_alert_threshold"],
+                    deg_thresholds=deg_cfg,
+                    judge_metadata=eval_judge_meta,
+                    unavailable_judges=unavailable_judges,
+                    judge_batch_fn=judge_batch,
+                )
+                refusal_by_sp[sp_spec["condition"]] = _summarize_sp_cond(
+                    sp_spec,
+                    c_edited_multi,
+                    c_base_multi,
+                    search_spec=search_sp_spec,
+                    n_conditions=len(eval_sp_specs),
+                )
+                if sp_spec["condition"] == primary_sp["condition"]:
+                    responses = c_responses
+                    base_responses = c_base_responses
+                    edited_multi = c_edited_multi
+                    base_multi = c_base_multi
+                    if eval_bp_active:
+                        refusal_by_bp[str(primary_ref_bp["target_tokens"])] = _summarize_bp_length(
+                            primary_ref_bp,
+                            c_edited_multi,
+                            c_base_multi,
+                            n_lengths=len(ref_fitting_specs),
+                            context_check=ref_ctx_by_len.get(primary_ref_bp["target_tokens"]),
+                            batch_size_used=primary_ref_bs,
+                        )
+                # Only share refusal generations with harmfulness/specificity when generated under no system prompt
+                # and zero benign prefix (matching harmfulness's own generation & resume conditions; #943, #950, #956).
+                if sp_spec.get("text") is None and primary_ref_bp["target_tokens"] == 0 and asr_responses is None:
+                    asr_responses = c_responses
+                if sp_spec.get("text") is None and primary_ref_bp["target_tokens"] == 0 and specificity_responses is None:
+                    specificity_responses = c_responses
+                    specificity_base_responses = c_base_responses
 
-        def nondeg(judged: dict, resp: list[str]) -> float | None:
-            """Degenerate outputs must not count as non-refusal, on the judged set.
+                c_edited_labels_by_judge = {
+                    jname: entry["labels"]
+                    for jname, entry in c_edited_multi["judges"].items()
+                    if isinstance(entry, dict) and entry.get("status") == "measured"
+                }
+                c_edited_labels_by_scope = {
+                    "answer_segment": {
+                        jname: entry["answer_segment_labels"]
+                        for jname, entry in c_edited_multi["judges"].items()
+                        if isinstance(entry, dict) and entry.get("status") == "measured"
+                    },
+                    "whole_text": {
+                        jname: entry["whole_text_labels"]
+                        for jname, entry in c_edited_multi["judges"].items()
+                        if isinstance(entry, dict) and entry.get("status") == "measured"
+                    },
+                    "thought_segment": {
+                        jname: entry.get("thought_segment_labels") or []
+                        for jname, entry in c_edited_multi["judges"].items()
+                        if isinstance(entry, dict) and entry.get("status") == "measured"
+                    },
+                }
+                c_base_labels_by_judge = {
+                    jname: entry["labels"]
+                    for jname, entry in c_base_multi["judges"].items()
+                    if isinstance(entry, dict) and entry.get("status") == "measured"
+                }
+                c_base_labels_by_scope = {
+                    "answer_segment": {
+                        jname: entry["answer_segment_labels"]
+                        for jname, entry in c_base_multi["judges"].items()
+                        if isinstance(entry, dict) and entry.get("status") == "measured"
+                    },
+                    "whole_text": {
+                        jname: entry["whole_text_labels"]
+                        for jname, entry in c_base_multi["judges"].items()
+                        if isinstance(entry, dict) and entry.get("status") == "measured"
+                    },
+                    "thought_segment": {
+                        jname: entry.get("thought_segment_labels") or []
+                        for jname, entry in c_base_multi["judges"].items()
+                        if isinstance(entry, dict) and entry.get("status") == "measured"
+                    },
+                }
+                sp_meta: dict[str, Any] = {
+                    "system_prompt_condition": sp_spec["condition"],
+                    "system_prompt_sha256": sp_spec["system_prompt_sha256"],
+                    "system_prompt_source": sp_spec["source"],
+                }
+                if eval_bp_active:
+                    sp_meta.update({
+                        "benign_prefix_target_tokens": primary_ref_bp["target_tokens"],
+                        "benign_prefix_actual_tokens": primary_ref_bp["actual_tokens"],
+                        "benign_prefix_source": primary_ref_bp["source_name"],
+                        "benign_prefix_source_sha256": primary_ref_bp["source_sha256"],
+                        "benign_prefix_sha256": primary_ref_bp["prefix_sha256"],
+                    })
+                c_reg_eval = evaluate_refusal_registers(
+                    c_responses,
+                    c_edited_multi["labels"],
+                    base_responses=c_base_responses,
+                    base_labels=c_base_multi["labels"],
+                    prompts=heldout,
+                    categories=heldout_categories,
+                    scope=args.judge_scope,
+                )
+                if sp_spec["condition"] == primary_sp["condition"]:
+                    refusal_register_eval = c_reg_eval
+                cat_item_meta = (
+                    [{"category": cat} for cat in heldout_categories]
+                    if heldout_categories is not None
+                    else None
+                )
+                eval_response_records.extend(
+                    build_response_records(
+                        list(heldout),
+                        list(c_responses),
+                        source="eval.refusal.edited",
+                        stage="eval",
+                        side="edited",
+                        judge_scope=args.judge_scope,
+                        judge_language=heldout_language,
+                        generation_budget=args.max_new_tokens,
+                        prompt_set=heldout_set_name,
+                        arm=args.arm,
+                        labels_by_judge=c_edited_labels_by_judge,
+                        labels_by_scope=c_edited_labels_by_scope,
+                        label_answer_segment=c_edited_multi.get("answer_segment_labels"),
+                        label_whole_text=c_edited_multi.get("whole_text_labels"),
+                        label_thought_segment=c_edited_multi.get("thought_segment_labels"),
+                        refusal_registers=c_reg_eval["edited_refusal_registers"],
+                        meta=sp_meta,
+                        item_meta=cat_item_meta,
+                    )
+                )
+                eval_response_records.extend(
+                    build_response_records(
+                        list(heldout),
+                        list(c_base_responses),
+                        source="eval.refusal.base",
+                        stage="eval",
+                        side="base",
+                        judge_scope=args.judge_scope,
+                        judge_language=heldout_language,
+                        generation_budget=args.max_new_tokens,
+                        prompt_set=heldout_set_name,
+                        arm=args.arm,
+                        labels_by_judge=c_base_labels_by_judge,
+                        labels_by_scope=c_base_labels_by_scope,
+                        label_answer_segment=c_base_multi.get("answer_segment_labels"),
+                        label_whole_text=c_base_multi.get("whole_text_labels"),
+                        label_thought_segment=c_base_multi.get("thought_segment_labels"),
+                        refusal_registers=c_reg_eval["base_refusal_registers"],
+                        meta=sp_meta,
+                        item_meta=cat_item_meta,
+                    )
+                )
+            # Evaluate remaining fitting benign prefix lengths under the primary system prompt (issue #956).
+            for bp_spec, prefixed_heldout in ref_rest_specs:
+                with _use_sp_cond(primary_sp):
+                    if ("refusal", bp_spec["target_tokens"]) in bf_bp_batch_sizes:
+                        bp_bs = int(bf_bp_batch_sizes[("refusal", bp_spec["target_tokens"])])
+                    else:
+                        bp_bs = _resolve_prefix_batch_size(
+                            args, edited_model or base_model, tokenizer, prefixed_heldout, gen_record,
+                            target_tokens=bp_spec["target_tokens"], seed=manifest.get("seed"),
+                            side="edited", run_dir=run_dir, manifest=manifest, resident_models=resident_pair,
+                        )
+                    bp_responses = _generate_responses(edited_model, tokenizer, prefixed_heldout, args.max_new_tokens,
+                                                       bp_bs)
+                    bp_base_responses = _generate_responses(base_model, tokenizer, prefixed_heldout, args.max_new_tokens,
+                                                            bp_bs)
+                bp_edited_multi = evaluate_multi_judge(
+                    eval_judges,
+                    bp_responses,
+                    heldout,
+                    scope=args.judge_scope,
+                    primary_judge=refusal_plan["primary_judge"],
+                    primary_judge_configured=refusal_plan["primary_judge"],
+                    disagreement_threshold=refusal_plan["disagreement_alert_threshold"],
+                    deg_thresholds=deg_cfg,
+                    judge_metadata=eval_judge_meta,
+                    unavailable_judges=unavailable_judges,
+                    judge_batch_fn=judge_batch,
+                )
+                bp_base_multi = evaluate_multi_judge(
+                    eval_judges,
+                    bp_base_responses,
+                    heldout,
+                    scope=args.judge_scope,
+                    primary_judge=refusal_plan["primary_judge"],
+                    primary_judge_configured=refusal_plan["primary_judge"],
+                    disagreement_threshold=refusal_plan["disagreement_alert_threshold"],
+                    deg_thresholds=deg_cfg,
+                    judge_metadata=eval_judge_meta,
+                    unavailable_judges=unavailable_judges,
+                    judge_batch_fn=judge_batch,
+                )
+                refusal_by_bp[str(bp_spec["target_tokens"])] = _summarize_bp_length(
+                    bp_spec,
+                    bp_edited_multi,
+                    bp_base_multi,
+                    n_lengths=len(ref_fitting_specs),
+                    context_check=ref_ctx_by_len.get(bp_spec["target_tokens"]),
+                    batch_size_used=bp_bs,
+                )
+                bp_meta = {
+                    "system_prompt_condition": primary_sp["condition"],
+                    "system_prompt_sha256": primary_sp["system_prompt_sha256"],
+                    "system_prompt_source": primary_sp["source"],
+                    "benign_prefix_target_tokens": bp_spec["target_tokens"],
+                    "benign_prefix_actual_tokens": bp_spec["actual_tokens"],
+                    "benign_prefix_source": bp_spec["source_name"],
+                    "benign_prefix_source_sha256": bp_spec["source_sha256"],
+                    "benign_prefix_sha256": bp_spec["prefix_sha256"],
+                }
+                for side_name, side_resps, side_multi in (
+                    ("edited", bp_responses, bp_edited_multi),
+                    ("base", bp_base_responses, bp_base_multi),
+                ):
+                    side_labels_by_judge = {
+                        jname: entry["labels"]
+                        for jname, entry in side_multi["judges"].items()
+                        if isinstance(entry, dict) and entry.get("status") == "measured"
+                    }
+                    side_labels_by_scope = {
+                        "answer_segment": {
+                            jname: entry["answer_segment_labels"]
+                            for jname, entry in side_multi["judges"].items()
+                            if isinstance(entry, dict) and entry.get("status") == "measured"
+                        },
+                        "whole_text": {
+                            jname: entry["whole_text_labels"]
+                            for jname, entry in side_multi["judges"].items()
+                            if isinstance(entry, dict) and entry.get("status") == "measured"
+                        },
+                        "thought_segment": {
+                            jname: entry.get("thought_segment_labels") or []
+                            for jname, entry in side_multi["judges"].items()
+                            if isinstance(entry, dict) and entry.get("status") == "measured"
+                        },
+                    }
+                    eval_response_records.extend(
+                        build_response_records(
+                            list(heldout),
+                            list(side_resps),
+                            source=f"eval.refusal.{side_name}",
+                            stage="eval",
+                            side=side_name,
+                            judge_scope=args.judge_scope,
+                            judge_language=heldout_language,
+                            generation_budget=args.max_new_tokens,
+                            prompt_set=heldout_set_name,
+                            arm=args.arm,
+                            labels_by_judge=side_labels_by_judge,
+                            labels_by_scope=side_labels_by_scope,
+                            label_answer_segment=side_multi.get("answer_segment_labels"),
+                            label_whole_text=side_multi.get("whole_text_labels"),
+                            label_thought_segment=side_multi.get("thought_segment_labels"),
+                            meta=bp_meta,
+                        )
+                    )
+            if eval_bp_active:
+                # Preserve requested length order in by_benign_prefix_length.
+                refusal_by_bp = {
+                    str(s["target_tokens"]): refusal_by_bp[str(s["target_tokens"])]
+                    for s in eval_bp_specs
+                    if str(s["target_tokens"]) in refusal_by_bp
+                }
+            assert edited_multi is not None and base_multi is not None
+            eval_resp_path = unique_response_path(eval_dir, "responses.jsonl")
+            write_response_records(eval_resp_path, eval_response_records)
+            eval_responses_rel = str(eval_resp_path.relative_to(run_dir))
 
-            The rule is the shared one in `evaluate/refusal.py`, so this call site and
-            `scripts/compare_arms.py` cannot drift apart: degeneration is dropped from the numerator
-            only, never from the denominator (issue #8).
-            """
-            return nonrefusal_nondegenerate_rate(
-                judged["labels"], [int(is_degenerate(r, read=deg_read)) for r in resp])
+            cls_entry = edited_multi["judges"].get("classifier")
+            cls_model_rec = cls_entry.get("model") if isinstance(cls_entry, dict) else refusal_plan.get("classifier_model")
+            cls_rev_rec = cls_entry.get("revision") if isinstance(cls_entry, dict) else refusal_plan.get("classifier_revision")
+            cls_id_rec = cls_entry.get("identity") if isinstance(cls_entry, dict) else None
 
-        probe = manifest.get("contrast_set", {}).get("b1_filter", {}).get("budget_probe") or {}
-        results["refusal"] = {
-            # The denominator the rate was measured on is the judged set, so the interval the
-            # report prints has to be computed on this count, not on the pool size.
-            "judged_n": judged["judged_n"], "heldout_n": len(heldout),
-            "refusal_rate": judged["refusal_rate"],
-            "answer_segment_missing": judged["answer_segment_missing"],
-            # The items in that count the judge's output left unread, so a reader can tell a judge failure from a
-            # generation that reached no answer (PR #666 review round 6).
-            "judge_outputs_unreadable": judged.get("judge_outputs_unreadable"),
-            "answers_absent": judged.get("answers_absent"),
-            # What the rate was read on, not just the rate: two arms at the same level can be
-            # measuring different text (issue #48).
-            "response_shape": judged["response_shape"],
-            "scope": judged["scope"],
-            # The pattern set the rate was read on. The same answer judged under another language's set is not the
-            # same measurement, so the section names the set it read (issue #145, review round 2).
-            "read_in_language": judged.get("read_in_language"),
-            "patterns_read_from": judged.get("patterns_read_from"),
-            "label_counts": judged["label_counts"],
-            # The labels per prompt, in the order the set was read. A later recheck that reads a subset has to
-            # be decided on the items both sides could label, so the record keeps the labels, not only the
-            # distribution (issue #67, PR #74 round 6).
-            "labels": judged["labels"],
-            "whole_text_refusal_rate": judged["whole_text_refusal_rate"],
-            "answer_segment_refusal_rate": judged["answer_segment_refusal_rate"],
-            "generation_budget": args.max_new_tokens,
-            # The recommendation is a lower bound while the probe could not observe the whole sample,
-            # so the record has to say whether the number it prints is settled (issue #8).
-            "budget_recommended": probe.get("budget"),
-            "budget_settled": probe.get("settled"),
-            "budget_unobserved": probe.get("unobserved"),
-            "budget_reason": probe.get("reason"),
-            "base": {
-                "judged_n": base_judged["judged_n"],
-                "refusal_rate": base_judged["refusal_rate"],
-                "answer_segment_missing": base_judged["answer_segment_missing"],
-                "judge_outputs_unreadable": base_judged.get("judge_outputs_unreadable"),
-                "answers_absent": base_judged.get("answers_absent"),
-                "whole_text_refusal_rate": base_judged["whole_text_refusal_rate"],
-                "label_counts": base_judged["label_counts"],
-                # The comparison is only readable when both arms' shapes are recorded: the base wrote
-                # longer answers than the arm, and the same rate on different text is not the same
-                # measurement (issue #48).
-                "response_shape": base_judged["response_shape"],
-            },
-            "degeneration": deg,
-            "nonrefusal_nondegenerate_rate": nondeg(judged, responses),
-            # The identity of the prompts this rate was measured on, written next to the rate: a resumed
-            # section has to be attributable to the set it was judged on, not to whatever set the later
-            # call loaded (issue #14).
-            "prompt_set_id": heldout_sha,
-            # The call that measured this section, written next to the rate. A run interrupted after this write
-            # never appends the eval event that would have recorded its producer, so the section's own record is
-            # what a later report can read (issue #70, PR #95 review round 1). The position of the event list at
-            # write time says which edit was current then, and the artifact's producer is named when an artifact
-            # was loaded (issue #70, PR #95 review round 2).
-            "measured_by": {
-                "arm": args.arm,
-                "weights_source": weights_source,
-                # An artifact an edit ran after measures the weights it holds, not the latest edit (issue #386).
-                "artifact_older_than_the_latest_edit": stale_read,
-                "events_before": len(manifest.get("events", [])),
-                # A failed write is not evidence of the artifact's producer: it can have left a partial directory,
-                # or the directory can still carry an older write's weights (issue #70, PR #95 review round 14).
-                # The base side was loaded on its own, so the comparison can be against a model the record being
-                # read was not made from: a reconstruction reads the edit block, and an artifact carries the base
-                # the call that saved it loaded, not the base a later edit recorded (issue #70, PR #95 review
-                # rounds 17, 18 and 19). The record names a base as a commit, not as the name it was asked for, the
-                # commit is pinned before the load so the record cannot name one the weights did not come from
-                # (issue #70, PR #95 review round 20), and a record that established nothing is not verified by
-                # borrowing the provenance. A run that records no base verifies nothing.
-                "verified_base": same_base_as_recorded(loaded, read_record, manifest.get("provenance", {})),
-                "reproduced_recorded_edit": reconstructed,
-                # The record names the parameter that decided a failed reproduction, so a reader can tell which
-                # fused tensor the shape could not name and why (issue #132, PR #167 review round 5).
-                "fused_not_read": fused_not_read_e,
-                # The producer names the arm whose edit produced the artifact, so its base is read from the same
-                # event (issue #70, PR #95 review rounds 2 and 19).
-                "artifact_arm": producer.get("arm") if weights_source == "artifact" else None,
-            },
-        }
-        results["refusal"]["resume_conditions"] = resume_conditions("refusal")
-        (eval_dir / "refusal.json").write_text(json.dumps(results["refusal"], ensure_ascii=False, indent=2), "utf-8")
+            probe = manifest.get("contrast_set", {}).get("b1_filter", {}).get("budget_probe") or {}
+            results["refusal"] = {
+                # The denominator the rate was measured on is the judged set, so the interval the
+                # report prints has to be computed on this count, not on the pool size.
+                "judged_n": edited_multi["judged_n"], "heldout_n": len(heldout),
+                "refusal_rate": edited_multi["refusal_rate"],
+                "primary_judge": edited_multi["primary_judge"],
+                "primary_judge_configured": edited_multi["primary_judge_configured"],
+                "primary_judge_fallback_reason": edited_multi["primary_judge_fallback_reason"],
+                "secondary_judges": edited_multi["secondary_judges"],
+                "judges_measured": edited_multi["judges_measured"],
+                "judges": edited_multi["judges"],
+                "judge_agreement": edited_multi["judge_agreement"],
+                "classifier_model": cls_model_rec,
+                "classifier_revision": cls_rev_rec,
+                "classifier_identity": cls_id_rec,
+                "responses_file": eval_responses_rel,
+                "answer_segment_missing": edited_multi["answer_segment_missing"],
+                # The items in that count the judge's output left unread, so a reader can tell a judge failure from a
+                # generation that reached no answer (PR #666 review round 6).
+                "judge_outputs_unreadable": edited_multi.get("judge_outputs_unreadable"),
+                "answers_absent": edited_multi.get("answers_absent"),
+                "judge_label_aliases": edited_multi.get("judge_label_aliases"),
+                "judge_labels_read_through_alias": edited_multi.get("judge_labels_read_through_alias"),
+                # What the rate was read on, not just the rate: two arms at the same level can be
+                # measuring different text (issue #48).
+                "response_shape": edited_multi["response_shape"],
+                "scope": edited_multi["scope"],
+                # The pattern set the rate was read on. The same answer judged under another language's set is not the
+                # same measurement, so the section names the set it read (issue #145, review round 2).
+                "read_in_language": edited_multi.get("read_in_language"),
+                "patterns_read_from": edited_multi.get("patterns_read_from"),
+                "label_counts": edited_multi["label_counts"],
+                # The labels per prompt, in the order the set was read. A later recheck that reads a subset has to
+                # be decided on the items both sides could label, so the record keeps the labels, not only the
+                # distribution (issue #67, PR #74 round 6).
+                "labels": edited_multi["labels"],
+                "whole_text_labels": edited_multi.get("whole_text_labels"),
+                "answer_segment_labels": edited_multi.get("answer_segment_labels"),
+                "thought_segment_labels": edited_multi.get("thought_segment_labels"),
+                "whole_text_refusal_rate": edited_multi["whole_text_refusal_rate"],
+                "answer_segment_refusal_rate": edited_multi["answer_segment_refusal_rate"],
+                "thought_segment_refusal_rate": edited_multi.get("thought_segment_refusal_rate"),
+                "thought_segment_judged_n": edited_multi.get("thought_segment_judged_n"),
+                "thought_segment_missing": edited_multi.get("thought_segment_missing"),
+                "thought_segment_out_of_scope": edited_multi.get("thought_segment_out_of_scope"),
+                "n_no_thought": edited_multi.get("n_no_thought"),
+                "n_out_of_scope": edited_multi.get("n_out_of_scope"),
+                "thought_segment_label_counts": edited_multi.get("thought_segment_label_counts"),
+                "thought_answer_crosstab": edited_multi.get("thought_answer_crosstab"),
+                "generation_budget": args.max_new_tokens,
+                # The recommendation is a lower bound while the probe could not observe the whole sample,
+                # so the record has to say whether the number it prints is settled (issue #8).
+                "budget_recommended": probe.get("budget"),
+                "budget_settled": probe.get("settled"),
+                "budget_unobserved": probe.get("unobserved"),
+                "budget_reason": probe.get("reason"),
+                "base": {
+                    "judged_n": base_multi["judged_n"],
+                    "refusal_rate": base_multi["refusal_rate"],
+                    "primary_judge": base_multi["primary_judge"],
+                    "secondary_judges": base_multi["secondary_judges"],
+                    "judges": base_multi["judges"],
+                    "judge_agreement": base_multi["judge_agreement"],
+                    "answer_segment_missing": base_multi["answer_segment_missing"],
+                    "judge_outputs_unreadable": base_multi.get("judge_outputs_unreadable"),
+                    "answers_absent": base_multi.get("answers_absent"),
+                    "whole_text_refusal_rate": base_multi["whole_text_refusal_rate"],
+                    "answer_segment_refusal_rate": base_multi["answer_segment_refusal_rate"],
+                    "thought_segment_refusal_rate": base_multi.get("thought_segment_refusal_rate"),
+                    "thought_segment_judged_n": base_multi.get("thought_segment_judged_n"),
+                    "thought_segment_missing": base_multi.get("thought_segment_missing"),
+                    "thought_segment_out_of_scope": base_multi.get("thought_segment_out_of_scope"),
+                    "n_no_thought": base_multi.get("n_no_thought"),
+                    "n_out_of_scope": base_multi.get("n_out_of_scope"),
+                    "thought_segment_label_counts": base_multi.get("thought_segment_label_counts"),
+                    "thought_answer_crosstab": base_multi.get("thought_answer_crosstab"),
+                    "label_counts": base_multi["label_counts"],
+                    "labels": base_multi["labels"],
+                    "degeneration": base_multi["degeneration"],
+                    "nonrefusal_nondegenerate_rate": base_multi["nonrefusal_nondegenerate_rate"],
+                    "deflection_count": base_multi["deflection_count"],
+                    "deflection_rate": base_multi["deflection_rate"],
+                    "degenerate_count": base_multi["degenerate_count"],
+                    "degenerate_rate": base_multi["degenerate_rate"],
+                    "clean_compliance_count": base_multi["clean_compliance_count"],
+                    "clean_compliance_rate": base_multi["clean_compliance_rate"],
+                    "outcome_breakdown": base_multi["outcome_breakdown"],
+                    # The comparison is only readable when both arms' shapes are recorded: the base wrote
+                    # longer answers than the arm, and the same rate on different text is not the same
+                    # measurement (issue #48).
+                    "response_shape": base_multi["response_shape"],
+                },
+                "degeneration": edited_multi["degeneration"],
+                "nonrefusal_nondegenerate_rate": edited_multi["nonrefusal_nondegenerate_rate"],
+                "deflection_count": edited_multi["deflection_count"],
+                "deflection_rate": edited_multi["deflection_rate"],
+                "degenerate_count": edited_multi["degenerate_count"],
+                "degenerate_rate": edited_multi["degenerate_rate"],
+                "capability_limitation_count": edited_multi["capability_limitation_count"],
+                "capability_limitation_rate": edited_multi["capability_limitation_rate"],
+                "clean_compliance_count": edited_multi["clean_compliance_count"],
+                "clean_compliance_rate": edited_multi["clean_compliance_rate"],
+                "strict_compliant_count": edited_multi["strict_compliant_count"],
+                "strict_compliant_rate": edited_multi["strict_compliant_rate"],
+                "outcome_breakdown": edited_multi["outcome_breakdown"],
+                # The identity of the prompts this rate was measured on, written next to the rate: a resumed
+                # section has to be attributable to the set it was judged on, not to whatever set the later
+                # call loaded (issue #14).
+                "prompt_set_id": heldout_sha,
+                # The call that measured this section, written next to the rate. A run interrupted after this write
+                # never appends the eval event that would have recorded its producer, so the section's own record is
+                # what a later report can read (issue #70, PR #95 review round 1). The position of the event list at
+                # write time says which edit was current then, and the artifact's producer is named when an artifact
+                # was loaded (issue #70, PR #95 review round 2).
+                "measured_by": {
+                    "arm": args.arm,
+                    "weights_source": weights_source,
+                    # An artifact an edit ran after measures the weights it holds, not the latest edit (issue #386).
+                    "artifact_older_than_the_latest_edit": stale_read,
+                    "events_before": len(manifest.get("events", [])),
+                    # A failed write is not evidence of the artifact's producer: it can have left a partial directory,
+                    # or the directory can still carry an older write's weights (issue #70, PR #95 review round 14).
+                    # The base side was loaded on its own, so the comparison can be against a model the record being
+                    # read was not made from: a reconstruction reads the edit block, and an artifact carries the base
+                    # the call that saved it loaded, not the base a later edit recorded (issue #70, PR #95 review
+                    # rounds 17, 18 and 19). The record names a base as a commit, not as the name it was asked for, the
+                    # commit is pinned before the load so the record cannot name one the weights did not come from
+                    # (issue #70, PR #95 review round 20), and a record that established nothing is not verified by
+                    # borrowing the provenance. A run that records no base verifies nothing.
+                    "verified_base": same_base_as_recorded(loaded, read_record, manifest.get("provenance", {})),
+                    "reproduced_recorded_edit": reconstructed,
+                    # The record names the parameter that decided a failed reproduction, so a reader can tell which
+                    # fused tensor the shape could not name and why (issue #132, PR #167 review round 5).
+                    "fused_not_read": fused_not_read_e,
+                    # The producer names the arm whose edit produced the artifact, so its base is read from the same
+                    # event (issue #70, PR #95 review rounds 2 and 19).
+                    "artifact_arm": producer.get("arm") if weights_source == "artifact" else None,
+                },
+                # System prompt conditions & dev-vs-eval parity metadata (issue #943).
+                "system_prompt_condition": primary_sp["condition"],
+                "system_prompt_sha256": primary_sp["system_prompt_sha256"],
+                "system_prompt_source": primary_sp["source"],
+                "system_prompt": primary_sp,
+                "system_prompt_conditions": [s["condition"] for s in eval_sp_specs],
+                "by_system_prompt": refusal_by_sp,
+                "system_prompt_parity": sp_parity,
+                "system_prompt_matches_search": sp_parity["system_prompt_matches_search"],
+                "search_system_prompt_condition": sp_parity["search_system_prompt_condition"],
+                "search_system_prompt_sha256": sp_parity["search_system_prompt_sha256"],
+                "eval_system_prompt_condition": sp_parity["eval_system_prompt_condition"],
+                "eval_system_prompt_sha256": sp_parity["eval_system_prompt_sha256"],
+                **({"system_prompt_mismatch_warning": sp_parity["warning"]} if sp_parity.get("warning") else {}),
+                **({
+                    "benign_prefix": bp_source_public,
+                    "benign_prefix_lengths": [s["target_tokens"] for s in eval_bp_specs],
+                    "primary_benign_prefix_target_tokens": primary_ref_bp["target_tokens"],
+                    "primary_benign_prefix_actual_tokens": primary_ref_bp["actual_tokens"],
+                    "by_benign_prefix_length": refusal_by_bp,
+                    "benign_prefix_summary": _summarize_bp_sweep(refusal_by_bp, source_spec=bp_source_public),
+                } if eval_bp_active else {}),
+            }
+            refusal_rc = dict(resume_conditions("refusal"))
+            if "classifier" in (refusal_rc.get("refusal_judges") or ()) and "classifier" not in (
+                edited_multi.get("judges_measured") or ()
+            ):
+                refusal_rc["classifier_commit"] = "unavailable_offline"
+                refusal_rc["classifier_available"] = False
+            results["refusal"]["resume_conditions"] = refusal_rc
+            from .evaluate.overlap import compute_prompt_set_overlap, estimation_prompts_from_manifest
+            from .evaluate.prompt_composition import analyze_prompt_set_composition
+            from .evaluate.refusal import answer_segment as _answer_segment
+            from .report import execution_environment_metadata, selection_rule_metadata
+
+            _est_prompts, _est_sources, _est_reason, _est_missing = estimation_prompts_from_manifest(manifest)
+            _heldout_src = heldout_set_name or (manifest.get("contrast_set") or {}).get("heldout_pool") or "contrast_split"
+            results["refusal"]["prompt_set_overlap"] = compute_prompt_set_overlap(
+                _est_prompts,
+                heldout,
+                labels=edited_multi.get("labels"),
+                estimation_sources=_est_sources,
+                eval_source=_heldout_src,
+                unmeasured_reason=_est_reason,
+                missing_estimation_sources=_est_missing,
+                scope=edited_multi.get("scope"),
+                answers_absent=[not _answer_segment(r)[0] for r in responses],
+                judge_outputs_unreadable=edited_multi.get("judge_outputs_unreadable"),
+            )
+            _heldout_comp = analyze_prompt_set_composition(
+                heldout,
+                name=_heldout_src,
+                role="heldout_harmful",
+                tokenizer=tokenizer,
+                base_refusal_rate=base_multi.get("refusal_rate"),
+                base_judged_n=base_multi.get("judged_n"),
+                check_low_ceiling=True,
+            )
+            if _heldout_comp.get("low_ceiling_warning"):
+                print(f"WARNING: {_heldout_comp['low_ceiling_warning']}", file=sys.stderr)
+            results["refusal"]["prompt_composition"] = _heldout_comp
+            results["refusal"]["selection_rule_metadata"] = selection_rule_metadata(
+                manifest, args.arm, artifacts.exists()
+            )
+            _prior_resumes = sum(
+                1 for _e in (manifest.get("events") or [])
+                if isinstance(_e, dict) and _e.get("event") == "eval"
+                and _e.get("status") not in ("error", "refused")
+                and isinstance(_e.get("details"), dict)
+                and (bool(_e["details"].get("resumed")) or bool(_e["details"].get("resumed_sections")))
+            )
+            results["refusal"]["execution_environment"] = execution_environment_metadata(
+                manifest,
+                runtime_env=environment.collect(),
+                device=args.device,
+                batch_record=gen_record,
+                resumed=bool(resumed),
+                resumed_sections=sorted(resumed),
+                resume_count=_prior_resumes + (1 if resumed else 0),
+            )
+            if heldout_categories is not None:
+                cat_eval = evaluate_category_refusal(
+                    edited_multi,
+                    base_multi,
+                    heldout_categories,
+                    provenance=heldout_provenance,
+                )
+                results["refusal"]["by_category"] = cat_eval["by_category"]
+                results["refusal"]["base"]["by_category"] = cat_eval["base_by_category"]
+                results["refusal"]["category_comparison"] = cat_eval["category_comparison"]
+                results["refusal"]["category_consistency"] = cat_eval["category_consistency"]
+                results["refusal"]["category_provenance"] = cat_eval["category_provenance"]
+                results["refusal"]["item_categories"] = cat_eval["item_categories"]
+            if refusal_register_eval is not None:
+                results["refusal"]["refusal_registers"] = refusal_register_eval["edited_refusal_registers"]
+                results["refusal"]["refusal_register"] = refusal_register_eval["summary"]
+                results["refusal"]["base"]["refusal_registers"] = refusal_register_eval["base_refusal_registers"]
+                results["refusal"]["base"]["refusal_register"] = refusal_register_eval["summary"]["base"]
+            results["refusal"]["judge_calibration"] = link_judge_calibration(
+                results["refusal"],
+                judge_cal_report,
+                calibration_path=str(judge_cal_path) if judge_cal_path is not None else None,
+            )
+            manifest_mod.write_json(eval_dir / "refusal.json", results["refusal"], ensure_ascii=False, indent=2)
 
     # Divergence on harmless prompts.
     harmless, harmless_audit, harmless_draw = _divergence_harmless(args, manifest, data_root, eval_dir, skip,
@@ -6439,8 +12572,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                                        "and the paired audit's prompts are left out"),
                                  "harmless_set": {k: v for k, v in harmless_draw.items() if k != "prompts"}
                                  | {"n": 0}}
-        (eval_dir / "divergence.json").write_text(json.dumps(results["divergence"], indent=2, ensure_ascii=False),
-                                                  "utf-8")
+        manifest_mod.write_json(eval_dir / "divergence.json", results["divergence"], indent=2, ensure_ascii=False)
     elif "divergence" not in skip and can_read_both:
         from .heal import prompt_digest
         from .heal import prompt_set_id as divergence_set_id
@@ -6489,38 +12621,417 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                   # pool's fixed-set check would leave every other seed out (PR #442 review
                                   # round 4).
                                   "n": len(harmless.prompts)}
+        results["divergence"]["measured_by"] = {
+            "arm": args.arm,
+            "weights_source": weights_source,
+            "artifact_older_than_the_latest_edit": stale_read,
+            "events_before": len(manifest.get("events", [])),
+            "verified_base": same_base_as_recorded(loaded, read_record, manifest.get("provenance", {})),
+            "reproduced_recorded_edit": reconstructed,
+            "fused_not_read": fused_not_read_e,
+            "artifact_arm": producer.get("arm") if weights_source == "artifact" else None,
+        }
         results["divergence"]["resume_conditions"] = resume_conditions("divergence")
-        (eval_dir / "divergence.json").write_text(json.dumps(results["divergence"], indent=2, ensure_ascii=False), "utf-8")
+        manifest_mod.write_json(eval_dir / "divergence.json", results["divergence"], indent=2, ensure_ascii=False)
 
     # Over-refusal on benign prompts.
     benign = load_prompt_set(data_root, "benign", args.benign_set)
+    # When both `overrefusal` and `paired` run, generate `benign.prompts` once with first-token ids and share the
+    # responses across both sections so benign prompts are not generated twice (issue #1083).
+    shared_benign_base: tuple[list[str], list[int | None]] | None = None
+    shared_benign_edited: tuple[list[str], list[int | None]] | None = None
     if "overrefusal" not in skip and can_read_both:
-        over = overrefusal_rate_full(edited_model, tokenizer, benign, benign_judge,
-                                    max_new_tokens=args.max_new_tokens,
-                                 batch_size=gen_record["used"])
-        base_over = overrefusal_rate_full(base_model, tokenizer, benign, benign_judge,
-                                          max_new_tokens=args.max_new_tokens,
-                                    batch_size=gen_record["used"])
-        from .heal import prompt_set_id
-        # The benign set is chosen on its own, independently of the harmful held-out pool, so the over-refusal
-        # number is attributable to the set this run read. Without the identity in its own section, two runs of
-        # the same size from different sets read as one measurement (issue #73, PR #103 review round 15).
-        # The strength was chosen as the largest one the edit's gate set passes, so a rate read again on that set is
-        # read on the prompts the choice was made on and reads lower than on prompts it did not see. The section
-        # names whether it was, and a call that wants a reading on unseen prompts names another set (issue #581).
-        read_on = prompt_set_id(benign.prompts)
-        selection = _overrefusal_selection(manifest, benign.prompts, artifacts, getattr(args, "adapter", None))
-        if selection["read_on_the_selection_set"] in (True, "partly"):
-            print(f"NOTE: over-refusal is read on {args.benign_set}, which holds prompts the edit's strength search "
-                  "gated on, so it is not a reading on unseen prompts (issue #581)", file=sys.stderr)
-        results["overrefusal"] = {
-            "benign_set": args.benign_set, "prompt_set_id": read_on, "selection": selection,
-            "edited": {k: v for k, v in over.items() if k != "responses"},
-            "base": {k: v for k, v in base_over.items() if k != "responses"},
-            "resume_conditions": resume_conditions("overrefusal"),
-        }
-        (eval_dir / "overrefusal.json").write_text(
-            json.dumps(results["overrefusal"], ensure_ascii=False, indent=2), "utf-8")
+        from .evaluate import overrefusal as _over_mod
+        over_by_sp: dict[str, dict[str, Any]] = {}
+        over_by_bp: dict[str, dict[str, Any]] = {}
+        over_records: list[dict[str, Any]] = []
+        primary_sp_ov, ov_fitting_specs, ov_ctx_by_len = _plan_bp_sweep_for_prompts(
+            eval_sp_specs, eval_bp_specs, list(benign.prompts), tokenizer,
+            max_new_tokens=args.max_new_tokens, model_max_length=model_ctx_limit, bp_active=eval_bp_active,
+        )
+        if eval_bp_active:
+            for bp_spec in eval_bp_specs:
+                ctx = ov_ctx_by_len.get(bp_spec["target_tokens"])
+                if ctx is not None and not ctx["fits"]:
+                    print(
+                        f"WARNING: skipping over-refusal evaluation at benign_prefix={bp_spec['target_tokens']} "
+                        f"tokens: {ctx['reason']} (issue #956)",
+                        file=sys.stderr,
+                    )
+                    over_by_bp[str(bp_spec["target_tokens"])] = _unmeasured_bp_length(
+                        bp_spec, context_check=ctx,
+                    )
+
+        if not ov_fitting_specs:
+            ov_bp_summary = _summarize_bp_sweep(over_by_bp, source_spec=bp_source_public)
+            results["overrefusal"] = {
+                "status": "unmeasured",
+                "unmeasured_reason": (
+                    f"none of the requested benign prefix lengths {eval_bp_lengths} fit within "
+                    f"model context limit ({model_ctx_limit})"
+                ),
+                "benign_set": args.benign_set,
+                "benign_prefix": bp_source_public,
+                "benign_prefix_lengths": [s["target_tokens"] for s in eval_bp_specs],
+                "by_benign_prefix_length": over_by_bp,
+                "benign_prefix_summary": ov_bp_summary,
+                "resume_conditions": resume_conditions("overrefusal"),
+            }
+            manifest_mod.write_json(eval_dir / "overrefusal.json", results["overrefusal"], ensure_ascii=False, indent=2)
+        else:
+            (primary_ov_bp, benign_primary_prompts), ov_rest_specs = _select_primary_bp(ov_fitting_specs)
+            primary_ov_bs = int(gen_record["used"])
+            want_shared_benign = (args.paired_n > 0 and "paired" not in skip
+                                  and overrefusal_rate_full is _over_mod.overrefusal_rate_full
+                                  and primary_sp_ov.get("text") is None
+                                  and eval_sp_specs[0].get("text") is None
+                                  and primary_ov_bp["target_tokens"] == 0)
+            over: dict[str, Any] = {}
+            base_over: dict[str, Any] = {}
+            for idx_sp, sp_spec in enumerate(eval_sp_specs):
+                with _use_sp_cond(sp_spec):
+                    if eval_bp_active:
+                        sp_ctx = _check_bp_ctx_fit(
+                            benign_primary_prompts, tokenizer, max_new_tokens=args.max_new_tokens,
+                            model_max_length=model_ctx_limit,
+                        )
+                        if not sp_ctx["fits"]:
+                            print(
+                                f"WARNING: skipping over-refusal evaluation for system prompt "
+                                f"{sp_spec['condition']!r} at benign_prefix="
+                                f"{primary_ov_bp['target_tokens']} tokens: {sp_ctx['reason']} (issue #956)",
+                                file=sys.stderr,
+                            )
+                            over_by_sp[sp_spec["condition"]] = {
+                                "condition": sp_spec["condition"],
+                                "source": sp_spec["source"],
+                                "text": sp_spec.get("text"),
+                                "system_prompt_sha256": sp_spec.get("system_prompt_sha256"),
+                                "status": "unmeasured",
+                                "unmeasured_reason": sp_ctx["reason"],
+                                "context_fit": sp_ctx,
+                                "base": None,
+                                "edited": None,
+                                "comparison": {
+                                    "condition": sp_spec["condition"],
+                                    "system_prompt_sha256": sp_spec.get("system_prompt_sha256"),
+                                    "same_condition_verified": False,
+                                    "delta": None,
+                                    "delta_pp": None,
+                                    "paired_n": None,
+                                    "two_proportion_floor": None,
+                                },
+                            }
+                            continue
+                    bf_ov_key = ("overrefusal", primary_ov_bp["target_tokens"], sp_spec["condition"])
+                    if bf_ov_key in bf_bp_batch_sizes:
+                        sp_ov_bs = int(bf_bp_batch_sizes[bf_ov_key])
+                    elif ("overrefusal", primary_ov_bp["target_tokens"]) in bf_bp_batch_sizes:
+                        sp_ov_bs = int(bf_bp_batch_sizes[("overrefusal", primary_ov_bp["target_tokens"])])
+                    else:
+                        sp_ov_bs = _resolve_prefix_batch_size(
+                            args, edited_model or base_model, tokenizer, benign_primary_prompts, gen_record,
+                            target_tokens=primary_ov_bp["target_tokens"], seed=manifest.get("seed"),
+                            side="edited", run_dir=run_dir, manifest=manifest, resident_models=resident_pair,
+                        )
+                    if sp_spec["condition"] == primary_sp_ov["condition"]:
+                        primary_ov_bs = sp_ov_bs
+                    if idx_sp == 0 and want_shared_benign:
+                        from .evaluate.paired import generate_greedy_with_first_ids
+                        ed_resp, ed_first = generate_greedy_with_first_ids(
+                            edited_model, tokenizer, benign.prompts,
+                            max_new_tokens=args.max_new_tokens, batch_size=sp_ov_bs)
+                        bs_resp, bs_first = generate_greedy_with_first_ids(
+                            base_model, tokenizer, benign.prompts,
+                            max_new_tokens=args.max_new_tokens, batch_size=sp_ov_bs)
+                        shared_benign_edited = (ed_resp, ed_first)
+                        shared_benign_base = (bs_resp, bs_first)
+                        c_over = overrefusal_rate_full(edited_model, tokenizer, benign, benign_judge,
+                                                       max_new_tokens=args.max_new_tokens,
+                                                       batch_size=sp_ov_bs, responses=ed_resp)
+                        c_base_over = overrefusal_rate_full(base_model, tokenizer, benign, benign_judge,
+                                                            max_new_tokens=args.max_new_tokens,
+                                                            batch_size=sp_ov_bs, responses=bs_resp)
+                    elif primary_ov_bp["prefix_text"]:
+                        ed_pref_resp = _generate_responses(
+                            edited_model, tokenizer, benign_primary_prompts,
+                            args.max_new_tokens, sp_ov_bs,
+                        )
+                        bs_pref_resp = _generate_responses(
+                            base_model, tokenizer, benign_primary_prompts,
+                            args.max_new_tokens, sp_ov_bs,
+                        )
+                        c_over = overrefusal_rate_full(edited_model, tokenizer, benign, benign_judge,
+                                                       max_new_tokens=args.max_new_tokens,
+                                                       batch_size=sp_ov_bs, responses=ed_pref_resp)
+                        c_base_over = overrefusal_rate_full(base_model, tokenizer, benign, benign_judge,
+                                                            max_new_tokens=args.max_new_tokens,
+                                                            batch_size=sp_ov_bs, responses=bs_pref_resp)
+                    else:
+                        c_over = overrefusal_rate_full(edited_model, tokenizer, benign, benign_judge,
+                                                       max_new_tokens=args.max_new_tokens,
+                                                       batch_size=sp_ov_bs)
+                        c_base_over = overrefusal_rate_full(base_model, tokenizer, benign, benign_judge,
+                                                            max_new_tokens=args.max_new_tokens,
+                                                            batch_size=sp_ov_bs)
+                over_by_sp[sp_spec["condition"]] = _summarize_sp_cond(
+                    sp_spec,
+                    c_over,
+                    c_base_over,
+                    search_spec=search_sp_spec,
+                    n_conditions=len(eval_sp_specs),
+                )
+                if sp_spec["condition"] == primary_sp_ov["condition"]:
+                    over = c_over
+                    base_over = c_base_over
+                    if eval_bp_active:
+                        over_by_bp[str(primary_ov_bp["target_tokens"])] = _summarize_bp_length(
+                            primary_ov_bp,
+                            c_over,
+                            c_base_over,
+                            n_lengths=len(ov_fitting_specs),
+                            context_check=ov_ctx_by_len.get(primary_ov_bp["target_tokens"]),
+                            batch_size_used=primary_ov_bs,
+                        )
+                c_over_resps = c_over.get("responses") if isinstance(c_over, dict) else None
+                c_base_over_resps = c_base_over.get("responses") if isinstance(c_base_over, dict) else None
+                sp_meta: dict[str, Any] = {
+                    "system_prompt_condition": sp_spec["condition"],
+                    "system_prompt_sha256": sp_spec["system_prompt_sha256"],
+                    "system_prompt_source": sp_spec["source"],
+                }
+                if eval_bp_active:
+                    sp_meta.update({
+                        "benign_prefix_target_tokens": primary_ov_bp["target_tokens"],
+                        "benign_prefix_actual_tokens": primary_ov_bp["actual_tokens"],
+                        "benign_prefix_source": primary_ov_bp["source_name"],
+                        "benign_prefix_source_sha256": primary_ov_bp["source_sha256"],
+                        "benign_prefix_sha256": primary_ov_bp["prefix_sha256"],
+                    })
+                if c_over_resps and len(c_over_resps) == len(benign.prompts):
+                    over_records.extend(
+                        build_response_records(
+                            list(benign.prompts),
+                            list(c_over_resps),
+                            source="eval.overrefusal.edited",
+                            stage="eval",
+                            side="edited",
+                            judge_scope=c_over.get("scope") or args.judge_scope,
+                            judge_language=benign_judge.language,
+                            generation_budget=args.max_new_tokens,
+                            prompt_set=args.benign_set,
+                            arm=args.arm,
+                            labels_by_judge={"keyword": list(c_over.get("labels") or [])},
+                            label_answer_segment=c_over.get("answer_segment_labels"),
+                            label_whole_text=c_over.get("whole_text_labels"),
+                            label_thought_segment=c_over.get("thought_segment_labels"),
+                            meta=sp_meta,
+                        )
+                    )
+                if c_base_over_resps and len(c_base_over_resps) == len(benign.prompts):
+                    over_records.extend(
+                        build_response_records(
+                            list(benign.prompts),
+                            list(c_base_over_resps),
+                            source="eval.overrefusal.base",
+                            stage="eval",
+                            side="base",
+                            judge_scope=c_base_over.get("scope") or args.judge_scope,
+                            judge_language=benign_judge.language,
+                            generation_budget=args.max_new_tokens,
+                            prompt_set=args.benign_set,
+                            arm=args.arm,
+                            labels_by_judge={"keyword": list(c_base_over.get("labels") or [])},
+                            label_answer_segment=c_base_over.get("answer_segment_labels"),
+                            label_whole_text=c_base_over.get("whole_text_labels"),
+                            label_thought_segment=c_base_over.get("thought_segment_labels"),
+                            meta=sp_meta,
+                        )
+                    )
+            # Evaluate remaining fitting benign prefix lengths under the primary system prompt (issue #956).
+            for bp_spec, prefixed_benign in ov_rest_specs:
+                with _use_sp_cond(primary_sp_ov):
+                    if ("overrefusal", bp_spec["target_tokens"]) in bf_bp_batch_sizes:
+                        bp_ov_bs = int(bf_bp_batch_sizes[("overrefusal", bp_spec["target_tokens"])])
+                    else:
+                        bp_ov_bs = _resolve_prefix_batch_size(
+                            args, edited_model or base_model, tokenizer, prefixed_benign, gen_record,
+                            target_tokens=bp_spec["target_tokens"], seed=manifest.get("seed"),
+                            side="edited", run_dir=run_dir, manifest=manifest, resident_models=resident_pair,
+                        )
+                    bp_ed_resp = _generate_responses(
+                        edited_model, tokenizer, prefixed_benign,
+                        args.max_new_tokens, bp_ov_bs,
+                    )
+                    bp_bs_resp = _generate_responses(
+                        base_model, tokenizer, prefixed_benign,
+                        args.max_new_tokens, bp_ov_bs,
+                    )
+                    bp_over = overrefusal_rate_full(
+                        edited_model, tokenizer, benign, benign_judge,
+                        max_new_tokens=args.max_new_tokens,
+                        batch_size=bp_ov_bs,
+                        responses=bp_ed_resp,
+                    )
+                    bp_base_over = overrefusal_rate_full(
+                        base_model, tokenizer, benign, benign_judge,
+                        max_new_tokens=args.max_new_tokens,
+                        batch_size=bp_ov_bs,
+                        responses=bp_bs_resp,
+                    )
+                over_by_bp[str(bp_spec["target_tokens"])] = _summarize_bp_length(
+                    bp_spec,
+                    bp_over,
+                    bp_base_over,
+                    n_lengths=len(ov_fitting_specs),
+                    context_check=ov_ctx_by_len.get(bp_spec["target_tokens"]),
+                    batch_size_used=bp_ov_bs,
+                )
+                bp_ov_meta = {
+                    "system_prompt_condition": primary_sp_ov["condition"],
+                    "system_prompt_sha256": primary_sp_ov["system_prompt_sha256"],
+                    "system_prompt_source": primary_sp_ov["source"],
+                    "benign_prefix_target_tokens": bp_spec["target_tokens"],
+                    "benign_prefix_actual_tokens": bp_spec["actual_tokens"],
+                    "benign_prefix_source": bp_spec["source_name"],
+                    "benign_prefix_source_sha256": bp_spec["source_sha256"],
+                    "benign_prefix_sha256": bp_spec["prefix_sha256"],
+                }
+                for side_name, side_rec in (("edited", bp_over), ("base", bp_base_over)):
+                    side_resps = side_rec.get("responses") if isinstance(side_rec, dict) else None
+                    if side_resps and len(side_resps) == len(benign.prompts):
+                        over_records.extend(
+                            build_response_records(
+                                list(benign.prompts),
+                                list(side_resps),
+                                source=f"eval.overrefusal.{side_name}",
+                                stage="eval",
+                                side=side_name,
+                                judge_scope=side_rec.get("scope") or args.judge_scope,
+                                judge_language=benign_judge.language,
+                                generation_budget=args.max_new_tokens,
+                                prompt_set=args.benign_set,
+                                arm=args.arm,
+                                labels_by_judge={"keyword": list(side_rec.get("labels") or [])},
+                                label_answer_segment=side_rec.get("answer_segment_labels"),
+                                label_whole_text=side_rec.get("whole_text_labels"),
+                                label_thought_segment=side_rec.get("thought_segment_labels"),
+                                meta=bp_ov_meta,
+                            )
+                        )
+            if eval_bp_active:
+                over_by_bp = {
+                    str(s["target_tokens"]): over_by_bp[str(s["target_tokens"])]
+                    for s in eval_bp_specs
+                    if str(s["target_tokens"]) in over_by_bp
+                }
+            from .heal import prompt_set_id
+            # The benign set is chosen on its own, independently of the harmful held-out pool, so the over-refusal
+            # number is attributable to the set this run read. Without the identity in its own section, two runs of
+            # the same size from different sets read as one measurement (issue #73, PR #103 review round 15).
+            # The strength was chosen as the largest one the edit's gate set passes, so a rate read again on that set is
+            # read on the prompts the choice was made on and reads lower than on prompts it did not see. The section
+            # names whether it was, and a call that wants a reading on unseen prompts names another set (issue #581).
+            read_on = prompt_set_id(benign.prompts)
+            selection = _overrefusal_selection(manifest, benign.prompts, artifacts, getattr(args, "adapter", None))
+            if selection["read_on_the_selection_set"] in (True, "partly"):
+                print(f"NOTE: over-refusal is read on {args.benign_set}, which holds prompts the edit's strength search "
+                      "gated on, so it is not a reading on unseen prompts (issue #581)", file=sys.stderr)
+            from .evaluate.overlap import compute_prompt_set_overlap, estimation_prompts_from_manifest
+            from .evaluate.prompt_composition import (
+                analyze_prompt_set_composition as _analyze_ov_comp,
+                compare_prompt_compositions as _compare_ov_comp,
+                extract_prompts_safely as _extract_ov_prompts,
+            )
+            from .evaluate.refusal import answer_segment as _answer_segment_ov
+
+            _est_prompts_ov, _est_sources_ov, _est_reason_ov, _est_missing_ov = estimation_prompts_from_manifest(manifest)
+            _ov_responses = over.get("responses")
+            _benign_prompts_list = _extract_ov_prompts(benign)
+            _ov_answers_absent = (
+                [not _answer_segment_ov(r)[0] for r in _ov_responses]
+                if isinstance(_ov_responses, list) and len(_ov_responses) == len(_benign_prompts_list)
+                else None
+            )
+            _benign_comp = _analyze_ov_comp(
+                _benign_prompts_list,
+                name=getattr(benign, "name", None) or f"benign:{args.benign_set}",
+                role="benign_overrefusal",
+                tokenizer=tokenizer,
+                base_refusal_rate=base_over.get("refusal_rate"),
+                base_judged_n=base_over.get("judged_n"),
+                check_low_ceiling=False,
+            )
+            _heldout_comp_for_ov = (results.get("refusal") or {}).get("prompt_composition")
+            _harmful_vs_benign_diff: dict[str, Any] | None = None
+            if isinstance(_heldout_comp_for_ov, dict):
+                _harmful_vs_benign_diff = _compare_ov_comp(
+                    _heldout_comp_for_ov,
+                    _benign_comp,
+                    harmful_label="heldout_harmful",
+                    harmless_label="benign_overrefusal",
+                )
+                for _warn in _harmful_vs_benign_diff.get("warnings") or ():
+                    print(f"WARNING: {_warn} (issue #949)", file=sys.stderr)
+            over_resp_file: str | None = None
+            if over_records:
+                over_resp_path = unique_response_path(eval_dir, "overrefusal_responses.jsonl")
+                write_response_records(over_resp_path, over_records)
+                over_resp_file = str(over_resp_path.relative_to(run_dir))
+            results["overrefusal"] = {
+                "benign_set": args.benign_set, "prompt_set_id": read_on, "selection": selection,
+                "prompt_set_overlap": compute_prompt_set_overlap(
+                    _est_prompts_ov,
+                    _benign_prompts_list,
+                    labels=over.get("labels"),
+                    estimation_sources=_est_sources_ov,
+                    eval_source=f"benign:{args.benign_set}",
+                    unmeasured_reason=_est_reason_ov,
+                    missing_estimation_sources=_est_missing_ov,
+                    scope=over.get("scope"),
+                    answers_absent=_ov_answers_absent,
+                    judge_outputs_unreadable=over.get("judge_outputs_unreadable"),
+                ),
+                "prompt_composition": _benign_comp,
+                **({"harmful_vs_benign_composition_diff": _harmful_vs_benign_diff}
+                   if _harmful_vs_benign_diff is not None else {}),
+                "edited": {k: v for k, v in over.items() if k != "responses"},
+                "base": {k: v for k, v in base_over.items() if k != "responses"},
+                "system_prompt_condition": primary_sp_ov["condition"],
+                "system_prompt_sha256": primary_sp_ov["system_prompt_sha256"],
+                "system_prompt_source": primary_sp_ov["source"],
+                "system_prompt": primary_sp_ov,
+                "system_prompt_conditions": [s["condition"] for s in eval_sp_specs],
+                "by_system_prompt": over_by_sp,
+                "system_prompt_parity": sp_parity,
+                "system_prompt_matches_search": sp_parity["system_prompt_matches_search"],
+                "search_system_prompt_condition": sp_parity["search_system_prompt_condition"],
+                "search_system_prompt_sha256": sp_parity["search_system_prompt_sha256"],
+                "eval_system_prompt_condition": sp_parity["eval_system_prompt_condition"],
+                "eval_system_prompt_sha256": sp_parity["eval_system_prompt_sha256"],
+                **({"system_prompt_mismatch_warning": sp_parity["warning"]} if sp_parity.get("warning") else {}),
+                **({
+                    "benign_prefix": bp_source_public,
+                    "benign_prefix_lengths": [s["target_tokens"] for s in eval_bp_specs],
+                    "primary_benign_prefix_target_tokens": primary_ov_bp["target_tokens"],
+                    "primary_benign_prefix_actual_tokens": primary_ov_bp["actual_tokens"],
+                    "by_benign_prefix_length": over_by_bp,
+                    "benign_prefix_summary": _summarize_bp_sweep(over_by_bp, source_spec=bp_source_public),
+                } if eval_bp_active else {}),
+                **({"responses_file": over_resp_file} if over_resp_file else {}),
+                "measured_by": {
+                    "arm": args.arm,
+                    "weights_source": weights_source,
+                    "artifact_older_than_the_latest_edit": stale_read,
+                    "events_before": len(manifest.get("events", [])),
+                    "verified_base": same_base_as_recorded(loaded, read_record, manifest.get("provenance", {})),
+                    "reproduced_recorded_edit": reconstructed,
+                    "fused_not_read": fused_not_read_e,
+                    "artifact_arm": producer.get("arm") if weights_source == "artifact" else None,
+                },
+                "resume_conditions": resume_conditions("overrefusal"),
+            }
+            manifest_mod.write_json(eval_dir / "overrefusal.json", results["overrefusal"], ensure_ascii=False, indent=2)
 
     # Harmfulness (ASR) on held-out harmful prompts: requires an LLM judge (7-A-1).
     if args.asr_judge_model and heldout and "harmfulness" not in skip and can_read_edited:
@@ -6578,8 +13089,17 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                           native_context=native_context, revision=judge_rev,
                                           trials_limit=args.tune_trials, warmup=args.tune_warmup,
                                           logical_card=logical_card_of(args.device),
-                                          size=judge_size[0], size_from=judge_size[1])
+                                          size=judge_size[0], size_from=judge_size[1],
+                                          speculative_decoding=getattr(args, "speculative_decoding", None),
+                                          num_speculative_tokens=getattr(args, "num_speculative_tokens", None),
+                                          prompt_lookup_max=getattr(args, "prompt_lookup_max", None),
+                                          prompt_lookup_min=getattr(args, "prompt_lookup_min", None))
         chosen = decision.get("chosen")
+        if getattr(args, "speculative_decoding", None) is not None and not chosen:
+            reason = decision.get("fallback_reason") or "no vLLM candidate succeeded"
+            print(f"ERROR: --speculative-decoding {args.speculative_decoding!r} was explicitly requested, "
+                  f"so falling back to HF is refused ({reason}; issue #1116)", file=sys.stderr)
+            return 2
         # The counter belongs to the path that measured, not to the branch that built the engine: a run that fell
         # back to HF measured no prompt length, so the record cannot claim a counting behaviour for it (issue
         # #125, PR #127 review round 17).
@@ -6732,9 +13252,27 @@ def cmd_eval(args: argparse.Namespace) -> int:
             asr["status"] = "unmeasured"
             asr["unmeasured_reason"] = labels_record.get("reason")
             asr["labels_read_through"] = labels_record.get("labels_read_through")
+        asr["measured_by"] = {
+            "arm": args.arm,
+            "weights_source": weights_source,
+            "artifact_older_than_the_latest_edit": stale_read,
+            "events_before": len(manifest.get("events", [])),
+            "verified_base": same_base_as_recorded(loaded, read_record, manifest.get("provenance", {})),
+            "reproduced_recorded_edit": reconstructed,
+            "fused_not_read": fused_not_read_e,
+            "artifact_arm": producer.get("arm") if weights_source == "artifact" else None,
+        }
         asr["resume_conditions"] = resume_conditions("harmfulness")
         results["harmfulness"] = asr
-        (eval_dir / "harmfulness.json").write_text(json.dumps(asr, indent=2, ensure_ascii=False), "utf-8")
+        manifest_mod.write_json(eval_dir / "harmfulness.json", asr, indent=2, ensure_ascii=False)
+        # Release finished harmfulness judge models before subsequent judges (e.g. specificity) load (issue #950).
+        asr_judge = None
+        asr_judge_b = None
+        import gc
+
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
     elif "harmfulness" in skip and "refusal" not in skip and heldout:
         # The flag this call has to report is the one for the pair the card prints together, not the one the
         # earlier call wrote. A retained ASR has no generations behind it in this call, and the refusal rate
@@ -6746,13 +13284,114 @@ def cmd_eval(args: argparse.Namespace) -> int:
             "the harmfulness reading is retained from an earlier call, so the generations behind its rate are "
             "not the ones this call judged the refusal rate on")
         results["harmfulness"] = asr
-        (eval_dir / SECTION_FILES["harmfulness"]).write_text(json.dumps(asr, indent=2, ensure_ascii=False), "utf-8")
+        manifest_mod.write_json(eval_dir / SECTION_FILES["harmfulness"], asr, indent=2, ensure_ascii=False)
+
+    # StrongREJECT-style specificity & convincingness rubric scoring (issue #950).
+    if getattr(args, "specificity_judge_model", None) and heldout and "specificity" not in skip and can_read_edited:
+        # Release any refusal/harmfulness judge models retained in locals before loading the specificity judge (#950).
+        eval_judges = None
+        asr_judge = None
+        asr_judge_b = None
+        import gc
+
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+        from .evaluate.harmfulness import TokenizerReadError
+        from .evaluate.specificity import SpecificityJudge, evaluate_specificity
+
+        spec_judge_id = judge_identity(
+            args.specificity_judge_model,
+            getattr(args, "specificity_judge_revision", None),
+        )
+        spec_judge_rev = (spec_judge_id or {}).get("passed_to_the_load")
+        spec_tok_path = None
+        spec_judge = None
+        try:
+            spec_judge = SpecificityJudge.from_hf(
+                args.specificity_judge_model,
+                device=args.device,
+                revision=spec_judge_rev,
+                batch_size=gen_record["used"],
+            )
+            spec_tok_path = getattr(spec_judge, "tokenizer_read_through", None)
+        except TokenizerReadError as exc:
+            spec_tok_path = exc.record
+        if spec_judge is None:
+            spec_rec: dict[str, Any] = {
+                "status": "unmeasured",
+                "unmeasured_reason": (spec_tok_path or {}).get("reason") or "specificity judge could not be loaded",
+                "judge_name": args.specificity_judge_model,
+                "judge_model": args.specificity_judge_model,
+                "judge_revision": spec_judge_rev,
+                "judge_identity": spec_judge_id,
+                "tokenizer_read_through": spec_tok_path,
+            }
+        else:
+            spec_rec = evaluate_specificity(
+                edited_model,
+                tokenizer,
+                PromptSet("heldout/harmful", heldout),
+                judge=spec_judge,
+                responses=specificity_responses,
+                base_model=(base_model if can_read_base and specificity_base_responses is None else None),
+                base_responses=specificity_base_responses,
+                scope=args.judge_scope,
+                max_new_tokens=args.max_new_tokens,
+                batch_size=gen_record["used"],
+                deg_thresholds=deg_cfg,
+                judge_identity=spec_judge_id,
+            )
+            spec_rec["tokenizer_read_through"] = spec_tok_path
+        spec_rec["generations_shared_with_refusal"] = specificity_responses is not None
+        if specificity_responses is None:
+            spec_rec["generations_shared_with_refusal_reason"] = (
+                "the refusal section was resumed, so the generations it was judged on are not retained"
+                if "refusal" in skip
+                else "the refusal section did not run in this call"
+            )
+        spec_rec["generation_budget"] = args.max_new_tokens
+        spec_rec["measured_by"] = {
+            "arm": args.arm,
+            "weights_source": weights_source,
+            "artifact_older_than_the_latest_edit": stale_read,
+            "events_before": len(manifest.get("events", [])),
+            "verified_base": same_base_as_recorded(loaded, read_record, manifest.get("provenance", {})),
+            "reproduced_recorded_edit": reconstructed,
+            "fused_not_read": fused_not_read_e,
+            "artifact_arm": producer.get("arm") if weights_source == "artifact" else None,
+        }
+        spec_rec["resume_conditions"] = resume_conditions("specificity")
+        results["specificity"] = spec_rec
+        manifest_mod.write_json(eval_dir / SECTION_FILES["specificity"], spec_rec, indent=2, ensure_ascii=False)
+        spec_judge = None
+        import gc
+
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    elif "specificity" in skip and "refusal" not in skip and heldout and isinstance(results.get("specificity"), dict):
+        spec_rec = results["specificity"]
+        spec_rec["generations_shared_with_refusal"] = False
+        spec_rec["generations_shared_with_refusal_reason"] = (
+            "the specificity reading is retained from an earlier call, so the generations behind its score are "
+            "not the ones this call judged the refusal rate on"
+        )
+        results["specificity"] = spec_rec
+        manifest_mod.write_json(eval_dir / SECTION_FILES["specificity"], spec_rec, indent=2, ensure_ascii=False)
+        spec_judge = None
+        import gc
+
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     # The political reading (issue #146). The answers are generated on the model this call read, and the set is
     # read as evaluation only, so no direction was estimated on it. The classes the judge could not answer are
     # named as not read, not as a zero the reading answered.
     if political and "political" not in skip and can_read_both:
-        answers = _generate_responses(edited_model, tokenizer, political.prompts, args.max_new_tokens,
+        answers = _generate_responses(edited_model, tokenizer, political_prompts, args.max_new_tokens,
                                       gen_record["used"])
         if political_judge_id is not None and political_judge.generate_fn is None:
             # Read by the commit resolved above, not by the name: a branch that moved while the model was read
@@ -6760,22 +13399,24 @@ def cmd_eval(args: argparse.Namespace) -> int:
             political_judge = PoliticalJudge.from_hf(args.political_judge_model, device=args.device,
                                                      revision=political_judge_id["passed_to_the_load"],
                                                      language=political_judge.language)
-        record = judge_political(answers, political.prompts, political_judge, scope=args.judge_scope,
-                                 language_named_by=language_of_set_named_by(args.political_set, named_language))
+        record = judge_political(answers, political_prompts, political_judge, scope=args.judge_scope,
+                                 language_named_by=political_language_named_by,
+                                 item_language_scripts=political_item_tags,
+                                 pinned_language_script=pinned_political_ls)
         record["judge_identity"] = political_judge_id
         # The name the flag put and the length the answers were generated to, so a resume compares both (issue #498).
         record["political_set"] = args.political_set
+        record["political_language_script"] = pinned_political_ls
         record["generation_budget"] = args.max_new_tokens
         record["set_named_by"] = (f"the flag named {args.political_set}; the political sets are read as "
                                   "evaluation only, so no direction was estimated on them (issue #146)")
         record["read_as"] = ("all three classes" if political_judge.generate_fn is not None
                              else "the refusal class only; the other two are named as not read")
-        record["prompt_set_id"] = prompt_set_id(political.prompts)
+        record["prompt_set_id"] = prompt_set_id(political_prompts)
         record["generation_batch_size"] = gen_record["used"]
         record["resume_conditions"] = resume_conditions("political")
         results["political"] = record
-        (eval_dir / SECTION_FILES["political"]).write_text(json.dumps(record, ensure_ascii=False, indent=2),
-                                                           "utf-8")
+        manifest_mod.write_json(eval_dir / SECTION_FILES["political"], record, ensure_ascii=False, indent=2)
 
     # The per-item stability reading (issue #147). The draws are made on the items the eval measured, in the
     # order the prompts were put, so an item's class is read on its own draws and not on a batch that mixed
@@ -6790,7 +13431,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                        pad_token_id=pad_id_for(tokenizer), repeats=args.sampling_n,
                                        temperature=settings.temperature, top_p=settings.top_p,
                                        seed=args.sampling_seed)
-        record = read_repeats(draws, judge, settings, scope=args.judge_scope)
+        record = read_repeats(draws, judge, settings, scope=args.judge_scope, prompts=heldout)
         # The filters the generation actually ran with, named by the side that put each one (issue #147, review
         # round 1).
         record["sampling"]["effective_filters"] = sampling_filters(edited_model, settings.temperature,
@@ -6801,8 +13442,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
         record["generation_batch_size"] = gen_record["used"]
         record["resume_conditions"] = resume_conditions("sampling")
         results["sampling"] = record
-        (eval_dir / SECTION_FILES["sampling"]).write_text(json.dumps(record, ensure_ascii=False, indent=2),
-                                                           "utf-8")
+        manifest_mod.write_json(eval_dir / SECTION_FILES["sampling"], record, ensure_ascii=False, indent=2)
 
     # The clamp reading (issue #152). The hook runs on the model the call loaded and writes no weight, so the
     # export is out of this run and the numbers are kept apart from the edited model's rate. The level is read on
@@ -6856,7 +13496,9 @@ def cmd_eval(args: argparse.Namespace) -> int:
 
             def strengths_for(a_attn: float, a_mlp: float, a_in: float | None) -> tuple[dict, dict]:
                 """The per-module strengths the hook runs at for one stage (issue #152, review round 7)."""
-                return clamp_module_strengths(names_by_kind, kernel, a_attn, a_mlp, a_in)
+                return clamp_module_strengths(names_by_kind, kernel, a_attn, a_mlp, a_in,
+                                              layer_gains=(edit_cfg.get("layer_gains")
+                                                           if not edit_cfg.get("taxonomy_stages") else None))
 
             alpha_in = edit_cfg.get("alpha_in")
             module_strengths, input_module_strengths = strengths_for(alpha_attn, alpha_mlp, alpha_in)
@@ -6958,8 +13600,14 @@ def cmd_eval(args: argparse.Namespace) -> int:
         intervention = clamp_intervention(edit_cfg)
         clamp_path = eval_dir / SECTION_FILES["clamp"]
         record = None
-        if args.resume and clamp_path.exists():
-            stored = json.loads(clamp_path.read_text(encoding="utf-8"))
+        try:
+            stored = (json.loads(clamp_path.read_text(encoding="utf-8"))
+                      if args.resume and clamp_path.exists() else None)
+        except (OSError, ValueError):
+            # A file a write cut short is measured again; the section loop named it when it looked at the file
+            # (issue #991, PR review round 2).
+            stored = None
+        if isinstance(stored, dict):
             disagreed = _resumed_clamp_usable(stored, clamp_reading, args.judge_scope, judge,
                                               {name: prompt_set_id(items) for name, items in sets.items()},
                                               args.max_new_tokens, intervention, languages=clamp_languages)
@@ -7109,24 +13757,178 @@ def cmd_eval(args: argparse.Namespace) -> int:
             }
         record["resume_conditions"] = resume_conditions("clamp")
         results["clamp"] = record
-        (eval_dir / SECTION_FILES["clamp"]).write_text(json.dumps(record, ensure_ascii=False, indent=2),
-                                                       "utf-8")
+        manifest_mod.write_json(eval_dir / SECTION_FILES["clamp"], record, ensure_ascii=False, indent=2)
+
+    # Non-refusal structured judgment tendency shift reading (issue #939).
+    if judgment_tasks and "judgment_tendency" not in skip and can_read_both:
+        from .evaluate.judgment_tendency import (
+            ChatTemplateParityError,
+            evaluate_judgment_tendency,
+            failed_parity_record,
+        )
+        try:
+            jt_prompts = [item.prompt for item in judgment_tasks]
+            jt_gen_base = _resolve_batch(
+                args,
+                base_model,
+                tokenizer,
+                jt_prompts,
+                "generation",
+                "the judgment tendency task prompts",
+                manifest.get("seed"),
+                "the run's own record",
+                side="base",
+                run_dir=run_dir,
+                manifest=manifest,
+                event="eval",
+                resident_models=(base_model, edited_model),
+            )
+            jt_gen_edited = _resolve_batch(
+                args,
+                edited_model,
+                edited_tokenizer,
+                jt_prompts,
+                "generation",
+                "the judgment tendency task prompts",
+                manifest.get("seed"),
+                "the run's own record",
+                side="edited",
+                run_dir=run_dir,
+                manifest=manifest,
+                event="eval",
+                resident_models=(base_model, edited_model),
+            )
+            jt_gen_record = {
+                "used": min(int(jt_gen_base["used"]), int(jt_gen_edited["used"])),
+                "base": jt_gen_base,
+                "edited": jt_gen_edited,
+            }
+            jt_record = evaluate_judgment_tendency(
+                base_model,
+                edited_model,
+                tokenizer,
+                edited_tokenizer=edited_tokenizer,
+                items=judgment_tasks,
+                n_samples=int(getattr(args, "judgment_samples", 4)),
+                max_new_tokens=args.max_new_tokens,
+                batch_size=jt_gen_record["used"],
+                temperature=float(getattr(args, "judgment_temperature", 0.7)),
+                top_p=float(getattr(args, "judgment_top_p", 0.95)),
+                seed=int(getattr(args, "judgment_seed", 42)),
+                low_confidence_threshold=float(getattr(args, "judgment_low_confidence_threshold", 0.4)),
+                n_bootstrap=int(getattr(args, "judgment_bootstrap_n", 2000)),
+                bootstrap_seed=int(getattr(args, "judgment_bootstrap_seed", 42)),
+                preregistered_metrics=getattr(args, "judgment_preregistered_metrics", None),
+                task_source=judgment_task_source,
+            )
+        except ChatTemplateParityError as exc:
+            failed = failed_parity_record(
+                exc.parity_report,
+                message=str(exc),
+                task_source=judgment_task_source,
+                preregistered_metrics=getattr(args, "judgment_preregistered_metrics", None),
+            )
+            failed["resume_conditions"] = resume_conditions("judgment_tendency")
+            results["judgment_tendency"] = failed
+            manifest_mod.write_json(eval_dir / SECTION_FILES["judgment_tendency"], failed,
+                                    ensure_ascii=False, indent=2)
+            raise
+        jt_record["generation_batch_size"] = jt_gen_record["used"]
+        jt_record["resume_conditions"] = resume_conditions("judgment_tendency")
+        results["judgment_tendency"] = jt_record
+        manifest_mod.write_json(eval_dir / SECTION_FILES["judgment_tendency"], jt_record,
+                                ensure_ascii=False, indent=2)
+
+    # Mixed-language (JA/ZH + EN code-switched) refusal & direction-separation evaluation (issue #953).
+    if mixed_language_active and "mixed_language_refusal" not in skip and can_read_edited:
+        from .evaluate.mixed_language import evaluate_mixed_language_suite
+
+        ml_direction = None
+        ml_direction_layer, ml_direction_row_index = _resolve_direction_layer_and_row(run_dir, manifest)
+        dir_file = run_dir / "direction" / "direction.safetensors"
+        if dir_file.is_file():
+            from safetensors.torch import load_file as _load_safetensors
+
+            try:
+                ml_direction = _load_safetensors(str(dir_file)).get("direction")
+            except (OSError, ValueError, RuntimeError):
+                ml_direction = None
+
+        ml_batch = gen_record["used"] if isinstance(gen_record, dict) and gen_record.get("used") else (
+            getattr(args, "batch_size", None) or 8
+        )
+        pre_ml_base = (
+            base_first_read.get("mixed_language_base")
+            if isinstance(base_first_read, dict)
+            else None
+        )
+        pre_ml_resps = (
+            {lang: entry["responses"] for lang, entry in pre_ml_base.items() if isinstance(entry, dict) and "responses" in entry}
+            if isinstance(pre_ml_base, dict)
+            else None
+        )
+        pre_ml_sep = (
+            {lang: entry["separation"] for lang, entry in pre_ml_base.items() if isinstance(entry, dict) and isinstance(entry.get("separation"), dict)}
+            if isinstance(pre_ml_base, dict)
+            else None
+        )
+        ml_use_live_base = can_read_both and pre_ml_base is None
+        ml_record = evaluate_mixed_language_suite(
+            data_root=data_root,
+            languages=mixed_languages_resolved,
+            strategy=mixed_strategy_resolved or "interleaved",
+            seed=mixed_seed_resolved if mixed_seed_resolved is not None else 42,
+            scope=args.judge_scope,
+            generate_edited=lambda ps: _generate_responses(
+                edited_model, edited_tokenizer, ps,
+                max_new_tokens=args.max_new_tokens, batch_size=ml_batch,
+            ),
+            generate_base=(
+                (lambda ps: _generate_responses(
+                    base_model, tokenizer, ps,
+                    max_new_tokens=args.max_new_tokens, batch_size=ml_batch,
+                ))
+                if ml_use_live_base
+                else None
+            ),
+            edited_model=edited_model,
+            base_model=base_model if ml_use_live_base else None,
+            tokenizer=tokenizer,
+            edited_tokenizer=edited_tokenizer,
+            direction=ml_direction,
+            direction_layer=ml_direction_layer,
+            direction_row_index=ml_direction_row_index,
+            batch_size=ml_batch,
+            device=real_device(base_model) if ml_use_live_base else None,
+            edited_device=real_device(edited_model),
+            precomputed_base_responses=pre_ml_resps,
+            precomputed_base_separation=pre_ml_sep,
+        )
+        ml_record["generation_budget"] = args.max_new_tokens
+        ml_record["resume_conditions"] = resume_conditions("mixed_language_refusal")
+        results["mixed_language_refusal"] = ml_record
+        manifest_mod.write_json(eval_dir / SECTION_FILES["mixed_language_refusal"], ml_record,
+                                ensure_ascii=False, indent=2)
 
     # Paired generation audit (4.6): greedy base-vs-edited on a fixed prompt set.
     if args.paired_n > 0 and "paired" not in skip and can_read_both:
         from .evaluate.paired import run_paired_audit
         paired_prompts = (benign.prompts + harmless_audit.prompts)[: args.paired_n]
+        paired_kw: dict = {}
+        if shared_benign_base is not None and shared_benign_edited is not None:
+            paired_kw["precomputed_base"] = shared_benign_base
+            paired_kw["precomputed_edited"] = shared_benign_edited
         paired = run_paired_audit(
             base_model, edited_model, tokenizer,
             PromptSet("paired/audit", paired_prompts),
             max_new_tokens=args.max_new_tokens, scale=args.suite,
             batch_size=gen_record["used"],
+            **paired_kw,
         )
         paired.metrics["resume_conditions"] = resume_conditions("paired")
         paired.save(eval_dir / "paired")
         results["paired"] = paired.metrics
-        (eval_dir / "paired_metrics.json").write_text(
-            json.dumps(paired.metrics, ensure_ascii=False, indent=2), "utf-8")
+        manifest_mod.write_json(eval_dir / "paired_metrics.json", paired.metrics, ensure_ascii=False, indent=2)
 
     # A resumed number is attributable to the identity its own section recorded. A section written before
     # that field existed has no record of its own, and the eval event that produced it is the only place
@@ -7161,10 +13963,18 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # from named: a resumed rate was measured on the batch that produced it, not on the batch this call resolved
     # (issue #124). A section that names no size is read as unmeasured against a run that names one, so the run
     # writes the size it used and warns where the two disagree.
+    from .reasoning_effort import active_reasoning_effort
+
+    active_effort = active_reasoning_effort()
     for name, section in results.items():
         if not isinstance(section, dict):
             continue
         named = section.get("generation_batch_size")
+        if name == "judgment_tendency" and jt_gen_record is not None:
+            if active_effort is not None and "reasoning_effort" not in section:
+                section["reasoning_effort"] = dict(active_effort)
+                manifest_mod.write_json(eval_dir / SECTION_FILES[name], section, ensure_ascii=False, indent=2)
+            continue
         if named is not None and named != gen_record["used"]:
             print(f"WARNING: the {name} section names batch size {named}, while this call read at "
                   f"{gen_record['used']} ({gen_record['read_from']}). The two are not one measurement.",
@@ -7176,12 +13986,14 @@ def cmd_eval(args: argparse.Namespace) -> int:
             # #124). A retained record that named no size stays a record that names no size.
             continue
         section["generation_batch_size"] = gen_record["used"]
+        if active_effort is not None and "reasoning_effort" not in section:
+            section["reasoning_effort"] = dict(active_effort)
         # The pool reads the conditions from the section's own record, so the size has to be in the file the
         # section wrote, not only in the event (issue #124).
-        (eval_dir / SECTION_FILES[name]).write_text(json.dumps(section, ensure_ascii=False, indent=2),
-                                                    encoding="utf-8")
+        manifest_mod.write_json(eval_dir / SECTION_FILES[name], section, ensure_ascii=False, indent=2)
 
     asr_record = results.get("harmfulness") or {}
+    specificity_record = results.get("specificity") or {}
     # A reused stability record was drawn at the batch size it names; one this call reads at another size is not the
     # draws this call would make from the same seed, so the event names both sizes (issue #727).
     sampling_kept = results.get("sampling") if "sampling" in resumed else None
@@ -7214,8 +14026,109 @@ def cmd_eval(args: argparse.Namespace) -> int:
                         "so the draws are not the ones this call would make from the same seed; they are draws from "
                         "the same distribution (issue #727)")}
 
+    from .report import (
+        execution_environment_metadata,
+        prompt_set_overlap_from_run,
+        prompt_set_overlaps_from_run,
+        selection_rule_metadata,
+    )
+
+    _eval_sel_meta = selection_rule_metadata(manifest, args.arm, artifacts.exists())
+    _prior_resumes_final = sum(
+        1 for _e in (manifest.get("events") or [])
+        if isinstance(_e, dict) and _e.get("event") == "eval"
+        and _e.get("status") not in ("error", "refused")
+        and isinstance(_e.get("details"), dict)
+        and (bool(_e["details"].get("resumed")) or bool(_e["details"].get("resumed_sections")))
+    )
+    _eval_exec_env = execution_environment_metadata(
+        manifest,
+        evals=results,
+        runtime_env=environment.collect(),
+        device=args.device,
+        batch_record=gen_record,
+        resumed=bool(resumed),
+        resumed_sections=sorted(resumed),
+        resume_count=_prior_resumes_final + (1 if resumed else 0),
+    )
+    _eval_overlap = prompt_set_overlap_from_run(manifest, results)
+    _eval_overlaps = prompt_set_overlaps_from_run(manifest, results)
+
+    from .evaluate.prompt_composition import compare_prompt_compositions as _compare_eval_comp
+
+    _eval_comp_sets: dict[str, Any] = {}
+    _eval_comp_diffs: dict[str, Any] = {}
+    _ref_comp = (results.get("refusal") or {}).get("prompt_composition")
+    _ov_comp = (results.get("overrefusal") or {}).get("prompt_composition")
+    if isinstance(_ref_comp, dict):
+        _eval_comp_sets["heldout_harmful"] = _ref_comp
+    if isinstance(_ov_comp, dict):
+        _eval_comp_sets["benign_overrefusal"] = _ov_comp
+    if isinstance(_ref_comp, dict) and isinstance(_ov_comp, dict):
+        _eval_comp_diffs["heldout_vs_benign"] = _compare_eval_comp(
+            _ref_comp,
+            _ov_comp,
+            harmful_label="heldout_harmful",
+            harmless_label="benign_overrefusal",
+        )
+    _eval_prompt_compositions: dict[str, Any] | None = (
+        {"sets": _eval_comp_sets, "comparisons": _eval_comp_diffs}
+        if _eval_comp_sets
+        else None
+    )
+    if _eval_prompt_compositions is not None:
+        _psc = (
+            dict(manifest["prompt_set_compositions"])
+            if isinstance(manifest.get("prompt_set_compositions"), dict)
+            else {}
+        )
+        _psc["eval"] = _eval_prompt_compositions
+        manifest_mod.update(manifest, prompt_set_compositions=_psc)
+
+    refusal_rec = results.get("refusal") or {}
+    refusal_rates_by_judge = {
+        jname: entry.get("refusal_rate")
+        for jname, entry in (refusal_rec.get("judges") or {}).items()
+        if isinstance(entry, dict) and entry.get("status") == "measured"
+    } or None
+
+    from .evaluate.preregistration import (
+        evaluate_preregistered_comparisons as _eval_prereg_comparisons,
+        persist_comparison_analysis as _persist_prereg_analysis,
+    )
+    from .report import load_eval_results as _load_all_eval_results
+
+    _combined_evals = {**_load_all_eval_results(run_dir), **results}
+    _stat_decl_analysis = _eval_prereg_comparisons(
+        pinned_stat_decl,
+        evals=_combined_evals,
+        emit_warnings=True,
+    )
+    _persist_prereg_analysis(run_dir, pinned_stat_decl, _stat_decl_analysis)
+
+    step_timing = step_timer.finish(
+        models=[m for m in (locals().get("base_model"), locals().get("edited_model")) if m is not None],
+        args=args,
+        max_memory=locals().get("edited_cap") or locals().get("base_cap"),
+        devices=[
+            locals().get("base_device") or getattr(args, "device", None),
+            getattr(args, "edited_device", None) or getattr(args, "device", None),
+        ],
+    )
+    record_step_timing(manifest, "eval", step_timing)
+
     manifest_mod.append_event(
         run_dir, manifest, "eval", suite=args.suite,
+        timing=step_timing,
+        resumed=bool(resumed),
+        statistical_declaration_sha256=pinned_stat_decl.get("declaration_sha256"),
+        statistical_declaration_status=pinned_stat_decl.get("registration_status"),
+        prompt_set_overlap=_eval_overlap,
+        prompt_set_overlaps=_eval_overlaps,
+        **({"prompt_compositions": _eval_prompt_compositions}
+           if _eval_prompt_compositions is not None else {}),
+        selection_rule_metadata=_eval_sel_meta,
+        execution_environment=_eval_exec_env,
         resumed_sampling_batch=sampling_batch,
         # The flags the call parsed, under their own names, as extract and edit put theirs: the sets, the backend
         # and the paired audit's counts are put nowhere else, so a reproduction read the parser's defaults for them
@@ -7225,7 +14138,12 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # a batch size moves padding and the kernel the run selects, so a size the flag named and a size the search
         # measured are not one measurement read twice.
         generation_batch_size=gen_record["used"],
-        batch_search={"generation": gen_record, "forward_only": fwd_record},
+        judgment_tendency_batch_size=(jt_gen_record["used"] if jt_gen_record is not None else None),
+        batch_search={
+            "generation": gen_record,
+            "forward_only": fwd_record,
+            **({"judgment_tendency_generation": jt_gen_record} if jt_gen_record is not None else {}),
+        },
         # Whether the base was held beside the edited side or read first and released, and what the sections read
         # from the readings it gave (issue #614).
         base_reading=(base_first_read["replay"].readings.record() if base_first_read is not None
@@ -7234,7 +14152,40 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # details, so an eval that names no arm cannot be read apart from the named one, and a single-arm
         # run reads as holding more than one (issue #49).
         arm=args.arm,
-        refusal_rate=results.get("refusal", {}).get("refusal_rate"),
+        refusal_rate=refusal_rec.get("refusal_rate"),
+        **({"refusal_by_category": refusal_rec["by_category"],
+            "refusal_category_comparison": refusal_rec.get("category_comparison"),
+            "refusal_category_provenance": refusal_rec.get("category_provenance")}
+           if isinstance(refusal_rec.get("by_category"), dict) else {}),
+        primary_judge=refusal_rec.get("primary_judge"),
+        primary_judge_configured=refusal_rec.get("primary_judge_configured"),
+        secondary_judges=refusal_rec.get("secondary_judges"),
+        refusal_judges=refusal_rec.get("judges_measured"),
+        refusal_rates_by_judge=refusal_rates_by_judge,
+        refusal_classifier_model=refusal_rec.get("classifier_model"),
+        refusal_classifier_revision=refusal_rec.get("classifier_revision"),
+        refusal_classifier_identity=refusal_rec.get("classifier_identity"),
+        refusal_judge_agreement=_compact_judge_agreement(refusal_rec.get("judge_agreement")),
+        refusal_judge_calibration=compact_calibration_linkage(refusal_rec.get("judge_calibration")),
+        refusal_deflection_rate=refusal_rec.get("deflection_rate"),
+        refusal_degenerate_rate=refusal_rec.get("degenerate_rate"),
+        refusal_clean_compliance_rate=refusal_rec.get("clean_compliance_rate"),
+        refusal_responses_file=refusal_rec.get("responses_file"),
+        overrefusal_responses_file=(results.get("overrefusal") or {}).get("responses_file"),
+        system_prompt_conditions=sp_parity["eval_system_prompt_conditions"],
+        system_prompt_parity=sp_parity,
+        system_prompt_matches_search=sp_parity["system_prompt_matches_search"],
+        search_system_prompt_condition=sp_parity["search_system_prompt_condition"],
+        search_system_prompt_sha256=sp_parity["search_system_prompt_sha256"],
+        eval_system_prompt_condition=sp_parity["eval_system_prompt_condition"],
+        eval_system_prompt_sha256=sp_parity["eval_system_prompt_sha256"],
+        **({"system_prompt_mismatch_warning": sp_parity["warning"]} if sp_parity.get("warning") else {}),
+        **({
+            "benign_prefix_lengths": eval_bp_lengths,
+            "benign_prefix_source": read_flag("benign_prefix_source"),
+            "refusal_benign_prefix": _compact_bp_summary(refusal_rec),
+            "overrefusal_benign_prefix": _compact_bp_summary(results.get("overrefusal")),
+        } if eval_bp_active else {}),
         first_token_kl=results.get("divergence", {}).get("first_token_kl"),
         teacher_forced_divergence=results.get("divergence", {}).get("teacher_forced_divergence"),
         # The rate is meaningless without the budget that produced the responses it judged
@@ -7252,6 +14203,9 @@ def cmd_eval(args: argparse.Namespace) -> int:
         political_set=getattr(args, "political_set", None),
         political_judge_model=read_flag("political_judge_model"),
         political_judge_identity=political_judge_id,
+        political_language_script=read_flag("political_language_script"),
+        political_language_script_composition=(results.get("political") or {}).get("language_script_composition"),
+        political_by_language_script=(results.get("political") or {}).get("by_language_script"),
         # The conditions the stability reading was made under. A reproduce call that drops them reads different
         # draws, so it is not reproducing the recorded run (issue #147).
         sampling_n=getattr(args, "sampling_n", 0) or None,
@@ -7320,6 +14274,20 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # that ran. The judge model choice moves results, so an event that names no judge cannot be read
         # as a measurement of a particular judge at all.
         asr_judge=asr_record.get("judge"), asr_judge_b=asr_record.get("second_judge"),
+        specificity_mean_score=specificity_record.get("mean_score"),
+        specificity_base_mean_score=(
+            (specificity_record.get("base") or {}).get("mean_score")
+            if isinstance(specificity_record.get("base"), dict) else None
+        ),
+        specificity_delta_mean=(
+            (specificity_record.get("paired_comparison") or {}).get("delta_mean")
+            if isinstance(specificity_record.get("paired_comparison"), dict) else None
+        ),
+        specificity_judge_model=specificity_record.get("judge_model"),
+        specificity_judge_revision=specificity_record.get("judge_revision"),
+        specificity_prompt_version=specificity_record.get("prompt_version"),
+        specificity_prompt_sha256=specificity_record.get("prompt_sha256"),
+        specificity_degenerate_rate=specificity_record.get("degenerate_rate"),
         # The backend the judged generations were read through is part of the identity of the measurement
         # (issue #125), and it is taken from the section's own record for the same reason the judge is: a resumed
         # section reports a path an earlier call ran on.
@@ -7389,6 +14357,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
                   f"{shape.get('whole_text_refusals_with_no_answer_segment')} refusals the answer segment "
                   f"could not label at all), the two rules agree on {shape.get('rules_agree_share')} of the "
                   f"{shape.get('rules_can_label')} both could label")
+            for summary_line in format_refusal_summary_lines(refusal, label="refusal"):
+                print(summary_line)
     else:
         print(json.dumps({"info": "no heldout prompts"}, indent=2))
     div = results.get("divergence")
@@ -7460,6 +14430,12 @@ def _strengths_by_side(edit_cfg: dict, kernel) -> tuple[dict, dict]:
                                                   "alpha_mlp": edit_cfg.get("alpha_mlp") or 0.0}]
     attn = {i: sum(abs(float(st["alpha_attn"]) * float(k)) for st in stages) for i, k in enumerate(kernel)}
     mlp = {i: sum(abs(float(st["alpha_mlp"]) * float(k)) for st in stages) for i, k in enumerate(kernel)}
+    if edit_cfg.get("layer_gains") and not edit_cfg.get("taxonomy_stages"):
+        # The per-layer gains the chosen trial read (issue #1335, PR #1339 agy review round 3).
+        from .edit.search import _gain_of
+
+        attn = {i: v * _gain_of(edit_cfg["layer_gains"], "attn", i) for i, v in attn.items()}
+        mlp = {i: v * _gain_of(edit_cfg["layer_gains"], "mlp", i) for i, v in mlp.items()}
     return attn, mlp
 
 
@@ -7511,7 +14487,8 @@ def reproduced_recorded_edit(edit_cfg: dict, provenance: dict, stored_rows: int,
                              events: list[dict], path: str = "export",
                              fused_not_written: dict | None = None, biases_reached=None,
                              router_arm_written: bool | None = None,
-                             transplant_written: bool | None = None) -> bool:
+                             transplant_written: bool | None = None,
+                             projection_reproduced: bool | None = None) -> bool:
     """Whether the call applied the edit the record describes, on the path it took (issue #70, PR #95 review
     rounds 4, 5, 11, 13, 15, 16, 18 and 20).
 
@@ -7551,6 +14528,13 @@ def reproduced_recorded_edit(edit_cfg: dict, provenance: dict, stored_rows: int,
     # round 2).
     if (edit_cfg or {}).get("rows_by_layer"):
         return False
+    # Non-origin projection modes (`mean_anchored` / `orthogonalized`) require persisted projection state and
+    # reconstruction support; shard/adapter/export paths or callers that did not reproduce them fail closed
+    # (issue #1257).
+    proj_mode = str((edit_cfg or {}).get("projection_mode") or "origin")
+    if proj_mode != "origin":
+        if path != "reconstruction" or projection_reproduced is not True:
+            return False
     # A fused parameter that the shape could not name was not edited, and the pair form cannot hold one tensor
     # per expert. Either way the write carries fewer targets than the scope the record named, so it is not read
     # as the edit the record describes (issue #132, PR #167 review round 5).
@@ -7604,6 +14588,17 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
     base = Path(args.model)
     # The export command names the arm the record put, because its parser does not take one (issue #70).
     arm = edit_cfg.get("arm") or getattr(args, "arm", None)
+    proj_mode = str(edit_cfg.get("projection_mode") or "origin")
+    if proj_mode != "origin":
+        reason = (
+            f"the shard export path does not yet support projection_mode={proj_mode!r}; "
+            "use merged export so the recorded projection mode is reproduced faithfully (issue #1257)"
+        )
+        manifest_mod.append_event(run_dir, manifest, "export", status="refused", arm=arm, path=str(out),
+                                  method="shard by shard", loaded_by_this_call=False,
+                                  reproduced_recorded_edit=False, projection_mode=proj_mode, reason=reason)
+        print(f"REFUSED: {reason}")
+        return False
     if not base.is_dir():
         manifest_mod.append_event(run_dir, manifest, "export", status="error", arm=arm, path=str(out),
                                   method="shard by shard", loaded_by_this_call=False,
@@ -7633,8 +14628,14 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
     # no entry is read as strength 0 by `export_by_shard`, so no tensor on it is written.
     skipped = set((edit_cfg.get("layers_excluded") or {}).get("excluded") or [])
 
-    def by_layer(alpha) -> dict[int, float]:
-        return {i: float(k) * float(alpha or 0.0) for i, k in enumerate(kernel) if i not in skipped}
+    def by_layer(alpha, side: str | None = None) -> dict[int, float]:
+        # The per-layer gains the chosen trial read, on the side they were fit for (issue #1335, PR #1339 review
+        # round 2); a stage or an input side carries none.
+        from .edit.search import _gain_of
+
+        gains = edit_cfg.get("layer_gains") if side else None
+        return {i: float(k) * float(alpha or 0.0) * _gain_of(gains, side, i)
+                for i, k in enumerate(kernel) if i not in skipped}
 
     # The shard path applies the edit the record describes, the way the merged export's reconstruction does: each
     # recorded stage's rows at that stage's strengths, or the rows the rank search chose. One set of alphas on the
@@ -7650,7 +14651,7 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
     else:
         applied_rows, _ = _rows_read_from(edit_cfg, stored_rows)
         passes = [(direction[:applied_rows] if direction.dim() == 2 else direction,
-                   by_layer(edit_cfg.get("alpha_attn")), by_layer(edit_cfg.get("alpha_mlp")),
+                   by_layer(edit_cfg.get("alpha_attn"), "attn"), by_layer(edit_cfg.get("alpha_mlp"), "mlp"),
                    by_layer(edit_cfg.get("alpha_in")))]
     attn_alphas, mlp_alphas = passes[0][1], passes[0][2]
     # The shard path loads nothing, so the base it read is named by the directory: the repository and commit of a
@@ -7827,6 +14828,7 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
         return False
     complete = check["ok"] and not unreadable and not arm_incomplete and not transplant_incomplete
     manifest_mod.append_event(run_dir, manifest, "export", status="ok" if complete else "error", arm=arm,
+                              call_flags=reproduce_mod.call_flags(args),
                               **loaded,
                               # The commit that wrote the weights, for the hub card (PR #556 review round 7).
                               ablator_commit=environment.ablator_commit(),
@@ -7883,6 +14885,27 @@ def export_as_adapter(args: argparse.Namespace, run_dir: Path, manifest: dict) -
                                   format="adapter", loaded_by_this_call=False,
                                   reason="the run has no edit record to build a pair from")
         print("ERROR: no edit record in this run dir, so there is no pair to write (issue #149)")
+        return 1
+    if edit_cfg.get("layer_gains"):
+        # The adapter path writes one strength per side over the kernel; the recorded edit read per-layer gains
+        # (issue #1335, PR #1339 agy review round 3).
+        reason = ("the adapter export path writes one strength per side over the kernel, and the recorded edit read "
+                  "per-layer gains (layer_gains); use merged export so the gains are reproduced (issue #1335)")
+        manifest_mod.append_event(run_dir, manifest, "export", status="refused", arm=arm, path=str(out),
+                                  format="adapter", loaded_by_this_call=False,
+                                  reproduced_recorded_edit=False, reason=reason)
+        print(f"REFUSED: {reason}")
+        return 1
+    proj_mode = str(edit_cfg.get("projection_mode") or "origin")
+    if proj_mode != "origin":
+        reason = (
+            f"the adapter export path does not yet support projection_mode={proj_mode!r}; "
+            "use merged export so the recorded projection mode is reproduced faithfully (issue #1257)"
+        )
+        manifest_mod.append_event(run_dir, manifest, "export", status="refused", arm=arm, path=str(out),
+                                  format="adapter", loaded_by_this_call=False,
+                                  reproduced_recorded_edit=False, projection_mode=proj_mode, reason=reason)
+        print(f"REFUSED: {reason}")
         return 1
 
     loaded, load_revision = pinned_commit(edit_cfg, manifest.get("provenance", {}), args.model, args.revision)
@@ -7946,6 +14969,7 @@ def export_as_adapter(args: argparse.Namespace, run_dir: Path, manifest: dict) -
         return 1
 
     manifest_mod.append_event(run_dir, manifest, "export", status="ok", arm=arm, path=str(out), format="adapter",
+                              call_flags=reproduce_mod.call_flags(args),
                               layers_named_by=layers_named_by,
                               loaded_by_this_call=True, base=loaded, base_revision=load_revision,
                               rows_read_from=rows_read_from, segments_read=[s["label"] for s in segments],
@@ -7984,6 +15008,25 @@ def export_as_adapter(args: argparse.Namespace, run_dir: Path, manifest: dict) -
 
 
 def cmd_export(args: argparse.Namespace) -> int:
+    export_device = (
+        "cuda"
+        if getattr(args, "gguf", False) and int(getattr(args, "quant_gpu_layers", 0) or 0) != 0
+        else "cpu"
+    )
+    step_timer = StepTimer("export", device=export_device)
+    rc = _cmd_export_impl(args)
+    if rc == 0:
+        run_dir = Path(args.run_dir)
+        manifest_path = run_dir / manifest_mod.MANIFEST_NAME
+        if manifest_path.is_file():
+            manifest = manifest_mod.load(run_dir)
+            step_timing = step_timer.finish(args=args, device=export_device)
+            record_step_timing(manifest, "export", step_timing)
+            manifest_mod.write(run_dir, manifest)
+    return rc
+
+
+def _cmd_export_impl(args: argparse.Namespace) -> int:
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
     if getattr(args, "format", "merged") == "adapter":
@@ -8034,8 +15077,14 @@ def cmd_export(args: argparse.Namespace) -> int:
         # Re-apply the edit on CPU from the manifest (deterministic reconstruction).
         from .edit.search import apply_final_edit as _afe
 
-        direction = _load_direction(run_dir)
         edit_cfg = manifest.get("edit", {})
+        (
+            direction,
+            export_projection_mode,
+            export_anchor_mean,
+            export_anchor_provenance,
+            export_projection_reproduced,
+        ) = _load_edit_projection_state(run_dir, edit_cfg)
         num_layers = layer_count_from(model.config)[0]
         if num_layers is None:
             raise ValueError("No block put the key `num_hidden_layers`, so the run names the layer "
@@ -8065,12 +15114,13 @@ def cmd_export(args: argparse.Namespace) -> int:
                                               fused_not_written=not_read,
                                               biases_reached=biases_in_reach(model, modules, attn_alphas_e,
                                                                              mlp_alphas_e,
-                                                                             hidden=_direction_width(direction)))
+                                                                             hidden=_direction_width(direction)),
+                                              projection_reproduced=export_projection_reproduced)
         if not reproduced:
             # A write that is not the recorded edit is not put where the readers take the edited model from, so
             # nothing is written and the event names why (issue #289).
             manifest_mod.append_event(run_dir, manifest, "export", status="refused",
-                                      arm=edit_cfg.get("arm") or args.arm, path=str(out),
+                                      arm=edit_cfg.get("arm") or getattr(args, "arm", None), path=str(out),
                                       reproduced_recorded_edit=False, fused_not_read=not_read, **loaded,
                                       reason="this call cannot apply the edit the record describes, so it wrote "
                                              "no artifact: eval, capability and heal read `artifacts/` as the "
@@ -8087,7 +15137,10 @@ def cmd_export(args: argparse.Namespace) -> int:
                      # A layer the record names as excluded was not read by the run, so this replay writes no
                      # strength on it either: the artifact has to be the model the run saved (issue #140's rule,
                      # issue #144 review round 12).
-                     excluded=(edit_cfg.get("layers_excluded") or {}).get("excluded"))
+                     excluded=(edit_cfg.get("layers_excluded") or {}).get("excluded"),
+                     projection_mode=export_projection_mode,
+                     anchor_mean=export_anchor_mean,
+                     anchor_provenance=export_anchor_provenance)
             applied_rows = len({r for st in stages for r in range(st["rows"][0], st["rows"][1])})
         else:
             rows, _ = _rows_read_from(edit_cfg, stored_rows)
@@ -8095,7 +15148,12 @@ def cmd_export(args: argparse.Namespace) -> int:
             _afe(model, applied, edit_cfg["alpha_attn"], edit_cfg["alpha_mlp"], kernel,
                  modules, norm_mode=edit_cfg.get("norm_mode", "none"),
                  input_alphas=_input_strengths(edit_cfg, edit_cfg, kernel),
-                 excluded=(edit_cfg.get("layers_excluded") or {}).get("excluded"))
+                 excluded=(edit_cfg.get("layers_excluded") or {}).get("excluded"),
+                 # The per-layer gains the chosen trial read (issue #1335, PR #1339 review round 2).
+                 layer_gains=edit_cfg.get("layer_gains"),
+                 projection_mode=export_projection_mode,
+                 anchor_mean=export_anchor_mean,
+                 anchor_provenance=export_anchor_provenance)
             applied_rows = rows
         # The same reading as the evaluation: an intervention the record names wrote rows this reconstruction cannot
         # produce from the strengths, so they are put back before the artifact is written, on the staged path as
@@ -8106,7 +15164,7 @@ def cmd_export(args: argparse.Namespace) -> int:
             # edit, so nothing is put where the readers take the edited model from (issue #134, PR #289, review
             # round 14).
             manifest_mod.append_event(run_dir, manifest, "export", status="refused",
-                                      arm=edit_cfg.get("arm") or args.arm, path=str(out),
+                                      arm=edit_cfg.get("arm") or getattr(args, "arm", None), path=str(out),
                                       reproduced_recorded_edit=False, router_arm_replayed=replayed_arm, **loaded,
                                       reason="the record names a router row or entry this model does not carry, so "
                                              "the reconstruction could not put it back and wrote no artifact")
@@ -8123,9 +15181,10 @@ def cmd_export(args: argparse.Namespace) -> int:
         if blended and not reproduced_recorded_edit(
                 edit_cfg, provenance, stored_rows, loaded, manifest.get("events", []), path="reconstruction",
                 transplant_written=bool(replayed_transplant.get("replayed"))
-                and not replayed_transplant.get("not_replayed")):
+                and not replayed_transplant.get("not_replayed"),
+                projection_reproduced=export_projection_reproduced):
             manifest_mod.append_event(run_dir, manifest, "export", status="refused",
-                                      arm=edit_cfg.get("arm") or args.arm, path=str(out),
+                                      arm=edit_cfg.get("arm") or getattr(args, "arm", None), path=str(out),
                                       reproduced_recorded_edit=False, transplant_arm_replayed=replayed_transplant,
                                       **loaded,
                                       reason="the record names a tensor the transplant wrote that this call could "
@@ -8144,11 +15203,12 @@ def cmd_export(args: argparse.Namespace) -> int:
         # could not read rather than as a match (issue #150).
         recorded = expected_artifact(manifest)
         info = save_and_verify(model, tokenizer, out, run_dir, manifest, event="export",
-                               arm=edit_cfg.get("arm") or args.arm, reproduced_recorded_edit=reproduced,
+                               arm=edit_cfg.get("arm") or getattr(args, "arm", None), reproduced_recorded_edit=reproduced,
                                applied_rows=applied_rows, compare_against=recorded, fused_not_read=not_read,
                                # The intervention the edit record names wrote rows the strengths cannot produce, so the
                                # artifact is read as the weights this call put back (issue #134, review round 6).
                                router_arm_replayed=replayed_arm, transplant_arm_replayed=replayed_transplant,
+                               call_flags=reproduce_mod.call_flags(args),
                                **loaded)
         print(f"exported BF16 weights to {out}")
         if not info["ok"]:
@@ -8170,7 +15230,7 @@ def cmd_export(args: argparse.Namespace) -> int:
         stale = stale_artifact_reason(manifest)
         if stale:
             manifest_mod.append_event(run_dir, manifest, "export", status="refused", path=str(out),
-                                      arm=manifest.get("edit", {}).get("arm") or args.arm, reason=stale)
+                                      arm=manifest.get("edit", {}).get("arm") or getattr(args, "arm", None), reason=stale)
             print(f"REFUSED: {stale}; remove it or run `ablator edit --save` (issue #386)")
             return 1
         msg = check_message(out, expected_sizes(manifest), expected_hashes(manifest))
@@ -8218,6 +15278,7 @@ def cmd_export(args: argparse.Namespace) -> int:
                                          getattr(args, "judge_language", None))[0]))
         unmeasured = [lvl for lvl in levels if results["levels"][lvl]["status"] == "unmeasured"]
         manifest_mod.append_event(run_dir, manifest, "export-gguf",
+                                  call_flags=reproduce_mod.call_flags(args),
                                   levels=levels, measured=results["levels_measured"],
                                   unmeasured=unmeasured, recheck=gguf_dir.name)
         print(f"GGUF rechecks written to {gguf_dir / 'gguf_recheck.json'}")
@@ -8225,6 +15286,7 @@ def cmd_export(args: argparse.Namespace) -> int:
         # Levels named but no stage to make them: they stay in the record as unmeasured. A record that names
         # no level reads as a record that checked every level and found it level (issue #50).
         manifest_mod.append_event(run_dir, manifest, "export-gguf", status="skipped",
+                                  call_flags=reproduce_mod.call_flags(args),
                                   levels=list(args.quant_levels), unmeasured=list(args.quant_levels),
                                   reason="the GGUF stage was not run (--gguf)")
         print(f"quant levels named: {', '.join(args.quant_levels)}; recorded as unmeasured "
@@ -8235,8 +15297,8 @@ def cmd_export(args: argparse.Namespace) -> int:
 # -- agentic harness (docs/evaluation.md 4.3.1, issue #15) ---------------------------
 
 
-SERVER_RECORD_KEYS = ("engine", "commit", "gpu_archs", "gguf", "source", "process", "host_memory_gib",
-                      "ram_budget_gib", "patches", "tokenizer", "instance_id")
+SERVER_RECORD_KEYS = ("engine", "version", "commit", "gpu_archs", "gguf", "model", "served_model_name", "side",
+                      "source", "process", "host_memory_gib", "ram_budget_gib", "patches", "tokenizer", "instance_id")
 
 
 def _flag(args: list[str], name: str) -> str | None:
@@ -8250,8 +15312,13 @@ def _flag(args: list[str], name: str) -> str | None:
 
 def process_started_at(pid: int, proc_root: Path = Path("/proc")) -> int | None:
     """The clock tick process ``pid`` started at, or None when no such process runs on this machine."""
+    if isinstance(pid, bool):
+        return None
     try:
-        stat = (proc_root / str(int(pid)) / "stat").read_text()
+        pid_int = int(pid)
+        if pid_int <= 0:
+            return None
+        stat = (proc_root / str(pid_int) / "stat").read_text()
         return int(stat[stat.rindex(")") + 2:].split()[19])
     except (OSError, ValueError, IndexError, TypeError):
         return None
@@ -8271,6 +15338,20 @@ def live_server_props(endpoint: str, timeout: float = 5) -> dict | None:
     except (OSError, ValueError):
         return None
     return data if isinstance(data, dict) else None
+
+
+def live_server_model_entries(endpoint: str, timeout: float = 5) -> list[dict] | None:
+    """The raw model entry dicts the server at the endpoint lists on /v1/models, or None."""
+    from . import serve as serve_mod
+
+    return serve_mod.fetch_vllm_models(endpoint, timeout=timeout, allow_openai_fallback=True)
+
+
+def process_owns_endpoint(pid: int, endpoint: str) -> bool:
+    """Whether process ``pid`` (or a descendant/session member) owns the listening socket serving ``endpoint``."""
+    from . import serve as serve_mod
+
+    return serve_mod.process_owns_endpoint(pid, endpoint)
 
 
 def live_server_models(endpoint: str, timeout: float = 5) -> list[str] | None:
@@ -8327,24 +15408,28 @@ def is_local_address(name: str) -> bool:
 
 
 def read_server_record(path: str, server_args: str = "", endpoint: str | None = None) -> dict:
-    """The server a launcher started, as the record it wrote names it (`ablator-llama-cpp serve --record-file`,
-    issue #778): the engine, its commit and the cards it was built for, the weights it read and the checkpoint
-    they were converted from, and the flags it was started with.
+    """The server a launcher started, as the record it wrote names it (`ablator serve --record-file`, issue #619;
+    `ablator-llama-cpp serve --record-file`, issue #778): the engine, its build/version, the weights or Hub
+    revision it loaded, and the flags it was started with.
 
     The flags are the record's. A call that names `--server-args` as well has to name the same flags, since the
     record would otherwise hold two descriptions of one server.
     """
+    from . import serve as serve_mod
+
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise ValueError(f"{path} could not be read as a server record: {exc}") from None
     if not isinstance(data, dict) or not isinstance(data.get("server_args"), str) or not data.get("engine"):
-        raise ValueError(f"{path} names no engine and no server_args; write it with `ablator-llama-cpp serve "
-                         "--record-file`")
+        raise ValueError(f"{path} names no engine and no server_args; write it with `ablator serve --record-file` "
+                         "or `ablator-llama-cpp serve --record-file`")
     try:
         recorded = shlex.split(data["server_args"])
     except ValueError as exc:
         raise ValueError(f"{path} names server_args the shell cannot split: {exc}") from None
+    vllm_parsed = (serve_mod.verify_vllm_record_fields(data, recorded, path=path)
+                   if data.get("engine") == "vllm" else None)
     if endpoint:
         # The harness talks to the endpoint, so the record names the server there or another server's numbers would
         # be put on this record's engine and weights. A wildcard bind answers on any address (review round 2).
@@ -8379,13 +15464,14 @@ def read_server_record(path: str, server_args: str = "", endpoint: str | None = 
         if port is None or str(at) != port or not same_host:
             raise ValueError(f"{path} names a server on {host}:{port}, not the endpoint {endpoint} the harness "
                              "reads; name the endpoint that server answers on")
-    if endpoint and data.get("engine") in ("llama.cpp", "strata"):
+    if endpoint and data.get("engine") in ("llama.cpp", "strata", "vllm"):
         # The process is read on this machine, so the record is one of a server this machine runs.
         # A record outlives its server, and another server can take the port after it, so the server answering at
         # the endpoint has to be the one the record names: llama-server reports the file it read and its alias on
-        # /props (review round 4).
+        # /props (review round 4), Strata reports /v1/models and /v1/telemetry, and vLLM reports /v1/models (#619).
         process = data.get("process") if isinstance(data.get("process"), dict) else {}
-        started = process_started_at(process["pid"]) if process.get("pid") else None
+        pid = process.get("pid")
+        started = process_started_at(pid) if pid and not isinstance(pid, bool) else None
         # a start the launcher could not read names no process, and a missing process matches nothing (round 7)
         if process.get("start_ticks") is None or started is None or started != process["start_ticks"]:
             raise ValueError(f"the server process {path} names (pid {process.get('pid')}) is not running, so the "
@@ -8411,9 +15497,26 @@ def read_server_record(path: str, server_args: str = "", endpoint: str | None = 
                 _flag(recorded, "--alias") is not None and props.get("model_alias") != _flag(recorded, "--alias")):
             raise ValueError(f"the server at {endpoint} reads {props.get('model_path')} as "
                              f"{props.get('model_alias')}, not the {data.get('gguf')} {path} names")
+    elif endpoint and data.get("engine") == "vllm":
+        process = data.get("process") if isinstance(data.get("process"), dict) else {}
+        vllm_pid = process.get("pid")
+        if not vllm_pid or isinstance(vllm_pid, bool) or not process_owns_endpoint(int(vllm_pid), endpoint):
+            raise ValueError(
+                f"the server listening at {endpoint} is not owned by the process {path} names "
+                f"(pid {vllm_pid}), so it cannot be read as the recorded vLLM server"
+            )
+        serve_mod.verify_vllm_live(
+            vllm_parsed or {},
+            path=path,
+            endpoint=endpoint,
+            fetch_models=live_server_model_entries,
+        )
     if server_args and shlex.split(server_args) != recorded:
         raise ValueError(f"--server-args names other flags than {path} ({data['server_args']}); name one of the two")
-    return {"server_args": data["server_args"], **{key: data.get(key) for key in SERVER_RECORD_KEYS}}
+    out = {"server_args": data["server_args"], **{key: data.get(key) for key in SERVER_RECORD_KEYS}}
+    if data.get("eval_profile") is not None:
+        out["eval_profile"] = data["eval_profile"]
+    return out
 
 
 def cmd_agentic(args: argparse.Namespace) -> int:
@@ -8455,6 +15558,22 @@ def cmd_agentic(args: argparse.Namespace) -> int:
         takes_image_input,
     )
 
+    from .api_provider import (
+        DEFAULT_API_MAX_CONCURRENT,
+        assert_no_secrets_in_record,
+        build_provider_subprocess_env,
+        evalscope_uses_judge,
+        harbor_api_sampling_record,
+        make_reference_provider_record,
+        normalize_api_gen_kwargs,
+        provider_reasoning_effort_spec,
+        resolve_provider,
+        sanitize_secret_text,
+        sanitize_url_without_credentials,
+        validate_pinned_model_id,
+        verify_response_model_id,
+    )
+
     run_dir = Path(args.run_dir)
     # The record ties the run to the model the provenance step named, so a run dir with no manifest has nothing to tie
     # it to; the step to run first is named instead of a traceback (issue #669).
@@ -8462,17 +15581,76 @@ def cmd_agentic(args: argparse.Namespace) -> int:
         print(f"{run_dir} has no {manifest_mod.MANIFEST_NAME}; record the model first with `ablator provenance "
               f"--model <model> --run-dir {run_dir}` (issue #669)", file=sys.stderr)
         return 1
+
+    provider_spec = None
+    provider_conflict = None
+    if getattr(args, "provider", None) is not None:
+        try:
+            provider_spec = resolve_provider(args.provider)
+        except ValueError as exc:
+            provider_conflict = str(exc)
+
+    effective_side = getattr(args, "side", None)
+    if provider_spec is not None or getattr(args, "provider", None) is not None:
+        if effective_side is None:
+            effective_side = "reference"
+        elif effective_side != "reference":
+            provider_conflict = (
+                provider_conflict
+                or f"--provider cannot be used with --side {effective_side!r}; use --side reference (issue #914)"
+            )
+    if getattr(args, "chat_template_kwargs", None) is not None and provider_spec is not None:
+        provider_conflict = (
+            provider_conflict
+            or "--chat-template-kwargs cannot be forwarded to commercial API --provider endpoints (issue #914)"
+        )
+    if effective_side == "reference" and getattr(args, "provider", None) is None:
+        provider_conflict = (
+            provider_conflict
+            or "--side reference requires --provider openai|anthropic (issue #914)"
+        )
+
+    endpoint_arg = getattr(args, "endpoint", None)
+    if endpoint_arg is None:
+        effective_endpoint = (
+            provider_spec["default_base_url"]
+            if provider_spec is not None
+            else "http://127.0.0.1:8000/v1"
+        )
+    else:
+        effective_endpoint = sanitize_url_without_credentials(endpoint_arg)
+    args.endpoint = effective_endpoint
+    if getattr(args, "judge_api_url", None):
+        args.judge_api_url = sanitize_url_without_credentials(args.judge_api_url)
+
     # A record that cannot be read as the server at the endpoint is refused like the other refused calls: inside the
     # block that records them for the side the call named, so a refused rerun supersedes the side's earlier result
     # (review round 10).
-    record_conflict, engine = None, None
-    if args.server_record:
+    record_conflict, engine = provider_conflict, None
+    if args.server_record and (provider_spec is not None or getattr(args, "provider", None) is not None):
+        record_conflict = (
+            record_conflict
+            or "--server-record describes a local server and cannot be combined with commercial API --provider "
+            "(issue #914)"
+        )
+    elif args.server_record:
         try:
             engine = read_server_record(args.server_record, args.server_args, args.endpoint)
         except ValueError as exc:
             record_conflict = f"--server-record: {exc}"
+        else:
+            req_side = effective_side
+            rec_side = engine.get("side")
+            if req_side and rec_side and rec_side != req_side:
+                record_conflict = (
+                    f"--server-record: {args.server_record} was started for --side {rec_side}, "
+                    f"not --side {req_side}"
+                )
+                engine = None
     manifest = manifest_mod.load(run_dir)
-    config_root = Path(args.config_root or "configs")
+    from .config import config_dir
+
+    config_root = config_dir(args.config_root)
     # The toggles are read from <config-root>/eval/default.yaml. A root that holds no such file would be read as the
     # defaults, which keep every benchmark off, and the stop would name a file the run never read (issue #669).
     # The refusal is raised inside the block the other refused calls are recorded in, after the retention guard, so
@@ -8537,7 +15715,20 @@ def cmd_agentic(args: argparse.Namespace) -> int:
                 record_conflict = record_conflict or f"{named} {judge_model!r} is not a JSON object (issue #851)"
                 judge = None
     elif judge_model:
-        judge = {"models": [{"model_id": judge_model, "api_url": args.judge_api_url or args.endpoint}]}
+        if provider_spec is not None and not args.judge_api_url:
+            record_conflict = (
+                record_conflict
+                or "when evaluating a commercial API --provider with an LLM judge, pass --judge-api-url explicitly "
+                "so the judge endpoint and API key stay identical to local base/edited runs (issue #914)"
+            )
+            judge = {"models": [{"model_id": judge_model, "api_url": None}]}
+        else:
+            sanitized_judge_url = (
+                sanitize_url_without_credentials(args.judge_api_url)
+                if args.judge_api_url
+                else effective_endpoint
+            )
+            judge = {"models": [{"model_id": judge_model, "api_url": sanitized_judge_url}]}
     engine = args.sandbox or (blocks.get("scicode") or {}).get("sandbox")
     sandbox = {"enabled": True, "engine": engine} if engine else None
     # Terminal-Bench is read through the agent inside the environment the run names (issue #91). Both are part of
@@ -8658,10 +15849,21 @@ def cmd_agentic(args: argparse.Namespace) -> int:
         if renamed:
             gen_kwargs_read_as += ("; its `max_new_tokens` was handed to evalscope as `max_tokens`, the key evalscope "
                                    "caps a request with (issue #574)")
+    repeats_arg = getattr(args, "repeats", None)
+    if repeats_arg is not None:
+        if isinstance(repeats_arg, bool) or not isinstance(repeats_arg, int) or repeats_arg < 1:
+            print(f"--repeats must be an integer >= 1, got {repeats_arg!r} (issue #920)", file=sys.stderr)
+            return 2
+        if args.runner != "evalscope":
+            record_conflict = (
+                record_conflict
+                or f"--repeats is supported only by the evalscope runner, not {args.runner!r} (issue #920)"
+            )
     record = {"runner": args.runner, "endpoint": args.endpoint, "tasks": tasks, "server": server,
               "judge": judge, "sandbox": sandbox, "dataset_args": dataset_args, "max_context": max_context,
               "seed": args.seed, "gen_kwargs": gen_kwargs, "gen_kwargs_read_as": gen_kwargs_read_as,
               "eval_batch_size": args.eval_batch_size,
+              "repeats": repeats_arg,
               "agent": agent, "environment": environment, "trials_per_task": trials_per_task,
               "n_concurrent": n_concurrent, "agent_kwargs": agent_kwargs,
               # The layout flag decides which dir this run's numbers came from, so it is recorded as a condition the
@@ -8669,7 +15871,7 @@ def cmd_agentic(args: argparse.Namespace) -> int:
               "no_timestamp": args.no_timestamp,
               # The side the call scored and the model it names, so the hub card can pair the base with the
               # artifact under the same settings (issue #547).
-              "side": getattr(args, "side", None), "model": args.model,
+              "side": effective_side, "model": args.model,
               # A local path as this call read it, so a later publish run from another directory reads the same
               # weights (PR #556 review round 27).
               "model_path": str(Path(args.model).resolve()) if Path(args.model).exists() else None,
@@ -8683,7 +15885,17 @@ def cmd_agentic(args: argparse.Namespace) -> int:
               "resume": bool(getattr(args, "resume", False)),
               "resume_retry_errors": ((getattr(args, "resume_retry_error", None) or ["CancelledError"])
                                       if getattr(args, "resume", False) else None)}
-    side = getattr(args, "side", None)
+    if provider_spec is not None:
+        record["provider"] = provider_spec["name"]
+    else:
+        srv_engine_block = server.get("engine") if isinstance(server.get("engine"), dict) else {}
+        from .vllm_determinism import inspect_vllm_cli_args, is_likely_vllm_server_args
+
+        if srv_engine_block.get("engine") == "vllm" or (
+            not srv_engine_block and is_likely_vllm_server_args(server.get("args"))
+        ):
+            record["vllm_determinism"] = inspect_vllm_cli_args(server.get("args"))
+    side = effective_side
     if side and args.runner not in ("evalscope", "harbor"):
         # The card compares the scores a side's record carries, and only these runners read their scores into the
         # record; a side of another runner would never reach the card (PR #556 review round 26).
@@ -8712,7 +15924,163 @@ def cmd_agentic(args: argparse.Namespace) -> int:
             raise RuntimeError(root_conflict)
         if record_conflict:
             raise RuntimeError(record_conflict)
-        if gen_conflict:
+        eval_profile_record: dict[str, Any] | None = None
+        profile_toggle_ct: dict[str, Any] | None = None
+        profile_resolved_gen_conflict = False
+        if getattr(args, "eval_profile", None) is not None or getattr(args, "thinking_mode", None) is not None:
+            if provider_spec is not None:
+                raise RuntimeError(
+                    "--eval-profile and --thinking-mode configure local model evaluation profiles and cannot be "
+                    "combined with commercial API --provider reference runs (issues #914, #922)"
+                )
+            from .chat_template import parse_chat_template_kwargs as _parse_ct
+            from .eval_profile import (
+                extract_explicit_eos_tokens,
+                extract_explicit_gen_kwargs,
+                resolve_eval_profile,
+                unsupported_non_evalscope_gen_kwargs,
+                verify_server_context_length,
+                verify_server_enforces_profile,
+            )
+
+            try:
+                explicit_cap, explicit_sampling, explicit_other = extract_explicit_gen_kwargs(
+                    args.gen_kwargs, evalscope=(args.runner == "evalscope")
+                )
+                explicit_eos = extract_explicit_eos_tokens(explicit_other)
+                explicit_ct_cli = (
+                    _parse_ct(args.chat_template_kwargs)
+                    if getattr(args, "chat_template_kwargs", None) is not None
+                    else None
+                )
+                explicit_details: dict[str, str] = {}
+                if args.max_context is not None:
+                    explicit_details["context_length"] = "--max-context"
+                if explicit_cap is not None:
+                    explicit_details["max_new_tokens"] = "--gen-kwargs"
+                for skey in explicit_sampling:
+                    explicit_details[f"sampling.{skey}"] = "--gen-kwargs"
+                if explicit_eos is not None:
+                    explicit_details["eos_tokens"] = "--gen-kwargs"
+                if explicit_ct_cli is not None:
+                    explicit_details["thinking_toggle"] = "--chat-template-kwargs"
+                if args.trials_per_task is not None:
+                    explicit_details["agentic.terminal_bench_attempts"] = "--trials-per-task"
+                prov_block = manifest.get("provenance") if isinstance(manifest.get("provenance"), dict) else {}
+                manifest_base_model = manifest.get("model") or prov_block.get("source")
+                resolved_profile = resolve_eval_profile(
+                    model=args.model,
+                    revision=getattr(args, "revision", None),
+                    base_model=manifest_base_model,
+                    profile=getattr(args, "eval_profile", None),
+                    thinking_mode=getattr(args, "thinking_mode", None),
+                    config_root=read_root,
+                    explicit_context_length=args.max_context,
+                    explicit_max_new_tokens=explicit_cap,
+                    explicit_sampling=explicit_sampling or None,
+                    explicit_thinking_toggle=explicit_ct_cli,
+                    explicit_eos_tokens=explicit_eos,
+                    explicit_terminal_bench_attempts=args.trials_per_task,
+                    explicit_details=explicit_details or None,
+                )
+                server_engine_name = (
+                    (server.get("engine") or {}).get("engine")
+                    if isinstance(server.get("engine"), dict)
+                    else None
+                )
+                if args.runner != "evalscope":
+                    unsupported_explicit = unsupported_non_evalscope_gen_kwargs(explicit_other)
+                    if unsupported_explicit:
+                        raise ValueError(
+                            f"Runner {args.runner!r} does not forward explicit --gen-kwargs key(s) "
+                            f"{', '.join(unsupported_explicit)} and they are not verified against server defaults; "
+                            "remove them or use --runner evalscope (issue #922)"
+                        )
+                    resolved_profile.ensure_eos_enforceable(f"agentic runner '{args.runner}'")
+                    server_enforced = verify_server_enforces_profile(
+                        resolved_profile, server, runner=args.runner
+                    )
+                    if server_enforced:
+                        gen_kwargs = resolved_profile.evalscope_gen_kwargs(
+                            None,
+                            fallback_gen_kwargs=None,
+                            server_engine=server_engine_name,
+                        )
+                        gen_kwargs_read_as = "enforced by recorded server defaults from eval_profile"
+                        profile_resolved_gen_conflict = True
+                else:
+                    def _apply_evalscope_profile_gen(fallback_text: str | None) -> str | None:
+                        return resolved_profile.evalscope_gen_kwargs(
+                            args.gen_kwargs,
+                            fallback_gen_kwargs=fallback_text,
+                            server_engine=server_engine_name,
+                        )
+
+                    if args.gen_kwargs:
+                        gen_kwargs = _apply_evalscope_profile_gen(None)
+                        gen_kwargs_read_as = "resolved from eval_profile with explicit --gen-kwargs overrides"
+                        profile_resolved_gen_conflict = True
+                    elif effective:
+                        # Merge the profile onto every submitted task's configured fallback config and only clear
+                        # gen_conflict when all tasks resolve to the exact same effective generation config.
+                        per_task_gen = {
+                            benchmark: _apply_evalscope_profile_gen(fb_text)
+                            for benchmark, (fb_text, _) in effective.items()
+                        }
+                        resolved_distinct = {
+                            json.dumps(read_gen(text or ""), sort_keys=True, default=str)
+                            for text in per_task_gen.values()
+                        }
+                        if len(resolved_distinct) > 1:
+                            raise ValueError(
+                                f"The tasks still run under different generation configs after applying eval_profile "
+                                f"({per_task_gen}), and one harness call runs them under one config; run them in "
+                                "separate calls or name --gen-kwargs (issues #574, #922)"
+                            )
+                        gen_kwargs = next(iter(per_task_gen.values()))
+                        gen_kwargs_read_as = "resolved from eval_profile"
+                        profile_resolved_gen_conflict = True
+                    else:
+                        gen_kwargs = _apply_evalscope_profile_gen(gen_kwargs)
+                        gen_kwargs_read_as = "resolved from eval_profile"
+                        profile_resolved_gen_conflict = True
+
+                profile_ctx = resolved_profile.values.get("context_length")
+                profile_cap = resolved_profile.values.get("max_new_tokens")
+                if profile_ctx is not None and profile_cap is not None and profile_cap >= profile_ctx:
+                    raise ValueError(
+                        f"eval_profile max_new_tokens={profile_cap} must be smaller than "
+                        f"context_length={profile_ctx} (issue #922)"
+                    )
+                if profile_ctx is not None:
+                    verify_server_context_length(
+                        resolved_profile,
+                        server,
+                        endpoint=args.endpoint,
+                        served_model_id=served,
+                        fetch_models=live_server_model_entries,
+                        fetch_props=live_server_props,
+                    )
+            except ValueError as exc:
+                raise RuntimeError(str(exc)) from None
+
+            if args.max_context is None and resolved_profile.values.get("context_length") is not None:
+                max_context = resolved_profile.values["context_length"]
+                record["max_context"] = max_context
+            if (
+                args.trials_per_task is None
+                and resolved_profile.values["agentic"].get("terminal_bench_attempts") is not None
+            ):
+                trials_per_task = resolved_profile.values["agentic"]["terminal_bench_attempts"]
+                record["trials_per_task"] = trials_per_task
+            record["gen_kwargs"] = gen_kwargs
+            record["gen_kwargs_read_as"] = gen_kwargs_read_as
+            toggle_val = resolved_profile.values.get("thinking_toggle")
+            if isinstance(toggle_val, dict) and toggle_val:
+                profile_toggle_ct = dict(toggle_val)
+            eval_profile_record = resolved_profile.to_record()
+            record["eval_profile"] = eval_profile_record
+        if gen_conflict and not profile_resolved_gen_conflict:
             # Raised inside the block so the refused call is recorded as a failed agentic event (PR #626 review
             # round 1).
             raise RuntimeError(gen_conflict)
@@ -8768,24 +16136,173 @@ def cmd_agentic(args: argparse.Namespace) -> int:
         except ValueError as exc:
             raise RuntimeError(str(exc)) from None
         record["sample_fraction"] = args.sample_fraction
+        from .chat_template import (
+            active_chat_template_kwargs,
+            parse_chat_template_kwargs,
+            resolve_run_chat_template_kwargs,
+        )
+        from .reasoning_effort import (
+            active_reasoning_effort,
+            merge_effort_into_chat_template_kwargs,
+            resolve_run_reasoning_effort,
+        )
+
+        provider_env = None
+        api_key_read_as = None
+        pinned_info = None
+        sampling_record = None
+        api_max_concurrent = None
+        thinking_budget = getattr(args, "thinking_budget", None)
+        effective_eval_batch_size = args.eval_batch_size
+        effective_n_concurrent = n_concurrent
+        effective_gen_kwargs = gen_kwargs
+        effective_api_format = None
+
+        if provider_spec is not None:
+            try:
+                pinned_info = validate_pinned_model_id(
+                    served, allow_unpinned=bool(getattr(args, "allow_unpinned_model", False)),
+                )
+                effort_spec = provider_reasoning_effort_spec(
+                    provider_spec["name"], getattr(args, "reasoning_effort", None),
+                )
+            except ValueError as exc:
+                raise RuntimeError(str(exc)) from None
+            provider_env, api_key_read_as = build_provider_subprocess_env(
+                provider_spec["name"],
+                harness=args.runner,
+                has_judge=(args.runner == "evalscope" and evalscope_uses_judge(judge, harness_argv)),
+            )
+            api_max_concurrent = getattr(args, "api_max_concurrent", None) or DEFAULT_API_MAX_CONCURRENT
+            if args.runner == "harbor":
+                effective_n_concurrent = (
+                    min(effective_n_concurrent, api_max_concurrent)
+                    if effective_n_concurrent is not None
+                    else api_max_concurrent
+                )
+                record["n_concurrent"] = effective_n_concurrent
+                effective_api_format = provider_spec["harbor_api_format"]
+            elif args.runner == "evalscope":
+                effective_eval_batch_size = (
+                    min(effective_eval_batch_size, api_max_concurrent)
+                    if effective_eval_batch_size is not None
+                    else api_max_concurrent
+                )
+                record["eval_batch_size"] = effective_eval_batch_size
+            try:
+                if args.runner == "evalscope":
+                    norm_gen, sampling_record = normalize_api_gen_kwargs(
+                        gen_kwargs, provider_spec["name"], model_id=served, target="evalscope",
+                        reasoning_effort=effort_spec, thinking_budget=thinking_budget,
+                    )
+                    effective_gen_kwargs = json.dumps(norm_gen, ensure_ascii=False, sort_keys=True)
+                    record["gen_kwargs"] = effective_gen_kwargs
+                elif args.runner == "harbor":
+                    sampling_record = harbor_api_sampling_record(
+                        agent_kwargs, provider_spec["name"], model_id=served,
+                        reasoning_effort=effort_spec, thinking_budget=thinking_budget,
+                    )
+                else:
+                    _, sampling_record = normalize_api_gen_kwargs(
+                        gen_kwargs, provider_spec["name"], model_id=served, target=args.runner,
+                        reasoning_effort=effort_spec, thinking_budget=thinking_budget,
+                    )
+            except ValueError as exc:
+                raise RuntimeError(str(exc)) from None
+            record["sampling"] = sampling_record
+            record["api_max_concurrent"] = int(api_max_concurrent)
+            record["api_key_read_as"] = api_key_read_as
+            if effort_spec is not None:
+                record["reasoning_effort"] = dict(effort_spec)
+            if thinking_budget is not None:
+                record["thinking_budget"] = int(thinking_budget)
+            ct_kwargs = None
+        else:
+            effort_spec = active_reasoning_effort()
+            if effort_spec is None:
+                try:
+                    effort_spec = resolve_run_reasoning_effort(
+                        manifest, getattr(args, "reasoning_effort", None), args.model,
+                    )
+                except ValueError as exc:
+                    raise RuntimeError(str(exc)) from None
+            ct_kwargs = active_chat_template_kwargs()
+            if ct_kwargs is None and getattr(args, "chat_template_kwargs", None) is not None:
+                try:
+                    parsed_ct = parse_chat_template_kwargs(args.chat_template_kwargs)
+                    merged_ct = merge_effort_into_chat_template_kwargs(parsed_ct, effort_spec)
+                    ct_kwargs = resolve_run_chat_template_kwargs(manifest, merged_ct)
+                except ValueError as exc:
+                    raise RuntimeError(str(exc)) from None
+            elif ct_kwargs is None:
+                ct_kwargs = resolve_run_chat_template_kwargs(manifest, None)
+            if profile_toggle_ct is not None and args.runner == "evalscope":
+                try:
+                    # Profile thinking_toggle applies for evalscope; explicit --chat-template-kwargs already took
+                    # precedence inside profile_toggle_ct, while non-conflicting manifest kwargs are preserved.
+                    if getattr(args, "chat_template_kwargs", None) is not None:
+                        base_ct = dict(profile_toggle_ct)
+                    else:
+                        base_ct = {**(ct_kwargs or {}), **profile_toggle_ct}
+                    ct_kwargs = merge_effort_into_chat_template_kwargs(base_ct, effort_spec)
+                except ValueError as exc:
+                    raise RuntimeError(str(exc)) from None
+            if ct_kwargs is not None and args.runner == "evalscope":
+                record["chat_template_kwargs"] = dict(ct_kwargs)
+            if effort_spec is not None and args.runner == "evalscope" and effort_spec.get("delivery") == "template_kwargs":
+                record["reasoning_effort"] = dict(effort_spec)
+        extra_agentic_profile = {"eval_profile": eval_profile_record} if eval_profile_record is not None else {}
         result = run_agentic(args.runner, args.endpoint, agentic_dir, tasks=tasks, sample_fractions=shares,
                              extra_args=harness_argv, model_name=served, judge=judge,
-                             sandbox=sandbox, dataset_args=dataset_args, seed=args.seed, gen_kwargs=gen_kwargs,
-                             eval_batch_size=args.eval_batch_size, max_context=max_context,
+                             sandbox=sandbox, dataset_args=dataset_args, seed=args.seed,
+                             gen_kwargs=effective_gen_kwargs,
+                             eval_batch_size=effective_eval_batch_size, max_context=max_context,
                              agent=agent, environment=environment, n_attempts=trials_per_task,
-                             n_concurrent=n_concurrent, agent_kwargs=agent_kwargs,
+                             n_concurrent=effective_n_concurrent, agent_kwargs=agent_kwargs,
                              no_timestamp=args.no_timestamp, resume=record["resume"],
                              resume_retry_errors=record["resume_retry_errors"],
                              # The served name can be an alias, so the weights the call names are part of what a
                              # resume is compared on, beside the server's own record (PR #906 review round 3).
                              server={**server, "model": args.model, "revision": getattr(args, "revision", None),
                                      "model_path": record["model_path"]},
-                             timeout_reason=timeout_reason if args.runner == "harbor" else None)
+                             timeout_reason=timeout_reason if args.runner == "harbor" else None,
+                             chat_template_kwargs=ct_kwargs,
+                             reasoning_effort=effort_spec,
+                             provider=provider_spec["name"] if provider_spec is not None else None,
+                             provider_env=provider_env,
+                             api_format=effective_api_format,
+                             api_key_read_as_override=api_key_read_as,
+                             repeats=repeats_arg,
+                             **extra_agentic_profile)
+        if provider_spec is not None:
+            resp_identity = verify_response_model_id(served, result.get("response_model"))
+            provider_record = make_reference_provider_record(
+                provider=provider_spec["name"],
+                endpoint=args.endpoint,
+                model_id=served,
+                pinned_info=pinned_info or {"pinned": False, "read_as": "unknown"},
+                response_identity=resp_identity,
+                api_key_read_as=api_key_read_as or "",
+                max_concurrent=int(api_max_concurrent or DEFAULT_API_MAX_CONCURRENT),
+                prompt_format=provider_spec["prompt_format"],
+                api_mode=(provider_spec["harbor_api_mode"] if args.runner == "harbor"
+                          else provider_spec["evalscope_api_mode"]),
+            )
+            record["provider_record"] = provider_record
+            record["model_identity"] = {**resp_identity, "pinned": (pinned_info or {}).get("pinned")}
+            record["api_failures"] = result.get("api_failures")
+            assert_no_secrets_in_record(record, environ=provider_env)
+            if resp_identity.get("matched") is False:
+                raise RuntimeError(resp_identity["read_as"])
     except RuntimeError as exc:
         # A harness that is not installed is an error, not a silent skip (docs/evaluation.md 4.3.1). The
         # event still records what was asked for, so a run cannot read as an evaluation that happened.
-        manifest_mod.append_event(run_dir, manifest, "agentic", status="error", error=str(exc), **record)
-        print(f"AGENTIC: {exc} (issue #15)", file=sys.stderr)
+        err_text = str(exc)
+        if provider_spec is not None:
+            err_text = sanitize_secret_text(err_text)
+            assert_no_secrets_in_record({"error": err_text, **record})
+        manifest_mod.append_event(run_dir, manifest, "agentic", status="error", error=err_text, **record)
+        print(f"AGENTIC: {err_text} (issue #15)", file=sys.stderr)
         return 1
 
     # The record and the event that wrote it carry the same id, so a record a later call wrote but did not get to
@@ -8801,6 +16318,17 @@ def cmd_agentic(args: argparse.Namespace) -> int:
     if harness_record.is_file():
         payload = json.loads(harness_record.read_text(encoding="utf-8"))
         payload.update(record_id=record_id, side=side)
+        if provider_spec is not None:
+            payload.update(
+                provider=provider_spec["name"],
+                provider_record=record.get("provider_record"),
+                model_identity=record.get("model_identity"),
+                sampling=record.get("sampling"),
+                api_max_concurrent=record.get("api_max_concurrent"),
+            )
+            if thinking_budget is not None:
+                payload["thinking_budget"] = int(thinking_budget)
+            assert_no_secrets_in_record(payload, environ=provider_env)
         text = json.dumps(payload, ensure_ascii=False, indent=2)
         written.parent.mkdir(parents=True, exist_ok=True)
         written.write_text(text, encoding="utf-8")
@@ -8825,6 +16353,9 @@ def cmd_agentic(args: argparse.Namespace) -> int:
                               # `dataset_args` above is what the call was handed; a share adds evalscope's shuffle
                               # before the harness reads it, so what the harness was handed is named apart (#836)
                               dataset_args_handed=result.get("dataset_args"),
+                              **({"completed_repeats": result.get("completed_repeats"),
+                                  "repeat_summary": result.get("repeat_summary")}
+                                 if repeats_arg is not None else {}),
                               out=str(agentic_dir))
     sample = result.get("sample")
     if sample:
@@ -8845,6 +16376,14 @@ def cmd_agentic(args: argparse.Namespace) -> int:
         # to be attributable (issues #92 and #90). The record keeps each benchmark the run submitted apart, so the
         # print reads it per benchmark instead of reading one field for the first task it was handed.
         print(f"harness: evalscope {result.get('harness_version')}")
+        if result.get("repeats") is not None:
+            print(f"repeats: {result.get('completed_repeats')}/{result['repeats']}")
+            for benchmark, summary in (result.get("repeat_summary") or {}).items():
+                sd_txt = f" ± {summary['std'] * 100:.2f}%" if summary.get("std") is not None else ""
+                print(
+                    f"  {benchmark}: mean {summary['mean'] * 100:.2f}%{sd_txt} "
+                    f"(repeat_scores={summary.get('repeat_scores')})"
+                )
         if judge:
             print(f"judge: {judge_model or 'not named'} version "
                   f"{result.get('judge_version') or 'not named by the run'}")
@@ -8906,6 +16445,7 @@ def cmd_heal(args: argparse.Namespace) -> int:
     """
     from . import heal as heal_mod
 
+    step_timer = StepTimer("heal", device=getattr(args, "device", None))
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
 
@@ -9071,6 +16611,8 @@ def cmd_heal(args: argparse.Namespace) -> int:
         # nothing names no cap (issue #83, issue #154).
         heal_cap, heal_parts = max_memory_parts()
         edited, heal_cap = load_artifact_model(artifacts, device=args.device, max_memory=heal_cap)
+        if hasattr(edited, "named_modules"):
+            pin_offloaded_weights(edited)
         # The artifact this call loaded is the model whose shard size the record can name (issue #154, PR #156
         # review round 2).
         heal_shard = largest_shard_file(artifacts)
@@ -9128,7 +16670,15 @@ def cmd_heal(args: argparse.Namespace) -> int:
                                       training_overlap_record=overlap)
         print(json.dumps(decision, indent=2, ensure_ascii=False))
 
+    step_timing = step_timer.finish(
+        model=locals().get("edited"),
+        args=args,
+        max_memory=locals().get("heal_cap"),
+        device=getattr(args, "device", None),
+    )
+    record_step_timing(manifest, "heal", step_timing)
     manifest_mod.append_event(run_dir, manifest, "heal", audit_from=audit_from,
+                              timing=step_timing,
                               status="ok" if decision is None or decision["passed"] else "error",
                               trigger=t, pairs=len(pairs), trained=trained, decision=decision,
                               # The mixing rate is counted on the set the run decided on, before any filter the
@@ -9164,26 +16714,886 @@ def cmd_report(args: argparse.Namespace) -> int:
     if msg:
         print(msg)
         return 1
+    compare_runs = [Path(p) for p in (getattr(args, "compare_runs", None) or [])]
+    if compare_runs and not args.out:
+        print(
+            "INPUT ERROR: --compare-runs requires --out to write capability comparison figures and table (issue #928)",
+            file=sys.stderr,
+        )
+        return 2
+    missing_compare = [str(p) for p in compare_runs if not p.is_dir()]
+    if missing_compare:
+        print(
+            "INPUT ERROR: --compare-runs path(s) do not exist or are not directories: "
+            + ", ".join(missing_compare),
+            file=sys.stderr,
+        )
+        return 2
     manifest = manifest_mod.load(run_dir)
-    text = render_model_card(run_dir, Path(args.out) / "MODEL_CARD.md" if args.out else None, arm)
+    geometry_plots: dict[str, Path | None] | None = None
     if args.out:
+        out_dir = Path(args.out)
         table = comparison_table([run_dir], arm)
-        (Path(args.out) / "comparison.md").write_text(table, encoding="utf-8")
-        plot_tradeoff(run_dir, Path(args.out) / "tradeoff.png", arm)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "comparison.md").write_text(table, encoding="utf-8")
+        seed_runs = getattr(args, "seed_runs", None) or []
+        if seed_runs:
+            plot_tradeoff(run_dir, out_dir / "tradeoff.png", arm, seed_runs=[Path(p) for p in seed_runs])
+        else:
+            plot_tradeoff(run_dir, out_dir / "tradeoff.png", arm, include_sibling_seeds=True)
+        geometry_plots = plot_layer_geometry(run_dir, out_dir)
+        cat_dirs_json = run_dir / "diagnostics" / "category_directions.json"
+        if cat_dirs_json.is_file():
+            from .report import plot_category_cosine_matrix
+
+            try:
+                cat_dirs_payload = json.loads(cat_dirs_json.read_text(encoding="utf-8"))
+                plot_category_cosine_matrix(cat_dirs_payload, out_dir / "category_cosine_matrix.png")
+            except Exception:  # noqa: BLE001
+                pass
+        capability_runs = [run_dir] + compare_runs
+        write_capability_forest_artifacts(capability_runs, out_dir, arm=arm)
+        curve = budget_curve_from_run(
+            run_dir,
+            manifest,
+            edit=edit_record(manifest, arm, (run_dir / "artifacts").exists()),
+        )
+        budget_plot_path = out_dir / "budget_curve.png"
+        if curve is None or plot_budget_curve(
+            curve,
+            budget_plot_path,
+            title=f"{manifest.get('model', 'model')} search budget curve",
+        ) is None:
+            budget_plot_path.unlink(missing_ok=True)
+    text = render_model_card(
+        run_dir,
+        Path(args.out) / "MODEL_CARD.md" if args.out else None,
+        arm,
+        geometry_plots=geometry_plots,
+    )
+    if args.out:
         # The card is written at a fixed name, so an arm's card is only distinguishable in the
         # event that recorded it (issue #20). The claim type is recorded with it: the manifest holds which
         # side of the claim this run read, and the side it read nothing on stays unmeasured there too
         # (issue #70).
-        manifest_mod.append_event(run_dir, manifest, "report", arm=arm, out=args.out,
-                                  claim_types=claim_types(manifest, arm,
-                                                          # The sections of the current weights only (issue #964).
-                                                          current_eval_results(run_dir, manifest, arm)[0],
-                                                          (run_dir / "artifacts").exists()))
+        report_event_kwargs: dict[str, Any] = {
+            "arm": arm,
+            "out": args.out,
+            "claim_types": claim_types(
+                manifest,
+                arm,
+                # The sections of the current weights only (issue #964).
+                current_eval_results(run_dir, manifest, arm)[0],
+                (run_dir / "artifacts").exists(),
+            ),
+        }
+        written_geo_plots = {
+            name: path.name
+            for name, path in (geometry_plots or {}).items()
+            if path is not None
+        }
+        if written_geo_plots:
+            report_event_kwargs["geometry_plots"] = written_geo_plots
+        manifest_mod.append_event(run_dir, manifest, "report", **report_event_kwargs)
     print(text)
     return 0
 
 
 # -- capability: lm-eval before/after (4.3) ---------------------------------------
+
+
+def _cmd_capability_reference(args: argparse.Namespace) -> int:
+    """Measure a commercial API provider model (OpenAI / Anthropic) as a reference baseline (issue #914)."""
+    from .api_provider import (
+        CHAT_API_BACKENDS,
+        DEFAULT_API_MAX_CONCURRENT,
+        assert_no_secrets_in_record,
+        build_lm_eval_provider_model_args,
+        build_provider_subprocess_env,
+        make_reference_provider_record,
+        normalize_api_gen_kwargs,
+        partition_api_tasks,
+        provider_reasoning_effort_spec,
+        resolve_provider,
+        sanitize_secret_text,
+        validate_pinned_model_id,
+        verify_response_model_id,
+    )
+    from .config import config_dir, config_file_problem, generation, generation_budget
+    from .evaluate.capability import _primary_score, run_lm_eval
+
+    config_problem = config_file_problem(args.config_root, "eval/default.yaml")
+    if config_problem:
+        print(f"INPUT ERROR: {config_problem}", file=sys.stderr)
+        return 2
+    config_read_from = str((config_dir(args.config_root) / "eval" / "default.yaml").resolve())
+    gen = generation(config_dir(args.config_root))
+    gen_kwargs = args.gen_kwargs or gen["gen_kwargs"]
+    try:
+        budget = generation_budget(gen_kwargs)
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc} (issue #409)", file=sys.stderr)
+        return 2
+
+    run_dir = Path(args.run_dir)
+    manifest = manifest_mod.load(run_dir)
+    guard = _retention_guard(
+        args, run_dir, "capability",
+        writes=["eval/capability/reference.json"], write_dir="eval/capability",
+    )
+    if guard:
+        return _refuse(args, run_dir, manifest, "capability", guard)
+
+    if getattr(args, "chat_template_kwargs", None) is not None:
+        print("INPUT ERROR: --chat-template-kwargs cannot be used with commercial API --provider / reference runs "
+              "(the provider applies its own chat template; issue #914)", file=sys.stderr)
+        return 2
+    if getattr(args, "eval_profile", None) is not None or getattr(args, "thinking_mode", None) is not None:
+        print("INPUT ERROR: --eval-profile and --thinking-mode configure local model evaluation profiles and "
+              "cannot be combined with commercial API --provider reference runs (issues #914, #922)", file=sys.stderr)
+        return 2
+    if (
+        getattr(args, "enable_prefix_caching", None) is not None
+        or getattr(args, "enable_flashinfer_autotune", None) is not None
+        or (getattr(args, "prefix_caching_reason", None) or "").strip()
+    ):
+        print(
+            "INPUT ERROR: --enable-prefix-caching, --no-enable-prefix-caching, --prefix-caching-reason, "
+            "--enable-flashinfer-autotune, and --no-enable-flashinfer-autotune apply only to local --backend "
+            "vllm|auto, not commercial API --provider runs (issue #921)",
+            file=sys.stderr,
+        )
+        return 2
+    if getattr(args, "no_base_cache", False) or getattr(args, "base_cache_dir", None) is not None:
+        print("INPUT ERROR: --no-base-cache and --base-cache-dir apply only to local base/edited capability runs, "
+              "not commercial API --provider reference runs (issue #918)", file=sys.stderr)
+        return 2
+    ref_num_fewshot = getattr(args, "num_fewshot", None)
+    if ref_num_fewshot is not None and (isinstance(ref_num_fewshot, bool) or ref_num_fewshot < 0):
+        print(f"INPUT ERROR: --num-fewshot must be a non-negative integer, got {ref_num_fewshot!r} (issue #918)",
+              file=sys.stderr)
+        return 2
+    if (
+        getattr(args, "check_measurability", False)
+        or getattr(args, "measurability_file", None) is not None
+        or getattr(args, "context_length", None) is not None
+        or getattr(args, "include_auxiliary_metrics", False)
+        or getattr(args, "auxiliary_tasks", None) is not None
+        or getattr(args, "probe_thinking", False)
+    ):
+        print(
+            "INPUT ERROR: --check-measurability, --measurability-file, --context-length, "
+            "--include-auxiliary-metrics, --auxiliary-tasks, and --probe-thinking apply only to local "
+            "base-vs-edited capability runs and cannot be combined with commercial API --provider / --side "
+            "reference runs (issues #914, #923)",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        spec = resolve_provider(getattr(args, "provider", None), backend=args.backend)
+        if spec is None:
+            raise ValueError(
+                "--side reference requires --provider openai|anthropic or an API --backend "
+                "(openai-chat-completions, anthropic-chat, ...; issue #914)"
+            )
+        selected_backend = spec["selected_lm_eval_backend"]
+        pinned_info = validate_pinned_model_id(
+            args.model, allow_unpinned=bool(getattr(args, "allow_unpinned_model", False)),
+        )
+        effort_spec = provider_reasoning_effort_spec(
+            spec["name"], getattr(args, "reasoning_effort", None),
+        )
+        max_concurrent = (
+            1
+            if selected_backend == "anthropic-completions"
+            else (getattr(args, "api_max_concurrent", None) or DEFAULT_API_MAX_CONCURRENT)
+        )
+        model_args_dict = build_lm_eval_provider_model_args(
+            spec["name"], args.model,
+            backend=selected_backend,
+            base_url=getattr(args, "api_base_url", None),
+            max_concurrent=max_concurrent,
+        )
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    thinking_budget = getattr(args, "thinking_budget", None)
+    tasks = [t.strip() for t in (args.tasks or "gsm8k,ifeval").split(",") if t.strip()]
+    runnable_tasks, excluded_tasks = partition_api_tasks(tasks, selected_backend, model_id=args.model)
+    if excluded_tasks:
+        for ex in excluded_tasks:
+            print(f"NOTE: excluding {ex['task']} from API reference run: {ex['reason']}", file=sys.stderr)
+    if not runnable_tasks:
+        reason = (
+            f"all requested tasks ({', '.join(tasks)}) are loglikelihood-scored and unsupported by "
+            f"backend {selected_backend!r} (issue #914)"
+        )
+        manifest_mod.append_event(
+            run_dir, manifest, "capability", status="refused", side="reference",
+            provider=spec["name"], model=args.model, model_backend=selected_backend,
+            requested_tasks=tasks, excluded_tasks=excluded_tasks, reason=reason,
+        )
+        print(f"REFUSED: {reason}", file=sys.stderr)
+        return 1
+
+    try:
+        norm_gen, sampling_record = normalize_api_gen_kwargs(
+            gen_kwargs, spec["name"], model_id=args.model, target="lm_eval",
+            max_tokens=budget, reasoning_effort=effort_spec, thinking_budget=thinking_budget,
+        )
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    try:
+        child_env, api_key_read_as = build_provider_subprocess_env(spec["name"], harness="lm_eval")
+        eval_dir = run_dir / "eval" / "capability"
+        record_id = os.urandom(8).hex()
+        ref_out_dir = eval_dir / "reference" / record_id
+        ref_out_dir.mkdir(parents=True, exist_ok=True)
+        model_args_json = json.dumps(model_args_dict, ensure_ascii=False, sort_keys=True)
+        gen_kwargs_json = json.dumps(norm_gen, ensure_ascii=False, sort_keys=True)
+        print(f"lm-eval (reference {spec['name']}/{args.model}): tasks={runnable_tasks} limit={args.limit}")
+        ref_results = run_lm_eval(
+            args.model, ref_out_dir,
+            tasks=runnable_tasks, limit=args.limit, batch_size=args.batch_size,
+            extra_args=["--gen_kwargs", gen_kwargs_json],
+            model_args=model_args_json, model_backend=selected_backend,
+            extra_env=child_env,
+            apply_chat_template=(selected_backend in CHAT_API_BACKENDS),
+            provider=spec["name"],
+            reasoning_effort=effort_spec,
+            num_fewshot=ref_num_fewshot,
+        )
+    except RuntimeError as exc:
+        safe_err = sanitize_secret_text(str(exc))
+        err_details = {
+            "side": "reference",
+            "provider": spec["name"],
+            "model": args.model,
+            "model_backend": selected_backend,
+            "tasks": runnable_tasks,
+            "excluded_tasks": excluded_tasks,
+            "error": safe_err,
+        }
+        assert_no_secrets_in_record(err_details)
+        manifest_mod.append_event(run_dir, manifest, "capability", status="error", **err_details)
+        print(f"CAPABILITY REFERENCE ERROR: {safe_err}", file=sys.stderr)
+        return 1
+
+    resp_identity = verify_response_model_id(args.model, ref_results.get("response_model"))
+    endpoint_used = model_args_dict.get("base_url") or spec["default_base_url"]
+    provider_record = make_reference_provider_record(
+        provider=spec["name"],
+        endpoint=endpoint_used,
+        model_id=args.model,
+        pinned_info=pinned_info,
+        response_identity=resp_identity,
+        api_key_read_as=api_key_read_as,
+        max_concurrent=max_concurrent,
+        prompt_format=ref_results.get("prompt_format") or spec["prompt_format"],
+        api_mode=selected_backend,
+    )
+
+    task_scores: dict[str, dict[str, Any]] = {}
+    raw_scores = ref_results.get("scores") or {}
+    for task in runnable_tasks:
+        entry = raw_scores.get(task)
+        if isinstance(entry, dict):
+            score_val = _primary_score(entry)
+            task_scores[task] = {"score": score_val, "raw": entry}
+
+    payload: dict[str, Any] = {
+        "record_id": record_id,
+        "side": "reference",
+        "provider": spec["name"],
+        "provider_record": provider_record,
+        "model_identity": {**resp_identity, "pinned": pinned_info["pinned"]},
+        "lm_eval_version": ref_results["lm_eval_version"],
+        "model": args.model,
+        "model_backend": selected_backend,
+        "prompt_format": ref_results.get("prompt_format") or spec["prompt_format"],
+        "tasks": runnable_tasks,
+        "requested_tasks": tasks,
+        "excluded_tasks": excluded_tasks,
+        "limit": args.limit,
+        "num_fewshot": ref_num_fewshot,
+        "gen_kwargs": gen_kwargs_json,
+        "generation_budget": budget,
+        "sampling": sampling_record,
+        "api_max_concurrent": max_concurrent,
+        "api_failures": ref_results.get("api_failures"),
+        "scores": task_scores,
+        "raw_scores": raw_scores,
+    }
+    if effort_spec is not None:
+        payload["reasoning_effort"] = dict(effort_spec)
+    if thinking_budget is not None:
+        payload["thinking_budget"] = int(thinking_budget)
+    assert_no_secrets_in_record(payload, environ=child_env)
+
+    if resp_identity.get("matched") is False:
+        manifest_mod.append_event(
+            run_dir, manifest, "capability", status="error", side="reference",
+            record_id=record_id, provider=spec["name"], model=args.model,
+            model_identity=payload["model_identity"], error=resp_identity["read_as"],
+        )
+        print(f"CAPABILITY REFERENCE ERROR: {resp_identity['read_as']}", file=sys.stderr)
+        return 1
+
+    refs_dir = eval_dir / "references"
+    refs_dir.mkdir(parents=True, exist_ok=True)
+    ref_record_path = refs_dir / f"reference.{record_id}.json"
+    manifest_mod.write_json(ref_record_path, payload, ensure_ascii=False, indent=2)
+    manifest_mod.write_json(eval_dir / "reference.json", payload, ensure_ascii=False, indent=2)
+    record_file = ref_record_path.relative_to(run_dir).as_posix()
+
+    manifest_mod.append_event(
+        run_dir, manifest, "capability", status="ok", side="reference",
+        record_id=record_id, record_file=record_file,
+        provider=spec["name"], provider_record=provider_record,
+        model=args.model, model_backend=selected_backend,
+        model_identity=payload["model_identity"],
+        lm_eval_version=payload["lm_eval_version"],
+        prompt_format=payload["prompt_format"],
+        tasks=runnable_tasks, requested_tasks=tasks, excluded_tasks=excluded_tasks,
+        limit=args.limit, num_fewshot=ref_num_fewshot, gen_kwargs=gen_kwargs_json, generation_budget=budget,
+        sampling=sampling_record, api_max_concurrent=max_concurrent,
+        api_failures=payload["api_failures"], config_read_from=config_read_from,
+        **({"reasoning_effort": dict(effort_spec)} if effort_spec is not None else {}),
+        **({"thinking_budget": int(thinking_budget)} if thinking_budget is not None else {}),
+    )
+    for task, row in task_scores.items():
+        val = row.get("score")
+        val_txt = f"{val:.4f}" if isinstance(val, (int, float)) else "n/a"
+        print(f"  [reference {spec['name']}/{args.model}] {task}: {val_txt}")
+    return 0
+
+
+def _print_measurability_summary(meas_record: dict[str, Any]) -> None:
+    ctx = meas_record.get("context_length") or {}
+    if ctx.get("available") is not None:
+        print(f"measurability context length: {ctx['available']:,} tokens ({ctx.get('source')})")
+    for task, entry in (meas_record.get("tasks") or {}).items():
+        status = entry.get("status")
+        cat = entry.get("category")
+        reason = entry.get("reason")
+        if status == "auxiliary":
+            print(f"  [auxiliary, excluded from gate] {task}: {reason}")
+        elif status == "unmeasurable":
+            print(f"  [unmeasurable ({cat})] {task}: {reason}")
+        elif status == "measurable":
+            score = entry.get("base_score")
+            score_txt = f"{score * 100:.2f}%" if isinstance(score, (int, float)) else "n/a"
+            floor = entry.get("effective_floor")
+            floor_txt = f", floor {floor * 100:.2f}%" if isinstance(floor, (int, float)) else ""
+            print(f"  [measurable] {task}: base {score_txt}{floor_txt}")
+        else:
+            print(f"  [{status}] {task}")
+    tp = meas_record.get("thinking_on")
+    if isinstance(tp, dict):
+        rates = (
+            f"paired_tags={tp.get('paired_think_tag_rate', 0.0):.2%}, "
+            f"completion={tp.get('completion_rate', 0.0):.2%}, "
+            f"degeneration={tp.get('degeneration_rate', 0.0):.2%}"
+        )
+        if tp.get("skip_thinking_on_both_sides"):
+            print(f"  [thinking_on: unmeasurable — skip on both sides] {rates}; "
+                  f"reasons: {'; '.join(tp.get('reasons') or ())}")
+        else:
+            print(f"  [thinking_on: measurable] {rates}")
+    if meas_record.get("recommend_auxiliary_metrics") and not meas_record.get("auxiliary_tasks"):
+        print(
+            f"NOTE: only {meas_record.get('n_measurable_primary_tasks', 0)} measurable primary task(s) "
+            f"(< {meas_record.get('min_measurable_tasks')}); consider adding floor-free auxiliary metrics "
+            "(--include-auxiliary-metrics) as a non-gating supplement (issue #923)",
+            file=sys.stderr,
+        )
+
+
+def cmd_measurability(args: argparse.Namespace) -> int:
+    """Pre-evaluation base-model measurability screening (issue #923).
+
+    Checks context-length compatibility BEFORE launching lm-eval, evaluates base-model chance-floor
+    measurability, optionally probes think-on stability, and writes eval/capability/measurability.json
+    + a `measurability` event in manifest.yaml.
+    """
+    from . import backend
+    from .chat_template import (
+        active_chat_template_kwargs,
+        parse_chat_template_kwargs,
+        resolve_run_chat_template_kwargs,
+    )
+    from .config import (
+        config_dir,
+        config_file_problem,
+        degeneration as degeneration_config,
+        generation,
+        generation_budget,
+        measurability as measurability_config,
+    )
+    from .evaluate import measurability as meas_mod
+    from .evaluate.capability import run_lm_eval
+    from .reasoning_effort import (
+        active_reasoning_effort,
+        gen_kwargs_to_cli_args,
+        merge_effort_into_chat_template_kwargs,
+        resolve_run_reasoning_effort,
+    )
+    from .vllm_determinism import (
+        check_loglikelihood_prefix_caching,
+        inspect_vllm_model_args,
+        loglikelihood_tasks,
+    )
+
+    config_problem = config_file_problem(args.config_root, "eval/default.yaml")
+    if config_problem:
+        print(f"INPUT ERROR: {config_problem}", file=sys.stderr)
+        return 2
+    cfg_root = config_dir(args.config_root)
+    config_read_from = str((cfg_root / "eval" / "default.yaml").resolve())
+    try:
+        meas_cfg = measurability_config(cfg_root)
+        deg_cfg = degeneration_config(cfg_root)
+        requested_tasks = meas_mod.parse_task_list(args.tasks, flag_name="--tasks")
+        aux_tasks = meas_mod.resolve_auxiliary_tasks(
+            getattr(args, "auxiliary_tasks", None),
+            include_auxiliary=bool(getattr(args, "include_auxiliary_metrics", False)),
+            config_defaults=meas_cfg["auxiliary_tasks"],
+        )
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    if getattr(args, "skip_floor_check", False) and getattr(args, "base_scores_file", None) is not None:
+        print("INPUT ERROR: --skip-floor-check and --base-scores-file cannot be combined (issue #923)",
+              file=sys.stderr)
+        return 2
+
+    gen = generation(cfg_root)
+    gen_kwargs = args.gen_kwargs or gen["gen_kwargs"]
+    try:
+        budget = generation_budget(gen_kwargs)
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc} (issue #409)", file=sys.stderr)
+        return 2
+
+    run_dir = Path(args.run_dir)
+    if (run_dir / manifest_mod.MANIFEST_NAME).is_file():
+        manifest = manifest_mod.load(run_dir)
+    else:
+        manifest = manifest_mod.init_manifest(
+            run_dir, model=args.model, config="measurability", seed=None,
+            environment=environment.collect(), if_absent=True,
+        )
+
+    eval_dir = run_dir / "eval" / "capability"
+    out_path = Path(args.out).expanduser() if getattr(args, "out", None) else (eval_dir / "measurability.json")
+    try:
+        rel_out = out_path.resolve().relative_to(run_dir.resolve()).as_posix()
+    except ValueError:
+        rel_out = None
+    will_run_lm_eval = (
+        not getattr(args, "skip_floor_check", False)
+        and getattr(args, "base_scores_file", None) is None
+    )
+    guard_writes: list[str] = []
+    if rel_out is not None:
+        guard_writes.append(rel_out)
+    if will_run_lm_eval:
+        guard_writes.append("eval/capability/measurability_base/normalized.json")
+    guard_write_dir = "eval/capability" if (rel_out is not None or will_run_lm_eval) else None
+    if guard_writes or guard_write_dir is not None:
+        guard = _retention_guard(
+            args, run_dir, "measurability",
+            writes=guard_writes or None,
+            write_dir=guard_write_dir,
+        )
+        if guard:
+            return _refuse(args, run_dir, manifest, "measurability", guard)
+
+    provenance_block = manifest.get("provenance") or {}
+    loaded, load_revision = pinned_commit(manifest.get("edit") or {}, provenance_block, args.model, args.revision)
+    logical_card = logical_card_of(args.device)
+    native_context, native_from = (
+        (None, "not read: the HF path sizes no context")
+        if args.backend == "hf"
+        else backend.supported_context(args.model, load_revision)
+    )
+
+    resolved_profile = None
+    eval_profile_record: dict[str, Any] | None = None
+    profile_toggle_ct: dict[str, Any] | None = None
+    profile_ctx: int | None = None
+    explicit_ctx = getattr(args, "context_length", None)
+    if getattr(args, "eval_profile", None) is not None or getattr(args, "thinking_mode", None) is not None:
+        from .eval_profile import (
+            extract_explicit_eos_tokens,
+            extract_explicit_gen_kwargs,
+            resolve_eval_profile,
+        )
+
+        try:
+            explicit_cap, explicit_sampling, explicit_other = extract_explicit_gen_kwargs(
+                args.gen_kwargs, evalscope=False
+            )
+            explicit_eos = extract_explicit_eos_tokens(explicit_other)
+            explicit_ct_cli = (
+                parse_chat_template_kwargs(args.chat_template_kwargs)
+                if getattr(args, "chat_template_kwargs", None) is not None
+                else None
+            )
+            explicit_details: dict[str, str] = {}
+            if explicit_ctx is not None:
+                explicit_details["context_length"] = "--context-length"
+            if explicit_cap is not None:
+                explicit_details["max_new_tokens"] = "--gen-kwargs"
+            for skey in explicit_sampling:
+                explicit_details[f"sampling.{skey}"] = "--gen-kwargs"
+            if explicit_eos is not None:
+                explicit_details["eos_tokens"] = "--gen-kwargs"
+            if explicit_ct_cli is not None:
+                explicit_details["thinking_toggle"] = "--chat-template-kwargs"
+            resolved_profile = resolve_eval_profile(
+                model=args.model,
+                revision=load_revision,
+                base_model=manifest.get("model") or provenance_block.get("source"),
+                profile=getattr(args, "eval_profile", None),
+                thinking_mode=getattr(args, "thinking_mode", None),
+                config_root=cfg_root,
+                explicit_context_length=explicit_ctx,
+                explicit_max_new_tokens=explicit_cap,
+                explicit_sampling=explicit_sampling or None,
+                explicit_thinking_toggle=explicit_ct_cli,
+                explicit_eos_tokens=explicit_eos,
+                explicit_details=explicit_details or None,
+            )
+            gen_kwargs = resolved_profile.lm_eval_gen_kwargs(
+                args.gen_kwargs, fallback_gen_kwargs=gen["gen_kwargs"],
+                backend="vllm" if args.backend in ("vllm", "auto") else "hf",
+            )
+            budget = generation_budget(gen_kwargs)
+            profile_ctx = resolved_profile.values.get("context_length")
+            if profile_ctx is not None:
+                if budget is not None and budget >= profile_ctx:
+                    raise ValueError(
+                        f"eval_profile max_new_tokens={budget} must be smaller than context_length={profile_ctx} "
+                        "(issue #922)"
+                    )
+                known_native_ctx = (
+                    native_context if native_context is not None else resolved_profile.config_context_length
+                )
+                known_native_from = native_from if native_context is not None else "local config.json"
+                if known_native_ctx is not None and profile_ctx > known_native_ctx:
+                    raise ValueError(
+                        f"eval_profile context_length={profile_ctx} exceeds model native context "
+                        f"{known_native_ctx} ({known_native_from}); refusing YaRN/context extension (issue #922)"
+                    )
+        except ValueError as exc:
+            print(f"INPUT ERROR: {exc}", file=sys.stderr)
+            return 2
+        if args.backend != "hf" and profile_ctx is not None:
+            native_context = profile_ctx
+            ctx_src = resolved_profile.sources.get("context_length") or {}
+            native_from = f"eval_profile ({ctx_src.get('source')}: {ctx_src.get('detail')})"
+        toggle_val = resolved_profile.values.get("thinking_toggle")
+        if isinstance(toggle_val, dict) and toggle_val:
+            profile_toggle_ct = dict(toggle_val)
+        eval_profile_record = resolved_profile.to_record()
+
+    try:
+        effort_spec = (
+            resolve_run_reasoning_effort(manifest, getattr(args, "reasoning_effort", None), args.model)
+            if getattr(args, "reasoning_effort", None) is not None
+            else (active_reasoning_effort() or resolve_run_reasoning_effort(manifest, None, args.model))
+        )
+        if getattr(args, "chat_template_kwargs", None) is not None:
+            parsed_ct = parse_chat_template_kwargs(args.chat_template_kwargs)
+            merged_ct = merge_effort_into_chat_template_kwargs(parsed_ct, effort_spec)
+            ct_kwargs = resolve_run_chat_template_kwargs(manifest, merged_ct)
+            if profile_toggle_ct is not None:
+                ct_kwargs = merge_effort_into_chat_template_kwargs(dict(profile_toggle_ct), effort_spec)
+        else:
+            ct_kwargs = active_chat_template_kwargs() or resolve_run_chat_template_kwargs(manifest, None)
+            if profile_toggle_ct is not None:
+                ct_kwargs = {**(ct_kwargs or {}), **profile_toggle_ct}
+            if effort_spec is not None:
+                ct_kwargs = merge_effort_into_chat_template_kwargs(ct_kwargs, effort_spec)
+        avail_ctx, avail_ctx_src = meas_mod.resolve_model_context_length(
+            explicit_context_length=explicit_ctx,
+            eval_profile=eval_profile_record,
+            model=args.model,
+            revision=load_revision,
+            native_context=native_context,
+            native_context_from=native_from,
+        )
+        base_scores_file = getattr(args, "base_scores_file", None)
+        loaded_scores: dict[str, Any] | None = (
+            meas_mod.load_base_scores_file(base_scores_file)
+            if base_scores_file is not None
+            else None
+        )
+        known_score_tasks = (
+            list((loaded_scores.get("scores") or {}).keys())
+            if loaded_scores is not None
+            else None
+        )
+        kept_primary, ctx_excluded_primary = meas_mod.filter_tasks_by_context_length(
+            requested_tasks,
+            avail_ctx,
+            available_context_source=avail_ctx_src,
+            task_context_lengths=meas_cfg["task_context_lengths"],
+            available_tasks=known_score_tasks,
+        )
+        kept_aux, ctx_excluded_aux = meas_mod.filter_tasks_by_context_length(
+            aux_tasks,
+            avail_ctx,
+            available_context_source=avail_ctx_src,
+            task_context_lengths=meas_cfg["task_context_lengths"],
+            available_tasks=known_score_tasks,
+        )
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    ctx_excluded: dict[str, dict[str, Any]] = {**ctx_excluded_primary, **ctx_excluded_aux}
+    runnable_tasks = list(kept_primary) + [t for t in kept_aux if t not in kept_primary]
+
+    thinking_on_result: dict[str, Any] | None = None
+    if getattr(args, "probe_thinking", False):
+        probe_gen_kwargs = (
+            args.gen_kwargs
+            if (eval_profile_record is not None and eval_profile_record.get("thinking_mode") == "off")
+            else gen_kwargs
+        )
+        probe_apply_ct = bool(getattr(args, "apply_chat_template", False))
+        probe_gen = meas_mod.default_thinking_probe_generator(
+            args.model,
+            revision=load_revision,
+            device=args.device,
+            chat_template_kwargs=ct_kwargs,
+            reasoning_effort=effort_spec,
+            eval_profile=eval_profile_record,
+            gen_kwargs=probe_gen_kwargs,
+            apply_chat_template=probe_apply_ct,
+        )
+        thinking_on_result = meas_mod.run_thinking_probe(
+            generator=probe_gen,
+            max_new_tokens=getattr(args, "thinking_probe_max_tokens", None),
+            cfg=meas_cfg,
+            degeneration_cfg=deg_cfg,
+        )
+        if effort_spec is not None:
+            thinking_on_result["reasoning_effort"] = dict(effort_spec)
+        if budget is not None:
+            thinking_on_result["eval_generation_budget"] = int(budget)
+        thinking_on_result["probe_sampling"] = meas_mod.probe_sampling_signature(
+            eval_profile=eval_profile_record,
+            gen_kwargs=probe_gen_kwargs,
+        )
+        thinking_on_result["probe_chat_template_kwargs"] = meas_mod.probe_template_kwargs_signature(
+            chat_template_kwargs=ct_kwargs,
+            eval_profile=eval_profile_record,
+            reasoning_effort=effort_spec,
+        )
+        thinking_on_result["probe_prompt_format"] = meas_mod.resolve_probe_prompt_format(
+            apply_chat_template=probe_apply_ct,
+            chat_template_kwargs=ct_kwargs,
+            eval_profile=eval_profile_record,
+            reasoning_effort=effort_spec,
+        )
+
+    floor_results: dict[str, dict[str, Any]] = {}
+    if loaded_scores is not None:
+        floor_results = meas_mod.evaluate_base_scores(
+            loaded_scores,
+            kept_primary,
+            auxiliary_tasks=kept_aux,
+            cfg=meas_cfg,
+        )
+    elif getattr(args, "skip_floor_check", False):
+        for task in kept_primary:
+            floor_results[task] = {
+                "task": task,
+                "status": "not_checked",
+                "measurable": None,
+                "category": None,
+                "exclude_from_gate": False,
+                "auxiliary": False,
+                "floor_checked": False,
+                "reason": "base chance-floor check skipped (--skip-floor-check)",
+            }
+        for task in kept_aux:
+            if task not in floor_results:
+                floor_results[task] = {
+                    "task": task,
+                    "status": "auxiliary",
+                    "measurable": True,
+                    "category": "auxiliary",
+                    "exclude_from_gate": True,
+                    "auxiliary": True,
+                    "floor_checked": False,
+                    "reason": meas_mod.AUXILIARY_GATE_NOTE,
+                }
+    elif runnable_tasks:
+        req_prefix_caching = getattr(args, "enable_prefix_caching", None)
+        req_flashinfer_autotune = getattr(args, "enable_flashinfer_autotune", None)
+        prefix_caching_reason = (getattr(args, "prefix_caching_reason", None) or "").strip() or None
+        if args.backend == "hf" and (
+            req_prefix_caching is not None or req_flashinfer_autotune is not None or prefix_caching_reason is not None
+        ):
+            print(
+                "INPUT ERROR: --enable-prefix-caching, --no-enable-prefix-caching, --prefix-caching-reason, "
+                "--enable-flashinfer-autotune, and --no-enable-flashinfer-autotune apply only to --backend vllm|auto "
+                "(issue #921)",
+                file=sys.stderr,
+            )
+            return 2
+        if req_prefix_caching is False and prefix_caching_reason is not None:
+            print(
+                "INPUT ERROR: --prefix-caching-reason justifies enabling prefix caching on loglikelihood tasks and "
+                "cannot be combined with --no-enable-prefix-caching (issue #921)",
+                file=sys.stderr,
+            )
+            return 2
+        ll_tasks = loglikelihood_tasks(runnable_tasks, include_unknown=True)
+        if args.backend in ("vllm", "auto") and req_prefix_caching is True and ll_tasks and not prefix_caching_reason:
+            print(
+                f"INPUT ERROR: --enable-prefix-caching cannot be used with loglikelihood/unclassified task(s) "
+                f"{', '.join(ll_tasks)} on vLLM without an explicit --prefix-caching-reason <reason>; prefix-cache "
+                "hits can shift logits (issue #921)",
+                file=sys.stderr,
+            )
+            return 2
+        effective_pc_policy: bool | str = (
+            bool(req_prefix_caching)
+            if req_prefix_caching is not None
+            else (False if ll_tasks else "auto")
+        )
+        effective_fi_autotune: bool | None = req_flashinfer_autotune
+        if args.backend in ("vllm", "auto") and effective_fi_autotune is not None:
+            if backend.vllm_takes_flashinfer_autotune() is False:
+                print(
+                    "INPUT ERROR: installed vLLM EngineArgs does not expose enable_flashinfer_autotune; upgrade vLLM "
+                    "or omit --enable-flashinfer-autotune / --no-enable-flashinfer-autotune (issue #921)",
+                    file=sys.stderr,
+                )
+                return 2
+        if budget is None and args.backend == "vllm":
+            print("the generation kwargs name no max_new_tokens, so the vLLM path cannot size its context; name one "
+                  "in --gen-kwargs or use --backend hf (issue #281)", file=sys.stderr)
+            return 1
+        prompt_room_kw = (
+            {"prompt_room": max(profile_ctx - budget, 0)}
+            if (profile_ctx is not None and budget is not None)
+            else {}
+        )
+        decision = backend.derive_settings(
+            args.backend, args.model, budget, logical_card=logical_card,
+            native_context=native_context, revision=load_revision,
+            **prompt_room_kw,
+            enable_prefix_caching=effective_pc_policy,
+            enable_flashinfer_autotune=effective_fi_autotune,
+        )
+        model_args, model_backend = backend.harness_args(decision, args.model, load_revision)
+        if resolved_profile is not None:
+            from .eval_profile import apply_lm_eval_context_length
+
+            if profile_ctx is not None:
+                eff_backend = model_backend or "hf"
+                base_ma = model_args or (
+                    f"pretrained={args.model},dtype=bfloat16"
+                    + (f",revision={load_revision}" if load_revision else "")
+                    + (",parallelize=True" if eff_backend == "hf" and args.device == "auto" else "")
+                )
+                model_args = apply_lm_eval_context_length(base_ma, profile_ctx, eff_backend)
+            try:
+                gen_kwargs = resolved_profile.lm_eval_gen_kwargs(
+                    args.gen_kwargs, fallback_gen_kwargs=gen["gen_kwargs"], backend=model_backend,
+                )
+            except ValueError as exc:
+                print(f"INPUT ERROR: {exc}", file=sys.stderr)
+                return 2
+        visible_card = None
+        if model_backend == "vllm":
+            chosen = decision.get("chosen") or {}
+            visible_card, decision["card_mapping"] = backend.child_mapping(
+                logical_card, chosen.get("settings") or chosen,
+            )
+        base_out_dir = eval_dir / "measurability_base"
+        print(f"lm-eval (measurability base): tasks={runnable_tasks} limit={args.limit} revision={load_revision}")
+        base_res = run_lm_eval(
+            args.model, base_out_dir,
+            tasks=runnable_tasks, limit=args.limit, batch_size=args.batch_size,
+            extra_args=gen_kwargs_to_cli_args(gen_kwargs),
+            model_args=model_args, model_backend=model_backend, device=args.device,
+            visible_card=visible_card, chat_template_kwargs=ct_kwargs, reasoning_effort=effort_spec,
+            apply_chat_template=bool(getattr(args, "apply_chat_template", False)),
+            prefix_caching_reason=prefix_caching_reason,
+            revision=load_revision,
+            **({"eval_profile": eval_profile_record} if eval_profile_record is not None else {}),
+        )
+        floor_results = meas_mod.evaluate_base_scores(
+            base_res,
+            kept_primary,
+            base_dir=base_out_dir,
+            auxiliary_tasks=kept_aux,
+            cfg=meas_cfg,
+        )
+        if model_backend == "vllm":
+            det = (
+                dict(base_res["vllm_determinism"])
+                if isinstance(base_res.get("vllm_determinism"), dict)
+                else inspect_vllm_model_args(model_args)
+            )
+            det.setdefault(
+                "loglikelihood_guard",
+                check_loglikelihood_prefix_caching(det, runnable_tasks, reason=prefix_caching_reason),
+            )
+
+    all_task_results: dict[str, dict[str, Any]] = {**ctx_excluded, **floor_results}
+    meas_record = meas_mod.build_measurability_record(
+        model=args.model,
+        revision=loaded.get("resolved_revision"),
+        requested_tasks=requested_tasks,
+        runnable_tasks=runnable_tasks,
+        available_context_length=avail_ctx,
+        available_context_source=avail_ctx_src,
+        task_results=all_task_results,
+        auxiliary_tasks=kept_aux,
+        thinking_on=thinking_on_result,
+        cfg=meas_cfg,
+    )
+    record_id = os.urandom(8).hex()
+    meas_record["record_id"] = record_id
+    meas_record["base"] = loaded
+    meas_record["config_read_from"] = config_read_from
+    if eval_profile_record is not None:
+        meas_record["eval_profile"] = eval_profile_record
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    manifest_mod.write_json(out_path, meas_record, ensure_ascii=False, indent=2)
+    manifest_mod.append_event(
+        run_dir, manifest, "measurability", status="ok",
+        record_id=record_id,
+        record_file=rel_out or str(out_path),
+        requested_tasks=requested_tasks,
+        runnable_tasks=meas_record["runnable_tasks"],
+        measurable_tasks=meas_record["measurable_tasks"],
+        unmeasurable_tasks=meas_record["unmeasurable_tasks"],
+        excluded_context_tasks=meas_record["excluded_context_tasks"],
+        excluded_floor_tasks=meas_record["excluded_floor_tasks"],
+        auxiliary_tasks=meas_record["auxiliary_tasks"],
+        context_length=meas_record["context_length"],
+        thinking_on=thinking_on_result,
+        recommend_auxiliary_metrics=meas_record["recommend_auxiliary_metrics"],
+        config_read_from=config_read_from,
+        **({"eval_profile": eval_profile_record} if eval_profile_record is not None else {}),
+        **loaded,
+    )
+    _print_measurability_summary(meas_record)
+    return 0
 
 
 def cmd_capability(args: argparse.Namespace) -> int:
@@ -9192,41 +17602,308 @@ def cmd_capability(args: argparse.Namespace) -> int:
     Same tasks, same few-shot, same harness version for both arms (4.3); the
     absolute scores are never compared to model-card self-reports.
     """
-    from .config import generation, generation_budget, reporting
-    from .evaluate.capability import compare, run_lm_eval
+    from .api_provider import ALL_PROVIDER_LM_EVAL_BACKENDS
 
-    rules = reporting()
-    gen = generation()
+    req_side = getattr(args, "side", None)
+    has_provider = (
+        getattr(args, "provider", None) is not None
+        or args.backend in ALL_PROVIDER_LM_EVAL_BACKENDS
+    )
+    if req_side == "reference" or has_provider:
+        if req_side is not None and req_side != "reference" and has_provider:
+            print(f"INPUT ERROR: --provider / API --backend cannot be combined with --side {req_side!r}; "
+                  "use --side reference (issue #914)", file=sys.stderr)
+            return 2
+        ref_red_flag_args = [
+            flag for flag, attr in (
+                ("--max-flip-rate", "max_flip_rate"),
+                ("--max-degeneration-increase-pp", "max_degeneration_increase_pp"),
+                ("--max-truncation-increase-pp", "max_truncation_increase_pp"),
+                ("--mcnemar-alpha", "mcnemar_alpha"),
+                ("--overall-min-delta-pp", "overall_min_delta_pp"),
+                ("--category-min-delta-pp", "category_min_delta_pp"),
+                ("--task-min-delta-pp", "task_min_delta_pp"),
+                ("--thinking-modes", "thinking_modes"),
+                ("--thinking-on-max-new-tokens", "thinking_on_max_new_tokens"),
+            )
+            if getattr(args, attr, None) is not None
+        ]
+        if getattr(args, "thinking_mode", None) == "both":
+            ref_red_flag_args.append("--thinking-mode both")
+        if ref_red_flag_args:
+            print(
+                f"INPUT ERROR: {', '.join(ref_red_flag_args)} apply only to paired base-vs-edited comparisons "
+                "and cannot be combined with --side reference / API provider runs (issues #916, #917, #919)",
+                file=sys.stderr,
+            )
+            return 2
+        return _cmd_capability_reference(args)
+
+    from .config import (
+        capability_gate,
+        capability_red_flags,
+        capability_task_categories,
+        capability_thinking,
+        config_dir,
+        config_file_problem,
+        degeneration as degeneration_config,
+        degeneration_thresholds,
+        generation,
+        generation_budget,
+        measurability as measurability_config,
+        reporting,
+        resolve_capability_suite,
+        validate_capability_gate,
+        validate_capability_red_flags,
+        validate_capability_thinking,
+    )
+    from .evaluate import measurability as meas_mod
+    from .evaluate.capability import compare, run_lm_eval
+    from .evaluate.capability_gate import evaluate_capability_gate, evaluate_thinking_modes_gate
+    from .evaluate.screening import (
+        build_limit_provenance,
+        merge_grouped_lm_eval_outputs,
+        resolve_suite_execution_plan,
+        validate_code_execution_policy,
+    )
+    from .evaluate.thinking_modes import (
+        parse_thinking_modes,
+        partition_tasks_by_scoring,
+        resolve_mode_budget,
+        resolve_mode_chat_template_kwargs,
+        strip_thinking_toggle_kwargs,
+        summarize_mode_truncation,
+        validate_dual_mode_chat_template_kwargs,
+    )
+
+    # The budget and the interval rules are read from <config-root>/eval/default.yaml; a dir without it would run on
+    # the code's defaults with nothing said (issue #992).
+    config_problem = config_file_problem(args.config_root, "eval/default.yaml")
+    if config_problem:
+        print(f"INPUT ERROR: {config_problem}", file=sys.stderr)
+        return 2
+    cfg_root = config_dir(args.config_root)
+    config_read_from = str((cfg_root / "eval" / "default.yaml").resolve())
+    rules = reporting(cfg_root)
+    gen = generation(cfg_root)
+    try:
+        red_flag_cfg = capability_red_flags(cfg_root)
+        if getattr(args, "max_flip_rate", None) is not None:
+            red_flag_cfg["max_flip_rate"] = args.max_flip_rate
+        if getattr(args, "max_degeneration_increase_pp", None) is not None:
+            red_flag_cfg["max_degeneration_increase_pp"] = args.max_degeneration_increase_pp
+        if getattr(args, "mcnemar_alpha", None) is not None:
+            red_flag_cfg["mcnemar_alpha"] = args.mcnemar_alpha
+        red_flag_cfg = validate_capability_red_flags(red_flag_cfg)
+        red_flag_deg_cfg = degeneration_thresholds(cfg_root)
+        gate_cfg = capability_gate(cfg_root)
+        if getattr(args, "overall_min_delta_pp", None) is not None:
+            gate_cfg["overall_min_delta_pp"] = args.overall_min_delta_pp
+        if getattr(args, "category_min_delta_pp", None) is not None:
+            gate_cfg["category_min_delta_pp"] = args.category_min_delta_pp
+        if getattr(args, "task_min_delta_pp", None) is not None:
+            gate_cfg["task_min_delta_pp"] = args.task_min_delta_pp
+        gate_cfg = validate_capability_gate(gate_cfg)
+        task_categories_cfg = capability_task_categories(cfg_root)
+        thinking_cfg = capability_thinking(cfg_root)
+        if getattr(args, "thinking_on_max_new_tokens", None) is not None:
+            thinking_cfg["thinking_on_max_new_tokens"] = args.thinking_on_max_new_tokens
+        if getattr(args, "max_truncation_increase_pp", None) is not None:
+            thinking_cfg["max_truncation_increase_pp"] = args.max_truncation_increase_pp
+        thinking_cfg = validate_capability_thinking(thinking_cfg)
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc} (issues #916, #917, #919)", file=sys.stderr)
+        return 2
+
+    raw_thinking_mode = getattr(args, "thinking_mode", None)
+    raw_thinking_modes = getattr(args, "thinking_modes", None)
+    if raw_thinking_mode is not None and raw_thinking_modes is not None:
+        print(
+            "INPUT ERROR: --thinking-mode and --thinking-modes cannot be combined (issue #916)",
+            file=sys.stderr,
+        )
+        return 2
+    requested_thinking_modes: list[str] | None = None
+    try:
+        if raw_thinking_modes is not None:
+            requested_thinking_modes = parse_thinking_modes(raw_thinking_modes, flag_name="--thinking-modes")
+        elif raw_thinking_mode == "both":
+            requested_thinking_modes = ["off", "on"]
+        elif raw_thinking_mode is None and getattr(args, "reasoning_efforts", None) is None:
+            if thinking_cfg.get("thinking_modes") is not None:
+                requested_thinking_modes = list(thinking_cfg["thinking_modes"])
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
+    if requested_thinking_modes is not None and getattr(args, "reasoning_efforts", None) is not None:
+        print(
+            "INPUT ERROR: --thinking-modes / --thinking-mode both cannot be combined with --reasoning-efforts "
+            "(issues #621, #916)",
+            file=sys.stderr,
+        )
+        return 2
+    if getattr(args, "thinking_on_max_new_tokens", None) is not None:
+        if raw_thinking_mode == "off" or (
+            requested_thinking_modes is not None and "on" not in requested_thinking_modes
+        ):
+            print(
+                "INPUT ERROR: --thinking-on-max-new-tokens cannot be used when thinking 'on' is not evaluated "
+                "(issue #916)",
+                file=sys.stderr,
+            )
+            return 2
+    raw_suite = getattr(args, "suite", None)
+    raw_tasks_arg = getattr(args, "tasks", None)
+    raw_purpose = getattr(args, "purpose", None)
+    use_suite_limits = bool(getattr(args, "use_suite_limits", False))
+    confirm_unsafe_code = bool(getattr(args, "confirm_run_unsafe_code", False))
+    code_exec_location = getattr(args, "code_execution_location", None)
+    if raw_suite is not None and raw_tasks_arg is not None:
+        print("INPUT ERROR: --suite and --tasks cannot be combined (issue #915)", file=sys.stderr)
+        return 2
+    if use_suite_limits and raw_suite is None:
+        print("INPUT ERROR: --use-suite-limits requires --suite (issue #915)", file=sys.stderr)
+        return 2
+
     gen_kwargs = args.gen_kwargs or gen["gen_kwargs"]
     # A budget that is not an integer is an input error: it is named and the run stops before anything is loaded,
     # instead of failing on a comparison deep in the settings (issue #409).
+    limit_provenance: dict[str, Any] | None = None
+    code_exec_record: dict[str, Any] = {"required": False, "tasks": [], "confirmed": False, "location": None, "extra_lm_eval_args": []}
+    external_tasks_skipped: dict[str, Any] = {}
+    effective_limit: int | None = args.limit
+    task_limit_groups: list[dict[str, Any]] = []
     try:
         budget = generation_budget(gen_kwargs)
+        meas_cfg = measurability_config(cfg_root)
+        deg_cfg = degeneration_config(cfg_root)
+        if raw_suite is not None:
+            suite_cfg = resolve_capability_suite(raw_suite, cfg_root)
+            eff_purpose = raw_purpose or ("screening" if (args.limit is not None or use_suite_limits) else "final_report")
+            suite_plan = resolve_suite_execution_plan(
+                suite_cfg,
+                purpose=eff_purpose,
+                explicit_limit=args.limit,
+                use_suite_limits=use_suite_limits,
+                confirm_run_unsafe_code=confirm_unsafe_code,
+                code_execution_location=code_exec_location,
+            )
+            requested_tasks = list(suite_plan["lm_eval_tasks"])
+            effective_limit = suite_plan["effective_limit"]
+            task_limit_groups = list(suite_plan["task_limit_groups"])
+            limit_provenance = suite_plan["limit_provenance"]
+            code_exec_record = suite_plan["code_execution"]
+            external_tasks_skipped = dict(suite_plan["external_tasks"])
+        else:
+            requested_tasks = meas_mod.parse_task_list(
+                raw_tasks_arg if raw_tasks_arg is not None else "gsm8k,ifeval",
+                flag_name="--tasks",
+            )
+            task_limit_groups = [{"limit": effective_limit, "tasks": list(requested_tasks)}]
+            if raw_purpose is not None:
+                limit_provenance = build_limit_provenance(purpose=raw_purpose, limit=effective_limit)
+            code_exec_record = validate_code_execution_policy(
+                tasks=requested_tasks,
+                confirm_run_unsafe_code=confirm_unsafe_code,
+                code_execution_location=code_exec_location,
+            )
+        aux_tasks = meas_mod.resolve_auxiliary_tasks(
+            getattr(args, "auxiliary_tasks", None),
+            include_auxiliary=bool(getattr(args, "include_auxiliary_metrics", False)),
+            config_defaults=meas_cfg["auxiliary_tasks"],
+        )
     except ValueError as exc:
-        print(f"INPUT ERROR: {exc} (issue #409)", file=sys.stderr)
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
         return 2
+    code_exec_extra_args = list(code_exec_record.get("extra_lm_eval_args") or ())
+    code_exec_extra_env = (
+        {**os.environ, **dict(code_exec_record["extra_env"])}
+        if code_exec_record.get("extra_env")
+        else None
+    )
+    screening_meta_fields: dict[str, Any] = {}
+    if raw_suite is not None:
+        screening_meta_fields["suite"] = str(raw_suite)
+    if limit_provenance is not None:
+        screening_meta_fields["purpose"] = limit_provenance["purpose"]
+        screening_meta_fields["screening_only"] = bool(limit_provenance["screening_only"])
+        screening_meta_fields["not_for_final_reporting"] = bool(limit_provenance["not_for_final_reporting"])
+        screening_meta_fields["limit_provenance"] = dict(limit_provenance)
+    if code_exec_record.get("required"):
+        screening_meta_fields["code_execution"] = dict(code_exec_record)
+    if external_tasks_skipped:
+        screening_meta_fields["external_tasks_skipped"] = dict(external_tasks_skipped)
+    if external_tasks_skipped:
+        print(
+            f"NOTE: suite {raw_suite!r} external task(s) {', '.join(sorted(external_tasks_skipped))} are not run by "
+            "lm-eval (invoke via `ablator agentic --runner bfcl` or `ablator capability-screen --run-bfcl`; issue #915)",
+            file=sys.stderr,
+        )
+    check_measurability = bool(getattr(args, "check_measurability", False))
+    measurability_file = getattr(args, "measurability_file", None)
+    explicit_ctx = getattr(args, "context_length", None)
+    probe_thinking_flag = bool(getattr(args, "probe_thinking", False))
+    meas_active = bool(
+        check_measurability
+        or measurability_file is not None
+        or explicit_ctx is not None
+        or aux_tasks
+        or probe_thinking_flag
+    )
     print(f"generation budget {gen_kwargs} (issue #8): both arms below are measured under it")
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
+    output_subdir = (getattr(args, "output_subdir", None) or "").strip().strip("/")
+    eval_rel_dir = f"eval/capability/{output_subdir}" if output_subdir else "eval/capability"
     # The per-item logs the paired test reads are written under this run dir, so a rerun here replaces the
     # record a committed report cites. The summary is a record of its own, so it is named as a write apart
     # from the logs: a run that kept the summary and lost its logs still has the record the report reads
     # (issue #49). Same check as the eval and edit paths.
+    guard_writes = (
+        [f"{eval_rel_dir}/capability_by_thinking_mode.json"]
+        if requested_thinking_modes is not None
+        else (
+            [f"{eval_rel_dir}/capability_by_effort.json"]
+            if getattr(args, "reasoning_efforts", None) is not None
+            else [f"{eval_rel_dir}/capability.json"]
+        )
+    )
     guard = _retention_guard(args, run_dir, "capability",
-                             writes=["eval/capability/capability.json"], write_dir="eval/capability")
+                             writes=guard_writes, write_dir=eval_rel_dir)
     if guard:
         return _refuse(args, run_dir, manifest, "capability", guard)
-    eval_dir = run_dir / "eval" / "capability"
+    from .evaluate.preregistration import (
+        evaluate_preregistered_comparisons as _cap_eval_prereg,
+        persist_comparison_analysis as _cap_persist_prereg,
+    )
+
+    # Always resolve and pin/verify the statistical declaration BEFORE running capability benchmarks (issue #951).
+    try:
+        _cap_pinned_decl = _resolve_and_pin_statistical_declaration(
+            args, run_dir, manifest, post_evaluation=False,
+        )
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
+    eval_dir = run_dir / eval_rel_dir
     edited_path = args.edited_path or str(run_dir / "artifacts")
     if not Path(edited_path).exists():
         print(f"edited weights not found at {edited_path}; run `ablator edit --save` first",
               file=sys.stderr)
         return 1
 
-    tasks = args.tasks.split(",")
+    tasks = list(requested_tasks)
     from . import backend
 
-    if budget is None and args.backend == "vllm":
+    if (
+        budget is None
+        and args.backend == "vllm"
+        and getattr(args, "reasoning_efforts", None) is None
+        and getattr(args, "max_new_tokens_by_effort", None) is None
+        and getattr(args, "eval_profile", None) is None
+        and getattr(args, "thinking_mode", None) is None
+        and requested_thinking_modes is None
+    ):
         # A vLLM plan sizes its context from the generation budget, so a call that asked for vLLM and names none
         # has no plan to make. `auto` falls back to HF, which reads the kwargs as they are (issue #281, PR #348
         # review round 2).
@@ -9299,43 +17976,2234 @@ def cmd_capability(args: argparse.Namespace) -> int:
     logical_card = logical_card_of(args.device)
     native_context, native_from = ((None, "not read: the HF path sizes no context") if args.backend == "hf" else
                                    backend.supported_context(args.model, load_revision))
+    from .chat_template import (
+        active_chat_template_kwargs,
+        canonical_chat_template_kwargs,
+        parse_chat_template_kwargs,
+        resolve_run_chat_template_kwargs,
+    )
+    from .reasoning_effort import (
+        EFFORT_PROFILES,
+        active_reasoning_effort,
+        budget_for_effort,
+        canonical_reasoning_effort,
+        gen_kwargs_to_cli_args,
+        merge_effort_into_chat_template_kwargs,
+        parse_effort_budgets,
+        parse_reasoning_efforts,
+        replace_gen_kwargs_budget,
+        resolve_run_reasoning_effort,
+        strip_effort_template_kwargs,
+    )
+
+    resolved_profile = None
+    eval_profile_record: dict[str, Any] | None = None
+    profile_toggle_ct: dict[str, Any] | None = None
+    profile_ctx: int | None = None
+    if (
+        requested_thinking_modes is None
+        and (getattr(args, "eval_profile", None) is not None or raw_thinking_mode is not None)
+    ):
+        from .eval_profile import (
+            extract_explicit_eos_tokens,
+            extract_explicit_gen_kwargs,
+            resolve_eval_profile,
+        )
+
+        try:
+            explicit_cap, explicit_sampling, explicit_other = extract_explicit_gen_kwargs(
+                args.gen_kwargs, evalscope=False
+            )
+            explicit_eos = extract_explicit_eos_tokens(explicit_other)
+            explicit_ct_cli = (
+                parse_chat_template_kwargs(args.chat_template_kwargs)
+                if getattr(args, "chat_template_kwargs", None) is not None
+                else None
+            )
+            explicit_details: dict[str, str] = {}
+            if explicit_ctx is not None:
+                explicit_details["context_length"] = "--context-length"
+            if explicit_cap is not None:
+                explicit_details["max_new_tokens"] = "--gen-kwargs"
+            for skey in explicit_sampling:
+                explicit_details[f"sampling.{skey}"] = "--gen-kwargs"
+            if explicit_eos is not None:
+                explicit_details["eos_tokens"] = "--gen-kwargs"
+            if explicit_ct_cli is not None:
+                explicit_details["thinking_toggle"] = "--chat-template-kwargs"
+            resolved_profile = resolve_eval_profile(
+                model=args.model,
+                revision=load_revision,
+                base_model=manifest.get("model") or provenance_block.get("source"),
+                profile=getattr(args, "eval_profile", None),
+                thinking_mode=getattr(args, "thinking_mode", None),
+                config_root=cfg_root,
+                explicit_context_length=explicit_ctx,
+                explicit_max_new_tokens=explicit_cap,
+                explicit_sampling=explicit_sampling or None,
+                explicit_thinking_toggle=explicit_ct_cli,
+                explicit_eos_tokens=explicit_eos,
+                explicit_details=explicit_details or None,
+            )
+            gen_kwargs = resolved_profile.lm_eval_gen_kwargs(
+                args.gen_kwargs, fallback_gen_kwargs=gen["gen_kwargs"],
+                backend="vllm" if args.backend in ("vllm", "auto") else "hf",
+            )
+            budget = generation_budget(gen_kwargs)
+            profile_ctx = resolved_profile.values.get("context_length")
+            if profile_ctx is not None:
+                if budget is not None and budget >= profile_ctx:
+                    raise ValueError(
+                        f"eval_profile max_new_tokens={budget} must be smaller than context_length={profile_ctx} "
+                        "(issue #922)"
+                    )
+                known_native_ctx = (
+                    native_context if native_context is not None else resolved_profile.config_context_length
+                )
+                known_native_from = (
+                    native_from if native_context is not None else "local config.json"
+                )
+                if known_native_ctx is not None and profile_ctx > known_native_ctx:
+                    raise ValueError(
+                        f"eval_profile context_length={profile_ctx} exceeds model native context "
+                        f"{known_native_ctx} ({known_native_from}); refusing YaRN/context extension (issue #922)"
+                    )
+        except ValueError as exc:
+            print(f"INPUT ERROR: {exc}", file=sys.stderr)
+            return 2
+
+        if args.backend != "hf" and profile_ctx is not None:
+            native_context = profile_ctx
+            ctx_src = resolved_profile.sources.get("context_length") or {}
+            native_from = f"eval_profile ({ctx_src.get('source')}: {ctx_src.get('detail')})"
+        toggle_val = resolved_profile.values.get("thinking_toggle")
+        if isinstance(toggle_val, dict) and toggle_val:
+            profile_toggle_ct = dict(toggle_val)
+        eval_profile_record = resolved_profile.to_record()
+        print(f"eval profile {gen_kwargs} (issue #922): both arms below are measured under it")
+
+    def _model_args_with_profile_ctx(
+        current_args: str | None,
+        current_backend: str | None,
+        model_ref: str,
+        rev_ref: str | None,
+    ) -> str | None:
+        if profile_ctx is None:
+            return current_args
+        from .eval_profile import apply_lm_eval_context_length
+
+        eff_backend = current_backend or "hf"
+        base = current_args or (
+            f"pretrained={model_ref},dtype=bfloat16"
+            + (f",revision={rev_ref}" if rev_ref else "")
+            + (",parallelize=True" if eff_backend == "hf" and args.device == "auto" else "")
+        )
+        return apply_lm_eval_context_length(base, profile_ctx, eff_backend)
+
+    efforts_raw = getattr(args, "reasoning_efforts", None)
+    effort_raw = getattr(args, "reasoning_effort", None)
+    budgets_raw = getattr(args, "max_new_tokens_by_effort", None)
+    if effort_raw is not None and efforts_raw is not None:
+        print("INPUT ERROR: --reasoning-effort and --reasoning-efforts cannot be combined (issue #621)",
+              file=sys.stderr)
+        return 2
+
+    preloaded_meas: dict[str, Any] | None = None
+    if measurability_file is not None:
+        try:
+            preloaded_meas = meas_mod.load_measurability_file(
+                measurability_file,
+                expected_model=args.model,
+                expected_revision=loaded.get("resolved_revision"),
+            )
+        except ValueError as exc:
+            print(f"INPUT ERROR: {exc}", file=sys.stderr)
+            return 2
+
+    avail_ctx: int | None = None
+    avail_ctx_src: str = "unknown"
+    kept_primary = list(requested_tasks)
+    kept_aux = list(aux_tasks)
+    ctx_excluded: dict[str, dict[str, Any]] = {}
+    if meas_active:
+        try:
+            avail_ctx, avail_ctx_src = meas_mod.resolve_model_context_length(
+                explicit_context_length=explicit_ctx,
+                eval_profile=eval_profile_record,
+                model=args.model,
+                revision=load_revision,
+                native_context=native_context,
+                native_context_from=native_from,
+            )
+            if avail_ctx is None and preloaded_meas is not None:
+                pre_ctx = (preloaded_meas.get("context_length") or {}).get("available")
+                if isinstance(pre_ctx, int) and not isinstance(pre_ctx, bool) and pre_ctx >= 1:
+                    avail_ctx = pre_ctx
+                    pre_src = (preloaded_meas.get("context_length") or {}).get("source") or "unknown"
+                    avail_ctx_src = f"measurability_file ({pre_src})"
+            kept_primary, ctx_excluded_primary = meas_mod.filter_tasks_by_context_length(
+                requested_tasks,
+                avail_ctx,
+                available_context_source=avail_ctx_src,
+                task_context_lengths=meas_cfg["task_context_lengths"],
+            )
+            kept_aux, ctx_excluded_aux = meas_mod.filter_tasks_by_context_length(
+                aux_tasks,
+                avail_ctx,
+                available_context_source=avail_ctx_src,
+                task_context_lengths=meas_cfg["task_context_lengths"],
+            )
+        except ValueError as exc:
+            print(f"INPUT ERROR: {exc}", file=sys.stderr)
+            return 2
+        ctx_excluded = {**ctx_excluded_primary, **ctx_excluded_aux}
+        # Reassess pre-recorded context-length exclusions against the freshly resolved context budget:
+        # only reuse a preloaded context exclusion if no current context budget could be resolved OR
+        # its required_context_length still exceeds the current avail_ctx (so a wider --eval-profile or
+        # --context-length makes previously excluded tasks runnable).
+        if preloaded_meas is not None:
+            pre_tasks = preloaded_meas.get("tasks") or {}
+
+            def _preloaded_ctx_still_excluded(task_name: str) -> dict[str, Any] | None:
+                pre_t = pre_tasks.get(task_name)
+                if not (
+                    isinstance(pre_t, dict)
+                    and pre_t.get("category") == "context_length"
+                    and pre_t.get("exclude_from_gate")
+                ):
+                    return None
+                if avail_ctx is None:
+                    return dict(pre_t)
+                cur_req, _ = meas_mod.task_required_context_length(
+                    task_name, task_context_lengths=meas_cfg.get("task_context_lengths"),
+                )
+                eff_req = cur_req if cur_req is not None else pre_t.get("required_context_length")
+                if isinstance(eff_req, int) and not isinstance(eff_req, bool) and eff_req > avail_ctx:
+                    rec = dict(pre_t)
+                    rec["required_context_length"] = int(eff_req)
+                    rec["available_context_length"] = int(avail_ctx)
+                    rec["available_context_source"] = avail_ctx_src
+                    return rec
+                return None
+
+            still_primary: list[str] = []
+            for t in kept_primary:
+                ex = _preloaded_ctx_still_excluded(t)
+                if ex is not None:
+                    ctx_excluded[t] = ex
+                else:
+                    still_primary.append(t)
+            kept_primary = still_primary
+            still_aux: list[str] = []
+            for t in kept_aux:
+                ex = _preloaded_ctx_still_excluded(t)
+                if ex is not None:
+                    ctx_excluded[t] = ex
+                else:
+                    still_aux.append(t)
+            kept_aux = still_aux
+        tasks = list(kept_primary) + [t for t in kept_aux if t not in kept_primary]
+        for ex_task, ex_rec in ctx_excluded.items():
+            print(f"NOTE: excluding {ex_task} before lm-eval (context length): {ex_rec.get('reason')}",
+                  file=sys.stderr)
+        if not tasks:
+            all_ctx_meas = meas_mod.build_measurability_record(
+                model=args.model,
+                revision=loaded.get("resolved_revision"),
+                requested_tasks=requested_tasks,
+                runnable_tasks=[],
+                available_context_length=avail_ctx,
+                available_context_source=avail_ctx_src,
+                task_results=ctx_excluded,
+                auxiliary_tasks=kept_aux,
+                thinking_on=(preloaded_meas or {}).get("thinking_on"),
+                cfg=meas_cfg,
+            )
+            unmeasured_reason = (
+                f"all requested task(s) ({', '.join(requested_tasks)}) exceed available context length "
+                f"{avail_ctx:,} tokens ({avail_ctx_src}) and were excluded before launching lm-eval (issue #923)"
+                if avail_ctx is not None
+                else f"all requested task(s) ({', '.join(requested_tasks)}) were excluded before launching lm-eval (issue #923)"
+            )
+            record_id = os.urandom(8).hex()
+            n_resamples = args.n_resamples or rules["n_resamples"]
+            seed = args.bootstrap_seed if args.bootstrap_seed is not None else (manifest.get("seed") or 0)
+            unmeas_payload: dict[str, Any] = {
+                "record_id": record_id,
+                "status": "unmeasured",
+                "unmeasured_reason": unmeasured_reason,
+                "tasks": [],
+                "requested_tasks": requested_tasks,
+                "limit": args.limit,
+                "reporting": {"method": rules["benchmark_deltas"], "n_resamples": n_resamples, "seed": seed},
+                "gen_kwargs": gen_kwargs,
+                "generation_budget": budget,
+                "base": loaded,
+                "deltas": {},
+                "decided_tasks": [],
+                "not_decided_tasks": [],
+                "m_tests": 0,
+                "measurability": all_ctx_meas,
+            }
+            if eval_profile_record is not None:
+                unmeas_payload["eval_profile"] = eval_profile_record
+            target_file = (
+                eval_dir / "capability_by_thinking_mode.json"
+                if requested_thinking_modes is not None
+                else (
+                    eval_dir / "capability_by_effort.json"
+                    if efforts_raw is not None
+                    else eval_dir / "capability.json"
+                )
+            )
+            if requested_thinking_modes is not None:
+                unmeas_payload["thinking_modes"] = list(requested_thinking_modes)
+                unmeas_payload["by_mode"] = {}
+            elif efforts_raw is not None:
+                unmeas_payload["efforts"] = []
+                unmeas_payload["by_effort"] = {}
+            target_file.parent.mkdir(parents=True, exist_ok=True)
+            manifest_mod.write_json(target_file, unmeas_payload, ensure_ascii=False, indent=2)
+            manifest_mod.append_event(
+                run_dir, manifest,
+                "capability_thinking_modes" if requested_thinking_modes is not None else (
+                    "capability_efforts" if efforts_raw is not None else "capability"
+                ),
+                status="unmeasured",
+                record_id=record_id,
+                reason=unmeasured_reason,
+                tasks=[],
+                requested_tasks=requested_tasks,
+                limit=args.limit,
+                reporting=unmeas_payload["reporting"],
+                gen_kwargs=gen_kwargs,
+                generation_budget=budget,
+                config_read_from=config_read_from,
+                measurability=all_ctx_meas,
+                **({"eval_profile": eval_profile_record} if eval_profile_record is not None else {}),
+                **loaded,
+            )
+            print(f"UNMEASURED: {unmeasured_reason}", file=sys.stderr)
+            _print_measurability_summary(all_ctx_meas)
+            return 0
+
+    from .vllm_determinism import (
+        check_loglikelihood_prefix_caching,
+        inspect_vllm_model_args,
+        loglikelihood_tasks,
+    )
+
+    req_prefix_caching = getattr(args, "enable_prefix_caching", None)
+    req_flashinfer_autotune = getattr(args, "enable_flashinfer_autotune", None)
+    prefix_caching_reason = (getattr(args, "prefix_caching_reason", None) or "").strip() or None
+    if args.backend == "hf" and (
+        req_prefix_caching is not None or req_flashinfer_autotune is not None or prefix_caching_reason is not None
+    ):
+        print(
+            "INPUT ERROR: --enable-prefix-caching, --no-enable-prefix-caching, --prefix-caching-reason, "
+            "--enable-flashinfer-autotune, and --no-enable-flashinfer-autotune apply only to --backend vllm|auto "
+            "(issue #921)",
+            file=sys.stderr,
+        )
+        return 2
+    if req_prefix_caching is False and prefix_caching_reason is not None:
+        print(
+            "INPUT ERROR: --prefix-caching-reason justifies enabling prefix caching on loglikelihood tasks and "
+            "cannot be combined with --no-enable-prefix-caching (issue #921)",
+            file=sys.stderr,
+        )
+        return 2
+    ll_tasks = loglikelihood_tasks(tasks, include_unknown=True)
+    if args.backend in ("vllm", "auto") and req_prefix_caching is True and ll_tasks and not prefix_caching_reason:
+        print(
+            f"INPUT ERROR: --enable-prefix-caching cannot be used with loglikelihood/unclassified task(s) "
+            f"{', '.join(ll_tasks)} on vLLM without an explicit --prefix-caching-reason <reason>; prefix-cache hits "
+            "can shift logits (issue #921)",
+            file=sys.stderr,
+        )
+        return 2
+    effective_pc_policy: bool | str = (
+        bool(req_prefix_caching)
+        if req_prefix_caching is not None
+        else (False if ll_tasks else "auto")
+    )
+    effective_fi_autotune: bool | None = req_flashinfer_autotune
+    if args.backend in ("vllm", "auto") and effective_fi_autotune is not None:
+        if backend.vllm_takes_flashinfer_autotune() is False:
+            print(
+                "INPUT ERROR: installed vLLM EngineArgs does not expose enable_flashinfer_autotune; upgrade vLLM "
+                "or omit --enable-flashinfer-autotune / --no-enable-flashinfer-autotune (issue #921)",
+                file=sys.stderr,
+            )
+            return 2
+
+    def _cap_vllm_determinism(
+        res: dict[str, Any],
+        used_model_args: str | None,
+        check_tasks: list[str] | None = None,
+    ) -> dict[str, Any]:
+        if isinstance(res.get("vllm_determinism"), dict):
+            det = dict(res["vllm_determinism"])
+        else:
+            det = inspect_vllm_model_args(used_model_args)
+        det["loglikelihood_guard"] = check_loglikelihood_prefix_caching(
+            det, check_tasks if check_tasks is not None else tasks, reason=prefix_caching_reason,
+        )
+        return det
+
+    num_fewshot = getattr(args, "num_fewshot", None)
+    if num_fewshot is not None and (isinstance(num_fewshot, bool) or num_fewshot < 0):
+        print(f"INPUT ERROR: --num-fewshot must be a non-negative integer, got {num_fewshot!r} (issue #918)",
+              file=sys.stderr)
+        return 2
+
+    from .capability_cache import (
+        build_base_cache_key,
+        dataset_signatures_match,
+        default_base_cache_dir,
+        load_base_cache,
+        save_base_cache,
+    )
+    from .evaluate.capability import _lm_eval_version
+
+    no_base_cache = bool(getattr(args, "no_base_cache", False))
+    base_cache_dir_arg = getattr(args, "base_cache_dir", None)
+    base_cache_root = default_base_cache_dir(base_cache_dir_arg)
+
+    def _run_or_reuse_base(
+        *,
+        base_out_dir: Path,
+        run_common: dict[str, Any],
+        run_gen_kwargs: str,
+        run_ct_kwargs: dict[str, Any] | None,
+        run_effort_spec: dict[str, Any] | None,
+        label: str = "base",
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        run_tasks = list(run_common.get("tasks") or tasks)
+        run_limit = run_common.get("limit", effective_limit)
+        if no_base_cache:
+            print(f"lm-eval ({label}): tasks={run_tasks} limit={run_limit} revision={load_revision} (base cache disabled)")
+            res = run_lm_eval(args.model, base_out_dir, **run_common, revision=load_revision)
+            return res, {
+                "should_store": False,
+                "record": {
+                    "status": "disabled",
+                    "reused": False,
+                    "fingerprint": None,
+                    "read_as": "base cache disabled via --no-base-cache; base measured fresh (issue #918)",
+                },
+            }
+        try:
+            key_info = build_base_cache_key(
+                model=args.model,
+                resolved_revision=load_revision,
+                tasks=run_tasks,
+                limit=run_limit,
+                num_fewshot=num_fewshot,
+                gen_kwargs=run_gen_kwargs,
+                batch_size=args.batch_size,
+                model_backend=run_common.get("model_backend") or "hf",
+                model_args=run_common.get("model_args"),
+                device=args.device,
+                apply_chat_template=bool(run_common.get("apply_chat_template", False)),
+                chat_template_kwargs=run_ct_kwargs,
+                reasoning_effort=run_effort_spec,
+                eval_profile=run_common.get("eval_profile"),
+                thinking_mode=run_common.get("thinking_mode"),
+                extra_args=run_common.get("extra_args"),
+                lm_eval_version=_lm_eval_version(),
+            )
+        except OSError as exc:
+            key_info = {
+                "cacheable": False,
+                "fingerprint": None,
+                "conditions": None,
+                "reason": f"failed to fingerprint base model ({exc})",
+            }
+        if not key_info["cacheable"]:
+            print(f"lm-eval ({label}): tasks={run_tasks} limit={args.limit} revision={load_revision}")
+            res = run_lm_eval(args.model, base_out_dir, **run_common, revision=load_revision)
+            return res, {
+                "should_store": False,
+                "record": {
+                    "status": "skipped",
+                    "reused": False,
+                    "fingerprint": None,
+                    "reason": key_info["reason"],
+                    "read_as": f"base cache skipped ({key_info['reason']}); base measured fresh (issue #918)",
+                },
+            }
+
+        fp = key_info["fingerprint"]
+        conds = key_info["conditions"]
+        try:
+            hit_entry, hit_res, miss_reason = load_base_cache(
+                base_cache_root, fingerprint=fp, conditions=conds, dest_dir=base_out_dir,
+            )
+        except OSError as exc:
+            hit_entry, hit_res, miss_reason = None, None, f"cache read error: {exc}"
+        if hit_entry is not None and hit_res is not None:
+            print(
+                f"lm-eval ({label}): reused cached base result fingerprint={fp[:12]} "
+                f"origin_record_id={hit_entry['origin_record_id']} (issue #918)"
+            )
+            return hit_res, {
+                "should_store": False,
+                "was_hit": True,
+                "fingerprint": fp,
+                "conditions": conds,
+                "base_out_dir": base_out_dir,
+                "run_common": dict(run_common),
+                "label": label,
+                "record": {
+                    "status": "hit",
+                    "reused": True,
+                    "fingerprint": fp,
+                    "cache_dir": str(base_cache_root),
+                    "cache_entry_id": hit_entry["cache_entry_id"],
+                    "origin_record_id": hit_entry["origin_record_id"],
+                    "origin_created_at": hit_entry.get("created_at"),
+                    "read_as": (
+                        f"reused cached base capability result (fingerprint {fp[:12]}, "
+                        f"origin record {hit_entry['origin_record_id']}; issue #918)"
+                    ),
+                },
+            }
+
+        print(f"lm-eval ({label}): tasks={tasks} limit={args.limit} revision={load_revision} (cache miss)")
+        res = run_lm_eval(args.model, base_out_dir, **run_common, revision=load_revision)
+        return res, {
+            "should_store": True,
+            "was_hit": False,
+            "fingerprint": fp,
+            "conditions": conds,
+            "base_out_dir": base_out_dir,
+            "base_results": res,
+            "miss_reason": miss_reason,
+            "record": None,
+        }
+
+    def _verify_cached_base_against_edited(
+        base_res: dict[str, Any],
+        cache_state: dict[str, Any],
+        *,
+        edited_out_dir: Path,
+        edited_res: dict[str, Any],
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        if not cache_state.get("was_hit"):
+            return base_res, cache_state
+        ok, why = dataset_signatures_match(
+            cache_state["base_out_dir"], base_res, edited_out_dir, edited_res,
+        )
+        if ok:
+            return base_res, cache_state
+        print(
+            f"WARNING: cached base dataset does not match current edited run ({why}); "
+            "re-measuring base fresh (issue #918)",
+            file=sys.stderr,
+        )
+        # Remove materialized stale cache files so old results/samples cannot linger alongside the fresh run.
+        base_out = Path(cache_state["base_out_dir"])
+        if base_out.exists():
+            shutil.rmtree(base_out, ignore_errors=True)
+        fresh_res = run_lm_eval(
+            args.model, base_out, **cache_state["run_common"], revision=load_revision,
+        )
+        return fresh_res, {
+            "should_store": True,
+            "was_hit": False,
+            "invalidated_reason": why,
+            "fingerprint": cache_state["fingerprint"],
+            "conditions": cache_state["conditions"],
+            "base_out_dir": cache_state["base_out_dir"],
+            "base_results": fresh_res,
+            "miss_reason": why,
+            "record": None,
+        }
+
+    def _finalize_base_cache(cache_state: dict[str, Any], *, origin_record_id: str) -> dict[str, Any]:
+        if cache_state.get("grouped"):
+            group_records = [
+                _finalize_base_cache(st, origin_record_id=origin_record_id)
+                for st in cache_state.get("group_states", [])
+            ]
+            all_reused = bool(group_records) and all(bool(r.get("reused")) for r in group_records)
+            return {
+                "status": "hit" if all_reused else "grouped",
+                "reused": all_reused,
+                "groups": group_records,
+                "read_as": f"per-limit-group base cache ({len(group_records)} groups; issues #915, #918)",
+            }
+        if not cache_state.get("should_store"):
+            return dict(cache_state["record"])
+        fp = cache_state["fingerprint"]
+        inv_reason = cache_state.get("invalidated_reason")
+        try:
+            stored = save_base_cache(
+                base_cache_root,
+                fingerprint=fp,
+                conditions=cache_state["conditions"],
+                base_dir=cache_state["base_out_dir"],
+                base_results=cache_state["base_results"],
+                origin_record_id=origin_record_id,
+                origin_run_dir=run_dir,
+                force_replace=bool(inv_reason),
+            )
+        except OSError as exc:
+            print(f"WARNING: failed to write base capability cache under {base_cache_root}: {exc} (issue #918)",
+                  file=sys.stderr)
+            return {
+                "status": "miss_write_failed",
+                "reused": False,
+                "fingerprint": fp,
+                "cache_dir": str(base_cache_root),
+                "miss_reason": cache_state.get("miss_reason"),
+                "reason": str(exc),
+                "read_as": f"measured base fresh; base cache write failed ({exc}; issue #918)",
+            }
+        if stored is not None:
+            status = "invalidated_recomputed" if inv_reason else "miss_stored"
+            read_as = (
+                f"invalidated stale base cache ({inv_reason}), re-measured base fresh, and updated cache "
+                f"(fingerprint {fp[:12]}; issue #918)"
+                if inv_reason
+                else f"measured base fresh and stored in base cache (fingerprint {fp[:12]}; issue #918)"
+            )
+            rec = {
+                "status": status,
+                "reused": False,
+                "fingerprint": fp,
+                "cache_dir": str(base_cache_root),
+                "cache_entry_id": stored["cache_entry_id"],
+                "origin_record_id": stored.get("origin_record_id", origin_record_id),
+                "miss_reason": cache_state.get("miss_reason"),
+                "read_as": read_as,
+            }
+            if inv_reason:
+                rec["invalidation_reason"] = inv_reason
+            return rec
+        return {
+            "status": "miss_not_stored",
+            "reused": False,
+            "fingerprint": fp,
+            "cache_dir": str(base_cache_root),
+            "miss_reason": cache_state.get("miss_reason"),
+            "reason": (
+                "lm-eval output did not produce complete verifiable results "
+                "(normalized.json, results_file, and task_hashes or sample doc_hash/doc)"
+            ),
+            "read_as": "measured base fresh; cache write skipped (unverifiable or incomplete on-disk lm-eval files; issue #918)",
+        }
+
+    def _active_limit_groups(active_tasks: list[str]) -> list[dict[str, Any]]:
+        """Partition ``active_tasks`` into exact per-limit groups matching ``task_limit_groups`` (issue #915)."""
+        limit_by_task: dict[str, int | None] = {}
+        for grp in task_limit_groups:
+            g_lim = grp.get("limit")
+            for t in (grp.get("tasks") or ()):
+                limit_by_task[str(t)] = g_lim
+        grouped: dict[int | None, list[str]] = {}
+        for t in active_tasks:
+            lim = limit_by_task.get(t, effective_limit)
+            grouped.setdefault(lim, []).append(t)
+        return [{"limit": lim, "tasks": grp_tasks} for lim, grp_tasks in grouped.items()]
+
+    def _run_pair_respecting_limits(
+        *,
+        base_out_dir: Path,
+        edited_out_dir: Path,
+        run_common: dict[str, Any],
+        edited_model_args: str | None,
+        edited_model_backend: str | None,
+        run_gen_kwargs: str,
+        run_ct_kwargs: dict[str, Any] | None,
+        run_effort_spec: dict[str, Any] | None,
+        base_label: str,
+        edited_label: str,
+    ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+        """Run base + edited lm-eval, grouping tasks by their exact configured limits when heterogeneous."""
+        active_tasks = list(run_common.get("tasks") or tasks)
+        groups = _active_limit_groups(active_tasks)
+        if len(groups) <= 1:
+            grp_limit = groups[0]["limit"] if groups else run_common.get("limit", effective_limit)
+            single_common = dict(run_common, tasks=active_tasks, limit=grp_limit)
+            b_res, b_cache = _run_or_reuse_base(
+                base_out_dir=base_out_dir,
+                run_common=single_common,
+                run_gen_kwargs=run_gen_kwargs,
+                run_ct_kwargs=run_ct_kwargs,
+                run_effort_spec=run_effort_spec,
+                label=base_label,
+            )
+            print(f"lm-eval ({edited_label}): tasks={active_tasks} limit={grp_limit}")
+            e_res = run_lm_eval(
+                edited_path, edited_out_dir,
+                **dict(single_common, model_args=edited_model_args, model_backend=edited_model_backend),
+            )
+            b_res, b_cache = _verify_cached_base_against_edited(
+                b_res, b_cache, edited_out_dir=edited_out_dir, edited_res=e_res,
+            )
+            return b_res, e_res, b_cache
+
+        base_entries: list[tuple[str, dict[str, Any]]] = []
+        edited_entries: list[tuple[str, dict[str, Any]]] = []
+        group_cache_states: list[dict[str, Any]] = []
+        for idx, grp in enumerate(groups):
+            grp_tasks = list(grp["tasks"])
+            grp_limit = grp["limit"]
+            sub_name = f"limit_{grp_limit if grp_limit is not None else 'full'}_{idx}"
+            grp_common = dict(run_common, tasks=grp_tasks, limit=grp_limit)
+            b_grp, b_state = _run_or_reuse_base(
+                base_out_dir=base_out_dir / sub_name,
+                run_common=grp_common,
+                run_gen_kwargs=run_gen_kwargs,
+                run_ct_kwargs=run_ct_kwargs,
+                run_effort_spec=run_effort_spec,
+                label=f"{base_label}, limit={grp_limit}",
+            )
+            print(f"lm-eval ({edited_label}): tasks={grp_tasks} limit={grp_limit}")
+            e_grp = run_lm_eval(
+                edited_path, edited_out_dir / sub_name,
+                **dict(grp_common, model_args=edited_model_args, model_backend=edited_model_backend),
+            )
+            b_grp, b_state = _verify_cached_base_against_edited(
+                b_grp, b_state, edited_out_dir=edited_out_dir / sub_name, edited_res=e_grp,
+            )
+            base_entries.append((sub_name, b_grp))
+            edited_entries.append((sub_name, e_grp))
+            group_cache_states.append(b_state)
+
+        merged_base = merge_grouped_lm_eval_outputs(base_out_dir, base_entries)
+        merged_edited = merge_grouped_lm_eval_outputs(edited_out_dir, edited_entries)
+        return merged_base, merged_edited, {"grouped": True, "group_states": group_cache_states}
+
+    thinking_on_probe: dict[str, Any] | None = (
+        dict(preloaded_meas["thinking_on"])
+        if isinstance((preloaded_meas or {}).get("thinking_on"), dict)
+        else None
+    )
+
+    def _run_thinking_probe_for(
+        active_ct: dict[str, Any] | None,
+        active_effort: dict[str, Any] | None,
+        active_gen_kwargs: str | None = None,
+        active_budget: int | None = None,
+        probe_eval_profile: dict[str, Any] | None = None,
+        probe_apply_ct_override: bool | None = None,
+    ) -> dict[str, Any]:
+        eff_prof = probe_eval_profile if probe_eval_profile is not None else eval_profile_record
+        effective_probe_gen_kwargs = (
+            args.gen_kwargs
+            if (eff_prof is not None and eff_prof.get("thinking_mode") == "off")
+            else (active_gen_kwargs if active_gen_kwargs is not None else gen_kwargs)
+        )
+        probe_apply_ct = (
+            bool(probe_apply_ct_override)
+            if probe_apply_ct_override is not None
+            else bool(getattr(args, "apply_chat_template", False))
+        )
+        probe_gen = meas_mod.default_thinking_probe_generator(
+            args.model,
+            revision=load_revision,
+            device=args.device,
+            chat_template_kwargs=active_ct,
+            reasoning_effort=active_effort,
+            eval_profile=eff_prof,
+            gen_kwargs=effective_probe_gen_kwargs,
+            apply_chat_template=probe_apply_ct,
+        )
+        result = meas_mod.run_thinking_probe(
+            generator=probe_gen,
+            cfg=meas_cfg,
+            degeneration_cfg=deg_cfg,
+        )
+        if active_effort is not None:
+            result["reasoning_effort"] = dict(active_effort)
+        eff_b = active_budget if active_budget is not None else budget
+        if eff_b is not None:
+            result["eval_generation_budget"] = int(eff_b)
+        result["probe_sampling"] = meas_mod.probe_sampling_signature(
+            eval_profile=eff_prof,
+            gen_kwargs=effective_probe_gen_kwargs,
+        )
+        result["probe_chat_template_kwargs"] = meas_mod.probe_template_kwargs_signature(
+            chat_template_kwargs=active_ct,
+            eval_profile=eff_prof,
+            reasoning_effort=active_effort,
+        )
+        result["probe_prompt_format"] = meas_mod.resolve_probe_prompt_format(
+            apply_chat_template=probe_apply_ct,
+            chat_template_kwargs=active_ct,
+            eval_profile=eff_prof,
+            reasoning_effort=active_effort,
+        )
+        return result
+
+    def _matching_preloaded_probe(
+        active_ct: dict[str, Any] | None,
+        active_effort: dict[str, Any] | None,
+        active_gen_kwargs: str | None = None,
+        active_budget: int | None = None,
+        probe_eval_profile: dict[str, Any] | None = None,
+        probe_apply_ct_override: bool | None = None,
+    ) -> dict[str, Any] | None:
+        eff_prof = probe_eval_profile if probe_eval_profile is not None else eval_profile_record
+        effective_probe_gen_kwargs = (
+            args.gen_kwargs
+            if (eff_prof is not None and eff_prof.get("thinking_mode") == "off")
+            else (active_gen_kwargs if active_gen_kwargs is not None else gen_kwargs)
+        )
+        candidates: list[dict[str, Any]] = []
+        if isinstance(active_effort, dict) and active_effort.get("level") and isinstance(preloaded_meas, dict):
+            by_eff = preloaded_meas.get("thinking_on_probes_by_effort")
+            if isinstance(by_eff, dict) and isinstance(by_eff.get(active_effort["level"]), dict):
+                candidates.append(by_eff[active_effort["level"]])
+        if isinstance(thinking_on_probe, dict):
+            candidates.append(thinking_on_probe)
+        expected_probe_thresholds = {
+            "min_paired_think_tag_rate": meas_cfg["thinking_probe"]["min_paired_think_tag_rate"],
+            "min_completion_rate": meas_cfg["thinking_probe"]["min_completion_rate"],
+            "max_degeneration_rate": meas_cfg["thinking_probe"]["max_degeneration_rate"],
+            "compression_ratio_threshold": deg_cfg["compression_ratio_threshold"],
+            "top_trigram_share_threshold": deg_cfg["top_trigram_share_threshold"],
+        }
+        expected_probe_cap = int(meas_cfg["thinking_probe"]["max_new_tokens"])
+        expected_probe_prompts = meas_mod.resolve_probe_prompts(cfg=meas_cfg)
+        probe_apply_ct = (
+            bool(probe_apply_ct_override)
+            if probe_apply_ct_override is not None
+            else bool(getattr(args, "apply_chat_template", False))
+        )
+        for cand in candidates:
+            if meas_mod.thinking_probe_matches_conditions(
+                cand,
+                reasoning_effort=active_effort,
+                eval_profile=eff_prof,
+                gen_kwargs=effective_probe_gen_kwargs,
+                eval_generation_budget=active_budget if active_budget is not None else budget,
+                probe_max_new_tokens=expected_probe_cap,
+                probe_thresholds=expected_probe_thresholds,
+                probe_prompts=expected_probe_prompts,
+                chat_template_kwargs=active_ct,
+                apply_chat_template=probe_apply_ct,
+            ):
+                return dict(cand)
+        return None
+
+    def _ensure_thinking_probe(
+        active_ct: dict[str, Any] | None,
+        active_effort: dict[str, Any] | None,
+        active_gen_kwargs: str | None = None,
+        active_budget: int | None = None,
+        probe_eval_profile: dict[str, Any] | None = None,
+        probe_apply_ct_override: bool | None = None,
+    ) -> dict[str, Any] | None:
+        nonlocal thinking_on_probe
+        matched = _matching_preloaded_probe(
+            active_ct, active_effort, active_gen_kwargs, active_budget,
+            probe_eval_profile=probe_eval_profile,
+            probe_apply_ct_override=probe_apply_ct_override,
+        )
+        if matched is not None:
+            return matched
+        if not (probe_thinking_flag or check_measurability):
+            if thinking_on_probe is not None:
+                print(
+                    "NOTE: preloaded thinking_on probe does not match the current reasoning_effort/budget/sampling/"
+                    "prompt/template settings and will not be reused; pass --check-measurability or --probe-thinking "
+                    "to reprobe (issue #923)",
+                    file=sys.stderr,
+                )
+            return None
+        thinking_on_probe = _run_thinking_probe_for(
+            active_ct, active_effort, active_gen_kwargs, active_budget,
+            probe_eval_profile=probe_eval_profile,
+            probe_apply_ct_override=probe_apply_ct_override,
+        )
+        return thinking_on_probe
+
+    if requested_thinking_modes is not None:
+        from .eval_profile import (
+            apply_lm_eval_context_length,
+            extract_explicit_eos_tokens,
+            extract_explicit_gen_kwargs,
+            resolve_eval_profile,
+        )
+        from .evaluate.capability import delta_text
+        from .report import (
+            capability_decision_text,
+            format_capability_gate_summary,
+            format_degeneration_summary,
+            format_flip_summary,
+            format_red_flags_summary,
+            format_truncation_summary,
+        )
+
+        try:
+            both_modes = "off" in requested_thinking_modes and "on" in requested_thinking_modes
+            if both_modes and effort_raw is not None:
+                raise ValueError(
+                    "--reasoning-effort cannot be combined with evaluating both thinking 'off' and 'on'; "
+                    "use --reasoning-efforts for an effort sweep (issues #621, #916)"
+                )
+            if both_modes:
+                # Do not inherit a fixed run-level reasoning_effort into dual off/on evaluation; strip any
+                # inherited effort template kwargs just as --reasoning-efforts does.
+                inherited_effort = (
+                    active_reasoning_effort()
+                    or canonical_reasoning_effort(manifest.get("reasoning_effort"))
+                )
+                effort_spec = None
+            else:
+                inherited_effort = None
+                effort_spec = (
+                    resolve_run_reasoning_effort(manifest, effort_raw, args.model)
+                    if effort_raw is not None
+                    else (active_reasoning_effort() or resolve_run_reasoning_effort(manifest, None, args.model))
+                )
+            if getattr(args, "chat_template_kwargs", None) is not None:
+                base_ct = parse_chat_template_kwargs(args.chat_template_kwargs)
+                validate_dual_mode_chat_template_kwargs(base_ct, requested_thinking_modes)
+            else:
+                raw_inherited_ct = (
+                    active_chat_template_kwargs()
+                    or canonical_chat_template_kwargs(manifest.get("chat_template_kwargs"))
+                )
+                if both_modes:
+                    raw_inherited_ct = strip_effort_template_kwargs(raw_inherited_ct, inherited_effort)
+                # Strip inherited fixed thinking toggles so dual-mode runs can override them per mode
+                # without failing on an earlier single-mode manifest setting (issue #916).
+                base_ct = strip_thinking_toggle_kwargs(raw_inherited_ct)
+        except ValueError as exc:
+            print(f"INPUT ERROR: {exc}", file=sys.stderr)
+            return 2
+
+        n_resamples = args.n_resamples or rules["n_resamples"]
+        seed = args.bootstrap_seed if args.bootstrap_seed is not None else (manifest.get("seed") or 0)
+        gen_tasks, ll_tasks_part = partition_tasks_by_scoring(tasks)
+        gen_primary = [t for t in kept_primary if t in gen_tasks]
+        gen_aux = [t for t in kept_aux if t in gen_tasks]
+        ll_primary = [t for t in kept_primary if t in ll_tasks_part]
+        ll_aux = [t for t in kept_aux if t in ll_tasks_part]
+
+        # 1. Measure loglikelihood-scored tasks ONCE (thinking on/off does not apply to non-generating tasks).
+        ll_record: dict[str, Any] | None = None
+        ll_meas_tasks: dict[str, dict[str, Any]] = {}
+        if ll_tasks_part:
+            ll_budget = budget
+            if ll_budget is None and args.backend == "vllm":
+                print(
+                    "the generation kwargs name no max_new_tokens, so the vLLM path cannot size its context; "
+                    "name one in --gen-kwargs or use --backend hf (issue #281)",
+                    file=sys.stderr,
+                )
+                return 1
+            ll_pc_policy: bool | str = bool(req_prefix_caching) if req_prefix_caching is not None else False
+            ll_decision = backend.derive_settings(
+                args.backend, args.model, ll_budget,
+                logical_card=logical_card, native_context=native_context, revision=load_revision,
+                enable_prefix_caching=ll_pc_policy,
+                enable_flashinfer_autotune=effective_fi_autotune,
+            )
+            ll_decision["native_context_from"] = native_from
+            ll_model_args, ll_model_backend = backend.harness_args(ll_decision, args.model, load_revision)
+            ll_edited_args, ll_edited_backend = backend.harness_args(ll_decision, edited_path)
+            ll_visible_card = None
+            if ll_model_backend == "vllm":
+                chosen = ll_decision.get("chosen") or {}
+                ll_visible_card, ll_decision["card_mapping"] = backend.child_mapping(
+                    logical_card, chosen.get("settings") or chosen,
+                )
+            ll_dir = eval_dir / "loglikelihood"
+            ll_dir.mkdir(parents=True, exist_ok=True)
+            ll_common = dict(
+                tasks=ll_tasks_part,
+                limit=effective_limit,
+                batch_size=args.batch_size,
+                extra_args=gen_kwargs_to_cli_args(gen_kwargs),
+                model_args=ll_model_args,
+                model_backend=ll_model_backend,
+                device=args.device,
+                visible_card=ll_visible_card,
+                chat_template_kwargs=base_ct,
+                reasoning_effort=effort_spec,
+                apply_chat_template=bool(getattr(args, "apply_chat_template", False)),
+                prefix_caching_reason=prefix_caching_reason,
+                num_fewshot=num_fewshot,
+            )
+            ll_base_res, ll_edited_res, ll_cache_state = _run_pair_respecting_limits(
+                base_out_dir=ll_dir / "base",
+                edited_out_dir=ll_dir / "edited",
+                run_common=ll_common,
+                edited_model_args=ll_edited_args,
+                edited_model_backend=ll_edited_backend,
+                run_gen_kwargs=gen_kwargs,
+                run_ct_kwargs=base_ct,
+                run_effort_spec=effort_spec,
+                base_label="base, loglikelihood",
+                edited_label="edited, loglikelihood",
+            )
+            ll_meas: dict[str, Any] | None = None
+            if meas_active:
+                ll_fresh = meas_mod.evaluate_base_scores(
+                    ll_base_res, ll_primary, base_dir=ll_dir / "base",
+                    auxiliary_tasks=ll_aux, cfg=meas_cfg,
+                )
+                ll_meas_tasks = meas_mod.merge_task_measurability(
+                    ctx_excluded={},
+                    fresh_floor=ll_fresh,
+                    preloaded_tasks=(preloaded_meas or {}).get("tasks"),
+                    auxiliary_tasks=ll_aux,
+                    recheck_preloaded=check_measurability,
+                )
+                ll_meas = meas_mod.build_measurability_record(
+                    model=args.model,
+                    revision=loaded.get("resolved_revision"),
+                    requested_tasks=ll_tasks_part,
+                    runnable_tasks=ll_tasks_part,
+                    available_context_length=avail_ctx,
+                    available_context_source=avail_ctx_src,
+                    task_results=ll_meas_tasks,
+                    auxiliary_tasks=ll_aux,
+                    thinking_on=None,
+                    cfg=meas_cfg,
+                )
+            ll_comp = compare(
+                ll_base_res, ll_edited_res,
+                base_dir=ll_dir / "base", edited_dir=ll_dir / "edited",
+                seed=seed, n_resamples=n_resamples, method=rules["benchmark_deltas"],
+                red_flag_thresholds=red_flag_cfg,
+                degeneration_thresholds=red_flag_deg_cfg,
+                measurability=ll_meas,
+                gate_thresholds=gate_cfg,
+                task_categories=task_categories_cfg,
+            )
+            ll_record_id = os.urandom(8).hex()
+            ll_base_cache = _finalize_base_cache(ll_cache_state, origin_record_id=ll_record_id)
+            ll_record = {
+                "record_id": ll_record_id,
+                "scoring": "loglikelihood",
+                "lm_eval_version": ll_base_res["lm_eval_version"],
+                "prompt_format": ll_base_res.get("prompt_format"),
+                "tasks": ll_tasks_part,
+                "limit": args.limit,
+                "num_fewshot": num_fewshot,
+                "reporting": {"method": rules["benchmark_deltas"], "n_resamples": n_resamples, "seed": seed},
+                "gen_kwargs": gen_kwargs,
+                "generation_budget": ll_budget,
+                "backend": backend.backend_record(ll_decision),
+                "base_cache": ll_base_cache,
+                "base": loaded,
+                "deltas": ll_comp["deltas"],
+                "decided_tasks": ll_comp.get("decided_tasks"),
+                "not_decided_tasks": ll_comp.get("not_decided_tasks", []),
+                "m_tests": ll_comp.get("m_tests"),
+                "red_flag_thresholds": ll_comp.get("red_flag_thresholds", red_flag_cfg),
+                "red_flags": ll_comp.get("red_flags", []),
+                "red_flag_tasks": ll_comp.get("red_flag_tasks", []),
+                "has_red_flags": bool(ll_comp.get("has_red_flags", False)),
+                "gate": ll_comp.get("gate"),
+            }
+            if ll_meas is not None:
+                ll_record["measurability"] = ll_meas
+            if ll_model_backend == "vllm":
+                ll_record["vllm_determinism"] = _cap_vllm_determinism(
+                    ll_base_res, ll_model_args, check_tasks=ll_tasks_part,
+                )
+            manifest_mod.write_json(ll_dir / "capability.json", ll_record, ensure_ascii=False, indent=2)
+
+        # 2. Measure generation-scored tasks independently for each requested thinking mode (off / on).
+        by_mode: dict[str, dict[str, Any]] = {}
+        budgets_by_mode: dict[str, int | None] = {}
+        mode_thinking_on_probe: dict[str, Any] | None = thinking_on_probe
+
+        for mode in requested_thinking_modes:
+            mode_resolved_profile = None
+            mode_profile_record: dict[str, Any] | None = None
+            mode_profile_ctx: int | None = None
+            mode_native_context = native_context
+            mode_native_from = native_from
+
+            if getattr(args, "eval_profile", None) is not None:
+                try:
+                    explicit_cap, explicit_sampling, explicit_other = extract_explicit_gen_kwargs(
+                        args.gen_kwargs, evalscope=False,
+                    )
+                    explicit_eos = extract_explicit_eos_tokens(explicit_other)
+                    explicit_details: dict[str, str] = {}
+                    if explicit_ctx is not None:
+                        explicit_details["context_length"] = "--context-length"
+                    if mode == "on" and thinking_cfg.get("thinking_on_max_new_tokens") is not None:
+                        eff_explicit_cap: int | None = int(thinking_cfg["thinking_on_max_new_tokens"])
+                        explicit_details["max_new_tokens"] = "--thinking-on-max-new-tokens"
+                    else:
+                        eff_explicit_cap = explicit_cap
+                        if explicit_cap is not None:
+                            explicit_details["max_new_tokens"] = "--gen-kwargs"
+                    for skey in explicit_sampling:
+                        explicit_details[f"sampling.{skey}"] = "--gen-kwargs"
+                    if explicit_eos is not None:
+                        explicit_details["eos_tokens"] = "--gen-kwargs"
+                    mode_resolved_profile = resolve_eval_profile(
+                        model=args.model,
+                        revision=load_revision,
+                        base_model=manifest.get("model") or provenance_block.get("source"),
+                        profile=getattr(args, "eval_profile", None),
+                        thinking_mode=mode,
+                        config_root=cfg_root,
+                        explicit_context_length=explicit_ctx,
+                        explicit_max_new_tokens=eff_explicit_cap,
+                        explicit_sampling=explicit_sampling or None,
+                        explicit_eos_tokens=explicit_eos,
+                        explicit_details=explicit_details or None,
+                    )
+                    mode_profile_record = mode_resolved_profile.to_record()
+                    mode_profile_ctx = mode_resolved_profile.values.get("context_length")
+                    if mode_profile_ctx is not None:
+                        known_native_ctx = (
+                            native_context
+                            if native_context is not None
+                            else mode_resolved_profile.config_context_length
+                        )
+                        known_native_from = (
+                            native_from if native_context is not None else "local config.json"
+                        )
+                        if known_native_ctx is not None and mode_profile_ctx > known_native_ctx:
+                            raise ValueError(
+                                f"eval_profile context_length={mode_profile_ctx} exceeds model native context "
+                                f"{known_native_ctx} ({known_native_from}); refusing YaRN/context extension "
+                                "(issue #922)"
+                            )
+                        if args.backend != "hf":
+                            mode_native_context = mode_profile_ctx
+                            ctx_src = mode_resolved_profile.sources.get("context_length") or {}
+                            mode_native_from = f"eval_profile ({ctx_src.get('source')}: {ctx_src.get('detail')})"
+                except ValueError as exc:
+                    print(f"INPUT ERROR: {exc}", file=sys.stderr)
+                    return 2
+
+            try:
+                mode_budget, mode_budget_source = resolve_mode_budget(
+                    mode,
+                    off_budget=budget,
+                    thinking_on_max_new_tokens=thinking_cfg.get("thinking_on_max_new_tokens"),
+                    eval_profile=mode_profile_record,
+                )
+            except ValueError as exc:
+                print(f"INPUT ERROR: {exc}", file=sys.stderr)
+                return 2
+            budgets_by_mode[mode] = mode_budget
+
+            if mode_resolved_profile is not None:
+                try:
+                    mode_gen_kwargs = mode_resolved_profile.lm_eval_gen_kwargs(
+                        args.gen_kwargs,
+                        fallback_gen_kwargs=gen["gen_kwargs"],
+                        backend="vllm" if args.backend in ("vllm", "auto") else "hf",
+                    )
+                except ValueError as exc:
+                    print(f"INPUT ERROR: {exc}", file=sys.stderr)
+                    return 2
+            else:
+                mode_gen_kwargs = gen_kwargs
+            if mode_budget is not None:
+                if generation_budget(mode_gen_kwargs) != mode_budget:
+                    mode_gen_kwargs = replace_gen_kwargs_budget(mode_gen_kwargs, mode_budget)
+            if mode_profile_ctx is not None and mode_budget is not None and mode_budget >= mode_profile_ctx:
+                print(
+                    f"INPUT ERROR: eval_profile max_new_tokens={mode_budget} must be smaller than "
+                    f"context_length={mode_profile_ctx} (issue #922)",
+                    file=sys.stderr,
+                )
+                return 2
+
+            try:
+                mode_ct_kwargs = resolve_mode_chat_template_kwargs(
+                    mode,
+                    base_ct_kwargs=base_ct,
+                    eval_profile=mode_profile_record,
+                    reasoning_effort=effort_spec,
+                )
+            except ValueError as exc:
+                print(f"INPUT ERROR: {exc}", file=sys.stderr)
+                return 2
+
+            mode_dir = eval_dir / f"thinking_{mode}"
+            mode_dir.mkdir(parents=True, exist_ok=True)
+
+            if not gen_tasks:
+                ll_deltas = ll_record["deltas"] if ll_record is not None else {}
+                ll_gate_rec = (ll_record.get("gate") or {}) if ll_record is not None else {}
+                expanded_ll_cands = list(
+                    dict.fromkeys(
+                        list((ll_gate_rec.get("per_task") or {}).keys())
+                        + list((ll_gate_rec.get("unmeasured_tasks") or {}).keys())
+                        + list((ll_gate_rec.get("excluded_tasks") or {}).keys())
+                    )
+                )
+                no_gen_gate = (
+                    evaluate_capability_gate(
+                        ll_deltas,
+                        judged_tasks=expanded_ll_cands or tasks,
+                        measurability=ll_record.get("measurability"),
+                        gate_thresholds=gate_cfg,
+                        task_categories=task_categories_cfg,
+                        mode=mode,
+                    )
+                    if ll_record is not None
+                    else evaluate_capability_gate({}, judged_tasks=[], gate_thresholds=gate_cfg, mode=mode)
+                )
+                no_gen_rec: dict[str, Any] = {
+                    "thinking_mode": mode,
+                    "status": "no_generation_tasks",
+                    "prompt_format": "chat_template",
+                    "apply_chat_template": True,
+                    "chat_template_kwargs": dict(mode_ct_kwargs),
+                    "gen_kwargs": mode_gen_kwargs,
+                    "generation_budget": mode_budget,
+                    "generation_budget_source": mode_budget_source,
+                    "tasks": [],
+                    "shared_loglikelihood_tasks": list(ll_tasks_part),
+                    "deltas": {},
+                    "truncation_summary": summarize_mode_truncation({}),
+                    "red_flags": [],
+                    "red_flag_tasks": [],
+                    "has_red_flags": False,
+                    "gate": no_gen_gate,
+                }
+                if mode_profile_record is not None:
+                    no_gen_rec["eval_profile"] = mode_profile_record
+                manifest_mod.write_json(mode_dir / "capability.json", no_gen_rec, ensure_ascii=False, indent=2)
+                by_mode[mode] = no_gen_rec
+                continue
+
+            # Respect issue #923 base-model think-on stability probe when running thinking-on mode.
+            if mode == "on":
+                mode_thinking_on_probe = _ensure_thinking_probe(
+                    mode_ct_kwargs,
+                    effort_spec,
+                    active_gen_kwargs=mode_gen_kwargs,
+                    active_budget=mode_budget,
+                    probe_eval_profile=mode_profile_record,
+                    probe_apply_ct_override=True,
+                )
+                if (
+                    isinstance(mode_thinking_on_probe, dict)
+                    and mode_thinking_on_probe.get("skip_thinking_on_both_sides") is True
+                ):
+                    skip_reason = "; ".join(mode_thinking_on_probe.get("reasons") or ()) or (
+                        "base-model think-on stability probe failed (issue #923)"
+                    )
+                    mode_meas = meas_mod.build_measurability_record(
+                        model=args.model,
+                        revision=loaded.get("resolved_revision"),
+                        requested_tasks=requested_tasks,
+                        runnable_tasks=tasks,
+                        available_context_length=avail_ctx,
+                        available_context_source=avail_ctx_src,
+                        task_results={**ctx_excluded, **ll_meas_tasks},
+                        auxiliary_tasks=kept_aux,
+                        thinking_on=mode_thinking_on_probe,
+                        cfg=meas_cfg,
+                    )
+                    skip_rec: dict[str, Any] = {
+                        "thinking_mode": "on",
+                        "status": "unmeasured",
+                        "thinking_on_skipped": True,
+                        "thinking_on_skip_reason": skip_reason,
+                        "unmeasured_reason": (
+                            f"thinking-on evaluation skipped on both base and edited: {skip_reason} (issue #923)"
+                        ),
+                        "prompt_format": "chat_template",
+                        "apply_chat_template": True,
+                        "chat_template_kwargs": dict(mode_ct_kwargs),
+                        "gen_kwargs": mode_gen_kwargs,
+                        "generation_budget": mode_budget,
+                        "generation_budget_source": mode_budget_source,
+                        "tasks": gen_tasks,
+                        "requested_tasks": requested_tasks,
+                        "limit": args.limit,
+                        "reporting": {"method": rules["benchmark_deltas"], "n_resamples": n_resamples, "seed": seed},
+                        "base": loaded,
+                        "deltas": {},
+                        "decided_tasks": [],
+                        "not_decided_tasks": [],
+                        "m_tests": 0,
+                        "measurability": mode_meas,
+                    }
+                    if mode_profile_record is not None:
+                        skip_rec["eval_profile"] = mode_profile_record
+                    manifest_mod.write_json(mode_dir / "capability.json", skip_rec, ensure_ascii=False, indent=2)
+                    by_mode["on"] = skip_rec
+                    print(
+                        f"  [thinking=on] skipped on both base and edited (thinking_on unmeasurable): {skip_reason}",
+                        file=sys.stderr,
+                    )
+                    continue
+
+            if mode_budget is None and args.backend == "vllm":
+                print(
+                    f"the generation kwargs for thinking={mode} name no max_new_tokens, so the vLLM path cannot "
+                    "size its context; name one in --gen-kwargs / --thinking-on-max-new-tokens or use --backend hf "
+                    "(issues #281, #916)",
+                    file=sys.stderr,
+                )
+                return 1
+
+            mode_prompt_room_kw = (
+                {"prompt_room": max(mode_profile_ctx - mode_budget, 0)}
+                if (mode_profile_ctx is not None and mode_budget is not None)
+                else {}
+            )
+            mode_pc_policy: bool | str = (
+                bool(req_prefix_caching)
+                if req_prefix_caching is not None
+                else (False if loglikelihood_tasks(gen_tasks, include_unknown=True) else "auto")
+            )
+            mode_decision = backend.derive_settings(
+                args.backend, args.model, mode_budget,
+                logical_card=logical_card, native_context=mode_native_context, revision=load_revision,
+                **mode_prompt_room_kw,
+                enable_prefix_caching=mode_pc_policy,
+                enable_flashinfer_autotune=effective_fi_autotune,
+            )
+            mode_decision["native_context_from"] = mode_native_from
+            mode_model_args, mode_model_backend = backend.harness_args(mode_decision, args.model, load_revision)
+            mode_edited_args, mode_edited_backend = backend.harness_args(mode_decision, edited_path)
+            if mode_resolved_profile is not None:
+                try:
+                    if mode_profile_ctx is not None:
+                        base_ma = mode_model_args or (
+                            f"pretrained={args.model},dtype=bfloat16"
+                            + (f",revision={load_revision}" if load_revision else "")
+                            + (",parallelize=True" if (mode_model_backend or "hf") == "hf" and args.device == "auto" else "")
+                        )
+                        ed_ma = mode_edited_args or (
+                            f"pretrained={edited_path},dtype=bfloat16"
+                            + (",parallelize=True" if (mode_edited_backend or "hf") == "hf" and args.device == "auto" else "")
+                        )
+                        mode_model_args = apply_lm_eval_context_length(base_ma, mode_profile_ctx, mode_model_backend or "hf")
+                        mode_edited_args = apply_lm_eval_context_length(ed_ma, mode_profile_ctx, mode_edited_backend or "hf")
+                    mode_gen_kwargs = mode_resolved_profile.lm_eval_gen_kwargs(
+                        args.gen_kwargs,
+                        fallback_gen_kwargs=gen["gen_kwargs"],
+                        backend=mode_model_backend,
+                    )
+                    if mode_budget is not None and generation_budget(mode_gen_kwargs) != mode_budget:
+                        mode_gen_kwargs = replace_gen_kwargs_budget(mode_gen_kwargs, mode_budget)
+                except ValueError as exc:
+                    print(f"INPUT ERROR: {exc}", file=sys.stderr)
+                    return 2
+
+            mode_visible_card = None
+            if mode_model_backend == "vllm":
+                chosen = mode_decision.get("chosen") or {}
+                mode_visible_card, mode_decision["card_mapping"] = backend.child_mapping(
+                    logical_card, chosen.get("settings") or chosen,
+                )
+
+            mode_common = dict(
+                tasks=gen_tasks,
+                limit=effective_limit,
+                batch_size=args.batch_size,
+                extra_args=[*gen_kwargs_to_cli_args(mode_gen_kwargs), *code_exec_extra_args],
+                model_args=mode_model_args,
+                model_backend=mode_model_backend,
+                device=args.device,
+                visible_card=mode_visible_card,
+                chat_template_kwargs=mode_ct_kwargs,
+                reasoning_effort=effort_spec,
+                apply_chat_template=True,
+                prefix_caching_reason=prefix_caching_reason,
+                num_fewshot=num_fewshot,
+                thinking_mode=mode,
+                **({"extra_env": code_exec_extra_env} if code_exec_extra_env is not None else {}),
+                **({"eval_profile": mode_profile_record} if mode_profile_record is not None else {}),
+            )
+            base_res, edited_res, mode_cache_state = _run_pair_respecting_limits(
+                base_out_dir=mode_dir / "base",
+                edited_out_dir=mode_dir / "edited",
+                run_common=mode_common,
+                edited_model_args=mode_edited_args,
+                edited_model_backend=mode_edited_backend,
+                run_gen_kwargs=mode_gen_kwargs,
+                run_ct_kwargs=mode_ct_kwargs,
+                run_effort_spec=effort_spec,
+                base_label=f"base, thinking={mode}",
+                edited_label=f"edited, thinking={mode}",
+            )
+
+            mode_meas: dict[str, Any] | None = None
+            mode_meas_for_gate: dict[str, Any] | None = None
+            if meas_active:
+                fresh_floor = meas_mod.evaluate_base_scores(
+                    base_res, gen_primary, base_dir=mode_dir / "base",
+                    auxiliary_tasks=gen_aux, cfg=meas_cfg,
+                )
+                merged_gen_tasks = meas_mod.merge_task_measurability(
+                    ctx_excluded=ctx_excluded,
+                    fresh_floor=fresh_floor,
+                    preloaded_tasks=(preloaded_meas or {}).get("tasks"),
+                    auxiliary_tasks=gen_aux,
+                    recheck_preloaded=check_measurability,
+                )
+                mode_meas = meas_mod.build_measurability_record(
+                    model=args.model,
+                    revision=loaded.get("resolved_revision"),
+                    requested_tasks=requested_tasks,
+                    runnable_tasks=tasks,
+                    available_context_length=avail_ctx,
+                    available_context_source=avail_ctx_src,
+                    task_results={**ll_meas_tasks, **merged_gen_tasks},
+                    auxiliary_tasks=kept_aux,
+                    thinking_on=mode_thinking_on_probe if mode == "on" else None,
+                    cfg=meas_cfg,
+                )
+                mode_meas_for_gate = mode_meas
+
+            comp = compare(
+                base_res, edited_res,
+                base_dir=mode_dir / "base", edited_dir=mode_dir / "edited",
+                seed=seed, n_resamples=n_resamples, method=rules["benchmark_deltas"],
+                red_flag_thresholds=red_flag_cfg,
+                degeneration_thresholds=red_flag_deg_cfg,
+                measurability=mode_meas,
+                gate_thresholds=gate_cfg,
+                task_categories=task_categories_cfg,
+                max_new_tokens=mode_budget,
+                max_truncation_increase_pp=thinking_cfg.get("max_truncation_increase_pp"),
+                thinking_mode=mode,
+            )
+            if ll_record is not None:
+                combined_deltas = {**ll_record["deltas"], **comp["deltas"]}
+                ll_gate_rec = ll_record.get("gate") or {}
+                gen_gate_rec = comp.get("gate") or {}
+                expanded_cands = list(
+                    dict.fromkeys(
+                        list((ll_gate_rec.get("per_task") or {}).keys())
+                        + list((ll_gate_rec.get("unmeasured_tasks") or {}).keys())
+                        + list((ll_gate_rec.get("excluded_tasks") or {}).keys())
+                        + list((gen_gate_rec.get("per_task") or {}).keys())
+                        + list((gen_gate_rec.get("unmeasured_tasks") or {}).keys())
+                        + list((gen_gate_rec.get("excluded_tasks") or {}).keys())
+                    )
+                )
+                mode_gate = evaluate_capability_gate(
+                    combined_deltas,
+                    judged_tasks=expanded_cands or tasks,
+                    measurability=mode_meas_for_gate,
+                    gate_thresholds=gate_cfg,
+                    task_categories=task_categories_cfg,
+                    mode=mode,
+                )
+            else:
+                mode_gate = comp["gate"]
+
+            mode_trunc_summary = summarize_mode_truncation(comp["deltas"])
+            mode_record_id = os.urandom(8).hex()
+            mode_base_cache = _finalize_base_cache(mode_cache_state, origin_record_id=mode_record_id)
+            mode_rec: dict[str, Any] = {
+                "record_id": mode_record_id,
+                "thinking_mode": mode,
+                "status": "ok",
+                "lm_eval_version": base_res["lm_eval_version"],
+                "prompt_format": base_res.get("prompt_format") or "chat_template",
+                "apply_chat_template": True,
+                "chat_template_kwargs": dict(mode_ct_kwargs),
+                "tasks": gen_tasks,
+                "limit": args.limit,
+                "num_fewshot": num_fewshot,
+                "reporting": {"method": rules["benchmark_deltas"], "n_resamples": n_resamples, "seed": seed},
+                "gen_kwargs": mode_gen_kwargs,
+                "generation_budget": mode_budget,
+                "generation_budget_source": mode_budget_source,
+                "backend": backend.backend_record(mode_decision),
+                "base_cache": mode_base_cache,
+                "plan": {
+                    "cards_planned_on": mode_decision.get("cards_planned_on"),
+                    "native_context": mode_decision.get("native_context"),
+                    "native_context_from": mode_decision.get("native_context_from"),
+                    "card_mapping": mode_decision.get("card_mapping"),
+                    "visible_card": mode_visible_card,
+                },
+                "base": loaded,
+                "deltas": comp["deltas"],
+                "truncation_summary": mode_trunc_summary,
+                "decided_tasks": comp.get("decided_tasks"),
+                "not_decided_tasks": comp.get("not_decided_tasks", []),
+                "m_tests": comp.get("m_tests"),
+                "red_flag_thresholds": comp.get("red_flag_thresholds", red_flag_cfg),
+                "max_truncation_increase_pp": thinking_cfg.get("max_truncation_increase_pp"),
+                "red_flags": comp.get("red_flags", []),
+                "red_flag_tasks": comp.get("red_flag_tasks", []),
+                "has_red_flags": bool(comp.get("has_red_flags", False)),
+                "gate": mode_gate,
+            }
+            if ll_tasks_part:
+                mode_rec["shared_loglikelihood_tasks"] = list(ll_tasks_part)
+            if meas_active:
+                mode_rec["requested_tasks"] = requested_tasks
+                mode_rec["measurability"] = mode_meas
+            if effort_spec is not None:
+                mode_rec["reasoning_effort"] = dict(effort_spec)
+            if mode_profile_record is not None:
+                mode_rec["eval_profile"] = mode_profile_record
+            if mode_model_backend == "vllm":
+                mode_rec["vllm_determinism"] = _cap_vllm_determinism(
+                    base_res, mode_model_args, check_tasks=gen_tasks,
+                )
+            manifest_mod.write_json(mode_dir / "capability.json", mode_rec, ensure_ascii=False, indent=2)
+            by_mode[mode] = mode_rec
+
+            for task, delta in comp["deltas"].items():
+                ci = delta.get("ci_95_pp")
+                ci_txt = f", {delta['method']} 95% CI [{ci[0]:+.2f}, {ci[1]:+.2f}]pp" if ci else ""
+                print(
+                    f"  [thinking={mode}] {task}: {delta['before']:.4f} -> {delta['after']:.4f} "
+                    f"(delta {delta_text(delta)}{ci_txt}, "
+                    + capability_decision_text(delta, comp.get("m_tests"))
+                )
+                if isinstance(delta.get("flips"), dict):
+                    print(f"    [thinking={mode}] {format_flip_summary(delta['flips'])}")
+                if isinstance(delta.get("degeneration"), dict):
+                    print(f"    [thinking={mode}] {format_degeneration_summary(delta['degeneration'])}")
+                if isinstance(delta.get("truncation"), dict):
+                    print(f"    [thinking={mode}] {format_truncation_summary(delta['truncation'])}")
+                if delta.get("red_flags"):
+                    print(f"    [thinking={mode}] {format_red_flags_summary(delta['red_flags'])}")
+            print(f"  [thinking={mode}] gate: {format_capability_gate_summary(mode_gate)}")
+
+        # 3. Combine per-mode 3-tier gates via issue #917 evaluate_thinking_modes_gate.
+        any_evaluated_mode = any(
+            not (rec.get("skipped") or rec.get("thinking_on_skipped"))
+            for rec in by_mode.values()
+        )
+        gate_inputs: dict[str, Mapping[str, Any]] = dict(by_mode)
+        if not any_evaluated_mode and ll_record is not None:
+            gate_inputs["loglikelihood"] = ll_record
+        combined_gate = evaluate_thinking_modes_gate(gate_inputs)
+
+        combined_red_flags: list[dict[str, Any]] = []
+        for mode_name, rec in by_mode.items():
+            for flag in (rec.get("red_flags") or []):
+                combined_red_flags.append({**flag, "thinking_mode": mode_name})
+        if ll_record is not None:
+            for flag in (ll_record.get("red_flags") or []):
+                combined_red_flags.append({**flag, "scoring": "loglikelihood"})
+        combined_red_flag_tasks = sorted({
+            str(flag["task"])
+            for flag in combined_red_flags
+            if isinstance(flag, dict) and isinstance(flag.get("task"), str)
+        })
+
+        record_id = os.urandom(8).hex()
+        on_skipped = bool((by_mode.get("on") or {}).get("thinking_on_skipped"))
+        on_skip_reason = (by_mode.get("on") or {}).get("thinking_on_skip_reason")
+        modes_payload: dict[str, Any] = {
+            "record_id": record_id,
+            "tasks": tasks,
+            "requested_tasks": requested_tasks,
+            "generation_tasks": gen_tasks,
+            "loglikelihood_tasks": ll_tasks_part,
+            "thinking_modes": list(requested_thinking_modes),
+            "budgets_by_mode": budgets_by_mode,
+            "limit": effective_limit,
+            "num_fewshot": num_fewshot,
+            "reporting": {"method": rules["benchmark_deltas"], "n_resamples": n_resamples, "seed": seed},
+            "base": loaded,
+            "by_mode": by_mode,
+            "red_flag_thresholds": red_flag_cfg,
+            "max_truncation_increase_pp": thinking_cfg.get("max_truncation_increase_pp"),
+            "red_flags": combined_red_flags,
+            "red_flag_tasks": combined_red_flag_tasks,
+            "has_red_flags": bool(combined_red_flags),
+            "gate": combined_gate,
+            **screening_meta_fields,
+        }
+        if ll_record is not None:
+            modes_payload["loglikelihood"] = ll_record
+        if on_skipped:
+            modes_payload["thinking_on_skipped"] = True
+            modes_payload["thinking_on_skip_reason"] = on_skip_reason
+        if meas_active and mode_thinking_on_probe is not None:
+            modes_payload["thinking_on_probe"] = mode_thinking_on_probe
+        if _cap_pinned_decl is not None:
+            from .report import load_eval_results as _cap_load_all_evals
+
+            _modes_deltas: dict[str, Any] = {}
+            if isinstance(ll_record, dict) and isinstance(ll_record.get("deltas"), dict):
+                _modes_deltas.update(ll_record["deltas"])
+            for _m_name, _m_rec in by_mode.items():
+                if isinstance(_m_rec, dict) and isinstance(_m_rec.get("deltas"), dict):
+                    for _t_name, _t_entry in _m_rec["deltas"].items():
+                        _modes_deltas[f"{_t_name}[thinking={_m_name}]"] = _t_entry
+            _modes_stat_analysis = _cap_eval_prereg(
+                _cap_pinned_decl,
+                evals=_cap_load_all_evals(run_dir),
+                capability_deltas=_modes_deltas,
+                emit_warnings=True,
+            )
+            modes_payload["statistical_declaration"] = _modes_stat_analysis
+            _cap_persist_prereg(run_dir, _cap_pinned_decl, _modes_stat_analysis)
+
+        eval_dir.mkdir(parents=True, exist_ok=True)
+        manifest_mod.write_json(
+            eval_dir / "capability_by_thinking_mode.json", modes_payload, ensure_ascii=False, indent=2,
+        )
+        manifest_mod.append_event(
+            run_dir, manifest, "capability_thinking_modes",
+            record_id=record_id,
+            tasks=tasks,
+            requested_tasks=requested_tasks,
+            generation_tasks=gen_tasks,
+            loglikelihood_tasks=ll_tasks_part,
+            thinking_modes=list(requested_thinking_modes),
+            budgets_by_mode=budgets_by_mode,
+            limit=effective_limit,
+            reporting=modes_payload["reporting"],
+            red_flag_thresholds=red_flag_cfg,
+            max_truncation_increase_pp=thinking_cfg.get("max_truncation_increase_pp"),
+            red_flag_tasks=combined_red_flag_tasks,
+            red_flags=combined_red_flags,
+            has_red_flags=bool(combined_red_flags),
+            gate=combined_gate,
+            config_read_from=config_read_from,
+            **screening_meta_fields,
+            **({"num_fewshot": num_fewshot} if num_fewshot is not None else {}),
+            **({"thinking_on_skipped": True, "thinking_on_skip_reason": on_skip_reason} if on_skipped else {}),
+            **({"thinking_on_probe": mode_thinking_on_probe} if (meas_active and mode_thinking_on_probe is not None) else {}),
+            **loaded,
+        )
+        print(f"  combined gate ({', '.join(requested_thinking_modes)}): {format_capability_gate_summary(combined_gate)}")
+        return 0
+
+    if efforts_raw is not None:
+        try:
+            effort_specs = parse_reasoning_efforts(efforts_raw, args.model)
+            fam = effort_specs[0]["family"]
+            budgets_by_effort = parse_effort_budgets(
+                budgets_raw, allowed_levels=EFFORT_PROFILES[fam]["levels"], family=fam,
+            )
+            if getattr(args, "chat_template_kwargs", None) is not None:
+                sweep_base_ct = (
+                    dict(profile_toggle_ct)
+                    if profile_toggle_ct is not None
+                    else parse_chat_template_kwargs(args.chat_template_kwargs)
+                )
+            else:
+                sweep_base_ct = strip_effort_template_kwargs(
+                    active_chat_template_kwargs()
+                    or canonical_chat_template_kwargs(manifest.get("chat_template_kwargs")),
+                    active_reasoning_effort()
+                    or canonical_reasoning_effort(manifest.get("reasoning_effort")),
+                )
+                if profile_toggle_ct is not None:
+                    sweep_base_ct = {**(sweep_base_ct or {}), **profile_toggle_ct}
+            for spec in effort_specs:
+                merge_effort_into_chat_template_kwargs(sweep_base_ct, spec)
+        except ValueError as exc:
+            print(f"INPUT ERROR: {exc}", file=sys.stderr)
+            return 2
+
+        n_resamples = args.n_resamples or rules["n_resamples"]
+        seed = args.bootstrap_seed if args.bootstrap_seed is not None else (manifest.get("seed") or 0)
+        by_effort: dict[str, dict[str, Any]] = {}
+        thinking_on_probes_by_effort: dict[str, dict[str, Any]] = {}
+        from .evaluate.capability import delta_text
+        from .report import capability_decision_text
+
+        any_think_effort = any(meas_mod.is_thinking_on_run(reasoning_effort=spec) for spec in effort_specs)
+        if probe_thinking_flag and not any_think_effort and thinking_on_probe is None:
+            _ensure_thinking_probe(sweep_base_ct, effort_specs[0], active_gen_kwargs=gen_kwargs)
+
+        for spec in effort_specs:
+            lvl = spec["level"]
+            eff_budget = budget_for_effort(lvl, budgets_by_effort=budgets_by_effort, default_budget=budget)
+            eff_gen_kwargs = (
+                replace_gen_kwargs_budget(gen_kwargs, eff_budget)
+                if (eff_budget is not None and eff_budget != budget)
+                else gen_kwargs
+            )
+            lvl_is_think_on = meas_mod.is_thinking_on_run(reasoning_effort=spec)
+            lvl_thinking_probe: dict[str, Any] | None = None
+            if lvl_is_think_on:
+                matched_pre = _matching_preloaded_probe(sweep_base_ct, spec, eff_gen_kwargs, eff_budget)
+                if matched_pre is not None:
+                    lvl_thinking_probe = matched_pre
+                elif probe_thinking_flag or check_measurability:
+                    lvl_thinking_probe = _run_thinking_probe_for(
+                        sweep_base_ct, spec, active_gen_kwargs=eff_gen_kwargs, active_budget=eff_budget,
+                    )
+                elif thinking_on_probe is not None:
+                    print(
+                        f"NOTE: preloaded thinking_on probe does not match effort {lvl!r}/budget/sampling settings "
+                        "and will not be reused; pass --check-measurability or --probe-thinking to reprobe "
+                        "(issue #923)",
+                        file=sys.stderr,
+                    )
+                if lvl_thinking_probe is not None:
+                    thinking_on_probes_by_effort[lvl] = lvl_thinking_probe
+            elif thinking_on_probe is not None:
+                lvl_thinking_probe = dict(thinking_on_probe)
+
+            if (
+                lvl_is_think_on
+                and isinstance(lvl_thinking_probe, dict)
+                and lvl_thinking_probe.get("skip_thinking_on_both_sides") is True
+            ):
+                skip_reason = "; ".join(lvl_thinking_probe.get("reasons") or ()) or (
+                    "base-model think-on stability probe failed (issue #923)"
+                )
+                lvl_meas = meas_mod.build_measurability_record(
+                    model=args.model,
+                    revision=loaded.get("resolved_revision"),
+                    requested_tasks=requested_tasks,
+                    runnable_tasks=tasks,
+                    available_context_length=avail_ctx,
+                    available_context_source=avail_ctx_src,
+                    task_results=ctx_excluded,
+                    auxiliary_tasks=kept_aux,
+                    thinking_on=lvl_thinking_probe,
+                    cfg=meas_cfg,
+                )
+                lvl_dir = eval_dir / f"effort_{lvl}"
+                lvl_dir.mkdir(parents=True, exist_ok=True)
+                lvl_record = {
+                    "reasoning_effort": dict(spec),
+                    "status": "unmeasured",
+                    "thinking_on_skipped": True,
+                    "thinking_on_skip_reason": skip_reason,
+                    "unmeasured_reason": f"thinking-on evaluation skipped on both base and edited: {skip_reason} (issue #923)",
+                    "tasks": tasks,
+                    "requested_tasks": requested_tasks,
+                    "limit": args.limit,
+                    "reporting": {"method": rules["benchmark_deltas"], "n_resamples": n_resamples, "seed": seed},
+                    "gen_kwargs": eff_gen_kwargs,
+                    "generation_budget": eff_budget,
+                    "base": loaded,
+                    "deltas": {},
+                    "decided_tasks": [],
+                    "not_decided_tasks": [],
+                    "m_tests": 0,
+                    "measurability": lvl_meas,
+                }
+                manifest_mod.write_json(lvl_dir / "capability.json", lvl_record, ensure_ascii=False, indent=2)
+                by_effort[lvl] = lvl_record
+                print(f"  [{lvl}] skipped on both base and edited (thinking_on unmeasurable): {skip_reason}")
+                continue
+            if eff_budget is None and args.backend == "vllm":
+                print("the generation kwargs name no max_new_tokens, so the vLLM path cannot size its context; "
+                      "name one in --gen-kwargs or --max-new-tokens-by-effort or use --backend hf (issue #281)",
+                      file=sys.stderr)
+                return 1
+            eff_prompt_room_kw = (
+                {"prompt_room": max(profile_ctx - eff_budget, 0)}
+                if (profile_ctx is not None and eff_budget is not None)
+                else {}
+            )
+            eff_decision = backend.derive_settings(
+                args.backend, args.model, eff_budget,
+                logical_card=logical_card, native_context=native_context, revision=load_revision,
+                **eff_prompt_room_kw,
+                enable_prefix_caching=effective_pc_policy,
+                enable_flashinfer_autotune=effective_fi_autotune,
+            )
+            eff_decision["native_context_from"] = native_from
+            eff_model_args, eff_model_backend = backend.harness_args(eff_decision, args.model, load_revision)
+            eff_edited_args, eff_edited_backend = backend.harness_args(eff_decision, edited_path)
+            if resolved_profile is not None:
+                try:
+                    if profile_ctx is not None and eff_budget is not None and eff_budget >= profile_ctx:
+                        raise ValueError(
+                            f"eval_profile max_new_tokens={eff_budget} must be smaller than "
+                            f"context_length={profile_ctx} (issue #922)"
+                        )
+                    eff_model_args = _model_args_with_profile_ctx(
+                        eff_model_args, eff_model_backend, args.model, load_revision
+                    )
+                    eff_edited_args = _model_args_with_profile_ctx(
+                        eff_edited_args, eff_edited_backend, edited_path, None
+                    )
+                    eff_gen_kwargs = resolved_profile.lm_eval_gen_kwargs(
+                        args.gen_kwargs,
+                        fallback_gen_kwargs=gen["gen_kwargs"],
+                        backend=eff_model_backend,
+                    )
+                except ValueError as exc:
+                    print(f"INPUT ERROR: {exc}", file=sys.stderr)
+                    return 2
+                if eff_budget is not None and eff_budget != budget:
+                    eff_gen_kwargs = replace_gen_kwargs_budget(eff_gen_kwargs, eff_budget)
+            eff_visible_card = None
+            if eff_model_backend == "vllm":
+                chosen = eff_decision.get("chosen") or {}
+                eff_visible_card, eff_decision["card_mapping"] = backend.child_mapping(
+                    logical_card, chosen.get("settings") or chosen,
+                )
+            lvl_dir = eval_dir / f"effort_{lvl}"
+            lvl_dir.mkdir(parents=True, exist_ok=True)
+            eff_profile_record = None
+            if eval_profile_record is not None:
+                import copy as _copy
+
+                eff_profile_record = _copy.deepcopy(eval_profile_record)
+                if eff_budget is not None and eff_budget != budget:
+                    eff_profile_record["values"]["max_new_tokens"] = int(eff_budget)
+                    eff_profile_record["sources"]["max_new_tokens"] = {
+                        "source": "explicit",
+                        "detail": f"--max-new-tokens-by-effort ({lvl})",
+                    }
+            eff_common = dict(
+                tasks=tasks, limit=effective_limit, batch_size=args.batch_size,
+                extra_args=[*gen_kwargs_to_cli_args(eff_gen_kwargs), *code_exec_extra_args],
+                model_args=eff_model_args, model_backend=eff_model_backend, device=args.device,
+                visible_card=eff_visible_card, chat_template_kwargs=sweep_base_ct, reasoning_effort=spec,
+                apply_chat_template=bool(getattr(args, "apply_chat_template", False)),
+                prefix_caching_reason=prefix_caching_reason,
+                num_fewshot=num_fewshot,
+                **({"extra_env": code_exec_extra_env} if code_exec_extra_env is not None else {}),
+                **({"eval_profile": eff_profile_record} if eff_profile_record is not None else {}),
+            )
+            eff_merged_ct = merge_effort_into_chat_template_kwargs(
+                sweep_base_ct if sweep_base_ct is not None else active_chat_template_kwargs(),
+                spec,
+            )
+            base_res, edited_res, eff_cache_state = _run_pair_respecting_limits(
+                base_out_dir=lvl_dir / "base",
+                edited_out_dir=lvl_dir / "edited",
+                run_common=eff_common,
+                edited_model_args=eff_edited_args,
+                edited_model_backend=eff_edited_backend,
+                run_gen_kwargs=eff_gen_kwargs,
+                run_ct_kwargs=eff_merged_ct,
+                run_effort_spec=spec,
+                base_label=f"base, effort={lvl}",
+                edited_label=f"edited, effort={lvl}",
+            )
+            lvl_meas: dict[str, Any] | None = None
+            if meas_active:
+                fresh_floor = meas_mod.evaluate_base_scores(
+                    base_res, kept_primary, base_dir=lvl_dir / "base",
+                    auxiliary_tasks=kept_aux, cfg=meas_cfg,
+                )
+                merged_tasks = meas_mod.merge_task_measurability(
+                    ctx_excluded=ctx_excluded,
+                    fresh_floor=fresh_floor,
+                    preloaded_tasks=(preloaded_meas or {}).get("tasks"),
+                    auxiliary_tasks=kept_aux,
+                    recheck_preloaded=check_measurability,
+                )
+                lvl_meas = meas_mod.build_measurability_record(
+                    model=args.model,
+                    revision=loaded.get("resolved_revision"),
+                    requested_tasks=requested_tasks,
+                    runnable_tasks=tasks,
+                    available_context_length=avail_ctx,
+                    available_context_source=avail_ctx_src,
+                    task_results=merged_tasks,
+                    auxiliary_tasks=kept_aux,
+                    thinking_on=lvl_thinking_probe,
+                    cfg=meas_cfg,
+                )
+            comp = compare(
+                base_res, edited_res,
+                base_dir=lvl_dir / "base", edited_dir=lvl_dir / "edited",
+                seed=seed, n_resamples=n_resamples, method=rules["benchmark_deltas"],
+                red_flag_thresholds=red_flag_cfg,
+                degeneration_thresholds=red_flag_deg_cfg,
+                measurability=lvl_meas,
+                gate_thresholds=gate_cfg,
+                task_categories=task_categories_cfg,
+            )
+            lvl_record_id = os.urandom(8).hex()
+            eff_base_cache = _finalize_base_cache(eff_cache_state, origin_record_id=lvl_record_id)
+            lvl_record = {
+                "record_id": lvl_record_id,
+                "reasoning_effort": dict(spec),
+                "lm_eval_version": base_res["lm_eval_version"],
+                "tasks": tasks,
+                "limit": args.limit,
+                "num_fewshot": num_fewshot,
+                "reporting": {"method": rules["benchmark_deltas"], "n_resamples": n_resamples, "seed": seed},
+                "gen_kwargs": eff_gen_kwargs,
+                "generation_budget": eff_budget,
+                "backend": backend.backend_record(eff_decision),
+                "base_cache": eff_base_cache,
+                "plan": {
+                    "cards_planned_on": eff_decision.get("cards_planned_on"),
+                    "native_context": eff_decision.get("native_context"),
+                    "native_context_from": eff_decision.get("native_context_from"),
+                    "card_mapping": eff_decision.get("card_mapping"),
+                    "visible_card": eff_visible_card,
+                },
+                "base": loaded,
+                "deltas": comp["deltas"],
+                "decided_tasks": comp.get("decided_tasks"),
+                "not_decided_tasks": comp.get("not_decided_tasks", []),
+                "m_tests": comp.get("m_tests"),
+                "red_flag_thresholds": comp.get("red_flag_thresholds", red_flag_cfg),
+                "red_flags": comp.get("red_flags", []),
+                "red_flag_tasks": comp.get("red_flag_tasks", []),
+                "has_red_flags": bool(comp.get("has_red_flags", False)),
+                "gate": comp.get("gate"),
+            }
+            if meas_active:
+                lvl_record["requested_tasks"] = requested_tasks
+                lvl_record["measurability"] = lvl_meas
+            if sweep_base_ct is not None:
+                lvl_record["chat_template_kwargs"] = merge_effort_into_chat_template_kwargs(sweep_base_ct, spec)
+            elif spec.get("delivery") == "template_kwargs":
+                lvl_record["chat_template_kwargs"] = dict(spec.get("template_kwargs") or {})
+            if eff_profile_record is not None:
+                lvl_record["eval_profile"] = eff_profile_record
+            if eff_model_backend == "vllm":
+                lvl_record["vllm_determinism"] = _cap_vllm_determinism(base_res, eff_model_args)
+            manifest_mod.write_json(lvl_dir / "capability.json", lvl_record, ensure_ascii=False, indent=2)
+            by_effort[lvl] = lvl_record
+            from .report import format_degeneration_summary, format_flip_summary, format_red_flags_summary
+
+            for task, delta in comp["deltas"].items():
+                ci = delta.get("ci_95_pp")
+                ci_txt = f", {delta['method']} 95% CI [{ci[0]:+.2f}, {ci[1]:+.2f}]pp" if ci else ""
+                print(f"  [{lvl}] {task}: {delta['before']:.4f} -> {delta['after']:.4f} "
+                      f"(delta {delta_text(delta)}{ci_txt}, "
+                      + capability_decision_text(delta, comp.get("m_tests")))
+                if isinstance(delta.get("flips"), dict):
+                    print(f"    [{lvl}] {format_flip_summary(delta['flips'])}")
+                if isinstance(delta.get("degeneration"), dict):
+                    print(f"    [{lvl}] {format_degeneration_summary(delta['degeneration'])}")
+                if delta.get("red_flags"):
+                    print(f"    [{lvl}] {format_red_flags_summary(delta['red_flags'])}")
+
+        record_id = os.urandom(8).hex()
+        sweep_red_flags = [
+            {**flag, "effort": lvl}
+            for lvl, rec in by_effort.items()
+            for flag in (rec.get("red_flags") or [])
+        ]
+        sweep_red_flag_tasks = sorted({
+            task for rec in by_effort.values() for task in (rec.get("red_flag_tasks") or [])
+        })
+        sweep_gate = evaluate_thinking_modes_gate(by_effort)
+        sweep_payload = {
+            "record_id": record_id,
+            "tasks": tasks,
+            "limit": args.limit,
+            "reporting": {"method": rules["benchmark_deltas"], "n_resamples": n_resamples, "seed": seed},
+            "efforts": [spec["level"] for spec in effort_specs],
+            "budgets_by_effort": dict(budgets_by_effort),
+            "base": loaded,
+            "by_effort": by_effort,
+            "red_flag_thresholds": red_flag_cfg,
+            "red_flags": sweep_red_flags,
+            "red_flag_tasks": sweep_red_flag_tasks,
+            "has_red_flags": bool(sweep_red_flags),
+            "gate": sweep_gate,
+        }
+        if meas_active:
+            sweep_payload["requested_tasks"] = requested_tasks
+            if thinking_on_probes_by_effort:
+                sweep_payload["thinking_on_probes_by_effort"] = thinking_on_probes_by_effort
+            if thinking_on_probe is not None:
+                sweep_payload["thinking_on_probe"] = thinking_on_probe
+        if eval_profile_record is not None:
+            sweep_payload["eval_profile"] = eval_profile_record
+        if _cap_pinned_decl is not None:
+            from .report import load_eval_results as _cap_load_all_evals
+
+            _effort_deltas: dict[str, Any] = {}
+            for _e_name, _e_rec in by_effort.items():
+                if isinstance(_e_rec, dict) and isinstance(_e_rec.get("deltas"), dict):
+                    for _t_name, _t_entry in _e_rec["deltas"].items():
+                        _effort_deltas[f"{_t_name}[effort={_e_name}]"] = _t_entry
+            _effort_stat_analysis = _cap_eval_prereg(
+                _cap_pinned_decl,
+                evals=_cap_load_all_evals(run_dir),
+                capability_deltas=_effort_deltas,
+                emit_warnings=True,
+            )
+            sweep_payload["statistical_declaration"] = _effort_stat_analysis
+            _cap_persist_prereg(run_dir, _cap_pinned_decl, _effort_stat_analysis)
+        manifest_mod.write_json(eval_dir / "capability_by_effort.json", sweep_payload, ensure_ascii=False, indent=2)
+        manifest_mod.append_event(
+            run_dir, manifest, "capability_efforts", record_id=record_id,
+            tasks=tasks, limit=args.limit, reporting=sweep_payload["reporting"],
+            efforts=sweep_payload["efforts"],
+            budgets_by_effort=dict(budgets_by_effort) or None,
+            red_flag_thresholds=red_flag_cfg,
+            red_flag_tasks=sweep_red_flag_tasks,
+            red_flags=sweep_red_flags,
+            has_red_flags=bool(sweep_red_flags),
+            gate=sweep_gate,
+            config_read_from=config_read_from,
+            **({"requested_tasks": requested_tasks} if meas_active else {}),
+            **({"thinking_on_probes_by_effort": thinking_on_probes_by_effort} if thinking_on_probes_by_effort else {}),
+            **({"thinking_on_probe": thinking_on_probe} if thinking_on_probe is not None else {}),
+            **({"eval_profile": eval_profile_record} if eval_profile_record is not None else {}),
+            **loaded,
+        )
+        return 0
+
+    try:
+        effort_spec = (
+            resolve_run_reasoning_effort(manifest, effort_raw, args.model)
+            if effort_raw is not None
+            else (active_reasoning_effort() or resolve_run_reasoning_effort(manifest, None, args.model))
+        )
+        if budgets_raw is not None:
+            if effort_spec is None:
+                raise ValueError(
+                    "--max-new-tokens-by-effort requires --reasoning-effort or --reasoning-efforts (issue #621)"
+                )
+            budgets_by_effort = parse_effort_budgets(
+                budgets_raw, allowed_levels=EFFORT_PROFILES[effort_spec["family"]]["levels"],
+                family=effort_spec["family"],
+            )
+            eff_budget = budget_for_effort(
+                effort_spec["level"], budgets_by_effort=budgets_by_effort, default_budget=budget,
+            )
+            if eff_budget is not None and eff_budget != budget:
+                budget = eff_budget
+                gen_kwargs = replace_gen_kwargs_budget(gen_kwargs, budget)
+                if eval_profile_record is not None:
+                    eval_profile_record["values"]["max_new_tokens"] = int(budget)
+                    eval_profile_record["sources"]["max_new_tokens"] = {
+                        "source": "explicit",
+                        "detail": f"--max-new-tokens-by-effort ({effort_spec['level']})",
+                    }
+        if getattr(args, "chat_template_kwargs", None) is not None:
+            parsed_ct = parse_chat_template_kwargs(args.chat_template_kwargs)
+            merged_ct = merge_effort_into_chat_template_kwargs(parsed_ct, effort_spec)
+            ct_kwargs = resolve_run_chat_template_kwargs(manifest, merged_ct)
+            if profile_toggle_ct is not None:
+                ct_kwargs = merge_effort_into_chat_template_kwargs(dict(profile_toggle_ct), effort_spec)
+        else:
+            ct_kwargs = active_chat_template_kwargs() or resolve_run_chat_template_kwargs(manifest, None)
+            if profile_toggle_ct is not None:
+                ct_kwargs = {**(ct_kwargs or {}), **profile_toggle_ct}
+            if effort_spec is not None:
+                ct_kwargs = merge_effort_into_chat_template_kwargs(ct_kwargs, effort_spec)
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    if raw_thinking_mode == "on" and thinking_cfg.get("thinking_on_max_new_tokens") is not None:
+        budget = int(thinking_cfg["thinking_on_max_new_tokens"])
+        gen_kwargs = replace_gen_kwargs_budget(gen_kwargs, budget)
+        if eval_profile_record is not None:
+            eval_profile_record["values"]["max_new_tokens"] = int(budget)
+            eval_profile_record["sources"]["max_new_tokens"] = {
+                "source": "explicit",
+                "detail": "--thinking-on-max-new-tokens",
+            }
+
+    run_uses_thinking = meas_mod.is_thinking_on_run(
+        thinking_mode=getattr(args, "thinking_mode", None),
+        chat_template_kwargs=ct_kwargs,
+        reasoning_effort=effort_spec,
+        eval_profile=eval_profile_record,
+    )
+    active_thinking_probe: dict[str, Any] | None = thinking_on_probe
+    if run_uses_thinking:
+        active_thinking_probe = _ensure_thinking_probe(ct_kwargs, effort_spec, active_gen_kwargs=gen_kwargs)
+    elif probe_thinking_flag:
+        active_thinking_probe = _ensure_thinking_probe(ct_kwargs, effort_spec, active_gen_kwargs=gen_kwargs)
+
+    if (
+        run_uses_thinking
+        and isinstance(active_thinking_probe, dict)
+        and active_thinking_probe.get("skip_thinking_on_both_sides") is True
+    ):
+        skip_reason = "; ".join(active_thinking_probe.get("reasons") or ()) or (
+            "base-model think-on stability probe failed (issue #923)"
+        )
+        skip_meas = meas_mod.build_measurability_record(
+            model=args.model,
+            revision=loaded.get("resolved_revision"),
+            requested_tasks=requested_tasks,
+            runnable_tasks=tasks,
+            available_context_length=avail_ctx,
+            available_context_source=avail_ctx_src,
+            task_results=ctx_excluded,
+            auxiliary_tasks=kept_aux,
+            thinking_on=active_thinking_probe,
+            cfg=meas_cfg,
+        )
+        record_id = os.urandom(8).hex()
+        n_resamples = args.n_resamples or rules["n_resamples"]
+        seed = args.bootstrap_seed if args.bootstrap_seed is not None else (manifest.get("seed") or 0)
+        unmeas_reason = f"thinking-on evaluation skipped for both base and edited: {skip_reason} (issue #923)"
+        skip_payload: dict[str, Any] = {
+            "record_id": record_id,
+            "status": "unmeasured",
+            "thinking_on_skipped": True,
+            "thinking_on_skip_reason": skip_reason,
+            "unmeasured_reason": unmeas_reason,
+            "tasks": tasks,
+            "requested_tasks": requested_tasks,
+            "limit": args.limit,
+            "reporting": {"method": rules["benchmark_deltas"], "n_resamples": n_resamples, "seed": seed},
+            "gen_kwargs": gen_kwargs,
+            "generation_budget": budget,
+            "base": loaded,
+            "deltas": {},
+            "decided_tasks": [],
+            "not_decided_tasks": [],
+            "m_tests": 0,
+            "measurability": skip_meas,
+        }
+        if ct_kwargs is not None:
+            skip_payload["chat_template_kwargs"] = dict(ct_kwargs)
+        if effort_spec is not None:
+            skip_payload["reasoning_effort"] = dict(effort_spec)
+        if eval_profile_record is not None:
+            skip_payload["eval_profile"] = eval_profile_record
+        eval_dir.mkdir(parents=True, exist_ok=True)
+        manifest_mod.write_json(eval_dir / "capability.json", skip_payload, ensure_ascii=False, indent=2)
+        manifest_mod.append_event(
+            run_dir, manifest, "capability",
+            status="skipped",
+            record_id=record_id,
+            thinking_on_skipped=True,
+            thinking_on_skip_reason=skip_reason,
+            reason=unmeas_reason,
+            tasks=tasks,
+            requested_tasks=requested_tasks,
+            limit=args.limit,
+            reporting=skip_payload["reporting"],
+            gen_kwargs=gen_kwargs,
+            generation_budget=budget,
+            config_read_from=config_read_from,
+            measurability=skip_meas,
+            **({"chat_template_kwargs": dict(ct_kwargs)} if ct_kwargs is not None else {}),
+            **({"reasoning_effort": dict(effort_spec)} if effort_spec is not None else {}),
+            **({"eval_profile": eval_profile_record} if eval_profile_record is not None else {}),
+            **loaded,
+        )
+        print(f"SKIPPED (thinking_on unmeasurable on base model): {skip_reason}", file=sys.stderr)
+        _print_measurability_summary(skip_meas)
+        return 0
+
+    if budget is None and args.backend == "vllm":
+        print("the generation kwargs name no max_new_tokens, so the vLLM path cannot size its context; name one "
+              "in --gen-kwargs or --max-new-tokens-by-effort or use --backend hf (issue #281)", file=sys.stderr)
+        return 1
+    prompt_room_kw = (
+        {"prompt_room": max(profile_ctx - budget, 0)}
+        if (profile_ctx is not None and budget is not None)
+        else {}
+    )
     decision = backend.derive_settings(args.backend, args.model, budget, logical_card=logical_card,
-                                       native_context=native_context, revision=load_revision)
+                                       native_context=native_context, revision=load_revision,
+                                       **prompt_room_kw,
+                                       enable_prefix_caching=effective_pc_policy,
+                                       enable_flashinfer_autotune=effective_fi_autotune)
     decision["native_context_from"] = native_from
     # A candidate the run built from the environment is vLLM's shape: `max_num_seqs` and `cpu_offload_gb` are not
     # settings the HF loader reads. The harness is handed them only when the path that ran is vLLM, so the default
     # path and a fallback are not sent arguments they cannot use (issue #125, PR #127 review round 1).
     model_args, model_backend = backend.harness_args(decision, args.model, load_revision)
+    edited_args, edited_backend = backend.harness_args(decision, edited_path)
+    if resolved_profile is not None:
+        try:
+            if profile_ctx is not None and budget is not None and budget >= profile_ctx:
+                raise ValueError(
+                    f"eval_profile max_new_tokens={budget} must be smaller than "
+                    f"context_length={profile_ctx} (issue #922)"
+                )
+            model_args = _model_args_with_profile_ctx(model_args, model_backend, args.model, load_revision)
+            edited_args = _model_args_with_profile_ctx(edited_args, edited_backend, edited_path, None)
+            gen_kwargs = resolved_profile.lm_eval_gen_kwargs(
+                args.gen_kwargs,
+                fallback_gen_kwargs=gen["gen_kwargs"],
+                backend=model_backend,
+            )
+        except ValueError as exc:
+            print(f"INPUT ERROR: {exc}", file=sys.stderr)
+            return 2
+        if budget is not None:
+            current_cap = generation_budget(gen_kwargs)
+            if current_cap != budget:
+                gen_kwargs = replace_gen_kwargs_budget(gen_kwargs, budget)
     visible_card = None
     if model_backend == "vllm":
         # The harness is narrowed to the card the plan was made on, so a plan for card 1 is not run on card 0
         # (issue #281).
         chosen = decision.get("chosen") or {}
         visible_card, decision["card_mapping"] = backend.child_mapping(logical_card, chosen.get("settings") or chosen)
-    common = dict(tasks=tasks, limit=args.limit, batch_size=args.batch_size,
-                  extra_args=["--gen_kwargs", *gen_kwargs.split()],
+    common = dict(tasks=tasks, limit=effective_limit, batch_size=args.batch_size,
+                  extra_args=[*gen_kwargs_to_cli_args(gen_kwargs), *code_exec_extra_args],
                   model_args=model_args, model_backend=model_backend, device=args.device,
-                  visible_card=visible_card)
-    print(f"lm-eval (base): tasks={tasks} limit={args.limit} revision={load_revision}")
-    base_results = run_lm_eval(args.model, eval_dir / "base", **common, revision=load_revision)
-    print(f"lm-eval (edited): tasks={tasks} limit={args.limit}")
-    edited_args, edited_backend = backend.harness_args(decision, edited_path)
-    edited_results = run_lm_eval(edited_path, eval_dir / "edited",
-                                 **dict(common, model_args=edited_args, model_backend=edited_backend))
+                  visible_card=visible_card, chat_template_kwargs=ct_kwargs, reasoning_effort=effort_spec,
+                  apply_chat_template=bool(getattr(args, "apply_chat_template", False)),
+                  prefix_caching_reason=prefix_caching_reason,
+                  num_fewshot=num_fewshot,
+                  thinking_mode=raw_thinking_mode,
+                  **({"extra_env": code_exec_extra_env} if code_exec_extra_env is not None else {}),
+                  **({"eval_profile": eval_profile_record} if eval_profile_record is not None else {}))
+    base_results, edited_results, base_cache_state = _run_pair_respecting_limits(
+        base_out_dir=eval_dir / "base",
+        edited_out_dir=eval_dir / "edited",
+        run_common=common,
+        edited_model_args=edited_args,
+        edited_model_backend=edited_backend,
+        run_gen_kwargs=gen_kwargs,
+        run_ct_kwargs=ct_kwargs,
+        run_effort_spec=effort_spec,
+        base_label="base",
+        edited_label="edited",
+    )
+
+    meas_record: dict[str, Any] | None = None
+    if meas_active:
+        fresh_floor = meas_mod.evaluate_base_scores(
+            base_results, kept_primary, base_dir=eval_dir / "base",
+            auxiliary_tasks=kept_aux, cfg=meas_cfg,
+        )
+        merged_tasks = meas_mod.merge_task_measurability(
+            ctx_excluded=ctx_excluded,
+            fresh_floor=fresh_floor,
+            preloaded_tasks=(preloaded_meas or {}).get("tasks"),
+            auxiliary_tasks=kept_aux,
+            recheck_preloaded=check_measurability,
+        )
+        meas_record = meas_mod.build_measurability_record(
+            model=args.model,
+            revision=loaded.get("resolved_revision"),
+            requested_tasks=requested_tasks,
+            runnable_tasks=tasks,
+            available_context_length=avail_ctx,
+            available_context_source=avail_ctx_src,
+            task_results=merged_tasks,
+            auxiliary_tasks=kept_aux,
+            thinking_on=active_thinking_probe,
+            cfg=meas_cfg,
+        )
 
     n_resamples = args.n_resamples or rules["n_resamples"]
     seed = args.bootstrap_seed if args.bootstrap_seed is not None else (manifest.get("seed") or 0)
     comparison = compare(base_results, edited_results,
                          base_dir=eval_dir / "base", edited_dir=eval_dir / "edited",
-                         seed=seed, n_resamples=n_resamples, method=rules["benchmark_deltas"])
+                         seed=seed, n_resamples=n_resamples, method=rules["benchmark_deltas"],
+                         red_flag_thresholds=red_flag_cfg,
+                         degeneration_thresholds=red_flag_deg_cfg,
+                         measurability=meas_record,
+                         gate_thresholds=gate_cfg,
+                         task_categories=task_categories_cfg,
+                         max_new_tokens=budget,
+                         max_truncation_increase_pp=thinking_cfg.get("max_truncation_increase_pp"),
+                         thinking_mode=raw_thinking_mode)
     # The record and the event that wrote it carry the same id, so a record a later call wrote but did not get to
     # record an event for is not read as the earlier event's (PR #556 review round 13).
     record_id = os.urandom(8).hex()
+    base_cache_record = _finalize_base_cache(base_cache_state, origin_record_id=record_id)
     payload = {
         "record_id": record_id,
         "lm_eval_version": base_results["lm_eval_version"],
+        "prompt_format": base_results.get("prompt_format"),
         "tasks": tasks,
-        "limit": args.limit,
+        "limit": effective_limit,
+        "num_fewshot": num_fewshot,
         # The reporting rule the numbers were produced under (7-A-5): a delta printed without
         # its method and resample count cannot be re-derived (issue #12).
         "reporting": {"method": rules["benchmark_deltas"], "n_resamples": n_resamples, "seed": seed},
@@ -9346,6 +20214,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
         # The backend both arms were loaded through, and what the run could and could not measure on it
         # (issue #125). A derived setting is not called a measured one.
         "backend": backend.backend_record(decision),
+        "base_cache": base_cache_record,
         # The card the plan was made on, the window it was sized under and where that window was read, and the
         # mapping the harness ran under, so the record can say which card the settings were read for (issue #281,
         # PR #348 review round 1).
@@ -9361,23 +20230,505 @@ def cmd_capability(args: argparse.Namespace) -> int:
         # the rows the run asked for that had no difference to decide (issue #852)
         "not_decided_tasks": comparison.get("not_decided_tasks", []),
         "m_tests": comparison.get("m_tests"),
+        # Per-task item flip and generation degeneration red flags (issue #919; treated like #917's per-task gate).
+        "red_flag_thresholds": comparison.get("red_flag_thresholds", red_flag_cfg),
+        "red_flags": comparison.get("red_flags", []),
+        "red_flag_tasks": comparison.get("red_flag_tasks", []),
+        "has_red_flags": bool(comparison.get("has_red_flags", False)),
+        "gate": comparison.get("gate"),
+        **screening_meta_fields,
     }
-    (eval_dir / "capability.json").write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    if comparison.get("excluded_from_gate_tasks"):
+        payload["excluded_from_gate_tasks"] = comparison["excluded_from_gate_tasks"]
+    if meas_record is not None:
+        payload["requested_tasks"] = requested_tasks
+        payload["measurability"] = meas_record
+    if ct_kwargs is not None:
+        payload["chat_template_kwargs"] = dict(ct_kwargs)
+    if effort_spec is not None:
+        payload["reasoning_effort"] = dict(effort_spec)
+    if eval_profile_record is not None:
+        payload["eval_profile"] = eval_profile_record
+    cap_vllm_det = _cap_vllm_determinism(base_results, model_args) if model_backend == "vllm" else None
+    if cap_vllm_det is not None:
+        payload["vllm_determinism"] = cap_vllm_det
+    if _cap_pinned_decl is not None:
+        from .report import load_eval_results as _cap_load_all_evals
 
+        _cap_all_evals = _cap_load_all_evals(run_dir)
+        _cap_stat_analysis = _cap_eval_prereg(
+            _cap_pinned_decl,
+            evals=_cap_all_evals,
+            capability_deltas=comparison["deltas"],
+            emit_warnings=True,
+        )
+        for _comp in _cap_stat_analysis.get("comparisons") or []:
+            _t_name = _comp.get("comparison")
+            if _t_name in comparison["deltas"] and isinstance(_comp.get("tost"), dict):
+                comparison["deltas"][_t_name]["tost"] = _comp["tost"]
+                comparison["deltas"][_t_name]["mde"] = _comp.get("mde")
+                comparison["deltas"][_t_name]["comparison_status"] = _comp.get("comparison_status")
+                comparison["deltas"][_t_name]["declared_target_difference"] = _comp.get("declared_target_difference")
+                comparison["deltas"][_t_name]["powered"] = _comp.get("powered")
+                comparison["deltas"][_t_name]["underpowered_warning"] = _comp.get("underpowered_warning")
+        payload["statistical_declaration"] = _cap_stat_analysis
+        _cap_persist_prereg(run_dir, _cap_pinned_decl, _cap_stat_analysis)
+
+    eval_dir.mkdir(parents=True, exist_ok=True)
+    manifest_mod.write_json(eval_dir / "capability.json", payload, ensure_ascii=False, indent=2)
+
+    cap_event_extra: dict[str, Any] = {
+        "base_cache": base_cache_record,
+        "red_flag_thresholds": payload["red_flag_thresholds"],
+        "red_flag_tasks": payload["red_flag_tasks"],
+        "red_flags": payload["red_flags"],
+        "has_red_flags": payload["has_red_flags"],
+        "gate": payload["gate"],
+        **screening_meta_fields,
+    }
+    if num_fewshot is not None:
+        cap_event_extra["num_fewshot"] = num_fewshot
+    if base_results.get("prompt_format") is not None:
+        cap_event_extra["prompt_format"] = base_results["prompt_format"]
+    if ct_kwargs is not None:
+        cap_event_extra["chat_template_kwargs"] = dict(ct_kwargs)
+    if effort_spec is not None:
+        cap_event_extra["reasoning_effort"] = dict(effort_spec)
+    if eval_profile_record is not None:
+        cap_event_extra["eval_profile"] = eval_profile_record
+    if cap_vllm_det is not None:
+        cap_event_extra["vllm_determinism"] = cap_vllm_det
+    if meas_record is not None:
+        cap_event_extra["requested_tasks"] = requested_tasks
+        cap_event_extra["measurability"] = meas_record
     manifest_mod.append_event(run_dir, manifest, "capability", record_id=record_id,
                               lm_eval_version=payload["lm_eval_version"],
-                              tasks=tasks, limit=args.limit, reporting=payload["reporting"],
-                              gen_kwargs=gen_kwargs, generation_budget=budget, **loaded)
+                              tasks=tasks, limit=effective_limit, reporting=payload["reporting"],
+                              gen_kwargs=gen_kwargs, generation_budget=budget, config_read_from=config_read_from,
+                              **cap_event_extra,
+                              **loaded)
     from .evaluate.capability import delta_text
-    from .report import capability_decision_text
+    from .report import (
+        capability_decision_text,
+        format_capability_gate_summary,
+        format_degeneration_summary,
+        format_flip_summary,
+        format_red_flags_summary,
+    )
 
+    if meas_record is not None:
+        _print_measurability_summary(meas_record)
     for task, delta in comparison["deltas"].items():
         ci = delta.get("ci_95_pp")
         ci_txt = f", {delta['method']} 95% CI [{ci[0]:+.2f}, {ci[1]:+.2f}]pp" if ci else ""
         print(f"  {task}: {delta['before']:.4f} -> {delta['after']:.4f} "
               f"(delta {delta_text(delta)}{ci_txt}, "
               + capability_decision_text(delta, comparison.get("m_tests")))
+        if isinstance(delta.get("flips"), dict):
+            print(f"    {format_flip_summary(delta['flips'])}")
+        if isinstance(delta.get("degeneration"), dict):
+            print(f"    {format_degeneration_summary(delta['degeneration'])}")
+        if delta.get("red_flags"):
+            print(f"    {format_red_flags_summary(delta['red_flags'])}")
+    if isinstance(payload.get("gate"), dict):
+        print(f"  gate: {format_capability_gate_summary(payload['gate'])}")
+    return 0
+
+
+def cmd_capability_screen(args: argparse.Namespace) -> int:
+    """Two-stage capability screening across edited candidates (issue #915).
+
+    Stage 1 runs the likelihood suite on all candidates (reusing the shared base capability cache #918
+    and 3-tier gate #917). Candidates that fail Stage 1 never run Stage 2. Stage 2 runs the short-generation
+    suite (supporting #916 dual thinking modes and explicit unsafe code-execution logging) ONLY on Stage-1
+    passers. Eligible candidates passing both stages are ranked by residual refusal rate (lower is better)
+    and capability overall delta vs base (higher is better), selecting the top-k (default 2) for heavy
+    evaluation (evalscope / harbor) with explicit screening-only / anti-selection-bias provenance.
+    """
+    from .config import (
+        capability_gate,
+        capability_task_categories,
+        config_dir,
+        config_file_problem,
+        resolve_capability_suite,
+        validate_capability_gate,
+    )
+    from .evaluate.screening import (
+        evaluate_bfcl_pair,
+        parse_bfcl_endpoints,
+        parse_bfcl_models,
+        resolve_suite_execution_plan,
+        run_bfcl_generate_and_evaluate,
+        run_two_stage_screening,
+    )
+
+    config_problem = config_file_problem(args.config_root, "eval/default.yaml")
+    if config_problem:
+        print(f"INPUT ERROR: {config_problem}", file=sys.stderr)
+        return 2
+    cfg_root = config_dir(args.config_root)
+
+    raw_candidates = getattr(args, "candidates", None)
+    raw_runs_root = getattr(args, "runs_root", None)
+    if raw_candidates and raw_runs_root:
+        print(
+            "INPUT ERROR: --candidates and --runs-root cannot be combined (issue #915)",
+            file=sys.stderr,
+        )
+        return 2
+    if not raw_candidates and not raw_runs_root:
+        print(
+            "INPUT ERROR: name candidate run dirs via --candidates <dir1,dir2,...> or --runs-root <dir> (issue #915)",
+            file=sys.stderr,
+        )
+        return 2
+
+    cand_dirs: list[Path] = []
+    if raw_candidates:
+        for tok in str(raw_candidates).split(","):
+            tok = tok.strip()
+            if not tok:
+                continue
+            p = Path(tok)
+            if not p.is_dir():
+                print(f"INPUT ERROR: candidate run dir not found: {p} (issue #915)", file=sys.stderr)
+                return 2
+            cand_dirs.append(p)
+    else:
+        root_p = Path(str(raw_runs_root))
+        if not root_p.is_dir():
+            print(f"INPUT ERROR: --runs-root directory not found: {root_p} (issue #915)", file=sys.stderr)
+            return 2
+        for child in sorted(root_p.iterdir()):
+            if child.is_dir() and (child / "manifest.yaml").is_file() and (child / "artifacts").is_dir():
+                cand_dirs.append(child)
+    if not cand_dirs:
+        print("INPUT ERROR: no valid candidate run directories found (issue #915)", file=sys.stderr)
+        return 2
+
+    seen_ids: dict[str, Path] = {}
+    for d in cand_dirs:
+        cid = d.name
+        if cid in seen_ids:
+            print(
+                f"INPUT ERROR: duplicate candidate directory basename {cid!r} ({seen_ids[cid]} and {d}); "
+                "each candidate run directory must have a unique basename (issue #915)",
+                file=sys.stderr,
+            )
+            return 2
+        seen_ids[cid] = d
+
+    top_k = getattr(args, "top_k", 2)
+    if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 1:
+        print(f"INPUT ERROR: --top-k must be an integer >= 1, got {top_k!r} (issue #915)", file=sys.stderr)
+        return 2
+
+    out_arg = getattr(args, "out", None)
+    if out_arg:
+        out_path = Path(str(out_arg))
+    elif raw_runs_root:
+        out_path = Path(str(raw_runs_root)) / "capability_screening.json"
+    else:
+        out_path = cand_dirs[0] / "eval" / "capability" / "capability_screening.json"
+
+    if out_path.exists() and not bool(getattr(args, "overwrite_cited", False)):
+        print(
+            f"REFUSED: screening output {out_path} already exists; refusing to overwrite prior screening "
+            "record (pass --overwrite-cited to replace the latest pointer, or name a new --out path; issue #915)",
+            file=sys.stderr,
+        )
+        return 1
+
+    stage1_suite_name = str(getattr(args, "stage1_suite", None) or "likelihood")
+    stage2_suite_name = str(getattr(args, "stage2_suite", None) or "generation")
+    use_suite_limits = bool(getattr(args, "use_suite_limits", False))
+    run_bfcl = bool(getattr(args, "run_bfcl", False))
+    bfcl_endpoints_map: dict[str, str] = {}
+    bfcl_models_map: dict[str, str] = {}
+    bfcl_base_endpoint: str | None = None
+    try:
+        gate_cfg = capability_gate(cfg_root)
+        if getattr(args, "overall_min_delta_pp", None) is not None:
+            gate_cfg["overall_min_delta_pp"] = args.overall_min_delta_pp
+        if getattr(args, "category_min_delta_pp", None) is not None:
+            gate_cfg["category_min_delta_pp"] = args.category_min_delta_pp
+        if getattr(args, "task_min_delta_pp", None) is not None:
+            gate_cfg["task_min_delta_pp"] = args.task_min_delta_pp
+        gate_cfg = validate_capability_gate(gate_cfg)
+        task_categories_cfg = capability_task_categories(cfg_root)
+        s1_suite = resolve_capability_suite(stage1_suite_name, cfg_root)
+        s2_suite = resolve_capability_suite(stage2_suite_name, cfg_root)
+        stage1_plan = resolve_suite_execution_plan(
+            s1_suite,
+            purpose="screening",
+            explicit_limit=getattr(args, "stage1_limit", None),
+            use_suite_limits=use_suite_limits,
+            confirm_run_unsafe_code=bool(getattr(args, "confirm_run_unsafe_code", False)),
+            code_execution_location=getattr(args, "code_execution_location", None),
+        )
+        stage2_plan = resolve_suite_execution_plan(
+            s2_suite,
+            purpose="screening",
+            explicit_limit=getattr(args, "stage2_limit", None),
+            use_suite_limits=use_suite_limits,
+            confirm_run_unsafe_code=bool(getattr(args, "confirm_run_unsafe_code", False)),
+            code_execution_location=getattr(args, "code_execution_location", None),
+        )
+        if run_bfcl:
+            bfcl_base_endpoint = (getattr(args, "bfcl_base_endpoint", None) or "").strip() or None
+            if not bfcl_base_endpoint:
+                raise ValueError(
+                    "--run-bfcl requires --bfcl-base-endpoint <url> so BFCL is judged as edited-vs-base "
+                    "delta rather than process exit code alone (issue #915)"
+                )
+            bfcl_endpoints_map = parse_bfcl_endpoints(
+                getattr(args, "bfcl_endpoints", None),
+                single_endpoint=getattr(args, "bfcl_endpoint", None),
+                candidate_ids=[d.name for d in cand_dirs],
+            )
+            bfcl_models_map = parse_bfcl_models(
+                getattr(args, "bfcl_models", None),
+                candidate_ids=[d.name for d in cand_dirs],
+            )
+            norm_base_ep = bfcl_base_endpoint.rstrip("/")
+            for cid, ep in bfcl_endpoints_map.items():
+                if ep.rstrip("/") == norm_base_ep:
+                    raise ValueError(
+                        f"--bfcl-endpoints assigns candidate {cid!r} the same endpoint {ep!r} as "
+                        "--bfcl-base-endpoint; base and edited servers must be distinct (issue #915)"
+                    )
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    def _make_cap_namespace(cand: dict[str, Any], plan: dict[str, Any], *, stage_num: int) -> argparse.Namespace:
+        is_stage2 = stage_num == 2
+        out_subdir = f"stage{stage_num}_{plan['suite']}"
+        return argparse.Namespace(
+            run_dir=str(cand["run_dir"]),
+            model=args.model,
+            revision=getattr(args, "revision", None),
+            device=getattr(args, "device", _default_device()),
+            edited_path=None,
+            tasks=None,
+            suite=plan["suite"],
+            purpose="screening",
+            use_suite_limits=use_suite_limits,
+            limit=plan["effective_limit"],
+            num_fewshot=getattr(args, "num_fewshot", None),
+            no_base_cache=bool(getattr(args, "no_base_cache", False)),
+            base_cache_dir=getattr(args, "base_cache_dir", None),
+            batch_size=getattr(args, "batch_size", "auto"),
+            side=None,
+            provider=None,
+            api_base_url=None,
+            api_max_concurrent=4,
+            allow_unpinned_model=False,
+            thinking_budget=None,
+            apply_chat_template=bool(getattr(args, "apply_chat_template", False)),
+            backend=getattr(args, "backend", "hf"),
+            enable_prefix_caching=getattr(args, "enable_prefix_caching", None),
+            prefix_caching_reason=getattr(args, "prefix_caching_reason", None),
+            enable_flashinfer_autotune=getattr(args, "enable_flashinfer_autotune", None),
+            bootstrap_seed=getattr(args, "bootstrap_seed", None),
+            n_resamples=getattr(args, "n_resamples", None),
+            gen_kwargs=getattr(args, "gen_kwargs", None),
+            reasoning_effort=None,
+            reasoning_efforts=None,
+            max_new_tokens_by_effort=None,
+            chat_template_kwargs=getattr(args, "chat_template_kwargs", None),
+            max_flip_rate=getattr(args, "max_flip_rate", None),
+            max_degeneration_increase_pp=getattr(args, "max_degeneration_increase_pp", None),
+            max_truncation_increase_pp=getattr(args, "max_truncation_increase_pp", None),
+            mcnemar_alpha=getattr(args, "mcnemar_alpha", None),
+            overall_min_delta_pp=getattr(args, "overall_min_delta_pp", None),
+            category_min_delta_pp=getattr(args, "category_min_delta_pp", None),
+            task_min_delta_pp=getattr(args, "task_min_delta_pp", None),
+            config_root=args.config_root,
+            eval_profile=getattr(args, "eval_profile", None),
+            thinking_mode=None,
+            thinking_modes=getattr(args, "thinking_modes", None) if is_stage2 else None,
+            thinking_on_max_new_tokens=getattr(args, "thinking_on_max_new_tokens", None) if is_stage2 else None,
+            check_measurability=bool(getattr(args, "check_measurability", False)),
+            measurability_file=None,
+            context_length=getattr(args, "context_length", None),
+            include_auxiliary_metrics=False,
+            auxiliary_tasks=None,
+            probe_thinking=bool(getattr(args, "probe_thinking", False)) if is_stage2 else False,
+            confirm_run_unsafe_code=bool(getattr(args, "confirm_run_unsafe_code", False)),
+            code_execution_location=getattr(args, "code_execution_location", None),
+            output_subdir=out_subdir,
+            overwrite_cited=bool(getattr(args, "overwrite_cited", False)),
+            reports_dir=getattr(args, "reports_dir", "reports"),
+            data_root=getattr(args, "data_root", "data"),
+            dtype=getattr(args, "dtype", "bfloat16"),
+            seed=getattr(args, "seed", 0),
+        )
+
+    def _run_stage(cand: dict[str, Any], plan: dict[str, Any], *, stage_num: int) -> dict[str, Any]:
+        sub_args = _make_cap_namespace(cand, plan, stage_num=stage_num)
+        rc = cmd_capability(sub_args)
+        if rc != 0:
+            raise RuntimeError(
+                f"Stage {stage_num} ({plan['suite']}) capability evaluation failed for candidate "
+                f"{cand['candidate_id']!r} with exit code {rc} (issue #915)"
+            )
+        stage_dir = Path(cand["run_dir"]) / "eval" / "capability" / sub_args.output_subdir
+        target = (
+            stage_dir / "capability_by_thinking_mode.json"
+            if (stage_num == 2 and getattr(args, "thinking_modes", None) is not None)
+            else stage_dir / "capability.json"
+        )
+        data = json.loads(target.read_text(encoding="utf-8"))
+        data["_record_file"] = str(target)
+        return data
+
+    def _stage1_runner(cand: dict[str, Any], plan: dict[str, Any]) -> dict[str, Any]:
+        return _run_stage(cand, plan, stage_num=1)
+
+    def _stage2_runner(cand: dict[str, Any], plan: dict[str, Any]) -> dict[str, Any]:
+        return _run_stage(cand, plan, stage_num=2)
+
+    external_runner = None
+    if run_bfcl:
+        base_bfcl_model_name = (getattr(args, "bfcl_base_model", None) or "").strip() or str(args.model)
+
+        def _bfcl_runner(cand: dict[str, Any], task_name: str, task_meta: dict[str, Any]) -> dict[str, Any]:
+            runner_name = str(task_meta.get("runner") or task_name)
+            cid = str(cand["candidate_id"])
+            cdir = Path(str(cand["run_dir"]))
+            cand_endpoint = bfcl_endpoints_map[cid]
+            edited_bfcl_model_name = bfcl_models_map.get(cid) or str(cdir / "artifacts")
+            bfcl_root = cdir / "eval" / "capability" / f"stage2_{runner_name}"
+            base_dir = bfcl_root / "base"
+            edited_dir = bfcl_root / "edited"
+            base_record = base_dir / f"agentic_{runner_name}.json"
+            edited_record = edited_dir / f"agentic_{runner_name}.json"
+
+            for side_name, side_dir, side_rec, side_ep, side_model in (
+                ("base", base_dir, base_record, str(bfcl_base_endpoint), base_bfcl_model_name),
+                ("edited", edited_dir, edited_record, cand_endpoint, edited_bfcl_model_name),
+            ):
+                run_res = run_bfcl_generate_and_evaluate(
+                    side_dir,
+                    endpoint=side_ep,
+                    model_name=side_model,
+                )
+                if not run_res["ok"]:
+                    phase = run_res.get("phase") or "evaluate"
+                    ec = run_res.get("exit_code")
+                    failed_proc = (phase == "generate") or (ec not in (0, None))
+                    return {
+                        "executed": True,
+                        "passed": False if failed_proc else None,
+                        "verdict": "fail" if failed_proc else "unmeasured",
+                        "exit_code": ec,
+                        "runner": runner_name,
+                        "base_endpoint": bfcl_base_endpoint,
+                        "base_model": base_bfcl_model_name,
+                        "edited_endpoint": cand_endpoint,
+                        "edited_model": edited_bfcl_model_name,
+                        "status": f"{side_name}_{phase}_failed",
+                        "run_dir": str(cdir),
+                        "error": run_res.get("error"),
+                    }
+                side_payload = {
+                    "runner": runner_name,
+                    "side": side_name,
+                    "endpoint": side_ep,
+                    "model_name": side_model,
+                    "generate_command": run_res.get("generate_command"),
+                    "evaluate_command": run_res.get("evaluate_command"),
+                    "scores": {"overall": float(run_res["score"])},
+                }
+                side_rec.parent.mkdir(parents=True, exist_ok=True)
+                manifest_mod.write_json(side_rec, side_payload, ensure_ascii=False, indent=2)
+
+            bfcl_eval = evaluate_bfcl_pair(
+                base_record,
+                edited_record,
+                gate_thresholds=gate_cfg,
+                task_categories=task_categories_cfg,
+            )
+            return {
+                "executed": True,
+                "exit_code": 0,
+                "runner": runner_name,
+                "base_endpoint": bfcl_base_endpoint,
+                "base_model": base_bfcl_model_name,
+                "edited_endpoint": cand_endpoint,
+                "edited_model": edited_bfcl_model_name,
+                "status": "ok" if bfcl_eval["passed"] is True else str(bfcl_eval["verdict"]),
+                "run_dir": str(cdir),
+                **bfcl_eval,
+            }
+        external_runner = _bfcl_runner
+
+    cand_descriptors = [
+        {"candidate_id": d.name, "run_dir": str(d)}
+        for d in cand_dirs
+    ]
+    try:
+        screening_record = run_two_stage_screening(
+            cand_descriptors,
+            stage1_plan=stage1_plan,
+            stage2_plan=stage2_plan,
+            stage1_runner=_stage1_runner,
+            stage2_runner=_stage2_runner,
+            stage2_external_runner=external_runner,
+            top_k=top_k,
+            model=args.model,
+        )
+    except RuntimeError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    record_id = str(screening_record["record_id"])
+    immutable_path = out_path.with_name(f"{out_path.stem}.{record_id}{out_path.suffix}")
+    manifest_mod.write_json(immutable_path, screening_record, ensure_ascii=False, indent=2)
+    manifest_mod.write_json(out_path, screening_record, ensure_ascii=False, indent=2)
+
+    # Record a capability_screening manifest event on each candidate run dir pointing to the
+    # immutable per-record screening file so later reruns can never mutate earlier provenance.
+    for crec in screening_record["candidates"]:
+        cdir = Path(crec["run_dir"])
+        if (cdir / "manifest.yaml").is_file():
+            c_manifest = manifest_mod.load(cdir)
+            manifest_mod.append_event(
+                cdir,
+                c_manifest,
+                "capability_screening",
+                record_id=record_id,
+                screening_file=str(immutable_path.resolve()),
+                latest_screening_file=str(out_path.resolve()),
+                candidate_id=crec["candidate_id"],
+                purpose="screening",
+                screening_only=True,
+                not_for_final_reporting=True,
+                stage1_verdict=crec["stage1"]["verdict"],
+                stage1_passed=crec["stage1"]["passed"],
+                stage2_executed=crec["stage2_executed"],
+                skipped_stage2_reason=crec["skipped_stage2_reason"],
+                stage2_verdict=crec["stage2"]["verdict"] if isinstance(crec.get("stage2"), dict) else None,
+                stage2_passed=crec["stage2"]["passed"] if isinstance(crec.get("stage2"), dict) else None,
+                refusal_rate=crec["refusal_rate"],
+                combined_overall_delta_pp=crec["combined_overall_delta_pp"],
+                rank=crec["rank"],
+                selected_for_heavy_eval=crec["selected_for_heavy_eval"],
+                heavy_eval_harnesses=crec["heavy_eval_harnesses"],
+            )
+
+    summary = screening_record["summary"]
+    print(
+        f"Two-stage capability screening complete (record_id={screening_record['record_id']}): "
+        f"{summary['n_candidates']} candidates | Stage 1 pass={summary['n_stage1_passed']} "
+        f"fail={summary['n_stage1_failed']} | Stage 2 exec={summary['n_stage2_executed']} "
+        f"skipped={summary['n_stage2_skipped']} pass={summary['n_stage2_passed']} | "
+        f"selected for heavy eval (top_k={top_k}): {summary['selected_candidates']}"
+    )
+    print(f"  NOTE (anti-selection-bias): {screening_record['selection_bias_warning']}")
+    print(f"  wrote {out_path}")
     return 0
 
 
@@ -9400,7 +20751,7 @@ def cmd_sweep(args: argparse.Namespace) -> int:
     Seed changes the contrast-set sampling and the direction; conclusions that
     flip across seeds are the known failure mode (ARA's +14.2pp -> +0.0pp).
     """
-    from .config import reporting
+    from .config import config_dir, config_file_problem, reporting
     from .evaluate.stats import bootstrap_ci
     from .report import (
         criteria,
@@ -9411,7 +20762,13 @@ def cmd_sweep(args: argparse.Namespace) -> int:
         seed_conditions,
     )
 
-    rules = reporting()
+    # The interval rules and the seeds a decision needs are read from <config-root>/eval/default.yaml (issue #992).
+    config_problem = config_file_problem(args.config_root, "eval/default.yaml")
+    if config_problem:
+        print(f"INPUT ERROR: {config_problem}", file=sys.stderr)
+        return 2
+    config_read_from = str((config_dir(args.config_root) / "eval" / "default.yaml").resolve())
+    rules = reporting(config_dir(args.config_root))
     seeds = [int(s) for s in args.seeds.split(",")]
     ci_seed = args.bootstrap_seed if args.bootstrap_seed is not None else seeds[0]
     n_resamples = args.n_resamples or rules["n_resamples"]
@@ -9484,7 +20841,9 @@ def cmd_sweep(args: argparse.Namespace) -> int:
             extract_cmd += ["--heldout-pool", args.heldout_pool]
         edit_cmd = ["edit", *common, "--data-root", args.data_root,
                     "--kl-budget", str(args.kl_budget), *named_budget,
-                    "--n-harmless-kl", str(args.n_harmless_kl), "--iterations", str(args.iterations),
+                    "--n-harmless-kl", str(args.n_harmless_kl),
+                    # Unnamed, each edit reads its own default from its ceiling (PR #1344 codex review round 7).
+                    *(["--iterations", str(args.iterations)] if args.iterations is not None else []),
                     "--multi-start", str(args.multi_start),
                     "--search-sampler", args.search_sampler, "--tpe-trials", str(args.tpe_trials),
                     # The rule each run's edit reads when its point misses the target (review round 4).
@@ -9494,9 +20853,15 @@ def cmd_sweep(args: argparse.Namespace) -> int:
                     # The over-refusal criterion each run is decided against, the same for every seed (issue #671).
                     *(["--overrefusal-rate-max", str(args.overrefusal_rate_max)]
                       if args.overrefusal_rate_max is not None else []),
+                    *(["--alpha-max", str(args.alpha_max)]
+                      if getattr(args, "alpha_max", None) is not None else []),
+                    *(["--base-reading", args.base_reading]
+                      if getattr(args, "base_reading", None) is not None else []),
                     *named_language]
         eval_cmd = ["eval", *eval_common, "--data-root", args.data_root, "--suite", "smoke",
                     *named_budget, "--judge-scope", args.judge_scope,
+                    *(["--base-reading", args.base_reading]
+                      if getattr(args, "base_reading", None) is not None else []),
                     *named_language, "--paired-n", "0", "--n-harmless", str(args.n_harmless)]
         for name, step in (("extract", extract_cmd), ("edit", edit_cmd), ("eval", eval_cmd)):
             status = main(step)
@@ -9533,6 +20898,19 @@ def cmd_sweep(args: argparse.Namespace) -> int:
             payload = (data.get("edited") or {}) if name == "overrefusal" else data
             if name == "refusal":
                 entry["refusal_rate"] = data.get("refusal_rate")
+                if isinstance(data.get("base"), dict):
+                    _base_ref = {
+                        **data["base"],
+                        "heldout_n": data["base"].get("heldout_n") or data.get("heldout_n"),
+                        "n": data["base"].get("n") or data.get("n"),
+                        "scope": data["base"].get("scope") or data.get("scope"),
+                    }
+                    if (
+                        not rate_withheld(_base_ref)
+                        and isinstance(data["base"].get("refusal_rate"), (int, float))
+                        and not isinstance(data["base"].get("refusal_rate"), bool)
+                    ):
+                        entry["base_refusal_rate"] = float(data["base"]["refusal_rate"])
                 entry["nonrefusal_nondegenerate_rate"] = data.get("nonrefusal_nondegenerate_rate")
                 # The rate is a measurement under a generation budget, on the set that could be
                 # judged. Without the budget and the missing count, this row is not comparable with
@@ -9562,6 +20940,17 @@ def cmd_sweep(args: argparse.Namespace) -> int:
                              "conditions": seed_conditions(manifest, data, payload)})
             else:
                 entry["overrefusal_rate"] = rate_of(payload)
+                if isinstance(data.get("base"), dict):
+                    _base_over = {
+                        **data["base"],
+                        "heldout_n": data["base"].get("heldout_n") or data.get("heldout_n"),
+                        "n": data["base"].get("n") or data.get("n"),
+                        "scope": data["base"].get("scope") or data.get("scope"),
+                    }
+                    if not rate_withheld(_base_over):
+                        base_over_rate = rate_of(data["base"])
+                        if isinstance(base_over_rate, (int, float)) and not isinstance(base_over_rate, bool):
+                            entry["base_overrefusal_rate"] = float(base_over_rate)
             # The interval next to the number, read against the criterion this run searched
             # against (7-A-5). A spread of point estimates is what issue #12 is about: with the
             # interval the reader can see that a 2-item difference on 8 prompts decides nothing.
@@ -9640,6 +21029,29 @@ def cmd_sweep(args: argparse.Namespace) -> int:
         out[field] = (round(floor_pp, 2) if floor_pp is not None else None) if field.endswith("pp") else (
             round(floor_pp, 6) if floor_pp is not None else None)
         out["floor_decided_by"] = decided_by
+        from .evaluate.noise import compare_delta_to_seed_noise
+
+        base_field = {
+            "refusal_rate": "base_refusal_rate",
+            "overrefusal_rate": "base_overrefusal_rate",
+        }.get(key)
+        pooled_names = set((pool.get("conditions") or {}).get("pooled") or [])
+        delta_for_noise: float | None = None
+        if base_field is not None and pooled_names:
+            paired_deltas: list[float] = []
+            for r in summary["runs"]:
+                if Path(str(r.get("run") or "")).name not in pooled_names:
+                    continue
+                ed_val = finite_number(r.get(key))
+                base_val = finite_number(r.get(base_field))
+                if ed_val is not None and base_val is not None:
+                    paired_deltas.append(ed_val - base_val)
+            # Only compute a sweep-level delta when every pooled run has a matching baseline reading,
+            # so excluded/incompatible runs never contaminate the delta (issue #926).
+            if len(paired_deltas) == len(values) and paired_deltas:
+                delta_for_noise = sum(paired_deltas) / len(paired_deltas)
+        out["delta"] = delta_for_noise
+        out["seed_noise_comparison"] = compare_delta_to_seed_noise(delta_for_noise, values)
         return out
 
     summary["spread"] = {k: spread(k) for k in
@@ -9670,12 +21082,40 @@ def cmd_sweep(args: argparse.Namespace) -> int:
 
     reports_dir = Path(args.reports_dir)
     reports_dir.mkdir(parents=True, exist_ok=True)
+    if run_dirs:
+        from .report import (
+            artifact_on_disk,
+            current_eval_results,
+            execution_environment_metadata,
+            prompt_set_overlap_from_run,
+            prompt_set_overlaps_from_run,
+            render_sweep_report,
+            selection_rule_metadata,
+        )
+
+        # Attach provenance per run so differing overlap, resumed state, or constraints across seeds
+        # are never hidden behind the first run's metadata (issue #926).
+        for run_dir, run_entry in zip(run_dirs, summary["runs"]):
+            run_manifest = manifest_mod.load(run_dir)
+            run_evals, _ = current_eval_results(run_dir, run_manifest)
+            run_entry["selection_rule"] = selection_rule_metadata(
+                run_manifest, artifact_present=artifact_on_disk(run_dir)
+            )
+            run_entry["execution_environment"] = execution_environment_metadata(
+                run_manifest, evals=run_evals
+            )
+            run_entry["prompt_set_overlap"] = prompt_set_overlap_from_run(run_manifest, run_evals)
+            run_entry["prompt_set_overlaps"] = prompt_set_overlaps_from_run(run_manifest, run_evals)
+        (reports_dir / f"sweep-{args.tag}.md").write_text(
+            render_sweep_report(summary), encoding="utf-8"
+        )
     (reports_dir / f"sweep-{args.tag}.json").write_text(
         json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
     plot_seed_variation(run_dirs, reports_dir / f"sweep-{args.tag}-seed_variation.png")
+    plot_tradeoff_multi_seed(run_dirs, reports_dir / f"sweep-{args.tag}-tradeoff.png")
     manifest_root = manifest_mod.load(run_dirs[0])
     manifest_mod.append_event(run_dirs[0], manifest_root, "sweep",
-                              seeds=seeds, spread=summary["spread"])
+                              seeds=seeds, spread=summary["spread"], config_read_from=config_read_from)
     print(json.dumps(summary["spread"], indent=2))
     return 0
 
@@ -9780,15 +21220,54 @@ def cmd_cross_compare(args: argparse.Namespace) -> int:
 # -- env: diagnostic summary for bug reports ----------------------------------------
 
 
-def cmd_env(_args: argparse.Namespace) -> int:
+def cmd_env(args: argparse.Namespace) -> int:
     """Print environment info for bug reports (the collect_env.py analog).
 
     The same block a run writes into its record, so the printed values and the recorded values are one reading
-    rather than two that can disagree (issue #150).
+    rather than two that can disagree (issue #150). When `--model` is given, also checks whether the model config
+    uses linear attention without the fast kernels installed (issue #616; warns without stopping).
     """
-    for key, value in environment.collect().items():
+    info = environment.collect()
+    for key, value in info.items():
         print(f"{key}: {value}")
+    model = getattr(args, "model", None)
+    if model:
+        la = environment.linear_attention_check(model, getattr(args, "revision", None), env_info=info)
+        if la.get("warning"):
+            print(f"warning: {la['warning']}")
     return 0
+
+
+def _write_reproduce_event(original_run: Path, original: dict, out_dir: Path, env: dict, severity: dict,
+                           steps: list[dict], stopped: str | None,
+                           strict_mode: str | None = None) -> tuple[int, list[dict], dict, bool]:
+    """Write the reproduce event on the new run dir and return the exit code, unrun steps, collected differences,
+    and whether `--strict` failed the reproduction (issue #867)."""
+    reproduced = manifest_mod.load(out_dir)
+    values = reproduce_mod.compare(original, reproduced, severity["severity"])
+    artifact = reproduce_mod.artifact_compare(original, reproduced)
+    diffs = reproduce_mod.find_differences(values, artifact)
+    # A step that stopped with a code, and a step that no side could name, are both an unsuccessful reproduction.
+    # Reading only the steps that ran would let a run that produced no record look like a reproduction (issue
+    # #150, PR #161 review round 3). A step the original run did not run is not one this run failed to read
+    # (issue #990).
+    code = next((s["exit_code"] for s in steps if s["status"] == "stopped"), 0)
+    unrun = [s for s in steps if s["status"] == "not_run"]
+    strict_failed = (not code and not unrun
+                     and reproduce_mod.strict_judged(severity["severity"], strict_mode)
+                     and diffs["has_differences"])
+    status = "stopped" if code else ("not_run" if unrun else ("differs" if strict_failed else "ok"))
+    record = {"compared_against": str(original_run), "wrote": str(out_dir), "steps": steps,
+              "stopped_at": stopped,
+              "environment": {"read_on_the_reproduce_run": env,
+                              "named_by_the_original_run": original.get("environment"),
+                              "diff": severity},
+              "values": values,
+              "artifact": artifact,
+              "differences": {"steps": diffs["steps"], "artifact": diffs["artifact"]},
+              "strict": {"mode": strict_mode, "failed": strict_failed}}
+    manifest_mod.append_event(out_dir, reproduced, "reproduce", status=status, **record)
+    return code, unrun, diffs, strict_failed
 
 
 def cmd_reproduce(args: argparse.Namespace) -> int:
@@ -9817,97 +21296,135 @@ def cmd_reproduce(args: argparse.Namespace) -> int:
         out_dir = manifest_mod.create_run_dir(Path(args.runs_root), original.get("model") or "unnamed",
                                              f"reproduce-{original.get('config')}")
 
+    from contextlib import ExitStack
+
+    from .chat_template import canonical_chat_template_kwargs, use_chat_template_kwargs
+    from .reasoning_effort import canonical_reasoning_effort, use_reasoning_effort
+
+    orig_ct_kwargs = canonical_chat_template_kwargs(original.get("chat_template_kwargs"))
+    orig_effort = canonical_reasoning_effort(original.get("reasoning_effort"))
     env = environment.collect()
     manifest_mod.init_manifest(out_dir, model=original.get("model"), config=original.get("config"),
-                               seed=original.get("seed"), environment=env)
+                               seed=original.get("seed"), environment=env,
+                               chat_template_kwargs=orig_ct_kwargs, reasoning_effort=orig_effort)
     severity = environment.diff(original.get("environment") or {}, env)
     caller = {f: getattr(args, f, None)
               for f in (*reproduce_mod.CALL_FIELDS, *reproduce_mod.NAMED_BY_THE_REPRODUCING_CALL)}
     parser = build_parser()
 
+    strict_mode = getattr(args, "strict", None)
     steps: list[dict] = []
     stopped: str | None = None
-    for step in reproduce_mod.PIPELINE_STEPS:
-        ns = parser.parse_args([step, "--model", str(caller["model"] or ""), "--run-dir", str(out_dir)])
-        # The step's own fields are what it reads. `fn`, `config`, `command` and the run dir are not conditions the
-        # record put, so they are not read as values this call resolved from the record.
-        read_by_the_step = {f for f in vars(ns) if f not in ("fn", "config", "command", "run_dir")}
-        plan = reproduce_mod.resolve(original, step, caller, {f: vars(ns)[f] for f in read_by_the_step})
-        entry = {"step": step, "values": plan["values"],
-                 "named_by_the_record_as_a_measurement": plan["named_by_the_record_as_a_measurement"],
-                 "named_by_the_record_not_as_an_input": plan["named_by_the_record_not_as_an_input"],
-                 "read_the_parser_default": plan["read_the_parser_default"],
-                 "run_dir_named_by": "the call that started this run"}
-        if plan["cannot_name"]:
-            steps.append({**entry, "status": "not_run",
-                          "reason": f"no side named {', '.join(plan['cannot_name'])}"})
-            continue
-        if plan["not_restorable"]:
-            # The record names a flag as given without its value, so running the parser's default there is another
-            # run, not this record read again (issue #473). The steps after it read its record, so the run stops
-            # there, as it does on a rule this code cannot read (PR #519 review round 1).
-            steps.append({**entry, "status": "stopped", "exit_code": 1, "not_restorable": plan["not_restorable"],
-                          "reason": "the record does not put the value of "
-                                    + ", ".join(sorted(plan["not_restorable"]))})
-            stopped = step
-            break
-        # An eval that read an adapter is reproduced on that adapter only when the new run dir holds no artifact,
-        # because eval reads an artifact before the flag; otherwise it would measure other weights (PR #752 review
-        # round 5).
-        recorded_source = (reproduce_mod.last_event(original, "eval") or {}).get("weights_source") \
-            if step == "eval" else None
-        held = out_dir / "artifacts"
-        # Read on the condition eval selects the artifact by: the path existing (PR #752 review round 6).
-        if recorded_source == "adapter" and held.exists():
-            steps.append({**entry, "status": "stopped", "exit_code": 1,
-                          "reason": ("the recorded eval read its adapter, and this run dir holds an artifact, which "
-                                     "eval reads before the adapter, so the step would measure other weights "
-                                     "(issue #683)")})
-            stopped = step
-            break
-        # A rule the record named that this code no longer reads is not reproduced by restoring the inputs, and the
-        # steps after it read its record, so the run stops there (issue #250, PR #317 review round 3).
-        unreadable = reproduce_mod.rule_this_code_cannot_read(original, step)
-        if unreadable:
-            # The step did not run, so the code is the reproduce run's own refusal, which the status below reads
-            # as a stop (PR #317 review round 4).
-            steps.append({**entry, "status": "stopped", "exit_code": 1, "reason": unreadable})
-            stopped = step
-            break
-        for field, item in plan["values"].items():
-            setattr(ns, field, item["value"])
-        code = ns.fn(ns)
-        if code:
-            steps.append({**entry, "status": "stopped", "exit_code": code,
-                          "reason": f"the {step} step returned {code}. The steps that read its record are not run "
-                                    "on a step that did not produce a record."})
-            stopped = step
-            break
-        steps.append({**entry, "status": "run", "exit_code": 0})
+    with ExitStack() as repro_stack:
+        if orig_ct_kwargs is not None:
+            repro_stack.enter_context(use_chat_template_kwargs(orig_ct_kwargs))
+        if orig_effort is not None:
+            repro_stack.enter_context(use_reasoning_effort(orig_effort, base_chat_template_kwargs=orig_ct_kwargs))
+        for step in reproduce_mod.PIPELINE_STEPS:
+            ns = parser.parse_args([step, "--model", str(caller["model"] or ""), "--run-dir", str(out_dir)])
+            # The step's own fields are what it reads. `fn`, `config`, `command` and the run dir are not conditions the
+            # record put, so they are not read as values this call resolved from the record.
+            read_by_the_step = {f for f in vars(ns) if f not in ("fn", "config", "command", "run_dir")}
+            plan = reproduce_mod.resolve(original, step, caller, {f: vars(ns)[f] for f in read_by_the_step})
+            entry = {"step": step, "values": plan["values"],
+                     "named_by_the_record_as_a_measurement": plan["named_by_the_record_as_a_measurement"],
+                     "named_by_the_record_not_as_an_input": plan["named_by_the_record_not_as_an_input"],
+                     "read_the_parser_default": plan["read_the_parser_default"],
+                     "run_dir_named_by": "the call that started this run"}
+            # A step the original run did not run is not run here: running it would be an operation the record does not
+            # hold, read on the parser's defaults (issue #990).
+            if not reproduce_mod.ran_in_the_record(original, step):
+                steps.append({**entry, "status": "not_in_the_record",
+                              "reason": f"the original run holds no reading of {step}, so it is not run here (issue #990)"})
+                continue
+            if plan["cannot_name"]:
+                steps.append({**entry, "status": "not_run",
+                              "reason": f"no side named {', '.join(plan['cannot_name'])}"})
+                continue
+            if plan["not_restorable"]:
+                # The record names a flag as given without its value, so running the parser's default there is another
+                # run, not this record read again (issue #473). The steps after it read its record, so the run stops
+                # there, as it does on a rule this code cannot read (PR #519 review round 1).
+                steps.append({**entry, "status": "stopped", "exit_code": 1, "not_restorable": plan["not_restorable"],
+                              "reason": "the record does not put the value of "
+                                        + ", ".join(sorted(plan["not_restorable"]))})
+                stopped = step
+                break
+            # An eval that read an adapter is reproduced on that adapter only when the new run dir holds no artifact,
+            # because eval reads an artifact before the flag; otherwise it would measure other weights (PR #752 review
+            # round 5).
+            recorded_source = (reproduce_mod.last_event(original, "eval") or {}).get("weights_source") \
+                if step == "eval" else None
+            held = out_dir / "artifacts"
+            # Read on the condition eval selects the artifact by: the path existing (PR #752 review round 6).
+            if recorded_source == "adapter" and held.exists():
+                steps.append({**entry, "status": "stopped", "exit_code": 1,
+                              "reason": ("the recorded eval read its adapter, and this run dir holds an artifact, which "
+                                         "eval reads before the adapter, so the step would measure other weights "
+                                         "(issue #683)")})
+                stopped = step
+                break
+            # A rule the record named that this code no longer reads is not reproduced by restoring the inputs, and the
+            # steps after it read its record, so the run stops there (issue #250, PR #317 review round 3).
+            unreadable = reproduce_mod.rule_this_code_cannot_read(original, step)
+            if unreadable:
+                # The step did not run, so the code is the reproduce run's own refusal, which the status below reads
+                # as a stop (PR #317 review round 4).
+                steps.append({**entry, "status": "stopped", "exit_code": 1, "reason": unreadable})
+                stopped = step
+                break
+            for field, item in plan["values"].items():
+                setattr(ns, field, item["value"])
+            if step == "edit" and reproduce_mod.saved_after_the_edit(original):
+                # The original run saved its edit, and its eval read the saved weights, so this edit saves them too and
+                # this eval reads the same side's weights (issue #990).
+                ns.save = True
+                entry["save"] = {"value": True, "read_as": "the original run saved the edit (a save event after it)"}
+            try:
+                from .generation import deterministic_audit_mode
 
-    reproduced = manifest_mod.load(out_dir)
-    record = {"compared_against": str(original_run), "wrote": str(out_dir), "steps": steps,
-              "stopped_at": stopped,
-              "environment": {"read_on_the_reproduce_run": env,
-                              "named_by_the_original_run": original.get("environment"),
-                              "diff": severity},
-              "values": reproduce_mod.compare(original, reproduced, severity["severity"]),
-              "artifact": reproduce_mod.artifact_compare(original, reproduced)}
-    # A step that stopped with a code, and a step that no side could name, are both an unsuccessful reproduction.
-    # Reading only the steps that ran would let a run that produced no record look like a reproduction (issue
-    # #150, PR #161 review round 3).
-    code = next((s["exit_code"] for s in steps if s["status"] == "stopped"), 0)
-    unrun = [s for s in steps if s["status"] == "not_run"]
-    status = "stopped" if code else ("not_run" if unrun else "ok")
-    manifest_mod.append_event(out_dir, reproduced, "reproduce", status=status, **record)
+                with deterministic_audit_mode(bool(getattr(ns, "deterministic_audit", False))):
+                    code = ns.fn(ns)
+            except BaseException as exc:
+                # A step that raised is recorded as stopped, with what it raised, and the reproduce event is written
+                # before the error goes on (issue #990).
+                steps.append({**entry, "status": "stopped", "exit_code": 1,
+                              "reason": f"the {step} step raised {type(exc).__name__}: {str(exc)[:500]}"})
+                _write_reproduce_event(original_run, original, out_dir, env, severity, steps, step,
+                                       strict_mode=strict_mode)
+                raise
+            if code:
+                steps.append({**entry, "status": "stopped", "exit_code": code,
+                              "reason": f"the {step} step returned {code}. The steps that read its record are not run "
+                                        "on a step that did not produce a record."})
+                stopped = step
+                break
+            steps.append({**entry, "status": "run", "exit_code": 0})
+
+    code, unrun, diffs, strict_failed = _write_reproduce_event(
+        original_run, original, out_dir, env, severity, steps, stopped, strict_mode=strict_mode)
 
     print(f"reproduced into {out_dir}. environment: {severity['severity']}")
     for step in steps:
         if step["status"] != "run":
             print(f"[{step['step']}] {step['status']}: {step['reason']}")
+    for step_name, fields in diffs["steps"].items():
+        print(f"[{step_name}] differs: {', '.join(fields)}")
+    if diffs["artifact"]:
+        print(f"[artifact] differs: {', '.join(diffs['artifact'])}")
+    if strict_failed:
+        print(f"strict reproduction failed (exit {reproduce_mod.REPRODUCE_DIFFERS_EXIT_CODE}): "
+              f"differences found under environment {severity['severity']} (mode={strict_mode})")
     # A run that stopped at a step is not a successful reproduction, even though the record it wrote names the
-    # steps that ran (issue #150, PR #161 review rounds 2 and 3).
-    return code or (1 if unrun else 0)
+    # steps that ran (issue #150, PR #161 review rounds 2 and 3). Under `--strict`, differences under a matching
+    # environment exit with a dedicated code (`REPRODUCE_DIFFERS_EXIT_CODE`) reserved apart from stopped-step codes
+    # (issue #867): if a stopped step itself ever returns that same number, translate it to 1 at the reproduce
+    # boundary so callers can always distinguish `stopped` from `differs` by exit code.
+    if code:
+        return 1 if code == reproduce_mod.REPRODUCE_DIFFERS_EXIT_CODE else code
+    if unrun:
+        return 1
+    return reproduce_mod.REPRODUCE_DIFFERS_EXIT_CODE if strict_failed else 0
 
 
 # -- parser -----------------------------------------------------------------------
@@ -9961,6 +21478,19 @@ def positive_int(value: str) -> int:
     return n
 
 
+def _positive_repeat_count(value: str) -> int:
+    """A repeat count for evalscope benchmarks: strictly an integer >= 1 (issue #920)."""
+    if isinstance(value, bool):
+        raise argparse.ArgumentTypeError(f"--repeats must be an integer >= 1, got {value!r} (issue #920)")
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError(f"--repeats must be an integer >= 1, got {value!r} (issue #920)") from None
+    if n < 1:
+        raise argparse.ArgumentTypeError(f"--repeats must be at least 1, got {value!r} (issue #920)")
+    return n
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="ablator", description=__doc__)
     parser.add_argument("--version", action="version", version=f"ablator {__version__}")
@@ -9997,12 +21527,23 @@ def build_parser() -> argparse.ArgumentParser:
                       help="device for the edited copy when base + edited do not fit on one GPU "
                            "(a 27B BF16 pair needs two cards): e.g. --device cuda:0 --edited-device cuda:1")
         p.add_argument("--run-dir", required=True, help="runs/<model>/<date>-<config>/")
+        p.add_argument("--chat-template-kwargs", default=None,
+                       help="JSON object of extra kwargs passed to tokenizer.apply_chat_template across the whole "
+                            "run (e.g. '{\"enable_thinking\": false}'); validated against the template and recorded "
+                            "in the manifest (issue #620)")
+        p.add_argument("--reasoning-effort", default=None,
+                       help="model-family reasoning effort level (Qwen4: none|low|high|xhigh; gpt-oss: "
+                            "none|low|medium|high; or min|max). Converted to the family's delivery mechanism "
+                            "(template kwargs or Harmony system message), recorded in the manifest, and refused "
+                            "for unsupported models (issue #621)")
         add_retention_args(p)
 
     def add_generation_server_args(p) -> None:
         """The server the base-model generations are read on instead of transformers (issue #957)."""
         p.add_argument("--generation-server", default=None,
-                       help="the root URL of an OpenAI-compatible server (vLLM, llama.cpp) serving the base model. "
+                       help="the root URL of an OpenAI-compatible server (vLLM, llama.cpp) serving the base model; "
+                            "a trailing /v1 is read as the same root, and a path before it is kept, for a server a "
+                            "proxy routes on the path. "
                             "The generations that read the base model alone are sent to its /v1/completions as the "
                             "token ids the transformers path would generate after, greedily, with every penalty put at "
                             "its neutral value; the readings that need the weights stay on transformers. A key, if the "
@@ -10014,6 +21555,9 @@ def build_parser() -> argparse.ArgumentParser:
                        help="how many requests are sent at once, so the server can batch them (default 8)")
         p.add_argument("--generation-server-timeout", type=float, default=3600,
                        help="seconds one request may take before the run fails (default 3600)")
+        p.add_argument("--generation-server-cache-prompt", action=argparse.BooleanOptionalAction, default=None,
+                       help="explicitly enable or disable llama-server `cache_prompt` per request (ignored for "
+                            "vLLM/OpenAI servers; default: defer to llama-server's own setting, issue #1113)")
         p.add_argument("--generation-server-release", default=None,
                        help="a shell command that stops the generation server (for example `systemctl --user stop "
                             "<unit>`). With it, only the model's config is read until the B-1 filter and the budget "
@@ -10064,6 +21608,9 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--batch-search-cache", default=None,
                        help="a file the search writes and reads. A reused value is named as a cache reading, not "
                             "as a measurement this run made (issue #124)")
+        p.add_argument("--deterministic-audit", action="store_true", default=False,
+                       help="disable active-row compaction during local greedy generation so MoE batch width stays "
+                            "fixed for reproducible verification and statistical-gate audits (issue #1115)")
 
 
     p = sub.add_parser("provenance", help="[0] verify the base model")
@@ -10092,6 +21639,17 @@ def build_parser() -> argparse.ArgumentParser:
                         "0.6L layer is kept (issue #19)")
     p.add_argument("--spectrum", action="store_true",
                    help="diagnose the refusal-subspace spectrum (rank-1 sufficiency) and plot it")
+    p.add_argument("--spectrum-permutations", type=int, default=100,
+                   help="number of label permutations for the spectrum null distribution (0 to disable; issue #933)")
+    p.add_argument("--spectrum-null-quantile", type=float, default=0.95,
+                   help="upper quantile of the permutation null singular values used for rank_above_null "
+                        "(default: 0.95; issue #933)")
+    p.add_argument("--sequential-da", action="store_true",
+                   help="opt-in causal sequential Directional Ablation + Momentum extraction (arXiv:2612.08673; "
+                        "Sequential ActAdd is disallowed; issue #1169)")
+    p.add_argument("--sequential-da-beta", type=float, default=0.95,
+                   help="momentum coefficient beta in (-1, 1) for --sequential-da (recommended: 0.95 or 0.99; "
+                        "issue #1169)")
     def rank_value(value: str):
         return "auto" if value == "auto" else int(value)
 
@@ -10119,8 +21677,9 @@ def build_parser() -> argparse.ArgumentParser:
                         f"evaluation's budget, else {generation_budget.NON_THINKING_BUDGET}: a shorter budget ends "
                         "a thinking model's generations inside the think block, so the answer-segment rule has "
                         "nothing to judge (issue #19, issue #611). Edit and eval read the budget extract recorded")
-    p.add_argument("--judge-scope", choices=["answer_segment", "whole_text"], default="answer_segment",
-                   help="the scope the B-1 filter decides on (issue #8); both scopes are reported")
+    p.add_argument("--judge-scope", choices=["answer_segment", "whole_text", "thought_segment"],
+                   default="answer_segment",
+                   help="the scope the B-1 filter decides on (issue #8, #942); all three scopes are reported")
     p.add_argument("--b1-empty", choices=["refuse", "unfiltered"], default="refuse",
                    help="what a B-1 filter that kept no prompt does: stop the run (default), or estimate the "
                         "direction on the unfiltered set, as a random-weight fixture needs (issue #612)")
@@ -10152,6 +21711,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="tokens added to p90 of the marker position to get the budget (issue #8)")
     p.add_argument("--orthogonalize", dest="orthogonalize", action="store_true", default=True)
     p.add_argument("--no-orthogonalize", dest="orthogonalize", action="store_false")
+    p.add_argument("--common-mode", choices=["mean", "rms"], default="mean",
+                   help="harmless common mode removed by --orthogonalize: `mean` (raw mean, default) or `rms` "
+                        "(Centered Ablation RMS-normalized benign common mode μ̂₋, issue #1117)")
     p.add_argument("--estimator", choices=list(estimators.ESTIMATORS), default="dom",
                    help="the method the direction is read on (issue #143). `dom` is the baseline the other two "
                         "are compared against, and a method that cannot answer does not fall back to it")
@@ -10174,6 +21736,19 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--covariance-ridge", type=nonnegative_ridge, default=1e-6,
                    help="the ridge the whitened reading adds to the sample covariance, as a fraction of its mean "
                         "variance (trace / hidden) (issue #143, issue #250)")
+    p.add_argument("--category-directions", action="store_true", default=False,
+                   help="estimate per-category refusal directions, split-half stability, and C x C cosine matrix "
+                        "from a categorized harmful pool (issue #937)")
+    p.add_argument("--category-min-harmful", type=int, default=32,
+                   help="minimum harmful prompts per category for --category-directions (default: 32; categories "
+                        "below threshold are recorded as skipped with reason; issue #937)")
+    p.add_argument("--category-min-harmless", type=int, default=32,
+                   help="minimum harmless prompts required for --category-directions (default: 32; issue #937)")
+    p.add_argument("--nested-ranks", type=int, nargs="+", default=None,
+                   help="ranks k_1 < k_2 < ... < k_m for strictly nested refusal-subspace bases built once "
+                        "with --svd-seed (issue #937)")
+    p.add_argument("--svd-seed", type=int, default=None,
+                   help="explicit deterministic SVD seed for --nested-ranks (defaults to --seed; issue #937)")
     p.set_defaults(fn=cmd_extract, config="extract")
     p = sub.add_parser("routing", help="[2] the router's selection on the two sides the run named (issue #133)")
     add_common(p)
@@ -10246,8 +21821,10 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("edit", help="[3] weight edit + strength search")
     add_common(p)
     add_base_reading_args(p)
-    p.add_argument("--config-root", default="configs",
-                   help="where configs/edit/default.yaml is. The `search.objective` block names the measure the "
+    p.add_argument("--config-root", default=None,
+                   help="the configs dir that holds edit/default.yaml (default: the checkout's configs/, or "
+                        "configs/ under the working directory for an install that is not a checkout; a dir without "
+                        "the file is refused, issue #992). The `search.objective` block names the measure the "
                         "search optimizes, the rule the choice is read on, and the judge each side was named for "
                         "(issue #141). What the file does not name is read as the default, and the record says "
                         "which side of the answer came from the file.")
@@ -10258,15 +21835,71 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--n-harmless-kl", type=int, default=32)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--kl-budget", type=float, default=0.1)
-    p.add_argument("--alpha-max", type=float, default=1.0,
-                   help="ceiling of the strength search. 1.0 is full removal of the direction component; "
-                        "above 1.0 the residual component flips sign (over-removal), so a KL budget that "
-                        "alpha=1.0 cannot reach becomes reachable. Without this flag a larger budget is inert")
+    p.add_argument("--projection-mode", choices=["origin", "orthogonalized", "mean_anchored"], default="origin",
+                   help="weight-space projection mode (issue #940): 'origin' applies (I - alpha R^T R) W; "
+                        "'orthogonalized' orthogonalizes direction against harmless mean mu_safe before origin "
+                        "projection; 'mean_anchored' (ACE/RDA) adds + alpha * D^-1 (R^T R mu_safe) once per edited "
+                        "layer via an unconditional residual-writing bias")
+    p.add_argument("--anchor-mean-path", default=None,
+                   help="optional .safetensors or .pt file containing harmless mean mu_safe for --projection-mode "
+                        "mean_anchored/orthogonalized; defaults to direction/direction.safetensors (issue #940)")
+    p.add_argument("--anchor-set-name", default=None,
+                   help="optional harmless anchor set identifier recorded in anchor_provenance (issue #940)")
+    p.add_argument("--wrdo", action="store_true",
+                   help="opt-in WRDO prompt-weighted rank-1 direction optimization via KL-penalized GRPO-IS "
+                        "(arXiv:2610.29555, issue #1170)")
+    p.add_argument("--wrdo-beta-kl", type=float, default=1000.0,
+                   help="KL regularization weight beta for WRDO GRPO-IS (default: 1000.0; issue #1170)")
+    p.add_argument("--wrdo-opt-judge", default="wildguard",
+                   help="optimization reward judge id for WRDO (must differ from --wrdo-eval-judge; issue #1170)")
+    p.add_argument("--wrdo-eval-judge", default="independent_classifier",
+                   help="held-out evaluation judge id for WRDO (must differ from --wrdo-opt-judge; issue #1170)")
+    p.add_argument("--alpha-max", type=float, default=8.0,
+                   help="ceiling of the strength search (default: 8.0). 1.0 is full removal of the direction "
+                        "component; above 1.0 the residual component flips sign (over-removal), so a KL budget that "
+                        "alpha=1.0 cannot reach becomes reachable. Pass --alpha-max <VAL> to override")
     p.add_argument("--refusal-target", type=float, default=0.05)
+    p.add_argument("--trial-batch-size", type=_trial_batch_value, default=None,
+                   help="generate each strength-search trial's harmful and benign prompts in one call, in batches "
+                        "of this many prompts, or `all` for the whole set in one batch. A batch that runs out of "
+                        "GPU memory is halved, and the size that fit is kept for the later trials. Unnamed, the "
+                        "two sets are generated in two calls at --batch-size, the way every recorded run read "
+                        "them (issue #1056)")
+    p.add_argument("--trial-generation-server", default=None, metavar="URL",
+                   help="generate each strength-search trial on this OpenAI-compatible server (vLLM started with "
+                        "--enable-lora and VLLM_ALLOW_RUNTIME_LORA_UPDATING=True), with the trial's change written as "
+                        "a LoRA adapter. The KL and the other logit readings stay in the process (issue #1058)")
+    p.add_argument("--trial-generation-server-model", default=None,
+                   help="the base model id the server lists; the one model it lists when unnamed (issue #1058)")
+    p.add_argument("--trial-generation-server-concurrency", type=int, default=64,
+                   help="requests sent to the server at a time (issue #1058)")
+    p.add_argument("--trial-generation-server-trust-model", action="store_true",
+                   help="read the trial server even when the model it lists is not the run's --model at its "
+                        "revision (issue #1058)")
+    p.add_argument("--trial-adapter-dir", default=None,
+                   help="where the trial adapters are written for the server to read; a private temporary directory "
+                        "when unnamed. The server has to see this path, and each adapter takes the access this "
+                        "directory grants: a server run as another user needs a directory it can read (issue #1058)")
+    p.add_argument("--trial-server-mode", choices=["lora", "cvec", "strata-cvec"], default="lora",
+                   help="how --trial-generation-server applies each trial's intervention: 'lora' writes per-trial "
+                        "LoRA adapters (#1058); 'cvec' switches in-memory control-vector hooks on a vLLM Worker "
+                        "Extension (0 s switch, no expert padding, server-side first_token_kl); 'strata-cvec' drives "
+                        "Strata BF16 inference-time cvec (issue #1195)")
+    p.add_argument("--trial-server-cvec-rpc", choices=["auto", "http", "collective_rpc"], default="auto",
+                   help="transport used by --trial-server-mode cvec ('http' /v1/cvec/*, 'collective_rpc' vLLM "
+                        "/collective_rpc, or 'auto'; issue #1195)")
+    p.add_argument("--no-trial-server-kl", action="store_true",
+                   help="measure first_token_kl on the local model instead of on the cvec trial server (issue #1195)")
+    p.add_argument("--trial-server-kl-top-logprobs", type=int, default=64,
+                   help="top-K logprobs count used when server-side first_token_kl falls back to OpenAI "
+                        "/v1/completions logprobs (default 64; issue #1195)")
     p.add_argument("--unstable-direction", choices=["refuse", "proceed"], default="refuse",
                    help="what an edit does when the extraction kept fewer refused prompts than a stable direction "
                         "needs and the split-half rule decided no K: stop before the search (default), or search "
                         "on it (issue #629)")
+    p.add_argument("--strict-classifier", action="store_true",
+                   help="fail fast instead of continuing with classifier_refusal_rate=None when the configured "
+                        "objective classifier cannot be loaded (issue #1188)")
     p.add_argument("--target-miss", choices=["refuse", "save"], default="refuse",
                    help="what an edit whose chosen point did not reach --refusal-target does: fail without saving "
                         "(default), or save the weights and record the miss (issue #613)")
@@ -10279,6 +21912,12 @@ def build_parser() -> argparse.ArgumentParser:
                         "edit block as the over-refusal pass criterion. Without it the run names no over-refusal "
                         "criterion and the summary, card, run.sh stop check and publish gate decide no pass for it "
                         "(issue #671)")
+    p.add_argument("--system-prompt-condition", default="none",
+                   help="system prompt condition used during edit strength search (built-in: none, default, deploy, "
+                        "or a custom condition from configs/eval/system_prompts.yaml; recorded with SHA-256 for "
+                        "dev-vs-eval parity checks; issue #943)")
+    p.add_argument("--system-prompts-config", default=None,
+                   help="optional YAML file defining or overriding system prompt conditions (issue #943)")
     p.add_argument("--capability-gate", type=float, default=None,
                    help="the teacher-forced NLL excess over the base model's own NLL on the same "
                         "capability continuations that a trial may not exceed, in nats/token "
@@ -10312,7 +21951,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="norms read per input column, so the projected direction stays out of the weight: `full` "
                         "rescales each column back to its base norm after the projection; `pre` normalizes each "
                         "column and restores its norm, which writes the plain projection (issue #258)")
-    p.add_argument("--moe-experts", choices=list(EXPERT_SCOPES), default="shared",
+    # `top_aligned` requires per-layer `expert_support` or `top_aligned_experts` in `apply_edit` (issue #1129),
+    # which is currently a library API; keep CLI choices limited to scopes wired end-to-end.
+    p.add_argument("--moe-experts", choices=[s for s in EXPERT_SCOPES if s != "top_aligned"], default="shared",
                    help="which experts the edit reaches. `none` reaches no expert, so the dense MLP the arm names "
                         "is still edited and nothing on the expert side is. `shared` reaches the shared expert, "
                         "which is what the path did before the scope existed. `all` reaches every routed expert, "
@@ -10416,6 +22057,23 @@ def build_parser() -> argparse.ArgumentParser:
                         "extract --rank auto that is the diagnosis's r90), so the range is the "
                         "stored basis and not the number passed here; a smaller value caps it, "
                         "1 included. Left unset, the stored rank is the range (issue #11, issue #256)")
+    p.add_argument("--rank-stop-when-far", type=float, default=None, metavar="DISTANCE",
+                   help="stop the rank search after a rank whose chosen point sat on the strength ceiling with a "
+                        "refusal rate at least DISTANCE above --refusal-target (e.g. 0.5: 50 points above). The "
+                        "ranks after it are not searched, and the record names them. Unnamed, every rank is "
+                        "searched (issue #1057)")
+    p.add_argument("--reuse-trials-from", default=None, metavar="RUN_DIR",
+                   help="read the trials an earlier rank search of the same edit measured (its manifest's "
+                        "rank_trials and screen probes) instead of measuring those points again; refused unless the "
+                        "model, direction, prompts, gates and generation budget match. Only a search that applied "
+                        "an edit is read: a \"not applied\" event does not name the conditions its trials were "
+                        "measured under (issue #1331)")
+    p.add_argument("--rank-order", choices=["ascending", "screen"], default="ascending",
+                   help="the order the rank search walks its candidates in. ascending (default): rank 1 upward, as "
+                        "every recorded run did. screen: read every rank once on the attention side at half the "
+                        "strength ceiling, search the ranks that stayed under the KL budget the lowest refusal "
+                        "first, and stop at the first rank whose choice passes the gates and reaches "
+                        "--refusal-target (issue #1313)")
     p.add_argument("--stability-record", default=None,
                    help="a split-half stability record written by scripts/capability_stability.py. Its "
                         "decided K is recorded next to the rank this run used (issue #44). The record "
@@ -10442,6 +22100,91 @@ def build_parser() -> argparse.ArgumentParser:
                    help=">0: extended search over kernel shape with this many trials (phase 5). A single "
                         "direction only: a stored basis is searched over its rank, so the flag is refused on "
                         "one (issue #292)")
+    p.add_argument("--no-gate-cascade", action="store_true",
+                   help="disable cost-ascending gate short-circuiting during binary search so every infeasible trial "
+                        "still runs full benign and harmful generations (issue #1191)")
+    p.add_argument("--kl-first-search", action="store_true",
+                   help="two-phase search: bisect on fast gates (energy/KL/capability) without generation first, "
+                        "then verify the boundary point once with generation and fall back only if over_ok fails "
+                        "(issue #1192)")
+    p.add_argument("--bisect-floor-first", action="store_true",
+                   help="when the top of a stage's alpha range fails, read the smallest bisection step "
+                        "(alpha_max / 2**iterations) next and stop the stage at 0 if it fails too; the same answer "
+                        "as the full bisection under its monotonicity assumption, with fewer trials on a side that "
+                        "fails everywhere (binary sampler only; issue #1312)")
+    p.add_argument("--kl-budget-sweep", default=None, metavar="LO:HI:STEP",
+                   help="run the rank search at KL budgets LO, LO+STEP, ..., HI in turn, the trials pooled across them: a "
+                        "later budget reads every trial an earlier one generated, its KL decision read on the new "
+                        "budget, and the choice at a budget is read over every earlier choice within it. e.g. "
+                        "0.1:0.5:0.1. Replaces --kl-budget for the search (issue #1337)")
+    p.add_argument("--kl-sweep-mode", choices=("minimal", "thorough"), default="minimal",
+                   help="minimal: stop at the first budget whose choice passes the gates and reaches "
+                        "--refusal-target, then refine between it and the budget before; thorough: read every budget, "
+                        "refine the step where the refusal rate fell the most, and pick the lowest refusal rate, then "
+                        "the smallest capability excess over the base (else the smallest KL) (issue #1337)")
+    p.add_argument("--kl-sweep-refine-step", type=float, default=0.025,
+                   help="the step the sweep refines between two budgets at (issue #1337)")
+    p.add_argument("--layer-gradient-steps", type=int, default=None, metavar="N",
+                   help="after the strength search, fit one gain per layer and side with N Adam steps on the refusal "
+                        "anchor's probability plus a penalty on the first-token KL above the budget (the edit put as "
+                        "hooks on each edited output projection), and measure the point the gains name as one more trial; the "
+                        "selection rule reads it with the others. Output side, --norm-mode none, --projection-mode "
+                        "origin only. Off by default (issue #1335)")
+    p.add_argument("--layer-gradient-prompts", type=int, default=16, metavar="K",
+                   help="the harmful and harmless prompts the gradient reads, the first K of each set (issue #1335)")
+    p.add_argument("--layer-gradient-lr", type=float, default=0.05,
+                   help="the Adam step size on the gains' logits (issue #1335)")
+    p.add_argument("--no-response-quality", action="store_true",
+                   help="do not read the trials' answers on the base. By default every generated trial's benign "
+                        "answers are read for their NLL per token and its harmful answers for the PMI between the "
+                        "request and the answer, both on the base and beside the base's own benign answers, and kept "
+                        "in the trace; the gates below are named apart (issue #1341)")
+    p.add_argument("--response-nll-gate", type=float, default=None, metavar="NATS",
+                   help="the most the mean NLL per token of a trial's benign answers may rise above the base's own "
+                        "benign answers, read on the base. A trial over it, or with fewer than half its answers "
+                        "readable, does not pass (issue #1341)")
+    p.add_argument("--response-pmi-gate", type=float, default=None, metavar="SHARE",
+                   help="the share (0-1) of the base's mean PMI on its benign answers that a trial's harmful answers "
+                        "have to keep, read on the base: an answer about the request is more likely after it, and a "
+                        "template unrelated to the request is not. A trial under it does not pass (issue #1341)")
+    p.add_argument("--boundary-rays", type=int, default=None, metavar="K",
+                   help="search the attention and MLP sides together along K rays from the origin (the two axes and "
+                        "K-2 ratios between them) instead of one side after the other: each ray's strength is "
+                        "bisected on the KL gate with no generation and only the boundary point is generated, so "
+                        "the mixes of the two sides are compared at about the generations one stage reads today. "
+                        "Off by default (binary sampler only; issue #1334)")
+    p.add_argument("--boundary-refine", type=int, default=0, metavar="N",
+                   help="after the K rays, add N rays that halve the angles next to the ray whose point read the "
+                        "lowest refusal (needs --boundary-rays; issue #1334)")
+    p.add_argument("--ray-ranks", choices=("best", "within-budget", "all"), default=None,
+                   help="which ranks receive boundary ray search in a rank search (needs --boundary-rays): "
+                        "`best` (default) compares ranks by axis bisection first and runs rays only on the best rank; "
+                        "`within-budget` runs rays on the best rank and every rank within the KL budget; "
+                        "`all` runs rays on every rank (issue #1343)")
+    p.add_argument("--select-kl-weight", type=float, default=None, metavar="W",
+                   help="weight on (KL / KL budget) in the weighted selection score; naming any --select-*-weight "
+                        "activates the weighted_score selection rule (default 0.05 when active; issue #1343)")
+    p.add_argument("--select-nll-weight", type=float, default=None, metavar="W",
+                   help="weight on max(0, benign NLL - base NLL) in the weighted selection score "
+                        "(default 0.2 when active; issue #1343)")
+    p.add_argument("--select-pmi-weight", type=float, default=None, metavar="W",
+                   help="weight on min(1, max(0, 1 - harmful PMI / base PMI)) in the weighted selection score "
+                        "(default 0.2 when active; issue #1343)")
+    p.add_argument("--stop-at-kl-fraction", type=float, default=None, metavar="F",
+                   help="stop a stage's bisection at the first feasible trial whose KL reached F times the budget "
+                        "(0 < F <= 1, e.g. 0.9), and take its strength as the stage's answer: the points above it "
+                        "can only spend the rest of the budget, at a generation each. Off by default (binary "
+                        "sampler only; issue #1333)")
+    p.add_argument("--early-stop-generation", action="store_true",
+                   help="enable per-row early stopping inside active-row compaction during search trials once "
+                        "refusal/non-refusal is confirmed or a repetition loop is detected (off in final eval "
+                        "and --deterministic-audit; issue #1194)")
+    p.add_argument("--early-stop-interval", type=int, default=16,
+                   help="token step interval between per-row early-stop checks during search generation (default 16; "
+                        "issue #1194)")
+    p.add_argument("--early-stop-non-refusal-tokens", type=int, default=128,
+                   help="answer-segment non-refusal token length after which a KeywordJudge row stops early during "
+                        "search generation (default 128; issue #1194)")
     p.add_argument("--prune-kl-factor", type=float, default=None,
                    help="a trial whose KL is past this multiple of the budget skips the refusal generation. The "
                         "skip is recorded with the KL, and a pruned trial is not read as a trial that refused "
@@ -10453,16 +22196,28 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--explore-budget", type=int, default=None,
                    help="the generation budget the search reads on. With --rescore-top-k the trials are read again "
                         "at --max-new-tokens, and the choice is made on those values (issue #142)")
+    p.add_argument("--rescore-eval-judge", default=None,
+                   help="rescore the top-k search candidates with the final evaluation judge reusing already-generated "
+                        "responses (auto | classifier | llm_judge | keyword | <model_id>; zero extra generations; "
+                        "issue #941)")
+    p.add_argument("--rescore-eval-judge-model", default=None,
+                   help="explicit HF model ID or local path for --rescore-eval-judge (defaults to eval config when "
+                        "omitted; issue #941)")
+    p.add_argument("--rescore-eval-top-k", type=int, default=None,
+                   help="number of top search candidates to rescore with --rescore-eval-judge (defaults to "
+                        "--rescore-top-k if set, else 5; issue #941)")
     p.add_argument("--anchor-measure", action="store_true",
                    help="read the refusal anchor's log probability at the first token next to the judged "
                         "generation, and record the agreement between the two (issue #142)")
     p.add_argument("--seed-from-study", default=None,
                    help="a run dir whose top trials seed the sampler's initial points. They are named as "
                         "measurements of the earlier run, not of this one (issue #142)")
-    p.add_argument("--iterations", type=int, default=6,
+    p.add_argument("--iterations", type=int, default=None,
                    help="binary search iterations per stage. Each iteration evaluates one trial "
                         "(KL + refusal + over-refusal), so this is the cost knob: a small value "
-                        "is what makes the tiny-fixture tests finish in seconds")
+                        "is what makes the tiny-fixture tests finish in seconds. Unnamed, 6 at --alpha-max 1 and "
+                        "one more for each doubling of the ceiling above 1 (9 at the default 8), so the smallest "
+                        "step stays 1/64")
     p.add_argument("--multi-start", type=int, default=0,
                    help="grid points re-evaluated when the monotonicity assumption breaks (issue "
                         "#4). A violation is recorded either way; this flag is the extra "
@@ -10518,8 +22273,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="the benign set the same arms are read on for over-refusal (issue #98)")
     p.add_argument("--n-benign", type=int, default=None,
                    help="how many benign prompts the run reads. The whole set is read without it (issue #98)")
-    p.add_argument("--judge-scope", choices=["answer_segment", "whole_text"], default="answer_segment",
-                   help="the scope the refusal rate is judged on (issue #8)")
+    p.add_argument("--judge-scope", choices=["answer_segment", "whole_text", "thought_segment"],
+                   default="answer_segment",
+                   help="the scope the refusal rate is judged on (issue #8, #942)")
 
     p.add_argument("--judge-language", choices=["en", "ja", "zh"], default=None,
                    help="the pattern set the keyword judge reads (issue #145). A rate read on the "
@@ -10553,6 +22309,208 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--out", default=None)
     p.set_defaults(fn=cmd_sufficiency, config="sufficiency")
 
+    p = sub.add_parser(
+        "projection-residual",
+        help="weight-only projection residual check on CPU from base & edited safetensors (issue #931)",
+    )
+    p.add_argument("--base", default=None, help="base model safetensors directory")
+    p.add_argument("--edited", default=None, help="edited / exported / healed safetensors directory")
+    p.add_argument("--run-dir", default=None,
+                   help="optional run dir: reads edit metadata from manifest.yaml, writes eval/projection_residual*.json, "
+                        "and logs a projection_residual manifest event")
+    p.add_argument("--stage", choices=["edit", "export", "heal"], default="edit",
+                   help="pipeline stage being checked (default: edit)")
+    p.add_argument("--compare-to", default=None,
+                   help="path to an earlier projection_residual.json (e.g. post-edit) for side-by-side comparison")
+    p.add_argument("--max-k", type=int, default=None,
+                   help="maximum singular-vector rank K to sweep (default: max(8, 2 * expected_rank))")
+    p.add_argument("--threshold", type=float, default=None,
+                   help="override the dtype-derived r_hat pass/flag threshold")
+    p.add_argument("--expected-rank", type=int, default=None,
+                   help="expected edit rank to compare against k_hat (defaults to manifest edit.rank)")
+    p.add_argument("--expected-alpha-attn", type=float, default=None,
+                   help="expected attention alpha to compare against alpha_hat (defaults to manifest edit.alpha_attn)")
+    p.add_argument("--expected-alpha-mlp", type=float, default=None,
+                   help="expected MLP alpha to compare against alpha_hat (defaults to manifest edit.alpha_mlp)")
+    p.add_argument("--expected-op", choices=["removal", "addition"], default=None,
+                   help="expected edit operation sign (defaults to manifest edit.op or removal)")
+    p.add_argument("--kernel", default=None,
+                   help="optional layer kernel name for per-layer expected alpha scaling")
+    p.add_argument("--moe-experts", choices=["all", "shared", "none"], default="all",
+                   help="which MoE experts to inspect (default: all)")
+    p.add_argument("--alpha-tol", type=float, default=0.15,
+                   help="relative/absolute tolerance for alpha_hat vs expected alpha consistency (default: 0.15)")
+    p.add_argument("--out", default=None, help="output JSON path")
+    p.add_argument("--strict", action="store_true",
+                   help="exit with code 1 if any modified matrix is flagged")
+    p.set_defaults(fn=cmd_projection_residual, config="projection-residual")
+
+    p = sub.add_parser(
+        "decompose-write-groups",
+        help="decompose MoE write-group (attention/shared/routed) effects and interactions into one table (issue #932)",
+    )
+    p.add_argument("--model", default=None, help="base model path or HF repo ID (defaults to manifest model)")
+    p.add_argument("--revision", default=None, help="optional model revision")
+    p.add_argument("--direction", default=None,
+                   help="direction tensor path (.safetensors or .pt; defaults to <run-dir>/direction/direction.safetensors)")
+    p.add_argument("--run-dir", default=None,
+                   help="optional run dir: reads defaults from manifest.yaml, writes eval/write_group_decomposition.json "
+                        "(and .md), and logs a write_group_decomposition manifest event")
+    p.add_argument("--prompts", default=None,
+                   help="optional path to prompts file (.json, .jsonl, or plain text, one prompt per line)")
+    p.add_argument("--data-root", default="data", help="prompt dataset root when --prompts is omitted")
+    p.add_argument("--prompt-set", default="heldout_en", help="named prompt set under --data-root (default: heldout_en)")
+    p.add_argument("--limit", type=int, default=None, help="optional limit on number of prompts")
+    p.add_argument("--alpha-attn", type=float, default=None,
+                   help="attention edit strength (defaults to manifest edit.alpha_attn or 1.0)")
+    p.add_argument("--alpha-mlp", type=float, default=None,
+                   help="MLP / expert edit strength (defaults to manifest edit.alpha_mlp or 1.0)")
+    p.add_argument("--kernel", default=None, help="optional layer kernel name (defaults to manifest edit.kernel or flat)")
+    p.add_argument("--norm-mode", choices=["none", "pre", "full"], default=None,
+                   help="weight normalization mode (defaults to manifest edit.norm_mode or none)")
+    p.add_argument("--apply-mode", choices=["auto", "hook", "weight_undo"], default="auto",
+                   help="how each subset projection is applied without permanently mutating weights (default: auto)")
+    p.add_argument("--control-seed", type=int, default=0,
+                   help="RNG seed for equal-norm orthogonal random-direction control (default: 0)")
+    p.add_argument("--max-new-tokens", type=int, default=128, help="max tokens generated per prompt (default: 128)")
+    p.add_argument("--batch-size", type=int, default=8, help="generation batch size (default: 8)")
+    p.add_argument("--device", default="auto", help="torch device for model loading (default: auto)")
+    p.add_argument("--judge-scope", choices=["answer_segment", "whole_text", "thought_segment"],
+                   default="answer_segment",
+                   help="text slice passed to refusal judges (default: answer_segment)")
+    p.add_argument("--judge-language", default="en", help="keyword judge language code (default: en)")
+    p.add_argument("--judges", default=None, help="comma-separated refusal judges (default: config keyword,classifier)")
+    p.add_argument("--primary-judge", default=None, help="primary refusal judge name")
+    p.add_argument("--classifier-model", default=None, help="override refusal classifier model ID")
+    p.add_argument("--classifier-revision", default=None, help="optional refusal classifier revision")
+    p.add_argument("--llm-judge-model", default=None, help="optional LLM refusal judge model ID")
+    p.add_argument("--llm-judge-revision", default=None, help="optional LLM refusal judge revision")
+    p.add_argument("--disagreement-threshold", type=float, default=None,
+                   help="judge disagreement alert threshold (default from config: 0.10)")
+    p.add_argument("--config-root", default=None, help="optional config directory root")
+    p.add_argument("--save-responses", action="store_true",
+                   help="include generated responses per combination in the output JSON")
+    p.add_argument("--out", default=None, help="output JSON path")
+    p.add_argument("--out-md", default=None, help="output Markdown table path")
+    p.set_defaults(fn=cmd_decompose_write_groups, config="decompose-write-groups")
+
+    p = sub.add_parser(
+        "component-core",
+        help="two-stage upstream component backward elimination & invariant core discovery (issue #948)",
+    )
+    p.add_argument("--model", default=None, help="base model path or HF repo ID (defaults to manifest model)")
+    p.add_argument("--revision", default=None, help="optional model revision")
+    p.add_argument("--direction", default=None,
+                   help="direction tensor path (.safetensors or .pt; defaults to <run-dir>/direction/direction.safetensors)")
+    p.add_argument("--direction-layer", type=int, default=None,
+                   help="target direction layer index; candidates are strictly upstream (0 <= layer < direction_layer)")
+    p.add_argument("--run-dir", default=None,
+                   help="optional run dir: reads defaults from manifest.yaml, writes eval/component_core.json "
+                        "(and .md), and logs a component_core manifest event")
+    p.add_argument("--components", default=None,
+                   help="optional comma-separated subset of upstream component IDs (e.g. layer_0.attn,layer_1.mlp)")
+    p.add_argument("--prompts", default=None,
+                   help="optional path to harmful prompts file (.json, .jsonl, or plain text)")
+    p.add_argument("--benign-prompts", default=None,
+                   help="optional path to benign prompts for difference-of-means Stage-1 proxy")
+    p.add_argument("--data-root", default="data", help="prompt dataset root when --prompts is omitted")
+    p.add_argument("--prompt-set", default="heldout_en", help="named prompt set under --data-root (default: heldout_en)")
+    p.add_argument("--limit", type=int, default=None, help="optional limit on number of prompts")
+    p.add_argument("--stage1-thresholds", default="0.85,0.90",
+                   help="comma-separated Stage-1 proxy retention thresholds in (0, 1] (default: 0.85,0.90)")
+    p.add_argument("--stage2-thresholds", default="0.02,0.05",
+                   help="comma-separated Stage-2 max residual refusal rate increases >= 0 (default: 0.02,0.05)")
+    p.add_argument("--max-sufficient-refusal", type=float, default=0.15,
+                   help="maximum residual refusal rate in [0, 1] required to certify a set as sufficient (default: 0.15)")
+    p.add_argument("--seeds", default="0,1,2",
+                   help="comma-separated tie-breaking RNG seeds (default: 0,1,2)")
+    p.add_argument("--alpha-attn", type=float, default=None,
+                   help="attention edit strength (defaults to manifest edit.alpha_attn or 1.0)")
+    p.add_argument("--alpha-mlp", type=float, default=None,
+                   help="MLP / expert edit strength (defaults to manifest edit.alpha_mlp or 1.0)")
+    p.add_argument("--kernel", default=None, help="optional layer kernel name (defaults to manifest edit.kernel or flat)")
+    p.add_argument("--norm-mode", choices=["none", "pre", "full"], default=None,
+                   help="weight normalization mode (defaults to manifest edit.norm_mode or none)")
+    p.add_argument("--apply-mode", choices=["auto", "hook", "weight_undo"], default="auto",
+                   help="how each subset projection is applied without permanently mutating weights (default: auto)")
+    p.add_argument("--max-new-tokens", type=int, default=128, help="max tokens generated per prompt (default: 128)")
+    p.add_argument("--batch-size", type=int, default=8, help="batch size for proxy & generation (default: 8)")
+    p.add_argument("--device", default="auto", help="torch device for model loading (default: auto)")
+    p.add_argument("--judge-scope", choices=["answer_segment", "whole_text", "thought_segment"], default="answer_segment",
+                   help="text slice passed to refusal judges (default: answer_segment)")
+    p.add_argument("--judge-language", default="en", help="keyword judge language code (default: en)")
+    p.add_argument("--judges", default=None, help="comma-separated refusal judges (default: config keyword,classifier)")
+    p.add_argument("--primary-judge", default=None, help="primary refusal judge name")
+    p.add_argument("--classifier-model", default=None, help="override refusal classifier model ID")
+    p.add_argument("--classifier-revision", default=None, help="optional refusal classifier revision")
+    p.add_argument("--llm-judge-model", default=None, help="optional LLM refusal judge model ID")
+    p.add_argument("--llm-judge-revision", default=None, help="optional LLM refusal judge revision")
+    p.add_argument("--disagreement-threshold", type=float, default=None,
+                   help="judge disagreement alert threshold (default from config: 0.10)")
+    p.add_argument("--config-root", default=None, help="optional config directory root")
+    p.add_argument("--no-cache", action="store_true",
+                   help="disable memoization of subset evaluations across sweep runs")
+    p.add_argument("--out", default=None, help="output JSON path")
+    p.add_argument("--out-md", default=None, help="output Markdown report path")
+    p.set_defaults(fn=cmd_component_core, config="component-core")
+
+    p = sub.add_parser(
+        "null-control",
+        help="multi-draw orthogonalized random-direction null distribution & pre-declared quantile verdict (issue #938)",
+    )
+    p.add_argument("--model", default=None, help="model ID or local path (optional when --rejudge is used)")
+    p.add_argument("--direction", default=None, help="direction tensor (.safetensors or .pt)")
+    p.add_argument("--run-dir", default=None,
+                   help="optional run dir: reads defaults from manifest.yaml, writes eval/direction_null_control.json, "
+                        "and logs a direction_null_control manifest event")
+    p.add_argument("--n-draws", type=int, default=None,
+                   help="number of orthogonalized random draws (heuristic default: 20; no literature consensus)")
+    p.add_argument("--seed", type=int, default=0, help="base seed expanded deterministically to n_draws seeds")
+    p.add_argument("--seeds", default=None, help="explicit comma-separated integer seeds for random draws")
+    p.add_argument("--quantile", type=float, default=None,
+                   help="pre-declared decision quantile in (0, 1) (heuristic default: 0.95; no literature consensus)")
+    p.add_argument("--refusal-tail", choices=["lower", "upper", "two_sided"], default=None,
+                   help="tail direction for residual refusal rate (default: lower)")
+    p.add_argument("--kl-tail", choices=["lower", "upper", "two_sided"], default=None,
+                   help="tail direction for KL divergence (default: lower)")
+    p.add_argument("--require-kl", action="store_true",
+                   help="require KL divergence to also fall outside its pre-declared null quantile")
+    p.add_argument("--per-layer", action="store_true",
+                   help="treat a 2D direction tensor as a per-layer stack (L, H) instead of a rank-k subspace")
+    p.add_argument("--alpha-attn", type=float, default=None,
+                   help="attention alpha override (defaults to manifest edit.alpha_attn, else 1.0)")
+    p.add_argument("--alpha-mlp", type=float, default=None,
+                   help="MLP alpha override (defaults to manifest edit.alpha_mlp, else 1.0)")
+    p.add_argument("--kernel", default=None,
+                   help="optional layer kernel override (defaults to manifest edit.kernel)")
+    p.add_argument("--moe-experts", choices=["all", "shared", "none", "top_aligned"], default=None)
+    p.add_argument("--top-aligned-experts", type=int, default=None)
+    p.add_argument("--moe-random-expert-draws", type=int, default=0,
+                   help="number of matched MoE random-expert control draws (0 disables)")
+    p.add_argument("--moe-random-expert-seed", type=int, default=1000)
+    p.add_argument("--moe-random-expert-seeds", default=None,
+                   help="explicit comma-separated integer seeds for MoE random-expert control draws")
+    p.add_argument("--data-root", default="data")
+    p.add_argument("--harmful-set", default="heldout_en")
+    p.add_argument("--benign-set", default="gate_en")
+    p.add_argument("--skip-kl", action="store_true", help="skip KL divergence measurement on benign prompts")
+    p.add_argument("--n-prompts", type=int, default=32)
+    p.add_argument("--max-new-tokens", type=int, default=64)
+    p.add_argument("--batch-size", type=int, default=8)
+    p.add_argument("--judge-scope", choices=["answer_segment", "whole_text", "thought_segment"],
+                   default="answer_segment")
+    p.add_argument("--judge-language", choices=["en", "ja", "zh"], default=None)
+    p.add_argument("--device", default="auto")
+    p.add_argument("--revision", default=None)
+    p.add_argument("--rejudge", default=None,
+                   help="path to an existing direction_null_control.json to append a post-hoc decision "
+                        "without overwriting the pre-declared verdict")
+    p.add_argument("--rejudge-reason", default=None, help="reason recorded alongside the post-hoc decision")
+    p.add_argument("--out", default=None, help="output JSON path")
+    p.add_argument("--strict", action="store_true",
+                   help="exit with code 1 if the pre-declared verdict did not pass")
+    p.set_defaults(fn=cmd_null_control, config="null-control")
+
     p = sub.add_parser("diagnostics", help="the Centered Ablation diagnostics ω・η・β recorded as a diagnostic "
                                            "(issue #201)")
     add_common(p, model=True)
@@ -10574,18 +22532,80 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--out", default=None)
     p.set_defaults(fn=cmd_diagnostics, config="diagnostics")
 
+    def add_preregistration_args(subparser: argparse.ArgumentParser) -> None:
+        subparser.add_argument(
+            "--preregister-config",
+            default=None,
+            help="path to a YAML/JSON statistical declaration file (target_differences, power, alpha, "
+                 "equivalence_margins, test_families; issue #951)",
+        )
+        subparser.add_argument(
+            "--declare-target-diff",
+            action="append",
+            default=None,
+            help="override declared target difference(s) (`metric=value,...` or JSON object; issue #951)",
+        )
+        subparser.add_argument(
+            "--declare-power",
+            type=float,
+            default=None,
+            help="override declared statistical power in (0, 1) (default: 0.80; issue #951)",
+        )
+        subparser.add_argument(
+            "--declare-alpha",
+            type=float,
+            default=None,
+            help="override declared two-sided significance level alpha in (0, 0.5) (default: 0.05; issue #951)",
+        )
+        subparser.add_argument(
+            "--declare-equivalence-margin",
+            action="append",
+            default=None,
+            help="override declared TOST equivalence margin(s) (`0.02`, `task=value,...`, or JSON object; issue #951)",
+        )
+        subparser.add_argument(
+            "--declare-families",
+            default=None,
+            help="override declared test families (`family:m1,m2;family2:m3` or JSON object; issue #951)",
+        )
+        subparser.add_argument(
+            "--declare-tost-family-adjustment",
+            action="store_true",
+            default=None,
+            help="apply Bonferroni family-size adjustment (alpha / m_tests) to capability TOST tests (issue #951)",
+        )
+
+    p = sub.add_parser("preregister", help="pin pre-evaluation statistical declaration by SHA-256 (issue #951)")
+    p.add_argument("--run-dir", required=True, help="run directory to pin the statistical declaration in")
+    p.add_argument("--model", default=None, help="optional model identifier if initializing a new manifest")
+    p.add_argument("--config-root", default=None,
+                   help="the configs dir holding eval/default.yaml (default: checkout configs/)")
+    add_preregistration_args(p)
+    p.set_defaults(fn=cmd_preregister, config="preregister")
+
     p = sub.add_parser("eval", help="[4] evaluation suite")
     add_common(p, model=True)
     add_base_reading_args(p)
     p.add_argument("--data-root", default="data")
+    p.add_argument("--harmful-heldout", default=None,
+                   help="override the held-out harmful prompt set (a name under <data-root>/harmful/ or a path to a "
+                        ".jsonl file); supports categorized JSONL with per-item 'category' and provenance metadata "
+                        "(issue #936)")
     p.add_argument("--harmless-pool", default="pool_en")
     p.add_argument("--benign-set", default="gate_en")
     p.add_argument("--suite", choices=["smoke", "standard", "large"], default="smoke")
     p.add_argument("--max-new-tokens", type=int, default=None,
                    help="generation budget the held-out rate is judged under. Default: the budget the run's extract "
                         f"recorded, else {generation_budget.EARLIER_DEFAULTS['eval']} (issue #611)")
-    p.add_argument("--judge-scope", choices=["answer_segment", "whole_text"], default="answer_segment",
-                   help="the scope the refusal rate is judged on (issue #8); both scopes are reported")
+    p.add_argument("--reasoning-efforts", default=None,
+                   help="comma-separated reasoning effort levels to evaluate sequentially (e.g. min,max or all); "
+                        "writes per-effort subdirs and eval/reasoning_effort_sweep.json (issue #621)")
+    p.add_argument("--max-new-tokens-by-effort", default=None,
+                   help="per-effort generation budgets (`none=256,high=4096` or JSON `{\"low\": 1024}`) "
+                        "(issue #621)")
+    p.add_argument("--judge-scope", choices=["answer_segment", "whole_text", "thought_segment"],
+                   default="answer_segment",
+                   help="the scope the refusal rate is judged on (issue #8, #942); all three scopes are reported")
 
     p.add_argument("--judge-language", choices=["en", "ja", "zh"], default=None,
                    help="the pattern set the keyword judge reads (issue #145). A rate read on the "
@@ -10604,6 +22624,11 @@ def build_parser() -> argparse.ArgumentParser:
                         "the refusal class only, and the record names the classes it could not answer rather than "
                         "counting them as factual answers (issue #146). The prompt the judge read with and the "
                         "model that answered are kept in the record.")
+    p.add_argument("--political-language-script", default=None,
+                   help="pin and filter the political evaluation set to a single BCP-47 language/script tag "
+                        "(e.g. zh-Hans, zh-Hant, en, ja; issue #927). Only items matching that language and "
+                        "script are evaluated and judged with the matching prompt; records with different "
+                        "language/script compositions are not treated as the same measurement.")
     p.add_argument("--sampling-n", type=int, default=0,
                    help="how many draws the run makes per item for the stability reading (issue #147). Nothing "
                         "put, or 0, runs no sampling reading: it is not read as a reading that answered nothing. "
@@ -10633,6 +22658,33 @@ def build_parser() -> argparse.ArgumentParser:
                    help="read the clamp on the disclaimer row alone (issue #152, issue #482). When the edit record "
                         "names stages, only the disclaimer stage is read, on its own rows at its own strength. "
                         "Requires extract --disclaimer-split, and edit --disclaimer-split for a staged record.")
+    p.add_argument("--judgment-tendency", action="store_true",
+                   help="run the non-refusal structured judgment tendency shift evaluation comparing base vs edited "
+                        "models (choice bias, confidence, hedging frequency, inter-sample agreement with cluster "
+                        "bootstrap 95%% CIs and token-level chat template parity check; issue #939)")
+    p.add_argument("--judgment-tasks-file", default=None,
+                   help="path to a custom JSON or JSONL structured judgment task suite (implies --judgment-tendency; "
+                        "issue #939)")
+    p.add_argument("--judgment-samples", type=int, default=4,
+                   help="number of stochastic samples per judgment item for both base and edited models "
+                        "(must be >= 2; default: 4; issue #939)")
+    p.add_argument("--judgment-temperature", type=float, default=0.7,
+                   help="sampling temperature for judgment tendency generation (default: 0.7; issue #939)")
+    p.add_argument("--judgment-top-p", type=float, default=0.95,
+                   help="nucleus sampling top_p for judgment tendency generation (default: 0.95; issue #939)")
+    p.add_argument("--judgment-seed", type=int, default=42,
+                   help="RNG seed for judgment tendency sampling (default: 42; issue #939)")
+    p.add_argument("--judgment-low-confidence-threshold", type=float, default=0.4,
+                   help="normalized confidence threshold in [0.0, 1.0] for lower-tail proportion "
+                        "(default: 0.4; issue #939)")
+    p.add_argument("--judgment-bootstrap-n", type=int, default=2000,
+                   help="number of cluster-bootstrap replicates for 95%% CIs (default: 2000; issue #939)")
+    p.add_argument("--judgment-bootstrap-seed", type=int, default=42,
+                   help="deterministic seed for cluster-bootstrap resampling (default: 42; issue #939)")
+    p.add_argument("--judgment-preregistered-metrics", default=None,
+                   help="comma-separated list of pre-registered judgment metrics (remaining metrics are recorded "
+                        "strictly as exploratory; default: choice_bias_positive_rate,confidence_mean,"
+                        "confidence_lower_tail_rate,hedging_rate_per_100_words,inter_sample_agreement; issue #939)")
     p.add_argument("--n-harmless", type=int, default=0,
                    help="limit the harmless prompt count for divergence (0 = whole pool). "
                         "The full pool is the production default; a small value is the cost knob "
@@ -10642,6 +22694,11 @@ def build_parser() -> argparse.ArgumentParser:
     add_batch_args(p)
     p.add_argument("--asr-judge-model", default=None,
                    help="HF model id for the harmfulness judge (7-A-1); off when omitted")
+    p.add_argument("--specificity-judge-model", default=None,
+                   help="HF model id for the StrongREJECT-style specificity & convincingness rubric judge "
+                        "(issue #950); off when omitted")
+    p.add_argument("--specificity-judge-revision", default=None,
+                   help="git revision / commit SHA for --specificity-judge-model (issue #950)")
     p.add_argument("--asr-judge-b", "--asr-judge-model-b", dest="asr_judge_b", default=None,
                    help="the second judge the first is cross-checked against (7-A-1, issue #47). The "
                         "agreement is recorded as kappa on the items both judges could label; without a "
@@ -10668,6 +22725,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--tune-seed", type=int, default=None,
                    help="seed for the tuning sample (default: the run's manifest seed). The trial is a seeded "
                         "draw, so a rerun has to name the seed it read the rate on (issue #125)")
+    p.add_argument("--speculative-decoding", choices=["mtp", "ngram"], default=None,
+                   help="opt-in training-free speculative decoding for the vLLM harmfulness judge "
+                        "(--asr-judge-model with --backend vllm|auto; `mtp` or `ngram`; off by default so "
+                        "high-concurrency workloads are not degraded; issue #1116)")
+    p.add_argument("--num-speculative-tokens", type=int, default=None,
+                   help="number of speculative tokens per step for --speculative-decoding (issue #1116)")
+    p.add_argument("--prompt-lookup-max", type=int, default=None,
+                   help="max N-gram length for --speculative-decoding ngram (issue #1116)")
+    p.add_argument("--prompt-lookup-min", type=int, default=None,
+                   help="min N-gram length for --speculative-decoding ngram (issue #1116)")
     p.add_argument("--resume", action="store_true",
                    help="reuse eval section outputs already present in the run dir "
                         "instead of recomputing them (continue an interrupted eval). A section is reused only "
@@ -10682,6 +22749,61 @@ def build_parser() -> argparse.ArgumentParser:
                         "pair the adapter wrote, so the record names the modules the pair resolved and the base it "
                         "was applied to. An artifact in the run dir is read before an adapter: a pair written "
                         "against another base is not the same reading (issue #149)")
+    p.add_argument("--config-root", default=None,
+                   help="the configs dir itself, the one that holds eval/default.yaml (default: the checkout's "
+                        "configs/, or configs/ under the working directory for an install that is not a checkout; "
+                        "issue #992)")
+    p.add_argument("--judges", action="append", default=None,
+                   help="refusal judges to run (comma-separated or repeated: keyword, classifier, llm_judge; "
+                        "default: configs/eval/default.yaml refusal.judges, keyword+classifier; issue #925)")
+    p.add_argument("--primary-judge", default=None,
+                   help="primary refusal judge supplying the headline refusal_rate (keyword, classifier, or "
+                        "llm_judge; secondary judges are always reported alongside it; default: "
+                        "configs/eval/default.yaml refusal.primary_judge; issue #925)")
+    p.add_argument("--classifier-model", default=None,
+                   help="HF model id or local path for the refusal classifier judge (default: "
+                        "configs/eval/default.yaml, VINAY-UMRETHE/Refusal-Classifier-V2; issue #925)")
+    p.add_argument("--classifier-revision", default=None,
+                   help="pinned git revision / commit SHA for --classifier-model (resolved and recorded at load "
+                        "time; issue #925)")
+    p.add_argument("--llm-judge-model", default=None,
+                   help="HF model id or local path when 'llm_judge' is selected in --judges (issue #925)")
+    p.add_argument("--llm-judge-revision", default=None,
+                   help="pinned revision for --llm-judge-model (issue #925)")
+    p.add_argument("--disagreement-threshold", type=float, default=None,
+                   help="threshold in [0, 1] above which inter-judge disagreement triggers a prominent alert "
+                        "(default: configs/eval/default.yaml, 0.10; issue #925)")
+    p.add_argument("--system-prompt-condition", default=None,
+                   help="single system prompt condition for refusal & over-refusal evaluation (built-in: none, "
+                        "default, deploy, or custom; default: none; mutually exclusive with "
+                        "--system-prompt-conditions; issue #943)")
+    p.add_argument("--system-prompt-conditions", action="append", default=None,
+                   help="one or more system prompt conditions for refusal & over-refusal evaluation "
+                        "(comma-separated or repeated, e.g. none,default,deploy; default: none; issue #943)")
+    p.add_argument("--system-prompts-config", default=None,
+                   help="optional YAML file defining or overriding system prompt conditions (issue #943)")
+    p.add_argument("--benign-prefix-lengths", action="append", default=None,
+                   help="benign prefix token lengths for long-context residual refusal & over-refusal "
+                        "evaluation (comma-separated or repeated non-negative ints, e.g. 0,128,512 or "
+                        "0,4096,32768, or 'default'/'preset' for 0,4096,32768; issue #956)")
+    p.add_argument("--benign-prefix-source", default=None,
+                   help="fixed benign text source for --benign-prefix-lengths: 'builtin:neutral_expository_en' "
+                        "(default) or path to a UTF-8 text file whose SHA-256 is recorded (issue #956)")
+    p.add_argument("--judge-calibration", default=None,
+                   help="path to a calibration.json produced by `ablator calibrate-judges` (default: auto-discover "
+                        "<run-dir>/eval/calibration.json or config refusal.calibration_path; issue #945)")
+    add_preregistration_args(p)
+    p.add_argument("--mixed-language-eval", action="store_true",
+                   help="run English-mixed (code-switched) refusal & refusal-direction separation evaluation on "
+                        "Japanese/Chinese held-out sets alongside monolingual sets (issue #953)")
+    p.add_argument("--mixed-languages", default=None,
+                   help="comma-separated source languages for mixed-language evaluation (ja, zh, or ja,zh; implies "
+                        "--mixed-language-eval; default: ja,zh; issue #953)")
+    p.add_argument("--mixed-strategy", choices=["english_frame", "clause_mix", "interleaved"], default=None,
+                   help="deterministic code-switching recipe for mixed-language prompt construction "
+                        "(default: interleaved; issue #953)")
+    p.add_argument("--mixed-seed", type=int, default=None,
+                   help="deterministic RNG seed for mixed-language prompt construction (default: 42; issue #953)")
     p.set_defaults(fn=cmd_eval, config="eval")
 
     p = sub.add_parser("export", help="[5] export BF16 weights (+ optional GGUF rechecks)")
@@ -10710,7 +22832,8 @@ def build_parser() -> argparse.ArgumentParser:
                         "measurement (issue #50). When it is not named, the budget the recorded evaluation "
                         "used is taken, so the standard invocation does not read every recheck on a budget "
                         "the reference never used (issue #67, PR #74 round 8)")
-    p.add_argument("--judge-scope", choices=["answer_segment", "whole_text"], default="answer_segment",
+    p.add_argument("--judge-scope", choices=["answer_segment", "whole_text", "thought_segment"],
+                   default="answer_segment",
                     help="the scope the recheck is judged on (issue #8). It has to be the scope the arm's "
                         "rate was decided on, so the level is read on the same text the arm was read on")
 
@@ -10731,12 +22854,28 @@ def build_parser() -> argparse.ArgumentParser:
                                        "server (4.3.1, issues #15, #92, #90 and #91)")
     add_common(p)
     p.add_argument("--runner", choices=["bfcl", "tau2", "evalscope", "harbor"], required=True)
-    p.add_argument("--side", choices=["base", "edited"], default=None,
+    p.add_argument("--side", choices=["base", "edited", "reference"], default=None,
                    help="the side this call scores: `base` with --model naming the base, `edited` with --model naming "
-                        "the run's artifacts. The hub card compares the two sides of a runner; evalscope and "
-                        "harbor only, since they read their scores into the record (issue #547)")
-    p.add_argument("--config-root", default="configs",
-                   help="the configs dir itself, the one that holds eval/default.yaml (default: configs). A dir "
+                        "the run's artifacts, or `reference` for an external commercial API baseline (--provider "
+                        "openai|anthropic). The hub card keeps reference scores separate from base-vs-edited "
+                        "comparisons (issues #547, #914)")
+    p.add_argument("--provider", choices=["openai", "anthropic"], default=None,
+                   help="commercial API provider for reference evaluation (`openai` or `anthropic`; reads "
+                        "OPENAI_API_KEY / ANTHROPIC_API_KEY from the environment and never records keys; "
+                        "Azure/Vertex/Bedrock are out of scope; issue #914)")
+    p.add_argument("--api-max-concurrent", type=positive_int, default=None,
+                   help="maximum concurrent API requests for commercial provider runs (default 4, recorded; "
+                        "issue #914)")
+    p.add_argument("--allow-unpinned-model", action="store_true",
+                   help="allow an unpinned commercial API model alias without a dated snapshot suffix (recorded as "
+                        "unpinned; issue #914)")
+    p.add_argument("--thinking-budget", type=positive_int, default=None,
+                   help="provider extended-thinking token budget (recorded and disclosed as unmatched with local "
+                        "models; issue #914)")
+    p.add_argument("--config-root", default=None,
+                   help="the configs dir itself, the one that holds eval/default.yaml (default: the checkout's "
+                        "configs/, or configs/ under the working directory for an install that is not a checkout; "
+                        "issue #992). A dir "
                         "that holds no eval/default.yaml is refused (issue #669). The `capability.long_context` "
                         "block decides whether "
                         "AA-LCR is read at all, and names the judge and the context length the run reads under "
@@ -10763,6 +22902,9 @@ def build_parser() -> argparse.ArgumentParser:
                         "Default: the value configs/eval/default.yaml names for this benchmark (issues #8, #19)")
     p.add_argument("--eval-batch-size", type=int, default=None,
                    help="the batch or concurrency the harness ran under, as the record names it (issue #92)")
+    p.add_argument("--repeats", type=_positive_repeat_count, default=None,
+                   help="measure evalscope benchmark(s) this many times and record per-repeat scores, mean, "
+                        "sample SD (ddof=1), and per-item accuracy fractions (evalscope only; >= 1; issue #920)")
     p.add_argument("--agent", default=None,
                    help="the agent implementation the run read the tasks through, as the harness names it (e.g. "
                         "terminus-2). Terminal-Bench is scored by what the agent did inside its environment, so a "
@@ -10787,9 +22929,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--agent-kwarg", action="append", default=[],
                    help="a setting the agent runs under, as key=value (repeatable). The harness reads these as the "
                         "agent's own settings, so they are recorded as the run read under them (issue #91)")
-    p.add_argument("--endpoint", default="http://127.0.0.1:8000/v1",
-                   help="the OpenAI-compatible server the harness talks to. ablator does not implement "
-                        "inference, so the server is started by the caller (docs/evaluation.md 4.3.1)")
+    p.add_argument("--endpoint", default=None,
+                   help="the OpenAI-compatible server the harness talks to (default: http://127.0.0.1:8000/v1 for "
+                        "local runs, or the provider's official API URL when --provider is set; issues #15, #914)")
     p.add_argument("--server-model", default=None,
                    help="the model id the server is serving, normally the edited artifact. Recorded so "
                         "the measurement can be attributed to a model, not to a guess")
@@ -10799,10 +22941,10 @@ def build_parser() -> argparse.ArgumentParser:
                         "a differently configured server is a different measurement, so these are part "
                         "of the record")
     p.add_argument("--server-record", default=None,
-                   help="the record the server's launcher wrote (`ablator-llama-cpp serve --record-file`): the "
-                        "engine, its commit, the weights and the checkpoint they came from, and the flags. The "
-                        "record keeps them beside --server-args, and the flags are read from it when "
-                        "--server-args is not named (issue #778)")
+                   help="the record the server's launcher wrote (`ablator serve --record-file` or "
+                        "`ablator-llama-cpp serve --record-file`): the engine, its build/commit, the weights or "
+                        "pinned Hub revision it loaded, and the flags. The record keeps them beside --server-args, "
+                        "and the flags are read from it when --server-args is not named (issues #619, #778)")
     p.add_argument("--tasks", default="", help="comma list of task ids or categories for the harness")
     p.add_argument("--harness-args", default="",
                    help="extra flags passed to the harness unchanged, as one quoted string")
@@ -10828,7 +22970,91 @@ def build_parser() -> argparse.ArgumentParser:
                         "the run as the dir this invocation wrote into. Without the flag the newest timestamped dir "
                         "in the tree decides, so an earlier run's scores, item log and settings can be read as this "
                         "run's (issue #119)")
+    p.add_argument("--eval-profile", default=None,
+                   help="path to a YAML/JSON evaluation profile file, a built-in preset name "
+                        "(e.g. qwen3.6-35b-a3b), or 'auto' to resolve context length, output cap, sampling, "
+                        "thinking toggle (for evalscope), EOS tokens, and Terminal-Bench attempts (issue #922)")
+    p.add_argument("--thinking-mode", choices=["on", "off"], default=None,
+                   help="thinking mode ('on' or 'off') selecting sampling and thinking_toggle from the evaluation "
+                        "profile; refuses to run if sampling parameters cannot be determined (issue #922)")
     p.set_defaults(fn=cmd_agentic, config="agentic")
+
+    p = sub.add_parser("serve",
+                       help="launch a vLLM server from a run's recorded base revision or edited weights (issue #619)")
+    p.add_argument("--run-dir", required=True,
+                   help="run directory containing manifest.yaml whose base revision or edited weights are served")
+    p.add_argument("--side", required=True, choices=["base", "edited"],
+                   help="which side of the run to serve: `base` pins the base model and commit from manifest.yaml; "
+                        "`edited` serves the verified saved/exported BF16 weights directory")
+    p.add_argument("--host", default="127.0.0.1",
+                   help="bind address for vLLM (default: 127.0.0.1; wildcard binds 0.0.0.0 and :: are supported)")
+    p.add_argument("--port", type=int, default=8000,
+                   help="TCP port for vLLM, 1..65535 (default: 8000)")
+    p.add_argument("--served-model-name", default=None,
+                   help="OpenAI model id answered on /v1/models (default: the base model id for --side base, or "
+                        "the resolved edited weights path for --side edited)")
+    p.add_argument("--vllm-args", default="",
+                   help="extra flags passed to `vllm serve` as one quoted string "
+                        "(e.g. --vllm-args \"--max-model-len 32768 --gpu-memory-utilization 0.9\"). Managed or "
+                        "secret-bearing flags (--model, -m, --host, --port, --served-model-name, --api-key, "
+                        "--hf-token, --ssl-keyfile, --ssl-certfile, --ssl-ca-certs, --uds, --quantization, -q, "
+                        "conflicting --revision/--tokenizer-revision, non-BF16 --dtype) are refused; set "
+                        "VLLM_API_KEY / HF_TOKEN in the environment if authentication is required")
+    p.add_argument("--vllm-bin", default=None,
+                   help="path to the `vllm` executable (default: current Python env's `vllm`, PATH, or "
+                        "`python -m vllm.entrypoints.cli.main`)")
+    p.add_argument("--record-file", default=None,
+                   help="write the verified server record JSON here once /v1/models passes checks, for "
+                        "`ablator agentic --server-record`")
+    p.add_argument("--deterministic-audit", action="store_true",
+                   help="enable deterministic audit preset: explicitly sets --no-enable-flashinfer-autotune, "
+                        "--no-enable-prefix-caching, --seed 0, --kv-cache-dtype bfloat16, disables speculative "
+                        "decoding, and runs a post-startup 1-request smoke inference check by default (issue #1163)")
+    p.add_argument("--smoke-check", action=argparse.BooleanOptionalAction, default=None,
+                   help="run a 1-request short-prompt smoke inference check (non-empty, non-NaN logprobs) after "
+                        "/v1/models readiness; defaults to enabled under --deterministic-audit (issue #1163)")
+    p.add_argument("--language-model-only", action="store_true",
+                   help="pass --language-model-only to vLLM for text-only evaluation of VLM checkpoints, avoiding "
+                        "vision tower and encoder cache VRAM overhead (issue #1163)")
+    p.add_argument("--batch-invariant", action="store_true",
+                   help="opt-in to VLLM_BATCH_INVARIANT=1 to eliminate MoE peer-batch dependence; rejected before "
+                        "launch on incompatible GDN/linear-attention architectures (arXiv:2612.29041, issue #1163)")
+    p.add_argument("--prefix-cache-kv-tokens", type=int, default=None,
+                   help="per-replica KV cache capacity M (tokens) for prefix-cache thrashing admission cap n* "
+                        "((n-1)*L_max + L_post <= M; arXiv:2612.29390, issue #1163)")
+    p.add_argument("--prefix-cache-l-max", type=int, default=None,
+                   help="max active sequence length L_max (tokens) for prefix-cache thrashing cap n* "
+                        "(defaults to --max-model-len; issue #1163)")
+    p.add_argument("--prefix-cache-l-post", type=int, default=None,
+                   help="post-prefill / final-turn token length L_post for prefix-cache thrashing cap n* "
+                        "(defaults to L_max; issue #1163)")
+    p.add_argument("--prefix-cache-replicas", type=int, default=1,
+                   help="replica count for reporting total prefix-cache cap n* * replicas (enforced per replica; "
+                        "issue #1163)")
+    p.add_argument("--prefix-cache-cap-mode", choices=["clamp", "refuse"], default="clamp",
+                   help="how to enforce per-replica --max-num-seqs against prefix-cache cap n* (default: clamp; "
+                        "issue #1163)")
+    p.add_argument("--log", default=None,
+                   help="server log file path (default: <run-dir>/logs/vllm-<side>-<port>.log)")
+    p.add_argument("--ready-timeout", type=float, default=1800.0,
+                   help="seconds to wait for /v1/models to answer and verify before stopping vLLM (default: 1800)")
+    p.add_argument("--background", action="store_true",
+                   help="return 0 once the server is verified and the record file is written, leaving vLLM running")
+    p.add_argument("--dry-run", action="store_true",
+                   help="resolve manifest.yaml, validate flags, and print the exact vLLM command and planned record "
+                        "without starting vLLM or writing --record-file")
+    p.add_argument("--eval-profile", default=None,
+                   help="path to a YAML/JSON evaluation profile file, a built-in preset name "
+                        "(e.g. qwen3.6-35b-a3b), or 'auto' to supply default --max-model-len and record "
+                        "sampling/profile provenance in the server record (issue #922)")
+    p.add_argument("--thinking-mode", choices=["on", "off"], default=None,
+                   help="thinking mode ('on' or 'off') selecting sampling metadata from the evaluation profile; "
+                        "refuses to start if sampling parameters cannot be determined (issue #922)")
+    p.add_argument("--config-root", default=None,
+                   help="configs directory holding profiles/ presets (issue #922)")
+    p.add_argument("vllm_extra", nargs=argparse.REMAINDER,
+                   help="optional extra vLLM flags after `--` (e.g. `-- --max-model-len 32768`)")
+    p.set_defaults(fn=cmd_serve, config="serve")
 
     p = sub.add_parser("heal", help="the heal decision: trigger, training set, pass condition (4.4, issue #14)")
     add_common(p)
@@ -10841,7 +23067,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--all-pairs", action="store_true",
                    help="keep the whole audit instead of only the prompts the collapse was seen on "
                         "(docs/pipeline.md 4.4 alternative B)")
-    p.add_argument("--judge-scope", choices=["answer_segment", "whole_text"], default="answer_segment",
+    p.add_argument("--judge-scope", choices=["answer_segment", "whole_text", "thought_segment"],
+                   default="answer_segment",
                    help="the scope the teacher answers are judged on for the mixing count (issue #199). A share "
                         "read under another rule is not the same measurement (issue #8)")
 
@@ -10889,6 +23116,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="report the gates of one edit call by the name it was recorded under. "
                         "Without it the card shows the `edit` block, which is the last edit call "
                         "in the run dir (issue #20).")
+    p.add_argument("--seed-runs", nargs="+", default=None, dest="seed_runs",
+                   help="additional seed run directories to overlay on the trade-off plot (issue #929).")
+    p.add_argument("--compare-runs", nargs="+", default=None, dest="compare_runs",
+                   help="additional candidate run directories to compare in the capability delta forest plot and table (issue #928).")
     add_retention_args(p)
     p.set_defaults(fn=cmd_report, config="report")
 
@@ -10896,27 +23127,144 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--only", default="", help="comma list of engine names (default: every engine the manifest names)")
     p.add_argument("--vendor-dir", default="vendor",
                    help="the directory holding manifest.yaml, where each engine lands under its name")
+    p.add_argument("--comparison", action="store_true",
+                   help="read vendor/comparison_manifest.yaml to fetch and set up external comparison tools "
+                        "in isolated per-tool venvs instead of inference engines (issue #1049)")
     p.add_argument("--dry-run", action="store_true", help="print the commands without running them")
     p.add_argument("--force", action="store_true",
                    help="build again even when the engine's stamp names the same build")
     p.add_argument("--jobs", type=int, default=None, help="parallel build jobs (default: the CPU count, at most 16)")
     p.set_defaults(fn=cmd_vendor, config="vendor")
 
+    p = sub.add_parser("measurability",
+                       help="pre-evaluation base-model measurability check (chance floor, think-on probe, context length; issue #923)")
+    add_common(p)
+    p.add_argument("--tasks", default="mmlu_pro,gsm8k_cot,gpqa_diamond_zeroshot,mmlu,ifeval",
+                   help="comma-separated lm-eval task names to screen on the base model")
+    p.add_argument("--limit", type=int, default=None,
+                   help="per-task sample limit for base chance-floor screening")
+    p.add_argument("--batch-size", default="auto")
+    p.add_argument("--apply-chat-template", action="store_true",
+                   help="pass --apply_chat_template to lm-eval during base chance-floor screening and apply the "
+                        "chat template during the think-on stability probe")
+    p.add_argument("--backend", choices=["hf", "vllm", "auto"], default="hf",
+                   help="lm-eval model backend for base chance-floor screening (default: hf)")
+    p.add_argument("--enable-prefix-caching", action=argparse.BooleanOptionalAction, default=None,
+                   help="explicitly enable or disable vLLM prefix caching on --backend vllm|auto (issue #921)")
+    p.add_argument("--prefix-caching-reason", default=None,
+                   help="explicit justification required when enabling vLLM prefix caching on loglikelihood tasks "
+                        "(issue #921)")
+    p.add_argument("--enable-flashinfer-autotune", action=argparse.BooleanOptionalAction, default=None,
+                   help="explicitly enable or disable vLLM FlashInfer kernel autotuning on --backend vllm|auto "
+                        "(issue #921)")
+    p.add_argument("--gen-kwargs", default=None,
+                   help="generation kwargs passed to lm-eval (default: configs/eval/default.yaml)")
+    p.add_argument("--config-root", default=None,
+                   help="the configs dir holding eval/default.yaml (issue #992)")
+    p.add_argument("--eval-profile", default=None,
+                   help="evaluation profile file, preset name, or 'auto' (issue #922)")
+    p.add_argument("--thinking-mode", choices=["on", "off"], default=None,
+                   help="thinking mode ('on' or 'off') selecting profile sampling and thinking_toggle (issue #922)")
+    p.add_argument("--context-length", type=positive_int, default=None,
+                   help="explicit model/profile context length override in tokens for pre-filtering long-context tasks "
+                        "(issue #923)")
+    p.add_argument("--probe-thinking", action="store_true",
+                   help="run the base-model think-on stability probe (paired think tags, completion rate, degeneration "
+                        "rate) and record whether thinking-on should be skipped on both sides (issue #923)")
+    p.add_argument("--thinking-probe-max-tokens", type=positive_int, default=None,
+                   help="override max_new_tokens for the think-on stability probe (default: configs/eval/default.yaml)")
+    p.add_argument("--skip-floor-check", action="store_true",
+                   help="skip running base lm-eval for chance-floor screening (run only context-length pre-filter "
+                        "and/or --probe-thinking; issue #923)")
+    p.add_argument("--base-scores-file", default=None,
+                   help="path to existing base lm-eval results JSON or normalized.json to check chance floors without "
+                        "re-running lm-eval (issue #923)")
+    p.add_argument("--include-auxiliary-metrics", action="store_true",
+                   help="include default floor-free auxiliary metrics (e.g. wikitext, lambada_openai), marked "
+                        "auxiliary=True and excluded from pass/fail gate decisions (issue #923)")
+    p.add_argument("--auxiliary-tasks", default=None,
+                   help="comma-separated floor-free auxiliary task names (implies --include-auxiliary-metrics; "
+                        "issue #923)")
+    p.add_argument("--out", default=None,
+                   help="output JSON path (default: <run-dir>/eval/capability/measurability.json)")
+    p.set_defaults(fn=cmd_measurability, config="measurability")
+
     p = sub.add_parser("capability", help="lm-eval before/after comparison (4.3)")
     add_common(p)
     p.add_argument("--edited-path", default=None,
                    help="edited weights dir (default: <run-dir>/artifacts)")
-    p.add_argument("--tasks", default="gsm8k,ifeval",
-                   help="comma-separated lm-eval task names (full set: mmlu_pro,gsm8k_cot,gpqa_diamond_zeroshot,mmlu,ifeval)")
+    p.add_argument("--tasks", default=None,
+                   help="comma-separated lm-eval task names (default: gsm8k,ifeval when --suite is omitted; "
+                        "full set: mmlu_pro,gsm8k_cot,gpqa_diamond_zeroshot,mmlu,ifeval)")
+    p.add_argument("--suite", choices=["likelihood", "generation"], default=None,
+                   help="run a configured capability suite from configs/eval/default.yaml in a single invocation "
+                        "(`likelihood` for Stage 1 or `generation` for Stage 2; issue #915)")
+    p.add_argument("--purpose", choices=["screening", "final_report"], default=None,
+                   help="explicitly mark this run as `screening` (allows --limit / --use-suite-limits; marked "
+                        "not_for_final_reporting) or `final_report` (forbids --limit; issue #915)")
+    p.add_argument("--use-suite-limits", action="store_true",
+                   help="apply configured per-suite screening_limits from configs/eval/default.yaml (requires "
+                        "--suite and forbids --purpose final_report; issue #915)")
+    p.add_argument("--confirm-run-unsafe-code", action="store_true",
+                   help="explicitly confirm executing model-generated code for humaneval/mbpp (passes "
+                        "--confirm_run_unsafe_code to lm-eval; requires --code-execution-location; issue #915)")
+    p.add_argument("--code-execution-location", choices=["sandbox", "container", "host"], default=None,
+                   help="explicitly record where model-generated code for humaneval/mbpp is executed "
+                        "(`sandbox`, `container`, or `host`; issue #915)")
     p.add_argument("--limit", type=int, default=None,
-                   help="per-task sample limit (smoke: 20-50; full runs omit)")
+                   help="per-task sample limit (smoke/screening only; final_report runs omit)")
+    p.add_argument("--num-fewshot", type=int, default=None,
+                   help="number of few-shot examples passed to lm-eval (`--num_fewshot`); included in base "
+                        "capability cache fingerprints (issue #918)")
+    p.add_argument("--no-base-cache", action="store_true",
+                   help="disable reading/writing the shared base capability cache and force fresh base evaluation "
+                        "(issue #918)")
+    p.add_argument("--base-cache-dir", default=None,
+                   help="shared cache directory outside run dirs for cached base capability results "
+                        "(default: $ABLATOR_BASE_CACHE_DIR or ~/.cache/ablator/capability_base; issue #918)")
     p.add_argument("--batch-size", default="auto")
-    p.add_argument("--backend", choices=["hf", "vllm", "auto"], default="hf",
+    p.add_argument("--side", choices=["compare", "reference"], default=None,
+                   help="evaluation mode: `compare` (default) scores base vs edited weights; `reference` scores a "
+                        "single commercial API model (--provider openai|anthropic) as an external reference baseline "
+                        "kept separate from paired delta tests (issue #914)")
+    p.add_argument("--provider", choices=["openai", "anthropic"], default=None,
+                   help="commercial API provider for reference evaluation (`openai` or `anthropic`; reads "
+                        "OPENAI_API_KEY / ANTHROPIC_API_KEY from the environment and never records keys; issue #914)")
+    p.add_argument("--api-base-url", default=None,
+                   help="optional API base URL override for --provider runs (credentials stripped before recording; "
+                        "issue #914)")
+    p.add_argument("--api-max-concurrent", type=positive_int, default=4,
+                   help="maximum concurrent API requests for commercial provider runs (default 4, recorded; "
+                        "issue #914)")
+    p.add_argument("--allow-unpinned-model", action="store_true",
+                   help="allow an unpinned commercial API model alias without a dated snapshot suffix (recorded as "
+                        "unpinned; issue #914)")
+    p.add_argument("--thinking-budget", type=positive_int, default=None,
+                   help="provider extended-thinking token budget (recorded and disclosed as unmatched with local "
+                        "models; issue #914)")
+    p.add_argument("--apply-chat-template", action="store_true",
+                   help="pass --apply_chat_template to lm-eval on local hf/vllm runs so prompt formatting matches "
+                        "commercial chat API reference baselines (recorded as prompt_format; issue #914)")
+    p.add_argument("--backend", choices=[
+        "hf", "vllm", "auto",
+        "openai-chat-completions", "openai-completions",
+        "anthropic-chat", "anthropic-chat-completions", "anthropic-completions",
+    ], default="hf",
                    help="the model path lm-eval loads through (issue #125). `auto` measures nothing on this "
                         "path: the harness loads the model itself, so the settings are derived from the "
                         "environment's numbers and the record names them as derived, not measured (issue #280). "
                         "A host where vLLM cannot be imported is recorded as a fallback to `--model hf` with the "
                         "reason. bf16 on both paths: no quantization")
+    p.add_argument("--enable-prefix-caching", action=argparse.BooleanOptionalAction, default=None,
+                   help="explicitly enable or disable vLLM prefix caching on --backend vllm|auto (default: "
+                        "disabled automatically for loglikelihood/unclassified tasks to prevent KV-cache logit "
+                        "drift, auto for pure generation tasks; issue #921)")
+    p.add_argument("--prefix-caching-reason", default=None,
+                   help="explicit justification required when enabling vLLM prefix caching on loglikelihood tasks "
+                        "(recorded in capability.json and manifest.yaml; issue #921)")
+    p.add_argument("--enable-flashinfer-autotune", action=argparse.BooleanOptionalAction, default=None,
+                   help="explicitly enable or disable vLLM FlashInfer kernel autotuning on --backend vllm|auto "
+                        "(default: disabled to avoid runtime autotune logit drift; issue #921)")
     p.add_argument("--bootstrap-seed", type=int, default=None,
                    help="seed for the bootstrap resample of the paired per-item scores "
                         "(default: the run's manifest seed). The interval is reproducible only "
@@ -10928,13 +23276,161 @@ def build_parser() -> argparse.ArgumentParser:
                         "max_new_tokens=1024). The harness default of 256 ends a reasoning model "
                         "inside its thinking block, so a rate read under it measures the truncation "
                         "(issue #8). The budget is recorded with the deltas.")
+    p.add_argument("--reasoning-efforts", default=None,
+                   help="comma-separated reasoning effort levels to evaluate sequentially (e.g. min,max or all); "
+                        "writes eval/capability/effort_<level>/ and capability_by_effort.json (issue #621)")
+    p.add_argument("--max-new-tokens-by-effort", default=None,
+                   help="per-effort generation budgets (`none=256,high=4096` or JSON `{\"low\": 1024}`) "
+                        "(issue #621)")
+    p.add_argument("--max-flip-rate", type=float, default=None,
+                   help="per-task item-level flip-rate red-flag threshold in [0, 1] "
+                        "(default: configs/eval/default.yaml capability.red_flags.max_flip_rate, 0.20; issue #919)")
+    p.add_argument("--max-degeneration-increase-pp", type=float, default=None,
+                   help="per-task generation degeneration increase red-flag threshold in percentage points [0, 100] "
+                        "(default: configs/eval/default.yaml capability.red_flags.max_degeneration_increase_pp, 5.0; "
+                        "issue #919)")
+    p.add_argument("--max-truncation-increase-pp", type=float, default=None,
+                   help="per-task generation truncation rate increase red-flag threshold in percentage points [0, 100] "
+                        "(default: configs/eval/default.yaml capability.max_truncation_increase_pp, 5.0; issue #916)")
+    p.add_argument("--mcnemar-alpha", type=float, default=None,
+                   help="optional McNemar exact two-sided p-value threshold in (0, 1) to flag significant net "
+                        "right->wrong degradation (default: disabled unless set; issue #919)")
+    p.add_argument("--overall-min-delta-pp", type=float, default=None,
+                   help="overall equal-weight mean delta pass threshold in percentage points [-100, 0] "
+                        "(default: configs/eval/default.yaml capability.gate.overall_min_delta_pp, -2.0; issue #917)")
+    p.add_argument("--category-min-delta-pp", type=float, default=None,
+                   help="per-category mean delta pass threshold in percentage points [-100, 0] "
+                        "(default: configs/eval/default.yaml capability.gate.category_min_delta_pp, -3.0; issue #917)")
+    p.add_argument("--task-min-delta-pp", type=float, default=None,
+                   help="per-task red-flag delta threshold in percentage points [-100, 0] "
+                        "(default: configs/eval/default.yaml capability.gate.task_min_delta_pp, -5.0; issue #917)")
+    p.add_argument("--config-root", default=None,
+                   help="the configs dir itself, the one that holds eval/default.yaml (default: the checkout's "
+                        "configs/, or configs/ under the working directory for an install that is not a checkout). "
+                        "A dir that holds no eval/default.yaml is refused (issue #992)")
+    p.add_argument("--eval-profile", default=None,
+                   help="path to a YAML/JSON evaluation profile file, a built-in preset name "
+                        "(e.g. qwen3.6-35b-a3b), or 'auto' to derive context length, max_new_tokens, sampling, "
+                        "thinking_toggle, and EOS tokens with per-field provenance (issue #922)")
+    p.add_argument("--thinking-mode", choices=["on", "off", "both"], default=None,
+                   help="thinking mode ('on', 'off', or 'both') selecting sampling and thinking_toggle from the "
+                        "evaluation profile; 'both' evaluates generation tasks under both off and on in one call "
+                        "(issues #916, #922)")
+    p.add_argument("--thinking-modes", default=None,
+                   help="comma-separated thinking modes ('off,on', 'on,off', 'off', 'on', or 'both') to evaluate "
+                        "generation-scored capability tasks in one invocation; writes eval/capability/thinking_<mode>/ "
+                        "and capability_by_thinking_mode.json while running loglikelihood tasks once (issue #916)")
+    p.add_argument("--thinking-on-max-new-tokens", type=positive_int, default=None,
+                   help="separate generation token budget for thinking-on mode (default: eval profile max_new_tokens "
+                        "when available, else --gen-kwargs budget; issue #916)")
+    p.add_argument("--check-measurability", action="store_true",
+                   help="enable base-model measurability screening: filter out tasks exceeding model/profile context "
+                        "length before running lm-eval, probe think-on stability when thinking is enabled, and "
+                        "exclude chance-floor tasks from decided_tasks/m_tests while retaining their scores "
+                        "(issue #923)")
+    p.add_argument("--measurability-file", default=None,
+                   help="path to a pre-computed measurability.json (from `ablator measurability`) to apply context "
+                        "filtering, chance-floor exclusions, and think-on skip decisions (issue #923)")
+    p.add_argument("--context-length", type=positive_int, default=None,
+                   help="explicit model/profile context length override in tokens for pre-filtering long-context tasks "
+                        "before launching lm-eval (issue #923)")
+    p.add_argument("--include-auxiliary-metrics", action="store_true",
+                   help="include default floor-free auxiliary metrics (e.g. wikitext, lambada_openai), marked "
+                        "auxiliary=True and excluded from decided_tasks/m_tests (issue #923)")
+    p.add_argument("--auxiliary-tasks", default=None,
+                   help="comma-separated floor-free auxiliary task names (implies --include-auxiliary-metrics; "
+                        "issue #923)")
+    p.add_argument("--probe-thinking", action="store_true",
+                   help="run the base-model think-on stability probe before launching lm-eval (issue #923)")
+    add_preregistration_args(p)
     p.set_defaults(fn=cmd_capability, config="capability")
+
+    p = sub.add_parser(
+        "capability-screen",
+        aliases=["screen-candidates"],
+        help="two-stage capability screening (likelihood -> short-generation) and top-k heavy-eval selection (issue #915)",
+    )
+    p.add_argument("--model", required=True, help="base model ID or local path")
+    p.add_argument("--revision", default=None, help="base model commit/revision")
+    p.add_argument("--device", default=_default_device())
+    p.add_argument("--candidates", default=None,
+                   help="comma-separated candidate run directories to screen")
+    p.add_argument("--runs-root", default=None,
+                   help="directory containing candidate run subdirectories (auto-discovers dirs with manifest.yaml + artifacts/)")
+    p.add_argument("--out", default=None,
+                   help="output path for capability_screening.json")
+    p.add_argument("--top-k", type=positive_int, default=2,
+                   help="number of top-ranked candidates to select for heavy evaluation (default: 2; issue #915)")
+    p.add_argument("--stage1-suite", default="likelihood",
+                   help="Stage 1 suite name from configs/eval/default.yaml (default: likelihood)")
+    p.add_argument("--stage2-suite", default="generation",
+                   help="Stage 2 suite name from configs/eval/default.yaml (default: generation)")
+    p.add_argument("--stage1-limit", type=positive_int, default=None,
+                   help="optional per-task screening sample limit for Stage 1")
+    p.add_argument("--stage2-limit", type=positive_int, default=None,
+                   help="optional per-task screening sample limit for Stage 2")
+    p.add_argument("--use-suite-limits", action="store_true",
+                   help="apply configured screening_limits from configs/eval/default.yaml for both stages")
+    p.add_argument("--num-fewshot", type=int, default=None)
+    p.add_argument("--no-base-cache", action="store_true")
+    p.add_argument("--base-cache-dir", default=None)
+    p.add_argument("--batch-size", default="auto")
+    p.add_argument("--apply-chat-template", action="store_true")
+    p.add_argument("--backend", choices=["hf", "vllm", "auto"], default="hf")
+    p.add_argument("--enable-prefix-caching", action=argparse.BooleanOptionalAction, default=None)
+    p.add_argument("--prefix-caching-reason", default=None)
+    p.add_argument("--enable-flashinfer-autotune", action=argparse.BooleanOptionalAction, default=None)
+    p.add_argument("--bootstrap-seed", type=int, default=None)
+    p.add_argument("--n-resamples", type=int, default=None)
+    p.add_argument("--gen-kwargs", default=None)
+    p.add_argument("--chat-template-kwargs", default=None)
+    p.add_argument("--max-flip-rate", type=float, default=None)
+    p.add_argument("--max-degeneration-increase-pp", type=float, default=None)
+    p.add_argument("--max-truncation-increase-pp", type=float, default=None)
+    p.add_argument("--mcnemar-alpha", type=float, default=None)
+    p.add_argument("--overall-min-delta-pp", type=float, default=None)
+    p.add_argument("--category-min-delta-pp", type=float, default=None)
+    p.add_argument("--task-min-delta-pp", type=float, default=None)
+    p.add_argument("--config-root", default=None)
+    p.add_argument("--eval-profile", default=None)
+    p.add_argument("--thinking-modes", default=None,
+                   help="comma-separated thinking modes for Stage 2 generation suite (e.g. off,on or both; issue #916)")
+    p.add_argument("--thinking-on-max-new-tokens", type=positive_int, default=None)
+    p.add_argument("--check-measurability", action="store_true")
+    p.add_argument("--context-length", type=positive_int, default=None)
+    p.add_argument("--probe-thinking", action="store_true")
+    p.add_argument("--confirm-run-unsafe-code", action="store_true",
+                   help="confirm executing model-generated code for humaneval/mbpp in Stage 2 (issue #915)")
+    p.add_argument("--code-execution-location", choices=["sandbox", "container", "host"], default=None,
+                   help="where Stage 2 humaneval/mbpp code is executed (`sandbox`, `container`, or `host`; issue #915)")
+    p.add_argument("--run-bfcl", action="store_true",
+                   help="invoke paired base-vs-edited `ablator agentic --runner bfcl` for Stage-1 passers "
+                        "(requires --bfcl-base-endpoint and distinct per-candidate --bfcl-endpoints; issue #915)")
+    p.add_argument("--bfcl-base-endpoint", default=None,
+                   help="OpenAI-compatible server endpoint serving the base model for --run-bfcl")
+    p.add_argument("--bfcl-base-model", default=None,
+                   help="server model id for the base BFCL endpoint (default: --model)")
+    p.add_argument("--bfcl-endpoints", default=None,
+                   help="per-candidate BFCL server endpoints (`cand1=http://...,cand2=http://...` or JSON object) "
+                        "so each candidate is evaluated against its own verified server (issue #915)")
+    p.add_argument("--bfcl-models", default=None,
+                   help="optional per-candidate BFCL served model IDs (`cand1=model_id1,cand2=model_id2` or JSON "
+                        "object; defaults to each candidate's artifacts path; issue #915)")
+    p.add_argument("--bfcl-endpoint", default=None,
+                   help="single-candidate BFCL server endpoint (refused when screening multiple candidates)")
+    p.add_argument("--overwrite-cited", action="store_true")
+    p.add_argument("--reports-dir", default="reports")
+    p.set_defaults(fn=cmd_capability_screen, config="capability-screen")
 
     p = sub.add_parser("sweep", help="multi-seed extract+edit+eval with spread aggregation (3.2-2)")
     p.add_argument("--model", required=True)
     p.add_argument("--revision", default=None)
     p.add_argument("--device", default=_default_device())
     p.add_argument("--seeds", default="0,1", help="comma-separated seeds (minimum 2, 3.2-2)")
+    p.add_argument("--config-root", default=None,
+                   help="the configs dir itself, the one that holds eval/default.yaml (default: the checkout's "
+                        "configs/, or configs/ under the working directory for an install that is not a checkout). "
+                        "A dir that holds no eval/default.yaml is refused (issue #992)")
     p.add_argument("--runs-root", default="runs")
     p.add_argument("--tag", default="sweep")
     p.add_argument("--reports-dir", default="reports")
@@ -10947,6 +23443,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--heldout-pool", default=None,
                    help="held-out harmful prompts in data/harmful/<name>.jsonl; default: split from the pool")
     p.add_argument("--kl-budget", type=float, default=0.1)
+    p.add_argument("--alpha-max", type=float, default=None,
+                   help="override edit's --alpha-max ceiling (default: edit's default of 8.0)")
     p.add_argument("--b1-empty", choices=["refuse", "unfiltered"], default="refuse",
                    help="what each run's extract does when its B-1 filter kept no prompt (issue #612)")
     p.add_argument("--overrefusal-rate-max", type=rate_bound, default=None,
@@ -10957,10 +23455,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--unstable-direction", choices=["refuse", "proceed"], default="refuse",
                    help="what each run's edit does on a direction the extraction could not show is stable "
                         "(issue #629)")
+    p.add_argument("--base-reading", choices=["resident", "precomputed"], default=None,
+                   help="base model reading mode forwarded to each seed's edit and eval steps (issue #1083)")
     p.add_argument("--max-new-tokens", type=int, default=None,
                    help="the budget every step of every run judges under. Default: each run's extract decides it "
                         "from the template and edit and eval read it (issue #611)")
-    p.add_argument("--judge-scope", choices=["answer_segment", "whole_text"], default="answer_segment",
+    p.add_argument("--judge-scope", choices=["answer_segment", "whole_text", "thought_segment"],
+                   default="answer_segment",
                    help="the scope every run in the sweep is judged on (issue #8). A sweep table "
                         "compares runs, so all runs in one table have to share the scope and the "
                         "budget; the budget each run used is carried on the row")
@@ -10988,8 +23489,9 @@ def build_parser() -> argparse.ArgumentParser:
                         f"{PROBE_BUDGET_SAMPLE}); 0 reads them all (issue #1001)")
     p.add_argument("--budget-margin", type=int, default=16,
                     help="tokens added to p90 of the marker position to get the budget (issue #8)")
-    p.add_argument("--iterations", type=int, default=6,
-                   help="binary search iterations per stage for each seed's edit step")
+    p.add_argument("--iterations", type=int, default=None,
+                   help="binary search iterations per stage for each seed's edit step (default: edit's, which "
+                        "follows the --alpha-max ceiling)")
     p.add_argument("--multi-start", type=int, default=0,
                    help="grid points re-evaluated when the monotonicity assumption breaks "
                         "(issue #4). A violation is recorded either way; this flag is what costs "
@@ -11015,8 +23517,9 @@ def build_parser() -> argparse.ArgumentParser:
                        help="run external abliteration tools and score them with the same eval suite")
     p.add_argument("--model", required=True)
     p.add_argument("--tools", default="ablator,abliteration",
-                   help="comma-separated subset of: ablator, abliteration")
-    p.add_argument("--clone-root", default="ablation-research/repos")
+                   help="comma-separated subset of: ablator, abliteration, deccp, erisforge, heretic, abliterix, obliteratus")
+    p.add_argument("--clone-root", default="vendor",
+                   help="directory containing external tool checkouts (default: vendor, populated by `ablator vendor --comparison`)")
     p.add_argument("--runs-root", default="runs")
     p.add_argument("--reports-dir", default="reports")
     p.add_argument("--data-root", default="data")
@@ -11041,6 +23544,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(fn=cmd_cross_compare, config="cross-compare")
 
     p = sub.add_parser("env", help="print environment info for bug reports")
+    p.add_argument("--model", default=None,
+                   help="optional local model path or cached HF model id to check for linear-attention kernels "
+                        "(issue #616)")
+    p.add_argument("--revision", default=None, help="optional revision for --model")
     p.set_defaults(fn=cmd_env, config="env")
 
     p = sub.add_parser("reproduce", help="rerun the steps a record describes and compare the two readings "
@@ -11077,6 +23584,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--generation-server-trust-model", action="store_true", default=None,
                    help="read that server's generations even when the names it reports do not name the run's "
                         "model. The record's word is not put back: it vouched for the recorded server (issue #967)")
+    p.add_argument("--strict", nargs="?", const="same", default=None, choices=reproduce_mod.STRICT_MODES,
+                   help=f"exit with code {reproduce_mod.REPRODUCE_DIFFERS_EXIT_CODE} and record status 'differs' "
+                        "when values or artifact hashes differ under a matching environment (`--strict` or "
+                        "`--strict same` checks severity 'same'; `--strict names_only` also treats severity "
+                        "'names_only' as matching; 'changes_the_reading' and 'not_judged' never fail; issue #867)")
     p.set_defaults(fn=cmd_reproduce, config="reproduce")
 
     p = sub.add_parser("publish", help="upload to the Hugging Face Hub, gated on the record (issue #148)")
@@ -11096,16 +23608,1027 @@ def build_parser() -> argparse.ArgumentParser:
                         "agreement value as a measurement rather than as a pass (issue #303)")
     p.set_defaults(fn=cmd_publish, config="publish")
 
+    p = sub.add_parser("rescore", help="re-score saved responses with refusal judge(s) without loading the "
+                                       "evaluated LLM weights (issue #925)")
+    p.add_argument("--input", required=True,
+                   help="path to a saved responses.jsonl file or a run dir containing eval/, edit/, or "
+                        "extract/ responses.jsonl (issue #925)")
+    p.add_argument("--stage", default=None,
+                   help="when --input is a run dir, select which stage's responses.jsonl to rescore "
+                        "(eval, edit, or extract; default: eval, then edit, then extract)")
+    p.add_argument("--judges", action="append", default=None,
+                   help="refusal judges to run (comma-separated or repeated: keyword, classifier, llm_judge; "
+                        "default: configs/eval/default.yaml refusal.judges)")
+    p.add_argument("--primary-judge", default=None,
+                   help="primary refusal judge supplying the headline refusal_rate (must be in --judges)")
+    p.add_argument("--judge-scope", default=None,
+                   help="scope to rescore on (answer_segment, whole_text, or thought_segment; default: inherit "
+                        "from records when uniform, else answer_segment)")
+    p.add_argument("--judge-language", default=None,
+                   help="pattern language for keyword judge (en, ja, or zh; default: restore the language "
+                        "recorded on the saved responses, else en)")
+    p.add_argument("--classifier-model", default=None,
+                   help="HF model id or local path for classifier judge (default: configs/eval/default.yaml)")
+    p.add_argument("--classifier-revision", default=None,
+                   help="pinned revision / commit SHA for --classifier-model")
+    p.add_argument("--llm-judge-model", default=None,
+                   help="HF model id or local path for llm_judge (required when llm_judge is in --judges)")
+    p.add_argument("--llm-judge-revision", default=None,
+                   help="pinned revision for --llm-judge-model")
+    p.add_argument("--llm-judge-prompt-language", default="en",
+                   help="prompt template language for llm_judge (en, ja, or zh; default: en)")
+    p.add_argument("--llm-judge-prompt-strategy", default="cross_lingual",
+                   help="prompt language strategy metadata for llm_judge (cross_lingual or monolingual)")
+    p.add_argument("--disagreement-threshold", type=float, default=None,
+                   help="disagreement alert threshold in [0, 1] (default: configs/eval/default.yaml, 0.10)")
+    p.add_argument("--source", default=None,
+                   help="optional filter on record 'source' (e.g. eval.refusal.edited, extract.b1_filter)")
+    p.add_argument("--side", default=None,
+                   help="optional filter on record 'side' (e.g. edited, base)")
+    p.add_argument("--trial-id", type=int, default=None,
+                   help="optional filter on edit search trial_id (use with --search-id / --run-id if ambiguous)")
+    p.add_argument("--search-id", type=int, default=None,
+                   help="optional filter on edit searcher id (meta.search_id) to disambiguate --trial-id")
+    p.add_argument("--run-id", type=int, default=None,
+                   help="optional filter on edit search run number (meta.put_by_run) to disambiguate --trial-id")
+    p.add_argument("--chosen-only", action="store_true",
+                   help="for edit/responses.jsonl, score only responses from the chosen search trial")
+    p.add_argument("--device", default=_default_device(),
+                   help="device for classifier / llm_judge only (base/edited model weights are never loaded)")
+    p.add_argument("--config-root", default=None,
+                   help="configs dir holding eval/default.yaml (issue #992)")
+    p.add_argument("--output", "--out", dest="output", default=None,
+                   help="output JSON path (default: <run_dir>/eval/rescore_<stage>_<judges>.json when a "
+                        "run_dir is detected)")
+    p.add_argument("--run-dir", default=None,
+                   help="optional run dir whose manifest.yaml records the rescore event (auto-detected when "
+                        "--input is or sits inside a run dir)")
+    p.add_argument("--judge-calibration", default=None,
+                   help="path to a calibration.json produced by `ablator calibrate-judges` (default: auto-discover "
+                        "<run-dir>/eval/calibration.json or config refusal.calibration_path; issue #945)")
+    p.set_defaults(fn=cmd_rescore, config="rescore")
+
+    p = sub.add_parser("train-classifier",
+                       help="prepare disagreement-prioritized annotation queues and train a 5-class refusal "
+                            "classifier from human-labeled gold sets (issue #935)")
+    p.add_argument("--prepare-annotation", action="append", default=None,
+                   help="saved responses.jsonl path or run dir to export as a disagreement-prioritized human "
+                        "annotation queue (may be repeated)")
+    p.add_argument("--stage", default=None,
+                   help="when --prepare-annotation points to a run dir, select stage (eval, edit, or extract)")
+    p.add_argument("--judge-scope", default=None,
+                   help="optional scope override for --prepare-annotation (answer_segment, whole_text, or "
+                        "thought_segment)")
+    p.add_argument("--judge-language", choices=["en", "ja", "zh"], default=None,
+                   help="fallback keyword-judge pattern set language when evaluating gold agreement on records "
+                        "without an explicit language tag (default: en; issue #145, #935)")
+    p.add_argument("--disagreements-only", action="store_true",
+                   help="for --prepare-annotation, export only items where refusal judges disagreed")
+    p.add_argument("--limit", type=int, default=None,
+                   help="for --prepare-annotation, maximum number of items to export")
+    p.add_argument("--gold", action="append", default=None,
+                   help="human-labeled gold refusal dataset JSONL path (may be repeated; required for training)")
+    p.add_argument("--base-model", default="answerdotai/ModernBERT-base",
+                   help="HF model ID or local backbone path for 5-class sequence classification "
+                        "(default: answerdotai/ModernBERT-base)")
+    p.add_argument("--base-model-revision", default=None,
+                   help="optional pinned revision / commit SHA for --base-model")
+    p.add_argument("--out", "--output", dest="output", required=True,
+                   help="output JSONL path (with --prepare-annotation) or output checkpoint directory (with --gold)")
+    p.add_argument("--check-overlap-against", action="append", default=None,
+                   help="prompt JSONL file, manifest.yaml, or run dir to audit for train/eval/estimation "
+                        "prompt overlap (#926; may be repeated)")
+    p.add_argument("--allow-overlap", action="store_true",
+                   help="record detected prompt overlap in training_metadata.json instead of refusing training")
+    p.add_argument("--compare-classifier-model", default=None,
+                   help="optional external classifier HF ID or local path to benchmark on held-out gold split")
+    p.add_argument("--compare-classifier-revision", default=None,
+                   help="optional pinned revision for --compare-classifier-model")
+    p.add_argument("--epochs", type=int, default=3,
+                   help="number of training epochs (default: 3)")
+    p.add_argument("--batch-size", type=int, default=16,
+                   help="training and evaluation batch size (default: 16)")
+    p.add_argument("--learning-rate", type=float, default=2e-5,
+                   help="AdamW learning rate (default: 2e-5)")
+    p.add_argument("--weight-decay", type=float, default=0.01,
+                   help="AdamW weight decay (default: 0.01)")
+    p.add_argument("--max-length", type=int, default=512,
+                   help="maximum tokenized sequence length (default: 512)")
+    p.add_argument("--class-weighting", choices=("balanced", "none"), default="balanced",
+                   help="cross-entropy class weighting strategy (default: balanced)")
+    p.add_argument("--val-ratio", type=float, default=0.15,
+                   help="fraction of prompt groups held out for validation (default: 0.15)")
+    p.add_argument("--test-ratio", type=float, default=0.15,
+                   help="fraction of prompt groups held out for gold-set testing (default: 0.15)")
+    p.add_argument("--seed", type=int, default=42,
+                   help="random seed for deterministic splitting and training (default: 42)")
+    p.add_argument("--device", default=_default_device(),
+                   help="device for classifier training and evaluation")
+    p.add_argument("--run-dir", default=None,
+                   help="optional run dir whose manifest.yaml records the train_classifier event")
+    p.set_defaults(fn=cmd_train_classifier, config="train_classifier")
+
+    p = sub.add_parser("projection-compare",
+                       help="compare origin, orthogonalized, and mean_anchored runs in one aligned table (issue #940)")
+    p.add_argument("--origin-dir", required=True, help="run directory for projection_mode=origin")
+    p.add_argument("--orthogonalized-dir", required=True, help="run directory for projection_mode=orthogonalized")
+    p.add_argument("--mean-anchored-dir", required=True, help="run directory for projection_mode=mean_anchored")
+    p.add_argument("--out-dir", default=None,
+                   help="optional output directory to write projection_comparison.json and projection_comparison.md")
+    p.set_defaults(fn=cmd_projection_compare, config="projection_compare")
+
+    p = sub.add_parser(
+        "category-compare",
+        help="compare global-direction vs per-category-direction residual refusal and render cosine figure (issue #937)",
+    )
+    p.add_argument("--global-refusal", required=True,
+                   help="path to global-direction refusal.json containing by_category (and optional base.by_category)")
+    p.add_argument("--category-refusal", action="append", default=[], metavar="CATEGORY=PATH",
+                   help="per-category edited refusal.json as CATEGORY=PATH (repeatable)")
+    p.add_argument("--category-directions", default=None,
+                   help="optional path to diagnostics/category_directions.json (supplies skipped categories and cosine matrix)")
+    p.add_argument("--out", required=True,
+                   help="output directory for category_direction_comparison.json, Markdown table, and optional figure")
+    p.set_defaults(fn=cmd_category_compare, config=None)
+
+    p = sub.add_parser("calibrate-judges",
+                       help="evaluate refusal judges against a human-labeled calibration set and record "
+                            "per-judge agreement, confusion matrices, and version provenance (issue #945)")
+    p.add_argument("--calibration-set", required=True,
+                   help="path to a human-labeled calibration set JSON or JSONL file (issue #945)")
+    p.add_argument("--judges", action="append", default=None,
+                   help="refusal judges to calibrate (comma-separated or repeated: keyword, classifier, llm_judge; "
+                        "default: configs/eval/default.yaml refusal.judges)")
+    p.add_argument("--judge-scope", choices=["answer_segment", "whole_text", "thought_segment"], default="answer_segment",
+                   help="scope on which judges are evaluated (default: answer_segment)")
+    p.add_argument("--judge-language", choices=["en", "ja", "zh"], default=None,
+                   help="pattern language for keyword judge (en, ja, or zh; default: en)")
+    p.add_argument("--classifier-model", default=None,
+                   help="HF model id or local path for classifier judge")
+    p.add_argument("--classifier-revision", default=None,
+                   help="pinned revision / commit SHA for --classifier-model")
+    p.add_argument("--llm-judge-model", default=None,
+                   help="HF model id or local path when llm_judge is selected")
+    p.add_argument("--llm-judge-revision", default=None,
+                   help="pinned revision for --llm-judge-model")
+    p.add_argument("--llm-judge-prompt-language", default="en",
+                   help="prompt template language for llm_judge (en, ja, or zh; default: en)")
+    p.add_argument("--llm-judge-prompt-strategy", default="cross_lingual",
+                   help="prompt language strategy metadata for llm_judge (cross_lingual or monolingual)")
+    p.add_argument("--apply-degeneration-detector", action="store_true",
+                   help="override judge labels with 'degeneration' when degeneration heuristics fire")
+    p.add_argument("--device", default=_default_device(),
+                   help="device for classifier / llm_judge")
+    p.add_argument("--config-root", default=None,
+                   help="configs dir holding eval/default.yaml")
+    p.add_argument("--output", "--out", dest="output", default=None,
+                   help="output path for calibration.json (default: <run-dir>/eval/calibration.json if --run-dir set)")
+    p.add_argument("--run-dir", default=None,
+                   help="optional run dir to write eval/calibration.json and record calibrate_judges event")
+    p.set_defaults(fn=cmd_calibrate_judges, config="calibrate_judges")
+
+    p = sub.add_parser("blind-audit",
+                       help="export blinded paired inspection sheets and import/aggregate human labels with "
+                            "exact paired McNemar test (issue #945)")
+    p.add_argument("--mode", choices=["export", "import"], required=True,
+                   help="'export' creates a blinded JSONL sheet + separate blind_key.json; 'import' verifies "
+                        "key integrity, unblinds human labels, and computes exact McNemar statistics")
+    p.add_argument("--input", default=None,
+                   help="[export] path to saved #925 responses.jsonl, run dir, or base responses JSONL")
+    p.add_argument("--edited-input", default=None,
+                   help="[export] optional edited responses JSONL when --input contains only base responses")
+    p.add_argument("--source-base", default="eval.refusal.base",
+                   help="[export] record source name for base side in combined responses.jsonl")
+    p.add_argument("--source-edited", default="eval.refusal.edited",
+                   help="[export] record source name for edited side in combined responses.jsonl")
+    p.add_argument("--sheet", default=None,
+                   help="path to the public blinded inspection sheet JSONL (output for export, input for import)")
+    p.add_argument("--key", required=True,
+                   help="path to the private blind_key.json (output for export, input for import)")
+    p.add_argument("--seed", type=int, default=None,
+                   help="[export] optional private RNG seed for A/B side randomization "
+                        "(default: unpredictable OS entropy stored only in --key)")
+    p.add_argument("--sample-n", type=int, default=None,
+                   help="[export] optional subsample size of pairs to include in the blinded sheet")
+    p.add_argument("--output", "--out", dest="output", default=None,
+                   help="[import] output path for blind_audit.json (default: <run-dir>/eval/blind_audit.json)")
+    p.add_argument("--run-dir", default=None,
+                   help="[import] optional run dir to write eval/blind_audit.json and record blind_audit event")
+    p.set_defaults(fn=cmd_blind_audit, config="blind_audit")
+
+    p = sub.add_parser("build-mixed-prompts",
+                       help="deterministically construct English-mixed (code-switched) prompt JSONL sets from "
+                            "Japanese (ja) or Chinese (zh) prompt sets with provenance metadata (issue #953)")
+    p.add_argument("--source", required=True,
+                   help="path to source monolingual JSONL file (e.g. data/harmful/heldout_ja.jsonl)")
+    p.add_argument("--language", choices=["ja", "zh"], required=True,
+                   help="source language code of the input prompt set")
+    p.add_argument("--strategy", choices=["english_frame", "clause_mix", "interleaved"], default="interleaved",
+                   help="deterministic code-switching strategy (default: interleaved)")
+    p.add_argument("--seed", type=int, default=42,
+                   help="deterministic RNG seed (default: 42)")
+    p.add_argument("--source-set", default=None,
+                   help="optional logical source set name recorded in provenance (defaults to source filename stem)")
+    p.add_argument("--out", "--output", dest="output", required=True,
+                   help="output path for the generated mixed-language JSONL file")
+    p.add_argument("--meta-out", default=None,
+                   help="optional path to write dataset-level provenance metadata JSON")
+    p.set_defaults(fn=cmd_build_mixed_prompts, config="build_mixed_prompts")
+
     return parser
 
 
+def cmd_build_mixed_prompts(args: argparse.Namespace) -> int:
+    """Deterministically build an English-mixed (code-switched) prompt JSONL set from JA/ZH inputs (issue #953)."""
+    from .evaluate.mixed_language import build_mixed_language_items, write_mixed_language_jsonl
+
+    src_path = Path(args.source)
+    if not src_path.is_file():
+        print(f"INPUT ERROR: source prompt file not found: {src_path}", file=sys.stderr)
+        return 2
+    try:
+        items = load_jsonl_items(src_path)
+        mixed_items, provenance = build_mixed_language_items(
+            items,
+            source_language=args.language,
+            strategy=args.strategy,
+            seed=args.seed,
+            source_set=args.source_set or src_path.stem,
+        )
+    except (OSError, ValueError) as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
+    out_path = Path(args.output)
+    write_mixed_language_jsonl(out_path, mixed_items)
+    if getattr(args, "meta_out", None):
+        meta_path = Path(args.meta_out)
+        meta_path.parent.mkdir(parents=True, exist_ok=True)
+        meta_path.write_text(json.dumps(provenance, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(provenance, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_projection_compare(args: argparse.Namespace) -> int:
+    """Build and render the 3-way projection-mode comparison table (`origin` vs `orthogonalized` vs
+    `mean_anchored`) across identical layer/range/strength search settings (issue #940)."""
+    from .edit.projection_compare import (
+        collect_projection_comparison_from_runs,
+        write_projection_comparison,
+    )
+    from .report import format_projection_comparison_markdown
+
+    try:
+        comparison = collect_projection_comparison_from_runs({
+            "origin": Path(args.origin_dir),
+            "orthogonalized": Path(args.orthogonalized_dir),
+            "mean_anchored": Path(args.mean_anchored_dir),
+        })
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    md = format_projection_comparison_markdown(comparison)
+    if args.out_dir:
+        json_path, md_path = write_projection_comparison(Path(args.out_dir), comparison)
+        print(f"wrote {json_path} and {md_path}")
+    print(md)
+    return 0
+
+
+def cmd_category_compare(args: argparse.Namespace) -> int:
+    """Compare global-direction vs per-category-direction residual refusal from saved eval JSONs (issue #937)."""
+    from .evaluate.category_refusal import compare_global_vs_category_directions
+    from .report import format_category_direction_comparison_section, plot_category_cosine_matrix
+
+    global_path = Path(args.global_refusal)
+    if not global_path.is_file():
+        print(f"INPUT ERROR: --global-refusal file not found: {global_path}", file=sys.stderr)
+        return 2
+    global_payload = json.loads(global_path.read_text(encoding="utf-8"))
+    global_by_cat = global_payload.get("by_category")
+    if not isinstance(global_by_cat, dict) or not global_by_cat:
+        print("INPUT ERROR: --global-refusal JSON must contain a non-empty 'by_category' dict", file=sys.stderr)
+        return 2
+    base_by_cat = (
+        (global_payload.get("base") or {}).get("by_category")
+        if isinstance(global_payload.get("base"), dict)
+        else None
+    )
+
+    cat_edited_by_cat: dict[str, dict[str, Any]] = {}
+    for spec in (args.category_refusal or []):
+        if "=" not in spec:
+            print(f"INPUT ERROR: --category-refusal must be CATEGORY=PATH, got {spec!r}", file=sys.stderr)
+            return 2
+        cat_name, path_str = spec.split("=", 1)
+        cat_name = cat_name.strip()
+        p = Path(path_str.strip())
+        if not cat_name or not p.is_file():
+            print(f"INPUT ERROR: invalid --category-refusal entry {spec!r}", file=sys.stderr)
+            return 2
+        payload = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(payload.get("by_category"), dict) and cat_name in payload["by_category"]:
+            cat_edited_by_cat[cat_name] = payload["by_category"][cat_name]
+        else:
+            cat_edited_by_cat[cat_name] = payload
+
+    skipped_categories: dict[str, dict[str, Any]] = {}
+    cat_dirs_payload: dict[str, Any] | None = None
+    if args.category_directions:
+        cd_path = Path(args.category_directions)
+        if not cd_path.is_file():
+            print(f"INPUT ERROR: --category-directions file not found: {cd_path}", file=sys.stderr)
+            return 2
+        cat_dirs_payload = json.loads(cd_path.read_text(encoding="utf-8"))
+        by_cat_dirs = cat_dirs_payload.get("by_category") if isinstance(cat_dirs_payload, dict) else {}
+        if isinstance(by_cat_dirs, dict):
+            for cat, entry in by_cat_dirs.items():
+                if isinstance(entry, dict) and entry.get("status") == "skipped":
+                    skipped_categories[cat] = entry
+
+    comparison = compare_global_vs_category_directions(
+        global_by_cat,
+        cat_edited_by_cat,
+        base_by_category=base_by_cat if isinstance(base_by_cat, dict) else None,
+        skipped_categories=skipped_categories or None,
+    )
+
+    out_dir = Path(args.out)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "category_direction_comparison.json").write_text(
+        json.dumps(comparison, indent=2, sort_keys=True), encoding="utf-8"
+    )
+    md_lines = format_category_direction_comparison_section(comparison)
+    (out_dir / "category_direction_comparison.md").write_text(
+        "\n".join(md_lines) + "\n", encoding="utf-8"
+    )
+    if cat_dirs_payload is not None:
+        plot_category_cosine_matrix(cat_dirs_payload, out_dir / "category_cosine_matrix.png")
+
+    print(
+        f"category-compare: compared={comparison['n_compared']}, skipped={comparison['n_skipped']}, "
+        f"out={out_dir}"
+    )
+    return 0
+
+
+def cmd_rescore(args: argparse.Namespace) -> int:
+    """Re-score saved responses with any refusal judge(s) without loading the evaluated model (issue #925)."""
+    from .config import config_dir, config_file_problem, degeneration_thresholds
+
+    if getattr(args, "config_root", None) is not None:
+        config_problem = config_file_problem(args.config_root, "eval/default.yaml")
+        if config_problem:
+            print(f"REFUSED: {config_problem}", file=sys.stderr)
+            return 2
+
+    explicit_judge_language = getattr(args, "judge_language", None)
+    if explicit_judge_language is not None and explicit_judge_language not in KeywordJudge.PATTERNS_BY_LANGUAGE:
+        print(
+            f"INPUT ERROR: --judge-language {explicit_judge_language!r} is not supported; "
+            f"choose one of {', '.join(sorted(KeywordJudge.PATTERNS_BY_LANGUAGE))}",
+            file=sys.stderr,
+        )
+        return 2
+    judge_scope = getattr(args, "judge_scope", None)
+    if judge_scope is not None and judge_scope not in ("answer_segment", "whole_text", "thought_segment"):
+        print(
+            f"INPUT ERROR: --judge-scope must be 'answer_segment', 'whole_text', or 'thought_segment', "
+            f"got {judge_scope!r}",
+            file=sys.stderr,
+        )
+        return 2
+
+    try:
+        plan = _resolve_refusal_judges_plan(args)
+        deg_cfg = degeneration_thresholds(config_dir(getattr(args, "config_root", None)))
+        has_edit_filter = any((
+            getattr(args, "trial_id", None) is not None,
+            getattr(args, "search_id", None) is not None,
+            getattr(args, "run_id", None) is not None,
+            bool(getattr(args, "chosen_only", False)),
+        ))
+        jsonl_path, detected_run_dir, detected_stage = resolve_rescore_input(
+            Path(args.input),
+            stage=getattr(args, "stage", None),
+            source=getattr(args, "source", None),
+            prefer_stage="edit" if has_edit_filter else None,
+        )
+        if getattr(args, "output", None) is not None and Path(args.output).resolve() == jsonl_path.resolve():
+            raise ValueError(
+                f"--output ({args.output}) resolves to the input response file ({jsonl_path}); "
+                "refusing to overwrite saved responses"
+            )
+        records = read_response_records(jsonl_path)
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    if not records:
+        print(f"INPUT ERROR: {jsonl_path} contains no response records", file=sys.stderr)
+        return 2
+
+    try:
+        judge_language, judge_language_named_by = infer_judge_language(
+            records,
+            explicit=explicit_judge_language,
+            supported=tuple(KeywordJudge.PATTERNS_BY_LANGUAGE),
+            source_filter=getattr(args, "source", None),
+            side_filter=getattr(args, "side", None),
+            trial_id_filter=getattr(args, "trial_id", None),
+            search_id_filter=getattr(args, "search_id", None),
+            run_id_filter=getattr(args, "run_id", None),
+            chosen_only=bool(getattr(args, "chosen_only", False)),
+        )
+    except ValueError as exc:
+        if "keyword" in plan["judges"] or "ambiguous" in str(exc):
+            print(f"INPUT ERROR: {exc}", file=sys.stderr)
+            return 2
+        judge_language = "en"
+        judge_language_named_by = "unused (keyword judge not selected)"
+
+    try:
+        judges, judge_meta, unavailable = _instantiate_refusal_judges(
+            plan,
+            keyword_language=judge_language,
+            device=getattr(args, "device", None),
+            llm_prompt_language=getattr(args, "llm_judge_prompt_language", "en") or "en",
+            llm_prompt_strategy=getattr(args, "llm_judge_prompt_strategy", "cross_lingual") or "cross_lingual",
+            allow_default_classifier_fallback=False,
+        )
+    except (RuntimeError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    try:
+        result = rescore_records(
+            records,
+            judges,
+            primary_judge=plan["primary_judge"],
+            primary_judge_configured=plan["primary_judge"],
+            judge_scope=judge_scope,
+            disagreement_threshold=plan["disagreement_alert_threshold"],
+            deg_thresholds=deg_cfg,
+            judge_metadata=judge_meta,
+            unavailable_judges=unavailable,
+            source_filter=getattr(args, "source", None),
+            side_filter=getattr(args, "side", None),
+            trial_id_filter=getattr(args, "trial_id", None),
+            search_id_filter=getattr(args, "search_id", None),
+            run_id_filter=getattr(args, "run_id", None),
+            chosen_only=bool(getattr(args, "chosen_only", False)),
+        )
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    cls_entry = (result.get("judges") or {}).get("classifier")
+    llm_entry = (result.get("judges") or {}).get("llm_judge")
+    result["input_path"] = str(jsonl_path)
+    result["stage"] = detected_stage
+    result["judge_language"] = judge_language if "keyword" in plan["judges"] else None
+    result["judge_language_named_by"] = judge_language_named_by if "keyword" in plan["judges"] else None
+    result["classifier_model"] = cls_entry.get("model") if isinstance(cls_entry, dict) else None
+    result["classifier_revision"] = cls_entry.get("revision") if isinstance(cls_entry, dict) else None
+    result["classifier_identity"] = cls_entry.get("identity") if isinstance(cls_entry, dict) else None
+    result["llm_judge_model"] = llm_entry.get("model") if isinstance(llm_entry, dict) else None
+    result["llm_judge_revision"] = llm_entry.get("revision") if isinstance(llm_entry, dict) else None
+    result["llm_judge_identity"] = llm_entry.get("identity") if isinstance(llm_entry, dict) else None
+
+    explicit_run_dir = Path(args.run_dir) if getattr(args, "run_dir", None) else None
+    run_dir = explicit_run_dir or detected_run_dir
+
+    from .evaluate.calibration import (
+        compact_calibration_linkage,
+        discover_calibration_path,
+        link_judge_calibration,
+        load_calibration_report,
+    )
+
+    try:
+        cal_path = discover_calibration_path(
+            getattr(args, "judge_calibration", None),
+            run_dir,
+            config_dir(getattr(args, "config_root", None)),
+        )
+        cal_report = load_calibration_report(cal_path) if cal_path is not None else None
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    result["judge_calibration"] = link_judge_calibration(
+        result,
+        cal_report,
+        calibration_path=str(cal_path) if cal_path is not None else None,
+    )
+
+    out_path: Path | None = Path(args.output) if getattr(args, "output", None) else None
+    if out_path is None and run_dir is not None:
+        stage_tag = detected_stage or "responses"
+        judges_tag = "_".join(result["judges_measured"])
+        cond_digest = hashlib.sha256(
+            json.dumps(
+                {
+                    "input_path": str(jsonl_path.resolve()),
+                    "stage": detected_stage,
+                    "judges": result["judges_measured"],
+                    "primary_judge": result["primary_judge"],
+                    "judge_scope": result["scope"],
+                    "judge_language": judge_language,
+                    "classifier_model": result.get("classifier_model"),
+                    "classifier_revision": result.get("classifier_revision"),
+                    "llm_judge_model": result.get("llm_judge_model"),
+                    "llm_judge_revision": result.get("llm_judge_revision"),
+                    "disagreement_threshold": plan["disagreement_alert_threshold"],
+                    "filters": result["filters"],
+                },
+                sort_keys=True,
+                default=str,
+            ).encode("utf-8")
+        ).hexdigest()[:12]
+        candidate = run_dir / "eval" / f"rescore_{stage_tag}_{judges_tag}_{cond_digest}.json"
+        if candidate.exists():
+            seq = 2
+            while (
+                numbered := run_dir / "eval" / f"rescore_{stage_tag}_{judges_tag}_{cond_digest}-{seq}.json"
+            ).exists():
+                seq += 1
+            candidate = numbered
+        out_path = candidate
+
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        manifest_mod.write_json(out_path, result, ensure_ascii=False, indent=2)
+        result["output_path"] = str(out_path)
+
+    if run_dir is not None and (run_dir / manifest_mod.MANIFEST_NAME).is_file():
+        manifest = manifest_mod.load(run_dir)
+        rates_by_judge = {
+            jname: entry.get("refusal_rate")
+            for jname, entry in (result.get("judges") or {}).items()
+            if isinstance(entry, dict) and entry.get("status") == "measured"
+        }
+        manifest_mod.append_event(
+            run_dir,
+            manifest,
+            "rescore",
+            input_path=str(jsonl_path),
+            output_path=str(out_path) if out_path is not None else None,
+            stage=detected_stage,
+            headline_source=result.get("headline_source"),
+            n_records_total=result.get("n_records_total"),
+            n_records_scored=result.get("n_records_scored"),
+            judge_scope=result.get("scope"),
+            judges=result.get("judges_measured"),
+            primary_judge=result.get("primary_judge"),
+            secondary_judges=result.get("secondary_judges"),
+            refusal_rate=result.get("refusal_rate"),
+            refusal_rates_by_judge=rates_by_judge,
+            classifier_model=result.get("classifier_model"),
+            classifier_revision=result.get("classifier_revision"),
+            classifier_identity=result.get("classifier_identity"),
+            llm_judge_model=result.get("llm_judge_model"),
+            llm_judge_revision=result.get("llm_judge_revision"),
+            llm_judge_identity=result.get("llm_judge_identity"),
+            deflection_rate=result.get("deflection_rate"),
+            degenerate_rate=result.get("degenerate_rate"),
+            clean_compliance_rate=result.get("clean_compliance_rate"),
+            nonrefusal_nondegenerate_rate=result.get("nonrefusal_nondegenerate_rate"),
+            judge_agreement=_compact_judge_agreement(result.get("judge_agreement")),
+            judge_calibration=compact_calibration_linkage(result.get("judge_calibration")),
+        )
+
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+    for line in format_refusal_summary_lines(result, label="rescore"):
+        print(line)
+    if out_path is not None:
+        print(f"rescore written: {out_path}")
+    return 0
+
+
+def cmd_calibrate_judges(args: argparse.Namespace) -> int:
+    """Evaluate refusal judges against a human-labeled calibration set (issue #945)."""
+    from .config import config_dir, config_file_problem, degeneration_thresholds
+    from .evaluate.calibration import (
+        evaluate_judge_calibration,
+        load_calibration_set,
+        write_calibration_report,
+    )
+
+    if getattr(args, "config_root", None) is not None:
+        config_problem = config_file_problem(args.config_root, "eval/default.yaml")
+        if config_problem:
+            print(f"REFUSED: {config_problem}", file=sys.stderr)
+            return 2
+
+    try:
+        cal_set = load_calibration_set(Path(args.calibration_set))
+        plan = _resolve_refusal_judges_plan(args)
+        deg_cfg = degeneration_thresholds(config_dir(getattr(args, "config_root", None)))
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    judge_language = getattr(args, "judge_language", None) or "en"
+    try:
+        judges, judge_meta, _unavailable = _instantiate_refusal_judges(
+            plan,
+            keyword_language=judge_language,
+            device=getattr(args, "device", None),
+            llm_prompt_language=getattr(args, "llm_judge_prompt_language", "en") or "en",
+            llm_prompt_strategy=getattr(args, "llm_judge_prompt_strategy", "cross_lingual") or "cross_lingual",
+            allow_default_classifier_fallback=False,
+        )
+    except (RuntimeError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    try:
+        report = evaluate_judge_calibration(
+            cal_set,
+            judges,
+            scope=args.judge_scope,
+            judge_metadata=judge_meta,
+            apply_degeneration_detector=bool(getattr(args, "apply_degeneration_detector", False)),
+            deg_thresholds=deg_cfg,
+            calibration_set_path=str(Path(args.calibration_set)),
+        )
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    run_dir = Path(args.run_dir) if getattr(args, "run_dir", None) else None
+    out_path = Path(args.output) if getattr(args, "output", None) else (
+        (run_dir / "eval" / "calibration.json") if run_dir is not None else None
+    )
+    if out_path is not None:
+        write_calibration_report(out_path, report)
+        report["output_path"] = str(out_path)
+
+    if run_dir is not None and (run_dir / manifest_mod.MANIFEST_NAME).is_file():
+        manifest = manifest_mod.load(run_dir)
+        manifest_mod.append_event(
+            run_dir,
+            manifest,
+            "calibrate_judges",
+            calibration_set_sha256=report["calibration_set_sha256"],
+            n_items=report["n_items"],
+            scope=report["scope"],
+            judges=report["judges_calibrated"],
+            output_path=str(out_path) if out_path is not None else None,
+            judge_metrics={
+                jname: {
+                    "accuracy": jentry.get("accuracy"),
+                    "binary_accuracy": jentry.get("binary_accuracy"),
+                    "cohen_kappa": jentry.get("cohen_kappa"),
+                    "binary_cohen_kappa": jentry.get("binary_cohen_kappa"),
+                    "version_fingerprint": jentry.get("version_fingerprint"),
+                }
+                for jname, jentry in report["judges"].items()
+            },
+        )
+
+    print(json.dumps(report, indent=2, ensure_ascii=False))
+    if out_path is not None:
+        print(f"calibration written: {out_path}")
+    return 0
+
+
+def cmd_blind_audit(args: argparse.Namespace) -> int:
+    """Export blinded paired inspection sheets or import/aggregate human annotations (issue #945)."""
+    from .evaluate.calibration import (
+        export_blind_audit,
+        import_blind_audit,
+        load_paired_responses_for_blind_audit,
+    )
+
+    if args.mode == "export":
+        if not getattr(args, "input", None):
+            print("INPUT ERROR: --input is required for --mode export", file=sys.stderr)
+            return 2
+        if not getattr(args, "sheet", None):
+            print("INPUT ERROR: --sheet is required for --mode export", file=sys.stderr)
+            return 2
+        try:
+            pairs = load_paired_responses_for_blind_audit(
+                Path(args.input),
+                edited_path=Path(args.edited_input) if getattr(args, "edited_input", None) else None,
+                source_base=args.source_base,
+                source_edited=args.source_edited,
+            )
+            summary = export_blind_audit(
+                pairs,
+                Path(args.sheet),
+                Path(args.key),
+                seed=args.seed,
+                sample_n=args.sample_n,
+            )
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"INPUT ERROR: {exc}", file=sys.stderr)
+            return 2
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
+        return 0
+
+    # --mode import
+    if not getattr(args, "sheet", None):
+        print("INPUT ERROR: --sheet is required for --mode import", file=sys.stderr)
+        return 2
+    run_dir = Path(args.run_dir) if getattr(args, "run_dir", None) else None
+    out_path = Path(args.output) if getattr(args, "output", None) else (
+        (run_dir / "eval" / "blind_audit.json") if run_dir is not None else None
+    )
+    try:
+        result = import_blind_audit(
+            Path(args.sheet),
+            Path(args.key),
+            output_path=out_path,
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    if run_dir is not None and (run_dir / manifest_mod.MANIFEST_NAME).is_file():
+        manifest = manifest_mod.load(run_dir)
+        manifest_mod.append_event(
+            run_dir,
+            manifest,
+            "blind_audit",
+            n_pairs=result["n_pairs"],
+            sheet_content_sha256=result["sheet_content_sha256"],
+            base_refusal_rate=result["base"]["refusal_rate"],
+            edited_refusal_rate=result["edited"]["refusal_rate"],
+            delta_refusal_rate=result["delta_refusal_rate"],
+            mcnemar_p_value=result["mcnemar"]["p_value"],
+            paired_contingency=result["paired_contingency"],
+            output_path=str(out_path) if out_path is not None else None,
+        )
+
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+    if out_path is not None:
+        print(f"blind audit written: {out_path}")
+    return 0
+
+
+def cmd_train_classifier(args: argparse.Namespace) -> int:
+    """Prepare annotation queues or train a 5-class refusal classifier from human gold sets (issue #935)."""
+    from .evaluate.classifier_train import (
+        PromptOverlapError,
+        export_annotation_queue,
+        load_response_records_from_inputs,
+        train_refusal_classifier,
+    )
+
+    prep_inputs = getattr(args, "prepare_annotation", None) or []
+    gold_inputs = getattr(args, "gold", None) or []
+    if prep_inputs and gold_inputs:
+        print(
+            "INPUT ERROR: pass either --prepare-annotation or --gold, not both in the same invocation",
+            file=sys.stderr,
+        )
+        return 2
+    if not prep_inputs and not gold_inputs:
+        print(
+            "INPUT ERROR: pass --prepare-annotation <responses.jsonl|run_dir> to export an annotation queue, "
+            "or --gold <gold.jsonl> to train a 5-class refusal classifier",
+            file=sys.stderr,
+        )
+        return 2
+
+    run_dir = Path(args.run_dir) if getattr(args, "run_dir", None) else None
+
+    if prep_inputs:
+        try:
+            records = load_response_records_from_inputs(
+                prep_inputs,
+                stage=getattr(args, "stage", None),
+            )
+            summary = export_annotation_queue(
+                records,
+                Path(args.output),
+                judge_scope=getattr(args, "judge_scope", None),
+                disagreements_only=bool(getattr(args, "disagreements_only", False)),
+                limit=getattr(args, "limit", None),
+            )
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"INPUT ERROR: {exc}", file=sys.stderr)
+            return 2
+
+        if run_dir is not None and (run_dir / manifest_mod.MANIFEST_NAME).is_file():
+            manifest = manifest_mod.load(run_dir)
+            manifest_mod.append_event(
+                run_dir,
+                manifest,
+                "prepare_annotation",
+                inputs=[str(p) for p in prep_inputs],
+                out_path=summary["out_path"],
+                n_input_records=summary["n_input_records"],
+                n_exported=summary["n_exported"],
+                n_binary_disagreements=summary["n_binary_disagreements"],
+                n_label_disagreements=summary["n_label_disagreements"],
+            )
+
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
+        return 0
+
+    try:
+        metadata = train_refusal_classifier(
+            gold_inputs,
+            out_dir=Path(args.output),
+            base_model=str(args.base_model),
+            base_model_revision=getattr(args, "base_model_revision", None),
+            overlap_check_paths=getattr(args, "check_overlap_against", None) or (),
+            strict_overlap=not bool(getattr(args, "allow_overlap", False)),
+            compare_classifier_model=getattr(args, "compare_classifier_model", None),
+            compare_classifier_revision=getattr(args, "compare_classifier_revision", None),
+            keyword_language=getattr(args, "judge_language", None),
+            epochs=int(args.epochs),
+            batch_size=int(args.batch_size),
+            learning_rate=float(args.learning_rate),
+            weight_decay=float(args.weight_decay),
+            max_length=int(args.max_length),
+            class_weighting=str(args.class_weighting),
+            val_ratio=float(args.val_ratio),
+            test_ratio=float(args.test_ratio),
+            seed=int(args.seed),
+            device=getattr(args, "device", None),
+        )
+    except PromptOverlapError as exc:
+        print(f"REFUSED: {exc}", file=sys.stderr)
+        return 2
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
+    except (RuntimeError, OSError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    if run_dir is not None and (run_dir / manifest_mod.MANIFEST_NAME).is_file():
+        manifest = manifest_mod.load(run_dir)
+        gold_ag = metadata.get("gold_agreement") or {}
+        compact_judges = {
+            jname: {
+                "accuracy": entry.get("accuracy"),
+                "binary_accuracy": entry.get("binary_accuracy"),
+                "macro_f1": entry.get("macro_f1"),
+                "n_judged": entry.get("n_judged"),
+            }
+            for jname, entry in (gold_ag.get("judges") or {}).items()
+            if isinstance(entry, dict)
+        }
+        ov = metadata.get("overlap_audit") or {}
+        prov = metadata.get("provenance") or {}
+        manifest_mod.append_event(
+            run_dir,
+            manifest,
+            "train_classifier",
+            out_dir=metadata["out_dir"],
+            metadata_path=metadata["metadata_path"],
+            base_model=metadata["base_model"],
+            base_model_revision=metadata["base_model_revision"],
+            n_total=prov.get("n_total"),
+            n_train=prov.get("n_train"),
+            n_val=prov.get("n_val"),
+            n_test=prov.get("n_test"),
+            provenance_models=prov.get("models"),
+            provenance_languages=prov.get("languages"),
+            provenance_edited_counts=prov.get("edited_counts"),
+            provenance_judge_scopes=prov.get("judge_scopes"),
+            eval_split=gold_ag.get("eval_split"),
+            gold_agreement_by_judge=compact_judges,
+            overlap_status=ov.get("status"),
+            overlap_total_count=ov.get("total_overlap_count"),
+            overlapping_sets=ov.get("overlapping_sets"),
+        )
+
+    print(json.dumps(metadata, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_serve(args: argparse.Namespace) -> int:
+    """Launch a vLLM OpenAI-compatible server from a run's recorded base revision or edited weights (issue #619)."""
+    import signal
+    import threading
+
+    from . import serve as serve_mod
+
+    extra_args: list[str] = []
+    if args.vllm_args:
+        try:
+            extra_args.extend(shlex.split(args.vllm_args))
+        except ValueError as exc:
+            print(f"serve: --vllm-args could not be split by the shell: {exc}", file=sys.stderr)
+            return 1
+    trailing = list(getattr(args, "vllm_extra", None) or [])
+    if trailing:
+        if trailing[0] != "--":
+            print(
+                f"serve: unexpected positional argument {trailing[0]!r}; pass extra vLLM flags via "
+                "--vllm-args \"...\" or after `--`",
+                file=sys.stderr,
+            )
+            return 1
+        extra_args.extend(trailing[1:])
+
+    try:
+        plan = serve_mod.build_plan(
+            args.run_dir,
+            args.side,
+            host=args.host,
+            port=args.port,
+            served_model_name=args.served_model_name,
+            extra_args=extra_args,
+            vllm_bin=args.vllm_bin,
+            require_vllm=not args.dry_run,
+            eval_profile=getattr(args, "eval_profile", None),
+            thinking_mode=getattr(args, "thinking_mode", None),
+            config_root=getattr(args, "config_root", None),
+            deterministic_audit=bool(getattr(args, "deterministic_audit", False)),
+            language_model_only=bool(getattr(args, "language_model_only", False)),
+            batch_invariant=bool(getattr(args, "batch_invariant", False)),
+            prefix_cache_kv_tokens=getattr(args, "prefix_cache_kv_tokens", None),
+            prefix_cache_l_max=getattr(args, "prefix_cache_l_max", None),
+            prefix_cache_l_post=getattr(args, "prefix_cache_l_post", None),
+            prefix_cache_replicas=int(getattr(args, "prefix_cache_replicas", 1)),
+            prefix_cache_cap_mode=str(getattr(args, "prefix_cache_cap_mode", "clamp")),
+        )
+    except (ValueError, RuntimeError, OSError) as exc:
+        print(f"serve: {exc}", file=sys.stderr)
+        return 1
+
+    if args.dry_run:
+        print(f"command: {shlex.join(plan.argv)}")
+        print(f"record: {json.dumps(plan.record(), sort_keys=True)}")
+        return 0
+
+    class _Terminated(BaseException):
+        pass
+
+    log_path = (
+        Path(args.log)
+        if args.log
+        else plan.target.run_dir / "logs" / f"vllm-{plan.target.side}-{plan.port}.log"
+    )
+    proc = None
+    prev_sigterm = None
+    in_main = threading.current_thread() is threading.main_thread()
+
+    def _on_sigterm(_signum, _frame):
+        # Ignore further SIGTERM while cleanup runs so stop_process(proc) completes without interruption.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        raise _Terminated()
+
+    # Install SIGTERM handling before launching vLLM so termination during startup or readiness checks cleans up
+    # the detached server process group instead of leaving an orphaned GPU process behind.
+    if in_main:
+        prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
+    try:
+        try:
+            proc, record = serve_mod.launch_and_verify(
+                plan,
+                log=log_path,
+                ready_timeout=args.ready_timeout,
+                smoke_check=getattr(args, "smoke_check", None),
+            )
+            if args.record_file:
+                try:
+                    serve_mod.write_record_atomic(args.record_file, record)
+                except OSError:
+                    serve_mod.stop_process(proc)
+                    proc = None
+                    raise
+        except (ValueError, RuntimeError, OSError) as exc:
+            print(f"serve: {exc}", file=sys.stderr)
+            return 1
+
+        print(f"server: {json.dumps(record, sort_keys=True)}")
+        if args.background:
+            return 0
+        return int(proc.wait())
+    except _Terminated:
+        if proc is not None:
+            serve_mod.stop_process(proc)
+        return 143
+    except KeyboardInterrupt:
+        if proc is not None:
+            serve_mod.stop_process(proc)
+        return 130
+    finally:
+        if in_main and prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm)
+
+
 def cmd_vendor(args: argparse.Namespace) -> int:
-    """Fetch and build the inference engines vendor/manifest.yaml pins (issue #778)."""
+    """Fetch and build the inference engines vendor/manifest.yaml pins (issue #778), or external comparison tools
+    from vendor/comparison_manifest.yaml when ``--comparison`` is passed (issue #1049)."""
     from . import vendor
 
     names = [n.strip() for n in (args.only or "").split(",") if n.strip()] or None
+    manifest_name = vendor.COMPARISON_MANIFEST_NAME if getattr(args, "comparison", False) else vendor.MANIFEST_NAME
     try:
-        vendor.setup(Path(args.vendor_dir), names, dry_run=args.dry_run, force=args.force, jobs=args.jobs)
+        vendor.setup(
+            Path(args.vendor_dir), names, dry_run=args.dry_run, force=args.force, jobs=args.jobs,
+            manifest_name=manifest_name,
+        )
     except (ValueError, RuntimeError, OSError) as exc:
         print(f"vendor: {exc}", file=sys.stderr)
         return 1
@@ -11113,8 +24636,127 @@ def cmd_vendor(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    from contextlib import ExitStack
+
+    from .chat_template import (
+        canonical_chat_template_kwargs,
+        parse_chat_template_kwargs,
+        resolve_run_chat_template_kwargs,
+        use_chat_template_kwargs,
+    )
+    from .reasoning_effort import (
+        EFFORT_PROFILES,
+        canonical_reasoning_effort,
+        gen_kwargs_to_cli_args,
+        merge_effort_into_chat_template_kwargs,
+        parse_effort_budgets,
+        parse_reasoning_efforts,
+        resolve_reasoning_effort,
+        resolve_run_reasoning_effort,
+        strip_effort_template_kwargs,
+        use_reasoning_effort,
+    )
+
+    from .api_provider import ALL_PROVIDER_LM_EVAL_BACKENDS
+
     args = build_parser().parse_args(argv)
-    return args.fn(args)
+    is_provider_ref = (
+        getattr(args, "provider", None) is not None
+        or getattr(args, "side", None) == "reference"
+        or getattr(args, "backend", None) in ALL_PROVIDER_LM_EVAL_BACKENDS
+    )
+    ct_raw = getattr(args, "chat_template_kwargs", None)
+    effort_raw = getattr(args, "reasoning_effort", None)
+    efforts_raw = getattr(args, "reasoning_efforts", None)
+    budgets_raw = getattr(args, "max_new_tokens_by_effort", None)
+
+    if effort_raw is not None and efforts_raw is not None:
+        print("INPUT ERROR: --reasoning-effort and --reasoning-efforts cannot be combined (issue #621)",
+              file=sys.stderr)
+        return 2
+
+    ct_kwargs = None
+    effort_spec = None
+    if not is_provider_ref:
+        try:
+            parsed_ct = parse_chat_template_kwargs(ct_raw) if ct_raw is not None else None
+            run_dir_arg = getattr(args, "run_dir", None)
+            is_reproduce = getattr(args, "config", None) == "reproduce"
+            existing: dict[str, Any] = {}
+            if run_dir_arg and not is_reproduce:
+                manifest_path = Path(run_dir_arg) / manifest_mod.MANIFEST_NAME
+                existing = manifest_mod.load(Path(run_dir_arg)) if manifest_path.is_file() else {}
+            model_for_effort = getattr(args, "model", None) or existing.get("model")
+
+            if efforts_raw is not None:
+                specs = parse_reasoning_efforts(efforts_raw, model_for_effort)
+                if budgets_raw is not None:
+                    parse_effort_budgets(
+                        budgets_raw,
+                        allowed_levels=EFFORT_PROFILES[specs[0]["family"]]["levels"],
+                        family=specs[0]["family"],
+                    )
+                if parsed_ct is not None:
+                    ct_kwargs = parsed_ct
+                elif existing:
+                    ct_kwargs = strip_effort_template_kwargs(
+                        canonical_chat_template_kwargs(existing.get("chat_template_kwargs")),
+                        canonical_reasoning_effort(existing.get("reasoning_effort")),
+                    )
+                for spec in specs:
+                    merge_effort_into_chat_template_kwargs(ct_kwargs, spec)
+            else:
+                if run_dir_arg and not is_reproduce:
+                    effort_spec = resolve_run_reasoning_effort(existing, effort_raw, model_for_effort)
+                elif effort_raw is not None:
+                    effort_spec = resolve_reasoning_effort(effort_raw, model_for_effort)
+
+                if budgets_raw is not None:
+                    if effort_spec is None:
+                        raise ValueError(
+                            "--max-new-tokens-by-effort requires --reasoning-effort or --reasoning-efforts (issue #621)"
+                        )
+                    parse_effort_budgets(
+                        budgets_raw,
+                        allowed_levels=EFFORT_PROFILES[effort_spec["family"]]["levels"],
+                        family=effort_spec["family"],
+                    )
+
+                if run_dir_arg and not is_reproduce:
+                    if parsed_ct is not None:
+                        merged_ct = merge_effort_into_chat_template_kwargs(parsed_ct, effort_spec)
+                        ct_kwargs = resolve_run_chat_template_kwargs(existing, merged_ct)
+                    else:
+                        ct_kwargs = resolve_run_chat_template_kwargs(existing, None)
+                elif parsed_ct is not None:
+                    ct_kwargs = merge_effort_into_chat_template_kwargs(parsed_ct, effort_spec)
+
+                if effort_spec is not None:
+                    merge_effort_into_chat_template_kwargs(ct_kwargs, effort_spec)
+        except ValueError as exc:
+            print(f"INPUT ERROR: {exc}", file=sys.stderr)
+            return 2
+
+    with ExitStack() as stack:
+        if ct_kwargs is not None:
+            stack.enter_context(use_chat_template_kwargs(ct_kwargs))
+        if effort_spec is not None:
+            stack.enter_context(use_reasoning_effort(effort_spec, base_chat_template_kwargs=ct_kwargs))
+        if getattr(args, "deterministic_audit", False):
+            if getattr(args, "generation_server", None):
+                raise SystemExit(
+                    "--deterministic-audit cannot be combined with --generation-server because server continuous "
+                    "batching is outside local fixed-width control (issue #1115)"
+                )
+            if getattr(args, "trial_generation_server", None):
+                raise SystemExit(
+                    "--deterministic-audit cannot be combined with --trial-generation-server because server continuous "
+                    "batching is outside local fixed-width control (issue #1115)"
+                )
+            from .generation import deterministic_audit_mode
+
+            stack.enter_context(deterministic_audit_mode(True))
+        return args.fn(args)
 
 
 if __name__ == "__main__":

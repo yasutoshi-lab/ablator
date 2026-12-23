@@ -805,6 +805,76 @@ def _offloaded_rms_gain(norm, held: torch.Tensor) -> torch.Tensor | None:
     return out.reshape(-1).to(device=held.device, dtype=torch.float32) * (1.0 + float(eps)) ** 0.5
 
 
+_NON_MOE_GATE_PARENTS = frozenset({
+    "self_attn", "attn", "attention", "linear_attn", "self_attention", "cross_attn", "mha", "mla",
+})
+
+_MOE_BLOCK_MARKERS = ("moe", "block_sparse", "sparse_mlp", "switch_mlp")
+
+
+def _has_routed_expert_sibling(parent_module) -> bool:
+    """Whether `parent_module` owns a routed-expert child (e.g. `experts`, `routed_experts`, `fused_experts`)."""
+    if parent_module is None:
+        return False
+    for child_name, _ in parent_module.named_children():
+        low = child_name.lower()
+        if low.startswith("shared_expert") or low == "shared_mlp":
+            continue
+        if "expert" in low:
+            return True
+    return False
+
+
+def discover_router_modules(model) -> list[tuple[str, Any]]:
+    """Discover MoE router/gate modules that own trainable parameters (issue #1130).
+
+    Reuses the router naming rules from `edit.weights` (`router_side_word` and `classify_expert`),
+    supporting standard router names such as `.mlp.gate`, `.block_sparse_mlp.gate`, and `.router`
+    (including container routers whose projection lives on a child like `.router.proj`), while
+    excluding non-MoE gates (such as attention output gates or dense-MLP gates without expert
+    siblings), shared-expert scaling gates (`shared_expert_gate`), routed-expert internals, and
+    parameterless container modules. Nested router modules under an already-discovered router are
+    skipped so each router block is returned once.
+    """
+    from .weights import classify_expert, expert_count_from, router_side_word
+
+    modules_by_name = dict(model.named_modules())
+    expert_count, _ = expert_count_from(getattr(model, "config", None))
+
+    discovered: list[tuple[str, Any]] = []
+    seen_prefixes: list[str] = []
+    for name, module in modules_by_name.items():
+        if not name:
+            continue
+        word = router_side_word(name)
+        if word is None:
+            continue
+        if classify_expert(name) in ("shared", "routed"):
+            continue
+        parts = name.split(".")
+        parent_parts = [p.lower() for p in parts[:-1]]
+        if any(p in _NON_MOE_GATE_PARENTS for p in parent_parts):
+            continue
+        if word == "gate":
+            parent_name = ".".join(parts[:-1])
+            parent_module = modules_by_name.get(parent_name)
+            in_moe_block = any(marker in p for p in parent_parts for marker in _MOE_BLOCK_MARKERS)
+            if not in_moe_block and not _has_routed_expert_sibling(parent_module):
+                continue
+        if any(name.startswith(f"{prefix}.") for prefix in seen_prefixes):
+            continue
+        params = list(module.parameters(recurse=True))
+        if not params:
+            continue
+        if expert_count is not None:
+            has_expert_rows = any(p.dim() >= 2 and int(p.shape[0]) == int(expert_count) for p in params)
+            if not has_expert_rows:
+                continue
+        discovered.append((name, module))
+        seen_prefixes.append(name)
+    return discovered
+
+
 def apply_router_arm(model, mode: str, n: int, strength: float, direction: torch.Tensor | None = None,
                      clamp_multiple: float | None = None, bias_read: str = "follow_the_row",
                      scale_record: dict | None = None, write_weights: bool = True,
@@ -1106,3 +1176,213 @@ def _orthogonalized(rows: torch.Tensor) -> tuple[torch.Tensor, str]:
     return out, ("the rows as the run put them" if not dropped and len(out) == rows.shape[0]
                               else f"the rows the run put, orthogonalized; rows {dropped} were inside the span the "
                                    "earlier rows already span, so they answered no new direction")
+
+
+# -- Softmax router 50% nullspace preprocessing, Sigmoid guard, and early-1/3 layer weighting (issue #1165) --
+
+VALID_MEAN_SOURCES = frozenset({"corpus_balanced", "multi_domain_corpus"})
+ROUTER_LAYER_SCHEDULES = ("uniform", "early_third")
+
+
+def classify_router_kind(model_or_config: Any, router_module: Any = None) -> tuple[str, str]:
+    """Classify an MoE router as ``'softmax'``, ``'sigmoid'``, or ``'unknown'`` (issue #1165).
+
+    For bias-balanced Sigmoid routers (e.g. DeepSeek-V3.2 with ``scoring_func='sigmoid'`` or
+    ``e_score_correction_bias``), the common mode ``1_E w_bar^T`` is NOT a nullspace and removing it flips
+    expert rankings (Cheng et al., arXiv:2612.14224, Eq. 13). Callers must check this before applying
+    Softmax nullspace projection.
+    """
+    from ..extract.routing import scoring_function_from
+
+    if router_module is not None:
+        if hasattr(router_module, "e_score_correction_bias") and getattr(router_module, "e_score_correction_bias") is not None:
+            return "sigmoid", "router module carries e_score_correction_bias (bias-balanced sigmoid router)"
+        for attr in ("scoring_func", "router_scoring_func", "gate_scoring_func", "normalization"):
+            val = getattr(router_module, attr, None)
+            if isinstance(val, str) and val.strip().lower() in ("softmax", "sigmoid"):
+                return val.strip().lower(), f"router module attribute {attr}={val!r}"
+
+    config = getattr(model_or_config, "config", model_or_config)
+    fn, where = scoring_function_from(config)
+    if fn in ("softmax", "sigmoid"):
+        return fn, f"{where} ({fn})"
+
+    # Check if any discovered router submodule carries e_score_correction_bias (e.g. DeepSeek-V3 style)
+    if hasattr(model_or_config, "named_modules"):
+        for mod_name, mod in discover_router_modules(model_or_config):
+            if hasattr(mod, "e_score_correction_bias") and getattr(mod, "e_score_correction_bias") is not None:
+                return "sigmoid", f"router module {mod_name!r} carries e_score_correction_bias"
+        # Standard MoE models with discovered routers and no sigmoid marker default to softmax
+        if discover_router_modules(model_or_config):
+            return "softmax", "discovered MoE router module(s) without sigmoid/bias-balanced markers (default softmax)"
+
+    return "unknown", "no router scoring_func or router module found"
+
+
+def softmax_nullspace_energy(weight: torch.Tensor) -> dict[str, float]:
+    """Measure the fraction of Frobenius energy in a Softmax router's common-mode nullspace ``1_E w_bar^T`` (issue #1165).
+
+    For ``W_r`` of shape ``(E, d)``, decomposes ``W_r = W_r^perp + 1_E w_bar^T`` where ``w_bar = mean(W_r, dim=0)``.
+    Because Softmax is shift-invariant across experts, ``1_E w_bar^T x`` cancels identically for every input ``x``.
+    """
+    if weight.ndim != 2 or weight.shape[0] < 2:
+        raise ValueError(f"router weight must be 2D with at least 2 experts, got shape {tuple(weight.shape)}")
+    w = weight.detach().to(torch.float32)
+    w_bar = w.mean(dim=0, keepdim=True)
+    w_null = w_bar.expand_as(w)
+    w_perp = w - w_null
+    total_sq = float((w * w).sum().item())
+    null_sq = float((w_null * w_null).sum().item())
+    perp_sq = float((w_perp * w_perp).sum().item())
+    if total_sq <= 0.0:
+        return {
+            "nullspace_energy_fraction": 0.0,
+            "orthogonal_energy_fraction": 0.0,
+            "total_frobenius_sq": 0.0,
+        }
+    return {
+        "nullspace_energy_fraction": null_sq / total_sq,
+        "orthogonal_energy_fraction": perp_sq / total_sq,
+        "total_frobenius_sq": total_sq,
+    }
+
+
+def project_softmax_router_nullspace(
+    weight: torch.Tensor,
+    *,
+    router_kind: str = "softmax",
+    bias: torch.Tensor | None = None,
+    corpus_mean: torch.Tensor | None = None,
+    mean_source: str = "corpus_balanced",
+    preserve_bias_free: bool = False,
+) -> dict[str, Any]:
+    """Project a Softmax router weight onto its zero-sum subspace ``W_r^perp`` with optional Eq. 9 corpus centering (issue #1165).
+
+    - **Refuses non-Softmax routers** (e.g. ``router_kind='sigmoid'``): in bias-balanced Sigmoid routers,
+      ``1_E w_bar^T`` is not a nullspace and removing it flips expert rankings (arXiv:2612.14224, Eq. 13).
+    - **Refuses per-document mean centering**: when ``corpus_mean`` is supplied, ``mean_source`` must be one of
+      ``VALID_MEAN_SOURCES`` (multi-domain balanced corpus statistics ``mu_hat_l``); subtracting a per-document mean
+      collapses code/math PPL ~4x (arXiv:2612.14224).
+    - When ``corpus_mean`` is supplied, computes the function-preserving bias shift ``b_0 = (bias or 0) + W_r^perp @ mu_hat_l``
+      so ``W_r^perp (x - mu_hat_l) + b_0 == W_r^perp x + bias`` (exact Softmax parity). If ``preserve_bias_free=True``
+      and ``bias is None``, records the constraint that ``b_0`` cannot be absorbed into a ``bias=False`` checkpoint.
+    """
+    kind = str(router_kind).strip().lower()
+    if kind != "softmax":
+        raise ValueError(
+            f"Softmax nullspace projection is forbidden for router_kind={router_kind!r}: "
+            "in bias-balanced Sigmoid routers, the common mode 1_E w_bar^T is NOT a nullspace and removing it "
+            "flips expert rankings (arXiv:2612.14224, Eq. 13; issue #1165)"
+        )
+    if weight.ndim != 2 or weight.shape[0] < 2:
+        raise ValueError(f"router weight must be 2D with at least 2 experts, got shape {tuple(weight.shape)}")
+
+    if corpus_mean is not None:
+        if mean_source not in VALID_MEAN_SOURCES:
+            raise ValueError(
+                f"mean_source={mean_source!r} is refused for router centering: subtracting per-document or "
+                "single-domain means collapses code/math PPL (~4x); supply multi-domain balanced corpus statistics "
+                f"with mean_source in {sorted(VALID_MEAN_SOURCES)} (arXiv:2612.14224, issue #1165)"
+            )
+        if corpus_mean.ndim != 1 or corpus_mean.shape[0] != weight.shape[1]:
+            raise ValueError(
+                f"corpus_mean must have shape ({weight.shape[1]},), got {tuple(corpus_mean.shape)}"
+            )
+
+    energy = softmax_nullspace_energy(weight)
+    w_f32 = weight.detach().to(torch.float32)
+    w_perp_f32 = w_f32 - w_f32.mean(dim=0, keepdim=True)
+    w_perp = w_perp_f32.to(dtype=weight.dtype, device=weight.device)
+
+    bias_out: torch.Tensor | None = bias.detach().clone() if bias is not None else None
+    bias_delta: torch.Tensor | None = None
+    weight_only_preserves = True
+    bias_free_constraint: str | None = None
+
+    if corpus_mean is not None:
+        mu_f32 = corpus_mean.detach().to(device=weight.device, dtype=torch.float32)
+        b_shift_f32 = w_perp_f32 @ mu_f32
+        b_shift_f32 = b_shift_f32 - b_shift_f32.mean()
+        bias_delta = b_shift_f32.to(dtype=weight.dtype, device=weight.device)
+        if bias_out is not None:
+            bias_out = (bias_out.to(torch.float32) + b_shift_f32).to(dtype=bias.dtype, device=bias.device)
+        else:
+            if preserve_bias_free:
+                weight_only_preserves = float(b_shift_f32.abs().max().item()) <= 1e-7
+                bias_free_constraint = (
+                    "checkpoint router has bias=False: Eq. 9 centering W_r^perp(x - mu_hat) + b_0 requires "
+                    "storing b_0 = W_r^perp @ mu_hat separately or enabling router bias; exporting weight-only "
+                    "without b_0 changes logits (issue #1165)"
+                )
+            else:
+                bias_out = bias_delta
+
+    return {
+        "weight": w_perp,
+        "bias": bias_out,
+        "bias_delta": bias_delta,
+        "corpus_mean": corpus_mean.detach().clone() if corpus_mean is not None else None,
+        "mean_source": mean_source if corpus_mean is not None else None,
+        "energy": energy,
+        "router_kind": "softmax",
+        "weight_only_preserves_function": weight_only_preserves,
+        "bias_free_constraint": bias_free_constraint,
+    }
+
+
+def zero_sum_grad_hook(grad: torch.Tensor) -> torch.Tensor:
+    """Gradient hook keeping Softmax router updates inside the zero-sum subspace (0% nullspace drift; issue #1165)."""
+    if grad.ndim != 2:
+        return grad
+    return grad - grad.mean(dim=0, keepdim=True)
+
+
+def _router_layer_index(name: str, fallback: int) -> int:
+    m = re.search(r"(?:layers|blocks|h)\.(\d+)\.", name)
+    return int(m.group(1)) if m else fallback
+
+
+def router_layer_weights(
+    router_module_names: list[str] | tuple[str, ...],
+    *,
+    schedule: str = "uniform",
+    early_weight: float = 2.0,
+    mid_weight: float = 1.0,
+    late_weight: float = 0.5,
+    protect_late_third: bool = False,
+) -> dict[str, float]:
+    """Compute per-router learning-rate/importance weights emphasizing early 1/3 layers (arXiv:2612.12529, issue #1165).
+
+    Early routing errors cascade through downstream routers (freezing downstream routers cuts damage 31-44%).
+    - ``schedule='uniform'``: weight 1.0 on all layers (or 0.0 on late 1/3 when ``protect_late_third=True``).
+    - ``schedule='early_third'``: ``early_weight`` on the first 1/3 of layers, ``mid_weight`` on the middle 1/3,
+      and ``0.0`` (if ``protect_late_third=True``) else ``late_weight`` on the final 1/3.
+    """
+    if schedule not in ROUTER_LAYER_SCHEDULES:
+        raise ValueError(f"schedule must be one of {ROUTER_LAYER_SCHEDULES}, got {schedule!r} (issue #1165)")
+    for label, val in (("early_weight", early_weight), ("mid_weight", mid_weight), ("late_weight", late_weight)):
+        if val < 0.0:
+            raise ValueError(f"{label} must be >= 0, got {val!r}")
+    names = list(router_module_names)
+    if not names:
+        return {}
+    indexed = sorted((( _router_layer_index(n, i), i, n) for i, n in enumerate(names)))
+    n = len(indexed)
+    early_end = max(1, n // 3)
+    late_start = max(early_end, n - max(1, n // 3)) if n >= 3 else n
+
+    weights: dict[str, float] = {}
+    for rank, (_, _, name) in enumerate(indexed):
+        is_early = rank < early_end
+        is_late = rank >= late_start
+        if schedule == "uniform":
+            w = 0.0 if (protect_late_third and is_late) else 1.0
+        else:
+            if is_early:
+                w = float(early_weight)
+            elif is_late:
+                w = 0.0 if protect_late_third else float(late_weight)
+            else:
+                w = float(mid_weight)
+        weights[name] = w
+    return weights

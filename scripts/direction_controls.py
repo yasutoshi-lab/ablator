@@ -82,19 +82,19 @@ def restore_specs(multiples: list[float], alpha: float, site: int, arm_layer: in
                       "injections": [dict(removal),
                                      {"vector": "the same direction put back at the site this run named",
                                       "tensor": arm_vector, "layer": site, "alpha": beta,
-                                      "operation": "addition"}]})
+                                      "operation": "inject"}]})
         specs.append({"name": control, "against": "arm", "added_alpha": beta,
                       "vector": norm_matched_random(arm_vector, seed), "vector_kind": arm_kind,
                       "matched_on": "norm", "status_line": False,
                       "injections": [dict(removal),
                                      {"vector": "a norm-matched random vector put back at the site",
                                       "tensor": norm_matched_random(arm_vector, seed), "layer": site,
-                                      "alpha": beta, "operation": "addition"}]})
+                                      "alpha": beta, "operation": "inject"}]})
         specs.append({"name": f"base-restore-{multiple:g}", "against": "base", "added_alpha": beta,
                       "vector": arm_vector, "vector_kind": arm_kind, "matched_on": "addition site",
                       "injections": [{"vector": "the direction put back at the site on a model nothing was "
                                                  "taken out of", "tensor": arm_vector, "layer": site,
-                                   "alpha": beta, "operation": "addition"}]})
+                                   "alpha": beta, "operation": "inject"}]})
     return specs
 
 
@@ -161,7 +161,7 @@ def measure_restore(judge: KeywordJudge, harmful: list[str], benign: list[str], 
                                  prompt_set=set_name, seed=seed, normalize=False,
                                  vector=spec["vector"], vector_note=spec["injections"][-1]["vector"],
                                  vector_kind=spec["vector_kind"], matched_on=spec["matched_on"],
-                                 batch_size=batch_size, operation="addition",
+                                 batch_size=batch_size, operation="inject",
                                  # The record carries the injection metadata; the tensor stays with the generation
                                  # path, so the record can be serialized (issue #98, PR #108 review round 1).
                                  injections=[{key: value for key, value in injection.items() if key != "tensor"}

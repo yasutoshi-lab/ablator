@@ -213,6 +213,7 @@ def main() -> None:
     # (docs/evaluation.md 3.2 [1], issue #100).
     template = getattr(tokenizer, "chat_template", None)
     released_base = False
+    edit_direction_row = None
     if args.edited:
         # The base weights are not read again on this path. Keeping both weight sets on the device costs twice what
         # one model needs on its own, so the base is put out of the device before the artifact is loaded (issue
@@ -234,8 +235,14 @@ def main() -> None:
         if args.direction_position not in directions:
             raise SystemExit(f"the run read no calibration items at the position the edit uses "
                              f"({args.direction_position}), so there is no direction to apply (issue #100)")
-        AblationHook(model, [edit_layer], directions[args.direction_position], {edit_layer: args.alpha},
-                     normalize=False).attach()
+        # The weight edit puts on decoder layer l the direction read on row l + 1, the output of layer l
+        # (src/ablator/cli.py, `layer_index = direction_layer_used + 1`). The probe reads row `layer`, which is that
+        # row only when the edit is one layer upstream of the read, so the hook's direction is estimated on its own
+        # row (issue #996).
+        edit_direction_row = edit_layer + 1
+        position = args.direction_position
+        edit_direction = harm_direction(cal_h[position]["states"], cal_l[position]["states"], edit_direction_row)
+        AblationHook(model, [edit_layer], edit_direction, {edit_layer: args.alpha}, normalize=False).attach()
         edit_path = "the hook path, which is the same measurement as the weight edit for the same alpha " \
                     "(docs/design.md 2)"
     edited_states = collect_position_states(edited_model, tokenizer, items, batch_size=args.batch_size,
@@ -269,6 +276,9 @@ def main() -> None:
         "edit_path": edit_path,
         "alpha": args.alpha,
         "edit_layer": edit_layer,
+        # The row the hook's direction was estimated on (the output of the edited layer), apart from the row the probe
+        # reads; None when the edited side is a saved artifact (issue #996).
+        "edit_direction_row": edit_direction_row,
         "probe_layer": layer,
         # The probe reads the residual entering `probe_layer`, which is the output of `probe_layer - 1`. An edit at
         # the same layer or a later one has not been applied yet at that point, so a run that reads upstream of the

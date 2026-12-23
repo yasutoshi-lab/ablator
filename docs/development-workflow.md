@@ -32,6 +32,19 @@ uv run --no-sync python -m pytest tests/ plugin/tests/ -q
 
 テスト全体は遅延を防ぐために 10 分以内（600 秒）で完了することを条件としていますが、cache がなければ 10 分でおさまらない場合があるので、適宜調整してください。
 
+### 2-2. 並列 worktree / エージェント実行時の直列・省リソース実行
+
+ローカル開発や複数 worktree・エージェント並列実行時に `pytest` を実行する場合は、ホストの CPU・OpenMP スレッド・RAM のスパイク重複を防ぐため、原則として `scripts/run_pytest.sh` 経由で実行してください。
+
+```bash
+./scripts/run_pytest.sh tests/ plugin/tests/ -q
+```
+
+- `flock`（既定 `/tmp/ablator-pytest.lock`、`ABLATOR_PYTEST_LOCK` で変更可、`flock` が無い環境では `python3` の `fcntl.flock` にフォールバック）により、`pytest` の同時実行数を 1 に直列化します。
+- スレッド数上限の既定値として `OMP_NUM_THREADS=4` / `OPENBLAS_NUM_THREADS=4` / `MKL_NUM_THREADS=4` / `NUMEXPR_NUM_THREADS=4` を設定します（環境変数で上書き可）。
+- Linux で `systemd-run --user --scope` が利用可能な場合は、`MemoryMax=8G` / `CPUQuota=400%` / `TasksMax=1024`、`timeout 1200`、`nice -n 10` を適用します（`ABLATOR_PYTEST_SYSTEMD=0` で無効化、`ABLATOR_PYTEST_MEMORY_MAX` / `ABLATOR_PYTEST_CPU_QUOTA` / `ABLATOR_PYTEST_TASKS_MAX` / `ABLATOR_PYTEST_TIMEOUT` で上書き可）。`systemd-run` が使えない環境（CI コンテナや macOS 等）では自動的にフォールバックします。
+- 実行する `pytest` コマンドは `ABLATOR_PYTEST_BIN`、リポジトリの `.venv/bin/python -m pytest`、`python3 -m pytest` の順で自動検出されます。
+
 ## 3. issue 起票
 
 [`.github/ISSUE_TEMPLATE/`](../.github/ISSUE_TEMPLATE/) の issue forms から起票します。タイトルは `[Bug]:` か `[Feature]:` で現状は対応するようにしていますが、不足があれば OSS である vLLMの Template に準拠して起票をお願いします。バグ報告には `ablator env` の出力と、該当 run の `manifest.yaml` を添付してください。

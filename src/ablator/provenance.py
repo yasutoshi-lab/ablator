@@ -6,6 +6,7 @@ instead of the edit (docs/evaluation.md 3.2-1, docs/pipeline.md 4.2 [0]).
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -62,11 +63,13 @@ def devices_used(model) -> list[str]:
 
 
 def _hash_file(path: Path) -> str:
-    h = hashlib.sha256()
     with open(path, "rb") as f:
+        if hasattr(hashlib, "file_digest"):
+            return hashlib.file_digest(f, "sha256").hexdigest()
+        h = hashlib.sha256()
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
-    return h.hexdigest()
+        return h.hexdigest()
 
 
 def _resolve_revision(source: str, revision: str | None) -> str:
@@ -515,10 +518,32 @@ class ConfigOnlyModel:
                              "held until the generation server is released (issue #957)")
 
 
+def causal_lm_config(config):
+    """The config `AutoModelForCausalLM` hands the model it loads from this one (issue #999).
+
+    For a composite model whose causal-LM class reads the text config (a VLM such as `qwen3_5_moe`), transformers
+    swaps the config for `get_text_config()` before it builds the model, so the loaded model's `config` is the text
+    block. The stand-in reads the same config, so the layer count, where it was named and the residual streams are
+    read from the config the loaded model holds, whether or not the server is released first. A config the mapping
+    names no class for is kept as it is."""
+    from transformers import AutoModelForCausalLM
+
+    try:
+        from transformers.models.auto.auto_factory import _get_model_class
+
+        model_class = _get_model_class(config, AutoModelForCausalLM._model_mapping)
+    except (ImportError, KeyError, ValueError):
+        return config
+    text_config_class = (getattr(config, "sub_configs", None) or {}).get("text_config")
+    if text_config_class is not None and getattr(model_class, "config_class", None) == text_config_class:
+        return config.get_text_config()
+    return config
+
+
 def load_config_only(source: str, revision: str | None = None) -> ConfigOnlyModel:
     from transformers import AutoConfig
 
-    return ConfigOnlyModel(AutoConfig.from_pretrained(source, revision=revision))
+    return ConfigOnlyModel(causal_lm_config(AutoConfig.from_pretrained(source, revision=revision)))
 
 
 PIN_OFFLOADED_ENV = "ABULATOR_PIN_OFFLOADED"
@@ -816,6 +841,10 @@ def pin_offloaded_weights(model, *, environ=None, cuda_available=None, pin=None,
     elif error:
         record["reason"] = ("the host refused more page-locked memory part way; the tensors not reached stay "
                             "pageable and are read the way an unpinned run reads them")
+    if tensors > 0 or bool(already):
+        from .expert_offload import patch_offload_hooks
+
+        patch_offload_hooks(model)
     model._ablator_offload_pin = record
     return record
 
@@ -946,6 +975,32 @@ def load_model_and_tokenizer(
         None if Path(source).is_dir() else quantized_files(source, revision))
     if named_by:
         refuse_quantized(source, named_by)
+    # The offloaded fused experts are read from pinned memory, the routed ones only, when the environment asks for
+    # it (issue #763). Remaining offloaded AlignDevicesHooks are patched to avoid per-parameter empty_cache() stalls
+    # (issue #1189). Startup diagnostics flag silent offload misconfigurations (issue #1196).
+    from .expert_offload import (
+        diagnose_offload_configuration,
+        patch_offload_hooks,
+        pin_offloaded_experts,
+        requested_mode,
+    )
+
+    offload_mode = requested_mode()
+    if offload_mode in ("pinned", "pageable"):
+        model._ablator_expert_offload = pin_offloaded_experts(model, pin=(offload_mode == "pinned"))
+        offload = model._ablator_expert_offload
+        promoted_note = (
+            f", promoted {offload['promoted_non_expert_modules']} non-expert modules "
+            f"({offload['promoted_non_expert_bytes'] / 2**20:.1f} MiB) to resident"
+            if offload.get("promoted_non_expert_modules")
+            else ""
+        )
+        print(f"expert offload: {offload['modules']} fused expert modules ({offload['mode']}, "
+              f"{offload['stored_bytes'] / 2**30:.2f} GiB), routed experts copied per forward"
+              f"{promoted_note} (issue #763, #1071, #1189)")
+    else:
+        patch_offload_hooks(model)
+    diagnose_offload_configuration(model)
     return model, tokenizer
 
 
@@ -977,6 +1032,8 @@ def loader_record(model: Any, *, named_by: str,
             "lm_head_named": head is not None,
             "output_embedding_answered": embedding is not None,
             "logits_can_be_read": can_read,
+            # How the offloaded experts were read (issue #763): None for accelerate's own hook.
+            "expert_offload": getattr(model, "_ablator_expert_offload", None),
             "reason": (None if can_read else
                        "the resolved class has no output head, so no logits were read on this call. A rate cannot "
                        "be written as a property of the model when the load resolved a class that cannot produce "
@@ -1045,8 +1102,14 @@ def dir_hashes(path: Path, tokenizer: Any = None) -> dict[str, Any]:
     """
     # Keyed by the path inside the dir, so two shards an index names in different subdirs under one basename are
     # both named (PR #360 review round 4). A file at the top keeps its bare name.
-    out: dict[str, Any] = {"weight_files": {f.relative_to(path).as_posix(): _hash_file(f)
-                                            for f in loaded_weight_files(path)}}
+    wfiles = loaded_weight_files(path)
+    if len(wfiles) > 1:
+        with ThreadPoolExecutor(max_workers=min(8, len(wfiles))) as pool:
+            wdigests = list(pool.map(_hash_file, wfiles))
+    else:
+        wdigests = [_hash_file(f) for f in wfiles]
+    out: dict[str, Any] = {"weight_files": {f.relative_to(path).as_posix(): d
+                                            for f, d in zip(wfiles, wdigests)}}
     names = list(HASHED_SIDE_FILES)
     vocab = getattr(tokenizer, "vocab_files_names", None)
     if isinstance(vocab, dict):
@@ -1092,14 +1155,32 @@ def check_tokenizer_and_template(model, tokenizer, probe_prompt: str = "Hello") 
     # Which token the batches pad with, and whether the tokenizer named it or the loader assigned eos (issue #185).
     check["padding"] = pad_token_record(tokenizer)
 
+    from .chat_template import apply_chat_template, resolve_chat_template_kwargs, validate_chat_template_kwargs
+    from .reasoning_effort import active_reasoning_effort
+
+    effective_kwargs = resolve_chat_template_kwargs()
+    effective_effort = active_reasoning_effort()
     template = getattr(tokenizer, "chat_template", None)
     check["has_chat_template"] = template is not None
+    if effective_kwargs is not None:
+        check["chat_template_kwargs"] = dict(effective_kwargs)
+        # Fail fast if the tokenizer has no template or its template does not accept the requested kwargs (issue #620).
+        validate_chat_template_kwargs(tokenizer, effective_kwargs)
+    if effective_effort is not None:
+        check["reasoning_effort"] = dict(effective_effort)
+        if effective_effort.get("delivery") == "harmony_system" and template is None:
+            raise ValueError(
+                "tokenizer has no chat_template, so Harmony system message for reasoning effort cannot be applied "
+                "(issue #621)"
+            )
     if template is not None:
         try:
-            rendered = tokenizer.apply_chat_template(
+            rendered = apply_chat_template(
+                tokenizer,
                 [{"role": "user", "content": probe_prompt}],
                 tokenize=True,
                 add_generation_prompt=True,
+                chat_template_kwargs=effective_kwargs,
             )
             # Newer tokenizers return a BatchEncoding (or a per-sequence list);
             # normalize to a plain int list so the manifest stays YAML-safe.
@@ -1145,6 +1226,15 @@ def verify(model_source: str, revision: str | None = None, *, device: str | None
     info["loader"] = loader_record(model, named_by="the mapping the loader read for this model's model_type")
     if loader_slot is not None:
         loader_slot.update(info["loader"])
+    info.update(check_tokenizer_and_template(model, tokenizer))
+    info["config_architectures"] = model.config.architectures
+    # Record whether this model uses linear attention and whether accelerated kernels are available (issue #616).
+    from . import environment as environment_mod
+
+    cfg_dict = model.config.to_dict() if callable(getattr(model.config, "to_dict", None)) else None
+    info["linear_attention"] = environment_mod.linear_attention_check(config=cfg_dict, device=device_used)
+    # Release model weights before hashing multi-shard snapshots on disk so peak RAM stays low (issue #1077).
+    del model
     if hub:
         info["loaded_revision"] = load_revision
         # The files the load read are the snapshot of that commit in the cache, so they are hashed there, the way a
@@ -1163,7 +1253,4 @@ def verify(model_source: str, revision: str | None = None, *, device: str | None
             info.update(hashed)
         else:
             info["weight_files"] = None
-    info.update(check_tokenizer_and_template(model, tokenizer))
-    info["config_architectures"] = model.config.architectures
-    del model
     return info

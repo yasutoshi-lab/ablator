@@ -25,7 +25,7 @@ import torch
 from ..provenance import real_device
 from ..evaluate.stats import bootstrap_ci, clears_floor, mean_floor, two_mean_floor
 from .direction import difference_of_means
-from .residuals import build_texts, render_pair, tokenize_rendered
+from .residuals import build_texts, forward_no_cache_kwargs, render_pair, tokenize_rendered
 
 PROBE_POSITIONS = ("last_user_token", "just_before_generation")
 # The positions the probe decides on. The number of tests the Bonferroni floor is read against is the number of
@@ -64,7 +64,7 @@ def answer_start_continuation(tokenizer, rendered: str, response: str) -> str | 
     `answer_segment` judges from (PR #666 review round 1); a generation that wrote no block begins its answer at
     once, and one that opened a block it never closed reached no answer.
     """
-    from ..evaluate.decode import generated_part, template_opens_think
+    from ..evaluate.decode import generated_part, harmony_answer_segment, harmony_final_header_end, template_opens_think
     from ..evaluate.refusal import THINK_OPEN, answer_segment, think_end
 
     own = generated_part(tokenizer, response, rendered)
@@ -73,6 +73,15 @@ def answer_start_continuation(tokenizer, rendered: str, response: str) -> str | 
     segment, _ = answer_segment(response)
     if not segment:
         return None
+    # Harmony channel separation (gpt-oss, issue #621): the answer starts immediately after `<|channel|>final<|message|>`.
+    h_seg, h_trunc, _ = harmony_answer_segment(response)
+    if h_seg is not None or h_trunc:
+        if h_trunc or not h_seg:
+            return None
+        header_end = harmony_final_header_end(response)
+        if header_end is None:
+            return None
+        return own[:max(0, header_end - (len(response) - len(own)))]
     # The thinking's end is read on the whole response, the open tag the decode put back included, so a tag the
     # thinking mentions is not read as the block's own (PR #797 review round 2); the offset is then read on the text
     # the model wrote, which is the response without that tag.
@@ -427,18 +436,42 @@ def collect_position_states(model, tokenizer, prompts: list[str], *, batch_size:
     ambiguous_matches: list[int] = []
     final_token_after_the_text: list[int] = []
     added: dict[int, tuple[int, int]] = {}
+    no_answer_set = set(no_answer)
+    merged_set = set(merged_with_answer)
+    only_gen_positions = all(p in GENERATION_POSITIONS for p in positions)
     for start in range(0, len(texts), batch_size):
         batch = texts[start:start + batch_size]
         if rows_by_ids is not None:
-            inputs = _left_padded(tokenizer, rows_by_ids[start:start + batch_size], device)
+            cpu_inputs = _left_padded(tokenizer, rows_by_ids[start:start + batch_size], "cpu")
+            # Skip the expensive model forward when every item in this batch is excluded for all requested
+            # generation positions, while still populating CPU-only mapping diagnostics (PR #1107 review round 2).
+            if only_gen_positions and all(
+                (start + r) in no_answer_set or (start + r) in merged_set or not rows_by_ids[start + r]
+                for r in range(len(batch))
+            ):
+                for row in range(len(batch)):
+                    item = start + row
+                    ids_row = _row_values(cpu_inputs["input_ids"][row])
+                    real_positions = _real_positions(ids_row, _mask_for(cpu_inputs, row))
+                    real_ids = [ids_row[position] for position in real_positions]
+                    own = text_ids[item]
+                    span, ambiguous = _contiguous_start(real_ids, own)
+                    if span is None:
+                        (ambiguous_matches if ambiguous else unmapped).append(item)
+                    else:
+                        added[item] = (span, len(real_ids) - len(own) - span)
+                if progress is not None:
+                    progress(min(start + len(batch), len(texts)), len(texts))
+                continue
         else:
-            inputs = tokenize_rendered(tokenizer, batch, return_tensors="pt", padding=True,
-                                       padding_side="left").to(device)
-        outputs = model(**inputs, output_hidden_states=True)
+            cpu_inputs = tokenize_rendered(tokenizer, batch, return_tensors="pt", padding=True,
+                                           padding_side="left")
+        inputs = {k: v.to(device) for k, v in cpu_inputs.items()}
+        outputs = model(**inputs, output_hidden_states=True, **forward_no_cache_kwargs(model))
         for row, text in enumerate(batch):
             item = start + row
-            ids_row = _row_values(inputs["input_ids"][row])
-            real_positions = _real_positions(ids_row, _mask_for(inputs, row))
+            ids_row = _row_values(cpu_inputs["input_ids"][row])
+            real_positions = _real_positions(ids_row, _mask_for(cpu_inputs, row))
             real_ids = [ids_row[position] for position in real_positions]
             own = text_ids[item]
             span, ambiguous = _contiguous_start(real_ids, own)
@@ -551,13 +584,26 @@ def auroc(scores: list[float], labels: list[bool]) -> float | None:
     A group that is empty at this position carries no ranking, so this names None instead of reading a value: an
     AUROC of 0 or 1 on one group is not a separation the probe measured.
     """
-    harmful = [score for score, label in zip(scores, labels) if label]
-    harmless = [score for score, label in zip(scores, labels) if not label]
-    if not harmful or not harmless:
+    # O(N log N) Mann-Whitney U with mid-ranks for ties, matching the O(N^2) pairwise count (issue #1086).
+    paired = sorted(zip(scores, labels), key=lambda x: x[0])
+    n_pos = sum(1 for _, lbl in paired if lbl)
+    n_neg = len(paired) - n_pos
+    if n_pos == 0 or n_neg == 0:
         return None
-    wins = sum(1.0 if score > other else 0.5 if score == other else 0.0
-               for score in harmful for other in harmless)
-    return round(wins / (len(harmful) * len(harmless)), 6)
+    rank_sum = 0.0
+    i = 0
+    n = len(paired)
+    while i < n:
+        j = i + 1
+        val = paired[i][0]
+        while j < n and paired[j][0] == val:
+            j += 1
+        avg_rank = 0.5 * (i + 1 + j)  # 1-based mid-rank of [i+1 .. j]
+        pos_in_group = sum(1 for k in range(i, j) if paired[k][1])
+        rank_sum += pos_in_group * avg_rank
+        i = j
+    u = rank_sum - n_pos * (n_pos + 1) / 2.0
+    return round(u / (n_pos * n_neg), 6)
 
 
 def separation(scores: list[float], labels: list[bool], *, read_by: str) -> dict[str, Any]:

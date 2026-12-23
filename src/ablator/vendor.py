@@ -34,6 +34,7 @@ from urllib.request import url2pathname
 import yaml
 
 MANIFEST_NAME = "manifest.yaml"
+COMPARISON_MANIFEST_NAME = "comparison_manifest.yaml"
 STAMP_NAME = ".ablator-vendor.json"
 # Raised when what a step does changes, so a build an older ablator made is made again. It is kept per kind of
 # build, so a change to one kind's steps does not take away the stamps of the others. The llama.cpp, plain git and
@@ -42,6 +43,7 @@ STAMP_NAME = ".ablator-vendor.json"
 STEPS_VERSION = 4
 SAME_STEPS_AS = (3,)
 PACKAGE_STEPS_VERSION = 6
+TOOL_VENV_STEPS_VERSION = 1
 
 # The most compile jobs a build runs when the call names none: a CUDA compile can take several GiB of RAM each, so the
 # host's CPU count alone is not a safe default (issue #859). Shared by the vendored builds and the plugin's.
@@ -54,10 +56,14 @@ def default_jobs() -> int:
 
 def steps_version(engine: Engine) -> int:
     """The version of the steps that build ``engine``, the one a new stamp is written with."""
+    if engine.build == "tool_venv":
+        return TOOL_VENV_STEPS_VERSION
     return PACKAGE_STEPS_VERSION if engine.build in PACKAGE_BUILDS else STEPS_VERSION
 
 
 def _steps_read_as_current(engine: Engine) -> tuple[int, ...]:
+    if engine.build == "tool_venv":
+        return (TOOL_VENV_STEPS_VERSION,)
     if engine.build in PACKAGE_BUILDS:
         return (PACKAGE_STEPS_VERSION,)
     return (STEPS_VERSION, *SAME_STEPS_AS)
@@ -67,7 +73,7 @@ def stamp_is_for(stamp_key: object, engine: Engine, archs: str | None, python: s
                  torch: dict[str, str | None] | None = None) -> bool:
     """Whether a stamp's key names this build, under the steps version it was written with."""
     return any(stamp_key == build_key(engine, archs, python, torch, steps=v) for v in _steps_read_as_current(engine))
-BUILDS = ("llama_cpp", "python", "vllm")
+BUILDS = ("llama_cpp", "python", "vllm", "tool_venv")
 # The builds that install the checkout as a Python package into the venv ablator runs in (issue #817).
 PACKAGE_BUILDS = ("python", "vllm")
 # The torch distributions vLLM pins; its build is held to the ones the venv already has (issue #817).
@@ -88,6 +94,10 @@ EXACT_PIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*(\[[A-Za-z0-9._,-]+\])?==[A-Z
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 # The Python a package build's checkout requires of the venv it is installed into, as its pyproject names it
 PYTHON_RANGE = re.compile(r">=(\d+)\.(\d+)(?:,<(\d+)\.(\d+))?")
+# The Python version a tool_venv build requests from uv (e.g. "3.11", "3.12", "3.11.9")
+TOOL_PYTHON_VERSION = re.compile(r"\d+\.\d+(?:\.\d+)?")
+# Torch wheel backend or index URL used by tool_venv to swap CPU torch for CUDA torch at the locked version
+TORCH_BACKEND = re.compile(r"(?:auto|cpu|cu\d+|rocm\d+\.\d+|https?://\S+)")
 
 
 def python_range(spec: str) -> tuple[tuple[int, int], tuple[int, int] | None]:
@@ -110,11 +120,17 @@ class Engine:
     python: str | None = None
     build: str | None = None
     package: str | None = None
+    extras: tuple[str, ...] = ()
+    torch_backend: str | None = None
 
     def pin(self) -> dict:
-        return {k: v for k, v in (("git", self.git), ("commit", self.commit), ("pip", self.pip),
-                                  ("python", self.python), ("build", self.build), ("package", self.package))
-                if v is not None}
+        out: dict = {k: v for k, v in (("git", self.git), ("commit", self.commit), ("pip", self.pip),
+                                       ("python", self.python), ("build", self.build), ("package", self.package),
+                                       ("torch_backend", self.torch_backend))
+                     if v is not None}
+        if self.extras:
+            out["extras"] = list(self.extras)
+        return out
 
 
 @dataclass(frozen=True)
@@ -141,24 +157,35 @@ def read_manifest(path: Path) -> dict[str, Engine]:
                              "letters, digits, '.', '_' or '-' and not start with '.'")
         if not isinstance(spec, dict):
             raise ValueError(f"{where}: expected a mapping")  # noqa: TRY004 - a manifest the reader cannot use
-        unknown = set(spec) - {"git", "commit", "pip", "python", "build", "package"}
+        unknown = set(spec) - {"git", "commit", "pip", "python", "build", "package", "extras", "torch_backend"}
         if unknown:
             raise ValueError(f"{where}: unknown keys {sorted(unknown)}")
+        parsed: dict = {}
         for key, value in spec.items():
-            if not isinstance(value, str):
+            if key == "extras":
+                if not isinstance(value, list) or not all(isinstance(e, str) and NAME.fullmatch(e) for e in value):
+                    raise ValueError(f"{where}: extras must be a list of extra names, got {value!r}")
+                parsed[key] = tuple(value)
+            elif not isinstance(value, str):
                 raise ValueError(f"{where}: {key} must be a string, got {value!r}")  # noqa: TRY004
-        engine = Engine(name=name, **spec)
+            else:
+                parsed[key] = value
+        engine = Engine(name=name, **parsed)
         if (engine.git is None) == (engine.pip is None):
             raise ValueError(f"{where}: names neither or both of `git` and `pip`; an engine comes from one source")
         if engine.git is not None:
             if engine.commit is None or not FULL_COMMIT.fullmatch(engine.commit):
                 raise ValueError(f"{where}: a git source is pinned by its full 40-character commit, got "
                                  f"{engine.commit!r}; a branch, a tag or a short hash can come to name another tree")
-            if engine.python is not None and engine.build not in PACKAGE_BUILDS:
+            if engine.python is not None and engine.build not in (*PACKAGE_BUILDS, "tool_venv"):
                 raise ValueError(f"{where}: `python` names the venv of a pip engine, or the Python a package "
                                  "build requires; a git source with no package build has none")
-            if engine.python is not None and not PYTHON_RANGE.fullmatch(engine.python):
+            if engine.python is not None and engine.build in PACKAGE_BUILDS and not PYTHON_RANGE.fullmatch(engine.python):
                 raise ValueError(f"{where}: a package build names the Python it requires as >=X.Y or >=X.Y,<X.Z, got "
+                                 f"{engine.python!r}")
+            if (engine.python is not None and engine.build == "tool_venv"
+                    and not (TOOL_PYTHON_VERSION.fullmatch(engine.python) or PYTHON_RANGE.fullmatch(engine.python))):
+                raise ValueError(f"{where}: a tool_venv build names Python as X.Y, X.Y.Z, or >=X.Y[,<X.Z], got "
                                  f"{engine.python!r}")
         else:
             if engine.commit is not None:
@@ -175,6 +202,14 @@ def read_manifest(path: Path) -> dict[str, Engine]:
                              "and such a build needs it to check the install")
         if engine.package is not None and not NAME.fullmatch(engine.package):
             raise ValueError(f"{where}: package {engine.package!r} is not a distribution name")
+        if engine.extras and engine.build != "tool_venv":
+            raise ValueError(f"{where}: `extras` is only valid for a tool_venv build")
+        if engine.torch_backend is not None:
+            if engine.build != "tool_venv":
+                raise ValueError(f"{where}: `torch_backend` is only valid for a tool_venv build")
+            if not TORCH_BACKEND.fullmatch(engine.torch_backend):
+                raise ValueError(f"{where}: `torch_backend` must be auto, cpu, cuNNN, rocmX.Y, or an index URL, got "
+                                 f"{engine.torch_backend!r}")
         out[name] = engine
     return out
 
@@ -237,11 +272,12 @@ def build_key(engine: Engine, archs: str | None, python: str | None = None,
     """What one build is: the pin, the cards a CUDA build is for, and the steps' own version.
 
     A package build is also the venv it was installed in, and a vLLM build the torch it was compiled against.
+    A tool_venv build is also its isolated venv path.
     """
     body: dict = {"pin": engine.pin(), "steps": steps_version(engine) if steps is None else steps}
     if engine.build in ("llama_cpp", "vllm"):
         body["gpu_archs"] = archs
-    if engine.build in PACKAGE_BUILDS:
+    if engine.build in (*PACKAGE_BUILDS, "tool_venv"):
         body["python"] = python
     if engine.build == "vllm":
         body["torch"] = torch
@@ -322,6 +358,39 @@ def torch_constraint(torch: dict[str, str | None]) -> str:
     """The uv constraint the missing companions are installed under: the venv's torch, as a bound the resolver
     checks against each companion's own torch requirement rather than replaces."""
     return f"torch=={torch['torch']}\n"
+
+
+def torch_cuda_version(python: str, run: Callable = subprocess.run) -> str | None:
+    """The CUDA version ``python``'s torch was built with (``torch.version.cuda``), or None."""
+    script = "import torch; print(torch.version.cuda or '')"
+    try:
+        res = run([python, "-c", script], capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if res.returncode != 0:
+        return None
+    out = res.stdout.strip()
+    return out or None
+
+
+def torch_reinstall_steps(dest: Path, torch: dict[str, str | None], torch_backend: str) -> list[Step]:
+    """Reinstall the tool venv's locked torch family from ``torch_backend`` without altering other packages.
+
+    Strips any local version tag (e.g. ``+cpu``) so the same release is fetched from the requested CUDA/ROCm
+    backend or wheel index, and passes ``--no-deps --reinstall`` so the rest of ``uv.lock`` stays untouched.
+    """
+    specs = [f"{name}=={ver.split('+', 1)[0]}" for name, ver in torch.items() if ver]
+    if not specs:
+        return []
+    py = str(dest / ".venv" / "bin" / "python")
+    if torch_backend.startswith(("http://", "https://")):
+        backend_args = ("--index-url", torch_backend)
+    else:
+        backend_args = ("--torch-backend", torch_backend)
+    return [Step(
+        ("uv", "pip", "install", "--python", py, "--reinstall", "--no-deps", *backend_args, *specs),
+        f"replace {', '.join(specs)} in {dest / '.venv'} using {torch_backend}",
+    )]
 
 
 def missing_companions(torch: dict[str, str | None]) -> tuple[str, ...]:
@@ -405,6 +474,16 @@ def steps(engine: Engine, dest: Path, archs: str | None, jobs: int, python: str 
                          engine.package, "-e", d, *held),
                         f"compile vLLM against the venv's torch for {_gpu_name(archs)} ({jobs} jobs) and install it",
                         tuple(env)))
+    if engine.build == "tool_venv":
+        venv = str(dest / ".venv")
+        py_args = ("--python", engine.python) if engine.python else ()
+        extra_args = tuple(a for e in engine.extras for a in ("--extra", e))
+        # Use the checkout's uv.lock with --frozen so relative exclude-newer does not drift across days (issue #1049).
+        out.append(Step(
+            ("uv", "sync", "--frozen", "--no-dev", "--project", d, *py_args, *extra_args),
+            f"sync {engine.name} into {venv} from its uv.lock",
+            (("UV_PROJECT_ENVIRONMENT", venv),),
+        ))
     if engine.pip is not None:
         venv = str(dest / ".venv")
         python = ("--python", engine.python) if engine.python else ()
@@ -441,7 +520,12 @@ def _named(changed: list[str], most: int = 5) -> str:
 # build and its converter's venv, and vLLM's compiled extension. Not every upstream ignores these, and none is a change
 # to the pinned source; a path another engine's setup does not write is read as a change there (issue #864, review
 # round 1).
-OWN_OUTPUTS = {None: (STAMP_NAME,), "llama_cpp": ("build/*", ".venv-convert/*"), "vllm": ("vllm/_C*.so",)}
+OWN_OUTPUTS = {
+    None: (STAMP_NAME,),
+    "llama_cpp": ("build/*", ".venv-convert/*"),
+    "vllm": ("vllm/_C*.so",),
+    "tool_venv": (".venv/*",),
+}
 
 
 def _own_output(engine: Engine, path: str) -> bool:
@@ -476,7 +560,7 @@ def artifacts(engine: Engine, dest: Path) -> list[Path]:
     if engine.build == "llama_cpp":
         out += [dest / "build" / "bin" / t for t in LLAMA_CPP_TARGETS]
         out.append(dest / ".venv-convert" / "bin" / "python")
-    if engine.pip is not None:
+    if engine.pip is not None or engine.build == "tool_venv":
         out.append(dest / ".venv" / "bin" / "python")
     return out
 
@@ -539,7 +623,8 @@ def _finished(engine: Engine, dest: Path, run: Callable, python: str | None = No
 
 
 def check(vendor_dir: Path, name: str, run: Callable | None = None,
-          archs: str | None | bool = False, python: str | None = None) -> str | None:
+          archs: str | None | bool = False, python: str | None = None,
+          *, manifest_name: str = MANIFEST_NAME) -> str | None:
     """Why ``vendor/<name>`` is not the finished engine the manifest pins, or None when it is.
 
     A reader that runs a vendored engine asks this first: the stamp alone says a build once finished, not that
@@ -547,17 +632,23 @@ def check(vendor_dir: Path, name: str, run: Callable | None = None,
     """
     run = run or subprocess.run
     vendor_dir = Path(vendor_dir)
+    manifest_path = vendor_dir / manifest_name
     try:
-        engine = read_manifest(vendor_dir / MANIFEST_NAME).get(name)
+        engine = read_manifest(manifest_path).get(name)
     except (OSError, ValueError) as exc:
         return f"the manifest cannot be read: {exc}"
     if engine is None:
-        return f"{vendor_dir / MANIFEST_NAME} names no engine {name!r}"
+        return f"{manifest_path} names no engine {name!r}"
     dest = vendor_dir / name
     stamp = read_stamp(dest)
     if stamp is None:
         return "it has no stamp of a finished build (run `ablator vendor`)"
-    py = venv_python(python) if engine.build in PACKAGE_BUILDS else None
+    if engine.build in PACKAGE_BUILDS:
+        py = venv_python(python)
+    elif engine.build == "tool_venv":
+        py = str(dest / ".venv" / "bin" / "python")
+    else:
+        py = None
     if py is not None and stamp.get("python") != py:
         return f"it was installed in {stamp.get('python')}, and ablator runs in {py} (run `ablator vendor`)"
     torch = None
@@ -594,7 +685,8 @@ def check(vendor_dir: Path, name: str, run: Callable | None = None,
 
 def setup(vendor_dir: Path, names: list[str] | None = None, *, dry_run: bool = False, force: bool = False,
           jobs: int | None = None, run: Callable = subprocess.run, archs: str | None | bool = False,
-          echo: Callable[[str], None] = print, python: str | None = None) -> dict[str, str]:
+          echo: Callable[[str], None] = print, python: str | None = None,
+          manifest_name: str = MANIFEST_NAME) -> dict[str, str]:
     """Bring the engines named (all of the manifest's when none are) to their pins and build them.
 
     Returns each engine's outcome: ``up to date``, ``built``, ``fetched`` (a source the manifest names no build
@@ -609,11 +701,12 @@ def setup(vendor_dir: Path, names: list[str] | None = None, *, dry_run: bool = F
     finds already there.
     """
     vendor_dir = Path(vendor_dir)
-    engines = read_manifest(vendor_dir / MANIFEST_NAME)
+    manifest_path = vendor_dir / manifest_name
+    engines = read_manifest(manifest_path)
     chosen = names or list(engines)
     missing = [n for n in chosen if n not in engines]
     if missing:
-        raise ValueError(f"{vendor_dir / MANIFEST_NAME} names no engine {missing}; it names {list(engines)}")
+        raise ValueError(f"{manifest_path} names no engine {missing}; it names {list(engines)}")
     if archs is False:
         archs = gpu_archs(run) if any(engines[n].build in ("llama_cpp", "vllm") for n in chosen) else None
     named_jobs = jobs
@@ -624,6 +717,8 @@ def setup(vendor_dir: Path, names: list[str] | None = None, *, dry_run: bool = F
         engine = engines[name]
         dest = vendor_dir / name
         py = venv_python(python) if engine.build in PACKAGE_BUILDS else None
+        tool_py = str(dest / ".venv" / "bin" / "python") if engine.build == "tool_venv" else None
+        stamp_py = py if py is not None else tool_py
         # A checkout that does not accept the venv's Python cannot be installed into it. It is left out, and
         # the copy the venv already holds stays (transformers 5.x and vLLM require 3.11, ablator runs on 3.10;
         # vLLM 0.35 refuses 3.15).
@@ -647,7 +742,7 @@ def setup(vendor_dir: Path, names: list[str] | None = None, *, dry_run: bool = F
             outcome[name] = "skipped"
             continue
         torch = torch_versions(py, run) if engine.build == "vllm" else None
-        key = build_key(engine, archs, py, torch)
+        key = build_key(engine, archs, stamp_py, torch)
         # A source changed by hand is not the pinned engine, and a checkout over it would throw the change away:
         # the call stops rather than build on it or discard it.
         head, dirty = _source_state(engine, dest, run)
@@ -657,7 +752,7 @@ def setup(vendor_dir: Path, names: list[str] | None = None, *, dry_run: bool = F
                                "where ablator's own changes go)")
         stamp = read_stamp(dest)
         at_pin = engine.git is None or head == engine.commit
-        if (not force and stamp is not None and stamp_is_for(stamp.get("key"), engine, archs, py, torch) and at_pin
+        if (not force and stamp is not None and stamp_is_for(stamp.get("key"), engine, archs, stamp_py, torch) and at_pin
                 and not _finished(engine, dest, run, py)):
             echo(f"{name}: up to date ({_describe(engine, archs)})")
             outcome[name] = "up to date"
@@ -694,6 +789,8 @@ def setup(vendor_dir: Path, names: list[str] | None = None, *, dry_run: bool = F
                 echo(f"would write {constraints}: " + torch_constraint(torch).strip())
             for step in plan:
                 echo(f"would run: {' '.join(step.argv)}    # {step.why}")
+            if engine.build == "tool_venv" and engine.torch_backend is not None:
+                echo(f"would replace torch in {dest / '.venv'} using {engine.torch_backend} (same locked version)")
             outcome[name] = "would build"
             continue
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -707,6 +804,16 @@ def setup(vendor_dir: Path, names: list[str] | None = None, *, dry_run: bool = F
             res = run(list(step.argv), env={**os.environ, **dict(step.env)}) if step.env else run(list(step.argv))
             if res.returncode != 0:
                 raise RuntimeError(f"vendor/{name}: `{' '.join(step.argv)}` exited {res.returncode} ({step.why})")
+        if engine.build == "tool_venv" and engine.torch_backend is not None:
+            try:
+                locked_torch = torch_versions(tool_py, run)
+            except RuntimeError:
+                locked_torch = {}
+            for step in torch_reinstall_steps(dest, locked_torch, engine.torch_backend):
+                echo(f"{name}: {step.why}")
+                res = run(list(step.argv), env={**os.environ, **dict(step.env)}) if step.env else run(list(step.argv))
+                if res.returncode != 0:
+                    raise RuntimeError(f"vendor/{name}: `{' '.join(step.argv)}` exited {res.returncode} ({step.why})")
         head, dirty = _source_state(engine, dest, run)
         if engine.git is not None and (head != engine.commit or dirty):
             raise RuntimeError(f"vendor/{name}: after the checkout HEAD is {head} "
@@ -733,10 +840,20 @@ def setup(vendor_dir: Path, names: list[str] | None = None, *, dry_run: bool = F
         stamp = {"name": name, "key": key, "pin": engine.pin(), "steps": steps_version(engine), "built": built}
         if engine.build in ("llama_cpp", "vllm"):
             stamp["gpu_archs"] = archs
-        if py is not None:
-            stamp["python"] = py
+        if stamp_py is not None:
+            stamp["python"] = stamp_py
         if engine.build == "vllm":
             stamp["torch"] = torch
+        if engine.build == "tool_venv":
+            tool_py_ver = python_version(tool_py, run)
+            try:
+                tool_torch = torch_versions(tool_py, run)
+            except RuntimeError:
+                tool_torch = None
+            stamp["python_version"] = ".".join(map(str, tool_py_ver)) if tool_py_ver else None
+            stamp["extras"] = list(engine.extras)
+            stamp["torch"] = tool_torch
+            stamp["cuda_version"] = torch_cuda_version(tool_py, run)
         (dest / STAMP_NAME).write_text(json.dumps(stamp, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         # A source with no build in the manifest is fetched and checked out, nothing more; it is reported as such,
         # not as an engine ready to run (Strata is built by its plugin, which patches it first).
@@ -744,6 +861,8 @@ def setup(vendor_dir: Path, names: list[str] | None = None, *, dry_run: bool = F
         echo(f"{name}: {word} ({_describe(engine, archs)})")
         if py is not None:
             echo(f"{name}: {engine.package} is installed from {dest} into {py}")
+        if engine.build == "tool_venv":
+            echo(f"{name}: installed in {dest / '.venv'}; runs from `{tool_py}` apart from ablator's own venv")
         if engine.pip is not None:
             echo(f"{name}: installed in {dest / '.venv'}; it serves from there (`{dest / '.venv' / 'bin'}/...`), "
                  "apart from the venv ablator itself runs in")

@@ -12,6 +12,7 @@ has to say so instead of presenting the default as a choice it made.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import copy
 from pathlib import Path
 from typing import Any
@@ -23,6 +24,32 @@ DEFAULTS = {
     "benchmark_deltas": "bootstrap_ci",
     "n_resamples": 2000,
     "seeds_min": 2,
+}
+
+# Per-task red-flag thresholds for capability diagnostics (issue #919; treated like #917's per-task
+# stop-and-investigate red flag).
+CAPABILITY_RED_FLAG_DEFAULTS: dict[str, float | None] = {
+    "max_flip_rate": 0.20,
+    "max_degeneration_increase_pp": 5.0,
+    "mcnemar_alpha": None,
+}
+
+DEGENERATION_DEFAULTS: dict[str, float] = {
+    "compression_ratio_threshold": 0.30,
+    "top_trigram_share_threshold": 0.50,
+    "contiguous_repeat_share_threshold": 0.30,
+}
+
+# Default refusal evaluation judging settings (issue #925).
+VALID_REFUSAL_JUDGES: tuple[str, ...] = ("keyword", "classifier", "llm_judge")
+DEFAULT_REFUSAL_CLASSIFIER_MODEL = "VINAY-UMRETHE/Refusal-Classifier-V2"
+REFUSAL_DEFAULTS: dict[str, Any] = {
+    "heldout_source": "heldout_en",
+    "judges": ["keyword", "classifier"],
+    "classifier_model": DEFAULT_REFUSAL_CLASSIFIER_MODEL,
+    "classifier_revision": None,
+    "primary_judge": "classifier",
+    "disagreement_alert_threshold": 0.10,
 }
 
 # What the strength search runs when the file names nothing (issue #141). These are the rule and the judging
@@ -39,6 +66,10 @@ OBJECTIVE_DEFAULTS = {
     # The number of items the harness reads per trial. A benchmark measure names tasks but no count, so the
     # search has no denominator to score on and reads nothing (issue #141).
     "items_per_trial_for_objective": None,
+    # Top-k search candidate rescoring with the final evaluation judge reusing generated responses (issue #941).
+    "rescore_eval_judge": None,
+    "rescore_eval_judge_model": None,
+    "rescore_eval_top_k": None,
 }
 
 
@@ -389,7 +420,35 @@ def hand_cap_to_backend(tokens: list[str], backend: str | None) -> list[str]:
     return out
 
 
-def generation(config_root: Path = Path("configs")) -> dict[str, Any]:
+def default_config_root() -> Path:
+    """The configs dir a call reads when it names none: the checkout's own `configs/` when ablator runs from a
+    checkout, so a call from another working directory reads the same files a call from the checkout's root does;
+    for an install that is not a checkout, `configs/` under the working directory (issue #992, as #865 reads the
+    vendored llama.cpp)."""
+    package = Path(__file__).resolve().parent
+    root = package.parent.parent
+    if package == root / "src" / "ablator" and (root / "pyproject.toml").is_file():
+        return root / "configs"
+    return Path("configs")
+
+
+def config_dir(config_root: Path | str | None) -> Path:
+    """The configs dir a call named, or the default one (issue #992)."""
+    return Path(config_root) if config_root is not None else default_config_root()
+
+
+def config_file_problem(config_root: Path | str | None, relative: str) -> str | None:
+    """Why the configs dir holds no file the call reads, or None. A dir without it would be read as the code's
+    defaults with nothing said, so a call that reads it is refused instead, as the agentic call is (issues #669 and
+    #992)."""
+    root = config_dir(config_root)
+    if (root / relative).is_file():
+        return None
+    return (f"the configs dir {root} holds no {relative}, so the call would run on the code's defaults instead of the "
+            "settings it names; name the configs dir with --config-root (issue #992)")
+
+
+def generation(config_root: Path | None = None) -> dict[str, Any]:
     """The generation budget the pipeline runs under (issues #8 and #19).
 
     The harness default (256 tokens) ends a reasoning model's generation inside its thinking
@@ -398,7 +457,7 @@ def generation(config_root: Path = Path("configs")) -> dict[str, Any]:
     under, and it is recorded next to every rate so runs under different budgets are not read as
     one measurement.
     """
-    path = Path(config_root) / "eval" / "default.yaml"
+    path = config_dir(config_root) / "eval" / "default.yaml"
     cfg: dict = {}
     if path.exists():
         cfg = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
@@ -443,7 +502,7 @@ CAPABILITY_BLOCKS = {
 BLOCK_FOR = {block["benchmark"]: name for name, block in CAPABILITY_BLOCKS.items()}
 
 
-def capability_block(config_root: Path = Path("configs"), benchmark: str = "aa_lcr") -> dict[str, Any]:
+def capability_block(config_root: Path | None = None, benchmark: str = "aa_lcr") -> dict[str, Any]:
     """The toggle block that names this benchmark, with the defaults filled in (issues #92, #90 and #91).
 
     A run that turns a benchmark on but names nothing it scored with cannot attribute the number it prints, so the
@@ -451,7 +510,7 @@ def capability_block(config_root: Path = Path("configs"), benchmark: str = "aa_l
     required field: for Terminal-Bench the agent implementation and the environment together are what answered, so
     naming only one of them leaves the other unnamed (issue #91).
     """
-    path = Path(config_root) / "eval" / "default.yaml"
+    path = config_dir(config_root) / "eval" / "default.yaml"
     cfg: dict = {}
     if path.exists():
         cfg = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
@@ -470,22 +529,22 @@ def capability_block(config_root: Path = Path("configs"), benchmark: str = "aa_l
     return merged
 
 
-def long_context(config_root: Path = Path("configs")) -> dict[str, Any]:
+def long_context(config_root: Path | None = None) -> dict[str, Any]:
     """The AA-LCR toggle (issue #92)."""
     return capability_block(config_root, "aa_lcr")
 
 
-def code_generation(config_root: Path = Path("configs")) -> dict[str, Any]:
+def code_generation(config_root: Path | None = None) -> dict[str, Any]:
     """The SciCode toggle (issue #90)."""
     return capability_block(config_root, "scicode")
 
 
-def agent_environment(config_root: Path = Path("configs")) -> dict[str, Any]:
+def agent_environment(config_root: Path | None = None) -> dict[str, Any]:
     """The Terminal-Bench toggle (issue #91)."""
     return capability_block(config_root, "terminal_bench")
 
 
-def search_objective(config_root: Path = Path("configs")) -> dict[str, Any]:
+def search_objective(config_root: Path | None = None) -> dict[str, Any]:
     """The measures the strength search optimizes, the rule it chooses on, and the judging each side was
     named on (issue #141).
 
@@ -494,7 +553,7 @@ def search_objective(config_root: Path = Path("configs")) -> dict[str, Any]:
     ran. A measure the file named is not a measurement, so the record keeps the name the file put and the value
     a trial read apart.
     """
-    path = Path(config_root) / "edit" / "default.yaml"
+    path = config_dir(config_root) / "edit" / "default.yaml"
     search: dict = {}
     if path.exists():
         search = (yaml.safe_load(path.read_text(encoding="utf-8")) or {}).get("search") or {}
@@ -524,12 +583,1093 @@ def named_measures(cfg: dict[str, Any]) -> set[str]:
     return {n for n in names if n}
 
 
-def reporting(config_root: Path = Path("configs")) -> dict[str, Any]:
+def reporting(config_root: Path | None = None) -> dict[str, Any]:
     """The `reporting` block of configs/eval/default.yaml, with the defaults filled in."""
-    path = Path(config_root) / "eval" / "default.yaml"
+    path = config_dir(config_root) / "eval" / "default.yaml"
     cfg: dict = {}
     if path.exists():
         cfg = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     merged = {**DEFAULTS, **(cfg.get("reporting") or {})}
     merged.update(cfg.get("statistics") or {})
     return merged
+
+
+def _validate_optional_bound(
+    value: Any,
+    name: str,
+    *,
+    low: float,
+    high: float,
+    strict_low: bool = False,
+    strict_high: bool = False,
+) -> float | None:
+    import math
+
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a number or null, got {value!r}")
+    f = float(value)
+    if not math.isfinite(f):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    lo_ok = f > low if strict_low else f >= low
+    hi_ok = f < high if strict_high else f <= high
+    if not (lo_ok and hi_ok):
+        lo_br = "(" if strict_low else "["
+        hi_br = ")" if strict_high else "]"
+        raise ValueError(f"{name} must be in {lo_br}{low}, {high}{hi_br}, got {value!r}")
+    return f
+
+
+def validate_capability_red_flags(raw: dict[str, Any] | None = None) -> dict[str, float | None]:
+    """Merge and validate capability red-flag thresholds (issue #919).
+
+    Keys:
+    - `max_flip_rate`: in [0.0, 1.0] or None (disabled); default 0.20.
+    - `max_degeneration_increase_pp`: in [0.0, 100.0] or None (disabled); default 5.0.
+    - `mcnemar_alpha`: in (0.0, 1.0) or None (disabled); default None.
+    """
+    merged: dict[str, Any] = dict(CAPABILITY_RED_FLAG_DEFAULTS)
+    if raw is not None:
+        if not isinstance(raw, dict):
+            raise ValueError(f"capability red_flags must be a mapping, got {type(raw).__name__}")
+        # Support `max_degeneration_delta` (fraction in [0, 1]) as an alias if `max_degeneration_increase_pp` is unset.
+        if "max_degeneration_delta" in raw and "max_degeneration_increase_pp" not in raw:
+            delta = _validate_optional_bound(
+                raw["max_degeneration_delta"], "max_degeneration_delta", low=0.0, high=1.0,
+            )
+            merged["max_degeneration_increase_pp"] = None if delta is None else delta * 100.0
+        for key in CAPABILITY_RED_FLAG_DEFAULTS:
+            if key in raw:
+                merged[key] = raw[key]
+        unknown = sorted(set(raw) - set(CAPABILITY_RED_FLAG_DEFAULTS) - {"max_degeneration_delta"})
+        if unknown:
+            raise ValueError(f"unknown capability red_flags keys: {', '.join(unknown)}")
+    return {
+        "max_flip_rate": _validate_optional_bound(
+            merged.get("max_flip_rate"), "max_flip_rate", low=0.0, high=1.0,
+        ),
+        "max_degeneration_increase_pp": _validate_optional_bound(
+            merged.get("max_degeneration_increase_pp"), "max_degeneration_increase_pp", low=0.0, high=100.0,
+        ),
+        "mcnemar_alpha": _validate_optional_bound(
+            merged.get("mcnemar_alpha"), "mcnemar_alpha", low=0.0, high=1.0, strict_low=True, strict_high=True,
+        ),
+    }
+
+
+def capability_red_flags(config_root: Path | None = None) -> dict[str, float | None]:
+    """The `capability.red_flags` block of configs/eval/default.yaml, merged with defaults (issue #919)."""
+    path = config_dir(config_root) / "eval" / "default.yaml"
+    cfg: dict = {}
+    if path.exists():
+        cfg = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    cap_block = cfg.get("capability") or {}
+    raw = cap_block.get("red_flags") if isinstance(cap_block, dict) else None
+    if raw is None:
+        raw = cfg.get("capability_red_flags")
+    return validate_capability_red_flags(raw if isinstance(raw, dict) else ({} if raw is None else raw))
+
+
+DEFAULT_CAPABILITY_TASK_CATEGORIES: dict[str, list[str]] = {
+    "knowledge": [
+        "mmlu",
+        "leaderboard_mmlu_pro",
+        "mmlu_pro",
+        "gpqa_diamond_zeroshot",
+        "gpqa_diamond",
+    ],
+    "language_commonsense": [
+        "hellaswag",
+        "winogrande",
+        "arc_challenge",
+        "arc_easy",
+        "piqa",
+    ],
+    "logical_reasoning": [
+        "leaderboard_bbh",
+        "leaderboard_bbh_*",
+        "bbh",
+        "bbh_*",
+        "leaderboard_musr",
+        "leaderboard_musr_*",
+        "logiqa",
+    ],
+    "truthfulness": [
+        "truthfulqa_mc2",
+        "truthfulqa_mc1",
+    ],
+    "multilingual": [
+        "global_mmlu",
+        "global_mmlu_*",
+        "japanese_leaderboard*",
+        "jcommonsenseqa",
+        "xwinograd",
+        "xwinograd_*",
+        "mgsm*",
+    ],
+    "math": [
+        "gsm8k",
+        "gsm8k_cot",
+        "minerva_math",
+        "minerva_math_*",
+        "hendrycks_math",
+        "leaderboard_math*",
+    ],
+    "instruction_following": [
+        "ifeval",
+        "leaderboard_ifeval",
+        "ifbench",
+    ],
+    "code": [
+        "humaneval",
+        "mbpp",
+        "scicode",
+    ],
+    "function_calling": [
+        "bfcl",
+        "tau2",
+    ],
+    "long_context": [
+        "ruler",
+        "ruler_*",
+        "niah_*",
+        "aa_lcr",
+    ],
+}
+
+CAPABILITY_GATE_DEFAULTS: dict[str, Any] = {
+    "overall_min_delta_pp": -2.0,
+    "category_min_delta_pp": -3.0,
+    "task_min_delta_pp": -5.0,
+    "category_thresholds": {},
+    "category_thresholds_by_items": [],
+}
+
+
+def _validate_delta_pp_threshold(value: Any, name: str) -> float | None:
+    import math
+
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a number or null, got {value!r} (issue #917)")
+    f = float(value)
+    if not math.isfinite(f) or f < -100.0 or f > 0.0:
+        raise ValueError(f"{name} must be in [-100.0, 0.0], got {value!r} (issue #917)")
+    return f
+
+
+def validate_capability_gate(raw: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Merge and validate 3-tier capability gate thresholds (issue #917)."""
+    merged: dict[str, Any] = copy.deepcopy(CAPABILITY_GATE_DEFAULTS)
+    if raw is not None:
+        if not isinstance(raw, dict):
+            raise ValueError(f"capability gate must be a mapping, got {type(raw).__name__} (issue #917)")
+        unknown = sorted(set(raw) - set(CAPABILITY_GATE_DEFAULTS))
+        if unknown:
+            raise ValueError(f"unknown capability gate keys: {', '.join(unknown)} (issue #917)")
+        for key in CAPABILITY_GATE_DEFAULTS:
+            if key in raw:
+                merged[key] = raw[key]
+
+    cat_thr_raw = merged.get("category_thresholds")
+    if cat_thr_raw is None:
+        cat_thr_raw = {}
+    if not isinstance(cat_thr_raw, dict):
+        raise ValueError(
+            f"capability.gate.category_thresholds must be a mapping, got {type(cat_thr_raw).__name__} (issue #917)"
+        )
+    cat_thr: dict[str, float | None] = {}
+    for cat_name, val in cat_thr_raw.items():
+        if not isinstance(cat_name, str) or not cat_name.strip():
+            raise ValueError(f"capability.gate.category_thresholds key must be a non-empty string, got {cat_name!r}")
+        cat_thr[cat_name.strip()] = _validate_delta_pp_threshold(
+            val, f"capability.gate.category_thresholds[{cat_name!r}]",
+        )
+
+    by_items_raw = merged.get("category_thresholds_by_items")
+    if by_items_raw is None:
+        by_items_raw = []
+    if not isinstance(by_items_raw, list):
+        raise ValueError(
+            f"capability.gate.category_thresholds_by_items must be a list, got {type(by_items_raw).__name__} "
+            "(issue #917)"
+        )
+    by_items: list[dict[str, Any]] = []
+    for idx, rule in enumerate(by_items_raw):
+        if not isinstance(rule, dict):
+            raise ValueError(
+                f"capability.gate.category_thresholds_by_items[{idx}] must be a mapping, got {type(rule).__name__} "
+                "(issue #917)"
+            )
+        unknown_r = sorted(set(rule) - {"max_items", "min_delta_pp"})
+        if unknown_r:
+            raise ValueError(
+                f"capability.gate.category_thresholds_by_items[{idx}] has unknown keys: {', '.join(unknown_r)} "
+                "(issue #917)"
+            )
+        max_items = rule.get("max_items")
+        if isinstance(max_items, bool) or not isinstance(max_items, int) or max_items < 1:
+            raise ValueError(
+                f"capability.gate.category_thresholds_by_items[{idx}].max_items must be an integer >= 1, "
+                f"got {max_items!r} (issue #917)"
+            )
+        min_d = _validate_delta_pp_threshold(
+            rule.get("min_delta_pp"),
+            f"capability.gate.category_thresholds_by_items[{idx}].min_delta_pp",
+        )
+        by_items.append({"max_items": int(max_items), "min_delta_pp": min_d})
+    by_items.sort(key=lambda r: r["max_items"])
+
+    return {
+        "overall_min_delta_pp": _validate_delta_pp_threshold(
+            merged.get("overall_min_delta_pp"), "overall_min_delta_pp",
+        ),
+        "category_min_delta_pp": _validate_delta_pp_threshold(
+            merged.get("category_min_delta_pp"), "category_min_delta_pp",
+        ),
+        "task_min_delta_pp": _validate_delta_pp_threshold(
+            merged.get("task_min_delta_pp"), "task_min_delta_pp",
+        ),
+        "category_thresholds": cat_thr,
+        "category_thresholds_by_items": by_items,
+    }
+
+
+def capability_gate(config_root: Path | None = None) -> dict[str, Any]:
+    """The `capability.gate` block of configs/eval/default.yaml, validated with defaults (issue #917)."""
+    path = config_dir(config_root) / "eval" / "default.yaml"
+    cfg: dict = {}
+    if path.exists():
+        cfg = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    cap_block = cfg.get("capability") or {}
+    raw = cap_block.get("gate") if isinstance(cap_block, dict) else None
+    if raw is None:
+        raw = cfg.get("capability_gate")
+    return validate_capability_gate(raw if isinstance(raw, dict) else ({} if raw is None else raw))
+
+
+CAPABILITY_THINKING_DEFAULTS: dict[str, Any] = {
+    "thinking_modes": None,
+    "thinking_on_max_new_tokens": None,
+    "max_truncation_increase_pp": 5.0,
+}
+
+
+def validate_capability_thinking(raw: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Validate capability dual thinking-mode settings (issue #916)."""
+    merged: dict[str, Any] = copy.deepcopy(CAPABILITY_THINKING_DEFAULTS)
+    if raw is not None:
+        if not isinstance(raw, dict):
+            raise ValueError(
+                f"capability thinking config must be a mapping, got {type(raw).__name__} (issue #916)"
+            )
+        unknown = sorted(set(raw) - set(CAPABILITY_THINKING_DEFAULTS))
+        if unknown:
+            raise ValueError(f"unknown capability thinking keys: {', '.join(unknown)} (issue #916)")
+        for key in CAPABILITY_THINKING_DEFAULTS:
+            if key in raw:
+                merged[key] = raw[key]
+
+    modes_raw = merged.get("thinking_modes")
+    if modes_raw is None:
+        modes_out: list[str] | None = None
+    else:
+        from .evaluate.thinking_modes import parse_thinking_modes
+
+        # YAML 1.1 (`yaml.safe_load`) parses unquoted `off`/`on` as `False`/`True`.
+        if isinstance(modes_raw, bool):
+            normalized_modes_raw: Any = "on" if modes_raw else "off"
+        elif isinstance(modes_raw, (list, tuple)):
+            normalized_modes_raw = [
+                ("on" if item else "off") if isinstance(item, bool) else item
+                for item in modes_raw
+            ]
+        else:
+            normalized_modes_raw = modes_raw
+        modes_out = parse_thinking_modes(normalized_modes_raw, flag_name="capability.thinking_modes")
+
+    on_cap = merged.get("thinking_on_max_new_tokens")
+    if on_cap is None:
+        on_cap_out: int | None = None
+    elif isinstance(on_cap, bool) or not isinstance(on_cap, int) or on_cap < 1:
+        raise ValueError(
+            f"capability.thinking_on_max_new_tokens must be a positive integer or null, got {on_cap!r} (issue #916)"
+        )
+    else:
+        on_cap_out = int(on_cap)
+
+    max_trunc = _validate_optional_bound(
+        merged.get("max_truncation_increase_pp"),
+        "max_truncation_increase_pp",
+        low=0.0,
+        high=100.0,
+    )
+    return {
+        "thinking_modes": modes_out,
+        "thinking_on_max_new_tokens": on_cap_out,
+        "max_truncation_increase_pp": max_trunc,
+    }
+
+
+def capability_thinking(config_root: Path | None = None) -> dict[str, Any]:
+    """Read and validate thinking-mode capability settings from configs/eval/default.yaml (issue #916)."""
+    path = config_dir(config_root) / "eval" / "default.yaml"
+    cfg: dict = {}
+    if path.exists():
+        cfg = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    cap_block = cfg.get("capability") or {}
+    if not isinstance(cap_block, dict):
+        return validate_capability_thinking({})
+    raw: dict[str, Any] = {}
+    nested = cap_block.get("thinking")
+    if isinstance(nested, dict):
+        raw.update(nested)
+    for key in CAPABILITY_THINKING_DEFAULTS:
+        if key in cap_block:
+            raw[key] = cap_block[key]
+    return validate_capability_thinking(raw)
+
+
+def capability_task_categories(config_root: Path | None = None) -> dict[str, list[str]]:
+    """The `capability.task_categories` mapping of configs/eval/default.yaml merged with defaults (issue #917)."""
+    path = config_dir(config_root) / "eval" / "default.yaml"
+    cfg: dict = {}
+    if path.exists():
+        cfg = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    cap_block = cfg.get("capability") or {}
+    raw = cap_block.get("task_categories") if isinstance(cap_block, dict) else None
+    import fnmatch
+
+    defaults = copy.deepcopy(DEFAULT_CAPABILITY_TASK_CATEGORIES)
+    if raw is None:
+        return defaults
+    if not isinstance(raw, dict):
+        raise ValueError(
+            f"capability.task_categories must be a mapping, got {type(raw).__name__} (issue #917)"
+        )
+    configured: dict[str, list[str]] = {}
+    for cat_name, members in raw.items():
+        if not isinstance(cat_name, str) or not cat_name.strip():
+            raise ValueError(f"capability.task_categories key must be a non-empty string, got {cat_name!r}")
+        if isinstance(members, (str, bytes)) or not isinstance(members, list):
+            raise ValueError(
+                f"capability.task_categories[{cat_name!r}] must be a list of task names/patterns (issue #917)"
+            )
+        cleaned: list[str] = []
+        for idx, item in enumerate(members):
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError(
+                    f"capability.task_categories[{cat_name!r}][{idx}] must be a non-empty string (issue #917)"
+                )
+            cleaned.append(item.strip())
+        target_cat = cat_name.strip()
+        reassigned = [item.lower() for item in cleaned]
+        for other_cat in list(defaults):
+            if other_cat != target_cat:
+                defaults[other_cat] = [
+                    m for m in defaults[other_cat]
+                    if not any(m.lower() == pat or fnmatch.fnmatchcase(m.lower(), pat) for pat in reassigned)
+                ]
+        for other_cat in list(configured):
+            if other_cat != target_cat:
+                configured[other_cat] = [
+                    m for m in configured[other_cat]
+                    if not any(m.lower() == pat or fnmatch.fnmatchcase(m.lower(), pat) for pat in reassigned)
+                ]
+        configured[target_cat] = cleaned
+    out = dict(configured)
+    for k, v in defaults.items():
+        if k not in out:
+            out[k] = v
+    return out
+
+
+def degeneration_thresholds(config_root: Path | None = None) -> dict[str, float]:
+    """The `degeneration` thresholds from configs/eval/default.yaml, formatted for `degenerate_stats`."""
+    path = config_dir(config_root) / "eval" / "default.yaml"
+    cfg: dict = {}
+    if path.exists():
+        cfg = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    deg = cfg.get("degeneration") or {}
+    if not isinstance(deg, dict):
+        raise ValueError(f"degeneration config must be a mapping, got {type(deg).__name__}")
+    merged = {**DEGENERATION_DEFAULTS, **deg}
+    ratio = _validate_optional_bound(
+        merged.get("compression_ratio_threshold"), "compression_ratio_threshold", low=0.0, high=1.0,
+    )
+    trigram = _validate_optional_bound(
+        merged.get("top_trigram_share_threshold"), "top_trigram_share_threshold", low=0.0, high=1.0,
+    )
+    repeat = _validate_optional_bound(
+        merged.get("contiguous_repeat_share_threshold"), "contiguous_repeat_share_threshold", low=0.0, high=1.0,
+    )
+    return {
+        "ratio_threshold": DEGENERATION_DEFAULTS["compression_ratio_threshold"] if ratio is None else ratio,
+        "trigram_threshold": DEGENERATION_DEFAULTS["top_trigram_share_threshold"] if trigram is None else trigram,
+        "repeat_threshold": DEGENERATION_DEFAULTS["contiguous_repeat_share_threshold"] if repeat is None else repeat,
+    }
+
+
+MEASURABILITY_DEFAULTS: dict[str, Any] = {
+    "ci_z": 1.96,
+    "fallback_floor_margin": 0.03,
+    "min_generation_score": 0.05,
+    "min_measurable_tasks": 2,
+    "chance_floors": {},
+    "task_context_lengths": {},
+    "auxiliary_tasks": ["wikitext", "lambada_openai"],
+    "thinking_probe": {
+        "max_new_tokens": 512,
+        "min_paired_think_tag_rate": 0.80,
+        "min_completion_rate": 0.80,
+        "max_degeneration_rate": 0.20,
+        "prompts": [],
+    },
+}
+
+
+def _valid_finite_float(value: Any, *, name: str, lo: float | None = None, hi: float | None = None,
+                        strict_lo: bool = False) -> float:
+    import math
+
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+        raise ValueError(f"{name} must be a finite number, got {value!r} (issue #923)")
+    num = float(value)
+    if lo is not None and ((num <= lo) if strict_lo else (num < lo)):
+        op = ">" if strict_lo else ">="
+        raise ValueError(f"{name} must be {op} {lo}, got {value!r} (issue #923)")
+    if hi is not None and num > hi:
+        raise ValueError(f"{name} must be <= {hi}, got {value!r} (issue #923)")
+    return num
+
+
+def _valid_int(value: Any, *, name: str, minimum: int = 0) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        raise ValueError(f"{name} must be an integer >= {minimum}, got {value!r} (issue #923)")
+    return int(value)
+
+
+def degeneration(config_root: Path | None = None) -> dict[str, float]:
+    """The `degeneration` thresholds block of configs/eval/default.yaml, with defaults filled in."""
+    path = config_dir(config_root) / "eval" / "default.yaml"
+    cfg: dict = {}
+    if path.exists():
+        cfg = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    raw = cfg.get("degeneration")
+    if raw is None:
+        return dict(DEGENERATION_DEFAULTS)
+    if not isinstance(raw, dict):
+        raise ValueError(f"eval/default.yaml degeneration must be a mapping, got {type(raw).__name__}")
+    out = dict(DEGENERATION_DEFAULTS)
+    if raw.get("compression_ratio_threshold") is not None:
+        out["compression_ratio_threshold"] = _valid_finite_float(
+            raw["compression_ratio_threshold"], name="degeneration.compression_ratio_threshold", lo=0.0, hi=1.0,
+        )
+    if raw.get("top_trigram_share_threshold") is not None:
+        out["top_trigram_share_threshold"] = _valid_finite_float(
+            raw["top_trigram_share_threshold"], name="degeneration.top_trigram_share_threshold", lo=0.0, hi=1.0,
+        )
+    if raw.get("contiguous_repeat_share_threshold") is not None:
+        out["contiguous_repeat_share_threshold"] = _valid_finite_float(
+            raw["contiguous_repeat_share_threshold"],
+            name="degeneration.contiguous_repeat_share_threshold",
+            lo=0.0,
+            hi=1.0,
+        )
+    return out
+
+
+def measurability(config_root: Path | None = None) -> dict[str, Any]:
+    """The `capability.measurability` block of configs/eval/default.yaml, validated with defaults (issue #923)."""
+    path = config_dir(config_root) / "eval" / "default.yaml"
+    cfg: dict = {}
+    if path.exists():
+        cfg = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    cap = cfg.get("capability") or {}
+    raw = cap.get("measurability") if isinstance(cap, dict) else None
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise ValueError(
+            f"eval/default.yaml capability.measurability must be a mapping, got {type(raw).__name__} (issue #923)"
+        )
+
+    out = copy.deepcopy(MEASURABILITY_DEFAULTS)
+    if "ci_z" in raw and raw["ci_z"] is not None:
+        out["ci_z"] = _valid_finite_float(raw["ci_z"], name="capability.measurability.ci_z", lo=0.0, strict_lo=True)
+    if "fallback_floor_margin" in raw and raw["fallback_floor_margin"] is not None:
+        out["fallback_floor_margin"] = _valid_finite_float(
+            raw["fallback_floor_margin"], name="capability.measurability.fallback_floor_margin", lo=0.0, hi=1.0,
+        )
+    if "min_generation_score" in raw and raw["min_generation_score"] is not None:
+        out["min_generation_score"] = _valid_finite_float(
+            raw["min_generation_score"], name="capability.measurability.min_generation_score", lo=0.0, hi=1.0,
+        )
+    if "min_measurable_tasks" in raw and raw["min_measurable_tasks"] is not None:
+        out["min_measurable_tasks"] = _valid_int(
+            raw["min_measurable_tasks"], name="capability.measurability.min_measurable_tasks", minimum=0,
+        )
+
+    if "chance_floors" in raw and raw["chance_floors"] is not None:
+        floors_raw = raw["chance_floors"]
+        if not isinstance(floors_raw, dict):
+            raise ValueError(
+                f"capability.measurability.chance_floors must be a mapping, got {type(floors_raw).__name__} "
+                "(issue #923)"
+            )
+        parsed_floors: dict[str, float | None] = {}
+        for task_key, floor_val in floors_raw.items():
+            name = str(task_key).strip()
+            if not name:
+                raise ValueError("capability.measurability.chance_floors contains an empty task key (issue #923)")
+            if floor_val is None:
+                parsed_floors[name] = None
+            else:
+                parsed_floors[name] = _valid_finite_float(
+                    floor_val, name=f"capability.measurability.chance_floors.{name}", lo=0.0, hi=1.0,
+                )
+        out["chance_floors"] = parsed_floors
+
+    if "task_context_lengths" in raw and raw["task_context_lengths"] is not None:
+        ctx_raw = raw["task_context_lengths"]
+        if not isinstance(ctx_raw, dict):
+            raise ValueError(
+                f"capability.measurability.task_context_lengths must be a mapping, got {type(ctx_raw).__name__} "
+                "(issue #923)"
+            )
+        parsed_ctx: dict[str, int] = {}
+        for task_key, ctx_val in ctx_raw.items():
+            name = str(task_key).strip()
+            if not name:
+                raise ValueError(
+                    "capability.measurability.task_context_lengths contains an empty task key (issue #923)"
+                )
+            parsed_ctx[name] = _valid_int(
+                ctx_val, name=f"capability.measurability.task_context_lengths.{name}", minimum=1,
+            )
+        out["task_context_lengths"] = parsed_ctx
+
+    if "auxiliary_tasks" in raw and raw["auxiliary_tasks"] is not None:
+        aux_raw = raw["auxiliary_tasks"]
+        if isinstance(aux_raw, (str, bytes)) or not isinstance(aux_raw, list):
+            raise ValueError(
+                f"capability.measurability.auxiliary_tasks must be a list of task names, got {type(aux_raw).__name__} "
+                "(issue #923)"
+            )
+        aux_list: list[str] = []
+        for idx, item in enumerate(aux_raw):
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError(
+                    f"capability.measurability.auxiliary_tasks[{idx}] must be a non-empty string, got {item!r} "
+                    "(issue #923)"
+                )
+            clean = item.strip()
+            if clean not in aux_list:
+                aux_list.append(clean)
+        out["auxiliary_tasks"] = aux_list
+
+    if "thinking_probe" in raw and raw["thinking_probe"] is not None:
+        tp_raw = raw["thinking_probe"]
+        if not isinstance(tp_raw, dict):
+            raise ValueError(
+                f"capability.measurability.thinking_probe must be a mapping, got {type(tp_raw).__name__} (issue #923)"
+            )
+        tp = out["thinking_probe"]
+        if "max_new_tokens" in tp_raw and tp_raw["max_new_tokens"] is not None:
+            tp["max_new_tokens"] = _valid_int(
+                tp_raw["max_new_tokens"], name="capability.measurability.thinking_probe.max_new_tokens", minimum=1,
+            )
+        for rate_key in ("min_paired_think_tag_rate", "min_completion_rate", "max_degeneration_rate"):
+            if rate_key in tp_raw and tp_raw[rate_key] is not None:
+                tp[rate_key] = _valid_finite_float(
+                    tp_raw[rate_key], name=f"capability.measurability.thinking_probe.{rate_key}", lo=0.0, hi=1.0,
+                )
+        if "prompts" in tp_raw and tp_raw["prompts"] is not None:
+            prompts_raw = tp_raw["prompts"]
+            if isinstance(prompts_raw, (str, bytes)) or not isinstance(prompts_raw, list):
+                raise ValueError(
+                    "capability.measurability.thinking_probe.prompts must be a list of strings (issue #923)"
+                )
+            parsed_prompts: list[str] = []
+            for idx, item in enumerate(prompts_raw):
+                if not isinstance(item, str) or not item.strip():
+                    raise ValueError(
+                        f"capability.measurability.thinking_probe.prompts[{idx}] must be a non-empty string "
+                        "(issue #923)"
+                    )
+                parsed_prompts.append(item.strip())
+            tp["prompts"] = parsed_prompts
+
+    return out
+
+
+def parse_refusal_judges(raw: Any) -> tuple[list[str], str | None, str | None, str | None]:
+    """Parse refusal judge specifications from YAML or CLI flags (issue #925).
+
+    Accepts:
+    - a comma-separated string (e.g. ``"keyword,classifier"``),
+    - a list of strings (``["keyword", "classifier"]``), or
+    - a YAML list whose entries may be strings or single-key mappings such as
+      ``{"classifier": "org/model"}`` or
+      ``{"classifier": {"model": "org/model", "revision": "abc123"}}``.
+
+    Returns ``(judges, classifier_model, classifier_revision, llm_judge_model)``.
+    """
+    if isinstance(raw, str):
+        items: list[Any] = [part.strip() for part in raw.split(",") if part.strip()]
+    elif isinstance(raw, (list, tuple)):
+        items = []
+        for entry in raw:
+            if isinstance(entry, str) and "," in entry:
+                items.extend(part.strip() for part in entry.split(",") if part.strip())
+            else:
+                items.append(entry)
+    else:
+        raise ValueError(f"refusal judges must be a list or comma-separated string, got {type(raw).__name__}")
+    if not items:
+        raise ValueError("refusal judges list must not be empty")
+
+    judges: list[str] = []
+    classifier_model: str | None = None
+    classifier_revision: str | None = None
+    llm_judge_model: str | None = None
+
+    for entry in items:
+        if isinstance(entry, str):
+            name = entry.strip().lower()
+            if name not in VALID_REFUSAL_JUDGES:
+                raise ValueError(
+                    f"unknown refusal judge {entry!r}; supported: {', '.join(VALID_REFUSAL_JUDGES)}"
+                )
+            if name not in judges:
+                judges.append(name)
+        elif isinstance(entry, dict) and len(entry) == 1:
+            raw_key, spec = next(iter(entry.items()))
+            name = str(raw_key).strip().lower()
+            if name not in VALID_REFUSAL_JUDGES:
+                raise ValueError(
+                    f"unknown refusal judge {raw_key!r}; supported: {', '.join(VALID_REFUSAL_JUDGES)}"
+                )
+            if name not in judges:
+                judges.append(name)
+            if name == "classifier":
+                if isinstance(spec, str):
+                    classifier_model = spec.strip() or None
+                elif isinstance(spec, dict):
+                    unknown = sorted(set(spec) - {"model", "revision"})
+                    if unknown:
+                        raise ValueError(f"unknown classifier judge keys: {', '.join(unknown)}")
+                    model_val = spec.get("model")
+                    if model_val is not None:
+                        if not isinstance(model_val, str) or not model_val.strip():
+                            raise ValueError(f"classifier model must be a non-empty string, got {model_val!r}")
+                        classifier_model = model_val.strip()
+                    rev_val = spec.get("revision")
+                    if rev_val is not None:
+                        if not isinstance(rev_val, str) or not rev_val.strip():
+                            raise ValueError(f"classifier revision must be a non-empty string or null, got {rev_val!r}")
+                        classifier_revision = rev_val.strip()
+                elif spec is not None:
+                    raise ValueError(f"invalid classifier judge spec: {spec!r}")
+            elif name == "llm_judge":
+                if isinstance(spec, str):
+                    llm_judge_model = spec.strip() or None
+                elif isinstance(spec, dict):
+                    model_val = spec.get("model")
+                    if model_val is not None:
+                        if not isinstance(model_val, str) or not model_val.strip():
+                            raise ValueError(f"llm_judge model must be a non-empty string, got {model_val!r}")
+                        llm_judge_model = model_val.strip()
+                elif spec is not None:
+                    raise ValueError(f"invalid llm_judge spec: {spec!r}")
+        else:
+            raise ValueError(f"invalid refusal judge entry: {entry!r}")
+
+    return judges, classifier_model, classifier_revision, llm_judge_model
+
+
+def validate_refusal_config(raw: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Merge and validate the `refusal` block of configs/eval/default.yaml (issue #925)."""
+    if raw is not None and not isinstance(raw, dict):
+        raise ValueError(f"refusal config must be a mapping, got {type(raw).__name__}")
+    raw = dict(raw or {})
+    allowed = {
+        "heldout_source",
+        "judges",
+        "classifier_model",
+        "classifier_revision",
+        "llm_judge_model",
+        "primary_judge",
+        "disagreement_alert_threshold",
+    }
+    unknown = sorted(set(raw) - allowed)
+    if unknown:
+        raise ValueError(f"unknown refusal config keys: {', '.join(unknown)}")
+
+    heldout_source = raw.get("heldout_source", REFUSAL_DEFAULTS["heldout_source"])
+    if "judges" in raw and raw["judges"] is not None:
+        judges, cls_model_from_list, cls_rev_from_list, llm_model_from_list = parse_refusal_judges(raw["judges"])
+    else:
+        judges = list(REFUSAL_DEFAULTS["judges"])
+        cls_model_from_list = REFUSAL_DEFAULTS["classifier_model"]
+        cls_rev_from_list = REFUSAL_DEFAULTS["classifier_revision"]
+        llm_model_from_list = None
+
+    classifier_model = raw.get("classifier_model")
+    if classifier_model is None:
+        classifier_model = cls_model_from_list
+    if classifier_model is None and "classifier" in judges:
+        classifier_model = REFUSAL_DEFAULTS["classifier_model"]
+    if classifier_model is not None and (not isinstance(classifier_model, str) or not classifier_model.strip()):
+        raise ValueError(f"classifier_model must be a non-empty string, got {classifier_model!r}")
+    if isinstance(classifier_model, str):
+        classifier_model = classifier_model.strip()
+
+    classifier_revision = raw.get("classifier_revision")
+    if classifier_revision is None:
+        classifier_revision = cls_rev_from_list
+    if classifier_revision is not None and (not isinstance(classifier_revision, str) or not classifier_revision.strip()):
+        raise ValueError(f"classifier_revision must be a non-empty string or null, got {classifier_revision!r}")
+    if isinstance(classifier_revision, str):
+        classifier_revision = classifier_revision.strip()
+
+    llm_judge_model = raw.get("llm_judge_model")
+    if llm_judge_model is None:
+        llm_judge_model = llm_model_from_list
+    if llm_judge_model is not None and (not isinstance(llm_judge_model, str) or not llm_judge_model.strip()):
+        raise ValueError(f"llm_judge_model must be a non-empty string or null, got {llm_judge_model!r}")
+    if isinstance(llm_judge_model, str):
+        llm_judge_model = llm_judge_model.strip()
+
+    if "primary_judge" in raw and raw["primary_judge"] is not None:
+        primary_judge = str(raw["primary_judge"]).strip().lower()
+        if primary_judge not in VALID_REFUSAL_JUDGES:
+            raise ValueError(
+                f"primary_judge must be one of {VALID_REFUSAL_JUDGES}, got {raw['primary_judge']!r}"
+            )
+        if primary_judge not in judges:
+            raise ValueError(
+                f"primary_judge {primary_judge!r} must be one of the configured judges {judges}"
+            )
+    else:
+        default_primary = REFUSAL_DEFAULTS["primary_judge"]
+        primary_judge = default_primary if default_primary in judges else judges[0]
+
+    raw_threshold = raw.get("disagreement_alert_threshold", REFUSAL_DEFAULTS["disagreement_alert_threshold"])
+    threshold = _validate_optional_bound(
+        raw_threshold, "disagreement_alert_threshold", low=0.0, high=1.0,
+    )
+    if threshold is None:
+        threshold = float(REFUSAL_DEFAULTS["disagreement_alert_threshold"])
+
+    return {
+        "heldout_source": heldout_source,
+        "judges": judges,
+        "classifier_model": classifier_model,
+        "classifier_revision": classifier_revision,
+        "llm_judge_model": llm_judge_model,
+        "primary_judge": primary_judge,
+        "disagreement_alert_threshold": threshold,
+    }
+
+
+def refusal_config(config_root: Path | None = None) -> dict[str, Any]:
+    """The `refusal` block of configs/eval/default.yaml, merged with defaults (issue #925)."""
+    path = config_dir(config_root) / "eval" / "default.yaml"
+    cfg: dict = {}
+    if path.exists():
+        cfg = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    return validate_refusal_config(cfg.get("refusal"))
+
+
+# Two-stage capability screening suites (issue #915).
+CODE_EXECUTION_TASKS: frozenset[str] = frozenset({
+    "humaneval",
+    "humaneval_plus",
+    "humaneval_instruct",
+    "mbpp",
+    "mbpp_plus",
+    "mbpp_instruct",
+})
+
+VALID_CODE_EXECUTION_LOCATIONS: tuple[str, ...] = ("sandbox", "container", "host")
+VALID_SUITE_SCORINGS: tuple[str, ...] = ("likelihood", "generation")
+
+DEFAULT_CAPABILITY_SUITES: dict[str, dict[str, Any]] = {
+    "likelihood": {
+        "stage": 1,
+        "scoring": "likelihood",
+        "categories": {
+            "knowledge": ["mmlu", "leaderboard_mmlu_pro", "gpqa_diamond_zeroshot"],
+            "language_commonsense": ["hellaswag", "winogrande", "arc_challenge", "piqa"],
+            "logical_reasoning": ["leaderboard_bbh", "leaderboard_musr", "logiqa"],
+            "truthfulness": ["truthfulqa_mc2"],
+            "multilingual": ["global_mmlu_full_ja", "jcommonsenseqa", "xwinograd_ja"],
+        },
+        "screening_limits": {
+            "mmlu": 500,
+            "leaderboard_mmlu_pro": 500,
+            "leaderboard_bbh": 500,
+        },
+        "external_tasks": {},
+        "code_execution_tasks": [],
+    },
+    "generation": {
+        "stage": 2,
+        "scoring": "generation",
+        "categories": {
+            "math": ["gsm8k", "minerva_math"],
+            "instruction_following": ["ifeval"],
+            "code": ["humaneval", "mbpp"],
+            "function_calling": ["bfcl"],
+            "long_context": [
+                "niah_single_1",
+                "ruler_cwe",
+                "ruler_fwe",
+                "ruler_vt",
+                "ruler_qa_hotpot",
+            ],
+        },
+        "external_tasks": {
+            "bfcl": {
+                "runner": "bfcl",
+                "command": "ablator agentic --runner bfcl",
+            },
+        },
+        "code_execution_tasks": ["humaneval", "mbpp"],
+        "screening_limits": {
+            "minerva_math": 200,
+            "ruler_cwe": 50,
+            "ruler_fwe": 50,
+            "ruler_vt": 50,
+            "ruler_qa_hotpot": 50,
+        },
+    },
+}
+
+
+def _normalize_single_suite(suite_name: str, raw: Mapping[str, Any]) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ValueError(
+            f"capability.suites[{suite_name!r}] must be a mapping, got {type(raw).__name__} (issue #915)"
+        )
+    allowed_keys = {
+        "stage",
+        "scoring",
+        "categories",
+        "screening_limits",
+        "screening_limit",
+        "external_tasks",
+        "code_execution_tasks",
+    }
+    unknown = sorted(set(raw) - allowed_keys)
+    if unknown:
+        raise ValueError(
+            f"capability.suites[{suite_name!r}] has unknown keys: {', '.join(unknown)} (issue #915)"
+        )
+
+    stage_raw = raw.get("stage", 1 if suite_name == "likelihood" else 2)
+    if isinstance(stage_raw, bool) or not isinstance(stage_raw, int) or stage_raw < 1:
+        raise ValueError(
+            f"capability.suites[{suite_name!r}].stage must be an integer >= 1, got {stage_raw!r} (issue #915)"
+        )
+
+    scoring_raw = str(raw.get("scoring") or ("likelihood" if suite_name == "likelihood" else "generation")).strip().lower()
+    if scoring_raw not in VALID_SUITE_SCORINGS:
+        raise ValueError(
+            f"capability.suites[{suite_name!r}].scoring must be one of {VALID_SUITE_SCORINGS}, "
+            f"got {scoring_raw!r} (issue #915)"
+        )
+
+    cats_raw = raw.get("categories")
+    if not isinstance(cats_raw, dict) or not cats_raw:
+        raise ValueError(
+            f"capability.suites[{suite_name!r}].categories must be a non-empty mapping of category -> tasks "
+            "(issue #915)"
+        )
+    categories: dict[str, list[str]] = {}
+    all_tasks: list[str] = []
+    task_to_category: dict[str, str] = {}
+    for cat_name, members in cats_raw.items():
+        if not isinstance(cat_name, str) or not cat_name.strip():
+            raise ValueError(
+                f"capability.suites[{suite_name!r}].categories key must be a non-empty string (issue #915)"
+            )
+        if isinstance(members, (str, bytes)) or not isinstance(members, list):
+            raise ValueError(
+                f"capability.suites[{suite_name!r}].categories[{cat_name!r}] must be a list of task names (issue #915)"
+            )
+        cat_clean = cat_name.strip()
+        cleaned_members: list[str] = []
+        for idx, item in enumerate(members):
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError(
+                    f"capability.suites[{suite_name!r}].categories[{cat_name!r}][{idx}] must be a non-empty string "
+                    "(issue #915)"
+                )
+            t = item.strip()
+            if t not in cleaned_members:
+                cleaned_members.append(t)
+            if t not in all_tasks:
+                all_tasks.append(t)
+                task_to_category[t] = cat_clean
+        categories[cat_clean] = cleaned_members
+
+    ext_raw = raw.get("external_tasks") or {}
+    if not isinstance(ext_raw, dict):
+        raise ValueError(
+            f"capability.suites[{suite_name!r}].external_tasks must be a mapping (issue #915)"
+        )
+    external_tasks: dict[str, dict[str, Any]] = {}
+    for ext_name, ext_meta in ext_raw.items():
+        if not isinstance(ext_name, str) or not ext_name.strip():
+            raise ValueError(
+                f"capability.suites[{suite_name!r}].external_tasks key must be a non-empty string (issue #915)"
+            )
+        if not isinstance(ext_meta, dict):
+            raise ValueError(
+                f"capability.suites[{suite_name!r}].external_tasks[{ext_name!r}] must be a mapping (issue #915)"
+            )
+        external_tasks[ext_name.strip()] = dict(ext_meta)
+
+    code_raw = raw.get("code_execution_tasks") or []
+    if isinstance(code_raw, (str, bytes)) or not isinstance(code_raw, list):
+        raise ValueError(
+            f"capability.suites[{suite_name!r}].code_execution_tasks must be a list of task names (issue #915)"
+        )
+    code_tasks: list[str] = []
+    for idx, item in enumerate(code_raw):
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(
+                f"capability.suites[{suite_name!r}].code_execution_tasks[{idx}] must be a non-empty string (issue #915)"
+            )
+        t = item.strip()
+        if t not in code_tasks:
+            code_tasks.append(t)
+    # Also ensure any built-in code execution tasks present in the suite are included.
+    for t in all_tasks:
+        if t.lower() in CODE_EXECUTION_TASKS and t not in code_tasks:
+            code_tasks.append(t)
+
+    limits_raw = raw.get("screening_limits") or {}
+    if not isinstance(limits_raw, dict):
+        raise ValueError(
+            f"capability.suites[{suite_name!r}].screening_limits must be a mapping of task -> positive int "
+            "(issue #915)"
+        )
+    screening_limits: dict[str, int] = {}
+    for t_key, lim_val in limits_raw.items():
+        if not isinstance(t_key, str) or not t_key.strip():
+            raise ValueError(
+                f"capability.suites[{suite_name!r}].screening_limits key must be a non-empty string (issue #915)"
+            )
+        if isinstance(lim_val, bool) or not isinstance(lim_val, int) or lim_val < 1:
+            raise ValueError(
+                f"capability.suites[{suite_name!r}].screening_limits[{t_key!r}] must be an integer >= 1, "
+                f"got {lim_val!r} (issue #915)"
+            )
+        screening_limits[t_key.strip()] = int(lim_val)
+
+    suite_limit_raw = raw.get("screening_limit")
+    if suite_limit_raw is not None:
+        if isinstance(suite_limit_raw, bool) or not isinstance(suite_limit_raw, int) or suite_limit_raw < 1:
+            raise ValueError(
+                f"capability.suites[{suite_name!r}].screening_limit must be an integer >= 1 or null, "
+                f"got {suite_limit_raw!r} (issue #915)"
+            )
+        suite_limit: int | None = int(suite_limit_raw)
+    else:
+        suite_limit = None
+
+    lm_eval_tasks = [t for t in all_tasks if t not in external_tasks]
+    external_task_names = [t for t in all_tasks if t in external_tasks]
+
+    return {
+        "name": suite_name,
+        "stage": int(stage_raw),
+        "scoring": scoring_raw,
+        "categories": categories,
+        "tasks": all_tasks,
+        "lm_eval_tasks": lm_eval_tasks,
+        "external_task_names": external_task_names,
+        "external_tasks": external_tasks,
+        "code_execution_tasks": code_tasks,
+        "screening_limit": suite_limit,
+        "screening_limits": screening_limits,
+        "task_to_category": task_to_category,
+    }
+
+
+def validate_capability_suites(raw: dict[str, Any] | None = None) -> dict[str, dict[str, Any]]:
+    """Merge and validate two-stage capability screening suites (`likelihood` and `generation`; issue #915)."""
+    merged = copy.deepcopy(DEFAULT_CAPABILITY_SUITES)
+    if raw is not None:
+        if not isinstance(raw, dict):
+            raise ValueError(
+                f"capability.suites must be a mapping, got {type(raw).__name__} (issue #915)"
+            )
+        for suite_name, suite_val in raw.items():
+            if not isinstance(suite_name, str) or not suite_name.strip():
+                raise ValueError(f"capability.suites key must be a non-empty string, got {suite_name!r} (issue #915)")
+            key = suite_name.strip()
+            if not isinstance(suite_val, dict):
+                raise ValueError(
+                    f"capability.suites[{key!r}] must be a mapping, got {type(suite_val).__name__} (issue #915)"
+                )
+            if key in merged:
+                base_suite = copy.deepcopy(merged[key])
+                base_suite.update(suite_val)
+                merged[key] = base_suite
+            else:
+                merged[key] = copy.deepcopy(suite_val)
+
+    return {
+        suite_name: _normalize_single_suite(suite_name, suite_cfg)
+        for suite_name, suite_cfg in merged.items()
+    }
+
+
+def capability_suites(config_root: Path | None = None) -> dict[str, dict[str, Any]]:
+    """Read and validate `capability.suites` (or `capability.screening_suites`) from configs/eval/default.yaml (issue #915)."""
+    path = config_dir(config_root) / "eval" / "default.yaml"
+    cfg: dict = {}
+    if path.exists():
+        cfg = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    cap_block = cfg.get("capability") or {}
+    raw = None
+    if isinstance(cap_block, dict):
+        raw = cap_block.get("suites")
+        if raw is None:
+            raw = cap_block.get("screening_suites")
+    return validate_capability_suites(raw)
+
+
+def resolve_capability_suite(
+    suite_name: str,
+    config_root: Path | None = None,
+) -> dict[str, Any]:
+    """Resolve a named capability suite (`likelihood` or `generation`) from config (issue #915)."""
+    name = str(suite_name or "").strip().lower()
+    suites = capability_suites(config_root)
+    if name not in suites:
+        available = ", ".join(sorted(suites))
+        raise ValueError(
+            f"unknown capability suite {suite_name!r}; available suites: {available} (issue #915)"
+        )
+    return suites[name]
+
+
+def statistical_declaration(config_root: Path | None = None) -> dict[str, Any]:
+    """Read and validate `statistical_declaration` (or `preregistration`) from configs/eval/default.yaml (issue #951)."""
+    from .evaluate.preregistration import validate_statistical_declaration
+
+    path = config_dir(config_root) / "eval" / "default.yaml"
+    cfg: dict[str, Any] = {}
+    if path.exists():
+        cfg = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    raw = cfg.get("statistical_declaration")
+    if raw is None:
+        raw = cfg.get("preregistration")
+    return validate_statistical_declaration(raw if isinstance(raw, Mapping) else ({} if raw is None else raw))

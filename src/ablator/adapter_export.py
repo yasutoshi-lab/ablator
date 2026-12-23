@@ -20,9 +20,13 @@ the unnormalized weight writes a different tensor, and the record says which bas
 from __future__ import annotations
 
 import json
+import math
+import re
+import struct
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
@@ -112,35 +116,29 @@ def lora_pair(W: torch.Tensor, segments: list[dict], gamma: torch.Tensor | None,
         # a float32 row against a bf16 weight is a mixed-dtype matmul, which torch rejects (issue #299).
         read_on = (gamma_cast.unsqueeze(-1) * W_base.to(compute) if gamma_cast is not None
                   else W_base.to(compute))
-        projected = read_on.clone()
-        for row in rows:
-            if side == "in":
-                if input_gain is not None:
-                    # The pair the merged path writes on the input side is `B A` with `B = -alpha W diag(g) r` and
-                    # `A = r / g`, the same term `edit_one_tensor` writes (issue #508). The gain `gamma` above is the
-                    # post-norm gain the output side passes, so it is not read here.
-                    # The gain and the weight can sit on different devices on a device-mapped model, so the gain is
-                    # put on the device this pair computes on as well as on its precision (issue #508, review round
-                    # 7).
-                    g = input_gain.to(device=read_on.device, dtype=compute)
-                    inv = safe_gain(g)
-                    # The gain is put on the columns of the base this pass reads, not of the stored weight: a later
-                    # pass builds its term on the weight the previous pass left, so a pair that read the original `W`
-                    # would not reproduce the sequential merged edit (issue #149, issue #508, review round 2).
-                    gained = read_on * g.unsqueeze(0)
-                    a_rows.append(row / inv)
-                    b_cols.append(-alpha * (gained @ row))
-                    projected = projected - alpha * torch.outer(gained @ row, row / inv)
-                    continue
-                # `delta = -alpha outer(W r, r)`: the row sits on the axis the module reads, and the projected
-                # vector is the weight's own product with it (issue #144, review round 2).
-                a_rows.append(row)
-                b_cols.append(-alpha * (read_on @ row))
-                projected = projected - alpha * torch.outer(read_on @ row, row)
-                continue
-            a_rows.append(row @ read_on)
-            b_cols.append(-alpha * row)
-            projected = projected - alpha * torch.outer(row, row @ read_on)
+        # Batch rank projections via GEMM instead of per-row torch.outer loops (issue #1085).
+        if side == "in":
+            if input_gain is not None:
+                g = input_gain.to(device=read_on.device, dtype=compute)
+                inv = safe_gain(g)
+                gained = read_on * g.unsqueeze(0)
+                a_seg = rows / inv.unsqueeze(0)          # (r, cols)
+                b_seg = -alpha * (gained @ rows.T)       # (rows_w, r)
+                projected = read_on + (b_seg @ a_seg)
+                a_rows.extend(a_seg.unbind(0))
+                b_cols.extend(b_seg.T.unbind(0))
+            else:
+                a_seg = rows                             # (r, cols)
+                b_seg = -alpha * (read_on @ rows.T)      # (rows_w, r)
+                projected = read_on + (b_seg @ a_seg)
+                a_rows.extend(a_seg.unbind(0))
+                b_cols.extend(b_seg.T.unbind(0))
+        else:
+            a_seg = rows @ read_on                       # (r, cols)
+            b_seg = -alpha * rows                        # (r, rows_w)
+            projected = read_on + (b_seg.T @ a_seg)
+            a_rows.extend(a_seg.unbind(0))
+            b_cols.extend(b_seg.unbind(0))
         if gamma_cast is not None:
             # Handed back in the weight's dtype, as the merged path writes each pass (PR #304 review round 1).
             projected = (projected / safe_gain(gamma_cast).unsqueeze(-1)).to(W.dtype)
@@ -495,12 +493,12 @@ def apply_adapter(model, adapter_dir: Path, verified_base: dict | None = None) -
                                                         f"{int(target.shape[1])}), so the product has no shape to "
                                                         "land on"})
             continue
-        # The file reader hands the pair back on CPU, so the product is taken there and moved to the device the
-        # tensor the run reads lives on (issue #149, PR #165 review round 1). The write goes through the tensor
-        # the forward reads, not through a replacement the hook would not see.
-        prod = (B.to(target.dtype) @ A.to(target.dtype)).to(target.device)
+        # Transfer the small low-rank factors directly to `target.device` and accumulate in-place via `addmm_`
+        # instead of materializing a full dense `B @ A` product on CPU + temporary copy on GPU (issue #1085).
         with torch.no_grad():
-            target.copy_((target + prod).to(target.dtype))
+            b_dev = B.to(device=target.device, dtype=target.dtype)
+            a_dev = A.to(device=target.device, dtype=target.dtype)
+            target.addmm_(b_dev, a_dev)
         applied.append({"module": module, "rank": int(A.shape[0]), "wrote_into": wrote_into,
                         "device_read_on": str(target.device),
                         "read_on": "the pair the adapter wrote, on the model this call loaded"})
@@ -518,3 +516,324 @@ def read_config(adapter_dir: Path) -> dict[str, Any]:
         return json.loads(text)
     except json.JSONDecodeError:
         return {"not_read": "the config is not JSON the reader can parse", "text": text.strip()}
+
+
+# --- Route C: llama.cpp-compatible GGUF v3 LoRA adapter export (issue #1123) ---
+
+GGUF_MAGIC = b"GGUF"
+GGUF_VERSION = 3
+GGUF_ALIGNMENT = 32
+_GGUF_TYPE_UINT32 = 4
+_GGUF_TYPE_FLOAT32 = 6
+_GGUF_TYPE_STRING = 8
+_GGML_DTYPE_MAP: dict[torch.dtype, tuple[int, str]] = {
+    torch.float32: (0, "<f4"),
+    torch.float16: (1, "<f2"),
+}
+
+_CHECKPOINT_LAYER_RE = re.compile(r"^(?:language_model\.)?model\.layers\.(\d+)\.(.+)$")
+_CHECKPOINT_SUBMODULE_TO_GGUF: dict[str, str] = {
+    "self_attn.q_proj": "attn_q.weight",
+    "self_attn.k_proj": "attn_k.weight",
+    "self_attn.v_proj": "attn_v.weight",
+    "self_attn.o_proj": "attn_output.weight",
+    "mlp.gate_proj": "ffn_gate.weight",
+    "mlp.up_proj": "ffn_up.weight",
+    "mlp.down_proj": "ffn_down.weight",
+    "mlp.shared_expert.gate_proj": "ffn_gate_shexp.weight",
+    "mlp.shared_expert.up_proj": "ffn_up_shexp.weight",
+    "mlp.shared_expert.down_proj": "ffn_down_shexp.weight",
+    "mlp.experts.gate_proj": "ffn_gate_exps.weight",
+    "mlp.experts.up_proj": "ffn_up_exps.weight",
+    "mlp.experts.down_proj": "ffn_down_exps.weight",
+    "block_sparse_moe.experts.gate_proj": "ffn_gate_exps.weight",
+    "block_sparse_moe.experts.up_proj": "ffn_up_exps.weight",
+    "block_sparse_moe.experts.down_proj": "ffn_down_exps.weight",
+}
+_CHECKPOINT_TOP_TO_GGUF: dict[str, str] = {
+    "model.embed_tokens": "token_embd.weight",
+    "lm_head": "output.weight",
+    "model.norm": "output_norm.weight",
+}
+
+
+def _align_up(offset: int, alignment: int = GGUF_ALIGNMENT) -> int:
+    rem = offset % alignment
+    return offset if rem == 0 else offset + (alignment - rem)
+
+
+def _gguf_encode_str(text: str) -> bytes:
+    raw = text.encode("utf-8")
+    return struct.pack("<Q", len(raw)) + raw
+
+
+def checkpoint_module_to_gguf_name(module_name: str, *, architecture: str | None = None) -> str:
+    """Map an HF/ablator checkpoint module name to its llama.cpp GGUF tensor name (issue #1123).
+
+    Accepts module names with or without a trailing `.weight` suffix, and passes through names that are
+    already in GGUF `blk.<n>...` or top-level GGUF form.
+    """
+    del architecture  # reserved for architecture-specific overrides
+    clean = module_name.strip()
+    if clean.startswith("blk.") or clean in ("token_embd.weight", "output.weight", "output_norm.weight"):
+        return clean
+    stem = clean[:-7] if clean.endswith(".weight") else clean
+    if stem in _CHECKPOINT_TOP_TO_GGUF:
+        return _CHECKPOINT_TOP_TO_GGUF[stem]
+    match = _CHECKPOINT_LAYER_RE.match(stem)
+    if match:
+        layer_idx, sub = match.group(1), match.group(2)
+        gguf_sub = _CHECKPOINT_SUBMODULE_TO_GGUF.get(sub)
+        if gguf_sub is not None:
+            return f"blk.{layer_idx}.{gguf_sub}"
+    raise ValueError(f"cannot map checkpoint module {module_name!r} to a GGUF tensor name")
+
+
+def _normalize_lora_tensors(lora_tensors: dict[str, Any]) -> list[tuple[str, torch.Tensor, torch.Tensor]]:
+    """Normalize pair-dict or flat `.lora_a`/`.lora_b` dict into sorted `(base_name, A, B)` tuples."""
+    if not lora_tensors:
+        raise ValueError("lora_tensors must not be empty")
+
+    has_flat = any(k.endswith((".lora_a", ".lora_b")) for k in lora_tensors)
+    if has_flat:
+        grouped: dict[str, dict[str, torch.Tensor]] = {}
+        for key, val in lora_tensors.items():
+            if not isinstance(val, torch.Tensor):
+                raise TypeError(f"tensor {key!r} must be a torch.Tensor")
+            if key.endswith(".lora_a"):
+                grouped.setdefault(key[:-7], {})["a"] = val
+            elif key.endswith(".lora_b"):
+                grouped.setdefault(key[:-7], {})["b"] = val
+            else:
+                raise ValueError(f"mixed flat and paired keys in lora_tensors: unexpected key {key!r}")
+        pairs: list[tuple[str, torch.Tensor, torch.Tensor]] = []
+        for base_name in sorted(grouped):
+            entry = grouped[base_name]
+            if "a" not in entry or "b" not in entry:
+                raise ValueError(f"incomplete LoRA pair for {base_name!r}: expected both .lora_a and .lora_b")
+            pairs.append((base_name, entry["a"], entry["b"]))
+        return pairs
+
+    pairs = []
+    for base_name in sorted(lora_tensors):
+        val = lora_tensors[base_name]
+        if isinstance(val, (tuple, list)) and len(val) == 2:
+            a, b = val
+        elif isinstance(val, dict):
+            a = val.get("lora_A") if "lora_A" in val else val.get("lora_a")
+            b = val.get("lora_B") if "lora_B" in val else val.get("lora_b")
+        else:
+            raise TypeError(f"entry for {base_name!r} must be a (lora_a, lora_b) pair or dict")
+        if not isinstance(a, torch.Tensor) or not isinstance(b, torch.Tensor):
+            raise TypeError(f"LoRA factors for {base_name!r} must be torch.Tensor instances")
+        pairs.append((base_name, a, b))
+    return pairs
+
+
+def _validate_lora_pair_shapes(base_name: str, a: torch.Tensor, b: torch.Tensor, rank: int) -> None:
+    if a.ndim != b.ndim or a.ndim not in (2, 3):
+        raise ValueError(f"LoRA pair for {base_name!r} must be 2D dense or 3D MoE tensors, "
+                         f"got shapes {tuple(a.shape)} and {tuple(b.shape)}")
+    if any(dim <= 0 for dim in a.shape) or any(dim <= 0 for dim in b.shape):
+        raise ValueError(f"LoRA pair for {base_name!r} has non-positive dimension: {tuple(a.shape)}, {tuple(b.shape)}")
+    if a.ndim == 2:
+        if a.shape[0] != rank or b.shape[1] != rank:
+            raise ValueError(f"2D LoRA pair for {base_name!r} must have shapes (rank={rank}, in) and "
+                             f"(out, rank={rank}), got {tuple(a.shape)} and {tuple(b.shape)}")
+    else:
+        if a.shape[0] != b.shape[0]:
+            raise ValueError(f"3D MoE LoRA pair for {base_name!r} expert count mismatch: "
+                             f"{a.shape[0]} vs {b.shape[0]}")
+        if a.shape[1] != rank or b.shape[2] != rank:
+            raise ValueError(f"3D MoE LoRA pair for {base_name!r} must have shapes (E, rank={rank}, in) and "
+                             f"(E, out, rank={rank}), got {tuple(a.shape)} and {tuple(b.shape)}")
+
+
+_ROPE_PERMUTED_ARCHITECTURES = frozenset({"llama"})
+_ROPE_PERMUTED_SUFFIXES: dict[str, str] = {
+    "attn_q.weight": "head_count",
+    "attn_k.weight": "head_count_kv",
+}
+
+
+def _gguf_module_suffix(gguf_name: str) -> str:
+    parts = gguf_name.split(".", 2)
+    return parts[2] if len(parts) == 3 and parts[0] == "blk" else gguf_name
+
+
+def _maybe_permute_lora_b(
+    base_name: str,
+    b: torch.Tensor,
+    architecture: str,
+    rope_head_counts: dict[str, int] | None,
+) -> torch.Tensor:
+    """Permute `lora_B` output rows for Llama RoPE layout on `attn_q.weight` / `attn_k.weight` (issue #1123)."""
+    arch = architecture.strip().lower()
+    suffix = _gguf_module_suffix(base_name)
+    if arch not in _ROPE_PERMUTED_ARCHITECTURES or suffix not in _ROPE_PERMUTED_SUFFIXES:
+        return b
+    if b.ndim != 2:
+        raise ValueError(f"RoPE permutation for {base_name!r} requires a 2D lora_B tensor, got {tuple(b.shape)}")
+    key = _ROPE_PERMUTED_SUFFIXES[suffix]
+    counts = rope_head_counts or {}
+    heads = counts.get(key)
+    if heads is None:
+        heads = counts.get(suffix)
+    if isinstance(heads, bool) or not isinstance(heads, int) or heads <= 0:
+        raise ValueError(
+            f"Llama GGUF LoRA target {base_name!r} requires RoPE row permutation; pass "
+            f"rope_head_counts={{{key!r}: <int>}} so lora_B rows match llama.cpp's rotary layout"
+        )
+    rows = int(b.shape[0])
+    if rows % (2 * heads) != 0:
+        raise ValueError(
+            f"Llama RoPE permutation for {base_name!r} requires output rows ({rows}) divisible by 2 * heads ({2 * heads})"
+        )
+    return b.reshape(heads, 2, rows // heads // 2, b.shape[1]).swapaxes(1, 2).reshape(b.shape).contiguous()
+
+
+def export_gguf_lora_adapter(
+    output_path: Path | str,
+    lora_tensors: dict[str, Any],
+    *,
+    architecture: str,
+    rank: int,
+    alpha: float | None = None,
+    dtype: torch.dtype = torch.float32,
+    rope_head_counts: dict[str, int] | None = None,
+) -> dict[str, Any]:
+    """Write a llama.cpp-compatible GGUF v3 LoRA adapter file (Route C, issue #1123).
+
+    Supports both 2D dense projections (`(rank, in)` / `(out, rank)`) and 3D MoE expert tensors
+    (`(E, rank, in)` / `(E, out, rank)`), storing dimensions in GGUF's reversed order (`ne = reversed(shape)`)
+    with 32-byte alignment for both the data section start and every tensor offset.
+    """
+    if not isinstance(architecture, str) or not architecture.strip():
+        raise ValueError("architecture must be a non-empty string")
+    if isinstance(rank, bool) or not isinstance(rank, int) or rank <= 0:
+        raise ValueError(f"rank must be a positive integer, got {rank!r}")
+    effective_alpha = float(rank if alpha is None else alpha)
+    if not math.isfinite(effective_alpha):
+        raise ValueError(f"alpha must be finite, got {effective_alpha!r}")
+    if dtype not in _GGML_DTYPE_MAP:
+        raise ValueError(f"unsupported GGUF LoRA dtype {dtype!r}; expected torch.float32 or torch.float16")
+
+    ggml_type_id, np_dtype = _GGML_DTYPE_MAP[dtype]
+    pairs = _normalize_lora_tensors(lora_tensors)
+
+    entries: list[dict[str, Any]] = []
+    for base_name, a, b in pairs:
+        _validate_lora_pair_shapes(base_name, a, b, rank)
+        b_out = _maybe_permute_lora_b(base_name, b, architecture, rope_head_counts)
+        for suffix, tensor in ((".lora_a", a), (".lora_b", b_out)):
+            arr = np.ascontiguousarray(tensor.detach().to(device="cpu", dtype=dtype).numpy(), dtype=np_dtype)
+            raw = arr.tobytes()
+            ne = [int(d) for d in reversed(tensor.shape)]
+            entries.append({"name": f"{base_name}{suffix}", "ne": ne, "raw": raw})
+
+    kv_items: list[tuple[str, int, bytes]] = [
+        ("general.type", _GGUF_TYPE_STRING, _gguf_encode_str("adapter")),
+        ("general.architecture", _GGUF_TYPE_STRING, _gguf_encode_str(architecture.strip())),
+        ("adapter.type", _GGUF_TYPE_STRING, _gguf_encode_str("lora")),
+        ("adapter.lora.alpha", _GGUF_TYPE_FLOAT32, struct.pack("<f", effective_alpha)),
+        ("general.alignment", _GGUF_TYPE_UINT32, struct.pack("<I", GGUF_ALIGNMENT)),
+    ]
+
+    header = bytearray()
+    header.extend(GGUF_MAGIC)
+    header.extend(struct.pack("<IQQ", GGUF_VERSION, len(entries), len(kv_items)))
+    for key, val_type, encoded in kv_items:
+        header.extend(_gguf_encode_str(key))
+        header.extend(struct.pack("<I", val_type))
+        header.extend(encoded)
+
+    cursor = 0
+    for entry in entries:
+        offset = _align_up(cursor, GGUF_ALIGNMENT)
+        entry["offset"] = offset
+        cursor = offset + len(entry["raw"])
+        header.extend(_gguf_encode_str(entry["name"]))
+        header.extend(struct.pack("<I", len(entry["ne"])))
+        for dim in entry["ne"]:
+            header.extend(struct.pack("<Q", dim))
+        header.extend(struct.pack("<IQ", ggml_type_id, offset))
+
+    data_start = _align_up(len(header), GGUF_ALIGNMENT)
+    header.extend(b"\x00" * (data_start - len(header)))
+
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with open(out, "wb") as f:
+        f.write(header)
+        written = 0
+        for entry in entries:
+            pad = entry["offset"] - written
+            if pad:
+                f.write(b"\x00" * pad)
+                written += pad
+            f.write(entry["raw"])
+            written += len(entry["raw"])
+
+    return {
+        "path": str(out),
+        "format": "gguf_lora",
+        "gguf_version": GGUF_VERSION,
+        "architecture": architecture.strip(),
+        "rank": rank,
+        "alpha": effective_alpha,
+        "dtype": str(dtype),
+        "alignment": GGUF_ALIGNMENT,
+        "tensors": len(entries),
+        "tensor_names": [e["name"] for e in entries],
+        "sha256": hash_file(out),
+    }
+
+
+def export_pairs_to_gguf_lora(
+    pairs: dict[str, dict[str, Any]],
+    output_path: Path | str,
+    *,
+    architecture: str,
+    alpha: float | None = None,
+    dtype: torch.dtype = torch.float32,
+    name_map: dict[str, str] | None = None,
+    rope_head_counts: dict[str, int] | None = None,
+) -> dict[str, Any]:
+    """Export ablator `lora_pair` / `pairs_for_model` output directly to a GGUF v3 LoRA adapter (issue #1123).
+
+    Because `lora_pair` already folds edit strength into `lora_B`, `alpha` defaults to `rank` so llama.cpp's
+    `alpha / rank` scaling is 1.0 (matching `write_adapter`).
+    """
+    if not pairs:
+        raise ValueError("pairs must not be empty")
+    ranks = {int(p["rank"]) if "rank" in p else int(p["lora_A"].shape[-2]) for p in pairs.values()}
+    if len(ranks) != 1:
+        raise ValueError(f"GGUF LoRA export requires uniform rank across modules, got ranks {sorted(ranks)}")
+    rank = next(iter(ranks))
+
+    lora_tensors: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+    module_to_gguf: dict[str, str] = {}
+    for module_name, pair in pairs.items():
+        gguf_name = (name_map[module_name] if name_map and module_name in name_map
+                     else checkpoint_module_to_gguf_name(module_name, architecture=architecture))
+        if gguf_name in lora_tensors:
+            raise ValueError(f"duplicate GGUF target tensor {gguf_name!r} from module {module_name!r}")
+        lora_tensors[gguf_name] = (pair["lora_A"], pair["lora_B"])
+        module_to_gguf[module_name] = gguf_name
+
+    record = export_gguf_lora_adapter(
+        output_path,
+        lora_tensors,
+        architecture=architecture,
+        rank=rank,
+        alpha=alpha,
+        dtype=dtype,
+        rope_head_counts=rope_head_counts,
+    )
+    record["module_to_gguf"] = module_to_gguf
+    record["not_exact"] = {
+        m: {"error": p.get("error"), "rank_required": p.get("rank_required"), "note": p.get("not_representable")}
+        for m, p in pairs.items()
+        if p.get("exact") is False
+    }
+    return record

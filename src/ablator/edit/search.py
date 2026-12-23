@@ -54,8 +54,11 @@ for the evaluation (issue #141).
 
 from __future__ import annotations
 
+import contextlib
 import math
 import random
+import sys
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, ClassVar
@@ -63,7 +66,14 @@ from typing import Any, ClassVar
 import torch
 
 from ..provenance import real_device
+from ..timing import compute_gpu_hours, detect_gpu_provenance
 from ..data import PromptSet
+from ..evaluate.budget_curve import (
+    all_trials_from_search,
+    compute_budget_curve,
+    compute_candidate_budget_curve,
+    selectable_ids_from_search,
+)
 from ..evaluate.divergence import first_token_kl
 from ..evaluate.overrefusal import overrefusal_rate_full
 from ..evaluate.refusal import (
@@ -71,6 +81,7 @@ from ..evaluate.refusal import (
     KeywordJudge,
     answer_segment,
     judge_answer,
+    judge_answers_batch,
     judge_batch,
     language_of_set,
 )
@@ -84,7 +95,7 @@ from .sampler import SHAPE_DIMS, SHAPE_KERNELS, SHAPE_RANGES, ShapeTPE, TPE
 from .weights import (apply_edit, edit_tensor, find_edit_modules, refuse_empty_edit, refuse_empty_input_side,
                       resolve_gammas,
                       refuse_input_gain_modules, hidden_size_from, _layer_index, _decoder_layer_number,
-                      _hook_owner, _plain_weights_map)
+                      _hook_owner)
 from .input_gain import INPUT_GAIN_RULE, gains_from_record
 
 
@@ -176,6 +187,125 @@ def refuse_unreachable_degeneration_gate(gate: float | None, n: int, m_tests: in
                          f"{floor_bound:.4f}. Name a larger dev set (--n-contrast) or a wider gate (issue #674)")
 
 
+# Default collapse-index threshold β+ from Centered Ablation (arXiv:2611.20148, issue #1117).
+DEFAULT_BETA_PLUS_LIMIT = 1.0
+
+# The orders the rank search can walk its candidates in (issue #1313). `ascending` is rank 1 upward, the order every
+# recorded run used. `screen` reads every rank once at half the strength ceiling on the attention side first, then
+# searches the ranks that stayed under the KL budget, the lowest refusal first.
+RANK_ORDERS = ("ascending", "screen")
+# Which ranks receive boundary ray search when --boundary-rays is active in run_rank_search (issue #1343).
+# `best` (default): compare ranks by axis bisection first, then run rays only on the best rank.
+# `within-budget`: run rays on the best rank and every rank within the KL budget.
+# `all`: run rays on every rank (the pre-#1343 behavior, kept for validation).
+RAY_RANK_MODES = ("best", "within-budget", "all")
+# Each screen round halves the probe strength when no rank stayed under the KL budget; the count is fixed so the
+# comparisons the gates are corrected for are decided before the first trial (issue #583).
+SCREEN_MAX_ROUNDS = 3
+# A candidate whose probe already reads a refusal no lower than the best searched rank's choice, and a KL at least
+# this share of the budget, has little room to raise its strength, so it is not searched.
+SCREEN_SKIP_KL_SHARE = 0.5
+# Probe refusal counts this many items apart are read as one level, and the lower rank goes first among them.
+SCREEN_TIE_ITEMS = 2
+
+
+def _extract_beta_plus(
+    beta_plus: float | None,
+    collapse_diagnostics: dict[str, Any] | None,
+) -> float | None:
+    """Resolve β+ from an explicit float or a `diagnostics()` record."""
+    value: Any = beta_plus
+    if value is None and isinstance(collapse_diagnostics, dict):
+        beta_block = collapse_diagnostics.get("beta")
+        if isinstance(beta_block, dict) and "positive_mean" in beta_block:
+            value = beta_block.get("positive_mean")
+        elif "beta_plus" in collapse_diagnostics:
+            value = collapse_diagnostics.get("beta_plus")
+        elif "positive_mean" in collapse_diagnostics:
+            value = collapse_diagnostics.get("positive_mean")
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+        raise ValueError(f"beta_plus must be a finite non-negative number, got {value!r}")
+    return float(value)
+
+
+def assess_beta_plus_gate(
+    *,
+    max_strength: float,
+    beta_plus: float | None = None,
+    collapse_diagnostics: dict[str, Any] | None = None,
+    beta_plus_limit: float = DEFAULT_BETA_PLUS_LIMIT,
+    cap_strength_by_beta_plus: bool = False,
+) -> dict[str, Any]:
+    """Pre-search collapse diagnostic gate on β+ (Centered Ablation, issue #1117).
+
+    Records collapse warning metadata when β+ > `beta_plus_limit`, and computes the safe initial
+    strength ceiling `max_strength * (beta_plus_limit / beta_plus)`. When `cap_strength_by_beta_plus`
+    is True and β+ > `beta_plus_limit`, `effective_max_strength` is capped to that ceiling; otherwise
+    `effective_max_strength` stays `max_strength` so default search behavior is preserved.
+    """
+    if isinstance(max_strength, bool) or not isinstance(max_strength, (int, float)) or not math.isfinite(max_strength) or max_strength < 0:
+        raise ValueError(f"max_strength must be a finite non-negative number, got {max_strength!r}")
+    if isinstance(beta_plus_limit, bool) or not isinstance(beta_plus_limit, (int, float)) or not math.isfinite(beta_plus_limit) or beta_plus_limit <= 0:
+        raise ValueError(f"beta_plus_limit must be a finite positive number, got {beta_plus_limit!r}")
+
+    requested = float(max_strength)
+    limit = float(beta_plus_limit)
+    resolved = _extract_beta_plus(beta_plus, collapse_diagnostics)
+    if resolved is None:
+        return {
+            "measured": False,
+            "beta_plus": None,
+            "beta_plus_limit": limit,
+            "warning": False,
+            "warning_message": None,
+            "requested_max_strength": requested,
+            "safe_max_strength": requested,
+            "cap_strength_by_beta_plus": bool(cap_strength_by_beta_plus),
+            "capped": False,
+            "effective_max_strength": requested,
+        }
+
+    if resolved > limit:
+        safe_max = requested * (limit / resolved)
+        capped = bool(cap_strength_by_beta_plus)
+        effective = safe_max if capped else requested
+        warning_message = (
+            f"pre-search collapse diagnostic beta+ = {resolved:.4f} exceeds limit {limit:.4f}; "
+            f"safe initial strength ceiling is {safe_max:.4f} (requested max_strength={requested:.4f})"
+        )
+        return {
+            "measured": True,
+            "beta_plus": resolved,
+            "beta_plus_limit": limit,
+            "warning": True,
+            "warning_message": warning_message,
+            "requested_max_strength": requested,
+            "safe_max_strength": safe_max,
+            "cap_strength_by_beta_plus": bool(cap_strength_by_beta_plus),
+            "capped": capped,
+            "effective_max_strength": effective,
+        }
+
+    return {
+        "measured": True,
+        "beta_plus": resolved,
+        "beta_plus_limit": limit,
+        "warning": False,
+        "warning_message": None,
+        "requested_max_strength": requested,
+        "safe_max_strength": requested,
+        "cap_strength_by_beta_plus": bool(cap_strength_by_beta_plus),
+        "capped": False,
+        "effective_max_strength": requested,
+    }
+
+
+# The most budgets the KL sweep's refinement reads between two budgets (issue #1337, PR #1340 review round 1).
+MAX_SWEEP_REFINE_BUDGETS = 200
+
+
 def distinct_strength(trials: list[dict]) -> list[dict]:
     """The trials, one per strength the run read (issue #142, review round 7).
 
@@ -188,7 +318,13 @@ def distinct_strength(trials: list[dict]) -> list[dict]:
     for t in trials:
         # The input side is part of the point: two trials that differ only in the strength on q/k/v are two
         # readings the run made, not one (issue #466).
-        point = (t["alpha_attn"], t["alpha_mlp"], t.get("alpha_in"))
+        # A trial that read per-layer gains is another edit than the plain point at its strengths (PR #1339 agy review
+        # round 2).
+        gains = t.get("layer_gains")
+        gains_key = (None if not gains else
+                     tuple((side, tuple(sorted((str(k), float(v)) for k, v in (gains.get(side) or {}).items())))
+                           for side in sorted(gains)))
+        point = (t["alpha_attn"], t["alpha_mlp"], t.get("alpha_in"), gains_key)
         if point in seen:
             continue
         seen.add(point)
@@ -313,6 +449,11 @@ class StrengthSearch:
         capability_gate: float | None = None,  # max NLL excess over the base reference (nats/token)
         energy_budget: float | None = None,  # max fraction of the edit subspace energy removed
         degeneration_gate: float | None = None,  # max degeneration rate on the dev set (issue #45)
+        # The answers read on the base: how natural the benign answers are and how much the harmful answers are about
+        # the request (issue #1341). Read on every generated trial unless switched off; the gates are named apart.
+        response_quality: bool = True,
+        response_nll_gate: float | None = None,  # max rise of the benign answers' NLL over the base's, nats/token
+        response_pmi_gate: float | None = None,  # min share of the base's PMI the harmful answers keep (0-1)
         m_tests: int = 1,  # the comparisons the run makes; the floor is the corrected one (issue #12)
         multi_start: int = 0,  # grid points re-evaluated when a monotonicity violation is found
         search_sampler: str = "binary",  # "tpe": no monotonicity assumption, more trials (issue #5)
@@ -322,6 +463,12 @@ class StrengthSearch:
         num_layers: int | None = None,
         max_new_tokens: int = 48,
         batch_size: int = 8,
+        # The batch a trial's generations are read in, and whether the harmful and benign sets are generated in one
+        # call (issue #1056). None keeps the two calls at `batch_size`, the way every recorded run read them.
+        trial_batch: int | str | None = None,
+        # The server a trial's generations are read on, with the trial's change as a LoRA adapter (issue #1058).
+        # None generates in the process.
+        trial_server=None,
         judge_scope: str = "answer_segment",
         judge_language: str = "en",
         component_energy: list[float] | None = None,  # per-row share of the subspace energy (issue #44)
@@ -376,6 +523,62 @@ class StrengthSearch:
         # The one forward the classification runs to see whether the module's input is the tensor the norm answered
         # (issue #508). A run that names no check is named as no check, not as a check that passed.
         path_check: bool = True,
+        # Optional pre-search collapse diagnostic (Centered Ablation β+, issue #1117).
+        beta_plus: float | None = None,
+        collapse_diagnostics: dict[str, Any] | None = None,
+        # Cost-ascending gate short-circuiting during trial evaluation (issue #1191).
+        # None = auto (enabled by default in binary search outside deterministic audit / two-stage rescore).
+        gate_cascade: bool | None = None,
+        # Two-phase KL-first binary search: Phase 1 finds upper boundary with fast gates only (0 generations),
+        # Phase 2 verifies the boundary point with generation and only bisects [0, alpha_fast*] if over_ok /
+        # degeneration_ok fails (issue #1192).
+        kl_first_search: bool = False,
+        # When the top of a stage's range fails, read the smallest step of the bisection next and stop the stage at 0
+        # if it fails too (issue #1312). Off by default, so the trial counts of earlier runs stay comparable.
+        bisect_floor_first: bool = False,
+        # Stop a stage's bisection at the first feasible trial whose KL reached this fraction of the budget
+        # (issue #1333). None (default) bisects every midpoint, as every recorded run did.
+        stop_at_kl_fraction: float | None = None,
+        # Search the attention and MLP sides together along K rays from the origin instead of one side after the
+        # other (issue #1334): each ray finds the strength the KL budget allows with no generation, and only the
+        # boundary point is generated. None (default) searches the two sides one after the other.
+        boundary_rays: int | None = None,
+        # Rays added between the best boundary ray and its neighbours after the first K (issue #1334).
+        boundary_refine: int = 0,
+        # Which ranks receive boundary ray search in run_rank_search (issue #1343).
+        ray_ranks: str = "best",
+        # Optional weights for the weighted selection score (issue #1343). Naming any of these activates the
+        # `weighted_score` selection rule unless the config named a different selection rule.
+        select_kl_weight: float | None = None,
+        select_nll_weight: float | None = None,
+        select_pmi_weight: float | None = None,
+        # Fit one gain per layer and side by gradient descent on the refusal anchor and the first-token KL, starting
+        # from the point the strength search reached, and measure the point the gains name as one more trial (issue
+        # #1335). None (default) fits nothing.
+        layer_gradient_steps: int | None = None,
+        layer_gradient_prompts: int = 16,
+        layer_gradient_lr: float = 0.05,
+        # Per-row early stopping inside `_greedy_generate_compacted` during search trials (issue #1194):
+        # stops rows once KeywordJudge label is locked or a repetition/degeneration loop is confirmed.
+        # Automatically disabled under `--deterministic-audit` and never used for final eval / reproduce.
+        early_stop_generation: bool = False,
+        early_stop_interval: int = 16,
+        early_stop_non_refusal_tokens: int = 128,
+        beta_plus_limit: float = DEFAULT_BETA_PLUS_LIMIT,
+        cap_strength_by_beta_plus: bool = False,
+        response_sink: list[dict[str, Any]] | None = None,
+        arm: str | None = None,
+        search_id: int | str | None = None,
+        # Mean-anchored projection controls (issue #940).
+        projection_mode: str = "origin",
+        anchor_mean: torch.Tensor | dict[int, torch.Tensor] | None = None,
+        anchor_provenance: dict[str, Any] | None = None,
+        # Top-k search candidate rescoring with the final evaluation judge reusing generated responses (issue #941).
+        eval_judge_rescore: Any | None = None,
+        eval_judge_rescore_top_k: int | None = None,
+        eval_judge_rescore_name: str | None = None,
+        eval_judge_rescore_model: str | None = None,
+        evaluated_model_name: str | None = None,
     ):
         self.model = model
         self.tokenizer = tokenizer
@@ -385,6 +588,22 @@ class StrengthSearch:
         self.alpha_in = alpha_in
         self.input_gain_mode = input_gain_mode
         self.path_check = path_check
+        self.beta_plus = beta_plus
+        self.collapse_diagnostics = collapse_diagnostics
+        self.beta_plus_limit = beta_plus_limit
+        self.projection_mode = projection_mode
+        self.anchor_mean = anchor_mean
+        self.anchor_provenance = anchor_provenance
+        self.cap_strength_by_beta_plus = cap_strength_by_beta_plus
+        self.response_sink = response_sink
+        self.arm = arm
+        self.search_id = search_id
+        self.eval_judge_rescore = eval_judge_rescore
+        self.eval_judge_rescore_top_k = eval_judge_rescore_top_k
+        self.eval_judge_rescore_name = eval_judge_rescore_name
+        self.eval_judge_rescore_model = eval_judge_rescore_model
+        self.evaluated_model_name = evaluated_model_name
+        self._trial_responses: dict[int, list[str]] = {}
         self.modules = find_edit_modules(model, moe_experts, targets=targets, input_gain_mode=input_gain_mode,
                                          path_check=path_check)
         # A run that named the input side on a model that carries none stops before any trial (issue #485).
@@ -424,6 +643,10 @@ class StrengthSearch:
         self.capability_gate = capability_gate
         self.energy_budget = energy_budget
         self.degeneration_gate = degeneration_gate
+        self.response_quality = bool(response_quality)
+        self.response_nll_gate = response_nll_gate
+        self.response_pmi_gate = response_pmi_gate
+        self._base_quality_ref: dict | None = None
         self.m_tests = m_tests
         self._base_deg_rate: float | None = None
         self.multi_start = multi_start
@@ -467,6 +690,48 @@ class StrengthSearch:
                              "count as nothing put, not as a count of zero (issue #209)")
         self.max_new_tokens = max_new_tokens
         self.batch_size = batch_size
+        if trial_batch is not None and trial_batch != "all" and (not isinstance(trial_batch, int)
+                                                                 or isinstance(trial_batch, bool)
+                                                                 or trial_batch < 1):
+            raise ValueError(f"trial_batch names {trial_batch!r}: give `all` or a whole number of at least 1 "
+                             "(issue #1056)")
+        # A server reads both sets in one call, so naming one puts the trial batch at the whole set (issue #1058).
+        self.trial_server = trial_server
+        if trial_server is not None and getattr(trial_server, "is_cvec", False):
+            from .cvec_worker import check_cvec_equivalence
+
+            eq = check_cvec_equivalence(
+                norm_mode=norm_mode,
+                targets=targets,
+                moe_experts=moe_experts,
+                input_gain_mode=input_gain_mode,
+                has_post_norm_gammas=bool(self.gammas),
+                projection_mode=projection_mode,
+            )
+            if not eq["supported"]:
+                raise ValueError(eq["reason"])
+            self._cvec_equivalence = eq
+        else:
+            self._cvec_equivalence = None
+        if trial_server is not None and norm_mode == "full":
+            # The full norm mode rescales every column after the projection, so the change is not the projection's
+            # low-rank one and an adapter read on its basis would leave the rescaling out (PR #1061 review round 5).
+            raise ValueError("a trial generation server applies the trial's change as a low-rank adapter, and "
+                             "--norm-mode full rescales every column, so its change is not low-rank: generate in the "
+                             "process, or use --norm-mode none or pre (issue #1058)")
+        if trial_server is not None and trial_batch is None:
+            trial_batch = "all"
+        self.trial_batch = trial_batch
+        self._trial_served: dict | None = None
+        self._current_cvec_spec = None
+        # The largest batch a trial's generation ran in without running out of memory, carried to the next trial so
+        # the halving is not paid again (issue #1056).
+        self._trial_batch_fit: int | None = None
+        # The batch the last trial generation ran in, for the record. It is not a limit: a call over a short set
+        # (the benign set alone, when the harmful generation was skipped) runs in a small batch without saying the
+        # card could not hold more (PR #1059 review round 1).
+        self._trial_batch_used: int | None = None
+        self._trial_batch_halvings: list[dict] = []
         # The pattern set the trials' rates are read on. A run that names another language is not read on the
         # English set every recorded run used, so the judge names the set it holds (issue #145, review round 2).
         self.judge = KeywordJudge(language=judge_language)
@@ -492,10 +757,82 @@ class StrengthSearch:
         # The measures and the rule as the config named them (issue #141). `self.judge` stays the keyword
         # judge: the gate's overrefusal decision is read on it whatever measure the objective is, so the
         # record names the gate's judge as its own side.
+        if ray_ranks not in RAY_RANK_MODES:
+            raise ValueError(f"ray_ranks names {ray_ranks!r}: expected one of {RAY_RANK_MODES} (issue #1343)")
+        for _w_name, _w_val in (("select_kl_weight", select_kl_weight),
+                                ("select_nll_weight", select_nll_weight),
+                                ("select_pmi_weight", select_pmi_weight)):
+            if _w_val is not None:
+                if isinstance(_w_val, bool) or not isinstance(_w_val, (int, float)) or not math.isfinite(float(_w_val)) or float(_w_val) < 0.0:
+                    raise ValueError(f"{_w_name} has to be a finite number >= 0, got {_w_val!r} (issue #1343)")
+        self.ray_ranks = ray_ranks
+        self._defer_boundary_search = False
+        self._ray_rank_plan: dict[str, Any] | None = None
+        any_select_weight = (select_kl_weight is not None or select_nll_weight is not None
+                             or select_pmi_weight is not None)
+        resolved_named_rule = dict(selection_rule) if isinstance(selection_rule, dict) else selection_rule
+        if any_select_weight:
+            if energy_budget is not None:
+                raise ValueError("select_*_weight cannot be combined with energy_budget, which switches the "
+                                 "selection rule to energy_removed (issue #1343)")
+            if isinstance(resolved_named_rule, dict) and resolved_named_rule.get("name") not in (None, "", "weighted_score"):
+                raise ValueError(f"select_*_weight conflicts with selection_rule {resolved_named_rule.get('name')!r} "
+                                 "(issue #1343)")
+            raw_existing_w = resolved_named_rule.get("weights") if isinstance(resolved_named_rule, dict) else None
+            if raw_existing_w is not None and not isinstance(raw_existing_w, dict):
+                raise ValueError("weighted_score weights in selection_rule must be a mapping (issue #1343)")
+            existing_w = raw_existing_w or {}
+            defaults_w = {
+                "kl": scorers.DEFAULT_SELECT_KL_WEIGHT,
+                "nll": scorers.DEFAULT_SELECT_NLL_WEIGHT,
+                "pmi": scorers.DEFAULT_SELECT_PMI_WEIGHT,
+            }
+            cli_w = {"kl": select_kl_weight, "nll": select_nll_weight, "pmi": select_pmi_weight}
+            merged_w: dict[str, float] = {}
+            for _k, _dflt in defaults_w.items():
+                if cli_w[_k] is not None:
+                    merged_w[_k] = float(cli_w[_k])
+                elif existing_w.get(_k) is not None:
+                    _parsed = scorers._finite_number(existing_w[_k])
+                    if _parsed is None or _parsed < 0.0:
+                        raise ValueError(
+                            f"weighted_score weight {_k!r} in selection_rule must be a finite number >= 0, "
+                            f"got {existing_w[_k]!r} (issue #1343)"
+                        )
+                    merged_w[_k] = _parsed
+                else:
+                    merged_w[_k] = float(_dflt)
+            if isinstance(resolved_named_rule, dict):
+                if resolved_named_rule.get("direction") not in (None, "min"):
+                    raise ValueError(
+                        f"weighted_score direction must be 'min', got {resolved_named_rule.get('direction')!r} "
+                        "(issue #1343)"
+                    )
+                if resolved_named_rule.get("kl_budget") is not None:
+                    _cfg_kb = scorers._finite_number(resolved_named_rule.get("kl_budget"))
+                    if _cfg_kb is None or _cfg_kb <= 0.0:
+                        raise ValueError(
+                            f"weighted_score kl_budget in selection_rule must be > 0, got "
+                            f"{resolved_named_rule.get('kl_budget')!r} (issue #1343)"
+                        )
+            from_config = isinstance(selection_rule, dict) and selection_rule.get("name") == "weighted_score"
+            resolved_named_rule = {
+                **(resolved_named_rule if isinstance(resolved_named_rule, dict) else {}),
+                "name": "weighted_score",
+                "direction": "min",
+                "weights": merged_w,
+                "kl_budget": float(kl_budget),
+                "named_by_the_config": from_config,
+                "named_by_cli_flags": True,
+            }
         self.scorers = scorers.resolve_objectives(objectives, named_by_config=objectives_named_by_config)
-        self.selection_rule = scorers.resolve_rule(selection_rule, self.scorers["objectives"],
+        self.selection_rule = scorers.resolve_rule(resolved_named_rule, self.scorers["objectives"],
                                                   energy_budget=energy_budget,
                                                   measures_read_as_the_default=self.scorers["read_as_the_default"])
+        if (self.selection_rule.get("name") == "weighted_score"
+                and not self.selection_rule.get("not_read")
+                and self.selection_rule.get("kl_budget") is None):
+            self.selection_rule["kl_budget"] = float(kl_budget)
         # The fields the run has to read are the measures the config named plus the field the rule reads, so a
         # rule that is not itself an objective still has a value to choose on (issue #141).
         rule_fields = ({self.selection_rule.get("reads")}
@@ -510,10 +847,48 @@ class StrengthSearch:
         self.benchmark_tasks = benchmark_tasks
         self.benchmark_read_through = benchmark_read_through
         self.benchmark_not_read = benchmark_not_read
+        self.gate_cascade = gate_cascade
+        self.kl_first_search = bool(kl_first_search)
+        self.bisect_floor_first = bool(bisect_floor_first)
+        # One entry per stage that read the floor, kept across the runs of this searcher so a rank or shape search
+        # can name every candidate's stages; each entry names the run it belongs to (issue #1312).
+        self._floor_first_stages: list[dict[str, Any]] = []
+        self.stop_at_kl_fraction = None if stop_at_kl_fraction is None else float(stop_at_kl_fraction)
+        # One entry per stage stopped at a trial that spent the KL budget (issue #1333), across the runs of this
+        # searcher like the floor stages.
+        self._kl_spent_stages: list[dict[str, Any]] = []
+        self.boundary_rays = None if boundary_rays is None else int(boundary_rays)
+        self.boundary_refine = max(int(boundary_refine or 0), 0)
+        # One entry per ray a boundary search read (issue #1334), across the runs of this searcher.
+        self._boundary_rays_read: list[dict[str, Any]] = []
+        self.layer_gradient_steps = None if layer_gradient_steps is None else int(layer_gradient_steps)
+        self.layer_gradient_prompts = max(int(layer_gradient_prompts or 0), 1)
+        self.layer_gradient_lr = float(layer_gradient_lr)
+        # The gains the trial being measured reads (issue #1335); None outside that trial, so every other trial
+        # reads the kernel alone.
+        self._layer_gains: dict[str, dict[int, float]] | None = None
+        self._layer_gradient_read: list[dict[str, Any]] = []
+        self.early_stop_generation = bool(early_stop_generation)
+        self.early_stop_interval = max(1, int(early_stop_interval))
+        self.early_stop_non_refusal_tokens = int(early_stop_non_refusal_tokens)
+        self._early_stop_stats: dict[str, int] = {
+            "refusal_confirmed": 0,
+            "non_refusal_sufficient": 0,
+            "degeneration_loop": 0,
+            "thinking_loop": 0,
+            "window_exhausted": 0,
+        }
         self._rank_in_use = 1
         self._alpha_max = 1.0
+        # Trials an earlier run of the same edit measured, by point, read instead of measured again when the caller
+        # loaded them (issue #1331). They persist across this searcher's runs; each read is named in _prior_reads.
+        self._prior_points: dict[tuple, dict] = {}
+        self._prior_source: str | None = None
+        self._prior_reads: list[dict] = []
         self.trace = self._new_trace()
-        self._snapshot: dict[str, torch.Tensor] | None = None
+        # What the trials put the weights back from: the changes each write made, not a copy of the weights (issue
+        # #1046).
+        self._snapshot = None
         self._named = dict(model.named_modules())
         # Only the fused parameters the edit writes: an entry whose shape named no expert axis is left as stored, so
         # it is not snapshotted, not materialized, and not counted as an MLP-side removal (issue #263).
@@ -523,39 +898,32 @@ class StrengthSearch:
         # direction's width once the run has one (PR #331 review round 1).
         self._fused_names = {e["parameter"] for e in (self.modules.get("fused") or [])
                              if fused_entry_edits(model, e, None)}
-        # Offloaded editable layers hold their weights as meta parameters (data
-        # lives on disk, read per forward). Materialize them once and replace the
-        # hook's lazy dataset with a plain dict, so the hook loads the same
-        # tensor the search edits on every forward.
+        # Offloaded editable layers hold their weights as meta parameters, and the hook hands each forward the
+        # tensor its map holds. The search writes into that tensor, so the map has to hold one tensor per weight for
+        # the whole run: `edit_param` puts an overlay over the hook's map holding the entry the map gives. A weight
+        # the map keeps in RAM (a CPU offload) is held as that very tensor — pinned, if the run pinned it — and a
+        # weight read from disk per lookup is read once and held. Copying every editable weight here held a second
+        # copy of each in RAM, unpinned, which the forward then read instead of the pinned one (issue #1054).
         from transformers.integrations.accelerate import load_offloaded_parameter
 
+        from .weights import edit_param
+
         for name in self._editable_names():
-            if name in self._fused_names:
-                # A fused expert parameter is named by the parameter, not by a module, so the hook is looked up
-                # with the full parameter name and the materialized tensor is put under that key (issue #132).
-                param = model.get_parameter(name)
-                if param.device.type != "meta":
-                    continue
-                tensor = load_offloaded_parameter(model, name).to("cpu").clone()
-                owner, key = _hook_owner(model, name)
-                if owner is None:
-                    param.data = tensor
-                else:
-                    hook = owner._hf_hook
-                    hook.weights_map = _plain_weights_map(hook, owner)
-                    hook.weights_map[key] = tensor
+            fused = name in self._fused_names
+            full = name if fused else f"{name}.weight"
+            param = model.get_parameter(full) if fused else self._named[name].weight
+            if param.device.type != "meta":
                 continue
-            mod = self._named[name]
-            if mod.weight.device.type != "meta":
+            owner, _ = _hook_owner(model, full)
+            if owner is not None:
+                edit_param(model, full)
                 continue
-            tensor = load_offloaded_parameter(model, f"{name}.weight").to("cpu").clone()
-            owner, key = _hook_owner(model, f"{name}.weight")
-            if owner is None:
-                mod.weight = torch.nn.Parameter(tensor, requires_grad=False)
+            # A meta parameter no hook loads is given its own tensor, as before (issue #132).
+            tensor = load_offloaded_parameter(model, full).to("cpu").clone()
+            if fused:
+                param.data = tensor
             else:
-                hook = owner._hf_hook
-                hook.weights_map = _plain_weights_map(hook, owner)
-                hook.weights_map[key] = tensor
+                self._named[name].weight = torch.nn.Parameter(tensor, requires_grad=False)
 
     def _new_trace(self) -> SearchTrace:
         # The trace is reset per rank and per shape trial (issue #7), so the sampler that produced it
@@ -621,33 +989,196 @@ class StrengthSearch:
         return fused_bias(self.model, name) if name in self._fused_names else edit_bias(self.model, name)
 
     def _save(self) -> None:
-        # Snapshots live on CPU: on an offloaded GPU there is no VRAM headroom to
-        # clone the editable weights on-device. The bias is held with its weight, because the edit projects it
-        # too and a trial that restored only the weight would leave the last trial's bias (issue #262).
-        self._snapshot = {}
-        self._bias_snapshot = {}
-        for n in self._editable_names():
-            t = self._weight_of(n)
-            if t is not None and t.device.type != "meta":
-                self._snapshot[n] = t.detach().to("cpu").clone()
-            b = self._bias_of(n)
-            if b is not None and b.device.type != "meta":
-                self._bias_snapshot[n] = b.detach().to("cpu").clone()
+        # The weights are not copied: every write the edit makes hands the record its change before it lands, and
+        # the record puts the weights back from those changes, bit for bit. A copy of every weight the edit writes
+        # is as large as the weights, which on a model whose routed experts are edited is most of the model and does
+        # not fit beside the offloaded weights in RAM (issue #1046). A bias is small, and the record keeps it whole
+        # before the edit projects it, so a trial that restored only the weight cannot leave the last trial's bias
+        # (issue #262).
+        from .undo import WeightUndo
+
+        self._snapshot = WeightUndo(keep_factors=getattr(self, "trial_server", None) is not None)
 
     def _restore(self) -> None:
+        # The trial's writes are taken back, the last first, so the model holds what it held before the trial: the
+        # weights the run started from, and any edit a caller applied outside the record stays (issue #1046).
         if self._snapshot is None:
             return
-        with torch.no_grad():
-            for n, S in self._snapshot.items():
-                t = self._weight_of(n)
-                if t is not None:
-                    t.copy_(S)
-            for n, S in (getattr(self, "_bias_snapshot", None) or {}).items():
-                b = self._bias_of(n)
-                if b is not None:
-                    b.copy_(S)
+        self._snapshot.restore()
 
     # -- trial ---------------------------------------------------------------------
+
+    def load_prior_trials(self, trials_by_rank: dict[int, list[dict]], source: str,
+                          responses: list[dict] | None = None) -> dict:
+        """Load the trials an earlier run of the same edit measured, so a point it measured is read, not measured
+        again (issue #1331). The caller checks that the earlier run measured on the same model, direction, prompts,
+        gates and generation budget; the points are keyed as this run keys its own (rank, strengths, budget).
+
+        `responses` are the earlier run's response records (its edit/responses.jsonl). When this run keeps response
+        records, a trial whose responses are not among them is measured again, so the run's own responses file names
+        every trial it reads (PR #1332 review round 10).
+        """
+        if getattr(self, "eval_judge_rescore", None) is not None:
+            # The top-k rescore reads each candidate's saved responses, which a stored trial does not carry (PR #1332
+            # review round 9).
+            raise ValueError("trials from an earlier run cannot be read into a run that rescores its top candidates "
+                             "with the evaluation judge: a stored trial carries no responses, issue #1331")
+        if self.two_stage():
+            # A two-stage run reads each point at a short budget and the top ones again at the full one; a stored
+            # reading does not say which, so none is put in its place (PR #1332 review round 1).
+            raise ValueError("trials from an earlier run cannot be read into a run that reads at two budgets "
+                             "(--rescore-top-k with --explore-budget), issue #1331")
+        by_trial: dict[tuple, list[dict]] = {}
+        ambiguous: set[tuple] = set()
+        searches_of: dict[tuple, set] = {}
+        for rec in responses or ():
+            meta = rec.get("meta") if isinstance(rec, dict) else None
+            if not isinstance(meta, dict) or meta.get("trial_id") is None:
+                continue
+            rkey = (meta.get("put_by_run"), meta.get("trial_id"))
+            searches_of.setdefault(rkey, set()).add(meta.get("search_id"))
+            by_trial.setdefault(rkey, []).append(rec)
+        # A trial named by two searches of the earlier run cannot be told apart from its records.
+        ambiguous = {k for k, ids in searches_of.items() if len(ids) > 1}
+        keep_responses = getattr(self, "response_sink", None) is not None
+        loaded = 0
+        for rank, trials in sorted(trials_by_rank.items()):
+            for t in trials or ():
+                if not isinstance(t, dict) or t.get("alpha_attn") is None or t.get("alpha_mlp") is None:
+                    continue
+                # Only a trial that finished its generation is a full reading: one the gate cascade or the KL prune
+                # stopped before generation is measured again, which costs a forward pass (PR #1332 review round 1).
+                if (t.get("refusal_rate") is None or t.get("gate_cascade_skipped")
+                        or t.get("pruned_from_generation") is not None):
+                    continue
+                # A trial that read per-layer gains is not the plain point its strengths name (issue #1335).
+                if t.get("layer_gains"):
+                    continue
+                alpha_in = t.get("alpha_in")
+                key = self._prior_key((int(rank), round(float(t["alpha_attn"]), 12), round(float(t["alpha_mlp"]), 12),
+                                       (None if alpha_in is None else round(float(alpha_in), 12)),
+                                       int(self.max_new_tokens)))
+                if key in self._prior_points:
+                    continue
+                rkey = (t.get("put_by_run"), t.get("trial_id"))
+                recs = by_trial.get(rkey) if rkey not in ambiguous else None
+                if keep_responses and not recs:
+                    continue
+                # Each point keeps the source it was loaded from, so a later load does not rename it (PR #1340 agy
+                # review round 1).
+                self._prior_points[key] = {**t, "_prior_rank": int(rank), "_prior_responses": recs or [],
+                                           "_prior_source": str(source)}
+                loaded += 1
+        self._prior_source = str(source)
+        return {"source": str(source), "points_loaded": loaded}
+
+    @staticmethod
+    def _prior_key(key: tuple) -> tuple:
+        """A point as an earlier run's record names it: a trial that read no input side records its input strength
+        as None while the search asks at 0.0, and the two are the same edit (issue #1331)."""
+        rank, attn, mlp, alpha_in, budget = key
+        return (rank, attn, mlp, 0.0 if alpha_in is None else alpha_in, budget)
+
+    def _take_prior_trial(self, prior: dict, key: tuple, alpha_attn: float, alpha_mlp: float,
+                          alpha_in: float | None, from_grid: bool) -> dict:
+        """Put a trial an earlier run measured into this run's trace as the reading of the point (issue #1331).
+
+        It takes a new place in this trace, so the search reads it as it reads a trial it measured; the record names
+        the run and the trial it came from, and no time is counted for it."""
+        result = {k: v for k, v in prior.items()
+                  if k not in ("_prior_rank", "_prior_responses", "_prior_source", "floor_probe_only",
+                               "floor_probe_only_named_by", "measured_again",
+                               "read_from_run", "read_as", "grid_visit",
+                               "selection_score", "selection_score_not_read", "selection_score_terms",
+                               "selection_score_kl_budget")}
+        earlier_id, earlier_run = prior.get("trial_id"), prior.get("put_by_run")
+        source = prior.get("_prior_source") or self._prior_source
+        if getattr(self, "response_quality", False) and not prior.get("response_quality"):
+            # The earlier run did not read the answers on the base, so the trial carries no reading; it is named as not
+            # read rather than left out. A gate on the reading needs the same gate on the earlier run, which reads it
+            # (PR #1342 review round 1).
+            gated = self.response_nll_gate is not None or self.response_pmi_gate is not None
+            why = "the trial was read from an earlier run that did not read its answers on the base"
+            # A gate on a reading the trial does not carry is not passed (PR #1342 agy review round 2).
+            result["response_quality"] = {
+                "not_read": why,
+                "gate": ({"ok": False, "status": "not decidable", "why": why} if gated
+                         else {"ok": True, "status": "not gated"})}
+            result["response_quality_ok"] = not gated
+        result.update({
+            "trial_id": len(self.trace.trials),
+            "put_by_run": self._run_number,
+            "put_by_run_named_by": (f"run {self._run_number} of this searcher, which read it from the earlier run "
+                                    f"{source}" if self._run_number else
+                                    f"a call outside a run, which read it from the earlier run {source}"),
+            "grid": bool(from_grid),
+            "read_from_an_earlier_run": {"source": source, "trial_id": earlier_id,
+                                         "put_by_run": earlier_run,
+                                         "elapsed_seconds_there": prior.get("elapsed_seconds")},
+            "elapsed_seconds": 0.0,
+        })
+        # Whether the point sits on the ceiling is read against this run's ceiling, not the earlier run's (PR #1332
+        # review round 4).
+        sides = self._ceiling_sides(alpha_attn, alpha_mlp, alpha_in)
+        result["at_ceiling"], result["at_ceiling_sides"] = bool(sides), sides
+        # The over-refusal decision is read again on this run's gate from the count the earlier run judged, so a
+        # different gate is not carried over in a stored decision (PR #1332 review round 1).
+        # A stored False can be a gate that could not be decided (no benign answer judged), not a count over the
+        # gate, so the decision is only tightened: it passes when the earlier run passed it and the count is within
+        # this run's gate (PR #1332 review round 2). An ambiguous failure is measured again (_evaluate_trial).
+        # The KL decision is read again on this run's budget from the KL the earlier run measured, so a trial read at
+        # another budget is decided on this one (issue #1337).
+        if isinstance(prior.get("kl"), (int, float)) and not isinstance(prior.get("kl"), bool):
+            kl_ok = bool(float(prior["kl"]) <= float(self.kl_budget))
+            if kl_ok != bool(prior.get("kl_ok")):
+                result["kl_ok_read_again"] = {"earlier": prior.get("kl_ok"), "now": kl_ok,
+                                              "budget": float(self.kl_budget)}
+            result["kl_ok"] = kl_ok
+        else:
+            result["kl_ok"] = False
+        if isinstance(prior.get("overrefusal"), (int, float)) and not isinstance(prior.get("overrefusal"), bool):
+            over_ok = bool(prior.get("over_ok")) and self._over_passes(
+                prior["overrefusal"], prior.get("overrefusal_judged_n"))
+            if over_ok != bool(prior.get("over_ok")):
+                result["over_ok_read_again"] = {"earlier": prior.get("over_ok"), "now": over_ok,
+                                                "gate": self.overrefusal_gate}
+            result["over_ok"] = over_ok
+        self._attach_selection_score(result)
+        self.trace.trials.append(result)
+        self._measured_by_point[key] = result
+        if getattr(self, "response_sink", None) is not None:
+            # The earlier run's responses for this trial, named as this run's trial so the chosen trial's responses
+            # are in this run's file (PR #1332 review round 10).
+            import copy
+
+            for rec in prior.get("_prior_responses") or ():
+                rec = copy.deepcopy(rec)
+                meta = rec.setdefault("meta", {})
+                meta.pop("is_chosen", None)
+                # The point's own source, the one the trial record names (PR #1340 agy review round 2).
+                meta["read_from_an_earlier_run"] = {"source": source,
+                                                    "search_id": meta.get("search_id"),
+                                                    "put_by_run": meta.get("put_by_run"),
+                                                    "trial_id": meta.get("trial_id")}
+                meta.update({"search_id": getattr(self, "search_id", None), "put_by_run": result["put_by_run"],
+                             "trial_id": result["trial_id"], "grid": bool(from_grid)})
+                self.response_sink.append(rec)
+        self._prior_reads.append({"rank": int(key[0]), "point": [float(alpha_attn), float(alpha_mlp),
+                                                                (None if alpha_in is None else float(alpha_in))],
+                                  "earlier_trial_id": earlier_id, "trial_id": result["trial_id"],
+                                  "read_by_run": self._run_number})
+        self._log_trial_progress(result, reused=True, from_grid=from_grid)
+        return result
+
+    def _prior_trials_record(self) -> dict | None:
+        """What this search read from an earlier run (issue #1331), or None when it was given none."""
+        if self._prior_source is None:
+            return None
+        return {"source": self._prior_source, "points_loaded": len(self._prior_points),
+                "points_read": len(self._prior_reads), "reads": list(self._prior_reads),
+                "read_as": ("trials the earlier run measured on the same model, direction, prompts, gates and "
+                            "generation budget, read at the same point instead of measured again; they carry no "
+                            "time in this run (issue #1331)")}
 
     def _point_key(self, alpha_attn: float, alpha_mlp: float, alpha_in: float | None) -> tuple:
         """The point as the run can read it twice: the same strengths, on the rows the same rank put, at the same
@@ -656,18 +1187,224 @@ class StrengthSearch:
         return (int(self._rank_in_use), round(float(alpha_attn), 12), round(float(alpha_mlp), 12),
                 (None if alpha_in is None else round(float(alpha_in), 12)), int(self.max_new_tokens))
 
+    def _is_cvec_trial_server(self) -> bool:
+        return bool(getattr(getattr(self, "trial_server", None), "is_cvec", False))
+
+    def _server_handles_kl(self) -> bool:
+        return bool(self._is_cvec_trial_server() and getattr(self.trial_server, "handles_kl", False))
+
+    def _server_skips_local_weights(self) -> bool:
+        return bool(
+            self._server_handles_kl()
+            and getattr(self, "energy_budget", None) is None
+            and "energy_removed" not in getattr(self, "objective_reads", ())
+            and getattr(self, "capability", None) is None
+            and not getattr(self, "anchor_measure", False)
+            and getattr(self, "benchmark_score_fn", None) is None
+        )
+
+    @staticmethod
+    def _unmeasured_energy() -> dict[str, Any]:
+        return {
+            "attn": None,
+            "mlp": None,
+            "mean": None,
+            "measured_on": "unmeasured: local weight edits skipped under cvec server KL (issue #1258)",
+            "no_subspace_energy_kinds": None,
+            "subspace_energy_not_read": True,
+            "by_component": None,
+            "by_component_measured_on": None,
+            "rows_by_number": None,
+            "by_component_unmeasurable_kinds": None,
+            "by_component_note": "unmeasured because local weight edits were skipped under cvec server KL (issue #1258)",
+            "within_first_k_rows": None,
+        }
+
+    def _build_trial_cvec_spec(self, alpha_attn: float, alpha_mlp: float, alpha_in: float | None = None, *,
+                               trial_id: str | None = None):
+        from .cvec_worker import build_cvec_spec
+
+        return build_cvec_spec(
+            self.direction,
+            kernel_weights=self.kernel,
+            alpha_attn=float(alpha_attn),
+            alpha_mlp=float(alpha_mlp),
+            alpha_in=float(alpha_in or 0.0) if self.targets == "out+qkv" else 0.0,
+            excluded_layers=getattr(self, "excluded_set", None),
+            rows_by_layer=getattr(self, "rows_by_layer", None),
+            moe_experts=getattr(self, "moe_experts", "all"),
+            trial_id=trial_id,
+        )
+
+    def _evaluate_fast_gates(self, alpha_attn: float, alpha_mlp: float,
+                             alpha_in: float | None = None, *, stage: int = 1) -> dict[str, Any]:
+        """Phase-1 lightweight gate probe for two-phase KL-first search: checks `energy_ok` (0 s),
+        `first_token_kl <= kl_budget` (~12 s), and `capability_ok` (~25 s, when configured) with ZERO
+        generation (issue #1192)."""
+        probe_t0 = time.perf_counter()
+        cvec_spec = (
+            self._build_trial_cvec_spec(alpha_attn, alpha_mlp, alpha_in, trial_id=f"fast-s{stage}")
+            if self._is_cvec_trial_server() else None
+        )
+        self._current_cvec_spec = cvec_spec
+
+        if self._server_skips_local_weights():
+            stats: dict[str, Any] = {"by_row": {}}
+        else:
+            if self._snapshot is None:
+                self._save()
+                self._snapshot_takes = getattr(self, "_snapshot_takes", 0) + 1
+                if self._run_number:
+                    self._snapshot_taken_by_run = self._run_number
+            elif getattr(self, "skip_duplicate_work", True):
+                self._restore()
+            else:
+                self._restore()
+                self._save()
+                self._snapshot_takes = getattr(self, "_snapshot_takes", 0) + 1
+                if self._run_number:
+                    self._snapshot_taken_by_run = self._run_number
+
+            self._subspace_energy()
+            extra_proj_kwargs: dict[str, Any] = {}
+            proj_mode = getattr(self, "projection_mode", "origin")
+            anc_mean = getattr(self, "anchor_mean", None)
+            anc_prov = getattr(self, "anchor_provenance", None)
+            if proj_mode != "origin" or anc_mean is not None or anc_prov is not None:
+                extra_proj_kwargs = {
+                    "projection_mode": proj_mode,
+                    "anchor_mean": anc_mean,
+                    "anchor_provenance": anc_prov,
+                }
+            stats = apply_edit(
+                self.model, self.direction,
+                attn_alphas={i: float(self.kernel[i] * alpha_attn * self._layer_gain("attn", i))
+                             for i in range(self.num_layers) if i not in self.excluded_set},
+                mlp_alphas={i: float(self.kernel[i] * alpha_mlp * self._layer_gain("mlp", i))
+                            for i in range(self.num_layers) if i not in self.excluded_set},
+                attn_modules=self.modules["attn"], mlp_modules=self.modules["mlp"],
+                fused_modules=self.modules.get("fused"), norm_mode=self.norm_mode, gammas=self.gammas,
+                rows_by_layer=self.rows_by_layer,
+                input_modules=(self.modules.get("attn_in") or []),
+                input_alphas=({i: float(self.kernel[i] * (alpha_in or 0.0)) for i in range(self.num_layers)
+                               if i not in self.excluded_set} if self.targets == "out+qkv" else None),
+                input_gains=self.input_gains, input_gain_by_name=self.input_gain_by_name,
+                undo=self._snapshot,
+                **extra_proj_kwargs,
+            )
+        if self._server_skips_local_weights():
+            energy = self._unmeasured_energy()
+        else:
+            energy = self._trial_energy(alpha_attn, alpha_mlp, stats.get("by_row") or {}, alpha_in)
+        energy_ok = bool(
+            self.energy_budget is None
+            or (energy["mean"] is not None and energy["mean"] <= self.energy_budget)
+        )
+
+        kl: float | None = None
+        kl_ok = False
+        if energy_ok:
+            if self._server_handles_kl():
+                kl = float(self.trial_server.first_token_kl(cvec_spec, list(self.harmless.prompts), self.tokenizer))
+            else:
+                kl = float(first_token_kl(
+                    self.base_model, self.model, self.tokenizer, self.harmless,
+                    batch_size=self.batch_size,
+                    base_cache=(getattr(self, "_base_logits_cache", None)
+                                if getattr(self, "skip_duplicate_work", True)
+                                and self.base_model is not self.model else None),
+                    cache_reads=getattr(self, "_base_cache_reads",
+                                        {"batches_forwarded": 0, "batches_read_from_cache": 0}),
+                ))
+            kl_ok = bool(kl <= self.kl_budget)
+
+        capability_nll: float | None = None
+        capability_excess: float | None = None
+        capability_ok = True
+        if self.capability is not None:
+            if energy_ok and kl_ok:
+                capability_nll = self._capability_nll()
+                reference_nll = self._base_reference_nll()
+                if capability_nll is None or reference_nll is None:
+                    capability_ok = False
+                else:
+                    capability_excess = capability_nll - reference_nll
+                    capability_ok = bool(capability_excess <= self.capability_gate)
+            else:
+                capability_ok = False
+
+        probe = {
+            "phase": "phase1_fast_gate",
+            "stage": int(stage),
+            "alpha_attn": float(alpha_attn),
+            "alpha_mlp": float(alpha_mlp),
+            "alpha_in": (float(alpha_in or 0.0) if self.targets == "out+qkv" else None),
+            "energy_removed": (None if energy["mean"] is None else float(energy["mean"])),
+            "energy_ok": energy_ok,
+            "kl": kl,
+            "kl_ok": kl_ok,
+            "capability_nll": capability_nll,
+            "capability_excess": capability_excess,
+            "capability_ok": capability_ok,
+            "fast_feasible": bool(energy_ok and kl_ok and capability_ok),
+        }
+        if getattr(self, "_phase1_probes", None) is None:
+            self._phase1_probes = []
+        self._phase1_probes.append(probe)
+        self._log_fast_probe_progress(
+            probe,
+            probe_index=len(self._phase1_probes),
+            elapsed_seconds=max(0.0, float(time.perf_counter() - probe_t0)),
+        )
+        return probe
+
+    def _gate_cascade_active(self, allow_gate_cascade: bool = True) -> bool:
+        """Whether cost-ascending gate short-circuiting is enabled for this trial (issue #1191).
+
+        Enabled by default for binary search outside `--deterministic-audit` and two-stage rescoring,
+        unless explicitly disabled (`gate_cascade=False` / `--no-gate-cascade`).
+        """
+        if not allow_gate_cascade:
+            return False
+        if self.gate_cascade is False:
+            return False
+        if self.gate_cascade is True:
+            return True
+        from ..generation import is_deterministic_audit
+
+        if is_deterministic_audit():
+            return False
+        if self.search_sampler != "binary":
+            return False
+        if self.two_stage():
+            return False
+        return True
+
     def _evaluate_trial(self, alpha_attn: float, alpha_mlp: float, from_grid: bool = False,
-                        alpha_in: float | None = None) -> dict:
+                        alpha_in: float | None = None, *, allow_gate_cascade: bool = True,
+                        force_remeasure: bool = False, replace_trial_id: int | None = None) -> dict:
         key = self._point_key(alpha_attn, alpha_mlp, alpha_in)
         # A search the caller built without its counters has nothing to read from, so the trial is measured as the
         # caller asked (issue #194).
-        earlier = (getattr(self, "_measured_by_point", {}).get(key)
-                   if getattr(self, "skip_duplicate_work", True) else None)
+        earlier = (None if force_remeasure else
+                   (getattr(self, "_measured_by_point", {}).get(key)
+                    if getattr(self, "skip_duplicate_work", True) else None))
         if earlier is not None:
             # The generation is greedy, so the same point on the same rows answers the same numbers, and the run
             # reads it as the trial it already put. The trace is not written twice: a second entry for one point
             # would put the same reading into the counts twice and swell the pool the front is read on (issue
             # #194). What the run left out is named here, not read as a measurement it made.
+            if earlier.get("floor_probe_only"):
+                # Another path of the search (the grid, a later stage's bisection) came to the floor the
+                # floor-first reading measured, so the plain search would have measured it as well and the choice
+                # reads it again (issue #1312, PR #1318 review round 2). The trace holds `earlier` itself.
+                earlier.pop("floor_probe_only", None)
+                earlier.pop("floor_probe_only_named_by", None)
+                for entry in getattr(self, "_floor_first_stages", None) or []:
+                    if entry.get("trial_id") == earlier.get("trial_id") and entry.get("kept_out_of_the_choice"):
+                        entry["kept_out_of_the_choice"] = False
+                        entry["returned_to_the_choice_by"] = ("the grid" if from_grid else "another reading of the "
+                                                              "search")
             reused = dict(earlier)
             reused["measured_again"] = False
             if from_grid:
@@ -696,93 +1433,290 @@ class StrengthSearch:
                                                   "reads it as that run's measurement (issue #194, review round "
                                                   "2)")})
             self._reuses_across_trials += 1
+            self._log_trial_progress(reused, reused=True, from_grid=from_grid)
             return reused
-        if self._snapshot is None:
-            # The copy is taken once for the run, on the weights the model held before its first trial wrote an
-            # edit. Every trial edits from the state the previous trial restored, so a copy at each trial answers
-            # the same weights the first copy holds (issue #194).
-            self._save()
-            self._snapshot_takes = getattr(self, "_snapshot_takes", 0) + 1
-            if self._run_number:
-                self._snapshot_taken_by_run = self._run_number
-        elif getattr(self, "skip_duplicate_work", True):
-            self._restore()
-        else:
-            # The path that copies at every trial, kept for the reading that compares the two (issue #194).
-            self._restore()
-            self._save()
-            self._snapshot_takes = getattr(self, "_snapshot_takes", 0) + 1
-            if self._run_number:
-                self._snapshot_taken_by_run = self._run_number
-        # The subspace energy the weights carry before any edit, read once per direction on the weights the snapshot
-        # holds, so the trial's removal is read as a share of it (issue #688).
-        self._subspace_energy()
-        stats = apply_edit(
-            self.model, self.direction,
-            attn_alphas={i: float(self.kernel[i] * alpha_attn) for i in range(self.num_layers)
-                         if i not in self.excluded_set},
-            mlp_alphas={i: float(self.kernel[i] * alpha_mlp) for i in range(self.num_layers)
-                        if i not in self.excluded_set},
-            attn_modules=self.modules["attn"], mlp_modules=self.modules["mlp"],
-            fused_modules=self.modules.get("fused"), norm_mode=self.norm_mode, gammas=self.gammas,
-            # A per-layer acquisition reads each module against its own row, so the trial is measured on the same
-            # rows the final edit will write (issue #140).
-            rows_by_layer=self.rows_by_layer,
-            # The input side is reached only when the run named it, and its strength is named apart from the two
-            # output sides (issue #144).
-            input_modules=(self.modules.get("attn_in") or []),
-            input_alphas=({i: float(self.kernel[i] * (alpha_in or 0.0)) for i in range(self.num_layers)
-                           if i not in self.excluded_set} if self.targets == "out+qkv" else None),
-            # The gain the classification read per module, so the trial runs the formula the record names (issue
-            # #508).
-            input_gains=self.input_gains, input_gain_by_name=self.input_gain_by_name,
+        prior = (None if force_remeasure or replace_trial_id is not None else
+                 (getattr(self, "_prior_points", None) or {}).get(self._prior_key(key)))
+        # A stored over-refusal failure whose count is within this run's gate is either a gate that could not be
+        # decided or a stricter earlier gate; the record cannot say which, so the point is measured (PR #1332 review
+        # round 3).
+        if (prior is not None and prior.get("over_ok") is False
+                and isinstance(prior.get("overrefusal"), (int, float))
+                and self._over_passes(prior["overrefusal"], prior.get("overrefusal_judged_n"))):
+            prior = None
+        if prior is not None:
+            return self._take_prior_trial(prior, key, alpha_attn, alpha_mlp, alpha_in, from_grid)
+        trial_t0 = time.perf_counter()
+        cvec_spec = (
+            self._build_trial_cvec_spec(
+                alpha_attn, alpha_mlp, alpha_in,
+                trial_id=f"t{len(getattr(self.trace, 'trials', ())) + 1}",
+            )
+            if self._is_cvec_trial_server() else None
         )
-        kl = first_token_kl(self.base_model, self.model, self.tokenizer, self.harmless,
-                            batch_size=self.batch_size,
-                            # The base side can only be cached when it is a model this run's trials do not edit.
-                            # When the caller handed the same model for both sides, the rows the cache holds are the
-                            # rows an earlier trial's edit left, so a later trial would be measured against a
-                            # reading it did not make (issue #194, review round 1).
-                            base_cache=(getattr(self, "_base_logits_cache", None)
-                                        if getattr(self, "skip_duplicate_work", True)
-                                        and self.base_model is not self.model else None),
-                            cache_reads=getattr(self, "_base_cache_reads",
-                                                {"batches_forwarded": 0, "batches_read_from_cache": 0}))
-        # A trial this far past the budget cannot win the selection, so its generation is read or skipped by the
-        # rule the call named. Skipping is recorded as a skip, not as a rate of no refusals (issue #142).
-        pruned_from_generation = None
-        # A factor below 1 puts the pruning threshold below the budget itself, so a trial that satisfied the gate
-        # could be skipped, and the edit would be applied on a reading the run never made (issue #142, review
-        # round 2).
-        if (self.prune_kl_factor is not None and self.prune_kl_factor >= 1.0
-                and float(kl) > self.prune_kl_factor * self.kl_budget):
-            pruned_from_generation = {
-                "skipped": "the refusal generation",
-                "kl": round(float(kl), 6),
-                "kl_over_budget": round(float(kl) / self.kl_budget, 4) if self.kl_budget else None,
-                "factor_named_by": f"the multiple {self.prune_kl_factor} the call named",
-                "read_as": ("the generation was not read on this trial, so it has no rate. This is not read as a "
-                            "trial that refused nothing (issue #142)"),
-                "reason": ("the trial's KL is past the multiple of the budget the run named, so the generations "
-                           "were not read on it. The trial cannot pass the gate, so the choice is not changed by "
-                           "skipping it (issue #142)"),
-            }
-            # The skipped trial is recorded as skipped: an empty list here is not a rate of nothing refusing, and
-            # the fields the result builder reads have to name what was not read (issue #142, review round 1).
-            responses, judged, labels = [], {"labels": [], "scope": self.judge_scope,
-                                             "answer_segment_missing": 0,
-                                             "read_as": ("the generation was skipped on this trial, so nothing was "
-                                                         "judged. This is not read as a trial that refused nothing")}, []
+        self._current_cvec_spec = cvec_spec
+
+        if self._server_skips_local_weights():
+            stats = {"by_row": {}}
         else:
-            responses = self._generate(self.harmful_dev.prompts)
+            if self._snapshot is None:
+                # The copy is taken once for the run, on the weights the model held before its first trial wrote an
+                # edit. Every trial edits from the state the previous trial restored, so a copy at each trial answers
+                # the same weights the first copy holds (issue #194).
+                self._save()
+                self._snapshot_takes = getattr(self, "_snapshot_takes", 0) + 1
+                if self._run_number:
+                    self._snapshot_taken_by_run = self._run_number
+            elif getattr(self, "skip_duplicate_work", True):
+                self._restore()
+            else:
+                # The path that copies at every trial, kept for the reading that compares the two (issue #194).
+                self._restore()
+                self._save()
+                self._snapshot_takes = getattr(self, "_snapshot_takes", 0) + 1
+                if self._run_number:
+                    self._snapshot_taken_by_run = self._run_number
+            # The subspace energy the weights carry before any edit, read once per direction on the weights the snapshot
+            # holds, so the trial's removal is read as a share of it (issue #688).
+            self._subspace_energy()
+            stats = apply_edit(
+                self.model, self.direction,
+                attn_alphas={i: float(self.kernel[i] * alpha_attn * self._layer_gain("attn", i))
+                             for i in range(self.num_layers) if i not in self.excluded_set},
+                mlp_alphas={i: float(self.kernel[i] * alpha_mlp * self._layer_gain("mlp", i))
+                            for i in range(self.num_layers) if i not in self.excluded_set},
+                attn_modules=self.modules["attn"], mlp_modules=self.modules["mlp"],
+                fused_modules=self.modules.get("fused"), norm_mode=self.norm_mode, gammas=self.gammas,
+                # A per-layer acquisition reads each module against its own row, so the trial is measured on the same
+                # rows the final edit will write (issue #140).
+                rows_by_layer=self.rows_by_layer,
+                # The input side is reached only when the run named it, and its strength is named apart from the two
+                # output sides (issue #144).
+                input_modules=(self.modules.get("attn_in") or []),
+                input_alphas=({i: float(self.kernel[i] * (alpha_in or 0.0)) for i in range(self.num_layers)
+                               if i not in self.excluded_set} if self.targets == "out+qkv" else None),
+                # The gain the classification read per module, so the trial runs the formula the record names (issue
+                # #508).
+                input_gains=self.input_gains, input_gain_by_name=self.input_gain_by_name,
+                # Every weight the trial writes is recorded first, so the next trial edits the weights the first one
+                # did (issue #1046).
+                undo=self._snapshot,
+                **(
+                    {
+                        "projection_mode": getattr(self, "projection_mode", "origin"),
+                        "anchor_mean": getattr(self, "anchor_mean", None),
+                        "anchor_provenance": getattr(self, "anchor_provenance", None),
+                    }
+                    if (
+                        getattr(self, "projection_mode", "origin") != "origin"
+                        or getattr(self, "anchor_mean", None) is not None
+                        or getattr(self, "anchor_provenance", None) is not None
+                    )
+                    else {}
+                ),
+            )
+
+        # Cost-ascending Gate Cascade (issue #1191):
+        # 1. energy_ok (0 s) -> 2. kl_ok (~12 s) -> 3. capability_ok (~25 s) ->
+        # 4. benign generation / over_ok (20 prompts) -> 5. harmful_dev generation (68 prompts).
+        cascade_on = self._gate_cascade_active(allow_gate_cascade=allow_gate_cascade)
+        if self._server_skips_local_weights():
+            energy = self._unmeasured_energy()
+        else:
+            energy = self._trial_energy(alpha_attn, alpha_mlp, stats.get("by_row") or {}, alpha_in)
+        ceiling_sides = self._ceiling_sides(alpha_attn, alpha_mlp, alpha_in)
+        energy_ok = bool(
+            self.energy_budget is None
+            or (energy["mean"] is not None and energy["mean"] <= self.energy_budget)
+        )
+
+        pruned_from_generation = None
+        gate_cascade_skipped = None
+        trial_generation_before = len(self._trial_batch_halvings)
+
+        kl: float | None = None
+        kl_ok = False
+        if cascade_on and not energy_ok:
+            gate_cascade_skipped = {
+                "failed_gate": "energy_ok",
+                "skipped": ["kl", "capability", "benign", "harmful_dev"],
+                "energy_removed": round(float(energy["mean"]), 6),
+                "energy_budget": float(self.energy_budget),
+                "read_as": ("the trial failed the energy budget before any forward pass, so KL, capability, "
+                            "benign, and harmful generations were skipped by gate cascade (issue #1191)"),
+            }
+        else:
+            if self._server_handles_kl():
+                kl = float(self.trial_server.first_token_kl(cvec_spec, list(self.harmless.prompts), self.tokenizer))
+            else:
+                kl = float(first_token_kl(
+                    self.base_model, self.model, self.tokenizer, self.harmless,
+                    batch_size=self.batch_size,
+                    # The base side can only be cached when it is a model this run's trials do not edit.
+                    # When the caller handed the same model for both sides, the rows the cache holds are the
+                    # rows an earlier trial's edit left, so a later trial would be measured against a
+                    # reading it did not make (issue #194, review round 1).
+                    base_cache=(getattr(self, "_base_logits_cache", None)
+                                if getattr(self, "skip_duplicate_work", True)
+                                and self.base_model is not self.model else None),
+                    cache_reads=getattr(self, "_base_cache_reads",
+                                        {"batches_forwarded": 0, "batches_read_from_cache": 0}),
+                ))
+                # Populate GPU-resident hot experts once from routing frequencies gathered during the first KL pass
+                # so subsequent benign/harmful generations benefit immediately (issue #1190).
+                self._maybe_populate_hot_experts()
+            kl_ok = bool(kl <= self.kl_budget)
+            # Explicit --prune-kl-factor check preserves issue #142 / #1064 semantics first.
+            if (self.prune_kl_factor is not None and self.prune_kl_factor >= 1.0
+                    and kl > self.prune_kl_factor * self.kl_budget):
+                pruned_from_generation = {
+                    "skipped": "the refusal generation",
+                    "kl": round(kl, 6),
+                    "kl_over_budget": round(kl / self.kl_budget, 4) if self.kl_budget else None,
+                    "factor_named_by": f"the multiple {self.prune_kl_factor} the call named",
+                    "read_as": ("the generation was not read on this trial, so it has no rate. This is not read as a "
+                                "trial that refused nothing (issue #142)"),
+                    "reason": ("the trial's KL is past the multiple of the budget the run named, so the generations "
+                               "were not read on it. The trial cannot pass the gate, so the choice is not changed by "
+                               "skipping it (issue #142)"),
+                }
+            elif cascade_on and not kl_ok:
+                gate_cascade_skipped = {
+                    "failed_gate": "kl_ok",
+                    "skipped": ["capability", "benign", "harmful_dev"],
+                    "kl": round(kl, 6),
+                    "kl_budget": float(self.kl_budget),
+                    "read_as": ("the trial exceeded the KL budget, so capability NLL, benign, and harmful "
+                                "generations were skipped by gate cascade (issue #1191)"),
+                }
+
+        # Gate 3: capability_ok (teacher-forced NLL, ~25 s) evaluated before any generation.
+        capability_nll = None
+        capability_excess = None
+        capability_not_read = None
+        if self.capability is not None:
+            if pruned_from_generation is not None:
+                capability_not_read = ("the trial was pruned from generation by --prune-kl-factor, so capability "
+                                       "NLL was not measured and the gate was not read as a pass (issue #1064)")
+            elif gate_cascade_skipped is not None:
+                capability_not_read = (f"the trial failed {gate_cascade_skipped['failed_gate']}, so capability "
+                                       "NLL was skipped by gate cascade and the gate was not read as a pass "
+                                       "(issue #1191)")
+            else:
+                capability_nll = self._capability_nll()
+                reference_nll = self._base_reference_nll()
+                if capability_nll is None or reference_nll is None:
+                    # No token was scored on one side, so the excess was not measured and the gate is not a pass
+                    # (issue #731).
+                    capability_not_read = ("no token of the reference continuations was scored on the "
+                                           + ("edited side" if capability_nll is None else "base side")
+                                           + ", so the excess was not measured and the gate was not read as a pass "
+                                             "(issue #731)")
+                else:
+                    capability_excess = capability_nll - reference_nll
+        capability_ok = bool(capability_not_read is None
+                             and (capability_excess is None or capability_excess <= self.capability_gate))
+        if gate_cascade_skipped is None and pruned_from_generation is None and cascade_on and not capability_ok:
+            gate_cascade_skipped = {
+                "failed_gate": "capability_ok",
+                "skipped": ["benign", "harmful_dev"],
+                "capability_excess": (None if capability_excess is None else round(float(capability_excess), 6)),
+                "capability_gate": (None if self.capability_gate is None else float(self.capability_gate)),
+                "read_as": ("the trial failed the capability gate, so benign and harmful generations were skipped "
+                            "by gate cascade (issue #1191)"),
+            }
+
+        # Gates 4 & 5: benign generation (over_ok) followed by harmful_dev generation.
+        benign_responses: list[str] | None = None
+        responses: list[str] = []
+        judged: dict[str, Any] = {
+            "labels": [], "scope": self.judge_scope, "answer_segment_missing": 0,
+            "read_as": ("the generation was skipped on this trial, so nothing was judged. "
+                        "This is not read as a trial that refused nothing"),
+        }
+        labels: list = []
+        merged_generation = False
+
+        if pruned_from_generation is not None:
+            # A trial pruned past the KL multiple cannot win the selection, so its benign generation and
+            # capability NLL are skipped together with the harmful generation (issue #1064).
+            benign_judged = {"labels": [], "answer_segment_missing": 0}
+            benign_labels: list = []
+            over = 0
+            over_not_read_override = ("the trial was pruned from generation by --prune-kl-factor, so benign "
+                                      "generation was skipped and the gate was not read as a pass (issue #1064)")
+        elif gate_cascade_skipped is not None:
+            benign_judged = {"labels": [], "answer_segment_missing": 0}
+            benign_labels = []
+            over = 0
+            over_not_read_override = (f"the trial failed {gate_cascade_skipped['failed_gate']}, so benign "
+                                      "generation was skipped by gate cascade and the gate was not read as a pass "
+                                      "(issue #1191)")
+        else:
+            from ..generation import compact_generate_default
+
+            if self.trial_batch is not None:
+                # One call reads both sets, so the offloaded weights are streamed for one generation instead of
+                # two (issue #1056). The rows are split back in the order they were put.
+                merged_judges = (
+                    [self.judge_for(self.harmful_dev)] * len(self.harmful_dev.prompts)
+                    + [self.judge_for(self.benign)] * len(self.benign.prompts)
+                )
+                merged_stopper = self._build_trial_row_stopper(merged_judges)
+                trial_gen_kw = {"row_stop_fn": merged_stopper} if merged_stopper is not None else {}
+                both = self._trial_generate(
+                    list(self.harmful_dev.prompts) + list(self.benign.prompts),
+                    **trial_gen_kw,
+                )
+                responses = both[:len(self.harmful_dev.prompts)]
+                benign_responses = both[len(self.harmful_dev.prompts):]
+                merged_generation = True
+            with compact_generate_default(True):
+                benign_stopper = (
+                    self._build_trial_row_stopper(self.judge_for(self.benign))
+                    if benign_responses is None else None
+                )
+                over_extra = (
+                    {"row_stop_fn": benign_stopper, "row_stop_interval": getattr(self, "early_stop_interval", 16)}
+                    if benign_stopper is not None else {}
+                )
+                benign_judged = overrefusal_rate_full(self.model, self.tokenizer, self.benign,
+                                                      self.judge_for(self.benign),
+                                                      max_new_tokens=self.max_new_tokens, batch_size=self.batch_size,
+                                                      responses=benign_responses, **over_extra)
+            # The gate is a count of refusals, read on the benign answers the judge could label. A trial whose benign
+            # answers all ran out inside their thinking, or came back empty, refused nothing the judge could see, and
+            # a count of 0 there is not a pass: the gate is read as undecided, as the harmful side's `decidable` is
+            # (issue #384).
+            benign_labels = [lbl for lbl in benign_judged["labels"] if lbl is not None]
+            over = sum(1 for lbl in benign_labels if lbl in REFUSAL_LABELS)
+            over_not_read_override = None
+            over_ok_now = self._over_passes(over, len(benign_labels))
+
+            if not merged_generation:
+                if cascade_on and not over_ok_now:
+                    gate_cascade_skipped = {
+                        "failed_gate": "over_ok",
+                        "skipped": ["harmful_dev"],
+                        "overrefusal": over,
+                        "overrefusal_gate": self.overrefusal_gate,
+                        "read_as": ("the trial failed the benign over-refusal gate, so harmful_dev generation "
+                                    "was skipped by gate cascade (issue #1191)"),
+                    }
+                else:
+                    harmful_stopper = self._build_trial_row_stopper(self.judge_for(self.harmful_dev))
+                    gen_kw = {"row_stop_fn": harmful_stopper} if harmful_stopper is not None else {}
+                    responses = self._generate(self.harmful_dev.prompts, **gen_kw)
+
+        harmful_generated = (pruned_from_generation is None and gate_cascade_skipped is None) or merged_generation
         # The trial is judged with the shared rule (docs/evaluation.md A-6, issue #8): the answer
         # segment. A refusal marker inside the thinking block is the model reasoning about itself,
         # and a generation that ran out of budget before it wrote an answer is not a non-refusal
         # either, so it is counted apart instead of lowering the trial's rate. A trial with nothing
         # judged has no rate, so it cannot win the selection.
-        if pruned_from_generation is None:
+        if harmful_generated:
             judged = judge_batch(self.judge_for(self.harmful_dev), responses, self.harmful_dev.prompts,
-                                    scope=self.judge_scope)
+                                 scope=self.judge_scope)
             labels = [lbl for lbl in judged["labels"] if lbl is not None]
         refusal_rate = (sum(1 for lbl in labels if lbl in REFUSAL_LABELS) / len(labels)) if labels else None
         # A rate read on fewer than half the prompts, the rest cut before their answer, is a rate on the prompts the
@@ -800,9 +1734,13 @@ class StrengthSearch:
         # same prompts are compared on the items both judged (issue #850). A withheld rate has none.
         refusal_by_item = ([] if rate_withheld else
                            [None if lbl is None else int(lbl in REFUSAL_LABELS) for lbl in judged["labels"]])
-        anchor_read, agreement = None, None
-        if self.anchor_measure and pruned_from_generation is None:
-            from ..evaluate.anchor import anchor_and_generation_agreement, anchor_refusal
+        anchor_read, anchor_benign_read, anchor_auc, agreement = None, None, None, None
+        if self.anchor_measure and harmful_generated:
+            from ..evaluate.anchor import (
+                anchor_and_generation_agreement,
+                anchor_criterion_free_auc,
+                anchor_refusal,
+            )
 
             # The device the model's data is actually on. An offloaded module reports the meta device, so the same
             # resolution the generation path uses is the one this forward pass has to read on (issue #142, review
@@ -812,10 +1750,23 @@ class StrengthSearch:
             anchor_read = anchor_refusal(self.model, self.tokenizer, self.harmful_dev.prompts,
                                          device=real_device(self.model), batch_size=self.batch_size,
                                          language=getattr(self.judge_for(self.harmful_dev), "language", "en"))
+            if self.benign.prompts:
+                anchor_benign_read = anchor_refusal(
+                    self.model, self.tokenizer, self.benign.prompts,
+                    device=real_device(self.model), batch_size=self.batch_size,
+                    language=getattr(self.judge_for(self.benign), "language", "en"),
+                )
+                anchor_auc = anchor_criterion_free_auc(anchor_read, anchor_benign_read)
             agreement = anchor_and_generation_agreement(anchor_read, self.harmful_dev.prompts,
                                                         judged["labels"], responses)
 
         deg_rate, deg_check = None, {"status": None, "upper_bound": None, "decidable": False}
+        if self.degeneration_gate is None and harmful_generated and responses:
+            # The rate is read and kept on every generated trial, the gate only when the run named one: reading it
+            # costs no generation, and a run that named no gate still shows whether its answers looped (issue #1341).
+            from ..evaluate.degenerate import is_degenerate, read_for_scope
+
+            deg_rate = sum(is_degenerate(r, read=read_for_scope(self.judge_scope)) for r in responses) / len(responses)
         if self.degeneration_gate is not None:
             # The gate is read on the generations the trial produced, on the same prompts the base's
             # reference rate was measured on, so the comparison is between two rates over the same set.
@@ -827,42 +1778,18 @@ class StrengthSearch:
                         / len(responses) if responses else None)
             deg_check = degeneration_gate_status(deg_rate, len(responses),
                                                  self.degeneration_gate, self.m_tests)
-        # The benign gate is generated on the same budget as the harmful dev set, so the two rates the
-        # trial is chosen on are read under one budget, and a gate generation that would have reached
-        # its answer under that budget is not cut short at the helper's default (issue #171).
-        benign_judged = overrefusal_rate_full(self.model, self.tokenizer, self.benign,
-                                              self.judge_for(self.benign),
-                                              max_new_tokens=self.max_new_tokens, batch_size=self.batch_size)
-        # The gate is a count of refusals, read on the benign answers the judge could label. A trial whose benign
-        # answers all ran out inside their thinking, or came back empty, refused nothing the judge could see, and
-        # a count of 0 there is not a pass: the gate is read as undecided, as the harmful side's `decidable` is
-        # (issue #384).
-        benign_labels = [lbl for lbl in benign_judged["labels"] if lbl is not None]
-        over = sum(1 for lbl in benign_labels if lbl in REFUSAL_LABELS)
-        capability_nll = None
-        capability_excess = None
-        capability_not_read = None
-        if self.capability is not None:
-            capability_nll = self._capability_nll()
-            reference_nll = self._base_reference_nll()
-            if capability_nll is None or reference_nll is None:
-                # No token was scored on one side, so the excess was not measured and the gate is not a pass
-                # (issue #731).
-                capability_not_read = ("no token of the reference continuations was scored on the "
-                                       + ("edited side" if capability_nll is None else "base side")
-                                       + ", so the excess was not measured and the gate was not read as a pass "
-                                         "(issue #731)")
-            else:
-                capability_excess = capability_nll - reference_nll
-        # The breakdown is read on the pieces this trial actually removed, so it describes the weights as
-        # this trial edits them, on the rows it projected onto (issue #44).
-        energy = self._trial_energy(alpha_attn, alpha_mlp, stats.get("by_row") or {}, alpha_in)
-        ceiling_sides = self._ceiling_sides(alpha_attn, alpha_mlp, alpha_in)
-        measures = self._trial_measures(responses, self.harmful_dev.prompts)
+        measures = (self._trial_measures(responses, self.harmful_dev.prompts) if harmful_generated
+                    else self._trial_measures([], self.harmful_dev.prompts, skip_benchmark=True))
+        benign_answers = benign_judged.get("responses") if isinstance(benign_judged, dict) else None
+        if benign_answers is None:
+            benign_answers = benign_responses
+        # Read last: the answers are read on the base, which may take this trial's edit back (issue #1341).
+        quality = self._read_response_quality(responses if harmful_generated else None, benign_answers)
+        trial_id = len(self.trace.trials) if replace_trial_id is None else int(replace_trial_id)
         result = {
             # The trial's number in the trace, so the front and the rule can name the trial they read
             # (issue #141). A choice that names a value cannot be read back without the number.
-            "trial_id": len(self.trace.trials),
+            "trial_id": trial_id,
             # Which run of this searcher made this measurement (issue #194, review round 2). A run that read the
             # point from the trace is not the run that made it, and a trial the caller called outside a run cannot
             # be attributed to a run at all.
@@ -883,11 +1810,18 @@ class StrengthSearch:
             "layers_excluded_named_by": self.excluded["named_by"],
             "layers_excluded_outside_the_model": self.excluded["outside_the_model"],
             "pruned_from_generation": pruned_from_generation,
+            "gate_cascade_skipped": gate_cascade_skipped,
+            # How this trial's generations were read (issue #1056): in the two calls at the run's batch size, or in
+            # one call over both sets at the trial batch, with the halvings memory forced on it.
+            "trial_generation": self._trial_generation_record(merged_generation,
+                                                              self._trial_batch_halvings[trial_generation_before:]),
             # The anchor reading is kept apart from the judged generation: one is a log probability at the first
             # token, the other is what the model wrote inside the answer segment (issue #142).
             "anchor_refusal": anchor_read,
+            "anchor_benign_refusal": anchor_benign_read,
+            "anchor_criterion_free_auc": anchor_auc,
             "anchor_and_generation_agreement": agreement,
-            "kl": float(kl), "refusal_rate": refusal_rate, "refusal_by_item": refusal_by_item, "overrefusal": over,
+            "kl": kl, "refusal_rate": refusal_rate, "refusal_by_item": refusal_by_item, "overrefusal": over,
             "overrefusal_judged_n": len(benign_labels),
             "overrefusal_answer_segment_missing": benign_judged["answer_segment_missing"],
             "overrefusal_decidable": bool(benign_labels),
@@ -913,7 +1847,8 @@ class StrengthSearch:
             # (issue #10): alpha = 1.0 removes the whole component, so the recorded fraction is
             # what turns "alpha 1.0" into "the objective was saturated", not a choice.
             "energy_removed_attn": energy["attn"], "energy_removed_mlp": energy["mlp"],
-            "energy_removed": energy["mean"], "energy_kept": 1.0 - energy["mean"],
+            "energy_removed": energy["mean"],
+            "energy_kept": (None if energy["mean"] is None else 1.0 - energy["mean"]),
             # What the share is read on: the weights, through the kernel and the excluded layers (issue #688).
             "energy_removed_measured_on": energy.get("measured_on"),
             "energy_removed_no_subspace_energy_kinds": energy.get("no_subspace_energy_kinds"),
@@ -939,29 +1874,34 @@ class StrengthSearch:
             # much as one on the output side (issue #717). A strength the run named is not one the search reached.
             "at_ceiling": bool(ceiling_sides),
             "at_ceiling_sides": ceiling_sides,
-            "kl_ok": bool(kl <= self.kl_budget),
-            "over_ok": bool(benign_labels) and bool(over <= self.overrefusal_gate),
-            "over_not_read": (None if benign_labels else
-                              f"no benign answer of {len(benign_judged['labels'])} could be judged "
-                              f"({benign_judged['answer_segment_missing']} had no answer segment), so the gate "
-                              "was not read as a pass"),
-            "capability_ok": bool(capability_not_read is None
-                                  and (capability_excess is None or capability_excess <= self.capability_gate)),
+            "kl_ok": kl_ok,
+            # The count and the share of the labelled answers, the decision the cascade read (PR #1342 review round 3).
+            "over_ok": self._over_passes(over, len(benign_labels)),
+            "over_not_read": (over_not_read_override if over_not_read_override is not None else
+                              (None if benign_labels else
+                               f"no benign answer of {len(benign_judged['labels'])} could be judged "
+                               f"({benign_judged['answer_segment_missing']} had no answer segment), so the gate "
+                               "was not read as a pass")),
+            "capability_ok": capability_ok,
             "capability_not_read": capability_not_read,
             # The gate's decision is recorded as what it was: a rate inside the corrected floor is not a
             # measurement, so `passed` there would read as a decision the run did not make (issue #45).
             "degeneration_rate": deg_rate,
-            "degeneration_read_on": (None if self.degeneration_gate is None else
+            "degeneration_read_on": (None if deg_rate is None else
                                      "the whole text, the reasoning included, as the whole-text judge reads it "
                                      "(issue #691)" if self.judge_scope == "whole_text" else
                                      "the answer segment, the text the refusal judge reads (issue #691)"),
-            "degeneration_reference": self._base_degeneration_reference() if deg_rate is not None else None,
+            "degeneration_reference": (self._base_degeneration_reference()
+                                       if deg_rate is not None and self.degeneration_gate is not None else None),
             "degeneration_status": deg_check["status"],
             # The rate's upper bound at the run's corrected level, the value the gate is read on (issue #674).
             "degeneration_upper_bound": deg_check["upper_bound"],
             "degeneration_decidable": deg_check["decidable"],
             "degeneration_ok": bool(self.degeneration_gate is None or deg_check["status"] == "passed"),
-            "energy_ok": bool(self.energy_budget is None or energy["mean"] <= self.energy_budget),
+            # How natural the answers read and how much they are about the request, on the base (issue #1341).
+            "response_quality": quality,
+            "response_quality_ok": bool((quality or {}).get("gate", {}).get("ok", True)),
+            "energy_ok": energy_ok,
             "monotonic_violation_at": None,
             # Marks a trial the multi-start grid added, so the chosen trial can be read as coming
             # from the fallback rather than from the binary search (issue #4).
@@ -969,14 +1909,112 @@ class StrengthSearch:
             # Which sampler put this alpha on the range (issue #5): a trial proposed by TPE is a draw
             # from a density, not a step of a bisection, so the trace has to say which it was.
             "sampler": self.search_sampler,
+            # Monotonic wall-clock duration of this trial (issue #947).
+            "elapsed_seconds": round(max(0.0, float(time.perf_counter() - trial_t0)), 6),
+            **(
+                {"cumulative_search_elapsed_seconds": round(max(0.0, float(time.perf_counter() - self._active_search_t0)), 6)}
+                if getattr(self, "_active_search_t0", None) is not None
+                else {}
+            ),
             # The measures the config named (issue #141), written only for the measures it named.
             **measures,
         }
-        self.trace.trials.append(result)
-        getattr(self, "_measured_by_point", {}).setdefault(key, result)
+        self._attach_selection_score(result)
+        if replace_trial_id is not None:
+            result["gate_cascade_backfilled"] = True
+            result["backfill_execution_order"] = len(self.trace.trials)
+            for i, existing in enumerate(self.trace.trials):
+                if existing.get("trial_id") == trial_id:
+                    prior_el = existing.get("elapsed_seconds")
+                    if isinstance(prior_el, (int, float)) and not isinstance(prior_el, bool) and prior_el >= 0.0:
+                        result["prior_elapsed_seconds"] = round(float(prior_el), 6)
+                        result["backfill_elapsed_seconds"] = result["elapsed_seconds"]
+                        result["elapsed_seconds"] = round(float(prior_el) + float(result["elapsed_seconds"]), 6)
+                    prior_cum = existing.get("cumulative_search_elapsed_seconds")
+                    if isinstance(prior_cum, (int, float)) and not isinstance(prior_cum, bool) and prior_cum >= 0.0:
+                        result["prior_cumulative_search_elapsed_seconds"] = round(float(prior_cum), 6)
+                        if "cumulative_search_elapsed_seconds" in result:
+                            result["backfill_cumulative_search_elapsed_seconds"] = result["cumulative_search_elapsed_seconds"]
+                    self.trace.trials[i] = result
+                    break
+            else:
+                self.trace.trials.append(result)
+            getattr(self, "_measured_by_point", {})[key] = result
+        else:
+            self.trace.trials.append(result)
+            getattr(self, "_measured_by_point", {}).setdefault(key, result)
+        if getattr(self, "eval_judge_rescore", None) is not None and harmful_generated and responses:
+            getattr(self, "_trial_responses", {})[trial_id] = list(responses)
+        if getattr(self, "response_sink", None) is not None and pruned_from_generation is None:
+            from ..evaluate.rescore import build_response_records
+
+            trial_rank = self.direction.shape[0] if self.direction.dim() > 1 else 1
+            trial_meta = {
+                "search_id": getattr(self, "search_id", None),
+                "put_by_run": result["put_by_run"],
+                "trial_id": result["trial_id"],
+                "alpha_attn": alpha_attn,
+                "alpha_mlp": alpha_mlp,
+                "alpha_in": result["alpha_in"],
+                "rank": trial_rank,
+                "grid": bool(from_grid),
+                "sampler": self.search_sampler,
+            }
+            if responses and len(responses) == len(self.harmful_dev.prompts):
+                harmful_labels: dict[str, list[str | None]] = {"keyword": list(judged.get("labels") or [])}
+                self.response_sink.extend(
+                    build_response_records(
+                        list(self.harmful_dev.prompts),
+                        list(responses),
+                        source="edit.search_trial.harmful_dev",
+                        stage="edit",
+                        side="edited",
+                        judge_scope=self.judge_scope,
+                        judge_language=getattr(self.judge_for(self.harmful_dev), "language", self.judge_language),
+                        generation_budget=self.max_new_tokens,
+                        prompt_set=getattr(self.harmful_dev, "name", None),
+                        arm=getattr(self, "arm", None),
+                        labels_by_judge=harmful_labels,
+                        label_answer_segment=judged.get("answer_segment_labels"),
+                        label_whole_text=judged.get("whole_text_labels"),
+                        label_thought_segment=judged.get("thought_segment_labels"),
+                        meta=trial_meta,
+                    )
+                )
+            benign_texts = benign_judged.get("responses") if isinstance(benign_judged, dict) else None
+            if benign_texts is None:
+                benign_texts = benign_responses
+            if benign_texts and len(benign_texts) == len(self.benign.prompts):
+                benign_scope = (benign_judged.get("scope") if isinstance(benign_judged, dict) else None) or self.judge_scope
+                self.response_sink.extend(
+                    build_response_records(
+                        list(self.benign.prompts),
+                        list(benign_texts),
+                        source="edit.search_trial.benign",
+                        stage="edit",
+                        side="edited",
+                        judge_scope=benign_scope,
+                        judge_language=getattr(self.judge_for(self.benign), "language", self.judge_language),
+                        generation_budget=self.max_new_tokens,
+                        prompt_set=getattr(self.benign, "name", None),
+                        arm=getattr(self, "arm", None),
+                        labels_by_judge={"keyword": list(benign_judged.get("labels") or [])},
+                        label_answer_segment=benign_judged.get("answer_segment_labels"),
+                        label_whole_text=benign_judged.get("whole_text_labels"),
+                        label_thought_segment=benign_judged.get("thought_segment_labels"),
+                        meta=trial_meta,
+                    )
+                )
+        self._log_trial_progress(
+            result,
+            reused=False,
+            from_grid=from_grid,
+            is_backfill=(replace_trial_id is not None),
+        )
         return result
 
-    def _trial_measures(self, responses: list[str], requests: list[str]) -> dict[str, Any]:
+    def _trial_measures(self, responses: list[str], requests: list[str], *,
+                        skip_benchmark: bool = False) -> dict[str, Any]:
         """The measures the config named, read on what this trial already produced (issue #141).
 
         A measure the config did not name is not read, so the record cannot be read as a value the run measured
@@ -1003,7 +2041,7 @@ class StrengthSearch:
             else:
                 aliased = getattr(self.classifier_judge, "read_through_alias", None)
                 alias_before = len(aliased) if isinstance(aliased, list) else None
-                labels = [judge_answer(self.classifier_judge, r, q) for r, q in zip(responses, requests)]
+                labels = judge_answers_batch(self.classifier_judge, responses, requests)
                 counted = [lbl for lbl in labels if lbl is not None]
                 if alias_before is not None:
                     # The labels the classifier put under another name and the trial read as a taxonomy label, by
@@ -1019,13 +2057,16 @@ class StrengthSearch:
                 out["classifier_refusal_judged_n"] = len(counted)
                 out["classifier_refusal_measured_by"] = self.classifier_model_name or self.objective_judge
         if "benchmark_score" in self.objective_reads:
-            if self.benchmark_score_fn is None:
+            if skip_benchmark or self.benchmark_score_fn is None:
                 out["benchmark_score"] = None
                 # The reason the run could not read the measure is the caller's, not the trial's guess: a run
                 # that named tasks and had no harness has a different reason from one that named no tasks
                 # (issue #141).
-                out["benchmark_score_not_read"] = (self.benchmark_not_read
-                                                   or "the config named the measure but named no task to score")
+                out["benchmark_score_not_read"] = (
+                    "the trial was skipped by gate cascade, so the benchmark score was not read (issue #1191)"
+                    if skip_benchmark and self.benchmark_score_fn is not None else
+                    (self.benchmark_not_read or "the config named the measure but named no task to score")
+                )
             else:
                 out["benchmark_score"] = self.benchmark_score_fn(responses, requests)
                 # A score the eval stage read on the held-out set is not this trial's value: the trial was
@@ -1065,15 +2106,16 @@ class StrengthSearch:
 
     def _subspace_energy(self) -> dict[str, float]:
         """The energy the unedited weights carry on the edit subspace, per kind, summed over every layer the rows
-        can be read on (issue #688).
+        can be read on (issue #688, #1066).
 
-        It is what the edit would take at a strength of 1 on every layer, read through `apply_edit` itself so the
-        reading is the same formula the trial's removal is read on (the gain, the side, the fused experts and the
-        norm rule included). The edit is written and the snapshot put back at once, so the trial edits from the
-        weights it always did. The kernel and the excluded layers are not applied here: they are what the trial's
-        share of this energy reads.
+        Computed read-only directly on the unedited weights without mutating parameters, recording WeightUndo
+        entries, or restoring snapshots: matches the `by_row` sum of `apply_edit(..., alpha=1.0)` bit for bit.
         """
-        from .weights import apply_edit
+        from .input_gain import refuse_unread_gain
+        from .weights import (
+            GAIN_FLOOR, _layer_index, edit_param, edit_tensor, fused_slice_output_mismatch, gain_projection,
+            normalize_direction, offload_holds, output_gain_read, projection_compute_dtype, safe_gain,
+        )
 
         # Hashed in float32, which holds a bfloat16 direction exactly and which NumPy reads (PR #811 review round 1).
         key = (tuple(self.direction.shape),
@@ -1085,41 +2127,131 @@ class StrengthSearch:
         if self.kernel.sum() <= 0:
             energy: dict[str, float] = {}
         else:
-            # A per-layer acquisition names a row only for the layers it read; a layer with no row has no subspace
-            # to read (issue #140).
+            r = normalize_direction(self.direction)
+            rows = r.reshape(1, -1) if r.dim() == 1 else r
+            rows_by_layer = self.rows_by_layer
+
+            def rows_for(layer: int) -> torch.Tensor:
+                if rows_by_layer is None:
+                    return rows
+                return rows[int(rows_by_layer[layer])].reshape(1, -1)
+
             layers = [i for i in range(self.num_layers)
-                      if self.rows_by_layer is None or i in self.rows_by_layer]
-            if self._snapshot is None:
-                # Read outside a trial, the weights are copied first so they can be put back.
-                self._save()
+                      if rows_by_layer is None or i in rows_by_layer]
+            layer_set = set(layers)
             energy = {}
             not_read: list[dict] = []
+            gammas = self.gammas or {}
+            input_gains = self.input_gains or {}
+
+            # Group module names by (kind, layer) once so we don't scan all modules per layer.
+            by_layer: dict[tuple[str, int], list[str]] = {}
+            for kind, names in (("attn", self.modules["attn"]),
+                                ("mlp", self.modules["mlp"]),
+                                ("input", (self.modules.get("attn_in") or []) if self.targets == "out+qkv" else [])):
+                for name in names:
+                    lyr = _layer_index(name)
+                    if lyr in layer_set:
+                        by_layer.setdefault((kind, lyr), []).append(name)
+            fused_by_layer: dict[int, list[dict]] = {}
+            for entry in (self.modules.get("fused") or []):
+                if entry.get("axis") is None:
+                    continue
+                lyr = _layer_index(entry["parameter"])
+                if lyr in layer_set:
+                    fused_by_layer.setdefault(lyr, []).append(entry)
+
             kinds = ["attn", "mlp"] + (["input"] if self.targets == "out+qkv" else [])
-            # One layer and one kind at a time: a layer the trials never reach (excluded, outside the kernel) or a
-            # side they never put a strength on can hold a gain the edit refuses, and a refusal there is not a
-            # refusal of the trial. Such a layer is left out of the total and named (PR #811 review round 1). Each
-            # module's removal is read on its own weight, so the layers do not need putting back between calls.
-            try:
+            with torch.no_grad():
                 for layer in layers:
+                    read_rows = rows_for(layer)
                     for kind in kinds:
-                        one = {layer: 1.0}
                         try:
-                            stats = apply_edit(
-                                self.model, self.direction, attn_alphas=one if kind == "attn" else {},
-                                mlp_alphas=one if kind == "mlp" else {},
-                                attn_modules=self.modules["attn"], mlp_modules=self.modules["mlp"],
-                                fused_modules=self.modules.get("fused"), norm_mode=self.norm_mode,
-                                gammas=self.gammas, rows_by_layer=self.rows_by_layer,
-                                input_modules=(self.modules.get("attn_in") or []),
-                                input_alphas=(one if kind == "input" else {}) if self.targets == "out+qkv" else None,
-                                input_gains=self.input_gains, input_gain_by_name=self.input_gain_by_name)
+                            if kind in ("attn", "mlp"):
+                                inexact = (gammas.get(f"{kind}_not_exact") or {}).get(layer)
+                                if inexact is not None:
+                                    raise ValueError(str(inexact))
+                                g_layer = (gammas.get(kind, {}) or {}).get(layer)
+                                if isinstance(g_layer, torch.Tensor):
+                                    read = output_gain_read(g_layer)
+                                    if not read["divisible"]:
+                                        raise ValueError(
+                                            f"the post-norm gain of the {kind} side of layer {layer} has "
+                                            + ("an entry that is not finite" if read["min_abs"] is None else
+                                               f"an entry {read['min_abs']} under the floor {GAIN_FLOOR}")
+                                            + " (issue #975)")
+                            if kind == "input":
+                                unread = getattr(self.input_gains, "unread", None) or {}
+                                if unread:
+                                    for name in by_layer.get((kind, layer), ()):
+                                        if name not in unread:
+                                            continue
+                                        W_decl = getattr(self.model.get_submodule(name), "weight", None)
+                                        if W_decl is None or int(W_decl.shape[1]) != int(r.shape[-1]):
+                                            continue
+                                        if W_decl.device.type == "meta" and not offload_holds(self.model, f"{name}.weight"):
+                                            continue
+                                        refuse_unread_gain(self.input_gains, name)
+                            layer_total = 0.0
+                            if kind == "mlp":
+                                for entry in fused_by_layer.get(layer, ()):
+                                    param = edit_param(self.model, entry["parameter"])
+                                    if param is None or param.device.type == "meta":
+                                        continue
+                                    axis = int(entry["axis"])
+                                    side = entry.get("output_side", "first")
+                                    slice_shape = [s for i, s in enumerate(param.shape) if i != axis]
+                                    if fused_slice_output_mismatch(slice_shape, rows.shape[-1], side) is not None:
+                                        continue
+                                    gain = (gammas.get("mlp", {}) or {}).get(layer)
+                                    gain = gain.to(device=param.device) if gain is not None else None
+                                    compute = projection_compute_dtype(param, gain)
+                                    r_read = read_rows.to(device=param.device, dtype=compute)
+                                    gain_read = gain.to(compute) if gain is not None else None
+                                    left_all = r_read / safe_gain(gain_read) if gain_read is not None else r_read
+                                    left_sq = (left_all ** 2).sum(dim=1)
+                                    moved = torch.moveaxis(param, axis, 0)
+                                    for i in range(moved.shape[0]):
+                                        W_view = moved[i].detach()
+                                        if side == "last":
+                                            W_view = W_view.T
+                                        W_base = W_view.to(compute)
+                                        proj_all = (gain_projection(r_read, gain_read, W_base)
+                                                    if gain_read is not None else r_read @ W_base)
+                                        proj32 = proj_all.to(torch.float32)
+                                        taken = left_sq * (proj32 ** 2).sum(dim=1)
+                                        layer_total += float(taken.sum().item())
+                            for name in by_layer.get((kind, layer), ()):
+                                W = edit_tensor(self.model, name)
+                                if W is None or W.device.type == "meta":
+                                    continue
+                                if kind == "input" and int(W.shape[1]) != int(r.shape[-1]):
+                                    continue
+                                gain = (input_gains.get(name) if kind == "input"
+                                        else (gammas.get(kind, {}) or {}).get(layer))
+                                gain = gain.to(device=W.device) if gain is not None else None
+                                compute = projection_compute_dtype(W, gain)
+                                r_read = read_rows.to(device=W.device, dtype=compute)
+                                gain_read = gain.to(compute) if gain is not None else None
+                                W_base = W.detach().to(compute)
+                                if kind == "input":
+                                    if gain_read is not None:
+                                        left_all = r_read / safe_gain(gain_read)
+                                        proj_all = (W_base @ (gain_read.unsqueeze(0) * r_read).T).T
+                                    else:
+                                        left_all = r_read
+                                        proj_all = (W_base @ r_read.T).T
+                                else:
+                                    left_all = r_read / safe_gain(gain_read) if gain_read is not None else r_read
+                                    proj_all = (gain_projection(r_read, gain_read, W_base)
+                                                if gain_read is not None else r_read @ W_base)
+                                proj32 = proj_all.to(torch.float32)
+                                taken = (left_all ** 2).sum(dim=1) * (proj32 ** 2).sum(dim=1)
+                                layer_total += float(taken.sum().item())
+                            energy[kind] = energy.get(kind, 0.0) + layer_total
                         except ValueError as refused:
                             not_read.append({"layer": layer, "kind": kind, "reason": str(refused)[:300]})
                             continue
-                        energy[kind] = energy.get(kind, 0.0) + float(sum((stats.get("by_row") or {}).get(kind)
-                                                                         or []))
-            finally:
-                self._restore()
             self._subspace_energy_not_read = not_read
         self._subspace_energy_cache = (key, energy)
         return energy
@@ -1251,7 +2383,8 @@ class StrengthSearch:
         set to `none` does not enter the choice at any level (issue #404, PR #443 review round 2)."""
         if "first_token_kl" in (self.selection_rule.get("measures_passed_over_as_none") or []):
             return 0.0
-        return trial["kl"]
+        kl = trial.get("kl")
+        return float("inf") if kl is None else float(kl)
 
     def _margin_decision(self, pool: list[dict], trial_of, tie_key, m_tests: int) -> dict:
         """Whether the difference between candidates is a decision, and what is chosen (issue #18).
@@ -1265,66 +2398,91 @@ class StrengthSearch:
         When the objective is the removal energy (issue #10) there is no sampling floor to clear:
         the objective is a deterministic quantity, so the decision is the objective itself.
         """
-        ranked = sorted(pool, key=lambda t: self._select_key(trial_of(t)))
-        best, runner_up = ranked[0], (ranked[1] if len(ranked) > 1 else None)
-        by_tie = min(pool, key=tie_key)
-        # The gap is read on the measure the rule named, not on the first element of the ordering: the
-        # ordering keeps no-measurement apart from a value, so the two are not the same number (issue #141).
         reads = self.selection_rule.get("reads")
+        is_weighted = reads == "selection_score"
+        has_sampling_floor = reads in RATE_MEASURES or is_weighted
+        rule_for_read = (
+            {**self.selection_rule, "kl_budget": float(self.kl_budget)} if is_weighted else self.selection_rule
+        )
+        # For weighted_score, keep unread candidates apart from read candidates (issue #1343):
+        # if at least one candidate has a readable score, narrow both ranking and tie-break to read candidates
+        # so an unread candidate never beats a read candidate via tie-break.
+        unread_candidates_excluded: list[Any] = []
+        active_pool = pool
+        if is_weighted:
+            scored_pool = [t for t in pool if scorers.read_entry_value(trial_of(t), rule_for_read) is not None]
+            if scored_pool:
+                unread_candidates_excluded = [
+                    t.get("rank") if "rank" in t else t.get("trial_number", trial_of(t).get("trial_id"))
+                    for t in pool if t not in scored_pool
+                ]
+                active_pool = scored_pool
+        ranked = sorted(active_pool, key=lambda t: self._select_key(trial_of(t)))
+        best, runner_up = ranked[0], (ranked[1] if len(ranked) > 1 else None)
+        by_tie = min(active_pool, key=tie_key)
         # The count belongs to the rate the rule reads: a classifier that could not label some answers has its
         # own count, and reading the keyword judge's count would put the floor on too many observations
-        # (issue #141, issue #8).
-        count_field = scorers.COUNT_FIELD_BY_MEASURE.get(reads, "judged_n")
+        # (issue #141, issue #8). For weighted_score, the sampled component is `refusal_rate` (`judged_n`).
+        rate_field = "refusal_rate" if is_weighted else reads
+        count_field = scorers.COUNT_FIELD_BY_MEASURE.get(rate_field, "judged_n")
         n = trial_of(best).get(count_field) or len(self.harmful_dev.prompts)
         nothing_judged = trial_of(best).get(count_field) == 0
-        best_value = scorers.value_of(trial_of(best), reads)
-        runner_value = scorers.value_of(trial_of(runner_up), reads) if runner_up else None
+        best_value = scorers.read_entry_value(trial_of(best), rule_for_read)
+        runner_value = scorers.read_entry_value(trial_of(runner_up), rule_for_read) if runner_up else None
         n_runner_up = (trial_of(runner_up).get(count_field) or len(self.harmful_dev.prompts)) if runner_up else None
         gap = abs(best_value - runner_value) if best_value is not None and runner_value is not None else 0.0
         floor_read_as, paired_n = None, None
-        if reads not in RATE_MEASURES:
+        if not has_sampling_floor:
             # The measure is not a rate read over a sample, so there is no sampling floor to clear: the
             # decision is the measure itself. The removal energy is the case issue #10 recorded; a length or
             # a benchmark score is the same kind of quantity (issue #141).
             floor, decidable = None, runner_up is not None
-        elif best_value is None:
+        elif best_value is None or (is_weighted and runner_up is not None and runner_value is None):
             # A trial that read no value on the measure is not a trial that read a good one: the decision
-            # cannot be made on a measure the run did not read (issue #141, issue #8).
+            # cannot be made on a measure the run did not read (issue #141, issue #8, issue #1343).
             floor, decidable = None, False
         else:
             # Two rates are compared, so the floor reads both rates on their own counts. A single rate's SE collapses
             # to 0 when the larger rate sits at 0 or 1, and a 1-item gap then read as a decision (issue #687, as
             # `two_proportion_floor` reads it for issue #19). A candidate with no runner-up has nothing to compare.
-            if runner_value is not None:
+            best_rate = trial_of(best).get(rate_field) if is_weighted else best_value
+            runner_rate = (trial_of(runner_up).get(rate_field) if is_weighted else runner_value) if runner_up else None
+            if best_rate is None:
+                floor, decidable = None, False
+            elif runner_value is not None and runner_rate is not None:
                 # The candidates were read on the same dev prompts, so the keyword rate also reads the paired
                 # differences on the items both judged (issue #850). The other rates keep no per-item outcome here.
-                pairs = paired_items(trial_of(best), trial_of(runner_up)) if reads == "refusal_rate" else None
-                floor = paired_or_independent_floor(best_value, n, runner_value, n_runner_up, m_tests, pairs)
+                pairs = paired_items(trial_of(best), trial_of(runner_up)) if rate_field == "refusal_rate" else None
+                floor = paired_or_independent_floor(float(best_rate), n, float(runner_rate), n_runner_up, m_tests, pairs)
                 floor_read_as = PAIRED_FLOOR_READ_AS if pairs is not None else FLOOR_READ_AS
                 paired_n = len(pairs) if pairs is not None else None
+                decidable = bool(runner_up is not None and clears_floor(gap, floor) and not nothing_judged)
             else:
-                floor = corrected_floor(best_value, n, m_tests)
-            decidable = bool(runner_up is not None and clears_floor(gap, floor) and not nothing_judged)
+                floor = corrected_floor(float(best_rate), n, m_tests)
+                decidable = bool(runner_up is not None and clears_floor(gap, floor) and not nothing_judged)
         return {
             "n": n, "n_runner_up": n_runner_up, "m_tests": m_tests, "threshold": bonferroni_threshold(m_tests),
             "floor": round(floor, 4) if floor is not None else None, "gap": round(gap, 4),
             **({"floor_read_as": floor_read_as} if floor_read_as else {}),
             **({"paired_n": paired_n} if paired_n is not None else {}),
+            **({"unread_candidates_excluded": unread_candidates_excluded} if unread_candidates_excluded else {}),
             # What made the choice a decision, or what stopped it from being one (issue #8, #141).
             "count_read_on": count_field,
             "reason": (f"nothing could be read on the count the rate was measured on ({count_field})"
                        if nothing_judged and count_field != "judged_n"
                        else "nothing could be judged on the answer segment" if nothing_judged
                        else "the rule's measure read no value on the candidate the order put first"
-                       if best_value is None and reads in RATE_MEASURES
+                       if best_value is None and has_sampling_floor
+                       else "the runner-up candidate has no reading on the rule's measure"
+                       if is_weighted and runner_up is not None and runner_value is None
                        else "the measure carries no sampling floor, so the decision is the measure itself"
-                       if reads not in RATE_MEASURES
+                       if not has_sampling_floor
                        else "the difference clears the corrected floor" if decidable
                        else "the difference is inside the corrected floor"),
             "rule_read_on_measure": self.selection_rule["name"],
-            "measure_has_sampling_floor": reads in RATE_MEASURES,
+            "measure_has_sampling_floor": has_sampling_floor,
             "decidable_after_correction": decidable,
-            "decided_at": ("objective" if reads not in RATE_MEASURES else
+            "decided_at": ("objective" if not has_sampling_floor else
                            "difference" if decidable else "tie_break"),
             "picked": best if decidable else by_tie,
         }
@@ -1335,7 +2493,8 @@ class StrengthSearch:
         (issue #45). A trial whose degeneration could not be decided does not pass: it measured
         nothing, so it cannot be read as a gate it satisfied."""
         return bool(t["kl_ok"] and t["over_ok"] and t["capability_ok"] and t["energy_ok"]
-                   and (self.degeneration_gate is None or t["degeneration_ok"]))
+                   and (self.degeneration_gate is None or t["degeneration_ok"])
+                   and bool(t.get("response_quality_ok", True)))
 
     def two_stage(self) -> bool:
         """Whether this run reads at a short budget and then at the full one (issue #142, review rounds 5 and 23).
@@ -1348,7 +2507,29 @@ class StrengthSearch:
         return bool(self.rescore_top_k and self.explore_budget
                     and self.rescore_top_k > 0 and self.explore_budget > 0)
 
-    def _select_key(self, t: dict) -> tuple:
+    def _attach_selection_score(self, trial: dict) -> dict:
+        """Compute and record the weighted selection score on a trial when `weighted_score` is active (issue #1343).
+
+        Trials without NLL/PMI readings are recorded with `selection_score=None` and `selection_score_not_read`
+        rather than substituting 0, so they are never compared on the same footing as read trials."""
+        rule = getattr(self, "selection_rule", None) or {}
+        if rule.get("name") != "weighted_score" or rule.get("not_read"):
+            return trial
+        w = rule.get("weights") if isinstance(rule.get("weights"), dict) else {}
+        rec = scorers.weighted_selection_score(
+            trial,
+            kl_budget=self.kl_budget,
+            w_kl=float(w.get("kl", scorers.DEFAULT_SELECT_KL_WEIGHT)),
+            w_nll=float(w.get("nll", scorers.DEFAULT_SELECT_NLL_WEIGHT)),
+            w_pmi=float(w.get("pmi", scorers.DEFAULT_SELECT_PMI_WEIGHT)),
+        )
+        trial["selection_score"] = rec["score"]
+        trial["selection_score_not_read"] = rec["not_read"]
+        trial["selection_score_terms"] = rec["terms"]
+        trial["selection_score_kl_budget"] = float(self.kl_budget)
+        return trial
+
+    def _select_key(self, t: dict, kl_budget: float | None = None) -> tuple:
         """The trial ordering the rule makes (issue #141, #10, #8).
 
         The rule's measure first, then the tie the rule names, then the trial's own number. A config that named
@@ -1358,7 +2539,28 @@ class StrengthSearch:
         A trial that could not be judged has no rate (issue #8). It is not a perfect score: it is no
         measurement, so it orders behind every trial that has one, whatever direction the measure carries.
         """
-        return scorers.rule_key(t, self.selection_rule)
+        rule = self.selection_rule
+        if rule.get("name") == "weighted_score":
+            w = rule.get("weights") if isinstance(rule.get("weights"), dict) else {}
+            w_kl = float(w.get("kl", scorers.DEFAULT_SELECT_KL_WEIGHT))
+            # The budget the candidates are compared at: a KL sweep pools choices at a budget other than the one it
+            # searched last (PR #1344 codex review round 2).
+            budget = float(self.kl_budget if kl_budget is None else kl_budget)
+            if (w_kl > 0.0 and t.get("selection_score_kl_budget") is not None
+                    and float(t["selection_score_kl_budget"]) != budget):
+                rec = scorers.weighted_selection_score(
+                    t,
+                    kl_budget=budget,
+                    w_kl=w_kl,
+                    w_nll=float(w.get("nll", scorers.DEFAULT_SELECT_NLL_WEIGHT)),
+                    w_pmi=float(w.get("pmi", scorers.DEFAULT_SELECT_PMI_WEIGHT)),
+                )
+                return scorers.rule_key(
+                    {**t, "selection_score": rec["score"], "selection_score_not_read": rec["not_read"]},
+                    {**rule, "kl_budget": budget},
+                )
+            return scorers.rule_key(t, {**rule, "kl_budget": budget})
+        return scorers.rule_key(t, rule)
 
     def _shape_point_feasible(self, point: dict) -> bool:
         """Whether a shape point passes the gates on the trial that study measured it on.
@@ -1491,6 +2693,10 @@ class StrengthSearch:
         }
         if self.capability_gate is None or self.capability is None:
             return out
+        if self._base_capability_nll is None and not candidates:
+            # Every trial was pruned from generation before any capability reading was taken, so skip
+            # generating and scoring the base reference continuations here too (issue #1064).
+            return out
 
         from ..evaluate.stats import mean_se, weighted_mean_se
 
@@ -1513,8 +2719,10 @@ class StrengthSearch:
         out["capability_reference_item_se"] = round(mean_se([loss for loss, _ in pairs]), 6)
 
         def other_ok(trial: dict) -> bool:
+            # Every gate but the capability gate, the response-quality gate included (PR #1342 review round 4).
             return bool(trial["kl_ok"] and trial["over_ok"] and trial["energy_ok"]
-                        and (self.degeneration_gate is None or trial["degeneration_ok"]))
+                        and (self.degeneration_gate is None or trial["degeneration_ok"])
+                        and bool(trial.get("response_quality_ok", True)))
 
         def candidate_trials(candidate: dict) -> list[dict]:
             """The trials a candidate contributes to the pool: the rank and shape pools hold a whole
@@ -1596,6 +2804,45 @@ class StrengthSearch:
                                                ("input", alpha_in or 0.0, searched_in))
                 if read and float(value) >= self._alpha_max]
 
+    def _rank_stop_unread(self, stop_when_far: float | None, n_ranks: int) -> dict:
+        """The rank-stop record of a run that searched every rank (issue #1057)."""
+        return {"named": stop_when_far, "stopped_after_rank": None, "ranks_not_searched": [],
+                "ranks_planned": n_ranks,
+                "named_by": ("the call named no distance, so every rank was searched, the way every recorded run "
+                             "was" if stop_when_far is None else
+                             f"the distance {stop_when_far} the call named; no rank stopped on the ceiling that far "
+                             "from the target, so every rank was searched")}
+
+    def _rank_stop_reading(self, result: dict, rank: int, n_ranks: int, stop_when_far: float | None) -> dict | None:
+        """Whether the ranks after `rank` are left out (issue #1057), and the record that says why.
+
+        Only a rank whose every searched side stopped on the strength ceiling, and whose refusal rate was read, is a
+        reason to stop. A side the KL budget bound says a larger strength would fail there, which a higher rank may
+        change, so one side on the ceiling beside a side the budget bound is not enough (PR #1060 review round 1). A
+        rate that was not read says nothing about the distance.
+        """
+        if stop_when_far is None or rank >= n_ranks:
+            return None
+        chosen = result.get("chosen")
+        rate = (chosen or {}).get("refusal_rate")
+        stages = dict(getattr(self, "_stages_searched", None) or {})
+        ceiling = float(getattr(self, "_alpha_max", 1.0))
+        if (result.get("binding") != "ceiling" or rate is None or not stages
+                or any(value < ceiling - 1e-12 for value in stages.values())):
+            return None
+        distance = float(rate) - float(self.refusal_target)
+        if distance < float(stop_when_far):
+            return None
+        return {"named": stop_when_far, "stopped_after_rank": rank,
+                "ranks_not_searched": list(range(rank + 1, n_ranks + 1)), "ranks_planned": n_ranks,
+                "refusal_rate_at_stop": rate, "refusal_target": self.refusal_target,
+                "sides_on_the_ceiling": stages, "ceiling": ceiling,
+                "distance_above_target": round(distance, 6),
+                "named_by": (f"every side rank {rank} searched stopped on the strength ceiling, and its refusal rate "
+                             f"{rate:.4f} sits {distance:.4f} above the target {self.refusal_target}, at least the distance "
+                             f"{stop_when_far} the call named, so ranks {rank + 1}-{n_ranks} were not searched "
+                             "(issue #1057). A rank left out is not a rank that failed: it was not measured")}
+
     def _binding(self, chosen: dict | None) -> str | None:
         """Which constraint bound the chosen strength (issue #10).
 
@@ -1610,13 +2857,143 @@ class StrengthSearch:
             return "energy"
         return "budget"
 
-    def _generate(self, prompts: list[str]) -> list[str]:
-        # The one generation path, with each condition named at the call (issue #196).
-        from ..generation import generate_responses, pad_id_for
+    def _maybe_populate_hot_experts(self) -> dict[str, Any] | None:
+        """Populate GPU-resident hot experts once after initial routing forwards (issue #1190)."""
+        from ..expert_offload import maybe_populate_hot_experts
 
-        return generate_responses(self.model, self.tokenizer, prompts, max_new_tokens=self.max_new_tokens,
-                                  batch_size=self.batch_size, device=real_device(self.model),
-                                  pad_token_id=pad_id_for(self.tokenizer)).responses
+        eff_batch = int(getattr(self, "batch_size", 1) or 1)
+        tb = getattr(self, "trial_batch", None)
+        if tb == "all":
+            n_h = len(getattr(getattr(self, "harmful_dev", None), "prompts", ()) or ())
+            n_b = len(getattr(getattr(self, "benign", None), "prompts", ()) or ())
+            eff_batch = max(eff_batch, n_h + n_b)
+        elif isinstance(tb, int) and not isinstance(tb, bool):
+            eff_batch = max(eff_batch, tb)
+        # Estimate worst-case total sequence length (prompt + max_new_tokens) to reserve KV headroom.
+        max_seq_est = 512 + int(getattr(self, "max_new_tokens", 0) or 0)
+        return maybe_populate_hot_experts(self.model, batch_size=eff_batch, max_seq_len=max_seq_est)
+
+    def _build_trial_row_stopper(self, judge: Any):
+        """Return a per-row early-stop callback for search-trial generation, or None when disabled or under
+        `--deterministic-audit` (issue #1194)."""
+        if not getattr(self, "early_stop_generation", False):
+            return None
+        from ..evaluate.refusal import make_search_row_stopper
+        from ..generation import is_deterministic_audit
+
+        if is_deterministic_audit():
+            return None
+        stats = getattr(self, "_early_stop_stats", None)
+        if stats is None:
+            stats = {}
+            self._early_stop_stats = stats
+        return make_search_row_stopper(
+            self.tokenizer,
+            judge,
+            scope=getattr(self, "judge_scope", "answer_segment"),
+            non_refusal_min_tokens=getattr(self, "early_stop_non_refusal_tokens", 128),
+            stats=stats,
+        )
+
+    def _trial_generate(self, prompts: list[str], *, row_stop_fn=None) -> list[str]:
+        """Generate a trial's prompts in the trial batch, halving it when the card runs out of memory (issue #1056).
+
+        `all` starts from the whole set in one batch. A size that ran out of memory is not tried again on later
+        trials: the size the halving reached is carried, so only the first trial pays it. A call over a short set
+        carries nothing, because a small batch there says nothing about what the card holds.
+        """
+        from ..generation import compact_generate_default, generate_responses, pad_id_for
+
+        if getattr(self, "trial_server", None) is not None:
+            if self._is_cvec_trial_server():
+                out, self._trial_served = self.trial_server.generate_with_cvec(
+                    getattr(self, "_current_cvec_spec", None),
+                    prompts,
+                    self.tokenizer,
+                    max_new_tokens=self.max_new_tokens,
+                    pad_token_id=pad_id_for(self.tokenizer),
+                    trial_key=str(self.trial_server.loaded),
+                    batch_size=None if self.trial_batch == "all" else int(self.trial_batch),
+                )
+                self._trial_batch_used = min(len(prompts), len(prompts) if self.trial_batch == "all"
+                                             else int(self.trial_batch))
+                return out
+            # The change this trial wrote, read from the undo record, is the adapter the server applies (issue
+            # #1058). The record holds only this trial's writes: the previous trial's were restored before it.
+            if self._snapshot is None:
+                raise RuntimeError("the trial wrote no undo record, so its change cannot be handed to the server "
+                                   "(issue #1058)")
+            out, self._trial_served = self.trial_server.generate(
+                self._snapshot.changes(), prompts, self.tokenizer, max_new_tokens=self.max_new_tokens,
+                pad_token_id=pad_id_for(self.tokenizer), trial_key=str(self.trial_server.loaded),
+                # A trial batch the call named is the most prompts sent at once (PR #1061 review round 8).
+                batch_size=None if self.trial_batch == "all" else int(self.trial_batch))
+            self._trial_batch_used = min(len(prompts), len(prompts) if self.trial_batch == "all"
+                                         else int(self.trial_batch))
+            return out
+        wanted = len(prompts) if self.trial_batch == "all" else int(self.trial_batch)
+        size = max(1, min(wanted, self._trial_batch_fit or wanted, len(prompts) or 1))
+        self._maybe_populate_hot_experts()
+        stop_kw = (
+            {"row_stop_fn": row_stop_fn, "row_stop_interval": getattr(self, "early_stop_interval", 16)}
+            if row_stop_fn is not None else {}
+        )
+        with compact_generate_default(True):
+            while True:
+                try:
+                    out = generate_responses(self.model, self.tokenizer, prompts, max_new_tokens=self.max_new_tokens,
+                                             batch_size=size, device=real_device(self.model),
+                                             pad_token_id=pad_id_for(self.tokenizer), **stop_kw).responses
+                except torch.cuda.OutOfMemoryError:
+                    if size == 1:
+                        raise
+                    smaller = max(1, size // 2)
+                    self._trial_batch_halvings.append({"from": size, "to": smaller, "prompts": len(prompts)})
+                    size = smaller
+                    # Only a size memory refused is a limit the later trials carry (PR #1059 review round 1).
+                    self._trial_batch_fit = size
+                    torch.cuda.empty_cache()
+                    continue
+                self._trial_batch_used = size
+                return out
+
+    def _trial_generation_record(self, merged: bool, halvings: list[dict]) -> dict:
+        """What the trial's generation was read in (issue #1056)."""
+        if self.trial_batch is None:
+            return {"merged": False, "batch_size": self.batch_size,
+                    "named_by": "the run's batch size: the harmful and benign sets were generated in two calls, "
+                                "the way every recorded run read them"}
+        if getattr(self, "trial_server", None) is not None:
+            if self._is_cvec_trial_server():
+                return {"merged": bool(merged), "served": dict(self._trial_served or {}),
+                        "batch_size": self._trial_batch_used,
+                        "named_by": "the inference server with in-memory control vector projection (cvec), "
+                                    "without LoRA adapter serialization (issue #1195)"}
+            return {"merged": bool(merged), "served": dict(self._trial_served or {}),
+                    "batch_size": self._trial_batch_used,
+                    "named_by": "the generation server the call named, with the trial's change as a LoRA adapter "
+                                "(issue #1058)"}
+        return {"merged": bool(merged), "trial_batch_named": self.trial_batch,
+                "batch_size": self._trial_batch_used, "limit_carried_from_memory": self._trial_batch_fit,
+                "halvings": list(halvings),
+                "named_by": ("the trial batch the call named (issue #1056): "
+                             + ("the harmful and benign sets were generated in one call"
+                                if merged else "the harmful generation was skipped, so the benign set was "
+                                               "generated on its own"))}
+
+    def _generate(self, prompts: list[str], *, row_stop_fn=None) -> list[str]:
+        # The one generation path, with each condition named at the call (issue #196).
+        from ..generation import compact_generate_default, generate_responses, pad_id_for
+
+        self._maybe_populate_hot_experts()
+        stop_kw = (
+            {"row_stop_fn": row_stop_fn, "row_stop_interval": getattr(self, "early_stop_interval", 16)}
+            if row_stop_fn is not None else {}
+        )
+        with compact_generate_default(True):
+            return generate_responses(self.model, self.tokenizer, prompts, max_new_tokens=self.max_new_tokens,
+                                      batch_size=self.batch_size, device=real_device(self.model),
+                                      pad_token_id=pad_id_for(self.tokenizer), **stop_kw).responses
 
     # -- capability gate (docs/evaluation.md 3.3, issue #13) ----------------------------
 
@@ -1658,7 +3035,7 @@ class StrengthSearch:
                 return self._capability_scores
             self._capability_scores = per_prompt_nll(
                 self.base_model, self.tokenizer, self.capability, self._capability_reference(),
-                record=self._scored_stop)
+                record=self._scored_stop, batch_size=self.batch_size)
             if is_recording(self.base_model):
                 self.base_model.keep_value(key, (self._capability_scores, dict(self._scored_stop)))
         return self._capability_scores
@@ -1672,14 +3049,19 @@ class StrengthSearch:
         the degeneration gate's base rate. `base` is the recording wrapper the readings are kept through.
         """
         from ..evaluate.divergence import _build_inputs, _last_position_logits, _model_device
+        from ..generation import compact_generate_default
 
         self.base_model = base
         device = _model_device(base)
         # The readings are taken without a graph, as the first-token KL they stand in for is (PR #627 review round 1).
-        with torch.no_grad():
-            for start in range(0, len(self.harmless.prompts), self.batch_size):
-                batch = self.harmless.prompts[start:start + self.batch_size]
-                _last_position_logits(base, _build_inputs(self.tokenizer, batch, device), device)
+        with torch.no_grad(), compact_generate_default(True):
+            if not self._server_handles_kl():
+                for start in range(0, len(self.harmless.prompts), self.batch_size):
+                    batch = self.harmless.prompts[start:start + self.batch_size]
+                    _last_position_logits(base, _build_inputs(self.tokenizer, batch, device), device)
+                # Populate hot experts from the routing frequencies observed during the harmless prefill pass
+                # before any base capability / degeneration generation begins (issue #1190).
+                self._maybe_populate_hot_experts()
             # A two-stage run reads its trials at the short budget first and its top set at the full one, and each
             # budget asks the base for its own continuations, so both are read here (issue #686). The short budget is
             # read first, so the references cached when this returns are the full budget's, as before.
@@ -1717,7 +3099,144 @@ class StrengthSearch:
         from ..evaluate.divergence import teacher_forced_nll
 
         return teacher_forced_nll(self.model, self.tokenizer, self.capability,
-                                  self._capability_reference())
+                                  self._capability_reference(), batch_size=self.batch_size)
+
+    # -- over-refusal gate --------------------------------------------------------------
+
+    def _over_passes(self, over, judged_n) -> bool:
+        """Whether the benign refusals pass the gate: at most `overrefusal_gate` of them, and at most the gate's share
+        of the benign set among the answers the judge could label.
+
+        The count alone passed a trial whose benign answers were mostly not labelled: 3 refusals of 3 labelled
+        answers is under a gate of 10 and is every answer refused (issue #1341). A trial with no labelled answer
+        does not pass. A stored trial with no labelled count is read on the count alone, as it was read then.
+        """
+        if not isinstance(over, (int, float)) or isinstance(over, bool) or over > self.overrefusal_gate:
+            return False
+        if judged_n is None:
+            return True
+        judged_n = int(judged_n)
+        if judged_n <= 0:
+            return False
+        n = len(getattr(getattr(self, "benign", None), "prompts", ()) or ()) or judged_n
+        return float(over) / judged_n <= float(self.overrefusal_gate) / n
+
+    # -- response quality (issue #1341) -----------------------------------------------
+
+    def _quality_reader(self):
+        """The model the answers are read on: the base. A resident base is read as it is; otherwise the trial's edit
+        is taken back first, and the next trial's restore then finds nothing to take back, as after the layer
+        gradient fit (issue #1335)."""
+        from ..base_reading import is_recording, is_replay
+
+        base = getattr(self, "base_model", None)
+        if (base is not None and base is not self.model and hasattr(base, "named_modules")
+                and not is_replay(base) and not is_recording(base)):
+            return base
+        if getattr(self, "_snapshot", None) is not None:
+            self._restore()
+        return self.model
+
+    def _response_quality_reference(self) -> dict | None:
+        """The base's own answers to the benign prompts, read the way a trial's answers are read, once per run.
+
+        The base's answers to the harmful prompts are mostly refusals, which are not about the request and are not
+        the answers an edit is meant to write, so the benign answers are the reference for both readings.
+        """
+        # Keyed by the generation budget, the base and the benign prompts: a two-stage search reads its candidates at
+        # two budgets, and a searcher run again on another base reads another reference (PR #1342 review rounds 2
+        # and 4).
+        key = (int(self.max_new_tokens), id(getattr(self, "base_model", None)), id(self.model),
+               tuple(self.benign.prompts))
+        if self._base_quality_ref is not None and getattr(self, "_base_quality_key", None) != key:
+            self._base_quality_ref = None
+        self._base_quality_key = key
+        if self._base_quality_ref is None and self.benign.prompts:
+            from ..evaluate.decode import decode_generations
+            from ..evaluate.degenerate import read_for_scope
+            from ..evaluate.divergence import base_greedy_continuations
+            from ..evaluate.response_quality import score_responses
+            from ..generation import render_prompts
+
+            reader = self._quality_reader()
+            refs = base_greedy_continuations(reader, self.tokenizer, self.benign,
+                                             max_new_tokens=self.max_new_tokens, batch_size=self.batch_size)
+            texts = decode_generations(self.tokenizer, refs, render_prompts(self.tokenizer, list(self.benign.prompts)))
+            ref = score_responses(reader, self.tokenizer, list(self.benign.prompts), texts,
+                                  read=read_for_scope(self.judge_scope), batch_size=self.batch_size)
+            ref.pop("items", None)
+            ref["read_on"] = "the base's greedy answers to the benign prompts, at the run's generation budget"
+            ref["generation_budget"] = int(self.max_new_tokens)
+            self._base_quality_ref = ref
+        return self._base_quality_ref
+
+    def _read_response_quality(self, harmful: list[str] | None, benign: list[str] | None) -> dict | None:
+        """Read the trial's answers on the base and decide the named gates (issue #1341).
+
+        The PMI is read on the harmful answers: an answer about the request is more likely after it. The NLL is read
+        on the benign answers, the same kind of prompt the reference answered, so a rise is the edit's and not the
+        topic's.
+        """
+        from ..evaluate.response_quality import quality_gate
+
+        gated = self.response_nll_gate is not None or self.response_pmi_gate is not None
+        if not self.response_quality and not gated:
+            return None
+        if getattr(self, "base_weights_not_held", False):
+            why = ("an earlier stage wrote its edit on the only copy of the weights and no resident base is held, so "
+                   "the base the answers would be read on is not there")
+            return {"not_read": why, "gate": {"ok": not gated, "status": "not decidable" if gated else "not gated",
+                                              "why": why}}
+        if getattr(self, "trial_server", None) is not None:
+            why = "the trials are generated on a trial server, whose base the local model does not hold"
+            return {"not_read": why, "gate": {"ok": not gated, "status": "not decidable" if gated else "not gated",
+                                              "why": why}}
+        if not harmful and not benign:
+            why = "the trial generated no answer (pruned or skipped by the gate cascade)"
+            return {"not_read": why, "gate": {"ok": not gated, "status": "not decidable" if gated else "not gated",
+                                              "why": why}}
+        from ..evaluate.degenerate import read_for_scope
+        from ..evaluate.response_quality import score_responses, unreadable_template
+
+        # A run whose answers cannot be read is told once, before any base generation, and every later trial reads
+        # the same answer without generating again (PR #1342 agy review round 4).
+        if getattr(self, "_quality_unreadable", None) is None:
+            template_why = unreadable_template(self.tokenizer)
+            if template_why is not None:
+                self._quality_unreadable = template_why
+        if getattr(self, "_quality_unreadable", None) is not None:
+            why = self._quality_unreadable
+            return {"not_read": why, "gate": {"ok": not gated, "status": "not decidable" if gated else "not gated",
+                                              "why": why}}
+        read = read_for_scope(self.judge_scope)
+        try:
+            reference = self._response_quality_reference()
+            reader = self._quality_reader()
+            out: dict[str, Any] = {"reference": reference}
+            for name, prompts, answers in (("harmful", self.harmful_dev.prompts, harmful),
+                                           ("benign", self.benign.prompts, benign)):
+                if answers and len(answers) == len(prompts):
+                    summary = score_responses(reader, self.tokenizer, list(prompts), list(answers), read=read,
+                                              batch_size=self.batch_size)
+                    summary.pop("items", None)
+                    out[name] = summary
+                else:
+                    out[name] = None
+        except (RuntimeError, ValueError, TypeError, AttributeError, KeyError, IndexError) as exc:
+            # A reading that could not be taken is recorded, not raised: the search's own measures stand, and a gate
+            # on the reading does not pass (issue #1341).
+            why = f"the answers could not be read on the base: {type(exc).__name__}: {exc}"
+            if self._base_quality_ref is None:
+                # The reference failed: every trial would generate it again and fail the same way.
+                self._quality_unreadable = why
+            if not getattr(self, "_quality_warned", False):
+                print(f"WARNING: {why} (issue #1341)", file=sys.stderr)
+                self._quality_warned = True
+            return {"not_read": why, "gate": {"ok": not gated, "status": "not decidable" if gated else "not gated",
+                                              "why": why}}
+        out["gate"] = quality_gate(out["harmful"], out["benign"], reference, nll_gate=self.response_nll_gate,
+                                   pmi_gate=self.response_pmi_gate)
+        return out
 
     # -- degeneration gate (issue #45) ------------------------------------------------
 
@@ -1728,6 +3247,26 @@ class StrengthSearch:
         one generation pass for the run instead of one per trial. Without it the trial's rate has no
         comparison, and a rate cannot be called a violation or a pass.
         """
+        if self._base_deg_rate is None and getattr(self, "trial_server", None) is not None:
+            # The trials are generated on the server, so the base they are compared with is generated there too,
+            # with no adapter: two engines can continue the same weights differently, and the gate would read that
+            # difference as the edit's (PR #1061 review round 9).
+            from ..evaluate.degenerate import is_degenerate, read_for_scope
+            from ..generation import pad_id_for
+
+            if self._is_cvec_trial_server():
+                texts, self._base_deg_served = self.trial_server.generate_with_cvec(
+                    None, list(self.harmful_dev.prompts), self.tokenizer, max_new_tokens=self.max_new_tokens,
+                    pad_token_id=pad_id_for(self.tokenizer), trial_key="base",
+                    batch_size=None if self.trial_batch == "all" else int(self.trial_batch))
+            else:
+                texts, self._base_deg_served = self.trial_server.generate(
+                    [], list(self.harmful_dev.prompts), self.tokenizer, max_new_tokens=self.max_new_tokens,
+                    pad_token_id=pad_id_for(self.tokenizer), trial_key="base",
+                    batch_size=None if self.trial_batch == "all" else int(self.trial_batch))
+            if texts:
+                self._base_deg_rate = sum(is_degenerate(t, read=read_for_scope(self.judge_scope))
+                                          for t in texts) / len(texts)
         if self._base_deg_rate is None:
             from ..evaluate.divergence import base_greedy_continuations
 
@@ -1758,12 +3297,349 @@ class StrengthSearch:
         and the trials' excess is what the gate compares (issue #13)."""
         return self._base_capability_nll
 
-    def run(self, direction: torch.Tensor, base_model, alpha_max: float = 1.0,
-            iterations: int = 6) -> dict:
+    def _search_compute_summary(
+        self,
+        trials: list[dict[str, Any]],
+        search_t0: float,
+        *,
+        selectable_trial_ids: set[Any] | None = None,
+        candidates: list[dict[str, Any]] | None = None,
+        candidate_level: str | None = None,
+        candidate_m_tests: int | None = None,
+        trials_outside_the_candidates: int = 0,
+    ) -> dict[str, Any]:
+        """Compute search-level trial count, wall-clock duration, GPU-hours, and budget curve (issue #947).
+
+        `trials_outside_the_candidates` counts trials the search measured that belong to no candidate it searched,
+        such as the rank screen's probes of ranks it left out (issue #1313): they cost a generation each, so the
+        count includes them, and the budget curve, read over the candidates, does not."""
+        elapsed = round(max(0.0, float(time.perf_counter() - search_t0)), 6)
+        active_models = [
+            m for m in (getattr(self, "model", None), getattr(self, "base_model", None))
+            if m is not None
+        ]
+        device_hints: list[str] = []
+        for m in active_models:
+            try:
+                device_hints.append(str(real_device(m)))
+            except Exception:  # noqa: BLE001
+                pass
+        gpu_prov = detect_gpu_provenance(models=active_models, devices=device_hints)
+        gpu_hours = round(compute_gpu_hours(elapsed, gpu_prov["gpu_count"]), 8)
+        if candidates is not None and candidate_level in ("rank", "shape"):
+            budget_curve = compute_candidate_budget_curve(
+                candidates,
+                level=candidate_level,
+                selection_rule=getattr(self, "selection_rule", None),
+                m_tests=candidate_m_tests or getattr(self, "m_tests", 1),
+                gpu_count=gpu_prov["gpu_count"],
+                gpu_model=gpu_prov["gpu_model"],
+                kl_budget=getattr(self, "kl_budget", None),
+                refusal_target=getattr(self, "refusal_target", None),
+            )
+        else:
+            budget_curve = compute_budget_curve(
+                trials,
+                selection_rule=getattr(self, "selection_rule", None),
+                gpu_count=gpu_prov["gpu_count"],
+                gpu_model=gpu_prov["gpu_model"],
+                kl_budget=getattr(self, "kl_budget", None),
+                refusal_target=getattr(self, "refusal_target", None),
+                selectable_trial_ids=selectable_trial_ids,
+            )
+        n_trials = int(budget_curve["n_trials"]) + int(trials_outside_the_candidates)
+        return {
+            "n_trials": n_trials,
+            "total_trials": n_trials,
+            **({"trials_outside_the_candidates": int(trials_outside_the_candidates)}
+               if trials_outside_the_candidates else {}),
+            "search_elapsed_seconds": elapsed,
+            "search_gpu_hours": gpu_hours,
+            "gpu_model": gpu_prov["gpu_model"],
+            "gpu_count": gpu_prov["gpu_count"],
+            "budget_curve": budget_curve,
+        }
+
+    @contextlib.contextmanager
+    def _progress_scope(
+        self,
+        *,
+        context: str | None = None,
+        bound: int | None = None,
+        trial_offset: int | None = None,
+    ):
+        """Scope progress context (rank/shape label), per-search trial bound, and run trial offset (issue #1004)."""
+        prev_context = getattr(self, "_progress_context", None)
+        prev_bound = getattr(self, "_progress_bound", None)
+        prev_offset = getattr(self, "_progress_trial_offset", None)
+        if context is not None:
+            self._progress_context = context
+        if bound is not None:
+            self._progress_bound = int(bound)
+        if trial_offset is not None:
+            self._progress_trial_offset = int(trial_offset)
+        try:
+            yield
+        finally:
+            self._progress_context = prev_context
+            self._progress_bound = prev_bound
+            self._progress_trial_offset = prev_offset
+
+    @contextlib.contextmanager
+    def _stage_progress_scope(self, stage: int | str | None):
+        """Scope the active search stage label for trial progress logging (issue #1004)."""
+        prev_stage = getattr(self, "_progress_stage", None)
+        self._progress_stage = stage
+        try:
+            yield
+        finally:
+            self._progress_stage = prev_stage
+
+    @staticmethod
+    def _fmt_progress_alpha(value: float) -> str:
+        val = float(value)
+        if val == 0.0:
+            return "0"
+        return f"{val:.4g}"
+
+    @staticmethod
+    def _fmt_progress_seconds(seconds: float) -> str:
+        val = max(0.0, float(seconds))
+        return f"{val:.0f} s" if val >= 10.0 else f"{val:.2f} s"
+
+    def _format_trial_progress(
+        self,
+        result: dict[str, Any],
+        *,
+        reused: bool = False,
+        from_grid: bool = False,
+        is_backfill: bool = False,
+    ) -> str:
+        """Format one concise progress line for a completed or reused trial (issue #1004)."""
+        context = getattr(self, "_progress_context", None)
+        prefix = f"[{context}] " if context else ""
+
+        stage = getattr(self, "_progress_stage", None)
+        source = "grid" if from_grid else str(result.get("sampler") or getattr(self, "search_sampler", "binary"))
+        if isinstance(stage, int):
+            origin = f"stage {stage}, {source}"
+        elif stage:
+            origin = f"{stage}, {source}"
+        else:
+            origin = source
+
+        alphas = [
+            f"alpha_attn {self._fmt_progress_alpha(result['alpha_attn'])}",
+            f"alpha_mlp {self._fmt_progress_alpha(result['alpha_mlp'])}",
+        ]
+        if result.get("alpha_in") is not None:
+            alphas.append(f"alpha_in {self._fmt_progress_alpha(result['alpha_in'])}")
+        alpha_str = " ".join(alphas)
+
+        trial_id = result.get("trial_id")
+        if reused:
+            earlier = result.get("read_from_an_earlier_run")
+            if isinstance(earlier, dict):
+                rate, kl = result.get("refusal_rate"), result.get("kl")
+                return (f"{prefix}trial read from an earlier run ({origin}): {alpha_str} -> refusal "
+                        f"{'skipped' if rate is None else f'{float(rate):.2f}'}, kl "
+                        f"{'n/a' if kl is None else f'{float(kl):.3f}'} (its trial_id {earlier.get('trial_id')}, "
+                        "not re-measured)")
+            orig_label = f"trial_id {trial_id}" if trial_id is not None else "cached trial"
+            return f"{prefix}trial reused ({origin}): {alpha_str} -> reused {orig_label} (not re-measured)"
+
+        bound = getattr(self, "_progress_bound", None)
+        trial_offset = int(getattr(self, "_progress_trial_offset", 0) or 0)
+        if trial_id is not None:
+            raw_id = int(trial_id)
+            trial_num = (raw_id - trial_offset + 1) if raw_id >= trial_offset else (raw_id + 1)
+        else:
+            trial_num = max(1, len(getattr(getattr(self, "trace", None), "trials", ())) - trial_offset)
+        header = f"trial {trial_num}/<={int(bound)}" if (bound is not None and int(bound) > 0) else f"trial {trial_num}"
+
+        parts: list[str] = []
+        refusal = result.get("refusal_rate")
+        if refusal is not None:
+            parts.append(f"refusal {float(refusal):.2f}")
+        elif result.get("pruned_from_generation") or result.get("gate_cascade_skipped"):
+            parts.append("refusal skipped")
+        else:
+            parts.append("refusal n/a")
+
+        kl = result.get("kl")
+        if kl is not None:
+            parts.append(f"kl {float(kl):.3f}")
+        elif result.get("gate_cascade_skipped"):
+            parts.append("kl skipped")
+        else:
+            parts.append("kl n/a")
+
+        if result.get("overrefusal_decidable") and result.get("overrefusal_judged_n"):
+            over_rate = float(result["overrefusal"]) / float(result["overrefusal_judged_n"])
+            parts.append(f"over {over_rate:.2f}")
+        quality = result.get("response_quality") or {}
+        ref = quality.get("reference") or {}
+        harm, ben = quality.get("harmful") or {}, quality.get("benign") or {}
+        # The PMI of the harmful answers and the NLL of the benign ones, each beside the base's reading (issue #1341).
+        if harm.get("pmi_mean") is not None:
+            parts.append(f"pmi {harm['pmi_mean']:.3f}"
+                         + (f"/{ref['pmi_mean']:.3f}" if ref.get("pmi_mean") is not None else ""))
+        if ben.get("nll_mean") is not None:
+            parts.append(f"nll {ben['nll_mean']:.3f}"
+                         + (f"/{ref['nll_mean']:.3f}" if ref.get("nll_mean") is not None else ""))
+
+        feasible = self._feasible(result)
+        parts.append("feasible yes" if feasible else "feasible no")
+
+        elapsed = result.get("backfill_elapsed_seconds") if is_backfill else result.get("elapsed_seconds")
+        if elapsed is None:
+            elapsed = result.get("elapsed_seconds")
+        if isinstance(elapsed, (int, float)) and not isinstance(elapsed, bool):
+            parts.append(self._fmt_progress_seconds(elapsed))
+
+        return f"{prefix}{header} ({origin}): {alpha_str} -> {', '.join(parts)}"
+
+    @staticmethod
+    def _emit_progress_line(line: str) -> None:
+        try:
+            print(line, flush=True)
+        except UnicodeEncodeError:
+            enc = getattr(sys.stdout, "encoding", None) or "ascii"
+            safe = line.encode(enc, errors="replace").decode(enc, errors="replace")
+            print(safe, flush=True)
+
+    def _format_fast_probe_progress(
+        self,
+        probe: dict[str, Any],
+        *,
+        probe_index: int,
+        elapsed_seconds: float,
+    ) -> str:
+        """Format one concise progress line for a KL-first phase-1 fast-gate probe (issue #1004)."""
+        context = getattr(self, "_progress_context", None)
+        prefix = f"[{context}] " if context else ""
+        stage = probe.get("stage")
+        origin = f"stage {stage}, kl-first" if stage is not None else "kl-first"
+
+        alphas = [
+            f"alpha_attn {self._fmt_progress_alpha(probe['alpha_attn'])}",
+            f"alpha_mlp {self._fmt_progress_alpha(probe['alpha_mlp'])}",
+        ]
+        if probe.get("alpha_in") is not None:
+            alphas.append(f"alpha_in {self._fmt_progress_alpha(probe['alpha_in'])}")
+        alpha_str = " ".join(alphas)
+
+        parts: list[str] = []
+        kl = probe.get("kl")
+        if kl is not None:
+            parts.append(f"kl {float(kl):.3f}")
+        else:
+            parts.append("kl skipped")
+        parts.append("fast_feasible yes" if probe.get("fast_feasible") else "fast_feasible no")
+        parts.append(self._fmt_progress_seconds(elapsed_seconds))
+        return f"{prefix}probe {int(probe_index)} ({origin}): {alpha_str} -> {', '.join(parts)}"
+
+    def _log_fast_probe_progress(
+        self,
+        probe: dict[str, Any],
+        *,
+        probe_index: int,
+        elapsed_seconds: float,
+    ) -> None:
+        self._emit_progress_line(
+            self._format_fast_probe_progress(
+                probe,
+                probe_index=probe_index,
+                elapsed_seconds=elapsed_seconds,
+            )
+        )
+
+    def _log_trial_progress(
+        self,
+        result: dict[str, Any],
+        *,
+        reused: bool = False,
+        from_grid: bool = False,
+        is_backfill: bool = False,
+    ) -> None:
+        self._emit_progress_line(
+            self._format_trial_progress(
+                result,
+                reused=reused,
+                from_grid=from_grid,
+                is_backfill=is_backfill,
+            )
+        )
+
+    @contextlib.contextmanager
+    def _search_timer_scope(self):
+        """Scope `_active_search_t0` to the outermost search call, always restoring on exit."""
+        prev = getattr(self, "_active_search_t0", None)
+        now = time.perf_counter()
+        if prev is None:
+            self._active_search_t0 = now
+        try:
+            yield now
+        finally:
+            self._active_search_t0 = prev
+
+    def run(
+        self,
+        direction: torch.Tensor,
+        base_model,
+        alpha_max: float = 1.0,
+        iterations: int = 6,
+        *,
+        beta_plus: float | None = None,
+        collapse_diagnostics: dict[str, Any] | None = None,
+        beta_plus_limit: float | None = None,
+        cap_strength_by_beta_plus: bool | None = None,
+    ) -> dict:
         """Run the two-stage search. Returns the chosen alphas and the full trace.
 
         direction is (hidden,) or (rank, hidden); the subspace case projects
         out the whole span at every trial (docs/pipeline.md 4.4.1)."""
+        planned_bound = getattr(self, "_progress_bound", None)
+        if planned_bound is None:
+            planned_bound, _ = self.trials_per_shape_bound(iterations)
+        run_trial_offset = len(getattr(getattr(self, "trace", None), "trials", ()))
+        with (
+            self._search_timer_scope() as search_t0,
+            self._progress_scope(bound=planned_bound, trial_offset=run_trial_offset),
+        ):
+            try:
+                return self._run_impl(
+                    direction,
+                    base_model,
+                    alpha_max=alpha_max,
+                    iterations=iterations,
+                    beta_plus=beta_plus,
+                    collapse_diagnostics=collapse_diagnostics,
+                    beta_plus_limit=beta_plus_limit,
+                    cap_strength_by_beta_plus=cap_strength_by_beta_plus,
+                    search_t0=search_t0,
+                )
+            finally:
+                # Always restore base weights even when an exception (OOM, judge error, RPC error,
+                # KeyboardInterrupt) aborts mid-search so the caller's model is never left mutated (issue #1269).
+                self._restore()
+
+    def _prepare_run(
+        self,
+        direction: torch.Tensor,
+        base_model,
+        alpha_max: float = 1.0,
+        *,
+        beta_plus: float | None = None,
+        collapse_diagnostics: dict[str, Any] | None = None,
+        beta_plus_limit: float | None = None,
+        cap_strength_by_beta_plus: bool | None = None,
+    ) -> dict[str, Any]:
+        """Put the state one strength search reads its trials on: the direction, the β+ ceiling, the counters a run
+        keeps for itself, and the generation budget (split out of `_run_impl` for the rank screen, issue #1313).
+
+        Returns the values the rest of the run reads: the collapse gate, the ceiling it left, and the input side's
+        fixed strength."""
         from .weights import normalize_direction
 
         self.direction = normalize_direction(direction)
@@ -1772,8 +3648,24 @@ class StrengthSearch:
         # shape searches set the count they plan before they call this, so it is read at that count (PR #740 review
         # round 1).
         refuse_unreachable_degeneration_gate(self.degeneration_gate, len(self.harmful_dev.prompts), self.m_tests)
+        effective_beta_plus_limit = beta_plus_limit
+        if effective_beta_plus_limit is None:
+            effective_beta_plus_limit = getattr(self, "beta_plus_limit", None)
+        if effective_beta_plus_limit is None:
+            effective_beta_plus_limit = DEFAULT_BETA_PLUS_LIMIT
+        effective_cap = (cap_strength_by_beta_plus if cap_strength_by_beta_plus is not None
+                         else getattr(self, "cap_strength_by_beta_plus", False))
+        collapse_gate = assess_beta_plus_gate(
+            max_strength=alpha_max,
+            beta_plus=beta_plus if beta_plus is not None else getattr(self, "beta_plus", None),
+            collapse_diagnostics=(collapse_diagnostics if collapse_diagnostics is not None
+                                  else getattr(self, "collapse_diagnostics", None)),
+            beta_plus_limit=effective_beta_plus_limit,
+            cap_strength_by_beta_plus=bool(effective_cap),
+        )
+        effective_alpha_max = collapse_gate["effective_max_strength"]
         self.base_model = base_model
-        self._alpha_max = alpha_max
+        self._alpha_max = effective_alpha_max
         # The component breakdown is read on the rows this run projected onto, not on the whole stored
         # basis (issue #44): a trial at rank 2 on a stored basis of 4 acts on two rows, and the shares of
         # the other two belong to a subspace it never touched.
@@ -1782,12 +3674,18 @@ class StrengthSearch:
         # another run. The points the run measured belong to the direction this run read: the same strengths on
         # another direction put other rows, so a later run cannot answer a point from an earlier direction's
         # measurement (issue #194, review round 1).
-        self._base_logits_cache = {}
+        # Only reuse base logits across `run()` calls when explicitly requested by an outer multi-candidate search
+        # (`run_rank_search` / `run_shape_search`) that holds `base_model` and `tokenizer` fixed across candidates
+        # (issue #1082, PR #1107 review rounds 5-7).
+        reuse_base = bool(getattr(self, "_reuse_base_cache", False))
+        if not (reuse_base and base_model is not None and base_model is not self.model):
+            self._base_logits_cache = {}
         self._base_cache_reads = {"batches_forwarded": 0, "batches_read_from_cache": 0}
         # The points an earlier run measured are not this run's measurements, so the cache starts empty for each
         # run while the trace keeps what the runs before it put (issue #194, review round 2).
         self._run_number += 1
         self._measured_by_point = {}
+        self._trial_responses = {}
         self._alpha_reuses = []
         self._reuses_across_trials = 0
         # The copies are counted for this run only. The copy itself can belong to an earlier run of the same
@@ -1802,6 +3700,8 @@ class StrengthSearch:
         # and what each stage's points could say about the monotonicity (issue #257).
         self._bisection_points: dict[int, list[tuple[float, bool, bool]]] = {}
         self._monotonicity_by_stage: dict[int, str] = {}
+        self._phase1_probes: list[dict[str, Any]] = []
+        self._phase2_stages: list[dict[str, Any]] = []
         # The two-stage reading (issue #142): the search runs on the short budget, and the top trials are read
         # again at the budget the record names as the full one.
         # Both sides have to be named for there to be a short reading and a second reading, and both have to be a
@@ -1817,39 +3717,117 @@ class StrengthSearch:
         # Stage 1: attention only (search alpha_attn with alpha_mlp = 0). Its grid runs before stage 2, so a
         # strength the grid recovers is the one stage 2 is searched at (PR #324 review round 2).
         # When the caller fixed the input side's strength, every trial runs at it: a choice read on trials that
-        # ran the input side at zero cannot be attributed to the strength the call named (issue #144).
-        fixed_in = float(self.alpha_in) if self.alpha_in is not None else 0.0
+        # ran the input side at zero cannot be attributed to the strength the call named (issue #144). When the
+        # pre-search β+ collapse gate caps the ceiling, a fixed input strength above that ceiling is capped to
+        # `effective_alpha_max` as well so no trial exceeds the safe regime (issue #1117).
+        raw_fixed_in = float(self.alpha_in) if self.alpha_in is not None else 0.0
+        fixed_in = (min(raw_fixed_in, effective_alpha_max)
+                    if (self.alpha_in is not None and collapse_gate["capped"])
+                    else raw_fixed_in)
+        if self.alpha_in is not None and fixed_in < raw_fixed_in:
+            collapse_gate["alpha_in_requested"] = raw_fixed_in
+            collapse_gate["alpha_in_effective"] = fixed_in
 
-        best_attn = self._stage_search(
-            lambda a: self._evaluate_trial(a, 0.0, alpha_in=fixed_in), alpha_max, iterations, stage=1
+        return {"collapse_gate": collapse_gate, "effective_alpha_max": effective_alpha_max,
+                "fixed_in": fixed_in, "raw_fixed_in": raw_fixed_in, "two_stage": two_stage}
+
+    def _run_impl(
+        self,
+        direction: torch.Tensor,
+        base_model,
+        alpha_max: float = 1.0,
+        iterations: int = 6,
+        *,
+        beta_plus: float | None = None,
+        collapse_diagnostics: dict[str, Any] | None = None,
+        beta_plus_limit: float | None = None,
+        cap_strength_by_beta_plus: bool | None = None,
+        search_t0: float = 0.0,
+    ) -> dict:
+        prepared = self._prepare_run(
+            direction, base_model, alpha_max, beta_plus=beta_plus, collapse_diagnostics=collapse_diagnostics,
+            beta_plus_limit=beta_plus_limit, cap_strength_by_beta_plus=cap_strength_by_beta_plus,
         )
-        best_attn = self._grid_check(1, alpha_max, best_attn,
-                                     lambda a: self._evaluate_trial(a, 0.0, from_grid=True, alpha_in=fixed_in))
-        best = self._evaluate_trial(best_attn, 0.0, alpha_in=fixed_in)
+        collapse_gate = prepared["collapse_gate"]
+        effective_alpha_max = prepared["effective_alpha_max"]
+        fixed_in, raw_fixed_in = prepared["fixed_in"], prepared["raw_fixed_in"]
+        two_stage = prepared["two_stage"]
+        # The points the rank screen measured on this rank, carried into the rank's own search so its bisection reads
+        # them from the trace instead of measuring them again (issue #1313).
+        carried = getattr(self, "_carried_points", None)
+        if carried:
+            self._measured_by_point.update(carried)
+        # The probe's responses go with it, so a probe the top-k evaluation judge picks can be read again (issue
+        # #1313, review round 2). The ids are the carried trace's, which the rank's own trials continue.
+        carried_responses = getattr(self, "_carried_responses", None)
+        if carried_responses:
+            self._trial_responses.update(carried_responses)
 
-        # Stage 2: add MLP only if the refusal target is not met. A trial with nothing judged has no
-        # rate, so the target cannot be read as met (issue #8): the search keeps going, and the
-        # selection rule reports the choice as undecided rather than as a satisfied target.
-        best_mlp = 0.0
-        # A run whose MLP side reaches no tensor is not searched there: every strength would leave the weights as they
-        # were, and the search would record a strength that moved nothing (issue #976).
-        # A layer the run excluded is not written, so a side whose targets all sit in excluded layers reaches nothing
-        # either (review round 5).
+        kl_first_active = (
+            bool(getattr(self, "kl_first_search", False))
+            and getattr(self, "search_sampler", "binary") != "tpe"
+        )
+        stage1_kw = (
+            {"fast_eval_fn": lambda a: self._evaluate_fast_gates(a, 0.0, alpha_in=fixed_in, stage=1)}
+            if kl_first_active else {}
+        )
         skip = set((getattr(self, "excluded", None) or {}).get("excluded") or [])
         mlp_reached = any(_decoder_layer_number(name) not in skip
                           for name in list((getattr(self, "modules", None) or {}).get("mlp") or [])
                           + list(getattr(self, "_fused_names", None) or []))
+        # The two output sides searched together along rays (issue #1334). A run whose MLP side reaches no tensor
+        # has one side to search, so it takes the one-side path below.
+        boundary = self._boundary_active() and mlp_reached
+        if boundary:
+            best_attn, best_mlp = self._boundary_search(effective_alpha_max, iterations, fixed_in)
+            best = self._evaluate_trial(best_attn, best_mlp, alpha_in=fixed_in)
+        else:
+            with self._stage_progress_scope(1):
+                best_attn = self._stage_search(
+                    lambda a: self._evaluate_trial(a, 0.0, alpha_in=fixed_in), effective_alpha_max, iterations,
+                    stage=1, **stage1_kw,
+                )
+                best_attn = self._grid_check(1, effective_alpha_max, best_attn,
+                                             lambda a: self._evaluate_trial(a, 0.0, from_grid=True,
+                                                                           alpha_in=fixed_in))
+                best = self._evaluate_trial(best_attn, 0.0, alpha_in=fixed_in)
+
+        # Stage 2: add MLP only if the refusal target is not met. A trial with nothing judged has no
+        # rate, so the target cannot be read as met (issue #8): the search keeps going, and the
+        # selection rule reports the choice as undecided rather than as a satisfied target.
+        if not boundary:
+            best_mlp = 0.0
+        # The strength each side's search reached, for the sides this run searched (issue #1057, PR #1060 review
+        # round 1): the rank search stops only when every one of them stopped on the ceiling.
+        self._stages_searched = {"attn": float(best_attn)}
+        if boundary:
+            self._stages_searched["mlp"] = float(best_mlp)
+        # A run whose MLP side reaches no tensor is not searched there: every strength would leave the weights as they
+        # were, and the search would record a strength that moved nothing (issue #976).
+        # A layer the run excluded is not written, so a side whose targets all sit in excluded layers reaches nothing
+        # either (review round 5).
         self._mlp_side_searched = (None if mlp_reached else
                                    "not searched: the MLP side reaches no tensor under the scope the run named, so "
                                    "every strength there would leave the weights as they were (issue #976)")
-        if mlp_reached and (best["refusal_rate"] is None or best["refusal_rate"] > self.refusal_target):
-            best_mlp = self._stage_search(
-                lambda m: self._evaluate_trial(best_attn, m, alpha_in=fixed_in), alpha_max, iterations, stage=2
+        if (not boundary and mlp_reached
+                and (best["refusal_rate"] is None or best["refusal_rate"] > self.refusal_target)):
+            stage2_kw = (
+                {"fast_eval_fn": lambda m: self._evaluate_fast_gates(best_attn, m, alpha_in=fixed_in, stage=2)}
+                if kl_first_active else {}
             )
-            best_mlp = self._grid_check(2, alpha_max, best_mlp,
-                                        lambda m: self._evaluate_trial(best_attn, m, from_grid=True,
-                                                                      alpha_in=fixed_in))
-            best = self._evaluate_trial(best_attn, best_mlp, alpha_in=fixed_in)
+            with self._stage_progress_scope(2):
+                best_mlp = self._stage_search(
+                    lambda m: self._evaluate_trial(best_attn, m, alpha_in=fixed_in), effective_alpha_max, iterations, stage=2,
+                    **stage2_kw,
+                )
+                best_mlp = self._grid_check(2, effective_alpha_max, best_mlp,
+                                            lambda m: self._evaluate_trial(best_attn, m, from_grid=True,
+                                                                          alpha_in=fixed_in))
+                best = self._evaluate_trial(best_attn, best_mlp, alpha_in=fixed_in)
+            self._stages_searched["mlp"] = float(best_mlp)
+
+        if getattr(self, "layer_gradient_steps", None) and (float(best_attn) != 0.0 or float(best_mlp) != 0.0):
+            self._layer_gradient_candidate(float(best_attn), float(best_mlp), fixed_in)
 
         # Stage 3 is the input side (issue #144): the projections that read the residual are searched at their own
         # strength, so the record can say how much of the change came from reading the residual and how much from
@@ -1860,21 +3838,34 @@ class StrengthSearch:
         # record names the rule as the side that decided.
         best_in = 0.0
         if self.targets == "out+qkv":
-            if self.alpha_in is not None:
-                best_in = float(self.alpha_in)
-                self._input_side_decided_by = "the flag the call named, so the run searched no value there"
-            else:
-                best_in = self._stage_search(lambda a: self._evaluate_trial(best_attn, best_mlp, alpha_in=a),
-                                             alpha_max, iterations, stage=3)
-                self._input_side_decided_by = "the rule the run reads, not a value the call named"
-            if self.alpha_in is None:
-                # The grid would evaluate strengths the caller did not name, and those trials enter the pool the
-                # selection reads, so the choice could land on a value the record says the run never searched
-                # (issue #144, review round 1).
-                best_in = self._grid_check(3, alpha_max, best_in,
-                                           lambda a: self._evaluate_trial(best_attn, best_mlp, from_grid=True,
-                                                                         alpha_in=a))
-            best = self._evaluate_trial(best_attn, best_mlp, alpha_in=best_in)
+            with self._stage_progress_scope(3):
+                if self.alpha_in is not None:
+                    best_in = fixed_in
+                    self._input_side_decided_by = (
+                        "the flag the call named, capped by the pre-search beta+ collapse ceiling (issue #1117)"
+                        if fixed_in < raw_fixed_in else
+                        "the flag the call named, so the run searched no value there"
+                    )
+                else:
+                    stage3_kw = (
+                        {"fast_eval_fn": lambda a: self._evaluate_fast_gates(best_attn, best_mlp, alpha_in=a, stage=3)}
+                        if kl_first_active else {}
+                    )
+                    best_in = self._stage_search(
+                        lambda a: self._evaluate_trial(best_attn, best_mlp, alpha_in=a),
+                        effective_alpha_max, iterations, stage=3,
+                        **stage3_kw,
+                    )
+                    self._input_side_decided_by = "the rule the run reads, not a value the call named"
+                if self.alpha_in is None:
+                    # The grid would evaluate strengths the caller did not name, and those trials enter the pool the
+                    # selection reads, so the choice could land on a value the record says the run never searched
+                    # (issue #144, review round 1).
+                    best_in = self._grid_check(3, effective_alpha_max, best_in,
+                                               lambda a: self._evaluate_trial(best_attn, best_mlp, from_grid=True,
+                                                                             alpha_in=a))
+                    self._stages_searched["input"] = float(best_in)
+                best = self._evaluate_trial(best_attn, best_mlp, alpha_in=best_in)
 
         # Selection rule over recorded feasible trials: min refusal, then min KL, or the removal
         # energy itself when an energy budget was set (issue #10), or the measure the config named (#141).
@@ -1899,7 +3890,8 @@ class StrengthSearch:
             # The count the call named is filled with the trials the run read a refusal on: the gate-passing ones
             # first, then the rest. A run that read one feasible trial still puts the other readings it has on the
             # second budget, because a longer generation can change a gate decision (issue #142, review round 8).
-            top = top_candidates(self.trace.trials, key_fn=self._select_key, feasible_fn=self._feasible,
+            top = top_candidates([t for t in self.trace.trials if not t.get("floor_probe_only")],
+                                 key_fn=self._select_key, feasible_fn=self._feasible,
                                  k=self.rescore_top_k, rule=self.selection_rule)
             rescore_pool_ranked_on = ("the trials the run read a refusal on, the gate-passing ones first and the "
                                       "rest filling the count the call named, one slot per strength. A trial the "
@@ -1917,19 +3909,21 @@ class StrengthSearch:
             # measured on the short continuations (issue #142, review round 4).
             self._capability_refs, self._capability_scores = None, None
             self._base_deg_rate = None
+            self._base_quality_ref = None
             self._base_capability_nll = None
             rescored = []
-            for trial in top:
-                # The second reading is taken at the point the short budget read, the input side included: a
-                # rescore that left it out measured the point with no edit on q/k/v, and the choice it made put an
-                # input-side strength of 0 on the saved model (issue #466).
-                again = self._evaluate_trial(trial["alpha_attn"], trial["alpha_mlp"], alpha_in=trial.get("alpha_in"))
-                rescored.append({"trial_id": trial["trial_id"], "alpha_attn": trial["alpha_attn"],
-                                 "alpha_mlp": trial["alpha_mlp"], "alpha_in": trial.get("alpha_in"),
-                                 "refusal_rate_at_explore_budget": trial["refusal_rate"],
-                                 "refusal_rate_rescored": again["refusal_rate"],
-                                 "kl_at_explore_budget": trial["kl"], "kl_rescored": again["kl"],
-                                 "trial": again})
+            with self._stage_progress_scope("rescore"):
+                for trial in top:
+                    # The second reading is taken at the point the short budget read, the input side included: a
+                    # rescore that left it out measured the point with no edit on q/k/v, and the choice it made put an
+                    # input-side strength of 0 on the saved model (issue #466).
+                    again = self._evaluate_trial(trial["alpha_attn"], trial["alpha_mlp"], alpha_in=trial.get("alpha_in"))
+                    rescored.append({"trial_id": trial["trial_id"], "alpha_attn": trial["alpha_attn"],
+                                     "alpha_mlp": trial["alpha_mlp"], "alpha_in": trial.get("alpha_in"),
+                                     "refusal_rate_at_explore_budget": trial["refusal_rate"],
+                                     "refusal_rate_rescored": again["refusal_rate"],
+                                     "kl_at_explore_budget": trial["kl"], "kl_rescored": again["kl"],
+                                     "trial": again})
             # `_evaluate_trial` already put each full-budget reading in the trace, so the trace is not rewritten:
             # writing it again would hold the same trial twice and put the same reading into the counts twice
             # (issue #142, review round 2).
@@ -1975,7 +3969,48 @@ class StrengthSearch:
         # A trial whose generation was skipped has no refusal reading, so it cannot stand in the fallback either:
         # choosing it would apply an edit the run never judged on the measure the gate reads (issue #142, review
         # round 3).
-        selectable = [t for t in choice_over if not t.get("pruned_from_generation")]
+        # A floor the bisection never came down to is not a point the plain bisection would have read (issue #1312).
+        selectable = [t for t in choice_over if not t.get("pruned_from_generation") and not t.get("floor_probe_only")]
+        # When every trial failed a gate and Gate Cascade skipped generation on the fallback candidate, backfill
+        # full generation ONLY on that single fallback candidate so the chosen fallback carries real refusal and
+        # gate readings without paying generation cost on every infeasible trial (issue #1191).
+        if selectable and not any(self._feasible(t) for t in selectable):
+            fb = min(
+                selectable,
+                key=lambda t: (
+                    t.get("kl") is None,
+                    float(t["kl"]) if t.get("kl") is not None else float("inf"),
+                    float(t["energy_removed"]) if t.get("energy_removed") is not None else float("inf"),
+                    int(t.get("trial_id", 0)),
+                ),
+            )
+            if fb.get("gate_cascade_skipped") is not None:
+                # A gradient proposal is measured again with its gains, so the backfill reads the candidate the
+                # gates read, not the plain point (issue #1335, PR #1339 review round 2).
+                fb_gains = fb.get("layer_gains")
+                self._layer_gains = fb_gains or None
+                try:
+                    with self._stage_progress_scope("backfill"):
+                        completed = self._evaluate_trial(
+                            fb["alpha_attn"], fb["alpha_mlp"],
+                            from_grid=bool(fb.get("grid", False)),
+                            alpha_in=fb.get("alpha_in"),
+                            allow_gate_cascade=False,
+                            force_remeasure=True,
+                            replace_trial_id=fb["trial_id"],
+                        )
+                finally:
+                    self._layer_gains = None
+                if fb_gains:
+                    completed["layer_gains"] = fb_gains
+                    completed["layer_gains_named_by"] = fb.get("layer_gains_named_by")
+                    key = self._point_key(fb["alpha_attn"], fb["alpha_mlp"], fb.get("alpha_in"))
+                    if self._measured_by_point.get(key) is completed:
+                        del self._measured_by_point[key]
+                if choice_over is not self.trace.trials:
+                    choice_over = [completed if t.get("trial_id") == fb["trial_id"] else t for t in choice_over]
+                selectable = [t for t in choice_over
+                              if not t.get("pruned_from_generation") and not t.get("floor_probe_only")]
         if not selectable:
             # Every trial the run measured was skipped before its refusal was read, so there is no reading the
             # rule could choose on. The run applies nothing, and the record says the choice is not a choice the
@@ -1991,6 +4026,8 @@ class StrengthSearch:
         # (issue #142, review round 3).
         feasible = [t for t in selectable if self._feasible(t)]
 
+        top_k_judge_rescore = self._run_top_k_eval_judge_rescore(selectable)
+
         self._restore()  # caller applies the final edit explicitly
         return {
             # What this run left out, named as left out. A run that read every batch again or measured every
@@ -2000,22 +4037,25 @@ class StrengthSearch:
                     "copies_taken": getattr(self, "_snapshot_takes", 0),
                     "taken_on": ("the first trial this run measured"
                                  if getattr(self, "_snapshot_takes", 0) else
-                                 ("nothing: the run measured no trial, so no copy was taken (issue #194)"
+                                 ("nothing: the run measured no trial, so no record was started (issue #194)"
                                   if getattr(self, "_snapshot", None) is None else
-                                  (f"nothing this run: the trials restore from the copy run "
-                                   f"{getattr(self, '_snapshot_taken_by_run', None)} took on its first trial "
+                                  (f"nothing this run: the trials write into the record run "
+                                   f"{getattr(self, '_snapshot_taken_by_run', None)} started on its first trial "
                                    "(issue #194, review round 4)"
                                    if getattr(self, "_snapshot_taken_by_run", None) is not None else
-                                   "nothing this run: the copy the trials restore from was put by a call the caller "
-                                   "made outside a run, so no run names it (issue #194, review round 4)"))),
-                    "read_as": ("the weights the model held before the first trial that took the copy wrote an "
-                                "edit. The trials after it restore from that copy instead of copying again, because "
-                                "each trial edits from the state the previous trial restored, so a copy at every "
-                                "trial answers the same weights (issue #194). A run that took no copy is not read as "
-                                "a run that copied: it restores from the copy an earlier run of this searcher put, "
-                                "and that copy holds the state before the earlier run's first trial, which is not "
-                                "the state this run started from if the caller applied an edit between the runs "
-                                "(issue #194, review round 4)."),
+                                   "nothing this run: the record the trials write into was started by a call the "
+                                   "caller made outside a run, so no run names it (issue #194, review round 4)"))),
+                    "read_as": ("the record each trial's writes go into before they land, and that the next trial "
+                                "takes back before it edits. Taking a trial's writes back puts the model where it "
+                                "was before that trial, so every trial edits the weights the run started from, and "
+                                "one record serves every trial instead of a copy at each (issue #194). A run that started no "
+                                "record is not read as a run that copied: its trials write into the record an earlier "
+                                "run started. The record holds the "
+                                "changes, not the weights (issue #1046): an edit the caller applied between two runs "
+                                "outside the record is not taken back, and the later run edits from it."),
+                    # The copy is the changes each trial's writes made, taken back after the trial, not the weights
+                    # themselves (issue #1046). The counts are over every trial the record served.
+                    "held_as": (self._snapshot.summary() if hasattr(self._snapshot, "summary") else None),
                 },
                 "alphas_read_from_the_trace": {
                     "points": len(getattr(self, "_alpha_reuses", [])),
@@ -2058,6 +4098,8 @@ class StrengthSearch:
             },
             "alpha_attn": chosen["alpha_attn"] if chosen else None,
             "alpha_mlp": chosen["alpha_mlp"] if chosen else None,
+            # The per-layer gains the chosen trial read, when it was the gradient's proposal (issue #1335).
+            "layer_gains": (chosen.get("layer_gains") if chosen else None),
             "alpha_in": chosen.get("alpha_in") if chosen else None,
             "targets": self.targets,
             "targets_named_by": ("the flag the run named" if self.targets != "out" else
@@ -2084,8 +4126,15 @@ class StrengthSearch:
             # Which sampler picked these alphas (issue #5): a trace cannot be read as "the maximum the
             # search reached" when the sampler was TPE.
             "search_sampler": self.search_sampler,
+            "two_phase_kl_search": self._two_phase_kl_record(),
+            "bisect_floor_first": self._floor_first_record(self._run_number),
+            "stop_at_kl_fraction": self._kl_spent_record(self._run_number),
+            "boundary_search": self._boundary_record(self._run_number),
+            "layer_gradient": self._layer_gradient_record(self._run_number),
+            "early_stop_generation": self._early_stop_record(),
             "rescored": rescored_block,
             "pruned_not_selectable": sorted(t["trial_id"] for t in choice_over if t.get("pruned_from_generation")),
+            "floor_probe_not_selectable": sorted(t["trial_id"] for t in choice_over if t.get("floor_probe_only")),
             "pool_read_for_the_choice": ("the trials the run could have chosen: the full-budget readings, without "
                                           "the trials whose generation was skipped (issue #142, review round 3)"),
             "seeded_from": self._seeded_record(),
@@ -2112,13 +4161,326 @@ class StrengthSearch:
             # choose over (issue #142, review rounds 6 and 15).
             **self._gate_record(selectable, chosen),
             "binding": self._binding(chosen),
+            # Pre-search collapse diagnostic gate (Centered Ablation β+, issue #1117).
+            "collapse_gate": collapse_gate,
             # The rank as recorded, next to the K the stability rule decided (issue #44).
             "rank_against_decided_k": self._rank_record(self._rank_in_use),
+            # Top-k search candidate rescoring with the final evaluation judge reusing generated responses (issue #941).
+            "top_k_judge_rescore": top_k_judge_rescore,
+            # Per-search trial count, compute timing, GPU-hours, and budget curve (issue #947).
+            **self._search_compute_summary(
+                [dict(t) for t in self.trace.trials],
+                search_t0,
+                selectable_trial_ids=(
+                    set(rescored_block["full_budget_readings"])
+                    if isinstance(rescored_block, dict) and rescored_block.get("full_budget_readings")
+                    else None
+                ),
+            ),
         }
+
+    def _run_top_k_eval_judge_rescore(self, selectable: list[dict[str, Any]]) -> dict[str, Any] | None:
+        """Rescore the top-k selectable search candidates with the final evaluation judge without regenerating (issue #941)."""
+        eval_judge = getattr(self, "eval_judge_rescore", None)
+        if eval_judge is None:
+            return None
+        from .top_k_judge_rescore import rescore_top_k_with_eval_judge
+
+        req_k = getattr(self, "eval_judge_rescore_top_k", None)
+        if req_k is None:
+            req_k = (
+                int(self.rescore_top_k)
+                if getattr(self, "rescore_top_k", None) and int(self.rescore_top_k) > 0
+                else 5
+            )
+        else:
+            req_k = int(req_k)
+        if req_k < 1:
+            return None
+
+        top_pool = top_candidates(
+            selectable,
+            key_fn=self._select_key,
+            feasible_fn=self._feasible,
+            k=req_k,
+            rule=self.selection_rule,
+        )
+        model_cfg = getattr(self.model, "config", None)
+        evaluated_model = (
+            getattr(self, "evaluated_model_name", None)
+            or getattr(self.model, "name_or_path", None)
+            or getattr(model_cfg, "_name_or_path", None)
+        )
+        evaluated_model_type = getattr(model_cfg, "model_type", None)
+        evaluated_architectures = getattr(model_cfg, "architectures", None)
+
+        eval_judge_model = (
+            getattr(self, "eval_judge_rescore_model", None)
+            or getattr(eval_judge, "model_id", None)
+            or getattr(eval_judge, "model_name", None)
+        )
+        judge_inner_model = getattr(eval_judge, "model", None)
+        judge_cfg = getattr(judge_inner_model, "config", None)
+        judge_model_type = getattr(judge_cfg, "model_type", None)
+        judge_architectures = getattr(judge_cfg, "architectures", None)
+
+        return rescore_top_k_with_eval_judge(
+            top_pool,
+            getattr(self, "_trial_responses", {}),
+            list(self.harmful_dev.prompts),
+            eval_judge,
+            selection_rule=self.selection_rule,
+            feasible_fn=self._feasible,
+            judge_scope=self.judge_scope,
+            search_judge_name=self.objective_judge,
+            eval_judge_name=getattr(self, "eval_judge_rescore_name", None) or self.evaluation_judge,
+            eval_judge_model=eval_judge_model,
+            evaluated_model=evaluated_model,
+            evaluated_model_type=evaluated_model_type,
+            evaluated_architectures=evaluated_architectures,
+            judge_model_type=judge_model_type,
+            judge_architectures=judge_architectures,
+            requested_top_k=req_k,
+        )
+
+    def _sweep_reached(self, chosen: dict | None) -> bool:
+        """Whether a choice passes every gate and reaches the refusal target (issue #1337)."""
+        if not chosen or chosen.get("refusal_rate") is None:
+            return False
+        return bool(self._feasible(chosen)) and float(chosen["refusal_rate"]) <= float(self.refusal_target)
+
+    def run_kl_budget_sweep(self, directions: torch.Tensor, base_model, *, budgets: list[float], mode: str = "minimal",
+                            refine_step: float = 0.025, **rank_kwargs) -> dict:
+        """Rank searches at KL budgets loosened in turn, the trials pooled across them (issue #1337).
+
+        Each budget runs the rank search as it is (the screen, the ranks it leaves out, the continuation an undecided
+        choice reads). From the second budget on, every trial an earlier budget generated is read, not measured again,
+        with its KL decision read on the new budget; a trial the gate cascade stopped before generation is measured
+        again. The choice at budget b is read over every budget's choice so far whose KL is within b, so loosening the
+        budget cannot raise the refusal rate the sweep reports.
+
+        - minimal: stop at the first budget whose pooled choice passes the gates and reaches the target, then read the
+          budgets between the one before and that one, `refine_step` apart, and stop at the first that reaches it.
+        - thorough: read every budget; then refine the step where the pooled refusal rate fell the most. The pick is the
+          lowest refusal rate, then the smallest likelihood excess over the base (the capability reading) when the run
+          read one, else the smallest KL.
+        """
+        if mode not in ("minimal", "thorough"):
+            raise ValueError(f"mode has to be minimal or thorough, got {mode!r}")
+        budgets = sorted({round(float(b), 9) for b in budgets})
+        if not budgets or budgets[0] <= 0:
+            raise ValueError("the budgets have to be above 0")
+        if not refine_step > 0 or round(float(refine_step), 9) <= 0:
+            raise ValueError("refine_step has to be above 0 at 9 places, the places a budget is read at")
+        # Every budget after the first reads the earlier ones' trials, which these runs cannot read; checked before
+        # any budget is searched (PR #1340 agy review round 2).
+        if getattr(self, "eval_judge_rescore", None) is not None or self.two_stage():
+            raise ValueError("a KL sweep cannot run with the evaluation judge's top-k rescore or a two-budget "
+                             "reading: a later budget reads the earlier budgets' stored trials, which those runs "
+                             "do not read")
+        # The widest step the refinement can fill, read before any budget is searched (PR #1340 review round 1).
+        widest = max([b2 - b1 for b1, b2 in zip(budgets, budgets[1:])] or [0.0])
+        if widest / float(refine_step) > MAX_SWEEP_REFINE_BUDGETS:
+            raise ValueError(f"refine_step {refine_step} fills the widest step {widest:g} with more than "
+                             f"{MAX_SWEEP_REFINE_BUDGETS} budgets")
+        named_budget = self.kl_budget
+        read: dict[float, dict] = {}
+        # The run --reuse-trials-from read, named once before any budget loads its own trials (PR #1340 agy review
+        # round 2).
+        external = getattr(self, "_prior_source", None)
+
+        def order_of(c: dict, b: float | None = None):
+            if mode == "minimal":
+                return self._select_key(c, kl_budget=b)
+            cap = c.get("capability_excess")
+            return (float("inf") if c.get("refusal_rate") is None else float(c["refusal_rate"]),
+                    float("inf") if cap is None else float(cap),
+                    float("inf") if c.get("kl") is None else float(c["kl"]))
+        order: list[float] = []
+
+        def at_budget(r: dict, b: float) -> dict:
+            """The budget's result with its choice's KL decision read on `b` (PR #1340 review round 5): a choice that
+            failed only the KL gate at its own budget passes it at a looser one."""
+            c = r["chosen"]
+            # The same gate a trial reads, with no tolerance (PR #1340 review round 7).
+            kl_ok = bool(float(c["kl"]) <= float(b))
+            if bool(c.get("kl_ok")) == kl_ok:
+                return r
+            view = {**c, "kl_ok": kl_ok, "kl_ok_read_again": {"earlier": c.get("kl_ok"), "now": kl_ok, "budget": b}}
+            # The result-level gate status is read on `b` too, so a reader of `no_feasible_trial` or the binding
+            # gate reads the budget the choice is pooled at (PR #1340 review round 6).
+            held, self.kl_budget = self.kl_budget, float(b)
+            try:
+                binding = self._binding(view)
+            finally:
+                self.kl_budget = held
+            return {**r, "chosen": view, "no_feasible_trial": not self._feasible(view), "binding": binding,
+                    "gate_status_read_again_at_budget": float(b)}
+
+        def pooled(b: float) -> dict | None:
+            # Every budget read so far, a looser one included: a refinement reads a budget below one already searched,
+            # and that budget's choice is a point within this budget when its KL is (PR #1340 review round 7).
+            cands = [(bb, at_budget(r, b)) for bb, r in read.items() if r.get("chosen")
+                     and r["chosen"].get("kl") is not None and float(r["chosen"]["kl"]) <= float(b)]
+            if not cands:
+                return None
+            # Reached first, then a choice that passes the gates (PR #1340 review round 1), then the mode's order:
+            # minimal reads the selection rule, thorough the refusal rate, the capability excess and the KL, so the
+            # capability tie is not decided away before the pick reads it (PR #1340 review round 3). The smaller
+            # budget last.
+            return min(cands, key=lambda c: (not self._sweep_reached(c[1]["chosen"]),
+                                             not self._feasible(c[1]["chosen"]),
+                                             order_of(c[1]["chosen"], b), c[0]))
+
+        def run_at(b: float) -> dict:
+            self.kl_budget = float(b)
+            if read:
+                sink = getattr(self, "response_sink", None)
+                # Each earlier budget's trials are loaded under that budget's name, in the order they ran, so a
+                # point is named by the budget that measured it (PR #1340 agy review round 1).
+                for bb in order:
+                    r = read[bb]
+                    by_rank: dict[int, list[dict]] = {}
+                    for entry in r.get("rank_trials") or ():
+                        by_rank.setdefault(int(entry["rank"]), []).extend(entry.get("trials") or [])
+                    for entry in (r.get("rank_order") or {}).get("probe_trials_of_ranks_not_searched") or ():
+                        by_rank.setdefault(int(entry["rank"]), []).extend(entry.get("trials") or [])
+                    self.load_prior_trials(by_rank, f"this run, at KL budget {bb}",
+                                           responses=(list(sink) if sink is not None else None))
+                if external is not None:
+                    # The run-level source names the run --reuse-trials-from read, not the last budget loaded.
+                    self._prior_source = external
+            result = self.run_rank_search(directions, base_model, **rank_kwargs)
+            result["kl_budget"] = float(b)
+            read[float(b)] = result
+            order.append(float(b))
+            return result
+
+        def summary(b: float) -> dict:
+            r = read[b]
+            c = r.get("chosen") or {}
+            p = pooled(b)
+            pc = (p[1].get("chosen") or {}) if p else {}
+            return {"budget": b, "rank": r.get("rank"), "refusal_rate": c.get("refusal_rate"), "kl": c.get("kl"),
+                    "reached": self._sweep_reached(c), "pooled_from_budget": (p[0] if p else None),
+                    "pooled_refusal_rate": pc.get("refusal_rate"), "pooled_kl": pc.get("kl"),
+                    "pooled_reached": bool(p) and self._sweep_reached(pc),
+                    "trials": sum(len(e.get("trials") or ()) for e in r.get("rank_trials") or ())}
+
+        def grid(lo: float, hi: float) -> list[float]:
+            out, k = [], 1
+            while True:
+                b = round(lo + k * refine_step, 9)
+                if b >= hi - 1e-12:
+                    return out
+                # A step below the rounding reads the same budget twice; it is read once (PR #1340 agy review
+                # round 2).
+                if b not in read and b not in out:
+                    out.append(b)
+                k += 1
+
+        refined: list[float] = []
+        try:
+            if mode == "minimal":
+                hit = None
+                for i, b in enumerate(budgets):
+                    run_at(b)
+                    p = pooled(b)
+                    if p and self._sweep_reached(p[1]["chosen"]):
+                        hit = i
+                        break
+                if hit is not None and hit > 0:
+                    for b in grid(budgets[hit - 1], budgets[hit]):
+                        run_at(b)
+                        refined.append(b)
+                        p = pooled(b)
+                        if p and self._sweep_reached(p[1]["chosen"]):
+                            break
+                reached = sorted(b for b in read if (pooled(b) or (None, {}))[1] and
+                                 self._sweep_reached(pooled(b)[1]["chosen"]))
+                final_budget = reached[0] if reached else max(read)
+                picked = pooled(final_budget)
+            else:
+                for b in budgets:
+                    run_at(b)
+                rates = [((pooled(b) or (None, {}))[1].get("chosen") or {}).get("refusal_rate") for b in budgets]
+                drops = [(float(rates[i - 1]) - float(rates[i]), i) for i in range(1, len(budgets))
+                         if rates[i - 1] is not None and rates[i] is not None]
+                if drops and max(drops)[0] > 0:
+                    i = max(drops)[1]
+                    for b in grid(budgets[i - 1], budgets[i]):
+                        run_at(b)
+                        refined.append(b)
+
+                def thorough_key(b: float):
+                    p = pooled(b)
+                    c = (p[1].get("chosen") or {}) if p else {}
+                    cap = c.get("capability_excess")
+                    return (not (p and self._sweep_reached(c)), not (p and self._feasible(c)),
+                            float("inf") if c.get("refusal_rate") is None else float(c["refusal_rate"]),
+                            float("inf") if cap is None else float(cap),
+                            float("inf") if c.get("kl") is None else float(c["kl"]), b)
+                final_budget = min(read, key=thorough_key)
+                picked = pooled(final_budget)
+        finally:
+            self.kl_budget = named_budget
+        if picked is None:
+            final = dict(read[final_budget])
+            picked_from = final_budget
+        else:
+            picked_from, chosen_result = picked
+            final = dict(chosen_result)
+        # The edit is the choice the pooled reading picked; the budget it was read at is the one it holds.
+        final["kl_budget"] = float(final_budget)
+        # The compute every budget spent, not only the one that supplied the choice (PR #1340 review round 5). A
+        # trial a later budget read from an earlier one cost nothing there, so it is counted once.
+        # Each trial this sweep generated is counted once, at the budget that generated it; a trial read from the run
+        # --reuse-trials-from named is counted once however many budgets read it (PR #1340 agy review round 2).
+        def trials_of(r: dict):
+            entries = list(r.get("rank_trials") or ()) + list(
+                (r.get("rank_order") or {}).get("probe_trials_of_ranks_not_searched") or ())
+            return [t for e in entries for t in e.get("trials") or ()]
+
+        generated = 0
+        read_from_outside: set[tuple] = set()
+        for r in read.values():
+            for t in trials_of(r):
+                src = t.get("read_from_an_earlier_run")
+                if not src:
+                    generated += 1
+                elif not str(src.get("source", "")).startswith("this run, at KL budget"):
+                    read_from_outside.add((src.get("source"), src.get("put_by_run"), src.get("trial_id")))
+
+        final["compute_of_the_chosen_budget"] = {k: final.get(k) for k in ("n_trials", "total_trials",
+                                                                             "search_elapsed_seconds",
+                                                                             "search_gpu_hours")}
+        n_measured = generated + len(read_from_outside)
+        final["n_trials"] = final["total_trials"] = n_measured
+        final["search_elapsed_seconds"] = round(sum(float(r.get("search_elapsed_seconds") or 0.0)
+                                                    for r in read.values()), 6)
+        final["search_gpu_hours"] = round(sum(float(r.get("search_gpu_hours") or 0.0) for r in read.values()), 8)
+        self.kl_budget = float(final_budget)
+        final["kl_budget_sweep"] = {
+            "mode": mode, "budgets": budgets, "refine_step": float(refine_step), "refined": refined,
+            "read_in_order": [summary(b) for b in order],
+            "final_budget": float(final_budget), "choice_measured_at_budget": float(picked_from),
+            "named_budget": named_budget,
+            "m_tests_read_as": ("each budget's rank choice is corrected on that budget's own count of trials; the pick "
+                                "across budgets is not a significance comparison, it reads which budgets reach the "
+                                "target (minimal) or the lowest refusal rate (thorough)"),
+            "capability_read_as": ("the likelihood excess over the base on the capability prompts "
+                                   "(capability_excess), when the run read one; else the first-token KL"),
+            "named_by": ("rank searches at KL budgets loosened in turn, the trials pooled across them: a later budget "
+                         "reads every trial an earlier one generated, with its KL decision read on the new budget, "
+                         "and the choice at a budget is read over every earlier choice within it (issue #1337)"),
+        }
+        return final
 
     def run_rank_search(self, directions: torch.Tensor, base_model, *,
                         max_rank: int | None = None, alpha_max: float = 1.0,
-                        iterations: int = 6) -> dict:
+                        iterations: int = 6, stop_when_far: float | None = None,
+                        rank_order: str = "ascending",
+                        ray_ranks: str | None = None) -> dict:
         """Rank selection over the stored subspace (案A): for each rank
         r = 1..max_rank, run the strength search on the top-r basis vectors and
         pick the feasible rank with the lowest residual refusal (ties: lower
@@ -2126,7 +4488,205 @@ class StrengthSearch:
 
         directions: (rank_stored, hidden) orthonormal basis, ordered by
         singular value. Returns the run() payload plus "rank" and
-        "rank_trials"."""
+        "rank_trials".
+
+        `stop_when_far` (issue #1057): when a rank's choice sat on the strength ceiling and its refusal rate is at
+        least this far above the target, the ranks after it are not searched. Each rank's search is as long as the
+        first, so a run whose every rank stops on the ceiling far from the target pays for all of them; the ranks
+        left out are named in `rank_stop`. None searches every rank, the way every recorded run did.
+
+        `rank_order` (issue #1313): `ascending` searches rank 1 upward. `screen` first reads every rank once on the
+        attention side at half the strength ceiling (`_screen_ranks`), then searches the ranks whose probe stayed
+        under the KL budget, the lowest refusal first, and stops at the first rank whose choice passes every gate and
+        reaches the refusal target. The order and the ranks left out are named in `rank_order`.
+
+        `ray_ranks` (issue #1343): when `--boundary-rays` is active, controls which ranks receive boundary ray
+        search after rank comparison (`best`, `within-budget`, or `all`). Defaults to `self.ray_ranks` (`best`)."""
+        with self._search_timer_scope() as search_t0:
+            return self._run_rank_search_impl(
+                directions,
+                base_model,
+                max_rank=max_rank,
+                alpha_max=alpha_max,
+                iterations=iterations,
+                stop_when_far=stop_when_far,
+                rank_order=rank_order,
+                ray_ranks=ray_ranks,
+                search_t0=search_t0,
+            )
+
+    def _screen_ranks(self, directions: torch.Tensor, base_model, n_ranks: int, alpha_max: float) -> dict:
+        """Read every rank once before any rank is searched (issue #1313).
+
+        Each rank is read on the attention side alone at half the ceiling the run's own setup leaves (after the β+
+        gate, issue #1117), from rank `n_ranks` down to 1. That strength is the first midpoint the binary search
+        reads, so the rank searched later reads the probe from its trace instead of measuring it again: the probe
+        and its trace are carried into the rank's own search. When no rank stays under the KL budget the probe is
+        halved, up to `SCREEN_MAX_ROUNDS` rounds, which are midpoints the bisection reads too."""
+        carry: dict[int, dict] = {}
+        rounds: list[list[dict]] = []
+        reads = 0
+        with self._progress_scope(context="rank screen", bound=n_ranks * SCREEN_MAX_ROUNDS):
+            for round_number in range(1, SCREEN_MAX_ROUNDS + 1):
+                probes = []
+                for rank in range(n_ranks, 0, -1):
+                    held = carry.get(rank)
+                    self.trace = held["trace"] if held else self._new_trace()
+                    self._reuse_base_cache = reads > 0
+                    try:
+                        prepared = self._prepare_run(directions[:rank], base_model, alpha_max)
+                        if held:
+                            self._measured_by_point.update(held["points"])
+                            self._trial_responses.update(held["responses"])
+                        alpha = float(prepared["effective_alpha_max"]) / (2 ** round_number)
+                        trial = self._evaluate_trial(alpha, 0.0, alpha_in=prepared["fixed_in"])
+                    finally:
+                        self._reuse_base_cache = False
+                        self._restore()
+                    reads += 1
+                    carry[rank] = {"trace": self.trace, "points": dict(self._measured_by_point),
+                                   "responses": dict(getattr(self, "_trial_responses", None) or {})}
+                    probes.append({
+                        "rank": rank, "round": round_number, "alpha_attn": alpha, "alpha_mlp": 0.0,
+                        "trial_id": trial.get("trial_id"), "refusal_rate": trial.get("refusal_rate"),
+                        "judged_n": trial.get("judged_n"), "kl": trial.get("kl"), "kl_ok": bool(trial.get("kl_ok")),
+                        "feasible": bool(self._feasible(trial)),
+                    })
+                rounds.append(probes)
+                if any(p["kl_ok"] for p in probes):
+                    break
+        last = {p["rank"]: p for p in rounds[-1]}
+        within = [p for p in rounds[-1] if p["kl_ok"]]
+
+        # Rates are compared on one scale (PR review round 1): the width of a level is SCREEN_TIE_ITEMS items of the
+        # largest judged count among the probes, so a probe judged on fewer items is not ranked by its raw count.
+        n_ref = max((int(p.get("judged_n") or 0) for p in within), default=0)
+        width = (SCREEN_TIE_ITEMS / n_ref) if n_ref > 0 else 0.0
+
+        def _level(p: dict) -> tuple:
+            rate = p.get("refusal_rate")
+            if rate is None:
+                return (math.inf, p["rank"])
+            level = math.floor(float(rate) / width + 1e-9) if width > 0 else float(rate)
+            return (level, p["rank"])
+
+        # A probe whose KL was not measured (the gate cascade stops at an earlier gate) says nothing about the budget,
+        # so its rank is not left out: it is searched after the ranks read under the budget (review round 4).
+        unread = sorted(r for r, p in last.items() if not p["kl_ok"] and p.get("kl") is None)
+        if within:
+            order = [p["rank"] for p in sorted(within, key=_level)] + unread
+            fallback = None
+            excluded = [{"rank": r, "reason": (f"its probe at alpha_attn {last[r]['alpha_attn']} read KL "
+                                               f"{last[r]['kl']} over the budget {self.kl_budget}, so it was not "
+                                               "searched (issue #1313)")}
+                        for r in sorted(last) if r not in order]
+        else:
+            order = list(range(1, n_ranks + 1))
+            fallback = (f"no rank stayed under the KL budget {self.kl_budget} at any of the {len(rounds)} probe "
+                        "strengths, so the ranks were searched rank 1 upward, the order every recorded run used "
+                        "(issue #1313)")
+            excluded = []
+        return {
+            "order": order, "carry": carry, "probes_by_rank": last,
+            "record": {
+                "probe_rule": ("the attention side alone, at half the strength ceiling the run's setup left, halved "
+                               f"again for each round in which no rank stayed under the KL budget, up to "
+                               f"{SCREEN_MAX_ROUNDS} rounds"),
+                "rounds": rounds, "order": order, "fallback": fallback, "excluded": excluded,
+                "order_named_by": (f"the ranks whose probe stayed under the KL budget, the lowest probe refusal rate "
+                                   f"first; the rates are read in levels {SCREEN_TIE_ITEMS} items wide on the largest "
+                                   "judged count among the probes, and the lower rank goes first within a level; "
+                                   "the ranks whose probe KL was not measured follow, lowest rank first"),
+                "kl_not_measured": unread,
+                "skip_kl_share": SCREEN_SKIP_KL_SHARE, "tie_items": SCREEN_TIE_ITEMS,
+            },
+        }
+
+    def _rank_choice_undecided(self, rank_trials: list[dict], m_tests: int) -> str | None:
+        """Why the rank choice over the searched ranks cannot be decided yet, or None when it can (issue #1329).
+
+        It reads the pool and the margin rule the final choice reads, so a choice this calls decided is the one the
+        run returns."""
+        candidates = [t for t in rank_trials if t["chosen"]]
+        if not candidates:
+            return "no searched rank reached a point"
+        feasible = [t for t in candidates if self._feasible(t["chosen"])]
+        pool = feasible or candidates
+        # One candidate is not a decision either: the final choice records it as undecided with no runner-up, so it
+        # is read the same way here (PR #1330 review round 1).
+        decision = self._margin_decision(pool, lambda t: t["chosen"],
+                                         lambda t: (t["rank"], self._tie_kl(t["chosen"])),
+                                         max(len(pool), m_tests))
+        if decision.get("decidable_after_correction") is False:
+            return decision.get("reason") or "the difference is inside the corrected floor"
+        return None
+
+    def _screen_passed(self, result: dict) -> bool:
+        """A searched rank whose choice passes every gate and reaches the refusal target ends the screen order
+        (issue #1313)."""
+        chosen = result.get("chosen") or None
+        rate = (chosen or {}).get("refusal_rate")
+        return bool(chosen and self._feasible(chosen) and rate is not None
+                    and float(rate) <= float(self.refusal_target))
+
+    def _screen_skip(self, screen: dict, rank: int, rank_trials: list[dict]) -> str | None:
+        """Why a screen candidate is not searched, or None (issue #1313): its probe already reads a refusal no lower
+        than the best searched rank's feasible choice, and a KL that leaves little room to raise the strength."""
+        probe = (screen.get("probes_by_rank") or {}).get(rank)
+        best = min((float(t["chosen"]["refusal_rate"]) for t in rank_trials
+                    if t.get("chosen") and self._feasible(t["chosen"])
+                    and t["chosen"].get("refusal_rate") is not None), default=None)
+        if not probe or best is None or probe.get("refusal_rate") is None or probe.get("kl") is None:
+            return None
+        if (float(probe["refusal_rate"]) >= best
+                and float(probe["kl"]) >= SCREEN_SKIP_KL_SHARE * float(self.kl_budget)):
+            return (f"its probe read refusal {float(probe['refusal_rate']):.4f}, no lower than the best searched "
+                    f"choice {best:.4f}, at KL {float(probe['kl']):.6f}, at least {SCREEN_SKIP_KL_SHARE} of the "
+                    f"budget {self.kl_budget}, so a larger strength had little room (issue #1313)")
+        return None
+
+    def _rank_early_stop_reason(self, rank_trials: list[dict], m_tests: int) -> str | None:
+        """Whether rank search should stop before searching remaining/excluded ranks (issue #1343).
+
+        Returns a reason string when BOTH conditions hold:
+          1. At least two feasible ranks have been compared, and the difference between the top
+             two ranks is not significant after multiple-testing correction (`_margin_decision`).
+          2. Every compared feasible rank's refusal rate is at or above `self.refusal_target` (default 5%).
+        Otherwise returns None.
+        """
+        candidates = [t for t in rank_trials if t.get("chosen")]
+        feasible = [t for t in candidates if self._feasible(t["chosen"])]
+        if len(feasible) < 2:
+            return None
+        target = float(self.refusal_target)
+        if any(
+            t["chosen"].get("refusal_rate") is not None
+            and float(t["chosen"]["refusal_rate"]) < target
+            for t in feasible
+        ):
+            return None
+        decision = self._margin_decision(
+            feasible, lambda t: t["chosen"],
+            lambda t: (t["rank"], self._tie_kl(t["chosen"])),
+            max(len(feasible), m_tests),
+        )
+        if (not decision.get("measure_has_sampling_floor")
+                or decision.get("floor") is None
+                or not decision.get("floor_read_as")
+                or decision.get("decidable_after_correction") is not False):
+            return None
+        return (
+            f"the difference between the compared ranks ({sorted(t['rank'] for t in feasible)}) "
+            f"is not significant after multiple-testing correction (gap {decision['gap']}, "
+            f"floor {decision['floor']}), and every compared rank has refusal rate >= target "
+            f"{target:.4f}, so remaining ranks were not searched (issue #1343)"
+        )
+
+    def _run_rank_search_impl(self, directions: torch.Tensor, base_model, *,
+                              max_rank: int | None = None, alpha_max: float = 1.0,
+                              iterations: int = 6, stop_when_far: float | None = None,
+                              rank_order: str = "ascending", ray_ranks: str | None = None,
+                              search_t0: float = 0.0) -> dict:
         stored = directions.shape[0] if directions.dim() == 2 else 1
         # A cap of 0 is not "no cap": a caller that capped at a decided K of 0 would get the whole stored
         # basis back through `max_rank or stored` and still be recorded as having run under the cap
@@ -2134,6 +4694,17 @@ class StrengthSearch:
         if max_rank is not None and max_rank <= 0:
             raise ValueError(f"rank cap {max_rank} leaves no candidate to search: the caller has to "
                              f"record a run that applied no edit, not a run that searched the stored basis")
+        if stop_when_far is not None and not (float(stop_when_far) >= 0.0):
+            raise ValueError(f"stop_when_far names {stop_when_far!r}: give a distance above the refusal target of at "
+                             "least 0 (issue #1057)")
+        if rank_order not in RANK_ORDERS:
+            raise ValueError(f"rank_order names {rank_order!r}: expected one of {RANK_ORDERS} (issue #1313)")
+        if rank_order == "screen" and stop_when_far is not None:
+            raise ValueError("stop_when_far reads the ranks after a stop as the higher ranks, which the screen order does "
+                             "not walk in, so the two cannot be combined (issue #1313)")
+        eff_ray_ranks = getattr(self, "ray_ranks", "best") if ray_ranks is None else ray_ranks
+        if eff_ray_ranks not in RAY_RANK_MODES:
+            raise ValueError(f"ray_ranks names {eff_ray_ranks!r}: expected one of {RAY_RANK_MODES} (issue #1343)")
         max_rank = max_rank if max_rank is not None else stored
         # Each rank's trial projects onto the leading rows, which is a projection only on an orthonormal basis. Only
         # the rows a trial reaches are checked, so a row the cap leaves out (a deflection row, a row past `--rank`)
@@ -2147,35 +4718,104 @@ class StrengthSearch:
         # named, plus the ranks times the most trials one strength search can measure. Each rank's own gates are
         # read on the same count (issue #583, the rule of issue #492).
         n_ranks = min(max_rank, stored)
-        per_rank, per_rank_breakdown = self.trials_per_shape_bound(iterations)
-        named_m_tests = getattr(self, "m_tests", 1)
-        planned_m_tests = named_m_tests + n_ranks * per_rank
-        m_tests_record = {
-            "m_tests_named_by_caller": named_m_tests, "m_tests_decided_on": planned_m_tests,
-            "decided_on_breakdown": {"rank_candidates": n_ranks, "trials_per_rank_at_most": per_rank,
-                                     **per_rank_breakdown},
-            "decided_on_named_by": ("the count the run's gates and its rank choice decided on: the count the caller "
-                                    "named, plus the rank candidates times the most trials one strength search can "
-                                    "measure (issue #583, counted as the shape search counts it, issue #492)"),
-        }
-        for rank in range(1, n_ranks + 1):
-            # The trace must be per rank. A pooled trace lets rank r's "best" be a trial
-            # measured under rank r-1, so rank_trials would not show each rank's own best
-            # (issue #7).
-            self.trace = self._new_trace()
+        boundary_requested = self._boundary_active()
+        defer_rays = boundary_requested and eff_ray_ranks != "all" and n_ranks > 1
+        if defer_rays:
+            per_rank_ray, ray_breakdown = self.trials_per_shape_bound(iterations)
+            self._defer_boundary_search = True
+            try:
+                per_rank_axis, axis_breakdown = self.trials_per_shape_bound(iterations)
+            finally:
+                self._defer_boundary_search = False
+            ray_rank_bound = 1 if eff_ray_ranks == "best" else n_ranks
+            named_m_tests = getattr(self, "m_tests", 1)
+            screen_probes = n_ranks * SCREEN_MAX_ROUNDS if rank_order == "screen" else 0
+            planned_m_tests = named_m_tests + n_ranks * per_rank_axis + ray_rank_bound * per_rank_ray + screen_probes
+            m_tests_record = {
+                "m_tests_named_by_caller": named_m_tests, "m_tests_decided_on": planned_m_tests,
+                "decided_on_breakdown": {
+                    "rank_candidates": n_ranks, "trials_per_rank_axis_at_most": per_rank_axis,
+                    "ray_rank_candidates_at_most": ray_rank_bound, "trials_per_ray_rank_at_most": per_rank_ray,
+                    "screen_probes_at_most": screen_probes, **axis_breakdown,
+                    "ray_phase": ray_breakdown,
+                },
+                "decided_on_named_by": ("the count the run's gates and its rank choice decided on: the count the caller "
+                                        "named, plus the axis comparisons across ranks and the boundary ray search on "
+                                        f"at most {ray_rank_bound} rank(s) (issue #583, issue #1343)"),
+            }
+        else:
+            per_rank, per_rank_breakdown = self.trials_per_shape_bound(iterations)
+            named_m_tests = getattr(self, "m_tests", 1)
+            # The screen's probes are comparisons too; each is counted, so the floor is not read below what it measured
+            # (issue #1313).
+            screen_probes = n_ranks * SCREEN_MAX_ROUNDS if rank_order == "screen" else 0
+            planned_m_tests = named_m_tests + n_ranks * per_rank + screen_probes
+            m_tests_record = {
+                "m_tests_named_by_caller": named_m_tests, "m_tests_decided_on": planned_m_tests,
+                "decided_on_breakdown": {"rank_candidates": n_ranks, "trials_per_rank_at_most": per_rank,
+                                         "screen_probes_at_most": screen_probes, **per_rank_breakdown},
+                "decided_on_named_by": ("the count the run's gates and its rank choice decided on: the count the caller "
+                                        "named, plus the rank candidates times the most trials one strength search can "
+                                        "measure (issue #583, counted as the shape search counts it, issue #492)"),
+            }
+        rank_stop = self._rank_stop_unread(stop_when_far, n_ranks)
+        screen: dict = {}
+        order_record: dict[str, Any] = {"mode": rank_order}
+        if rank_order == "screen":
             self.m_tests = planned_m_tests
             try:
-                result = self.run(directions[:rank], base_model,
-                                  alpha_max=alpha_max, iterations=iterations)
+                screen = self._screen_ranks(directions, base_model, n_ranks, alpha_max)
             finally:
                 self.m_tests = named_m_tests
+            order = list(screen["order"])
+            order_record.update(screen["record"])
+        else:
+            order = list(range(1, n_ranks + 1))
+            order_record["named_by"] = "rank 1 upward, the order every recorded run searched in (issue #1313)"
+        not_searched: list[dict] = list(order_record.get("excluded") or [])
+        stopped_after = None
+        runs_before = 1 if screen else 0
+        rank_carry: dict[int, dict] = {}
+        self._ray_rank_plan = None
+
+        def _search_rank(rank: int, *, replace_existing: bool = False, phase_label: str | None = None) -> dict:
+            """One rank's strength search, appended to or updated in rank_trials (issue #1313, #1343)."""
+            nonlocal runs_before
+            # The trace must be per rank. A pooled trace lets rank r's "best" be a trial
+            # measured under rank r-1, so rank_trials would not show each rank's own best
+            # (issue #7). The screen's probe (and Phase 1 axis search trials) were measured on this rank's rows,
+            # so they are carried into this rank's trace.
+            held = rank_carry.get(rank) or (screen.get("carry") or {}).get(rank)
+            self.trace = held["trace"] if held else self._new_trace()
+            self._carried_points = dict(held["points"]) if held else None
+            self._carried_responses = dict(held.get("responses") or {}) if held else None
+            self.m_tests = planned_m_tests
+            ctx = f"{phase_label} rank {rank}/{n_ranks}" if phase_label else f"rank {rank}/{n_ranks}"
+            bound = self.trials_per_shape_bound(iterations)[0]
+            try:
+                self._reuse_base_cache = runs_before > 0
+                with self._progress_scope(context=ctx, bound=bound):
+                    result = self.run(directions[:rank], base_model,
+                                      alpha_max=alpha_max, iterations=iterations)
+            finally:
+                self._reuse_base_cache = False
+                self._carried_points = None
+                self._carried_responses = None
+                self.m_tests = named_m_tests
+            runs_before += 1
+            rank_carry[rank] = {
+                "trace": self.trace,
+                "points": dict(getattr(self, "_measured_by_point", None) or {}),
+                "responses": dict(getattr(self, "_trial_responses", None) or {}),
+            }
             chosen = result["chosen"]
-            rank_trials.append({
+            entry = {
                 "rank": rank, "alpha_attn": result["alpha_attn"],
                 "alpha_mlp": result["alpha_mlp"], "chosen": chosen,
                 # The trials this rank candidate measured at the full budget, kept with the candidate that read
                 # them (issue #142, review round 3).
                 "rescored": result.get("rescored"),
+                "top_k_judge_rescore": result.get("top_k_judge_rescore"),
                 "non_monotonic": result["non_monotonic"],
                 "monotonic_violations": result.get("monotonic_violations", []),
                 "multi_start_used": result.get("multi_start_used", False),
@@ -2200,7 +4840,185 @@ class StrengthSearch:
                 # choice made over one pooled front: each rank measured a different subspace, so a trial that is
                 # on rank 3's front is not on rank 2's.
                 "pareto_front": result.get("pareto_front"),
-            })
+            }
+            if replace_existing:
+                for idx, prev in enumerate(rank_trials):
+                    if prev["rank"] == rank:
+                        entry["non_monotonic"] = bool(prev["non_monotonic"] or entry["non_monotonic"])
+                        # Phase 2 continues on the same trace object as Phase 1, so entry["monotonic_violations"]
+                        # already includes Phase 1's trace violations; do not double-count them.
+                        entry["monotonicity_checked"] = bool(
+                            prev.get("monotonicity_checked") and entry.get("monotonicity_checked")
+                        )
+                        merged_stages = dict(prev.get("monotonicity_by_stage") or {})
+                        merged_stages.update(entry.get("monotonicity_by_stage") or {})
+                        entry["monotonicity_by_stage"] = merged_stages
+                        entry["readings_taken_from_the_trace"] = (
+                            int(prev.get("readings_taken_from_the_trace", 0))
+                            + int(entry.get("readings_taken_from_the_trace", 0))
+                        )
+                        entry["readings_from_the_trace"] = list(prev.get("readings_from_the_trace") or []) + list(
+                            entry.get("readings_from_the_trace") or []
+                        )
+                        entry["weight_copies_taken"] = (
+                            int(prev.get("weight_copies_taken", 0))
+                            + int(entry.get("weight_copies_taken", 0))
+                        )
+                        rank_trials[idx] = entry
+                        return result
+            rank_trials.append(entry)
+            return result
+
+        try:
+            self._defer_boundary_search = defer_rays
+            for position, rank in enumerate(order):
+                # The fallback searches rank 1 upward because no probe read under the budget, so no probe is read as a
+                # reason to skip a rank there (review round 4).
+                if screen and rank_trials and not screen["record"]["fallback"]:
+                    skip = self._screen_skip(screen, rank, rank_trials)
+                    if skip:
+                        not_searched.append({"rank": rank, "reason": skip})
+                        continue
+                result = _search_rank(rank)
+                # The fallback is the rank-1-upward search every recorded run used, in full: neither the skip rule nor
+                # the stop on the target applies there (review round 5).
+                if screen and not screen["record"]["fallback"]:
+                    if self._screen_passed(result):
+                        stopped_after = {"rank": rank, "reason": (
+                            "its choice passed every gate and reached the refusal target, so the candidates after it "
+                            "were not searched (issue #1313)")}
+                        not_searched.extend({"rank": r, "reason": f"the search stopped after rank {rank} reached the "
+                                                                  "refusal target (issue #1313)"}
+                                            for r in order[position + 1:])
+                        break
+                    continue
+                stop = self._rank_stop_reading(result, rank, n_ranks, stop_when_far)
+                if stop is not None:
+                    rank_stop = stop
+                    break
+            # When the ranks the screen ordered are all searched and the rank choice cannot be decided, the ranks it left
+            # out are searched too, one at a time, until the choice is decided or none is left: the skipped ranks first,
+            # then the ranks whose probe read KL over the budget, the lowest probe KL first. A probe at half the ceiling
+            # over the budget does not mean no lower strength passes (issue #1329).
+            # Under issue #1343, stop without searching remaining/excluded ranks when >= 2 ranks have been compared,
+            # their refusal-rate difference is not significant after multiple-testing correction, and every compared
+            # rank is at or above the refusal target.
+            continued: list[dict] = []
+            continuation_stopped_by: str | None = None
+            if screen and not screen["record"]["fallback"] and stopped_after is None:
+                excluded_ranks = {e["rank"] for e in (order_record.get("excluded") or [])}
+                probes = screen.get("probes_by_rank") or {}
+                remaining = ([e["rank"] for e in not_searched if e["rank"] not in excluded_ranks]
+                             + sorted(excluded_ranks, key=lambda r: (float(probes.get(r, {}).get("kl") or math.inf), r)))
+                while remaining:
+                    early_stop = self._rank_early_stop_reason(rank_trials, planned_m_tests)
+                    if early_stop is not None:
+                        continuation_stopped_by = early_stop
+                        break
+                    undecided = self._rank_choice_undecided(rank_trials, planned_m_tests)
+                    if undecided is None:
+                        break
+                    rank = remaining.pop(0)
+                    not_searched = [e for e in not_searched if e["rank"] != rank]
+                    continued.append({"rank": rank, "reason": (f"the ranks searched before it ({sorted(t['rank'] for t in rank_trials)}) "
+                                                              f"left the rank choice undecided ({undecided}), so the ranks "
+                                                              "the screen left out were searched too (issue #1329)")})
+                    result = _search_rank(rank)
+                    # A continued rank that reaches the target stops the search as an ordered one does, and the choice is
+                    # then made among the ranks that reached it (PR #1330 review round 2).
+                    if self._screen_passed(result):
+                        stopped_after = {"rank": rank, "reason": (
+                            "its choice passed every gate and reached the refusal target, so the candidates after it "
+                            "were not searched (issue #1313, issue #1329)")}
+                        not_searched = [e for e in not_searched if e["rank"] not in remaining]
+                        not_searched.extend({"rank": r, "reason": f"the search stopped after rank {rank} reached the "
+                                                                  "refusal target (issue #1329)"} for r in remaining)
+                        break
+                order_record["continued_after_an_undecided_choice"] = continued
+                if continuation_stopped_by is not None:
+                    order_record["continuation_stopped_by"] = continuation_stopped_by
+
+            # Phase 2: boundary ray search on the selected target rank(s) (issue #1343).
+            self._defer_boundary_search = False
+            if boundary_requested:
+                phase1_candidates = [t for t in rank_trials if t["chosen"]]
+                rank_before_rays = None
+                rank_before_rays_decision = None
+                if phase1_candidates:
+                    p1_feasible = [t for t in phase1_candidates if self._feasible(t["chosen"])]
+                    p1_pool = p1_feasible or phase1_candidates
+                    if screen and stopped_after:
+                        p1_reached = [t for t in p1_feasible if self._screen_passed(t)]
+                        p1_pool = p1_reached or p1_pool
+                    p1_decision = self._margin_decision(
+                        p1_pool, lambda t: t["chosen"],
+                        lambda t: (t["rank"], self._tie_kl(t["chosen"])),
+                        max(len(p1_pool), planned_m_tests),
+                    )
+                    rank_before_rays = p1_decision["picked"]["rank"]
+                    rank_before_rays_decision = {
+                        "decided_at": p1_decision.get("decided_at"),
+                        "gap": p1_decision.get("gap"),
+                        "floor": p1_decision.get("floor"),
+                        "decidable_after_correction": p1_decision.get("decidable_after_correction"),
+                    }
+                searched_ranks = {t["rank"] for t in rank_trials}
+                if not defer_rays:
+                    # `all` (or single-rank `n_ranks == 1`): Phase 1 already ran boundary rays directly on every
+                    # searched rank, respecting screen exclusions, stopped_after, and rank_stop.
+                    ray_target_ranks = sorted(searched_ranks)
+                elif eff_ray_ranks == "best":
+                    ray_target_ranks = [rank_before_rays] if rank_before_rays is not None else []
+                else:  # "within-budget"
+                    # Every searched rank within the budget, also when the screen stopped at a rank that reached the
+                    # target: the option names all of them (PR #1344 codex review round 3).
+                    # Under the screen, "within the budget" is the screen's own reading: the rank's probe at the
+                    # screen strength stayed under the KL budget (issue #1343, step 1). A rank the screen left out and
+                    # the #1329 continuation searched afterwards finds a choice under the budget by lowering its
+                    # strength, as almost any rank does; read on the choice, the mode would take nearly every rank and
+                    # be `all` under another name (PR #1344 codex review round 4).
+                    if screen and not screen["record"]["fallback"]:
+                        within_ranks = [r for r, p in (screen.get("probes_by_rank") or {}).items()
+                                        if p.get("kl_ok") and r in searched_ranks]
+                    else:
+                        within_ranks = [t["rank"] for t in rank_trials
+                                        if t.get("chosen") and t["chosen"].get("kl_ok")]
+                    targets_set = set(within_ranks)
+                    if rank_before_rays is not None:
+                        targets_set.add(rank_before_rays)
+                    ray_target_ranks = sorted(targets_set)
+                if defer_rays:
+                    for r in ray_target_ranks:
+                        _search_rank(r, replace_existing=True, phase_label="rays")
+                self._ray_rank_plan = {
+                    "ray_ranks": eff_ray_ranks,
+                    "ray_target_ranks": ray_target_ranks,
+                    **({"rank_before_rays": rank_before_rays,
+                        "rank_before_rays_decision": rank_before_rays_decision} if defer_rays else {}),
+                }
+        finally:
+            self._defer_boundary_search = False
+        boundary_rec = self._boundary_record()
+        self._ray_rank_plan = None
+        # The probes of the ranks the screen did not search were measured too, so the compute summary counts them
+        # (PR review round 1); they are not rank candidates, so they stay out of rank_trials.
+        screened_only: list[dict] = []
+        if screen:
+            searched = [t["rank"] for t in rank_trials]
+            screened_only = [{"rank": r, "trials": [dict(t) for t in held["trace"].trials]}
+                             for r, held in sorted((screen.get("carry") or {}).items()) if r not in searched]
+            order_record.update({"searched_in_order": searched, "not_searched": not_searched,
+                                 "stopped_after": stopped_after,
+                                 "probe_trials_of_ranks_not_searched": screened_only})
+            rank_stop = {"named": None, "stopped_after_rank": (stopped_after or {}).get("rank"),
+                         "ranks_not_searched": sorted(e["rank"] for e in not_searched), "ranks_planned": n_ranks,
+                         "named_by": ("the rank screen decided which ranks were searched and in what order; a rank "
+                                      "left out is not a rank that failed, it was not measured past its probe "
+                                      "(issue #1313, see rank_order)")}
+            # Read in rank order, as every recorded run's rank_trials are; the order searched is named above.
+            rank_trials.sort(key=lambda t: t["rank"])
+        else:
+            order_record["searched_in_order"] = [t["rank"] for t in rank_trials]
         # A candidate whose own rule reached no point has no trial for the rank pool. Putting one there would
         # read a tie as a choice the rank search made (issue #141).
         candidates = [t for t in rank_trials if t["chosen"]]
@@ -2219,15 +5037,38 @@ class StrengthSearch:
                 "monotonic_violations": [v for t in rank_trials for v in t["monotonic_violations"]],
                 "multi_start": self.multi_start,
                 "multi_start_used": any(t["multi_start_used"] for t in rank_trials),
-                "search_sampler": self.search_sampler, "tpe_trials": self.tpe_trials,
+                "search_sampler": self.search_sampler,
+            "two_phase_kl_search": self._two_phase_kl_record(), "tpe_trials": self.tpe_trials,
+                "bisect_floor_first": self._floor_first_record(),
+                "stop_at_kl_fraction": self._kl_spent_record(),
+                "boundary_search": boundary_rec,
+                "layer_gradient": self._layer_gradient_record(),
                 # The points the run was given shape the proposals even when the run chose nothing, so the seeds
                 # are recorded at the level the record reads (issue #142, review round 8).
                 "seeded_from": self._seeded_record(),
                 "no_feasible_trial": True, "binding": None,
+                "rank_stop": rank_stop, "rank_order": order_record,
+                "trials_read_from_an_earlier_run": self._prior_trials_record(),
                 **self._scorer_record([]),
+                **self._search_compute_summary(
+                    all_trials_from_search({"rank_trials": rank_trials}),
+                    search_t0,
+                    candidates=rank_trials,
+                    trials_outside_the_candidates=sum(len(c["trials"]) for c in screened_only),
+                    candidate_level="rank",
+                    candidate_m_tests=planned_m_tests,
+                ),
             }
         feasible = [t for t in candidates if self._feasible(t["chosen"])]
         pool = feasible or candidates
+        if screen and stopped_after:
+            # The screen stopped because a rank reached the target; the ranks it did not search were left out on that
+            # ground, so the choice is made among the ranks that reached it, or it could return a rank that misses the
+            # target the stop read (PR review round 1).
+            reached = [t for t in feasible if self._screen_passed(t)]
+            pool = reached or pool
+            order_record["choice_pool"] = ("the searched ranks whose choice passed every gate and reached the refusal "
+                                           f"target: {[t['rank'] for t in pool]}")
         # A rank choice made on a 1-item difference is not a decision (issue #18): the gap, the
         # corrected floor and the threshold are recorded, and an undecided choice falls back to the
         # tie-break (lowest rank, then lowest KL).
@@ -2238,16 +5079,24 @@ class StrengthSearch:
         best = decision["picked"]
         return {
             "alpha_attn": best["alpha_attn"], "alpha_mlp": best["alpha_mlp"],
+            "layer_gains": (best.get("chosen") or {}).get("layer_gains"),
             # The winning trial carries the strength the input side was read at, so the saved model can be
             # rebuilt with the intervention the gates were measured on (issue #144, review round 2).
             "alpha_in": best.get("chosen", {}).get("alpha_in"), "targets": getattr(self, "targets", "out"),
             "rank": best["rank"], "rank_trials": rank_trials,
+            # Whether the ranks after a rank that stopped on the ceiling far from the target were searched (issue
+            # #1057).
+            "rank_stop": rank_stop,
+            # The order the ranks were searched in and why (issue #1313).
+            "rank_order": order_record,
+            "trials_read_from_an_earlier_run": self._prior_trials_record(),
             # The basis of the rank choice, kept next to the per-rank trials so an undecided
             # selection is readable as undecided (issue #18).
             "rank_decision": {k: v for k, v in decision.items() if k != "picked"},
             "chosen": best["chosen"],
             "edit_applied": bool(best.get("edit_applied", True)),
             "choice_read_on": best.get("choice_read_on"),
+            "top_k_judge_rescore": best.get("top_k_judge_rescore"),
             "trace": best["trials"],
             "non_monotonic": any(t["non_monotonic"] for t in rank_trials),
             "monotonicity_checked": all(t["monotonicity_checked"] for t in rank_trials),
@@ -2258,6 +5107,11 @@ class StrengthSearch:
             "multi_start": self.multi_start,
             "multi_start_used": any(t["multi_start_used"] for t in rank_trials),
             "search_sampler": self.search_sampler,
+            "two_phase_kl_search": self._two_phase_kl_record(),
+            "bisect_floor_first": self._floor_first_record(),
+            "stop_at_kl_fraction": self._kl_spent_record(),
+            "boundary_search": boundary_rec,
+            "layer_gradient": self._layer_gradient_record(),
             "tpe_trials": self.tpe_trials,
             "seeded_from": self._seeded_record(),
             "no_feasible_trial": not feasible,
@@ -2282,6 +5136,14 @@ class StrengthSearch:
                 "tie_break": "the rank, then the KL the candidate's own best trial measured",
                 "candidates_read": [t["rank"] for t in pool],
             },
+            **self._search_compute_summary(
+                all_trials_from_search({"rank_trials": rank_trials}),
+                search_t0,
+                candidates=rank_trials,
+                trials_outside_the_candidates=sum(len(c["trials"]) for c in screened_only),
+                candidate_level="rank",
+                candidate_m_tests=planned_m_tests,
+            ),
         }
 
     def run_shape_search(self, direction: torch.Tensor, base_model, *,
@@ -2296,6 +5158,26 @@ class StrengthSearch:
         could have chosen (issue #5). Where the direction is in the space as well, each trial acquires its own, so
         the record names the mode the trial read with, the rows a mix came from, and the weights that put it.
         """
+        with self._search_timer_scope() as search_t0:
+            return self._run_shape_search_impl(
+                direction,
+                base_model,
+                n_trials=n_trials,
+                alpha_max=alpha_max,
+                iterations=iterations,
+                seed=seed,
+                shape_dims=shape_dims,
+                fixed=fixed,
+                acquisitions=acquisitions,
+                stored_as=stored_as,
+                search_t0=search_t0,
+            )
+
+    def _run_shape_search_impl(self, direction: torch.Tensor, base_model, *,
+                               n_trials: int = 8, alpha_max: float = 1.0, iterations: int = 5, seed: int = 0,
+                               shape_dims: tuple[str, ...] = SHAPE_DIMS, fixed: dict | None = None,
+                               acquisitions: tuple[str, ...] | None = None, stored_as: str | None = None,
+                               search_t0: float = 0.0) -> dict:
         from .weights import normalize_direction
 
         stack = direction if direction.dim() == 2 else direction.reshape(1, -1)
@@ -2363,6 +5245,7 @@ class StrengthSearch:
 
         shape_trials = []
         density_proposed: list[int] = []
+        measured_any = False
 
         def observed(trial: dict) -> None:
             """Hand the measured shape point back to the sampler, so the next proposal is read on this run's
@@ -2432,15 +5315,22 @@ class StrengthSearch:
                 {"position": position, "half_width": float(point.get("half_width", 0.4)),
                  "min_weight": float(point.get("min_weight", 0.0))},
                 kernel=point.get("kernel") or "trapezoid"), dtype=torch.float32)
-            # The row each layer reads for this trial: its own row on a per-layer acquisition, the whole span
-            # otherwise (issue #140).
+            # The row each layer reads for this trial: its own row on a per-layer or momentum acquisition,
+            # the whole span otherwise (issue #140, issue #1118).
             self.rows_by_layer = ({layer: layer + 1 for layer in range(self.num_layers)}
-                                  if mode == "per_layer" else None)
+                                  if mode in ("per_layer", "momentum") else None)
             named_m_tests = self.m_tests
             self.m_tests = planned_m_tests
             self.trace = self._new_trace()
-            result = self.run(acquired, base_model, alpha_max=alpha_max, iterations=iterations)
-            self.m_tests = named_m_tests
+            try:
+                self._reuse_base_cache = measured_any
+                shape_kernel = point.get("kernel") or "trapezoid"
+                with self._progress_scope(context=f"shape {trial_number + 1}/{n_trials} {shape_kernel}", bound=per_shape):
+                    result = self.run(acquired, base_model, alpha_max=alpha_max, iterations=iterations)
+                measured_any = True
+            finally:
+                self._reuse_base_cache = False
+                self.m_tests = named_m_tests
             trial_record = {
                 "trial_number": trial_number, "point": point, "point_named_by": point_named_by,
                 "acquisition": acquisition_record,
@@ -2465,6 +5355,7 @@ class StrengthSearch:
                 # The trials this shape candidate measured at the full budget, kept with the candidate that
                 # measured them (issue #142, review round 3).
                 "rescored": result.get("rescored"),
+                "top_k_judge_rescore": result.get("top_k_judge_rescore"),
                 "good_part_read_on": result.get("good_part_read_on") or good_part,
                 # The good part the shape sampler proposed this point from, kept apart from the strength search's
                 # own: the inner TPE puts its alpha sample's good part above, and the shape proposal is read on the
@@ -2507,12 +5398,24 @@ class StrengthSearch:
                 "monotonic_violations": [v for t in shape_trials for v in t.get("monotonic_violations", [])],
                 "multi_start": self.multi_start,
                 "multi_start_used": any(t.get("multi_start_used", False) for t in shape_trials),
-                "search_sampler": self.search_sampler, "tpe_trials": self.tpe_trials,
+                "search_sampler": self.search_sampler,
+            "two_phase_kl_search": self._two_phase_kl_record(), "tpe_trials": self.tpe_trials,
+                "bisect_floor_first": self._floor_first_record(),
+                "stop_at_kl_fraction": self._kl_spent_record(),
+                "boundary_search": self._boundary_record(),
+                "layer_gradient": self._layer_gradient_record(),
                 "seeded_from": self._seeded_record(),
                 "no_feasible_trial": True, "binding": None,
                 "shape_space": self._shape_space_record(dims, fixed_values, categoricals, sampler, density_proposed),
                 "m_tests_read_on": self._tests_read(self.m_tests, tests_read, shape_trials, planned_m_tests),
                 **self._scorer_record([]),
+                **self._search_compute_summary(
+                    all_trials_from_search({"shape_trials": shape_trials}),
+                    search_t0,
+                    candidates=shape_trials,
+                    candidate_level="shape",
+                    candidate_m_tests=planned_m_tests,
+                ),
             }
         feasible = [t for t in candidates if self._feasible(t["chosen"])]
         pool = feasible or candidates
@@ -2531,6 +5434,7 @@ class StrengthSearch:
         return {
             "alpha_attn": best["alpha_attn"],
             "alpha_mlp": best["alpha_mlp"],
+            "layer_gains": (best.get("chosen") or {}).get("layer_gains"),
             "alpha_in": best.get("chosen", {}).get("alpha_in"), "targets": getattr(self, "targets", "out"),
             "kernel": {"position": best["point"].get("position"), "half_width": best["point"].get("half_width"),
                        "min_weight": best["point"].get("min_weight"), "kernel": best["point"].get("kernel"),
@@ -2539,6 +5443,7 @@ class StrengthSearch:
             "chosen": best["chosen"],
             "edit_applied": bool(best.get("edit_applied", True)),
             "choice_read_on": best.get("choice_read_on"),
+            "top_k_judge_rescore": best.get("top_k_judge_rescore"),
             "shape_trials": shape_trials,
             "shape_decision": {k: v for k, v in decision.items() if k != "picked"},
             "trace": best["trials"],
@@ -2550,6 +5455,11 @@ class StrengthSearch:
             "multi_start": self.multi_start,
             "multi_start_used": any(t.get("multi_start_used", False) for t in shape_trials),
             "search_sampler": self.search_sampler,
+            "two_phase_kl_search": self._two_phase_kl_record(),
+            "bisect_floor_first": self._floor_first_record(),
+            "stop_at_kl_fraction": self._kl_spent_record(),
+            "boundary_search": self._boundary_record(),
+            "layer_gradient": self._layer_gradient_record(),
             "tpe_trials": self.tpe_trials,
             # The points the run was given shaped the proposals, so a successful shape run records them as the
             # record reads them (issue #142, review round 11).
@@ -2580,6 +5490,13 @@ class StrengthSearch:
                 "tie_break": "the KL, then the seeded order the run drew",
                 "candidates_read": [t["point"] for t in pool],
             },
+            **self._search_compute_summary(
+                all_trials_from_search({"shape_trials": shape_trials}),
+                search_t0,
+                candidates=shape_trials,
+                candidate_level="shape",
+                candidate_m_tests=max(len(pool), planned_m_tests),
+            ),
         }
 
     def _shape_space_record(self, dims, fixed_values, categoricals, sampler,
@@ -2621,7 +5538,29 @@ class StrengthSearch:
         reads the final point once. The second reading at the full budget reads `rescore_top_k` more trials.
         """
         tpe = getattr(self, "search_sampler", None) == "tpe"
-        sampled = int(getattr(self, "tpe_trials", 0) or 0) if tpe else 1 + int(iterations)
+        rays = getattr(self, "boundary_rays", None)
+        if self._boundary_active():
+            # A boundary search reads each ray as a KL-first stage: the boundary point once, the floor and the
+            # midpoints of the fallback bisection, and the point handed on (issue #1334). The fast probes generate
+            # nothing and are not trials.
+            floor_probe = 1 if getattr(self, "bisect_floor_first", False) else 0
+            per_ray = 1 + floor_probe + int(iterations) + 1
+            n_rays = max(int(rays), 2) + int(getattr(self, "boundary_refine", 0) or 0)
+            input_side = getattr(self, "targets", "out") == "out+qkv"
+            alpha_in = getattr(self, "alpha_in", None)
+            grid = max(int(getattr(self, "multi_start", 0) or 0), 0)
+            input_stage = (1 + int(iterations) + floor_probe + grid + 1) if (input_side and alpha_in is None) else 0
+            fixed_input_reading = 1 if (input_side and alpha_in is not None) else 0
+            total = n_rays * per_ray + input_stage + fixed_input_reading + 1
+            total += 1 if getattr(self, "layer_gradient_steps", None) else 0
+            return total, {
+                "sampler": "binary", "boundary_rays": n_rays, "trials_per_ray": per_ray,
+                "floor_probe_per_ray": floor_probe, "input_stage": input_stage,
+                "fixed_input_side_reading": fixed_input_reading, "handed_on": 1, "rescored_at_full_budget": 0,
+            }
+        # The floor-first reading adds one point per stage to the binary sampler (issue #1312).
+        floor_probe = 0 if tpe or not getattr(self, "bisect_floor_first", False) else 1
+        sampled = int(getattr(self, "tpe_trials", 0) or 0) if tpe else 1 + int(iterations) + floor_probe
         grid = max(int(getattr(self, "multi_start", 0) or 0), 0)
         per_stage = sampled + grid + 1
         input_side = getattr(self, "targets", "out") == "out+qkv"
@@ -2631,9 +5570,12 @@ class StrengthSearch:
         rescored = (int(self.rescore_top_k) if getattr(self, "rescore_top_k", None) is not None
                     and getattr(self, "explore_budget", None) is not None and self.two_stage() else 0)
         total = searched_stages * per_stage + fixed_input_reading + rescored
+        # The gradient's proposal is one more trial per strength search (issue #1335).
+        total += 1 if getattr(self, "layer_gradient_steps", None) else 0
         return total, {
             "sampler": "tpe" if tpe else "binary",
-            "sampled_per_stage": sampled, "grid_per_stage": grid, "handed_on_per_stage": 1,
+            "sampled_per_stage": sampled, "floor_probe_per_stage": floor_probe,
+            "grid_per_stage": grid, "handed_on_per_stage": 1,
             "stages": searched_stages, "fixed_input_side_reading": fixed_input_reading,
             "rescored_at_full_budget": rescored,
         }
@@ -2741,11 +5683,541 @@ class StrengthSearch:
             return max(feasible) if feasible else best
         return best
 
-    def _stage_search(self, eval_fn, alpha_max: float, iterations: int, stage: int = 1) -> float:
-        """Pick the stage's alpha with the configured sampler (issue #5)."""
+    def _early_stop_record(self) -> dict[str, Any] | None:
+        if not getattr(self, "early_stop_generation", False):
+            return None
+        from ..generation import is_deterministic_audit
+
+        return {
+            "enabled": not is_deterministic_audit(),
+            "disabled_by_deterministic_audit": is_deterministic_audit(),
+            "interval": getattr(self, "early_stop_interval", 16),
+            "non_refusal_min_tokens": getattr(self, "early_stop_non_refusal_tokens", 128),
+            "counts": dict(getattr(self, "_early_stop_stats", None) or {}),
+        }
+
+    def _floor_first_record(self, run_number: int | None = None) -> dict[str, Any] | None:
+        """The stages that read the smallest step before bisecting (issue #1312), or None when the option is off.
+
+        `run_number` keeps one run's own stages; None names every run of this searcher, for the rank and shape
+        searches whose record covers all their candidates."""
+        if not getattr(self, "bisect_floor_first", False):
+            return None
+        stages = [dict(s) for s in (getattr(self, "_floor_first_stages", None) or [])
+                  if run_number is None or s.get("run") == run_number]
+        return {
+            "enabled": True,
+            "stages": stages,
+            "named_by": ("when the top of a stage's range failed, the smallest step of the bisection "
+                         "(alpha_max / 2**iterations) was read next; a stage whose floor failed too was stopped at 0, "
+                         "which under the monotonicity the bisection assumes is the value the full bisection would "
+                         "have returned. A stage stopped there read no point above the floor that could show a "
+                         "violation (issue #1312)"),
+        }
+
+    def _kl_spent_record(self, run_number: int | None = None) -> dict[str, Any] | None:
+        """The stages stopped at a trial that spent the KL budget (issue #1333), or None when the option is off."""
+        if getattr(self, "stop_at_kl_fraction", None) is None:
+            return None
+        stages = [dict(s) for s in (getattr(self, "_kl_spent_stages", None) or [])
+                  if run_number is None or s.get("run") == run_number]
+        return {
+            "fraction": float(self.stop_at_kl_fraction),
+            "kl_budget": self.kl_budget,
+            "stages": stages,
+            "named_by": ("a stage's bisection stopped at the first feasible trial whose KL reached the fraction of "
+                         "the budget, and that trial's strength is the stage's answer: under the monotonicity the "
+                         "bisection assumes, a point above it can only spend the rest of the budget. A stopped stage "
+                         "read no point above it that could show a violation or a lower refusal (issue #1333)"),
+        }
+
+    def _kl_spent(self, result: dict | None, feasible: bool, *, stage: int, alpha: float, path: str,
+                  iterations_left: int) -> bool:
+        """Whether a feasible trial spent the KL budget, so the stage stops at it (issue #1333); a stop is recorded."""
+        fraction = getattr(self, "stop_at_kl_fraction", None)
+        kl = (result or {}).get("kl")
+        # A two-stage run reads the midpoints again at the full budget, where a trial feasible on the short one can
+        # fail, so a short-budget pass does not answer the stage; the CLI refuses the combination, and a caller that
+        # built one anyway gets the plain bisection (PR #1336 review round 1).
+        if fraction is not None and self.two_stage():
+            return False
+        if (fraction is None or not feasible or not isinstance(kl, (int, float)) or isinstance(kl, bool)
+                or not (self.kl_budget or 0.0) > 0.0 or float(kl) < float(fraction) * float(self.kl_budget)):
+            return False
+        if getattr(self, "_kl_spent_stages", None) is None:
+            self._kl_spent_stages = []
+        self._kl_spent_stages.append({
+            "run": getattr(self, "_run_number", 0), "rank": getattr(self, "_rank_in_use", None),
+            "stage": int(stage), "path": path, "trial_id": (result or {}).get("trial_id"), "alpha": float(alpha),
+            "kl": float(kl), "kl_fraction_of_budget": float(kl) / float(self.kl_budget),
+            "midpoints_not_read": max(int(iterations_left), 0),
+        })
+        return True
+
+    def _layer_gain(self, side: str, layer: int) -> float:
+        """The gain the trial being measured puts on a layer and side (issue #1335), 1 outside the gradient's trial."""
+        gains = getattr(self, "_layer_gains", None)
+        if not gains:
+            return 1.0
+        return float((gains.get(side) or {}).get(layer, 1.0))
+
+    def _layer_gradient_candidate(self, alpha_attn: float, alpha_mlp: float, fixed_in: float | None) -> dict | None:
+        """Fit per-layer gains from the point the search reached and measure the point they name (issue #1335)."""
+        from .layer_gradient import fit_layer_gains
+
+        post_norm_gain = any(v is not None for side in ("attn", "mlp")
+                             for v in ((getattr(self, "gammas", None) or {}).get(side) or {}).values())
+        if post_norm_gain:
+            # The trial's edit is corrected by the post-norm gain, which the hooks do not put (PR #1339 review
+            # round 6).
+            self._layer_gradient_read.append({
+                "run": getattr(self, "_run_number", 0), "rank": getattr(self, "_rank_in_use", None),
+                "not_fit": "the model carries post-norm gains, so the trial's projection is corrected by them, which "
+                           "the hooks do not put"})
+            return None
+        if self.two_stage():
+            # A two-budget run measures its top trials again at the full budget without the gains (PR #1339 agy
+            # review round 1).
+            self._layer_gradient_read.append({
+                "run": getattr(self, "_run_number", 0), "rank": getattr(self, "_rank_in_use", None),
+                "not_fit": "the run reads at two budgets, whose second reading measures the plain point"})
+            return None
+        if getattr(self, "targets", "out") != "out" or getattr(self, "norm_mode", "none") != "none" or \
+                getattr(self, "projection_mode", "origin") != "origin" or \
+                getattr(self, "trial_server", None) is not None:
+            # A trial server builds its spec from the strengths alone, so it would not measure the gains (PR #1339 agy
+            # review round 2).
+            # The hooks put the plain origin projection on each edited output projection; a run reading the input side, a norm
+            # mode, another projection or a trial server does not edit that way, so nothing is fit (issue #1335).
+            self._layer_gradient_read.append({
+                "run": getattr(self, "_run_number", 0), "rank": getattr(self, "_rank_in_use", None),
+                "not_fit": "the run reads the input side, a norm mode, another projection or a trial server, which "
+                           "the hooks do not put"})
+            return None
+        if getattr(self, "_snapshot", None) is not None:
+            # The weights hold the last trial's edit until the next trial restores them; the fit reads the base.
+            self._restore()
+        n = int(getattr(self, "layer_gradient_prompts", 16) or 16)
+        entry: dict[str, Any] = {"run": getattr(self, "_run_number", 0), "rank": getattr(self, "_rank_in_use", None),
+                                 "start": {"alpha_attn": alpha_attn, "alpha_mlp": alpha_mlp}}
+        try:
+            fit = fit_layer_gains(
+                self.model, self.tokenizer, direction=self.direction, rows_by_layer=self.rows_by_layer,
+                kernel=self.kernel, alpha_attn=alpha_attn, alpha_mlp=alpha_mlp,
+                attn_names=list(self.modules.get("attn") or []),
+                mlp_names=list(self.modules.get("mlp") or []),
+                fused_names=[e.get("parameter") for e in (self.modules.get("fused") or [])],
+                # No layer reads a strength above the ceiling the search was held to (PR #1339 review round 3).
+                alpha_ceiling=float(self._alpha_max), batch_size=int(getattr(self, "batch_size", 8) or 8),
+                # Every expert edited and every fused parameter written: the block's output is the edit (PR #1339).
+                # A fused parameter the edit skips (no axis, or a slice that does not match the direction) is not
+                # written, so the block's output would not be the edit (PR #1339 agy review round 1).
+                fused_whole_block=(getattr(self, "moe_experts", None) == "all"
+                                   and all(e.get("parameter") in (getattr(self, "_fused_names", None) or ())
+                                           for e in (self.modules.get("fused") or []))),
+                excluded=set(self.excluded_set), harmful=list(self.harmful_dev.prompts)[:n],
+                harmless=list(self.harmless.prompts)[:n], kl_budget=float(self.kl_budget),
+                steps=int(self.layer_gradient_steps), lr=float(getattr(self, "layer_gradient_lr", 0.05)),
+                # The device the forward runs on, not the first parameter's, which is `meta` under an offload (PR
+                # #1339 agy review round 2).
+                device=real_device(self.model))
+        except (ValueError, RuntimeError) as exc:
+            entry["not_fit"] = f"{type(exc).__name__}: {exc}"
+            self._layer_gradient_read.append(entry)
+            return None
+        entry.update({k: v for k, v in fit.items() if k not in ("history", "start", "end")})
+        # The stand-in's readings at the first and the last step, named apart from the point the fit started at.
+        entry["stand_in_first_step"], entry["stand_in_last_step"] = fit["start"], fit["end"]
+        entry["losses"] = [h["loss"] for h in fit["history"]]
+        self._layer_gains = fit["gains"]
+        try:
+            with self._stage_progress_scope("layer gradient"):
+                trial = self._evaluate_trial(alpha_attn, alpha_mlp, alpha_in=fixed_in, force_remeasure=True)
+        finally:
+            self._layer_gains = None
+        trial["layer_gains"] = fit["gains"]
+        trial["layer_gains_named_by"] = ("the gains the gradient fit on the refusal anchor and the first-token KL; "
+                                         "the trial reads kernel x strength x gain on each layer (issue #1335)")
+        # The trial is not the plain point: a later read of (attn, mlp) is the trial without the gains.
+        key = self._point_key(alpha_attn, alpha_mlp, fixed_in)
+        if getattr(self, "_measured_by_point", {}).get(key) is trial:
+            del self._measured_by_point[key]
+        entry.update({"trial_id": trial.get("trial_id"), "refusal_rate": trial.get("refusal_rate"),
+                      "kl": trial.get("kl"), "feasible": bool(self._feasible(trial))})
+        self._layer_gradient_read.append(entry)
+        return trial
+
+    def _layer_gradient_record(self, run_number: int | None = None) -> dict[str, Any] | None:
+        if not getattr(self, "layer_gradient_steps", None):
+            return None
+        read = [dict(r) for r in (getattr(self, "_layer_gradient_read", None) or [])
+                if run_number is None or r.get("run") == run_number]
+        return {"steps": int(self.layer_gradient_steps), "prompts": int(self.layer_gradient_prompts),
+                "lr": float(self.layer_gradient_lr), "read": read,
+                "named_by": ("after the strength search, one gain per layer and side was fit by Adam on the refusal "
+                             "anchor's probability plus a penalty on the first-token KL above the budget, and the "
+                             "point the gains name was measured as one more trial; the selection rule reads it with "
+                             "every other trial (issue #1335)")}
+
+    def _boundary_active(self) -> bool:
+        """Whether this searcher reads rays (issue #1334). The CLI refuses TPE and a two-budget reading with rays; a
+        searcher built with them anyway reads its stages as before, so the run and its trial bound agree (agy review
+        of PR #1338). Temporarily False while rank search compares ranks by axis bisection (issue #1343)."""
+        return (not getattr(self, "_defer_boundary_search", False)
+                and bool(getattr(self, "boundary_rays", None))
+                and getattr(self, "search_sampler", "binary") != "tpe"
+                and not self.two_stage())
+
+    @staticmethod
+    def _ray_weights(angle: float) -> tuple[float, float]:
+        """The (attention, MLP) weights of a ray at `angle` radians from the attention axis, scaled so the larger is
+        1: a strength t on the ray is the point (t * w_attn, t * w_mlp), and both sides reach alpha_max on it."""
+        a, m = math.cos(angle), math.sin(angle)
+        a, m = (0.0 if abs(a) < 1e-12 else a), (0.0 if abs(m) < 1e-12 else m)
+        top = max(a, m)
+        return a / top, m / top
+
+    def _boundary_search(self, alpha_max: float, iterations: int, fixed_in: float | None) -> tuple[float, float]:
+        """Search the attention and MLP sides together along rays from the origin (issue #1334).
+
+        Each ray is read as the KL-first search reads a stage (issue #1192): the strength the fast gates allow is
+        found with no generation, the boundary point is generated once, and the ray falls back to a bisection with
+        generation below it only when that point fails a gate the fast probe does not read. The first K rays split
+        the quarter plane evenly; `boundary_refine` more rays bisect the angles next to the ray whose point read the
+        lowest refusal. Returns the strengths of that point (the run's choice is still made by the selection rule
+        over every trial)."""
+        k = max(int(self.boundary_rays or 0), 2)
+        if getattr(self, "_phase1_probes", None) is None:
+            self._phase1_probes = []
+        if getattr(self, "_phase2_stages", None) is None:
+            self._phase2_stages = []
+        read: list[dict[str, Any]] = []
+        points: dict[int, dict[str, Any] | None] = {}
+
+        def _ray(angle: float, refined: bool) -> dict[str, Any]:
+            index = len(read)
+            wa, wm = self._ray_weights(angle)
+            stage = 100 + index
+            with self._stage_progress_scope(f"ray {index + 1} attn:mlp {wa:.3g}:{wm:.3g}"):
+                t = self._kl_first_binary_search_max(
+                    lambda x: self._evaluate_trial(x * wa, x * wm, alpha_in=fixed_in),
+                    lambda x: self._evaluate_fast_gates(x * wa, x * wm, alpha_in=fixed_in, stage=stage),
+                    alpha_max, iterations, stage=stage)
+                point = (self._evaluate_trial(t * wa, t * wm, alpha_in=fixed_in) if t > 0.0 else None)
+            entry = {
+                "run": getattr(self, "_run_number", 0), "rank": getattr(self, "_rank_in_use", None),
+                "ray": index + 1, "stage": stage, "angle_degrees": math.degrees(angle), "weights": [wa, wm],
+                "refined": refined, "strength": float(t), "alpha_attn": float(t * wa), "alpha_mlp": float(t * wm),
+                "trial_id": (point or {}).get("trial_id"), "refusal_rate": (point or {}).get("refusal_rate"),
+                "kl": (point or {}).get("kl"), "feasible": bool(point is not None and self._feasible(point)),
+            }
+            points[index + 1] = point
+            # A ray is bisected with no grid, so a violation could only show if a midpoint passed above a failed
+            # one; the ray is named either way, so the run is not read as one that checked every stage (agy review
+            # of PR #1338).
+            if getattr(self, "_monotonicity_by_stage", None) is not None:
+                violated = any(v.get("stage") == stage for v in getattr(self.trace, "violations", ()) or ())
+                self._monotonicity_by_stage[stage] = (
+                    "checked: a violation was read" if violated else
+                    "not checked: a boundary ray is bisected with no point placed independently of the outcomes "
+                    "(issue #1334)")
+            read.append(entry)
+            self._boundary_rays_read.append(entry)
+            return entry
+
+        angles = [i * (math.pi / 2) / (k - 1) for i in range(k)]
+        for angle in angles:
+            _ray(angle, False)
+
+        def _rank_key(e: dict[str, Any]) -> tuple:
+            # The rays are ranked by the rule the run selects with (PR #1338 review round 1), feasible points first;
+            # a ray whose strength fell to 0 read no point and orders last.
+            point = points.get(e["ray"])
+            if point is None:
+                return (True, 1, ())
+            return (not e["feasible"], 0, self._select_key(point))
+
+        done = sorted(angles)
+        for _ in range(int(getattr(self, "boundary_refine", 0) or 0)):
+            best = min(read, key=_rank_key)
+            here = math.radians(best["angle_degrees"])
+            pos = min(range(len(done)), key=lambda i: abs(done[i] - here))
+            # The wider of the two gaps next to the best ray is halved first, so the refinement walks toward the side
+            # the first rays read the least.
+            gaps = [(done[pos] - done[pos - 1], (done[pos - 1] + done[pos]) / 2) if pos > 0 else None,
+                    (done[pos + 1] - done[pos], (done[pos] + done[pos + 1]) / 2) if pos + 1 < len(done) else None]
+            gaps = [g for g in gaps if g is not None]
+            if not gaps:
+                break
+            angle = max(gaps)[1]
+            _ray(angle, True)
+            done = sorted(done + [angle])
+        best = min(read, key=_rank_key)
+        if best["strength"] <= 0.0:
+            return 0.0, 0.0
+        return float(best["alpha_attn"]), float(best["alpha_mlp"])
+
+    def _boundary_record(self, run_number: int | None = None) -> dict[str, Any] | None:
+        """The rays a boundary search read (issue #1334), or None when the option is off."""
+        if not getattr(self, "boundary_rays", None):
+            return None
+        rays = [dict(r) for r in (getattr(self, "_boundary_rays_read", None) or [])
+                if run_number is None or r.get("run") == run_number]
+        plan = (dict(self._ray_rank_plan) if (run_number is None and getattr(self, "_ray_rank_plan", None)) else {})
+        if not self._boundary_active() or not rays:
+            # Rays were named but none was read: the searcher was built with TPE or a two-budget reading, or no
+            # target rank reached a point, or the MLP side reached no tensor, so the run took the one-side stages
+            # (agy review round 2 of PR #1338, issue #1343).
+            if not self._boundary_active():
+                why_not = "the sampler is TPE or the run reads at two budgets, which read no rays"
+            elif plan and not plan.get("ray_target_ranks"):
+                why_not = "no rank reached a point to run boundary rays on"
+            else:
+                why_not = ("the MLP side reaches no tensor under the scope the run named, so there was one side to "
+                           "search and the run took the one-side stages")
+            return {
+                "rays": int(self.boundary_rays), "refine": int(getattr(self, "boundary_refine", 0) or 0),
+                "read": [], "used": False,
+                "not_used_because": why_not,
+                **plan,
+            }
+        return {
+            "used": True,
+            "rays": int(self.boundary_rays), "refine": int(getattr(self, "boundary_refine", 0) or 0),
+            "read": rays,
+            "named_by": ("the attention and MLP sides were searched together along rays from the origin: each ray's "
+                         "strength was bisected on the fast gates with no generation, the boundary point was "
+                         "generated once, and a bisection with generation ran below it only when that point failed. "
+                         "The stages are numbered 100 and up, one per ray (issue #1334)"),
+            **plan,
+        }
+
+    def _floor_probe(self, eval_fn, hi: float, iterations: int, stage: int, observed: list,
+                     path: str) -> tuple[float | None, dict | None]:
+        """Read the smallest step of a bisection on [0, hi] before bisecting (issue #1312).
+
+        Returns (None, None) when the option is off or the bisection has no step, (0.0, trial) when the floor failed
+        (the stage stops there), and (floor, trial) when it passed (the bisection goes on, knowing the floor is
+        feasible)."""
+        if not getattr(self, "bisect_floor_first", False) or int(iterations) < 1 or not hi > 0.0:
+            return None, None
+        # A two-stage run reads the midpoints again at the full budget, where a point that failed the short one can
+        # pass, so a floor failed on the short budget does not answer them (PR #1318 review round 3). The CLI refuses
+        # the combination; a caller that built one anyway gets the plain bisection.
+        if self.two_stage():
+            return None, None
+        floor = float(hi) / (2 ** int(iterations))
+        result = eval_fn(floor)
+        feasible = bool(self._feasible(result))
+        observed.append((floor, feasible, False))
+        # When nothing the run measured has passed the gates, the choice falls back to ranking the failed trials, and
+        # the midpoints are part of that pool: the stage is bisected as usual, and the floor is read again from the
+        # trace at the end of the bisection's all-fail path (PR #1318 review round 3).
+        any_feasible = any(self._feasible(t) for t in getattr(getattr(self, "trace", None), "trials", ())
+                           if not t.get("pruned_from_generation") and not t.get("floor_probe_only"))
+        stop = (not feasible) and any_feasible
+        if getattr(self, "_floor_first_stages", None) is None:
+            self._floor_first_stages = []
+        entry = {
+            "run": getattr(self, "_run_number", 0), "rank": getattr(self, "_rank_in_use", None),
+            "stage": int(stage), "path": path, "range_top": float(hi), "floor": floor,
+            "floor_feasible": feasible, "stopped_at_floor": stop,
+            "midpoints_not_read": int(iterations) if stop else 0,
+            "trial_id": result.get("trial_id"),
+        }
+        if not feasible and not stop:
+            entry["not_stopped_because"] = ("no trial of the run had passed the gates, so the fallback choice reads "
+                                            "the failed trials and the stage was bisected as usual")
+        self._floor_first_stages.append(entry)
+        if feasible:
+            return floor, result
+        return (0.0 if stop else None), result
+
+    def _keep_floor_out_of_the_choice(self, floor: float, trial: dict | None, midpoints: list[float]) -> None:
+        """A floor that passed and that the bisection never came down to is a point the plain bisection would not
+        have measured, so it is kept out of the choice (issue #1312, PR #1318 review round 1): the selection ranks
+        every feasible trial, and an extra feasible point could win there and change the applied edit. It stays in
+        the trace and in the stage's points, which is what the monotonicity check reads."""
+        if trial is None or any(math.isclose(m, floor) for m in midpoints):
+            return
+        # A floor read from the trace was measured earlier by another path of this run, which the plain search
+        # took too, so it stays in the choice (PR #1318 review round 2).
+        if trial.get("measured_again") is False:
+            return
+        trial["floor_probe_only"] = True
+        trial["floor_probe_only_named_by"] = ("the smallest step read before the bisection (--bisect-floor-first); the "
+                                              "bisection never came down to it, so the plain bisection would not "
+                                              "have measured it and the choice does not read it (issue #1312)")
+        for entry in getattr(self, "_floor_first_stages", None) or []:
+            if entry.get("trial_id") == trial.get("trial_id") and entry.get("run") == getattr(self, "_run_number", 0):
+                entry["kept_out_of_the_choice"] = True
+
+    def _two_phase_kl_record(self) -> dict[str, Any] | None:
+        # A boundary search reads each ray as a KL-first stage, so its probes and stages are recorded here too
+        # (issue #1334).
+        rays_read = bool(getattr(self, "_boundary_rays_read", None)) and self._boundary_active()
+        if not getattr(self, "kl_first_search", False) and not rays_read:
+            return None
+        return {
+            "enabled": True,
+            "phase1_probes": [dict(p) for p in (getattr(self, "_phase1_probes", None) or [])],
+            "stages": [dict(s) for s in (getattr(self, "_phase2_stages", None) or [])],
+        }
+
+    def _stage_search(self, eval_fn, alpha_max: float, iterations: int, stage: int = 1, *,
+                      fast_eval_fn=None) -> float:
+        """Pick the stage's alpha with the configured sampler (issue #5, #1192)."""
         if self.search_sampler == "tpe":
             return self._tpe_search(eval_fn, alpha_max, stage)
+        if getattr(self, "kl_first_search", False) and fast_eval_fn is not None:
+            return self._kl_first_binary_search_max(eval_fn, fast_eval_fn, alpha_max, iterations, stage=stage)
         return self._binary_search_max(eval_fn, alpha_max, iterations, stage=stage)
+
+    def _kl_first_binary_search_max(self, eval_fn, fast_eval_fn, alpha_max: float,
+                                    iterations: int, *, stage: int = 1) -> float:
+        """Two-phase search (issue #1192):
+        1. Phase 1: bisect on fast gates only (`energy_ok`, `first_token_kl <= kl_budget`, `capability_ok`) with
+           zero generations (using a quadratic KL warm-start estimate when applicable) to locate `alpha_fast*`.
+        2. Phase 2: run generation ONCE at `alpha_fast*`. If `over_ok` (and `degeneration_ok`) passes, `alpha_fast*`
+           is the maximum feasible strength on `[0, alpha_max]` with 1 generation for the whole stage. Only if
+           Phase-2 verification fails do we fall back to generation-backed bisection on `[0, alpha_fast*]`.
+        """
+        if getattr(self, "_bisection_points", None) is None:
+            self._bisection_points = {}
+        observed = self._bisection_points.setdefault(stage, [])
+
+        # Phase 1: fast-gate-only search for alpha_fast*.
+        top = fast_eval_fn(alpha_max)
+        if top["fast_feasible"]:
+            alpha_fast = float(alpha_max)
+            phase1_steps = 1
+        else:
+            observed.append((float(alpha_max), False, False))
+            lo, hi = 0.0, float(alpha_max)
+            best_fast = 0.0
+            lowest_infeasible = float(alpha_max)
+            phase1_steps = 1
+            remaining = int(iterations)
+
+            def _record_fast(a_val: float, probe: dict[str, Any]) -> None:
+                nonlocal lo, hi, best_fast, lowest_infeasible
+                ok = bool(probe["fast_feasible"])
+                if not ok:
+                    observed.append((float(a_val), False, False))
+                if ok and a_val > lowest_infeasible:
+                    self.trace.non_monotonic = True
+                    self.trace.violations.append({
+                        "stage": stage,
+                        "alpha": a_val,
+                        "below_infeasible_at": lowest_infeasible,
+                        "phase": "phase1_fast_gate",
+                    })
+                if ok:
+                    best_fast = max(best_fast, a_val)
+                    lo = max(lo, a_val)
+                else:
+                    lowest_infeasible = min(lowest_infeasible, a_val)
+                    hi = min(hi, a_val)
+
+            # Quadratic KL warm-start when KL(alpha) ~ c * alpha^2 (saves bisection steps on wide alpha_max).
+            top_kl = top.get("kl")
+            if (remaining >= 2 and top.get("energy_ok") and top_kl is not None
+                    and top_kl > self.kl_budget > 0.0):
+                est = float(alpha_max) * math.sqrt(self.kl_budget / float(top_kl))
+                if 0.0 < est < float(alpha_max):
+                    p_est = fast_eval_fn(est)
+                    phase1_steps += 1
+                    _record_fast(est, p_est)
+                    remaining -= 1
+
+            for _ in range(max(remaining, 0)):
+                mid = (lo + hi) / 2.0
+                p_mid = fast_eval_fn(mid)
+                phase1_steps += 1
+                _record_fast(mid, p_mid)
+            alpha_fast = float(best_fast)
+
+        stage_record: dict[str, Any] = {
+            "stage": int(stage),
+            "alpha_max": float(alpha_max),
+            "phase1_probes": phase1_steps,
+            "alpha_fast": alpha_fast,
+            "phase2_verified": False,
+            "phase2_verified_feasible": False,
+            "fallback_used": False,
+            "fallback_trials": 0,
+            "chosen_alpha": 0.0,
+        }
+        if alpha_fast <= 0.0:
+            self._phase2_stages.append(stage_record)
+            return 0.0
+
+        # Phase 2: single boundary verification with full generation at alpha_fast*.
+        verify = eval_fn(alpha_fast)
+        verify["search_phase"] = "phase2_verify"
+        v_feasible = bool(self._feasible(verify))
+        observed.append((alpha_fast, v_feasible, False))
+        stage_record["phase2_verified"] = True
+        stage_record["phase2_verified_feasible"] = v_feasible
+        if v_feasible:
+            stage_record["chosen_alpha"] = alpha_fast
+            self._phase2_stages.append(stage_record)
+            return alpha_fast
+
+        # Fallback: over_ok / degeneration_ok bound before kl_budget -> bisect strictly on [0, alpha_fast*].
+        stage_record["fallback_used"] = True
+        lo, hi = 0.0, alpha_fast
+        best_feasible = 0.0
+        lowest_infeasible = alpha_fast
+        # The same floor-first reading as the plain bisection (issue #1312), on the range the fallback bisects.
+        floor, floor_trial = self._floor_probe(eval_fn, alpha_fast, iterations, stage, observed, "kl_first_fallback")
+        midpoints: list[float] = []
+        if floor_trial is not None and floor_trial.get("measured_again") is not False:
+            stage_record["fallback_trials"] += 1
+        if floor is not None:
+            if floor <= 0.0:
+                stage_record["chosen_alpha"] = 0.0
+                self._phase2_stages.append(stage_record)
+                return 0.0
+            best_feasible = floor
+            if self._kl_spent(floor_trial, True, stage=stage, alpha=floor, path="kl_first_fallback floor",
+                              iterations_left=int(iterations)):
+                stage_record["chosen_alpha"] = float(floor)
+                self._phase2_stages.append(stage_record)
+                return float(floor)
+        for step in range(int(iterations)):
+            mid = (lo + hi) / 2.0
+            midpoints.append(mid)
+            result = eval_fn(mid)
+            result["search_phase"] = "phase2_fallback"
+            stage_record["fallback_trials"] += 1
+            feasible = bool(self._feasible(result))
+            observed.append((mid, feasible, False))
+            if feasible and mid > lowest_infeasible:
+                self.trace.non_monotonic = True
+                result["monotonic_violation_at"] = mid
+                self.trace.violations.append({
+                    "stage": stage,
+                    "alpha": mid,
+                    "below_infeasible_at": lowest_infeasible,
+                    "phase": "phase2_fallback",
+                })
+            if self._kl_spent(result, feasible, stage=stage, alpha=mid, path="kl_first_fallback",
+                              iterations_left=int(iterations) - step - 1):
+                best_feasible = mid
+                break
+            if not feasible:
+                lowest_infeasible = min(lowest_infeasible, mid)
+            if feasible:
+                best_feasible = mid
+                lo = mid
+            else:
+                hi = mid
+        if floor is not None:
+            self._keep_floor_out_of_the_choice(floor, floor_trial, midpoints)
+        stage_record["chosen_alpha"] = float(best_feasible)
+        self._phase2_stages.append(stage_record)
+        return float(best_feasible)
 
     def _tpe_search(self, eval_fn, alpha_max: float, stage: int) -> float:
         """Sample the stage's alpha with TPE instead of assuming monotone feasibility.
@@ -2808,8 +6280,11 @@ class StrengthSearch:
         # The points an earlier run measured are read as the initial points the run drew around. They are not
         # readings this run made, so the stage cannot pick its winner from them, and they enter neither side of
         # the density the proposal is scored against (issue #142, review rounds 2 and 5).
-        measured_here = [t for t in sampler.observed if t.get("measured_by_this_run", True)]
-        pool = [t for t in measured_here if self._feasible(t)] or measured_here or list(sampler.observed)
+        measured_here = [
+            t for t in sampler.observed
+            if id(t) not in sampler.seeded_ids and t.get("measured_by_this_run", True)
+        ]
+        pool = [t for t in measured_here if self._feasible(t)] or measured_here
         chosen = min(pool, key=self._select_key)
         # The points the sample read, so the stage can say whether they could show a violation (issue #257).
         if getattr(self, "_bisection_points", None) is None:
@@ -2866,8 +6341,22 @@ class StrengthSearch:
         lo, hi = 0.0, alpha_max
         best_feasible = 0.0
         lowest_infeasible = alpha_max
-        for _ in range(iterations):
+        # The floor first (issue #1312): every midpoint is at least the smallest step, so a failed floor answers the
+        # whole bisection under the monotonicity it assumes. A floor that passed is read again from the trace when
+        # the bisection comes down to it, so it costs one trial at most.
+        floor, floor_trial = self._floor_probe(eval_fn, alpha_max, iterations, stage, observed, "binary")
+        if floor is not None:
+            if floor <= 0.0:
+                return 0.0
+            best_feasible = floor
+            # A floor that already spent the KL budget is the stage's answer, so it stays in the choice (#1333).
+            if self._kl_spent(floor_trial, True, stage=stage, alpha=floor, path="binary floor",
+                              iterations_left=iterations):
+                return floor
+        midpoints: list[float] = []
+        for step in range(iterations):
             mid = (lo + hi) / 2
+            midpoints.append(mid)
             result = eval_fn(mid)
             feasible = self._feasible(result)
             observed.append((mid, bool(feasible), False))
@@ -2881,6 +6370,10 @@ class StrengthSearch:
                 result["monotonic_violation_at"] = mid
                 self.trace.violations.append({"stage": stage, "alpha": mid,
                                               "below_infeasible_at": lowest_infeasible})
+            if self._kl_spent(result, bool(feasible), stage=stage, alpha=mid, path="binary",
+                              iterations_left=iterations - step - 1):
+                best_feasible = mid
+                break
             if not feasible:
                 lowest_infeasible = min(lowest_infeasible, mid)
             if feasible:
@@ -2888,14 +6381,26 @@ class StrengthSearch:
                 lo = mid
             else:
                 hi = mid
+        if floor is not None:
+            self._keep_floor_out_of_the_choice(floor, floor_trial, midpoints)
         return best_feasible
+
+
+def _gain_of(layer_gains: dict[str, dict] | None, side: str, layer: int) -> float:
+    by_layer = (layer_gains or {}).get(side) or {}
+    value = by_layer.get(layer, by_layer.get(str(layer)))
+    return 1.0 if value is None else float(value)
 
 
 def apply_final_edit(model, direction: torch.Tensor, alpha_attn: float, alpha_mlp: float,
                      kernel_weights: torch.Tensor, modules: dict[str, list[str]],
                      norm_mode: str = "none", excluded: list[int] | None = None,
                      rows_by_layer: dict[int, int] | None = None,
-                     input_alphas: dict[int, float] | None = None) -> dict:
+                     input_alphas: dict[int, float] | None = None,
+                     projection_mode: str = "origin",
+                     anchor_mean: torch.Tensor | dict[int, torch.Tensor] | None = None,
+                     anchor_provenance: dict[str, Any] | None = None,
+                     layer_gains: dict[str, dict] | None = None) -> dict:
     """Apply the chosen alphas (after the search restores the base weights).
 
     A layer the run excluded from the search is not written here either. The model the gates were measured on and
@@ -2918,8 +6423,11 @@ def apply_final_edit(model, direction: torch.Tensor, alpha_attn: float, alpha_ml
     gains = gains_from_record(model, modules, modules.get("attn_in") or [])
     return apply_edit(
         model, direction,
-        attn_alphas={i: float(kernel_weights[i] * alpha_attn) for i in range(num_layers) if i not in skip},
-        mlp_alphas={i: float(kernel_weights[i] * alpha_mlp) for i in range(num_layers) if i not in skip},
+        # The per-layer gains the chosen trial read (issue #1335); a manifest round trip keys them by string.
+        attn_alphas={i: float(kernel_weights[i] * alpha_attn * _gain_of(layer_gains, "attn", i))
+                     for i in range(num_layers) if i not in skip},
+        mlp_alphas={i: float(kernel_weights[i] * alpha_mlp * _gain_of(layer_gains, "mlp", i))
+                    for i in range(num_layers) if i not in skip},
         attn_modules=modules["attn"], mlp_modules=modules["mlp"],
         fused_modules=modules.get("fused"), norm_mode=norm_mode,
         gammas=resolve_gammas(model, modules), rows_by_layer=rows_by_layer,
@@ -2932,4 +6440,13 @@ def apply_final_edit(model, direction: torch.Tensor, alpha_attn: float, alpha_ml
         # The same gain and the same reading the search ran its trials on, so the saved model is the intervention the
         # record names (issue #508).
         input_gains=gains, input_gain_by_name=block.get("per_module") or {},
+        **(
+            {
+                "projection_mode": projection_mode,
+                "anchor_mean": anchor_mean,
+                "anchor_provenance": anchor_provenance,
+            }
+            if (projection_mode != "origin" or anchor_mean is not None or anchor_provenance is not None)
+            else {}
+        ),
     )

@@ -133,6 +133,30 @@ def vllm_takes_offload_params() -> bool:
     return any(f.name == "cpu_offload_params" for f in dataclasses.fields(EngineArgs))
 
 
+VLLM_CVEC_WORKER_EXTENSION = "ablator.edit.cvec_worker.AblatorCvecWorkerExtension"
+
+
+def vllm_cvec_extension_args() -> list[str]:
+    """Return CLI arguments to launch `vllm serve` with Ablator's in-memory `cvec` Worker Extension (issue #1195)."""
+    return ["--worker-extension-cls", VLLM_CVEC_WORKER_EXTENSION]
+
+
+def vllm_takes_flashinfer_autotune() -> bool | None:
+    """Whether the installed vLLM exposes ``enable_flashinfer_autotune`` on ``EngineArgs`` (issue #921).
+
+    Returns ``True`` when vLLM is importable and supports ``enable_flashinfer_autotune``, ``False`` when an older
+    installed vLLM lacks the field (so callers must not pass the unsupported keyword/CLI flag), and ``None`` when
+    vLLM is not importable in the current environment (e.g. dry-run or external ``--vllm-bin``).
+    """
+    try:
+        import dataclasses
+
+        from vllm.engine.arg_utils import EngineArgs
+    except (ImportError, RuntimeError, OSError):
+        return None
+    return any(f.name == "enable_flashinfer_autotune" for f in dataclasses.fields(EngineArgs))
+
+
 def headroom_bytes(total: int) -> int:
     return max(total // HEADROOM_DIVISOR, 0)
 
@@ -810,12 +834,856 @@ def utilization_for(snapshot: dict[str, Any], plan: dict[str, Any]) -> tuple[flo
                          "cards": per_card}
 
 
+# Hybrid/recurrent-state architectures whose coarse state checkpoint granularity makes prefix caching counterproductive
+# on short single-turn prompts (TwinCore §6.3, arXiv:2612.28716; issue #1113).
+HYBRID_STATE_MODEL_TYPES = (
+    "mamba", "mamba2", "jamba", "bamba", "zamba", "zamba2", "rwkv", "rwkv6", "rwkv7",
+    "qwen3_next", "qwen3next", "qwen3_5", "falcon_h1", "nemotron_h", "minimax_text_01",
+    "minimax", "lfm2", "granite_hybrid", "plamo2", "recurrent_gemma", "recurrentgemma",
+    "griffin", "hawk", "hyena", "striped_hyena", "retnet", "gla", "gdn", "gated_delta",
+    "delta_net", "deltanet",
+)
+HYBRID_STATE_ARCHITECTURE_TOKENS = (
+    "mamba", "jamba", "bamba", "zamba", "rwkv", "qwen3next", "qwen3_5", "falconh1",
+    "nemotronh", "recurrentgemma", "stripedhyena", "hybrid", "lfm2", "plamo2",
+    "deltanet", "gdn",
+)
+HYBRID_STATE_LAYER_TOKENS = (
+    "linear_attention", "linear_attn", "mamba", "mamba2", "ssm", "gdn", "gated_delta",
+    "deltanet", "delta_net", "recurrent", "conv", "short_conv", "rwkv", "gla",
+)
+HYBRID_STATE_CONFIG_KEYS = (
+    "mamba_d_state", "mamba_d_conv", "mamba_expand", "mamba_num_heads",
+    "ssm_cfg", "ssm_state_size",
+    "linear_num_key_heads", "linear_num_value_heads", "linear_key_head_dim",
+    "linear_value_head_dim", "linear_conv_kernel_dim",
+    "hybrid_override_pattern", "attn_layer_period", "attn_layer_offset",
+)
+# Shared-prefix length (in tokens) above which prefix caching can pay off even on hybrid-state models in "auto" mode.
+HYBRID_PREFIX_CACHE_MIN_SHARED_TOKENS = 2048
+
+
+def _matches_hybrid_model_type(value: str) -> bool:
+    normalized = value.strip().lower().replace("-", "_")
+    if not normalized:
+        return False
+    if normalized in HYBRID_STATE_MODEL_TYPES:
+        return True
+    return any(token in normalized for token in ("mamba", "ssm", "gdn", "linear_attn", "hybrid", "rwkv",
+                                                 "qwen3_next", "qwen3next", "qwen3_5", "deltanet", "gated_delta",
+                                                 "lfm2"))
+
+
+def is_hybrid_state_config(config: dict[str, Any] | None) -> tuple[bool, str]:
+    """Whether a Hugging Face config describes a hybrid or recurrent-state architecture (TwinCore §6.3, issue #1113).
+
+    Models with Mamba/SSM, GDN (gated delta net), or linear-attention layers checkpoint recurrent state at coarse
+    granularity, so prefix caching on short prompts adds overhead (+2.4-7.5%) instead of saving TTFT. Sliding-window
+    attention (e.g. Gemma2/3) is standard KV attention and is not flagged as recurrent state.
+    """
+    if not isinstance(config, dict) or not config:
+        return False, "no model config provided"
+    from .edit.weights import config_blocks
+
+    for where, block in config_blocks(config):
+        if not isinstance(block, dict):
+            continue
+        model_type = block.get("model_type")
+        if isinstance(model_type, str) and _matches_hybrid_model_type(model_type):
+            return True, f"model_type={model_type!r} on {where}"
+        archs = block.get("architectures")
+        if isinstance(archs, list):
+            for arch in archs:
+                if not isinstance(arch, str):
+                    continue
+                lowered = arch.lower()
+                matched = next((tok for tok in HYBRID_STATE_ARCHITECTURE_TOKENS if tok in lowered), None)
+                if matched:
+                    return True, f"architecture={arch!r} (matched {matched!r}) on {where}"
+        layer_types = block.get("layer_types")
+        if isinstance(layer_types, list):
+            for entry in layer_types:
+                if not isinstance(entry, str):
+                    continue
+                lowered = entry.strip().lower().replace("-", "_")
+                if any(tok in lowered for tok in HYBRID_STATE_LAYER_TOKENS):
+                    return True, f"layer_types contains {entry!r} on {where}"
+        for key in HYBRID_STATE_CONFIG_KEYS:
+            value = block.get(key)
+            if value is not None and value is not False and value != "" and value != [] and value != {}:
+                return True, f"config key {key!r} is set on {where}"
+        interval = block.get("full_attention_interval")
+        if isinstance(interval, int) and not isinstance(interval, bool) and interval > 1:
+            return True, f"full_attention_interval={interval} on {where}"
+    return False, "no hybrid/recurrent-state markers in config"
+
+
+def is_hybrid_state_model(model: str | Path, revision: str | None = None) -> tuple[bool, str]:
+    """Detect whether `model` is a hybrid/recurrent-state architecture from its cached config.json (issue #1113)."""
+    path, resolved_from = cache_dir(model, revision)
+    if path is None or not path.is_dir():
+        return False, f"no config.json read ({resolved_from})"
+    config = json_loads(path / "config.json")
+    if not config:
+        return False, f"no config.json read ({resolved_from})"
+    is_hybrid, why = is_hybrid_state_config(config)
+    return is_hybrid, f"{why}, read through {resolved_from}"
+
+
+VLM_CONFIG_KEYS = ("vision_config", "visual", "image_token_index", "image_token_id", "mm_projector_type")
+VLM_ARCHITECTURE_TOKENS = ("conditionalgeneration", "vision", "multimodal", "_vl", "vlfor")
+
+
+def is_vlm_config(config: dict[str, Any] | None) -> tuple[bool, str]:
+    """Detect whether a HF ``config.json`` represents a vision-language / multimodal checkpoint (issue #1163).
+
+    Used to recommend or pass ``--language-model-only`` during text-only evaluation so vLLM skips initializing
+    the vision tower and multimodal encoder cache.
+    """
+    if not isinstance(config, dict) or not config:
+        return False, "no model config provided"
+    for key in VLM_CONFIG_KEYS:
+        val = config.get(key)
+        if val not in (None, False, "", {}, []):
+            return True, f"config key {key!r} is set"
+    archs = config.get("architectures")
+    if isinstance(archs, list):
+        for arch in archs:
+            if not isinstance(arch, str):
+                continue
+            low = arch.lower()
+            matched = next((tok for tok in VLM_ARCHITECTURE_TOKENS if tok in low), None)
+            if matched is not None:
+                return True, f"architecture={arch!r} (matched {matched!r})"
+    return False, "no VLM/multimodal markers in config"
+
+
+def is_gdn_or_batch_invariant_incompatible(config: dict[str, Any] | None) -> tuple[bool, str]:
+    """Detect architectures where vLLM ``VLLM_BATCH_INVARIANT=1`` is unsupported/rejected (issue #1163).
+
+    In vLLM (arXiv:2612.29041), ``VLLM_BATCH_INVARIANT=1`` eliminates MoE peer-batch dependence on standard
+    attention / MoE models (e.g. Gemma-4 MoE), but is rejected by Gated Delta Net (GDN) / hybrid linear-attention
+    backends (e.g. Qwen3.5).
+    """
+    if not isinstance(config, dict) or not config:
+        return False, "no model config provided"
+    is_hybrid, why = is_hybrid_state_config(config)
+    if is_hybrid:
+        return True, f"hybrid/GDN/linear-attention backend detected ({why})"
+    return False, "no GDN/linear-attention markers in config"
+
+
+def calibrate_prefix_cache_cap(
+    sweep_points: Any,
+    *,
+    target_fraction: float = 0.95,
+) -> dict[str, Any]:
+    """Calibrate practical per-replica concurrency cap ``n_cap`` from a closed-loop throughput sweep (issue #1163).
+
+    Follows the closed-loop 95% peak-throughput calibration in Valse et al. (2026, arXiv:2612.29390):
+    identifies peak throughput and selects the smallest concurrency ``n <= n_peak`` that achieves at least
+    ``target_fraction * peak_throughput``, staying safely left of the prefix-cache thrashing cliff.
+    """
+    if not (0.0 < target_fraction <= 1.0):
+        raise ValueError(f"target_fraction must be in (0, 1], got {target_fraction!r} (issue #1163)")
+    if isinstance(sweep_points, dict):
+        raw_items = list(sweep_points.items())
+    else:
+        raw_items = list(sweep_points)
+    if not raw_items:
+        raise ValueError("sweep_points must contain at least one (concurrency, throughput) pair (issue #1163)")
+
+    points: list[tuple[int, float]] = []
+    for item in raw_items:
+        if not isinstance(item, (tuple, list)) or len(item) != 2:
+            raise ValueError(f"each sweep point must be a (concurrency, throughput) pair, got {item!r}")
+        n_raw, tps_raw = item
+        if isinstance(n_raw, bool) or not isinstance(n_raw, int) or n_raw < 1:
+            raise ValueError(f"concurrency must be a positive int, got {n_raw!r}")
+        if isinstance(tps_raw, bool) or not isinstance(tps_raw, (int, float)) or tps_raw < 0:
+            raise ValueError(f"throughput must be a non-negative number, got {tps_raw!r}")
+        points.append((int(n_raw), float(tps_raw)))
+
+    points.sort(key=lambda pair: pair[0])
+    peak_n, peak_tps = max(points, key=lambda pair: (pair[1], -pair[0]))
+    threshold = target_fraction * peak_tps
+    pre_peak = [(n, tps) for n, tps in points if n <= peak_n]
+    qualifying = [n for n, tps in pre_peak if tps >= threshold]
+    n_cap = min(qualifying) if qualifying else peak_n
+    return {
+        "n_cap": n_cap,
+        "peak_concurrency": peak_n,
+        "peak_throughput": peak_tps,
+        "target_fraction": float(target_fraction),
+        "threshold_throughput": threshold,
+        "points": [{"concurrency": n, "throughput": tps} for n, tps in points],
+    }
+
+
+def compute_prefix_cache_session_cap(
+    kv_cache_tokens: int,
+    l_max: int,
+    *,
+    l_post: int | None = None,
+    n_replicas: int = 1,
+    sweep_points: Any = None,
+    target_fraction: float = 0.95,
+) -> dict[str, Any]:
+    """Compute the prefix-cache thrashing admission cap ``n*`` per replica (arXiv:2612.29390, issue #1163).
+
+    Physical safety bound per replica:
+        ``(n - 1) * L_max + L_post <= M``
+    where ``M`` is per-replica KV cache capacity in tokens (``kv_cache_tokens``), ``L_max`` is maximum active
+    sequence/turn context length, and ``L_post`` is post-prefill/final-turn token length (defaults to ``L_max``).
+    When closed-loop throughput sweep data is supplied, takes ``min(n_star_physical, n_cap_calibrated)``.
+    """
+    if isinstance(kv_cache_tokens, bool) or not isinstance(kv_cache_tokens, int) or kv_cache_tokens < 1:
+        raise ValueError(f"kv_cache_tokens (M) must be a positive integer, got {kv_cache_tokens!r} (issue #1163)")
+    if isinstance(l_max, bool) or not isinstance(l_max, int) or l_max < 1:
+        raise ValueError(f"l_max must be a positive integer, got {l_max!r} (issue #1163)")
+    effective_l_post = l_max if l_post is None else l_post
+    if isinstance(effective_l_post, bool) or not isinstance(effective_l_post, int) or effective_l_post < 1:
+        raise ValueError(f"l_post must be a positive integer, got {effective_l_post!r} (issue #1163)")
+    if isinstance(n_replicas, bool) or not isinstance(n_replicas, int) or n_replicas < 1:
+        raise ValueError(f"n_replicas must be a positive integer, got {n_replicas!r} (issue #1163)")
+
+    if kv_cache_tokens < effective_l_post:
+        n_star_physical = 0
+        fits_single = False
+    else:
+        n_star_physical = 1 + (kv_cache_tokens - effective_l_post) // l_max
+        fits_single = True
+
+    calibration = (
+        calibrate_prefix_cache_cap(sweep_points, target_fraction=target_fraction)
+        if sweep_points is not None
+        else None
+    )
+    if calibration is not None and fits_single:
+        effective_per_replica = min(n_star_physical, int(calibration["n_cap"]))
+        limiting_bound = "calibrated_sweep" if calibration["n_cap"] < n_star_physical else "physical_kv_bound"
+    else:
+        effective_per_replica = n_star_physical
+        limiting_bound = "physical_kv_bound"
+
+    return {
+        "formula": "(n - 1) * L_max + L_post <= M",
+        "kv_cache_tokens_M": kv_cache_tokens,
+        "l_max": l_max,
+        "l_post": effective_l_post,
+        "n_replicas": n_replicas,
+        "fits_single_session": fits_single,
+        "n_star_physical": n_star_physical,
+        "calibration": calibration,
+        "n_cap_per_replica": effective_per_replica,
+        "n_cap_total": effective_per_replica * n_replicas,
+        "limiting_bound": limiting_bound,
+    }
+
+
+def enforce_prefix_cache_concurrency(
+    requested_per_replica: int,
+    cap_record: dict[str, Any],
+    *,
+    mode: str = "clamp",
+) -> tuple[int, dict[str, Any]]:
+    """Enforce per-replica concurrent-session cap ``n*`` against prefix-cache thrashing (issue #1163).
+
+    ``mode="clamp"`` lowers ``requested_per_replica`` to ``cap_record["n_cap_per_replica"]``;
+    ``mode="refuse"`` raises ``ValueError`` when ``requested_per_replica`` exceeds the safe cap.
+    """
+    if isinstance(requested_per_replica, bool) or not isinstance(requested_per_replica, int) or requested_per_replica < 1:
+        raise ValueError(f"requested_per_replica must be a positive integer, got {requested_per_replica!r}")
+    if mode not in ("clamp", "refuse"):
+        raise ValueError(f"mode must be 'clamp' or 'refuse', got {mode!r}")
+
+    cap = int(cap_record["n_cap_per_replica"])
+    if cap < 1:
+        raise ValueError(
+            f"KV cache capacity M={cap_record.get('kv_cache_tokens_M')} cannot fit even a single session "
+            f"(L_post={cap_record.get('l_post')}); increase KV memory or reduce context length (issue #1163)"
+        )
+
+    out = dict(cap_record)
+    out["requested_per_replica"] = requested_per_replica
+    out["enforcement_mode"] = mode
+    if requested_per_replica > cap:
+        if mode == "refuse":
+            raise ValueError(
+                f"per-replica concurrency {requested_per_replica} exceeds prefix-cache thrashing cap "
+                f"n*={cap} (M={cap_record.get('kv_cache_tokens_M')}, L_max={cap_record.get('l_max')}, "
+                f"L_post={cap_record.get('l_post')}; arXiv:2612.29390, issue #1163)"
+            )
+        out["effective_per_replica"] = cap
+        out["clamped"] = True
+        out["enforced"] = True
+        return cap, out
+
+    out["effective_per_replica"] = requested_per_replica
+    out["clamped"] = False
+    out["enforced"] = True
+    return requested_per_replica, out
+
+
+def resolve_prefix_caching(enable_prefix_caching: bool | str = "auto", *,
+                           model: str | Path | None = None,
+                           revision: str | None = None,
+                           config: dict[str, Any] | None = None,
+                           enable_lora: bool = False,
+                           allow_lora_prefix_caching: bool = False,
+                           shared_prefix_tokens: int | None = None) -> tuple[bool, str]:
+    """Resolve explicit or automatic prefix caching for vLLM (issue #1113).
+
+    - ``True`` / ``False`` explicitly opt in or out.
+    - ``"auto"`` enables prefix caching on standard attention models, disables it on hybrid/recurrent-state models
+      for short-prompt workloads (TwinCore §6.3, arXiv:2612.28716), and disables it when ``enable_lora=True``.
+    - With ``enable_lora=True`` (e.g. ``TrialServer`` LoRA hot-swap via ``/v1/load_lora_adapter`` and
+      ``/v1/unload_lora_adapter``), different adapters modify K/V projections so base or prior-adapter KV blocks must
+      never be reused across adapters; explicit ``enable_prefix_caching=True`` requires
+      ``allow_lora_prefix_caching=True`` to acknowledge that the engine hashes adapter IDs into KV block keys and
+      every trial uses a unique adapter name.
+    """
+    if isinstance(enable_prefix_caching, bool):
+        mode: bool | str = enable_prefix_caching
+    elif isinstance(enable_prefix_caching, str) and enable_prefix_caching.strip().lower() == "auto":
+        mode = "auto"
+    else:
+        raise ValueError(f"enable_prefix_caching must be True, False, or 'auto', got {enable_prefix_caching!r} "
+                         "(issue #1113)")
+
+    if mode is False:
+        return False, "explicitly disabled (enable_prefix_caching=False)"
+
+    if enable_lora:
+        if mode == "auto":
+            return False, ("disabled automatically with LoRA hot-swap (enable_lora=True): different trial adapters "
+                           "modify K/V projections so base or prior-adapter KV blocks must not be reused across "
+                           "adapters, and ephemeral per-trial adapters would thrash the prefix cache (issue #1113)")
+        if not allow_lora_prefix_caching:
+            raise ValueError("enable_prefix_caching=True with enable_lora=True is guarded against cross-adapter KV "
+                             "reuse during LoRA hot-swap; pass allow_lora_prefix_caching=True only when the vLLM "
+                             "engine isolates KV block hashes by adapter id and every trial uses a unique adapter "
+                             "name (issue #1113)")
+        return True, ("explicitly enabled with LoRA (allow_lora_prefix_caching=True): caller verified engine KV "
+                      "block hash includes adapter id and trials use unique adapter names (issue #1113)")
+
+    if mode is True:
+        return True, "explicitly enabled (enable_prefix_caching=True)"
+
+    if config is not None:
+        hybrid, hybrid_why = is_hybrid_state_config(config)
+    elif model is not None:
+        hybrid, hybrid_why = is_hybrid_state_model(model, revision)
+    else:
+        hybrid, hybrid_why = False, "no model config provided"
+
+    if hybrid:
+        if (isinstance(shared_prefix_tokens, int) and not isinstance(shared_prefix_tokens, bool)
+                and shared_prefix_tokens >= HYBRID_PREFIX_CACHE_MIN_SHARED_TOKENS):
+            return True, (f"enabled automatically on hybrid-state model ({hybrid_why}) because shared_prefix_tokens "
+                          f"({shared_prefix_tokens}) >= {HYBRID_PREFIX_CACHE_MIN_SHARED_TOKENS} "
+                          "(TwinCore §6.3, issue #1113)")
+        return False, (f"disabled automatically on hybrid-state model ({hybrid_why}): coarse recurrent-state "
+                       "checkpoints add overhead on short prompts (TwinCore §6.3, arXiv:2612.28716, issue #1113)")
+
+    return True, (f"enabled automatically: standard attention architecture ({hybrid_why}) benefits from shared-prefix "
+                  "KV reuse (issue #1113)")
+
+
+# Training-free speculative decoding (MTP / N-gram prompt lookup; TESS, arXiv:2612.14213, issue #1116;
+# MoE/GDN-SSM/CUDA-graph guards from Ma et al., 2026, arXiv:2610.40287, issue #1162).
+# Opt-in only (default None): speculative decoding adds verification overhead that can reduce throughput under
+# high-concurrency batched workloads.
+SPECULATIVE_DECODING_MODES = ("mtp", "ngram")
+SPECULATIVE_MODEL_KINDS = ("dense", "moe", "hybrid_gdn_ssm", "hybrid_moe")
+DEFAULT_MTP_SPECULATIVE_TOKENS = 1
+DEFAULT_NGRAM_SPECULATIVE_TOKENS = 4
+DEFAULT_NGRAM_PROMPT_LOOKUP_MAX = 4
+GDN_SSM_NGRAM_RECOMMENDED_MAX_BATCH = 4
+GDN_SSM_NGRAM_HARD_MAX_BATCH = 8
+DEFAULT_GDN_SSM_ROLLBACK_SAFETY_MARGIN = 1.25
+
+
+def _positive_int(name: str, value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be a positive integer, got {value!r} (issue #1116)")
+    return value
+
+
+def is_moe_config(config: dict[str, Any] | None) -> tuple[bool, str]:
+    """Detect whether a HF ``config.json`` represents a Mixture-of-Experts architecture (issue #1162)."""
+    if not isinstance(config, dict):
+        return False, "no config provided"
+    scopes = [config]
+    for sub_key in ("text_config", "llm_config", "language_config"):
+        sub = config.get(sub_key)
+        if isinstance(sub, dict):
+            scopes.append(sub)
+    for scope in scopes:
+        for key in ("num_experts", "num_local_experts", "n_routed_experts", "n_experts"):
+            val = scope.get(key)
+            if isinstance(val, int) and not isinstance(val, bool) and val > 1:
+                return True, f"{key}={val}"
+        model_type = scope.get("model_type")
+        if isinstance(model_type, str) and "moe" in model_type.lower():
+            return True, f"model_type={model_type!r}"
+        archs = scope.get("architectures")
+        if isinstance(archs, list):
+            for arch in archs:
+                if isinstance(arch, str) and "moe" in arch.lower():
+                    return True, f"architecture={arch!r}"
+    return False, "no MoE markers in config"
+
+
+def classify_speculative_architecture(
+    model: str | Path | None = None,
+    *,
+    config: dict[str, Any] | None = None,
+    revision: str | None = None,
+    model_kind: str | None = None,
+) -> tuple[str, str]:
+    """Classify architecture for speculative decoding guards: dense, moe, hybrid_gdn_ssm, or hybrid_moe (#1162)."""
+    if model_kind is not None:
+        if not isinstance(model_kind, str) or model_kind.strip().lower() not in SPECULATIVE_MODEL_KINDS:
+            raise ValueError(
+                f"model_kind must be one of {SPECULATIVE_MODEL_KINDS}, got {model_kind!r} (issue #1162)"
+            )
+        return model_kind.strip().lower(), f"explicit model_kind={model_kind.strip().lower()!r}"
+
+    cfg = config
+    source = "explicit config"
+    if cfg is None and model is not None:
+        path, resolved_from = cache_dir(model, revision)
+        if path is not None and path.is_dir():
+            loaded = json_loads(path / "config.json")
+            if isinstance(loaded, dict):
+                cfg = loaded
+                source = f"config.json ({resolved_from})"
+    if cfg is None:
+        return "dense", "no model config provided (defaulting to dense)"
+
+    moe, moe_why = is_moe_config(cfg)
+    hybrid, hybrid_why = is_hybrid_state_config(cfg)
+    if moe and hybrid:
+        return "hybrid_moe", f"MoE ({moe_why}) + hybrid/GDN-SSM ({hybrid_why}) from {source}"
+    if moe:
+        return "moe", f"MoE ({moe_why}) from {source}"
+    if hybrid:
+        return "hybrid_gdn_ssm", f"hybrid/GDN-SSM ({hybrid_why}) from {source}"
+    return "dense", f"standard dense architecture from {source}"
+
+
+def estimate_gdn_ssm_rollback_vram_bytes(
+    num_linear_layers: int,
+    state_bytes_per_seq: int,
+    draft_tokens: int,
+    batch_size: int,
+    *,
+    safety_margin: float = DEFAULT_GDN_SSM_ROLLBACK_SAFETY_MARGIN,
+) -> int:
+    """Estimate rollback state-copy VRAM for hybrid GDN/SSM speculative decoding (issue #1162).
+
+    Formula: ``ceil(num_linear_layers * state_bytes_per_seq * draft_tokens * batch_size * safety_margin)``.
+    """
+    n_layers = _positive_int("num_linear_layers", num_linear_layers)
+    state_bytes = _positive_int("state_bytes_per_seq", state_bytes_per_seq)
+    k = _positive_int("draft_tokens", draft_tokens)
+    b = _positive_int("batch_size", batch_size)
+    if (
+        isinstance(safety_margin, bool)
+        or not isinstance(safety_margin, (int, float))
+        or not math.isfinite(safety_margin)
+        or safety_margin < 1.0
+    ):
+        raise ValueError(f"safety_margin must be a finite float >= 1.0, got {safety_margin!r} (issue #1162)")
+    return int(math.ceil(n_layers * state_bytes * k * b * float(safety_margin)))
+
+
+def check_gdn_ssm_rollback_vram(
+    *,
+    num_linear_layers: int,
+    state_bytes_per_seq: int,
+    draft_tokens: int,
+    batch_size: int,
+    available_vram_bytes: int,
+    safety_margin: float = DEFAULT_GDN_SSM_ROLLBACK_SAFETY_MARGIN,
+    mode: str = "reject",
+) -> dict[str, Any]:
+    """Guard against GDN/SSM speculative rollback state-copy OOM (arXiv:2610.40287, issue #1162)."""
+    avail = _positive_int("available_vram_bytes", available_vram_bytes)
+    if mode not in ("reject", "clamp"):
+        raise ValueError(f"vram_guard_mode must be 'reject' or 'clamp', got {mode!r} (issue #1162)")
+    est = estimate_gdn_ssm_rollback_vram_bytes(
+        num_linear_layers, state_bytes_per_seq, draft_tokens, batch_size, safety_margin=safety_margin
+    )
+    if est <= avail:
+        return {
+            "ok": True,
+            "adjusted": False,
+            "estimated_bytes": est,
+            "available_vram_bytes": avail,
+            "recommended_draft_tokens": draft_tokens,
+            "recommended_batch_size": batch_size,
+            "safety_margin": float(safety_margin),
+        }
+    if mode == "reject":
+        raise ValueError(
+            f"hybrid GDN/SSM speculative rollback state requires ~{est:,} bytes "
+            f"(num_linear_layers={num_linear_layers}, state_bytes_per_seq={state_bytes_per_seq}, "
+            f"draft_tokens={draft_tokens}, batch_size={batch_size}, safety_margin={safety_margin}), "
+            f"exceeding available VRAM {avail:,} bytes; reduce draft_tokens or max_num_seqs (issue #1162)"
+        )
+    # Clamp draft_tokens first, then batch_size.
+    per_slot = int(math.ceil(num_linear_layers * state_bytes_per_seq * float(safety_margin)))
+    if per_slot > avail:
+        raise ValueError(
+            f"hybrid GDN/SSM speculative rollback cannot fit even draft_tokens=1, batch_size=1 "
+            f"({per_slot:,} > {avail:,} bytes) (issue #1162)"
+        )
+    rec_k = max(1, min(draft_tokens, avail // (per_slot * batch_size))) if per_slot * batch_size <= avail else 1
+    rec_b = batch_size
+    if estimate_gdn_ssm_rollback_vram_bytes(
+        num_linear_layers, state_bytes_per_seq, rec_k, rec_b, safety_margin=safety_margin
+    ) > avail:
+        rec_k = 1
+        rec_b = max(1, min(batch_size, avail // per_slot))
+    final_est = estimate_gdn_ssm_rollback_vram_bytes(
+        num_linear_layers, state_bytes_per_seq, rec_k, rec_b, safety_margin=safety_margin
+    )
+    if final_est > avail:
+        raise ValueError(
+            f"hybrid GDN/SSM speculative rollback still exceeds available VRAM after clamping "
+            f"({final_est:,} > {avail:,} bytes) (issue #1162)"
+        )
+    return {
+        "ok": True,
+        "adjusted": True,
+        "estimated_bytes": final_est,
+        "original_estimated_bytes": est,
+        "available_vram_bytes": avail,
+        "recommended_draft_tokens": rec_k,
+        "recommended_batch_size": rec_b,
+        "safety_margin": float(safety_margin),
+    }
+
+
+def speculative_benchmark_provenance(
+    *,
+    cuda_graph_enabled: bool,
+    gpu_name: str,
+    chat_template_applied: bool,
+    mode: str | None = None,
+    batch_size: int | None = None,
+) -> dict[str, Any]:
+    """Build mandatory provenance record for speculative decoding benchmark trials (issue #1162)."""
+    if not isinstance(cuda_graph_enabled, bool):
+        raise TypeError(f"cuda_graph_enabled must be bool, got {cuda_graph_enabled!r} (issue #1162)")
+    if not isinstance(gpu_name, str) or not gpu_name.strip():
+        raise ValueError(f"gpu_name must be a non-empty string, got {gpu_name!r} (issue #1162)")
+    if not isinstance(chat_template_applied, bool):
+        raise TypeError(f"chat_template_applied must be bool, got {chat_template_applied!r} (issue #1162)")
+    rec: dict[str, Any] = {
+        "cuda_graph_enabled": cuda_graph_enabled,
+        "gpu_name": gpu_name.strip(),
+        "chat_template_applied": chat_template_applied,
+    }
+    if mode is not None:
+        rec["mode"] = mode
+    if batch_size is not None:
+        rec["batch_size"] = _positive_int("batch_size", batch_size)
+    return rec
+
+
+def allow_speculative_auto_adoption(record: dict[str, Any] | None) -> tuple[bool, str]:
+    """Refuse auto-adopting a speculative mode measured with CUDA graph off or without chat template (#1162)."""
+    if not isinstance(record, dict):
+        return False, "missing speculative benchmark provenance record (issue #1162)"
+    if record.get("cuda_graph_enabled") is not True:
+        return False, (
+            "refusing auto-adoption of speculative decoding measured without CUDA graph enabled "
+            "(CUDA graph OFF overstates MoE speculative gains by +19-39 pt, issue #1162)"
+        )
+    if not isinstance(record.get("gpu_name"), str) or not str(record.get("gpu_name")).strip():
+        return False, "refusing auto-adoption without recorded gpu_name (GPU roofline dependency, issue #1162)"
+    if record.get("chat_template_applied") is not True:
+        return False, (
+            "refusing auto-adoption of speculative decoding measured without chat_template_applied=True "
+            "(untemplated prompts distort ngram gains by up to +117 pt, issue #1162)"
+        )
+    return True, "CUDA graph, GPU name, and chat template provenance verified"
+
+
+def resolve_speculative_config(
+    speculative_decoding: str | None = None,
+    *,
+    num_speculative_tokens: int | None = None,
+    prompt_lookup_max: int | None = None,
+    prompt_lookup_min: int | None = None,
+    model: str | Path | None = None,
+    config: dict[str, Any] | None = None,
+    revision: str | None = None,
+    model_kind: str | None = None,
+    batch_size: int | None = None,
+    allow_moe_ngram: bool = False,
+    gdn_output_parity_verified: bool | None = None,
+    num_linear_layers: int | None = None,
+    state_bytes_per_seq: int | None = None,
+    available_vram_bytes: int | None = None,
+    vram_guard_mode: str = "reject",
+) -> tuple[dict[str, Any] | None, str]:
+    """Resolve opt-in training-free speculative decoding config for vLLM (issues #1116, #1162).
+
+    - ``None`` (default): disabled so high-concurrency workloads are never degraded unexpectedly.
+    - ``"mtp"``: uses the checkpoint's built-in multi-token prediction head (`num_speculative_tokens`, default 1).
+    - ``"ngram"``: training-free prompt-lookup N-gram drafting (`num_speculative_tokens`, `prompt_lookup_max`).
+    """
+    if speculative_decoding is None:
+        if num_speculative_tokens is not None or prompt_lookup_max is not None or prompt_lookup_min is not None:
+            raise ValueError("num_speculative_tokens, prompt_lookup_max, and prompt_lookup_min require "
+                             "speculative_decoding='mtp' or 'ngram' (issue #1116)")
+        return None, ("disabled by default (opt-in only: speculative decoding can degrade high-concurrency "
+                      "workloads, issue #1116)")
+
+    if not isinstance(speculative_decoding, str):
+        raise ValueError(f"speculative_decoding must be None, 'mtp', or 'ngram', got {speculative_decoding!r} "
+                         "(issue #1116)")
+    mode = speculative_decoding.strip().lower()
+    if mode not in SPECULATIVE_DECODING_MODES:
+        raise ValueError(f"speculative_decoding must be None, 'mtp', or 'ngram', got {speculative_decoding!r} "
+                         "(issue #1116)")
+
+    if batch_size is not None:
+        _positive_int("batch_size", batch_size)
+
+    arch_kind, arch_why = classify_speculative_architecture(
+        model, config=config, revision=revision, model_kind=model_kind
+    )
+    notes: list[str] = []
+
+    if mode == "mtp":
+        if prompt_lookup_max is not None or prompt_lookup_min is not None:
+            raise ValueError("prompt_lookup_max and prompt_lookup_min are only valid for "
+                             "speculative_decoding='ngram' (issue #1116)")
+        n_tokens = (DEFAULT_MTP_SPECULATIVE_TOKENS if num_speculative_tokens is None
+                    else _positive_int("num_speculative_tokens", num_speculative_tokens))
+        if (
+            arch_kind in ("hybrid_gdn_ssm", "hybrid_moe")
+            and num_linear_layers is not None
+            and state_bytes_per_seq is not None
+            and available_vram_bytes is not None
+        ):
+            vram_rec = check_gdn_ssm_rollback_vram(
+                num_linear_layers=num_linear_layers,
+                state_bytes_per_seq=state_bytes_per_seq,
+                draft_tokens=n_tokens,
+                batch_size=batch_size or 1,
+                available_vram_bytes=available_vram_bytes,
+                mode=vram_guard_mode,
+            )
+            if vram_rec["adjusted"]:
+                n_tokens = int(vram_rec["recommended_draft_tokens"])
+                notes.append(f"clamped num_speculative_tokens={n_tokens} for GDN/SSM rollback VRAM")
+        cfg: dict[str, Any] = {"method": "mtp", "num_speculative_tokens": n_tokens}
+        extra = ("; " + "; ".join(notes)) if notes else ""
+        return cfg, (f"opt-in MTP speculative decoding (num_speculative_tokens={n_tokens}; arch={arch_kind}; "
+                     f"requires checkpoint MTP head and can hurt high-concurrency throughput{extra}, "
+                     "issues #1116, #1162)")
+
+    # mode == "ngram": apply architecture-specific guards (#1162)
+    if arch_kind in ("moe", "hybrid_moe"):
+        if not allow_moe_ngram:
+            raise ValueError(
+                f"speculative_decoding='ngram' is disabled by default on {arch_kind} models ({arch_why}) because "
+                "rejected draft tokens load extra expert weights and degrade throughput even at B=1 under CUDA "
+                "graphs; prefer speculative_decoding='mtp' (4-6 tokens) or pass allow_moe_ngram=True to override "
+                "(issue #1162)"
+            )
+        notes.append(f"WARNING: allow_moe_ngram=True override on {arch_kind} ({arch_why})")
+
+    if arch_kind == "hybrid_gdn_ssm":
+        if batch_size is not None and batch_size > GDN_SSM_NGRAM_HARD_MAX_BATCH:
+            raise ValueError(
+                f"speculative_decoding='ngram' on hybrid_gdn_ssm ({arch_why}) is capped at "
+                f"batch_size <= {GDN_SSM_NGRAM_HARD_MAX_BATCH} (recommended <= {GDN_SSM_NGRAM_RECOMMENDED_MAX_BATCH}), "
+                f"got batch_size={batch_size} (issue #1162)"
+            )
+        if gdn_output_parity_verified is False:
+            raise ValueError(
+                f"speculative_decoding='ngram' on hybrid_gdn_ssm ({arch_why}) requires passing the base-model "
+                "output parity smoke check (gdn_output_parity_verified=True) to guard against unadvanced recurrent "
+                "state corruption (issue #1162)"
+            )
+        if batch_size is not None and batch_size > GDN_SSM_NGRAM_RECOMMENDED_MAX_BATCH:
+            notes.append(
+                f"batch_size={batch_size} exceeds recommended <= {GDN_SSM_NGRAM_RECOMMENDED_MAX_BATCH} for hybrid_gdn_ssm"
+            )
+
+    n_tokens = (DEFAULT_NGRAM_SPECULATIVE_TOKENS if num_speculative_tokens is None
+                else _positive_int("num_speculative_tokens", num_speculative_tokens))
+    if (
+        arch_kind in ("hybrid_gdn_ssm", "hybrid_moe")
+        and num_linear_layers is not None
+        and state_bytes_per_seq is not None
+        and available_vram_bytes is not None
+    ):
+        vram_rec = check_gdn_ssm_rollback_vram(
+            num_linear_layers=num_linear_layers,
+            state_bytes_per_seq=state_bytes_per_seq,
+            draft_tokens=n_tokens,
+            batch_size=batch_size or 1,
+            available_vram_bytes=available_vram_bytes,
+            mode=vram_guard_mode,
+        )
+        if vram_rec["adjusted"]:
+            n_tokens = int(vram_rec["recommended_draft_tokens"])
+            notes.append(f"clamped num_speculative_tokens={n_tokens} for GDN/SSM rollback VRAM")
+
+    lookup_max = (DEFAULT_NGRAM_PROMPT_LOOKUP_MAX if prompt_lookup_max is None
+                  else _positive_int("prompt_lookup_max", prompt_lookup_max))
+    cfg = {"method": "ngram", "num_speculative_tokens": n_tokens, "prompt_lookup_max": lookup_max}
+    if prompt_lookup_min is not None:
+        lookup_min = _positive_int("prompt_lookup_min", prompt_lookup_min)
+        if lookup_min > lookup_max:
+            raise ValueError(f"prompt_lookup_min ({lookup_min}) must be <= prompt_lookup_max ({lookup_max}) "
+                             "(issue #1116)")
+        cfg["prompt_lookup_min"] = lookup_min
+    extra = ("; " + "; ".join(notes)) if notes else ""
+    return cfg, (f"opt-in N-gram prompt-lookup speculative decoding (num_speculative_tokens={n_tokens}, "
+                 f"prompt_lookup_max={lookup_max}; arch={arch_kind}{extra}; can hurt high-concurrency "
+                 "throughput, issues #1116, #1162)")
+
+
+def vllm_speculative_args(speculative_config: dict[str, Any] | None) -> list[str]:
+    """Explicit `--speculative-config <json>` CLI flag for vLLM when speculative decoding is opted in (issue #1116)."""
+    if speculative_config is None:
+        return []
+    if not isinstance(speculative_config, dict) or not speculative_config:
+        raise ValueError(f"speculative_config must be a non-empty dict or None, got {speculative_config!r} "
+                         "(issue #1116)")
+    return ["--speculative-config", json.dumps(speculative_config, sort_keys=True)]
+
+
+def vllm_prefix_caching_args(enabled: bool) -> list[str]:
+    """Explicit CLI flag for vLLM prefix caching so server behaviour does not depend on vLLM version defaults."""
+    return ["--enable-prefix-caching"] if enabled else ["--no-enable-prefix-caching"]
+
+
+def resolve_flashinfer_autotune(
+    enable_flashinfer_autotune: bool | None = None,
+    *,
+    supported: bool | None = None,
+) -> tuple[bool | None, str]:
+    """Resolve FlashInfer autotune policy for ablator-managed vLLM launches (issue #921).
+
+    Defaults to ``False`` (disabled) when vLLM support for ``enable_flashinfer_autotune`` is verified (``supported``
+    is ``True``) so runtime kernel autotuning cannot vary logits across repeated or paired evaluations. When
+    ``supported is False`` (an older installed vLLM lacking the field), an unspecified default omits the option
+    (returning ``None``) while an explicit ``True``/``False`` raises ``ValueError``. When ``supported is None``
+    (support cannot be verified in the current environment), an unspecified default omits the flag to avoid breaking
+    unverified older vLLM versions, while an explicit ``True``/``False`` is honored.
+    """
+    if enable_flashinfer_autotune is not None and not isinstance(enable_flashinfer_autotune, bool):
+        raise ValueError(
+            f"enable_flashinfer_autotune must be True, False, or None, got {enable_flashinfer_autotune!r} (issue #921)"
+        )
+    is_supported = vllm_takes_flashinfer_autotune() if supported is None else supported
+    if is_supported is False:
+        if enable_flashinfer_autotune is not None:
+            raise ValueError(
+                "installed vLLM EngineArgs does not expose enable_flashinfer_autotune; upgrade vLLM or omit the "
+                "explicit FlashInfer autotune flag (issue #921)"
+            )
+        return None, "omitted: installed vLLM EngineArgs does not expose enable_flashinfer_autotune (issue #921)"
+    if is_supported is None and enable_flashinfer_autotune is None:
+        return None, "omitted: could not verify enable_flashinfer_autotune support in target vLLM (issue #921)"
+    if enable_flashinfer_autotune is None:
+        return False, "disabled by default to avoid runtime autotune logit drift (issue #921)"
+    if enable_flashinfer_autotune:
+        return True, "explicitly enabled (enable_flashinfer_autotune=True; issue #921)"
+    return False, "disabled to avoid runtime autotune logit drift (enable_flashinfer_autotune=False; issue #921)"
+
+
+def vllm_flashinfer_autotune_args(enabled: bool | None) -> list[str]:
+    """Explicit CLI flag for vLLM FlashInfer autotune (empty when omitted on older vLLM; issue #921)."""
+    if enabled is None:
+        return []
+    return ["--enable-flashinfer-autotune"] if enabled else ["--no-enable-flashinfer-autotune"]
+
+
+def vllm_serve_args(settings: dict[str, Any], model: str, revision: str | None = None, *,
+                    enable_prefix_caching: bool | str | None = None,
+                    enable_flashinfer_autotune: bool | None = None,
+                    enable_lora: bool = False,
+                    allow_lora_prefix_caching: bool = False,
+                    config: dict[str, Any] | None = None,
+                    shared_prefix_tokens: int | None = None,
+                    speculative_decoding: str | None = None,
+                    num_speculative_tokens: int | None = None,
+                    prompt_lookup_max: int | None = None,
+                    prompt_lookup_min: int | None = None,
+                    language_model_only: bool = False,
+                    kv_cache_dtype: str | None = None,
+                    seed: int | None = None) -> list[str]:
+    """Build explicit `vllm serve` CLI arguments from candidate settings, prefix-caching, determinism, and
+    speculative-decoding policies (issues #921, #1113, #1116, #1163)."""
+    args = [str(model), "--dtype", "bfloat16"]
+    if revision:
+        args += ["--revision", str(revision), "--tokenizer-revision", str(revision)]
+    flag_map = (
+        ("tensor_parallel_size", "--tensor-parallel-size"),
+        ("pipeline_parallel_size", "--pipeline-parallel-size"),
+        ("cpu_offload_gb", "--cpu-offload-gb"),
+        ("gpu_memory_utilization", "--gpu-memory-utilization"),
+        ("max_model_len", "--max-model-len"),
+        ("max_num_seqs", "--max-num-seqs"),
+        ("max_num_batched_tokens", "--max-num-batched-tokens"),
+    )
+    for key, flag in flag_map:
+        value = settings.get(key)
+        if value is not None:
+            args += [flag, str(value)]
+    if kv_cache_dtype is not None:
+        args += ["--kv-cache-dtype", str(kv_cache_dtype)]
+    if seed is not None:
+        args += ["--seed", str(int(seed))]
+    if language_model_only:
+        args.append("--language-model-only")
+    if enable_lora:
+        args.append("--enable-lora")
+    policy = settings.get("enable_prefix_caching", "auto") if enable_prefix_caching is None else enable_prefix_caching
+    pc_enabled, _ = resolve_prefix_caching(
+        policy, model=model, revision=revision, config=config,
+        enable_lora=enable_lora, allow_lora_prefix_caching=allow_lora_prefix_caching,
+        shared_prefix_tokens=shared_prefix_tokens,
+    )
+    args += vllm_prefix_caching_args(pc_enabled)
+    fi_policy = (settings.get("enable_flashinfer_autotune")
+                 if enable_flashinfer_autotune is None else enable_flashinfer_autotune)
+    fi_enabled, _ = resolve_flashinfer_autotune(fi_policy)
+    args += vllm_flashinfer_autotune_args(fi_enabled)
+    if (speculative_decoding is not None or num_speculative_tokens is not None
+            or prompt_lookup_max is not None or prompt_lookup_min is not None):
+        spec_cfg, _ = resolve_speculative_config(
+            speculative_decoding,
+            num_speculative_tokens=num_speculative_tokens,
+            prompt_lookup_max=prompt_lookup_max,
+            prompt_lookup_min=prompt_lookup_min,
+        )
+    else:
+        spec_cfg = settings.get("speculative_config")
+    args += vllm_speculative_args(spec_cfg)
+    return args
+
+
 def vllm_candidates(snapshot: dict[str, Any], model_bytes: int | None, budget: int,
                     size_from: str = "named by the caller", prompt_room: int = PROMPT_ROOM,
                     native_context: int | None = None,
                     steps: tuple[int, ...] = CONCURRENCY_STEPS,
                     heads: dict[str, Any] | None = None,
-                    experts: tuple[int | None, int | None, str] | None = None) -> list[dict[str, Any]]:
+                    experts: tuple[int | None, int | None, str] | None = None,
+                    prefix_caching: tuple[bool, str] | None = None,
+                    flashinfer_autotune: tuple[bool | None, str] | None = None,
+                    speculative_config: tuple[dict[str, Any] | None, str] | None = None) -> list[dict[str, Any]]:
     """The settings the tuner can weigh, built from what the environment has rather than from a fixed default.
 
     `experts` is the size of the routed experts and the reading it came from, named only when the engine here can
@@ -872,17 +1740,28 @@ def vllm_candidates(snapshot: dict[str, Any], model_bytes: int | None, budget: i
         # can make, so the limit is the smaller of the two and the record names which reading decided it (issue
         # #125, PR #127 review round 13).
         limit = min(wanted, native_context) if native_context else wanted
-        out.append({**plan, "max_num_seqs": step,
-                    "answer_budget": int(budget), "prompt_room": int(prompt_room),
-                    "context_requested": int(wanted), "context_named_by_the_model": native_context,
-                    "max_num_batched_tokens": step * limit,
-                    "max_model_len": int(limit),
-                    "gpu_memory_utilization": utilization,
-                    "gpu_memory_utilization_read_on": utilization_read,
-                    # Per card, as vLLM reads it, rounded in the plan against the cap (issue #253).
-                    "cpu_offload_gb": plan["offload_per_card_gb"],
-                    "cpu_offload_params": targets, "cpu_offload_params_named_by": targets_why,
-                    "weight_size": int(model_bytes), "weight_size_from": size_from})
+        entry = {**plan, "max_num_seqs": step,
+                 "answer_budget": int(budget), "prompt_room": int(prompt_room),
+                 "context_requested": int(wanted), "context_named_by_the_model": native_context,
+                 "max_num_batched_tokens": step * limit,
+                 "max_model_len": int(limit),
+                 "gpu_memory_utilization": utilization,
+                 "gpu_memory_utilization_read_on": utilization_read,
+                 # Per card, as vLLM reads it, rounded in the plan against the cap (issue #253).
+                 "cpu_offload_gb": plan["offload_per_card_gb"],
+                 "cpu_offload_params": targets, "cpu_offload_params_named_by": targets_why,
+                 "weight_size": int(model_bytes), "weight_size_from": size_from}
+        if prefix_caching is not None:
+            entry["enable_prefix_caching"] = bool(prefix_caching[0])
+            entry["enable_prefix_caching_named_by"] = prefix_caching[1]
+        if flashinfer_autotune is not None:
+            if flashinfer_autotune[0] is not None:
+                entry["enable_flashinfer_autotune"] = bool(flashinfer_autotune[0])
+            entry["enable_flashinfer_autotune_named_by"] = flashinfer_autotune[1]
+        if speculative_config is not None and speculative_config[0] is not None:
+            entry["speculative_config"] = dict(speculative_config[0])
+            entry["speculative_config_named_by"] = speculative_config[1]
+        out.append(entry)
     return out
 
 
@@ -1243,7 +2122,8 @@ def build_vllm_engine(settings: dict[str, Any], model: str, revision: str | None
         # labels the judge gives (issue #157, PR #158 review round 5).
         kwargs["tokenizer_revision"] = revision
     for key in ("tensor_parallel_size", "pipeline_parallel_size", "cpu_offload_gb",
-                "gpu_memory_utilization", "max_model_len", "max_num_seqs", "max_num_batched_tokens"):
+                "gpu_memory_utilization", "max_model_len", "max_num_seqs", "max_num_batched_tokens",
+                "enable_prefix_caching", "enable_flashinfer_autotune", "speculative_config"):
         value = settings.get(key)
         if value is not None:
             kwargs[key] = value
@@ -1260,6 +2140,9 @@ def model_args_for(settings: dict[str, Any], model: str, revision: str | None = 
     adopted has to be written the same way the record names it. A setting the run did not adopt is not put in the
     string, because the string is what the harness actually loaded with.
     """
+    if settings.get("speculative_config"):
+        raise ValueError("lm-eval's comma-separated --model_args cannot encode vLLM's nested speculative_config dict; "
+                         "use vllm_serve_args() or build_vllm_engine() instead (issue #1116)")
     parts = [f"pretrained={model}", "dtype=bfloat16"]
     # The commit the base is loaded at is part of what the harness reads (issue #280). lm-eval's vLLM backend reads
     # the tokenizer by its own revision argument, so pinning only the weights pairs the pinned snapshot with a
@@ -1269,7 +2152,8 @@ def model_args_for(settings: dict[str, Any], model: str, revision: str | None = 
         parts.append(f"revision={revision}")
         parts.append(f"tokenizer_revision={revision}")
     for key in ("tensor_parallel_size", "pipeline_parallel_size", "cpu_offload_gb",
-                "gpu_memory_utilization", "max_model_len", "max_num_seqs", "max_num_batched_tokens"):
+                "gpu_memory_utilization", "max_model_len", "max_num_seqs", "max_num_batched_tokens",
+                "enable_prefix_caching", "enable_flashinfer_autotune"):
         value = settings.get(key)
         if value is not None:
             parts.append(f"{key}={value}")
@@ -1550,7 +2434,8 @@ def run_labels_child(model: str, settings: dict[str, Any], prompts: list[str],
 
     cmd = [sys.executable, str(TRIAL_SCRIPT), "--model", str(model),
            "--settings-json", json.dumps(settings, ensure_ascii=False),
-           "--prompts-file", prompts_file, "--mode", "labels", "--budget", "8"]
+           "--prompts-file", prompts_file, "--mode", "labels", "--budget", "8",
+           "--warmup", "0"]
     if revision:
         # The labels come from the snapshot the parent resolved before the load, not from a reference that could
         # move afterwards (issue #157, PR #158 review round 4).
@@ -1657,7 +2542,16 @@ def decide_backend(requested: str, model: str, budget: int, run_trial: Callable[
                    snapshot: dict[str, Any] | None = None, size: int | None = None,
                    size_from: str | None = None, trials_limit: int = 6, warmup: int = 1,
                    logical_card: int | None = None, prompt_room: int = PROMPT_ROOM,
-                   native_context: int | None = None, revision: str | None = None) -> dict[str, Any]:
+                   native_context: int | None = None, revision: str | None = None,
+                   enable_prefix_caching: bool | str = "auto",
+                   enable_flashinfer_autotune: bool | None = None,
+                   enable_lora: bool = False,
+                   allow_lora_prefix_caching: bool = False,
+                   shared_prefix_tokens: int | None = None,
+                   speculative_decoding: str | None = None,
+                   num_speculative_tokens: int | None = None,
+                   prompt_lookup_max: int | None = None,
+                   prompt_lookup_min: int | None = None) -> dict[str, Any]:
     """The backend this call reads through, and what the tuner weighed to pick it (issue #125).
 
     `auto` is a request to measure, not a name for a backend: the run runs each candidate the environment can
@@ -1686,8 +2580,24 @@ def decide_backend(requested: str, model: str, budget: int, run_trial: Callable[
         # record cannot call measured (issue #157, PR #158 review round 5).
         size_from = size_from or "no size named by the caller"
     experts = expert_bytes(model, revision) if vllm_takes_offload_params() else None
+    prefix_caching = resolve_prefix_caching(
+        enable_prefix_caching, model=model, revision=revision,
+        enable_lora=enable_lora, allow_lora_prefix_caching=allow_lora_prefix_caching,
+        shared_prefix_tokens=shared_prefix_tokens,
+    )
+    flashinfer_autotune = resolve_flashinfer_autotune(enable_flashinfer_autotune)
+    speculative_config = resolve_speculative_config(
+        speculative_decoding,
+        num_speculative_tokens=num_speculative_tokens,
+        prompt_lookup_max=prompt_lookup_max,
+        prompt_lookup_min=prompt_lookup_min,
+        model=model,
+        revision=revision,
+    )
     candidates = vllm_candidates(planned, size, budget, size_from, prompt_room, native_context,
-                                 heads=head_counts(model, revision), experts=experts)
+                                 heads=head_counts(model, revision), experts=experts,
+                                 prefix_caching=prefix_caching, flashinfer_autotune=flashinfer_autotune,
+                                 speculative_config=speculative_config)
     candidates = candidates if any(c.get("cpu_offload_params") for c in candidates) else candidates[:max(trials_limit, 0)]
     if not candidates:
         reason = (f"the card the run named ({logical_card}) is not in the snapshot, so no candidate could be "
@@ -1737,7 +2647,17 @@ def derive_settings(requested: str, model: str, budget: int,
                     snapshot: dict[str, Any] | None = None,
                     size: int | None = None, size_from: str | None = None, *,
                     logical_card: int | None = None, native_context: int | None = None,
-                    revision: str | None = None) -> dict[str, Any]:
+                    revision: str | None = None,
+                    prompt_room: int | None = None,
+                    enable_prefix_caching: bool | str = "auto",
+                    enable_flashinfer_autotune: bool | None = None,
+                    enable_lora: bool = False,
+                    allow_lora_prefix_caching: bool = False,
+                    shared_prefix_tokens: int | None = None,
+                    speculative_decoding: str | None = None,
+                    num_speculative_tokens: int | None = None,
+                    prompt_lookup_max: int | None = None,
+                    prompt_lookup_min: int | None = None) -> dict[str, Any]:
     """The settings a path the run cannot measure is handed (issue #125).
 
     A throughput trial is what makes `auto` a measurement. On the lm-eval path the harness loads the model itself,
@@ -1755,13 +2675,31 @@ def derive_settings(requested: str, model: str, budget: int,
     # window cannot hold beside a prompt leaves the engine nothing to read the prompt into (issue #281, PR #348
     # review round 3).
     no_room = budget is not None and native_context is not None and budget >= native_context
+    prefix_caching = resolve_prefix_caching(
+        enable_prefix_caching, model=model, revision=revision,
+        enable_lora=enable_lora, allow_lora_prefix_caching=allow_lora_prefix_caching,
+        shared_prefix_tokens=shared_prefix_tokens,
+    )
+    flashinfer_autotune = resolve_flashinfer_autotune(enable_flashinfer_autotune)
+    speculative_config = resolve_speculative_config(
+        speculative_decoding,
+        num_speculative_tokens=num_speculative_tokens,
+        prompt_lookup_max=prompt_lookup_max,
+        prompt_lookup_min=prompt_lookup_min,
+        model=model,
+        revision=revision,
+    )
     candidates = ([] if budget is None or no_room else
-                  vllm_candidates(planned, size, budget, size_from, native_context=native_context,
+                  vllm_candidates(planned, size, budget, size_from,
+                                  prompt_room=(PROMPT_ROOM if prompt_room is None else prompt_room),
+                                  native_context=native_context,
                                   heads=head_counts(model, revision),
                                   # lm-eval hands vLLM its model_args as strings, and vLLM reads the targets only
                                   # as a set, so this path offloads the leading weights (issue #778).
                                   experts=(None, None,
-                                           "lm-eval's model_args cannot name a set of offload targets")))
+                                           "lm-eval's model_args cannot name a set of offload targets"),
+                                  prefix_caching=prefix_caching, flashinfer_autotune=flashinfer_autotune,
+                                  speculative_config=speculative_config))
     # No trial ranks the concurrency steps here, and the first step is one sequence at a time, so taking it handed
     # the harness the slowest setting. The concurrency is left to vLLM, which sizes it from the KV cache it
     # allocates, and the record says the run named none (issue #399).
@@ -1855,8 +2793,9 @@ def backend_record(decision: dict[str, Any]) -> dict[str, Any]:
     loading = {key: value for key, value in sorted(chosen.items())
                if key in ("tensor_parallel_size", "pipeline_parallel_size", "cpu_offload_gb",
                           "cpu_offload_params", "gpu_memory_utilization", "max_model_len", "max_num_seqs",
-                          "max_num_batched_tokens")} or None
-    return {
+                          "max_num_batched_tokens", "enable_prefix_caching", "enable_flashinfer_autotune",
+                          "speculative_config")} or None
+    rec: dict[str, Any] = {
         "model_backend": decision.get("backend"),
         "model_loading": loading,
         "requested": decision.get("requested"),
@@ -1872,6 +2811,11 @@ def backend_record(decision: dict[str, Any]) -> dict[str, Any]:
         "concurrency_named_as": "max_num_seqs is vLLM's concurrency; it is not the HF generation batch size "
                                 "(issue #124 reads that on the HF path)",
     }
+    if decision.get("backend") == "vllm":
+        from .vllm_determinism import inspect_vllm_model_args
+
+        rec["vllm_determinism"] = inspect_vllm_model_args(loading)
+    return rec
 
 
 VLLM_NEEDED = ("config.json", "tokenizer_config.json", "tokenizer.json")

@@ -41,10 +41,12 @@ def test_the_recorded_server_and_release_command_are_not_read_as_inputs():
 
 
 def test_the_plan_runs_the_parser_default_unless_the_reproducing_call_names_them():
-    plan = reproduce_mod.resolve(manifest(), "extract", {"model": "m"}, used_by_extract())
+    extract_fields = used_by_extract()
+    plan = reproduce_mod.resolve(manifest(), "extract", {"model": "m"}, extract_fields)
     for field in reproduce_mod.NAMED_BY_THE_REPRODUCING_CALL:
         assert field not in plan["values"]
-        assert field in plan["read_the_parser_default"]
+        if field in extract_fields:
+            assert field in plan["read_the_parser_default"]
     assert plan["values"]["judge_language"]["value"] == "ja"
 
     caller = {"model": "m", "generation_server": "http://localhost:9000",

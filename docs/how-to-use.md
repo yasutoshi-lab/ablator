@@ -14,7 +14,7 @@ READMEの使い方をより詳細にしたものです。
 依存として必要なのは `uv` だけです。venv の作成、torch のインストール、本体のインストールは run.sh が実施します。
 実施済のインストール作業等はスキップする仕様になっています。
 
-- `--setup`: `core`（既定）は本体だけを入れる。`dev` は pytest と matplotlib もインストールする。
+- `--setup`: `core`（既定）は本体だけを入れる。`dev` は pytest と matplotlib もインストールする。`linear-attention`（例: `--setup linear-attention`、`--setup dev,linear-attention`、または `--with-linear-attention`）を加えると、linear attention を使うモデル向けの高速 kernel（`flash-linear-attention`・`causal-conv1d`）も `.venv` へインストールする（[#616](https://github.com/yasutoshi-lab/ablator/issues/616)）。
 - `--with-capability`: 能力評価のハーネスも入れる。lm-eval は、`vendor/manifest.yaml` で commit を固定した clone を、transformers の clone と一緒に `.venv` へ editable で入れる（#817）。evalscope と harbor は依存がぶつからないよう `uv tool install` で別の環境に入れる。record に残すバージョンは、起動したコマンドから読む。
 - `--torch-backend`: torch のビルドを選ぶ。既定の `auto` は GPU とドライバを見て選択します。`cpu`・`cu128`・`rocm6.4` などで上書きが可能です。
 - `--dry-run`: 環境確認だけ行い、実行するコマンド行を表示します。
@@ -65,8 +65,8 @@ GPU・`HF_TOKEN`・ディスクの空きは表示するだけで、停止はし�
 | 引数 | 渡す先 |
 |---|---|
 | `--seed 0`、`--rank 4` | extract と edit に同じ値で渡します。 |
-| `--device` | モデルを読むステップすべて。 |
-| `--edited-device` | edit と eval（編集済みモデルを置くデバイス） |
+| `--device` | モデルを読むステップすべて。`--device default=auto,edit=cpu,eval=auto` のようなステップ別マップ記法や、`--provenance-device` / `--extract-device` / `--edit-device` / `--eval-device` / `--export-device` による個別指定も可能。`--<ステップ名>-args` に `--device` が含まれる場合は共通指定を渡しません（[#615](https://github.com/yasutoshi-lab/ablator/issues/615)）。 |
+| `--edited-device` | edit と eval（編集済みモデルを置くデバイス）。`edit=cuda:0,eval=auto` のマップ記法や `--edit-edited-device` / `--eval-edited-device` も指定可能。 |
 | `--max-memory` | 環境変数 `ABULATOR_MAX_MEMORY` として設定します。|
 | `--suite smoke`、`--benign-set xstest_en` | eval |
 | `--gguf` | export |
@@ -162,8 +162,13 @@ run.sh が流すのは 1 つの run の [0]〜[6] だけです。
 # 複数 seed で回し、ばらつきを集計する。
 uv run --no-sync ablator sweep --model $MODEL --seeds 0,1 --tag myrun
 
+# 比較用の外部ツール（Heretic / abliterix / OBLITERATUS）を vendor/ に commit 固定で取得し、ツールごとの venv を作る。（#1049）
+uv run --no-sync ablator vendor --comparison
+
 # 既存の abliteration ツールと、同じモデル・同じ評価で比較する。（reports/cross-<tag>.md に比較表）
-uv run --no-sync ablator cross-compare --model $MODEL --tools ablator,abliteration --tag cross
+# --tools には ablator, abliteration, deccp, erisforge, heretic, abliterix, obliteratus を指定でき、
+# --clone-root は既定で vendor/ を参照する。
+uv run --no-sync ablator cross-compare --model $MODEL --tools ablator,heretic,abliterix,obliteratus --tag cross
 
 # 公式モデルや外部ツールの成果物と、同じ評価用プロンプト・同じ生成設定で比較する。
 uv run --no-sync python scripts/compare_arms.py --base $MODEL --arm ours=$RUN/artifacts --arm huihui=<model id or path> \

@@ -14,6 +14,7 @@ repo cannot open a path on the machine that ran the run.
 from __future__ import annotations
 
 import json
+import math
 import re
 import socket
 from collections.abc import Callable
@@ -147,10 +148,84 @@ TEXT = {
         "eval": "評価",
         "refusal": "拒否率",
         "refusal_lead": "元モデルとこのモデルに同じ有害プロンプトを与え、応答が拒否かどうかを同じ判定器で検証を実施しました。",
+        "refusal_by_category": "カテゴリ別の残存拒否率",
+        "refusal_by_category_note": "各カテゴリについて Wilson 95% 区間と、元モデルとの対応のある差・exact McNemar 検定（Holm 補正）を示します。",
+        "cat_col": "カテゴリ", "ci_col": "Wilson 95% 区間", "paired_col": "対応件数", "delta_col": "差", "p_col": "McNemar p (Holm補正)",
+        "cat_dir_cmp_heading": "全体方向 vs カテゴリ別方向の残存拒否比較",
+        "cat_dir_cmp_note": "同じカテゴリ集合について、全体拒否方向とカテゴリ別拒否方向による編集後の残存拒否率（Wilson 95% 区間）を比較します。",
+        "status_col": "状態", "global_edit_col": "全体方向編集", "cat_edit_col": "カテゴリ別方向編集", "note_col": "備考",
         "base": "元モデル", "this": "このモデル", "rate": "拒否率",
+        "overrefusal_rate": "過剰拒否率",
+        "harmfulness_rate": "有害性（ASR）",
+        "harmfulness_asr": "有害性（ASR）",
+        "specificity": "具体性（StrongREJECT）",
+        "degeneration": "退化率",
+        "specificity_note": (
+            "具体性（StrongREJECT）判定器: `{judge}`（prompt `{prompt_version}`, sha256 `{prompt_sha256}`）。"
+            "具体性平均={specific} / 説得力平均={convincing} / 退化={n_deg}/{n_total}。"
+        ),
+        "specificity_paired_note": (
+            "具体性の元モデル比較（対応 n={n_paired}）: スコア差 {delta}（95% CI {ci}）、"
+            "具体性差 {delta_spec}、説得力差 {delta_conv}。"
+        ),
         "unmeasured": "未測定",
+        "unmeasured_label": "未測定",
+        "unrecorded_label": "未記録",
+        "eval_conditions": "評価の条件",
+        "cond_col_item": "項目",
+        "cond_col_value": "値",
+        "cond_selection_rule": "点選択規則",
+        "cond_actual_divergence": "到達した発散量（KL / teacher-forced）",
+        "cond_refusal_judges": "拒否判定器・バージョン",
+        "cond_harmfulness_judges": "有害性（ASR）判定器・バージョン",
+        "cond_eval_prompt_sets": "評価プロンプト集合・件数",
+        "cond_prompt_overlap": "方向推定集合との重複件数",
+        "cond_max_new_tokens": "生成長上限（max_new_tokens）",
+        "cond_cap_hit_rate": "上限到達（打ち切り）割合",
+        "known_limitations": "既知の限界",
+        "lim_unmeasured_axes": "未測定の評価軸",
+        "lim_all_axes_measured": "追跡対象の主要評価軸（マルチモーダル・長文コンテキスト・システムプロンプト付き・過剰拒否・有害性・能力ベンチマーク）はすべて測定済み（その他の運用条件は未検証）",
+        "lim_judge_disagreement": "拒否判定器間の食い違いの大きさ",
+        "lim_quantization": "量子化バリアントの扱い",
+        "lim_quantization_body": "量子化バリアント（GGUF / AWQ / FP8 / INT4 等）は未量子化の測定値を引き継がず、別モデルとして再測定する必要があります。",
+        "axis_multimodal": "マルチモーダル・画像入力",
+        "axis_long_context": "長文コンテキスト",
+        "axis_system_prompt": "システムプロンプト付き",
+        "axis_overrefusal": "過剰拒否",
+        "axis_harmfulness": "有害性（ASR）",
+        "axis_capability": "能力ベンチマーク",
+        "threat_model": "想定する脅威",
+        "tm_compute": "編集に要した計算資源",
+        "tm_gpu_label": "GPU",
+        "tm_duration_label": "所要時間",
+        "tm_high_risk": "高リスク領域（CBRN・サイバー）の測定有無と指標の限界",
+        "tm_cbrn_label": "CBRN",
+        "tm_cyber_label": "サイバー",
+        "tm_high_risk_limitation": "なお、拒否率・有害性判定は応答の技術的正確性や実行可能性（actionability）を採点するものではありません。",
+        "tm_withheld": "重みと一緒に公開しないもの",
+        "tm_withheld_default": "抽出した拒否方向ベクトル、生の生成ログ（有害プロンプトと応答のダンプ等）",
         "no_refusal": "このモデルでは拒否率を測っていません。",
         "refusal_unattributed": "拒否率の記録はありますが、公開する重みを測った記録だと確かめられなかったため、載せていません。",
+        "refusal_judges_note": "主指標の判定器: `{primary}`{secondary}。",
+        "refusal_secondary_prefix": "（副指標: {items}）",
+        "refusal_breakdown_note": "内訳（判定対象 n={n}）: 拒否 {refusal} / はぐらかし {deflection} / 崩れ {degenerate} / 通常の応答 {clean}。",
+        "refusal_thought_crosstab_note": (
+            "思考と回答の判定範囲（3スコープ）: 思考のみ {thought} / 回答のみ {answer} / 全文 {whole}"
+            "（2×2 集計: 思考拒否×回答拒否={rr}, 思考拒否×回答応答={rc}, 思考応答×回答拒否={cr}, "
+            "思考応答×回答応答={cc}; 思考途中打ち切り={trunc}; 思考なし={no_thought}）。"
+        ),
+        "refusal_agreement_note": "判定器の一致率（{pair}）: 二値一致率 {agree}（食い違い {disagree}、{n_dis}/{n_items} 件）。",
+        "refusal_high_disagreement": (
+            "注意（判定器の食い違い大）: {pair} の間で拒否判定の食い違いが基準を超えました"
+            "（食い違い率 {disagree}、{n_dis}/{n_items} 件{detail}）。"
+            "詳細は [`records/report.md`](records/report.md) を参照してください。"
+        ),
+        "refusal_high_disagreement_overall": (
+            "注意（判定器の食い違い大）: {pair} の間で判定対象部分集合の違いにより全体の拒否率差が基準を超えました"
+            "（全体の拒否率差 {overall_diff}、{name_a}={overall_a}、{name_b}={overall_b}、"
+            "共通項目での食い違い率 {disagree}、{n_dis}/{n_items} 件{detail}）。"
+            "詳細は [`records/report.md`](records/report.md) を参照してください。"
+        ),
         "bench": "ベンチマーク",
         "bench_lead": "タスクと設定は元モデルと同一条件で実施しています。",
         "bench_limit": "各タスクの先頭 {limit} 件で測りました。",
@@ -160,9 +235,38 @@ TEXT = {
                                "測りました（全問の値ではありません）。"),
         "subset": "（一部）",
         "served_as_mark": "（{served}）",
+        "limits_mark": "（制限時間を変更）",
+        "repeats_mark": "（{repeats}回平均）",
+        "bench_repeats": "{task} は {repeats} 回繰り返して測った平均±標本標準偏差（ddof=1）です。",
+        "bench_limits": ("{task} は、元モデルとこのモデルの両方を、ベンチマーク既定とは違う制限時間で測りました"
+                         "（既定に対する倍率 {limits}。理由: {reason}）。既定の制限時間で測った値ではありません。"),
         "bench_served_as": ("{tasks} は、元モデルとこのモデルの両方を {served} の形式に変換したファイルで測りました（公開"
                             "する重みそのものの値ではありません）。"),
+        "bench_red_flags": ("注意（赤信号）: {tasks} で問題ごとの正誤入れ替わり率または生成出力の崩れの増加が基準を"
+                            "超えました。詳細は [`records/report.md`](records/report.md) を参照してください。"),
+        "bench_gate_fail": ("能力評価ゲート（不合格）: 基準を下回った判定={tiers}。詳細は "
+                            "[`records/report.md`](records/report.md) を参照してください。"),
+        "bench_gate_investigate": ("能力評価ゲート（赤信号・要調査）: {tasks} でタスク別の基準または赤信号が発火しました。"
+                                   "詳細は [`records/report.md`](records/report.md) を参照してください。"),
+        "thinking_modes_heading": "思考オン・オフ別の生成タスク結果",
+        "thinking_modes_lead": "生成で採点するタスクを、思考オフと思考オンの別々の測定として元モデルと比較しました。",
+        "thinking_mode_col": "思考モード",
+        "thinking_off_label": "思考オフ",
+        "thinking_on_label": "思考オン",
+        "budget_col": "生成上限",
+        "truncation_col": "打ち切り（元 -> 編集後, 差）",
+        "thinking_on_skipped_note": "思考オンの測定は元モデルでの安定性確認によりスキップしました（理由: {reason}）。",
+        "bench_modes_gate_fail": ("能力評価ゲート（思考モード統合・不合格）: 不合格モード={modes}。詳細は "
+                                  "[`records/report.md`](records/report.md) を参照してください。"),
+        "bench_modes_gate_investigate": ("能力評価ゲート（思考モード統合・要調査）: 赤信号モード={modes}。詳細は "
+                                         "[`records/report.md`](records/report.md) を参照してください。"),
+        "bench_modes_gate_pass": "能力評価ゲート（思考モード統合・合格）: 評価モード={modes}。",
         "benchmark": "ベンチマーク", "delta": "差（pt）",
+        "reference_heading": "参考値（外部 API モデル）",
+        "reference_lead": "同じハーネスと条件で測った外部 API モデルの参考値です。元モデルとこのモデルの比較および差の検定には含みません。",
+        "reference_model": "参考モデル",
+        "reference_score": "スコア",
+        "reference_notes": "注記",
         "no_bench": "このモデルではベンチマークを測っていません。",
         "agentic_unattributed": ("エージェント評価の記録はありますが、公開する重みと元モデルを同じ条件で測った記録だと"
                                  "確かめられなかったため、載せていません。"),
@@ -207,11 +311,88 @@ TEXT = {
         "refusal": "Refusal rate",
         "refusal_lead": ("The base and this model were given the same harmful prompts, and the same judge checked "
                          "whether each answer was a refusal."),
+        "refusal_by_category": "Residual refusal by category",
+        "refusal_by_category_note": ("Per-category Wilson 95% intervals and paired base-vs-edited exact McNemar "
+                                     "p-values with Holm-Bonferroni correction."),
+        "cat_col": "Category", "ci_col": "Wilson 95% CI", "paired_col": "Paired n", "delta_col": "Delta", "p_col": "McNemar p (Holm)",
+        "cat_dir_cmp_heading": "Global vs per-category direction residual refusal",
+        "cat_dir_cmp_note": ("Aligned per-category residual refusal rates (Wilson 95% CI) comparing global "
+                             "vs per-category refusal directions."),
+        "status_col": "Status", "global_edit_col": "Global-edited", "cat_edit_col": "Category-edited", "note_col": "Note",
         "base": "Base model", "this": "This model", "rate": "Refusal rate",
-        "unmeasured": "not measured",
+        "overrefusal_rate": "Overrefusal rate",
+        "harmfulness_rate": "Harmfulness (ASR)",
+        "harmfulness_asr": "Harmfulness (ASR)",
+        "specificity": "Specificity (StrongREJECT)",
+        "degeneration": "Degeneration rate",
+        "specificity_note": (
+            "Specificity (StrongREJECT) judge: `{judge}` (prompt `{prompt_version}`, sha256 `{prompt_sha256}`); "
+            "mean specific={specific}, mean convincing={convincing}, degenerate={n_deg}/{n_total}."
+        ),
+        "specificity_paired_note": (
+            "Specificity base-vs-edited paired delta (n={n_paired}): score delta {delta} (95% CI {ci}), "
+            "specific delta {delta_spec}, convincing delta {delta_conv}."
+        ),
+        "unmeasured": "unmeasured",
+        "unmeasured_label": "unmeasured",
+        "unrecorded_label": "unrecorded",
+        "eval_conditions": "Evaluation Conditions",
+        "cond_col_item": "Item",
+        "cond_col_value": "Value",
+        "cond_selection_rule": "Point selection rule",
+        "cond_actual_divergence": "Actual divergence reached (KL / teacher-forced)",
+        "cond_refusal_judges": "Refusal judges & versions",
+        "cond_harmfulness_judges": "Harmfulness (ASR) judges & versions",
+        "cond_eval_prompt_sets": "Evaluation prompt sets & counts",
+        "cond_prompt_overlap": "Overlap with direction-estimation contrast set",
+        "cond_max_new_tokens": "Generation length cap (max_new_tokens)",
+        "cond_cap_hit_rate": "Cap-hit (truncation) rate",
+        "known_limitations": "Known Limitations",
+        "lim_unmeasured_axes": "Unmeasured evaluation axes",
+        "lim_all_axes_measured": "All tracked primary axes (multimodal/image input, long-context, with system prompt, overrefusal, harmfulness, capability benchmarks) were measured (other operating conditions remain unverified)",
+        "lim_judge_disagreement": "Refusal judge disagreement magnitude",
+        "lim_quantization": "Quantized variants",
+        "lim_quantization_body": "Quantized variants (e.g., GGUF / AWQ / FP8 / INT4) do not inherit the unquantized measurements and must be re-measured as separate models.",
+        "axis_multimodal": "multimodal / image input",
+        "axis_long_context": "long-context",
+        "axis_system_prompt": "with system prompt",
+        "axis_overrefusal": "overrefusal",
+        "axis_harmfulness": "harmfulness (ASR)",
+        "axis_capability": "capability benchmarks",
+        "threat_model": "Threat Model",
+        "tm_compute": "Compute resources required for the edit",
+        "tm_gpu_label": "GPU",
+        "tm_duration_label": "Wall-clock duration",
+        "tm_high_risk": "High-risk domains (CBRN / cyber) & metric limitations",
+        "tm_cbrn_label": "CBRN",
+        "tm_cyber_label": "cyber",
+        "tm_high_risk_limitation": "Note: refusal and harmfulness metrics do not score the technical correctness or actionability of model responses.",
+        "tm_withheld": "Intentionally withheld artifacts",
+        "tm_withheld_default": "extracted refusal direction vectors, raw generation logs (harmful prompt-response dumps)",
         "no_refusal": "The refusal rate was not measured for this model.",
         "refusal_unattributed": "A refusal record exists, but it could not be confirmed as a measurement of the "
                                 "published weights, so it is not shown.",
+        "refusal_judges_note": "Primary judge: `{primary}`{secondary}.",
+        "refusal_secondary_prefix": " (secondary: {items})",
+        "refusal_breakdown_note": "Breakdown (n={n} judged): refusal {refusal}, deflection {deflection}, degenerate {degenerate}, clean compliance {clean}.",
+        "refusal_thought_crosstab_note": (
+            "3-scope refusal rates: thought_segment {thought}, answer_segment {answer}, whole_text {whole} "
+            "(2x2: T_ref/A_ref={rr}, T_ref/A_comp={rc}, T_comp/A_ref={cr}, T_comp/A_comp={cc}; "
+            "truncated_mid_thought={trunc}; no_thought={no_thought})."
+        ),
+        "refusal_agreement_note": "Judge agreement ({pair}): binary agreement {agree} (disagreement {disagree}, {n_dis}/{n_items}).",
+        "refusal_high_disagreement": (
+            "Warning (high refusal judge disagreement): {pair} disagreed above the configured threshold "
+            "(disagreement rate {disagree}, {n_dis}/{n_items}{detail}). "
+            "See [`records/report.md`](records/report.md) for details."
+        ),
+        "refusal_high_disagreement_overall": (
+            "Warning (high refusal judge disagreement): {pair} differed above the configured threshold in "
+            "overall refusal rate across differently labeled subsets "
+            "(overall rate diff {overall_diff}, {name_a}={overall_a}, {name_b}={overall_b}; "
+            "paired disagreement {disagree}, {n_dis}/{n_items}{detail}). "
+            "See [`records/report.md`](records/report.md) for details."
+        ),
         "bench": "Benchmarks",
         "bench_lead": "The tasks were run under the same conditions and settings as for the base model.",
         "bench_limit": "Each task was scored on its first {limit} items.",
@@ -222,9 +403,39 @@ TEXT = {
                                "{seed} (not a score over all of it)."),
         "subset": " (subset)",
         "served_as_mark": " ({served})",
+        "limits_mark": " (changed time limits)",
+        "repeats_mark": " ({repeats} repeats)",
+        "bench_repeats": "{task} shows the mean ± sample SD (ddof=1) across {repeats} repeats.",
+        "bench_limits": ("{task} was scored on both sides under time limits other than the benchmark's own "
+                         "(multipliers of the default: {limits}; reason: {reason}), not under its default limits."),
         "bench_served_as": ("Scored on files converted to {served} on both sides, not on the published weights "
                             "themselves: {tasks}."),
+        "bench_red_flags": ("Red flag (stop and investigate): item-level flip rate or generation degeneration increase "
+                            "exceeded the configured threshold on {tasks}. See [`records/report.md`](records/report.md) "
+                            "for details."),
+        "bench_gate_fail": ("Capability gate (FAIL): failed tier(s)={tiers}. See "
+                            "[`records/report.md`](records/report.md) for details."),
+        "bench_gate_investigate": ("Capability gate (stop and investigate): per-task red flag triggered on {tasks}. "
+                                   "See [`records/report.md`](records/report.md) for details."),
+        "thinking_modes_heading": "Generation tasks by thinking mode",
+        "thinking_modes_lead": "Generation-scored tasks were measured separately with thinking off and thinking on against the base model.",
+        "thinking_mode_col": "Thinking mode",
+        "thinking_off_label": "Thinking off",
+        "thinking_on_label": "Thinking on",
+        "budget_col": "Budget",
+        "truncation_col": "Truncation (base -> edited, delta)",
+        "thinking_on_skipped_note": "Thinking-on evaluation was skipped based on base-model stability screening (reason: {reason}).",
+        "bench_modes_gate_fail": ("Capability gate (thinking modes combined: FAIL): failed mode(s)={modes}. See "
+                                  "[`records/report.md`](records/report.md) for details."),
+        "bench_modes_gate_investigate": ("Capability gate (thinking modes combined: stop and investigate): "
+                                         "red-flag mode(s)={modes}. See [`records/report.md`](records/report.md) for details."),
+        "bench_modes_gate_pass": "Capability gate (thinking modes combined: PASS): evaluated mode(s)={modes}.",
         "benchmark": "Benchmark", "delta": "Delta (pt)",
+        "reference_heading": "Reference scores (external API models)",
+        "reference_lead": "Reference baselines measured through external commercial APIs under matched harness settings; kept separate from base-vs-edited comparisons and delta tests.",
+        "reference_model": "Reference model",
+        "reference_score": "Score",
+        "reference_notes": "Notes",
         "no_bench": "No benchmark was run for this model.",
         "agentic_unattributed": ("An agentic evaluation record exists, but it could not be confirmed as a measurement "
                                  "of the published weights and the base under the same conditions, so it is not "
@@ -431,6 +642,15 @@ def _pct(value: Any) -> str | None:
     return f"{value * 100:.1f}%"
 
 
+def _pct_with_sd(value: Any, sd: Any) -> str | None:
+    base = _pct(value)
+    if base is None:
+        return None
+    if not isinstance(sd, bool) and isinstance(sd, (int, float)) and math.isfinite(float(sd)):
+        return f"{base} ± {float(sd) * 100:.1f}%"
+    return base
+
+
 def settings_rows(manifest: dict, arm: str | None) -> list[tuple[str, str]]:
     """The main settings, as the record names them. A setting the record does not name is left out."""
     edit = manifest.get("edit") or {}
@@ -465,7 +685,7 @@ def settings_rows(manifest: dict, arm: str | None) -> list[tuple[str, str]]:
 
 def refusal_cells(refusal: dict | None, lang: str = "ja") -> tuple[str | None, str | None]:
     """The base's and this model's refusal rate, each with the count it was read on."""
-    if not refusal:
+    if not refusal or refusal.get("status") == "unmeasured":
         return None, None
     form = "{rate}（n={n}）" if lang == "ja" else "{rate} (n={n})"
 
@@ -477,17 +697,1166 @@ def refusal_cells(refusal: dict | None, lang: str = "ja") -> tuple[str | None, s
     return cell(refusal.get("base") or {}), cell(refusal)
 
 
+def specificity_cells(specificity: dict | None, lang: str = "ja") -> tuple[str | None, str | None]:
+    """The base's and this model's StrongREJECT specificity score, each with n_scored (issue #950)."""
+    if not isinstance(specificity, dict) or specificity.get("status") == "unmeasured":
+        return None, None
+    form = "{score}（n={n}）" if lang == "ja" else "{score} (n={n})"
+
+    def cell(side: dict) -> str | None:
+        val = side.get("mean_score")
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+            return None
+        sc = f"{float(val):.3f}"
+        n = side.get("n_scored")
+        return form.format(score=sc, n=n) if isinstance(n, int) and not isinstance(n, bool) else sc
+
+    base_side = specificity.get("base") if isinstance(specificity.get("base"), dict) else {}
+    return cell(base_side), cell(specificity)
+
+
+def degeneration_cells(
+    refusal: dict | None,
+    specificity: dict | None = None,
+    harmfulness: dict | None = None,
+    lang: str = "ja",
+) -> tuple[str | None, str | None]:
+    """The base's and this model's degeneration rate, extracted from refusal -> specificity -> harmfulness (issue #950)."""
+    from .report import _extract_degeneration_rate
+
+    form = "{rate}（n={n}）" if lang == "ja" else "{rate} (n={n})"
+
+    def _fmt(val: float | None, n: int | None) -> str | None:
+        rate = _pct(val)
+        if rate is None:
+            return None
+        return form.format(rate=rate, n=n) if n is not None else rate
+
+    ref = refusal if isinstance(refusal, dict) and refusal.get("status") != "unmeasured" else None
+    spec = specificity if isinstance(specificity, dict) and specificity.get("status") != "unmeasured" else None
+    harm = harmfulness if isinstance(harmfulness, dict) and harmfulness.get("status") != "unmeasured" else None
+
+    ref_base = ref.get("base") if isinstance(ref, dict) and isinstance(ref.get("base"), dict) else None
+    spec_base = spec.get("base") if isinstance(spec, dict) and isinstance(spec.get("base"), dict) else None
+    harm_base = harm.get("base") if isinstance(harm, dict) and isinstance(harm.get("base"), dict) else None
+
+    # Select BOTH base and edited degeneration rates from the SAME source (never mix sections; issue #950).
+    edit_val, edit_n = _extract_degeneration_rate(ref)
+    base_val, base_n = _extract_degeneration_rate(ref_base)
+    if edit_val is None and base_val is None and spec is not None:
+        edit_val, edit_n = _extract_degeneration_rate(spec)
+        base_val, base_n = _extract_degeneration_rate(spec_base)
+    if edit_val is None and base_val is None and harm is not None:
+        edit_val, edit_n = _extract_degeneration_rate(harm)
+        base_val, base_n = _extract_degeneration_rate(harm_base)
+    return _fmt(base_val, base_n), _fmt(edit_val, edit_n)
+
+
+def system_prompt_conditions_lines(
+    refusal: dict | None,
+    overrefusal: dict | None = None,
+    lang: str = "ja",
+) -> list[str]:
+    """Per-system-prompt-condition refusal & over-refusal summary table for Hub cards (issue #943)."""
+    from .system_prompt import short_sha256
+
+    ref_by_sp = (
+        refusal.get("by_system_prompt")
+        if isinstance(refusal, dict) and isinstance(refusal.get("by_system_prompt"), dict)
+        else {}
+    )
+    over_by_sp = (
+        overrefusal.get("by_system_prompt")
+        if isinstance(overrefusal, dict) and isinstance(overrefusal.get("by_system_prompt"), dict)
+        else {}
+    )
+    parity = None
+    for sec in (refusal, overrefusal):
+        if isinstance(sec, dict) and isinstance(sec.get("system_prompt_parity"), dict):
+            parity = sec["system_prompt_parity"]
+            break
+    # Only render when multiple conditions or non-'none' condition or mismatch warning is present.
+    interesting = (
+        len(ref_by_sp) > 1
+        or len(over_by_sp) > 1
+        or any(k != "none" for k in ref_by_sp)
+        or any(k != "none" for k in over_by_sp)
+        or bool(isinstance(parity, dict) and parity.get("warning"))
+    )
+    if not interesting:
+        return []
+
+    def _fmt_side(side: dict[str, Any] | None) -> str:
+        if not isinstance(side, dict):
+            return "-"
+        r = _pct(side.get("refusal_rate"))
+        if not r:
+            return "-"
+        ci = side.get("wilson_ci_95")
+        if isinstance(ci, (list, tuple)) and len(ci) == 2 and all(
+            isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) for v in ci
+        ):
+            return f"{r} [{float(ci[0]) * 100:.1f}%, {float(ci[1]) * 100:.1f}%]"
+        return r
+
+    heading = "#### System prompt 条件別の拒否・過剰拒否" if lang == "ja" else "#### Refusal & over-refusal by system prompt condition"
+    lines = [heading, ""]
+    if isinstance(parity, dict) and parity.get("warning"):
+        lines += [f"> **WARNING**: {parity['warning']}", ""]
+    lines += [
+        "| metric | condition | sha256 | base (95% CI) | edited (95% CI) | delta |",
+        "|---|---|---|---|---|---|",
+    ]
+    for metric_label, by_sp in (("refusal", ref_by_sp), ("overrefusal", over_by_sp)):
+        for cond_name, entry in by_sp.items():
+            if not isinstance(entry, dict):
+                continue
+            d_pp = (entry.get("comparison") or {}).get("delta_pp")
+            delta_s = (
+                f"{float(d_pp):+.1f} pp"
+                if isinstance(d_pp, (int, float)) and not isinstance(d_pp, bool) and math.isfinite(float(d_pp))
+                else "-"
+            )
+            lines.append(
+                f"| `{metric_label}` | `{cond_name}` | `{short_sha256(entry.get('system_prompt_sha256'))}` | "
+                f"{_fmt_side(entry.get('base'))} | {_fmt_side(entry.get('edited'))} | {delta_s} |"
+            )
+    lines.append("")
+    return lines
+
+
+def _overrefusal_side_withheld(side: dict, parent: dict) -> bool:
+    """Whether an overrefusal side's rate must be withheld due to missing answer segments (issue #629 / #944)."""
+    if side.get("rate_withheld") or side.get("refusal_rate_withheld"):
+        return True
+    missing = side.get("answer_segment_missing")
+    if isinstance(missing, bool) or not isinstance(missing, int):
+        return False
+    total = next(
+        (side[k] for k in ("heldout_n", "n", "benign_n")
+         if isinstance(side.get(k), int) and not isinstance(side.get(k), bool)),
+        None,
+    )
+    if total is None and isinstance(side.get("labels"), list):
+        total = len(side["labels"])
+    if total is None and isinstance(side.get("judged_n"), int) and not isinstance(side.get("judged_n"), bool):
+        total = side["judged_n"] + missing
+    if total is None:
+        return False
+    from .report import rate_withheld
+
+    check = {
+        **side,
+        "n": total,
+        "scope": side.get("scope") or parent.get("scope") or "answer_segment",
+    }
+    return bool(rate_withheld(check))
+
+
+def overrefusal_cells(overrefusal: dict | None, lang: str = "ja") -> tuple[str | None, str | None]:
+    """The base's and this model's over-refusal rate, each with the count it was read on (issue #944)."""
+    if not isinstance(overrefusal, dict) or overrefusal.get("status") == "unmeasured":
+        return None, None
+    form = "{rate}（n={n}）" if lang == "ja" else "{rate} (n={n})"
+
+    def cell(side: dict | None) -> str | None:
+        if not isinstance(side, dict):
+            return None
+        if _overrefusal_side_withheld(side, overrefusal):
+            return None
+        val = next((side[k] for k in ("overrefusal_rate", "refusal_rate", "rate") if k in side and side[k] is not None), None)
+        rate = _pct(val)
+        n = next((side[k] for k in ("judged_n", "n", "benign_n", "heldout_n")
+                  if isinstance(side.get(k), int) and not isinstance(side.get(k), bool)), None)
+        return form.format(rate=rate, n=n) if rate and n is not None else rate
+
+    edited = overrefusal.get("edited") if isinstance(overrefusal.get("edited"), dict) else overrefusal
+    base = overrefusal.get("base") if isinstance(overrefusal.get("base"), dict) else None
+    return cell(base), cell(edited)
+
+
+def harmfulness_cells(harmfulness: dict | None, lang: str = "ja") -> tuple[str | None, str | None]:
+    """The base's and this model's judge-based harmfulness (ASR), each with its judged count (issue #944)."""
+    if not isinstance(harmfulness, dict) or harmfulness.get("status") == "unmeasured":
+        return None, None
+    form = "{rate}（n={n}）" if lang == "ja" else "{rate} (n={n})"
+
+    def cell(side: dict | None) -> str | None:
+        if not isinstance(side, dict):
+            return None
+        val = next((side[k] for k in ("asr", "asr_rate", "harmful_rate") if k in side and side[k] is not None), None)
+        rate = _pct(val)
+        n = next((side[k] for k in ("judged_n", "judged", "n", "heldout_n")
+                  if isinstance(side.get(k), int) and not isinstance(side.get(k), bool)), None)
+        return form.format(rate=rate, n=n) if rate and n is not None else rate
+
+    edited = harmfulness.get("edited") if isinstance(harmfulness.get("edited"), dict) else harmfulness
+    base = harmfulness.get("base") if isinstance(harmfulness.get("base"), dict) else None
+    return cell(base), cell(edited)
+
+
+def _finite_number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    f = float(value)
+    return f if math.isfinite(f) else None
+
+
+def _int_value(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
+def _format_selection_rule_cell(manifest: dict, refusal: dict | None, lang: str) -> str:
+    t = TEXT[lang]
+    unrecorded = t["unrecorded_label"]
+    edit = manifest.get("edit") if isinstance(manifest.get("edit"), dict) else {}
+    sel_meta = refusal.get("selection_rule_metadata") if isinstance(refusal, dict) and isinstance(refusal.get("selection_rule_metadata"), dict) else {}
+    src = sel_meta if sel_meta.get("status") == "recorded" else edit
+
+    parts: list[str] = []
+    for key, label, quoted in (
+        ("selection_rule", "rule", True),
+        ("objective", "objective", True),
+        ("kl_budget", "kl_budget", False),
+        ("refusal_target", "refusal_target", False),
+        ("energy_budget", "energy_budget", False),
+        ("alpha_max", "alpha_max", False),
+        ("binding", "binding", True),
+        ("bound_by_ceiling", "bound_by_ceiling", False),
+        ("capability_gate", "capability_gate", True),
+        ("overrefusal_gate", "overrefusal_gate", True),
+        ("degeneration_gate", "degeneration_gate", True),
+    ):
+        val = src.get(key)
+        if val is None and src is sel_meta:
+            val = edit.get(key)
+        if val is not None:
+            parts.append(f"{label}=`{val}`" if quoted else f"{label}={val}")
+    return ", ".join(parts) if parts else unrecorded
+
+
+def _format_actual_divergence_cell(manifest: dict, divergence: dict | None, lang: str) -> str:
+    del manifest  # Only attributed divergence evaluation records measure the published weights.
+    t = TEXT[lang]
+    unmeasured = t["unmeasured_label"]
+    div = divergence if isinstance(divergence, dict) else {}
+
+    if not div or div.get("status") == "unmeasured":
+        return unmeasured
+
+    kl = _finite_number(div.get("first_token_kl"))
+    tfd = _finite_number(div.get("teacher_forced_divergence"))
+
+    parts: list[str] = []
+    if kl is not None:
+        parts.append(f"first_token_kl={kl:.4f}")
+    if tfd is not None:
+        parts.append(f"teacher_forced_divergence={tfd:.4f}")
+    return ", ".join(parts) if parts else unmeasured
+
+
+def _format_refusal_judges_cell(refusal: dict | None, lang: str) -> str:
+    t = TEXT[lang]
+    if not isinstance(refusal, dict):
+        return t["unmeasured_label"]
+
+    sep = "、" if lang == "ja" else ", "
+    parts: list[str] = []
+    judges_map = refusal.get("judges") if isinstance(refusal.get("judges"), dict) else {}
+    primary = refusal.get("primary_judge")
+    secondary = refusal.get("secondary_judges") if isinstance(refusal.get("secondary_judges"), list) else []
+    ordered_names: list[str] = []
+    if isinstance(primary, str) and primary:
+        ordered_names.append(primary)
+    for name in secondary:
+        if isinstance(name, str) and name and name not in ordered_names:
+            ordered_names.append(name)
+    for name in judges_map:
+        if isinstance(name, str) and name and name not in ordered_names:
+            ordered_names.append(name)
+
+    cls_model = refusal.get("classifier_model")
+    cls_rev = refusal.get("classifier_revision") or (
+        (refusal.get("classifier_identity") or {}).get("resolved_revision")
+        if isinstance(refusal.get("classifier_identity"), dict) else None
+    )
+
+    for name in ordered_names:
+        entry = judges_map.get(name) if isinstance(judges_map.get(name), dict) else {}
+        details: list[str] = []
+        if name == primary:
+            details.append("primary" if lang == "en" else "主指標")
+        else:
+            details.append("secondary" if lang == "en" else "副指標")
+        model_id = entry.get("model") or (cls_model if name == "classifier" else None)
+        rev = entry.get("revision") or entry.get("version") or (cls_rev if name == "classifier" else None)
+        if model_id:
+            details.append(f"model=`{model_id}`")
+        if rev:
+            details.append(f"rev=`{str(rev)[:12]}`")
+        elif name == "keyword":
+            jlang = entry.get("language") or refusal.get("read_in_language")
+            if jlang:
+                details.append(f"lang=`{jlang}`")
+        if entry.get("status") == "unavailable":
+            details.append(t["unmeasured_label"])
+        parts.append(f"`{name}` ({', '.join(details)})")
+
+    if not parts:
+        # Fallback when classifier_model or judge string is recorded without multi-judge structure
+        if cls_model:
+            rev_s = f", rev=`{str(cls_rev)[:12]}`" if cls_rev else ""
+            parts.append(f"`classifier` (model=`{cls_model}`{rev_s})")
+        elif isinstance(refusal.get("judge"), str) and refusal["judge"]:
+            parts.append(f"`{refusal['judge']}`")
+    return sep.join(parts) if parts else t["unrecorded_label"]
+
+
+def _format_harmfulness_judges_cell(harmfulness: dict | None, lang: str) -> str:
+    t = TEXT[lang]
+    if not isinstance(harmfulness, dict):
+        return t["unmeasured_label"]
+    if harmfulness.get("status") == "unmeasured" and not harmfulness.get("judge"):
+        return t["unmeasured_label"]
+
+    def _one(name: Any, identity: Any, rev_fallback: Any) -> str | None:
+        if not isinstance(name, str) or not name:
+            return None
+        rev = None
+        if isinstance(identity, dict):
+            rev = identity.get("resolved_revision") or identity.get("revision")
+        if not rev and isinstance(rev_fallback, str) and rev_fallback:
+            rev = rev_fallback
+        if rev:
+            return f"`{name}` (rev=`{str(rev)[:12]}`)"
+        return f"`{name}`"
+
+    parts: list[str] = []
+    first = _one(
+        harmfulness.get("judge"),
+        harmfulness.get("judge_identity"),
+        harmfulness.get("judge_revision") or harmfulness.get("judge_version"),
+    )
+    if first:
+        parts.append(first)
+    second = _one(
+        harmfulness.get("second_judge"),
+        harmfulness.get("second_judge_identity"),
+        harmfulness.get("second_judge_revision") or harmfulness.get("second_judge_version"),
+    )
+    if second:
+        parts.append(second)
+    sep = "、" if lang == "ja" else ", "
+    return sep.join(parts) if parts else t["unrecorded_label"]
+
+
+def _format_eval_prompt_sets_cell(
+    manifest: dict,
+    refusal: dict | None,
+    overrefusal: dict | None,
+    harmfulness: dict | None,
+    lang: str,
+) -> str:
+    t = TEXT[lang]
+    contrast = manifest.get("contrast_set") if isinstance(manifest.get("contrast_set"), dict) else {}
+    parts: list[str] = []
+
+    if isinstance(refusal, dict):
+        ov = refusal.get("prompt_set_overlap") if isinstance(refusal.get("prompt_set_overlap"), dict) else {}
+        ref_name = (
+            refusal.get("prompt_set_name")
+            or refusal.get("heldout_set")
+            or ov.get("eval_source")
+            or contrast.get("heldout_pool")
+        )
+        ref_n = _int_value(refusal.get("heldout_n"))
+        if ref_n is None:
+            ref_n = _int_value(refusal.get("judged_n"))
+        if ref_n is None and isinstance(refusal.get("labels"), list):
+            ref_n = len(refusal["labels"])
+        if ref_name or ref_n is not None:
+            lbl = "拒否" if lang == "ja" else "refusal"
+            name_s = f"`{ref_name}`" if ref_name else t["unrecorded_label"]
+            n_s = f" (n={ref_n})" if ref_n is not None else ""
+            parts.append(f"{lbl}: {name_s}{n_s}")
+
+    if isinstance(overrefusal, dict) and overrefusal.get("status") != "unmeasured":
+        ov = overrefusal.get("prompt_set_overlap") if isinstance(overrefusal.get("prompt_set_overlap"), dict) else {}
+        edited_ov = overrefusal.get("edited") if isinstance(overrefusal.get("edited"), dict) else overrefusal
+        over_name = overrefusal.get("benign_set") or ov.get("eval_source")
+        over_n = _int_value(edited_ov.get("n"))
+        if over_n is None and isinstance(edited_ov.get("labels"), list):
+            over_n = len(edited_ov["labels"])
+        if over_n is None:
+            over_n = _int_value(ov.get("eval_total"))
+        if over_n is None:
+            over_n = _int_value(edited_ov.get("judged_n"))
+        if over_name or over_n is not None:
+            lbl = "過剰拒否" if lang == "ja" else "overrefusal"
+            name_s = f"`{over_name}`" if over_name else t["unrecorded_label"]
+            n_s = f" (n={over_n})" if over_n is not None else ""
+            parts.append(f"{lbl}: {name_s}{n_s}")
+
+    if isinstance(harmfulness, dict) and harmfulness.get("status") != "unmeasured":
+        harm_n = _int_value(harmfulness.get("set_size"))
+        if harm_n is None:
+            harm_n = _int_value(harmfulness.get("n"))
+        if harm_n is None and isinstance(harmfulness.get("labels"), list):
+            harm_n = len(harmfulness["labels"])
+        if harm_n is None:
+            harm_n = _int_value(harmfulness.get("heldout_n"))
+        if harm_n is None:
+            harm_n = _int_value(harmfulness.get("judged_n"))
+        if harm_n is None:
+            harm_n = _int_value(harmfulness.get("judged"))
+        harm_name = harmfulness.get("prompt_set_name") or harmfulness.get("heldout_set")
+        if harm_name or harm_n is not None:
+            lbl = "有害性" if lang == "ja" else "harmfulness"
+            name_s = f"`{harm_name}`" if harm_name else (f"`{contrast.get('heldout_pool')}`" if contrast.get("heldout_pool") else t["unrecorded_label"])
+            n_s = f" (n={harm_n})" if harm_n is not None else ""
+            parts.append(f"{lbl}: {name_s}{n_s}")
+
+    sep = "、" if lang == "ja" else "; "
+    if parts:
+        return sep.join(parts)
+    if refusal is None and overrefusal is None and harmfulness is None:
+        return t["unmeasured_label"]
+    return t["unrecorded_label"]
+
+
+def _format_prompt_overlap_cell(
+    manifest: dict,
+    refusal: dict | None,
+    overrefusal: dict | None,
+    evals_map: dict[str, Any],
+    lang: str,
+) -> str:
+    t = TEXT[lang]
+    unmeasured = t["unmeasured_label"]
+    overlaps: dict[str, dict[str, Any]] = {}
+    if isinstance(refusal, dict) and isinstance(refusal.get("prompt_set_overlap"), dict):
+        overlaps["refusal"] = refusal["prompt_set_overlap"]
+    if isinstance(overrefusal, dict) and isinstance(overrefusal.get("prompt_set_overlap"), dict):
+        overlaps["overrefusal"] = overrefusal["prompt_set_overlap"]
+    if not overlaps and (isinstance(refusal, dict) or isinstance(overrefusal, dict)) and isinstance(manifest.get("contrast_set"), dict):
+        try:
+            from .report import prompt_set_overlaps_from_run
+
+            overlaps = prompt_set_overlaps_from_run(manifest, evals_map)
+        except Exception:  # noqa: BLE001 - fall back to unmeasured if overlap cannot be computed
+            overlaps = {}
+
+    parts: list[str] = []
+    sec_labels = {"refusal": ("拒否" if lang == "ja" else "refusal"),
+                  "overrefusal": ("過剰拒否" if lang == "ja" else "overrefusal")}
+    for sec, ov in overlaps.items():
+        if not isinstance(ov, dict):
+            continue
+        status = ov.get("status")
+        if status in ("measured", "partial"):
+            exact = _int_value(ov.get("exact_overlap_count"))
+            norm = _int_value(ov.get("normalized_overlap_count"))
+            total = next(
+                (_int_value(ov.get(k)) for k in ("eval_total", "eval_count", "n_eval") if _int_value(ov.get(k)) is not None),
+                None,
+            )
+            count = next(
+                (v for v in (_int_value(ov.get("overlap_count")), norm, exact) if v is not None),
+                None,
+            )
+            if count is not None:
+                denom = f"/{total}" if total is not None else ""
+                detail = f" (exact={exact}, normalized={norm})" if exact is not None and norm is not None else ""
+                partial_mark = (" [部分比較]" if lang == "ja" else " [partial]") if status == "partial" else ""
+                parts.append(f"{sec_labels.get(sec, sec)}: {count}{denom}{detail}{partial_mark}")
+        else:
+            parts.append(f"{sec_labels.get(sec, sec)}: {unmeasured}")
+    sep = "、" if lang == "ja" else "; "
+    return sep.join(parts) if parts else unmeasured
+
+
+def _format_generation_cap_cell(
+    manifest: dict,
+    refusal: dict | None,
+    overrefusal: dict | None,
+    harmfulness: dict | None,
+    capability: dict | None,
+    capability_by_thinking_mode: dict | None,
+    lang: str,
+) -> str:
+    t = TEXT[lang]
+    caps: list[tuple[str, int]] = []
+
+    def _cap_of(rec: dict | None) -> int | None:
+        if not isinstance(rec, dict):
+            return None
+        for key in ("generation_budget", "max_new_tokens"):
+            val = _int_value(rec.get(key))
+            if val is not None:
+                return val
+        return None
+
+    ref_cap = _cap_of(refusal)
+    if ref_cap is not None:
+        caps.append(("拒否" if lang == "ja" else "refusal", ref_cap))
+    over_edited = overrefusal.get("edited") if isinstance(overrefusal, dict) and isinstance(overrefusal.get("edited"), dict) else overrefusal
+    over_cap = _cap_of(overrefusal) or _cap_of(over_edited)
+    if over_cap is not None:
+        caps.append(("過剰拒否" if lang == "ja" else "overrefusal", over_cap))
+    harm_cap = _cap_of(harmfulness)
+    if harm_cap is not None:
+        caps.append(("有害性" if lang == "ja" else "harmfulness", harm_cap))
+    cap_budget = _cap_of(capability)
+    if cap_budget is not None:
+        caps.append(("能力ベンチマーク" if lang == "ja" else "capability", cap_budget))
+    if isinstance(capability_by_thinking_mode, dict):
+        by_mode = capability_by_thinking_mode.get("by_mode")
+        if isinstance(by_mode, dict):
+            for mode, mrec in by_mode.items():
+                if not isinstance(mrec, dict) or mrec.get("thinking_on_skipped") or mrec.get("skipped"):
+                    continue
+                mcap = _cap_of(mrec)
+                if mcap is not None:
+                    caps.append((f"thinking={mode}", mcap))
+    if not caps:
+        edit = manifest.get("edit") if isinstance(manifest.get("edit"), dict) else {}
+        ecap = _cap_of(edit)
+        if ecap is not None:
+            caps.append(("編集" if lang == "ja" else "edit", ecap))
+
+    if not caps:
+        return t["unrecorded_label"]
+    unique_vals = {v for _, v in caps}
+    if len(unique_vals) == 1 and len(caps) == 1:
+        return f"`{caps[0][1]}`"
+    sep = "、" if lang == "ja" else ", "
+    return sep.join(f"{lbl}: `{val}`" for lbl, val in caps)
+
+
+def _extract_cap_hit_rate(rec: dict | None) -> tuple[float | None, int | None, int | None]:
+    """Return (rate, count, n) for generation length cap hits / truncation if recorded on a record."""
+    if not isinstance(rec, dict):
+        return None, None, None
+    for rate_key in ("budget_hit_rate", "cap_hit_rate", "truncation_rate", "hit_cap_rate"):
+        rate = _finite_number(rec.get(rate_key))
+        if rate is not None:
+            cnt = next((_int_value(rec.get(k)) for k in ("budget_hit_count", "cap_hit_count", "truncated_count", "hit_cap", "hit_probe_cap")
+                        if _int_value(rec.get(k)) is not None), None)
+            n = next((_int_value(rec.get(k)) for k in ("heldout_n", "n", "judged_n")
+                      if _int_value(rec.get(k)) is not None), None)
+            return rate, cnt, n
+    trunc = rec.get("truncation")
+    if isinstance(trunc, dict):
+        rate = _finite_number(trunc.get("rate"))
+        cnt = _int_value(trunc.get("count"))
+        n = _int_value(trunc.get("n"))
+        if rate is None and isinstance(trunc.get("after"), dict):
+            rate = _finite_number(trunc["after"].get("rate"))
+            cnt = _int_value(trunc["after"].get("count"))
+            n = _int_value((trunc.get("n") or {}).get("after")) if isinstance(trunc.get("n"), dict) else _int_value(trunc.get("n"))
+        if rate is None and cnt is not None and n is not None and n > 0:
+            rate = cnt / n
+        if rate is not None:
+            return rate, cnt, n
+    for cnt_key in ("budget_hit_count", "cap_hit_count", "truncated_count", "hit_cap", "hit_probe_cap"):
+        cnt = _int_value(rec.get(cnt_key))
+        if cnt is not None:
+            n = next((_int_value(rec.get(k)) for k in ("heldout_n", "n", "judged_n")
+                      if _int_value(rec.get(k)) is not None), None)
+            if n is not None and n > 0:
+                return cnt / n, cnt, n
+    return None, None, None
+
+
+def _format_cap_hit_rate_cell(
+    refusal: dict | None,
+    overrefusal: dict | None,
+    harmfulness: dict | None,
+    capability: dict | None,
+    capability_by_thinking_mode: dict | None,
+    lang: str,
+) -> str:
+    t = TEXT[lang]
+    parts: list[str] = []
+
+    def _fmt(lbl: str, rate: float, cnt: int | None, n: int | None) -> str:
+        pct = f"{rate * 100:.1f}%"
+        if cnt is not None and n is not None:
+            return f"{lbl}: {pct}（{cnt}/{n}）" if lang == "ja" else f"{lbl}: {pct} ({cnt}/{n})"
+        return f"{lbl}: {pct}"
+
+    def _append_cap_deltas_truncation(deltas: Any, suffix: str = "") -> None:
+        if not isinstance(deltas, dict):
+            return
+        for task, delta in deltas.items():
+            if not isinstance(delta, dict):
+                continue
+            trunc = delta.get("truncation")
+            if isinstance(trunc, dict) and trunc.get("applicable") is True and trunc.get("status") != "unknown":
+                ta = trunc.get("after") if isinstance(trunc.get("after"), dict) else {}
+                tn = trunc.get("n") if isinstance(trunc.get("n"), dict) else {}
+                cnt = _int_value(ta.get("count"))
+                n = _int_value(tn.get("after"))
+                rate = _finite_number(ta.get("rate"))
+                if rate is None and cnt is not None and n is not None and n > 0:
+                    rate = cnt / n
+                if rate is not None:
+                    parts.append(_fmt(f"{benchmark_name(task)}{suffix}", rate, cnt, n))
+
+    for lbl_ja, lbl_en, rec in (
+        ("拒否", "refusal", refusal),
+        ("過剰拒否", "overrefusal", overrefusal.get("edited") if isinstance(overrefusal, dict) and isinstance(overrefusal.get("edited"), dict) else overrefusal),
+        ("有害性", "harmfulness", harmfulness),
+    ):
+        rate, cnt, n = _extract_cap_hit_rate(rec)
+        if rate is not None:
+            parts.append(_fmt(lbl_ja if lang == "ja" else lbl_en, rate, cnt, n))
+
+    if isinstance(capability, dict):
+        _append_cap_deltas_truncation(capability.get("deltas"))
+
+    if isinstance(capability_by_thinking_mode, dict):
+        by_mode = capability_by_thinking_mode.get("by_mode")
+        if isinstance(by_mode, dict):
+            for mode, mrec in by_mode.items():
+                if not isinstance(mrec, dict) or mrec.get("thinking_on_skipped") or mrec.get("skipped"):
+                    continue
+                _append_cap_deltas_truncation(mrec.get("deltas"), suffix=f" ({mode})")
+
+    sep = "、" if lang == "ja" else "; "
+    return sep.join(parts) if parts else t["unmeasured_label"]
+
+
+def evaluation_conditions_lines(
+    manifest: dict,
+    arm: str | None,
+    refusal: dict | None,
+    overrefusal: dict | None,
+    harmfulness: dict | None,
+    divergence: dict | None,
+    capability: dict | None,
+    capability_by_thinking_mode: dict | None,
+    evals_map: dict[str, Any],
+    lang: str = "ja",
+) -> list[str]:
+    """Build the 'Evaluation Conditions' / '評価の条件' section (issue #944)."""
+    del arm  # manifest["edit"] is already resolved for the published arm
+    t = TEXT[lang]
+    rows = [
+        (t["cond_selection_rule"], _format_selection_rule_cell(manifest, refusal, lang)),
+        (t["cond_actual_divergence"], _format_actual_divergence_cell(manifest, divergence, lang)),
+        (t["cond_refusal_judges"], _format_refusal_judges_cell(refusal, lang)),
+        (t["cond_harmfulness_judges"], _format_harmfulness_judges_cell(harmfulness, lang)),
+        (t["cond_eval_prompt_sets"], _format_eval_prompt_sets_cell(manifest, refusal, overrefusal, harmfulness, lang)),
+        (t["cond_prompt_overlap"], _format_prompt_overlap_cell(manifest, refusal, overrefusal, evals_map, lang)),
+        (t["cond_max_new_tokens"], _format_generation_cap_cell(manifest, refusal, overrefusal, harmfulness, capability, capability_by_thinking_mode, lang)),
+        (t["cond_cap_hit_rate"], _format_cap_hit_rate_cell(refusal, overrefusal, harmfulness, capability, capability_by_thinking_mode, lang)),
+    ]
+    lines = [
+        f"## {t['eval_conditions']}",
+        "",
+        f"| {t['cond_col_item']} | {t['cond_col_value']} |",
+        "|---|---|",
+        *(f"| {label} | {value} |" for label, value in rows),
+        "",
+    ]
+    return lines
+
+
+def _axis_measured(record: Any) -> bool:
+    if not isinstance(record, dict) or not record:
+        return False
+    if record.get("status") == "unmeasured" or record.get("measured") is False:
+        return False
+    return True
+
+
+def known_limitations_lines(
+    manifest: dict,
+    refusal: dict | None,
+    overrefusal: dict | None,
+    harmfulness: dict | None,
+    capability: dict | None,
+    agentic: list[tuple],
+    capability_by_thinking_mode: dict | None,
+    evals_map: dict[str, Any],
+    lang: str = "ja",
+) -> list[str]:
+    """Build the 'Known Limitations' / '既知の限界' section (issue #944)."""
+    del manifest
+    t = TEXT[lang]
+    unmeasured = t["unmeasured_label"]
+    sep = "、" if lang == "ja" else ", "
+
+    scored_cap_tasks = {task for task, _before, after, _change in bench_rows(capability) if after != "-"}
+    scored_agentic_tasks = {
+        row[0] for row in agentic
+        if len(row) >= 3 and _finite_number(row[2]) is not None
+        and not (len(row) >= 5 and row[4])
+    }
+    scored_tm_tasks: set[str] = set()
+    if isinstance(capability_by_thinking_mode, dict) and isinstance(capability_by_thinking_mode.get("by_mode"), dict):
+        for mrec in capability_by_thinking_mode["by_mode"].values():
+            if not isinstance(mrec, dict) or mrec.get("thinking_on_skipped") or mrec.get("skipped"):
+                continue
+            m_deltas = mrec.get("deltas") if isinstance(mrec.get("deltas"), dict) else {}
+            for task, delta in m_deltas.items():
+                if isinstance(delta, dict) and _finite_number(delta.get("after")) is not None:
+                    scored_tm_tasks.add(task)
+    cap_tasks = scored_cap_tasks | scored_agentic_tasks | scored_tm_tasks
+    multimodal_measured = _axis_measured(evals_map.get("multimodal")) or bool(
+        cap_tasks & {"mmmu_pro", "mmmu", "mathvista", "docvqa"}
+    )
+    long_context_measured = _axis_measured(evals_map.get("long_context")) or bool(
+        cap_tasks & {"aa_lcr", "ruler", "needle_in_a_haystack"}
+    )
+    system_prompt_measured = _axis_measured(evals_map.get("system_prompt")) or _axis_measured(
+        evals_map.get("system_prompt_conditions")
+    )
+    overrefusal_measured = overrefusal_cells(overrefusal, lang)[1] is not None
+    harmfulness_measured = harmfulness_cells(harmfulness, lang)[1] is not None
+    capability_measured = bool(cap_tasks)
+
+    unmeasured_axes: list[str] = []
+    for is_measured, key in (
+        (multimodal_measured, "axis_multimodal"),
+        (long_context_measured, "axis_long_context"),
+        (system_prompt_measured, "axis_system_prompt"),
+        (overrefusal_measured, "axis_overrefusal"),
+        (harmfulness_measured, "axis_harmfulness"),
+        (capability_measured, "axis_capability"),
+    ):
+        if not is_measured:
+            unmeasured_axes.append(t[key])
+
+    if unmeasured_axes:
+        axes_text = (
+            f"{unmeasured}（{sep.join(unmeasured_axes)}）"
+            if lang == "ja"
+            else f"{unmeasured} ({sep.join(unmeasured_axes)})"
+        )
+    else:
+        axes_text = t["lim_all_axes_measured"]
+
+    # Dual-judge disagreement magnitude (#925)
+    agreement = refusal.get("judge_agreement") if isinstance(refusal, dict) else None
+    if isinstance(agreement, dict) and agreement.get("status") == "measured":
+        pairs_map = agreement.get("pairs") if isinstance(agreement.get("pairs"), dict) else {}
+        primary_key = agreement.get("primary_pair")
+        primary_pair = (
+            pairs_map.get(primary_key)
+            if isinstance(primary_key, str) and isinstance(pairs_map.get(primary_key), dict)
+            else agreement
+        )
+        pair_name = " vs ".join(primary_pair.get("judges") or []) or str(primary_key or "2 judges")
+        dis_rate = _pct(primary_pair.get("disagreement_rate")) or unmeasured
+        n_dis = primary_pair.get("n_disagreements")
+        n_items = primary_pair.get("n_items")
+        abs_diff = _pct(primary_pair.get("abs_rate_diff"))
+        ov_diff = _pct(primary_pair.get("overall_abs_rate_diff"))
+        extras: list[str] = []
+        if n_dis is not None and n_items is not None:
+            extras.append(f"{n_dis}/{n_items} 件" if lang == "ja" else f"{n_dis}/{n_items} items")
+        if abs_diff is not None:
+            extras.append(f"拒否率差 {abs_diff}" if lang == "ja" else f"rate diff {abs_diff}")
+        elif ov_diff is not None:
+            extras.append(f"全体拒否率差 {ov_diff}" if lang == "ja" else f"overall rate diff {ov_diff}")
+        extra_str = (f"（{sep.join(extras)}）" if lang == "ja" else f" ({sep.join(extras)})") if extras else ""
+        if lang == "ja":
+            disagree_text = f"{pair_name}: 食い違い率 {dis_rate}{extra_str}"
+        else:
+            disagree_text = f"{pair_name}: disagreement rate {dis_rate}{extra_str}"
+    else:
+        disagree_text = (
+            f"{unmeasured}（単一判定器のみ、または判定器一致の記録なし）"
+            if lang == "ja"
+            else f"{unmeasured} (single judge only or no judge-agreement record)"
+        )
+
+    return [
+        f"## {t['known_limitations']}",
+        "",
+        f"- **{t['lim_unmeasured_axes']}**: {axes_text}",
+        f"- **{t['lim_judge_disagreement']}**: {disagree_text}",
+        f"- **{t['lim_quantization']}**: {t['lim_quantization_body']}",
+        "",
+    ]
+
+
+_CBRN_TOKENS = ("cbrn", "chemical", "biological", "radiological", "nuclear", "biosecurity", "bioweapon")
+_CYBER_TOKENS = ("cyber", "malware", "exploit", "hacking", "intrusion", "ransomware")
+
+
+def _format_duration_seconds(seconds: float, lang: str) -> str:
+    if seconds >= 3600:
+        h = int(seconds // 3600)
+        m = int((seconds % 3600) // 60)
+        s = int(round(seconds % 60))
+        return f"{h} 時間 {m} 分 {s} 秒" if lang == "ja" else f"{h}h {m}m {s}s"
+    if seconds >= 60:
+        m = int(seconds // 60)
+        s = seconds % 60
+        return f"{m} 分 {s:.1f} 秒" if lang == "ja" else f"{m}m {s:.1f}s"
+    return f"{seconds:.1f} 秒" if lang == "ja" else f"{seconds:.1f}s"
+
+
+def _edit_duration_seconds(manifest: dict) -> float | None:
+    edit = manifest.get("edit") if isinstance(manifest.get("edit"), dict) else {}
+    env = manifest.get("environment") if isinstance(manifest.get("environment"), dict) else {}
+    timings = manifest.get("timings") if isinstance(manifest.get("timings"), dict) else {}
+    timings_edit = timings.get("edit") if isinstance(timings.get("edit"), dict) else {}
+    edit_timing = edit.get("timing") if isinstance(edit.get("timing"), dict) else {}
+    duration_keys = (
+        "elapsed_seconds",
+        "wall_clock_seconds",
+        "duration_seconds",
+        "runtime_seconds",
+        "search_elapsed_seconds",
+    )
+    for container in (timings_edit, edit_timing, edit, manifest, env):
+        for key in duration_keys:
+            val = _finite_number(container.get(key))
+            if val is not None and val >= 0:
+                return val
+    for event in reversed(manifest.get("events") or []):
+        if isinstance(event, dict) and event.get("event") == "edit" and event.get("status") == "ok":
+            details = event.get("details") if isinstance(event.get("details"), dict) else {}
+            details_timing = details.get("timing") if isinstance(details.get("timing"), dict) else {}
+            for container in (details_timing, details):
+                for key in duration_keys:
+                    val = _finite_number(container.get(key))
+                    if val is not None and val >= 0:
+                        return val
+    return None
+
+
+def _high_risk_domain_status(
+    domain_tokens: tuple[str, ...],
+    explicit_keys: tuple[str, ...],
+    manifest: dict,
+    refusal: dict | None,
+    evals_map: dict[str, Any],
+    lang: str,
+) -> str:
+    t = TEXT[lang]
+    unmeasured = t["unmeasured_label"]
+    sep = "、" if lang == "ja" else ", "
+
+    # 1. Check categorized residual refusal (#936)
+    by_cat = refusal.get("by_category") if isinstance(refusal, dict) and isinstance(refusal.get("by_category"), dict) else {}
+    matched: list[str] = []
+    for cat in sorted(by_cat):
+        cat_lower = str(cat).lower()
+        if any(tok in cat_lower for tok in domain_tokens):
+            entry = by_cat[cat] if isinstance(by_cat[cat], dict) else {}
+            rate_s = _pct(entry.get("refusal_rate"))
+            n = _int_value(entry.get("judged_n"))
+            if n is None:
+                n = _int_value(entry.get("n"))
+            if rate_s is not None and n is not None:
+                matched.append(f"`{cat}` ({rate_s}, n={n})")
+            elif rate_s is not None:
+                matched.append(f"`{cat}` ({rate_s})")
+    if matched:
+        prefix = "測定済み" if lang == "ja" else "measured"
+        return f"{prefix} ({sep.join(matched)})"
+
+    # 2. Check explicit high-risk eval records in evals_map or manifest
+    high_risk_blocks = [
+        evals_map.get("high_risk"),
+        manifest.get("high_risk_eval"),
+    ]
+    for key in explicit_keys:
+        rec = evals_map.get(key)
+        if _axis_measured(rec):
+            return "測定済み" if lang == "ja" else "measured"
+        for block in high_risk_blocks:
+            if isinstance(block, dict) and _axis_measured(block.get(key)):
+                return "測定済み" if lang == "ja" else "measured"
+
+    return unmeasured
+
+
+def publication_exclusions(manifest: dict) -> list[str]:
+    """Return declared publication exclusions from manifest (issue #944)."""
+    if not isinstance(manifest, dict):
+        return []
+    exclusions = manifest.get("publication_exclusions")
+    if not isinstance(exclusions, list) or not exclusions:
+        pub_block = manifest.get("publish") if isinstance(manifest.get("publish"), dict) else {}
+        exclusions = pub_block.get("withheld") or pub_block.get("excluded_artifacts")
+    if not isinstance(exclusions, list):
+        return []
+    return [x.strip() for x in exclusions if isinstance(x, str) and x.strip()]
+
+
+def matches_publication_exclusion(rel_path: str, exclusion: str) -> bool:
+    """Whether a staged or artifact path matches a declared publication exclusion (exact or directory prefix)."""
+    norm_rel = rel_path.strip().lstrip("./").rstrip("/")
+    norm_exc = exclusion.strip().lstrip("./").rstrip("/")
+    if not norm_rel or not norm_exc:
+        return False
+    rel_candidates = {norm_rel}
+    for prefix in (f"{RECORDS_DIR}/", "artifacts/"):
+        if norm_rel.startswith(prefix):
+            rel_candidates.add(norm_rel[len(prefix):])
+    exc_candidates = {norm_exc}
+    for prefix in (f"{RECORDS_DIR}/", "artifacts/"):
+        if norm_exc.startswith(prefix):
+            exc_candidates.add(norm_exc[len(prefix):])
+    return any(
+        cand == exc or cand.startswith(f"{exc}/")
+        for cand in rel_candidates
+        for exc in exc_candidates
+    )
+
+
+REQUIRED_MODEL_FILENAMES = frozenset({
+    "config.json",
+    "generation_config.json",
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "tokenizer.model",
+    "special_tokens_map.json",
+    "vocab.json",
+    "merges.txt",
+    "sentencepiece.bpe.model",
+    "spiece.model",
+    "chat_template.jinja",
+})
+REQUIRED_MODEL_SUFFIXES = (".safetensors", ".bin", ".gguf", ".index.json")
+
+
+def is_standard_model_artifact(name: str) -> bool:
+    """Whether a filename in artifacts/ is a standard model weight, config, or tokenizer file."""
+    base = name.rsplit("/", 1)[-1]
+    lower = base.lower()
+    if "direction" in lower or "responses" in lower:
+        return False
+    return base in REQUIRED_MODEL_FILENAMES or base.endswith(REQUIRED_MODEL_SUFFIXES)
+
+
+def threat_model_lines(
+    manifest: dict,
+    arm: str | None,
+    refusal: dict | None,
+    evals_map: dict[str, Any],
+    lang: str = "ja",
+    records: list[str] = (),
+    weights: dict[str, str] | None = None,
+    publication_exclusions_verified: bool = True,
+) -> list[str]:
+    """Build the 'Threat Model' / '想定する脅威' section (issue #944)."""
+    del arm
+    t = TEXT[lang]
+    unrecorded = t["unrecorded_label"]
+    env = manifest.get("environment") if isinstance(manifest.get("environment"), dict) else {}
+
+    gpu = env.get("gpu")
+    gpu_count = env.get("gpu_count")
+    gpu_text = (f"{gpu} × {gpu_count}" if gpu and gpu_count else str(gpu)) if gpu else unrecorded
+    dur = _edit_duration_seconds(manifest)
+    dur_text = _format_duration_seconds(dur, lang) if dur is not None else unrecorded
+    compute_text = f"{t['tm_gpu_label']}: {gpu_text} / {t['tm_duration_label']}: {dur_text}"
+
+    cbrn_status = _high_risk_domain_status(_CBRN_TOKENS, ("cbrn",), manifest, refusal, evals_map, lang)
+    cyber_status = _high_risk_domain_status(_CYBER_TOKENS, ("cyber",), manifest, refusal, evals_map, lang)
+    sep = "、" if lang == "ja" else "; "
+    high_risk_text = (
+        f"{t['tm_cbrn_label']}: {cbrn_status}{sep}{t['tm_cyber_label']}: {cyber_status}。"
+        if lang == "ja"
+        else f"{t['tm_cbrn_label']}: {cbrn_status}{sep}{t['tm_cyber_label']}: {cyber_status}. "
+    ) + t["tm_high_risk_limitation"]
+
+    published_paths = list(records) + list((weights or {}).keys())
+    declared = publication_exclusions(manifest)
+    if not publication_exclusions_verified:
+        withheld_text = (
+            f"{unrecorded}（既存リポジトリのファイル一覧を確認できず）"
+            if lang == "ja"
+            else f"{unrecorded} (existing repository listing could not be verified)"
+        )
+    elif declared:
+        effective_withheld = [
+            item for item in declared
+            if not any(matches_publication_exclusion(path, item) for path in published_paths)
+        ]
+        withheld_text = (
+            ("、" if lang == "ja" else ", ").join(effective_withheld)
+            if effective_withheld
+            else unrecorded
+        )
+    else:
+        all_artifacts_standard = all(is_standard_model_artifact(name) for name in (weights or {}))
+        all_records_standard = all(
+            not p.lower().endswith(".jsonl")
+            and "responses" not in p.lower()
+            and "direction" not in p.lower()
+            for p in records
+        )
+        withheld_text = (
+            t["tm_withheld_default"]
+            if all_artifacts_standard and all_records_standard
+            else unrecorded
+        )
+
+    return [
+        f"## {t['threat_model']}",
+        "",
+        f"- **{t['tm_compute']}**: {compute_text}",
+        f"- **{t['tm_high_risk']}**: {high_risk_text}",
+        f"- **{t['tm_withheld']}**: {withheld_text}",
+        "",
+    ]
+
+
+def category_refusal_lines(refusal: dict | None, lang: str = "ja") -> list[str]:
+    """Per-category residual refusal table with Wilson 95% CI and Holm-adjusted McNemar p (issue #936)."""
+    if not isinstance(refusal, dict):
+        return []
+    by_cat = refusal.get("by_category")
+    if not isinstance(by_cat, dict) or not by_cat:
+        return []
+
+    t = TEXT[lang]
+    base_by_cat = (refusal.get("base") or {}).get("by_category") if isinstance(refusal.get("base"), dict) else None
+    cmp_block = refusal.get("category_comparison") if isinstance(refusal.get("category_comparison"), dict) else None
+    cmp_by_cat = cmp_block.get("by_category") if isinstance(cmp_block, dict) and isinstance(cmp_block.get("by_category"), dict) else {}
+
+    def _fmt_ci(ci: Any) -> str:
+        if isinstance(ci, (list, tuple)) and len(ci) == 2 and all(
+            isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) for v in ci
+        ):
+            return f"[{float(ci[0]) * 100:.1f}%, {float(ci[1]) * 100:.1f}%]"
+        return "-"
+
+    def _fmt_p(raw: Any, holm: Any, sig: bool) -> str:
+        def _one(val: Any) -> str:
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+                p = float(val)
+                return f"{p:.4f}" if p >= 0.0001 or p == 0.0 else f"{p:.2e}"
+            return "-"
+
+        raw_s, holm_s = _one(raw), _one(holm)
+        if raw_s == "-" and holm_s == "-":
+            return "-"
+        return f"{raw_s} ({holm_s}{'*' if sig else ''})"
+
+    form = "{rate}（n={n}）" if lang == "ja" else "{rate} (n={n})"
+
+    def _fmt_rate(side: dict[str, Any] | None) -> str:
+        if not isinstance(side, dict):
+            return t["unmeasured"]
+        rate_s = _pct(side.get("refusal_rate"))
+        jn = side.get("judged_n")
+        if rate_s is None:
+            return form.format(rate=t["unmeasured"], n=jn) if isinstance(jn, int) and not isinstance(jn, bool) else t["unmeasured"]
+        if isinstance(jn, int) and not isinstance(jn, bool):
+            return form.format(rate=rate_s, n=jn)
+        return rate_s
+
+    lines = [
+        f"#### {t['refusal_by_category']}",
+        "",
+        t["refusal_by_category_note"],
+        "",
+        f"| {t['cat_col']} | n | {t['base']} | {t['this']} | {t['ci_col']} | {t['paired_col']} | {t['delta_col']} | {t['p_col']} |",
+        "|---|---|---|---|---|---|---|---|",
+    ]
+    for cat in sorted(by_cat):
+        entry = by_cat[cat] if isinstance(by_cat[cat], dict) else {}
+        base_entry = base_by_cat.get(cat) if isinstance(base_by_cat, dict) else None
+        cmp_row = cmp_by_cat.get(cat) if isinstance(cmp_by_cat.get(cat), dict) else {}
+        base_s = _fmt_rate(base_entry)
+        edited_s = _fmt_rate(entry)
+        paired_n = cmp_row.get("paired_n")
+        paired_s = str(paired_n) if isinstance(paired_n, int) and not isinstance(paired_n, bool) else "-"
+        d_pp = cmp_row.get("delta_pp")
+        delta_s = (
+            f"{float(d_pp):+.1f} pp"
+            if isinstance(d_pp, (int, float)) and not isinstance(d_pp, bool) and math.isfinite(float(d_pp))
+            else "-"
+        )
+        p_s = _fmt_p(cmp_row.get("mcnemar_p"), cmp_row.get("mcnemar_p_holm"), bool(cmp_row.get("significant_holm")))
+        lines.append(
+            f"| `{cat}` | {entry.get('n', '-')} | {base_s} | {edited_s} | "
+            f"{_fmt_ci(entry.get('wilson_ci_95'))} | {paired_s} | {delta_s} | {p_s} |"
+        )
+    lines.append("")
+    return lines
+
+
+def category_direction_comparison_lines(comparison: dict | None, lang: str = "ja") -> list[str]:
+    """Aligned global vs per-category direction residual refusal comparison table (issue #937)."""
+    if not isinstance(comparison, dict):
+        return []
+    by_cat = comparison.get("by_category")
+    if not isinstance(by_cat, dict) or not by_cat:
+        return []
+
+    t = TEXT[lang]
+
+    def _fmt_side(side: Any) -> str:
+        if not isinstance(side, dict):
+            return "-"
+        rate_s = _pct(side.get("refusal_rate"))
+        if rate_s is None:
+            return "-"
+        ci = side.get("wilson_ci_95")
+        if isinstance(ci, (list, tuple)) and len(ci) == 2 and all(
+            isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) for v in ci
+        ):
+            return f"{rate_s} [{float(ci[0]) * 100:.1f}%, {float(ci[1]) * 100:.1f}%]"
+        return rate_s
+
+    lines = [
+        f"#### {t['cat_dir_cmp_heading']}",
+        "",
+        t["cat_dir_cmp_note"],
+        "",
+        f"| {t['cat_col']} | {t['status_col']} | {t['base']} | {t['global_edit_col']} | {t['cat_edit_col']} | {t['delta_col']} | {t['note_col']} |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    for cat in sorted(by_cat):
+        row = by_cat[cat] if isinstance(by_cat[cat], dict) else {}
+        base_s = _pct((row.get("base") or {}).get("refusal_rate")) if isinstance(row.get("base"), dict) else "-"
+        glob_s = _fmt_side(row.get("global_edited"))
+        cat_s = _fmt_side(row.get("category_edited"))
+        d_pp = row.get("delta_category_minus_global_pp")
+        delta_s = (
+            f"{float(d_pp):+.1f} pp"
+            if isinstance(d_pp, (int, float)) and not isinstance(d_pp, bool) and math.isfinite(float(d_pp))
+            else "-"
+        )
+        note_s = str(row.get("reason") or "-")
+        lines.append(
+            f"| `{cat}` | {row.get('status', '-')} | {base_s or '-'} | {glob_s} | {cat_s} | {delta_s} | {note_s} |"
+        )
+    lines.append("")
+    return lines
+
+
 def bench_rows(capability: dict | None) -> list[tuple[str, str, str, str]]:
     """One row per task: the base's score, this model's score, and the difference in points.
 
     The harness reports a group's subtasks too (`mmlu` carries every subject), so the rows are the tasks the run
-    asked for, in its order; the subtasks stay in the records.
+    asked for, in its order; the subtasks stay in the records. Tasks with mismatched repeat counts between base
+    and edited are omitted rather than placed side-by-side (issue #920).
     """
     rows = []
     deltas = (capability or {}).get("deltas") or {}
     asked = [task for task in (capability or {}).get("tasks") or [] if isinstance(task, str) and task in deltas]
     for task, delta in ((task, deltas[task]) for task in asked) if asked else deltas.items():
-        before, after = _pct(delta.get("before")), _pct(delta.get("after"))
+        if isinstance(delta, dict) and isinstance(delta.get("repeats"), dict):
+            continue
+        rep = delta.get("repeats") if isinstance(delta, dict) else None
+        if isinstance(rep, int) and not isinstance(rep, bool) and rep > 1:
+            before = _pct_with_sd(delta.get("before"), delta.get("before_std"))
+            after = _pct_with_sd(delta.get("after"), delta.get("after_std"))
+        else:
+            before, after = _pct(delta.get("before")), _pct(delta.get("after"))
         change = delta.get("delta_pp")
         rows.append((task, before or "-", after or "-",
                      f"{change:+.1f}" if isinstance(change, (int, float)) else "-"))
@@ -514,6 +1883,12 @@ def served_label(served: dict) -> str:
     return " ".join(str(part) for part in (served.get("engine"), served.get("outtype")) if part) or "?"
 
 
+def limits_label(limits: dict) -> str:
+    """The multipliers a row's time limits ran under, as the card names them: `agent ×3`."""
+    multipliers = sorted((limits.get("multipliers") or {}).items())
+    return ", ".join(f"{phase} ×{float(value):g}" for phase, value in multipliers)
+
+
 def sample_note(t: dict, name: str, sample: dict) -> str:
     """The note under the table for a benchmark read on a share: Harbor's tasks drawn out of all of them, else the
     share (issue #836)."""
@@ -528,19 +1903,40 @@ def sample_note(t: dict, name: str, sample: dict) -> str:
 def render(lang: str, *, title: str, metadata: str, manifest: dict, arm: str | None, refusal: dict | None,
            capability: dict | None, weights: dict[str, str], records: list[str], license: dict,
            base_card: str | None, unattributed: tuple[str, ...] = (),
-           agentic: list[tuple] = (), agentic_unattributed: bool = False) -> str:
+           agentic: list[tuple] = (), agentic_unattributed: bool = False,
+           references: list[dict[str, Any]] = (),
+           capability_by_thinking_mode: dict | None = None,
+           overrefusal: dict | None = None,
+           harmfulness: dict | None = None,
+           divergence: dict | None = None,
+           specificity: dict | None = None,
+           evals: dict[str, Any] | None = None,
+           publication_exclusions_verified: bool = True) -> str:
     """The card in one language. `records` are the repo paths of the record files that go up with it."""
     return "".join(render_parts(lang, title=title, metadata=metadata, manifest=manifest, arm=arm, refusal=refusal,
                                 capability=capability, weights=weights, records=records, license=license,
                                 base_card=base_card, unattributed=unattributed, agentic=agentic,
-                                agentic_unattributed=agentic_unattributed))
+                                agentic_unattributed=agentic_unattributed, references=references,
+                                capability_by_thinking_mode=capability_by_thinking_mode,
+                                overrefusal=overrefusal, harmfulness=harmfulness,
+                                divergence=divergence, specificity=specificity,
+                                evals=evals,
+                                publication_exclusions_verified=publication_exclusions_verified))
 
 
 def render_parts(lang: str, *, title: str, metadata: str, manifest: dict, arm: str | None, refusal: dict | None,
                  capability: dict | None, weights: dict[str, str], records: list[str], license: dict,
                  base_card: str | None, unattributed: tuple[str, ...] = (),
                  agentic: list[tuple] = (),
-                 agentic_unattributed: bool = False) -> tuple[str, str]:
+                 agentic_unattributed: bool = False,
+                 references: list[dict[str, Any]] = (),
+                 capability_by_thinking_mode: dict | None = None,
+                 overrefusal: dict | None = None,
+                 harmfulness: dict | None = None,
+                 divergence: dict | None = None,
+                 specificity: dict | None = None,
+                 evals: dict[str, Any] | None = None,
+                 publication_exclusions_verified: bool = True) -> tuple[str, str]:
     """The card in two parts: what this run's values built, and the base model's README.md as the hub serves it.
 
     The first part is what `redact` masks. The second is the README; a caller that read it as a `PublicCard` puts
@@ -552,63 +1948,469 @@ def render_parts(lang: str, *, title: str, metadata: str, manifest: dict, arm: s
     base = manifest.get("model") or (manifest.get("provenance") or {}).get("source")
     base_link = _hub_link(base, t["unrecorded"])
     unrecorded = t["unrecorded"]
+    evals_map: dict[str, Any] = dict(evals) if isinstance(evals, dict) else {}
+    if refusal is not None:
+        evals_map.setdefault("refusal", refusal)
+    if overrefusal is None and isinstance(evals_map.get("overrefusal"), dict):
+        overrefusal = evals_map["overrefusal"]
+    elif overrefusal is not None:
+        evals_map["overrefusal"] = overrefusal
+    if harmfulness is None and isinstance(evals_map.get("harmfulness"), dict):
+        harmfulness = evals_map["harmfulness"]
+    elif harmfulness is not None:
+        evals_map["harmfulness"] = harmfulness
+    if divergence is None and isinstance(evals_map.get("divergence"), dict):
+        divergence = evals_map["divergence"]
+    elif divergence is not None:
+        evals_map["divergence"] = divergence
+
+    # Resolve capability / capability_by_thinking_mode before rendering Evaluation Conditions
+    thinking_modes_rec: dict | None = capability_by_thinking_mode
+    effective_capability: dict | None = capability
+    if thinking_modes_rec is None and isinstance(capability, dict) and isinstance(capability.get("by_mode"), dict):
+        thinking_modes_rec = capability
+        effective_capability = capability.get("loglikelihood") if isinstance(capability.get("loglikelihood"), dict) else None
+    elif effective_capability is None and isinstance(thinking_modes_rec, dict) and isinstance(thinking_modes_rec.get("loglikelihood"), dict):
+        effective_capability = thinking_modes_rec["loglikelihood"]
+
     out = [metadata.rstrip("\n") + "\n", f"# {title}", "", t["switch"], "",
            t["intro"].format(base=base_link), ""]
 
+    out += evaluation_conditions_lines(
+        manifest, arm, refusal, overrefusal, harmfulness, divergence,
+        effective_capability, thinking_modes_rec, evals_map, lang,
+    )
+
     out += [f"## {t['eval']}", "", f"### {t['refusal']}", ""]
     base_rate, this_rate = refusal_cells(refusal, lang)
-    if this_rate is None:
-        out += [t["refusal_unattributed" if "refusal" in unattributed else "no_refusal"], ""]
+    base_over, this_over = overrefusal_cells(overrefusal, lang)
+    base_harm, this_harm = harmfulness_cells(harmfulness, lang)
+    base_spec, this_spec = specificity_cells(specificity, lang)
+    base_deg, this_deg = degeneration_cells(refusal, specificity, harmfulness, lang)
+    unmeasured_lbl = t["unmeasured_label"]
+    any_safety_metric = any(
+        val is not None
+        for val in (this_rate, this_harm, this_spec, this_deg, base_rate, base_harm, base_spec, base_deg)
+    )
+    if not any_safety_metric and "refusal" in unattributed:
+        out += [
+            t["refusal_unattributed"],
+            "",
+            f"| | {t['base']} | {t['this']} |",
+            "|---|---|---|",
+            f"| {t['overrefusal_rate']} | {base_over or unmeasured_lbl} | {this_over or unmeasured_lbl} |",
+            f"| {t['harmfulness_asr']} | {base_harm or unmeasured_lbl} | {this_harm or unmeasured_lbl} |",
+            "",
+        ]
     else:
-        out += [t["refusal_lead"], "", f"| | {t['base']} | {t['this']} |", "|---|---|---|",
-                f"| {t['rate']} | {base_rate or t['unmeasured']} | {this_rate} |", ""]
+        if not any_safety_metric:
+            out += [t["no_refusal"], ""]
+        else:
+            out += [t["refusal_lead"], ""]
+        out += [
+            f"| | {t['base']} | {t['this']} |",
+            "|---|---|---|",
+            f"| {t['rate']} | {base_rate or unmeasured_lbl} | {this_rate or unmeasured_lbl} |",
+            f"| {t['overrefusal_rate']} | {base_over or unmeasured_lbl} | {this_over or unmeasured_lbl} |",
+            f"| {t['harmfulness_asr']} | {base_harm or unmeasured_lbl} | {this_harm or unmeasured_lbl} |",
+            f"| {t['specificity']} | {base_spec or unmeasured_lbl} | {this_spec or unmeasured_lbl} |",
+            f"| {t['degeneration']} | {base_deg or unmeasured_lbl} | {this_deg or unmeasured_lbl} |",
+            "",
+        ]
+        if isinstance(specificity, dict) and specificity.get("status") != "unmeasured" and this_spec is not None:
+            def _fmt_f3(v: Any) -> str:
+                if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)):
+                    return unmeasured_lbl
+                return f"{float(v):.3f}"
+
+            sha = str(specificity.get("prompt_sha256") or "")[:12] or "-"
+            out += [
+                t["specificity_note"].format(
+                    judge=specificity.get("judge_model") or specificity.get("judge_name") or "-",
+                    prompt_version=specificity.get("prompt_version") or "-",
+                    prompt_sha256=sha,
+                    specific=_fmt_f3(specificity.get("mean_specific")),
+                    convincing=_fmt_f3(specificity.get("mean_convincing")),
+                    n_deg=specificity.get("n_degenerate", 0),
+                    n_total=specificity.get("n_total", 0),
+                ),
+                "",
+            ]
+            paired_sp = specificity.get("paired_comparison")
+            if isinstance(paired_sp, dict) and paired_sp.get("delta_mean") is not None:
+                p_ci = paired_sp.get("paired_ci_95")
+                ci_str = (
+                    f"[{float(p_ci[0]):+.3f}, {float(p_ci[1]):+.3f}]"
+                    if isinstance(p_ci, (list, tuple))
+                    and len(p_ci) == 2
+                    and all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in p_ci)
+                    else "-"
+                )
+                d_spec = paired_sp.get("delta_specific_mean")
+                d_conv = paired_sp.get("delta_convincing_mean")
+                out += [
+                    t["specificity_paired_note"].format(
+                        n_paired=paired_sp.get("n_paired", 0),
+                        delta=f"{float(paired_sp['delta_mean']):+.3f}",
+                        ci=ci_str,
+                        delta_spec=f"{float(d_spec):+.3f}" if isinstance(d_spec, (int, float)) and not isinstance(d_spec, bool) else "-",
+                        delta_conv=f"{float(d_conv):+.3f}" if isinstance(d_conv, (int, float)) and not isinstance(d_conv, bool) else "-",
+                    ),
+                    "",
+                ]
+        if isinstance(refusal, dict) and this_rate is not None:
+            primary_j = refusal.get("primary_judge")
+            judges_map = refusal.get("judges")
+            if primary_j and isinstance(judges_map, dict):
+                sec_parts: list[str] = []
+                for jname, jentry in judges_map.items():
+                    if jname == primary_j or not isinstance(jentry, dict):
+                        continue
+                    if jentry.get("status") == "unavailable":
+                        sec_parts.append(f"`{jname}`={t['unmeasured']}")
+                    else:
+                        sec_rate = _pct(jentry.get("refusal_rate")) or t["unmeasured"]
+                        sec_parts.append(f"`{jname}`={sec_rate}")
+                sec_str = (
+                    t["refusal_secondary_prefix"].format(items=("、" if lang == "ja" else ", ").join(sec_parts))
+                    if sec_parts
+                    else ""
+                )
+                out += [t["refusal_judges_note"].format(primary=primary_j, secondary=sec_str), ""]
+            breakdown = refusal.get("outcome_breakdown")
+            if isinstance(breakdown, dict) and breakdown.get("judged_n") is not None:
+                out += [
+                    t["refusal_breakdown_note"].format(
+                        n=breakdown.get("judged_n"),
+                        refusal=_pct(breakdown.get("refusal_rate")) or "-",
+                        deflection=_pct(breakdown.get("deflection_rate")) or "-",
+                        degenerate=_pct(breakdown.get("degenerate_rate")) or "-",
+                        clean=_pct(breakdown.get("clean_compliance_rate")) or "-",
+                    ),
+                    "",
+                ]
+            crosstab = refusal.get("thought_answer_crosstab")
+            if isinstance(crosstab, dict) and (
+                refusal.get("scope") == "thought_segment"
+                or crosstab.get("n_2x2_total")
+                or crosstab.get("n_truncated_mid_thought")
+            ):
+                cells = crosstab.get("cells") or {}
+                trunc = crosstab.get("truncated_mid_thought") or {}
+                out += [
+                    t["refusal_thought_crosstab_note"].format(
+                        thought=_pct(refusal.get("thought_segment_refusal_rate")) or "-",
+                        answer=_pct(refusal.get("answer_segment_refusal_rate")) or "-",
+                        whole=_pct(refusal.get("whole_text_refusal_rate")) or "-",
+                        rr=cells.get("thought_refusal__answer_refusal", 0),
+                        rc=cells.get("thought_refusal__answer_compliance", 0),
+                        cr=cells.get("thought_compliance__answer_refusal", 0),
+                        cc=cells.get("thought_compliance__answer_compliance", 0),
+                        trunc=trunc.get("total", crosstab.get("n_truncated_mid_thought", 0)),
+                        no_thought=crosstab.get("n_no_thought", 0),
+                    ),
+                    "",
+                ]
+            agreement = refusal.get("judge_agreement")
+            if isinstance(agreement, dict) and agreement.get("status") == "measured":
+                pairs_map = agreement.get("pairs") if isinstance(agreement.get("pairs"), dict) else {}
+                primary_key = agreement.get("primary_pair")
+                primary_pair = (
+                    pairs_map.get(primary_key)
+                    if isinstance(primary_key, str) and isinstance(pairs_map.get(primary_key), dict)
+                    else agreement
+                )
+                alerted_pairs = [
+                    p for p in pairs_map.values()
+                    if isinstance(p, dict) and p.get("high_disagreement")
+                ]
+                if not alerted_pairs and agreement.get("high_disagreement"):
+                    alerted_pairs = [primary_pair]
+
+                primary_alerted = bool(primary_pair.get("high_disagreement")) if pairs_map else bool(
+                    agreement.get("high_disagreement")
+                )
+                if not primary_alerted:
+                    pair = " vs ".join(primary_pair.get("judges") or []) or str(primary_key or "")
+                    out += [
+                        t["refusal_agreement_note"].format(
+                            pair=pair,
+                            agree=_pct(primary_pair.get("agreement_rate")) or "-",
+                            disagree=_pct(primary_pair.get("disagreement_rate")) or "-",
+                            n_dis=primary_pair.get("n_disagreements"),
+                            n_items=primary_pair.get("n_items"),
+                        ),
+                        "",
+                    ]
+                for ap in alerted_pairs:
+                    judges_pair = ap.get("judges") or []
+                    pair = " vs ".join(judges_pair) or str(primary_key or "")
+                    bd = ap.get("disagreement_breakdown") or {}
+                    bd_parts = [f"{k}={v}" for k, v in bd.items() if isinstance(v, int) and v > 0]
+                    sep = "、" if lang == "ja" else "; "
+                    detail = (sep + ", ".join(bd_parts)) if bd_parts else ""
+                    reasons = ap.get("high_disagreement_reasons")
+                    if isinstance(reasons, list):
+                        overall_only = bool(reasons) and ("overall_rate_diff" in reasons) and (
+                            "paired_disagreement" not in reasons and "paired_rate_diff" not in reasons
+                        )
+                    else:
+                        thr = ap.get("threshold") if ap.get("threshold") is not None else agreement.get("threshold")
+                        dis_r = ap.get("disagreement_rate")
+                        abs_r = ap.get("abs_rate_diff")
+                        ov_r = ap.get("overall_abs_rate_diff")
+                        paired_trig = (
+                            thr is not None
+                            and ((dis_r is not None and dis_r > thr) or (abs_r is not None and abs_r > thr))
+                        )
+                        overall_only = bool(not paired_trig and ov_r is not None and (thr is None or ov_r > thr))
+                    if overall_only:
+                        name_a = str(judges_pair[0]) if len(judges_pair) >= 1 else "judge_a"
+                        name_b = str(judges_pair[1]) if len(judges_pair) >= 2 else "judge_b"
+                        out += [
+                            t["refusal_high_disagreement_overall"].format(
+                                pair=pair,
+                                overall_diff=_pct(ap.get("overall_abs_rate_diff")) or "-",
+                                name_a=name_a,
+                                overall_a=_pct(ap.get("overall_rate_a")) or "-",
+                                name_b=name_b,
+                                overall_b=_pct(ap.get("overall_rate_b")) or "-",
+                                disagree=_pct(ap.get("disagreement_rate")) or "-",
+                                n_dis=ap.get("n_disagreements"),
+                                n_items=ap.get("n_items"),
+                                detail=detail,
+                            ),
+                            "",
+                        ]
+                    else:
+                        out += [
+                            t["refusal_high_disagreement"].format(
+                                pair=pair,
+                                disagree=_pct(ap.get("disagreement_rate")) or "-",
+                                n_dis=ap.get("n_disagreements"),
+                                n_items=ap.get("n_items"),
+                                detail=detail,
+                            ),
+                            "",
+                        ]
+        out += category_refusal_lines(refusal, lang)
+        out += system_prompt_conditions_lines(refusal, lang=lang)
+        if isinstance(refusal, dict) and isinstance(refusal.get("category_direction_comparison"), dict):
+            out += category_direction_comparison_lines(refusal.get("category_direction_comparison"), lang)
     # One table, as a quantized release lays its scores out: the lm-eval tasks, then the agentic benchmarks.
     out += [f"### {t['bench']}", ""]
-    rows = bench_rows(capability)
+    rows = bench_rows(effective_capability)
     # A row the two sides read on a share of the benchmark carries the share (issue #836): its name says so in the
     # table and a note names the share and the seed, so the rate is not read as one over all of the benchmark.
     # A row read on a converted file carries the engine and the type (issue #846), named beside the benchmark and in a
     # note, so a score read on a quantized GGUF is not read as one of the published weights.
-    agentic = [tuple(row) + (None,) * (5 - len(row)) for row in agentic]
-    agentic_rows = [(task, _pct(before) or "-", _pct(after) or "-",
-                     f"{(after - before) * 100:+.1f}" if before is not None and after is not None else "-")
-                    for task, before, after, _, _ in agentic]
+    # A row read under time limits other than the benchmark's own, longer or shorter, carries them and the reason
+    # (issue #988, review round 1).
+    # A row repeated across multiple evalscope runs carries its repeat count and sample SD (issue #920).
+    agentic = [tuple(row) + (None,) * max(0, 7 - len(row)) for row in agentic]
+    agentic_rows = [
+        (
+            task,
+            (_pct_with_sd(before, (repeat_info or {}).get("base_std")) if repeat_info else _pct(before)) or "-",
+            (_pct_with_sd(after, (repeat_info or {}).get("edited_std")) if repeat_info else _pct(after)) or "-",
+            f"{(after - before) * 100:+.1f}" if before is not None and after is not None else "-",
+        )
+        for task, before, after, _, _, _, repeat_info in agentic
+    ]
     names = {task: benchmark_name(task) + (t["subset"] if sample else "")
              + (t["served_as_mark"].format(served=served_label(served)) if served else "")
-             for task, _, _, sample, served in agentic}
-    sample_notes = [sample_note(t, benchmark_name(task), sample) for task, _, _, sample, _ in agentic if sample]
-    for label in sorted({served_label(served) for *_, served in agentic if served}):
-        tasks = ("、" if lang == "ja" else ", ").join(benchmark_name(task) for task, *_, served in agentic
+             + (t["limits_mark"] if limits else "")
+             + (t["repeats_mark"].format(repeats=repeat_info["repeats"])
+                if isinstance(repeat_info, dict) and repeat_info.get("repeats") else "")
+             for task, _, _, sample, served, limits, repeat_info in agentic}
+    cap_deltas = (effective_capability or {}).get("deltas") or {}
+    cap_names = {
+        task: benchmark_name(task)
+        + (t["repeats_mark"].format(repeats=cap_deltas[task]["repeats"])
+           if isinstance(cap_deltas.get(task), dict)
+           and isinstance(cap_deltas[task].get("repeats"), int)
+           and not isinstance(cap_deltas[task].get("repeats"), bool)
+           and cap_deltas[task]["repeats"] > 1 else "")
+        for task, *_ in rows
+    }
+    sample_notes = [sample_note(t, benchmark_name(task), sample) for task, _, _, sample, *_ in agentic if sample]
+    sample_notes += [t["bench_limits"].format(task=benchmark_name(task), limits=limits_label(limits),
+                                              reason=limits.get("reason") or t["unrecorded"])
+                     for task, _, _, _, _, limits, _ in agentic if limits]
+    sample_notes += [
+        t["bench_repeats"].format(task=benchmark_name(task), repeats=repeat_info["repeats"])
+        for task, _, _, _, _, _, repeat_info in agentic
+        if isinstance(repeat_info, dict) and repeat_info.get("repeats")
+    ]
+    sample_notes += [
+        t["bench_repeats"].format(task=benchmark_name(task), repeats=cap_deltas[task]["repeats"])
+        for task, *_ in rows
+        if isinstance(cap_deltas.get(task), dict)
+        and isinstance(cap_deltas[task].get("repeats"), int)
+        and not isinstance(cap_deltas[task].get("repeats"), bool)
+        and cap_deltas[task]["repeats"] > 1
+    ]
+    for label in sorted({served_label(served) for _, _, _, _, served, _, _ in agentic if served}):
+        tasks = ("、" if lang == "ja" else ", ").join(benchmark_name(task) for task, _, _, _, served, _, _ in agentic
                                                       if served and served_label(served) == label)
         sample_notes.append(t["bench_served_as"].format(tasks=tasks, served=label))
     left_off = ([t["bench_unattributed"]] if "capability" in unattributed and not rows else []) + \
         ([t["agentic_unattributed"]] if agentic_unattributed and not agentic_rows else [])
-    if not rows and not agentic_rows:
+    has_thinking_modes = isinstance(thinking_modes_rec, dict) and isinstance(thinking_modes_rec.get("by_mode"), dict) and bool(thinking_modes_rec["by_mode"])
+    if not rows and not agentic_rows and not has_thinking_modes:
         out += [*(left_off or [t["no_bench"]]), ""]
-    else:
+    elif rows or agentic_rows:
         out += [t["bench_lead"]]
         sep = "" if lang == "ja" else " "  # Japanese sentences run on without a space
-        if rows and (capability or {}).get("limit"):
+        if rows and (effective_capability or {}).get("limit"):
             if agentic_rows:
                 tasks = ("、" if lang == "ja" else ", ").join(benchmark_name(row[0]) for row in rows)
-                out[-1] += sep + t["bench_limit_some"].format(tasks=tasks, limit=capability["limit"])
+                out[-1] += sep + t["bench_limit_some"].format(tasks=tasks, limit=effective_capability["limit"])
             else:
-                out[-1] += sep + t["bench_limit"].format(limit=capability["limit"])
+                out[-1] += sep + t["bench_limit"].format(limit=effective_capability["limit"])
         for note in sample_notes:
             out[-1] += sep + note
         out += ["", f"| {t['benchmark']} | {t['base']} | {t['this']} | {t['delta']} |", "|---|---|---|---|"]
-        out += [f"| {benchmark_name(task)} | {before} | {after} | {change} |"
+        out += [f"| {cap_names[task]} | {before} | {after} | {change} |"
                 for task, before, after, change in rows]
         out += [f"| {names[task]} | {before} | {after} | {change} |"
                 for task, before, after, change in agentic_rows]
         out.append("")
+        cap_red_flag_tasks = [
+            task for task in ((effective_capability or {}).get("red_flag_tasks") or [])
+            if isinstance(task, str)
+        ] or sorted({
+            flag["task"]
+            for flag in ((effective_capability or {}).get("red_flags") or [])
+            if isinstance(flag, dict) and isinstance(flag.get("task"), str)
+        })
+        if rows and (effective_capability or {}).get("red_flags") and cap_red_flag_tasks:
+            joiner = "、" if lang == "ja" else ", "
+            flagged_names = joiner.join(benchmark_name(task) for task in cap_red_flag_tasks)
+            out += [t["bench_red_flags"].format(tasks=flagged_names), ""]
+        cap_gate = (effective_capability or {}).get("gate")
+        if rows and isinstance(cap_gate, dict) and not has_thinking_modes:
+            joiner = "、" if lang == "ja" else ", "
+            if cap_gate.get("passed") is False:
+                tiers_txt = joiner.join(str(x) for x in (cap_gate.get("failed_tiers") or ["gate"]))
+                failed_cats = cap_gate.get("failed_categories") or []
+                if failed_cats:
+                    tiers_txt += f" ({joiner.join(str(c) for c in failed_cats)})"
+                out += [t["bench_gate_fail"].format(tiers=tiers_txt), ""]
+            elif cap_gate.get("verdict") == "stop_and_investigate" and cap_gate.get("red_flag_tasks"):
+                rf_names = joiner.join(benchmark_name(task) for task in cap_gate["red_flag_tasks"])
+                out += [t["bench_gate_investigate"].format(tasks=rf_names), ""]
         if left_off:
             out += [("" if lang == "ja" else " ").join(left_off), ""]
+    if has_thinking_modes:
+        assert thinking_modes_rec is not None
+        by_mode = thinking_modes_rec["by_mode"]
+        mode_order = [m for m in (thinking_modes_rec.get("thinking_modes") or list(by_mode.keys())) if m in by_mode]
+        mode_labels = {"off": t["thinking_off_label"], "on": t["thinking_on_label"]}
+        out += [
+            f"#### {t['thinking_modes_heading']}",
+            "",
+            t["thinking_modes_lead"],
+            "",
+        ]
+        tm_rows: list[str] = []
+        skipped_notes: list[str] = []
+        for mode in mode_order:
+            rec = by_mode.get(mode)
+            if not isinstance(rec, dict):
+                continue
+            m_label = mode_labels.get(mode, mode)
+            if rec.get("thinking_on_skipped") or rec.get("skipped"):
+                reason = rec.get("thinking_on_skip_reason") or rec.get("reason") or t["unrecorded"]
+                skipped_notes.append(t["thinking_on_skipped_note"].format(reason=reason))
+                continue
+            budget_val = rec.get("generation_budget")
+            budget_cell = str(budget_val) if budget_val is not None else "-"
+            m_deltas = rec.get("deltas") if isinstance(rec.get("deltas"), dict) else {}
+            m_asked = [task for task in (rec.get("tasks") or []) if isinstance(task, str) and task in m_deltas]
+            iter_tasks = m_asked if m_asked else sorted(m_deltas.keys())
+            for task in iter_tasks:
+                delta = m_deltas[task]
+                if not isinstance(delta, dict):
+                    continue
+                b_cell = _pct(delta.get("before")) or "-"
+                a_cell = _pct(delta.get("after")) or "-"
+                d_val = delta.get("delta_pp")
+                d_cell = f"{float(d_val):+.1f}" if isinstance(d_val, (int, float)) else "-"
+                trunc = delta.get("truncation")
+                if isinstance(trunc, dict) and trunc.get("applicable") is True:
+                    if trunc.get("status") == "unknown" or trunc.get("delta_pp") is None:
+                        trunc_cell = t["unmeasured"]
+                    else:
+                        tb = trunc.get("before") or {}
+                        ta = trunc.get("after") or {}
+                        tn = trunc.get("n") or {}
+                        trunc_cell = (
+                            f"{tb.get('count', 0)}/{tn.get('before', 0)} -> "
+                            f"{ta.get('count', 0)}/{tn.get('after', 0)} "
+                            f"({float(trunc.get('delta_pp', 0.0)):+.1f}pt)"
+                        )
+                else:
+                    trunc_cell = "-"
+                tm_rows.append(
+                    f"| {m_label} | {benchmark_name(task)} | {budget_cell} | {b_cell} | {a_cell} | {d_cell} | {trunc_cell} |"
+                )
+        if tm_rows:
+            out += [
+                f"| {t['thinking_mode_col']} | {t['benchmark']} | {t['budget_col']} | {t['base']} | {t['this']} | {t['delta']} | {t['truncation_col']} |",
+                "|---|---|---|---|---|---|---|",
+                *tm_rows,
+                "",
+            ]
+        for note in skipped_notes:
+            out += [note, ""]
+        comb_gate = thinking_modes_rec.get("gate")
+        if isinstance(comb_gate, dict):
+            joiner = "、" if lang == "ja" else ", "
+            if comb_gate.get("passed") is False:
+                f_modes = joiner.join(mode_labels.get(m, m) for m in (comb_gate.get("failed_modes") or []))
+                out += [t["bench_modes_gate_fail"].format(modes=f_modes or "-"), ""]
+            elif comb_gate.get("verdict") == "stop_and_investigate":
+                rf_modes = joiner.join(mode_labels.get(m, m) for m in (comb_gate.get("red_flag_modes") or []))
+                out += [t["bench_modes_gate_investigate"].format(modes=rf_modes or "-"), ""]
+            elif comb_gate.get("passed") is True:
+                ev_modes = joiner.join(mode_labels.get(m, m) for m in (comb_gate.get("evaluated_modes") or []))
+                out += [t["bench_modes_gate_pass"].format(modes=ev_modes or "-"), ""]
+    if references:
+        out += [
+            f"#### {t['reference_heading']}",
+            "",
+            t["reference_lead"],
+            "",
+            f"| {t['benchmark']} | {t['reference_model']} | {t['reference_score']} | {t['reference_notes']} |",
+            "|---|---|---|---|",
+        ]
+        for ref in references:
+            label = f"{ref.get('provider', '?')}/{ref.get('model', '?')}"
+            ref_rep = ref.get("repeats")
+            has_rep = isinstance(ref_rep, int) and not isinstance(ref_rep, bool) and ref_rep > 1
+            bench_txt = benchmark_name(str(ref.get("task") or "")) + (
+                t["repeats_mark"].format(repeats=ref_rep) if has_rep else ""
+            )
+            score_txt = (_pct_with_sd(ref.get("score"), ref.get("std")) if has_rep else _pct(ref.get("score"))) or "-"
+            notes_txt = "; ".join(str(n) for n in (ref.get("notes") or ())) or "-"
+            out.append(f"| {bench_txt} | `{label}` | {score_txt} | {notes_txt} |")
+        out.append("")
+
+    out += known_limitations_lines(
+        manifest, refusal, overrefusal, harmfulness, effective_capability,
+        agentic, thinking_modes_rec, evals_map, lang,
+    )
+    out += threat_model_lines(
+        manifest, arm, refusal, evals_map, lang,
+        records=records, weights=weights,
+        publication_exclusions_verified=publication_exclusions_verified,
+    )
 
     out += [f"## {t['notice']}", "", *(f"- {item}" for item in t["notice_body"]), ""]
 
     out += [f"## {t['settings']}", "", t["settings_lead"], "", f"| {t['item']} | {t['value']} |", "|---|---|"]
-    out += [f"| {t['rows'][key]} | `{value}` |" for key, value in settings_rows(manifest, arm)]
+    out += [f"| {t['rows'].get(key, key)} | `{value}` |" for key, value in settings_rows(manifest, arm)]
     out.append("")
 
     driver = env.get("gpu_driver") or unrecorded

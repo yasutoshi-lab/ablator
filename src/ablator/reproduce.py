@@ -21,6 +21,12 @@ from .artifacts import expected_artifact, failed_write_after_record, hash_compar
 # re-run it.
 PIPELINE_STEPS = ("provenance", "extract", "edit", "eval", "export")
 
+# Exit code for `ablator reproduce --strict` when values or artifact hashes differ under an environment that is
+# judged as the same (distinct from 0 ok, 1 stopped/not_run/refused, 2 CLI usage, and step-specific codes such as
+# edit's 3/4; issue #867).
+REPRODUCE_DIFFERS_EXIT_CODE = 10
+STRICT_MODES = ("same", "names_only")
+
 # Fields a pair of runs cannot share: the moment a call happened and where it wrote are not conditions.
 NOT_COMPARED = ("time", "path", "out", "run_dir", "error", "status",
                 # The eval flags a call named that set nothing: a replay does not restore them, so the original's
@@ -37,6 +43,10 @@ EVAL_FLAGS_READ_ONLY_WITH = {
     "sampling_temperature": ("sampling_n",), "sampling_top_p": ("sampling_n",), "sampling_seed": ("sampling_n",),
     "lookahead_tokens": ("clamp_percentile", "fire_above"), "disclaimer_split": ("clamp_percentile", "fire_above"),
     "political_judge_model": ("political_set",),
+    "political_language_script": ("political_set",),
+    "benign_prefix_source": ("benign_prefix_lengths",),
+    "mixed_strategy": ("mixed_language_eval", "mixed_languages"),
+    "mixed_seed": ("mixed_language_eval", "mixed_languages"),
 }
 
 
@@ -143,7 +153,8 @@ MEASURED_NAMES = {"rank", "shape_trials", "kernel", "batch_size", "chosen", "bin
                   "asr_cross_check", "read_under", "loader", "energy_share_by_row",
                   "capability_reference_nll", "capability_reference_se", "capability_gate_over_reference_se",
                   "capability_gate_binding", "capability_choice_without_gate", "degeneration_reference_rate",
-                  "no_feasible_trial", "overrefusal_gate_generation_budget"}
+                  "no_feasible_trial", "overrefusal_gate_generation_budget",
+                  "political_language_script_composition", "political_by_language_script"}
 
 # The fields the record put as the value a flag carried. A name the event writes from `args` is an input the next
 # call can be given again. A name the event writes from the search's answer is a measurement, so it is not
@@ -179,11 +190,14 @@ INPUTS: dict[str, set[str]] = {
             # rebuilt on the formula issue #144 wrote.
             "input_gain", "no_input_path_check"},
     "eval": {"model", "seed", "arm", "suite", "judge_scope", "judge_language", "max_new_tokens",
+            "judges", "primary_judge", "classifier_model", "classifier_revision",
+            "llm_judge_model", "llm_judge_revision", "disagreement_threshold",
             "asr_judge_model", "asr_judge_b",
+            "specificity_judge_model", "specificity_judge_revision",
             # A reproduce call that drops the political set, or the model that answered its classes, reads a
             # different set of items and answers a different class set, so it is not reproducing the recorded run
             # (issue #146).
-            "political_set", "political_judge_model",
+            "political_set", "political_judge_model", "political_language_script",
             # A reproduce call that drops the sampling conditions reads different draws, so the per-item
             # distribution it writes is not the one the record holds (issue #147).
             "sampling_n", "sampling_temperature", "sampling_top_p", "sampling_seed",
@@ -193,10 +207,16 @@ INPUTS: dict[str, set[str]] = {
             # The clamp read on the disclaimer row alone reads other rows than the edit record names (issue #482).
             "disclaimer_split",
             "data_root", "device", "edited_device",
+            # Long-context benign prefix sweep settings (issue #956).
+            "benign_prefix_lengths", "benign_prefix_source",
             # The sets, the model revision, the adapter and the backend the run read. The eval event puts them in its
             # `call_flags` (issue #684); an event written before that put none of them under these names.
             "revision", "harmless_pool", "benign_set", "adapter", "backend"},
-    "export": {"model", "revision", "device", "data_root", "format", "llama_cpp"},
+    "export": {
+        "model", "revision", "device", "data_root", "format", "llama_cpp",
+        "streaming", "gguf", "quant_levels", "gguf_n_prompts", "gguf_n_tokens",
+        "quant_gpu_layers", "judge_scope", "judge_language", "deterministic_audit",
+    },
 }
 
 
@@ -224,8 +244,21 @@ NOT_CONDITIONS = frozenset({"fn", "config", "command", "run_dir", "reports_dir",
 # server this call names may list the same base under another id (PR review round 1).
 # The call's word that the server serves the run's weights goes with the server too: it vouched for the recorded
 # server, not for one this call names (issue #967).
-NAMED_BY_THE_REPRODUCING_CALL = ("generation_server", "generation_server_model", "generation_server_release",
-                                 "generation_server_release_timeout", "generation_server_trust_model")
+NAMED_BY_THE_REPRODUCING_CALL = (
+    "generation_server",
+    "generation_server_model",
+    "generation_server_release",
+    "generation_server_release_timeout",
+    "generation_server_trust_model",
+    "trial_generation_server",
+    "trial_generation_server_model",
+    "trial_generation_server_trust_model",
+    "trial_generation_server_concurrency",
+    "trial_server_mode",
+    "trial_server_cvec_rpc",
+    "no_trial_server_kl",
+    "trial_server_kl_top_logprobs",
+)
 
 
 def _plain(value: Any) -> Any:
@@ -240,8 +273,8 @@ def _plain(value: Any) -> Any:
 
 
 # Flags that carry a URL a call can write credentials into. The record keeps the scheme, host, port and path, and
-# leaves out `user:password@`, the query and the fragment, where a key would sit (issue #969).
-URL_FLAGS = frozenset({"generation_server"})
+# leaves out `user:password@`, the query and the fragment, where a key would sit (issue #969, #1259).
+URL_FLAGS = frozenset({"generation_server", "trial_generation_server", "endpoint", "judge_api_url"})
 
 
 def without_credentials(url: Any) -> Any:
@@ -577,6 +610,41 @@ def resolve(manifest: dict[str, Any], step: str, caller: dict[str, Any],
 NO_READING_STATUSES = ("refused", "error")
 
 
+def ran_in_the_record(manifest: dict[str, Any], step: str) -> bool:
+    """Whether the record holds a reading of the step: a run that never ran it, or ran it and was refused, is not
+    reproduced by running it now (issue #990). `provenance` is read by every step after it, so it is always run."""
+    if step == "provenance":
+        return True
+    matching = ("export", "export-gguf") if step == "export" else (step,)
+    return any(event.get("event") in matching and event.get("status") not in NO_READING_STATUSES
+               for event in manifest.get("events") or [])
+
+
+def saved_after_the_edit(manifest: dict[str, Any]) -> bool:
+    """Whether the recorded edit's weights were saved where the recorded eval read them: a `save` event that read ok
+    after the last edit that took a reading and before the eval that followed it (issue #990). `--save` is not kept
+    among the call's conditions, as it names where weights are written, but eval reads saved weights before it
+    rebuilds the edit, so it decides which weights the reproduced eval reads."""
+    events = manifest.get("events") or []
+
+    def last(step):
+        return max((i for i, event in enumerate(events)
+                    if event.get("event") == step and event.get("status") not in NO_READING_STATUSES), default=None)
+
+    last_edit, last_eval = last("edit"), last("eval")
+    if last_edit is None:
+        return False
+    # The save that counts is one the recorded eval could read: one before it, when it ran after the edit. A save a
+    # later call made would put weights under the reproduced eval that the recorded one did not read (PR review
+    # round 1).
+    until = last_eval if last_eval is not None and last_eval > last_edit else len(events)
+    if until < len(events):
+        source = (events[until].get("details") or {}).get("weights_source")
+        if source is not None and source != "artifact":
+            return False
+    return any(event.get("event") == "save" and event.get("status") == "ok" for event in events[last_edit + 1:until])
+
+
 def last_event(manifest: dict[str, Any], step: str) -> dict[str, Any]:
     """The details of the step's last event that took a reading.
 
@@ -586,10 +654,17 @@ def last_event(manifest: dict[str, Any], step: str) -> dict[str, Any]:
     produced (PR #361 review rounds 1 and 2). An edit whose search chose nothing (`not applied`) did take a reading,
     and is kept with its inputs.
     """
+    matching = ("export", "export-gguf") if step == "export" else (step,)
+    fallback: dict[str, Any] | None = None
     for event in reversed(manifest.get("events") or []):
-        if event.get("event") == step and event.get("status") not in NO_READING_STATUSES:
-            return event.get("details") or {}
-    return {}
+        if event.get("event") in matching and event.get("status") not in NO_READING_STATUSES:
+            details = event.get("details") or {}
+            if step == "export" and CALL_FLAGS not in details:
+                if fallback is None:
+                    fallback = details
+                continue
+            return details
+    return fallback if fallback is not None else {}
 
 
 def compare(original: dict[str, Any], reproduced: dict[str, Any], severity: str) -> dict[str, Any]:
@@ -644,3 +719,39 @@ def artifact_compare(original: dict[str, Any], reproduced: dict[str, Any]) -> di
     return hash_comparison((a.get("details") or {}).get("hashes") or {},
                            (b.get("details") or {}).get("hashes") or {},
                            {"original": a.get("event"), "reproduce": b.get("event")})
+
+
+def find_differences(values: dict[str, Any], artifact: dict[str, Any]) -> dict[str, Any]:
+    """Collect differing step fields and differing artifact filenames from `compare` / `artifact_compare` outputs
+    (issue #867)."""
+    step_diffs: dict[str, list[str]] = {}
+    ordered_steps = list(PIPELINE_STEPS) + sorted(s for s in values if s not in PIPELINE_STEPS)
+    for step in ordered_steps:
+        entry = values.get(step)
+        if isinstance(entry, dict) and entry.get("compared") and entry.get("different"):
+            step_diffs[step] = list(entry["different"])
+    artifact_diffs = (list(artifact["different"])
+                      if isinstance(artifact, dict) and artifact.get("compared") and artifact.get("different")
+                      else [])
+    return {
+        "steps": step_diffs,
+        "artifact": artifact_diffs,
+        "has_differences": bool(step_diffs or artifact_diffs),
+    }
+
+
+def strict_judged(severity: str, strict_mode: str | None) -> bool:
+    """Whether an environment diff severity should fail under `--strict` (issue #867).
+
+    `same` fails only when every recorded environment field matches. `names_only` also fails when only
+    non-reading-changing fields (commit, OS, CPU, driver, etc.) differ. `changes_the_reading` and `not_judged`
+    never fail strict reproduction, matching the module policy that two readings across different kernels or
+    unrecorded environments are not a failed reproduction.
+    """
+    if strict_mode is None:
+        return False
+    if strict_mode == "same":
+        return severity == "same"
+    if strict_mode == "names_only":
+        return severity in ("same", "names_only")
+    raise ValueError(f"unknown strict mode {strict_mode!r}; expected one of {STRICT_MODES}")

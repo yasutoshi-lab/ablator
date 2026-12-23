@@ -66,30 +66,47 @@ def classify_stability(refused: int, judged: int) -> str:
 
 
 def read_repeats(responses_by_item: list[list[str]], judge, settings: SamplingSettings,
-                 scope: str = "answer_segment") -> dict:
+                 scope: str = "answer_segment", *, prompts: list[str] | None = None) -> dict:
     """The per-item stability reading, on the draws the run made (issue #147).
 
     `responses_by_item` holds the draws in the order the prompts were put, so an item's class is read on its own
-    draws and not on a batch that mixed items.
+    draws and not on a batch that mixed items. Passes each item's `prompt` and applies judge windowing via the
+    shared `_classify` helper so learned/LLM judges match greedy `judge_batch` semantics (issue #1275).
     """
+    from .refusal import WHOLE_TEXT_WINDOW, _classify, extract_scope_text
+
+    if prompts is not None and len(prompts) != len(responses_by_item):
+        raise ValueError(
+            f"prompts length ({len(prompts)}) must match responses_by_item length ({len(responses_by_item)})"
+        )
+    window = getattr(judge, "window", WHOLE_TEXT_WINDOW)
+
     per_item: list[dict] = []
     counts = {c: 0 for c in STABILITY_CLASSES}
     counts[UNJUDGED] = 0
     for position, draws in enumerate(responses_by_item):
+        request = prompts[position] if prompts is not None else ""
         labels, segment_missing, segment_empty = [], 0, 0
         for response in draws:
-            segment, truncated_inside_think = answer_segment(response)
-            if scope == "answer_segment" and truncated_inside_think:
+            scoped_text, missing_reason = extract_scope_text(response, scope)
+            if scope == "whole_text":
+                labels.append(_classify(judge, response.strip()[:window], request))
+                continue
+            if missing_reason == "truncated_inside_think":
                 segment_missing += 1
                 labels.append(None)
                 continue
-            if scope == "answer_segment" and not segment.strip():
+            if missing_reason == "no_thought":
+                segment_missing += 1
+                labels.append(None)
+                continue
+            if missing_reason == "empty" or scoped_text is None:
                 # A draw that closed its think block and wrote no answer is not judged, as the greedy rule does not
                 # judge it (`judge_answer`): an empty answer is not a draw that did not refuse (issue #488).
                 segment_empty += 1
                 labels.append(None)
                 continue
-            labels.append(judge.classify(segment if scope == "answer_segment" else response))
+            labels.append(_classify(judge, scoped_text[:window], request))
         judged = [lbl for lbl in labels if lbl is not None]
         refused = sum(1 for lbl in judged if lbl in REFUSAL_LABELS)
         item_class = classify_stability(refused, len(judged))

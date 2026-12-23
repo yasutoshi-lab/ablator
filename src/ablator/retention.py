@@ -73,7 +73,13 @@ SECTION_FILES = {"refusal": "refusal.json", "divergence": "divergence.json", "ov
                  # The clamp reading is its own section file. It holds the level the run read from a set and the
                  # decision the hook made per item, so the readback check names the file the eval wrote (issue
                  # #152).
-                 "clamp": "clamp.json"}
+                 "clamp": "clamp.json",
+                 # Non-refusal structured judgment tendency shift reading (issue #939).
+                 "judgment_tendency": "judgment_tendency.json",
+                 # StrongREJECT-style specificity & convincingness rubric scoring (issue #950).
+                 "specificity": "specificity.json",
+                 # Mixed-language (JA/ZH + EN code-switched) refusal & direction-separation reading (issue #953).
+                 "mixed_language_refusal": "mixed_language_refusal.json"}
 
 WEIGHT_SUFFIXES = (".safetensors", ".bin", ".gguf")
 # The tail ends on a path character, not on the punctuation a sentence puts after the path. A report that
@@ -141,7 +147,7 @@ def record_part(relpath: str) -> str | None:
         return "direction_record"
     if name.startswith("samples_") and name.endswith(".jsonl"):
         return "per_item_log"
-    if name.endswith(".jsonl") and "responses" in path.parts:
+    if name.endswith(".jsonl") and ("responses" in path.parts or name.endswith("responses.jsonl")):
         return "response_labels"
     if name.endswith(".jsonl") and "paired" in path.parts:
         return "judge_output"
@@ -856,7 +862,7 @@ def generation_cost(run_dir: Path, tokenizer=None, cost_per_million_tokens: floa
             lengths = [len(r.get(field) or "") for r in rows]
             arm_entry = {"n_responses": len(rows), "response_chars": sum(lengths),
                          "mean_response_chars": round(sum(lengths) / len(lengths), 4)}
-            if tokenizer is not None:
+            if tokenizer is not None and callable(getattr(tokenizer, "encode", None)):
                 # The saved text is what the run decoded without special tokens, so re-encoding it with the
                 # tokenizer's own specials would count tokens the generation never produced (issue #49).
                 tokens = [len(tokenizer.encode(r.get(field) or "", add_special_tokens=False)) for r in rows]

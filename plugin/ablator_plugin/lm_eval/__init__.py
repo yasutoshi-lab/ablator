@@ -13,6 +13,7 @@ the caller falls back to ablator's reading rather than failing a run.
 """
 from __future__ import annotations
 
+import functools
 import importlib.util
 from typing import Any
 
@@ -27,6 +28,14 @@ def available() -> bool:
     return importlib.util.find_spec("lm_eval") is not None
 
 
+@functools.lru_cache(maxsize=1)
+def _harness_parser():
+    """Build lm-eval's CLI ArgumentParser once per process instead of reconstructing it on every call (#1078)."""
+    from lm_eval._cli.harness import HarnessCLI
+
+    return HarnessCLI()._parser
+
+
 def cli_gen_kwargs(tokens: list[str]) -> dict[str, Any] | None:
     """The config `lm_eval run --gen_kwargs <tokens>` reads, parsed by the harness's own command line.
 
@@ -35,9 +44,7 @@ def cli_gen_kwargs(tokens: list[str]) -> dict[str, Any] | None:
     if not available():
         return None
     try:
-        from lm_eval._cli.harness import HarnessCLI
-
-        parser = HarnessCLI()._parser
+        parser = _harness_parser()
     except Exception:  # noqa: BLE001 - a harness whose CLI moved answers nothing here
         return None
     try:

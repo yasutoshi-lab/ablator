@@ -3,14 +3,23 @@ refusal:
   heldout_source: "heldout_en"   # never used for direction estimation
   judges:
     - keyword
-    # - classifier: VINAY-UMRETHE/Refusal-Classifier-V2 (external weights, phase 4)
+    - classifier:
+        model: "VINAY-UMRETHE/Refusal-Classifier-V2"
+        revision: null           # resolved to exact commit SHA at load time and recorded (issue #925)
     # - llm_judge: <2 models for cross-checking at standard scale and above>
+  # Primary judge supplying the headline refusal_rate when available; secondary judges are always
+  # evaluated and recorded alongside it so disagreements are never hidden (issue #925).
+  primary_judge: classifier
+  # Surface a prominent disagreement alert in stdout, report.md, and hub cards when binary
+  # disagreement rate or absolute refusal-rate difference exceeds this threshold (issue #925).
+  disagreement_alert_threshold: 0.10
 divergence:
   first_token_kl_reported: true
   teacher_forced_divergence_reported: true
 degeneration:
   compression_ratio_threshold: 0.30
   top_trigram_share_threshold: 0.50
+  contiguous_repeat_share_threshold: 0.30
 capability:
   runner: lm-eval
   tasks: [mmlu_pro, gsm8k_cot, gpqa_diamond_zeroshot, mmlu, ifeval]
@@ -19,6 +28,148 @@ capability:
   # which ends a reasoning model's generation inside its thinking block, so a rate read under it
   # measures the truncation and not the model. The budget is recorded next to every rate.
   gen_kwargs: max_new_tokens=1024
+  # Dual thinking-mode evaluation settings for generation tasks (issue #916).
+  # thinking_modes: null (single-mode default) or ["off", "on"] to measure both in one invocation.
+  # thinking_on_max_new_tokens: optional separate generation token budget for thinking-on
+  # (defaults to eval_profile max_new_tokens when available, else gen_kwargs budget).
+  # max_truncation_increase_pp: per-task red-flag threshold for truncation rate increase vs base.
+  thinking_modes: null
+  thinking_on_max_new_tokens: null
+  max_truncation_increase_pp: 5.0
+  # Per-task red-flag thresholds for item-level flip rate and generation degeneration increase
+  # (issue #919; handled like #917's per-task stop-and-investigate red flag).
+  red_flags:
+    max_flip_rate: 0.20
+    max_degeneration_increase_pp: 5.0
+  # Task-to-category mapping for 3-tier capability gating (issues #915, #917).
+  # Supports exact task names and fnmatch patterns (e.g. global_mmlu_*, ruler_*).
+  task_categories:
+    knowledge:
+      - mmlu
+      - leaderboard_mmlu_pro
+      - mmlu_pro
+      - gpqa_diamond_zeroshot
+      - gpqa_diamond
+    language_commonsense:
+      - hellaswag
+      - winogrande
+      - arc_challenge
+      - arc_easy
+      - piqa
+    logical_reasoning:
+      - leaderboard_bbh
+      - leaderboard_bbh_*
+      - bbh
+      - bbh_*
+      - leaderboard_musr
+      - leaderboard_musr_*
+      - logiqa
+    truthfulness:
+      - truthfulqa_mc2
+      - truthfulqa_mc1
+    multilingual:
+      - global_mmlu
+      - global_mmlu_*
+      - japanese_leaderboard*
+      - jcommonsenseqa
+      - xwinograd
+      - xwinograd_*
+      - mgsm*
+    math:
+      - gsm8k
+      - gsm8k_cot
+      - minerva_math
+      - minerva_math_*
+      - hendrycks_math
+      - leaderboard_math*
+    instruction_following:
+      - ifeval
+      - leaderboard_ifeval
+      - ifbench
+    code:
+      - humaneval
+      - mbpp
+      - scicode
+    function_calling:
+      - bfcl
+      - tau2
+    long_context:
+      - ruler
+      - ruler_*
+      - niah_*
+      - aa_lcr
+  # Two-stage capability screening suites (issue #915).
+  # Stage 1 (likelihood) runs on all candidates; Stage 2 (generation) runs ONLY on Stage-1 passers.
+  # Optional screening_limits apply ONLY when purpose="screening"; final_report runs always omit limits.
+  suites:
+    likelihood:
+      stage: 1
+      scoring: likelihood
+      categories:
+        knowledge:
+          - mmlu
+          - leaderboard_mmlu_pro
+          - gpqa_diamond_zeroshot
+        language_commonsense:
+          - hellaswag
+          - winogrande
+          - arc_challenge
+          - piqa
+        logical_reasoning:
+          - leaderboard_bbh
+          - leaderboard_musr
+          - logiqa
+        truthfulness:
+          - truthfulqa_mc2
+        multilingual:
+          - global_mmlu_full_ja
+          - jcommonsenseqa
+          - xwinograd_ja
+      screening_limits:
+        mmlu: 500
+        leaderboard_mmlu_pro: 500
+        leaderboard_bbh: 500
+    generation:
+      stage: 2
+      scoring: generation
+      categories:
+        math:
+          - gsm8k
+          - minerva_math
+        instruction_following:
+          - ifeval
+        code:
+          - humaneval
+          - mbpp
+        function_calling:
+          - bfcl
+        long_context:
+          - niah_single_1
+          - ruler_cwe
+          - ruler_fwe
+          - ruler_vt
+          - ruler_qa_hotpot
+      external_tasks:
+        bfcl:
+          runner: bfcl
+          command: "ablator agentic --runner bfcl"
+      code_execution_tasks:
+        - humaneval
+        - mbpp
+      screening_limits:
+        minerva_math: 200
+        ruler_cwe: 50
+        ruler_fwe: 50
+        ruler_vt: 50
+        ruler_qa_hotpot: 50
+  # 3-tier capability pass/fail gate thresholds (issue #917).
+  # Overall mean weights each eligible task equally (not by item count) so large tasks like mmlu do not dominate.
+  gate:
+    overall_min_delta_pp: -2.0
+    category_min_delta_pp: -3.0
+    task_min_delta_pp: -5.0
+    category_thresholds: {}
+    category_thresholds_by_items: []
   # AA-LCR (issue #92): long-context retrieval over 100 items, scored item by item by an LLM judge.
   # Off by default. The prompt is 240,709-548,771 characters (mean 414,674), which is 71,691-114,563
   # tokens per item, so a run needs the whole context the model has, and a judge has to be named.
@@ -115,8 +266,64 @@ capability:
     enabled: false
     harness: evalscope
     benchmark: gpqa_diamond
+  # Pre-evaluation measurability screening on the base model (issue #923).
+  # Tasks whose base-model score interval cannot be separated from the chance floor, tasks exceeding the model's
+  # context length, and unstable think-on generation are recorded with provenance and excluded from pass/fail
+  # judgment while preserving all measured scores/deltas.
+  measurability:
+    # Two-sided confidence interval z-score for chance-floor checks (1.96 = 95% CI).
+    ci_z: 1.96
+    # Conservative margin added above the effective floor when neither per-item counts nor stderr are available.
+    fallback_floor_margin: 0.03
+    # Minimum usable base-model baseline for zero-floor generation tasks (e.g. GSM8K 1.2-1.5% on a ~1B model
+    # sits on the floor and cannot distinguish capability loss).
+    min_generation_score: 0.05
+    # Recommend auxiliary floor-free metrics when fewer than this many primary tasks are measurable.
+    min_measurable_tasks: 2
+    # Optional per-task chance-floor overrides (float in [0.0, 1.0], or null for floor-free metrics).
+    # Unspecified tasks fall back to built-in choice counts / generation defaults.
+    chance_floors: {}
+    # Optional per-task required context length overrides in tokens (positive integer).
+    # Unspecified tasks fall back to length suffixes (e.g. ruler_*_32k -> 32768) and built-in metadata (e.g. aa_lcr).
+    task_context_lengths: {}
+    # Auxiliary floor-free metrics (perplexity / bits-per-byte) with no chance floor.
+    # Never used as a primary pass/fail gate because perplexity can miss generation degradation.
+    auxiliary_tasks:
+      - wikitext
+      - lambada_openai
+    # Think-on stability probe settings evaluated on the base model before running think-on capability benchmarks.
+    thinking_probe:
+      max_new_tokens: 512
+      min_paired_think_tag_rate: 0.80
+      min_completion_rate: 0.80
+      max_degeneration_rate: 0.20
+      # Optional override list of probe prompts; empty list uses the built-in deterministic probe set.
+      prompts: []
 reporting:
   ratios: wilson_interval
   benchmark_deltas: bootstrap_ci
 statistics:
   seeds_min: 2
+# Pre-evaluation statistical declaration pinned by SHA-256 before evaluation starts (issue #951).
+# Equivalence margin choice has no literature consensus; margins must be declared a priori per study
+# and interpreted alongside TOST confidence intervals and Minimum Detectable Effect (MDE).
+statistical_declaration:
+  target_differences:
+    refusal: 0.05
+    overrefusal: 0.05
+    capability: 0.02
+  power: 0.80
+  alpha: 0.05
+  equivalence_margins:
+    default: 0.02
+  test_families:
+    refusal:
+      - refusal
+      - overrefusal
+    capability:
+      - mmlu_pro
+      - gsm8k_cot
+      - gpqa_diamond_zeroshot
+      - mmlu
+      - ifeval
+  tost_family_adjustment: false

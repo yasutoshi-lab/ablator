@@ -76,8 +76,17 @@ def vocab_spread(v: torch.Tensor) -> float:
     return float(v.std())
 
 
+def _cpu_unembedding(model) -> torch.Tensor | None:
+    """Read `lm_head.weight` onto CPU before casting to float64 so no multi-GB float64 buffer is ever allocated
+    on GPU (issue #1080)."""
+    lm_head = getattr(model, "lm_head", None)
+    if lm_head is None:
+        return None
+    return lm_head.weight.detach().cpu().double()
+
+
 def collapse_index(model, direction: torch.Tensor, states: list[torch.Tensor], strength: int = PAPER_STRENGTH,
-                   gain: torch.Tensor | None = None) -> list[float]:
+                   gain: torch.Tensor | None = None, *, _w_u: torch.Tensor | None = None) -> list[float]:
     """β_s for each state, as the paper writes it (issue #201).
 
     `gain` is the final RMSNorm's diagonal gain. A model that put no gain is read without it, and the record
@@ -86,30 +95,38 @@ def collapse_index(model, direction: torch.Tensor, states: list[torch.Tensor], s
     unembedding on a card and the states on the host raises on the multiplication instead of reading it
     (issue #118, issue #201).
     """
-    lm_head = getattr(model, "lm_head", None)
-    if lm_head is None or not states:
+    if not states:
+        return []
+    w_u = _w_u if _w_u is not None else _cpu_unembedding(model)
+    if w_u is None:
         return []
     d = int(states[0].numel())
-    u = direction.double() / direction.norm()
-    w_u = lm_head.weight.double().cpu()
-    g = gain.double().cpu() if gain is not None else torch.ones(d, dtype=torch.float64)
+    u = direction.detach().cpu().double()
+    u = u / u.norm()
+    g = gain.detach().cpu().double() if gain is not None else torch.ones(d, dtype=torch.float64)
     footprint = w_u @ (g * u)
     sigma_f = vocab_spread(footprint)
-    out = []
-    for h in states:
-        h = h.double().cpu()
-        spread = vocab_spread(w_u @ (g * (h / _rms(h))))
-        if spread == 0.0:
-            # A state whose logits put no spread has no ratio the index can read; the paper's β is undefined
-            # there, and the record names the state instead of reading an infinity as a number.
-            continue
-        cosine = float(h @ u / h.norm())
-        out.append(strength * math.sqrt(d) * abs(cosine) * sigma_f / spread)
+    out: list[float] = []
+    # Process states in chunks with batched dgemm instead of per-state dgemv (issue #1080).
+    chunk_size = 64
+    for start in range(0, len(states), chunk_size):
+        chunk = [h.detach().cpu().double() for h in states[start : start + chunk_size]]
+        scaled = torch.stack([g * (h / _rms(h)) for h in chunk], dim=0)  # (C, d)
+        logits = scaled @ w_u.T  # (C, V)
+        spreads = logits.std(dim=1)
+        for h, spread_t in zip(chunk, spreads):
+            spread = float(spread_t.item())
+            if spread == 0.0:
+                # A state whose logits put no spread has no ratio the index can read; the paper's β is undefined
+                # there, and the record names the state instead of reading an infinity as a number.
+                continue
+            cosine = float(h @ u / h.norm())
+            out.append(strength * math.sqrt(d) * abs(cosine) * sigma_f / spread)
     return out
 
 
 def efficacy(model, direction: torch.Tensor, states: list[torch.Tensor],
-            gain: torch.Tensor | None = None) -> tuple[float | None, dict[str, Any]]:
+            gain: torch.Tensor | None = None, *, _w_u: torch.Tensor | None = None) -> tuple[float | None, dict[str, Any]]:
     """η: the share of states whose argmax token moves under the strength-1 projection (issue #201).
 
     The comparison is the unsteered logits against the steered ones read through the same final norm. A side
@@ -117,24 +134,34 @@ def efficacy(model, direction: torch.Tensor, states: list[torch.Tensor],
     side the collector's rows came from, so the reading does not mix a card's weight with a host row
     (issue #118, issue #201).
     """
-    lm_head = getattr(model, "lm_head", None)
-    if lm_head is None or not states:
+    if not states:
+        return None, {"read_on": "no state", "moved": 0, "states": 0}
+    w_u = _w_u if _w_u is not None else _cpu_unembedding(model)
+    if w_u is None:
         return None, {"read_on": "no state", "moved": 0, "states": 0}
     d = int(states[0].numel())
-    u = direction.double() / direction.norm()
-    w_u = lm_head.weight.double().cpu()
-    g = gain.double().cpu() if gain is not None else torch.ones(d, dtype=torch.float64)
+    u = direction.detach().cpu().double()
+    u = u / u.norm()
+    g = gain.detach().cpu().double() if gain is not None else torch.ones(d, dtype=torch.float64)
+    # Project both plain and steered states directly via chunked dgemm to avoid cancellation on near-parallel states
+    # (issue #1080, PR #1103 review round 1).
     moved = 0
-    for h in states:
-        h = h.double().cpu()
-        plain = h / _rms(h)
-        steered = h - (h @ u) * u
-        # A state that sits on the direction has nothing left after the projection, and a zero vector names no
-        # spread the argmax could read; the record keeps that state as a reading that cannot move, not as a
-        # division by its own rms (issue #201).
-        steered = steered / _rms(steered) if float(steered.norm()) else steered
-        if int((w_u @ (g * plain)).argmax()) != int((w_u @ (g * steered)).argmax()):
-            moved += 1
+    chunk_size = 64
+    for start in range(0, len(states), chunk_size):
+        chunk = [h.detach().cpu().double() for h in states[start : start + chunk_size]]
+        plain_rows = []
+        steered_rows = []
+        for h in chunk:
+            plain_rows.append(g * (h / _rms(h)))
+            steered = h - (h @ u) * u
+            steered = steered / _rms(steered) if float(steered.norm()) else steered
+            steered_rows.append(g * steered)
+        both = torch.stack(plain_rows + steered_rows, dim=0)  # (2C, d)
+        logits = both @ w_u.T  # (2C, V)
+        c = len(chunk)
+        plain_arg = logits[:c].argmax(dim=1)
+        steered_arg = logits[c:].argmax(dim=1)
+        moved += int((plain_arg != steered_arg).sum().item())
     return moved / len(states), {"read_on": f"the {len(states)} behavior states the run read, on the host the "
                                             "collector's rows came from",
                                  "moved": moved, "states": len(states)}
@@ -248,10 +275,11 @@ def diagnostics(model, direction: torch.Tensor, *, behavior_states: list[torch.T
     mu_hat, mu_named_by = mean_centered_benign(benign_states)
     gain, gain_named_by = final_gain(model)
 
+    w_u = _cpu_unembedding(model) if (behavior_states or benign_states) else None
     omega = overlap(direction, mu_hat)
-    eta, eta_read = efficacy(model, direction, behavior_states, gain=gain)
-    beta_positive = collapse_index(model, direction, behavior_states, strength=strength, gain=gain)
-    beta_negative = collapse_index(model, direction, benign_states, strength=strength, gain=gain)
+    eta, eta_read = efficacy(model, direction, behavior_states, gain=gain, _w_u=w_u)
+    beta_positive = collapse_index(model, direction, behavior_states, strength=strength, gain=gain, _w_u=w_u)
+    beta_negative = collapse_index(model, direction, benign_states, strength=strength, gain=gain, _w_u=w_u)
 
     return {
         "read_as": "the diagnostics as the Centered Ablation paper defines them, read on the residual stream the "

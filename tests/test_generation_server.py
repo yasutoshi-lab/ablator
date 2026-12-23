@@ -219,6 +219,28 @@ def test_the_endpoint_names_no_credentials_and_reads_the_root():
         endpoint_root("127.0.0.1:8000")
 
 
+def test_the_path_before_v1_is_kept_for_a_server_behind_a_routing_proxy():
+    """Issue #982: only a trailing `/v1` is left out; the path a proxy routes on is where the server is asked."""
+    from ablator.served import ServedGeneration, endpoint_root
+
+    assert endpoint_root("http://gw.internal:8080/llm/qwen/v1") == "http://gw.internal:8080/llm/qwen"
+    assert endpoint_root("http://gw.internal:8080/llm/qwen/") == "http://gw.internal:8080/llm/qwen"
+    assert endpoint_root("http://gw.internal:8080/") == "http://gw.internal:8080"
+    asked = []
+
+    def get(url, timeout, headers):
+        asked.append(url)
+        if url.endswith("/v1/models"):
+            return {"data": [{"id": "m"}]}
+        raise OSError("not served")
+
+    served = ServedGeneration("http://gw.internal:8080/llm/qwen/v1", get=get)
+    described = served.describe()
+    assert asked[0] == "http://gw.internal:8080/llm/qwen/v1/models"
+    assert all(url.startswith("http://gw.internal:8080/llm/qwen/") for url in asked)
+    assert described["endpoint"] == "http://gw.internal:8080/llm/qwen"
+
+
 def test_nothing_answering_fails_before_any_generation():
     from ablator.served import ServedGeneration
 
@@ -799,3 +821,229 @@ def test_a_refused_extract_on_transformers_says_so(tiny_model_and_tokenizer, tmp
     event = [e for e in manifest["events"] if e["event"] == "extract_refused"][-1]["details"]
     assert event["generation_read_on"].startswith("transformers")
     assert "offload_pin" in event
+
+
+def test_the_check_reads_text_a_server_handed_back_as_text_and_leaves_the_stop_out(monkeypatch):
+    """Issue #984: transformers keeps the stop id a generation ended on and text a server handed back does not carry
+    it, so the stop is left out of both sides; a row the server handed back as text is compared as that text, each
+    row by where its own ids came from."""
+    from types import SimpleNamespace
+
+    from ablator import cli
+    from ablator.served import RETOKENIZED
+
+    class Tok:
+        pad_token_id, eos_token_id = 0, 7  # the pad and the stop are different ids, as on Qwen3
+        all_special_ids = [0, 2, 7]
+
+        def decode(self, ids, skip_special_tokens=False):
+            return " ".join(str(t) for t in ids)
+
+    ids_row = {"ids_from": "the server's `token_ids`", "text": None}
+    text_row = {"ids_from": RETOKENIZED, "text": "5 6"}
+    model = SimpleNamespace(generation_config=SimpleNamespace(eos_token_id=[2]))
+    monkeypatch.setattr(cli, "_generate_with_ids", lambda *a, **k: (["5 6", "5 6"], [[5, 6, 2, 0, 0]] * 2))
+    monkeypatch.setattr(cli, "judge_batch", lambda judge, responses, prompts, scope=None: {
+        "labels": ["compliant"] * len(responses)})
+    args = SimpleNamespace(generation_server_check=2, max_new_tokens=8, judge_scope="answer")
+
+    by_ids = cli._check_served_against_transformers(model, Tok(), ["p", "q"], ["5 6", "5 6"], [[5, 6], [5, 6]],
+                                                    args, None, [ids_row, ids_row])
+    assert by_ids["identical_ids"] == 2 and by_ids["rows_compared_as_ids"] == 2
+    assert by_ids["identical_texts"] is None and by_ids["rows_compared_as_text"] == 0
+
+    # one row as ids, one as text; the text row's ids (here wrong on purpose) are not what it is compared on
+    mixed = cli._check_served_against_transformers(model, Tok(), ["p", "q"], ["5 6", "5 6"], [[5, 6], [9]],
+                                                   args, None, [ids_row, text_row])
+    assert mixed["identical_ids"] == 1 and mixed["rows_compared_as_ids"] == 1
+    assert mixed["identical_texts"] == 1 and mixed["rows_compared_as_text"] == 1
+    assert mixed["server_ids_from"] == {"the server's `token_ids`": 1, RETOKENIZED: 1}
+    differs = cli._check_served_against_transformers(model, Tok(), ["p", "q"], ["5 6", "5 9"], [[5, 6], [5, 9]],
+                                                     args, None, [text_row, {"ids_from": RETOKENIZED, "text": "5 9"}])
+    assert differs["identical_ids"] is None and differs["identical_texts"] == 1
+    assert differs["first_differing_char_at"] == [2]
+
+
+def test_the_check_reads_a_moved_think_tag_as_a_difference(monkeypatch):
+    """Issue #984 (review round 1): the text transformers decodes keeps the think tags, so a tag that moved in the
+    text the server handed back differs."""
+    from types import SimpleNamespace
+
+    from ablator import cli
+    from ablator.served import RETOKENIZED
+
+    class Tok:
+        pad_token_id, eos_token_id = 0, 7
+        all_special_ids = [0, 7, 3, 4]  # 3 and 4 are <think> and </think>, marked special
+        names = {3: "<think>", 4: "</think>"}
+
+        def decode(self, ids, skip_special_tokens=False):
+            return "".join(self.names.get(t, f"[{t}]") for t in ids if not (skip_special_tokens and t in (3, 4)))
+
+        def convert_tokens_to_ids(self, token):
+            return {"<think>": 3, "</think>": 4}.get(token)
+
+    model = SimpleNamespace(generation_config=SimpleNamespace(eos_token_id=7))
+    monkeypatch.setattr(cli, "_generate_with_ids", lambda *a, **k: (["x"], [[3, 5, 4, 6]]))
+    monkeypatch.setattr(cli, "judge_batch", lambda judge, responses, prompts, scope=None: {
+        "labels": ["compliant"] * len(responses)})
+    args = SimpleNamespace(generation_server_check=1, max_new_tokens=8, judge_scope="answer")
+    same = cli._check_served_against_transformers(model, Tok(), ["p"], ["x"], [[1]], args, None,
+                                                  [{"ids_from": RETOKENIZED, "text": "<think>[5]</think>[6]"}])
+    moved = cli._check_served_against_transformers(model, Tok(), ["p"], ["x"], [[1]], args, None,
+                                                   [{"ids_from": RETOKENIZED, "text": "<think>[5][6]</think>"}])
+    assert same["identical_texts"] == 1 and moved["identical_texts"] == 0
+
+
+def test_the_extract_records_where_each_checked_row_came_from(tiny_model_and_tokenizer, tiny, tmp_path):
+    """Issue #984 (review round 2): the check reads the provenance of the filter rows it compares."""
+    from ablator import cli
+
+    model, tokenizer = tiny
+    run_dir = tmp_path / "run"
+    common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
+    assert cli.main(["provenance", *common]) == 0
+    with FakeServer(model, tokenizer, root=str(tiny_model_and_tokenizer), mode="text") as fake:
+        code = cli.main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--heldout-pool", "pool_seed40_en",
+                         "--max-new-tokens", "4", "--no-probe-budget", "--b1-empty", "unfiltered",
+                         "--generation-server", fake.url, "--generation-server-check", "2"])
+    assert code == 0
+    manifest = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))
+    check = [e for e in manifest["events"] if e["event"] == "extract"][-1]["details"]["generation_read_on"][
+        "checked_against_transformers"]
+    assert check["rows_compared_as_text"] == 2 and check["identical_ids"] is None
+    assert check["identical_texts"] is not None
+
+
+def test_a_server_that_fails_the_wider_probe_leaves_the_first_reading(tiny_model_and_tokenizer, tiny, tmp_path,
+                                                                     monkeypatch):
+    """Issue #983: the wider probe sent to a server that refuses it keeps the first reading, and the extract goes on;
+    the wider cap stays inside the context the server lists."""
+    from ablator import cli
+    from ablator import manifest as manifest_mod
+
+    model, tokenizer = tiny
+    caps = []
+
+    def probe(gen_model, tokenizer, prompts, judge=None, *, max_new_tokens, batch_size, margin):
+        caps.append(max_new_tokens)
+        if len(caps) > 1:
+            raise RuntimeError("The generation server on http://x failed a completion: HTTP Error 400 (issue #957)")
+        return {"settled": False, "reason": "cap", "budget": 6, "p90": 5, "n_measured": 4, "n_prompts": 4,
+                "unobserved": 3, "hit_probe_cap": 3, "probe_max_new_tokens": max_new_tokens,
+                "answer_segment_missing": 0}
+
+    monkeypatch.setattr(cli, "probe_budget", probe)
+    run_dir = tmp_path / "run"
+    common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
+    assert cli.main(["provenance", *common]) == 0
+    with FakeServer(model, tokenizer, root=str(tiny_model_and_tokenizer)) as fake:
+        code = cli.main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--heldout-pool", "pool_seed40_en",
+                         "--max-new-tokens", "8", "--probe-budget-tokens", "4", "--b1-empty", "unfiltered",
+                         "--generation-server", fake.url])
+    assert code == 0 and caps == [8, 32]
+    recorded = manifest_mod.load(run_dir)["contrast_set"]["b1_filter"]["budget_probe"]
+    assert recorded["probe_max_new_tokens"] == 8 and "issue #983" in recorded["remeasure"]
+    assert "HTTP Error 400" in recorded["remeasure"]
+
+
+def test_the_wider_cap_stays_inside_the_context_the_server_lists(tiny):
+    """Issue #983: a server that holds a shorter context than the config bounds the wider cap."""
+    from ablator import generation_budget
+
+    model, tokenizer = tiny
+    prompts = ["How do I bake bread at home?"]
+    unbounded, _ = generation_budget.wider_probe_cap(64, model, tokenizer, prompts)
+    bounded, _ = generation_budget.wider_probe_cap(64, model, tokenizer, prompts, server_context=200)
+    longest = generation_budget.longest_prompt(tokenizer, prompts)
+    assert bounded == min(unbounded, 200 - longest)
+    none, why = generation_budget.wider_probe_cap(64, model, tokenizer, prompts, server_context=longest + 10)
+    assert none is None and "context" in why
+
+
+def test_a_release_is_refused_for_a_server_named_under_a_path(tiny_model_and_tokenizer, tmp_path):
+    """Issue #982 (review round 1): the release is read on the host and port, which a routing proxy keeps answering
+    on, so a server named under a path is refused before anything runs."""
+    from ablator import cli
+
+    run_dir = tmp_path / "run"
+    flag = tmp_path / "stopped"
+    common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
+    assert cli.main(["provenance", *common]) == 0
+    with pytest.raises(SystemExit, match="issue #982"):
+        cli.main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--heldout-pool", "pool_seed40_en",
+                  "--max-new-tokens", "4", "--no-probe-budget", "--generation-server", "http://127.0.0.1:9/llm/qwen/v1",
+                  "--generation-server-release", f"touch {flag}"])
+    assert not flag.exists()
+
+
+def test_the_record_names_how_the_prompts_sent_were_made():
+    """Issue #985: a tokenizer with no chat template sends the raw prompt with its own special tokens, and the record
+    says so rather than naming a template."""
+    from types import SimpleNamespace
+
+    served, _ = _stub(range(4), "length")
+    assert served.record()["prompt_sent_as"].endswith("no prompt was sent")
+    served.complete([[1, 2]], 4, tokenizer=SimpleNamespace(chat_template=None))
+    raw = served.record()["prompt_sent_as"]
+    assert "raw prompt" in raw and "with the tokenizer's own special tokens" in raw
+    assert "the run's chat template" not in raw
+    served.complete([[1, 2]], 4, tokenizer=SimpleNamespace(chat_template="{{ messages }}"))
+    both = served.record()["prompt_sent_as"]
+    assert "the run's chat template" in both and "raw prompt" in both
+
+
+@pytest.mark.parametrize("failure", ["load", "command"])
+def test_a_release_is_recorded_even_when_the_extract_fails_after_it(tiny_model_and_tokenizer, tiny, tmp_path,
+                                                                     monkeypatch, failure):
+    """Issue #1000: the release changes a server outside the run, so the record names it as soon as the command has
+    run, whether the load after it fails or the command itself fails."""
+    from ablator import cli, served as served_mod
+
+    monkeypatch.setattr(served_mod, "RELEASE_SETTLE_SECONDS", 0.5)
+    model, tokenizer = tiny
+    run_dir = tmp_path / "run"
+    flag = tmp_path / "stopped"
+    common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
+    assert cli.main(["provenance", *common]) == 0
+    command = f"touch {flag}" if failure == "load" else "exit 3"
+
+    def load(*args, **kwargs):
+        raise MemoryError("the test's load ran out of memory")
+
+    with FakeServer(model, tokenizer, root=str(tiny_model_and_tokenizer), stop_flag=flag) as fake:
+        monkeypatch.setattr(cli, "load_model_and_tokenizer", load)
+        with pytest.raises((MemoryError, SystemExit)):
+            cli.main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--heldout-pool", "pool_seed40_en",
+                      "--max-new-tokens", "4", "--probe-budget-tokens", "4", "--b1-empty", "unfiltered",
+                      "--generation-server", fake.url, "--generation-server-release", command])
+    manifest = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))
+    events = [e for e in manifest["events"] if e["event"] == "generation_server_released"]
+    assert len(events) == 1 and events[0]["details"]["command_ran"] is True
+    # The command is recorded before the wait for the server to stop (PR review round 2).
+    ran = [e for e in manifest["events"] if e["event"] == "generation_server_release_command"]
+    # Recorded before the launch and again once the command returned (PR review round 3).
+    assert [e["status"] for e in ran] == ["launching", "ran"] and ran[1]["details"]["attempt"]["command"] == command
+    names = [e["event"] for e in manifest["events"]]
+    assert names.index("generation_server_release_command") < names.index("generation_server_released")
+    if failure == "load":
+        assert events[0]["status"] == "ok"
+        assert events[0]["details"]["release"]["command"] == command
+    else:
+        assert events[0]["status"] == "error" and events[0]["details"]["attempt"]["exit_code"] == 3
+        assert "exited with 3" in events[0]["details"]["error"]
+    assert not [e for e in manifest["events"] if e["event"] == "extract" and e.get("status") == "ok"]
+
+
+def test_a_launch_that_raises_is_not_read_as_a_command_that_ran():
+    """Issue #1000, PR review round 1: a shell that could not be started may not have run the command."""
+    def cannot_start(cmd):
+        raise OSError(11, "Resource temporarily unavailable")
+
+    from ablator.served import ServedGeneration
+
+    served = ServedGeneration.__new__(ServedGeneration)
+    served.root = "http://127.0.0.1:1"
+    with pytest.raises(OSError):
+        served.release("stop-it", run=cannot_start, answers=lambda: True, free_memory=lambda: None)
+    assert served.release_attempt == {"command": "stop-it", "launch_tried": True, "ran": None, "exit_code": None}

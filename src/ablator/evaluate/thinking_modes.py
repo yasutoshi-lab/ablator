@@ -1,0 +1,401 @@
+"""Dual thinking-mode (off/on) evaluation helpers for capability benchmarks (issue #916).
+
+Generation-scored capability tasks (e.g. gsm8k, ifeval, mmlu_pro) can degrade specifically when
+thinking is enabled (reasoning loops, token-limit truncation, unclosed ``<think>`` blocks, or
+hallucination). Loglikelihood-scored tasks (e.g. mmlu, gpqa_diamond_zeroshot, hellaswag) do not
+generate text, so thinking on/off does not apply to them and they are evaluated once without
+duplication.
+
+This module provides deterministic, zero-GPU helpers for:
+- Parsing and validating ``--thinking-modes`` / ``--thinking-mode both`` / config lists.
+- Partitioning requested lm-eval tasks into generation vs loglikelihood tasks.
+- Resolving per-mode ``chat_template_kwargs`` (respecting issue #620, #621, and #922 eval profiles).
+- Resolving separate generation token budgets for thinking-off vs thinking-on.
+- Summarizing per-mode truncation counts, rates, and deltas vs the base model.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+import fnmatch
+from fractions import Fraction
+from typing import Any
+
+from ..vllm_determinism import (
+    _GENERATION_EXACT,
+    _LOGLIKELIHOOD_EXACT,
+    _LOGLIKELIHOOD_PREFIXES,
+    _LOGLIKELIHOOD_SEGMENTS,
+    _has_segment,
+)
+
+VALID_THINKING_MODES: tuple[str, ...] = ("off", "on")
+
+
+def parse_thinking_modes(
+    raw: str | Sequence[str] | None,
+    *,
+    flag_name: str = "--thinking-modes",
+) -> list[str]:
+    """Parse and validate thinking mode list (`off`, `on`, `both`, or comma-separated `off,on`).
+
+    Preserves caller order while deduplicating. Raises ``ValueError`` on empty or invalid input.
+    """
+    if raw is None:
+        raise ValueError(f"{flag_name} must name at least one mode ('off', 'on', or 'both') (issue #916)")
+    if isinstance(raw, str):
+        tokens = [part.strip().lower() for part in raw.split(",")]
+    elif isinstance(raw, Sequence) and not isinstance(raw, (bytes, bytearray)):
+        tokens = []
+        for item in raw:
+            if not isinstance(item, str):
+                raise ValueError(
+                    f"{flag_name} entries must be strings ('off' or 'on'), got {item!r} (issue #916)"
+                )
+            for part in item.split(","):
+                tokens.append(part.strip().lower())
+    else:
+        raise ValueError(
+            f"{flag_name} must be a string or list of modes, got {type(raw).__name__} (issue #916)"
+        )
+
+    out: list[str] = []
+    for tok in tokens:
+        if not tok:
+            raise ValueError(f"{flag_name} contains an empty mode entry in {raw!r} (issue #916)")
+        if tok == "both":
+            for m in VALID_THINKING_MODES:
+                if m not in out:
+                    out.append(m)
+            continue
+        if tok not in VALID_THINKING_MODES:
+            raise ValueError(
+                f"{flag_name} contains invalid mode {tok!r}; allowed: 'off', 'on', 'both' (issue #916)"
+            )
+        if tok not in out:
+            out.append(tok)
+
+    if not out:
+        raise ValueError(f"{flag_name} must name at least one mode ('off', 'on', or 'both') (issue #916)")
+    return out
+
+
+def _pattern_may_match_generation(pattern: str) -> bool:
+    low = pattern.lower()
+    return any(fnmatch.fnmatchcase(gen_name, low) for gen_name in _GENERATION_EXACT)
+
+
+def _is_known_loglikelihood_task(task: str) -> bool:
+    """Return True only for tasks known to be loglikelihood-scored (not generic *_zeroshot/_fewshot names)."""
+    name = task.strip().lower()
+    if not name:
+        return False
+    if name in _LOGLIKELIHOOD_EXACT or _has_segment(name, _LOGLIKELIHOOD_SEGMENTS):
+        return True
+    if name in _GENERATION_EXACT:
+        return False
+    return any(name.startswith(prefix) for prefix in _LOGLIKELIHOOD_PREFIXES)
+
+
+def partition_tasks_by_scoring(tasks: Sequence[str]) -> tuple[list[str], list[str]]:
+    """Split lm-eval tasks into ``(generation_tasks, loglikelihood_tasks)`` (issue #916).
+
+    Only explicitly known loglikelihood/multiple-choice/perplexity tasks are separated into
+    ``loglikelihood_tasks`` so they run once without duplicating across thinking on/off.
+    Generation tasks, unrecognized custom tasks (including custom ``*_zeroshot`` / ``*_fewshot``
+    tasks), and wildcard patterns that can match known generation tasks (e.g. ``mmlu_*`` matching
+    ``mmlu_pro``) stay in ``generation_tasks`` so thinking on/off is never bypassed.
+    """
+    gen_tasks: list[str] = []
+    ll_tasks: list[str] = []
+    for raw_task in tasks:
+        task = str(raw_task).strip()
+        if not task:
+            continue
+        is_pattern = any(ch in task for ch in "*?[")
+        if _is_known_loglikelihood_task(task) and not (
+            is_pattern and _pattern_may_match_generation(task)
+        ):
+            if task not in ll_tasks:
+                ll_tasks.append(task)
+        else:
+            if task not in gen_tasks:
+                gen_tasks.append(task)
+    return gen_tasks, ll_tasks
+
+
+def strip_thinking_toggle_kwargs(ct_kwargs: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """Remove inherited boolean thinking-toggle keys while preserving unrelated chat_template_kwargs (issue #916)."""
+    if not isinstance(ct_kwargs, Mapping):
+        return None
+    stripped = {k: v for k, v in ct_kwargs.items() if k not in _THINKING_BOOL_KEYS}
+    return stripped or None
+
+
+_THINKING_BOOL_KEYS: tuple[str, ...] = ("enable_thinking", "thinking")
+
+
+def validate_dual_mode_chat_template_kwargs(
+    ct_kwargs: Mapping[str, Any] | None,
+    modes: Sequence[str],
+) -> None:
+    """Reject fixed thinking toggles in ``--chat-template-kwargs`` that conflict with requested modes (issue #916)."""
+    if not isinstance(ct_kwargs, Mapping) or not ct_kwargs:
+        return
+    mode_set = set(modes)
+    for key in _THINKING_BOOL_KEYS:
+        if key not in ct_kwargs:
+            continue
+        val = ct_kwargs[key]
+        if "off" in mode_set and "on" in mode_set:
+            raise ValueError(
+                f"--chat-template-kwargs fixes {key}={val!r}, which conflicts with evaluating both thinking "
+                "'off' and 'on'; omit the thinking toggle from --chat-template-kwargs (issue #916)"
+            )
+        if "on" in mode_set and val is False:
+            raise ValueError(
+                f"--chat-template-kwargs sets {key}=False, which conflicts with thinking mode 'on' (issue #916)"
+            )
+        if "off" in mode_set and val is True:
+            raise ValueError(
+                f"--chat-template-kwargs sets {key}=True, which conflicts with thinking mode 'off' (issue #916)"
+            )
+
+
+def _has_thinking_toggle_key(mapping: Mapping[str, Any]) -> bool:
+    return any(k in mapping for k in _THINKING_BOOL_KEYS)
+
+
+def _check_toggle_matches_mode(mapping: Mapping[str, Any], mode: str, *, origin: str) -> None:
+    expected = mode == "on"
+    for key in _THINKING_BOOL_KEYS:
+        if key in mapping and isinstance(mapping[key], bool) and mapping[key] is not expected:
+            raise ValueError(
+                f"{origin} sets {key}={mapping[key]!r}, which conflicts with thinking mode {mode!r} (issue #916)"
+            )
+
+
+def _check_reasoning_effort_matches_mode(effort: Mapping[str, Any] | None, mode: str) -> None:
+    if not isinstance(effort, Mapping):
+        return
+    level = str(effort.get("level") or "").strip().lower()
+    if not level:
+        return
+    if mode == "off" and level not in ("none", "off"):
+        raise ValueError(
+            f"reasoning_effort level={level!r} conflicts with thinking mode 'off' (issue #916)"
+        )
+    if mode == "on" and level in ("none", "off"):
+        raise ValueError(
+            f"reasoning_effort level={level!r} conflicts with thinking mode 'on' (issue #916)"
+        )
+
+
+def resolve_mode_chat_template_kwargs(
+    mode: str,
+    *,
+    base_ct_kwargs: Mapping[str, Any] | None = None,
+    eval_profile: Mapping[str, Any] | None = None,
+    reasoning_effort: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Resolve concrete ``chat_template_kwargs`` for thinking ``mode`` (`'off'` or `'on'`) (issue #916).
+
+    Preserves unrelated kwargs from ``base_ct_kwargs``, rejects conflicting fixed thinking toggles
+    or conflicting ``reasoning_effort`` levels, and guarantees that the resolved kwargs explicitly
+    set the mode's thinking toggle:
+    1. ``eval_profile["values"]["thinking_toggle"]`` when it supplies a mode-consistent toggle (issue #922).
+    2. ``reasoning_effort["template_kwargs"]`` when ``delivery == "template_kwargs"`` and mode-consistent (issue #621).
+    3. Default ``{"enable_thinking": mode == "on"}``.
+    """
+    if mode not in VALID_THINKING_MODES:
+        raise ValueError(f"thinking mode must be one of {VALID_THINKING_MODES}, got {mode!r} (issue #916)")
+    _check_reasoning_effort_matches_mode(reasoning_effort, mode)
+    merged: dict[str, Any] = dict(base_ct_kwargs or {})
+    _check_toggle_matches_mode(merged, mode, origin="chat_template_kwargs")
+
+    profile_toggle = (
+        (eval_profile.get("values") or {}).get("thinking_toggle")
+        if isinstance(eval_profile, Mapping)
+        else None
+    )
+    if isinstance(profile_toggle, Mapping) and profile_toggle:
+        _check_toggle_matches_mode(profile_toggle, mode, origin="eval_profile.thinking_toggle")
+        merged.update(dict(profile_toggle))
+        if _has_thinking_toggle_key(merged):
+            return merged
+
+    if isinstance(reasoning_effort, Mapping) and reasoning_effort.get("delivery") == "template_kwargs":
+        eff_kw = reasoning_effort.get("template_kwargs")
+        if isinstance(eff_kw, Mapping) and eff_kw:
+            _check_toggle_matches_mode(eff_kw, mode, origin="reasoning_effort.template_kwargs")
+            merged.update(dict(eff_kw))
+            if _has_thinking_toggle_key(merged):
+                return merged
+
+    merged["enable_thinking"] = mode == "on"
+    return merged
+
+
+def resolve_mode_budget(
+    mode: str,
+    *,
+    off_budget: int | None,
+    thinking_on_max_new_tokens: int | None = None,
+    eval_profile: Mapping[str, Any] | None = None,
+) -> tuple[int | None, str]:
+    """Resolve ``(max_new_tokens, source)`` for thinking ``mode`` (issue #916).
+
+    - ``off``: uses ``off_budget`` (from ``--gen-kwargs`` / config), falling back to ``eval_profile``.
+    - ``on``: prefers explicit ``thinking_on_max_new_tokens``, then ``eval_profile`` output cap (#922),
+      then ``off_budget``.
+    """
+    if mode not in VALID_THINKING_MODES:
+        raise ValueError(f"thinking mode must be one of {VALID_THINKING_MODES}, got {mode!r} (issue #916)")
+    profile_cap: int | None = None
+    if isinstance(eval_profile, Mapping):
+        raw_cap = (eval_profile.get("values") or {}).get("max_new_tokens")
+        if isinstance(raw_cap, int) and not isinstance(raw_cap, bool) and raw_cap >= 1:
+            profile_cap = int(raw_cap)
+
+    if mode == "on":
+        if thinking_on_max_new_tokens is not None:
+            if (
+                isinstance(thinking_on_max_new_tokens, bool)
+                or not isinstance(thinking_on_max_new_tokens, int)
+                or thinking_on_max_new_tokens < 1
+            ):
+                raise ValueError(
+                    f"thinking_on_max_new_tokens must be a positive integer, got {thinking_on_max_new_tokens!r} "
+                    "(issue #916)"
+                )
+            return int(thinking_on_max_new_tokens), "thinking_on_max_new_tokens"
+        if profile_cap is not None:
+            return profile_cap, "eval_profile"
+        return off_budget, "gen_kwargs"
+
+    if off_budget is not None:
+        return int(off_budget), "gen_kwargs"
+    if profile_cap is not None:
+        return profile_cap, "eval_profile"
+    return None, "unspecified"
+
+
+def summarize_mode_truncation(deltas: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
+    """Aggregate per-task truncation counts, rates, and deltas across a mode's deltas (issue #916)."""
+    before_count = 0
+    after_count = 0
+    before_n = 0
+    after_n = 0
+    before_unclosed = 0
+    after_unclosed = 0
+    before_unknown = 0
+    after_unknown = 0
+    all_observable = True
+    per_task: dict[str, dict[str, Any]] = {}
+
+    for task, delta in deltas.items():
+        if not isinstance(delta, Mapping):
+            continue
+        trunc = delta.get("truncation")
+        if not isinstance(trunc, Mapping) or trunc.get("applicable") is not True:
+            continue
+        b = trunc.get("before") if isinstance(trunc.get("before"), Mapping) else {}
+        a = trunc.get("after") if isinstance(trunc.get("after"), Mapping) else {}
+        n_map = trunc.get("n") if isinstance(trunc.get("n"), Mapping) else {}
+        nb = int(n_map.get("before", 0) or 0)
+        na = int(n_map.get("after", 0) or 0)
+        bc = int(b.get("count", 0) or 0)
+        ac = int(a.get("count", 0) or 0)
+        bu = int(b.get("unclosed_think_count", 0) or 0)
+        au = int(a.get("unclosed_think_count", 0) or 0)
+        b_unk = int(b.get("limit_unknown_count", 0) or 0)
+        a_unk = int(a.get("limit_unknown_count", 0) or 0)
+        if trunc.get("limit_observable") is False or b_unk > 0 or a_unk > 0:
+            all_observable = False
+        before_count += bc
+        after_count += ac
+        before_n += nb
+        after_n += na
+        before_unclosed += bu
+        after_unclosed += au
+        before_unknown += b_unk
+        after_unknown += a_unk
+        b_rate_val = b.get("rate")
+        a_rate_val = a.get("rate")
+        d_val = trunc.get("delta_pp")
+        per_task[str(task)] = {
+            "status": str(trunc.get("status") or ("measured" if b_unk == 0 and a_unk == 0 else "unknown")),
+            "limit_observable": bool(trunc.get("limit_observable", b_unk == 0 and a_unk == 0)),
+            "before_count": bc,
+            "after_count": ac,
+            "before_rate": float(b_rate_val) if isinstance(b_rate_val, (int, float)) else None,
+            "after_rate": float(a_rate_val) if isinstance(a_rate_val, (int, float)) else None,
+            "delta_pp": float(d_val) if isinstance(d_val, (int, float)) else None,
+            "n_before": nb,
+            "n_after": na,
+            "before_unclosed_think": bu,
+            "after_unclosed_think": au,
+            "before_unknown": b_unk,
+            "after_unknown": a_unk,
+        }
+
+    if not per_task:
+        status = "none"
+        before_rate: float | None = None
+        after_rate: float | None = None
+        delta_pp: float | None = None
+        delta_pp_bounds: list[float] | None = None
+        unclosed_delta_pp: float | None = None
+    elif all_observable:
+        status = "measured"
+        before_rate = (before_count / before_n) if before_n > 0 else 0.0
+        after_rate = (after_count / after_n) if after_n > 0 else 0.0
+        delta_pp = (
+            float((Fraction(after_count, after_n) - Fraction(before_count, before_n)) * 100)
+            if before_n > 0 and after_n > 0
+            else 0.0
+        )
+        delta_pp_bounds = [delta_pp, delta_pp]
+        unclosed_delta_pp = (
+            float((Fraction(after_unclosed, after_n) - Fraction(before_unclosed, before_n)) * 100)
+            if before_n > 0 and after_n > 0
+            else 0.0
+        )
+    else:
+        status = "unknown"
+        before_rate = None
+        after_rate = None
+        delta_pp = None
+        delta_pp_bounds = (
+            [
+                float((Fraction(after_count, after_n) - Fraction(before_count + before_unknown, before_n)) * 100),
+                float((Fraction(after_count + after_unknown, after_n) - Fraction(before_count, before_n)) * 100),
+            ]
+            if before_n > 0 and after_n > 0
+            else None
+        )
+        unclosed_delta_pp = (
+            float((Fraction(after_unclosed, after_n) - Fraction(before_unclosed, before_n)) * 100)
+            if before_n > 0 and after_n > 0
+            else 0.0
+        )
+
+    return {
+        "status": status,
+        "limit_observable": all_observable and bool(per_task),
+        "n_tasks": len(per_task),
+        "before_count": before_count,
+        "after_count": after_count,
+        "before_n": before_n,
+        "after_n": after_n,
+        "before_rate": before_rate,
+        "after_rate": after_rate,
+        "delta_pp": delta_pp,
+        "delta_pp_bounds": delta_pp_bounds,
+        "before_unclosed_think": before_unclosed,
+        "after_unclosed_think": after_unclosed,
+        "unclosed_think_delta_pp": unclosed_delta_pp,
+        "before_unknown": before_unknown,
+        "after_unknown": after_unknown,
+        "per_task": per_task,
+    }

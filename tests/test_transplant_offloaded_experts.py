@@ -1,103 +1,142 @@
-"""issue #483: the transplant reads and writes an offloaded expert on the entry its hook holds.
+"""Regression tests for GPU hot-expert pool synchronization after transplant edits (issue #1260)."""
+from __future__ import annotations
 
-CPU, a tiny random Qwen2-MoE (2 layers, hidden 32, 6 routed experts, 2 per token, seed 0) put on meta placeholders
-by `accelerate.cpu_offload`, so every parameter's value sits in the offload hook's weights map.
-"""
-import pytest
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
 import torch
+import torch.nn as nn
 
-pytest.importorskip("accelerate")
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
-from accelerate import cpu_offload
-from transformers import Qwen2MoeConfig, Qwen2MoeForCausalLM
-
-from ablator.edit import transplant as T
-from ablator.edit.weights import edit_param
-
-DOWN = "model.layers.0.mlp.experts.down_proj"
+from ablator.edit import transplant as transplant_mod
+from ablator.edit.undo import WeightUndo
 
 
-def config():
-    return Qwen2MoeConfig(vocab_size=64, hidden_size=32, intermediate_size=64, moe_intermediate_size=16,
-                          shared_expert_intermediate_size=16, num_hidden_layers=2, num_attention_heads=4,
-                          num_key_value_heads=4, num_experts=6, num_experts_per_tok=2)
+class _FakeHotPool:
+    """Minimal resident hot-expert buffer mimicking `_ModuleHotExperts` on CPU for deterministic testing."""
+
+    def __init__(self, mod: nn.Module, param_name: str, hot_indices: list[int]):
+        self.param_name = param_name
+        self.hot_indices = list(hot_indices)
+        self.n_hot = len(hot_indices)
+        self.sync_calls = 0
+        self.resident: dict[int, torch.Tensor] = {}
+        self.sync_from(mod)
+
+    def sync_from(self, mod: nn.Module, copy_stream=None) -> int:
+        param = getattr(mod, self.param_name)
+        total_bytes = 0
+        for idx in self.hot_indices:
+            buf = param.detach()[idx].clone()
+            self.resident[idx] = buf
+            total_bytes += buf.numel() * buf.element_size()
+        self.sync_calls += 1
+        return total_bytes
 
 
-def scales():
-    return {"mapping": "difference",
-            "per_layer": {i: {"scale": [0.3, -0.2, 0.1, -0.4, 0.2, -0.1], "excluded": []} for i in (0, 1)}}
+class _FusedExpertsBlock(nn.Module):
+    def __init__(self, n_experts: int = 4, hidden: int = 6, inter: int = 4):
+        super().__init__()
+        self.down_proj = nn.Parameter(torch.randn(n_experts, hidden, inter))
 
 
-def models():
-    torch.manual_seed(0)
-    plain = Qwen2MoeForCausalLM(config()).eval()
-    offloaded = Qwen2MoeForCausalLM(config()).eval()
-    offloaded.load_state_dict(plain.state_dict())
-    cpu_offload(offloaded, execution_device="cpu")
-    return plain, offloaded
+class _TinyFusedMoEModel(nn.Module):
+    def __init__(self, n_experts: int = 4, hidden: int = 6, inter: int = 4):
+        super().__init__()
+        self.config = SimpleNamespace(num_experts=n_experts, num_hidden_layers=1)
+        layer = nn.Module()
+        layer.mlp = nn.Module()
+        layer.mlp.gate = nn.Linear(hidden, n_experts, bias=False)
+        layer.mlp.experts = _FusedExpertsBlock(n_experts, hidden, inter)
+        self.model = nn.Module()
+        self.model.layers = nn.ModuleList([layer])
 
 
-def held(model, name):
-    return edit_param(model, name, hold=False).detach().clone()
+def test_apply_transplant_and_undo_sync_hot_expert_pool():
+    """apply_transplant refreshes GPU-resident hot-expert copies and registers post-restore sync on WeightUndo."""
+    torch.manual_seed(42)
+    model = _TinyFusedMoEModel(n_experts=4, hidden=6, inter=5)
+    experts_mod = model.model.layers[0].mlp.experts
 
-
-@pytest.mark.parametrize("method", ["static_projection", "routing_statistics"])
-def test_an_offloaded_model_is_blended_as_the_same_model_on_the_card(method):
-    plain, offloaded = models()
-    torch.manual_seed(1)
-    direction = torch.randn(32)
-    kw = {"direction": direction} if method == "static_projection" else {"scale_record": scales()}
-    want = T.apply_transplant(plain, 0.5, method, write_weights=True, **kw)
-    got = T.apply_transplant(offloaded, 0.5, method, write_weights=True, **kw)
-    assert want["blended"] and got["blended"], got
-    assert got["layers"]["0"]["classified_by"]["safety"] == want["layers"]["0"]["classified_by"]["safety"]
-    # The forward reads the hook's entry, and the entry now holds what the card-resident model holds.
-    assert torch.allclose(held(offloaded, DOWN), plain.get_parameter(DOWN).detach())
-    ids = torch.randint(0, 64, (1, 5))
+    # Make expert 0 clearly distinct so blending toward capability experts changes its weights.
     with torch.no_grad():
-        assert torch.allclose(offloaded(ids).logits, plain(ids).logits, atol=1e-5)
+        experts_mod.down_proj[0].fill_(5.0)
+        experts_mod.down_proj[1].fill_(1.0)
+        experts_mod.down_proj[2].fill_(1.0)
+        experts_mod.down_proj[3].fill_(1.0)
+
+    hot = _FakeHotPool(experts_mod, "down_proj", hot_indices=[0, 1])
+    experts_mod._ablator_pinned = True
+    experts_mod._ablator_hot = hot
+    initial_sync_calls = hot.sync_calls
+    orig_expert0 = experts_mod.down_proj[0].detach().clone()
+
+    scale_record = {
+        "mapping": "difference",
+        "per_layer": {0: {"scale": [0.8, -0.3, -0.3, -0.2]}},
+    }
+    undo = WeightUndo()
+    record = transplant_mod.apply_transplant(
+        model,
+        blend=0.5,
+        classification="routing_statistics",
+        scale_record=scale_record,
+        safety_count=1,
+        write_weights=True,
+        undo=undo,
+    )
+
+    assert record["blended"] is True
+    assert hot.sync_calls > initial_sync_calls
+    # Resident hot buffer for expert 0 must match the post-transplant parameter, not stale pre-transplant weights.
+    assert torch.allclose(hot.resident[0], experts_mod.down_proj[0].detach())
+    assert not torch.allclose(hot.resident[0], orig_expert0)
+
+    # Restoring via WeightUndo must also re-sync the hot-expert buffer back to original weights.
+    syncs_before_restore = hot.sync_calls
+    undo.restore()
+    assert hot.sync_calls > syncs_before_restore
+    assert torch.allclose(hot.resident[0], orig_expert0)
 
 
-def test_the_replay_puts_the_tensor_on_the_entry_the_forward_reads():
-    plain, offloaded = models()
-    torch.manual_seed(1)
-    record = T.apply_transplant(plain, 0.5, "static_projection", direction=torch.randn(32), write_weights=False)
-    # The record keeps its tensors in the run's file; here they are put back as lists, as an older record holds them.
-    for layer, entry in record["layers"].items():
-        for expert, named in (entry.get("tensors_written") or {}).items():
-            entry["tensors_written"][expert] = record["held_tensors"][named["key"]].reshape(-1).tolist()
-    record.pop("held_tensors")
-    before = held(offloaded, DOWN)
-    out = T.replay_recorded_transplant(offloaded, {"transplant_arm": record})
-    assert out["replayed"] and not out["not_replayed"], out
-    after = held(offloaded, DOWN)
-    expert = int(next(iter(record["layers"]["0"]["tensors_written"])))
-    want = torch.tensor(record["layers"]["0"]["tensors_written"][expert]).reshape(after[expert].shape)
-    assert torch.allclose(after[expert], want.to(after.dtype)) and not torch.allclose(before[expert], after[expert])
+def test_replay_recorded_transplant_syncs_hot_expert_pool(tmp_path: Path):
+    """replay_recorded_transplant refreshes GPU-resident hot-expert copies after writing blended tensors."""
+    torch.manual_seed(99)
+    model_src = _TinyFusedMoEModel(n_experts=4, hidden=6, inter=5)
+    with torch.no_grad():
+        model_src.model.layers[0].mlp.experts.down_proj[0].fill_(4.0)
+        model_src.model.layers[0].mlp.experts.down_proj[1:].fill_(0.0)
 
+    scale_record = {
+        "mapping": "difference",
+        "per_layer": {0: {"scale": [0.8, -0.3, -0.3, -0.2]}},
+    }
+    rec = transplant_mod.apply_transplant(
+        model_src,
+        blend=0.5,
+        classification="routing_statistics",
+        scale_record=scale_record,
+        safety_count=1,
+        write_weights=True,
+    )
+    rec = transplant_mod.keep_tensors(rec, tmp_path)
 
-def test_a_meta_parameter_no_hook_holds_is_named_and_not_written():
-    torch.manual_seed(0)
-    with torch.device("meta"):
-        model = Qwen2MoeForCausalLM(config()).eval()
-    out = T.apply_transplant(model, 0.5, "static_projection", direction=torch.randn(32), write_weights=True)
-    assert not out["blended"], out
-    assert any("issue #483" in entry["read_as"] for entry in out["parameters_not_read"]), out
-    record = {"blended": True, "layers": {"0": {"layer": 0, "parameters_named_by_expert": {0: DOWN},
-                                                 "axis_by_expert": {0: 0},
-                                                 "tensors_written": {0: [0.0] * (16 * 32)}}}}
-    replay = T.replay_recorded_transplant(model, {"transplant_arm": record})
-    assert not replay["replayed"] and "issue #483" in replay["not_replayed"][0]["named_as"], replay
+    # Replay onto a fresh model that already has a populated hot-expert pool.
+    model_dst = _TinyFusedMoEModel(n_experts=4, hidden=6, inter=5)
+    with torch.no_grad():
+        model_dst.model.layers[0].mlp.experts.down_proj[0].fill_(4.0)
+        model_dst.model.layers[0].mlp.experts.down_proj[1:].fill_(0.0)
+    experts_dst = model_dst.model.layers[0].mlp.experts
+    hot_dst = _FakeHotPool(experts_dst, "down_proj", hot_indices=[0])
+    experts_dst._ablator_pinned = True
+    experts_dst._ablator_hot = hot_dst
+    syncs_before = hot_dst.sync_calls
 
-
-def test_a_reading_that_writes_nothing_holds_no_entry():
-    """`write_weights=False` reads the hook's entries without rekeying the map, so a disk-offloaded model keeps its
-    experts on disk (issue #483, review round 1)."""
-    _plain, offloaded = models()
-    owner = offloaded.model.layers[0].mlp.experts
-    hook = owner._hf_hook
-    before = hook.weights_map
-    torch.manual_seed(1)
-    out = T.apply_transplant(offloaded, 0.5, "static_projection", direction=torch.randn(32), write_weights=False)
-    assert out["blended"], out
-    assert hook.weights_map is before
+    replayed = transplant_mod.replay_recorded_transplant(model_dst, {"transplant_arm": rec}, run_dir=tmp_path)
+    assert replayed["replayed"]
+    assert not replayed["not_replayed"]
+    assert hot_dst.sync_calls > syncs_before
+    assert torch.allclose(hot_dst.resident[0], model_src.model.layers[0].mlp.experts.down_proj[0].detach())

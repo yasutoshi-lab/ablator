@@ -70,12 +70,20 @@ class BaseReadings:
     served: dict[str, int] = field(default_factory=lambda: {"generations": 0, "last_logits": 0, "values": 0})
     device: str | None = None
     released: bool = False
+    reused_in_place: bool = False
 
     def record(self) -> dict[str, Any]:
-        return {"mode": "precomputed", "read_as": MODE_READS["precomputed"], "read_on_device": self.device,
+        read_as = (
+            "the base was read before the edited side was built in place on the same loaded model (not released "
+            "and reloaded); the comparisons read the base's readings as they were kept, on the inputs they were "
+            "taken on (issue #614, issue #1065)"
+            if self.reused_in_place else MODE_READS["precomputed"]
+        )
+        return {"mode": "precomputed", "read_as": read_as, "read_on_device": self.device,
                 "kept": {"generations": len(self.generations), "last_logits": len(self.last_logits),
                          "values": len(self.values)},
-                "served": dict(self.served), "base_released_before_the_edited_side": self.released}
+                "served": dict(self.served), "base_released_before_the_edited_side": self.released,
+                **({"base_reused_in_place": True} if self.reused_in_place else {})}
 
 
 def resident_record() -> dict[str, Any]:
@@ -198,6 +206,33 @@ def release(model) -> None:
 
     if isinstance(model, RecordingBase):
         model = model.wrapped
+    # Explicitly release accelerate offload hooks (weights_map) and pinned weight buffers before moving to meta
+    # so host RAM drops immediately on large offloaded models (issue #1082).
+    if hasattr(model, "modules"):
+        for mod in model.modules():
+            hook = getattr(mod, "_hf_hook", None)
+            if hook is not None:
+                wmap = getattr(hook, "weights_map", None)
+                if hasattr(wmap, "clear"):
+                    try:
+                        wmap.clear()
+                    except Exception:  # noqa: BLE001
+                        pass
+                if hasattr(hook, "weights_map"):
+                    try:
+                        hook.weights_map = None
+                    except Exception:  # noqa: BLE001
+                        pass
+            if hasattr(mod, "_ablator_pinned"):
+                try:
+                    delattr(mod, "_ablator_pinned")
+                except Exception:  # noqa: BLE001
+                    pass
+    if hasattr(model, "_ablator_offload_pin"):
+        try:
+            delattr(model, "_ablator_offload_pin")
+        except Exception:  # noqa: BLE001
+            pass
     # The caller may still hold a name for the model, so the weights are moved off the devices here rather than left
     # for the last reference to drop. A model that cannot be moved (a module dispatched with hooks that refuse it) is
     # released when its last reference goes.

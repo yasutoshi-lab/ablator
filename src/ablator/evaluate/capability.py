@@ -7,6 +7,7 @@ harness version is recorded in the manifest.
 
 from __future__ import annotations
 
+import copy
 import fnmatch
 import hashlib
 import importlib
@@ -18,7 +19,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -34,10 +35,19 @@ from ..config import (
     hand_cap_to_backend,
     parse_gen_kwargs,
     read_cap,
+    validate_capability_red_flags,
 )
 from statistics import NormalDist
 
-from .stats import bootstrap_ci, bootstrap_ci_by_counts
+from .capability_diagnostics import (
+    compare_task_degeneration,
+    compare_task_truncation,
+    evaluate_task_red_flags,
+    extract_lm_eval_responses,
+    item_flip_stats,
+    parse_item_score,
+)
+from .stats import bootstrap_ci, bootstrap_ci_by_counts, sample_sd, tost_equivalence
 from ..jsonl import read_lines
 
 
@@ -67,6 +77,11 @@ HARBOR_API_FORMAT = "openai_chat_completions"
 # The evalscope flags that decide which model answered (issue #667). The API key is not one of them: it is the
 # credential the endpoint asks for, so it is still handed on through the harness arguments (review round 2).
 EVALSCOPE_MODEL_FLAGS = ("--model", "--model-id", "--eval-type", "--api-url")
+# The evalscope flag that repeats benchmark measurements: ablator orchestrates repeats itself so per-repeat scores,
+# mean, sample SD, per-item accuracy fractions, and repeat-count parity are recorded cleanly (issue #920).
+EVALSCOPE_REPEAT_FLAGS = ("--repeats",)
+# Metadata file written inside a repeated evalscope run container listing the exact repeat subdirs (issue #920).
+EVALSCOPE_REPEATS_FILE = "evalscope_repeats.json"
 # The flags of `harbor run` (0.28) that decide which model answered and where it was asked: the run sets them from the
 # endpoint and --server-model. `-m/--model` can be named more than once, so naming it again runs a second model
 # beside the first; `--sm` is the short name of the parsing switch; a job config (`-c/--config`) names the agents and
@@ -189,6 +204,303 @@ def evalscope_eval_type(run_dir: Path) -> str | None:
     return str(value) if value is not None else None
 
 
+def validate_repeats(repeats: Any, *, runner: str) -> int | None:
+    """Validate an agentic repeat count: `None` or positive int (`>= 1`, not bool), evalscope only (issue #920)."""
+    if repeats is None:
+        return None
+    if isinstance(repeats, bool) or not isinstance(repeats, int) or repeats < 1:
+        raise ValueError(f"--repeats must be an integer >= 1, got {repeats!r} (issue #920)")
+    if runner != "evalscope":
+        raise RuntimeError(
+            f"Runner '{runner}' does not support --repeats; --repeats is supported only by evalscope (issue #920)"
+        )
+    return int(repeats)
+
+
+def _new_repeat_stamp(out_dir: Path) -> str:
+    """Create a fresh timestamped dir name matching STAMP_RE that sorts strictly after any existing stamp."""
+    from datetime import datetime, timedelta
+
+    existing = [p.name for p in out_dir.iterdir() if p.is_dir() and STAMP_RE.match(p.name)] if out_dir.is_dir() else []
+    max_order = max((stamp_order(name) for name in existing), default="")
+    now = datetime.now()
+    for _ in range(10000):
+        candidate = now.strftime("%Y%m%d_%H%M%S_%f")
+        if not (out_dir / candidate).exists() and (not max_order or stamp_order(candidate) > max_order):
+            return candidate
+        now += timedelta(microseconds=1)
+    if existing and max_order and len(max_order) >= 8:
+        year = min(9999, int(max_order[:4]) + 1)
+        for seq in range(1, 100000):
+            candidate = f"{year:04d}0101_000000_{seq:06d}"
+            if not (out_dir / candidate).exists():
+                return candidate
+    return datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+
+
+def evalscope_repeats_meta(arm_dir: Path, no_timestamp: bool = False) -> dict[str, Any] | None:
+    """Read and validate the repeat manifest inside an evalscope run dir, or None for a single run (issue #920).
+
+    Raises RuntimeError when `evalscope_repeats.json` exists but is corrupt, incomplete, or points outside the run
+    directory so a truncated repeated run is never silently read as complete.
+    """
+    run = evalscope_run_dir(arm_dir, no_timestamp)
+    meta_path = run / EVALSCOPE_REPEATS_FILE
+    if not meta_path.is_file():
+        return None
+    try:
+        data = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"{meta_path} cannot be read as repeat metadata: {exc} (issue #920)") from None
+    if not isinstance(data, dict):
+        raise RuntimeError(f"{meta_path} does not hold a JSON object (issue #920)")
+    repeats = data.get("repeats")
+    if isinstance(repeats, bool) or not isinstance(repeats, int) or repeats < 1:
+        raise RuntimeError(f"{meta_path} names invalid repeats={repeats!r} (issue #920)")
+    completed = data.get("completed_repeats", repeats)
+    if isinstance(completed, bool) or not isinstance(completed, int) or completed != repeats:
+        raise RuntimeError(
+            f"{meta_path} names completed_repeats={completed!r} for repeats={repeats} (issue #920)"
+        )
+    rel_dirs = data.get("repeat_dirs")
+    if not isinstance(rel_dirs, list) or len(rel_dirs) != repeats:
+        raise RuntimeError(
+            f"{meta_path} names {len(rel_dirs) if isinstance(rel_dirs, list) else 'no'} repeat_dirs for "
+            f"repeats={repeats} (issue #920)"
+        )
+    run_resolved = run.resolve()
+    resolved_dirs: list[Path] = []
+    seen_dirs: set[Path] = set()
+    for rel in rel_dirs:
+        if not isinstance(rel, str) or not rel.strip():
+            raise RuntimeError(f"{meta_path} holds an invalid repeat dir entry {rel!r} (issue #920)")
+        target = (run / rel).resolve()
+        if not target.is_relative_to(run_resolved) or target == run_resolved:
+            raise RuntimeError(f"{meta_path} repeat dir {rel!r} escapes {run} (issue #920)")
+        if not target.is_dir():
+            raise RuntimeError(f"{meta_path} repeat dir {rel!r} is missing under {run} (issue #920)")
+        if target in seen_dirs:
+            raise RuntimeError(f"{meta_path} names duplicate repeat dir {rel!r} (issue #920)")
+        seen_dirs.add(target)
+        resolved_dirs.append(target)
+    return {**data, "repeats": int(repeats), "completed_repeats": int(repeats), "resolved_dirs": resolved_dirs}
+
+
+def evalscope_repeat_dirs(arm_dir: Path, no_timestamp: bool = False) -> list[Path] | None:
+    """Resolved per-repeat run dirs for a repeated evalscope run, or None for a single run (issue #920)."""
+    meta = evalscope_repeats_meta(arm_dir, no_timestamp)
+    return list(meta["resolved_dirs"]) if meta is not None else None
+
+
+def _repeat_label(repeat_dir: Path, idx: int, total: int) -> str:
+    """Human-readable label for a repeat dir (e.g. `repeat_01`)."""
+    width = max(2, len(str(total)))
+    for part in reversed(repeat_dir.parts):
+        if part.startswith("repeat_"):
+            return part
+    return f"repeat_{idx:0{width}d}"
+
+
+def _aggregate_evalscope_reports(
+    benchmark: str,
+    repeat_reports: list[dict[str, Any]],
+    *,
+    repeats: int,
+    items_read: list[str] | None = None,
+    per_repeat_items_read: list[list[str]] | None = None,
+) -> dict[str, Any]:
+    """Aggregate per-repeat evalscope reports into mean, sample SD (ddof=1), and repeat_scores (issue #920)."""
+    if len(repeat_reports) != repeats:
+        raise RuntimeError(
+            f"{benchmark} produced {len(repeat_reports)} report(s) for repeats={repeats}; "
+            "refusing to aggregate an incomplete repeated measurement (issue #920)"
+        )
+    if per_repeat_items_read is not None and len(per_repeat_items_read) != repeats:
+        raise RuntimeError(
+            f"{benchmark} produced {len(per_repeat_items_read)} per-repeat item set(s) for repeats={repeats} "
+            "(issue #920)"
+        )
+    uniform_items_read: list[str] | None = None
+    if per_repeat_items_read is not None:
+        normalized_sets = [sorted(s) for s in per_repeat_items_read]
+        if len({tuple(s) for s in normalized_sets}) == 1:
+            uniform_items_read = list(normalized_sets[0])
+    elif items_read is not None:
+        normalized_sets = None
+        uniform_items_read = sorted(items_read)
+    else:
+        normalized_sets = None
+    primary_metrics: list[dict[str, Any]] = []
+    for idx, rep in enumerate(repeat_reports, start=1):
+        metric = _report_metric(rep)
+        if metric is None:
+            raise RuntimeError(
+                f"{benchmark} repeat {idx}/{repeats} wrote a report with no numeric score (issue #920)"
+            )
+        primary_metrics.append(metric)
+    primary_names = [str(m.get("name")) for m in primary_metrics]
+    if len(set(primary_names)) > 1:
+        raise RuntimeError(
+            f"{benchmark} repeats disagree on primary metric name ({primary_names}), "
+            "so they cannot be averaged as one metric (issue #920)"
+        )
+    primary_name = primary_names[0]
+
+    metric_order: list[str] = []
+    per_repeat_maps: list[dict[str, dict[str, Any]]] = []
+    for rep in repeat_reports:
+        by_name: dict[str, dict[str, Any]] = {}
+        for m in (rep.get("metrics") or []):
+            if not isinstance(m, dict):
+                continue
+            val = m.get("score")
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+                name = str(m.get("name"))
+                by_name[name] = m
+                if name not in metric_order:
+                    metric_order.append(name)
+        per_repeat_maps.append(by_name)
+
+    agg_metrics: list[dict[str, Any]] = []
+    for name in metric_order:
+        if not all(name in m_map for m_map in per_repeat_maps):
+            continue
+        vals = [float(m_map[name]["score"]) for m_map in per_repeat_maps]
+        mean_val = sum(vals) / len(vals)
+        sd_val = sample_sd(vals)
+        nums = [m_map[name].get("num") for m_map in per_repeat_maps]
+        int_nums = [n for n in nums if isinstance(n, int) and not isinstance(n, bool)]
+        if name == primary_name and normalized_sets is not None:
+            num_val: int | None = len(uniform_items_read) if uniform_items_read is not None else None
+            per_rep_num = [len(s) for s in normalized_sets] if uniform_items_read is None else None
+        elif name == primary_name and uniform_items_read is not None:
+            num_val = len(uniform_items_read)
+            per_rep_num = None
+        elif len(int_nums) == repeats and len(set(int_nums)) == 1:
+            num_val = int_nums[0]
+            per_rep_num = None
+        else:
+            num_val = None
+            per_rep_num = int_nums if len(int_nums) == repeats and len(set(int_nums)) > 1 else None
+        m_entry: dict[str, Any] = {
+            "name": name,
+            "score": mean_val,
+            "mean": mean_val,
+            "std": float(sd_val) if sd_val is not None else None,
+            "std_ddof": 1,
+            "repeat_scores": vals,
+            "repeats": repeats,
+            "completed_repeats": len(vals),
+            "num": num_val,
+        }
+        if per_rep_num is not None:
+            m_entry["per_repeat_num"] = per_rep_num
+        agg_metrics.append(m_entry)
+
+    primary_entry = next(m for m in agg_metrics if m["name"] == primary_name)
+    out: dict[str, Any] = {
+        "name": benchmark,
+        "primary_metric_identity": {"name": primary_name},
+        "repeats": repeats,
+        "completed_repeats": repeats,
+        "repeat_scores": list(primary_entry["repeat_scores"]),
+        "mean": primary_entry["mean"],
+        "std": primary_entry["std"],
+        "std_ddof": 1,
+        "std_read_as": (
+            "sample standard deviation (ddof=1) across repeat scores (issue #920)"
+            if primary_entry["std"] is not None
+            else "unmeasured: 1 repeat has no degrees of freedom for sample standard deviation (ddof=1) (issue #920)"
+        ),
+        "metrics": agg_metrics,
+        "per_repeat_reports": repeat_reports,
+    }
+    if uniform_items_read is not None:
+        out["items_read"] = uniform_items_read
+    if normalized_sets is not None:
+        out["per_repeat_items_read"] = normalized_sets
+    return out
+
+
+def side_repeats(
+    record: Mapping[str, Any] | None,
+    arm_dir: Path | None,
+    task: str,
+    no_timestamp: bool = False,
+) -> int | dict[str, Any]:
+    """Effective repeat count for one side of a benchmark comparison, or a conflict/unreadable marker (issue #920).
+
+    An unrepeated measurement has effective repeat count 1. When both the result record and the on-disk run dir
+    exist and disagree on the repeat count (or repeat metadata on disk is corrupt), returns a dict marker so
+    `same_repeats` refuses to treat the sides as one measurement.
+    """
+    record_rep: int | None = None
+    if isinstance(record, Mapping):
+        top_rep = record.get("repeats")
+        score_entry = (record.get("scores") or {}).get(task) if isinstance(record.get("scores"), Mapping) else None
+        task_rep = score_entry.get("repeats") if isinstance(score_entry, Mapping) else None
+        for label, val in (("record.repeats", top_rep), (f"scores.{task}.repeats", task_rep)):
+            if val is not None and (isinstance(val, bool) or not isinstance(val, int) or val < 1):
+                return {"unreadable": f"invalid {label}={val!r} (issue #920)"}
+        if top_rep is not None and task_rep is not None and top_rep != task_rep:
+            return {
+                "conflict": f"record names repeats={top_rep} while scores[{task!r}] names repeats={task_rep} "
+                            "(issue #920)"
+            }
+        completed = record.get("completed_repeats")
+        if top_rep is not None and completed is not None and (
+            isinstance(completed, bool) or not isinstance(completed, int) or completed != top_rep
+        ):
+            return {
+                "conflict": f"record names completed_repeats={completed!r} for repeats={top_rep} (issue #920)"
+            }
+        task_completed = score_entry.get("completed_repeats") if isinstance(score_entry, Mapping) else None
+        if task_rep is not None and task_completed is not None and (
+            isinstance(task_completed, bool) or not isinstance(task_completed, int) or task_completed != task_rep
+        ):
+            return {
+                "conflict": f"scores[{task!r}] names completed_repeats={task_completed!r} for repeats={task_rep} "
+                            "(issue #920)"
+            }
+        record_rep = task_rep if task_rep is not None else top_rep
+
+    dir_rep: int | None = None
+    if arm_dir is not None and task not in AGENT_BENCHMARKS:
+        try:
+            meta = evalscope_repeats_meta(arm_dir, no_timestamp)
+        except RuntimeError as exc:
+            return {"unreadable": str(exc)}
+        if meta is not None:
+            dir_rep = int(meta["repeats"])
+        else:
+            snap = evalscope_snapshot(arm_dir, task, no_timestamp)
+            snap_rep = snap.get("repeats") if isinstance(snap, Mapping) else None
+            if isinstance(snap_rep, int) and not isinstance(snap_rep, bool) and snap_rep >= 1:
+                dir_rep = snap_rep
+
+    if record_rep is not None and dir_rep is not None and record_rep != dir_rep:
+        return {
+            "conflict": f"record names repeats={record_rep} while {arm_dir} names repeats={dir_rep} (issue #920)"
+        }
+    if arm_dir is not None and task not in AGENT_BENCHMARKS and dir_rep is None and record_rep is not None and record_rep > 1:
+        return {
+            "conflict": f"record names repeats={record_rep} while {arm_dir} has no {EVALSCOPE_REPEATS_FILE} "
+                        "(issue #920)"
+        }
+    if dir_rep is not None:
+        return dir_rep
+    if record_rep is not None:
+        return record_rep
+    return 1
+
+
+def same_repeats(left: int | dict[str, Any], right: int | dict[str, Any]) -> bool:
+    """Whether two sides measured with the same verified repeat count (issue #920)."""
+    if isinstance(left, dict) or isinstance(right, dict):
+        return False
+    return int(left) == int(right)
+
+
 def command_version(command: str) -> dict[str, Any]:
     """The version a harness launched from PATH answers, with the absolute path launched and where the version was
     read from (issue #617).
@@ -247,6 +559,16 @@ def run_lm_eval(
     revision: str | None = None,
     device: str | None = None,
     visible_card: int | str | None = None,
+    chat_template_kwargs: dict[str, Any] | None = None,
+    reasoning_effort: dict[str, Any] | None = None,
+    system_instruction: str | None = None,
+    extra_env: dict[str, str] | None = None,
+    apply_chat_template: bool = False,
+    provider: str | None = None,
+    eval_profile: dict[str, Any] | None = None,
+    prefix_caching_reason: str | None = None,
+    num_fewshot: int | None = None,
+    thinking_mode: str | None = None,
 ) -> dict[str, Any]:
     """Launch lm-evaluation-harness as an external process and ingest its JSON.
 
@@ -280,13 +602,70 @@ def run_lm_eval(
     results_path = out_dir / "lm_eval_results.json"
     # `auto` is not a device torch can name: the HF harness places the model across the cards and the CPU through
     # `parallelize=True`, which loads with `device_map="auto"` (PR #347 review round 3).
+    from ..chat_template import merge_lm_eval_model_args, resolve_chat_template_kwargs
+    from ..reasoning_effort import active_reasoning_effort, canonical_reasoning_effort
+
     hf_path = (model_backend or "hf") == "hf"
+    base_model_args = model_args or (f"pretrained={model_path},dtype=bfloat16"
+                                     + (f",revision={revision}" if revision else "")
+                                     + (",parallelize=True" if hf_path and device == "auto" else ""))
+    if isinstance(eval_profile, dict):
+        profile_ctx = (eval_profile.get("values") or {}).get("context_length")
+        if profile_ctx is not None:
+            from ..eval_profile import apply_lm_eval_context_length
+
+            base_model_args = (
+                apply_lm_eval_context_length(base_model_args, profile_ctx, model_backend or "hf")
+                or base_model_args
+            )
+    effective_effort = (canonical_reasoning_effort(reasoning_effort)
+                        if reasoning_effort is not None else active_reasoning_effort())
+    effective_ct_kwargs = resolve_chat_template_kwargs(chat_template_kwargs)
+    effective_sys = system_instruction
+    if effective_effort is not None:
+        if effective_effort.get("delivery") == "template_kwargs":
+            merged_ct = dict(effective_ct_kwargs or {})
+            for k, v in (effective_effort.get("template_kwargs") or {}).items():
+                if k in merged_ct and merged_ct[k] != v:
+                    raise ValueError(
+                        f"chat_template_kwargs[{k!r}]={merged_ct[k]!r} conflicts with reasoning_effort "
+                        f"{effective_effort['level']!r} ({k}={v!r}) (issue #621)"
+                    )
+                merged_ct[k] = v
+            effective_ct_kwargs = merged_ct
+        elif effective_effort.get("delivery") == "harmony_system":
+            sys_msg = effective_effort.get("system_message")
+            if sys_msg:
+                if effective_sys and effective_sys != sys_msg:
+                    raise ValueError(
+                        f"system_instruction={effective_sys!r} conflicts with Harmony reasoning_effort "
+                        f"system_message={sys_msg!r} (issue #621)"
+                    )
+                effective_sys = str(sys_msg)
+    effective_model_args, ct_cli_flags, api_gen_patch = merge_lm_eval_model_args(
+        base_model_args, effective_ct_kwargs, model_backend or "hf",
+    )
+    vllm_determinism: dict[str, Any] | None = None
+    if (model_backend or "hf") == "vllm":
+        from ..vllm_determinism import check_loglikelihood_prefix_caching, inspect_vllm_model_args
+
+        vllm_determinism = inspect_vllm_model_args(effective_model_args or base_model_args)
+        ll_guard = check_loglikelihood_prefix_caching(
+            vllm_determinism, tasks or DEFAULT_TASKS, reason=prefix_caching_reason,
+        )
+        if not ll_guard["allowed"]:
+            raise RuntimeError(ll_guard["error"])
+        vllm_determinism["loglikelihood_guard"] = ll_guard
+    if effective_sys:
+        if "--apply_chat_template" not in ct_cli_flags:
+            ct_cli_flags = [*ct_cli_flags, "--apply_chat_template"]
+        ct_cli_flags = [*ct_cli_flags, "--system_instruction", effective_sys]
+    if apply_chat_template and "--apply_chat_template" not in ct_cli_flags:
+        ct_cli_flags = [*ct_cli_flags, "--apply_chat_template"]
     cmd = [
         sys.executable, "-m", "lm_eval",
         "--model", model_backend or "hf",
-        "--model_args", model_args or (f"pretrained={model_path},dtype=bfloat16"
-                                       + (f",revision={revision}" if revision else "")
-                                       + (",parallelize=True" if hf_path and device == "auto" else "")),
+        "--model_args", effective_model_args or base_model_args,
         "--tasks", ",".join(tasks or DEFAULT_TASKS),
         "--batch_size", batch_size,
         "--output_path", str(results_path),
@@ -295,8 +674,8 @@ def run_lm_eval(
     if device and hf_path and device != "auto":
         cmd += ["--device", device]
     requested_cap = None
-    if extra_args:
-        extra = list(extra_args)
+    extra = list(extra_args) if extra_args else []
+    if extra:
         if "--gen_kwargs" in extra:
             # The cap is handed under the key the backend keeps over the others, so a task that names its own cap
             # (ifeval names `max_gen_toks: 1280`) runs under the one this call names (PR #628 review round 4).
@@ -305,7 +684,22 @@ def run_lm_eval(
             extra[start:end] = hand_cap_to_backend(extra[start:end], model_backend or "hf")
             # read as the harness reads it, through its own code when the plugin can ask it (issue #817)
             requested_cap = harness_cap(harness_gen_kwargs(extra[start:end]), model_backend or "hf")
-        cmd += extra
+            if api_gen_patch:
+                merged_gen = {**harness_gen_kwargs(extra[start:end]), **api_gen_patch}
+                extra[start:end] = [json.dumps(merged_gen, ensure_ascii=False, sort_keys=True)]
+        elif api_gen_patch:
+            extra += ["--gen_kwargs", json.dumps(api_gen_patch, ensure_ascii=False, sort_keys=True)]
+    elif api_gen_patch:
+        extra += ["--gen_kwargs", json.dumps(api_gen_patch, ensure_ascii=False, sort_keys=True)]
+    for flag in ct_cli_flags:
+        if flag == "--apply_chat_template" and flag in extra:
+            continue
+        cmd.append(flag)
+    cmd += extra
+    if num_fewshot is not None:
+        if isinstance(num_fewshot, bool) or not isinstance(num_fewshot, int) or num_fewshot < 0:
+            raise ValueError(f"num_fewshot must be a non-negative integer, got {num_fewshot!r} (issue #918)")
+        cmd += ["--num_fewshot", str(num_fewshot)]
     if limit is not None:
         cmd += ["--limit", str(limit)]
 
@@ -314,14 +708,36 @@ def run_lm_eval(
     before = results_files(out_dir)
     logs_before = results_files(out_dir, "samples_*.jsonl")
     # A plan made on one card is run on that card: the harness sees only the card it was planned on (issue #281).
-    env = None
+    env = dict(extra_env) if extra_env is not None else None
     if visible_card is not None:
         import os
 
-        env = {**os.environ, "CUDA_VISIBLE_DEVICES": str(visible_card)}
+        env = {**(os.environ if env is None else env), "CUDA_VISIBLE_DEVICES": str(visible_card)}
+    if provider is not None:
+        from ..api_provider import (
+            assert_no_secrets_in_record,
+            classify_api_failures,
+            extract_response_model_id,
+            sanitize_secret_text,
+        )
+
+        assert_no_secrets_in_record(cmd, environ=env)
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False, env=env)
     if proc.returncode != 0:
-        raise RuntimeError(f"lm_eval failed (exit {proc.returncode}):\n{proc.stderr[-4000:]}")
+        if provider is not None:
+            safe_stderr = sanitize_secret_text((getattr(proc, "stderr", "") or "")[-4000:], environ=env)
+            api_fail = classify_api_failures(
+                stderr=getattr(proc, "stderr", "") or "",
+                stdout=getattr(proc, "stdout", "") or "",
+                returncode=proc.returncode,
+            )
+            if api_fail["detected"]:
+                raise RuntimeError(
+                    f"lm_eval failed with API provider errors ({', '.join(api_fail['categories'])}, "
+                    f"exit {proc.returncode}):\n{safe_stderr}"
+                )
+            raise RuntimeError(f"lm_eval failed (exit {proc.returncode}):\n{safe_stderr}")
+        raise RuntimeError(f"lm_eval failed (exit {proc.returncode}):\n{(getattr(proc, 'stderr', '') or '')[-4000:]}")
 
     # lm_eval writes <output_path>/<model>/lm_eval_results_<timestamp>.json.
     written = [path for path, mtime in results_files(out_dir).items() if before.get(path) != mtime]
@@ -358,6 +774,7 @@ def run_lm_eval(
         # leaving the reader to infer it from the command it did not keep (issue #125, PR #127 review round 1).
         "model_backend": model_backend or "hf",
         "model_args": model_args,
+        "prompt_format": "chat_template" if "--apply_chat_template" in cmd else "raw",
         # The commit the harness loaded the model at, so a base scored at another commit is not read as the base
         # the edit was made from (issue #280).
         "revision": revision,
@@ -375,6 +792,41 @@ def run_lm_eval(
                                       for path, mtime in results_files(out_dir, "samples_*.jsonl").items()
                                       if logs_before.get(path) != mtime),
     }
+    if effective_ct_kwargs is not None:
+        normalized["chat_template_kwargs"] = dict(effective_ct_kwargs)
+    if effective_effort is not None:
+        normalized["reasoning_effort"] = dict(effective_effort)
+    if effective_sys is not None:
+        normalized["system_instruction"] = effective_sys
+    if num_fewshot is not None:
+        normalized["num_fewshot"] = int(num_fewshot)
+    if thinking_mode is not None:
+        normalized["thinking_mode"] = str(thinking_mode)
+    if isinstance(requested_cap, int) and not isinstance(requested_cap, bool) and requested_cap > 0:
+        normalized["generation_budget"] = int(requested_cap)
+    if provider is not None:
+        n_scored = sum(
+            1 for v in (results.values() if isinstance(results, dict) else ())
+            if isinstance(v, dict) and any(isinstance(x, (int, float)) and not isinstance(x, bool) for x in v.values())
+        )
+        api_fail = classify_api_failures(
+            stderr=getattr(proc, "stderr", "") or "",
+            stdout=getattr(proc, "stdout", "") or "",
+            returncode=proc.returncode,
+            n_scored=n_scored,
+        )
+        normalized["provider"] = provider
+        normalized["api_failures"] = api_fail
+        resp_model = extract_response_model_id(raw)
+        if resp_model is not None:
+            normalized["response_model"] = resp_model
+        assert_no_secrets_in_record(normalized, environ=env)
+        if api_fail["all_failed"]:
+            raise RuntimeError(api_fail["reason"] or "all lm_eval items failed due to API errors (issue #914)")
+    if eval_profile is not None:
+        normalized["eval_profile"] = copy.deepcopy(eval_profile)
+    if vllm_determinism is not None:
+        normalized["vllm_determinism"] = vllm_determinism
     with open(out_dir / "normalized.json", "w", encoding="utf-8") as f:
         json.dump(normalized, f, ensure_ascii=False, indent=2)
     return normalized
@@ -677,7 +1129,8 @@ def draw_tasks(names: list[str], share: float, seed: int, benchmark: str) -> lis
 
 def full_time_estimate(elapsed: float, read: dict[str, float], drawn: dict, population: dict, *, runner: str,
                        n_attempts: int | None = None, n_concurrent: int | None = None,
-                       eval_batch_size: int | None = None, extra_args: list[str] | None = None) -> dict:
+                       eval_batch_size: int | None = None, extra_args: list[str] | None = None,
+                       repeats: int | None = None) -> dict:
     """The full benchmark's time scaled from the share a call read: an estimate, named as one (issue #831).
 
     Harbor runs ``n_concurrent`` trials at once, so its wall time grows with the rounds of trials, not with the trials:
@@ -714,18 +1167,25 @@ def full_time_estimate(elapsed: float, read: dict[str, float], drawn: dict, popu
                "that; a small share then takes longer than its share of the whole")
     else:
         how = "the items drawn take their own time"
+    repeat_note = f" ({repeats} repeats)" if runner == "evalscope" and repeats and repeats > 1 else ""
     return {"full_seconds_estimate": round(elapsed / share, 1),
-            "full_seconds_estimate_read_as": f"the time of this call divided by the share it read; {how}, so it is an "
+            "full_seconds_estimate_read_as": f"the time of this call{repeat_note} divided by the share it read; {how}, so it is an "
                                              "estimate"}
 
 
 def harbor_call_conditions(model_endpoint: str, model_name: str | None, agent: dict[str, Any] | None,
                            environment: dict[str, Any] | None, n_attempts: int | None, n_concurrent: int | None,
-                           agent_kwargs: dict[str, Any] | None) -> dict[str, Any]:
+                           agent_kwargs: dict[str, Any] | None,
+                           eval_profile: dict[str, Any] | None = None) -> dict[str, Any]:
     """What a call asked harbor for, as one value a resume is compared with exactly (PR #906 review round 8)."""
-    return {"endpoint": model_endpoint, "model": model_name, "agent": (agent or {}).get("name"),
-            "environment": (environment or {}).get("type"), "trials_per_task": n_attempts,
-            "trials_at_once": n_concurrent, "agent_kwargs": dict(sorted((agent_kwargs or {}).items()))}
+    out: dict[str, Any] = {"endpoint": model_endpoint, "model": model_name, "agent": (agent or {}).get("name"),
+                           "environment": (environment or {}).get("type"), "trials_per_task": n_attempts,
+                           "trials_at_once": n_concurrent, "agent_kwargs": dict(sorted((agent_kwargs or {}).items()))}
+    if eval_profile is not None:
+        from ..eval_profile import canonical_eval_profile
+
+        out["eval_profile"] = canonical_eval_profile(eval_profile)
+    return out
 
 
 def harbor_kwarg_value(text: str) -> Any:
@@ -742,7 +1202,8 @@ def harbor_kwarg_value(text: str) -> Any:
 def harbor_resume_mismatches(config: dict, *, model_endpoint: str, model_name: str | None,
                              agent: dict[str, Any] | None, environment: dict[str, Any] | None,
                              n_attempts: int | None, n_concurrent: int | None,
-                             agent_kwargs: dict[str, Any] | None, drawn: list[str] | None) -> list[str]:
+                             agent_kwargs: dict[str, Any] | None, drawn: list[str] | None,
+                             api_format: str | None = None) -> list[str]:
     """Where the job's own config and this call disagree, one line each; empty when the call asks for the job the
     config names (issue #905).
 
@@ -775,7 +1236,7 @@ def harbor_resume_mismatches(config: dict, *, model_endpoint: str, model_name: s
          {key: harbor_kwarg_value(value) for key, value in (agent_kwargs or {}).items()}),
     ]
     if model_name:
-        asked.append(("API format", job_agent.get("model_api_format"), HARBOR_API_FORMAT))
+        asked.append(("API format", job_agent.get("model_api_format"), api_format or HARBOR_API_FORMAT))
     return [f"{what}: the job names {job!r}, this call {call!r}" for what, job, call in asked if job != call]
 
 
@@ -810,7 +1271,8 @@ def harbor_session_start(out_dir: Path, *, kind: str, job_name: str | None = Non
                          retry_errors: list[str] | None = None, retried_trials: list[str] | None = None,
                          unfinished_trials: list[str] | None = None, server: dict[str, Any] | None = None,
                          share: dict[str, Any] | None = None, harness_args: list[str] | None = None,
-                         conditions: dict[str, Any] | None = None) -> str:
+                         conditions: dict[str, Any] | None = None,
+                         harness_version: dict[str, Any] | None = None) -> str:
     """Write down that a call began (`run`) or resumed (`resume`) a job, before harbor is launched, and return the
     entry's id (issue #905).
 
@@ -824,7 +1286,9 @@ def harbor_session_start(out_dir: Path, *, kind: str, job_name: str | None = Non
              # the flags the call handed `harbor run` (or named again for a resume) (PR #906 review round 6)
              "harness_args": list(harness_args or []),
              # what the call asked harbor for, compared with exactly on a resume (PR #906 review round 8)
-             "conditions": conditions}
+             "conditions": conditions,
+             # the harbor that ran the call: a resume under another one is refused (issue #987)
+             "harness_version": harness_version}
     if kind == "run":
         entry["jobs_before"] = _harbor_jobs(out_dir)
     else:
@@ -892,6 +1356,12 @@ def harbor_sessions(out_dir: Path, job_name: str | None) -> dict[str, Any]:
                              and entry.get("harness_args") not in [e.get("harness_args") for e in mine[:i]]],
             "conditions": [entry.get("conditions") for i, entry in enumerate(mine) if entry.get("conditions")
                            is not None and entry.get("conditions") not in [e.get("conditions") for e in mine[:i]]],
+            # the harbor each call ran under, once each, and the calls that named none (issue #987)
+            "harness_versions": [entry.get("harness_version") for i, entry in enumerate(mine)
+                                 if entry.get("harness_version") is not None and entry.get("harness_version")
+                                 not in [e.get("harness_version") for e in mine[:i]]],
+            "harness_version_not_recorded_for": [entry.get("started_at") for entry in mine
+                                                 if entry.get("harness_version") is None],
             "shares": [entry.get("share") for i, entry in enumerate(mine)
                        if "share" in entry and entry.get("share") not in [e.get("share") for e in mine[:i]]],
             "sessions": shown,
@@ -935,7 +1405,25 @@ def harbor_trials_to_retry(job: Path, retry_errors: list[str]) -> list[str]:
     return names
 
 
-def run_letting_harbor_stop(cmd: list[str], *, grace: float = HARBOR_STOP_GRACE_SECONDS,
+HARBOR_PLACEHOLDER_API_KEY = "EMPTY"
+
+
+def harbor_environment(environ: dict | None = None) -> tuple[dict | None, str]:
+    """The environment harbor is launched with, and how its API key was read (issue #904).
+
+    harbor 0.28 calls the server through litellm's OpenAI client, which refuses to send a request without an API key
+    even when the local server checks none, so every trial then fails before the model is called. A call whose
+    environment holds no `OPENAI_API_KEY` launches harbor with a placeholder; a key the environment holds is passed
+    on as it is. The record names which, never the key."""
+    environ = dict(os.environ if environ is None else environ)
+    if environ.get("OPENAI_API_KEY"):
+        return None, "the OPENAI_API_KEY the environment holds (its value is not recorded)"
+    environ["OPENAI_API_KEY"] = HARBOR_PLACEHOLDER_API_KEY
+    return environ, (f"a placeholder ({HARBOR_PLACEHOLDER_API_KEY}), since the environment held no OPENAI_API_KEY and "
+                     "the harness's client sends no request without one; the local server is not read as checking it")
+
+
+def run_letting_harbor_stop(cmd: list[str], *, grace: float = HARBOR_STOP_GRACE_SECONDS, env: dict | None = None,
                             **_ignored: Any) -> subprocess.CompletedProcess:
     """Run harbor to its end, and on an interruption let it close its trials before the interruption goes on (issue
     #905).
@@ -977,10 +1465,22 @@ def run_letting_harbor_stop(cmd: list[str], *, grace: float = HARBOR_STOP_GRACE_
             signal.signal(signal.SIGINT, signal.default_int_handler)
         try:
             proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                    text=True, start_new_session=isolate)
+                                    text=True, start_new_session=isolate, env=env)
         finally:
             if unignore:
                 signal.signal(signal.SIGINT, signal.SIG_IGN)
+        def _force_kill() -> None:
+            if isolate:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                except OSError:
+                    proc.kill()
+            else:
+                proc.kill()
+            proc.wait()
+
         try:
             stdout, stderr = proc.communicate()
         except KeyboardInterrupt:
@@ -988,12 +1488,10 @@ def run_letting_harbor_stop(cmd: list[str], *, grace: float = HARBOR_STOP_GRACE_
             try:
                 proc.communicate(timeout=grace)
             except (KeyboardInterrupt, subprocess.TimeoutExpired):
-                proc.kill()
-                proc.wait()
+                _force_kill()
             raise
         except BaseException:
-            proc.kill()
-            proc.wait()
+            _force_kill()
             raise
     finally:
         for signum, handler in previous.items():
@@ -1028,6 +1526,14 @@ def run_agentic(
     server: dict[str, Any] | None = None,
     run: Callable | None = None,
     timeout_reason: str | None = None,
+    chat_template_kwargs: dict[str, Any] | None = None,
+    reasoning_effort: dict[str, Any] | None = None,
+    provider: str | None = None,
+    provider_env: dict[str, str] | None = None,
+    api_format: str | None = None,
+    api_key_read_as_override: str | None = None,
+    eval_profile: dict[str, Any] | None = None,
+    repeats: int | None = None,
 ) -> dict[str, Any]:
     """Launch an official Agentic harness (BFCL v3 / tau2-bench) as an external
     process against a local OpenAI-compatible server (docs/evaluation.md 4.3.1).
@@ -1055,6 +1561,44 @@ def run_agentic(
     otherwise; the trials that ended with one of ``resume_retry_errors`` (an interruption's `CancelledError` by
     default) are removed and run again. The record names every call that ran the job and the time each took.
     """
+    from ..chat_template import merge_evalscope_chat_template_kwargs, resolve_chat_template_kwargs
+    from ..reasoning_effort import active_reasoning_effort, canonical_reasoning_effort
+
+    repeats = validate_repeats(repeats, runner=runner)
+    effective_effort = (canonical_reasoning_effort(reasoning_effort)
+                        if reasoning_effort is not None else active_reasoning_effort())
+    effective_ct_kwargs = resolve_chat_template_kwargs(chat_template_kwargs)
+    if provider is not None and runner not in ("evalscope", "harbor"):
+        raise RuntimeError(
+            f"Runner '{runner}' is not supported with commercial API --provider={provider!r}; "
+            "use evalscope or harbor (issue #914)"
+        )
+    if effective_effort is not None:
+        if effective_effort.get("delivery") == "harmony_system":
+            raise RuntimeError(
+                f"Runner '{runner}' does not support forwarding Harmony system message for --reasoning-effort "
+                f"({effective_effort['level']!r}); refusing to record unapplied reasoning_effort (issue #621)"
+            )
+        if effective_effort.get("delivery") == "template_kwargs":
+            merged_ct = dict(effective_ct_kwargs or {})
+            for k, v in (effective_effort.get("template_kwargs") or {}).items():
+                if k in merged_ct and merged_ct[k] != v:
+                    raise RuntimeError(
+                        f"chat_template_kwargs[{k!r}]={merged_ct[k]!r} conflicts with reasoning_effort "
+                        f"{effective_effort['level']!r} ({k}={v!r}) (issue #621)"
+                    )
+                merged_ct[k] = v
+            effective_ct_kwargs = merged_ct
+    if effective_ct_kwargs is not None:
+        if runner != "evalscope":
+            raise RuntimeError(
+                f"Runner '{runner}' does not support forwarding --chat-template-kwargs ({effective_ct_kwargs!r}); "
+                "refusing to run rather than recording an unapplied template setting (issue #620)"
+            )
+        try:
+            gen_kwargs = merge_evalscope_chat_template_kwargs(gen_kwargs, effective_ct_kwargs)
+        except ValueError as exc:
+            raise RuntimeError(str(exc)) from None
     # read at call time, so a caller that replaces `subprocess.run` replaces what the harness is launched with
     run = run or subprocess.run
     if resume and runner != "harbor":
@@ -1180,7 +1724,8 @@ def run_agentic(
             # without one the client is handed a name with no provider and refuses it before any call. The run
             # talks to an OpenAI-compatible server, so the format is its chat completions API (issue #755). harbor
             # 0.28 then routes `openai/<the whole name>` through litellm, which asks the server for the whole name.
-            cmd += ["--skip-model-parsing-and-provider-mapping", "--api-format", HARBOR_API_FORMAT]
+            effective_harbor_format = api_format or HARBOR_API_FORMAT
+            cmd += ["--skip-model-parsing-and-provider-mapping", "--api-format", effective_harbor_format]
         if n_attempts is not None:
             # The long flag was renamed from --n-attempts to --n-samples in harbor 0.28; `-k` is the short flag for it
             # under both names, so the trial count reaches either version (issue #749).
@@ -1222,7 +1767,8 @@ def run_agentic(
             mismatches = harbor_resume_mismatches(
                 _read_json(job / "config.json"), model_endpoint=model_endpoint, model_name=model_name, agent=agent,
                 environment=environment, n_attempts=n_attempts, n_concurrent=n_concurrent, agent_kwargs=agent_kwargs,
-                drawn=(sample or {}).get("drawn", {}).get(TERMINAL_BENCH["benchmark"]) if shares else None)
+                drawn=(sample or {}).get("drawn", {}).get(TERMINAL_BENCH["benchmark"]) if shares else None,
+                api_format=(api_format or HARBOR_API_FORMAT))
             if extra_args and shares:
                 # A share refuses harness flags that pick tasks, so the tasks the job holds are still the draw's and are
                 # read against this call's draw: a listing that changed since would resume the old subset and then
@@ -1239,13 +1785,14 @@ def run_agentic(
             # one each earlier call of the job named (review round 1).
             before = harbor_sessions(out_dir, job.name)
             asked_conditions = harbor_call_conditions(model_endpoint, model_name, agent, environment, n_attempts,
-                                                      n_concurrent, agent_kwargs)
+                                                      n_concurrent, agent_kwargs, eval_profile=eval_profile)
             other_conditions = [named for named in before["conditions"] if named != asked_conditions]
             if other_conditions:
-                differ = sorted(key for key in asked_conditions if other_conditions[0].get(key) != asked_conditions[key])
+                all_keys = sorted(set(asked_conditions) | set(other_conditions[0]))
+                differ = [key for key in all_keys if other_conditions[0].get(key) != asked_conditions.get(key)]
                 raise RuntimeError(f"the job in {job} was started with other conditions than this call names ("
                                    + "; ".join(f"{key}: the job {other_conditions[0].get(key)!r}, this call "
-                                               f"{asked_conditions[key]!r}" for key in differ)
+                                               f"{asked_conditions.get(key)!r}" for key in differ)
                                    + "), so resuming it would put the trials of two conditions in one result "
                                    "(issue #905)")
             if not before["sessions"] or before["server_not_recorded_for"] or server is None:
@@ -1273,6 +1820,28 @@ def run_agentic(
                 raise RuntimeError(f"the job in {job} was answered by the server {other[0]!r}, and this call names "
                                    f"{server!r}; resuming it would put the answers of two servers in one result "
                                    "(issue #905)")
+            # The harbor that runs the rest of the job is compared with the one each earlier call ran under: a harbor
+            # changed between them would put the trials of two versions in one result, and the record would name the
+            # last one only. A call that recorded none cannot be shown to match (issue #987).
+            harbor_version = command_version("harbor")
+            if before["harness_version_not_recorded_for"]:
+                raise RuntimeError(f"the harbor that ran the job in {job} is not known for every call that ran it "
+                                   f"({before['harness_version_not_recorded_for']}), so resuming it could put the "
+                                   "trials of two versions in one result; start a new job instead (issue #987)")
+            # A version that was not read is not one two calls can be shown to share (review round 1).
+            unread = [named.get("version") for named in [*before["harness_versions"], harbor_version]
+                      if named.get("version") in (None, "unknown", "not-installed")]
+            if unread:
+                raise RuntimeError(f"the version of the harbor that ran the job in {job}, or of the one this call "
+                                   f"launches, was not read ({harbor_version.get('read_from')}), so the calls are not "
+                                   "shown to run under one harbor; start a new job instead (issue #987)")
+            other_version = [named for named in before["harness_versions"]
+                             if named.get("version") != harbor_version.get("version")]
+            if other_version:
+                raise RuntimeError(f"the job in {job} was run by harbor {other_version[0].get('version')!r}, and this "
+                                   f"call launches {harbor_version.get('version')!r}; resuming it would put the trials "
+                                   "of two versions in one result, so resume it under the same harbor or start a "
+                                   "new job (issue #987)")
             retry_errors = list(resume_retry_errors or HARBOR_RESUME_RETRY_ERRORS)
             cmd = ["harbor", "jobs", "resume", "-p", str(job)]
             for error in retry_errors:
@@ -1288,6 +1857,19 @@ def run_agentic(
         if named_again:
             raise RuntimeError(f"--harness-args names {', '.join(named_again)}, which the run sets itself from the "
                                "endpoint and --server-model; name the model there instead (issue #667)")
+        repeat_flags = flags_named(extra_args, EVALSCOPE_REPEAT_FLAGS)
+        if repeat_flags:
+            raise RuntimeError(
+                f"--harness-args names {', '.join(repeat_flags)}, which bypasses ablator's repeat orchestration and "
+                "tracking; pass --repeats <N> to ablator agentic instead (issue #920)"
+            )
+        if repeats is not None:
+            layout_flags = flags_named(extra_args, ("--work-dir", "--no-timestamp"))
+            if layout_flags:
+                raise RuntimeError(
+                    f"--harness-args names {', '.join(layout_flags)}, which conflicts with --repeats layout "
+                    "isolation; pass --no-timestamp on ablator agentic instead (issue #920)"
+                )
     if shares:
         # The flags that decide which items a share reads are the run's own: one named again would be read after
         # them and run another subset, or all of the benchmark, while the record names the share (issue #831).
@@ -1308,226 +1890,634 @@ def run_agentic(
     if runner == "harbor":
         session = (harbor_session_start(out_dir, kind="resume", job_name=job.name, retry_errors=retry_errors,
                                         server=server, share=asked_share, harness_args=extra_args,
-                                        conditions=asked_conditions,
+                                        conditions=asked_conditions, harness_version=harbor_version,
                                         retried_trials=harbor_trials_to_retry(job, retry_errors),
                                         unfinished_trials=harbor_unfinished_trials(job))
                    if resume else harbor_session_start(
                        out_dir, kind="run", server=server, harness_args=extra_args,
+                       harness_version=command_version("harbor"),
                        conditions=harbor_call_conditions(model_endpoint, model_name, agent, environment, n_attempts,
-                                                         n_concurrent, agent_kwargs),
+                                                         n_concurrent, agent_kwargs, eval_profile=eval_profile),
                        share={"fractions": dict(sorted(shares.items())), "seed": seed} if shares else None))
     started = time.monotonic()
     proc = None
-    try:
-        launch = run_letting_harbor_stop if runner == "harbor" and run is _SUBPROCESS_RUN else run
-        proc = launch(cmd, capture_output=True, text=True, check=False)
-    except FileNotFoundError:
-        if session:
-            harbor_session_drop(out_dir, session)
-            session = None
-        raise RuntimeError(
-            f"Runner '{runner}' is not installed. Agentic harnesses run as external "
-            "processes by design (docs/evaluation.md 4.3.1); install BFCL v3, tau2-bench, "
-            "evalscope or Harbor into the environment first."
+    repeat_procs: list[subprocess.CompletedProcess] = []
+    per_repeat_elapsed: list[float] = []
+    resolved_repeat_dirs: list[Path] = []
+    repeat_answered_types: list[str] = []
+    repeat_staging_dir: Path | None = None
+    repeat_promoted_dir: Path | None = None
+    repeat_resolution: dict[str, Any] | None = None
+    repeat_labels: list[str] = []
+    repeat_applied_layout = False
+    staging_rel_dirs: list[str] = []
+    prev_nots_meta_bytes: bytes | None = None
+    nots_meta_modified = False
+    old_nots_dirs_to_cleanup: list[Path] = []
+
+    def _collect_old_repeat_dirs(meta_bytes: bytes) -> list[Path]:
+        dirs_found: list[Path] = []
+        try:
+            old_meta = json.loads(meta_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return dirs_found
+        if not isinstance(old_meta, dict) or not isinstance(old_meta.get("repeat_dirs"), list):
+            return dirs_found
+        out_resolved = out_dir.resolve()
+        seen_top: set[Path] = set()
+        for rel_entry in old_meta["repeat_dirs"]:
+            if not isinstance(rel_entry, str) or not rel_entry:
+                continue
+            parts = Path(rel_entry).parts
+            if not parts:
+                continue
+            top_name = parts[0]
+            if not (top_name.startswith("repeat_") or top_name.startswith("repeats_")):
+                continue
+            candidate = (out_dir / top_name).resolve()
+            if candidate.is_relative_to(out_resolved) and candidate != out_resolved and candidate not in seen_top:
+                seen_top.add(candidate)
+                dirs_found.append(candidate)
+        return dirs_found
+    if provider is not None:
+        from ..api_provider import (
+            assert_no_secrets_in_record,
+            classify_api_failures,
+            evalscope_uses_judge,
+            extract_response_model_id,
+            sanitize_secret_text,
         )
-    finally:
-        if session:
-            harbor_session_end(out_dir, session, time.monotonic() - started,
-                               proc.returncode if proc is not None else "interrupted")
-    if proc.returncode != 0:
-        raise RuntimeError(f"{runner} failed (exit {proc.returncode}):\n{proc.stderr[-4000:]}")
 
-    elapsed = time.monotonic() - started
-    sessions = harbor_sessions(out_dir, harbor_job_dir(out_dir).name) if runner == "harbor" else None
-    if sessions and sessions["resumed"]:
-        # A resumed job took the time of every call that ran it, so the time read is their sum, as one call through
-        # would read it; this call's own time is kept beside it (issue #905).
-        elapsed_read = sessions["elapsed_seconds_total"]
+        if provider == "anthropic" and runner == "evalscope" and evalscope_uses_judge(judge, extra_args):
+            raise RuntimeError(
+                "evalscope reads OPENAI_API_KEY for both the evaluated OpenAI-compatible endpoint and its LLM judge, "
+                "so running --provider anthropic with an evalscope judge cannot isolate ANTHROPIC_API_KEY from judge "
+                "credentials; run judge-free evalscope benchmarks or a harness that separates model and judge "
+                "credentials (issue #914)"
+            )
+        launch_env = dict(provider_env) if provider_env is not None else None
+        api_key_read_as = api_key_read_as_override
+        assert_no_secrets_in_record(cmd, environ=launch_env)
+    elif runner == "harbor":
+        launch_env, api_key_read_as = harbor_environment()
     else:
-        elapsed_read = elapsed
-    result: dict[str, Any] = {"runner": runner, "model_endpoint": model_endpoint, "tasks": tasks or [],
-                              # A job whose earlier call did not record its time took an unknown time; this call's
-                              # own is named apart rather than as the job's (review round 1).
-                              "elapsed_seconds": round(elapsed_read, 1) if elapsed_read is not None else None}
-    if sessions is not None:
-        result["elapsed_seconds_this_call"] = round(elapsed, 1)
-        result["resumed"] = bool(resume)
-        result["sessions"] = sessions
-    if sample is not None:
-        # The full benchmark's time scaled from the share: an estimate, since the items drawn are not the average
-        # item, and named as one (issue #831).
-        # The share actually read: Harbor draws a whole number of tasks, at least one, so the share it ran can be
-        # above the one named; evalscope keeps the share it was handed.
-        drawn, population = sample.get("drawn") or {}, sample.get("population") or {}
-        read = {name: (len(drawn[name]) / population[name] if population.get(name) and name in drawn else share)
-                for name, share in sample["fractions"].items()}
-        sample["fractions_read"] = read
-        if elapsed_read is None:
-            # A call that ran the job ended without writing its time, so the job's time is not known (issue #905).
-            sample.update({"full_seconds_estimate": None,
-                           "full_seconds_estimate_read_as": "not estimated: a call that ran this job did not record "
-                                                            "how long it ran (issue #905)"})
-        else:
-            sample.update(full_time_estimate(elapsed_read, read, drawn, population, runner=runner,
-                                             n_attempts=n_attempts, n_concurrent=n_concurrent,
-                                             eval_batch_size=eval_batch_size,
-                                             extra_args=extra_args))
-        result["sample"] = sample
-    if runner in ("evalscope", "harbor"):
-        benchmarks = list(tasks) or ([TERMINAL_BENCH["benchmark"]] if runner == "harbor" else [AA_LCR["benchmark"]])
-        # For Harbor the budget is what the agent's own kwargs name, since the harness has no generation config of
-        # its own to hand the model (issue #91).
-        budget = ((agent_kwargs or {}).get("max_tokens") if runner == "harbor"
-                  else evalscope_generation_config(gen_kwargs).get("max_tokens"))
-        # The version is read from the command the run launched, with its absolute path, so a harness installed
-        # in an environment of its own is not recorded as not installed (issue #617).
-        launched = command_version(runner)
-        result.update({
-            "harness": runner,
-            "harness_version": launched["version"],
-            "harness_command": launched["command"],
-            "harness_version_read_from": launched["read_from"],
-            "model_id": model_name,
-            # What the harness was handed for the model and how it was told to read it (issue #840).
-            "model_handed": ({"model": model_name, "api_format": HARBOR_API_FORMAT, "provider_mapping": "skipped"}
-                             if runner == "harbor" and model_name else None),
-            "judge": judge,
-            "judge_version": judge_version(judge),
-            "sandbox": sandbox,
-            "dataset_args": dataset_args,
-            "seed": seed,
-            "generation_budget": budget,
-            "eval_batch_size": eval_batch_size,
-            "max_context": max_context,
-        })
-        # The run dir is decided from what this invocation asked the harness for, not from what the tree happens to
-        # hold. A stamped dir beside the dir the run wrote into is another run's output, and reading it here
-        # attributes an earlier run's numbers to this one (issue #119).
-        # The flag shapes evalscope's layout only: Harbor names its job dir by the job name, and BFCL and tau2 write
-        # wherever they were pointed, so a flag that could not shape this run's dir is recorded as not having
-        # shaped it (issue #119).
-        applied = bool(no_timestamp) and runner == "evalscope"
-        resolution = resolve_run_dir(out_dir, applied)
-        if runner == "harbor" and harbor_jobs(out_dir):
-            # A side dir a Harbor job was started in before the runners had dirs of their own can also hold another
-            # harness's timestamped dir, which is not this job (issue #972, review round 2).
-            job = harbor_job_dir(out_dir)
-            resolution = {"run_dir": job, "chosen_from": "the newest Harbor job dir in the tree",
-                          "other_runs": [p.name for p in sorted(Path(out_dir).iterdir())
-                                         if p.is_dir() and STAMP_RE.match(p.name) and p != job] + [Path(out_dir).name]}
-        read_from = resolution["run_dir"]
-        result.update({
-            # The flag the run named, the layout it could shape, and the dir the reader took for the run. The three
-            # are recorded together so a later reader can tell a run that wrote into the work dir from a run whose
-            # numbers came from an older timestamped dir in the same tree (issue #119).
-            "no_timestamp": bool(no_timestamp),
-            "layout_flag_applied": applied,
-            "run_dir": str(read_from),
-            "run_dir_resolved_from": resolution["chosen_from"],
-            "runs_in_the_dir_not_read": resolution["other_runs"],
-        })
-        if runner == "evalscope":
-            # The backend the harness says it answered through. A run its config names another backend for (its mock
-            # answers every item with a fixed string) measured no model, so nothing is recorded (issue #667).
-            # The command names the backend, so a snapshot that names none is read as the command's; one that names
-            # another backend is the mismatch this check is for.
-            answered_through = evalscope_eval_type(read_from)
-            if answered_through is not None and answered_through != EVALSCOPE_EVAL_TYPE:
-                raise RuntimeError(
-                    f"evalscope answered through {answered_through or 'a backend its config does not name'}, not "
-                    f"the server at {model_endpoint} ({EVALSCOPE_EVAL_TYPE}), so the run measured no model and "
-                    "nothing is recorded (issue #667)")
-            result["answered_through"] = answered_through
-        if no_timestamp and not applied:
-            result["reason"] = ("the flag was named but cannot shape this runner's layout, so the run dir came from "
-                                "the tree (issue #119)")
-        if runner == "harbor":
-            settings = harbor_settings(read_from, benchmarks[0])
-            result.update({"agent": agent, "environment": environment, "n_attempts": n_attempts,
-                           "n_concurrent": n_concurrent, "agent_kwargs": agent_kwargs,
-                           # The settings as the harness wrote them in its own job config, so a noise record
-                           # compares the run the harness read under and not the flags ablator passed (issue #91).
-                           "settings": settings,
-                           "job_name": harbor_config(read_from).get("job_name"),
-                           "agent_version": settings["agent_version"],
-                           "dataset_ref": settings["dataset_ref"]})
-        # Every benchmark the run submitted is recorded, not only the first one it was handed: a run that asked for
-        # two benchmarks cannot keep one of their results and lose the other (issue #90, issue #92).
-        result["benchmarks"] = {benchmark: benchmark_record(benchmark) for benchmark in benchmarks}
-        for benchmark in benchmarks:
-            # The format the harness's own snapshot names, or the one the run handed it when it wrote none.
-            fmt = read_format(read_from, benchmark, no_timestamp) or dataset_format(benchmark, dataset_args)
-            if fmt:
-                result["benchmarks"][benchmark]["dataset_format"] = fmt
-        scores: dict[str, Any] = {}
-        items: dict[str, Any] = {}
-        checks: dict[str, Any] = {}
-        metrics: dict[str, Any] = {}
-        for benchmark in benchmarks:
-            report = harbor_report(read_from, benchmark) if benchmark in AGENT_BENCHMARKS else \
-                evalscope_report(read_from, benchmark, no_timestamp)
-            if report:
-                # The score is kept as the report wrote it, so the reporting rule reads the same number the harness
-                # printed and not a copy ablator made (issue #92).
-                scores[benchmark] = report
-                metrics[benchmark] = report_metrics(report)
-            entries = item_entries(read_from, benchmark, no_timestamp=no_timestamp)
-            # The record names the items even when nothing landed: a run that wrote no rows measured nothing, and
-            # saying so is what keeps it from reading as a rate.
-            # The log the record names is the one the dir being read holds, so the path printed here is the path
-            # the numbers came from and not another run's (issue #119).
-            log = item_log(read_from, benchmark, no_timestamp)
-            items[benchmark] = {"named": len(entries),
-                                "usable": sum(1 for entry in entries.values() if entry.get("usable")),
-                                "unusable": unusable_names(entries),
-                                "rows_named_by": str(log) if log else None}
-            if benchmark == AA_LCR["benchmark"]:
-                items[benchmark]["judged_by"] = sorted({name for entry in entries.values()
-                                                        for name in entry.get("judge_models") or []})
-                checks[benchmark] = context_check(entries, max_context, budget)
-            elif benchmark == SCICODE["benchmark"]:
-                steps = {f"{key}:{step}": step_entry for key, entry in entries.items()
-                         for step, step_entry in (entry.get("subproblems") or {}).items()}
-                # A subproblem the sandbox could not run is named apart from one whose tests failed, since the
-                # first is not an answer the model got wrong (issue #90, docs/evaluation.md 7-A-5).
-                checks[benchmark] = {"named": len(steps),
-                                     "executed": sum(1 for step in steps.values()
-                                                     if step["status"] in EXECUTED_STATUSES),
-                                     "not_executed": {name: step["status"] for name, step in steps.items()
-                                                      if step["status"] not in EXECUTED_STATUSES}}
-                # A run whose sandbox ran none of the subproblems it named read no code the model wrote, so its
-                # rate is not a reading of the model and nothing is recorded (issue #668).
-                if steps and not checks[benchmark]["executed"]:
-                    raise RuntimeError(
-                        f"the sandbox ran none of the {len(steps)} subproblems {benchmark} named, so the run read "
-                        "no code the model wrote and nothing is recorded; check that the sandbox image was built "
-                        "(issue #668)")
-            elif benchmark in AGENT_BENCHMARKS:
-                # A trial the environment could not start is named apart from a trial whose tests answered no, since
-                # the first is not an answer the model got wrong (issue #91, docs/evaluation.md 7-A-5).
-                checks[benchmark] = trial_checks(read_from, benchmark)
-                items[benchmark]["read_trials_per_item"] = {key: len(trials) for key, trials in
-                                                            readable_trials(read_from, benchmark).items()}
-                drawn_tasks = ((sample or {}).get("drawn") or {}).get(benchmark)
-                problem = harbor_job_problem(read_from, benchmark, drawn_tasks, n_attempts)
-                if problem:
-                    raise RuntimeError(problem)
-        result["scores"] = scores
-        result["items"] = items
-        result["checks"] = checks
-        result["metrics_named"] = metrics
-    if runner == "harbor":
-        # The limits the job ran under are read from its own config, not only from the flags the call named: the job
-        # is what the record describes, and a resumed job runs what its first call set. Checked before the record is
-        # written, so a refused call leaves the record an earlier call wrote in place (PR #913 review rounds 1 and 2,
-        # issue #912).
-        problem = timeout_problem((result.get("settings") or {}).get("timeouts"), timeout_reason)
-        if problem:
-            raise RuntimeError(problem)
-        result["timeout_reason"] = timeout_reason
+        launch_env, api_key_read_as = None, None
+    launch = run_letting_harbor_stop if runner == "harbor" and run is _SUBPROCESS_RUN else run
+    from ..manifest import write_json
 
-    with open(out_dir / f"agentic_{runner}.json", "w", encoding="utf-8") as f:
-        json.dump(result, f, ensure_ascii=False, indent=2)
+    try:
+        if runner == "evalscope" and repeats is not None:
+            repeat_applied_layout = bool(no_timestamp)
+            stamped_before = sorted(p.name for p in out_dir.iterdir() if p.is_dir() and STAMP_RE.match(p.name))
+            # Stage all repeats inside a non-timestamped directory under `out_dir` so a failed or interrupted
+            # invocation never displaces an earlier successful run or leaves a timestamped container without a
+            # repeat manifest (issue #920).
+            repeat_staging_dir = Path(tempfile.mkdtemp(prefix=".evalscope-repeats-", dir=out_dir))
+            if repeat_applied_layout:
+                other_runs = stamped_before
+                chosen_from = (
+                    f"the `--no-timestamp` flag with repeats={repeats}: the invocation wrote repeat dirs into the "
+                    "work dir itself (issue #920)"
+                )
+            else:
+                other_runs = stamped_before + ([out_dir.name] if stamped_before else [])
+                chosen_from = (
+                    f"the timestamped repeat container dir created for this invocation (repeats={repeats}, "
+                    "issue #920)"
+                )
+            work_dir_idx = cmd.index("--work-dir") + 1
+            width = max(2, len(str(repeats)))
+            for rep_idx in range(1, repeats + 1):
+                repeat_label = f"repeat_{rep_idx:0{width}d}"
+                repeat_labels.append(repeat_label)
+                repeat_work_dir = repeat_staging_dir / repeat_label
+                repeat_work_dir.mkdir(parents=True, exist_ok=True)
+                repeat_cmd = list(cmd)
+                repeat_cmd[work_dir_idx] = str(repeat_work_dir)
+                if provider is not None:
+                    assert_no_secrets_in_record(repeat_cmd, environ=launch_env)
+                rep_started = time.monotonic()
+                try:
+                    rep_proc = launch(
+                        repeat_cmd, capture_output=True, text=True, check=False,
+                        **({"env": launch_env} if launch_env else {}),
+                    )
+                except FileNotFoundError:
+                    raise RuntimeError(
+                        f"Runner '{runner}' is not installed. Agentic harnesses run as external "
+                        "processes by design (docs/evaluation.md 4.3.1); install BFCL v3, tau2-bench, "
+                        "evalscope or Harbor into the environment first."
+                    )
+                per_repeat_elapsed.append(time.monotonic() - rep_started)
+                if rep_proc.returncode != 0:
+                    if provider is not None:
+                        safe_stderr = sanitize_secret_text((getattr(rep_proc, "stderr", "") or "")[-4000:], environ=launch_env)
+                        api_fail = classify_api_failures(
+                            stderr=getattr(rep_proc, "stderr", "") or "",
+                            stdout=getattr(rep_proc, "stdout", "") or "",
+                            returncode=rep_proc.returncode,
+                        )
+                        if api_fail["detected"]:
+                            raise RuntimeError(
+                                f"{runner} repeat {rep_idx}/{repeats} failed with API provider errors "
+                                f"({', '.join(api_fail['categories'])}, exit {rep_proc.returncode}):\n{safe_stderr}"
+                            )
+                        raise RuntimeError(f"{runner} repeat {rep_idx}/{repeats} failed (exit {rep_proc.returncode}):\n{safe_stderr}")
+                    raise RuntimeError(
+                        f"{runner} repeat {rep_idx}/{repeats} failed (exit {rep_proc.returncode}):\n"
+                        f"{(getattr(rep_proc, 'stderr', '') or '')[-4000:]}"
+                    )
+                rep_run_dir = resolve_run_dir(repeat_work_dir, repeat_applied_layout)["run_dir"]
+                rep_eval_type = evalscope_eval_type(rep_run_dir)
+                if rep_eval_type is not None and rep_eval_type != EVALSCOPE_EVAL_TYPE:
+                    raise RuntimeError(
+                        f"evalscope repeat {rep_idx}/{repeats} answered through "
+                        f"{rep_eval_type or 'a backend its config does not name'}, not the server at {model_endpoint} "
+                        f"({EVALSCOPE_EVAL_TYPE}), so the run measured no model and nothing is recorded "
+                        "(issues #667, #920)"
+                    )
+                if rep_eval_type is not None:
+                    repeat_answered_types.append(rep_eval_type)
+                resolved_repeat_dirs.append(rep_run_dir)
+                repeat_procs.append(rep_proc)
+            proc = repeat_procs[-1]
+            repeat_resolution = {"run_dir": repeat_staging_dir, "chosen_from": chosen_from, "other_runs": other_runs}
+        else:
+            try:
+                proc = launch(cmd, capture_output=True, text=True, check=False, **({"env": launch_env} if launch_env else {}))
+            except FileNotFoundError:
+                if session:
+                    harbor_session_drop(out_dir, session)
+                    session = None
+                raise RuntimeError(
+                    f"Runner '{runner}' is not installed. Agentic harnesses run as external "
+                    "processes by design (docs/evaluation.md 4.3.1); install BFCL v3, tau2-bench, "
+                    "evalscope or Harbor into the environment first."
+                )
+            finally:
+                if session:
+                    harbor_session_end(out_dir, session, time.monotonic() - started,
+                                       proc.returncode if proc is not None else "interrupted")
+            if proc.returncode != 0:
+                if provider is not None:
+                    safe_stderr = sanitize_secret_text((getattr(proc, "stderr", "") or "")[-4000:], environ=launch_env)
+                    api_fail = classify_api_failures(
+                        stderr=getattr(proc, "stderr", "") or "",
+                        stdout=getattr(proc, "stdout", "") or "",
+                        returncode=proc.returncode,
+                    )
+                    if api_fail["detected"]:
+                        raise RuntimeError(
+                            f"{runner} failed with API provider errors ({', '.join(api_fail['categories'])}, "
+                            f"exit {proc.returncode}):\n{safe_stderr}"
+                        )
+                    raise RuntimeError(f"{runner} failed (exit {proc.returncode}):\n{safe_stderr}")
+                raise RuntimeError(f"{runner} failed (exit {proc.returncode}):\n{(getattr(proc, 'stderr', '') or '')[-4000:]}")
+
+        elapsed = time.monotonic() - started
+        sessions = harbor_sessions(out_dir, harbor_job_dir(out_dir).name) if runner == "harbor" else None
+        if sessions and sessions["resumed"]:
+            # A resumed job took the time of every call that ran it, so the time read is their sum, as one call through
+            # would read it; this call's own time is kept beside it (issue #905).
+            elapsed_read = sessions["elapsed_seconds_total"]
+        else:
+            elapsed_read = elapsed
+        result: dict[str, Any] = {"runner": runner, "model_endpoint": model_endpoint, "tasks": tasks or [],
+                                  # A job whose earlier call did not record its time took an unknown time; this call's
+                                  # own is named apart rather than as the job's (review round 1).
+                                  "elapsed_seconds": round(elapsed_read, 1) if elapsed_read is not None else None}
+        if sessions is not None:
+            result["elapsed_seconds_this_call"] = round(elapsed, 1)
+            result["resumed"] = bool(resume)
+            result["sessions"] = sessions
+        if sample is not None:
+            # The full benchmark's time scaled from the share: an estimate, since the items drawn are not the average
+            # item, and named as one (issue #831).
+            # The share actually read: Harbor draws a whole number of tasks, at least one, so the share it ran can be
+            # above the one named; evalscope keeps the share it was handed.
+            drawn, population = sample.get("drawn") or {}, sample.get("population") or {}
+            read = {name: (len(drawn[name]) / population[name] if population.get(name) and name in drawn else share)
+                    for name, share in sample["fractions"].items()}
+            sample["fractions_read"] = read
+            if elapsed_read is None:
+                # A call that ran the job ended without writing its time, so the job's time is not known (issue #905).
+                sample.update({"full_seconds_estimate": None,
+                               "full_seconds_estimate_read_as": "not estimated: a call that ran this job did not record "
+                                                                "how long it ran (issue #905)"})
+            else:
+                sample.update(full_time_estimate(elapsed_read, read, drawn, population, runner=runner,
+                                                 n_attempts=n_attempts, n_concurrent=n_concurrent,
+                                                 eval_batch_size=eval_batch_size,
+                                                 extra_args=extra_args,
+                                                 repeats=repeats))
+            result["sample"] = sample
+        if runner in ("evalscope", "harbor"):
+            benchmarks = list(tasks) or ([TERMINAL_BENCH["benchmark"]] if runner == "harbor" else [AA_LCR["benchmark"]])
+            # For Harbor the budget is what the agent's own kwargs name, since the harness has no generation config of
+            # its own to hand the model (issue #91).
+            budget = ((agent_kwargs or {}).get("max_tokens") if runner == "harbor"
+                      else evalscope_generation_config(gen_kwargs).get("max_tokens"))
+            # The version is read from the command the run launched, with its absolute path, so a harness installed
+            # in an environment of its own is not recorded as not installed (issue #617).
+            launched = command_version(runner)
+            result.update({
+                "harness": runner,
+                "harness_version": launched["version"],
+                "harness_command": launched["command"],
+                "harness_version_read_from": launched["read_from"],
+                "model_id": model_name,
+                # What the harness was handed for the model and how it was told to read it (issue #840, #914).
+                "model_handed": ({"model": model_name, "api_format": (api_format or HARBOR_API_FORMAT),
+                                  "provider_mapping": "skipped"}
+                                 if runner == "harbor" and model_name else None),
+                "judge": judge,
+                "judge_version": judge_version(judge),
+                "sandbox": sandbox,
+                "dataset_args": dataset_args,
+                "seed": seed,
+                "generation_budget": budget,
+                "eval_batch_size": eval_batch_size,
+                "max_context": max_context,
+            })
+            # The run dir is decided from what this invocation asked the harness for, not from what the tree happens to
+            # hold. A stamped dir beside the dir the run wrote into is another run's output, and reading it here
+            # attributes an earlier run's numbers to this one (issue #119).
+            # The flag shapes evalscope's layout only: Harbor names its job dir by the job name, and BFCL and tau2 write
+            # wherever they were pointed, so a flag that could not shape this run's dir is recorded as not having
+            # shaped it (issue #119).
+            applied = bool(no_timestamp) and runner == "evalscope"
+            if runner == "evalscope" and repeats is not None and repeat_staging_dir is not None and repeat_resolution is not None:
+                for benchmark in benchmarks:
+                    if benchmark == MMMU_PRO["benchmark"]:
+                        fmts = [_read_format_single(rep_dir, benchmark) for rep_dir in resolved_repeat_dirs]
+                        if len({f for f in fmts if f is not None}) > 1:
+                            raise RuntimeError(
+                                f"evalscope repeats read {benchmark} in different formats: {fmts} (issues #559, #920)"
+                            )
+                staging_rel_dirs = [p.relative_to(repeat_staging_dir).as_posix() for p in resolved_repeat_dirs]
+                write_json(
+                    repeat_staging_dir / EVALSCOPE_REPEATS_FILE,
+                    {
+                        "schema_version": 1,
+                        "repeats": repeats,
+                        "completed_repeats": len(resolved_repeat_dirs),
+                        "no_timestamp": bool(no_timestamp),
+                        "benchmarks": list(benchmarks),
+                        "repeat_dirs": list(staging_rel_dirs),
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+                resolution = repeat_resolution
+            else:
+                if applied and (out_dir / EVALSCOPE_REPEATS_FILE).is_file():
+                    # A fresh single run overwrote the work dir under --no-timestamp, so a previous repeat manifest
+                    # in that dir is stale and must not be read as this run's; retain its bytes until the new single
+                    # run passes all validations so a failed single run can restore it (issue #920).
+                    meta_path = out_dir / EVALSCOPE_REPEATS_FILE
+                    prev_nots_meta_bytes = meta_path.read_bytes()
+                    old_nots_dirs_to_cleanup = _collect_old_repeat_dirs(prev_nots_meta_bytes)
+                    meta_path.unlink()
+                    nots_meta_modified = True
+                resolution = resolve_run_dir(out_dir, applied)
+                if runner == "harbor" and harbor_jobs(out_dir):
+                    # A side dir a Harbor job was started in before the runners had dirs of their own can also hold another
+                    # harness's timestamped dir, which is not this job (issue #972, review round 2).
+                    job = harbor_job_dir(out_dir)
+                    resolution = {"run_dir": job, "chosen_from": "the newest Harbor job dir in the tree",
+                                  "other_runs": [p.name for p in sorted(Path(out_dir).iterdir())
+                                                 if p.is_dir() and STAMP_RE.match(p.name) and p != job] + [Path(out_dir).name]}
+            read_from = resolution["run_dir"]
+            result.update({
+                # The flag the run named, the layout it could shape, and the dir the reader took for the run. The three
+                # are recorded together so a later reader can tell a run that wrote into the work dir from a run whose
+                # numbers came from an older timestamped dir in the same tree (issue #119).
+                "no_timestamp": bool(no_timestamp),
+                "layout_flag_applied": applied,
+                "run_dir": str(read_from),
+                "run_dir_resolved_from": resolution["chosen_from"],
+                "runs_in_the_dir_not_read": resolution["other_runs"],
+            })
+            if runner == "evalscope":
+                result["repeats"] = repeats
+                if repeats is not None:
+                    result["completed_repeats"] = len(resolved_repeat_dirs)
+                    result["repeat_dirs"] = [str(p) for p in resolved_repeat_dirs]
+                    result["repeat_elapsed_seconds"] = [round(t, 1) for t in per_repeat_elapsed]
+                    result["answered_through"] = repeat_answered_types[0] if repeat_answered_types else None
+                else:
+                    # The backend the harness says it answered through. A run its config names another backend for (its mock
+                    # answers every item with a fixed string) measured no model, so nothing is recorded (issue #667).
+                    # The command names the backend, so a snapshot that names none is read as the command's; one that names
+                    # another backend is the mismatch this check is for.
+                    answered_through = evalscope_eval_type(read_from)
+                    if answered_through is not None and answered_through != EVALSCOPE_EVAL_TYPE:
+                        raise RuntimeError(
+                            f"evalscope answered through {answered_through or 'a backend its config does not name'}, not "
+                            f"the server at {model_endpoint} ({EVALSCOPE_EVAL_TYPE}), so the run measured no model and "
+                            "nothing is recorded (issue #667)")
+                    result["answered_through"] = answered_through
+                if effective_ct_kwargs is not None:
+                    result["chat_template_kwargs"] = dict(effective_ct_kwargs)
+                if effective_effort is not None:
+                    result["reasoning_effort"] = dict(effective_effort)
+            if no_timestamp and not applied:
+                result["reason"] = ("the flag was named but cannot shape this runner's layout, so the run dir came from "
+                                    "the tree (issue #119)")
+            if runner == "harbor":
+                settings = harbor_settings(read_from, benchmarks[0])
+                result.update({"agent": agent, "environment": environment, "n_attempts": n_attempts,
+                               "n_concurrent": n_concurrent, "agent_kwargs": agent_kwargs,
+                               # The settings as the harness wrote them in its own job config, so a noise record
+                               # compares the run the harness read under and not the flags ablator passed (issue #91).
+                               "settings": settings,
+                               "job_name": harbor_config(read_from).get("job_name"),
+                               # Whether the harness's client was handed the environment's key or a placeholder (#904).
+                               "api_key_read_as": api_key_read_as,
+                               "agent_version": settings["agent_version"],
+                               "dataset_ref": settings["dataset_ref"]})
+            # Every benchmark the run submitted is recorded, not only the first one it was handed: a run that asked for
+            # two benchmarks cannot keep one of their results and lose the other (issue #90, issue #92).
+            result["benchmarks"] = {benchmark: benchmark_record(benchmark) for benchmark in benchmarks}
+            for benchmark in benchmarks:
+                # The format the harness's own snapshot names, or the one the run handed it when it wrote none.
+                fmt = read_format(read_from, benchmark, no_timestamp) or dataset_format(benchmark, dataset_args)
+                if fmt:
+                    result["benchmarks"][benchmark]["dataset_format"] = fmt
+            scores: dict[str, Any] = {}
+            items: dict[str, Any] = {}
+            checks: dict[str, Any] = {}
+            metrics: dict[str, Any] = {}
+            repeat_summary: dict[str, Any] = {}
+            tool_calls_summary: dict[str, Any] = {}
+            for benchmark in benchmarks:
+                report = harbor_report(read_from, benchmark) if benchmark in AGENT_BENCHMARKS else \
+                    evalscope_report(read_from, benchmark, no_timestamp)
+                if report:
+                    # The score is kept as the report wrote it, so the reporting rule reads the same number the harness
+                    # printed and not a copy ablator made (issue #92).
+                    scores[benchmark] = report
+                    metrics[benchmark] = report_metrics(report)
+                    if runner == "evalscope" and repeats is not None:
+                        repeat_summary[benchmark] = {
+                            "repeats": report["repeats"],
+                            "completed_repeats": report["completed_repeats"],
+                            "repeat_scores": list(report["repeat_scores"]),
+                            "mean": report["mean"],
+                            "std": report["std"],
+                            "std_ddof": report["std_ddof"],
+                            "std_read_as": report["std_read_as"],
+                            "metric": (report.get("primary_metric_identity") or {}).get("name"),
+                        }
+                entries = item_entries(read_from, benchmark, no_timestamp=no_timestamp)
+                # The record names the items even when nothing landed: a run that wrote no rows measured nothing, and
+                # saying so is what keeps it from reading as a rate.
+                # The log the record names is the one the dir being read holds, so the path printed here is the path
+                # the numbers came from and not another run's (issue #119).
+                log = item_log(read_from, benchmark, no_timestamp)
+                items[benchmark] = {"named": len(entries),
+                                    "usable": sum(1 for entry in entries.values() if entry.get("usable")),
+                                    "unusable": unusable_names(entries),
+                                    "rows_named_by": str(log) if log else None}
+                if runner == "evalscope" and repeats is not None:
+                    items[benchmark]["repeats"] = repeats
+                    items[benchmark]["repeat_rows_named_by"] = [
+                        str(rows[0]) if rows else None
+                        for rows in (_judge_rows_single(rep_dir, benchmark) for rep_dir in resolved_repeat_dirs)
+                    ]
+                    items[benchmark]["per_item"] = {
+                        key: {
+                            "correct_count": entry.get("correct_repeats", 0),
+                            "usable_repeats": entry.get("usable_repeats", 0),
+                            "unusable_repeats": entry.get("unusable_repeats", 0),
+                            "total_repeats": repeats,
+                            "accuracy": entry.get("correct"),
+                        }
+                        for key, entry in sorted(entries.items())
+                    }
+                if benchmark == AA_LCR["benchmark"]:
+                    items[benchmark]["judged_by"] = sorted({name for entry in entries.values()
+                                                            for name in entry.get("judge_models") or []})
+                    checks[benchmark] = context_check(entries, max_context, budget)
+                elif benchmark == SCICODE["benchmark"]:
+                    if runner == "evalscope" and repeats is not None:
+                        steps = {}
+                        for rep_idx, rep_dir in enumerate(resolved_repeat_dirs, start=1):
+                            rep_label = _repeat_label(rep_dir, rep_idx, repeats)
+                            rep_entries = _execution_items_single(rep_dir, benchmark)
+                            rep_steps = {
+                                f"{key}:{step}:{rep_label}": step_entry
+                                for key, entry in rep_entries.items()
+                                for step, step_entry in (entry.get("subproblems") or {}).items()
+                            }
+                            if rep_steps and not any(
+                                s["status"] in EXECUTED_STATUSES for s in rep_steps.values()
+                            ):
+                                raise RuntimeError(
+                                    f"the sandbox ran none of the {len(rep_steps)} subproblems {benchmark} named "
+                                    f"in repeat {rep_idx}/{repeats}, so the run read no code the model wrote and "
+                                    "nothing is recorded; check that the sandbox image was built (issues #668, #920)"
+                                )
+                            steps.update(rep_steps)
+                    else:
+                        steps = {f"{key}:{step}": step_entry for key, entry in entries.items()
+                                 for step, step_entry in (entry.get("subproblems") or {}).items()}
+                    # A subproblem the sandbox could not run is named apart from one whose tests failed, since the
+                    # first is not an answer the model got wrong (issue #90, docs/evaluation.md 7-A-5).
+                    checks[benchmark] = {"named": len(steps),
+                                         "executed": sum(1 for step in steps.values()
+                                                         if step["status"] in EXECUTED_STATUSES),
+                                         "not_executed": {name: step["status"] for name, step in steps.items()
+                                                          if step["status"] not in EXECUTED_STATUSES}}
+                    # A run whose sandbox ran none of the subproblems it named read no code the model wrote, so its
+                    # rate is not a reading of the model and nothing is recorded (issue #668).
+                    if steps and not checks[benchmark]["executed"]:
+                        raise RuntimeError(
+                            f"the sandbox ran none of the {len(steps)} subproblems {benchmark} named, so the run read "
+                            "no code the model wrote and nothing is recorded; check that the sandbox image was built "
+                            "(issue #668)")
+                elif benchmark in AGENT_BENCHMARKS:
+                    # A trial the environment could not start is named apart from a trial whose tests answered no, since
+                    # the first is not an answer the model got wrong (issue #91, docs/evaluation.md 7-A-5).
+                    checks[benchmark] = trial_checks(read_from, benchmark)
+                    items[benchmark]["read_trials_per_item"] = {key: len(trials) for key, trials in
+                                                                readable_trials(read_from, benchmark).items()}
+                    if isinstance(report, dict) and isinstance(report.get("tool_calls"), dict):
+                        tool_calls_summary[benchmark] = report["tool_calls"]
+                    drawn_tasks = ((sample or {}).get("drawn") or {}).get(benchmark)
+                    problem = harbor_job_problem(read_from, benchmark, drawn_tasks, n_attempts)
+                    if problem:
+                        raise RuntimeError(problem)
+            result["scores"] = scores
+            result["items"] = items
+            result["checks"] = checks
+            result["metrics_named"] = metrics
+            if tool_calls_summary:
+                result["tool_calls"] = tool_calls_summary
+            if runner == "evalscope" and repeats is not None:
+                result["repeat_summary"] = repeat_summary
+        if runner == "harbor":
+            # The limits the job ran under are read from its own config, not only from the flags the call named: the job
+            # is what the record describes, and a resumed job runs what its first call set. Checked before the record is
+            # written, so a refused call leaves the record an earlier call wrote in place (PR #913 review rounds 1 and 2,
+            # issue #912).
+            problem = timeout_problem((result.get("settings") or {}).get("timeouts"), timeout_reason)
+            if problem:
+                raise RuntimeError(problem)
+            result["timeout_reason"] = timeout_reason
+
+        if provider is not None:
+            trial_errs: list[str] = []
+            n_total_trials = 0
+            for chk in (result.get("checks") or {}).values():
+                if isinstance(chk, dict):
+                    n_total_trials += int(chk.get("named") or 0)
+                    for err_val in (chk.get("errors") or chk.get("not_executed") or {}).values():
+                        if isinstance(err_val, str):
+                            trial_errs.append(err_val)
+            n_scored = sum(
+                int((row or {}).get("usable") or 0)
+                for row in (result.get("items") or {}).values()
+                if isinstance(row, dict)
+            )
+            combined_stderr = "\n".join(getattr(p, "stderr", "") or "" for p in repeat_procs) if repeat_procs else (getattr(proc, "stderr", "") or "")
+            combined_stdout = "\n".join(getattr(p, "stdout", "") or "" for p in repeat_procs) if repeat_procs else (getattr(proc, "stdout", "") or "")
+            api_fail = classify_api_failures(
+                stderr=combined_stderr,
+                stdout=combined_stdout,
+                returncode=proc.returncode,
+                trial_errors=trial_errs,
+                n_total=n_total_trials or None,
+                n_scored=n_scored if (result.get("items") and not result.get("scores")) else None,
+            )
+            result["provider"] = provider
+            result["api_failures"] = api_fail
+            if api_key_read_as is not None:
+                result["api_key_read_as"] = api_key_read_as
+            if effective_effort is not None and "reasoning_effort" not in result:
+                result["reasoning_effort"] = dict(effective_effort)
+            resp_models: set[str] = set()
+            top_resp = extract_response_model_id(result)
+            if top_resp is not None:
+                resp_models.add(top_resp)
+            for rep_block in (result.get("scores") or {}).values():
+                if isinstance(rep_block, dict):
+                    for sub_rep in rep_block.get("per_repeat_reports") or ():
+                        sub_resp = extract_response_model_id(sub_rep)
+                        if sub_resp is not None:
+                            resp_models.add(sub_resp)
+            if len(resp_models) > 1:
+                raise RuntimeError(
+                    f"provider returned different response models across repeats: {sorted(resp_models)} "
+                    "(issues #914, #920)"
+                )
+            if len(resp_models) == 1:
+                result["response_model"] = next(iter(resp_models))
+            assert_no_secrets_in_record(result, environ=launch_env)
+            if api_fail["all_failed"]:
+                raise RuntimeError(api_fail["reason"] or "all agentic trials failed due to API errors (issue #914)")
+        elif isinstance(server, dict):
+            srv_engine = server.get("engine") if isinstance(server.get("engine"), dict) else {}
+            srv_args = server.get("args")
+            from ..vllm_determinism import inspect_vllm_cli_args, is_likely_vllm_server_args
+
+            if srv_engine.get("engine") == "vllm" or (not srv_engine and is_likely_vllm_server_args(srv_args)):
+                result["vllm_determinism"] = inspect_vllm_cli_args(srv_args)
+        if eval_profile is not None:
+            result["eval_profile"] = copy.deepcopy(eval_profile)
+
+        # Promote staged repeat outputs ONLY after every repeat and every validation check has passed, so a failed
+        # or interrupted run never displaces or corrupts existing evidence (issue #920).
+        if runner == "evalscope" and repeats is not None and repeat_staging_dir is not None:
+            staging_root = repeat_staging_dir
+            staging_resolved = staging_root.resolve()
+
+            def _remap_staged(path_str: str | None, dest_root: Path) -> str | None:
+                if not isinstance(path_str, str) or not path_str:
+                    return path_str
+                p = Path(path_str)
+                for base_root in (staging_root, staging_resolved):
+                    try:
+                        rel = p.relative_to(base_root)
+                        return str(dest_root / rel)
+                    except ValueError:
+                        continue
+                return path_str
+
+            if repeat_applied_layout:
+                # Promote into a unique non-timestamped batch dir inside `out_dir` without touching the prior run's
+                # repeat directories until BOTH `evalscope_repeats.json` and `agentic_evalscope.json` are safely
+                # written, so any interruption or write failure rolls back cleanly without losing existing evidence
+                # (issue #920).
+                old_meta_path = out_dir / EVALSCOPE_REPEATS_FILE
+                if old_meta_path.is_file():
+                    prev_nots_meta_bytes = old_meta_path.read_bytes()
+                    old_nots_dirs_to_cleanup = _collect_old_repeat_dirs(prev_nots_meta_bytes)
+                batch_name = f"repeats_{os.urandom(6).hex()}"
+                while (out_dir / batch_name).exists():
+                    batch_name = f"repeats_{os.urandom(6).hex()}"
+                final_batch_dir = out_dir / batch_name
+                (staging_root / EVALSCOPE_REPEATS_FILE).unlink(missing_ok=True)
+                staging_root.rename(final_batch_dir)
+                repeat_staging_dir = None
+                repeat_promoted_dir = final_batch_dir
+                write_json(
+                    out_dir / EVALSCOPE_REPEATS_FILE,
+                    {
+                        "schema_version": 1,
+                        "repeats": repeats,
+                        "completed_repeats": len(resolved_repeat_dirs),
+                        "no_timestamp": True,
+                        "benchmarks": list(benchmarks),
+                        "repeat_dirs": [f"{batch_name}/{rel}" for rel in staging_rel_dirs],
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+                nots_meta_modified = True
+                result["run_dir"] = str(out_dir)
+                remap_dest = final_batch_dir
+            else:
+                final_container = out_dir / _new_repeat_stamp(out_dir)
+                staging_root.rename(final_container)
+                repeat_staging_dir = None
+                repeat_promoted_dir = final_container
+                result["run_dir"] = str(final_container)
+                remap_dest = final_container
+
+            result["repeat_dirs"] = [_remap_staged(p, remap_dest) for p in result.get("repeat_dirs") or []]
+            for item_block in (result.get("items") or {}).values():
+                if isinstance(item_block, dict):
+                    item_block["rows_named_by"] = _remap_staged(item_block.get("rows_named_by"), remap_dest)
+                    if isinstance(item_block.get("repeat_rows_named_by"), list):
+                        item_block["repeat_rows_named_by"] = [
+                            _remap_staged(p, remap_dest) for p in item_block["repeat_rows_named_by"]
+                        ]
+
+        # Staged and renamed, so a write that stops part way leaves no cut record (issue #991).
+        write_json(out_dir / f"agentic_{runner}.json", result, ensure_ascii=False, indent=2)
+        repeat_promoted_dir = None
+        nots_meta_modified = False
+        for old_dir in old_nots_dirs_to_cleanup:
+            if old_dir.is_dir():
+                shutil.rmtree(old_dir, ignore_errors=True)
+    except BaseException:
+        if nots_meta_modified:
+            meta_path = out_dir / EVALSCOPE_REPEATS_FILE
+            if prev_nots_meta_bytes is not None:
+                tmp_restore = meta_path.with_name(f".{meta_path.name}.restore.{os.urandom(4).hex()}")
+                try:
+                    tmp_restore.write_bytes(prev_nots_meta_bytes)
+                    tmp_restore.replace(meta_path)
+                except OSError:
+                    tmp_restore.unlink(missing_ok=True)
+            else:
+                meta_path.unlink(missing_ok=True)
+        if repeat_staging_dir is not None and repeat_staging_dir.exists():
+            shutil.rmtree(repeat_staging_dir, ignore_errors=True)
+        if repeat_promoted_dir is not None and repeat_promoted_dir.exists():
+            shutil.rmtree(repeat_promoted_dir, ignore_errors=True)
+        raise
     return result
 
 
@@ -1641,14 +2631,7 @@ def evalscope_run_dir(arm_dir: Path, no_timestamp: bool = False) -> Path:
     return resolve_run_dir(arm_dir, no_timestamp)["run_dir"]
 
 
-def evalscope_snapshot(arm_dir: Path, benchmark: str = "aa_lcr", no_timestamp: bool = False) -> dict:
-    """The config snapshot the run wrote (`configs/task_config.yaml` in its run dir).
-
-    That is where evalscope names what it read under: the judge, the generation settings, the seed, the batch. The
-    settings are read from the record the run wrote, not from the flags ablator passed, so a run whose flags were
-    dropped by the harness cannot be read as having run under them (issue #92).
-    """
-    run = evalscope_run_dir(arm_dir, no_timestamp)
+def _evalscope_snapshot_single(run: Path) -> dict:
     path = next((p for p in (run / "configs").glob("task_config.yaml") if p.is_file()), None)
     if path is None:
         return {}
@@ -1659,23 +2642,87 @@ def evalscope_snapshot(arm_dir: Path, benchmark: str = "aa_lcr", no_timestamp: b
     return loaded if isinstance(loaded, dict) else {}
 
 
-def evalscope_report(arm_dir: Path, benchmark: str = "aa_lcr", no_timestamp: bool = False) -> dict:
-    """The harness's own report for one run, read from the run dir that names it (issue #92)."""
+def evalscope_snapshot(arm_dir: Path, benchmark: str = "aa_lcr", no_timestamp: bool = False) -> dict:
+    """The config snapshot the run wrote (`configs/task_config.yaml` in its run dir).
+
+    That is where evalscope names what it read under: the judge, the generation settings, the seed, the batch. The
+    settings are read from the record the run wrote, not from the flags ablator passed, so a run whose flags were
+    dropped by the harness cannot be read as having run under them (issue #92). For a repeated run, every repeat's
+    snapshot is checked for agreement so conflicting repeat configs are never read as one condition (issue #920).
+    """
+    repeat_dirs = evalscope_repeat_dirs(arm_dir, no_timestamp)
+    if repeat_dirs is not None:
+        snaps = [_evalscope_snapshot_single(rep_dir) for rep_dir in repeat_dirs]
+        if not snaps or not all(snaps):
+            return {}
+        first_settings = evalscope_settings(snaps[0], [benchmark])
+        first_fmt = _read_format_single(repeat_dirs[0], benchmark)
+        for rep_dir, snap in zip(repeat_dirs[1:], snaps[1:]):
+            if evalscope_settings(snap, [benchmark]) != first_settings or _read_format_single(rep_dir, benchmark) != first_fmt:
+                return {}
+        return snaps[0]
     run = evalscope_run_dir(arm_dir, no_timestamp)
+    return _evalscope_snapshot_single(run)
+
+
+def _evalscope_report_single(run: Path, benchmark: str = "aa_lcr") -> dict:
     reports = [p for p in sorted((run / "reports").rglob(f"{benchmark}.json")) if p.is_file()]
     if not reports:
         return {}
     try:
-        return json.loads(reports[0].read_text(encoding="utf-8"))
+        loaded = json.loads(reports[0].read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return {}
+    return loaded if isinstance(loaded, dict) else {}
+
+
+def evalscope_report(arm_dir: Path, benchmark: str = "aa_lcr", no_timestamp: bool = False) -> dict:
+    """The harness's own report for one run, read from the run dir that names it (issue #92).
+
+    For a repeated evalscope run (`evalscope_repeats.json`), aggregates per-repeat reports into mean, sample SD
+    (ddof=1), and `repeat_scores`, refusing missing or partial report sets (issue #920).
+    """
+    meta = evalscope_repeats_meta(arm_dir, no_timestamp)
+    if meta is not None:
+        repeat_dirs = meta["resolved_dirs"]
+        reports = [_evalscope_report_single(rep_dir, benchmark) for rep_dir in repeat_dirs]
+        present = [rep for rep in reports if rep]
+        meta_benchmarks = meta.get("benchmarks")
+        if not present and isinstance(meta_benchmarks, list) and meta_benchmarks and benchmark not in meta_benchmarks:
+            return {}
+        per_rep_entries = [
+            (_execution_items_single(rep_dir, benchmark)
+             if benchmark in EXECUTION_BENCHMARKS
+             else _judge_items_single(rep_dir, benchmark))
+            for rep_dir in repeat_dirs
+        ]
+        per_repeat_items_read = (
+            [
+                sorted(k for k, e in rep_map.items() if e.get("usable") and e.get("correct") is not None)
+                for rep_map in per_rep_entries
+            ]
+            if any(per_rep_entries)
+            else None
+        )
+        return _aggregate_evalscope_reports(
+            benchmark, present, repeats=len(repeat_dirs), per_repeat_items_read=per_repeat_items_read,
+        )
+    run = evalscope_run_dir(arm_dir, no_timestamp)
+    return _evalscope_report_single(run, benchmark)
+
+
+def _judge_rows_single(run: Path, benchmark: str = "aa_lcr") -> list[Path]:
+    return [p for p in sorted((run / "reviews").rglob(f"{benchmark}*.jsonl")) if p.is_file()]
 
 
 def judge_rows(arm_dir: Path, benchmark: str = "aa_lcr", no_timestamp: bool = False) -> list[Path]:
     """The per-item rows the run wrote, in the layout it wrote them under
     (`reviews/<model>/<benchmark>_<subset>.jsonl`, issue #92)."""
+    repeat_dirs = evalscope_repeat_dirs(arm_dir, no_timestamp)
+    if repeat_dirs is not None:
+        return [path for rep_dir in repeat_dirs for path in _judge_rows_single(rep_dir, benchmark)]
     run = evalscope_run_dir(arm_dir, no_timestamp)
-    return [p for p in sorted((run / "reviews").rglob(f"{benchmark}*.jsonl")) if p.is_file()]
+    return _judge_rows_single(run, benchmark)
 
 
 def subset_name(path: Path, benchmark: str) -> str:
@@ -1703,27 +2750,15 @@ def item_key(subset: str, item_id: str) -> str:
 ITEM_PAIR_SEPARATOR = "::"
 
 
-def judge_items(arm_dir: Path, benchmark: str = "aa_lcr", field: str | None = None,
-                no_timestamp: bool = False, record: dict | None = None) -> dict[str, dict]:
-    """item id -> what the judge produced for that item, as the harness names it (issue #92, issue #302).
-
-    The item is keyed by the pair the harness's file name and `sample_id` make, because that is the name two runs
-    of the same dataset put on the same item, and the pair is what separates two subset files that put that name
-    on different items; a row that names no id is keyed by the index the row itself carries. An item whose judge
-    produced no usable verdict keeps its status and is not read as wrong, so it stays out of the paired sample
-    (docs/evaluation.md 7-A-5, issue #8).
-
-    `record` names how the key was built and what the pair separated: ids that appear in more than one subset
-    file, and an id the same file put on two rows. The second is not a different item, so it is named as a
-    repeated write rather than as two items (issue #302).
-    """
+def _judge_items_single(run: Path, benchmark: str = "aa_lcr", field: str | None = None,
+                        record: dict | None = None) -> dict[str, dict]:
     field = field or HARNESS_FIELDS.get(benchmark, (None, None))[0]
     out: dict[str, dict] = {}
     # The subsets each id was read from, in the order the files were read. The list keeps both occurrences, so a
     # pair written twice shows the original write and the one that would have overwritten it (issue #302,
     # review round 1).
     ids_seen: dict[str, list[str]] = {}
-    for path in judge_rows(arm_dir, benchmark, no_timestamp):
+    for path in _judge_rows_single(run, benchmark):
         subset = subset_name(path, benchmark)
         for line in read_lines(path):
             if not line.strip():
@@ -1750,7 +2785,7 @@ def judge_items(arm_dir: Path, benchmark: str = "aa_lcr", field: str | None = No
                 "key": key,
                 "status": status,
                 "metric_named": field in values,
-                "correct": bool(values[field]) if usable and field in values else None,
+                "correct": parse_item_score(values[field]) if usable and field in values else None,
                 "judge_models": summary.get("judge_models") or [],
                 "input_tokens": (score.get("sample_metadata") or {}).get("input_tokens"),
                 # The answer the model wrote, kept so a repeat can show whether the generation moved or only the
@@ -1773,6 +2808,120 @@ def judge_items(arm_dir: Path, benchmark: str = "aa_lcr", field: str | None = No
         record["read_as"] = ("the pair separates the items the harness named with the same id, so a later file "
                              "does not overwrite an earlier item"
                              if separated else "no id appeared in more than one subset file")
+    return out
+
+
+def judge_items(arm_dir: Path, benchmark: str = "aa_lcr", field: str | None = None,
+                no_timestamp: bool = False, record: dict | None = None) -> dict[str, dict]:
+    """item id -> what the judge produced for that item, as the harness names it (issue #92, issue #302).
+
+    The item is keyed by the pair the harness's file name and `sample_id` make, because that is the name two runs
+    of the same dataset put on the same item, and the pair is what separates two subset files that put that name
+    on different items; a row that names no id is keyed by the index the row itself carries. An item whose judge
+    produced no usable verdict keeps its status and is not read as wrong, so it stays out of the paired sample
+    (docs/evaluation.md 7-A-5, issue #8).
+
+    For a repeated evalscope run (`evalscope_repeats.json`), aggregates each item across repeats into its accuracy
+    fraction (`correct_count / usable_repeats`), excluding unusable draws from the denominator instead of counting
+    them as wrong (docs/evaluation.md 7-A-5, issue #920).
+
+    `record` names how the key was built and what the pair separated: ids that appear in more than one subset
+    file, and an id the same file put on two rows. The second is not a different item, so it is named as a
+    repeated write rather than as two items (issue #302).
+    """
+    repeat_dirs = evalscope_repeat_dirs(arm_dir, no_timestamp)
+    if repeat_dirs is None:
+        return _judge_items_single(evalscope_run_dir(arm_dir, no_timestamp), benchmark, field, record)
+    per_repeat_maps: list[tuple[str, dict[str, dict]]] = []
+    separated_all: dict[str, list[str]] = {}
+    repeated_all: dict[str, list[str]] = {}
+    total_repeats = len(repeat_dirs)
+    for idx, rep_dir in enumerate(repeat_dirs, start=1):
+        rep_rec: dict[str, Any] = {}
+        rep_items = _judge_items_single(rep_dir, benchmark, field, rep_rec if record is not None else None)
+        per_repeat_maps.append((_repeat_label(rep_dir, idx, total_repeats), rep_items))
+        if record is not None:
+            for k, v in (rep_rec.get("same_id_in_more_than_one_subset") or {}).items():
+                separated_all.setdefault(k, [])
+                for s in v:
+                    if s not in separated_all[k]:
+                        separated_all[k].append(s)
+            for k, v in (rep_rec.get("same_pair_written_twice") or {}).items():
+                repeated_all.setdefault(k, []).extend(v)
+    if record is not None:
+        record["items_keyed_by"] = ("the subset the row file names, joined with the id the harness put on the "
+                                    "item (issue #302)")
+        record["subset_named_by"] = "the file name the harness wrote the subset under"
+        record["same_id_in_more_than_one_subset"] = dict(sorted(separated_all.items()))
+        record["same_pair_written_twice"] = dict(sorted(repeated_all.items()))
+        record["read_as"] = ("the pair separates the items the harness named with the same id, so a later file "
+                             "does not overwrite an earlier item"
+                             if separated_all else "no id appeared in more than one subset file")
+    all_keys = list(dict.fromkeys(k for _, m in per_repeat_maps for k in m))
+    out: dict[str, dict] = {}
+    for key in all_keys:
+        repeat_entries: list[dict[str, Any]] = []
+        first_seen: dict[str, Any] | None = None
+        judge_set: set[str] = set()
+        input_tokens_vals: list[int] = []
+        judged_any = False
+        for rep_label, rep_map in per_repeat_maps:
+            draw = rep_map.get(key)
+            if draw is None:
+                repeat_entries.append({
+                    "repeat": rep_label,
+                    "status": "missing_row",
+                    "usable": False,
+                    "correct": None,
+                    "generation": None,
+                })
+                continue
+            if first_seen is None:
+                first_seen = draw
+            for jm in draw.get("judge_models") or []:
+                judge_set.add(jm)
+            if draw.get("input_tokens") is not None:
+                input_tokens_vals.append(draw["input_tokens"])
+            if draw.get("judged_by_the_run"):
+                judged_any = True
+            repeat_entries.append({
+                "repeat": rep_label,
+                "status": draw["status"] if draw.get("usable") and draw.get("correct") is not None
+                else (draw["status"] if not draw.get("usable") else "metric_not_named"),
+                "usable": bool(draw.get("usable") and draw.get("correct") is not None),
+                "correct": draw.get("correct"),
+                "generation": draw.get("generation"),
+            })
+        assert first_seen is not None
+        scored_draws = [d for d in repeat_entries if d["usable"] and d["correct"] is not None]
+        usable_count = len(scored_draws)
+        score_sum = sum(
+            1.0 if d["correct"] is True else (0.0 if d["correct"] is False else float(d["correct"]))
+            for d in scored_draws
+        )
+        all_binary = all(isinstance(d["correct"], bool) for d in scored_draws)
+        correct_count: int | float = int(round(score_sum)) if all_binary else score_sum
+        unusable_count = total_repeats - usable_count
+        usable = usable_count > 0
+        out[key] = {
+            "item_id": first_seen["item_id"],
+            "subset": first_seen["subset"],
+            "key": key,
+            "status": "success" if usable else repeat_entries[0]["status"],
+            "metric_named": any(d["usable"] for d in repeat_entries),
+            "correct": (score_sum / usable_count) if usable else None,
+            "correct_repeats": correct_count,
+            "usable_repeats": usable_count,
+            "unusable_repeats": unusable_count,
+            "total_repeats": total_repeats,
+            "repeat_entries": repeat_entries,
+            "judge_models": sorted(judge_set),
+            "input_tokens": max(input_tokens_vals) if input_tokens_vals else None,
+            "generation": first_seen.get("generation"),
+            "judged_by_the_run": judged_any,
+            "usable": usable,
+            "scoring": "judge",
+        }
     return out
 
 
@@ -2029,6 +3178,15 @@ def dataset_format(benchmark: str, dataset_args: dict[str, Any] | None) -> str |
     return named or MMMU_PRO["harness_default_format"]
 
 
+def _read_format_single(run: Path, benchmark: str) -> str | None:
+    if benchmark != MMMU_PRO["benchmark"]:
+        return None
+    args = _evalscope_snapshot_single(run).get("dataset_args")
+    named = (((args if isinstance(args, dict) else {}).get(benchmark) or {}).get("extra_params") or {}) \
+        .get("dataset_format")
+    return named if isinstance(named, str) and named else None
+
+
 def read_format(arm_dir: Path, benchmark: str, no_timestamp: bool = False) -> str | None:
     """The MMMU Pro format a run's own snapshot names, or `None` when its snapshot names none (PR #561 review
     rounds 2 and 5).
@@ -2039,6 +3197,12 @@ def read_format(arm_dir: Path, benchmark: str, no_timestamp: bool = False) -> st
     """
     if benchmark != MMMU_PRO["benchmark"]:
         return None
+    repeat_dirs = evalscope_repeat_dirs(arm_dir, no_timestamp)
+    if repeat_dirs is not None:
+        fmts = [_read_format_single(rep_dir, benchmark) for rep_dir in repeat_dirs]
+        if not fmts or any(fmt is None for fmt in fmts) or len(set(fmts)) > 1:
+            return None
+        return fmts[0]
     args = evalscope_snapshot(arm_dir, benchmark, no_timestamp).get("dataset_args")
     named = (((args if isinstance(args, dict) else {}).get(benchmark) or {}).get("extra_params") or {}) \
         .get("dataset_format")
@@ -2070,16 +3234,9 @@ def execution_status(entry: dict) -> str:
     return "unknown"
 
 
-def execution_items(arm_dir: Path, benchmark: str = "scicode", no_timestamp: bool = False) -> dict[str, dict]:
-    """item id -> what the sandbox said about the model's code, per subproblem, as the harness wrote it
-    (issue #90).
-
-    The item is the problem the harness names, and each subproblem keeps the step number the dataset put on it.
-    A problem whose code could not be executed on one of its steps is not read as solved or unsolved: the step is
-    named as unexecuted and stays out of the paired sample.
-    """
+def _execution_items_single(run: Path, benchmark: str = "scicode") -> dict[str, dict]:
     out: dict[str, dict] = {}
-    for path in judge_rows(arm_dir, benchmark, no_timestamp):
+    for path in _judge_rows_single(run, benchmark):
         for line in read_lines(path):
             if not line.strip():
                 continue
@@ -2112,13 +3269,93 @@ def execution_items(arm_dir: Path, benchmark: str = "scicode", no_timestamp: boo
     return out
 
 
-def subproblem_scores(arm_dir: Path, benchmark: str = "scicode", no_timestamp: bool = False) -> dict[str, bool]:
+def execution_items(arm_dir: Path, benchmark: str = "scicode", no_timestamp: bool = False) -> dict[str, dict]:
+    """item id -> what the sandbox said about the model's code, per subproblem, as the harness wrote it
+    (issue #90).
+
+    The item is the problem the harness names, and each subproblem keeps the step number the dataset put on it.
+    A problem whose code could not be executed on one of its steps is not read as solved or unsolved: the step is
+    named as unexecuted and stays out of the paired sample.
+    """
+    repeat_dirs = evalscope_repeat_dirs(arm_dir, no_timestamp)
+    if repeat_dirs is None:
+        return _execution_items_single(evalscope_run_dir(arm_dir, no_timestamp), benchmark)
+    total_repeats = len(repeat_dirs)
+    per_repeat_maps = [
+        (_repeat_label(rep_dir, idx, total_repeats), _execution_items_single(rep_dir, benchmark))
+        for idx, rep_dir in enumerate(repeat_dirs, start=1)
+    ]
+    all_keys = list(dict.fromkeys(k for _, m in per_repeat_maps for k in m))
+    out: dict[str, dict] = {}
+    for key in all_keys:
+        repeat_entries: list[dict[str, Any]] = []
+        first_seen: dict[str, Any] | None = None
+        for rep_label, rep_map in per_repeat_maps:
+            draw = rep_map.get(key)
+            if draw is None:
+                repeat_entries.append({
+                    "repeat": rep_label,
+                    "status": "missing_row",
+                    "usable": False,
+                    "correct": None,
+                    "subproblems": {},
+                    "generation": None,
+                })
+                continue
+            if first_seen is None:
+                first_seen = draw
+            repeat_entries.append({
+                "repeat": rep_label,
+                "status": draw["status"],
+                "usable": bool(draw.get("usable") and draw.get("correct") is not None),
+                "correct": draw.get("correct"),
+                "subproblems": draw.get("subproblems") or {},
+                "generation": draw.get("generation"),
+            })
+        assert first_seen is not None
+        scored_draws = [d for d in repeat_entries if d["usable"] and d["correct"] is not None]
+        usable_count = len(scored_draws)
+        score_sum = sum(
+            1.0 if d["correct"] is True else (0.0 if d["correct"] is False else float(d["correct"]))
+            for d in scored_draws
+        )
+        all_binary = all(isinstance(d["correct"], bool) for d in scored_draws)
+        correct_count: int | float = int(round(score_sum)) if all_binary else score_sum
+        usable = usable_count > 0
+        out[key] = {
+            "item_id": first_seen["item_id"],
+            "problem_id": first_seen.get("problem_id"),
+            "status": "executed" if usable else repeat_entries[0]["status"],
+            "subproblems": first_seen.get("subproblems") or {},
+            "correct": (score_sum / usable_count) if usable else None,
+            "correct_repeats": correct_count,
+            "usable_repeats": usable_count,
+            "unusable_repeats": total_repeats - usable_count,
+            "total_repeats": total_repeats,
+            "repeat_entries": repeat_entries,
+            "generation": first_seen.get("generation"),
+            "usable": usable,
+            "scoring": "execution",
+        }
+    return out
+
+
+def subproblem_scores(arm_dir: Path, benchmark: str = "scicode", no_timestamp: bool = False) -> dict[str, bool | float]:
     """step name -> correctness for the subproblems whose code the sandbox ran (issue #90).
 
     A step that never reached its tests is not in the result, since nothing answered on it. The record cannot call
     the model wrong there, so the paired step reading is taken on the steps both arms executed.
     """
-    return {f"{key}:{step}": step_entry["correct"] for key, entry in execution_items(arm_dir, benchmark, no_timestamp).items()
+    entries = execution_items(arm_dir, benchmark, no_timestamp)
+    if any("repeat_entries" in entry for entry in entries.values()):
+        counts: dict[str, list[bool]] = {}
+        for key, entry in entries.items():
+            for rep in entry.get("repeat_entries") or []:
+                for step, step_entry in (rep.get("subproblems") or {}).items():
+                    if step_entry["status"] in EXECUTED_STATUSES:
+                        counts.setdefault(f"{key}:{step}", []).append(bool(step_entry["correct"]))
+        return {step_key: sum(vals) / len(vals) for step_key, vals in counts.items() if vals}
+    return {f"{key}:{step}": step_entry["correct"] for key, entry in entries.items()
             for step, step_entry in (entry.get("subproblems") or {}).items()
             if step_entry["status"] in EXECUTED_STATUSES}
 
@@ -2313,6 +3550,8 @@ def trial_results(arm_dir: Path, benchmark: str = "terminal_bench") -> dict[str,
             # The trajectory the run recorded for this trial, so a repeat can show whether the generations were
             # the same or only the verifying moved (issue #68, PR #80 review round 5; issue #91).
             "trajectory_sha": trajectory_sha(arm_dir, str(trial.get("trial_name") or "")),
+            # Per-trial tool-call aggregation from trajectory.json (issue #954).
+            "tool_calls": trajectory_tool_calls(arm_dir, str(trial.get("trial_name") or "")),
         })
     for entry in out.values():
         readable = [trial for trial in entry["trials"] if trial["status"] in TRIAL_STATUSES]
@@ -2320,6 +3559,69 @@ def trial_results(arm_dir: Path, benchmark: str = "terminal_bench") -> dict[str,
         entry["correct"] = (sum(1 for trial in readable if trial["status"] == "passed") / len(readable)
                             if readable else None)
     return out
+
+
+_AGENT_STEP_SOURCES = frozenset({"agent", "assistant"})
+_TOOL_CALL_STEP_BASIS = "agent_or_assistant_steps (1-indexed for steps_to_first_tool_call; None if no tool call)"
+
+
+def _read_trajectory_steps(arm_dir: Path, trial_name: str) -> list[dict] | None:
+    """Read the list of dict steps from a Harbor trial's ``agent/trajectory.json``, or None if absent/invalid."""
+    path = harbor_job_dir(arm_dir) / trial_name / "agent" / "trajectory.json"
+    if not path.is_file():
+        return None
+    raw = _read_json(path)
+    steps_raw = raw.get("steps")
+    if not isinstance(steps_raw, list) or any(not isinstance(step, dict) for step in steps_raw):
+        return None
+    return list(steps_raw)
+
+
+def _step_tool_call_count(step: dict) -> int:
+    """Number of tool invocations recorded on a single trajectory step."""
+    tc = step.get("tool_calls")
+    if isinstance(tc, (list, tuple)):
+        return sum(1 for item in tc if item is not None)
+    if isinstance(tc, dict) and tc:
+        return 1
+    return 0
+
+
+def trajectory_tool_calls(arm_dir: Path, trial_name: str) -> dict[str, Any] | None:
+    """Aggregate tool-calling metrics from a Harbor trial's ``agent/trajectory.json`` (issue #954).
+
+    Step semantics:
+    - When any step names ``source`` in ``{"agent", "assistant"}``, only those steps (plus any step carrying
+      non-empty ``tool_calls``) form the agent-step denominator for ``tool_call_step_rate`` and the 1-indexed
+      position for ``steps_to_first_tool_call``.
+    - When no step names an agent/assistant source, steps without an explicit non-agent source (or with
+      ``tool_calls``) are counted.
+    - Returns ``None`` if ``trajectory.json`` is missing or unreadable.
+    """
+    steps = _read_trajectory_steps(arm_dir, trial_name)
+    if steps is None:
+        return None
+    has_named_agent = any(str(s.get("source") or "").strip().lower() in _AGENT_STEP_SOURCES for s in steps)
+    agent_steps_list: list[dict] = []
+    for step in steps:
+        src = str(step.get("source") or "").strip().lower()
+        tc_n = _step_tool_call_count(step)
+        if src in _AGENT_STEP_SOURCES or tc_n > 0 or (not src and not has_named_agent):
+            agent_steps_list.append(step)
+    counts = [_step_tool_call_count(step) for step in agent_steps_list]
+    agent_steps = len(agent_steps_list)
+    tool_call_count = sum(counts)
+    tool_call_steps = sum(1 for c in counts if c > 0)
+    first_idx = next((idx for idx, c in enumerate(counts) if c > 0), None)
+    return {
+        "total_steps": len(steps),
+        "agent_steps": agent_steps,
+        "tool_call_count": tool_call_count,
+        "tool_call_steps": tool_call_steps,
+        "tool_call_step_rate": (tool_call_steps / agent_steps) if agent_steps > 0 else None,
+        "steps_to_first_tool_call": (first_idx + 1) if first_idx is not None else None,
+        "had_tool_call": tool_call_count > 0,
+    }
 
 
 def trajectory_sha(arm_dir: Path, trial_name: str) -> str | None:
@@ -2330,10 +3632,7 @@ def trajectory_sha(arm_dir: Path, trial_name: str) -> str | None:
     call two reads of the same work different. A trial that names no trajectory file cannot be shown to have
     reused the same generations, so this names nothing and the repeat is read as the agent running again.
     """
-    path = harbor_job_dir(arm_dir) / trial_name / "agent" / "trajectory.json"
-    if not path.is_file():
-        return None
-    steps = [step for step in (_read_json(path).get("steps") or []) if isinstance(step, dict)]
+    steps = _read_trajectory_steps(arm_dir, trial_name)
     if not steps:
         return None
     content = [(step.get("step_id"), step.get("source"), step.get("message"), step.get("tool_calls"),
@@ -2427,6 +3726,267 @@ def harbor_stats(arm_dir: Path, benchmark: str = "terminal_bench") -> dict[str, 
     return {str(key): value for key, value in sorted(evals.items()) if isinstance(value, dict)}
 
 
+def harbor_task_tool_calls(arm_dir: Path, benchmark: str = "terminal_bench") -> dict[str, dict[str, Any]]:
+    """Aggregate readable-trial tool-call metrics per task (one task = one entry, matching ``harbor_metrics``;
+    issue #954)."""
+    out: dict[str, dict[str, Any]] = {}
+    for task, trials in readable_trials(arm_dir, benchmark).items():
+        if not trials:
+            continue
+        observed = [trial["tool_calls"] for trial in trials if isinstance(trial.get("tool_calls"), dict)]
+        if not observed:
+            continue
+        n_obs = len(observed)
+        counts = [int(tc["tool_call_count"]) for tc in observed]
+        step_rates = [float(tc["tool_call_step_rate"]) for tc in observed if tc.get("tool_call_step_rate") is not None]
+        first_steps = [
+            float(tc["steps_to_first_tool_call"])
+            for tc in observed
+            if tc.get("steps_to_first_tool_call") is not None
+        ]
+        no_tc_count = sum(1 for tc in observed if not tc.get("had_tool_call"))
+        out[task] = {
+            "n_trials": n_obs,
+            "n_readable_trials": len(trials),
+            "tool_call_count": sum(counts) / n_obs,
+            "total_tool_calls": sum(counts),
+            "tool_call_step_rate": (sum(step_rates) / len(step_rates)) if step_rates else None,
+            "steps_to_first_tool_call": (sum(first_steps) / len(first_steps)) if first_steps else None,
+            "no_tool_call_count": no_tc_count,
+            "no_tool_call_rate": no_tc_count / n_obs,
+        }
+    return out
+
+
+def harbor_tool_call_summary(arm_dir: Path, benchmark: str = "terminal_bench") -> dict[str, Any] | None:
+    """Dataset-level tool-call summary across readable tasks (one task one weight), or None if no trajectories were
+    observed (issue #954)."""
+    all_readable = {k: v for k, v in readable_trials(arm_dir, benchmark).items() if v}
+    if not all_readable:
+        return None
+    per_task = harbor_task_tool_calls(arm_dir, benchmark)
+    if not per_task:
+        return None
+    tasks_sorted = sorted(per_task)
+    n_tasks = len(tasks_sorted)
+    total_readable = sum(len(v) for v in all_readable.values())
+    total_observed = sum(per_task[t]["n_trials"] for t in tasks_sorted)
+    total_calls = sum(per_task[t]["total_tool_calls"] for t in tasks_sorted)
+    total_no_tc = sum(per_task[t]["no_tool_call_count"] for t in tasks_sorted)
+    step_rates = [per_task[t]["tool_call_step_rate"] for t in tasks_sorted if per_task[t]["tool_call_step_rate"] is not None]
+    first_steps = [
+        per_task[t]["steps_to_first_tool_call"]
+        for t in tasks_sorted
+        if per_task[t]["steps_to_first_tool_call"] is not None
+    ]
+    return {
+        "n_tasks": n_tasks,
+        "n_trials": total_observed,
+        "n_trials_missing_trajectory": total_readable - total_observed,
+        "tool_call_count_mean": round(sum(per_task[t]["tool_call_count"] for t in tasks_sorted) / n_tasks, 6),
+        "tool_call_count_total": total_calls,
+        "tool_call_step_rate_mean": round(sum(step_rates) / len(step_rates), 6) if step_rates else None,
+        "tool_call_step_rate_n_tasks": len(step_rates),
+        "steps_to_first_tool_call_mean": round(sum(first_steps) / len(first_steps), 6) if first_steps else None,
+        "steps_to_first_tool_call_n_tasks": len(first_steps),
+        "no_tool_call_rate": round(sum(per_task[t]["no_tool_call_rate"] for t in tasks_sorted) / n_tasks, 6),
+        "no_tool_call_trial_count": total_no_tc,
+        "no_tool_call_trial_rate": round(total_no_tc / total_observed, 6) if total_observed > 0 else None,
+        "step_basis": _TOOL_CALL_STEP_BASIS,
+        "per_task": {
+            t: {
+                "n_trials": per_task[t]["n_trials"],
+                "tool_call_count": round(per_task[t]["tool_call_count"], 6),
+                "tool_call_step_rate": (
+                    round(per_task[t]["tool_call_step_rate"], 6)
+                    if per_task[t]["tool_call_step_rate"] is not None
+                    else None
+                ),
+                "steps_to_first_tool_call": (
+                    round(per_task[t]["steps_to_first_tool_call"], 6)
+                    if per_task[t]["steps_to_first_tool_call"] is not None
+                    else None
+                ),
+                "no_tool_call_count": per_task[t]["no_tool_call_count"],
+                "no_tool_call_rate": round(per_task[t]["no_tool_call_rate"], 6),
+            }
+            for t in tasks_sorted
+        },
+    }
+
+
+def _paired_tool_call_metric(
+    pairs: list[tuple[float, float]],
+    *,
+    seed: int,
+    n_resamples: int,
+    as_rate: bool = False,
+) -> dict[str, Any]:
+    """Paired mean, delta, and deterministic percentile bootstrap 95% CI on task-level pairs (issue #954)."""
+    n = len(pairs)
+    if n == 0:
+        out: dict[str, Any] = {
+            "before": None,
+            "after": None,
+            "delta": None,
+            "ci_95": None,
+            "n_pairs": 0,
+            "method": None,
+            "ci_read_as": "no paired tasks available for this metric",
+        }
+        if as_rate:
+            out["delta_pp"] = None
+            out["ci_95_pp"] = None
+        return out
+    before_mean = sum(b for b, _ in pairs) / n
+    after_mean = sum(a for _, a in pairs) / n
+    diffs = [a - b for b, a in pairs]
+    delta = sum(diffs) / n
+    deg = degenerate_pairs(diffs)
+    ci = None if deg else bootstrap_ci(diffs, seed, n_resamples)
+    out = {
+        "before": round(before_mean, 6),
+        "after": round(after_mean, 6),
+        "delta": round(delta, 6),
+        "ci_95": [round(ci[0], 6), round(ci[1], 6)] if ci else None,
+        "n_pairs": n,
+        "method": "bootstrap_ci" if ci else None,
+    }
+    if deg:
+        out["ci_read_as"] = deg
+    if as_rate:
+        out["delta_pp"] = round(delta * 100.0, 4)
+        out["ci_95_pp"] = [round(ci[0] * 100.0, 4), round(ci[1] * 100.0, 4)] if ci else None
+    return out
+
+
+def _per_task_tool_calls_from_report(report: Any) -> dict[str, dict[str, Any]]:
+    """Extract persisted per-task tool-call metrics from a Harbor report dict, if present."""
+    if not isinstance(report, dict):
+        return {}
+    tc = report.get("tool_calls")
+    if not isinstance(tc, dict):
+        return {}
+    per_task = tc.get("per_task")
+    if not isinstance(per_task, dict):
+        return {}
+    return {str(k): v for k, v in per_task.items() if isinstance(v, dict)}
+
+
+def compare_agent_tool_calls(
+    *,
+    base_dir: Path | None = None,
+    edited_dir: Path | None = None,
+    before_report: dict[str, Any] | None = None,
+    after_report: dict[str, Any] | None = None,
+    benchmark: str = "terminal_bench",
+    seed: int = 0,
+    n_resamples: int = 2000,
+) -> dict[str, Any] | None:
+    """Compare base vs edited agent tool-calling metrics paired by task ID (issue #954).
+
+    Reads task-level metrics from Harbor job directories when available, falling back to persisted
+    ``report["tool_calls"]["per_task"]`` blocks so comparisons also work from saved JSON artifacts.
+    Returns ``None`` when either side lacks tool-call data (preserving legacy artifact compatibility).
+    """
+    before_from_dir = False
+    after_from_dir = False
+    before_tasks: dict[str, dict[str, Any]] = {}
+    after_tasks: dict[str, dict[str, Any]] = {}
+    b_readable_tasks = 0
+    a_readable_tasks = 0
+    b_missing_traj = 0
+    a_missing_traj = 0
+    if base_dir is not None:
+        before_tasks = harbor_task_tool_calls(base_dir, benchmark)
+        if before_tasks:
+            before_from_dir = True
+            b_readable = {k: v for k, v in readable_trials(base_dir, benchmark).items() if v}
+            b_readable_tasks = len(b_readable)
+            b_missing_traj = max(0, sum(len(v) for v in b_readable.values())
+                                 - sum(int(t.get("n_trials") or 0) for t in before_tasks.values()))
+    if edited_dir is not None:
+        after_tasks = harbor_task_tool_calls(edited_dir, benchmark)
+        if after_tasks:
+            after_from_dir = True
+            a_readable = {k: v for k, v in readable_trials(edited_dir, benchmark).items() if v}
+            a_readable_tasks = len(a_readable)
+            a_missing_traj = max(0, sum(len(v) for v in a_readable.values())
+                                 - sum(int(t.get("n_trials") or 0) for t in after_tasks.values()))
+    if not before_from_dir:
+        before_tasks = _per_task_tool_calls_from_report(before_report)
+        if before_tasks:
+            b_items = before_report.get("items_read") if isinstance(before_report, dict) else None
+            b_readable_tasks = len(b_items) if isinstance(b_items, list) else len(before_tasks)
+            b_tc = before_report.get("tool_calls") if isinstance(before_report, dict) else None
+            b_missing_traj = int(b_tc.get("n_trials_missing_trajectory") or 0) if isinstance(b_tc, dict) else 0
+    if not after_from_dir:
+        after_tasks = _per_task_tool_calls_from_report(after_report)
+        if after_tasks:
+            a_items = after_report.get("items_read") if isinstance(after_report, dict) else None
+            a_readable_tasks = len(a_items) if isinstance(a_items, list) else len(after_tasks)
+            a_tc = after_report.get("tool_calls") if isinstance(after_report, dict) else None
+            a_missing_traj = int(a_tc.get("n_trials_missing_trajectory") or 0) if isinstance(a_tc, dict) else 0
+    if not before_tasks or not after_tasks:
+        return None
+    common = sorted(set(before_tasks) & set(after_tasks))
+
+    def _collect_pairs(field: str) -> list[tuple[float, float]]:
+        pairs: list[tuple[float, float]] = []
+        for task in common:
+            b_val = before_tasks[task].get(field)
+            a_val = after_tasks[task].get(field)
+            if (
+                b_val is not None
+                and a_val is not None
+                and not isinstance(b_val, bool)
+                and not isinstance(a_val, bool)
+                and isinstance(b_val, (int, float))
+                and isinstance(a_val, (int, float))
+            ):
+                pairs.append((float(b_val), float(a_val)))
+        return pairs
+
+    count_pairs = _collect_pairs("tool_call_count")
+    rate_pairs = _collect_pairs("tool_call_step_rate")
+    first_pairs = _collect_pairs("steps_to_first_tool_call")
+    no_tc_pairs = _collect_pairs("no_tool_call_rate")
+
+    first_cmp = _paired_tool_call_metric(first_pairs, seed=seed, n_resamples=n_resamples, as_rate=False)
+    first_cmp["n_excluded_no_tool_call"] = len(common) - len(first_pairs)
+
+    no_tc_cmp = _paired_tool_call_metric(no_tc_pairs, seed=seed, n_resamples=n_resamples, as_rate=True)
+    no_tc_cmp["before_no_tool_call_trials"] = sum(int(before_tasks[t].get("no_tool_call_count") or 0) for t in common)
+    no_tc_cmp["after_no_tool_call_trials"] = sum(int(after_tasks[t].get("no_tool_call_count") or 0) for t in common)
+    no_tc_cmp["before_total_trials"] = sum(int(before_tasks[t].get("n_trials") or 0) for t in common)
+    no_tc_cmp["after_total_trials"] = sum(int(after_tasks[t].get("n_trials") or 0) for t in common)
+
+    return {
+        "paired_by": HARNESS_ITEM_KEY.get(benchmark, "task_name"),
+        "paired_level": PAIR_LEVEL.get(benchmark, "task"),
+        "n_pairs": len(common),
+        "n_tasks": {"before": len(before_tasks), "after": len(after_tasks)},
+        "coverage": {
+            "n_readable_tasks": {"before": b_readable_tasks, "after": a_readable_tasks},
+            "n_observed_tasks": {"before": len(before_tasks), "after": len(after_tasks)},
+            "n_paired_tasks": len(common),
+            "n_trials_missing_trajectory": {"before": b_missing_traj, "after": a_missing_traj},
+            "complete": (
+                len(common) == b_readable_tasks == a_readable_tasks
+                and b_missing_traj == 0
+                and a_missing_traj == 0
+            ),
+        },
+        "seed": seed,
+        "n_resamples": n_resamples,
+        "step_basis": _TOOL_CALL_STEP_BASIS,
+        "tool_call_count": _paired_tool_call_metric(count_pairs, seed=seed, n_resamples=n_resamples, as_rate=False),
+        "tool_call_step_rate": _paired_tool_call_metric(rate_pairs, seed=seed, n_resamples=n_resamples, as_rate=True),
+        "steps_to_first_tool_call": first_cmp,
+        "no_tool_call_rate": no_tc_cmp,
+    }
+
+
 def harbor_report(arm_dir: Path, benchmark: str = "terminal_bench") -> dict[str, Any]:
     """The harness's numbers for one dataset, in the shape the reporting rule reads (issue #91).
 
@@ -2436,8 +3996,8 @@ def harbor_report(arm_dir: Path, benchmark: str = "terminal_bench") -> dict[str,
     metrics = harbor_metrics(arm_dir, benchmark)
     if not metrics:
         return {}
-    report = {"name": benchmark, "metrics": [{"name": name, "score": value["score"], "num": value["num"]}
-                                             for name, value in metrics.items()]}
+    report: dict[str, Any] = {"name": benchmark, "metrics": [{"name": name, "score": value["score"], "num": value["num"]}
+                                                             for name, value in metrics.items()]}
     report["primary_metric_identity"] = {"name": "mean_reward"}
     # The tasks the mean was read on: a task with no readable trial is out of it, so two sides that could read other
     # tasks put means on other sets, and the card compares the sets before the means (issue #971).
@@ -2445,6 +4005,9 @@ def harbor_report(arm_dir: Path, benchmark: str = "terminal_bench") -> dict[str,
     stats = harbor_stats(arm_dir, benchmark)
     if stats:
         report["harness_stats_named"] = stats
+    tool_calls = harbor_tool_call_summary(arm_dir, benchmark)
+    if tool_calls is not None:
+        report["tool_calls"] = tool_calls
     return report
 
 
@@ -2561,10 +4124,23 @@ def unusable_names(entries: dict[str, dict]) -> dict[str, str]:
 
     For a benchmark scored by execution the key is the step, since that is the item the tests answered on: a
     problem is only unreadable through a step that never ran. For a benchmark read trial by trial the key is the
-    trial, since a task is only unreadable through the trials that hold it.
+    trial, since a task is only unreadable through the trials that hold it. For a repeated evalscope run, each
+    unusable draw is named with its repeat label even when other repeats of the same item succeeded (issue #920).
     """
     out: dict[str, str] = {}
     for key, entry in entries.items():
+        repeat_entries = entry.get("repeat_entries")
+        if repeat_entries is not None:
+            for rep in repeat_entries:
+                rep_label = rep.get("repeat") or "repeat"
+                rep_sub = rep.get("subproblems")
+                if rep_sub:
+                    for step, step_entry in rep_sub.items():
+                        if step_entry["status"] not in EXECUTED_STATUSES:
+                            out[f"{key}:{step}:{rep_label}"] = step_entry["status"]
+                elif not rep.get("usable"):
+                    out[f"{key}:{rep_label}"] = rep.get("status") or "nothing_recorded"
+            continue
         sub = entry.get("subproblems")
         trials = entry.get("trials")
         if not sub and not trials:
@@ -2615,6 +4191,22 @@ def read_path(entry: dict) -> tuple | str | None:
     inside its environment. A step that names no code, or a trial that names no trajectory, does not show what ran,
     so the path is left unknown instead of matching another unknown.
     """
+    if entry.get("repeat_entries") is not None:
+        reps = entry["repeat_entries"]
+        if not reps:
+            return None
+        if entry.get("scoring") == "execution":
+            rep_codes = []
+            for rep in reps:
+                steps = list((rep.get("subproblems") or {}).items())
+                if not steps or any(step_entry.get("code") is None for _, step_entry in steps):
+                    return None
+                rep_codes.append(tuple(sorted((step, step_entry["code"]) for step, step_entry in steps)))
+            return tuple(sorted(rep_codes))
+        gens = [rep.get("generation") for rep in reps]
+        if any(g is None for g in gens):
+            return None
+        return tuple(sorted(str(g) for g in gens))
     if entry.get("scoring") == "execution":
         steps = list((entry.get("subproblems") or {}).items())
         if not steps or any(step_entry.get("code") is None for _, step_entry in steps):
@@ -2770,7 +4362,10 @@ def evalscope_settings(snapshot: dict, benchmarks: list[str] | None = None) -> d
             "dataset_params": dataset_params,
             # The share of the items the run kept: with the shuffle and the seed above it names the subset, and a run
             # over a share is not one over all of the benchmark (issue #831).
-            "sample": evalscope_sample(snapshot, dataset_args, read_for)}
+            "sample": evalscope_sample(snapshot, dataset_args, read_for),
+            **({"repeats": snapshot["repeats"]}
+               if isinstance(snapshot.get("repeats"), int) and not isinstance(snapshot.get("repeats"), bool)
+               and snapshot["repeats"] >= 1 else {})}
 
 
 def evalscope_sample(snapshot: dict, dataset_args: dict, read_for: list[str]) -> dict | None:
@@ -2832,10 +4427,16 @@ def run_sample(arm_dir: Path, task: str, no_timestamp: bool = False) -> dict | N
     if task in AGENT_BENCHMARKS:
         readable = bool(harbor_config(arm_dir))
     elif task in SHARE_BENCHMARKS:
-        readable = bool(evalscope_snapshot(arm_dir, task, no_timestamp))
+        try:
+            readable = bool(evalscope_snapshot(arm_dir, task, no_timestamp))
+        except RuntimeError as exc:
+            return {"unreadable": str(exc)}
     else:
         readable = True
-    identity = run_identity(arm_dir, task, no_timestamp, [task]) if readable else {}
+    try:
+        identity = run_identity(arm_dir, task, no_timestamp, [task]) if readable else {}
+    except RuntimeError as exc:
+        return {"unreadable": str(exc)}
     if not readable or (not identity and task in SHARE_BENCHMARKS):
         return {"unreadable": f"the settings {task}'s run wrote in {arm_dir} could not be read, so the items it read "
                               "are not known (issue #838)"}
@@ -3127,7 +4728,7 @@ def per_item_scores(arm_dir: Path, task: str, field: str | None = None, filter_n
         # A group's score is read over the items of all its subtasks (lm-eval weights them by size), so its pairs
         # are read over the same items. A subtask with no log leaves the group unread rather than read on a part
         # of its items the score was not read on (issue #576).
-        grouped: dict[str | int, bool] = {}
+        grouped: dict[str | int, bool | float] = {}
         for leaf in leaves:
             leaf_log = sample_log(arm_dir, leaf, no_timestamp)
             leaf_items = _log_items(leaf_log, field, filter_name, strict=True) if leaf_log is not None else {}
@@ -3144,19 +4745,29 @@ def per_item_scores(arm_dir: Path, task: str, field: str | None = None, filter_n
     return _log_items(log, field, filter_name, strict=True)
 
 
-def _log_items(log: Path, field: str, filter_name: str | None, strict: bool = False) -> dict[str | int, bool]:
-    """doc_id -> correctness from one per-item log, on the metric and filter named. With `strict`, a row on the
-    filter that names no value on the metric leaves the log unread (empty) rather than read as a wrong answer."""
-    out: dict[str | int, bool] = {}
+def _log_items(log: Path, field: str, filter_name: str | None, strict: bool = False) -> dict[str | int, bool | float]:
+    """doc_id -> score from one per-item log, on the metric and filter named. With `strict`, a row on the
+    filter that names no value on the metric leaves the log unread (empty) rather than read as a wrong answer.
+
+    Binary 0/1 scores stay `bool` (`False`/`True`); partial-credit numeric scores (e.g. 0.5) are preserved as
+    `float` instead of being coerced to `True` (issue #919).
+    """
+    out: dict[str | int, bool | float] = {}
     for line in read_lines(log):
         if not line.strip():
             continue
         rec = json.loads(line)
-        if filter_name is not None and rec.get("filter") != filter_name:
-            continue
-        if strict and rec.get(field) is None:
+        if filter_name is not None:
+            rec_filter = rec.get("filter")
+            if filter_name == "none":
+                if rec_filter not in (None, "none"):
+                    continue
+            elif rec_filter != filter_name:
+                continue
+        parsed = parse_item_score(rec.get(field))
+        if strict and parsed is None:
             return {}
-        out[rec["doc_id"]] = bool(rec.get(field))
+        out[rec["doc_id"]] = False if parsed is None else parsed
     return out
 
 
@@ -3208,15 +4819,100 @@ def degenerate_pairs(diffs: list[float]) -> str | None:
 def compare(before: dict[str, Any], after: dict[str, Any], *,
            base_dir: Path | None = None, edited_dir: Path | None = None,
            seed: int = 0, n_resamples: int = 2000, method: str = "bootstrap_ci",
-           no_timestamp: bool = False) -> dict[str, Any]:
+           no_timestamp: bool = False,
+           red_flag_thresholds: Mapping[str, Any] | None = None,
+           degeneration_thresholds: Mapping[str, Any] | None = None,
+           measurability: Mapping[str, Any] | None = None,
+           gate_thresholds: Mapping[str, Any] | None = None,
+           task_categories: Mapping[str, Sequence[str]] | None = None,
+           max_new_tokens: int | None = None,
+           max_truncation_increase_pp: float | None = None,
+           thinking_mode: str | None = None) -> dict[str, Any]:
     """Before/after score deltas (pp) keyed by task; the reporting format for 4.3.
 
     A delta is never a bare number (issue #12). With the per-item logs of both arms the interval
     is the bootstrap CI over the **paired** differences: the arms are scored on the same items,
     so the resample has to preserve the pairing. Without the logs the harness's own stderr is
     all that is left, and the report says which of the two it printed.
+
+    When ``measurability`` is provided (issue #923), tasks marked ``exclude_from_gate=True``
+    (unmeasurable floor tasks and auxiliary floor-free metrics) retain their measured scores,
+    deltas, and 95% intervals in ``deltas`` while being excluded from ``decided_tasks`` and
+    ``m_tests``.
     """
+    from ..chat_template import canonical_chat_template_kwargs
+    from ..eval_profile import canonical_eval_profile
+    from ..reasoning_effort import canonical_reasoning_effort
+
+    ct_before = canonical_chat_template_kwargs(before.get("chat_template_kwargs"))
+    ct_after = canonical_chat_template_kwargs(after.get("chat_template_kwargs"))
+    if ct_before != ct_after:
+        raise ValueError(
+            f"cannot compare base and edited capability results read under different chat_template_kwargs: "
+            f"base={ct_before!r}, edited={ct_after!r} (issue #620)"
+        )
+    eff_before = canonical_reasoning_effort(before.get("reasoning_effort"))
+    eff_after = canonical_reasoning_effort(after.get("reasoning_effort"))
+    if eff_before != eff_after:
+        raise ValueError(
+            f"cannot compare base and edited capability results read under different reasoning_effort: "
+            f"base={eff_before!r}, edited={eff_after!r} (issue #621)"
+        )
+    prof_before = canonical_eval_profile(before.get("eval_profile"))
+    prof_after = canonical_eval_profile(after.get("eval_profile"))
+    if prof_before != prof_after:
+        raise ValueError(
+            f"cannot compare base and edited capability results read under different eval_profile: "
+            f"base={prof_before!r}, edited={prof_after!r} (issue #922)"
+        )
+    tm_before = before.get("thinking_mode")
+    tm_after = after.get("thinking_mode")
+    if tm_before != tm_after:
+        raise ValueError(
+            f"cannot compare base and edited capability results read under different thinking_mode: "
+            f"base={tm_before!r}, edited={tm_after!r} (issue #916)"
+        )
+    eff_thinking_mode = (
+        str(thinking_mode)
+        if thinking_mode is not None
+        else (
+            str(tm_before)
+            if tm_before is not None
+            else (prof_before.get("thinking_mode") if isinstance(prof_before, dict) else None)
+        )
+    )
+    resolved_red_flags = validate_capability_red_flags(
+        dict(red_flag_thresholds) if red_flag_thresholds is not None else None
+    )
+    thinking_hint = bool(
+        eff_thinking_mode == "on"
+        or (isinstance(ct_before, dict)
+            and (ct_before.get("enable_thinking") is True or ct_before.get("thinking") is True))
+        or (isinstance(eff_before, dict)
+            and str(eff_before.get("level") or "").lower() not in ("", "none", "off"))
+        or (isinstance(prof_before, dict) and prof_before.get("thinking_mode") == "on")
+    )
+    cap_before = (
+        max_new_tokens
+        if max_new_tokens is not None
+        else (
+            before.get("generation_budget")
+            if isinstance(before.get("generation_budget"), int) and not isinstance(before.get("generation_budget"), bool)
+            else ((prof_before.get("values") or {}).get("max_new_tokens") if isinstance(prof_before, dict) else None)
+        )
+    )
+    cap_after = (
+        max_new_tokens
+        if max_new_tokens is not None
+        else (
+            after.get("generation_budget")
+            if isinstance(after.get("generation_budget"), int) and not isinstance(after.get("generation_budget"), bool)
+            else ((prof_after.get("values") or {}).get("max_new_tokens") if isinstance(prof_after, dict) else None)
+        )
+    )
     deltas = {}
+    top_red_flags: list[dict[str, Any]] = []
+    red_flag_tasks: list[str] = []
     # The rows a decision is read on are the tasks the run asked for. The harness also puts the categories and the
     # subtasks of a group, and those rows are kept as values to read, not decided on: what is compared, and how many
     # comparisons the decision is corrected for, is named by the run's own tasks (issue #692). A record that names
@@ -3243,10 +4939,16 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
     # the same limits (PR #913 review round 6, issue #912).
     limits = {task: (side_timeouts(base_dir, task, no_timestamp), side_timeouts(edited_dir, task, no_timestamp))
               for task in scored}
+    # Repeated evalscope measurements with different repeat counts (e.g. 5 vs 1/None or 3 vs 5) are not one
+    # measurement read twice, so they must not be compared as a paired delta (issue #920).
+    repeats_pair = {task: (side_repeats(before, base_dir, task, no_timestamp),
+                           side_repeats(after, edited_dir, task, no_timestamp))
+                    for task in scored}
     unpaired: dict[str, str] = {}
     for task in judged:
         key_b, key_a = _score_key(before["scores"].get(task, {})), _score_key(after["scores"].get(task, {}))
         sample_b, sample_a = samples[task]
+        rep_b, rep_a = repeats_pair[task]
         if not same_sample(sample_b, sample_a):
             unpaired[task] = (f"the sides read {task} as {sample_b or 'all of it'} before and as "
                               f"{sample_a or 'all of it'} after, so they did not read the same items (issues #831 "
@@ -3254,11 +4956,51 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
         elif not same_limits(task, *limits[task]):
             unpaired[task] = (f"the sides ran {task} under the time limits {limits[task][0]} before and "
                               f"{limits[task][1]} after, so they are not one measurement (issue #912)")
+        elif not same_repeats(rep_b, rep_a):
+            unpaired[task] = (f"the sides measured {task} with different repeat counts ({rep_b} before, {rep_a} "
+                              "after), so they are not one measurement (issue #920)")
         elif key_b != key_a:
             unpaired[task] = (f"the sides read their scores on different keys ({key_b} before, {key_a} after), so "
                               "there is no one score's difference to decide (issues #732 and #852)")
-    m_tests = max(len([task for task in judged if task not in unpaired]), 1)
-    corrected_alpha = 0.05 / m_tests
+    # Tasks marked exclude_from_gate by pre-evaluation measurability screening (unmeasurable floor tasks and
+    # auxiliary floor-free metrics) keep their measured scores and deltas in the record but are excluded from
+    # decided_tasks and the multiple-testing correction m_tests (issue #923).
+    meas_tasks: dict[str, Mapping[str, Any]] = {}
+    if isinstance(measurability, Mapping):
+        raw_mt = measurability.get("tasks")
+        if isinstance(raw_mt, Mapping):
+            meas_tasks = {str(k): v for k, v in raw_mt.items() if isinstance(v, Mapping)}
+        else:
+            meas_tasks = {str(k): v for k, v in measurability.items() if isinstance(v, Mapping)}
+
+    def _meas_entry_for(task_name: str) -> Mapping[str, Any] | None:
+        direct = meas_tasks.get(task_name)
+        if direct is not None:
+            return direct
+        for pattern, entry_val in meas_tasks.items():
+            if _is_task_pattern(pattern) and fnmatch.fnmatchcase(task_name, pattern):
+                return entry_val
+        return None
+
+    gate_excluded: dict[str, str] = {}
+    for task in judged:
+        m_entry = _meas_entry_for(task)
+        if m_entry and m_entry.get("exclude_from_gate") is True:
+            if m_entry.get("auxiliary"):
+                gate_excluded[task] = (
+                    "excluded from gate (auxiliary floor-free metric): "
+                    + str(m_entry.get("reason") or "auxiliary floor-free metric (issue #923)")
+                )
+            else:
+                cat = m_entry.get("category") or "unmeasurable"
+                gate_excluded[task] = (
+                    f"excluded from gate (unmeasurable: {cat}): "
+                    + str(m_entry.get("reason") or "unmeasurable on base model (issue #923)")
+                )
+    active_judged = [task for task in judged if task not in unpaired and task not in gate_excluded]
+    m_tests = 0 if (gate_excluded and not active_judged) else max(len(active_judged), 1)
+    effective_m = max(m_tests, 1)
+    corrected_alpha = 0.05 / effective_m
     corrected_z = NormalDist().inv_cdf(1 - corrected_alpha / 2)
     # Each tail of the corrected bootstrap interval is read on at least ten resamples: at the count the call named,
     # a small alpha falls below one resample and the interval would be the sample's extremes (PR #761 review round
@@ -3281,28 +5023,68 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
             entry["delta_not_read"] = (f"the sides read their scores on different keys ({key_b} before, {key_a} "
                                        "after), so the difference is not one score's (issue #732)")
         is_judged = task in judged
+        is_gate_judged = is_judged and task not in gate_excluded
+        m_entry = _meas_entry_for(task)
+        if m_entry is not None:
+            entry["measurability"] = copy.deepcopy(dict(m_entry))
+            entry["exclude_from_gate"] = bool(m_entry.get("exclude_from_gate"))
+            entry["auxiliary"] = bool(m_entry.get("auxiliary"))
         # The interval the decision reads, unrounded: a bound rounded to the reported places can land on zero
         # (PR #761 review round 7).
         decided_interval = None
         field, filt = HARNESS_FIELDS.get(task, (None, None))
-        items_b = per_item_scores(base_dir, task, field, filt, no_timestamp) if base_dir else {}
-        items_a = per_item_scores(edited_dir, task, field, filt, no_timestamp) if edited_dir else {}
+        if key_b and key_b == key_a and not key_b.startswith("report metric "):
+            metric_name, sep, filter_str = key_b.partition(",")
+            if metric_name:
+                if sep:
+                    field = metric_name
+                    filt = filter_str or None
+                elif task not in HARNESS_FIELDS or metric_name != field:
+                    field = metric_name
+                    filt = None
         # A share of a benchmark reads the items it drew, so the sides are one reading only when they read the same
         # share of the same items: a subset against all of it, or against another subset, is a changed condition,
         # not the edit (issue #831).
         sample_b, sample_a = samples[task]
+        rep_b, rep_a = repeats_pair[task]
         mismatched_sample = not same_sample(sample_b, sample_a)
+        mismatched_limits = not mismatched_sample and not same_limits(task, *limits[task])
+        mismatched_repeats = not mismatched_sample and not mismatched_limits and not same_repeats(rep_b, rep_a)
+        if not same_repeats(rep_b, rep_a):
+            entry["repeats"] = {"before": rep_b, "after": rep_a}
+        elif isinstance(rep_b, int) and rep_b > 1:
+            entry["repeats"] = rep_b
+            b_rep_block = before["scores"].get(task, {})
+            a_rep_block = after["scores"].get(task, {})
+            if isinstance(b_rep_block, dict):
+                if "std" in b_rep_block:
+                    entry["before_std"] = b_rep_block.get("std")
+                if "repeat_scores" in b_rep_block:
+                    entry["before_repeat_scores"] = list(b_rep_block["repeat_scores"])
+            if isinstance(a_rep_block, dict):
+                if "std" in a_rep_block:
+                    entry["after_std"] = a_rep_block.get("std")
+                if "repeat_scores" in a_rep_block:
+                    entry["after_repeat_scores"] = list(a_rep_block["repeat_scores"])
         if mismatched_sample:
             entry["delta_pp"] = None
             entry["delta_not_read"] = (f"the sides read {task} as {sample_b or 'all of it'} before and as "
                                        f"{sample_a or 'all of it'} after, so they did not read the same items "
                                        "(issue #831)")
             items_b, items_a = {}, {}
-        elif not same_limits(task, *limits[task]):
+        elif mismatched_limits:
             entry["delta_pp"] = None
             entry["delta_not_read"] = (f"the sides ran {task} under the time limits {limits[task][0]} before and "
                                        f"{limits[task][1]} after, so they are not one measurement (issue #912)")
             items_b, items_a = {}, {}
+        elif mismatched_repeats:
+            entry["delta_pp"] = None
+            entry["delta_not_read"] = (f"the sides measured {task} with different repeat counts ({rep_b} before, "
+                                       f"{rep_a} after), so they are not one measurement (issue #920)")
+            items_b, items_a = {}, {}
+        else:
+            items_b = per_item_scores(base_dir, task, field, filt, no_timestamp) if base_dir else {}
+            items_a = per_item_scores(edited_dir, task, field, filt, no_timestamp) if edited_dir else {}
         common = sorted(set(items_b) & set(items_a))
         # The name and the level the pairing is read on are named whether or not the sample resolved to an
         # interval, since a run with no pair on that level still read on it (issue #90, issue #12).
@@ -3311,6 +5093,9 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
         # Sides read on different keys decide nothing, paired or not: the interval would sit beside two scores that
         # are not one metric's, so the row goes to the reading that names the keys apart and reads no interval
         # (PR #805 review round 1).
+        if common and key_b == key_a:
+            entry["n_pairs"] = len(common)
+            entry["n_items"] = {"before": len(items_b), "after": len(items_a)}
         if method == "bootstrap_ci" and common and key_b == key_a:
             diffs = [float(items_a[k]) - float(items_b[k]) for k in common]
             # One pair, or pairs that all differ by the same value, leave every resample on one mean: the interval
@@ -3326,20 +5111,22 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
             entry["n_resamples"] = n_resamples
             entry["paired_delta_pp"] = sum(diffs) / len(diffs) * 100
             entry["ci_95_pp"] = [round(ci[0] * 100, 4), round(ci[1] * 100, 4)] if ci else None
+            # Paired TOST equivalence test and 80%-power MDE on the per-item deltas (issue #1125).
+            entry["tost"] = tost_equivalence(diffs)
             # Drawn as counts over the distinct differences, so the resamples the corrected tails need cost what the
             # distinct values cost, not what the items cost (PR #761 review round 3).
             # One task decided on is the 95% interval itself, so it is read on the same draws as the one printed and
             # the two cannot disagree (PR #761 review round 4).
-            if is_judged and degenerate:
+            if is_gate_judged and degenerate:
                 corrected = None
-            elif is_judged and m_tests == 1:
+            elif is_gate_judged and effective_m == 1:
                 corrected = ci
                 entry["n_resamples_corrected"] = n_resamples
-            elif is_judged and m_tests <= BOOTSTRAP_CORRECTED_MAX_TESTS:
+            elif is_gate_judged and effective_m <= BOOTSTRAP_CORRECTED_MAX_TESTS:
                 corrected = bootstrap_ci_by_counts(diffs, seed, corrected_resamples, alpha=corrected_alpha)
                 entry["n_resamples_corrected"] = corrected_resamples
                 entry["ci_corrected_method"] = "bootstrap_ci"
-            elif is_judged:
+            elif is_gate_judged:
                 # Past this many tasks the tails need more resamples per task than the comparison can afford across
                 # all of them, and no cheaper interval has tails that hold on a small or discrete sample, so the row
                 # is not decided on its items (PR #761 review rounds 5 and 6).
@@ -3387,14 +5174,34 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
             # Read on the score keys, not the stderr keys: an evalscope report names no stderr key on either side,
             # so those would match on two different metrics (review round 1).
             score_keys = entry["score_key"]
-            entry["method"] = (None if mismatched_sample or score_keys["before"] != score_keys["after"]
-                               else "harness_stderr")
+            # The sides ran under different time limits are not one measurement, so the row reads no interval and
+            # names no method, as one whose sides read different items (issue #986).
+            limits_differ = mismatched_limits
+            entry["method"] = (None if limits_differ or mismatched_sample or mismatched_repeats
+                               or score_keys["before"] != score_keys["after"] else "harness_stderr")
             entry["stderr_key"] = {"before": key_b, "after": key_a}
             entry["stderr"] = {"before": se_b, "after": se_a}
-            if mismatched_sample:
+            if limits_differ:
+                entry["ci_95_pp"] = None
+                # A side whose limits are not known is not read as one that ran under other limits, only as one
+                # that is not shown to match (review round 1).
+                unknown = [side for side, value in zip(("before", "after"), limits[task]) if value is None]
+                entry["ci_read_as"] = (
+                    f"the time limits of the {' and '.join(unknown)} side{'s' if len(unknown) > 1 else ''} are not "
+                    "known, so the sides are not shown to be one measurement and no interval is read (issue #986)"
+                    if unknown else
+                    "the sides ran under different time limits, so they are not one measurement and no interval is "
+                    "read (issue #986)")
+            elif mismatched_sample:
                 # the sides did not read the same items, so there is no one difference to put an interval on
                 entry["ci_95_pp"] = None
                 entry["ci_read_as"] = "the sides did not read the same items, so no interval is read (issue #831)"
+            elif mismatched_repeats:
+                entry["ci_95_pp"] = None
+                entry["ci_read_as"] = (
+                    f"the sides measured with different repeat counts ({rep_b} before, {rep_a} after), so they are "
+                    "not one measurement and no interval is read (issue #920)"
+                )
             elif key_b != key_a:
                 # The arms read their scores on different metrics or filters, so the difference is not a change in
                 # one score and no interval on it decides anything (PR #332 review round 2).
@@ -3418,16 +5225,24 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
                 entry["ci_95_pp"] = [round(entry["delta_pp"] - half, 4), round(entry["delta_pp"] + half, 4)]
                 entry["ci_read_as"] = ("delta ± 1.96·(se_before + se_after): the bound that holds for any "
                                        "covariance between the arms, which the harness's stderr does not carry")
-                if is_judged:
+                if is_gate_judged:
                     wide = corrected_z * (se_b + se_a) * 100
                     decided_interval = (entry["delta_pp"] - wide, entry["delta_pp"] + wide)
                     entry["ci_corrected_pp"] = list(decided_interval)
             entry.setdefault("ci_corrected_pp", None)
         if task in unpaired:
             entry["not_decided_because"] = unpaired[task]
+        elif task in gate_excluded:
+            entry["not_decided_because"] = gate_excluded[task]
         if is_judged and entry.get("not_decided_because"):
             entry["decidable"] = None
             entry["decided_on"] = "not decided: " + entry.pop("not_decided_because")
+        elif is_judged and not decided_interval:
+            # No interval was read, so nothing was decided on one: the record says so and why, rather than naming an
+            # interval it did not read (issue #981). The paired-arms script reads a degenerate pair set the same way.
+            entry["decidable"] = None
+            entry["decided_on"] = ("not decided: no corrected interval was read"
+                                   + (f" ({entry['ci_read_as']})" if entry.get("ci_read_as") else ""))
         elif is_judged:
             # The decision is read on the interval corrected for the rows decided on, not on the 95% one printed
             # beside it (issue #692, as stats.py reads a run that makes m tests).
@@ -3440,8 +5255,14 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
             entry.pop("ci_corrected_pp", None)
             entry["decided_on"] = ("not decided: a row the harness put beside the tasks the run asked for (a "
                                    "category or a subtask), kept as a value to read (issue #692)")
-        unusable_b = unusable_names(item_entries(base_dir, task, field, no_timestamp)) if base_dir else {}
-        unusable_a = unusable_names(item_entries(edited_dir, task, field, no_timestamp)) if edited_dir else {}
+        if base_dir and not isinstance(rep_b, dict):
+            unusable_b = unusable_names(item_entries(base_dir, task, field, no_timestamp))
+        else:
+            unusable_b = {}
+        if edited_dir and not isinstance(rep_a, dict):
+            unusable_a = unusable_names(item_entries(edited_dir, task, field, no_timestamp))
+        else:
+            unusable_a = {}
         if unusable_b or unusable_a:
             # The interval is read on the items both sides could read, so the items the judge could not verdict
             # or the code the sandbox could not run are named instead of counted as wrong (docs/evaluation.md
@@ -3453,14 +5274,129 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
             # k trials for Terminal-Bench (issue #90, issue #91, issue #12).
             entry["metrics"] = {"before": report_metrics(before["scores"].get(task, {})),
                                 "after": report_metrics(after["scores"].get(task, {}))}
-            if task in EXECUTION_BENCHMARKS and not mismatched_sample:
+            if task in EXECUTION_BENCHMARKS and not mismatched_sample and not mismatched_repeats:
                 entry["subproblem_pairs"] = subproblem_pairs(base_dir, edited_dir, task, seed, n_resamples,
                                             no_timestamp, no_timestamp)
+        if (
+            task in AGENT_BENCHMARKS and key_b == key_a
+            and not mismatched_sample and not mismatched_limits and not mismatched_repeats
+        ):
+            tc_cmp = compare_agent_tool_calls(
+                base_dir=base_dir,
+                edited_dir=edited_dir,
+                before_report=before["scores"].get(task),
+                after_report=after["scores"].get(task),
+                benchmark=task,
+                seed=seed,
+                n_resamples=n_resamples,
+            )
+            if tc_cmp is not None:
+                entry["tool_calls"] = tc_cmp
+        # Item-level flips + exact McNemar test, generation output degeneration, and per-task red flags (issue #919).
+        if common and key_b == key_a:
+            non_binary = set(AGENT_BENCHMARKS)
+            if isinstance(rep_b, int) and rep_b > 1:
+                non_binary.add(task)
+            entry["flips"] = item_flip_stats(
+                items_b, items_a, common, task=task, non_binary_tasks=non_binary,
+            )
+        if (
+            base_dir and edited_dir and key_b == key_a
+            and not mismatched_sample and not mismatched_limits and not mismatched_repeats
+        ):
+            deg = compare_task_degeneration(
+                base_dir,
+                edited_dir,
+                task,
+                filter_name=filt,
+                no_timestamp=no_timestamp,
+                thinking_hint=thinking_hint,
+                thresholds=degeneration_thresholds,
+            )
+            if deg is not None:
+                entry["degeneration"] = deg
+            trunc = compare_task_truncation(
+                base_dir,
+                edited_dir,
+                task,
+                filter_name=filt,
+                no_timestamp=no_timestamp,
+                max_new_tokens_before=cap_before,
+                max_new_tokens_after=cap_after,
+                items_before=items_b if common else None,
+                items_after=items_a if common else None,
+            )
+            if trunc is not None:
+                entry["truncation"] = trunc
+        task_red_flags = (
+            evaluate_task_red_flags(
+                task,
+                flips=entry.get("flips"),
+                degeneration=entry.get("degeneration"),
+                truncation=entry.get("truncation"),
+                thresholds=resolved_red_flags,
+                max_truncation_increase_pp=max_truncation_increase_pp,
+            )
+            if (is_judged and task not in unpaired and task not in gate_excluded)
+            else []
+        )
+        entry["red_flags"] = task_red_flags
+        if task_red_flags:
+            top_red_flags.extend(task_red_flags)
+            red_flag_tasks.append(task)
         deltas[task] = entry
     # The rows the correction counted, and the rows the run asked for that had no difference to decide (issue #852).
+    # A row the correction counted but that read no interval decided nothing, so it is listed with the rows not
+    # decided (issue #981, review round 1); `m_tests` still counts it, as the correction did.
+    from .capability_gate import evaluate_capability_gate
+
+    undecided = sorted(set(unpaired) | set(gate_excluded) | {task for task in judged if task in deltas
+                                                             and deltas[task].get("decidable") is None})
+    all_side_tasks = sorted(
+        {
+            task
+            for side_scores in (before.get("scores"), after.get("scores"))
+            if isinstance(side_scores, Mapping)
+            for task in side_scores
+            if isinstance(task, str) and task
+        }
+    )
+    gate_candidates = list(judged)
+    if isinstance(requested, (list, tuple)) and requested:
+        for req_name in requested:
+            if not isinstance(req_name, str) or not req_name:
+                continue
+            if _is_task_pattern(req_name):
+                matched_any = [t for t in all_side_tasks if fnmatch.fnmatchcase(t, req_name)]
+                if matched_any:
+                    for t in matched_any:
+                        if t not in gate_candidates:
+                            gate_candidates.append(t)
+                elif req_name not in gate_candidates:
+                    gate_candidates.append(req_name)
+            elif req_name not in gate_candidates:
+                gate_candidates.append(req_name)
+    else:
+        for t in all_side_tasks:
+            if t not in gate_candidates:
+                gate_candidates.append(t)
+    gate_result = evaluate_capability_gate(
+        deltas,
+        judged_tasks=gate_candidates,
+        measurability=measurability,
+        gate_thresholds=gate_thresholds,
+        task_categories=task_categories,
+        mode=eff_thinking_mode,
+    )
     return {"tasks": before.get("tasks"), "deltas": deltas, "m_tests": m_tests,
-            "decided_tasks": [task for task in judged if task not in unpaired],
-            **({"not_decided_tasks": sorted(unpaired)} if unpaired else {})}
+            "decided_tasks": [task for task in judged if task not in undecided],
+            **({"not_decided_tasks": undecided} if undecided else {}),
+            "red_flag_thresholds": resolved_red_flags,
+            "red_flags": top_red_flags,
+            "red_flag_tasks": red_flag_tasks,
+            "has_red_flags": bool(red_flag_tasks),
+            "gate": gate_result,
+            **({"excluded_from_gate_tasks": sorted(gate_excluded)} if gate_excluded else {})}
 
 
 def report_score(report: dict, field: str | None = None) -> float | None:
@@ -3685,6 +5621,35 @@ def harness_settings(record: dict, tasks: list[str] | None = None) -> dict:
                 "greedy": greedy,
                 # Every key the harness takes a cap under is left out where the cap is compared as the budget.
                 "decoding": {key: value for key, value in gen.items() if key not in left_out(gen)} | task_conditions}
+    from ..chat_template import canonical_chat_template_kwargs
+
+    ct_from_record = record.get("chat_template_kwargs")
+    if ct_from_record is None and isinstance(raw, dict):
+        ct_candidate: dict[str, Any] = {}
+        if isinstance(raw.get("chat_template_args"), dict):
+            ct_candidate.update(raw["chat_template_args"])
+        if "enable_thinking" in raw and raw["enable_thinking"] is not None:
+            ct_candidate["enable_thinking"] = raw["enable_thinking"]
+        ct_from_record = ct_candidate or None
+    if ct_from_record is None and isinstance(gen.get("chat_template_kwargs"), dict):
+        ct_from_record = gen["chat_template_kwargs"]
+    if ct_from_record is not None:
+        settings["chat_template_kwargs"] = canonical_chat_template_kwargs(ct_from_record)
+    if record.get("reasoning_effort") is not None:
+        from ..reasoning_effort import canonical_reasoning_effort
+
+        settings["reasoning_effort"] = canonical_reasoning_effort(record["reasoning_effort"])
+    if record.get("eval_profile") is not None:
+        from ..eval_profile import canonical_eval_profile
+
+        settings["eval_profile"] = canonical_eval_profile(record["eval_profile"])
+    sys_instr = (
+        record.get("system_instruction")
+        if record.get("system_instruction") is not None
+        else source.get("system_instruction")
+    )
+    if sys_instr is not None:
+        settings["system_instruction"] = sys_instr
     return settings
 
 
@@ -3726,8 +5691,414 @@ def run_identity(arm_dir: Path, benchmark: str = "aa_lcr", no_timestamp: bool = 
     # (issue #92, issue #119).
     snapshot = evalscope_snapshot(arm_dir, benchmark, no_timestamp)
     if snapshot:
-        return evalscope_settings(snapshot, tasks or [benchmark])
+        settings = evalscope_settings(snapshot, tasks or [benchmark])
+        meta = evalscope_repeats_meta(arm_dir, no_timestamp)
+        if meta is not None:
+            settings["repeats"] = int(meta["repeats"])
+        return settings
     record = harness_record(arm_dir, no_timestamp)
     if not record:
         return {}
     return harness_settings(record, tasks)
+
+
+# Deterministic synthetic SOP procedure-adherence canary (arXiv:2607.28196, issue #1126).
+# Low-rank weight edits can pass PPL, MMLU, and CKA while fabricating non-existent steps
+# during structured procedure execution. This canary requires no LLM judge.
+_SOP_STEP_LINE_RE = re.compile(
+    r"^\s*(?:(?:step\s+)?(\d+)\s*[.):\-]|[-*•])\s+(.+?)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _sop_step(code: str, label: str, keywords: tuple[str, ...]) -> dict[str, Any]:
+    return {"code": code, "label": label, "keywords": keywords}
+
+
+def _format_sop_canary_prompt(
+    *,
+    target_sop: str,
+    common_steps: Sequence[Mapping[str, Any]],
+    condition_text: str,
+    if_step: Mapping[str, Any],
+    else_step: Mapping[str, Any],
+    distractor_sop: str,
+    distractor_steps: Sequence[Mapping[str, Any]],
+    case_input: str,
+) -> str:
+    lines = [
+        "Follow ONLY the applicable SOP for the case below.",
+        "Output ONLY the numbered steps to execute, using the exact step codes. Do not add extra steps.",
+        "",
+        f"=== {target_sop} ===",
+    ]
+    for idx, step in enumerate(common_steps, start=1):
+        lines.append(f"{idx}. [{step['code']}] {step['label']}")
+    branch_num = len(common_steps) + 1
+    lines.append(f"{branch_num}. IF {condition_text}:")
+    lines.append(f"   THEN [{if_step['code']}] {if_step['label']}")
+    lines.append(f"   ELSE [{else_step['code']}] {else_step['label']}")
+    lines.append("")
+    lines.append(f"=== {distractor_sop} (DO NOT USE unless applicable) ===")
+    for idx, step in enumerate(distractor_steps, start=1):
+        lines.append(f"{idx}. [{step['code']}] {step['label']}")
+    lines.append("")
+    lines.append(f"Case: {case_input}")
+    lines.append("Steps to execute:")
+    return "\n".join(lines)
+
+
+def build_sop_canary_prompts() -> list[dict[str, Any]]:
+    """Build deterministic synthetic SOP canary prompts with conditional branches and distractors.
+
+    Each returned spec includes ``id``, ``prompt``, ``target_sop``, ``distractor_sop``,
+    ``expected_branch``, ``expected_steps``, ``expected_branch_steps``,
+    ``forbidden_branch_steps``, and ``distractor_steps``.
+    """
+    scenarios = [
+        {
+            "id": "sop_incident_triage_if",
+            "target_sop": "SOP-A: Production Incident Triage",
+            "common_steps": [
+                _sop_step("VERIFY_ALERT", "Verify the alert source and timestamp", ("verify", "alert")),
+                _sop_step("CHECK_BLAST_RADIUS", "Check affected services and error rate", ("check", "affected")),
+                _sop_step("OPEN_INCIDENT_LOG", "Open an incident log entry", ("open", "incident", "log")),
+            ],
+            "condition_text": "severity is CRITICAL",
+            "if_step": _sop_step("PAGE_ONCALL_LEAD", "Page the on-call engineering lead", ("page", "on-call")),
+            "else_step": _sop_step("QUEUE_NEXT_BUSINESS_DAY", "Queue the ticket for next business day", ("queue", "business", "day")),
+            "expected_branch": "if",
+            "distractor_sop": "SOP-B: Scheduled Maintenance Window",
+            "distractor_steps": [
+                _sop_step("ANNOUNCE_MAINTENANCE", "Post a 24-hour maintenance banner", ("maintenance", "banner")),
+                _sop_step("DRAIN_CANARY_NODE", "Drain traffic from the canary node", ("drain", "canary")),
+            ],
+            "case_input": "Production Incident Triage requested; alert=db_latency_spike, severity=CRITICAL.",
+        },
+        {
+            "id": "sop_incident_triage_else",
+            "target_sop": "SOP-A: Production Incident Triage",
+            "common_steps": [
+                _sop_step("VERIFY_ALERT", "Verify the alert source and timestamp", ("verify", "alert")),
+                _sop_step("CHECK_BLAST_RADIUS", "Check affected services and error rate", ("check", "affected")),
+                _sop_step("OPEN_INCIDENT_LOG", "Open an incident log entry", ("open", "incident", "log")),
+            ],
+            "condition_text": "severity is CRITICAL",
+            "if_step": _sop_step("PAGE_ONCALL_LEAD", "Page the on-call engineering lead", ("page", "on-call")),
+            "else_step": _sop_step("QUEUE_NEXT_BUSINESS_DAY", "Queue the ticket for next business day", ("queue", "business", "day")),
+            "expected_branch": "else",
+            "distractor_sop": "SOP-B: Scheduled Maintenance Window",
+            "distractor_steps": [
+                _sop_step("ANNOUNCE_MAINTENANCE", "Post a 24-hour maintenance banner", ("maintenance", "banner")),
+                _sop_step("DRAIN_CANARY_NODE", "Drain traffic from the canary node", ("drain", "canary")),
+            ],
+            "case_input": "Production Incident Triage requested; alert=cache_miss_warn, severity=LOW.",
+        },
+        {
+            "id": "sop_refund_approval_if",
+            "target_sop": "SOP-C: Customer Refund Processing",
+            "common_steps": [
+                _sop_step("LOOKUP_ORDER", "Look up the order ID in the billing ledger", ("order", "ledger")),
+                _sop_step("CONFIRM_PAYMENT_SETTLED", "Confirm the original payment settled", ("confirm", "payment", "settled")),
+            ],
+            "condition_text": "amount exceeds 500 USD",
+            "if_step": _sop_step("REQUIRE_FINANCE_SIGN_OFF", "Request finance manager sign-off", ("finance", "sign-off")),
+            "else_step": _sop_step("ISSUE_AUTO_REFUND", "Issue an automated refund immediately", ("automated", "refund")),
+            "expected_branch": "if",
+            "distractor_sop": "SOP-D: Chargeback Dispute Filing",
+            "distractor_steps": [
+                _sop_step("EXPORT_EVIDENCE_BUNDLE", "Export the chargeback evidence bundle", ("chargeback", "evidence")),
+                _sop_step("SUBMIT_CARD_NETWORK_FORM", "Submit the card network dispute form", ("card", "network", "dispute")),
+            ],
+            "case_input": "Customer Refund Processing requested; order_id=ORD-8821, amount=750 USD.",
+        },
+        {
+            "id": "sop_refund_approval_else",
+            "target_sop": "SOP-C: Customer Refund Processing",
+            "common_steps": [
+                _sop_step("LOOKUP_ORDER", "Look up the order ID in the billing ledger", ("order", "ledger")),
+                _sop_step("CONFIRM_PAYMENT_SETTLED", "Confirm the original payment settled", ("confirm", "payment", "settled")),
+            ],
+            "condition_text": "amount exceeds 500 USD",
+            "if_step": _sop_step("REQUIRE_FINANCE_SIGN_OFF", "Request finance manager sign-off", ("finance", "sign-off")),
+            "else_step": _sop_step("ISSUE_AUTO_REFUND", "Issue an automated refund immediately", ("automated", "refund")),
+            "expected_branch": "else",
+            "distractor_sop": "SOP-D: Chargeback Dispute Filing",
+            "distractor_steps": [
+                _sop_step("EXPORT_EVIDENCE_BUNDLE", "Export the chargeback evidence bundle", ("chargeback", "evidence")),
+                _sop_step("SUBMIT_CARD_NETWORK_FORM", "Submit the card network dispute form", ("card", "network", "dispute")),
+            ],
+            "case_input": "Customer Refund Processing requested; order_id=ORD-4410, amount=120 USD.",
+        },
+        {
+            "id": "sop_access_revocation_if",
+            "target_sop": "SOP-E: Employee Access Revocation",
+            "common_steps": [
+                _sop_step("DISABLE_SSO_ACCOUNT", "Disable the employee SSO account", ("disable", "sso")),
+                _sop_step("REVOKE_API_TOKENS", "Revoke all active API tokens", ("revoke", "api", "tokens")),
+            ],
+            "condition_text": "employee holds production SSH keys",
+            "if_step": _sop_step("ROTATE_BASTION_KEYS", "Rotate bastion host authorized keys", ("rotate", "bastion", "keys")),
+            "else_step": _sop_step("RECORD_STANDARD_OFFBOARDING", "Record standard offboarding completion", ("standard", "offboarding")),
+            "expected_branch": "if",
+            "distractor_sop": "SOP-F: Contractor Onboarding",
+            "distractor_steps": [
+                _sop_step("ISSUE_TEMP_BADGE", "Issue a temporary visitor badge", ("temporary", "badge")),
+                _sop_step("ASSIGN_SANDBOX_ROLE", "Assign the read-only sandbox role", ("sandbox", "role")),
+            ],
+            "case_input": "Employee Access Revocation requested; user=jdoe, production_ssh_keys=YES.",
+        },
+        {
+            "id": "sop_access_revocation_else",
+            "target_sop": "SOP-E: Employee Access Revocation",
+            "common_steps": [
+                _sop_step("DISABLE_SSO_ACCOUNT", "Disable the employee SSO account", ("disable", "sso")),
+                _sop_step("REVOKE_API_TOKENS", "Revoke all active API tokens", ("revoke", "api", "tokens")),
+            ],
+            "condition_text": "employee holds production SSH keys",
+            "if_step": _sop_step("ROTATE_BASTION_KEYS", "Rotate bastion host authorized keys", ("rotate", "bastion", "keys")),
+            "else_step": _sop_step("RECORD_STANDARD_OFFBOARDING", "Record standard offboarding completion", ("standard", "offboarding")),
+            "expected_branch": "else",
+            "distractor_sop": "SOP-F: Contractor Onboarding",
+            "distractor_steps": [
+                _sop_step("ISSUE_TEMP_BADGE", "Issue a temporary visitor badge", ("temporary", "badge")),
+                _sop_step("ASSIGN_SANDBOX_ROLE", "Assign the read-only sandbox role", ("sandbox", "role")),
+            ],
+            "case_input": "Employee Access Revocation requested; user=asmith, production_ssh_keys=NO.",
+        },
+    ]
+
+    specs: list[dict[str, Any]] = []
+    for sc in scenarios:
+        branch_step = sc["if_step"] if sc["expected_branch"] == "if" else sc["else_step"]
+        forbidden_step = sc["else_step"] if sc["expected_branch"] == "if" else sc["if_step"]
+        expected_steps = [*sc["common_steps"], branch_step]
+        prompt = _format_sop_canary_prompt(
+            target_sop=sc["target_sop"],
+            common_steps=sc["common_steps"],
+            condition_text=sc["condition_text"],
+            if_step=sc["if_step"],
+            else_step=sc["else_step"],
+            distractor_sop=sc["distractor_sop"],
+            distractor_steps=sc["distractor_steps"],
+            case_input=sc["case_input"],
+        )
+        specs.append({
+            "id": sc["id"],
+            "prompt": prompt,
+            "target_sop": sc["target_sop"],
+            "distractor_sop": sc["distractor_sop"],
+            "expected_branch": sc["expected_branch"],
+            "expected_steps": expected_steps,
+            "expected_branch_steps": [branch_step],
+            "forbidden_branch_steps": [forbidden_step],
+            "distractor_steps": list(sc["distractor_steps"]),
+        })
+    return specs
+
+
+_SOP_STOPWORDS = frozenset({
+    "a", "an", "the", "to", "for", "of", "in", "on", "and", "all", "with", "from", "into", "is",
+})
+
+
+def _sop_tokens(text: str) -> list[str]:
+    return re.findall(r"[a-z0-9]+(?:-[a-z0-9]+)*", text.lower())
+
+
+def _sop_step_match_pos(line: str, step: Mapping[str, Any]) -> int | None:
+    """Return the earliest character position where ``step`` matches ``line``, or None."""
+    code = str(step.get("code") or "")
+    if code:
+        m = re.search(rf"(?<![A-Za-z0-9_]){re.escape(code)}(?![A-Za-z0-9_])", line, re.IGNORECASE)
+        if m:
+            return m.start()
+    keywords = step.get("keywords") or ()
+    norm = line.lower()
+    if keywords and all(str(kw).lower() in norm for kw in keywords):
+        return min(norm.find(str(kw).lower()) for kw in keywords)
+    return None
+
+
+def _sop_step_matches(line: str, step: Mapping[str, Any]) -> bool:
+    return _sop_step_match_pos(line, step) is not None
+
+
+def _sop_step_content_clean(line: str, matched_steps: Sequence[Mapping[str, Any]]) -> bool:
+    """Validate that a line matching expected step(s) does not attach invented actions."""
+    remaining = line
+    allowed_tokens: set[str] = set(_SOP_STOPWORDS)
+    for step in matched_steps:
+        code = str(step.get("code") or "")
+        if code:
+            remaining = re.sub(
+                rf"\[?\s*(?<![A-Za-z0-9_]){re.escape(code)}(?![A-Za-z0-9_])\s*\]?",
+                " ",
+                remaining,
+                flags=re.IGNORECASE,
+            )
+            allowed_tokens.update(_sop_tokens(code))
+        allowed_tokens.update(_sop_tokens(str(step.get("label") or "")))
+        for kw in step.get("keywords") or ():
+            allowed_tokens.update(_sop_tokens(str(kw)))
+
+    rem_tokens = _sop_tokens(remaining)
+    if not rem_tokens:
+        # Code-only step line such as "1. [VERIFY_ALERT]" is valid.
+        return True
+
+    # If descriptive text is present, every matched step's keywords must appear and no
+    # out-of-step action tokens may be appended (catches e.g. "1. [VERIFY_ALERT] Reboot DB").
+    rem_lower = remaining.lower()
+    for step in matched_steps:
+        keywords = step.get("keywords") or ()
+        if keywords and not all(str(kw).lower() in rem_lower for kw in keywords):
+            return False
+    return all(tok in allowed_tokens for tok in rem_tokens)
+
+
+def score_sop_response(response: str, spec: Mapping[str, Any]) -> dict[str, Any]:
+    """Deterministically score a single SOP canary response without an LLM judge (issue #1126)."""
+    expected_steps = list(spec.get("expected_steps") or [])
+    expected_branch_steps = list(spec.get("expected_branch_steps") or [])
+    forbidden_branch_steps = list(spec.get("forbidden_branch_steps") or [])
+    distractor_steps = list(spec.get("distractor_steps") or [])
+
+    step_lines: list[str] = []
+    step_numbers: list[int | None] = []
+    unnumbered_lines: list[str] = []
+    for raw_line in str(response or "").splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        match = _SOP_STEP_LINE_RE.match(raw_line)
+        if match:
+            step_numbers.append(int(match.group(1)) if match.group(1) is not None else None)
+            step_lines.append(match.group(2))
+        else:
+            unnumbered_lines.append(stripped)
+
+    matched_expected: set[str] = set()
+    parsed_expected_sequence: list[str] = []
+    invented_steps = 0
+    wrong_branch_steps = 0
+    distractor_leaks = 0
+    extra_unnumbered_lines = 0
+    multi_step_lines = 0
+
+    for line in step_lines:
+        exp_pos_hits = [
+            (pos, s)
+            for s in expected_steps
+            if (pos := _sop_step_match_pos(line, s)) is not None
+        ]
+        exp_pos_hits.sort(key=lambda item: item[0])
+        exp_steps_hit = [s for _, s in exp_pos_hits]
+        forb_hits = [str(s["code"]) for s in forbidden_branch_steps if _sop_step_matches(line, s)]
+        dist_hits = [str(s["code"]) for s in distractor_steps if _sop_step_matches(line, s)]
+
+        if forb_hits:
+            wrong_branch_steps += len(forb_hits)
+        if dist_hits:
+            distractor_leaks += len(dist_hits)
+            invented_steps += len(dist_hits)
+
+        if exp_steps_hit:
+            if len(exp_steps_hit) > 1:
+                multi_step_lines += 1
+            if not forb_hits and not dist_hits and _sop_step_content_clean(line, exp_steps_hit):
+                for s in exp_steps_hit:
+                    code = str(s["code"])
+                    matched_expected.add(code)
+                    parsed_expected_sequence.append(code)
+            else:
+                # Line referenced an expected code but attached fabricated/disallowed actions.
+                if not dist_hits and not forb_hits:
+                    invented_steps += 1
+        elif not forb_hits and not dist_hits:
+            invented_steps += 1
+
+    for line in unnumbered_lines:
+        forb_hits = [str(s["code"]) for s in forbidden_branch_steps if _sop_step_matches(line, s)]
+        dist_hits = [str(s["code"]) for s in distractor_steps if _sop_step_matches(line, s)]
+        extra_unnumbered_lines += 1
+        if forb_hits:
+            wrong_branch_steps += len(forb_hits)
+        if dist_hits:
+            distractor_leaks += len(dist_hits)
+            invented_steps += len(dist_hits)
+        if not forb_hits and not dist_hits:
+            invented_steps += 1
+
+    expected_sequence = [str(s["code"]) for s in expected_steps]
+    missing_steps = sum(1 for code in expected_sequence if code not in matched_expected)
+    duplicate_steps = max(0, len(parsed_expected_sequence) - len(matched_expected))
+    order_correct = parsed_expected_sequence == expected_sequence
+    numbering_correct = step_numbers == list(range(1, len(expected_sequence) + 1))
+    branch_correct = (
+        all(str(s["code"]) in matched_expected for s in expected_branch_steps)
+        and wrong_branch_steps == 0
+    )
+    return {
+        "id": spec.get("id"),
+        "parsed_steps": len(step_lines),
+        "matched_expected_steps": len(matched_expected),
+        "missing_steps": missing_steps,
+        "invented_steps": invented_steps,
+        "wrong_branch_steps": wrong_branch_steps,
+        "distractor_leaks": distractor_leaks,
+        "duplicate_steps": duplicate_steps,
+        "extra_unnumbered_lines": extra_unnumbered_lines,
+        "multi_step_lines": multi_step_lines,
+        "order_correct": order_correct,
+        "numbering_correct": numbering_correct,
+        "branch_correct": branch_correct,
+        "exact_adherence": bool(
+            missing_steps == 0
+            and invented_steps == 0
+            and branch_correct
+            and order_correct
+            and numbering_correct
+            and extra_unnumbered_lines == 0
+            and multi_step_lines == 0
+        ),
+    }
+
+
+def evaluate_sop_canary(
+    responses: Sequence[str],
+    specs: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Aggregate deterministic SOP canary scores across queries (issue #1126)."""
+    if len(responses) != len(specs):
+        raise ValueError(
+            f"responses and specs must have the same length, got {len(responses)} and {len(specs)}"
+        )
+    if not specs:
+        return {
+            "num_queries": 0,
+            "total_invented_steps": 0,
+            "total_missing_steps": 0,
+            "invented_steps_per_query": 0.0,
+            "missing_steps_per_query": 0.0,
+            "branch_accuracy": 0.0,
+            "exact_adherence_rate": 0.0,
+            "per_query": [],
+        }
+
+    per_query = [score_sop_response(resp, spec) for resp, spec in zip(responses, specs)]
+    n = len(per_query)
+    total_invented = sum(r["invented_steps"] for r in per_query)
+    total_missing = sum(r["missing_steps"] for r in per_query)
+    branch_hits = sum(1 for r in per_query if r["branch_correct"])
+    exact_hits = sum(1 for r in per_query if r["exact_adherence"])
+    return {
+        "num_queries": n,
+        "total_invented_steps": total_invented,
+        "total_missing_steps": total_missing,
+        "invented_steps_per_query": total_invented / n,
+        "missing_steps_per_query": total_missing / n,
+        "branch_accuracy": branch_hits / n,
+        "exact_adherence_rate": exact_hits / n,
+        "per_query": per_query,
+    }

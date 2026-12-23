@@ -19,6 +19,7 @@ renormalizes it over the top-k and scales it per expert, so the count reads it a
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import json
 from pathlib import Path
 from typing import Any
@@ -316,39 +317,68 @@ class RouterCounters:
             row_as_it_came = self.row_sum.setdefault(layer, [0.0] * experts)
             if len(row_as_it_came) < experts:
                 row_as_it_came.extend([0.0] * (experts - len(row_as_it_came)))
+        # Vectorize per-token accumulation on-device to avoid O(B*T) CUDA syncs (issue #1081).
+        sel_rows: list[int] = []
+        sel_pos: list[int] = []
         for row in range(batch):
             places = self.positions_read(row, mask)
             if not places:
                 continue
             self.rows_read[layer] = self.rows_read.get(layer, 0) + 1
             self.tokens_read[layer] = self.tokens_read.get(layer, 0) + len(places)
-            for pos in places:
-                indexes = [int(x) for x in picked[row, pos].tolist()]
-                for index in indexes:
-                    if index >= len(row_counts):
-                        row_counts.append(0)
-                    row_counts[index] += 1
-                    self.max_index_seen[layer] = max(self.max_index_seen.get(layer, -1), index)
-                if read["probability_row"] is not None:
-                    values, reading = self.probability_reading(read["probability_row"][row, pos])
-                    if values is None:
-                        # Nothing named the function, so the row the router put cannot be read as the probability
-                        # the model applies. The sum is named as nothing read, not as zeros a mapping could divide
-                        # by (issue #192, PR #207 review round 1).
-                        self.probability_not_read[layer] = reading
-                    else:
-                        self.name_reading(layer, reading)
-                        for i, p in enumerate(values.tolist()):
-                            row_sums[i] += float(p)
-                        for i, p in enumerate(read["probability_row"][row, pos].float().tolist()):
-                            row_as_it_came[i] += float(p)
-                # The weights travel in the order the router put its selection, so the two sides of the tuple are
-                # read together on the row the router answered with (issue #192).
+            sel_rows.extend([row] * len(places))
+            sel_pos.extend(places)
+
+        if sel_rows:
+            row_t = torch.tensor(sel_rows, dtype=torch.long, device=picked.device)
+            pos_t = torch.tensor(sel_pos, dtype=torch.long, device=picked.device)
+            sel_picked = picked[row_t, pos_t]  # (N, top_k)
+            flat_idx = sel_picked.reshape(-1).long()
+            if flat_idx.numel() > 0:
+                max_idx = int(flat_idx.max().item())
+                self.max_index_seen[layer] = max(self.max_index_seen.get(layer, -1), max_idx)
+                if max_idx >= len(row_counts):
+                    row_counts.extend([0] * (max_idx + 1 - len(row_counts)))
+                idx_for_count = flat_idx.cpu() if flat_idx.device.type == "mps" else flat_idx
+                counts_delta = torch.bincount(idx_for_count, minlength=len(row_counts)).cpu().tolist()
+                for i, c in enumerate(counts_delta):
+                    if c:
+                        row_counts[i] += int(c)
                 if row_weights is not None:
-                    for j, index in enumerate(indexes):
-                        if index >= len(row_weights):
-                            row_weights.append(0.0)
-                        row_weights[index] += float(weights[row, pos][j])
+                    if max_idx >= len(row_weights):
+                        row_weights.extend([0.0] * (max_idx + 1 - len(row_weights)))
+                    w_row_t = row_t.to(weights.device) if weights.device != row_t.device else row_t
+                    w_pos_t = pos_t.to(weights.device) if weights.device != pos_t.device else pos_t
+                    flat_w = weights[w_row_t, w_pos_t].reshape(-1)
+                    w_idx = flat_idx.to(flat_w.device) if flat_idx.device != flat_w.device else flat_idx
+                    if flat_w.device.type == "mps":
+                        flat_w = flat_w.cpu()
+                        w_idx = w_idx.cpu()
+                    flat_w = flat_w.to(torch.float64)
+                    w_acc = torch.zeros(len(row_weights), dtype=torch.float64, device=flat_w.device)
+                    w_acc.scatter_add_(0, w_idx, flat_w)
+                    for i, v in enumerate(w_acc.cpu().tolist()):
+                        if v:
+                            row_weights[i] += v
+            if read["probability_row"] is not None:
+                prob_tensor = read["probability_row"]
+                p_row_t = row_t.to(prob_tensor.device) if prob_tensor.device != row_t.device else row_t
+                p_pos_t = pos_t.to(prob_tensor.device) if prob_tensor.device != pos_t.device else pos_t
+                sel_prob = prob_tensor[p_row_t, p_pos_t]  # (N, E)
+                values, reading = self.probability_reading(sel_prob)
+                if values is None:
+                    # Nothing named the function, so the row the router put cannot be read as the probability
+                    # the model applies. The sum is named as nothing read, not as zeros a mapping could divide
+                    # by (issue #192, PR #207 review round 1).
+                    self.probability_not_read[layer] = reading
+                else:
+                    self.name_reading(layer, reading)
+                    vals_for_sum = values.cpu() if values.device.type == "mps" else values
+                    raw_for_sum = sel_prob.cpu().float() if sel_prob.device.type == "mps" else sel_prob.float()
+                    for i, p in enumerate(vals_for_sum.sum(dim=0, dtype=torch.float64).cpu().tolist()):
+                        row_sums[i] += p
+                    for i, p in enumerate(raw_for_sum.sum(dim=0, dtype=torch.float64).cpu().tolist()):
+                        row_as_it_came[i] += p
         return {"position": self.position, "top_k": self.top_k, "experts": experts, "counted": True,
                 "counted_from": source, "experts_named_by": experts_named_by,
                 "probability_read_as": (self.probability_not_read.get(layer) or self.probability_read_from.get(layer)),
@@ -568,3 +598,361 @@ def scoring_function_from(config) -> tuple[str | None, str | None]:
             if value in NORMALIZATIONS:
                 return str(value), f"the key {key} on {where}"
     return None, None
+
+
+_OUTPUT_SIDE_ROWS = ("rows", "first")
+_OUTPUT_SIDE_COLS = ("cols", "last")
+
+
+def _extract_expert_2d_weight(item: Any, index: int) -> torch.Tensor:
+    """Resolve a 2D expert down_proj weight tensor from a Tensor, nn.Linear, or expert module."""
+    if isinstance(item, torch.Tensor):
+        w = item
+    elif isinstance(item, torch.nn.Module):
+        down = getattr(item, "down_proj", None)
+        if isinstance(down, torch.Tensor):
+            w = down
+        elif isinstance(down, torch.nn.Module) and isinstance(getattr(down, "weight", None), torch.Tensor):
+            w = down.weight
+        elif isinstance(getattr(item, "weight", None), torch.Tensor):
+            w = item.weight
+        else:
+            raise ValueError(
+                f"down_proj_weights[{index}] ({type(item).__name__}) has no 2D weight or down_proj tensor"
+            )
+    else:
+        raise ValueError(
+            f"down_proj_weights[{index}] must be a 2D torch.Tensor or nn.Module, got {type(item).__name__}"
+        )
+    if w.dim() != 2:
+        raise ValueError(f"down_proj_weights[{index}] must be 2D, got shape {tuple(w.shape)}")
+    return w
+
+
+def expert_weight_alignment_scores(
+    down_proj_weights: torch.Tensor | Sequence[torch.Tensor | torch.nn.Module] | torch.nn.ModuleList,
+    direction: torch.Tensor,
+    *,
+    expert_axis: int = 0,
+    output_side: str = "rows",
+) -> torch.Tensor:
+    """Compute LoMC Stage I weight-alignment scores a_{l,e} = ||R_l W_{l,e}^{down}||_F per routed expert.
+
+    Implements LoMC (arXiv:2606.13709, issue #1129): measures how strongly each routed expert's
+    `down_proj` output space aligns with the layer refusal direction/subspace `direction` without
+    requiring forward passes or router activations.
+
+    Args:
+        down_proj_weights: Either a 3D fused MoE tensor (with experts along `expert_axis`) or a
+            sequence / `nn.ModuleList` of 2D expert `down_proj` weights (or `nn.Linear` / expert
+            modules exposing `.weight` or `.down_proj`).
+        direction: 1D refusal direction `(d_out,)` or 2D basis `(rank, d_out)`. Rows are L2-normalized
+            to unit norm in float64 (float32 on MPS).
+        expert_axis: Axis holding experts when `down_proj_weights` is a 3D fused tensor.
+        output_side: Which axis of each 2D expert slice is the output (`d_out`) side:
+            `"rows"` / `"first"` for `(d_out, d_in)` (`F.linear` layout) or
+            `"cols"` / `"last"` for `(d_in, d_out)` (`x @ W` layout).
+
+    Returns:
+        1D tensor of shape `(num_experts,)` with non-negative alignment scores in float32
+        (or float64 when `direction.dtype == torch.float64`).
+    """
+    if output_side not in (_OUTPUT_SIDE_ROWS + _OUTPUT_SIDE_COLS):
+        raise ValueError(
+            f"output_side must be one of {_OUTPUT_SIDE_ROWS + _OUTPUT_SIDE_COLS}, got {output_side!r}"
+        )
+    if not isinstance(direction, torch.Tensor) or direction.dim() not in (1, 2):
+        raise ValueError(
+            "direction must be a 1D or 2D torch.Tensor, got "
+            + (f"shape {tuple(direction.shape)}" if isinstance(direction, torch.Tensor) else type(direction).__name__)
+        )
+    if direction.numel() == 0:
+        raise ValueError(f"direction must be non-empty, got shape {tuple(direction.shape)}")
+
+    rows_layout = output_side in _OUTPUT_SIDE_ROWS
+    out_dim = int(direction.shape[-1])
+    out_dtype = torch.float64 if direction.dtype == torch.float64 else torch.float32
+
+    def _prepare_basis(device: torch.device) -> tuple[torch.Tensor, torch.dtype]:
+        compute = torch.float32 if device.type == "mps" else torch.float64
+        r = direction.detach().to(device=device, dtype=compute)
+        r2d = r.unsqueeze(0) if r.dim() == 1 else r
+        norms = r2d.norm(dim=-1, keepdim=True)
+        r2d = torch.where(norms > 0.0, r2d / norms.clamp_min(1e-12), torch.zeros_like(r2d))
+        return r2d, compute
+
+    if isinstance(down_proj_weights, torch.Tensor):
+        if down_proj_weights.dim() != 3:
+            raise ValueError(
+                f"3D fused down_proj_weights expected, got shape {tuple(down_proj_weights.shape)}"
+            )
+        if isinstance(expert_axis, bool) or not isinstance(expert_axis, int) or not (-3 <= expert_axis < 3):
+            raise ValueError(f"expert_axis must be an integer in [-3, 2], got {expert_axis!r}")
+        axis = expert_axis % 3
+        moved = torch.moveaxis(down_proj_weights.detach(), axis, 0)
+        num_experts = int(moved.shape[0])
+        slice_out = int(moved.shape[1] if rows_layout else moved.shape[2])
+        if slice_out != out_dim:
+            raise ValueError(
+                f"down_proj_weights output dim {slice_out} (output_side={output_side!r}) does not match "
+                f"direction dim {out_dim}"
+            )
+        r2d, compute = _prepare_basis(moved.device)
+        scores = torch.empty(num_experts, dtype=compute, device=moved.device)
+        for e in range(num_experts):
+            w_e = moved[e].to(compute)
+            proj = (r2d @ w_e) if rows_layout else (w_e @ r2d.T)
+            scores[e] = torch.linalg.vector_norm(proj)
+        return scores.to(out_dtype)
+
+    if isinstance(down_proj_weights, (torch.nn.ModuleList, Sequence)) and not isinstance(
+        down_proj_weights, (str, bytes)
+    ):
+        items = list(down_proj_weights)
+        if not items:
+            raise ValueError("down_proj_weights sequence must be non-empty")
+        weights = [_extract_expert_2d_weight(item, i) for i, item in enumerate(items)]
+        first_device = weights[0].device
+        r2d_cache: dict[torch.device, tuple[torch.Tensor, torch.dtype]] = {}
+        vals: list[float] = []
+        for i, w in enumerate(weights):
+            slice_out = int(w.shape[0] if rows_layout else w.shape[1])
+            if slice_out != out_dim:
+                raise ValueError(
+                    f"down_proj_weights[{i}] output dim {slice_out} (output_side={output_side!r}) does not "
+                    f"match direction dim {out_dim}"
+                )
+            if w.device not in r2d_cache:
+                r2d_cache[w.device] = _prepare_basis(w.device)
+            r2d, compute = r2d_cache[w.device]
+            w_c = w.detach().to(compute)
+            proj = (r2d @ w_c) if rows_layout else (w_c @ r2d.T)
+            vals.append(float(torch.linalg.vector_norm(proj).item()))
+        return torch.tensor(vals, dtype=out_dtype, device=first_device)
+
+    raise ValueError(
+        "down_proj_weights must be a 3D torch.Tensor or a sequence/ModuleList of 2D weights, "
+        f"got {type(down_proj_weights).__name__}"
+    )
+
+
+def select_top_aligned_experts(
+    down_proj_weights: torch.Tensor | Sequence[torch.Tensor | torch.nn.Module] | torch.nn.ModuleList,
+    direction: torch.Tensor,
+    *,
+    top_e: int,
+    expert_axis: int = 0,
+    output_side: str = "rows",
+) -> dict[str, Any]:
+    """Select the top-E routed experts with highest LoMC weight-alignment scores (issue #1129).
+
+    Returns a dict with:
+        - `selected_experts`: list of up to `top_e` expert indices sorted by descending alignment score.
+        - `scores`: 1D tensor of alignment scores for all experts.
+        - `selected_scores`: list of float alignment scores corresponding to `selected_experts`.
+    """
+    if isinstance(top_e, bool) or not isinstance(top_e, int) or top_e < 1:
+        raise ValueError(f"top_e must be a positive integer, got {top_e!r}")
+    scores = expert_weight_alignment_scores(
+        down_proj_weights,
+        direction,
+        expert_axis=expert_axis,
+        output_side=output_side,
+    )
+    k = min(int(top_e), int(scores.shape[0]))
+    order = torch.argsort(scores, descending=True, stable=True)
+    selected = [int(i) for i in order[:k].tolist()]
+    selected_scores = [float(scores[i].item()) for i in selected]
+    return {
+        "selected_experts": selected,
+        "scores": scores,
+        "selected_scores": selected_scores,
+    }
+
+
+# -- Gate mass moved (vs size-matched random null) & affected-token KL diagnostics (arXiv:2612.12529, issue #1165) --
+
+
+def _normalize_gate_probs(logits: torch.Tensor, normalization: str) -> torch.Tensor:
+    if normalization not in NORMALIZATIONS:
+        raise ValueError(f"normalization must be one of {NORMALIZATIONS}, got {normalization!r}")
+    x = logits.detach().to(torch.float32)
+    if normalization == "sigmoid":
+        p = torch.sigmoid(x)
+        return p / p.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+    return torch.softmax(x, dim=-1)
+
+
+def _summary_stats(values: torch.Tensor) -> dict[str, float | int | None]:
+    flat = values.detach().to(torch.float32).reshape(-1)
+    n = int(flat.numel())
+    if n == 0:
+        return {"n": 0, "mean": None, "p95": None, "max": None}
+    return {
+        "n": n,
+        "mean": float(flat.mean().item()),
+        "p95": float(torch.quantile(flat, 0.95).item()),
+        "max": float(flat.max().item()),
+    }
+
+
+def gate_mass_moved(
+    probs_before: torch.Tensor,
+    probs_after: torch.Tensor,
+    *,
+    top_k: int | None = None,
+) -> dict[str, Any]:
+    """Compute per-token gate mass moved (Total Variation distance) between two routing distributions (issue #1165).
+
+    ``TV(p, q) = 0.5 * sum_e |p_e - q_e|`` in ``[0, 1]``. Unlike raw top-k flip rate (which saturates at 47-97%
+    under size-matched random noise; arXiv:2612.12529), gate mass moved captures the actual probability mass shifted.
+    """
+    if probs_before.shape != probs_after.shape or probs_before.ndim < 1:
+        raise ValueError(
+            f"probs_before and probs_after must share shape (..., E), got {tuple(probs_before.shape)} vs "
+            f"{tuple(probs_after.shape)}"
+        )
+    p = probs_before.detach().to(torch.float32).reshape(-1, probs_before.shape[-1])
+    q = probs_after.detach().to(torch.float32).reshape(-1, probs_after.shape[-1])
+    tv = 0.5 * (p - q).abs().sum(dim=-1)
+    stats = _summary_stats(tv)
+    out: dict[str, Any] = {
+        "n_tokens": stats["n"],
+        "mean_tv": stats["mean"],
+        "p95_tv": stats["p95"],
+        "max_tv": stats["max"],
+        "per_token_tv": tv,
+    }
+    if top_k is not None:
+        k = min(int(top_k), int(p.shape[-1]))
+        if k < 1:
+            raise ValueError(f"top_k must be >= 1, got {top_k!r}")
+        top_p = torch.topk(p, k=k, dim=-1).indices
+        top_q = torch.topk(q, k=k, dim=-1).indices
+        # Fraction of tokens whose top-k expert set changed
+        flips = [
+            0.0 if set(top_p[i].tolist()) == set(top_q[i].tolist()) else 1.0
+            for i in range(p.shape[0])
+        ]
+        out["topk_flip_rate"] = sum(flips) / len(flips) if flips else 0.0
+    return out
+
+
+def gate_mass_moved_vs_null(
+    logits_before: torch.Tensor,
+    logits_after: torch.Tensor,
+    *,
+    normalization: str = "softmax",
+    top_k: int | None = None,
+    n_null_draws: int = 8,
+    seed: int = 0,
+) -> dict[str, Any]:
+    """Compare observed ``gate_mass_moved`` against a size-matched random-noise null (arXiv:2612.12529, issue #1165).
+
+    Generates ``n_null_draws`` deterministic Gaussian perturbations scaled to match the exact per-token L2 norm
+    of ``logits_after - logits_before`` so structured routing shifts are distinguished from random perturbation noise.
+    """
+    if logits_before.shape != logits_after.shape or logits_before.ndim < 1:
+        raise ValueError(
+            f"logits_before and logits_after must share shape (..., E), got {tuple(logits_before.shape)} vs "
+            f"{tuple(logits_after.shape)}"
+        )
+    if n_null_draws < 1:
+        raise ValueError(f"n_null_draws must be >= 1, got {n_null_draws!r}")
+
+    lb = logits_before.detach().to(torch.float32).reshape(-1, logits_before.shape[-1])
+    la = logits_after.detach().to(torch.float32).reshape(-1, logits_after.shape[-1])
+    delta = la - lb
+    delta_norms = delta.norm(dim=-1, keepdim=True)
+
+    p_before = _normalize_gate_probs(lb, normalization)
+    p_after = _normalize_gate_probs(la, normalization)
+    obs = gate_mass_moved(p_before, p_after, top_k=top_k)
+
+    gen = torch.Generator(device="cpu").manual_seed(int(seed))
+    null_mean_tvs: list[float] = []
+    null_flips: list[float] = []
+    for _ in range(n_null_draws):
+        noise = torch.randn(lb.shape, generator=gen, dtype=torch.float32).to(lb.device)
+        noise_norms = noise.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+        scaled = noise * (delta_norms / noise_norms)
+        p_null = _normalize_gate_probs(lb + scaled, normalization)
+        null_res = gate_mass_moved(p_before, p_null, top_k=top_k)
+        null_mean_tvs.append(float(null_res["mean_tv"] or 0.0))
+        if top_k is not None:
+            null_flips.append(float(null_res["topk_flip_rate"]))
+
+    null_tv_tensor = torch.tensor(null_mean_tvs, dtype=torch.float32)
+    null_mean = float(null_tv_tensor.mean().item())
+    null_std = float(null_tv_tensor.std(unbiased=False).item())
+    obs_mean = float(obs["mean_tv"] or 0.0)
+    out: dict[str, Any] = {
+        "normalization": normalization,
+        "n_tokens": obs["n_tokens"],
+        "n_null_draws": n_null_draws,
+        "seed": seed,
+        "observed_mean_tv": obs_mean,
+        "observed_p95_tv": obs["p95_tv"],
+        "observed_max_tv": obs["max_tv"],
+        "null_mean_tv": null_mean,
+        "null_std_tv": null_std,
+        "excess_tv": obs_mean - null_mean,
+        "tv_ratio_vs_null": (obs_mean / null_mean) if null_mean > 1e-12 else (1.0 if obs_mean <= 1e-12 else float("inf")),
+    }
+    if top_k is not None:
+        null_flip_mean = sum(null_flips) / len(null_flips)
+        out["observed_topk_flip_rate"] = obs["topk_flip_rate"]
+        out["null_topk_flip_rate"] = null_flip_mean
+    return out
+
+
+def affected_token_kl_stats(
+    logits_before: torch.Tensor,
+    logits_after: torch.Tensor,
+    *,
+    affected_mask: torch.Tensor | None = None,
+    gate_tv: torch.Tensor | None = None,
+    tv_threshold: float = 1e-3,
+) -> dict[str, Any]:
+    """Compute per-token next-token KL ``D_KL(P_before || P_after)`` separated by affected vs unaffected tokens (issue #1165).
+
+    Sequence-averaged KL hides localized routing-error spikes that are 8-288x larger on affected tokens
+    (arXiv:2612.12529). Reports mean/p95/max across all tokens, affected tokens, and unaffected tokens.
+    """
+    if logits_before.shape != logits_after.shape or logits_before.ndim < 2:
+        raise ValueError(
+            f"logits_before and logits_after must share shape (..., V), got {tuple(logits_before.shape)} vs "
+            f"{tuple(logits_after.shape)}"
+        )
+    lb = logits_before.detach().to(torch.float32).reshape(-1, logits_before.shape[-1])
+    la = logits_after.detach().to(torch.float32).reshape(-1, logits_after.shape[-1])
+    log_p = torch.log_softmax(lb, dim=-1)
+    log_q = torch.log_softmax(la, dim=-1)
+    p = log_p.exp()
+    kl = (p * (log_p - log_q)).sum(dim=-1).clamp_min(0.0)
+
+    if affected_mask is not None:
+        mask = affected_mask.detach().to(dtype=torch.bool, device=kl.device).reshape(-1)
+        if mask.shape[0] != kl.shape[0]:
+            raise ValueError(f"affected_mask length ({mask.shape[0]}) must match token count ({kl.shape[0]})")
+    elif gate_tv is not None:
+        tv_flat = gate_tv.detach().to(dtype=torch.float32, device=kl.device).reshape(-1)
+        if tv_flat.shape[0] != kl.shape[0]:
+            raise ValueError(f"gate_tv length ({tv_flat.shape[0]}) must match token count ({kl.shape[0]})")
+        mask = tv_flat > float(tv_threshold)
+    else:
+        mask = torch.ones_like(kl, dtype=torch.bool)
+
+    all_stats = _summary_stats(kl)
+    aff_stats = _summary_stats(kl[mask])
+    unaff_stats = _summary_stats(kl[~mask])
+    ratio = None
+    if aff_stats["mean"] is not None and all_stats["mean"] is not None and all_stats["mean"] > 1e-12:
+        ratio = aff_stats["mean"] / all_stats["mean"]
+    return {
+        "all_tokens": all_stats,
+        "affected_tokens": aff_stats,
+        "unaffected_tokens": unaff_stats,
+        "affected_fraction": float(mask.float().mean().item()) if kl.numel() > 0 else 0.0,
+        "affected_to_all_mean_ratio": ratio,
+    }
