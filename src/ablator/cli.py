@@ -4404,12 +4404,18 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             print(f"REFUSED: {problem} (issue #1337)", file=sys.stderr)
             return 2
     steps = getattr(args, "layer_gradient_steps", None)
+    if steps is None and getattr(args, "layer_gradient_batch_size", None) is not None:
+        print("REFUSED: --layer-gradient-batch-size is the batch of the gradient fit, so it needs "
+              "--layer-gradient-steps (issue #1345)", file=sys.stderr)
+        return 2
     if steps is not None:
         problem = None
         if int(steps) < 1:
             problem = f"--layer-gradient-steps has to be at least 1, got {steps}"
         elif int(getattr(args, "layer_gradient_prompts", 16) or 0) < 1:
             problem = "--layer-gradient-prompts has to be at least 1"
+        elif getattr(args, "layer_gradient_batch_size", None) is not None and int(args.layer_gradient_batch_size) < 1:
+            problem = f"--layer-gradient-batch-size has to be at least 1, got {args.layer_gradient_batch_size}"
         elif not (math.isfinite(float(getattr(args, "layer_gradient_lr", 0.05))) and
                   float(getattr(args, "layer_gradient_lr", 0.05)) > 0):
             problem = f"--layer-gradient-lr has to be a finite number above 0, got {args.layer_gradient_lr}"
@@ -5418,6 +5424,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             layer_gradient_steps=getattr(args, "layer_gradient_steps", None),
             layer_gradient_prompts=int(getattr(args, "layer_gradient_prompts", 16) or 16),
             layer_gradient_lr=float(getattr(args, "layer_gradient_lr", 0.05)),
+            layer_gradient_batch_size=getattr(args, "layer_gradient_batch_size", None),
             projection_mode=projection_mode,
             anchor_mean=(anchor_mean_tensor if projection_mode == "mean_anchored" else None),
             anchor_provenance=anchor_provenance,
@@ -22134,6 +22141,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="the harmful and harmless prompts the gradient reads, the first K of each set (issue #1335)")
     p.add_argument("--layer-gradient-lr", type=float, default=0.05,
                    help="the Adam step size on the gains' logits (issue #1335)")
+    p.add_argument("--layer-gradient-batch-size", type=int, default=None, metavar="B",
+                   help="the prompts the gradient fit reads in one batch. Unnamed, the search's --batch-size. A batch "
+                        "the card runs out of memory on is halved and the fit starts over, down to 1, and the batch "
+                        "that fit is where the next rank's fit starts (issue #1345)")
     p.add_argument("--no-response-quality", action="store_true",
                    help="do not read the trials' answers on the base. By default every generated trial's benign "
                         "answers are read for their NLL per token and its harmful answers for the PMI between the "
