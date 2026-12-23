@@ -508,3 +508,20 @@ def test_budget_curve_compares_weighted_scores_at_its_budget():
     assert _candidate_margin_pick(cands, rule, level="rank", m_tests=1, kl_budget=0.1)["cand_num"] == 2
     picked = _candidate_margin_pick(cands, rule, level="rank", m_tests=1, kl_budget=2.0)
     assert picked["cand_num"] == 1 and picked is cands[0]
+
+
+def test_budget_curve_picks_a_candidates_own_best_at_its_budget():
+    """PR #1344 codex review round 6: inside one candidate, the best trial is read at the curve's budget too."""
+    from ablator.evaluate.budget_curve import compute_candidate_budget_curve
+
+    rule = {"name": "weighted_score", "weights": {"kl": 0.5, "nll": 0.0, "pmi": 0.0}, "kl_budget": 2.0}
+    low_refusal = dict(_trial(0, 0.10, 0.09), judged_n=2000)
+    low_kl = dict(_trial(1, 0.14, 0.01), judged_n=2000)
+    for t in (low_refusal, low_kl):
+        rec = scorers.weighted_selection_score(t, kl_budget=0.1, w_kl=0.5, w_nll=0.0, w_pmi=0.0)
+        t.update(selection_score=rec["score"], selection_score_not_read=rec["not_read"],
+                 selection_score_kl_budget=0.1)
+    curve = compute_candidate_budget_curve([{"rank": 1, "trials": [low_refusal, low_kl]}], level="rank",
+                                           selection_rule=rule, kl_budget=2.0)
+    last = curve["points"][-1]
+    assert last["best_trial_id"].endswith("t0"), last

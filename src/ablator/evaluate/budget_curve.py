@@ -484,6 +484,31 @@ def _paired_items(first: Mapping[str, Any], second: Mapping[str, Any]) -> list[t
     return pairs or None
 
 
+def _score_at_curve_budget(trial: Mapping[str, Any], rule: Mapping[str, Any],
+                           kl_budget: float | None) -> dict[str, Any]:
+    """The trial with its weighted score read at the curve's KL budget (PR #1344 codex review rounds 5 and 6).
+
+    A trial recorded under another budget carries a KL term with another denominator; every trial the curve orders,
+    inside a candidate as well as across candidates, is read at one budget. Any other rule, or a curve with no budget,
+    leaves the trial as it was recorded.
+    """
+    out = dict(trial)
+    budget = _finite_float(kl_budget if kl_budget is not None else rule.get("kl_budget"))
+    if str(rule.get("reads") or "") != "selection_score" or budget is None or budget <= 0:
+        return out
+    if _finite_float(out.get("selection_score_kl_budget")) == budget:
+        return out
+    w = rule.get("weights") if isinstance(rule.get("weights"), Mapping) else {}
+    rec = scorers.weighted_selection_score(
+        dict(out), kl_budget=budget,
+        w_kl=float(w.get("kl", scorers.DEFAULT_SELECT_KL_WEIGHT)),
+        w_nll=float(w.get("nll", scorers.DEFAULT_SELECT_NLL_WEIGHT)),
+        w_pmi=float(w.get("pmi", scorers.DEFAULT_SELECT_PMI_WEIGHT)))
+    out.update(selection_score=rec["score"], selection_score_not_read=rec["not_read"],
+               selection_score_kl_budget=budget)
+    return out
+
+
 def _candidate_margin_pick(
     candidates: list[dict[str, Any]],
     rule: dict[str, Any],
@@ -620,6 +645,8 @@ def compute_candidate_budget_curve(
             idx += 1
             raw_id = trial.get("trial_id", tr_idx)
             qualified_id = f"{cand_tag}:t{raw_id}"
+            # Read at the curve's budget before the candidate's own best is chosen (PR #1344 codex review round 6).
+            trial = _score_at_curve_budget(trial, rule, kl_budget)
             trial_copy = dict(trial)
             trial_copy.setdefault("inner_trial_id", raw_id)
             trial_copy["candidate"] = cand_tag
@@ -791,6 +818,7 @@ def compute_budget_curve(
             elif trial_elapsed is not None:
                 cum_gpu_hours += compute_gpu_hours(trial_elapsed, eff_gpu_count)
 
+        trial = _score_at_curve_budget(trial, rule, kl_budget)  # PR #1344 codex review round 6
         tid = trial.get("trial_id", idx)
         inner_tid = trial.get("inner_trial_id")
         selectable = (
