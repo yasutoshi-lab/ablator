@@ -104,3 +104,28 @@ def test_the_cli_refuses_a_gate_it_cannot_read(tmp_path, capsys, flags, needle):
     rc = cli.main(["edit", "--model", "m", "--run-dir", str(run), "--config-root", str(cfg), *flags])
     assert rc == 2
     assert needle in capsys.readouterr().err
+
+
+def test_whole_text_and_a_template_with_no_prefix(tiny_model_and_tokenizer, monkeypatch):
+    """PR #1342 review round 1: the whole text is read after the rendered request as it is, and an empty request
+    that encodes to nothing is read after one special token."""
+    import ablator.evaluate.response_quality as rq
+
+    model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer).eval()
+    tok = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    whole = score_responses(model, tok, ["the cat sat"], ["<think>a dog ran</think> the mat"], read="full")
+    assert whole["scored"] == 1 and whole["read"] == "full"
+    real = rq._encode
+    monkeypatch.setattr(rq, "_encode", lambda t, text: [] if text == rq._contexts(t, [""])[0][0] else real(t, text))
+    out = score_responses(model, tok, ["the cat sat"], ["the mat"])
+    assert out["scored"] == 1 and out["items"][0]["nll_without_request"] is not None
+
+
+def test_a_reused_trial_with_no_reading_is_named_not_read(tiny_model_and_tokenizer):
+    search, basis, base = _searcher(tiny_model_and_tokenizer, max_new_tokens=4)
+    search._prepare_run(basis, base, 1.0)
+    trial = search._evaluate_trial(0.5, 0.5)
+    stored = {k: v for k, v in trial.items() if k not in ("response_quality", "response_quality_ok")}
+    search._prior_source = "runs/prev"
+    taken = search._take_prior_trial(stored, search._point_key(0.5, 0.5, None), 0.5, 0.5, None, False)
+    assert taken["response_quality"]["not_read"].startswith("the trial was read from an earlier run")

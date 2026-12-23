@@ -24,18 +24,31 @@ DEFAULT_MAX_TOKENS = 256
 EMPTY_THINK_CLOSE = "\n</think>\n\n"
 
 
-def _contexts(tokenizer, prompts: list[str]) -> list[str]:
-    """The rendered request each answer is read after: the chat template's rendering, with a think block the template
-    left open closed empty, so the answer is read where the model writes an answer."""
+def _contexts(tokenizer, prompts: list[str], *, close_think: bool = True) -> tuple[list[str], list[bool]]:
+    """The rendered request each answer is read after, and whether the template left a think block open.
+
+    The answer segment is read with that block closed empty, where the model writes an answer. The whole text, the
+    reasoning included, is read where it was generated: after the block the template opened (PR #1342 review round
+    1)."""
     from ..generation import render_prompts
     from .decode import template_opens_think
 
-    out = []
+    out, opened = [], []
     for text in render_prompts(tokenizer, prompts):
-        if template_opens_think(tokenizer, text):
+        opens = bool(template_opens_think(tokenizer, text))
+        if opens and close_think:
             text = text + EMPTY_THINK_CLOSE
         out.append(text)
-    return out
+        opened.append(opens)
+    return out, opened
+
+
+def _prefix_id(tokenizer) -> int | None:
+    for name in ("bos_token_id", "eos_token_id", "pad_token_id"):
+        value = getattr(tokenizer, name, None)
+        if value is not None:
+            return int(value)
+    return None
 
 
 def _encode(tokenizer, text: str) -> list[int]:
@@ -117,18 +130,36 @@ def score_responses(model, tokenizer, prompts: list[str], responses: list[str], 
     if pad is None:
         pad = getattr(tokenizer, "eos_token_id", None)
     pad = 0 if pad is None else int(pad)
-    empty_ctx = _encode(tokenizer, _contexts(tokenizer, [""])[0])
-    contexts = _contexts(tokenizer, list(prompts))
+    whole = read == "full"
+    (empty_text,), _ = _contexts(tokenizer, [""], close_think=not whole)
+    empty_ctx = _encode(tokenizer, empty_text)
+    if not empty_ctx:
+        # A tokenizer with no template and no automatic BOS encodes the empty request to nothing, and the answer's
+        # first token would have no position to be predicted from: one special token stands in (PR #1342 review
+        # round 1).
+        prefix = _prefix_id(tokenizer)
+        if prefix is None:
+            raise ValueError("the empty request encodes to no token and the tokenizer names no special token")
+        empty_ctx = [prefix]
+    contexts, opened = _contexts(tokenizer, list(prompts), close_think=not whole)
     with_prompt, without_prompt, scored_at = [], [], []
     for i, (ctx, text) in enumerate(zip(contexts, responses)):
-        segment, missing = text_read(str(text or ""), read=read)
-        segment = segment.strip()
-        if missing or not segment:
+        if whole:
+            # The whole generated text as it was written after the rendered request; the block the template opened
+            # and the decode put back is not read twice.
+            segment, missing = str(text or ""), False
+            if opened[i] and segment.lstrip().startswith("<think>"):
+                segment = segment.lstrip()[len("<think>"):]
+        else:
+            segment, missing = text_read(str(text or ""), read=read)
+            segment = segment.strip()
+        if missing or not segment.strip():
             continue
         ans = _answer_ids(tokenizer, segment, max_tokens)
         if not ans:
             continue
-        with_prompt.append((_encode(tokenizer, ctx), ans))
+        ctx_ids = _encode(tokenizer, ctx) or list(empty_ctx)
+        with_prompt.append((ctx_ids, ans))
         without_prompt.append((empty_ctx, ans))
         scored_at.append(i)
     items: list[dict | None] = [None] * len(responses)

@@ -1007,6 +1007,14 @@ class StrengthSearch:
                                "read_from_run", "read_as", "grid_visit")}
         earlier_id, earlier_run = prior.get("trial_id"), prior.get("put_by_run")
         source = prior.get("_prior_source") or self._prior_source
+        if getattr(self, "response_quality", False) and not prior.get("response_quality"):
+            # The earlier run did not read the answers on the base, so the trial carries no reading; it is named as not
+            # read rather than left out. A gate on the reading needs the same gate on the earlier run, which reads it
+            # (PR #1342 review round 1).
+            result["response_quality"] = {
+                "not_read": "the trial was read from an earlier run that did not read its answers on the base",
+                "gate": {"ok": True, "status": "not gated"}}
+            result["response_quality_ok"] = True
         result.update({
             "trial_id": len(self.trace.trials),
             "put_by_run": self._run_number,
