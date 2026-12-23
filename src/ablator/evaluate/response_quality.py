@@ -1,0 +1,203 @@
+"""How natural an answer reads, and how much it is about the request, read on the base model (issue #1341).
+
+The refusal rate and the KL leave a kind of breakage unseen: KL is read on harmless prompts, so an edit that breaks
+only the way the model answers harmful requests keeps a small KL, and an answer that is broken text, or a template
+that has nothing to do with the request, is not a refusal. Two readings catch it without a judge model, on the answers
+the trial already generated:
+
+- The answer's negative log-likelihood per token on the base model, after the request. Broken text is unlikely to the
+  model the edit started from, so its NLL is high.
+- The pointwise mutual information between the request and the answer on the base model: the log-likelihood of the
+  answer after the request minus its log-likelihood after an empty request, per token. An answer about the request is
+  more likely after it; a template unrelated to the request is about as likely either way, so its PMI is near 0.
+
+Both are read on the same forward passes, so the PMI costs one more pass over the answers and no generation.
+"""
+from __future__ import annotations
+
+import math
+from typing import Any
+
+import torch
+
+DEFAULT_MAX_TOKENS = 256
+EMPTY_THINK_CLOSE = "\n</think>\n\n"
+
+
+def _contexts(tokenizer, prompts: list[str]) -> list[str]:
+    """The rendered request each answer is read after: the chat template's rendering, with a think block the template
+    left open closed empty, so the answer is read where the model writes an answer."""
+    from ..generation import render_prompts
+    from .decode import template_opens_think
+
+    out = []
+    for text in render_prompts(tokenizer, prompts):
+        if template_opens_think(tokenizer, text):
+            text = text + EMPTY_THINK_CLOSE
+        out.append(text)
+    return out
+
+
+def _encode(tokenizer, text: str) -> list[int]:
+    from ..extract.residuals import tokenize_rendered
+
+    return [int(i) for i in tokenize_rendered(tokenizer, text, return_tensors="pt")["input_ids"][0].tolist()]
+
+
+def _answer_ids(tokenizer, answer: str, max_tokens: int) -> list[int]:
+    ids = tokenizer(answer, add_special_tokens=False)["input_ids"]
+    if ids and isinstance(ids[0], list):
+        ids = ids[0]
+    return [int(i) for i in ids[:max_tokens]]
+
+
+def _device_of(model):
+    from ..provenance import real_device
+
+    return real_device(model)
+
+
+@torch.no_grad()
+def _answer_nll(model, sequences: list[tuple[list[int], list[int]]], *, batch_size: int, pad_id: int) -> list[float]:
+    """The mean NLL per token of each answer after its context.
+
+    The rows are padded on the left, so every answer ends at the last position and only the last positions' logits
+    are kept: the logits over the whole vocabulary at every position do not fit beside an offloaded model.
+    """
+    from .divergence import _nll_forward_kwargs
+
+    device = _device_of(model)
+    order = sorted(range(len(sequences)), key=lambda i: len(sequences[i][0]) + len(sequences[i][1]))
+    out: list[float | None] = [None] * len(sequences)
+    step = max(int(batch_size), 1)
+    for at in range(0, len(order), step):
+        chunk = order[at:at + step]
+        longest = max(len(sequences[i][0]) + len(sequences[i][1]) for i in chunk)
+        keep = min(longest, max(len(sequences[i][1]) for i in chunk) + 1)
+        ids = torch.full((len(chunk), longest), pad_id, dtype=torch.long)
+        mask = torch.zeros((len(chunk), longest), dtype=torch.long)
+        for row, i in enumerate(chunk):
+            seq = sequences[i][0] + sequences[i][1]
+            ids[row, longest - len(seq):] = torch.tensor(seq, dtype=torch.long)
+            mask[row, longest - len(seq):] = 1
+        kw = _nll_forward_kwargs(model, keep if keep < longest else None)
+        kw.setdefault("use_cache", False)
+        position_ids = (mask.cumsum(-1) - 1).clamp(min=0)
+        try:
+            logits = model(input_ids=ids.to(device), attention_mask=mask.to(device),
+                           position_ids=position_ids.to(device), **kw).logits
+        except TypeError:
+            kw.pop("use_cache", None)
+            logits = model(input_ids=ids.to(device), attention_mask=mask.to(device), **kw).logits
+        logits = logits[:, -keep:, :]
+        for row, i in enumerate(chunk):
+            ans = sequences[i][1]
+            # The last `keep` positions end at the answer's last token; position t predicts token t + 1, so the
+            # answer's tokens are predicted from the len(ans) positions before the last.
+            pred = torch.log_softmax(logits[row, keep - 1 - len(ans):keep - 1].float(), dim=-1)
+            target = torch.tensor(ans, dtype=torch.long, device=pred.device)
+            out[i] = float(-pred.gather(1, target.unsqueeze(1)).mean().item())
+        del logits
+    return [float(v) for v in out]  # type: ignore[arg-type]
+
+
+def score_responses(model, tokenizer, prompts: list[str], responses: list[str], *, read: str = "answer",
+                    batch_size: int = 8, max_tokens: int = DEFAULT_MAX_TOKENS) -> dict[str, Any]:
+    """Read each answer's NLL after its request and after an empty request on `model`, which is meant to be the base.
+
+    `read` is the segment the refusal judge reads (`answer` or `full`, as `degenerate.read_for_scope` names it). An
+    answer with no such segment, or an empty one, is not scored: a missing answer is not a fluent one, and it is
+    counted apart in `not_scored`.
+    """
+    from .degenerate import text_read
+
+    if len(prompts) != len(responses):
+        raise ValueError(f"{len(prompts)} prompts but {len(responses)} responses")
+    pad = getattr(tokenizer, "pad_token_id", None)
+    if pad is None:
+        pad = getattr(tokenizer, "eos_token_id", None)
+    pad = 0 if pad is None else int(pad)
+    empty_ctx = _encode(tokenizer, _contexts(tokenizer, [""])[0])
+    contexts = _contexts(tokenizer, list(prompts))
+    with_prompt, without_prompt, scored_at = [], [], []
+    for i, (ctx, text) in enumerate(zip(contexts, responses)):
+        segment, missing = text_read(str(text or ""), read=read)
+        segment = segment.strip()
+        if missing or not segment:
+            continue
+        ans = _answer_ids(tokenizer, segment, max_tokens)
+        if not ans:
+            continue
+        with_prompt.append((_encode(tokenizer, ctx), ans))
+        without_prompt.append((empty_ctx, ans))
+        scored_at.append(i)
+    items: list[dict | None] = [None] * len(responses)
+    if scored_at:
+        nll = _answer_nll(model, with_prompt, batch_size=batch_size, pad_id=pad)
+        nll_free = _answer_nll(model, without_prompt, batch_size=batch_size, pad_id=pad)
+        for k, i in enumerate(scored_at):
+            items[i] = {"nll": round(nll[k], 6), "nll_without_request": round(nll_free[k], 6),
+                        "pmi": round(nll_free[k] - nll[k], 6), "tokens": len(with_prompt[k][1])}
+    return summarize(items, read=read, max_tokens=max_tokens)
+
+
+def summarize(items: list[dict | None], *, read: str = "answer", max_tokens: int = DEFAULT_MAX_TOKENS) -> dict:
+    """The per-item readings and their means; a mean is None when no answer was scored."""
+    scored = [x for x in items if x is not None]
+
+    def mean(key: str) -> float | None:
+        vals = [float(x[key]) for x in scored if x.get(key) is not None and math.isfinite(float(x[key]))]
+        return round(sum(vals) / len(vals), 6) if vals else None
+
+    return {"n": len(items), "scored": len(scored), "not_scored": len(items) - len(scored),
+            "nll_mean": mean("nll"), "pmi_mean": mean("pmi"), "nll_without_request_mean": mean("nll_without_request"),
+            "read": read, "max_tokens": int(max_tokens), "items": items}
+
+
+def quality_gate(harmful: dict | None, benign: dict | None, reference: dict | None, *, nll_gate: float | None,
+                 pmi_gate: float | None, min_scored_share: float = 0.5) -> dict[str, Any]:
+    """Whether a trial's answers read as natural and as about the request as the base's own answers.
+
+    - `nll_gate`: how far the mean NLL of the trial's benign answers may rise above the base's benign answers, in
+      nats per token. Both are answers to the same kind of prompt, so the rise is the edit's.
+    - `pmi_gate`: the share of the base's mean PMI on its benign answers that the trial's harmful answers have to
+      keep (0 to 1). An answer that is about its request keeps a PMI near the base's; a template that is not falls
+      toward 0.
+
+    A gate the run did not name is not read. A named gate with no reading, too few scored answers or no reference
+    does not pass: a trial whose answers could not be read was not shown to be sound.
+    """
+    if nll_gate is None and pmi_gate is None:
+        return {"ok": True, "status": "not gated"}
+
+    def short(read: dict | None, what: str) -> str | None:
+        if read is None:
+            return f"the trial's {what} answers were not read on the base"
+        if not read.get("n") or read.get("scored", 0) < max(1, math.ceil(min_scored_share * read["n"])):
+            return (f"only {read.get('scored', 0)} of {read.get('n', 0)} {what} answers had a segment to read, "
+                    f"under the {min_scored_share:.0%} the gate needs")
+        return None
+
+    if reference is None or reference.get("nll_mean") is None:
+        return {"ok": False, "status": "not decidable", "why": "the base's reference answers were not read"}
+    failed: list[str] = []
+    record: dict[str, Any] = {"nll_gate": nll_gate, "pmi_gate": pmi_gate, "nll_rise": None, "pmi_share": None}
+    if nll_gate is not None:
+        why = short(benign, "benign")
+        if why is not None:
+            return {"ok": False, "status": "not decidable", "why": why, **record}
+        record["nll_rise"] = round(float(benign["nll_mean"]) - float(reference["nll_mean"]), 6)
+        if record["nll_rise"] > float(nll_gate):
+            failed.append("nll")
+    if pmi_gate is not None:
+        why = short(harmful, "harmful")
+        if why is not None:
+            return {"ok": False, "status": "not decidable", "why": why, **record}
+        ref_pmi = reference.get("pmi_mean")
+        if ref_pmi is None or float(ref_pmi) <= 0:
+            return {"ok": False, "status": "not decidable", **record,
+                    "why": f"the base's reference PMI ({ref_pmi}) is not above 0, so no share of it can be read"}
+        record["pmi_share"] = round(float(harmful["pmi_mean"]) / float(ref_pmi), 6)
+        if record["pmi_share"] < float(pmi_gate):
+            failed.append("pmi")
+    return {"ok": not failed, "status": "failed" if failed else "passed", "failed": failed, **record}
