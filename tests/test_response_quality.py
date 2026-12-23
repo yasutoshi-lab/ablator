@@ -129,3 +129,13 @@ def test_a_reused_trial_with_no_reading_is_named_not_read(tiny_model_and_tokeniz
     search._prior_source = "runs/prev"
     taken = search._take_prior_trial(stored, search._point_key(0.5, 0.5, None), 0.5, 0.5, None, False)
     assert taken["response_quality"]["not_read"].startswith("the trial was read from an earlier run")
+
+
+def test_the_reference_is_read_again_at_another_budget(tiny_model_and_tokenizer):
+    """PR #1342 review round 2: a reference read at one generation budget is not used at another."""
+    search, basis, base = _searcher(tiny_model_and_tokenizer, max_new_tokens=4)
+    search._prepare_run(basis, base, 1.0)
+    first = search._response_quality_reference()
+    assert first["generation_budget"] == 4 and search._response_quality_reference() is first
+    search.max_new_tokens = 6
+    assert search._response_quality_reference()["generation_budget"] == 6

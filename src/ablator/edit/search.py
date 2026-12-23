@@ -2980,6 +2980,11 @@ class StrengthSearch:
         The base's answers to the harmful prompts are mostly refusals, which are not about the request and are not
         the answers an edit is meant to write, so the benign answers are the reference for both readings.
         """
+        # Keyed by the generation budget: a two-stage search reads its candidates at two budgets, and a short answer is
+        # not compared with the base's answer at the full one (PR #1342 review round 2).
+        if self._base_quality_ref is not None and self._base_quality_ref.get("generation_budget") != int(
+                self.max_new_tokens):
+            self._base_quality_ref = None
         if self._base_quality_ref is None and self.benign.prompts:
             from ..evaluate.decode import decode_generations
             from ..evaluate.degenerate import read_for_scope
@@ -2995,6 +3000,7 @@ class StrengthSearch:
                                   read=read_for_scope(self.judge_scope), batch_size=self.batch_size)
             ref.pop("items", None)
             ref["read_on"] = "the base's greedy answers to the benign prompts, at the run's generation budget"
+            ref["generation_budget"] = int(self.max_new_tokens)
             self._base_quality_ref = ref
         return self._base_quality_ref
 
