@@ -455,3 +455,23 @@ def test_weighted_score_reused_prior_trial_without_quality_is_not_read(tiny_mode
     # 0.05 + 0.05*(0.02/0.1) + 0.2*0.5 + 0.2*0.5 = 0.05 + 0.01 + 0.1 + 0.1 = 0.26
     assert taken_ok["selection_score_not_read"] is None
     assert math.isclose(taken_ok["selection_score"], 0.26, abs_tol=1e-6)
+
+
+def test_select_key_compares_weighted_scores_at_the_budget_named():
+    """PR #1344 codex review round 2: a KL sweep pools choices at a budget other than the one it searched last, so the
+    KL term is read at the budget the candidates are compared at."""
+    rule = scorers.resolve_rule({"name": "weighted_score", "weights": {"kl": 0.5, "nll": 0.0, "pmi": 0.0},
+                                 "kl_budget": 0.1}, [], energy_budget=None)
+    search = StrengthSearch.__new__(StrengthSearch)
+    search.selection_rule = rule
+    search.kl_budget = 0.1
+    low_refusal = _trial(0, 0.10, 0.09)
+    low_kl = _trial(1, 0.14, 0.01)
+    for t in (low_refusal, low_kl):
+        rec = scorers.weighted_selection_score(t, kl_budget=0.1, w_kl=0.5, w_nll=0.0, w_pmi=0.0)
+        t.update(selection_score=rec["score"], selection_score_not_read=rec["not_read"],
+                 selection_score_kl_budget=0.1)
+    # At the budget searched last, the KL term decides for the low-KL trial.
+    assert min((low_refusal, low_kl), key=search._select_key) is low_kl
+    # At a looser budget the KL term shrinks and the lower refusal wins.
+    assert min((low_refusal, low_kl), key=lambda t: search._select_key(t, kl_budget=2.0)) is low_refusal

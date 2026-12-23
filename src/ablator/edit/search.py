@@ -2529,7 +2529,7 @@ class StrengthSearch:
         trial["selection_score_kl_budget"] = float(self.kl_budget)
         return trial
 
-    def _select_key(self, t: dict) -> tuple:
+    def _select_key(self, t: dict, kl_budget: float | None = None) -> tuple:
         """The trial ordering the rule makes (issue #141, #10, #8).
 
         The rule's measure first, then the tie the rule names, then the trial's own number. A config that named
@@ -2543,7 +2543,9 @@ class StrengthSearch:
         if rule.get("name") == "weighted_score":
             w = rule.get("weights") if isinstance(rule.get("weights"), dict) else {}
             w_kl = float(w.get("kl", scorers.DEFAULT_SELECT_KL_WEIGHT))
-            budget = float(self.kl_budget)
+            # The budget the candidates are compared at: a KL sweep pools choices at a budget other than the one it
+            # searched last (PR #1344 codex review round 2).
+            budget = float(self.kl_budget if kl_budget is None else kl_budget)
             if (w_kl > 0.0 and t.get("selection_score_kl_budget") is not None
                     and float(t["selection_score_kl_budget"]) != budget):
                 rec = scorers.weighted_selection_score(
@@ -4287,9 +4289,9 @@ class StrengthSearch:
         # round 2).
         external = getattr(self, "_prior_source", None)
 
-        def order_of(c: dict):
+        def order_of(c: dict, b: float | None = None):
             if mode == "minimal":
-                return self._select_key(c)
+                return self._select_key(c, kl_budget=b)
             cap = c.get("capability_excess")
             return (float("inf") if c.get("refusal_rate") is None else float(c["refusal_rate"]),
                     float("inf") if cap is None else float(cap),
@@ -4328,7 +4330,7 @@ class StrengthSearch:
             # budget last.
             return min(cands, key=lambda c: (not self._sweep_reached(c[1]["chosen"]),
                                              not self._feasible(c[1]["chosen"]),
-                                             order_of(c[1]["chosen"]), c[0]))
+                                             order_of(c[1]["chosen"], b), c[0]))
 
         def run_at(b: float) -> dict:
             self.kl_budget = float(b)
