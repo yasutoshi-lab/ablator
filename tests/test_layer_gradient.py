@@ -540,6 +540,31 @@ def test_a_forward_that_raises_leaves_no_offloaded_weight_onloaded(tiny_model_an
     assert torch.isfinite(out).all() and onloaded() == []
 
 
+def test_the_release_offloads_on_a_hook_without_offload_weights(tiny_model_and_tokenizer, monkeypatch):
+    """PR #1346 codex review round 2: an accelerate whose hook has no `_offload_weights` is offloaded the way its
+    `post_forward` does it."""
+    import pytest
+    from accelerate import cpu_offload
+    from accelerate.hooks import AlignDevicesHook
+
+    from ablator.expert_offload import release_after_failed_forward
+
+    model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer).eval()
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    cpu_offload(model, execution_device="cpu")
+    lin = next(m for m in model.model.layers[-1].modules() if isinstance(m, torch.nn.Linear))
+    real_forward = lin._old_forward
+    lin._old_forward = lambda *a, **k: (_ for _ in ()).throw(torch.cuda.OutOfMemoryError("CUDA out of memory."))
+    with pytest.raises(torch.cuda.OutOfMemoryError):
+        with torch.no_grad():
+            model(**tokenizer(["hello"], return_tensors="pt"))
+    lin._old_forward = real_forward
+    monkeypatch.delattr(AlignDevicesHook, "_offload_weights", raising=False)
+    assert not hasattr(AlignDevicesHook, "_offload_weights")
+    assert release_after_failed_forward(model)["modules_offloaded"] > 0
+    assert [n for n, p in model.named_parameters() if p.device.type != "meta"] == []
+
+
 def test_the_fit_reads_only_the_last_positions_logits(tiny_model_and_tokenizer):
     """Issue #1345: the forward keeps one position's logits, and the reading is the same as the whole tensor's."""
     from ablator.edit.layer_gradient import _last_logits

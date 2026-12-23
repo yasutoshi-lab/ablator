@@ -862,6 +862,34 @@ class _DeviceStagingPool:
         return released
 
 
+def _offload_like_post_forward(hook: Any, module: Any, named_module_tensors: Any) -> None:
+    """Offload one module's weights as its hook's `post_forward` would (PR #1346 codex review round 2).
+
+    accelerate 1.x and this repository's fast hook carry `_offload_weights`; an older accelerate, which the
+    dependency range still admits, inlines the same steps in `post_forward`. Those steps are put here for it: every
+    tensor the hook onloads goes back to `meta`, and the tied pointers the onload added are dropped.
+    """
+    if not hasattr(hook, "tied_pointers_to_remove"):
+        hook.tied_pointers_to_remove = set()
+    if callable(getattr(hook, "_offload_weights", None)):
+        hook._offload_weights(module)
+        return
+    from accelerate.utils import set_module_tensor_to_device
+
+    for name, _ in named_module_tensors(module, include_buffers=hook.offload_buffers,
+                                        recurse=hook.place_submodules, remove_non_persistent=True):
+        set_module_tensor_to_device(module, name, "meta")
+        if type(module).__name__ == "Linear8bitLt":
+            module.state.CB = None
+            module.state.SCB = None
+            module.state.CxB = None
+    tied = getattr(hook, "tied_params_map", None)
+    for value_pointer, device in hook.tied_pointers_to_remove:
+        if tied is not None and device in tied.get(value_pointer, {}):
+            del tied[value_pointer][device]
+    hook.tied_pointers_to_remove = set()
+
+
 def release_after_failed_forward(model: Any) -> dict[str, int]:
     """Put back what a forward that raised left on the device (issue #1345, PR #1346 agy review round 1).
 
@@ -895,9 +923,7 @@ def release_after_failed_forward(model: Any) -> dict[str, int]:
                 for _, t in named_module_tensors(module, include_buffers=hook.offload_buffers,
                                                  recurse=hook.place_submodules, remove_non_persistent=True))
             if onloaded:
-                if not hasattr(hook, "tied_pointers_to_remove"):
-                    hook.tied_pointers_to_remove = set()
-                hook._offload_weights(module)
+                _offload_like_post_forward(hook, module, named_module_tensors)
                 offloaded += 1
     for pool in (getattr(model, "_ablator_staging_pools", None) or {}).values():
         if getattr(pool, "prefetched", None):
