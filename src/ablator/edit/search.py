@@ -4972,6 +4972,11 @@ class StrengthSearch:
                 else:  # "within-budget"
                     # Every searched rank within the budget, also when the screen stopped at a rank that reached the
                     # target: the option names all of them (PR #1344 codex review round 3).
+                    # Under the screen, "within the budget" is the screen's own reading: the rank's probe at the
+                    # screen strength stayed under the KL budget (issue #1343, step 1). A rank the screen left out and
+                    # the #1329 continuation searched afterwards finds a choice under the budget by lowering its
+                    # strength, as almost any rank does; read on the choice, the mode would take nearly every rank and
+                    # be `all` under another name (PR #1344 codex review round 4).
                     if screen and not screen["record"]["fallback"]:
                         within_ranks = [r for r, p in (screen.get("probes_by_rank") or {}).items()
                                         if p.get("kl_ok") and r in searched_ranks]
