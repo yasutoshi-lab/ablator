@@ -490,10 +490,34 @@ def _candidate_margin_pick(
     *,
     level: str,
     m_tests: int,
+    kl_budget: float | None = None,
+    _rescored: bool = False,
 ) -> dict[str, Any]:
     """Select winning candidate among feasible candidates using the outer margin + tie-break rule."""
     if len(candidates) == 1:
         return candidates[0]
+    reads_now = str(rule.get("reads") or "refusal_rate")
+    budget = _finite_float(kl_budget if kl_budget is not None else rule.get("kl_budget"))
+    if reads_now == "selection_score" and budget is not None and budget > 0 and not _rescored:
+        # Each candidate's score is read again at the budget the curve compares at: trials recorded under another KL
+        # budget carry a KL term with another denominator (PR #1344 codex review round 5).
+        w = rule.get("weights") if isinstance(rule.get("weights"), dict) else {}
+        by_id = {}
+        rescored = []
+        for c in candidates:
+            rec = scorers.weighted_selection_score(
+                dict(c["best_trial"]), kl_budget=budget,
+                w_kl=float(w.get("kl", scorers.DEFAULT_SELECT_KL_WEIGHT)),
+                w_nll=float(w.get("nll", scorers.DEFAULT_SELECT_NLL_WEIGHT)),
+                w_pmi=float(w.get("pmi", scorers.DEFAULT_SELECT_PMI_WEIGHT)))
+            view = dict(c, best_trial={**c["best_trial"], "selection_score": rec["score"],
+                                       "selection_score_not_read": rec["not_read"],
+                                       "selection_score_kl_budget": budget})
+            by_id[id(view)] = c
+            rescored.append(view)
+        picked = _candidate_margin_pick(rescored, {**rule, "kl_budget": budget}, level=level, m_tests=m_tests,
+                                        _rescored=True)
+        return by_id.get(id(picked), picked)
 
     kl_disabled = "first_token_kl" in (rule.get("measures_passed_over_as_none") or ())
 
@@ -641,7 +665,8 @@ def compute_candidate_budget_curve(
                         feasible_candidates.append(cand_entry)
                     else:
                         cand_entry["best_trial"] = cand_best_trial
-                winner = _candidate_margin_pick(feasible_candidates, rule, level=level, m_tests=m_tests)
+                winner = _candidate_margin_pick(feasible_candidates, rule, level=level, m_tests=m_tests,
+                                                kl_budget=kl_budget)
                 best_trial = winner["best_trial"]
 
             points.append({

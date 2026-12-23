@@ -490,3 +490,21 @@ def test_within_budget_rays_keep_every_searched_rank_when_the_screen_stops_at_th
     assert searched == [1, 2], searched
     assert r["rank_stop"] is not None or r["rank_order"].get("stopped_after") is not None
     assert r["boundary_search"]["ray_target_ranks"] == [1, 2]
+
+
+def test_budget_curve_compares_weighted_scores_at_its_budget():
+    """PR #1344 codex review round 5: candidates recorded under another KL budget are scored again at the curve's."""
+    from ablator.evaluate.budget_curve import _candidate_margin_pick
+
+    rule = scorers.resolve_rule({"name": "weighted_score", "weights": {"kl": 0.5, "nll": 0.0, "pmi": 0.0},
+                                 "kl_budget": 0.1}, [], energy_budget=None)
+    low_refusal = dict(_trial(0, 0.10, 0.09), judged_n=2000)
+    low_kl = dict(_trial(1, 0.14, 0.01), judged_n=2000)
+    for t in (low_refusal, low_kl):
+        rec = scorers.weighted_selection_score(t, kl_budget=0.1, w_kl=0.5, w_nll=0.0, w_pmi=0.0)
+        t.update(selection_score=rec["score"], selection_score_not_read=rec["not_read"],
+                 selection_score_kl_budget=0.1)
+    cands = [{"cand_num": 1, "best_trial": low_refusal}, {"cand_num": 2, "best_trial": low_kl}]
+    assert _candidate_margin_pick(cands, rule, level="rank", m_tests=1, kl_budget=0.1)["cand_num"] == 2
+    picked = _candidate_margin_pick(cands, rule, level="rank", m_tests=1, kl_budget=2.0)
+    assert picked["cand_num"] == 1 and picked is cands[0]
