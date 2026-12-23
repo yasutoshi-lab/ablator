@@ -138,7 +138,11 @@ def test_the_reference_is_read_again_at_another_budget(tiny_model_and_tokenizer)
     first = search._response_quality_reference()
     assert first["generation_budget"] == 4 and search._response_quality_reference() is first
     search.max_new_tokens = 6
-    assert search._response_quality_reference()["generation_budget"] == 6
+    sixth = search._response_quality_reference()
+    assert sixth["generation_budget"] == 6
+    # Another base at the same budget reads its own reference (PR #1342 review round 4).
+    search.base_model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer).eval()
+    assert search._response_quality_reference() is not sixth
 
 
 def test_the_trial_records_the_share_decision(tiny_model_and_tokenizer, monkeypatch):

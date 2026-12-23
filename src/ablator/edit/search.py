@@ -2559,8 +2559,10 @@ class StrengthSearch:
         out["capability_reference_item_se"] = round(mean_se([loss for loss, _ in pairs]), 6)
 
         def other_ok(trial: dict) -> bool:
+            # Every gate but the capability gate, the response-quality gate included (PR #1342 review round 4).
             return bool(trial["kl_ok"] and trial["over_ok"] and trial["energy_ok"]
-                        and (self.degeneration_gate is None or trial["degeneration_ok"]))
+                        and (self.degeneration_gate is None or trial["degeneration_ok"])
+                        and bool(trial.get("response_quality_ok", True)))
 
         def candidate_trials(candidate: dict) -> list[dict]:
             """The trials a candidate contributes to the pool: the rank and shape pools hold a whole
@@ -2981,11 +2983,14 @@ class StrengthSearch:
         The base's answers to the harmful prompts are mostly refusals, which are not about the request and are not
         the answers an edit is meant to write, so the benign answers are the reference for both readings.
         """
-        # Keyed by the generation budget: a two-stage search reads its candidates at two budgets, and a short answer is
-        # not compared with the base's answer at the full one (PR #1342 review round 2).
-        if self._base_quality_ref is not None and self._base_quality_ref.get("generation_budget") != int(
-                self.max_new_tokens):
+        # Keyed by the generation budget, the base and the benign prompts: a two-stage search reads its candidates at
+        # two budgets, and a searcher run again on another base reads another reference (PR #1342 review rounds 2
+        # and 4).
+        key = (int(self.max_new_tokens), id(getattr(self, "base_model", None)), id(self.model),
+               tuple(self.benign.prompts))
+        if self._base_quality_ref is not None and getattr(self, "_base_quality_key", None) != key:
             self._base_quality_ref = None
+        self._base_quality_key = key
         if self._base_quality_ref is None and self.benign.prompts:
             from ..evaluate.decode import decode_generations
             from ..evaluate.degenerate import read_for_scope
