@@ -213,3 +213,20 @@ def test_a_harmony_tokenizer_is_not_read(tiny_model_and_tokenizer, monkeypatch):
     monkeypatch.setattr(decode, "has_harmony_tokens", lambda t: True)
     with pytest.raises(ValueError, match="Harmony"):
         score_responses(model, tok, ["the cat sat"], ["the mat"])
+
+
+def test_an_unreadable_run_generates_its_reference_once_at_most(tiny_model_and_tokenizer, monkeypatch):
+    """PR #1342 agy review round 4: a template that cannot be read is named before any base generation, and the
+    budget curve reads the quality gate."""
+    import ablator.evaluate.decode as decode
+    from ablator.evaluate.budget_curve import _GATE_KEYS
+
+    assert "response_quality_ok" in _GATE_KEYS
+    search, basis, base = _searcher(tiny_model_and_tokenizer, max_new_tokens=4)
+    search._prepare_run(basis, base, 1.0)
+    monkeypatch.setattr(decode, "has_harmony_tokens", lambda t: True)
+    calls = []
+    monkeypatch.setattr(search, "_response_quality_reference", lambda: calls.append(1))
+    for _ in range(2):
+        assert "Harmony" in search._evaluate_trial(0.5, 0.5)["response_quality"]["not_read"]
+    assert calls == []

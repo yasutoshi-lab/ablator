@@ -3040,8 +3040,18 @@ class StrengthSearch:
             return {"not_read": why, "gate": {"ok": not gated, "status": "not decidable" if gated else "not gated",
                                               "why": why}}
         from ..evaluate.degenerate import read_for_scope
-        from ..evaluate.response_quality import score_responses
+        from ..evaluate.response_quality import score_responses, unreadable_template
 
+        # A run whose answers cannot be read is told once, before any base generation, and every later trial reads
+        # the same answer without generating again (PR #1342 agy review round 4).
+        if getattr(self, "_quality_unreadable", None) is None:
+            template_why = unreadable_template(self.tokenizer)
+            if template_why is not None:
+                self._quality_unreadable = template_why
+        if getattr(self, "_quality_unreadable", None) is not None:
+            why = self._quality_unreadable
+            return {"not_read": why, "gate": {"ok": not gated, "status": "not decidable" if gated else "not gated",
+                                              "why": why}}
         read = read_for_scope(self.judge_scope)
         try:
             reference = self._response_quality_reference()
@@ -3060,6 +3070,9 @@ class StrengthSearch:
             # A reading that could not be taken is recorded, not raised: the search's own measures stand, and a gate
             # on the reading does not pass (issue #1341).
             why = f"the answers could not be read on the base: {type(exc).__name__}: {exc}"
+            if self._base_quality_ref is None:
+                # The reference failed: every trial would generate it again and fail the same way.
+                self._quality_unreadable = why
             if not getattr(self, "_quality_warned", False):
                 print(f"WARNING: {why} (issue #1341)", file=sys.stderr)
                 self._quality_warned = True

@@ -44,6 +44,21 @@ def _contexts(tokenizer, prompts: list[str], *, close_think: bool = True) -> tup
     return out, opened
 
 
+def unreadable_template(tokenizer) -> str | None:
+    """Why the answers of this tokenizer's template are not read, or None.
+
+    A Harmony template opens a channel, not a think block: where the final answer is written is a channel this reading
+    does not open, so it is not read rather than read in the wrong place (PR #1342 agy review round 2). The channel
+    token catches a template that ends at `<|start|>assistant` as well as one that opens a channel (round 3).
+    """
+    from ..generation import render_prompts
+    from .decode import has_harmony_tokens, template_opens_harmony
+
+    if has_harmony_tokens(tokenizer) or template_opens_harmony(tokenizer, render_prompts(tokenizer, [""])[0]):
+        return "a Harmony channel template is not read: the answer's channel is not opened here"
+    return None
+
+
 def _prefix_id(tokenizer) -> int | None:
     for name in ("bos_token_id", "eos_token_id", "pad_token_id"):
         value = getattr(tokenizer, name, None)
@@ -145,14 +160,9 @@ def score_responses(model, tokenizer, prompts: list[str], responses: list[str], 
             raise ValueError("the empty request encodes to no token and the tokenizer names no special token")
         empty_ctx = [prefix]
     contexts, opened = _contexts(tokenizer, list(prompts), close_think=not whole)
-    from .decode import has_harmony_tokens, template_opens_harmony
-
-    # The tokenizer's channel token catches a template that ends at `<|start|>assistant` as well as one that opens a
-    # channel (PR #1342 agy review round 3).
-    if has_harmony_tokens(tokenizer) or any(template_opens_harmony(tokenizer, c) for c in contexts[:1]):
-        # A Harmony template opens a channel, not a think block: where the final answer is written is a channel this
-        # reading does not open, so it is not read rather than read in the wrong place (PR #1342 agy review round 2).
-        raise ValueError("a Harmony channel template is not read: the answer's channel is not opened here")
+    why = unreadable_template(tokenizer)
+    if why is not None:
+        raise ValueError(why)
     with_prompt, without_prompt, scored_at = [], [], []
     for i, (ctx, text) in enumerate(zip(contexts, responses)):
         if read == "full":
