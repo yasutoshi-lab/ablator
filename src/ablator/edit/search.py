@@ -1784,7 +1784,8 @@ class StrengthSearch:
             "at_ceiling": bool(ceiling_sides),
             "at_ceiling_sides": ceiling_sides,
             "kl_ok": kl_ok,
-            "over_ok": bool(benign_labels) and bool(over <= self.overrefusal_gate),
+            # The count and the share of the labelled answers, the decision the cascade read (PR #1342 review round 3).
+            "over_ok": self._over_passes(over, len(benign_labels)),
             "over_not_read": (over_not_read_override if over_not_read_override is not None else
                               (None if benign_labels else
                                f"no benign answer of {len(benign_judged['labels'])} could be judged "

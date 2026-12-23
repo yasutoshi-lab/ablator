@@ -139,3 +139,18 @@ def test_the_reference_is_read_again_at_another_budget(tiny_model_and_tokenizer)
     assert first["generation_budget"] == 4 and search._response_quality_reference() is first
     search.max_new_tokens = 6
     assert search._response_quality_reference()["generation_budget"] == 6
+
+
+def test_the_trial_records_the_share_decision(tiny_model_and_tokenizer, monkeypatch):
+    """PR #1342 review round 3: the trial's over_ok is the count-and-share decision, not the count alone."""
+    search, basis, base = _searcher(tiny_model_and_tokenizer, max_new_tokens=4, overrefusal_gate=1)
+    search._prepare_run(basis, base, 1.0)
+    import ablator.edit.search as search_mod
+
+    def one_refusal_of_one(*a, **k):
+        return {"labels": ["full_refusal", None], "answer_segment_missing": 1, "responses": ["no", "<think>x"]}
+
+    monkeypatch.setattr(search_mod, "overrefusal_rate_full", one_refusal_of_one)
+    trial = search._evaluate_trial(0.5, 0.5)
+    assert trial["overrefusal"] == 1 and trial["overrefusal_judged_n"] == 1
+    assert trial["over_ok"] is False
