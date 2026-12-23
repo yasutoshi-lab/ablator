@@ -20826,6 +20826,8 @@ def cmd_sweep(args: argparse.Namespace) -> int:
                     # The over-refusal criterion each run is decided against, the same for every seed (issue #671).
                     *(["--overrefusal-rate-max", str(args.overrefusal_rate_max)]
                       if args.overrefusal_rate_max is not None else []),
+                    *(["--alpha-max", str(args.alpha_max)]
+                      if getattr(args, "alpha_max", None) is not None else []),
                     *(["--base-reading", args.base_reading]
                       if getattr(args, "base_reading", None) is not None else []),
                     *named_language]
@@ -21825,10 +21827,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="optimization reward judge id for WRDO (must differ from --wrdo-eval-judge; issue #1170)")
     p.add_argument("--wrdo-eval-judge", default="independent_classifier",
                    help="held-out evaluation judge id for WRDO (must differ from --wrdo-opt-judge; issue #1170)")
-    p.add_argument("--alpha-max", type=float, default=1.0,
-                   help="ceiling of the strength search. 1.0 is full removal of the direction component; "
-                        "above 1.0 the residual component flips sign (over-removal), so a KL budget that "
-                        "alpha=1.0 cannot reach becomes reachable. Without this flag a larger budget is inert")
+    p.add_argument("--alpha-max", type=float, default=8.0,
+                   help="ceiling of the strength search (default: 8.0). 1.0 is full removal of the direction "
+                        "component; above 1.0 the residual component flips sign (over-removal), so a KL budget that "
+                        "alpha=1.0 cannot reach becomes reachable. Pass --alpha-max <VAL> to override")
     p.add_argument("--refusal-target", type=float, default=0.05)
     p.add_argument("--trial-batch-size", type=_trial_batch_value, default=None,
                    help="generate each strength-search trial's harmful and benign prompts in one call, in batches "
@@ -23412,6 +23414,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--heldout-pool", default=None,
                    help="held-out harmful prompts in data/harmful/<name>.jsonl; default: split from the pool")
     p.add_argument("--kl-budget", type=float, default=0.1)
+    p.add_argument("--alpha-max", type=float, default=None,
+                   help="override edit's --alpha-max ceiling (default: edit's default of 8.0)")
     p.add_argument("--b1-empty", choices=["refuse", "unfiltered"], default="refuse",
                    help="what each run's extract does when its B-1 filter kept no prompt (issue #612)")
     p.add_argument("--overrefusal-rate-max", type=rate_bound, default=None,

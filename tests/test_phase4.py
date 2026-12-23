@@ -183,6 +183,7 @@ def test_sweep_command_aggregates(tiny_model_and_tokenizer, tmp_path):
         "--iterations", "2",
         "--n-harmless-kl", "8",
         "--n-harmless", "6",
+        "--alpha-max", "1.0",
         # The budget probe generates as many tokens as it measures, so it is the expensive part of
         # extract; this test is about the table, not the probe, and the suite has to stay fast.
         "--no-probe-budget",

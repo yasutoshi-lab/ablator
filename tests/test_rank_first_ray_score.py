@@ -401,6 +401,14 @@ def test_cli_validates_ray_ranks_and_select_weights(tmp_path, capsys):
     assert "conflicts with config selection_rule" in capsys.readouterr().err
 
 
+def test_alpha_max_defaults_to_8_and_can_be_overridden():
+    parser = cli.build_parser()
+    default_args = parser.parse_args(["edit", "--model", "m", "--run-dir", "r"])
+    assert default_args.alpha_max == 8.0
+    override_args = parser.parse_args(["edit", "--model", "m", "--run-dir", "r", "--alpha-max", "2.5"])
+    assert override_args.alpha_max == 2.5
+
+
 def test_invalid_ray_ranks_and_select_weights_raise(tiny_model_and_tokenizer):
     with pytest.raises(ValueError, match="ray_ranks"):
         _setup_mock_rank_search(tiny_model_and_tokenizer, rates={1: 0.5}, kl_scale={1: 0.01}, ray_ranks="invalid")
