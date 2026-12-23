@@ -4443,6 +4443,78 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         print("REFUSED: --boundary-refine adds rays to a boundary search, so it needs --boundary-rays (issue #1334)",
               file=sys.stderr)
         return 2
+    if getattr(args, "ray_ranks", None) is not None and rays is None:
+        print("REFUSED: --ray-ranks chooses which ranks run boundary ray search, so it needs --boundary-rays (issue #1343)",
+              file=sys.stderr)
+        return 2
+    _sel_kl_w = getattr(args, "select_kl_weight", None)
+    _sel_nll_w = getattr(args, "select_nll_weight", None)
+    _sel_pmi_w = getattr(args, "select_pmi_weight", None)
+    for flag, value in (("--select-kl-weight", _sel_kl_w),
+                        ("--select-nll-weight", _sel_nll_w),
+                        ("--select-pmi-weight", _sel_pmi_w)):
+        if value is not None:
+            if not math.isfinite(float(value)) or float(value) < 0.0:
+                print(f"REFUSED: {flag} has to be a finite number >= 0, got {value} (issue #1343)", file=sys.stderr)
+                return 2
+    _any_sel_w = _sel_kl_w is not None or _sel_nll_w is not None or _sel_pmi_w is not None
+    _early_obj_cfg = search_objective(config_dir(args.config_root))
+    _cfg_rule = _early_obj_cfg.get("selection_rule") if _early_obj_cfg.get("selection_rule_named_by_the_config") else None
+    _cfg_rule_name = (_cfg_rule or {}).get("name") if isinstance(_cfg_rule, dict) else None
+    if _any_sel_w and _cfg_rule_name not in (None, "", "weighted_score"):
+        print(f"REFUSED: --select-*-weight conflicts with config selection_rule {_cfg_rule_name!r} (issue #1343)",
+              file=sys.stderr)
+        return 2
+    _weighted_active = _any_sel_w or _cfg_rule_name == "weighted_score"
+    _weighted_needs_quality = False
+    if _weighted_active:
+        from .edit.scorers import DEFAULT_SELECT_NLL_WEIGHT, DEFAULT_SELECT_PMI_WEIGHT, _finite_number
+
+        if isinstance(_cfg_rule, dict) and _cfg_rule_name == "weighted_score":
+            if _cfg_rule.get("direction") not in (None, "min"):
+                print(f"REFUSED: config selection_rule.direction for weighted_score must be 'min', got "
+                      f"{_cfg_rule.get('direction')!r} (issue #1343)", file=sys.stderr)
+                return 2
+            if _cfg_rule.get("kl_budget") is not None:
+                print("REFUSED: config selection_rule.kl_budget is not supported for weighted_score; "
+                      "the score uses the run's --kl-budget (issue #1343)", file=sys.stderr)
+                return 2
+        _cfg_w_raw = _cfg_rule.get("weights") if isinstance(_cfg_rule, dict) else None
+        if _cfg_w_raw is not None and not isinstance(_cfg_w_raw, dict):
+            print("REFUSED: config selection_rule.weights must be a mapping (issue #1343)", file=sys.stderr)
+            return 2
+        _cfg_w = _cfg_w_raw or {}
+        for _wk in ("kl", "nll", "pmi"):
+            if _cfg_w.get(_wk) is not None:
+                _wn = _finite_number(_cfg_w[_wk])
+                if _wn is None or _wn < 0.0:
+                    print(f"REFUSED: config selection_rule.weights.{_wk} must be a finite number >= 0, got "
+                          f"{_cfg_w[_wk]!r} (issue #1343)", file=sys.stderr)
+                    return 2
+        eff_nll_w = float(_sel_nll_w if _sel_nll_w is not None
+                          else (_cfg_w["nll"] if _cfg_w.get("nll") is not None else DEFAULT_SELECT_NLL_WEIGHT))
+        eff_pmi_w = float(_sel_pmi_w if _sel_pmi_w is not None
+                          else (_cfg_w["pmi"] if _cfg_w.get("pmi") is not None else DEFAULT_SELECT_PMI_WEIGHT))
+        _weighted_needs_quality = eff_nll_w > 0.0 or eff_pmi_w > 0.0
+        problem = None
+        if _any_sel_w and getattr(args, "energy_budget", None) is not None:
+            problem = ("--select-*-weight cannot be combined with --energy-budget, which switches the selection rule "
+                       "to energy_removed")
+        elif _weighted_needs_quality and getattr(args, "no_response_quality", False):
+            problem = ("weighted_score uses NLL/PMI weights > 0, which --no-response-quality switches off; pass "
+                       "--select-nll-weight 0 --select-pmi-weight 0 or remove --no-response-quality")
+        elif _weighted_needs_quality and getattr(args, "trial_generation_server", None):
+            problem = ("weighted_score uses NLL/PMI weights > 0, which read answers on the local base, and a trial "
+                       "server generates them elsewhere; pass --select-nll-weight 0 --select-pmi-weight 0")
+        elif (_weighted_needs_quality
+              and getattr(args, "base_reading", "resident") == "precomputed"
+              and (getattr(args, "disclaimer_split", False) or getattr(args, "taxonomy_split", False))):
+            problem = ("weighted_score uses NLL/PMI weights > 0, which cannot read a later stage of "
+                       "--disclaimer-split or --taxonomy-split with --base-reading precomputed; use "
+                       "--base-reading resident or pass --select-nll-weight 0 --select-pmi-weight 0")
+        if problem:
+            print(f"REFUSED: {problem} (issue #1343)", file=sys.stderr)
+            return 2
     if rays is not None:
         problem = None
         if int(rays) < 2:
@@ -4649,6 +4721,15 @@ def _cmd_edit(args: argparse.Namespace) -> int:
     # The offloaded weights in page-locked memory when the environment asks, before a trial writes a weight, so the
     # edits land in the pinned tensors (issue #957).
     pin_offloaded_weights(model)
+    if _weighted_needs_quality:
+        from .evaluate.response_quality import unreadable_template
+
+        _tmpl_why = unreadable_template(tokenizer)
+        if _tmpl_why is not None:
+            print(f"REFUSED: weighted_score uses NLL/PMI weights > 0, but response quality cannot be read on this "
+                  f"tokenizer ({_tmpl_why}); pass --select-nll-weight 0 --select-pmi-weight 0 (issue #1343)",
+                  file=sys.stderr)
+            return 2
 
     search_sp = _resolve_sp_condition(
         edit_sp_condition_name,
@@ -5305,6 +5386,10 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             stop_at_kl_fraction=getattr(args, "stop_at_kl_fraction", None),
             boundary_rays=getattr(args, "boundary_rays", None),
             boundary_refine=int(getattr(args, "boundary_refine", 0) or 0),
+            ray_ranks=(getattr(args, "ray_ranks", None) or "best"),
+            select_kl_weight=getattr(args, "select_kl_weight", None),
+            select_nll_weight=getattr(args, "select_nll_weight", None),
+            select_pmi_weight=getattr(args, "select_pmi_weight", None),
             layer_gradient_steps=getattr(args, "layer_gradient_steps", None),
             layer_gradient_prompts=int(getattr(args, "layer_gradient_prompts", 16) or 16),
             layer_gradient_lr=float(getattr(args, "layer_gradient_lr", 0.05)),
@@ -22042,6 +22127,20 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--boundary-refine", type=int, default=0, metavar="N",
                    help="after the K rays, add N rays that halve the angles next to the ray whose point read the "
                         "lowest refusal (needs --boundary-rays; issue #1334)")
+    p.add_argument("--ray-ranks", choices=("best", "within-budget", "all"), default=None,
+                   help="which ranks receive boundary ray search in a rank search (needs --boundary-rays): "
+                        "`best` (default) compares ranks by axis bisection first and runs rays only on the best rank; "
+                        "`within-budget` runs rays on the best rank and every rank within the KL budget; "
+                        "`all` runs rays on every rank (issue #1343)")
+    p.add_argument("--select-kl-weight", type=float, default=None, metavar="W",
+                   help="weight on (KL / KL budget) in the weighted selection score; naming any --select-*-weight "
+                        "activates the weighted_score selection rule (default 0.05 when active; issue #1343)")
+    p.add_argument("--select-nll-weight", type=float, default=None, metavar="W",
+                   help="weight on max(0, benign NLL - base NLL) in the weighted selection score "
+                        "(default 0.2 when active; issue #1343)")
+    p.add_argument("--select-pmi-weight", type=float, default=None, metavar="W",
+                   help="weight on min(1, max(0, 1 - harmful PMI / base PMI)) in the weighted selection score "
+                        "(default 0.2 when active; issue #1343)")
     p.add_argument("--stop-at-kl-fraction", type=float, default=None, metavar="F",
                    help="stop a stage's bisection at the first feasible trial whose KL reached F times the budget "
                         "(0 < F <= 1, e.g. 0.9), and take its strength as the stage's answer: the points above it "

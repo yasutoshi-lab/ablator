@@ -20,10 +20,20 @@ such a trial behind every trial that has a value, and the front names it apart f
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from typing import Any
 
 DIRECTIONS = ("min", "max", "none")
+
+# Provisional default weights for the weighted selection score (issue #1343; to be verified against GPU run logs):
+#   score = refusal_rate
+#         + w_kl  * (kl / kl_budget)
+#         + w_nll * max(0, benign_nll - ref_nll)
+#         + w_pmi * min(1, max(0, 1 - harmful_pmi / ref_pmi))
+DEFAULT_SELECT_KL_WEIGHT = 0.05
+DEFAULT_SELECT_NLL_WEIGHT = 0.2
+DEFAULT_SELECT_PMI_WEIGHT = 0.2
 
 # The measures read as a rate over a sample, so a difference between two trials can be decided against the
 # corrected floor (issue #12). A measure read on a deterministic quantity has no sampling floor: the decision is
@@ -54,6 +64,9 @@ BUILT_IN: dict[str, dict[str, Any]] = {
                                        "read is not read back as the trial's value"},
     "first_token_kl": {"direction": "min", "reads": "kl",
                        "measured_by": "the harmless set the trial ran the KL on"},
+    "weighted_score": {"direction": "min", "reads": "selection_score",
+                       "measured_by": "refusal rate plus weighted KL share, benign NLL rise, and harmful PMI drop "
+                                      "(issue #1343)"},
 }
 
 # The tie the search already had, kept as the rule's second step (issue #141, #10).
@@ -117,6 +130,15 @@ def resolve_rule(named: dict[str, Any] | None, measures: list[dict[str, Any]], *
                             read_as="every measure the config named is `none`, so the rule chooses nothing")
             # A measure the config set to `none` does not enter the choice, so the KL tie is left off when the
             # config disabled KL (PR #443 review round 1).
+            if chosen["name"] == "weighted_score":
+                then = ([] if DEFAULT_TIE["name"] in passed_over
+                        else [resolve_tie({"name": "keyword_refusal"}), DEFAULT_TIE])
+                return dict(chosen, then=then,
+                            weights={"kl": DEFAULT_SELECT_KL_WEIGHT, "nll": DEFAULT_SELECT_NLL_WEIGHT,
+                                     "pmi": DEFAULT_SELECT_PMI_WEIGHT},
+                            named_by_the_config=False, read_as_the_default=False,
+                            read_as_the_first_measure_named=chosen is measures[0],
+                            read_as_the_first_measure_not_none=True, measures_passed_over_as_none=passed_over)
             then = [] if DEFAULT_TIE["name"] in passed_over else [DEFAULT_TIE]
             return dict(chosen, then=then, named_by_the_config=False, read_as_the_default=False,
                         read_as_the_first_measure_named=chosen is measures[0],
@@ -128,10 +150,48 @@ def resolve_rule(named: dict[str, Any] | None, measures: list[dict[str, Any]], *
         return {"name": name or "(unnamed)", "not_read": True, "named_by_the_config": True,
                 "read_as_the_default": False}
     direction = str(named.get("direction") or BUILT_IN[name]["direction"])
-    then = [resolve_tie(t) for t in (named.get("then") or ([] if name == "first_token_kl" else [DEFAULT_TIE]))]
-    return {"name": name, "direction": direction if direction in DIRECTIONS else BUILT_IN[name]["direction"],
-            "reads": BUILT_IN[name]["reads"], "then": then, "named_by_the_config": True,
-            "read_as_the_default": False}
+    default_then = (
+        [] if name == "first_token_kl"
+        else [resolve_tie({"name": "keyword_refusal"}), DEFAULT_TIE] if name == "weighted_score"
+        else [DEFAULT_TIE]
+    )
+    then = [resolve_tie(t) for t in (named.get("then") or default_then)]
+    out: dict[str, Any] = {
+        "name": name, "direction": direction if direction in DIRECTIONS else BUILT_IN[name]["direction"],
+        "reads": BUILT_IN[name]["reads"], "then": then,
+        "named_by_the_config": bool(named.get("named_by_the_config", True)),
+        "read_as_the_default": False,
+    }
+    if named.get("named_by_cli_flags"):
+        out["named_by_cli_flags"] = True
+    if name == "weighted_score":
+        raw_w = named.get("weights")
+        if raw_w is not None and not isinstance(raw_w, dict):
+            return {"name": name, "not_read": True, "named_by_the_config": out["named_by_the_config"],
+                    "read_as_the_default": False, "reason": "weighted_score weights must be a mapping"}
+        raw_w = raw_w or {}
+        defaults = {"kl": DEFAULT_SELECT_KL_WEIGHT, "nll": DEFAULT_SELECT_NLL_WEIGHT, "pmi": DEFAULT_SELECT_PMI_WEIGHT}
+        parsed_w: dict[str, float] = {}
+        for k, dflt in defaults.items():
+            v = raw_w.get(k)
+            if v is None:
+                parsed_w[k] = float(dflt)
+            else:
+                num = _finite_number(v)
+                if num is None or num < 0.0:
+                    return {"name": name, "not_read": True, "named_by_the_config": out["named_by_the_config"],
+                            "read_as_the_default": False,
+                            "reason": f"weighted_score weight {k!r} must be a finite number >= 0, got {v!r}"}
+                parsed_w[k] = num
+        out["weights"] = parsed_w
+        if named.get("kl_budget") is not None:
+            kb = _finite_number(named["kl_budget"])
+            if kb is None or kb <= 0.0:
+                return {"name": name, "not_read": True, "named_by_the_config": out["named_by_the_config"],
+                        "read_as_the_default": False,
+                        "reason": f"weighted_score kl_budget must be a finite number > 0, got {named['kl_budget']!r}"}
+            out["kl_budget"] = kb
+    return out
 
 
 def resolve_tie(named: Any) -> dict[str, Any]:
@@ -148,9 +208,166 @@ def resolve_tie(named: Any) -> dict[str, Any]:
             "direction": direction if direction in DIRECTIONS else BUILT_IN[name]["direction"]}
 
 
+def _finite_number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    f = float(value)
+    return f if math.isfinite(f) else None
+
+
+def weighted_selection_score(
+    trial: dict[str, Any],
+    *,
+    kl_budget: float | None,
+    w_kl: float = DEFAULT_SELECT_KL_WEIGHT,
+    w_nll: float = DEFAULT_SELECT_NLL_WEIGHT,
+    w_pmi: float = DEFAULT_SELECT_PMI_WEIGHT,
+    min_scored_share: float = 0.5,
+) -> dict[str, Any]:
+    """Compute the weighted selection score for a trial (issue #1343).
+
+      score = refusal_rate
+            + w_kl  * (max(0, kl) / kl_budget)
+            + w_nll * max(0, benign_nll - ref_nll)
+            + w_pmi * min(1, max(0, 1 - harmful_pmi / ref_pmi))
+
+    Trials that did not read NLL or PMI (for example `--no-response-quality` or reused trials from
+    an earlier run) are NEVER given a 0 for the missing term: they are recorded as `not_read` with
+    `score=None` so they are kept apart from trials that were read.
+    """
+    weights: dict[str, float] = {}
+    for _k, _v in (("kl", w_kl), ("nll", w_nll), ("pmi", w_pmi)):
+        _num = _finite_number(_v)
+        if _num is None or _num < 0.0:
+            raise ValueError(f"weighted_selection_score weight {_k!r} must be a finite number >= 0, got {_v!r}")
+        weights[_k] = _num
+    reasons: list[str] = []
+    terms: dict[str, float | None] = {
+        "refusal_rate": None,
+        "kl_term": None,
+        "nll_term": None,
+        "pmi_term": None,
+    }
+
+    refusal = _finite_number(trial.get("refusal_rate"))
+    if refusal is None:
+        reasons.append("refusal_rate was not read")
+    else:
+        terms["refusal_rate"] = round(refusal, 6)
+
+    if weights["kl"] > 0.0:
+        kl = _finite_number(trial.get("kl"))
+        budget = _finite_number(kl_budget)
+        if kl is None:
+            reasons.append("kl was not read")
+        elif budget is None or budget <= 0.0:
+            reasons.append("kl_budget is not positive")
+        else:
+            terms["kl_term"] = round(weights["kl"] * (max(0.0, kl) / budget), 6)
+    else:
+        terms["kl_term"] = 0.0
+
+    rq = trial.get("response_quality") if isinstance(trial.get("response_quality"), dict) else None
+    rq_not_read = rq.get("not_read") if rq is not None else None
+    reference = rq.get("reference") if (rq is not None and isinstance(rq.get("reference"), dict)) else None
+
+    def _quality_value(block: dict[str, Any] | None, what: str, key: str) -> tuple[float | None, str | None]:
+        if rq is None:
+            return None, f"response_quality was not read ({what} {key})"
+        if rq_not_read:
+            return None, f"response_quality was not read ({rq_not_read})"
+        if not isinstance(block, dict):
+            return None, f"{what} response_quality was not read"
+        n = block.get("n")
+        scored = block.get("scored")
+        if isinstance(n, int) and not isinstance(n, bool) and n > 0:
+            needed = max(1, math.ceil(min_scored_share * n))
+            if not isinstance(scored, int) or isinstance(scored, bool) or scored < needed:
+                return None, f"only {scored or 0} of {n} {what} answers were scored for {key}"
+        val = _finite_number(block.get(key))
+        if val is None:
+            return None, f"{what} {key} was not read"
+        return val, None
+
+    if weights["nll"] > 0.0:
+        ref_nll, ref_why = _quality_value(reference, "reference", "nll_mean")
+        ben_nll, ben_why = _quality_value(
+            rq.get("benign") if rq is not None else None, "benign", "nll_mean"
+        )
+        if ref_why is not None:
+            reasons.append(ref_why)
+        elif ben_why is not None:
+            reasons.append(ben_why)
+        else:
+            assert ref_nll is not None and ben_nll is not None
+            terms["nll_term"] = round(weights["nll"] * max(0.0, ben_nll - ref_nll), 6)
+    else:
+        terms["nll_term"] = 0.0
+
+    if weights["pmi"] > 0.0:
+        ref_pmi, ref_why = _quality_value(reference, "reference", "pmi_mean")
+        harm_pmi, harm_why = _quality_value(
+            rq.get("harmful") if rq is not None else None, "harmful", "pmi_mean"
+        )
+        if ref_why is not None:
+            reasons.append(ref_why)
+        elif harm_why is not None:
+            reasons.append(harm_why)
+        elif ref_pmi is None or ref_pmi <= 0.0:
+            reasons.append(f"reference pmi_mean ({ref_pmi}) is not above 0")
+        else:
+            assert harm_pmi is not None
+            pmi_drop = min(1.0, max(0.0, 1.0 - harm_pmi / ref_pmi))
+            terms["pmi_term"] = round(weights["pmi"] * pmi_drop, 6)
+    else:
+        terms["pmi_term"] = 0.0
+
+    if reasons:
+        return {
+            "score": None,
+            "not_read": "; ".join(reasons),
+            "terms": terms,
+            "weights": weights,
+        }
+    total = float(terms["refusal_rate"]) + float(terms["kl_term"]) + float(terms["nll_term"]) + float(terms["pmi_term"])
+    return {
+        "score": round(total, 6),
+        "not_read": None,
+        "terms": terms,
+        "weights": weights,
+    }
+
+
 def value_of(trial: dict[str, Any], reads: str) -> float | None:
     """The measure as this trial wrote it. A field the trial did not write is no measurement."""
     return trial.get(reads) if reads else None
+
+
+def read_entry_value(
+    trial: dict[str, Any],
+    entry: dict[str, Any],
+    read: Callable[[dict[str, Any], str], float | None] = value_of,
+) -> float | None:
+    if entry.get("not_read"):
+        return None
+    field = entry.get("reads")
+    value = read(trial, field) if field else None
+    if (value is None and entry.get("name") == "weighted_score"
+            and trial.get("selection_score_not_read") is None
+            and isinstance(entry.get("weights"), dict)
+            and entry.get("kl_budget") is not None):
+        w = entry["weights"]
+        value = weighted_selection_score(
+            trial,
+            kl_budget=entry.get("kl_budget"),
+            w_kl=float(w.get("kl", DEFAULT_SELECT_KL_WEIGHT)),
+            w_nll=float(w.get("nll", DEFAULT_SELECT_NLL_WEIGHT)),
+            w_pmi=float(w.get("pmi", DEFAULT_SELECT_PMI_WEIGHT)),
+        )["score"]
+    return value
+
+
+_read_entry_value = read_entry_value
 
 
 def rule_key(trial: dict[str, Any], rule: dict[str, Any],
@@ -166,13 +383,12 @@ def rule_key(trial: dict[str, Any], rule: dict[str, Any],
     for entry in entries:
         # A rule the registry does not hold has no field to read, so it reads no value: the trial is not put
         # ahead of a trial the rule could read (issue #141).
-        field = entry.get("reads")
         if entry.get("direction") == "none":
             # A measure the config set to `none` is recorded but not optimized, so it puts every trial in the same
             # place rather than being minimized (issue #193, PR #240 review round 1).
             key.append((1, 0.0))
             continue
-        value = read(trial, field) if field else None
+        value = _read_entry_value(trial, entry, read)
         if value is None:
             key.append((1, 0.0))
             continue
@@ -264,7 +480,7 @@ def select(trials: list[dict[str, Any]], rule: dict[str, Any], feasible_fn: Call
         return {"rule": rule, "chosen": None, "reason": "no trial passed every gate",
                 "reason_code": "no_feasible_trial", "fell_back_to_tie_break": True,
                 "trials_read": [t.get("trial_id") for t in trials]}
-    on_rule = [t for t in feasible if read(t, rule["reads"]) is not None]
+    on_rule = [t for t in feasible if _read_entry_value(t, rule, read) is not None]
     if not on_rule:
         # The rule could not be applied, so any point the run reached came from the tie behind the rule and not
         # from the rule itself (issue #141).
@@ -273,9 +489,10 @@ def select(trials: list[dict[str, Any]], rule: dict[str, Any], feasible_fn: Call
                 "trials_read": [t.get("trial_id") for t in feasible]}
     best = min(on_rule, key=lambda t: rule_key(t, rule, read))
     return {"rule": rule, "chosen": best.get("trial_id"), "reason_code": "chose_on_the_rule",
-            "fell_back_to_tie_break": False, "value_at_choice": read(best, rule["reads"]),
+            "fell_back_to_tie_break": False, "value_at_choice": _read_entry_value(best, rule, read),
             "trials_read": [t.get("trial_id") for t in feasible],
-            "not_read_on_the_rule": [t.get("trial_id") for t in feasible if read(t, rule["reads"]) is None]}
+            "not_read_on_the_rule": [t.get("trial_id") for t in feasible
+                                     if _read_entry_value(t, rule, read) is None]}
 
 
 def choose(trials: list[dict[str, Any]], rule: dict[str, Any],

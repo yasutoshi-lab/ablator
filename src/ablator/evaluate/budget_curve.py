@@ -73,6 +73,10 @@ def _resolve_selection_rule(
     objective: str | None = None,
 ) -> dict[str, Any]:
     if isinstance(selection_rule, Mapping):
+        if selection_rule.get("not_read"):
+            if objective == "energy":
+                return dict(scorers.DEFAULT_RULE_WITH_ENERGY_BUDGET)
+            return dict(scorers.DEFAULT_RULE)
         if selection_rule.get("reads"):
             return dict(selection_rule)
         if selection_rule.get("name"):
@@ -503,18 +507,26 @@ def _candidate_margin_pick(
             return (int(c["cand_num"]), kl_val)
         return (kl_val, int(c["cand_num"]))
 
+    reads = str(rule.get("reads") or "refusal_rate")
+    is_weighted = reads == "selection_score"
+    if is_weighted:
+        scored_cands = [c for c in candidates if _finite_float(scorers.read_entry_value(c["best_trial"], rule)) is not None]
+        if len(scored_cands) == 1:
+            return scored_cands[0]
+        if len(scored_cands) >= 2:
+            candidates = scored_cands
     ranked = sorted(candidates, key=lambda c: scorers.rule_key(c["best_trial"], rule))
     top, runner = ranked[0], ranked[1]
-    reads = str(rule.get("reads") or "refusal_rate")
-    top_val = _finite_float(top["best_trial"].get(reads))
-    run_val = _finite_float(runner["best_trial"].get(reads))
-    if reads not in scorers.RATE_MEASURES:
+    top_val = _finite_float(scorers.read_entry_value(top["best_trial"], rule))
+    run_val = _finite_float(scorers.read_entry_value(runner["best_trial"], rule))
+    if reads not in scorers.RATE_MEASURES and not is_weighted:
         # Non-rate objectives have no sampling floor: the ranked winner decides whenever it has a value.
         return top if top_val is not None else min(candidates, key=tie_key)
     if top_val is None or run_val is None:
         return min(candidates, key=tie_key)
     gap = abs(run_val - top_val)
-    count_field = scorers.COUNT_FIELD_BY_MEASURE.get(reads, "judged_n")
+    rate_field = "refusal_rate" if is_weighted else reads
+    count_field = scorers.COUNT_FIELD_BY_MEASURE.get(rate_field, "judged_n")
     n_top_raw = top["best_trial"].get(count_field)
     if not isinstance(n_top_raw, int) or isinstance(n_top_raw, bool):
         n_top_raw = top["best_trial"].get("n")
@@ -523,9 +535,11 @@ def _candidate_margin_pick(
         n_run_raw = runner["best_trial"].get("n")
     n_top = int(n_top_raw) if isinstance(n_top_raw, int) and not isinstance(n_top_raw, bool) and n_top_raw > 0 else 0
     n_run = int(n_run_raw) if isinstance(n_run_raw, int) and not isinstance(n_run_raw, bool) and n_run_raw > 0 else 0
-    if n_top > 0 and n_run > 0:
-        pairs = _paired_items(top["best_trial"], runner["best_trial"]) if reads == "refusal_rate" else None
-        floor = paired_or_independent_floor(top_val, n_top, run_val, n_run, max(1, int(m_tests)), pairs)
+    top_rate = _finite_float(top["best_trial"].get(rate_field)) if is_weighted else top_val
+    run_rate = _finite_float(runner["best_trial"].get(rate_field)) if is_weighted else run_val
+    if n_top > 0 and n_run > 0 and top_rate is not None and run_rate is not None:
+        pairs = _paired_items(top["best_trial"], runner["best_trial"]) if rate_field == "refusal_rate" else None
+        floor = paired_or_independent_floor(top_rate, n_top, run_rate, n_run, max(1, int(m_tests)), pairs)
         if clears_floor(gap, floor):
             return top
         return min(candidates, key=tie_key)
