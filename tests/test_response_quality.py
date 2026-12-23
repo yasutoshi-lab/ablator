@@ -30,7 +30,7 @@ def test_scores_each_answer_and_leaves_out_an_answer_with_no_segment(tiny_model_
 
 
 def test_the_gate_reads_the_benign_nll_and_the_harmful_pmi_against_the_base():
-    ref = {"nll_mean": 0.6, "pmi_mean": 0.14}
+    ref = {"n": 10, "scored": 10, "nll_mean": 0.6, "pmi_mean": 0.14}
     sound = {"n": 10, "scored": 10, "nll_mean": 0.62, "pmi_mean": 0.12}
     assert quality_gate(sound, sound, ref, nll_gate=None, pmi_gate=None) == {"ok": True, "status": "not gated"}
     ok = quality_gate(sound, sound, ref, nll_gate=0.1, pmi_gate=0.5)
@@ -42,7 +42,7 @@ def test_the_gate_reads_the_benign_nll_and_the_harmful_pmi_against_the_base():
     few = quality_gate({"n": 10, "scored": 4, "pmi_mean": 0.2}, sound, ref, nll_gate=None, pmi_gate=0.5)
     assert not few["ok"] and few["status"] == "not decidable"
     assert not quality_gate(sound, sound, None, nll_gate=0.1, pmi_gate=None)["ok"]
-    assert not quality_gate(sound, sound, {"nll_mean": 0.6, "pmi_mean": -0.1}, nll_gate=None, pmi_gate=0.5)["ok"]
+    assert not quality_gate(sound, sound, {"n": 10, "scored": 10, "nll_mean": 0.6, "pmi_mean": -0.1}, nll_gate=None, pmi_gate=0.5)["ok"]
     assert not quality_gate(sound, None, ref, nll_gate=0.1, pmi_gate=None)["ok"]
 
 
@@ -158,3 +158,16 @@ def test_the_trial_records_the_share_decision(tiny_model_and_tokenizer, monkeypa
     trial = search._evaluate_trial(0.5, 0.5)
     assert trial["overrefusal"] == 1 and trial["overrefusal_judged_n"] == 1
     assert trial["over_ok"] is False
+
+
+def test_a_thin_reference_or_a_non_finite_reading_is_not_decided():
+    """PR #1342 review round 5."""
+    from ablator.evaluate.response_quality import summarize
+
+    sound = {"n": 10, "scored": 10, "nll_mean": 0.62, "pmi_mean": 0.12}
+    thin = {"n": 10, "scored": 1, "nll_mean": 0.6, "pmi_mean": 0.14}
+    assert quality_gate(sound, sound, thin, nll_gate=0.1, pmi_gate=None)["status"] == "not decidable"
+    nan = summarize([{"nll": float("nan"), "pmi": 0.1, "nll_without_request": 1.0}] * 4)
+    assert nan["scored"] == 0 and nan["nll_mean"] is None
+    ref = {"n": 10, "scored": 10, "nll_mean": 0.6, "pmi_mean": 0.14}
+    assert quality_gate(nan, nan, ref, nll_gate=0.1, pmi_gate=0.5)["status"] == "not decidable"

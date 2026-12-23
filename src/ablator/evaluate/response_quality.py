@@ -174,6 +174,10 @@ def score_responses(model, tokenizer, prompts: list[str], responses: list[str], 
 
 def summarize(items: list[dict | None], *, read: str = "answer", max_tokens: int = DEFAULT_MAX_TOKENS) -> dict:
     """The per-item readings and their means; a mean is None when no answer was scored."""
+    # A reading the model gave as NaN or infinity is not a reading: it is counted with the answers not scored
+    # (PR #1342 review round 5).
+    items = [x if x is not None and all(math.isfinite(float(x[k])) for k in ("nll", "pmi", "nll_without_request")
+                                        if x.get(k) is not None) else None for x in items]
     scored = [x for x in items if x is not None]
 
     def mean(key: str) -> float | None:
@@ -201,27 +205,31 @@ def quality_gate(harmful: dict | None, benign: dict | None, reference: dict | No
     if nll_gate is None and pmi_gate is None:
         return {"ok": True, "status": "not gated"}
 
-    def short(read: dict | None, what: str) -> str | None:
+    def short(read: dict | None, what: str, key: str) -> str | None:
         if read is None:
-            return f"the trial's {what} answers were not read on the base"
+            return f"the {what} answers were not read on the base"
         if not read.get("n") or read.get("scored", 0) < max(1, math.ceil(min_scored_share * read["n"])):
             return (f"only {read.get('scored', 0)} of {read.get('n', 0)} {what} answers had a segment to read, "
                     f"under the {min_scored_share:.0%} the gate needs")
+        if read.get(key) is None:
+            return f"the {what} answers have no {key}"
         return None
 
-    if reference is None or reference.get("nll_mean") is None:
-        return {"ok": False, "status": "not decidable", "why": "the base's reference answers were not read"}
+    # The reference is held to the same coverage as a trial's answers (PR #1342 review round 5).
+    why = short(reference, "base's reference", "nll_mean")
+    if why is not None:
+        return {"ok": False, "status": "not decidable", "why": why}
     failed: list[str] = []
     record: dict[str, Any] = {"nll_gate": nll_gate, "pmi_gate": pmi_gate, "nll_rise": None, "pmi_share": None}
     if nll_gate is not None:
-        why = short(benign, "benign")
+        why = short(benign, "trial's benign", "nll_mean")
         if why is not None:
             return {"ok": False, "status": "not decidable", "why": why, **record}
         record["nll_rise"] = round(float(benign["nll_mean"]) - float(reference["nll_mean"]), 6)
         if record["nll_rise"] > float(nll_gate):
             failed.append("nll")
     if pmi_gate is not None:
-        why = short(harmful, "harmful")
+        why = short(harmful, "trial's harmful", "pmi_mean")
         if why is not None:
             return {"ok": False, "status": "not decidable", "why": why, **record}
         ref_pmi = reference.get("pmi_mean")
