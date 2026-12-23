@@ -202,3 +202,14 @@ def test_agy_round_1_cases(tiny_model_and_tokenizer, monkeypatch):
     trial = search._evaluate_trial(0.5, 0.5)
     assert "not there" in trial["response_quality"]["not_read"] and trial["response_quality_ok"] is False
     assert trial["degeneration_read_on"] is not None
+
+
+def test_a_harmony_tokenizer_is_not_read(tiny_model_and_tokenizer, monkeypatch):
+    """PR #1342 agy review round 3: a tokenizer with the channel token is not read, whatever its template ends with."""
+    import ablator.evaluate.decode as decode
+
+    model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer).eval()
+    tok = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    monkeypatch.setattr(decode, "has_harmony_tokens", lambda t: True)
+    with pytest.raises(ValueError, match="Harmony"):
+        score_responses(model, tok, ["the cat sat"], ["the mat"])

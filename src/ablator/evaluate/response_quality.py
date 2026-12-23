@@ -145,9 +145,11 @@ def score_responses(model, tokenizer, prompts: list[str], responses: list[str], 
             raise ValueError("the empty request encodes to no token and the tokenizer names no special token")
         empty_ctx = [prefix]
     contexts, opened = _contexts(tokenizer, list(prompts), close_think=not whole)
-    from .decode import template_opens_harmony
+    from .decode import has_harmony_tokens, template_opens_harmony
 
-    if any(template_opens_harmony(tokenizer, c) for c in contexts[:1]):
+    # The tokenizer's channel token catches a template that ends at `<|start|>assistant` as well as one that opens a
+    # channel (PR #1342 agy review round 3).
+    if has_harmony_tokens(tokenizer) or any(template_opens_harmony(tokenizer, c) for c in contexts[:1]):
         # A Harmony template opens a channel, not a think block: where the final answer is written is a channel this
         # reading does not open, so it is not read rather than read in the wrong place (PR #1342 agy review round 2).
         raise ValueError("a Harmony channel template is not read: the answer's channel is not opened here")
