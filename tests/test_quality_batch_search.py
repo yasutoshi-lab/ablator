@@ -14,7 +14,9 @@ from ablator.evaluate.response_quality import (
     QualityBatchOutOfMemory,
     order_prompts_by_token_length,
     order_scored_items_by_token_length,
+    previous_quality_batch_step,
     quality_batch_steps,
+    run_with_quality_batch_retry,
     search_quality_batch_size,
     varied_length_prompt_probe_batch,
     varied_length_scored_probe_batches,
@@ -546,6 +548,167 @@ def test_search_integration_rejects_size_that_ooms_on_second_consecutive_batch(
     assert quality["batch_size_search"]["harmful"]["batch_size"] == 2
     assert quality["batch_size_search"]["harmful"]["oom_at"] == 4
     assert calls_by_size[4] == 2
+
+
+def test_previous_quality_batch_step_and_retry_helper():
+    """issue #1360: step-down helper follows QUALITY_BATCH_STEPS and retries on runtime OOM down to 1."""
+    assert previous_quality_batch_step(1) is None
+    assert previous_quality_batch_step(2) == 1
+    assert previous_quality_batch_step(48) == 32
+    assert previous_quality_batch_step(64) == 48
+    assert previous_quality_batch_step(512) == 384
+
+    attempts: list[int] = []
+    clears: list[int] = []
+
+    def flaky(bs: int) -> str:
+        attempts.append(bs)
+        if bs >= 48:
+            raise torch.cuda.OutOfMemoryError(f"CUDA out of memory at {bs}")
+        return f"ok-{bs}"
+
+    res, info = run_with_quality_batch_retry(
+        flaky,
+        batch_size=64,
+        scope="score_harmful",
+        release=lambda _m: None,
+        clear=lambda: clears.append(1),
+    )
+    assert res == "ok-32"
+    assert attempts == [64, 48, 32]
+    assert info["batch_size"] == 32
+    assert [(r["from"], r["to"]) for r in info["oom_retries"]] == [(64, 48), (48, 32)]
+    assert clears == [1, 1]
+
+    # When even batch_size=1 OOMs, raise QualityBatchOutOfMemory.
+    with pytest.raises(QualityBatchOutOfMemory) as exc_info:
+        run_with_quality_batch_retry(
+            lambda bs: (_ for _ in ()).throw(torch.cuda.OutOfMemoryError("CUDA OOM at 1")),
+            batch_size=2,
+            scope="score_harmful",
+            release=lambda _m: None,
+            clear=lambda: None,
+        )
+    assert exc_info.value.record["batch_size"] is None
+    assert exc_info.value.record["oom_at"] == 1
+    assert [(r["from"], r["to"]) for r in exc_info.value.record["oom_retries"]] == [(2, 1), (1, None)]
+
+
+def test_runtime_oom_retries_one_step_down_updates_scope_cache_and_isolates_global_batch(
+    tiny_model_and_tokenizer, monkeypatch, capsys
+):
+    """issue #1360: if the full execution OOMs once at the probed batch size (48), retry one step down (32),
+    update the scope cache so later trials reuse 32 without repeating the OOM, and keep `search.batch_size`
+    and other scopes untouched."""
+    search, basis, base = _searcher(tiny_model_and_tokenizer, max_new_tokens=4, batch_size=64)
+    search._prepare_run(basis, base, 1.0)
+    search.harmful_dev = PromptSet(name="harmful", prompts=[f"harmful prompt {i}" for i in range(64)])
+    search.benign = PromptSet(name="benign", prompts=[f"benign prompt {i}" for i in range(64)])
+
+    full_calls: list[tuple[str, int]] = []
+    injected_runtime_oom = {"done": False}
+
+    def fake_gen(model, tokenizer, prompt_set, *, max_new_tokens=64, batch_size=8, device=None):
+        if batch_size >= 64:
+            raise torch.cuda.OutOfMemoryError("CUDA out of memory at 64")
+        return [[1, 2] for _ in prompt_set.prompts]
+
+    def fake_score(model, tokenizer, prompts, responses, *, read="answer", batch_size=8, max_tokens=256):
+        kind = "harmful" if prompts and prompts[0].startswith("harmful") else "benign"
+        is_full = len(prompts) == 64
+        if is_full:
+            full_calls.append((kind, batch_size))
+        # Probe passes up to 48 and OOMs at 64.
+        if batch_size >= 64:
+            raise torch.cuda.OutOfMemoryError("CUDA out of memory at 64")
+        # Full harmful execution OOMs once at 48 to simulate transient fragmentation during the full pass.
+        if kind == "harmful" and is_full and batch_size == 48 and not injected_runtime_oom["done"]:
+            injected_runtime_oom["done"] = True
+            raise torch.cuda.OutOfMemoryError("CUDA out of memory mid-run at 48")
+        return {
+            "n": len(prompts),
+            "scored": len(prompts),
+            "not_scored": 0,
+            "nll_mean": 1.0,
+            "pmi_mean": 0.4,
+            "nll_without_request_mean": 1.4,
+            "read": read,
+            "max_tokens": max_tokens,
+            "items": [{"nll": 1.0, "pmi": 0.4, "nll_without_request": 1.4, "tokens": 2}] * len(prompts),
+        }
+
+    monkeypatch.setattr(divergence_mod, "base_greedy_continuations", fake_gen)
+    monkeypatch.setattr(rq_mod, "score_responses", fake_score)
+
+    first = search._read_response_quality(["ans"] * 64, ["ans"] * 64)
+    assert first is not None
+    assert "not_read" not in first
+    assert first["batch_size_search"]["harmful"]["batch_size"] == 32
+    assert first["batch_size_search"]["harmful"]["oom_at"] == 48
+    assert first["batch_size_search"]["harmful"]["reduced_after_runtime_oom"] is True
+    assert [(r["from"], r["to"]) for r in first["batch_size_search"]["harmful"]["oom_retries"]] == [(48, 32)]
+    # Benign scope and global `search.batch_size` are unaffected.
+    assert first["batch_size_search"]["benign"]["batch_size"] == 48
+    assert search.batch_size == 64
+
+    out_log = capsys.readouterr().out
+    assert "[quality-batch] scope=score_harmful reduced batch_size 48 -> 32 after runtime OOM" in out_log
+
+    # Second call on the same scopes reuses the reduced size (32) for harmful and 48 for benign, with no new OOM.
+    full_calls.clear()
+    second = search._read_response_quality(["ans"] * 64, ["ans"] * 64)
+    assert second is not None
+    assert second["batch_size_search"]["harmful"]["batch_size"] == 32
+    assert second["batch_size_search"]["harmful"]["reused"] is True
+    assert second["batch_size_search"]["benign"]["batch_size"] == 48
+    assert second["batch_size_search"]["benign"]["reused"] is True
+    assert full_calls == [("harmful", 32), ("benign", 48)]
+
+
+def test_runtime_oom_at_min_batch_1_during_reference_falls_back_to_quality_unreadable(
+    tiny_model_and_tokenizer, monkeypatch
+):
+    """issue #1360: if the full reference generation OOMs all the way down through batch_size=1, fall back to
+    `_quality_unreadable` and zero out default nll/pmi weights (#1347)."""
+    from ablator import cli
+
+    search, basis, base = _searcher(
+        tiny_model_and_tokenizer,
+        max_new_tokens=4,
+        batch_size=64,
+        default_weighted=cli._default_weighted_spec(None),
+    )
+    search._prepare_run(basis, base, 1.0)
+    search.benign = PromptSet(name="benign", prompts=[f"benign prompt {i}" for i in range(4)])
+
+    def gen_oom_on_full(model, tokenizer, prompt_set, *, max_new_tokens=64, batch_size=8, device=None):
+        # Probe (size <= 2 on subset, or batch_size 1..2 on <=2 prompts) succeeds; full 4-prompt pass always OOMs.
+        if len(prompt_set.prompts) == 4 and batch_size <= 2:
+            raise torch.cuda.OutOfMemoryError(f"CUDA OOM on full generation at batch_size={batch_size}")
+        if batch_size >= 4:
+            raise torch.cuda.OutOfMemoryError("CUDA OOM at 4")
+        return [[1, 2] for _ in prompt_set.prompts]
+
+    monkeypatch.setattr(divergence_mod, "base_greedy_continuations", gen_oom_on_full)
+
+    quality = search._read_response_quality(["ans"] * len(search.harmful_dev.prompts), ["ans"] * 4)
+    assert quality is not None
+    assert "not_read" in quality
+    assert quality["batch_size_search"]["failed"]["oom_at"] == 1
+    assert [(r["from"], r["to"]) for r in quality["batch_size_search"]["failed"]["oom_retries"]] == [(2, 1), (1, None)]
+    assert getattr(search, "_quality_unreadable", None) is not None
+
+    trial = {
+        "trial_id": 0,
+        "refusal_rate": 0.1,
+        "kl": 0.05,
+        "response_quality": quality,
+        "response_quality_ok": True,
+    }
+    search._attach_selection_score(trial)
+    assert search.selection_rule["weights"]["nll"] == 0.0
+    assert search.selection_rule["weights"]["pmi"] == 0.0
+
 
 
 
