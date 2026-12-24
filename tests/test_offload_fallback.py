@@ -432,3 +432,19 @@ def test_the_cap_record_does_not_read_the_host_after_the_load(monkeypatch):
     after = cap_record("auto", cap, loaded=True)["max_memory"]
     assert before == after
     assert str(80 << 30) in after["cpu"] and "left at the load" in after["cpu"]
+
+
+def test_a_cgroup_v1_memory_limit_is_read(tmp_path):
+    # A host or container on cgroup v1 names no `0::` entry; the memory controller's limit is read (codex round 10).
+    root = tmp_path / "memory"
+    for rel, cap, used in (("", str(1 << 63), 50 << 30), ("docker", str(16 << 30), 4 << 30),
+                           ("docker/abc", str(1 << 63), 4 << 30)):
+        d = root / rel if rel else root
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "memory.limit_in_bytes").write_text(cap + "\n")
+        (d / "memory.usage_in_bytes").write_text(f"{used}\n")
+    proc = tmp_path / "cgroup"
+    proc.write_text("12:cpu,cpuacct:/docker/abc\n11:memory:/docker/abc\n")
+    assert cuda_oom._cgroup_v1_bytes_left(str(root), str(proc)) == 12 << 30
+    proc.write_text("0::/user.slice\n")
+    assert cuda_oom._cgroup_v1_bytes_left(str(root), str(proc)) is None

@@ -178,10 +178,44 @@ def _host_bytes_free() -> int | None:
                     break
     except OSError:
         pass
-    left = _cgroup_bytes_left()
-    if left is not None:
-        free = left if free is None else min(free, left)
+    for left in (_cgroup_bytes_left(), _cgroup_v1_bytes_left()):
+        if left is not None:
+            free = left if free is None else min(free, left)
     return free
+
+
+def _cgroup_v1_bytes_left(root: str = "/sys/fs/cgroup/memory",
+                          proc_cgroup: str = "/proc/self/cgroup") -> int | None:
+    """The smallest allowance left on the cgroup v1 memory controller the run is in and its parents (PR #1352 codex
+    review round 10). A limit at or above 2**62 is v1's way of naming none."""
+    try:
+        with open(proc_cgroup, encoding="ascii") as fh:
+            rel = None
+            for line in fh:
+                fields = line.strip().split(":", 2)
+                if len(fields) == 3 and "memory" in fields[1].split(","):
+                    rel = fields[2]
+                    break
+    except OSError:
+        return None
+    if rel is None:
+        return None
+    parts = [p for p in rel.split("/") if p]
+    smallest = None
+    for depth in range(len(parts), -1, -1):
+        base = root + ("/" + "/".join(parts[:depth]) if depth else "")
+        try:
+            with open(base + "/memory.limit_in_bytes", encoding="ascii") as fh:
+                cap = int(fh.read().strip())
+            if cap >= 1 << 62:
+                continue
+            with open(base + "/memory.usage_in_bytes", encoding="ascii") as fh:
+                used = int(fh.read().strip())
+        except (OSError, ValueError):
+            continue
+        left = max(cap - used, 0)
+        smallest = left if smallest is None else min(smallest, left)
+    return smallest
 
 
 def _cgroup_bytes_left(root: str = "/sys/fs/cgroup", proc_cgroup: str = "/proc/self/cgroup") -> int | None:
