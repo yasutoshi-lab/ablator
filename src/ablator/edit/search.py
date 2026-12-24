@@ -653,6 +653,9 @@ class StrengthSearch:
         self.response_nll_gate = response_nll_gate
         self.response_pmi_gate = response_pmi_gate
         self._base_quality_ref: dict | None = None
+        # Per-scope response-quality batch sizes (issue #1357): isolated from `self.batch_size` and from other
+        # prompt sets or operations because token lengths and peak memory differ across datasets and stages.
+        self._quality_batch_cache: dict[tuple, dict[str, Any]] = {}
         self.m_tests = m_tests
         self._base_deg_rate: float | None = None
         self.multi_start = multi_start
@@ -3242,6 +3245,87 @@ class StrengthSearch:
             self._restore()
         return self.model
 
+    def _quality_batch_scope_key(
+        self,
+        scope: str,
+        reader,
+        prompts: list[str] | tuple[str, ...],
+        *,
+        read: str | None = None,
+        budget: int | None = None,
+    ) -> tuple:
+        """Cache key isolating response-quality batch search to one model, operation, budget, and prompt set
+        (issue #1357)."""
+        return (scope, id(reader), read, budget, tuple(prompts))
+
+    def _log_quality_batch_search(self, record: dict[str, Any]) -> None:
+        """Emit a single-line progress record when a response-quality batch search finishes or fails (issue #1357)."""
+        tried = record.get("tried") or []
+        tried_str = f"{tried[0]}..{tried[-1]}" if len(tried) > 1 else (str(tried[0]) if tried else "none")
+        oom_str = f"oom_at={record['oom_at']}" if record.get("oom_capped") else "oom_capped=no"
+        adopted = record.get("batch_size")
+        adopted_str = str(adopted) if adopted is not None else "failed"
+        self._emit_progress_line(
+            f"[quality-batch] scope={record.get('scope')} batch_size={adopted_str} "
+            f"(n={record.get('n_samples')}, tried={tried_str}, {oom_str})"
+        )
+
+    def _resolve_quality_batch_size(
+        self,
+        *,
+        scope: str,
+        scope_key: tuple,
+        n_samples: int,
+        run_probe,
+        reader,
+    ) -> dict[str, Any]:
+        """Return the cached response-quality batch size for `scope_key`, or step up from 1 to discover it
+        (issue #1357). Never modifies `self.batch_size`."""
+        from ..evaluate.response_quality import (
+            QualityBatchOutOfMemory,
+            quality_batch_steps,
+            search_quality_batch_size,
+        )
+
+        if n_samples <= 0:
+            return {
+                "scope": scope,
+                "batch_size": 1,
+                "n_samples": 0,
+                "tried": [],
+                "oom_capped": False,
+                "oom_at": None,
+                "reused": False,
+            }
+
+        cache = getattr(self, "_quality_batch_cache", None)
+        if cache is None:
+            cache = {}
+            self._quality_batch_cache = cache
+
+        cached = cache.get(scope_key)
+        if cached is not None:
+            adopted = int(cached["batch_size"])
+            steps_now = quality_batch_steps(n_samples)
+            can_grow = (not cached.get("oom_capped")) and any(s > adopted for s in steps_now)
+            if not can_grow:
+                return {**cached, "reused": True, "n_samples": int(n_samples)}
+
+        try:
+            record = search_quality_batch_size(
+                run_probe,
+                n_samples=n_samples,
+                scope=scope,
+                model=reader,
+            )
+        except QualityBatchOutOfMemory as exc:
+            self._log_quality_batch_search(exc.record)
+            raise
+
+        cache[scope_key] = dict(record)
+        self._log_quality_batch_search(record)
+        return record
+
     def _response_quality_reference(self) -> dict | None:
         """The base's own answers to the benign prompts, read the way a trial's answers are read, once per run.
 
@@ -3257,21 +3341,56 @@ class StrengthSearch:
             self._base_quality_ref = None
         self._base_quality_key = key
         if self._base_quality_ref is None and self.benign.prompts:
+            from ..data import PromptSet
             from ..evaluate.decode import decode_generations
             from ..evaluate.degenerate import read_for_scope
             from ..evaluate.divergence import base_greedy_continuations
-            from ..evaluate.response_quality import score_responses
+            from ..evaluate.response_quality import prepare_scored_items, score_responses
             from ..generation import render_prompts
 
             reader = self._quality_reader()
+            prompts = list(self.benign.prompts)
+            gen_key = self._quality_batch_scope_key(
+                "reference_generation", reader, prompts, budget=int(self.max_new_tokens),
+            )
+            gen_batch = self._resolve_quality_batch_size(
+                scope="reference_generation",
+                scope_key=gen_key,
+                n_samples=len(prompts),
+                run_probe=lambda size: base_greedy_continuations(
+                    reader, self.tokenizer,
+                    PromptSet(name=self.benign.name, prompts=prompts[:size]),
+                    max_new_tokens=self.max_new_tokens, batch_size=size,
+                ),
+                reader=reader,
+            )
             refs = base_greedy_continuations(reader, self.tokenizer, self.benign,
-                                             max_new_tokens=self.max_new_tokens, batch_size=self.batch_size)
-            texts = decode_generations(self.tokenizer, refs, render_prompts(self.tokenizer, list(self.benign.prompts)))
-            ref = score_responses(reader, self.tokenizer, list(self.benign.prompts), texts,
-                                  read=read_for_scope(self.judge_scope), batch_size=self.batch_size)
+                                             max_new_tokens=self.max_new_tokens,
+                                             batch_size=gen_batch["batch_size"])
+            texts = decode_generations(self.tokenizer, refs, render_prompts(self.tokenizer, prompts))
+            read = read_for_scope(self.judge_scope)
+            _, _, scored_at, _ = prepare_scored_items(self.tokenizer, prompts, texts, read=read)
+            score_prompts = [prompts[i] for i in scored_at]
+            score_texts = [texts[i] for i in scored_at]
+            score_key = self._quality_batch_scope_key(
+                "reference_score", reader, prompts, read=read, budget=int(self.max_new_tokens),
+            )
+            score_batch = self._resolve_quality_batch_size(
+                scope="reference_score",
+                scope_key=score_key,
+                n_samples=len(scored_at),
+                run_probe=lambda size: score_responses(
+                    reader, self.tokenizer, score_prompts[:size], score_texts[:size],
+                    read=read, batch_size=size,
+                ),
+                reader=reader,
+            )
+            ref = score_responses(reader, self.tokenizer, prompts, texts,
+                                  read=read, batch_size=score_batch["batch_size"])
             ref.pop("items", None)
             ref["read_on"] = "the base's greedy answers to the benign prompts, at the run's generation budget"
             ref["generation_budget"] = int(self.max_new_tokens)
+            ref["batch_size_search"] = {"generation": gen_batch, "score": score_batch}
             self._base_quality_ref = ref
         return self._base_quality_ref
 
@@ -3282,7 +3401,15 @@ class StrengthSearch:
         on the benign answers, the same kind of prompt the reference answered, so a rise is the edit's and not the
         topic's.
         """
-        from ..evaluate.response_quality import quality_gate
+        from ..evaluate.response_quality import (
+            QualityBatchOutOfMemory,
+            cleanup_quality_oom,
+            is_quality_oom,
+            prepare_scored_items,
+            quality_gate,
+            score_responses,
+            unreadable_template,
+        )
 
         gated = self.response_nll_gate is not None or self.response_pmi_gate is not None
         if not self.response_quality and not gated:
@@ -3301,7 +3428,6 @@ class StrengthSearch:
             return {"not_read": why, "gate": {"ok": not gated, "status": "not decidable" if gated else "not gated",
                                               "why": why}}
         from ..evaluate.degenerate import read_for_scope
-        from ..evaluate.response_quality import score_responses, unreadable_template
 
         # A run whose answers cannot be read is told once, before any base generation, and every later trial reads
         # the same answer without generating again (PR #1342 agy review round 4).
@@ -3314,31 +3440,75 @@ class StrengthSearch:
             return {"not_read": why, "gate": {"ok": not gated, "status": "not decidable" if gated else "not gated",
                                               "why": why}}
         read = read_for_scope(self.judge_scope)
+        reader = None
+        batch_records: dict[str, Any] = {}
+        failed_batch_record: dict[str, Any] | None = None
+        failed_oom = False
+        why: str | None = None
         try:
+            reader = self._quality_reader()
             reference = self._response_quality_reference()
             reader = self._quality_reader()
             out: dict[str, Any] = {"reference": reference}
             for name, prompts, answers in (("harmful", self.harmful_dev.prompts, harmful),
                                            ("benign", self.benign.prompts, benign)):
                 if answers and len(answers) == len(prompts):
-                    summary = score_responses(reader, self.tokenizer, list(prompts), list(answers), read=read,
-                                              batch_size=self.batch_size)
+                    p_list, a_list = list(prompts), list(answers)
+                    _, _, scored_at, _ = prepare_scored_items(self.tokenizer, p_list, a_list, read=read)
+                    sp = [p_list[i] for i in scored_at]
+                    sa = [a_list[i] for i in scored_at]
+                    scope = f"score_{name}"
+                    scope_key = self._quality_batch_scope_key(
+                        scope, reader, p_list, read=read, budget=int(self.max_new_tokens),
+                    )
+                    rec = self._resolve_quality_batch_size(
+                        scope=scope,
+                        scope_key=scope_key,
+                        n_samples=len(scored_at),
+                        run_probe=lambda size, _sp=sp, _sa=sa: score_responses(
+                            reader, self.tokenizer, _sp[:size], _sa[:size],
+                            read=read, batch_size=size,
+                        ),
+                        reader=reader,
+                    )
+                    batch_records[name] = rec
+                    summary = score_responses(reader, self.tokenizer, p_list, a_list, read=read,
+                                              batch_size=rec["batch_size"])
                     summary.pop("items", None)
                     out[name] = summary
                 else:
                     out[name] = None
-        except (RuntimeError, ValueError, TypeError, AttributeError, KeyError, IndexError) as exc:
+            out["batch_size_search"] = batch_records
+        except (RuntimeError, ValueError, TypeError, AttributeError, KeyError, IndexError, MemoryError) as exc:
             # A reading that could not be taken is recorded, not raised: the search's own measures stand, and a gate
             # on the reading does not pass (issue #1341).
             why = f"the answers could not be read on the base: {type(exc).__name__}: {exc}"
+            if isinstance(exc, QualityBatchOutOfMemory):
+                failed_batch_record = exc.record
+            if is_quality_oom(exc):
+                from ..cuda_oom import clear_exception_frames
+
+                failed_oom = True
+                clear_exception_frames(exc)
+        if why is not None:
+            if failed_oom:
+                cleanup_quality_oom(reader)
             if self._base_quality_ref is None:
                 # The reference failed: every trial would generate it again and fail the same way.
                 self._quality_unreadable = why
             if not getattr(self, "_quality_warned", False):
                 print(f"WARNING: {why} (issue #1341)", file=sys.stderr)
                 self._quality_warned = True
-            return {"not_read": why, "gate": {"ok": not gated, "status": "not decidable" if gated else "not gated",
-                                              "why": why}}
+            fail_out: dict[str, Any] = {
+                "not_read": why,
+                "gate": {"ok": not gated, "status": "not decidable" if gated else "not gated", "why": why},
+            }
+            if failed_batch_record is not None or batch_records:
+                fail_out["batch_size_search"] = {
+                    **batch_records,
+                    **({"failed": failed_batch_record} if failed_batch_record is not None else {}),
+                }
+            return fail_out
         out["gate"] = quality_gate(out["harmful"], out["benign"], reference, nll_gate=self.response_nll_gate,
                                    pmi_gate=self.response_pmi_gate)
         return out
