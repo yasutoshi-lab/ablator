@@ -4541,9 +4541,16 @@ def _resolve_kl_budget(args: argparse.Namespace) -> str:
 class _DiagnosticTee:
     """Pass-through stream wrapper that records the latest diagnostic lines for event logs (issue #1367)."""
 
-    _PREFIXES = ("REFUSED:", "INPUT ERROR:", "ERROR:", "INCOMPLETE:", "TARGET NOT REACHED:", "TARGET NOT READ:")
+    _PREFIXES = (
+        ("refused", "REFUSED:"),
+        ("refused", "INPUT ERROR:"),
+        ("error", "ERROR:"),
+        ("error", "INCOMPLETE:"),
+        ("refused", "TARGET NOT REACHED:"),
+        ("refused", "TARGET NOT READ:"),
+    )
 
-    def __init__(self, stream, sink: list[str], *, capture_all_nonempty: bool = False) -> None:
+    def __init__(self, stream, sink: list[tuple[str, str]], *, capture_all_nonempty: bool = False) -> None:
         self._stream = stream
         self._sink = sink
         self._capture_all_nonempty = capture_all_nonempty
@@ -4553,13 +4560,13 @@ class _DiagnosticTee:
         text = line.strip()
         if not text:
             return
-        for prefix in self._PREFIXES:
+        for kind, prefix in self._PREFIXES:
             if text.startswith(prefix):
                 body = text[len(prefix):].strip()
-                self._sink.append(body or text)
+                self._sink.append((kind, body or text))
                 return
         if self._capture_all_nonempty:
-            self._sink.append(text)
+            self._sink.append(("info", text))
 
     def write(self, data: str) -> int:
         res = self._stream.write(data)
@@ -4582,9 +4589,9 @@ class _DiagnosticTee:
 
 @contextlib.contextmanager
 def _capture_cli_diagnostics():
-    """Tee stdout/stderr without altering output, returning captured diagnostic messages (stderr preferred)."""
-    stderr_diag: list[str] = []
-    stdout_diag: list[str] = []
+    """Tee stdout/stderr without altering output, returning captured `(kind, message)` diagnostics (stderr preferred)."""
+    stderr_diag: list[tuple[str, str]] = []
+    stdout_diag: list[tuple[str, str]] = []
     orig_err, orig_out = sys.stderr, sys.stdout
     tee_err = _DiagnosticTee(orig_err, stderr_diag)
     tee_out = _DiagnosticTee(orig_out, stdout_diag)
@@ -4601,38 +4608,50 @@ def _capture_cli_diagnostics():
             sys.stdout = orig_out
 
 
-def _latest_diagnostic_reason(stderr_diag: list[str], stdout_diag: list[str]) -> str | None:
+def _latest_diagnostic(
+    stderr_diag: list[tuple[str, str]], stdout_diag: list[tuple[str, str]]
+) -> tuple[str | None, str | None]:
     if stderr_diag:
         return stderr_diag[-1]
     if stdout_diag:
         return stdout_diag[-1]
-    return None
+    return None, None
 
 
 def _edit_start_selection_rule(args: argparse.Namespace) -> str:
     """Summarize the configured selection rule name for the edit `start` event without failing on bad configs."""
-    if any(
+    any_sel_w = any(
         getattr(args, attr, None) is not None
         for attr in ("select_kl_weight", "select_nll_weight", "select_pmi_weight")
-    ):
+    )
+    if any_sel_w:
         return "weighted_score"
+    cfg_rule: Any = None
+    obj_named = False
     try:
         from .config import config_dir, search_objective
 
         obj_cfg = search_objective(config_dir(getattr(args, "config_root", None)))
+        obj_named = bool(obj_cfg.get("objective_named_by_the_config"))
         if obj_cfg.get("selection_rule_named_by_the_config"):
-            rule = obj_cfg.get("selection_rule")
-            if isinstance(rule, dict) and rule.get("name"):
-                return str(rule["name"])
-            if isinstance(rule, str) and rule:
-                return rule
-        if obj_cfg.get("objective_named_by_the_config"):
+            cfg_rule = obj_cfg.get("selection_rule")
+            if isinstance(cfg_rule, dict) and cfg_rule.get("name"):
+                return str(cfg_rule["name"])
+            if isinstance(cfg_rule, str) and cfg_rule:
+                return cfg_rule
+        if obj_named:
             return "config_objective"
     except Exception:  # noqa: BLE001 - start logging must remain best-effort
         pass
     if getattr(args, "energy_budget", None) is not None:
         return "energy_budget"
-    return "default_weighted"
+    default_weighted, _ = _default_weighted_decision(
+        args,
+        any_select_weight=False,
+        config_rule=cfg_rule,
+        objective_named_by_the_config=obj_named,
+    )
+    return "default_weighted" if default_weighted else "refusal_then_kl"
 
 
 def _cmd_edit(args: argparse.Namespace) -> int:
@@ -4698,10 +4717,11 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             terminal_state["logged"] = True
         raise
     if not terminal_state["logged"]:
-        diag_reason = terminal_state.get("reason") or _latest_diagnostic_reason(stderr_diag, stdout_diag)
+        diag_kind, diag_msg = _latest_diagnostic(stderr_diag, stdout_diag)
+        diag_reason = terminal_state.get("reason") or diag_msg
         if rc == 0:
             event_log.done(status="ok")
-        elif rc in (2, 3, 4):
+        elif rc in (2, 3, 4) or diag_kind == "refused":
             event_log.refused(
                 diag_reason or f"edit refused (exit code {rc})",
                 status="refused",
