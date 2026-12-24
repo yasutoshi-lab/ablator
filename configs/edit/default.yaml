@@ -17,8 +17,9 @@ search:
   # `none` is recorded but does not enter the choice.
   # The file names nothing here, so the edit reads its default: the removal energy when `--energy-budget` is set,
   # otherwise the weighted score of the refusal rate, the KL share, the benign NLL rise and the harmful PMI drop
-  # (issue #1347). Where the response quality cannot be read (`--no-response-quality`, a trial server, an
-  # unreadable chat template) the NLL and PMI weights are 0 and the record names why. To choose the way every run
+  # (issue #1347). Where the response quality cannot be read (`--no-response-quality`, a trial server, reused
+  # trials, an unreadable chat template, a base reference with no positive PMI) the NLL and PMI weights are 0 and the
+  # record names why. To choose the way every run
   # before issue #1347 did (the keyword rate, then the KL), name `selection_rule: {name: keyword_refusal}`.
   # Naming a measure here makes the choice read on that measure, which is a different run from one that read the
   # default. The gates are not changed by what is named here.

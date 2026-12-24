@@ -4227,14 +4227,22 @@ def _default_weighted_decision(args: argparse.Namespace, *, any_select_weight: b
     the response quality does not refuse the run, as a weighted score the call named does: the NLL and PMI weights
     are set to 0 there, and the reason is returned for the record. The tokenizer check runs after the model loads.
     """
+    kl_budget = getattr(args, "kl_budget", None)
+    # A KL budget of 0 or less leaves the weighted score's KL share unreadable, so such a run keeps the rule every
+    # recorded run used (PR #1350 codex review round 1).
+    budget_ok = isinstance(kl_budget, (int, float)) and not isinstance(kl_budget, bool) and kl_budget > 0
     applies = (not any_select_weight and config_rule is None and not objective_named_by_the_config
-               and getattr(args, "energy_budget", None) is None)
+               and getattr(args, "energy_budget", None) is None and budget_ok)
     if not applies:
         return False, None
     if getattr(args, "no_response_quality", False):
         return True, "--no-response-quality switches the response quality reading off"
     if getattr(args, "trial_generation_server", None):
         return True, "a trial server generates the answers, and the response quality is read on the local base"
+    if getattr(args, "reuse_trials_from", None):
+        # A reused trial may carry no response quality, and a score that leaves it unread would keep it out of the
+        # choice against the trials measured now (PR #1350 agy review round 1).
+        return True, "--reuse-trials-from reads trials an earlier run measured, which may carry no response quality"
     if (getattr(args, "base_reading", "resident") == "precomputed"
             and (getattr(args, "disclaimer_split", False) or getattr(args, "taxonomy_split", False))):
         return True, ("--base-reading precomputed cannot read the response quality of a later stage of "
