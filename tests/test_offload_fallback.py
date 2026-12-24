@@ -301,7 +301,10 @@ def test_the_cap_record_names_the_retry_map(monkeypatch):
     retry = cap_record("cuda:1", cap, loaded=True)
     monkeypatch.delenv(cuda_oom.FALLBACK_ENV)
     named = cap_record("cuda:1", cap, loaded=True)
-    assert retry["device"] == "auto" and retry["max_memory"] == {1: 28 << 30, "cpu": 80 << 30}
+    assert retry["device"] == "auto" and retry["max_memory"][1] == 28 << 30
+    # The CPU side is named as the rule it was bounded by at the load (codex round 9).
+    assert "host memory left at the load" in retry["max_memory"]["cpu"]
+    assert str(80 << 30) in retry["max_memory"]["cpu"]
     assert retry["cap_enforced_by_the_device_map"] is True
     assert named["device"] == "cuda:1" and named["cap_enforced_by_the_device_map"] is False
 
@@ -412,3 +415,20 @@ def test_the_cap_record_names_the_gpu_only_budget(monkeypatch):
     assert row["max_memory"]["cpu"] == 0 and row["cap_enforced_by_the_device_map"] is True
     monkeypatch.delenv(cuda_oom.GPU_ONLY_ENV)
     assert cap_record("auto", None, loaded=True)["max_memory"] is None
+
+
+def test_the_cap_record_does_not_read_the_host_after_the_load(monkeypatch):
+    # The host memory left after the load is smaller than at it; the record names the rule, not a number read now
+    # (PR #1352 codex and agy review round 9).
+    from ablator.provenance import cap_record
+
+    _cuda(monkeypatch)
+    monkeypatch.delenv(cuda_oom.GPU_ONLY_ENV, raising=False)
+    monkeypatch.setenv(cuda_oom.FALLBACK_ENV, "eval ran out of GPU memory")
+    cap = {0: 28 << 30, "cpu": 80 << 30}
+    monkeypatch.setattr(cuda_oom, "_host_bytes_free", lambda: 100 << 30)
+    before = cap_record("auto", cap, loaded=True)["max_memory"]
+    monkeypatch.setattr(cuda_oom, "_host_bytes_free", lambda: 11 << 30)
+    after = cap_record("auto", cap, loaded=True)["max_memory"]
+    assert before == after
+    assert str(80 << 30) in after["cpu"] and "left at the load" in after["cpu"]
