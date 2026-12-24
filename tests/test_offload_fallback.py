@@ -638,18 +638,30 @@ def test_disk_offload_is_refused_when_disallowed_and_allowed_on_opt_in(monkeypat
     with pytest.raises(cuda_oom.DiskOffloadNotAllowed):
         cuda_oom.load_checked(_need_folder, gpu_only=False)
 
+    # Unrelated ValueErrors whose path happens to contain 'disk' or 'offload' are not misclassified (agy round 1).
+    def _unrelated_path_error():
+        raise ValueError("Unrecognized model in /mnt/disk1/issue-1353-no-disk-offload/custom")
+
+    with pytest.raises(ValueError) as unrelated_info:
+        cuda_oom.load_checked(_unrelated_path_error, gpu_only=False)
+    assert not isinstance(unrelated_info.value, cuda_oom.DiskOffloadNotAllowed)
+
     # GPU-only first attempt still triggers GpuOnlyLoadDoesNotFit so run.sh retries with CPU offload.
     with pytest.raises(cuda_oom.GpuOnlyLoadDoesNotFit):
         cuda_oom.load_checked(lambda: _FakeModel({"a": 0, "b": "disk"}), gpu_only=True)
 
-    # Explicit opt-in allows disk offload.
+    # Explicit opt-in allows disk offload and supplies a per-load offload_folder (codex round 1).
     monkeypatch.setenv(cuda_oom.ALLOW_DISK_OFFLOAD_ENV, "1")
     allowed = cuda_oom.load_checked(lambda: _FakeModel({"a": 0, "b": "disk"}), gpu_only=False)
     assert allowed.hf_device_map["b"] == "disk"
+    f1, f2 = cuda_oom.disk_offload_folder(), cuda_oom.disk_offload_folder()
+    assert f1 and f2 and f1 != f2
 
     # Direct CLI/library calls without NO_DISK_OFFLOAD_ENV still allow disk offload.
     monkeypatch.delenv(cuda_oom.ALLOW_DISK_OFFLOAD_ENV)
     monkeypatch.delenv(cuda_oom.NO_DISK_OFFLOAD_ENV)
+    monkeypatch.delenv(cuda_oom.OFFLOAD_FOLDER_ENV, raising=False)
+    assert cuda_oom.disk_offload_folder() is None
     direct = cuda_oom.load_checked(lambda: _FakeModel({"a": 0, "b": "disk"}), gpu_only=False)
     assert direct.hf_device_map["b"] == "disk"
 

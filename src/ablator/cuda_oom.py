@@ -26,6 +26,7 @@ FALLBACK_STATE_FILE_ENV = "ABULATOR_OFFLOAD_FALLBACK_STATE_FILE"
 # --allow-disk-offload or ABULATOR_ALLOW_DISK_OFFLOAD=1.
 NO_DISK_OFFLOAD_ENV = "ABULATOR_NO_DISK_OFFLOAD"
 ALLOW_DISK_OFFLOAD_ENV = "ABULATOR_ALLOW_DISK_OFFLOAD"
+OFFLOAD_FOLDER_ENV = "ABULATOR_OFFLOAD_FOLDER"
 
 
 class GpuOnlyLoadDoesNotFit(RuntimeError):
@@ -40,10 +41,33 @@ def gpu_only_requested() -> bool:
     return (os.environ.get(GPU_ONLY_ENV) or "").strip() == "1"
 
 
+def disk_offload_allowed() -> bool:
+    return (os.environ.get(ALLOW_DISK_OFFLOAD_ENV) or "").strip() == "1"
+
+
 def disk_offload_disallowed() -> bool:
-    if (os.environ.get(ALLOW_DISK_OFFLOAD_ENV) or "").strip() == "1":
+    if disk_offload_allowed():
         return False
     return (os.environ.get(NO_DISK_OFFLOAD_ENV) or "").strip() == "1"
+
+
+def disk_offload_folder() -> str | None:
+    """A per-load offload folder when disk offload is explicitly opted in (PR #1354 codex review round 1).
+
+    Each load gets its own temporary subdirectory (cleaned up at process exit) so two models loaded in the same
+    process (such as base and edited) cannot overwrite each other's offloaded tensors."""
+    base = (os.environ.get(OFFLOAD_FOLDER_ENV) or "").strip() or None
+    if not (disk_offload_allowed() or base):
+        return None
+    import atexit
+    import shutil
+    import tempfile
+
+    if base:
+        os.makedirs(base, exist_ok=True)
+    path = tempfile.mkdtemp(prefix="ablator-offload-", dir=base)
+    atexit.register(shutil.rmtree, path, ignore_errors=True)
+    return path
 
 
 def offload_fallback_reason() -> str | None:
@@ -259,6 +283,19 @@ def _gpu_bounded_now(cap):
 GPU_ONLY_BUDGET_RECORD = {"cpu": 0, "cuda": "each card's free memory at the load, less a twentieth of the card"}
 
 
+def _is_disk_offload_value_error(exc: ValueError) -> bool:
+    """True when transformers/accelerate refused the load because weights would be dispatched to disk without an
+    `offload_folder`, avoiding unrelated ValueErrors whose model path happens to contain 'disk' or 'offload'
+    (PR #1354 agy review round 1)."""
+    text = str(exc).lower()
+    return ("offload_folder" in text
+            or "offload_dir" in text
+            or "to the disk" in text
+            or "on the disk" in text
+            or "dispatched to disk" in text
+            or "offload to disk" in text)
+
+
 def load_checked(load, gpu_only: bool):
     """Run `load()`, turn a GPU-only spill into `GpuOnlyLoadDoesNotFit`, and refuse silent disk offload when
     `ABULATOR_NO_DISK_OFFLOAD=1` (issues #1349, #1353).
@@ -270,12 +307,11 @@ def load_checked(load, gpu_only: bool):
     try:
         model = load()
     except ValueError as exc:
-        text = str(exc).lower()
-        if gpu_only and ("offload" in text or "disk" in text):
+        if gpu_only and _is_disk_offload_value_error(exc):
             raise GpuOnlyLoadDoesNotFit(
                 f"the whole model was asked on the GPU ({GPU_ONLY_ENV}=1), and the load would put weights on disk: "
                 f"{exc}") from exc
-        if disallow_disk and ("offload" in text or "disk" in text):
+        if disallow_disk and _is_disk_offload_value_error(exc):
             raise DiskOffloadNotAllowed(
                 f"the weights did not fit in GPU + CPU memory and would spill to disk ({NO_DISK_OFFLOAD_ENV}=1): "
                 f"{exc}. Pass --allow-disk-offload to run.sh (or set {ALLOW_DISK_OFFLOAD_ENV}=1) to enable disk "

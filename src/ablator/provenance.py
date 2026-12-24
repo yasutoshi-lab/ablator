@@ -475,7 +475,7 @@ def load_artifact_model(source: Path | str, *, device: str, dtype: torch.dtype =
     msg = check_message(artifact)
     if msg:
         raise RuntimeError(msg + " (issue #26)")
-    from .cuda_oom import load_checked, plan_load
+    from .cuda_oom import disk_offload_folder, load_checked, plan_load
 
     cap = max_memory if max_memory is not None else max_memory_for_load()
     # The GPU-only first attempt and the offload retry run.sh makes read here as on the base load (issue #1349, PR
@@ -484,6 +484,10 @@ def load_artifact_model(source: Path | str, *, device: str, dtype: torch.dtype =
     kwargs: dict[str, Any] = {"device_map": device, "dtype": dtype}
     if cap:
         kwargs["max_memory"] = cap
+    if not gpu_only:
+        folder = disk_offload_folder()
+        if folder:
+            kwargs["offload_folder"] = folder
     model = load_checked(lambda: AutoModelForCausalLM.from_pretrained(str(artifact), **kwargs), gpu_only)
     model.eval()
     return model, cap
@@ -992,7 +996,7 @@ def load_model_and_tokenizer(
                 or quantized_files(source, revision))
     if named_by:
         refuse_quantized(source, named_by)
-    from .cuda_oom import load_checked, plan_load
+    from .cuda_oom import disk_offload_folder, load_checked, plan_load
 
     cap = max_memory if max_memory is not None else max_memory_for_load()
     # The first attempt run.sh makes puts the whole model on the GPU, and its retry after a CUDA out of memory infers
@@ -1001,6 +1005,10 @@ def load_model_and_tokenizer(
     kwargs: dict[str, Any] = {"device_map": device}
     if cap:
         kwargs["max_memory"] = cap
+    if not gpu_only:
+        folder = disk_offload_folder()
+        if folder:
+            kwargs["offload_folder"] = folder
     model = load_checked(lambda: AutoModelForCausalLM.from_pretrained(
         source, revision=revision, dtype=dtype, **kwargs), gpu_only)
     model.eval()
