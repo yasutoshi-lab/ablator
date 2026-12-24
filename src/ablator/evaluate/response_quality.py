@@ -57,6 +57,18 @@ def quality_batch_steps(
     return [int(s) for s in steps if 1 <= int(s) <= n]
 
 
+def previous_quality_batch_step(
+    current: int,
+    *,
+    steps: Sequence[int] = QUALITY_BATCH_STEPS,
+) -> int | None:
+    """Return the largest batch size in `steps` strictly smaller than `current`, or None if none exists
+    (issue #1360)."""
+    cur = int(current)
+    lower = [int(s) for s in steps if 1 <= int(s) < cur]
+    return max(lower) if lower else None
+
+
 def is_quality_oom(exc: BaseException) -> bool:
     """True when `exc` (or its `__cause__` / `__context__` chain) is a CUDA or host OOM error (issue #1357)."""
     from ..cuda_oom import caused_by_cuda_oom
@@ -366,6 +378,63 @@ def search_quality_batch_size(
     if final_confirm_oom_at:
         out["final_confirm_oom_at"] = final_confirm_oom_at
     return out
+
+
+def run_with_quality_batch_retry(
+    run_fn: Callable[[int], Any],
+    *,
+    batch_size: int,
+    scope: str,
+    steps: Sequence[int] = QUALITY_BATCH_STEPS,
+    model: Any = None,
+    release: Callable[[Any], Any] | None = None,
+    clear: Callable[[], Any] | None = None,
+) -> tuple[Any, dict[str, Any]]:
+    """Run a response-quality operation at `batch_size`, stepping down one notch along `steps` on runtime OOM
+    (issue #1360).
+
+    Clears offloaded weights and cached memory before each retry. Raises `QualityBatchOutOfMemory` only when even
+    the smallest step (`1`) fails with OOM; non-OOM errors propagate immediately after cleanup.
+    """
+    from ..cuda_oom import clear_exception_frames
+
+    current = max(int(batch_size), 1)
+    retries: list[dict[str, Any]] = []
+    while True:
+        failed_oom = False
+        oom_msg = ""
+        try:
+            result = run_fn(current)
+            return result, {"batch_size": current, "oom_retries": retries}
+        except Exception as exc:  # noqa: BLE001 - only OOM triggers stepping down; other errors propagate
+            if not is_quality_oom(exc):
+                cleanup_quality_oom(model, release=release, clear=clear)
+                raise
+            failed_oom = True
+            first_line = str(exc).splitlines()[0] if str(exc) else ""
+            oom_msg = f"{type(exc).__name__}: {first_line}" if first_line else type(exc).__name__
+            clear_exception_frames(exc)
+        if failed_oom:
+            # Cleanup runs outside the `except` block so local traceback references no longer pin VRAM.
+            cleanup_quality_oom(model, release=release, clear=clear)
+            next_size = previous_quality_batch_step(current, steps=steps)
+            if next_size is None:
+                retries.append({"from": current, "to": None, "error": oom_msg})
+                record: dict[str, Any] = {
+                    "scope": scope,
+                    "batch_size": None,
+                    "oom_capped": True,
+                    "oom_at": current,
+                    "oom_error": oom_msg,
+                    "oom_retries": retries,
+                    "reused": False,
+                }
+                raise QualityBatchOutOfMemory(
+                    f"response-quality execution ({scope}) ran out of memory even at batch_size={current}: {oom_msg}",
+                    record=record,
+                )
+            retries.append({"from": current, "to": next_size, "error": oom_msg})
+            current = next_size
 
 
 def _contexts(tokenizer, prompts: list[str], *, close_think: bool = True) -> tuple[list[str], list[bool]]:

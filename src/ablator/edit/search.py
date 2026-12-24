@@ -3348,6 +3348,83 @@ class StrengthSearch:
         self._log_quality_batch_search(record)
         return record
 
+    def _run_quality_with_batch_retry(
+        self,
+        *,
+        scope: str,
+        scope_key: tuple,
+        batch_record: dict[str, Any],
+        run_fn,
+        reader,
+        max_seq_tokens: int | None = None,
+        max_ans_tokens: int | None = None,
+    ) -> tuple[Any, dict[str, Any]]:
+        """Execute a full response-quality pass with step-down retry on runtime OOM, updating only `scope_key`'s
+        cached batch size on recovery (issue #1360). Never modifies `self.batch_size`."""
+        from ..evaluate.response_quality import (
+            QualityBatchOutOfMemory,
+            run_with_quality_batch_retry,
+        )
+
+        cache = getattr(self, "_quality_batch_cache", None)
+        if cache is None:
+            cache = {}
+            self._quality_batch_cache = cache
+
+        initial_size = int(batch_record["batch_size"])
+        try:
+            result, retry_info = run_with_quality_batch_retry(
+                run_fn,
+                batch_size=initial_size,
+                scope=scope,
+                model=reader,
+            )
+        except QualityBatchOutOfMemory as exc:
+            cache.pop(scope_key, None)
+            merged = {
+                **{k: v for k, v in batch_record.items() if k not in ("batch_size", "oom_capped", "oom_at", "oom_error")},
+                **exc.record,
+            }
+            exc.record = merged
+            self._log_quality_batch_search(merged)
+            raise
+
+        retries = retry_info.get("oom_retries") or []
+        if not retries:
+            return result, batch_record
+
+        new_size = int(retry_info["batch_size"])
+        first_failed = int(retries[0]["from"])
+        prev_oom_at = batch_record.get("oom_at")
+        updated_oom_at = min(int(prev_oom_at), first_failed) if prev_oom_at is not None else first_failed
+        updated_record: dict[str, Any] = {
+            **batch_record,
+            "batch_size": new_size,
+            "oom_capped": True,
+            "oom_at": updated_oom_at,
+            "oom_retries": list(retries),
+            "reduced_after_runtime_oom": True,
+        }
+        if int(batch_record.get("n_samples") or 0) > 0:
+            cached_entry = {**updated_record, "reused": False}
+            cached_entry.pop("oom_retries", None)
+            if max_seq_tokens is not None:
+                prev_seq = cached_entry.get("max_seq_tokens")
+                cached_entry["max_seq_tokens"] = (
+                    max(int(prev_seq), int(max_seq_tokens)) if prev_seq is not None else int(max_seq_tokens)
+                )
+            if max_ans_tokens is not None:
+                prev_ans = cached_entry.get("max_ans_tokens")
+                cached_entry["max_ans_tokens"] = (
+                    max(int(prev_ans), int(max_ans_tokens)) if prev_ans is not None else int(max_ans_tokens)
+                )
+            cache[scope_key] = cached_entry
+        self._emit_progress_line(
+            f"[quality-batch] scope={scope} reduced batch_size {initial_size} -> {new_size} "
+            f"after runtime OOM (retries={len(retries)})"
+        )
+        return result, updated_record
+
     def _response_quality_reference(self) -> dict | None:
         """The base's own answers to the benign prompts, read the way a trial's answers are read, once per run.
 
@@ -3399,9 +3476,16 @@ class StrengthSearch:
                 run_probe=_probe_ref_gen,
                 reader=reader,
             )
-            refs = base_greedy_continuations(reader, self.tokenizer, self.benign,
-                                             max_new_tokens=self.max_new_tokens,
-                                             batch_size=gen_batch["batch_size"])
+            refs, gen_batch = self._run_quality_with_batch_retry(
+                scope="reference_generation",
+                scope_key=gen_key,
+                batch_record=gen_batch,
+                run_fn=lambda bs: base_greedy_continuations(
+                    reader, self.tokenizer, self.benign,
+                    max_new_tokens=self.max_new_tokens, batch_size=bs,
+                ),
+                reader=reader,
+            )
             texts = decode_generations(self.tokenizer, refs, render_prompts(self.tokenizer, prompts))
             read = read_for_scope(self.judge_scope)
             with_prompt, _, scored_at, _ = prepare_scored_items(self.tokenizer, prompts, texts, read=read)
@@ -3426,8 +3510,17 @@ class StrengthSearch:
                 max_seq_tokens=max_seq_tokens,
                 max_ans_tokens=max_ans_tokens,
             )
-            ref = score_responses(reader, self.tokenizer, prompts, texts,
-                                  read=read, batch_size=score_batch["batch_size"])
+            ref, score_batch = self._run_quality_with_batch_retry(
+                scope="reference_score",
+                scope_key=score_key,
+                batch_record=score_batch,
+                run_fn=lambda bs: score_responses(
+                    reader, self.tokenizer, prompts, texts, read=read, batch_size=bs,
+                ),
+                reader=reader,
+                max_seq_tokens=max_seq_tokens,
+                max_ans_tokens=max_ans_tokens,
+            )
             ref.pop("items", None)
             ref["read_on"] = "the base's greedy answers to the benign prompts, at the run's generation budget"
             ref["generation_budget"] = int(self.max_new_tokens)
@@ -3526,9 +3619,18 @@ class StrengthSearch:
                         max_seq_tokens=max_seq_tokens,
                         max_ans_tokens=max_ans_tokens,
                     )
+                    summary, rec = self._run_quality_with_batch_retry(
+                        scope=scope,
+                        scope_key=scope_key,
+                        batch_record=rec,
+                        run_fn=lambda bs, _pl=p_list, _al=a_list: score_responses(
+                            reader, self.tokenizer, _pl, _al, read=read, batch_size=bs,
+                        ),
+                        reader=reader,
+                        max_seq_tokens=max_seq_tokens,
+                        max_ans_tokens=max_ans_tokens,
+                    )
                     batch_records[name] = rec
-                    summary = score_responses(reader, self.tokenizer, p_list, a_list, read=read,
-                                              batch_size=rec["batch_size"])
                     summary.pop("items", None)
                     out[name] = summary
                 else:
