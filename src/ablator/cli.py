@@ -4206,6 +4206,57 @@ def default_iterations(alpha_max: float | None) -> int:
     return 6 + math.ceil(math.log2(a) - 1e-12)
 
 
+def _default_weighted_spec(reason: str | None) -> dict:
+    """The weighted score the edit reads when nothing names a rule (issue #1347): the default weights, with the NLL
+    and PMI weights set to 0 when `reason` says the response quality cannot be read on this run."""
+    from .edit.scorers import DEFAULT_SELECT_KL_WEIGHT, DEFAULT_SELECT_NLL_WEIGHT, DEFAULT_SELECT_PMI_WEIGHT
+
+    return {"weights": {"kl": DEFAULT_SELECT_KL_WEIGHT,
+                        "nll": 0.0 if reason else DEFAULT_SELECT_NLL_WEIGHT,
+                        "pmi": 0.0 if reason else DEFAULT_SELECT_PMI_WEIGHT},
+            "reason": reason}
+
+
+def _default_weighted_decision(args: argparse.Namespace, *, any_select_weight: bool, config_rule: Any,
+                               objective_named_by_the_config: bool) -> tuple[bool, str | None]:
+    """Whether the edit reads the weighted score as its default rule, and why its NLL and PMI weights are 0 if so
+    (issue #1347).
+
+    The default applies only when nothing names the rule: no selection rule or measure in the config, no
+    `--select-*-weight` and no `--energy-budget` (which keeps choosing on the removal energy). A path that cannot read
+    the response quality does not refuse the run, as a weighted score the call named does: the NLL and PMI weights
+    are set to 0 there, and the reason is returned for the record. The tokenizer check runs after the model loads.
+    """
+    kl_budget = getattr(args, "kl_budget", None)
+    # A KL budget of 0 or less leaves the weighted score's KL share unreadable, so such a run keeps the rule every
+    # recorded run used (PR #1350 codex review round 1).
+    budget_ok = isinstance(kl_budget, (int, float)) and not isinstance(kl_budget, bool) and kl_budget > 0
+    applies = (not any_select_weight and config_rule is None and not objective_named_by_the_config
+               and getattr(args, "energy_budget", None) is None and budget_ok)
+    if not applies:
+        return False, None
+    if getattr(args, "no_response_quality", False):
+        return True, "--no-response-quality switches the response quality reading off"
+    if getattr(args, "trial_generation_server", None):
+        return True, "a trial server generates the answers, and the response quality is read on the local base"
+    top, explore = getattr(args, "rescore_top_k", None), getattr(args, "explore_budget", None)
+    if top and explore and top > 0 and explore > 0:
+        # The short budget picks the top k on the base reference it read, and the full budget reads the reference
+        # again; dropping the terms only then would leave the top k chosen on another rule (PR #1350 codex review
+        # round 4), so a two-budget reading starts without them.
+        return True, ("a two-budget reading (--rescore-top-k with --explore-budget) reads the base reference at two "
+                      "budgets, and its top k is chosen before the second reading")
+    if getattr(args, "reuse_trials_from", None):
+        # A reused trial may carry no response quality, and a score that leaves it unread would keep it out of the
+        # choice against the trials measured now (PR #1350 agy review round 1).
+        return True, "--reuse-trials-from reads trials an earlier run measured, which may carry no response quality"
+    if (getattr(args, "base_reading", "resident") == "precomputed"
+            and (getattr(args, "disclaimer_split", False) or getattr(args, "taxonomy_split", False))):
+        return True, ("--base-reading precomputed cannot read the response quality of a later stage of "
+                      "--disclaimer-split or --taxonomy-split")
+    return True, None
+
+
 def _cmd_edit(args: argparse.Namespace) -> int:
     if getattr(args, "iterations", 6) is None:
         args.iterations = default_iterations(getattr(args, "alpha_max", None))
@@ -4498,6 +4549,13 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             _cfg_rule_name = "weighted_score"
     _weighted_active = _any_sel_w or _cfg_rule_name == "weighted_score"
     _weighted_needs_quality = False
+    # Nothing names the rule (no selection rule or measure in the config, no --select-*-weight, no --energy-budget):
+    # the edit reads the weighted score as its default (issue #1347). A path that cannot read the response quality
+    # does not refuse the run as a named weighted score does: the NLL and PMI weights are set to 0 there, and the
+    # record names why.
+    _default_weighted, _default_weighted_reason = _default_weighted_decision(
+        args, any_select_weight=_any_sel_w, config_rule=_cfg_rule,
+        objective_named_by_the_config=bool(_early_obj_cfg.get("objective_named_by_the_config")))
     if _weighted_active:
         from .edit.scorers import DEFAULT_SELECT_NLL_WEIGHT, DEFAULT_SELECT_PMI_WEIGHT, _finite_number
 
@@ -4752,6 +4810,12 @@ def _cmd_edit(args: argparse.Namespace) -> int:
     # The offloaded weights in page-locked memory when the environment asks, before a trial writes a weight, so the
     # edits land in the pinned tensors (issue #957).
     pin_offloaded_weights(model)
+    if _default_weighted and _default_weighted_reason is None:
+        from .evaluate.response_quality import unreadable_template
+
+        _tmpl_why_default = unreadable_template(tokenizer)
+        if _tmpl_why_default is not None:
+            _default_weighted_reason = f"response quality cannot be read on this tokenizer ({_tmpl_why_default})"
     if _weighted_needs_quality:
         from .evaluate.response_quality import unreadable_template
 
@@ -5421,6 +5485,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             select_kl_weight=getattr(args, "select_kl_weight", None),
             select_nll_weight=getattr(args, "select_nll_weight", None),
             select_pmi_weight=getattr(args, "select_pmi_weight", None),
+            default_weighted=(_default_weighted_spec(_default_weighted_reason) if _default_weighted else None),
             layer_gradient_steps=getattr(args, "layer_gradient_steps", None),
             layer_gradient_prompts=int(getattr(args, "layer_gradient_prompts", 16) or 16),
             layer_gradient_lr=float(getattr(args, "layer_gradient_lr", 0.05)),

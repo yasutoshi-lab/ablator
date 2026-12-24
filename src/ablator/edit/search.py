@@ -559,6 +559,11 @@ class StrengthSearch:
         layer_gradient_prompts: int = 16,
         layer_gradient_lr: float = 0.05,
         layer_gradient_batch_size: int | None = None,
+        # The weighted score the edit command reads as its default rule when neither the config nor the call named a
+        # rule, a measure, a selection weight or an energy budget (issue #1347): `{"weights": {...}, "reason": ...}`,
+        # where `reason` says why the NLL and PMI weights were set to 0 (None when they keep their defaults). None
+        # (default) keeps the rule every recorded run used.
+        default_weighted: dict[str, Any] | None = None,
         # Per-row early stopping inside `_greedy_generate_compacted` during search trials (issue #1194):
         # stops rows once KeywordJudge label is locked or a repetition/degeneration loop is confirmed.
         # Automatically disabled under `--deterministic-audit` and never used for final eval / reproduce.
@@ -826,10 +831,41 @@ class StrengthSearch:
                 "named_by_the_config": from_config,
                 "named_by_cli_flags": True,
             }
+        # A KL budget of 0 or less leaves the weighted score's KL share unreadable, so such a run keeps the rule
+        # every recorded run used (PR #1350 codex review round 1).
+        _kb = scorers._finite_number(kl_budget)
+        default_weighted_applied = (default_weighted is not None and not any_select_weight
+                                    and resolved_named_rule is None and not objectives
+                                    and energy_budget is None and _kb is not None and _kb > 0.0)
+        if default_weighted_applied:
+            dw = dict(default_weighted.get("weights") or {})
+            resolved_named_rule = {
+                "name": "weighted_score", "direction": "min",
+                "weights": {"kl": float(dw.get("kl", scorers.DEFAULT_SELECT_KL_WEIGHT)),
+                            "nll": float(dw.get("nll", scorers.DEFAULT_SELECT_NLL_WEIGHT)),
+                            "pmi": float(dw.get("pmi", scorers.DEFAULT_SELECT_PMI_WEIGHT))},
+                "kl_budget": float(kl_budget),
+                "named_by_the_config": False,
+            }
         self.scorers = scorers.resolve_objectives(objectives, named_by_config=objectives_named_by_config)
         self.selection_rule = scorers.resolve_rule(resolved_named_rule, self.scorers["objectives"],
                                                   energy_budget=energy_budget,
                                                   measures_read_as_the_default=self.scorers["read_as_the_default"])
+        if default_weighted_applied and not self.selection_rule.get("not_read"):
+            # Neither the config nor the call named the rule: the weighted score is the edit command's default
+            # (issue #1347), and the record says so instead of naming it as the config's or the flags' choice.
+            self.selection_rule["read_as_the_default"] = True
+            self.selection_rule["default_named_by"] = (
+                "the edit command reads the weighted score as its default when nothing names a rule (issue #1347)")
+            if default_weighted.get("reason"):
+                self.selection_rule["quality_weights_zeroed_because"] = str(default_weighted["reason"])
+            elif (float(self.selection_rule["weights"].get("nll", 0.0)) > 0.0
+                  or float(self.selection_rule["weights"].get("pmi", 0.0)) > 0.0):
+                # Nothing named the quality terms, so a run whose base reference turns out unreadable drops them
+                # for every trial instead of losing the objective (PR #1350 codex review round 1).
+                self.selection_rule["quality_terms_optional"] = True
+        # The trials the weighted score was attached to, so a run that drops the quality terms can score them again.
+        self._selection_scored_trials: list[dict] = []
         if (self.selection_rule.get("name") == "weighted_score"
                 and not self.selection_rule.get("not_read")
                 and self.selection_rule.get("kl_budget") is None):
@@ -2522,6 +2558,21 @@ class StrengthSearch:
         rule = getattr(self, "selection_rule", None) or {}
         if rule.get("name") != "weighted_score" or rule.get("not_read"):
             return trial
+        if rule.get("quality_terms_optional"):
+            # Every reading is checked, not only the first: a two-stage search reads the reference again at its full
+            # budget, and that one can fail where the short one did not (PR #1350 codex review round 3).
+            why = self._quality_reference_unreadable(trial)
+            if why is not None:
+                # The reference is the base's reading, the same for every trial: when it cannot be read, no trial
+                # reads the quality terms, so the default rule drops them for the whole run and scores the trials it
+                # already scored again on the same footing (PR #1350 codex review round 1).
+                rule["weights"] = {**rule["weights"], "nll": 0.0, "pmi": 0.0}
+                rule.pop("quality_terms_optional", None)
+                rule["quality_weights_zeroed_because"] = (
+                    f"the base's response-quality reference could not be read ({why}), first seen on trial "
+                    f"{trial.get('trial_id')}")
+                for earlier in list(getattr(self, "_selection_scored_trials", [])):
+                    self._attach_selection_score(earlier)
         w = rule.get("weights") if isinstance(rule.get("weights"), dict) else {}
         rec = scorers.weighted_selection_score(
             trial,
@@ -2534,7 +2585,54 @@ class StrengthSearch:
         trial["selection_score_not_read"] = rec["not_read"]
         trial["selection_score_terms"] = rec["terms"]
         trial["selection_score_kl_budget"] = float(self.kl_budget)
+        scored = getattr(self, "_selection_scored_trials", None)
+        if scored is not None and not any(t is trial for t in scored):
+            scored.append(trial)
         return trial
+
+    def _quality_reference_unreadable(self, trial: dict) -> str | None:
+        """Why the base's response-quality reference cannot carry the quality terms for this run, or None.
+
+        Only a run-wide reason counts (PR #1350 codex review rounds 1 and 2): the base reference the trial read has no
+        NLL or no positive PMI, or the search already knows no trial can be read (an unreadable chat template, a
+        reference that failed, no resident base, a trial server). A trial that generated nothing (pruned, skipped by
+        the gate cascade) or whose own answers failed to score says nothing about the reference, and returns None.
+        """
+        rq = trial.get("response_quality")
+        if not isinstance(rq, dict):
+            return None
+        ref = rq.get("reference")
+        if isinstance(ref, dict):
+            nll = scorers._finite_number(ref.get("nll_mean"))
+            pmi = scorers._finite_number(ref.get("pmi_mean"))
+            n, scored = ref.get("n"), ref.get("scored")
+            # The same coverage the score itself asks of the reference (`weighted_selection_score`, min share 0.5),
+            # so a reference the score would not read is not kept as one that carries the terms (PR #1350 agy review
+            # round 2).
+            if isinstance(n, int) and not isinstance(n, bool) and n > 0:
+                needed = max(1, math.ceil(0.5 * n))
+                if not isinstance(scored, int) or isinstance(scored, bool) or scored < needed:
+                    return f"only {scored or 0} of {n} reference answers were scored"
+            if nll is None:
+                return "reference nll_mean was not read"
+            if pmi is None or pmi <= 0.0:
+                return f"reference pmi_mean ({pmi}) is not above 0"
+            return None
+        if getattr(self, "_quality_unreadable", None) is not None:
+            return str(self._quality_unreadable)
+        if getattr(self, "base_weights_not_held", False) or getattr(self, "trial_server", None) is not None:
+            return str(rq.get("not_read") or "the base the answers would be read on is not held")
+        return None
+        ref = rq.get("reference")
+        if not isinstance(ref, dict):
+            return str(rq.get("not_read") or "no reference reading")
+        nll = scorers._finite_number(ref.get("nll_mean"))
+        pmi = scorers._finite_number(ref.get("pmi_mean"))
+        if nll is None:
+            return "reference nll_mean was not read"
+        if pmi is None or pmi <= 0.0:
+            return f"reference pmi_mean ({pmi}) is not above 0"
+        return None
 
     def _select_key(self, t: dict, kl_budget: float | None = None) -> tuple:
         """The trial ordering the rule makes (issue #141, #10, #8).

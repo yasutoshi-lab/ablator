@@ -74,7 +74,7 @@ requires-dist = [
     { name = "tiktoken", marker = "extra == 'judge'", specifier = ">=0.7" },
     { name = "tomli", marker = "python_full_version < '3.11'", specifier = ">=1.1" },
     { name = "torch", specifier = ">=2.1" },
-    { name = "transformers", specifier = ">=4.44" },
+    { name = "transformers", specifier = ">=4.48" },
 ]
 provides-extras = ["report", "train", "dev", "judge"]
 

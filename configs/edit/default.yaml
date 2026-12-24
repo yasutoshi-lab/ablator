@@ -12,12 +12,15 @@ search:
   alpha_max: 8.0
   iterations: 6
   # Which measure the search optimizes, and which measure the choice is read on (issue #141). A block this file
-  # does not name is read as the default, so a run that names nothing here runs the rule every recorded run used,
-  # and the record says which side of that answer came from the file. A measure can be put several at once; each
+  # does not name is read as the default, and the record says which side of that answer came from the file. A measure can be put several at once; each
   # carries its own direction, so `min`, `max` and `none` are named apart from the measure. A measure set to
   # `none` is recorded but does not enter the choice.
-  # The file names nothing here, so a run that reads this file runs the rule every recorded run used: the
-  # removal energy when `--energy-budget` is set, otherwise the keyword rate, then the KL (issue #10, #141).
+  # The file names nothing here, so the edit reads its default: the removal energy when `--energy-budget` is set,
+  # otherwise the weighted score of the refusal rate, the KL share, the benign NLL rise and the harmful PMI drop
+  # (issue #1347). Where the response quality cannot be read (`--no-response-quality`, a trial server, reused
+  # trials, a two-budget reading, an unreadable chat template, a base reference with no positive PMI) the NLL and PMI
+  # weights are 0 and the record names why. To choose the way every run before issue #1347 did (the keyword rate,
+  # then the KL), name `selection_rule: {name: keyword_refusal}`.
   # Naming a measure here makes the choice read on that measure, which is a different run from one that read the
   # default. The gates are not changed by what is named here.
   # objective:
