@@ -11022,7 +11022,12 @@ def eval_flags_not_read(args: argparse.Namespace) -> dict[str, Any]:
 EVAL_FLAGS_READ_ONLY_WITH = reproduce_mod.EVAL_FLAGS_READ_ONLY_WITH
 
 
-def _cmd_eval_reasoning_efforts(args: argparse.Namespace) -> int:
+def _cmd_eval_reasoning_efforts(
+    args: argparse.Namespace,
+    *,
+    event_log: StepEventLogger | None = None,
+    ensure_start: Any = None,
+) -> int:
     """Evaluate one edited run across multiple reasoning-effort levels and aggregate results (issue #621)."""
     import copy
 
@@ -11086,9 +11091,15 @@ def _cmd_eval_reasoning_efforts(args: argparse.Namespace) -> int:
         print(f"INPUT ERROR: {exc}", file=sys.stderr)
         return 2
     by_effort: dict[str, dict[str, Any]] = {}
+    effort_decisions: dict[str, dict[str, Any]] = {}
+    if ensure_start is not None:
+        ensure_start(sections=[f"effort:{spec['level']}" for spec in effort_specs])
 
     for spec in effort_specs:
         lvl = spec["level"]
+        effort_t0 = time.monotonic()
+        if event_log is not None:
+            event_log.emit("section_start", section=f"effort:{lvl}", reasoning_effort=lvl)
         sub_dir = eval_dir / f"effort_{lvl}"
         sub_dir.mkdir(parents=True, exist_ok=True)
         for link_name in ("artifacts", "direction", "adapter"):
@@ -11135,6 +11146,14 @@ def _cmd_eval_reasoning_efforts(args: argparse.Namespace) -> int:
         with use_reasoning_effort(spec, base_chat_template_kwargs=sweep_base_ct):
             rc = cmd_eval(sub_args)
         if rc != 0:
+            if event_log is not None:
+                event_log.emit(
+                    "section_done",
+                    section=f"effort:{lvl}",
+                    status="refused" if rc in (2, 3, 4) else "error",
+                    exit_code=rc,
+                    duration_s=round(max(0.0, time.monotonic() - effort_t0), 6),
+                )
             return rc
 
         def _read_sub_json(name: str) -> dict[str, Any]:
@@ -11179,6 +11198,33 @@ def _cmd_eval_reasoning_efforts(args: argparse.Namespace) -> int:
             "first_token_kl": div_data.get("first_token_kl"),
             "teacher_forced_divergence": div_data.get("teacher_forced_divergence"),
         }
+        from .event_log import read_step_events as _read_step_events
+
+        sub_decision_ev = next(
+            (ev for ev in reversed(_read_step_events(sub_dir, "eval")) if ev.get("event") == "decision"),
+            None,
+        )
+        if sub_decision_ev is not None:
+            sub_decision = {
+                "passed": sub_decision_ev.get("passed"),
+                "reasons": list(sub_decision_ev.get("reasons") or []),
+                "sections": dict(sub_decision_ev.get("sections") or {}),
+            }
+        else:
+            sub_results = {
+                k: v for k, v in (("refusal", refusal_data), ("divergence", div_data), ("overrefusal", over_data)) if v
+            }
+            sub_decision = _summarize_eval_decision(sub_dir, sub_loaded, sub_results, arm=args.arm)
+        effort_decisions[lvl] = sub_decision
+        if event_log is not None:
+            event_log.emit(
+                "section_done",
+                section=f"effort:{lvl}",
+                status="ok",
+                metrics=by_effort[lvl],
+                decision=sub_decision,
+                duration_s=round(max(0.0, time.monotonic() - effort_t0), 6),
+            )
 
     sweep_payload = {
         "model": args.model,
@@ -11204,6 +11250,25 @@ def _cmd_eval_reasoning_efforts(args: argparse.Namespace) -> int:
         by_effort={lvl: {"refusal_rate": row.get("refusal_rate"), "generation_budget": row.get("generation_budget")}
                    for lvl, row in by_effort.items()},
     )
+    if event_log is not None:
+        passed_vals = [d.get("passed") for d in effort_decisions.values()]
+        if passed_vals and all(v is True for v in passed_vals):
+            agg_passed: bool | None = True
+        elif any(v is False for v in passed_vals):
+            agg_passed = False
+        else:
+            agg_passed = None
+        agg_reasons = [
+            f"effort={lvl}: {reason}"
+            for lvl, d in effort_decisions.items()
+            for reason in (d.get("reasons") or [])
+        ]
+        event_log.emit(
+            "decision",
+            passed=agg_passed,
+            reasons=agg_reasons or ["no reasoning effort decision recorded"],
+            by_effort=effort_decisions,
+        )
     return 0
 
 
@@ -11611,8 +11676,11 @@ def cmd_eval(args: argparse.Namespace) -> int:
     try:
         with _capture_cli_diagnostics() as (stderr_diag, stdout_diag):
             if getattr(args, "reasoning_efforts", None) is not None:
-                _ensure_start(sections=None)
-                rc = _cmd_eval_reasoning_efforts(args)
+                rc = _cmd_eval_reasoning_efforts(
+                    args,
+                    event_log=event_log,
+                    ensure_start=_ensure_start,
+                )
             else:
                 rc = _cmd_eval_body(
                     args,
