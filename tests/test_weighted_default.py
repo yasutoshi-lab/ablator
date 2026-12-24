@@ -143,6 +143,8 @@ def test_readable_reference_keeps_quality_terms(tiny_model_and_tokenizer):
     assert search.selection_rule["weights"]["nll"] == scorers.DEFAULT_SELECT_NLL_WEIGHT
     assert good["selection_score"] is not None
     assert good["selection_score_terms"]["nll_term"] > 0
+    # Once the reference was read, the terms stay for the run (PR #1350 agy review round 2).
+    assert "quality_terms_optional" not in search.selection_rule
 
 
 def test_named_weighted_score_does_not_drop_quality_terms(tiny_model_and_tokenizer):
@@ -152,3 +154,51 @@ def test_named_weighted_score_does_not_drop_quality_terms(tiny_model_and_tokeniz
                                           "response_quality": _quality(2.0, 0.0)})
     assert bad["selection_score"] is None
     assert search.selection_rule["weights"]["nll"] == 0.2
+
+
+def test_a_pruned_trial_does_not_drop_the_quality_terms(tiny_model_and_tokenizer):
+    # PR #1350 codex review round 2: a trial that generated nothing carries no reference; that is not a run-wide
+    # reason, so the terms stay for the trials that can be read.
+    search = _search(tiny_model_and_tokenizer, default_weighted=cli._default_weighted_spec(None))
+    pruned = {"trial_id": 2, "refusal_rate": None, "kl": 0.5,
+              "response_quality": {"not_read": "the trial generated no answer (pruned or skipped by the gate cascade)"}}
+    search._attach_selection_score(pruned)
+    assert search.selection_rule["weights"]["nll"] == scorers.DEFAULT_SELECT_NLL_WEIGHT
+    assert search.selection_rule.get("quality_terms_optional") is True
+    failed_own = {"trial_id": 3, "refusal_rate": 0.2, "kl": 0.1,
+                  "response_quality": {"not_read": "the answers could not be read on the base: RuntimeError: x"}}
+    search._attach_selection_score(failed_own)
+    assert search.selection_rule["weights"]["pmi"] == scorers.DEFAULT_SELECT_PMI_WEIGHT
+
+
+def test_a_run_wide_unreadable_reading_drops_the_quality_terms(tiny_model_and_tokenizer):
+    search = _search(tiny_model_and_tokenizer, default_weighted=cli._default_weighted_spec(None))
+    search._quality_unreadable = "the chat template cannot be read"
+    search._attach_selection_score({"trial_id": 4, "refusal_rate": 0.2, "kl": 0.1,
+                                    "response_quality": {"not_read": "the chat template cannot be read"}})
+    rule = search.selection_rule
+    assert rule["weights"]["nll"] == 0.0 and rule["weights"]["pmi"] == 0.0
+    assert "chat template" in rule["quality_weights_zeroed_because"]
+
+
+def test_a_reference_scored_on_too_few_answers_drops_the_quality_terms(tiny_model_and_tokenizer):
+    # PR #1350 agy review round 2: the score reads a reference only when half its answers were scored.
+    search = _search(tiny_model_and_tokenizer, default_weighted=cli._default_weighted_spec(None))
+    rq = _quality(2.0, 1.0)
+    rq["reference"]["scored"] = 1
+    t = search._attach_selection_score({"trial_id": 5, "refusal_rate": 0.2, "kl": 0.1, "response_quality": rq})
+    assert search.selection_rule["weights"]["nll"] == 0.0
+    assert "1 of 4" in search.selection_rule["quality_weights_zeroed_because"]
+    assert t["selection_score"] is not None
+
+
+def test_a_pruned_trial_as_the_search_records_it(tiny_model_and_tokenizer):
+    # The dict `_read_response_quality(None, None)` returns for a KL-pruned trial (agy review round 2).
+    search = _search(tiny_model_and_tokenizer, default_weighted=cli._default_weighted_spec(None))
+    rq = search._read_response_quality(None, None)
+    assert rq is None or "reference" not in rq
+    search.response_quality = True
+    rq = search._read_response_quality(None, None)
+    assert "reference" not in rq
+    search._attach_selection_score({"trial_id": 6, "refusal_rate": None, "kl": 0.9, "response_quality": rq})
+    assert search.selection_rule["weights"]["nll"] == scorers.DEFAULT_SELECT_NLL_WEIGHT

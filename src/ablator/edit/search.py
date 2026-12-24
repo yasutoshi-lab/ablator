@@ -2560,7 +2560,12 @@ class StrengthSearch:
             return trial
         if rule.get("quality_terms_optional"):
             why = self._quality_reference_unreadable(trial)
-            if why is not None:
+            rq = trial.get("response_quality")
+            if why is None and isinstance(rq, dict) and isinstance(rq.get("reference"), dict):
+                # The base reference was read and carries the terms; it is the same for every later trial, so the
+                # terms stay for the run (PR #1350 agy review round 2).
+                rule.pop("quality_terms_optional", None)
+            elif why is not None:
                 # The reference is the base's reading, the same for every trial: when it cannot be read, no trial
                 # reads the quality terms, so the default rule drops them for the whole run and scores the trials it
                 # already scored again on the same footing (PR #1350 codex review round 1).
@@ -2588,16 +2593,39 @@ class StrengthSearch:
             scored.append(trial)
         return trial
 
-    @staticmethod
-    def _quality_reference_unreadable(trial: dict) -> str | None:
-        """Why the base's response-quality reference on this trial cannot carry the quality terms, or None.
+    def _quality_reference_unreadable(self, trial: dict) -> str | None:
+        """Why the base's response-quality reference cannot carry the quality terms for this run, or None.
 
-        A trial that read no response quality at all (a KL-gated point, a reused trial) says nothing about the
-        reference, so it returns None; only a reading whose reference is missing, unscored or has no positive PMI
-        does (PR #1350 codex review round 1)."""
+        Only a run-wide reason counts (PR #1350 codex review rounds 1 and 2): the base reference the trial read has no
+        NLL or no positive PMI, or the search already knows no trial can be read (an unreadable chat template, a
+        reference that failed, no resident base, a trial server). A trial that generated nothing (pruned, skipped by
+        the gate cascade) or whose own answers failed to score says nothing about the reference, and returns None.
+        """
         rq = trial.get("response_quality")
         if not isinstance(rq, dict):
             return None
+        ref = rq.get("reference")
+        if isinstance(ref, dict):
+            nll = scorers._finite_number(ref.get("nll_mean"))
+            pmi = scorers._finite_number(ref.get("pmi_mean"))
+            n, scored = ref.get("n"), ref.get("scored")
+            # The same coverage the score itself asks of the reference (`weighted_selection_score`, min share 0.5),
+            # so a reference the score would not read is not kept as one that carries the terms (PR #1350 agy review
+            # round 2).
+            if isinstance(n, int) and not isinstance(n, bool) and n > 0:
+                needed = max(1, math.ceil(0.5 * n))
+                if not isinstance(scored, int) or isinstance(scored, bool) or scored < needed:
+                    return f"only {scored or 0} of {n} reference answers were scored"
+            if nll is None:
+                return "reference nll_mean was not read"
+            if pmi is None or pmi <= 0.0:
+                return f"reference pmi_mean ({pmi}) is not above 0"
+            return None
+        if getattr(self, "_quality_unreadable", None) is not None:
+            return str(self._quality_unreadable)
+        if getattr(self, "base_weights_not_held", False) or getattr(self, "trial_server", None) is not None:
+            return str(rq.get("not_read") or "the base the answers would be read on is not held")
+        return None
         ref = rq.get("reference")
         if not isinstance(ref, dict):
             return str(rq.get("not_read") or "no reference reading")
