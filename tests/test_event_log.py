@@ -355,3 +355,21 @@ def test_write_only_truncated_log_separates_line_and_avoids_reusing_attempt(
     assert records[1]["model"] == "m"
 
 
+def test_flock_unavailable_falls_back_to_unique_attempt_ids(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import ablator.event_log as event_log_mod
+
+    monkeypatch.setattr(event_log_mod, "_flock_ex", lambda _fd: False)
+    logger1 = StepEventLogger(tmp_path, "extract")
+    logger2 = StepEventLogger(tmp_path, "extract")
+    rec1 = logger1.start(tag=1)
+    rec2 = logger2.start(tag=2)
+    assert rec1 is not None and rec2 is not None
+    assert isinstance(rec1["attempt"], str) and rec1["attempt"].startswith("run-")
+    assert isinstance(rec2["attempt"], str) and rec2["attempt"].startswith("run-")
+    assert rec1["attempt"] != rec2["attempt"]
+    assert len(read_step_events(tmp_path, "extract")) == 2
+
+
+

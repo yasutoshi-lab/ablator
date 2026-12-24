@@ -197,6 +197,8 @@ def _reserve_durable_attempt(target: Path) -> int | str:
         try:
             with open(counter_path, "a+b") as fh:
                 locked = _flock_ex(fh.fileno())
+                if not locked:
+                    return _unique_attempt_id()
                 try:
                     disk_max, log_readable = _read_disk_max_attempt(target)
                     if not log_readable:
@@ -230,6 +232,8 @@ def _bump_durable_counter(target: Path, attempt: int | str) -> None:
             target.parent.mkdir(parents=True, exist_ok=True)
             with open(counter_path, "a+b") as fh:
                 locked = _flock_ex(fh.fileno())
+                if not locked:
+                    return
                 try:
                     fh.seek(0)
                     raw_counter = fh.read().decode("ascii", errors="ignore").strip()
@@ -276,26 +280,37 @@ def append_jsonl_record(
             with fh:
                 locked = _flock_ex(fh.fileno())
                 try:
-                    prefix = b""
-                    if readable:
-                        fh.seek(0, os.SEEK_END)
-                        size = fh.tell()
-                        if size > 0:
-                            fh.seek(size - 1, os.SEEK_SET)
-                            if fh.read(1) != b"\n":
-                                prefix = b"\n"
+                    encoded = (line + "\n").encode("utf-8")
+                    if locked:
+                        prefix = b""
+                        if readable:
                             fh.seek(0, os.SEEK_END)
+                            size = fh.tell()
+                            if size > 0:
+                                fh.seek(size - 1, os.SEEK_SET)
+                                if fh.read(1) != b"\n":
+                                    prefix = b"\n"
+                                fh.seek(0, os.SEEK_END)
+                        else:
+                            # Write-only file: we cannot inspect the final byte, so separate from any potential
+                            # truncated trailing line whenever the file is non-empty.
+                            try:
+                                if os.fstat(fh.fileno()).st_size > 0:
+                                    prefix = b"\n"
+                            except OSError:
+                                prefix = b"\n"
+                        fh.write(prefix + encoded)
+                        fh.flush()
                     else:
-                        # Write-only file: we cannot inspect the final byte, so separate from any potential
-                        # truncated trailing line whenever the file is non-empty.
+                        # Without flock, use a single O_APPEND write (with a leading newline when non-empty to
+                        # avoid joining onto a truncated trailing line) without mutating shared read/seek state.
+                        prefix = b""
                         try:
                             if os.fstat(fh.fileno()).st_size > 0:
                                 prefix = b"\n"
                         except OSError:
-                            prefix = b"\n"
-
-                    fh.write(prefix + (line + "\n").encode("utf-8"))
-                    fh.flush()
+                            pass
+                        os.write(fh.fileno(), prefix + encoded)
                 finally:
                     _flock_un(fh.fileno(), locked)
         return sanitized
