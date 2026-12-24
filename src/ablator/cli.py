@@ -4316,6 +4316,11 @@ def _drop_runner_defaults(args: argparse.Namespace) -> list[str]:
             if "boundary-refine" in keys:
                 args.boundary_refine = 0
                 notes.append("--boundary-refine (run.sh default) dropped with it")
+    if ("boundary-refine" in keys and getattr(args, "boundary_rays", None) is None
+            and getattr(args, "boundary_refine", 0)):
+        # The rays were turned off (0) or dropped, so the refinement run.sh put with them goes too.
+        args.boundary_refine = 0
+        notes.append("--boundary-refine (run.sh default) dropped: no boundary rays")
     if "bisect-floor-first" in keys and getattr(args, "bisect_floor_first", False):
         why = None
         if sampler != "binary":
@@ -4338,6 +4343,20 @@ def _drop_runner_defaults(args: argparse.Namespace) -> list[str]:
     return notes
 
 
+def _zero_turns_off(args: argparse.Namespace) -> list[str]:
+    """Read `--boundary-rays 0` and `--layer-gradient-steps 0` as the search or fit turned off, as run.sh documents
+    for its options, also when the call names them in --edit-args or on edit directly (PR #1351 codex review
+    round 3)."""
+    notes = []
+    if getattr(args, "boundary_rays", None) == 0:
+        args.boundary_rays = None
+        notes.append("--boundary-rays 0 turns the boundary ray search off")
+    if getattr(args, "layer_gradient_steps", None) == 0:
+        args.layer_gradient_steps = None
+        notes.append("--layer-gradient-steps 0 turns the gain fit off")
+    return notes
+
+
 def _resolve_kl_budget(args: argparse.Namespace) -> str:
     """Put the KL budget the edit reads on `args.kl_budget` and return where it came from (issue #1348): the call's
     `--kl-budget`, else the configs dir's `search.kl_budget`, else the code's default."""
@@ -4354,7 +4373,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         args.iterations = default_iterations(getattr(args, "alpha_max", None))
     try:
         args.kl_budget_named_by = _resolve_kl_budget(args)
-        runner_notes = _drop_runner_defaults(args)
+        runner_notes = _zero_turns_off(args) + _drop_runner_defaults(args)
     except ValueError as exc:
         print(f"REFUSED: {exc}", file=sys.stderr)
         return 2
@@ -22304,7 +22323,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--kl-sweep-refine-step", type=float, default=0.025,
                    help="the step the sweep refines between two budgets at (issue #1337)")
     p.add_argument("--layer-gradient-steps", type=int, default=None, metavar="N",
-                   help="after the strength search, fit one gain per layer and side with N Adam steps on the refusal "
+                   help="0 turns it off (issue #1348). after the strength search, fit one gain per layer and side with N Adam steps on the refusal "
                         "anchor's probability plus a penalty on the first-token KL above the budget (the edit put as "
                         "hooks on each edited output projection), and measure the point the gains name as one more trial; the "
                         "selection rule reads it with the others. Output side, --norm-mode none, --projection-mode "
@@ -22331,7 +22350,7 @@ def build_parser() -> argparse.ArgumentParser:
                         "have to keep, read on the base: an answer about the request is more likely after it, and a "
                         "template unrelated to the request is not. A trial under it does not pass (issue #1341)")
     p.add_argument("--boundary-rays", type=int, default=None, metavar="K",
-                   help="search the attention and MLP sides together along K rays from the origin (the two axes and "
+                   help="0 turns it off (issue #1348). search the attention and MLP sides together along K rays from the origin (the two axes and "
                         "K-2 ratios between them) instead of one side after the other: each ray's strength is "
                         "bisected on the KL gate with no generation and only the boundary point is generated, so "
                         "the mixes of the two sides are compared at about the generations one stage reads today. "

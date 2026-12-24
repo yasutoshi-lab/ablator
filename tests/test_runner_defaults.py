@@ -231,3 +231,23 @@ def test_a_config_path_that_is_a_dir_is_refused(tmp_path):
     (tmp_path / "edit" / "default.yaml").mkdir(parents=True)
     with pytest.raises(ValueError):
         search_kl_budget(tmp_path)
+
+
+def test_zero_in_edit_args_turns_the_search_and_the_fit_off(tmp_path):
+    # run.sh passes an --edit-args value as written; edit reads 0 as off there too (PR #1351 codex review round 3).
+    proc, got = _edit(tmp_path, "--edit-args", "--boundary-rays 0 --layer-gradient-steps 0")
+    assert proc.returncode == 0, proc.stderr
+    edit = got["edit"]
+    assert "--boundary-rays 0" in edit and "--boundary-refine 2" in edit
+    args = _ns(boundary_rays=0, layer_gradient_steps=0, boundary_refine=2,
+               runner_defaults="boundary-refine")
+    notes = cli._zero_turns_off(args) + cli._drop_runner_defaults(args)
+    assert args.boundary_rays is None and args.layer_gradient_steps is None and args.boundary_refine == 0
+    assert any("no boundary rays" in n for n in notes)
+
+
+def test_a_named_refinement_without_rays_is_kept_for_the_refusal():
+    args = _ns(boundary_rays=0, boundary_refine=3, runner_defaults="batch-size")
+    cli._zero_turns_off(args)
+    cli._drop_runner_defaults(args)
+    assert args.boundary_rays is None and args.boundary_refine == 3
