@@ -4650,14 +4650,14 @@ def _edit_start_selection_rule(args: argparse.Namespace) -> str:
     except Exception:  # noqa: BLE001 - start logging must remain best-effort
         pass
     if getattr(args, "energy_budget", None) is not None:
-        return "energy_budget"
+        return "energy_removed"
     default_weighted, _ = _default_weighted_decision(
         args,
         any_select_weight=False,
         config_rule=cfg_rule,
         objective_named_by_the_config=obj_named,
     )
-    return "default_weighted" if default_weighted else "refusal_then_kl"
+    return "weighted_score" if default_weighted else "keyword_refusal"
 
 
 def _cmd_edit(args: argparse.Namespace) -> int:
@@ -7121,7 +7121,7 @@ def _cmd_edit_body(
             )
     _chosen_rank = result.get("rank")
     if _chosen_rank is None:
-        _radk = stable_block or result.get("rank_against_decided_k")
+        _radk = result.get("rank_against_decided_k")
         if isinstance(_radk, dict) and isinstance(_radk.get("rank_used"), int):
             _chosen_rank = _radk["rank_used"]
         elif edit_direction is not None and hasattr(edit_direction, "dim"):

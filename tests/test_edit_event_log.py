@@ -238,9 +238,9 @@ def test_cmd_edit_writes_full_lifecycle_and_handles_refused_and_error(
     assert att4[-1]["error_type"] == "RuntimeError"
     assert "simulated edit load failure" in att4[-1]["reason"]
 
-    # Zero KL budget disables default_weighted, so start event must not report default_weighted.
+    # Zero KL budget disables weighted_score default, so start event reports keyword_refusal.
     ns_zero_kl = cli.build_parser().parse_args(
         ["edit", *common, "--data-root", str(mini_data), "--kl-budget", "0"]
     )
-    assert cli._edit_start_selection_rule(ns_zero_kl) != "default_weighted"
+    assert cli._edit_start_selection_rule(ns_zero_kl) == "keyword_refusal"
 
