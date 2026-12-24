@@ -24896,7 +24896,22 @@ def cmd_vendor(args: argparse.Namespace) -> int:
     return 0
 
 
+def _enable_line_buffered_stdio() -> None:
+    """Flush stdout/stderr per line when piped or redirected so progress logs appear promptly, unless the caller
+    explicitly opted out via PYTHONUNBUFFERED=0 (issue #1355)."""
+    if (os.environ.get("PYTHONUNBUFFERED") or "").strip() == "0":
+        return
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(line_buffering=True)
+            except (OSError, ValueError, AttributeError):
+                pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _enable_line_buffered_stdio()
     from contextlib import ExitStack
 
     from .chat_template import (
