@@ -394,10 +394,9 @@ def test_eval_reasoning_efforts_closes_section_on_exception_and_ignores_stale_su
             return real_cmd_eval(sub_args)
         sub_eval_dir = Path(sub_args.run_dir) / "eval"
         sub_eval_dir.mkdir(parents=True, exist_ok=True)
-        # Current subrun produces a failing refusal_rate=0.9 against refusal_target=0.1
-        # and does not append a new decision event to sub_dir/logs/eval.jsonl.
+        # Stale refusal.json on disk, and subrun does not record a current-attempt decision via sink or log.
         (sub_eval_dir / "refusal.json").write_text(
-            _json.dumps({"refusal_rate": 0.9, "judged_n": 10}),
+            _json.dumps({"refusal_rate": 0.0, "judged_n": 10}),
             encoding="utf-8",
         )
         return 0
@@ -408,7 +407,8 @@ def test_eval_reasoning_efforts_closes_section_on_exception_and_ignores_stale_su
     att2 = [r for r in read_step_events(run_dir, "eval") if r["attempt"] == 2]
     assert [r["event"] for r in att2] == ["start", "section_start", "section_done", "decision", "done"]
     decision_ev = att2[3]
-    assert decision_ev["passed"] is False
+    # Must report unknown (passed=None) instead of trusting stale disk JSON or stale prior-attempt log.
+    assert decision_ev["passed"] is None
     assert not any("stale pass" in r for r in decision_ev["reasons"])
 
 

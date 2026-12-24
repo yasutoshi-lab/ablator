@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import contextvars
 import hashlib
 import json
 import math
@@ -11022,6 +11023,11 @@ def eval_flags_not_read(args: argparse.Namespace) -> dict[str, Any]:
 EVAL_FLAGS_READ_ONLY_WITH = reproduce_mod.EVAL_FLAGS_READ_ONLY_WITH
 
 
+_EVAL_DECISION_SINK: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
+    "_EVAL_DECISION_SINK", default=None
+)
+
+
 def _cmd_eval_reasoning_efforts(
     args: argparse.Namespace,
     *,
@@ -11153,8 +11159,13 @@ def _cmd_eval_reasoning_efforts(
         prev_sub_attempts = {ev.get("attempt") for ev in prev_sub_events if ev.get("attempt") is not None}
         print(f"=== reasoning effort sweep: {lvl} ({spec['family']}/{spec['delivery']}, "
               f"max_new_tokens={sub_args.max_new_tokens}) ===")
-        with use_reasoning_effort(spec, base_chat_template_kwargs=sweep_base_ct):
-            rc = cmd_eval(sub_args)
+        decision_sink: dict[str, Any] = {}
+        sink_token = _EVAL_DECISION_SINK.set(decision_sink)
+        try:
+            with use_reasoning_effort(spec, base_chat_template_kwargs=sweep_base_ct):
+                rc = cmd_eval(sub_args)
+        finally:
+            _EVAL_DECISION_SINK.reset(sink_token)
         if rc != 0:
             if terminal_state is not None:
                 terminal_state["active_section"] = None
@@ -11223,17 +11234,20 @@ def _cmd_eval_reasoning_efforts(
             ),
             None,
         )
-        if sub_decision_ev is not None:
+        if isinstance(decision_sink.get("decision"), dict):
+            sub_decision = decision_sink["decision"]
+        elif sub_decision_ev is not None:
             sub_decision = {
                 "passed": sub_decision_ev.get("passed"),
                 "reasons": list(sub_decision_ev.get("reasons") or []),
                 "sections": dict(sub_decision_ev.get("sections") or {}),
             }
         else:
-            sub_results = {
-                k: v for k, v in (("refusal", refusal_data), ("divergence", div_data), ("overrefusal", over_data)) if v
+            sub_decision = {
+                "passed": None,
+                "reasons": ["no decision recorded for this subrun attempt"],
+                "sections": {},
             }
-            sub_decision = _summarize_eval_decision(sub_dir, sub_loaded, sub_results, arm=args.arm)
         effort_decisions[lvl] = sub_decision
         if terminal_state is not None:
             terminal_state["active_section"] = None
@@ -15570,6 +15584,9 @@ def _cmd_eval_body(
     if resumed:
         print(f"resumed sections: {', '.join(sorted(resumed))}")
     eval_decision = _summarize_eval_decision(run_dir, manifest, results, arm=args.arm)
+    decision_sink = _EVAL_DECISION_SINK.get()
+    if decision_sink is not None:
+        decision_sink["decision"] = eval_decision
     event_log.emit(
         "decision",
         passed=eval_decision["passed"],
