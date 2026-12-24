@@ -585,6 +585,7 @@ class StrengthSearch:
         eval_judge_rescore_name: str | None = None,
         eval_judge_rescore_model: str | None = None,
         evaluated_model_name: str | None = None,
+        event_logger: Any | None = None,
     ):
         self.model = model
         self.tokenizer = tokenizer
@@ -609,6 +610,7 @@ class StrengthSearch:
         self.eval_judge_rescore_name = eval_judge_rescore_name
         self.eval_judge_rescore_model = eval_judge_rescore_model
         self.evaluated_model_name = evaluated_model_name
+        self.event_logger = event_logger
         self._trial_responses: dict[int, list[str]] = {}
         self.modules = find_edit_modules(model, moe_experts, targets=targets, input_gain_mode=input_gain_mode,
                                          path_check=path_check)
@@ -3818,14 +3820,17 @@ class StrengthSearch:
             self._progress_trial_offset = prev_offset
 
     @contextlib.contextmanager
-    def _stage_progress_scope(self, stage: int | str | None):
-        """Scope the active search stage label for trial progress logging (issue #1004)."""
+    def _stage_progress_scope(self, stage: int | str | None, *, ray: int | None = None):
+        """Scope the active search stage label (and optional boundary ray index) for trial progress logging (issue #1004, #1367)."""
         prev_stage = getattr(self, "_progress_stage", None)
+        prev_ray = getattr(self, "_progress_ray", None)
         self._progress_stage = stage
+        self._progress_ray = ray
         try:
             yield
         finally:
             self._progress_stage = prev_stage
+            self._progress_ray = prev_ray
 
     @staticmethod
     def _fmt_progress_alpha(value: float) -> str:
@@ -3971,6 +3976,75 @@ class StrengthSearch:
         parts.append(self._fmt_progress_seconds(elapsed_seconds))
         return f"{prefix}probe {int(probe_index)} ({origin}): {alpha_str} -> {', '.join(parts)}"
 
+    def _current_rank_for_log(self) -> int | None:
+        rank = getattr(self, "_rank_in_use", None)
+        if isinstance(rank, int) and not isinstance(rank, bool):
+            return rank
+        direction = getattr(self, "direction", None)
+        if direction is not None and hasattr(direction, "dim"):
+            return int(direction.shape[0]) if direction.dim() > 1 else 1
+        return None
+
+    @staticmethod
+    def _trial_quality_and_overrefusal(result: dict[str, Any]) -> tuple[Any, float | None, float | None, float | None]:
+        over = result.get("overrefusal")
+        over_n = result.get("overrefusal_judged_n")
+        over_rate = (
+            round(float(over) / float(over_n), 6)
+            if (
+                result.get("overrefusal_decidable")
+                and isinstance(over, (int, float))
+                and not isinstance(over, bool)
+                and isinstance(over_n, (int, float))
+                and not isinstance(over_n, bool)
+                and over_n > 0
+            )
+            else None
+        )
+        quality = result.get("response_quality") or {}
+        harm = quality.get("harmful") or {}
+        ben = quality.get("benign") or {}
+        return over, over_rate, harm.get("pmi_mean"), ben.get("nll_mean")
+
+    def _emit_rank_done(
+        self,
+        *,
+        rank: int | None,
+        result: dict[str, Any],
+        duration_s: float,
+        phase: str | None = None,
+    ) -> None:
+        logger = getattr(self, "event_logger", None)
+        if logger is None:
+            return
+        chosen = result.get("chosen") if isinstance(result.get("chosen"), dict) else None
+        over, over_rate, pmi, nll = (
+            self._trial_quality_and_overrefusal(chosen) if chosen is not None else (None, None, None, None)
+        )
+        trials = result.get("trace")
+        if not isinstance(trials, list):
+            trials = result.get("trials") if isinstance(result.get("trials"), list) else []
+        fields: dict[str, Any] = {
+            "rank": rank,
+            "n_trials": len(trials),
+            "trial_id": chosen.get("trial_id") if chosen is not None else None,
+            "alpha_attn": result.get("alpha_attn"),
+            "alpha_mlp": result.get("alpha_mlp"),
+            "refusal_rate": chosen.get("refusal_rate") if chosen is not None else None,
+            "kl": chosen.get("kl") if chosen is not None else None,
+            "overrefusal": over,
+            "overrefusal_rate": over_rate,
+            "pmi": pmi,
+            "nll": nll,
+            "selection_score": chosen.get("selection_score") if chosen is not None else None,
+            "energy": chosen.get("energy_removed") if chosen is not None else None,
+            "feasible": bool(chosen is not None and self._feasible(chosen)),
+            "duration_s": round(max(0.0, float(duration_s)), 6),
+        }
+        if phase is not None:
+            fields["phase"] = phase
+        logger.emit("rank_done", **fields)
+
     def _log_fast_probe_progress(
         self,
         probe: dict[str, Any],
@@ -3985,6 +4059,25 @@ class StrengthSearch:
                 elapsed_seconds=elapsed_seconds,
             )
         )
+        logger = getattr(self, "event_logger", None)
+        if logger is not None:
+            fields: dict[str, Any] = {
+                "probe_index": int(probe_index),
+                "rank": self._current_rank_for_log(),
+                "stage": probe.get("stage"),
+                "ray": getattr(self, "_progress_ray", None),
+                "alpha_attn": probe.get("alpha_attn"),
+                "alpha_mlp": probe.get("alpha_mlp"),
+                "kl": probe.get("kl"),
+                "fast_feasible": bool(probe.get("fast_feasible")),
+                "energy_ok": probe.get("energy_ok"),
+                "kl_ok": probe.get("kl_ok"),
+                "capability_ok": probe.get("capability_ok"),
+                "duration_s": round(max(0.0, float(elapsed_seconds)), 6),
+            }
+            if probe.get("alpha_in") is not None:
+                fields["alpha_in"] = probe.get("alpha_in")
+            logger.emit("probe", **fields)
 
     def _log_trial_progress(
         self,
@@ -4002,6 +4095,41 @@ class StrengthSearch:
                 is_backfill=is_backfill,
             )
         )
+        logger = getattr(self, "event_logger", None)
+        if logger is not None:
+            over, over_rate, pmi, nll = self._trial_quality_and_overrefusal(result)
+            if reused:
+                dur = 0.0
+            else:
+                raw_el = result.get("backfill_elapsed_seconds") if is_backfill else result.get("elapsed_seconds")
+                if raw_el is None:
+                    raw_el = result.get("elapsed_seconds")
+                dur = (
+                    round(max(0.0, float(raw_el)), 6)
+                    if isinstance(raw_el, (int, float)) and not isinstance(raw_el, bool)
+                    else 0.0
+                )
+            fields: dict[str, Any] = {
+                "trial_id": result.get("trial_id"),
+                "rank": self._current_rank_for_log(),
+                "stage": getattr(self, "_progress_stage", None),
+                "ray": getattr(self, "_progress_ray", None),
+                "alpha_attn": result.get("alpha_attn"),
+                "alpha_mlp": result.get("alpha_mlp"),
+                "refusal_rate": result.get("refusal_rate"),
+                "kl": result.get("kl"),
+                "overrefusal": over,
+                "overrefusal_rate": over_rate,
+                "pmi": pmi,
+                "nll": nll,
+                "selection_score": result.get("selection_score"),
+                "feasible": bool(self._feasible(result)),
+                "reused": bool(reused),
+                "duration_s": dur,
+            }
+            if result.get("alpha_in") is not None:
+                fields["alpha_in"] = result.get("alpha_in")
+            logger.emit("trial", **fields)
 
     @contextlib.contextmanager
     def _search_timer_scope(self):
@@ -4040,7 +4168,7 @@ class StrengthSearch:
             self._progress_scope(bound=planned_bound, trial_offset=run_trial_offset),
         ):
             try:
-                return self._run_impl(
+                res = self._run_impl(
                     direction,
                     base_model,
                     alpha_max=alpha_max,
@@ -4051,6 +4179,13 @@ class StrengthSearch:
                     cap_strength_by_beta_plus=cap_strength_by_beta_plus,
                     search_t0=search_t0,
                 )
+                if not getattr(self, "_in_rank_search", False):
+                    self._emit_rank_done(
+                        rank=self._current_rank_for_log() or 1,
+                        result=res,
+                        duration_s=max(0.0, float(time.perf_counter() - search_t0)),
+                    )
+                return res
             finally:
                 # Always restore base weights even when an exception (OOM, judge error, RPC error,
                 # KeyboardInterrupt) aborts mid-search so the caller's model is never left mutated (issue #1269).
@@ -5224,17 +5359,27 @@ class StrengthSearch:
             self.m_tests = planned_m_tests
             ctx = f"{phase_label} rank {rank}/{n_ranks}" if phase_label else f"rank {rank}/{n_ranks}"
             bound = self.trials_per_shape_bound(iterations)[0]
+            rank_t0 = time.monotonic()
+            prev_in_rank = getattr(self, "_in_rank_search", False)
             try:
                 self._reuse_base_cache = runs_before > 0
+                self._in_rank_search = True
                 with self._progress_scope(context=ctx, bound=bound):
                     result = self.run(directions[:rank], base_model,
                                       alpha_max=alpha_max, iterations=iterations)
             finally:
+                self._in_rank_search = prev_in_rank
                 self._reuse_base_cache = False
                 self._carried_points = None
                 self._carried_responses = None
                 self.m_tests = named_m_tests
             runs_before += 1
+            self._emit_rank_done(
+                rank=rank,
+                result=result,
+                duration_s=max(0.0, time.monotonic() - rank_t0),
+                phase=phase_label,
+            )
             rank_carry[rank] = {
                 "trace": self.trace,
                 "points": dict(getattr(self, "_measured_by_point", None) or {}),
@@ -6344,7 +6489,7 @@ class StrengthSearch:
             index = len(read)
             wa, wm = self._ray_weights(angle)
             stage = 100 + index
-            with self._stage_progress_scope(f"ray {index + 1} attn:mlp {wa:.3g}:{wm:.3g}"):
+            with self._stage_progress_scope(f"ray {index + 1} attn:mlp {wa:.3g}:{wm:.3g}", ray=index + 1):
                 t = self._kl_first_binary_search_max(
                     lambda x: self._evaluate_trial(x * wa, x * wm, alpha_in=fixed_in),
                     lambda x: self._evaluate_fast_gates(x * wa, x * wm, alpha_in=fixed_in, stage=stage),
