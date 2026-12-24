@@ -479,7 +479,9 @@ def test_final_confirmation_oom_steps_down_to_previous_size():
     assert rec["oom_at"] == 8
     assert rec["final_confirm_oom_at"] == [8]
     assert (8, 0) in seen and (8, 1) in seen and (8, 2) in seen
-    assert (4, 2) in seen
+    # After cleanup from size 8's OOM, fallback candidate 4 must run the full 0..2 consecutive sequence.
+    after_8 = seen[seen.index((8, 2)) + 1:]
+    assert after_8 == [(4, 0), (4, 1), (4, 2)]
 
 
 def test_varied_length_probe_batches_shift_offsets_across_consecutive_batches():

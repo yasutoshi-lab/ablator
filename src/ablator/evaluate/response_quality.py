@@ -308,15 +308,16 @@ def search_quality_batch_size(
             break
         passed.append(size)
 
-    # Confirm the final adopted candidate with additional batch(es) so it is validated across 3+ consecutive
-    # batches (issue #1359). If an earlier larger candidate OOMed and triggered cache cleanup, precede the extra
-    # confirmation batch with batch 0 so consecutive allocation/fragmentation overlap is still exercised.
+    # Confirm the final adopted candidate with additional batch(es) so it is validated across `per_size +
+    # confirm_count` (default 3) consecutive batches (issue #1359). If an earlier larger candidate or confirmation
+    # OOMed and reset the allocator via cleanup, rerun the full `0 .. per_size + confirm_count - 1` sequence on the
+    # fallback candidate so every length band and full consecutive depth are verified (PR #1359 codex round 1).
     final_confirm_oom_at: list[int] = []
     cleaned_since_last = oom_at is not None
     while passed and confirm_count > 0:
         cand = passed[-1]
         extra = list(range(per_size, per_size + confirm_count))
-        seq = ([0] + extra) if cleaned_since_last else extra
+        seq = list(range(per_size + confirm_count)) if cleaned_since_last else extra
         ok, err = _run_sequence(cand, seq)
         if ok:
             break
