@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import datetime
 import math
+import os
 import time
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -323,6 +324,9 @@ class StepTimer:
             # Why run.sh turned the offload on after the whole model did not fit on the GPU (issue #1349); None when
             # the run did not fall back.
             "offload_fallback": _offload_fallback_reason(),
+            # The weight budget the retry loaded with (ABULATOR_MAX_MEMORY as run.sh exported it); None without one.
+            "offload_fallback_max_memory": (os.environ.get("ABULATOR_MAX_MEMORY") or None)
+            if _offload_fallback_reason() else None,
         }
 
 

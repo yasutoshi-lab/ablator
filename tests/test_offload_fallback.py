@@ -49,10 +49,13 @@ def test_timing_names_the_fallback(monkeypatch):
     from ablator.timing import StepTimer
 
     monkeypatch.setenv(cuda_oom.FALLBACK_ENV, "the whole model did not fit on the GPU")
+    monkeypatch.setenv("ABULATOR_MAX_MEMORY", '{"0": "28GiB"}')
     rec = StepTimer("edit").finish(gpu_model="x", gpu_count=1, offload_enabled=True)
     assert rec["offload_fallback"] == "the whole model did not fit on the GPU"
+    assert rec["offload_fallback_max_memory"] == '{"0": "28GiB"}'
     monkeypatch.delenv(cuda_oom.FALLBACK_ENV)
-    assert StepTimer("edit").finish(gpu_model="x", gpu_count=1, offload_enabled=False)["offload_fallback"] is None
+    rec = StepTimer("edit").finish(gpu_model="x", gpu_count=1, offload_enabled=False)
+    assert rec["offload_fallback"] is None and rec["offload_fallback_max_memory"] is None
 
 
 def test_gpu_only_load_is_refused_when_the_weights_spill(monkeypatch, tiny_model_and_tokenizer):
