@@ -32,9 +32,13 @@ def offload_fallback_reason() -> str | None:
     return (os.environ.get(FALLBACK_ENV) or "").strip() or None
 
 
+class BatchSearchOutOfMemory(RuntimeError):
+    """The batch-size search measured no size because every size it tried ran out of GPU memory (issue #1349)."""
+
+
 def is_cuda_oom(exc: BaseException) -> bool:
     """A CUDA allocation the card could not make, as torch raises it, or a GPU-only load that did not fit."""
-    if isinstance(exc, GpuOnlyLoadDoesNotFit):
+    if isinstance(exc, (GpuOnlyLoadDoesNotFit, BatchSearchOutOfMemory)):
         return True
     oom = getattr(getattr(torch, "cuda", None), "OutOfMemoryError", None)
     if oom is not None and isinstance(exc, oom):
@@ -42,29 +46,18 @@ def is_cuda_oom(exc: BaseException) -> bool:
     return isinstance(exc, RuntimeError) and "cuda out of memory" in str(exc).lower()
 
 
-_ALLOCATOR_OOM = {"seen": False, "watching": False}
+def caused_by_cuda_oom(exc: BaseException) -> bool:
+    """The failure is a CUDA out of memory or was raised while handling one (`__cause__` / `__context__`).
 
-
-def watch_allocator_oom() -> None:
-    """Note every allocation the CUDA allocator could not make, on the first attempt run.sh makes (issue #1349).
-
-    A catch can turn a CUDA out of memory into another failure, so the phase's exit alone does not say the GPU ran
-    out. Only armed under `ABULATOR_GPU_ONLY=1`, and only where CUDA is there, so other runs read as before."""
-    if _ALLOCATOR_OOM["watching"] or not gpu_only_requested() or not torch.cuda.is_available():
-        return
-    attach = getattr(torch._C, "_cuda_attach_out_of_memory_observer", None)
-    if attach is None:
-        return
-
-    def _seen(*_args) -> None:
-        _ALLOCATOR_OOM["seen"] = True
-
-    attach(_seen)
-    _ALLOCATOR_OOM["watching"] = True
-
-
-def allocator_oom_seen() -> bool:
-    return bool(_ALLOCATOR_OOM["seen"])
+    Only the exception that ended the phase is read: an out of memory a phase absorbed earlier (a batch halved) and
+    a later failure of another kind are not tied together (PR #1352 codex review round 5)."""
+    seen: set[int] = set()
+    while exc is not None and id(exc) not in seen:
+        if is_cuda_oom(exc):
+            return True
+        seen.add(id(exc))
+        exc = exc.__cause__ or exc.__context__
+    return False
 
 
 def gpu_only_max_memory() -> dict[int, int]:

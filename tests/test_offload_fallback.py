@@ -314,37 +314,45 @@ def test_a_nested_cgroup_reads_its_parents_limit(tmp_path):
     assert cuda_oom._cgroup_bytes_left(str(root), str(proc)) == 2 << 30
 
 
-def test_a_failure_after_an_allocator_oom_is_retried(monkeypatch, capsys):
-    # A catch that turns the OOM into another failure still ends the phase on memory (PR #1352 agy review round 3).
-    monkeypatch.setattr(cuda_oom, "watch_allocator_oom", lambda: None)
-    monkeypatch.setitem(cuda_oom._ALLOCATOR_OOM, "seen", True)
-    monkeypatch.setattr(cli, "cmd_report", lambda args: 1)
+def test_a_failure_raised_from_an_oom_is_retried_and_a_later_one_is_not(monkeypatch):
+    # A catch that wraps the OOM still reads as one; an OOM absorbed earlier and a later failure of another kind
+    # are not tied together (PR #1352 codex review round 5).
+    def wrapped(args):
+        try:
+            raise torch.cuda.OutOfMemoryError("CUDA out of memory. Tried to allocate 1 GiB")
+        except RuntimeError as exc:
+            raise RuntimeError("failed to load classifier judge 'x'") from exc
+
+    monkeypatch.setattr(cli, "cmd_report", wrapped)
     assert cli.main(["report", "--from-run", "r"]) == cuda_oom.EXIT_CUDA_OOM
 
-    def batch_search_failed(args):
-        raise RuntimeError("the search measured nothing, so the run has no rate to adopt on")
+    def absorbed_then_other(args):
+        try:
+            raise torch.cuda.OutOfMemoryError("CUDA out of memory")
+        except RuntimeError:
+            pass  # a batch halved
+        raise ValueError("a later failure of another kind")
 
-    monkeypatch.setattr(cli, "cmd_report", batch_search_failed)
-    assert cli.main(["report", "--from-run", "r"]) == cuda_oom.EXIT_CUDA_OOM
-    # A phase that passed keeps its 0, whatever the allocator absorbed on the way.
-    monkeypatch.setattr(cli, "cmd_report", lambda args: 0)
-    assert cli.main(["report", "--from-run", "r"]) == 0
-    monkeypatch.setitem(cuda_oom._ALLOCATOR_OOM, "seen", False)
+    monkeypatch.setattr(cli, "cmd_report", absorbed_then_other)
+    with pytest.raises(ValueError):
+        cli.main(["report", "--from-run", "r"])
     monkeypatch.setattr(cli, "cmd_report", lambda args: 1)
     assert cli.main(["report", "--from-run", "r"]) == 1
 
 
-def test_the_watch_is_armed_only_on_the_first_attempt(monkeypatch):
-    attached = []
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch._C, "_cuda_attach_out_of_memory_observer", attached.append, raising=False)
-    monkeypatch.setitem(cuda_oom._ALLOCATOR_OOM, "watching", False)
-    monkeypatch.setitem(cuda_oom._ALLOCATOR_OOM, "seen", False)
-    monkeypatch.delenv(cuda_oom.GPU_ONLY_ENV, raising=False)
-    cuda_oom.watch_allocator_oom()
-    assert attached == []
-    monkeypatch.setenv(cuda_oom.GPU_ONLY_ENV, "1")
-    cuda_oom.watch_allocator_oom()
-    assert len(attached) == 1
-    attached[0](0, 1, 2, 3)
-    assert cuda_oom.allocator_oom_seen()
+def test_a_batch_search_that_ran_out_everywhere_is_an_oom():
+    from ablator import batch
+
+    oom = {"used": None, "reason": "the search measured nothing",
+           "trials": [{"batch_size": 1, "status": "failed", "cuda_out_of_memory": True}]}
+    with pytest.raises(cuda_oom.BatchSearchOutOfMemory):
+        batch.used_size(oom)
+    assert cuda_oom.is_cuda_oom(cuda_oom.BatchSearchOutOfMemory("x"))
+    other = {"used": None, "reason": "the search measured nothing",
+             "trials": [{"batch_size": 1, "status": "failed", "cuda_out_of_memory": False}]}
+    with pytest.raises(RuntimeError) as info:
+        batch.used_size(other)
+    assert not isinstance(info.value, cuda_oom.BatchSearchOutOfMemory)
+    with pytest.raises(RuntimeError) as info:
+        batch.used_size({"used": None, "trials": []})
+    assert not isinstance(info.value, cuda_oom.BatchSearchOutOfMemory)

@@ -9362,11 +9362,11 @@ def _resolve_refusal_judges_plan(args: argparse.Namespace) -> dict[str, Any]:
 def _raise_if_cuda_oom(exc: BaseException) -> None:
     """Let a CUDA out of memory pass a catch that would end the phase with 1, so main exits with the code run.sh
     retries on (issue #1349, PR #1352 codex review round 2)."""
-    from .cuda_oom import gpu_only_requested, is_cuda_oom
+    from .cuda_oom import caused_by_cuda_oom, gpu_only_requested
 
     # Only on the first attempt run.sh retries: elsewhere (a direct call, --no-offload-fallback, the retry itself) a
     # judge that did not fit falls back as it did before (PR #1352 agy review round 4).
-    if gpu_only_requested() and is_cuda_oom(exc):
+    if gpu_only_requested() and caused_by_cuda_oom(exc):
         raise exc
 
 
@@ -24982,26 +24982,19 @@ def main(argv: list[str] | None = None) -> int:
             from .generation import deterministic_audit_mode
 
             stack.enter_context(deterministic_audit_mode(True))
-        from .cuda_oom import EXIT_CUDA_OOM, allocator_oom_seen, is_cuda_oom, watch_allocator_oom
+        from .cuda_oom import EXIT_CUDA_OOM, caused_by_cuda_oom
 
-        # A CUDA out of memory a catch turns into another failure (a batch search that measured nothing, a judge
-        # refused) still ends the phase on memory, so the allocator's own report is read too (PR #1352 agy review
-        # round 3).
-        watch_allocator_oom()
         try:
-            code = args.fn(args)
+            return args.fn(args)
         except Exception as exc:  # noqa: BLE001 - only a CUDA out of memory is turned into an exit code
-            if not (is_cuda_oom(exc) or allocator_oom_seen()):
+            # The failure that ended the phase is read with what it was raised from, so a catch that wraps an out of
+            # memory still reads as one, and one absorbed earlier does not (PR #1352 codex review round 5).
+            if not caused_by_cuda_oom(exc):
                 raise
             # The phase ran out of GPU memory: run.sh reads this code and runs the phase again with the offload on
             # (issue #1349).
             print(f"CUDA OUT OF MEMORY: {type(exc).__name__}: {exc}", file=sys.stderr)
             return EXIT_CUDA_OOM
-        if code not in (0, None) and code != EXIT_CUDA_OOM and allocator_oom_seen():
-            print(f"CUDA OUT OF MEMORY: the phase failed (exit {code}) after the allocator ran out of GPU memory",
-                  file=sys.stderr)
-            return EXIT_CUDA_OOM
-        return code
 
 
 if __name__ == "__main__":

@@ -181,6 +181,11 @@ def search(run_trial: Callable[[int], dict[str, Any]], *, kind: str, max_new_tok
         except Exception as exc:  # noqa: BLE001 - a size the environment cannot answer is a result to record
             trial["status"] = "failed"
             trial["reason"] = f"{type(exc).__name__}: {exc}"
+            # Read by used_size: a search whose sizes all ran out of GPU memory ends the phase on memory, so run.sh
+            # can retry it with the offload on (issue #1349, PR #1352 agy review round 3).
+            from .cuda_oom import is_cuda_oom
+
+            trial["cuda_out_of_memory"] = is_cuda_oom(exc)
             trial["cache_cleared"] = (clear or clear_cache)()
             trials.append(trial)
             break
@@ -280,7 +285,14 @@ def used_size(record: dict[str, Any]) -> int:
     """The size a resolved record says the run uses, or an error that names why there is none (issue #176)."""
     used = record.get("used", record.get("adopted"))
     if used is None:
-        raise RuntimeError(record.get("reason") or "the batch-size search adopted no size")
+        reason = record.get("reason") or "the batch-size search adopted no size"
+        trials = record.get("trials") or []
+        if trials and all(t.get("cuda_out_of_memory") for t in trials if t.get("status") == "failed") \
+                and any(t.get("status") == "failed" for t in trials):
+            from .cuda_oom import BatchSearchOutOfMemory
+
+            raise BatchSearchOutOfMemory(f"{reason} (the sizes tried ran out of GPU memory)")
+        raise RuntimeError(reason)
     return int(used)
 
 
