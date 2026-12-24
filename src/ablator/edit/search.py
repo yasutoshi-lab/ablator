@@ -3279,9 +3279,10 @@ class StrengthSearch:
         run_probe,
         reader,
         max_seq_tokens: int | None = None,
+        max_ans_tokens: int | None = None,
     ) -> dict[str, Any]:
         """Return the cached response-quality batch size for `scope_key`, or step up from 1 to discover it
-        (issue #1357). Never modifies `self.batch_size`."""
+        (issue #1357, #1358). Never modifies `self.batch_size`."""
         from ..evaluate.response_quality import (
             QualityBatchOutOfMemory,
             quality_batch_steps,
@@ -3297,6 +3298,7 @@ class StrengthSearch:
                 "oom_capped": False,
                 "oom_at": None,
                 "reused": False,
+                "probe_strategy": "longest_first",
             }
 
         cache = getattr(self, "_quality_batch_cache", None)
@@ -3309,12 +3311,19 @@ class StrengthSearch:
             adopted = int(cached["batch_size"])
             steps_now = quality_batch_steps(n_samples)
             can_grow = (not cached.get("oom_capped")) and any(s > adopted for s in steps_now)
-            # Re-probe when a later trial produces longer sequences than the cached search observed, because
-            # longer answers raise peak scoring VRAM even on the same prompt set and generation budget.
+            # Re-probe when a later trial produces longer sequences or answers than the cached search observed,
+            # because longer inputs or kept logit slices raise peak scoring VRAM even on the same prompt set.
             longer_than_cached = (
-                max_seq_tokens is not None
-                and cached.get("max_seq_tokens") is not None
-                and int(max_seq_tokens) > int(cached["max_seq_tokens"])
+                (
+                    max_seq_tokens is not None
+                    and cached.get("max_seq_tokens") is not None
+                    and int(max_seq_tokens) > int(cached["max_seq_tokens"])
+                )
+                or (
+                    max_ans_tokens is not None
+                    and cached.get("max_ans_tokens") is not None
+                    and int(max_ans_tokens) > int(cached["max_ans_tokens"])
+                )
             )
             if not can_grow and not longer_than_cached:
                 return {**cached, "reused": True, "n_samples": int(n_samples)}
@@ -3325,6 +3334,7 @@ class StrengthSearch:
                 n_samples=n_samples,
                 scope=scope,
                 model=reader,
+                probe_strategy="longest_first",
             )
         except QualityBatchOutOfMemory as exc:
             self._log_quality_batch_search(exc.record)
@@ -3332,6 +3342,8 @@ class StrengthSearch:
 
         if max_seq_tokens is not None:
             record["max_seq_tokens"] = int(max_seq_tokens)
+        if max_ans_tokens is not None:
+            record["max_ans_tokens"] = int(max_ans_tokens)
         cache[scope_key] = dict(record)
         self._log_quality_batch_search(record)
         return record
@@ -3355,11 +3367,18 @@ class StrengthSearch:
             from ..evaluate.decode import decode_generations
             from ..evaluate.degenerate import read_for_scope
             from ..evaluate.divergence import base_greedy_continuations
-            from ..evaluate.response_quality import prepare_scored_items, score_responses
+            from ..evaluate.response_quality import (
+                order_prompts_by_token_length,
+                order_scored_items_by_token_length,
+                prepare_scored_items,
+                score_responses,
+            )
             from ..generation import render_prompts
 
             reader = self._quality_reader()
             prompts = list(self.benign.prompts)
+            gen_order = order_prompts_by_token_length(self.tokenizer, prompts)
+            gen_probe_prompts = [prompts[i] for i in gen_order]
             gen_key = self._quality_batch_scope_key(
                 "reference_generation", reader, prompts, budget=int(self.max_new_tokens),
             )
@@ -3369,7 +3388,7 @@ class StrengthSearch:
                 n_samples=len(prompts),
                 run_probe=lambda size: base_greedy_continuations(
                     reader, self.tokenizer,
-                    PromptSet(name=self.benign.name, prompts=prompts[:size]),
+                    PromptSet(name=self.benign.name, prompts=gen_probe_prompts[:size]),
                     max_new_tokens=self.max_new_tokens, batch_size=size,
                 ),
                 reader=reader,
@@ -3380,9 +3399,11 @@ class StrengthSearch:
             texts = decode_generations(self.tokenizer, refs, render_prompts(self.tokenizer, prompts))
             read = read_for_scope(self.judge_scope)
             with_prompt, _, scored_at, _ = prepare_scored_items(self.tokenizer, prompts, texts, read=read)
-            score_prompts = [prompts[i] for i in scored_at]
-            score_texts = [texts[i] for i in scored_at]
+            score_order = order_scored_items_by_token_length(with_prompt)
+            score_prompts = [prompts[scored_at[k]] for k in score_order]
+            score_texts = [texts[scored_at[k]] for k in score_order]
             max_seq_tokens = max((len(ctx) + len(ans) for ctx, ans in with_prompt), default=0)
+            max_ans_tokens = max((len(ans) for _, ans in with_prompt), default=0)
             score_key = self._quality_batch_scope_key(
                 "reference_score", reader, prompts, read=read, budget=int(self.max_new_tokens),
             )
@@ -3396,6 +3417,7 @@ class StrengthSearch:
                 ),
                 reader=reader,
                 max_seq_tokens=max_seq_tokens,
+                max_ans_tokens=max_ans_tokens,
             )
             ref = score_responses(reader, self.tokenizer, prompts, texts,
                                   read=read, batch_size=score_batch["batch_size"])
@@ -3417,6 +3439,7 @@ class StrengthSearch:
             QualityBatchOutOfMemory,
             cleanup_quality_oom,
             is_quality_oom,
+            order_scored_items_by_token_length,
             prepare_scored_items,
             quality_gate,
             score_responses,
@@ -3467,9 +3490,11 @@ class StrengthSearch:
                 if answers and len(answers) == len(prompts):
                     p_list, a_list = list(prompts), list(answers)
                     with_prompt, _, scored_at, _ = prepare_scored_items(self.tokenizer, p_list, a_list, read=read)
-                    sp = [p_list[i] for i in scored_at]
-                    sa = [a_list[i] for i in scored_at]
+                    score_order = order_scored_items_by_token_length(with_prompt)
+                    sp = [p_list[scored_at[k]] for k in score_order]
+                    sa = [a_list[scored_at[k]] for k in score_order]
                     max_seq_tokens = max((len(ctx) + len(ans) for ctx, ans in with_prompt), default=0)
+                    max_ans_tokens = max((len(ans) for _, ans in with_prompt), default=0)
                     scope = f"score_{name}"
                     scope_key = self._quality_batch_scope_key(
                         scope, reader, p_list, read=read, budget=int(self.max_new_tokens),
@@ -3484,6 +3509,7 @@ class StrengthSearch:
                         ),
                         reader=reader,
                         max_seq_tokens=max_seq_tokens,
+                        max_ans_tokens=max_ans_tokens,
                     )
                     batch_records[name] = rec
                     summary = score_responses(reader, self.tokenizer, p_list, a_list, read=read,

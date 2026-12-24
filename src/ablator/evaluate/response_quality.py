@@ -85,6 +85,36 @@ def cleanup_quality_oom(model: Any = None, *, release: Callable[[Any], Any] | No
             torch.cuda.empty_cache()
 
 
+def order_prompts_by_token_length(tokenizer, prompts: Sequence[str]) -> list[int]:
+    """Return prompt indices ordered from longest to shortest tokenized rendered length (issue #1358).
+
+    Selecting the longest prompts first lets generation batch-size probes hit the worst-case prompt length
+    immediately instead of passing on short prefix prompts and OOMing on longer prompts later in the dataset.
+    """
+    from ..generation import render_prompts
+
+    if not prompts:
+        return []
+    rendered = render_prompts(tokenizer, list(prompts))
+    lengths = [len(_encode(tokenizer, text)) for text in rendered]
+    return sorted(range(len(prompts)), key=lambda i: (-lengths[i], i))
+
+
+def order_scored_items_by_token_length(
+    with_prompt: Sequence[tuple[Sequence[int], Sequence[int]]],
+) -> list[int]:
+    """Return positions in `with_prompt` ordered from longest to shortest total token length, breaking ties
+    by longer answer length then original index (issue #1358).
+
+    Matches `_answer_nll`'s length-sorted bucketing so the top `size` items reproduce the heaviest scoring batch
+    (longest padded sequence and widest kept logit slice).
+    """
+    return sorted(
+        range(len(with_prompt)),
+        key=lambda i: (-(len(with_prompt[i][0]) + len(with_prompt[i][1])), -len(with_prompt[i][1]), i),
+    )
+
+
 def search_quality_batch_size(
     run_probe: Callable[[int], Any],
     *,
@@ -94,6 +124,7 @@ def search_quality_batch_size(
     model: Any = None,
     release: Callable[[Any], Any] | None = None,
     clear: Callable[[], Any] | None = None,
+    probe_strategy: str = "longest_first",
 ) -> dict[str, Any]:
     """Probe response-quality batch sizes from 1 upward and adopt the largest size that did not OOM (issue #1357).
 
@@ -111,6 +142,7 @@ def search_quality_batch_size(
             "oom_capped": False,
             "oom_at": None,
             "reused": False,
+            "probe_strategy": probe_strategy,
         }
 
     from ..cuda_oom import clear_exception_frames
@@ -151,6 +183,7 @@ def search_quality_batch_size(
             "oom_at": oom_at,
             "oom_error": oom_error,
             "reused": False,
+            "probe_strategy": probe_strategy,
         }
         raise QualityBatchOutOfMemory(
             f"response-quality batch size search ({scope}) ran out of memory even at batch_size={oom_at}: {oom_error}",
@@ -165,6 +198,7 @@ def search_quality_batch_size(
         "oom_capped": oom_at is not None,
         "oom_at": oom_at,
         "reused": False,
+        "probe_strategy": probe_strategy,
     }
     if oom_error is not None:
         out["oom_error"] = oom_error

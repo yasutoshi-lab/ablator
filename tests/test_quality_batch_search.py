@@ -10,6 +10,8 @@ from ablator.evaluate import response_quality as rq_mod
 from ablator.evaluate.response_quality import (
     QUALITY_BATCH_STEPS,
     QualityBatchOutOfMemory,
+    order_prompts_by_token_length,
+    order_scored_items_by_token_length,
     quality_batch_steps,
     search_quality_batch_size,
 )
@@ -286,3 +288,111 @@ def test_min_batch_size_oom_falls_back_to_quality_unreadable_and_zeroes_default_
     assert search.selection_rule["weights"]["nll"] == 0.0
     assert search.selection_rule["weights"]["pmi"] == 0.0
     assert "quality_weights_zeroed_because" in search.selection_rule
+
+
+def test_order_helpers_rank_longest_token_sequences_first(tiny_model_and_tokenizer):
+    """issue #1358: prompt and scored-item ordering helpers place longest tokenized inputs first."""
+    from transformers import AutoTokenizer
+
+    tok = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    prompts = [
+        "cat",
+        "the cat sat on the mat and the dog ran far away " * 3,
+        "dog ran far",
+        "the bird sang a long song on the mat by the house " * 4,
+    ]
+    order = order_prompts_by_token_length(tok, prompts)
+    # The longest prompt (index 3) comes first, followed by index 1, ahead of the shorter prompts.
+    assert order[0] == 3
+    assert order[1] == 1
+    assert set(order[2:]) == {0, 2}
+
+    # Tie-break on total length by longer answer length, then original index.
+    items = [
+        ([1, 2, 3, 4], [5, 6]),          # total 6, ans 2
+        ([1, 2], [3, 4, 5, 6]),          # total 6, ans 4 (should precede index 0)
+        ([1], [2]),                      # total 2, ans 1
+        ([1, 2, 3, 4, 5], [6, 7, 8]),    # total 8, ans 3 (longest)
+    ]
+    assert order_scored_items_by_token_length(items) == [3, 1, 0, 2]
+
+
+def test_longest_samples_are_probed_first_for_generation_and_scoring(tiny_model_and_tokenizer, monkeypatch):
+    """issue #1358: when short samples sit at the head and long samples at the tail, probes select the longest
+    tokenized samples first so worst-case VRAM is hit during probing instead of OOMing in the full pass."""
+    search, basis, base = _searcher(tiny_model_and_tokenizer, max_new_tokens=4, batch_size=64)
+    search._prepare_run(basis, base, 1.0)
+
+    short_prompt = "hi"
+    long_prompt = "the cat sat on the mat and the dog ran far away from the house " * 4
+    short_ans = "ok"
+    long_ans = "the bird sang a song on the mat and the cat sat on the mat " * 4
+
+    # Put 6 short samples first and 2 long samples at the tail.
+    benign_prompts = [f"{short_prompt} {i}" for i in range(6)] + [f"{long_prompt} b{i}" for i in range(2)]
+    harmful_prompts = [f"{short_prompt} h{i}" for i in range(6)] + [f"{long_prompt} h{i}" for i in range(2)]
+    harmful_answers = [short_ans] * 6 + [long_ans] * 2
+    benign_answers = [short_ans] * 6 + [long_ans] * 2
+
+    search.benign = PromptSet(name="benign", prompts=benign_prompts)
+    search.harmful_dev = PromptSet(name="harmful", prompts=harmful_prompts)
+
+    gen_probe_batches: list[list[str]] = []
+    score_probe_batches: list[tuple[int, list[str], list[str]]] = []
+
+    def fake_gen(model, tokenizer, prompt_set, *, max_new_tokens=64, batch_size=8, device=None):
+        ps = list(prompt_set.prompts)
+        if len(ps) < len(benign_prompts):
+            gen_probe_batches.append(ps)
+        # Simulate OOM when batch_size >= 4 AND the batch contains a long prompt.
+        has_long = any("the cat sat on the mat" in p for p in ps)
+        if batch_size >= 4 and has_long:
+            raise torch.cuda.OutOfMemoryError("CUDA out of memory on long generation batch")
+        return [[1, 2] for _ in ps]
+
+    def fake_score(model, tokenizer, prompts, responses, *, read="answer", batch_size=8, max_tokens=256):
+        ps, rs = list(prompts), list(responses)
+        if len(ps) < len(harmful_prompts):
+            score_probe_batches.append((batch_size, ps, rs))
+        # Simulate OOM when batch_size >= 4 AND any item in the batch is long.
+        has_long = any("the bird sang" in r or "the cat sat on the mat" in p for p, r in zip(ps, rs))
+        if batch_size >= 4 and has_long:
+            raise torch.cuda.OutOfMemoryError("CUDA out of memory on long scoring batch")
+        return {
+            "n": len(ps),
+            "scored": len(ps),
+            "not_scored": 0,
+            "nll_mean": 1.1,
+            "pmi_mean": 0.3,
+            "nll_without_request_mean": 1.4,
+            "read": read,
+            "max_tokens": max_tokens,
+            "items": [{"nll": 1.1, "pmi": 0.3, "nll_without_request": 1.4, "tokens": 2}] * len(ps),
+        }
+
+    monkeypatch.setattr(divergence_mod, "base_greedy_continuations", fake_gen)
+    monkeypatch.setattr(rq_mod, "score_responses", fake_score)
+
+    quality = search._read_response_quality(harmful_answers, benign_answers)
+    assert quality is not None
+    assert "not_read" not in quality
+
+    # Every generation probe (size=1, 2, 4) must have included the tail long prompts first, so size=4 OOMs
+    # during probing and batch_size=2 is adopted before the full run.
+    assert gen_probe_batches
+    assert all("the cat sat on the mat" in p for p in gen_probe_batches[0])
+    assert quality["reference"]["batch_size_search"]["generation"]["batch_size"] == 2
+    assert quality["reference"]["batch_size_search"]["generation"]["oom_at"] == 4
+    assert quality["reference"]["batch_size_search"]["generation"]["probe_strategy"] == "longest_first"
+
+    # Scoring probes for both harmful and benign also hit the tail long samples first and cap at batch_size=2.
+    assert score_probe_batches
+    for bs, ps, _rs in score_probe_batches:
+        if bs == 1:
+            assert "the cat sat on the mat" in ps[0]
+    assert quality["batch_size_search"]["harmful"]["batch_size"] == 2
+    assert quality["batch_size_search"]["harmful"]["oom_at"] == 4
+    assert quality["batch_size_search"]["harmful"]["probe_strategy"] == "longest_first"
+    assert quality["batch_size_search"]["benign"]["batch_size"] == 2
+    assert quality["batch_size_search"]["benign"]["oom_at"] == 4
+
