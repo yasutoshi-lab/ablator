@@ -64,6 +64,7 @@ def test_gpu_only_load_is_refused_when_the_weights_spill(monkeypatch, tiny_model
     monkeypatch.setenv(cuda_oom.GPU_ONLY_ENV, "1")
     monkeypatch.delenv("ABULATOR_MAX_MEMORY", raising=False)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.delenv(cuda_oom.FALLBACK_ENV, raising=False)
     monkeypatch.setattr(cuda_oom, "gpu_only_max_memory", lambda: {0: 1})
     seen = {}
 
@@ -181,3 +182,80 @@ def test_fallback_budget(monkeypatch):
     monkeypatch.setenv(cuda_oom.FALLBACK_GPU_FRACTION_ENV, "1.5")
     with pytest.raises(ValueError):
         cuda_oom.fallback_max_memory()
+
+
+def _cuda(monkeypatch, *, count=1, total=48 << 30, free=40 << 30):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: count)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda i: (free, total))
+
+
+def test_the_retry_infers_a_map_on_the_named_card(monkeypatch):
+    # A device named as it is ignores the budget, so the retry infers the map on that card and the CPU (PR #1352
+    # codex and agy review round 1).
+    _cuda(monkeypatch, count=2)
+    monkeypatch.delenv(cuda_oom.GPU_ONLY_ENV, raising=False)
+    monkeypatch.setenv(cuda_oom.FALLBACK_ENV, "edit ran out of GPU memory")
+    cap = {0: 28 << 30, 1: 28 << 30, "cpu": 80 << 30}
+    assert cuda_oom.plan_load("cuda:1", cap) == ("auto", {1: 28 << 30, "cpu": 80 << 30}, False)
+    assert cuda_oom.plan_load("cuda", cap) == ("auto", {0: 28 << 30, "cpu": 80 << 30}, False)
+    # An inferred map keeps the budget as it is.
+    assert cuda_oom.plan_load("auto", cap) == ("auto", cap, False)
+
+
+def test_without_the_retry_a_named_device_is_left_alone(monkeypatch):
+    _cuda(monkeypatch)
+    monkeypatch.delenv(cuda_oom.FALLBACK_ENV, raising=False)
+    monkeypatch.delenv(cuda_oom.GPU_ONLY_ENV, raising=False)
+    cap = {0: 20 << 30, "cpu": 40 << 30}
+    assert cuda_oom.plan_load("cuda:0", cap) == ("cuda:0", cap, False)
+    monkeypatch.setenv(cuda_oom.GPU_ONLY_ENV, "1")
+    assert cuda_oom.plan_load("cuda:0", None) == ("cuda:0", None, True)
+    device, budget, gpu_only = cuda_oom.plan_load("auto", None)
+    assert device == "auto" and gpu_only and budget["cpu"] == 0 and 0 in budget
+
+
+def test_a_load_refused_for_an_offload_folder_is_a_spill():
+    def refuses():
+        raise ValueError("The current `device_map` had weights offloaded to the disk. Please provide an "
+                         "`offload_folder` for them.")
+
+    with pytest.raises(cuda_oom.GpuOnlyLoadDoesNotFit):
+        cuda_oom.load_checked(refuses, gpu_only=True)
+    with pytest.raises(ValueError):
+        cuda_oom.load_checked(refuses, gpu_only=False)
+
+    def other():
+        raise ValueError("bad dtype")
+
+    with pytest.raises(ValueError, match="bad dtype"):
+        cuda_oom.load_checked(other, gpu_only=True)
+
+
+def test_a_saved_artifact_is_loaded_gpu_only_too(monkeypatch, tmp_path):
+    # The edited copy eval reads from artifacts/ follows the same first attempt (PR #1352 agy review round 1).
+    from ablator import provenance
+
+    _cuda(monkeypatch)
+    monkeypatch.setenv(cuda_oom.GPU_ONLY_ENV, "1")
+    monkeypatch.delenv(cuda_oom.FALLBACK_ENV, raising=False)
+    monkeypatch.delenv("ABULATOR_MAX_MEMORY", raising=False)
+    monkeypatch.setattr(provenance, "check_message", lambda p: None)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    seen = {}
+
+    class Spilled:
+        hf_device_map = {"model.layers.0": 0, "model.layers.1": "cpu"}
+
+        def eval(self):
+            return self
+
+    def fake(source, **kwargs):
+        seen.update(kwargs)
+        return Spilled()
+
+    monkeypatch.setattr(provenance.AutoModelForCausalLM, "from_pretrained", fake)
+    with pytest.raises(cuda_oom.GpuOnlyLoadDoesNotFit):
+        provenance.load_artifact_model(tmp_path, device="auto")
+    assert seen["max_memory"]["cpu"] == 0

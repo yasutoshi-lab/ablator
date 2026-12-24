@@ -63,6 +63,61 @@ def check_gpu_only_placement(model) -> None:
             f"(first: {spilled[0]}); run.sh retries the phase with the offload on (issue #1349)")
 
 
+_INFERRED_MAPS = ("auto", "balanced", "balanced_low_0", "sequential")
+
+
+def plan_load(device, cap):
+    """The device map, the weight budget and whether the load must stay on the GPU, for one model load (issue #1349).
+
+    - The retry run.sh makes after a CUDA out of memory (`ABULATOR_OFFLOAD_FALLBACK` set, with a budget): a device
+      named as it is (`cuda`, `cuda:N`) would put the whole model there again and ignore the budget, so the map is
+      inferred instead, on that card and the CPU only (PR #1352 codex and agy review round 1).
+    - The first attempt (`ABULATOR_GPU_ONLY=1`, no budget named): an inferred map gets a budget on the cards and none
+      on the CPU; a named device loads as it is and runs out of memory there if the weights do not fit.
+    """
+    dev = str(device)
+    single = dev == "cuda" or dev.startswith("cuda:")
+    if offload_fallback_reason() and cap and single and torch.cuda.is_available():
+        index = int(dev.split(":", 1)[1]) if ":" in dev else torch.cuda.current_device()
+        kept = {k: v for k, v in cap.items() if k == index or not isinstance(k, int)}
+        if index not in kept:
+            free, total = torch.cuda.mem_get_info(index)
+            kept[index] = int(total * _fallback_gpu_fraction())
+        return "auto", kept, False
+    gpu_only = gpu_only_requested() and not cap and torch.cuda.is_available() and (single or dev in _INFERRED_MAPS)
+    if gpu_only and dev in _INFERRED_MAPS:
+        cap = {**gpu_only_max_memory(), "cpu": 0}
+    return device, cap, gpu_only
+
+
+def load_checked(load, gpu_only: bool):
+    """Run `load()`, and on a GPU-only load turn a spill into `GpuOnlyLoadDoesNotFit`.
+
+    accelerate puts what does not fit on `disk`, and transformers refuses some of those loads with a ValueError that
+    asks for an `offload_folder` before any weight is read; both are a model that did not fit on the GPU (PR #1352
+    codex review round 1)."""
+    try:
+        model = load()
+    except ValueError as exc:
+        text = str(exc).lower()
+        if gpu_only and ("offload" in text or "disk" in text):
+            raise GpuOnlyLoadDoesNotFit(
+                f"the whole model was asked on the GPU ({GPU_ONLY_ENV}=1), and the load would put weights on disk: "
+                f"{exc}") from exc
+        raise
+    if gpu_only:
+        try:
+            check_gpu_only_placement(model)
+        except GpuOnlyLoadDoesNotFit:
+            del model
+            import gc
+
+            gc.collect()
+            torch.cuda.empty_cache()
+            raise
+    return model
+
+
 # Share of each card's total the retry loads weights onto; the rest is left for activations (generation at batch 64
 # on a 35B MoE held ~40% of a 48 GB card on top of the weights). `ABULATOR_OFFLOAD_FALLBACK_GPU_FRACTION` replaces it.
 FALLBACK_GPU_FRACTION = 0.6
@@ -103,13 +158,18 @@ def _host_bytes_free() -> int | None:
     return free
 
 
-def fallback_max_memory() -> dict[str, str]:
-    """The `ABULATOR_MAX_MEMORY` run.sh exports on the retry: a share of every visible card's total and a share of the
-    host memory left, so the weights that do not fit go to the CPU (issue #1349)."""
+def _fallback_gpu_fraction() -> float:
     raw = (os.environ.get(FALLBACK_GPU_FRACTION_ENV) or "").strip()
     fraction = float(raw) if raw else FALLBACK_GPU_FRACTION
     if not 0 < fraction <= 1:
         raise ValueError(f"{FALLBACK_GPU_FRACTION_ENV} must be in (0, 1], got {raw!r}")
+    return fraction
+
+
+def fallback_max_memory() -> dict[str, str]:
+    """The `ABULATOR_MAX_MEMORY` run.sh exports on the retry: a share of every visible card's total and a share of the
+    host memory left, so the weights that do not fit go to the CPU (issue #1349)."""
+    fraction = _fallback_gpu_fraction()
     budget: dict[str, str] = {}
     for index in range(torch.cuda.device_count()):
         _free, total = torch.cuda.mem_get_info(index)
