@@ -5907,7 +5907,7 @@ def _cmd_edit_body(
         terminal_state["logged"] = True
         return 1
 
-    def _make_search(component_energy=stored_share, row_offset: int = 0) -> StrengthSearch:
+    def _make_search(component_energy=stored_share, row_offset: int = 0, *, edit_stage: str = "main") -> StrengthSearch:
         nonlocal search_counter
         search_counter += 1
         this_search_id = search_counter
@@ -6009,6 +6009,7 @@ def _cmd_edit_body(
             eval_judge_rescore_model=eval_judge_rescore_model,
             evaluated_model_name=args.model,
             event_logger=event_log,
+            edit_stage=edit_stage,
         )
 
     edit_direction = direction
@@ -6050,7 +6051,7 @@ def _cmd_edit_body(
             from .base_reading import BaseReadings, BaseReplay, RecordingBase
 
             readings = BaseReadings()
-            _make_search().read_base_first(RecordingBase(model, readings))
+            _make_search(edit_stage="base_reading").read_base_first(RecordingBase(model, readings))
             base_model = BaseReplay(readings, config=model.config,
                                     generation_config=getattr(model, "generation_config", None),
                                     name_or_path=getattr(model, "name_or_path", None))
@@ -6122,7 +6123,7 @@ def _cmd_edit_body(
                                "orthogonal to the refusal rows"
                                + (", and so the disclaimer row is put orthogonal to them as well (issue #152, review "
                                   "round 1)" if dis_row is not None else ""))
-        search = _make_search(stored_share[:refusal_rows] if stored_share else None)
+        search = _make_search(stored_share[:refusal_rows] if stored_share else None, edit_stage="refusal")
         result = search.run(direction[:refusal_rows], base_model, alpha_max=args.alpha_max,
                             iterations=args.iterations)
         stage_search_results.append(result)
@@ -6170,7 +6171,7 @@ def _cmd_edit_body(
         # which measures this row instead of reusing a refusal row's share (issue #44).
         # The row keeps its number in the stored basis, so the run that projects onto it alone cannot be
         # read as having acted on the rows the K was decided on (issue #44).
-        search2 = _make_search(None, row_offset=defl_row)
+        search2 = _make_search(None, row_offset=defl_row, edit_stage="deflection")
         # The stage above wrote its edit on the one copy of the weights; with no resident base, the base the answers
         # are read on is not held, so they are named as not read (PR #1342 agy review round 1).
         search2.base_weights_not_held = base_first
@@ -6366,7 +6367,7 @@ def _cmd_edit_body(
         # The row the disclaimer reading estimated is projected as its own stage, on the weights the stage above
         # wrote. Its strength is searched on that row alone, so it is not read as a strength the rank decided
         # on the refusal rows (issue #152).
-        dis_search = _make_search(None, row_offset=row)
+        dis_search = _make_search(None, row_offset=row, edit_stage="disclaimer")
         dis_search.base_weights_not_held = base_first  # as for the deflection stage (PR #1342 agy review round 1)
         if getattr(args, "kl_budget_sweep", None) and result.get("kl_budget_sweep"):
             # The disclaimer stage is searched under the budget the sweep chose, the constraint the record reports

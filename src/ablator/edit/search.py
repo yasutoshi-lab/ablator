@@ -586,6 +586,7 @@ class StrengthSearch:
         eval_judge_rescore_model: str | None = None,
         evaluated_model_name: str | None = None,
         event_logger: Any | None = None,
+        edit_stage: str | None = None,
     ):
         self.model = model
         self.tokenizer = tokenizer
@@ -611,6 +612,7 @@ class StrengthSearch:
         self.eval_judge_rescore_model = eval_judge_rescore_model
         self.evaluated_model_name = evaluated_model_name
         self.event_logger = event_logger
+        self.edit_stage = edit_stage
         self._trial_responses: dict[int, list[str]] = {}
         self.modules = find_edit_modules(model, moe_experts, targets=targets, input_gain_mode=input_gain_mode,
                                          path_check=path_check)
@@ -4043,6 +4045,10 @@ class StrengthSearch:
         }
         if phase is not None:
             fields["phase"] = phase
+        if getattr(self, "search_id", None) is not None:
+            fields["search_id"] = self.search_id
+        if getattr(self, "edit_stage", None) is not None:
+            fields["edit_stage"] = self.edit_stage
         alpha_in = result.get("alpha_in")
         if alpha_in is None and chosen is not None:
             alpha_in = chosen.get("alpha_in")
@@ -4082,6 +4088,10 @@ class StrengthSearch:
             }
             if probe.get("alpha_in") is not None:
                 fields["alpha_in"] = probe.get("alpha_in")
+            if getattr(self, "search_id", None) is not None:
+                fields["search_id"] = self.search_id
+            if getattr(self, "edit_stage", None) is not None:
+                fields["edit_stage"] = self.edit_stage
             logger.emit("probe", **fields)
 
     def _log_trial_progress(
@@ -4134,6 +4144,10 @@ class StrengthSearch:
             }
             if result.get("alpha_in") is not None:
                 fields["alpha_in"] = result.get("alpha_in")
+            if getattr(self, "search_id", None) is not None:
+                fields["search_id"] = self.search_id
+            if getattr(self, "edit_stage", None) is not None:
+                fields["edit_stage"] = self.edit_stage
             logger.emit("trial", **fields)
 
     @contextlib.contextmanager
