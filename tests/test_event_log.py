@@ -282,3 +282,76 @@ def test_concurrent_loggers_initialized_before_emit_reserve_distinct_attempts(tm
     attempts = {rec_a["attempt"], rec_b["attempt"], rec_c["attempt"]}
     assert attempts == {1, 2, 3}
 
+
+def test_cross_process_property_attempt_reservation_is_distinct(tmp_path: Path):
+    import os
+    import subprocess
+    import sys
+
+    src_dir = str(Path(__file__).resolve().parents[1] / "src")
+    env = dict(os.environ, PYTHONPATH=src_dir)
+    script = (
+        "import sys; from ablator.event_log import StepEventLogger; "
+        "l = StepEventLogger(sys.argv[1], 'edit'); "
+        "print(l.attempt)"
+    )
+    proc1 = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path)],
+        check=True,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    proc2 = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path)],
+        check=True,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert proc1.stdout.strip() == "1"
+    assert proc2.stdout.strip() == "2"
+
+
+def test_write_only_truncated_log_separates_line_and_avoids_reusing_attempt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    target = step_log_path(tmp_path, "eval")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    # Existing attempt 1 followed by an unterminated partial line.
+    target.write_bytes(
+        b'{"ts":"2026-12-24T10:00:00+09:00","ts_unix":1.0,"step":"eval","event":"start","attempt":1,"elapsed_s":0.0}\n'
+        b'{"truncated": true'
+    )
+
+    real_open = open
+
+    def write_only_open(file, mode="r", *args, **kwargs):
+        if Path(file) == target and "a+b" in mode:
+            raise PermissionError("simulated write-only log")
+        return real_open(file, mode, *args, **kwargs)
+
+    real_read_bytes = Path.read_bytes
+
+    def write_only_read_bytes(self):
+        if self == target:
+            raise PermissionError("simulated write-only log")
+        return real_read_bytes(self)
+
+    monkeypatch.setattr("builtins.open", write_only_open)
+    monkeypatch.setattr(Path, "read_bytes", write_only_read_bytes)
+
+    logger = StepEventLogger(tmp_path, "eval")
+    rec = logger.start(model="m")
+    assert rec is not None
+    # Must not silently reuse attempt=1 when the existing non-empty log could not be read.
+    assert rec["attempt"] != 1
+
+    monkeypatch.undo()
+    records = read_step_events(tmp_path, "eval")
+    assert len(records) == 2
+    assert records[0]["attempt"] == 1
+    assert records[1]["attempt"] == rec["attempt"]
+    assert records[1]["model"] == "m"
+
+

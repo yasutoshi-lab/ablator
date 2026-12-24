@@ -17,6 +17,7 @@ import re
 import sys
 import threading
 import time
+import uuid
 from collections.abc import Callable, Mapping
 from datetime import date, datetime
 from pathlib import Path
@@ -31,7 +32,6 @@ ENVELOPE_KEYS = frozenset(("ts", "ts_unix", "step", "event", "attempt", "elapsed
 _STEP_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _PATH_STATE_GUARD = threading.Lock()
 _PATH_LOCKS: dict[str, threading.Lock] = {}
-_RESERVED_ATTEMPTS: dict[str, int] = {}
 
 
 def _path_key(path: Path) -> str:
@@ -48,21 +48,12 @@ def _lock_for_path(path: Path) -> threading.Lock:
         return lock
 
 
-def _record_reserved_attempt(path: Path, attempt: int | str) -> None:
-    if isinstance(attempt, int) and not isinstance(attempt, bool):
-        key = _path_key(path)
-        with _PATH_STATE_GUARD:
-            if attempt > _RESERVED_ATTEMPTS.get(key, 0):
-                _RESERVED_ATTEMPTS[key] = attempt
+def _attempt_counter_path(log_path: Path) -> Path:
+    return log_path.parent / f".{log_path.stem}.attempt"
 
 
-def _reserve_next_attempt(path: Path, disk_max: int) -> int:
-    key = _path_key(path)
-    with _PATH_STATE_GUARD:
-        base = max(disk_max, _RESERVED_ATTEMPTS.get(key, 0))
-        chosen = base + 1
-        _RESERVED_ATTEMPTS[key] = chosen
-        return chosen
+def _unique_attempt_id() -> str:
+    return f"run-{os.getpid()}-{uuid.uuid4().hex[:8]}"
 
 
 def validate_step_name(step: str) -> str:
@@ -151,79 +142,118 @@ def _max_int_attempt(records: list[dict[str, Any]]) -> int:
     return max_attempt
 
 
+def _read_disk_max_attempt(target: Path) -> tuple[int, bool]:
+    """Return `(max_int_attempt, readable_or_absent)`.
+
+    If `target` exists and is non-empty but unreadable (e.g., write-only mode), returns `(0, False)` so callers
+    avoid silently reusing an already-present integer attempt.
+    """
+    try:
+        st = target.stat()
+    except FileNotFoundError:
+        return 0, True
+    except OSError:
+        return 0, False
+    if st.st_size == 0:
+        return 0, True
+    try:
+        raw_bytes = target.read_bytes()
+    except OSError:
+        return 0, False
+    return _max_int_attempt(_parse_jsonl_text(raw_bytes.decode("utf-8", errors="replace"))), True
+
+
+def _flock_ex(fd: int) -> bool:
+    try:
+        import fcntl
+
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return True
+    except (ImportError, OSError):
+        return False
+
+
+def _flock_un(fd: int, locked: bool) -> None:
+    if not locked:
+        return
+    try:
+        import fcntl
+
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    except (ImportError, OSError):
+        pass
+
+
+def _reserve_durable_attempt(target: Path) -> int | str:
+    """Atomically reserve the next attempt across threads and processes via a locked sidecar counter.
+
+    Falls back to a unique string ID if the existing log is non-empty and unreadable or the counter file cannot be
+    read/updated, so distinct runs never silently collide on `attempt=1`.
+    """
+    counter_path = _attempt_counter_path(target)
+    lock = _lock_for_path(counter_path)
+    with lock:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with open(counter_path, "a+b") as fh:
+                locked = _flock_ex(fh.fileno())
+                try:
+                    disk_max, log_readable = _read_disk_max_attempt(target)
+                    if not log_readable:
+                        return _unique_attempt_id()
+                    fh.seek(0)
+                    raw_counter = fh.read().decode("ascii", errors="ignore").strip()
+                    try:
+                        stored = int(raw_counter) if raw_counter else 0
+                    except ValueError:
+                        stored = 0
+                    chosen = max(stored, disk_max) + 1
+                    fh.seek(0)
+                    fh.truncate(0)
+                    fh.write(f"{chosen}\n".encode("ascii"))
+                    fh.flush()
+                    return chosen
+                finally:
+                    _flock_un(fh.fileno(), locked)
+        except OSError:
+            return _unique_attempt_id()
+
+
+def _bump_durable_counter(target: Path, attempt: int | str) -> None:
+    """Keep the sidecar counter at least `attempt` when an explicit integer attempt is written."""
+    if not (isinstance(attempt, int) and not isinstance(attempt, bool)):
+        return
+    counter_path = _attempt_counter_path(target)
+    lock = _lock_for_path(counter_path)
+    try:
+        with lock:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with open(counter_path, "a+b") as fh:
+                locked = _flock_ex(fh.fileno())
+                try:
+                    fh.seek(0)
+                    raw_counter = fh.read().decode("ascii", errors="ignore").strip()
+                    try:
+                        stored = int(raw_counter) if raw_counter else 0
+                    except ValueError:
+                        stored = 0
+                    if attempt > stored:
+                        fh.seek(0)
+                        fh.truncate(0)
+                        fh.write(f"{attempt}\n".encode("ascii"))
+                        fh.flush()
+                finally:
+                    _flock_un(fh.fileno(), locked)
+    except OSError:
+        pass
+
+
 def _open_for_append(target: Path):
     """Open `target` for locked binary append, allowing read-back when permissions permit."""
     try:
         return open(target, "a+b"), True
     except PermissionError:
         return open(target, "ab"), False
-
-
-def _append_jsonl_locked(
-    target: Path,
-    build_record: Callable[[int | None], Mapping[str, Any]],
-    *,
-    need_disk_max_attempt: bool = False,
-    on_error: Callable[[Exception], None] | None = None,
-) -> dict[str, Any] | None:
-    try:
-        lock = _lock_for_path(target)
-        with lock:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            fh, readable = _open_for_append(target)
-            with fh:
-                locked = False
-                try:
-                    import fcntl
-
-                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-                    locked = True
-                except (ImportError, OSError):
-                    pass
-                try:
-                    disk_max: int | None = None
-                    if need_disk_max_attempt:
-                        if readable:
-                            fh.seek(0)
-                            raw_bytes = fh.read()
-                            disk_max = _max_int_attempt(
-                                _parse_jsonl_text(raw_bytes.decode("utf-8", errors="replace"))
-                            )
-                        else:
-                            disk_max = 0
-
-                    record = build_record(disk_max)
-                    sanitized, line = _encode_jsonl_line(record)
-
-                    prefix = b""
-                    if readable:
-                        fh.seek(0, os.SEEK_END)
-                        size = fh.tell()
-                        if size > 0:
-                            fh.seek(size - 1, os.SEEK_SET)
-                            if fh.read(1) != b"\n":
-                                prefix = b"\n"
-                            fh.seek(0, os.SEEK_END)
-
-                    fh.write(prefix + (line + "\n").encode("utf-8"))
-                    fh.flush()
-                    if "attempt" in sanitized:
-                        _record_reserved_attempt(target, sanitized["attempt"])
-                    return sanitized
-                finally:
-                    if locked:
-                        try:
-                            import fcntl
-
-                            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-                        except OSError:
-                            pass
-    except Exception as exc:  # noqa: BLE001 - logging must never abort a run
-        if on_error is not None:
-            on_error(exc)
-        else:
-            print(f"WARNING: failed to append event log {target}: {exc}", file=sys.stderr)
-        return None
 
 
 def append_jsonl_record(
@@ -236,7 +266,45 @@ def append_jsonl_record(
 
     Returns the sanitized record dict on success, or `None` on failure (never raises for I/O errors).
     """
-    return _append_jsonl_locked(Path(path), lambda _disk_max: record, on_error=on_error)
+    target = Path(path)
+    try:
+        sanitized, line = _encode_jsonl_line(record)
+        lock = _lock_for_path(target)
+        with lock:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            fh, readable = _open_for_append(target)
+            with fh:
+                locked = _flock_ex(fh.fileno())
+                try:
+                    prefix = b""
+                    if readable:
+                        fh.seek(0, os.SEEK_END)
+                        size = fh.tell()
+                        if size > 0:
+                            fh.seek(size - 1, os.SEEK_SET)
+                            if fh.read(1) != b"\n":
+                                prefix = b"\n"
+                            fh.seek(0, os.SEEK_END)
+                    else:
+                        # Write-only file: we cannot inspect the final byte, so separate from any potential
+                        # truncated trailing line whenever the file is non-empty.
+                        try:
+                            if os.fstat(fh.fileno()).st_size > 0:
+                                prefix = b"\n"
+                        except OSError:
+                            prefix = b"\n"
+
+                    fh.write(prefix + (line + "\n").encode("utf-8"))
+                    fh.flush()
+                finally:
+                    _flock_un(fh.fileno(), locked)
+        return sanitized
+    except Exception as exc:  # noqa: BLE001 - logging must never abort a run
+        if on_error is not None:
+            on_error(exc)
+        else:
+            print(f"WARNING: failed to append event log {target}: {exc}", file=sys.stderr)
+        return None
 
 
 def read_jsonl_records(path: Path | str) -> list[dict[str, Any]]:
@@ -266,8 +334,17 @@ def read_step_events(run_dir: Path | str, step: str) -> list[dict[str, Any]]:
 
 
 def next_attempt(path: Path | str) -> int:
-    """Determine the next integer attempt number by scanning existing records in `path`."""
-    return _max_int_attempt(read_jsonl_records(path)) + 1
+    """Determine the next integer attempt number by scanning existing records and sidecar counter."""
+    target = Path(path)
+    disk_max = _max_int_attempt(read_jsonl_records(target))
+    stored = 0
+    try:
+        raw = _attempt_counter_path(target).read_text(encoding="ascii", errors="ignore").strip()
+        if raw:
+            stored = int(raw)
+    except (OSError, ValueError):
+        stored = 0
+    return max(disk_max, stored) + 1
 
 
 class StepEventLogger:
@@ -296,17 +373,17 @@ class StepEventLogger:
             ):
                 raise ValueError(f"attempt must be an int or non-empty str, got {attempt!r}")
             self._attempt: int | str | None = attempt
+            self._explicit_attempt = True
         elif not self.enabled or self.path is None:
             self._attempt = 1
+            self._explicit_attempt = False
         else:
-            # Deferred until first emit (under the file lock) or explicit `.attempt` access so concurrent loggers
-            # across threads and processes reserve distinct attempt numbers atomically.
             self._attempt = None
+            self._explicit_attempt = False
         self._attempt_lock = threading.Lock()
         self._warned_write_error = False
 
-    @property
-    def attempt(self) -> int | str:
+    def _ensure_attempt(self, *, raise_on_dir_error: bool = False) -> int | str:
         if self._attempt is not None:
             return self._attempt
         with self._attempt_lock:
@@ -315,9 +392,17 @@ class StepEventLogger:
             if not self.enabled or self.path is None:
                 self._attempt = 1
                 return self._attempt
-            disk_max = _max_int_attempt(read_jsonl_records(self.path))
-            self._attempt = _reserve_next_attempt(self.path, disk_max)
+            try:
+                self._attempt = _reserve_durable_attempt(self.path)
+            except OSError:
+                if raise_on_dir_error:
+                    raise
+                self._attempt = _unique_attempt_id()
             return self._attempt
+
+    @property
+    def attempt(self) -> int | str:
+        return self._ensure_attempt(raise_on_dir_error=False)
 
     def __enter__(self) -> StepEventLogger:
         return self
@@ -346,39 +431,31 @@ class StepEventLogger:
     ) -> dict[str, Any] | None:
         if not self.enabled or self.path is None:
             return None
+        try:
+            attempt = self._ensure_attempt(raise_on_dir_error=True)
+        except Exception as exc:  # noqa: BLE001 - logging must never abort a run
+            self._handle_write_error(exc)
+            return None
         ts, ts_unix = now_timestamp(self._clock)
         elapsed = self.elapsed_s()
-        extra = {k: v for k, v in fields.items() if k not in ENVELOPE_KEYS}
-        if default_duration_to_elapsed and "duration_s" not in extra:
-            extra["duration_s"] = elapsed
-
-        def _build(disk_max: int | None) -> dict[str, Any]:
-            attempt = self._attempt
-            if attempt is None:
-                with self._attempt_lock:
-                    if self._attempt is None:
-                        assert self.path is not None
-                        self._attempt = _reserve_next_attempt(self.path, disk_max or 0)
-                    attempt = self._attempt
-            record: dict[str, Any] = {
-                "ts": ts,
-                "ts_unix": ts_unix,
-                "step": self.step,
-                "event": str(event),
-                "attempt": attempt,
-                "elapsed_s": elapsed,
-            }
-            record.update(extra)
-            return record
-
-        written = _append_jsonl_locked(
-            self.path,
-            _build,
-            need_disk_max_attempt=(self._attempt is None),
-            on_error=self._handle_write_error,
-        )
+        record: dict[str, Any] = {
+            "ts": ts,
+            "ts_unix": ts_unix,
+            "step": self.step,
+            "event": str(event),
+            "attempt": attempt,
+            "elapsed_s": elapsed,
+        }
+        for key, value in fields.items():
+            if key not in ENVELOPE_KEYS:
+                record[key] = value
+        if default_duration_to_elapsed and "duration_s" not in record:
+            record["duration_s"] = elapsed
+        written = append_jsonl_record(self.path, record, on_error=self._handle_write_error)
         if written is not None:
             self._warned_write_error = False
+            if self._explicit_attempt:
+                _bump_durable_counter(self.path, attempt)
         return written
 
     def emit(self, event: str, /, **fields: Any) -> dict[str, Any] | None:
