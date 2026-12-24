@@ -7154,6 +7154,10 @@ def _cmd_edit_body(
             "chosen",
             rank=_chosen_rank,
             trial_id=chosen_for_log.get("trial_id"),
+            **({"search_id": getattr(chosen_search, "search_id", None)}
+               if getattr(chosen_search, "search_id", None) is not None else {}),
+            **({"edit_stage": getattr(chosen_search, "edit_stage", None)}
+               if getattr(chosen_search, "edit_stage", None) is not None else {}),
             alpha_attn=result.get("alpha_attn"),
             alpha_mlp=result.get("alpha_mlp"),
             **({"alpha_in": _chosen_alpha_in} if _chosen_alpha_in is not None else {}),
