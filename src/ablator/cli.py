@@ -9362,9 +9362,11 @@ def _resolve_refusal_judges_plan(args: argparse.Namespace) -> dict[str, Any]:
 def _raise_if_cuda_oom(exc: BaseException) -> None:
     """Let a CUDA out of memory pass a catch that would end the phase with 1, so main exits with the code run.sh
     retries on (issue #1349, PR #1352 codex review round 2)."""
-    from .cuda_oom import is_cuda_oom
+    from .cuda_oom import gpu_only_requested, is_cuda_oom
 
-    if is_cuda_oom(exc):
+    # Only on the first attempt run.sh retries: elsewhere (a direct call, --no-offload-fallback, the retry itself) a
+    # judge that did not fit falls back as it did before (PR #1352 agy review round 4).
+    if gpu_only_requested() and is_cuda_oom(exc):
         raise exc
 
 

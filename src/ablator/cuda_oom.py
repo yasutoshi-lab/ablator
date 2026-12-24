@@ -184,8 +184,10 @@ def _cgroup_bytes_left(root: str = "/sys/fs/cgroup", proc_cgroup: str = "/proc/s
         return None
     parts = [p for p in rel.split("/") if p]
     smallest = None
-    for depth in range(len(parts), 0, -1):
-        base = root + "/" + "/".join(parts[:depth])
+    # Down to depth 0: in a container with its own cgroup namespace the run reads `0::/`, and the container's limit
+    # is on the root (PR #1352 codex and agy review round 4).
+    for depth in range(len(parts), -1, -1):
+        base = root + ("/" + "/".join(parts[:depth]) if depth else "")
         try:
             with open(base + "/memory.max", encoding="ascii") as fh:
                 cap = fh.read().strip()

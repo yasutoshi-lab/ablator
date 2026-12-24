@@ -261,9 +261,12 @@ def test_a_saved_artifact_is_loaded_gpu_only_too(monkeypatch, tmp_path):
     assert seen["max_memory"]["cpu"] == 0
 
 
-def test_a_catch_that_ends_the_phase_lets_a_cuda_oom_through():
+def test_a_catch_that_ends_the_phase_lets_a_cuda_oom_through(monkeypatch):
     # The judge load in eval catches RuntimeError and returns 1; an OOM passes it so main exits 75 (PR #1352 codex
-    # review round 2).
+    # review round 2), on the first attempt only (round 4).
+    monkeypatch.delenv(cuda_oom.GPU_ONLY_ENV, raising=False)
+    cli._raise_if_cuda_oom(torch.cuda.OutOfMemoryError("CUDA out of memory"))
+    monkeypatch.setenv(cuda_oom.GPU_ONLY_ENV, "1")
     with pytest.raises(torch.cuda.OutOfMemoryError):
         try:
             raise torch.cuda.OutOfMemoryError("CUDA out of memory. Tried to allocate 1 GiB")
@@ -303,6 +306,12 @@ def test_a_nested_cgroup_reads_its_parents_limit(tmp_path):
     assert cuda_oom._cgroup_bytes_left(str(root), str(proc)) == 2 << 30
     proc.write_text("0::/\n")
     assert cuda_oom._cgroup_bytes_left(str(root), str(proc)) is None
+    # A container with its own namespace reads `0::/`, and its limit is on the root (round 4).
+    (root / "memory.max").write_text(str(8 << 30))
+    (root / "memory.current").write_text(str(1 << 30))
+    assert cuda_oom._cgroup_bytes_left(str(root), str(proc)) == 7 << 30
+    proc.write_text("0::/a/b/c\n")
+    assert cuda_oom._cgroup_bytes_left(str(root), str(proc)) == 2 << 30
 
 
 def test_a_failure_after_an_allocator_oom_is_retried(monkeypatch, capsys):
