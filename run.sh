@@ -1115,6 +1115,8 @@ run_phase_command() {
     fi
     # The allocator setting the long runs read (issue #1348), unless the environment already names one.
     [ -n "${PYTORCH_CUDA_ALLOC_CONF+x}" ] || export PYTORCH_CUDA_ALLOC_CONF="$ALLOC_CONF_DEFAULT"
+    # Flush progress lines promptly when piped or redirected (issue #1355), unless the environment already names one.
+    [ -n "${PYTHONUNBUFFERED+x}" ] || export PYTHONUNBUFFERED=1
     "${CMD[@]}"
   )
 }
