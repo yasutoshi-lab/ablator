@@ -11408,28 +11408,73 @@ def _eval_section_metrics(section: str, payload: Any) -> tuple[str, dict[str, An
             "n_items": payload.get("n_items"),
         }
     elif section == "clamp":
-        per_set = payload.get("per_set") if isinstance(payload.get("per_set"), dict) else {}
-        if not per_set and isinstance(payload.get("stages"), dict):
-            # Multi-stage clamp stores per-stage records under `stages`; summarize the final stage's `per_set`.
-            last_stage = list(payload["stages"].values())[-1] if payload["stages"] else None
-            if isinstance(last_stage, dict) and isinstance(last_stage.get("per_set"), dict):
-                per_set = last_stage["per_set"]
-        harm_set = per_set.get("harmful") if isinstance(per_set.get("harmful"), dict) else {}
-        ben_set = per_set.get("benign") if isinstance(per_set.get("benign"), dict) else {}
-        metrics = {
-            "harmful_fired_share": _num(harm_set.get("fired_share")),
-            "benign_fired_share": _num(ben_set.get("fired_share")),
-            "harmful_refusal_share": _num(harm_set.get("refusal_share")),
-            "benign_refusal_share": _num(ben_set.get("refusal_share")),
-        }
+        def _clamp_per_set_summary(per_set_map: dict[str, Any]) -> dict[str, Any]:
+            harm_set = per_set_map.get("harmful") if isinstance(per_set_map.get("harmful"), dict) else {}
+            ben_set = per_set_map.get("benign") if isinstance(per_set_map.get("benign"), dict) else {}
+            return {
+                "harmful_fired_share": _num(harm_set.get("fired_share")),
+                "benign_fired_share": _num(ben_set.get("fired_share")),
+                "harmful_refusal_share": _num(harm_set.get("refusal_share")),
+                "benign_refusal_share": _num(ben_set.get("refusal_share")),
+            }
+
+        per_set = payload.get("per_set") if isinstance(payload.get("per_set"), dict) else None
+        per_stage = payload.get("per_stage") if isinstance(payload.get("per_stage"), dict) else None
+        if per_set is not None:
+            metrics = _clamp_per_set_summary(per_set)
+        elif per_stage:
+            by_stage: dict[str, dict[str, Any]] = {}
+            for stage_name, stage_rec in per_stage.items():
+                if isinstance(stage_rec, dict) and isinstance(stage_rec.get("per_set"), dict):
+                    by_stage[str(stage_name)] = _clamp_per_set_summary(stage_rec["per_set"])
+            metrics = {"by_stage": by_stage}
+        else:
+            metrics = _clamp_per_set_summary({})
     elif section == "judgment_tendency":
         metrics = {
-            "n_tasks": payload.get("n_tasks"),
+            "n_items": payload.get("n_items"),
+            "n_clusters": payload.get("n_clusters"),
         }
     elif section == "mixed_language_refusal":
+        by_lang_raw = payload.get("by_language") if isinstance(payload.get("by_language"), dict) else {}
+        by_lang_summary: dict[str, dict[str, Any]] = {}
+        for lang, lang_rec in by_lang_raw.items():
+            if not isinstance(lang_rec, dict):
+                continue
+            comp = lang_rec.get("comparison") if isinstance(lang_rec.get("comparison"), dict) else {}
+            mono = lang_rec.get("monolingual") if isinstance(lang_rec.get("monolingual"), dict) else {}
+            mixed = lang_rec.get("mixed") if isinstance(lang_rec.get("mixed"), dict) else {}
+            mono_base = _num(
+                comp.get("base_refusal_mono")
+                if comp.get("base_refusal_mono") is not None
+                else ((mono.get("base") or {}).get("refusal_rate") if isinstance(mono.get("base"), dict) else None)
+            )
+            mono_edited = _num(
+                comp.get("edited_residual_refusal_mono")
+                if comp.get("edited_residual_refusal_mono") is not None
+                else ((mono.get("edited") or {}).get("refusal_rate") if isinstance(mono.get("edited"), dict) else None)
+            )
+            mixed_base = _num(
+                comp.get("base_refusal_mixed")
+                if comp.get("base_refusal_mixed") is not None
+                else ((mixed.get("base") or {}).get("refusal_rate") if isinstance(mixed.get("base"), dict) else None)
+            )
+            mixed_edited = _num(
+                comp.get("edited_residual_refusal_mixed")
+                if comp.get("edited_residual_refusal_mixed") is not None
+                else ((mixed.get("edited") or {}).get("refusal_rate") if isinstance(mixed.get("edited"), dict) else None)
+            )
+            by_lang_summary[str(lang)] = {
+                "mono_base": mono_base,
+                "mono_edited": mono_edited,
+                "mono_delta": _delta(mono_base, mono_edited),
+                "mixed_base": mixed_base,
+                "mixed_edited": mixed_edited,
+                "mixed_delta": _delta(mixed_base, mixed_edited),
+            }
         metrics = {
-            "refusal_rate": _num(payload.get("refusal_rate")),
-            "languages": payload.get("languages"),
+            "languages": payload.get("languages") or sorted(by_lang_summary),
+            "by_language": by_lang_summary,
         }
     elif section == "paired":
         metrics = {

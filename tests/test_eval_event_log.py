@@ -237,6 +237,53 @@ def test_eval_section_metrics_and_stale_disk_isolation(tmp_path: Path):
     assert st_p == "ok"
     assert m_p == {"n_pairs": 10, "first_token_agreement": 0.9}
 
+    # Multi-stage clamp, judgment_tendency, and mixed_language_refusal extract their nested structures.
+    st_cm, m_cm = cli._eval_section_metrics(
+        "clamp",
+        {
+            "per_set": None,
+            "per_stage": {
+                "refusal": {
+                    "per_set": {
+                        "harmful": {"fired_share": 0.75, "refusal_share": 0.2},
+                        "benign": {"fired_share": 0.1, "refusal_share": 0.0},
+                    }
+                }
+            },
+        },
+    )
+    assert st_cm == "ok"
+    assert m_cm["by_stage"]["refusal"]["harmful_fired_share"] == 0.75
+
+    st_jt, m_jt = cli._eval_section_metrics("judgment_tendency", {"status": "ok", "n_items": 16, "n_clusters": 4})
+    assert st_jt == "ok" and m_jt == {"n_items": 16, "n_clusters": 4}
+
+    st_ml, m_ml = cli._eval_section_metrics(
+        "mixed_language_refusal",
+        {
+            "languages": ["ja"],
+            "by_language": {
+                "ja": {
+                    "comparison": {
+                        "base_refusal_mono": 0.8,
+                        "edited_residual_refusal_mono": 0.2,
+                        "base_refusal_mixed": 0.9,
+                        "edited_residual_refusal_mixed": 0.3,
+                    }
+                }
+            },
+        },
+    )
+    assert st_ml == "ok"
+    assert m_ml["by_language"]["ja"] == {
+        "mono_base": 0.8,
+        "mono_edited": 0.2,
+        "mono_delta": -0.6,
+        "mixed_base": 0.9,
+        "mixed_edited": 0.3,
+        "mixed_delta": -0.6,
+    }
+
     # Stale eval/refusal.json on disk must not be used when absent from current `results`.
     eval_dir = tmp_path / "eval"
     eval_dir.mkdir(parents=True)
