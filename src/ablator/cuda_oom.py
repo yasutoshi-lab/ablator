@@ -32,6 +32,63 @@ def offload_fallback_reason() -> str | None:
     return (os.environ.get(FALLBACK_ENV) or "").strip() or None
 
 
+# Set once a phase has made an irreversible external change (such as stopping a generation server): a CUDA out of
+# memory after that point must not exit with EXIT_CUDA_OOM, or run.sh would rerun the phase from the start against a
+# resource that is already gone (PR #1352 codex review round 13).
+_PHASE_CANNOT_RESTART: str | None = None
+
+
+def mark_phase_cannot_restart(reason: str) -> None:
+    global _PHASE_CANNOT_RESTART
+    _PHASE_CANNOT_RESTART = reason
+
+
+def reset_phase_cannot_restart() -> None:
+    global _PHASE_CANNOT_RESTART
+    _PHASE_CANNOT_RESTART = None
+
+
+def phase_cannot_restart() -> str | None:
+    return _PHASE_CANNOT_RESTART
+
+
+def turn_offload_on_in_process(reason: str) -> dict[str, str]:
+    """Turn the offload on inside this process when a phase cannot be restarted from the start (PR #1352 codex review
+    round 13)."""
+    import gc
+    import json
+
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    budget = fallback_max_memory()
+    os.environ.pop(GPU_ONLY_ENV, None)
+    os.environ["ABULATOR_MAX_MEMORY"] = json.dumps(budget)
+    os.environ["ABULATOR_EXPERT_OFFLOAD"] = "pinned"
+    os.environ["ABULATOR_PIN_OFFLOADED"] = "1"
+    os.environ[FALLBACK_ENV] = reason
+    return budget
+
+
+def run_with_in_process_offload_retry(step, *, cleanup=None, reason: str):
+    """Run `step()` once; when the first GPU-only attempt ends on a CUDA out of memory in a phase that cannot be
+    restarted from the start, free the partial load, turn the offload on in this process, and run `step()` once more
+    (PR #1352 codex review round 13)."""
+    try:
+        return step()
+    except Exception as exc:  # noqa: BLE001 - only a CUDA out of memory is retried
+        if not (gpu_only_requested() and caused_by_cuda_oom(exc)):
+            raise
+        if cleanup is not None:
+            cleanup()
+        budget = turn_offload_on_in_process(reason)
+        import json
+
+        print(f"== offload fallback: {reason}; loading again with ABULATOR_EXPERT_OFFLOAD=pinned, "
+              f"ABULATOR_PIN_OFFLOADED=1, ABULATOR_MAX_MEMORY={json.dumps(budget)} ==")
+        return step()
+
+
 class BatchSearchOutOfMemory(RuntimeError):
     """The batch-size search measured no size because every size it tried ran out of GPU memory (issue #1349)."""
 

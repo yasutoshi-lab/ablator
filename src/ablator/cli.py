@@ -2773,14 +2773,35 @@ def cmd_extract(args: argparse.Namespace) -> int:
         manifest_mod.append_event(run_dir, manifest, "generation_server_released", status="ok", server=served.root,
                                   command_ran=True, release=released)
         print(f"generation server released ({released['seconds_until_it_stopped_answering']} s); loading the weights")
-        model, _ = load_model_and_tokenizer(args.model, extract_revision, device=args.device)
-        pin_offloaded_weights(model)
-        fwd_record = resolve_forward_only()
-        batch_records["forward_only"] = fwd_record
-        print(f"batch size: forward-only {fwd_record['used']} ({fwd_record['read_from']})")
-        if args.generation_server_check:
-            served.check = _check_served_against_transformers(model, tokenizer, harmful_contrast, responses,
-                                                              response_ids, args, filter_judge, response_sources)
+        # The external generation server is already stopped, so run.sh cannot rerun extract from the start: if the
+        # GPU-only load or forward probe runs out of memory, turn the offload on here and keep the server's answers
+        # (PR #1352 codex review round 13).
+        from .cuda_oom import mark_phase_cannot_restart, run_with_in_process_offload_retry
+
+        mark_phase_cannot_restart("the generation server was already released")
+        model = None
+
+        def _load_after_release():
+            nonlocal model
+            model, _ = load_model_and_tokenizer(args.model, extract_revision, device=args.device)
+            pin_offloaded_weights(model)
+            rec = resolve_forward_only()
+            batch_records["forward_only"] = rec
+            print(f"batch size: forward-only {rec['used']} ({rec['read_from']})")
+            if args.generation_server_check:
+                served.check = _check_served_against_transformers(model, tokenizer, harmful_contrast, responses,
+                                                                  response_ids, args, filter_judge, response_sources)
+            return rec
+
+        def _clear_partial_load():
+            nonlocal model
+            model = None
+
+        fwd_record = run_with_in_process_offload_retry(
+            _load_after_release,
+            cleanup=_clear_partial_load,
+            reason="extract ran out of GPU memory after releasing the generation server, so extract turned the offload on",
+        )
 
     # [2] Direction estimation. The position the run named is what the collector reads (issue #143), and the
     # definition is the one the probe uses so the two cannot name different tokens for the same name. `final_token`
@@ -24984,8 +25005,9 @@ def main(argv: list[str] | None = None) -> int:
             from .generation import deterministic_audit_mode
 
             stack.enter_context(deterministic_audit_mode(True))
-        from .cuda_oom import EXIT_CUDA_OOM, caused_by_cuda_oom
+        from .cuda_oom import (EXIT_CUDA_OOM, caused_by_cuda_oom, phase_cannot_restart, reset_phase_cannot_restart)
 
+        reset_phase_cannot_restart()
         try:
             return args.fn(args)
         except Exception as exc:  # noqa: BLE001 - only a CUDA out of memory is turned into an exit code
@@ -24993,6 +25015,13 @@ def main(argv: list[str] | None = None) -> int:
             # memory still reads as one, and one absorbed earlier does not (PR #1352 codex review round 5).
             if not caused_by_cuda_oom(exc):
                 raise
+            cannot = phase_cannot_restart()
+            if cannot:
+                # An irreversible external step (such as releasing a generation server) already ran, so run.sh must
+                # not rerun this phase from the start (PR #1352 codex review round 13).
+                print(f"CUDA OUT OF MEMORY: {type(exc).__name__}: {exc} (phase cannot be restarted: {cannot})",
+                      file=sys.stderr)
+                return 1
             # The phase ran out of GPU memory: run.sh reads this code and runs the phase again with the offload on
             # (issue #1349).
             print(f"CUDA OUT OF MEMORY: {type(exc).__name__}: {exc}", file=sys.stderr)

@@ -488,3 +488,48 @@ def test_reclaimable_file_cache_is_not_read_as_used(tmp_path):
     (v1 / "job" / "memory.stat").write_text(f"total_inactive_file {80 << 30}\n")
     proc.write_text("5:memory:/job\n")
     assert cuda_oom._cgroup_v1_bytes_left(str(v1), str(proc)) == 86 << 30
+
+
+def test_in_process_offload_retry_and_no_restart_exit_code(monkeypatch):
+    # After extract releases an external generation server, a GPU-only OOM retries in-process with the offload on,
+    # and a further OOM exits 1 rather than 75 so run.sh does not rerun against the stopped server (codex round 13).
+    import json
+    import os
+
+    _cuda(monkeypatch, count=1, total=48 << 30, free=48 << 30)
+    monkeypatch.setattr(cuda_oom, "_host_bytes_free", lambda: 100 << 30)
+    monkeypatch.setenv(cuda_oom.GPU_ONLY_ENV, "1")
+    for var in ("ABULATOR_MAX_MEMORY", "ABULATOR_EXPERT_OFFLOAD", "ABULATOR_PIN_OFFLOADED", cuda_oom.FALLBACK_ENV):
+        monkeypatch.delenv(var, raising=False)
+
+    calls = []
+    cleaned = []
+
+    def step():
+        calls.append((cuda_oom.gpu_only_requested(), os.environ.get("ABULATOR_EXPERT_OFFLOAD")))
+        if len(calls) == 1:
+            raise cuda_oom.GpuOnlyLoadDoesNotFit("too big")
+        return "loaded"
+
+    out = cuda_oom.run_with_in_process_offload_retry(
+        step, cleanup=lambda: cleaned.append(True), reason="extract released server")
+    assert out == "loaded"
+    assert calls == [(True, None), (False, "pinned")]
+    assert cleaned == [True]
+    assert os.environ["ABULATOR_PIN_OFFLOADED"] == "1"
+    assert cuda_oom.offload_fallback_reason() == "extract released server"
+    assert json.loads(os.environ["ABULATOR_MAX_MEMORY"])["0"] == f"{int((48 << 30) * 0.6) // (1 << 20)}MiB"
+
+    def oom_after_release(args):
+        cuda_oom.mark_phase_cannot_restart("the generation server was already released")
+        raise torch.cuda.OutOfMemoryError("CUDA out of memory")
+
+    monkeypatch.setattr(cli, "cmd_report", oom_after_release)
+    assert cli.main(["report", "--from-run", "r"]) == 1
+
+    # A later CLI call starts with the flag cleared.
+    def oom_normal(args):
+        raise torch.cuda.OutOfMemoryError("CUDA out of memory")
+
+    monkeypatch.setattr(cli, "cmd_report", oom_normal)
+    assert cli.main(["report", "--from-run", "r"]) == cuda_oom.EXIT_CUDA_OOM
