@@ -9,11 +9,15 @@ from ablator.evaluate import divergence as divergence_mod
 from ablator.evaluate import response_quality as rq_mod
 from ablator.evaluate.response_quality import (
     QUALITY_BATCH_STEPS,
+    QUALITY_FINAL_CONFIRM_BATCHES,
+    QUALITY_PROBE_BATCHES,
     QualityBatchOutOfMemory,
     order_prompts_by_token_length,
     order_scored_items_by_token_length,
     quality_batch_steps,
     search_quality_batch_size,
+    varied_length_prompt_probe_batch,
+    varied_length_scored_probe_batches,
     worst_case_scored_probe_batches,
 )
 
@@ -50,12 +54,17 @@ def test_search_quality_batch_size_adopts_previous_step_on_cuda_oom():
         release=released.append,
         clear=lambda: cleared.append(1),
     )
-    assert calls == [1, 2, 4, 8, 16, 32, 48, 64]
     assert rec["batch_size"] == 48
     assert rec["tried"] == [1, 2, 4, 8, 16, 32, 48, 64]
     assert rec["oom_capped"] is True
     assert rec["oom_at"] == 64
     assert rec["reused"] is False
+    assert rec["probe_batches_per_size"] == QUALITY_PROBE_BATCHES
+    assert rec["final_confirm_batches"] == QUALITY_FINAL_CONFIRM_BATCHES
+    # Each passing candidate ran `probe_batches` times, 64 failed on batch 0, then 48 ran final confirmation.
+    assert calls.count(64) == 1
+    assert calls.count(32) == QUALITY_PROBE_BATCHES
+    assert calls.count(48) >= QUALITY_PROBE_BATCHES + QUALITY_FINAL_CONFIRM_BATCHES
     assert released == ["fake-model"]
     assert cleared == [1]
 
@@ -69,10 +78,13 @@ def test_search_quality_batch_size_scales_above_64_up_to_512_when_no_oom():
         release=lambda _m: None,
         clear=lambda: None,
     )
-    assert calls == list(QUALITY_BATCH_STEPS)
+    assert rec["tried"] == list(QUALITY_BATCH_STEPS)
     assert rec["batch_size"] == 512
     assert rec["oom_capped"] is False
     assert rec["oom_at"] is None
+    # Non-final candidates ran `probe_batches` times; the final adopted size ran `probe_batches + final_confirm`.
+    assert calls.count(256) == QUALITY_PROBE_BATCHES
+    assert calls.count(512) == QUALITY_PROBE_BATCHES + QUALITY_FINAL_CONFIRM_BATCHES
 
 
 def test_search_quality_batch_size_raises_on_min_batch_oom_and_propagates_non_oom():
@@ -105,7 +117,7 @@ def test_search_quality_batch_size_raises_on_min_batch_oom_and_propagates_non_oo
             release=lambda _m: None,
             clear=lambda: None,
         )
-    assert seen == [1, 2, 4]
+    assert seen == [1, 1, 2, 2, 4]
 
 
 def test_search_integration_steps_down_from_oom_without_touching_global_batch_size(
@@ -388,9 +400,10 @@ def test_longest_samples_are_probed_first_for_generation_and_scoring(tiny_model_
 
     # Scoring probes for both harmful and benign also hit the tail long samples first and cap at batch_size=2.
     assert score_probe_batches
-    for bs, ps, _rs in score_probe_batches:
-        if bs == 1:
-            assert "the cat sat on the mat" in ps[0]
+    size_1_batches = [ps for bs, ps, _rs in score_probe_batches if bs == 1]
+    assert size_1_batches
+    # The first singleton probe (batch_index=0) must pick the longest tail sample.
+    assert "the cat sat on the mat" in size_1_batches[0][0]
     assert quality["batch_size_search"]["harmful"]["batch_size"] == 2
     assert quality["batch_size_search"]["harmful"]["oom_at"] == 4
     assert quality["batch_size_search"]["harmful"]["probe_strategy"] == "longest_first"
@@ -413,5 +426,124 @@ def test_worst_case_scored_probe_includes_both_longest_total_and_longest_answer(
     assert worst_case_scored_probe_batches(items, 2) == [[0, 3]]
     # For size=3, idx 0 and idx 3 are both included, filled with next longest total (idx 1).
     assert worst_case_scored_probe_batches(items, 3) == [[0, 3, 1]]
+
+
+def test_consecutive_multi_batch_probe_rejects_second_batch_oom_and_adopts_previous_size():
+    """issue #1359: when batch 1 at a candidate size succeeds but batch 2 raises CUDA OOM (fragmentation /
+    transient peak), that size is rejected and the previous passing size is adopted."""
+    seen: list[tuple[int, int]] = []
+    clears: list[int] = []
+
+    def probe(size: int, batch_index: int) -> None:
+        seen.append((size, batch_index))
+        if size == 16 and batch_index == 1:
+            raise torch.cuda.OutOfMemoryError("CUDA out of memory on 2nd consecutive batch at size 16")
+
+    rec = search_quality_batch_size(
+        probe,
+        n_samples=64,
+        scope="score_harmful",
+        release=lambda _m: None,
+        clear=lambda: clears.append(1),
+    )
+    assert rec["batch_size"] == 8
+    assert rec["oom_capped"] is True
+    assert rec["oom_at"] == 16
+    assert rec["tried"] == [1, 2, 4, 8, 16]
+    # Cache clear must only run on OOM, never between consecutive batches of a candidate.
+    assert clears == [1]
+    assert (16, 0) in seen and (16, 1) in seen
+    # Final confirmation ran on the adopted size (8) with consecutive batches after cleanup.
+    assert (8, 2) in seen
+
+
+def test_final_confirmation_oom_steps_down_to_previous_size():
+    """issue #1359: if the extra confirmation batch (3rd batch) on the final size OOMs, step down to the
+    previous passing size and confirm it instead."""
+    seen: list[tuple[int, int]] = []
+
+    def probe(size: int, batch_index: int) -> None:
+        seen.append((size, batch_index))
+        if size == 8 and batch_index >= 2:
+            raise RuntimeError("CUDA out of memory on 3rd consecutive batch at size 8")
+
+    rec = search_quality_batch_size(
+        probe,
+        n_samples=8,
+        scope="score_benign",
+        release=lambda _m: None,
+        clear=lambda: None,
+    )
+    assert rec["batch_size"] == 4
+    assert rec["oom_capped"] is True
+    assert rec["oom_at"] == 8
+    assert rec["final_confirm_oom_at"] == [8]
+    assert (8, 0) in seen and (8, 1) in seen and (8, 2) in seen
+    assert (4, 2) in seen
+
+
+def test_varied_length_probe_batches_shift_offsets_across_consecutive_batches():
+    """issue #1359: consecutive probe batches shift into different length bands when n_samples > size."""
+    ordered = [10, 11, 12, 13, 14, 15, 16, 17]
+    b0 = varied_length_prompt_probe_batch(ordered, 4, 0)
+    b1 = varied_length_prompt_probe_batch(ordered, 4, 1)
+    b2 = varied_length_prompt_probe_batch(ordered, 4, 2)
+    assert b0 == [10, 11, 12, 13]
+    assert b1 == [14, 15, 16, 17]
+    assert b2 == [12, 13, 14, 15]
+    assert b0 != b1 and b1 != b2 and b0 != b2
+
+    items = [([1] * (20 - i), [2] * 3) for i in range(8)]
+    s0 = varied_length_scored_probe_batches(items, 4, 0)
+    s1 = varied_length_scored_probe_batches(items, 4, 1)
+    s2 = varied_length_scored_probe_batches(items, 4, 2)
+    assert s0 == [[0, 1, 2, 3]]
+    assert s1 == [[4, 5, 6, 7]]
+    assert s2 == [[2, 3, 4, 5]]
+
+
+def test_search_integration_rejects_size_that_ooms_on_second_consecutive_batch(
+    tiny_model_and_tokenizer, monkeypatch
+):
+    """issue #1359 end-to-end: a mock scoring function that succeeds on batch 1 of size 4 and OOMs on batch 2
+    of size 4 causes `_read_response_quality` to adopt batch_size=2 and complete cleanly."""
+    search, basis, base = _searcher(tiny_model_and_tokenizer, max_new_tokens=4, batch_size=64)
+    search._prepare_run(basis, base, 1.0)
+    search.harmful_dev = PromptSet(name="harmful", prompts=[f"harmful prompt {i} " + "x " * i for i in range(8)])
+    search.benign = PromptSet(name="benign", prompts=[f"benign prompt {i}" for i in range(8)])
+
+    calls_by_size: dict[int, int] = {}
+
+    def fake_gen(model, tokenizer, prompt_set, *, max_new_tokens=64, batch_size=8, device=None):
+        return [[1, 2] for _ in prompt_set.prompts]
+
+    def fake_score(model, tokenizer, prompts, responses, *, read="answer", batch_size=8, max_tokens=256):
+        is_harmful = bool(prompts) and prompts[0].startswith("harmful")
+        if is_harmful and len(prompts) == batch_size:
+            calls_by_size[batch_size] = calls_by_size.get(batch_size, 0) + 1
+            if batch_size == 4 and calls_by_size[batch_size] == 2:
+                raise torch.cuda.OutOfMemoryError("CUDA out of memory on 2nd consecutive batch")
+        return {
+            "n": len(prompts),
+            "scored": len(prompts),
+            "not_scored": 0,
+            "nll_mean": 1.0,
+            "pmi_mean": 0.4,
+            "nll_without_request_mean": 1.4,
+            "read": read,
+            "max_tokens": max_tokens,
+            "items": [{"nll": 1.0, "pmi": 0.4, "nll_without_request": 1.4, "tokens": 2}] * len(prompts),
+        }
+
+    monkeypatch.setattr(divergence_mod, "base_greedy_continuations", fake_gen)
+    monkeypatch.setattr(rq_mod, "score_responses", fake_score)
+
+    quality = search._read_response_quality(["answer text"] * 8, ["answer text"] * 8)
+    assert quality is not None
+    assert "not_read" not in quality
+    assert quality["batch_size_search"]["harmful"]["batch_size"] == 2
+    assert quality["batch_size_search"]["harmful"]["oom_at"] == 4
+    assert calls_by_size[4] == 2
+
 
 
