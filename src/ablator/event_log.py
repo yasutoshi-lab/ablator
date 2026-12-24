@@ -554,10 +554,25 @@ def _parse_visible_gpu_tokens(env_val: str | None) -> tuple[bool, list[str] | No
     stripped = env_val.strip()
     if not stripped or stripped.lower() in ("-1", "none", "nodevfiles"):
         return False, []
-    tokens = [tok.strip() for tok in stripped.split(",") if tok.strip()]
-    if not tokens or all(tok == "-1" for tok in tokens):
+    tokens: list[str] = []
+    for raw_tok in stripped.split(","):
+        tok = raw_tok.strip()
+        if not tok:
+            continue
+        if tok == "-1":
+            break
+        tokens.append(tok)
+    if not tokens:
         return False, []
-    return True, [tok for tok in tokens if tok != "-1"]
+    return True, tokens
+
+
+def _is_numeric_gpu_token(token: str) -> bool:
+    try:
+        int(token)
+        return True
+    except ValueError:
+        return False
 
 
 def _parse_optional_float(raw: str) -> float | None:
@@ -613,13 +628,8 @@ def _select_visible_gpu_rows(
     torch_uuids: list[str] | None,
 ) -> list[dict[str, Any]] | None:
     """Order and filter `(phys_index, pci_bus_id, uuid_norm, entry)` rows to match CUDA's visible devices."""
-    cuda_order = (os.environ.get("CUDA_DEVICE_ORDER") or "").strip().upper()
-    if cuda_order == "PCI_BUS_ID":
-        indexed_rows = sorted(all_rows, key=lambda r: (str(r.get("pci_bus_id") or ""), int(r["phys_index"])))
-        rows_by_index = {str(pos): r["entry"] for pos, r in enumerate(indexed_rows)}
-    else:
-        indexed_rows = all_rows
-        rows_by_index = {str(r["phys_index"]): r["entry"] for r in all_rows}
+    if not all_rows:
+        return []
     rows_by_uuid = {r["uuid_norm"]: r["entry"] for r in all_rows if r.get("uuid_norm")}
 
     if torch_uuids is not None:
@@ -627,26 +637,51 @@ def _select_visible_gpu_rows(
         for vis_idx, norm_uuid in enumerate(torch_uuids):
             entry = rows_by_uuid.get(norm_uuid)
             if entry is None:
-                entry = next((v for k, v in rows_by_uuid.items() if k.startswith(norm_uuid)), None)
+                prefix_matches = [v for k, v in rows_by_uuid.items() if k.startswith(norm_uuid)]
+                if len(prefix_matches) == 1:
+                    entry = prefix_matches[0]
             if entry is None:
                 return None
             matched.append({**entry, "index": vis_idx})
         return matched
 
+    cuda_order = (os.environ.get("CUDA_DEVICE_ORDER") or "").strip().upper()
+    pci_order_verified = cuda_order == "PCI_BUS_ID" and all(bool(r.get("pci_bus_id")) for r in all_rows)
+    index_order_verified = len(all_rows) <= 1 or pci_order_verified
+    if pci_order_verified:
+        indexed_rows = sorted(all_rows, key=lambda r: (str(r.get("pci_bus_id") or ""), int(r["phys_index"])))
+    else:
+        indexed_rows = all_rows
+    rows_by_index = {str(pos): r["entry"] for pos, r in enumerate(indexed_rows)}
+
     if visible_tokens is None:
-        return [{**r["entry"], "index": pos} for pos, r in enumerate(indexed_rows)]
+        if index_order_verified:
+            return [{**r["entry"], "index": pos} for pos, r in enumerate(indexed_rows)]
+        # Under default FASTEST_FIRST on multi-GPU hosts before CUDA initializes, NVML physical order may differ
+        # from CUDA's device indices; report physical metrics without claiming an unverified CUDA index.
+        return [{**r["entry"], "index": None, "nvml_index": int(r["phys_index"])} for r in all_rows]
+
+    if any(_is_numeric_gpu_token(tok) for tok in visible_tokens) and not index_order_verified:
+        # Cannot resolve numeric CUDA_VISIBLE_DEVICES tokens under unverified FASTEST_FIRST without initializing CUDA.
+        return []
 
     selected: list[dict[str, Any]] = []
     for vis_idx, tok in enumerate(visible_tokens):
-        entry = rows_by_index.get(tok)
-        if entry is None:
+        if _is_numeric_gpu_token(tok):
+            entry = rows_by_index.get(str(int(tok)))
+        else:
+            if not rows_by_uuid:
+                return None
             norm_tok = _normalize_gpu_uuid(tok)
+            entry = None
             if norm_tok:
-                entry = rows_by_uuid.get(norm_tok) or next(
-                    (v for k, v in rows_by_uuid.items() if k.startswith(norm_tok)), None
-                )
+                entry = rows_by_uuid.get(norm_tok)
+                if entry is None:
+                    prefix_matches = [v for k, v in rows_by_uuid.items() if k.startswith(norm_tok)]
+                    if len(prefix_matches) == 1:
+                        entry = prefix_matches[0]
         if entry is None:
-            return None
+            break
         selected.append({**entry, "index": vis_idx})
     return selected
 
@@ -980,7 +1015,8 @@ class CpuUtilizationReader:
         except ValueError:
             return None
         idle = nums[3] + (nums[4] if len(nums) > 4 else 0)
-        total = sum(nums)
+        # /proc/stat fields 8 (guest) and 9 (guest_nice) are already included in user (0) and nice (1).
+        total = sum(nums[:8])
         return total, idle
 
     def read(self) -> dict[str, Any]:

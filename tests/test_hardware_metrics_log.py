@@ -86,45 +86,66 @@ def test_hardware_sampler_records_multi_gpu_mock_and_cuda_visible_devices(
         lambda *args, **kwargs: subprocess.CompletedProcess(args[0], 0, stdout=fake_smi_out, stderr=""),
     )
 
-    # All GPUs visible.
+    # All GPUs visible under default FASTEST_FIRST before CUDA init: report physical metrics without claiming
+    # an unverified CUDA device index.
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.delenv("CUDA_DEVICE_ORDER", raising=False)
     sampler = HardwareMetricsSampler(tmp_path, "edit", interval_s=60.0)
     rec = sampler.sample_once()
     assert rec is not None
     assert len(rec["gpus"]) == 3
     assert rec["gpus"][0] == {
-        "index": 0,
+        "index": None,
+        "nvml_index": 0,
         "name": "NVIDIA RTX PRO 6000",
         "mem_used_mb": 12000.0,
         "mem_total_mb": 98304.0,
         "util_pct": 85.0,
         "power_w": 310.5,
     }
-    assert rec["gpus"][1]["index"] == 1
+    assert rec["gpus"][1]["index"] is None and rec["gpus"][1]["nvml_index"] == 1
     assert rec["gpus"][1]["mem_used_mb"] == 24000.0
     assert rec["gpus"][2]["power_w"] is None
 
-    # Filtered by CUDA_VISIBLE_DEVICES (index + abbreviated UUID prefix).
+    # Numeric CUDA_VISIBLE_DEVICES under unverified multi-GPU FASTEST_FIRST before CUDA init must not guess.
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2,GPU-aaaa")
-    filtered = collect_gpu_metrics()
-    assert len(filtered) == 2
-    assert filtered[0]["index"] == 0 and filtered[0]["mem_used_mb"] == 512.0
-    assert filtered[1]["index"] == 1 and filtered[1]["mem_used_mb"] == 12000.0
+    assert collect_gpu_metrics() == []
 
-    # PCI_BUS_ID ordering sorts by PCI bus ID without initializing PyTorch CUDA.
+    # UUID-only CUDA_VISIBLE_DEVICES is independent of CUDA_DEVICE_ORDER even before CUDA init.
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-cccc,GPU-aaaa")
+    uuid_filtered = collect_gpu_metrics()
+    assert len(uuid_filtered) == 2
+    assert uuid_filtered[0]["index"] == 0 and uuid_filtered[0]["mem_used_mb"] == 512.0
+    assert uuid_filtered[1]["index"] == 1 and uuid_filtered[1]["mem_used_mb"] == 12000.0
+
+    # PCI_BUS_ID ordering is deterministic without initializing PyTorch CUDA (numeric + UUID tokens).
     monkeypatch.setenv("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,GPU-cccc")
     pci_ordered = collect_gpu_metrics()
-    assert len(pci_ordered) == 1
+    assert len(pci_ordered) == 2
     assert pci_ordered[0]["index"] == 0 and pci_ordered[0]["mem_used_mb"] == 24000.0
+    assert pci_ordered[1]["index"] == 1 and pci_ordered[1]["mem_used_mb"] == 512.0
     monkeypatch.delenv("CUDA_DEVICE_ORDER", raising=False)
 
-    # When PyTorch CUDA is already initialized, torch UUID order wins.
+    # When PyTorch CUDA is already initialized, torch UUID order wins even under default FASTEST_FIRST.
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
     monkeypatch.setattr(event_log_mod, "_cuda_visible_uuids_from_torch", lambda: ["bbbb-2222"])
     ordered = collect_gpu_metrics()
     assert len(ordered) == 1
     assert ordered[0]["index"] == 0 and ordered[0]["mem_used_mb"] == 24000.0
+
+    # Single-GPU host has unambiguous index 0 even under default FASTEST_FIRST before CUDA init.
+    monkeypatch.setattr(event_log_mod, "_cuda_visible_uuids_from_torch", lambda: None)
+    single_smi_out = "0, 00000000:01:00.0, GPU-solo-0001, NVIDIA RTX PRO 6000, 4096, 98304, 50, 200.0\n"
+    monkeypatch.setattr(
+        event_log_mod.subprocess,
+        "run",
+        lambda *args, **kwargs: subprocess.CompletedProcess(args[0], 0, stdout=single_smi_out, stderr=""),
+    )
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    solo = collect_gpu_metrics()
+    assert len(solo) == 1
+    assert solo[0]["index"] == 0 and solo[0]["mem_used_mb"] == 4096.0
 
 
 def test_hardware_sampler_never_initializes_cuda_and_discards_late_sample_on_stop(
@@ -239,11 +260,12 @@ def test_collect_ram_metrics_parses_meminfo_and_cgroup_v2_and_v1(tmp_path: Path)
 
 def test_cpu_utilization_reader_computes_aggregate_pct_without_per_core_fields(tmp_path: Path):
     stat_file = tmp_path / "stat"
-    stat_file.write_text("cpu  100 0 50 850 0 0 0 0 0 0\ncpu0 50 0 25 425 0 0 0 0 0 0\n", encoding="ascii")
+    stat_file.write_text("cpu  100 0 50 850 0 0 0 0 10 0\ncpu0 50 0 25 425 0 0 0 0 5 0\n", encoding="ascii")
     reader = CpuUtilizationReader(stat_path=str(stat_file))
 
     # Advance total by 200 ticks: 50 busy (user+sys), 150 idle -> 25.0%.
-    stat_file.write_text("cpu  140 0 60 1000 0 0 0 0 0 0\ncpu0 70 0 30 500 0 0 0 0 0 0\n", encoding="ascii")
+    # Guest ticks (+40) and guest_nice (+10) are already included in user/nice and must NOT inflate total/busy.
+    stat_file.write_text("cpu  140 0 60 1000 0 0 0 0 50 10\ncpu0 70 0 30 500 0 0 0 0 25 5\n", encoding="ascii")
     reading = reader.read()
     assert reading == {"cpu_pct": 25.0}
 
