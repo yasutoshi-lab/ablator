@@ -573,7 +573,80 @@ def _parse_optional_float(raw: str) -> float | None:
     return val if math.isfinite(val) else None
 
 
-def _collect_gpus_pynvml(visible_tokens: list[str] | None) -> list[dict[str, Any]] | None:
+def _normalize_gpu_uuid(raw: Any) -> str:
+    text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw or "")
+    text = text.strip().lower()
+    if text.startswith("gpu-"):
+        text = text[4:]
+    return text
+
+
+def _cuda_visible_uuids_from_torch() -> list[str] | None:
+    """Return normalized GPU UUIDs in CUDA runtime's own visible order (honoring `CUDA_DEVICE_ORDER`)."""
+    try:
+        import torch
+    except Exception:  # noqa: BLE001
+        return None
+    try:
+        if not torch.cuda.is_available():
+            return None
+        count = int(torch.cuda.device_count())
+        if count <= 0:
+            return None
+        uuids: list[str] = []
+        for idx in range(count):
+            props = torch.cuda.get_device_properties(idx)
+            raw_uuid = getattr(props, "uuid", None)
+            if not raw_uuid:
+                return None
+            uuids.append(_normalize_gpu_uuid(raw_uuid))
+        return uuids
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _select_visible_gpu_rows(
+    all_rows: list[dict[str, Any]],
+    visible_tokens: list[str] | None,
+    torch_uuids: list[str] | None,
+) -> list[dict[str, Any]] | None:
+    """Order and filter `(phys_index, uuid, entry)` rows to match CUDA's visible devices."""
+    rows_by_index = {str(r["phys_index"]): r["entry"] for r in all_rows}
+    rows_by_uuid = {r["uuid_norm"]: r["entry"] for r in all_rows if r.get("uuid_norm")}
+
+    if torch_uuids is not None:
+        matched: list[dict[str, Any]] = []
+        for vis_idx, norm_uuid in enumerate(torch_uuids):
+            entry = rows_by_uuid.get(norm_uuid)
+            if entry is None:
+                entry = next((v for k, v in rows_by_uuid.items() if k.startswith(norm_uuid)), None)
+            if entry is None:
+                return None
+            matched.append({**entry, "index": vis_idx})
+        return matched
+
+    if visible_tokens is None:
+        return [dict(r["entry"]) for r in all_rows]
+
+    selected: list[dict[str, Any]] = []
+    for vis_idx, tok in enumerate(visible_tokens):
+        entry = rows_by_index.get(tok)
+        if entry is None:
+            norm_tok = _normalize_gpu_uuid(tok)
+            if norm_tok:
+                entry = rows_by_uuid.get(norm_tok) or next(
+                    (v for k, v in rows_by_uuid.items() if k.startswith(norm_tok)), None
+                )
+        if entry is None:
+            return None
+        selected.append({**entry, "index": vis_idx})
+    return selected
+
+
+def _collect_gpus_pynvml(
+    visible_tokens: list[str] | None,
+    torch_uuids: list[str] | None = None,
+) -> list[dict[str, Any]] | None:
     try:
         import pynvml  # type: ignore[import-not-found]
     except Exception:  # noqa: BLE001
@@ -583,25 +656,17 @@ def _collect_gpus_pynvml(visible_tokens: list[str] | None) -> list[dict[str, Any
     except Exception:  # noqa: BLE001
         return None
     try:
-        handles: list[tuple[int, Any]] = []
-        if visible_tokens is None:
-            count = int(pynvml.nvmlDeviceGetCount())
-            for idx in range(count):
-                handles.append((idx, pynvml.nvmlDeviceGetHandleByIndex(idx)))
-        else:
-            for vis_idx, tok in enumerate(visible_tokens):
-                try:
-                    if tok.isdigit():
-                        handle = pynvml.nvmlDeviceGetHandleByIndex(int(tok))
-                    else:
-                        handle = pynvml.nvmlDeviceGetHandleByUUID(tok.encode("ascii"))
-                except Exception:  # noqa: BLE001
-                    continue
-                handles.append((vis_idx, handle))
-        out: list[dict[str, Any]] = []
-        for idx, handle in handles:
+        count = int(pynvml.nvmlDeviceGetCount())
+        all_rows: list[dict[str, Any]] = []
+        for phys_idx in range(count):
+            handle = pynvml.nvmlDeviceGetHandleByIndex(phys_idx)
             raw_name = pynvml.nvmlDeviceGetName(handle)
             name = raw_name.decode("utf-8", errors="replace") if isinstance(raw_name, bytes) else str(raw_name)
+            try:
+                raw_uuid = pynvml.nvmlDeviceGetUUID(handle)
+                uuid_norm = _normalize_gpu_uuid(raw_uuid)
+            except Exception:  # noqa: BLE001
+                uuid_norm = ""
             mem = pynvml.nvmlDeviceGetMemoryInfo(handle)
             util_pct: float | None = None
             try:
@@ -613,17 +678,21 @@ def _collect_gpus_pynvml(visible_tokens: list[str] | None) -> list[dict[str, Any
                 power_w = round(float(pynvml.nvmlDeviceGetPowerUsage(handle)) / 1000.0, 2)
             except Exception:  # noqa: BLE001
                 power_w = None
-            out.append(
+            all_rows.append(
                 {
-                    "index": idx,
-                    "name": name,
-                    "mem_used_mb": round(float(mem.used) / _BYTES_PER_MIB, 2),
-                    "mem_total_mb": round(float(mem.total) / _BYTES_PER_MIB, 2),
-                    "util_pct": util_pct,
-                    "power_w": power_w,
+                    "phys_index": phys_idx,
+                    "uuid_norm": uuid_norm,
+                    "entry": {
+                        "index": phys_idx,
+                        "name": name,
+                        "mem_used_mb": round(float(mem.used) / _BYTES_PER_MIB, 2),
+                        "mem_total_mb": round(float(mem.total) / _BYTES_PER_MIB, 2),
+                        "util_pct": util_pct,
+                        "power_w": power_w,
+                    },
                 }
             )
-        return out
+        return _select_visible_gpu_rows(all_rows, visible_tokens, torch_uuids)
     except Exception:  # noqa: BLE001
         return None
     finally:
@@ -633,7 +702,10 @@ def _collect_gpus_pynvml(visible_tokens: list[str] | None) -> list[dict[str, Any
             pass
 
 
-def _collect_gpus_nvidia_smi(visible_tokens: list[str] | None) -> list[dict[str, Any]] | None:
+def _collect_gpus_nvidia_smi(
+    visible_tokens: list[str] | None,
+    torch_uuids: list[str] | None = None,
+) -> list[dict[str, Any]] | None:
     exe = shutil.which("nvidia-smi")
     if not exe:
         return None
@@ -653,9 +725,7 @@ def _collect_gpus_nvidia_smi(visible_tokens: list[str] | None) -> list[dict[str,
         return None
     if proc.returncode != 0:
         return None
-    rows_by_index: dict[str, dict[str, Any]] = {}
-    rows_by_uuid: dict[str, dict[str, Any]] = {}
-    ordered_rows: list[dict[str, Any]] = []
+    all_rows: list[dict[str, Any]] = []
     for raw_line in proc.stdout.splitlines():
         line = raw_line.strip()
         if not line:
@@ -668,29 +738,21 @@ def _collect_gpus_nvidia_smi(visible_tokens: list[str] | None) -> list[dict[str,
             phys_idx = int(idx_str)
         except ValueError:
             continue
-        entry = {
-            "index": phys_idx,
-            "name": name,
-            "mem_used_mb": _parse_optional_float(used_s),
-            "mem_total_mb": _parse_optional_float(total_s),
-            "util_pct": _parse_optional_float(util_s),
-            "power_w": _parse_optional_float(power_s),
-        }
-        ordered_rows.append(entry)
-        rows_by_index[idx_str] = entry
-        if uuid_str:
-            rows_by_uuid[uuid_str] = entry
-    if visible_tokens is None:
-        return ordered_rows
-    selected: list[dict[str, Any]] = []
-    for vis_idx, tok in enumerate(visible_tokens):
-        row = rows_by_index.get(tok) or rows_by_uuid.get(tok)
-        if row is None and tok:
-            # Support partial GPU UUID prefixes if CUDA_VISIBLE_DEVICES uses shortened MIG/UUID forms.
-            row = next((v for k, v in rows_by_uuid.items() if k.startswith(tok)), None)
-        if row is not None:
-            selected.append({**row, "index": vis_idx})
-    return selected
+        all_rows.append(
+            {
+                "phys_index": phys_idx,
+                "uuid_norm": _normalize_gpu_uuid(uuid_str),
+                "entry": {
+                    "index": phys_idx,
+                    "name": name,
+                    "mem_used_mb": _parse_optional_float(used_s),
+                    "mem_total_mb": _parse_optional_float(total_s),
+                    "util_pct": _parse_optional_float(util_s),
+                    "power_w": _parse_optional_float(power_s),
+                },
+            }
+        )
+    return _select_visible_gpu_rows(all_rows, visible_tokens, torch_uuids)
 
 
 def _collect_gpus_torch() -> list[dict[str, Any]]:
@@ -726,10 +788,11 @@ def collect_gpu_metrics() -> list[dict[str, Any]]:
     any_visible, visible_tokens = _parse_visible_gpu_tokens(os.environ.get("CUDA_VISIBLE_DEVICES"))
     if not any_visible:
         return []
-    pynvml_res = _collect_gpus_pynvml(visible_tokens)
+    torch_uuids = _cuda_visible_uuids_from_torch()
+    pynvml_res = _collect_gpus_pynvml(visible_tokens, torch_uuids)
     if pynvml_res is not None:
         return pynvml_res
-    smi_res = _collect_gpus_nvidia_smi(visible_tokens)
+    smi_res = _collect_gpus_nvidia_smi(visible_tokens, torch_uuids)
     if smi_res is not None:
         return smi_res
     return _collect_gpus_torch()

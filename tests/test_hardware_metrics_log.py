@@ -71,13 +71,14 @@ def test_hardware_sampler_records_multi_gpu_mock_and_cuda_visible_devices(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     # Force fallback to nvidia-smi path and mock a 3-GPU host.
-    monkeypatch.setattr(event_log_mod, "_collect_gpus_pynvml", lambda _vis: None)
+    monkeypatch.setattr(event_log_mod, "_collect_gpus_pynvml", lambda _vis, _uuids=None: None)
+    monkeypatch.setattr(event_log_mod, "_cuda_visible_uuids_from_torch", lambda: None)
     monkeypatch.setattr(event_log_mod.shutil, "which", lambda exe: "/usr/bin/nvidia-smi" if exe == "nvidia-smi" else None)
 
     fake_smi_out = (
-        "0, GPU-aaaa, NVIDIA RTX PRO 6000, 12000, 98304, 85, 310.5\n"
-        "1, GPU-bbbb, NVIDIA RTX PRO 6000, 24000, 98304, 92, 340.0\n"
-        "2, GPU-cccc, NVIDIA RTX PRO 6000, 512, 98304, 0, [N/A]\n"
+        "0, GPU-aaaa-1111, NVIDIA RTX PRO 6000, 12000, 98304, 85, 310.5\n"
+        "1, GPU-bbbb-2222, NVIDIA RTX PRO 6000, 24000, 98304, 92, 340.0\n"
+        "2, GPU-cccc-3333, NVIDIA RTX PRO 6000, 512, 98304, 0, [N/A]\n"
     )
     monkeypatch.setattr(
         event_log_mod.subprocess,
@@ -103,12 +104,19 @@ def test_hardware_sampler_records_multi_gpu_mock_and_cuda_visible_devices(
     assert rec["gpus"][1]["mem_used_mb"] == 24000.0
     assert rec["gpus"][2]["power_w"] is None
 
-    # Filtered by CUDA_VISIBLE_DEVICES (index + UUID).
+    # Filtered by CUDA_VISIBLE_DEVICES (index + abbreviated UUID prefix).
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2,GPU-aaaa")
     filtered = collect_gpu_metrics()
     assert len(filtered) == 2
     assert filtered[0]["index"] == 0 and filtered[0]["mem_used_mb"] == 512.0
     assert filtered[1]["index"] == 1 and filtered[1]["mem_used_mb"] == 12000.0
+
+    # When CUDA runtime ordering differs from NVML index ordering, torch UUID order wins.
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    monkeypatch.setattr(event_log_mod, "_cuda_visible_uuids_from_torch", lambda: ["bbbb-2222"])
+    ordered = collect_gpu_metrics()
+    assert len(ordered) == 1
+    assert ordered[0]["index"] == 0 and ordered[0]["mem_used_mb"] == 24000.0
 
 
 def test_collect_ram_metrics_parses_meminfo_and_cgroup_v2_and_v1(tmp_path: Path):
