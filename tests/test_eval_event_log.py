@@ -321,6 +321,11 @@ def test_eval_section_metrics_and_stale_disk_isolation(tmp_path: Path):
     assert decision["passed"] is False
     assert decision["sections"]["refusal"]["reason"] == "no record"
 
+    # When no criteria are recorded in the manifest, decision must be undecided (`passed=None`), not `True`.
+    undecided = cli._summarize_eval_decision(tmp_path, manifest={}, results={})
+    assert undecided["passed"] is None
+    assert undecided["reasons"] == ["nothing recorded a criterion"]
+
 
 def test_eval_reasoning_efforts_closes_section_on_exception_and_ignores_stale_sub_decision(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

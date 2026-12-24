@@ -11622,8 +11622,11 @@ def _summarize_eval_decision(
         reasons: list[str] = []
         section_decisions: dict[str, Any] = {}
         failed = False
+        evaluated_criterion = False
         for name in ("refusal", "overrefusal", "divergence"):
             required = crit.get(CRITERION_BY_SECTION[name]) is not None
+            if required:
+                evaluated_criterion = True
             data = results.get(name)
             if not isinstance(data, dict):
                 if required:
@@ -11637,6 +11640,7 @@ def _summarize_eval_decision(
             if withheld:
                 reasons.append(f"{name} not decided: {withheld}")
                 if crit.get(criterion_key(name, _rate_key(reading))) is not None:
+                    evaluated_criterion = True
                     failed = True
                 section_decisions[name] = {"passed": False if required else None, "reason": withheld}
                 continue
@@ -11659,10 +11663,13 @@ def _summarize_eval_decision(
                 "criterion": d.get("criterion"),
                 "decided_by": decided_by,
             }
-            if d.get("criterion") is not None and not pass_decided:
-                failed = True
+            if d.get("criterion") is not None:
+                evaluated_criterion = True
+                if not pass_decided:
+                    failed = True
+        passed_val: bool | None = False if failed else (True if evaluated_criterion else None)
         return {
-            "passed": not failed,
+            "passed": passed_val,
             "reasons": reasons or ["nothing recorded a criterion"],
             "sections": section_decisions,
         }
