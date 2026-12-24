@@ -960,14 +960,32 @@ def load_model_and_tokenizer(
                 or quantized_files(source, revision))
     if named_by:
         refuse_quantized(source, named_by)
+    from .cuda_oom import check_gpu_only_placement, gpu_only_max_memory, gpu_only_requested
+
     kwargs: dict[str, Any] = {"device_map": device}
     cap = max_memory if max_memory is not None else max_memory_for_load()
+    # The first attempt run.sh makes puts the whole model on the GPU (issue #1349): a budget on the cards and none on
+    # the CPU, checked after the load, since accelerate spills what does not fit to disk instead of failing.
+    gpu_only = (gpu_only_requested() and not cap and torch.cuda.is_available()
+                and str(device).split(":")[0] in ("auto", "cuda", "balanced", "balanced_low_0", "sequential"))
+    if gpu_only and str(device) != "cuda" and not str(device).startswith("cuda:"):
+        cap = {**gpu_only_max_memory(), "cpu": 0}
     if cap:
         kwargs["max_memory"] = cap
     model = AutoModelForCausalLM.from_pretrained(
         source, revision=revision, dtype=dtype, **kwargs
     )
     model.eval()
+    if gpu_only:
+        try:
+            check_gpu_only_placement(model)
+        except Exception:
+            del model
+            import gc
+
+            gc.collect()
+            torch.cuda.empty_cache()
+            raise
     # A quantization the config did not name (a loader that quantizes on its own) is read on the model it loaded.
     # A Hub checkpoint's files are in the cache once the load read them, so they are read here too.
     named_by = quantization_named_by(getattr(model, "config", None)) or (

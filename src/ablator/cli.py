@@ -24959,7 +24959,17 @@ def main(argv: list[str] | None = None) -> int:
             from .generation import deterministic_audit_mode
 
             stack.enter_context(deterministic_audit_mode(True))
-        return args.fn(args)
+        try:
+            return args.fn(args)
+        except Exception as exc:  # noqa: BLE001 - only a CUDA out of memory is turned into an exit code
+            from .cuda_oom import EXIT_CUDA_OOM, is_cuda_oom
+
+            if not is_cuda_oom(exc):
+                raise
+            # The phase ran out of GPU memory: run.sh reads this code and runs the phase again with the offload on
+            # (issue #1349).
+            print(f"CUDA OUT OF MEMORY: {type(exc).__name__}: {exc}", file=sys.stderr)
+            return EXIT_CUDA_OOM
 
 
 if __name__ == "__main__":

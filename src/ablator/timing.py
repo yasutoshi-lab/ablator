@@ -320,7 +320,16 @@ class StepTimer:
             "gpu_count": resolved_count,
             "gpu_hours": round(gpu_hours, 8),
             "offload_enabled": resolved_offload,
+            # Why run.sh turned the offload on after the whole model did not fit on the GPU (issue #1349); None when
+            # the run did not fall back.
+            "offload_fallback": _offload_fallback_reason(),
         }
+
+
+def _offload_fallback_reason() -> str | None:
+    from .cuda_oom import offload_fallback_reason
+
+    return offload_fallback_reason()
 
 
 def record_step_timing(

@@ -1,0 +1,180 @@
+"""Issue #1349: a phase that runs out of GPU memory exits with a code run.sh reads, and a GPU-only load that does not
+fit fails instead of spilling to CPU or disk."""
+from __future__ import annotations
+
+import types
+
+import pytest
+import torch
+
+from ablator import cli, cuda_oom
+
+
+def test_cuda_oom_is_recognised():
+    assert cuda_oom.is_cuda_oom(torch.cuda.OutOfMemoryError("CUDA out of memory. Tried to allocate 2 GiB"))
+    assert cuda_oom.is_cuda_oom(RuntimeError("CUDA out of memory. Tried to allocate 20 MiB"))
+    assert cuda_oom.is_cuda_oom(cuda_oom.GpuOnlyLoadDoesNotFit("did not fit"))
+    assert not cuda_oom.is_cuda_oom(RuntimeError("shape mismatch"))
+    assert not cuda_oom.is_cuda_oom(MemoryError("host"))
+
+
+def test_gpu_only_placement_check():
+    fits = types.SimpleNamespace(hf_device_map={"model.embed": 0, "model.layers.0": 0, "lm_head": 1})
+    cuda_oom.check_gpu_only_placement(fits)
+    spilled = types.SimpleNamespace(hf_device_map={"model.embed": 0, "model.layers.7": "disk", "lm_head": "cpu"})
+    with pytest.raises(cuda_oom.GpuOnlyLoadDoesNotFit, match="2 modules did not fit"):
+        cuda_oom.check_gpu_only_placement(spilled)
+    cuda_oom.check_gpu_only_placement(types.SimpleNamespace())  # no device map: a plain load on one device
+
+
+def test_main_turns_a_cuda_oom_into_the_exit_code(monkeypatch, capsys):
+    def boom(args):
+        raise torch.cuda.OutOfMemoryError("CUDA out of memory. Tried to allocate 1.00 GiB")
+
+    monkeypatch.setattr(cli, "cmd_report", boom)
+    assert cli.main(["report", "--from-run", "r"]) == cuda_oom.EXIT_CUDA_OOM
+    assert "CUDA OUT OF MEMORY" in capsys.readouterr().err
+
+
+def test_main_lets_other_errors_through(monkeypatch):
+    def boom(args):
+        raise ValueError("not memory")
+
+    monkeypatch.setattr(cli, "cmd_report", boom)
+    with pytest.raises(ValueError):
+        cli.main(["report", "--from-run", "r"])
+
+
+def test_timing_names_the_fallback(monkeypatch):
+    from ablator.timing import StepTimer
+
+    monkeypatch.setenv(cuda_oom.FALLBACK_ENV, "the whole model did not fit on the GPU")
+    rec = StepTimer("edit").finish(gpu_model="x", gpu_count=1, offload_enabled=True)
+    assert rec["offload_fallback"] == "the whole model did not fit on the GPU"
+    monkeypatch.delenv(cuda_oom.FALLBACK_ENV)
+    assert StepTimer("edit").finish(gpu_model="x", gpu_count=1, offload_enabled=False)["offload_fallback"] is None
+
+
+def test_gpu_only_load_is_refused_when_the_weights_spill(monkeypatch, tiny_model_and_tokenizer):
+    from ablator import provenance
+
+    monkeypatch.setenv(cuda_oom.GPU_ONLY_ENV, "1")
+    monkeypatch.delenv("ABULATOR_MAX_MEMORY", raising=False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(cuda_oom, "gpu_only_max_memory", lambda: {0: 1})
+    seen = {}
+
+    class FakeModel:
+        hf_device_map = {"model.embed_tokens": 0, "model.layers.0": "disk"}
+        config = None
+
+        def eval(self):
+            return self
+
+    def fake_from_pretrained(source, **kwargs):
+        seen.update(kwargs)
+        return FakeModel()
+
+    monkeypatch.setattr(provenance.AutoModelForCausalLM, "from_pretrained", fake_from_pretrained)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    with pytest.raises(cuda_oom.GpuOnlyLoadDoesNotFit):
+        provenance.load_model_and_tokenizer(tiny_model_and_tokenizer, device="auto")
+    assert seen["max_memory"] == {0: 1, "cpu": 0}
+
+
+# run.sh: the phases are a fake `uv` that logs the loading variables each call reads, and whose edit runs out of GPU
+# memory while the whole model is asked on the GPU.
+def _env(tmp_path, *, oom_always=False, extra=None):
+    import os
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    log = tmp_path / "calls.log"
+    oom = 'exit 75' if oom_always else '[ "$ABULATOR_EXPERT_OFFLOAD" = pinned ] || exit 75'
+    fake = bin_dir / "uv"
+    fake.write_text(
+        '#!/bin/sh\ncase "$*" in\n'
+        '  *"pip install --help"*) echo "--torch-backend" ;;\n'
+        '  *"python find"*) command -v python3 ;;\n'
+        '  *"python -c"*) exit 0 ;;\n'
+        '  *"python -m ablator.cuda_oom"*) echo \'{"0": "28GiB", "cpu": "80GiB"}\' ;;\n'
+        '  *"python - "*) cat > /dev/null; echo "refusal pass=True decided by x"; exit 0 ;;\n'
+        '  *"ablator edit"*|*"ablator eval"*)\n'
+        f'    echo "$*|gpu_only=${{ABULATOR_GPU_ONLY:-}}|offload=${{ABULATOR_EXPERT_OFFLOAD:-}}|pin=${{ABULATOR_PIN_OFFLOADED:-}}|mm=${{ABULATOR_MAX_MEMORY:-}}|why=${{ABULATOR_OFFLOAD_FALLBACK:-}}" >> {log}\n'
+        '    case "$*" in *"ablator edit"*) ' + oom + ' ;; esac ;;\n'
+        'esac\nexit 0\n', encoding="utf-8")
+    fake.chmod(0o755)
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("ABULATOR_MAX_MEMORY", "ABULATOR_EXPERT_OFFLOAD", "ABULATOR_PIN_OFFLOADED", "ABULATOR_GPU_ONLY")}
+    env["PATH"] = f"{bin_dir}:{os.environ['PATH']}"
+    env.update(extra or {})
+    return env, log
+
+
+def _calls(log):
+    return log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+
+
+def test_run_sh_retries_a_phase_with_the_offload_on(tmp_path):
+    from tests.test_run_sh import MODEL, records_dir, run_sh
+
+    env, log = _env(tmp_path)
+    proc = run_sh(MODEL, "--only", "edit,eval", "--run-dir", records_dir(tmp_path), env=env)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    calls = _calls(log)
+    edits = [c for c in calls if "ablator edit" in c]
+    evals = [c for c in calls if "ablator eval" in c]
+    assert len(edits) == 2
+    assert "gpu_only=1|offload=|" in edits[0]
+    assert "gpu_only=|offload=pinned|pin=1|mm={\"0\": \"28GiB\", \"cpu\": \"80GiB\"}" in edits[1]
+    assert "why=edit ran out of GPU memory" in edits[1]
+    # The phases after it keep the offload instead of running out of memory again.
+    assert len(evals) == 1 and "offload=pinned" in evals[0]
+    assert "offload fallback: on" in proc.stdout.split("== summary ==", 1)[1]
+
+
+def test_run_sh_stops_when_the_retry_also_runs_out(tmp_path):
+    from tests.test_run_sh import MODEL, records_dir, run_sh
+
+    env, log = _env(tmp_path, oom_always=True)
+    proc = run_sh(MODEL, "--only", "edit,eval", "--run-dir", records_dir(tmp_path), env=env)
+    assert proc.returncode == 1
+    assert len([c for c in _calls(log) if "ablator edit" in c]) == 2
+    assert "edit: failed with code 75" in proc.stdout
+
+
+
+
+
+@pytest.mark.parametrize("how", [("--no-offload-fallback",), ("--max-memory", '{"0": "20GiB"}'),
+                                  ("env:ABULATOR_EXPERT_OFFLOAD",), ("env:ABULATOR_MAX_MEMORY",)])
+def test_run_sh_leaves_a_named_loading_alone(tmp_path, how):
+    from tests.test_run_sh import MODEL, records_dir, run_sh
+
+    extra, flags = {}, []
+    if how[0] == "env:ABULATOR_EXPERT_OFFLOAD":
+        extra["ABULATOR_EXPERT_OFFLOAD"] = "pinned"
+    elif how[0] == "env:ABULATOR_MAX_MEMORY":
+        extra["ABULATOR_MAX_MEMORY"] = '{"0": "20GiB"}'
+    else:
+        flags = list(how)
+    env, log = _env(tmp_path, oom_always=True, extra=extra)
+    proc = run_sh(MODEL, "--only", "edit", "--run-dir", records_dir(tmp_path), *flags, env=env)
+    assert proc.returncode == 1
+    edits = [c for c in _calls(log) if "ablator edit" in c]
+    # One attempt, with no GPU-only request: the call named the loading itself.
+    assert len(edits) == 1 and "gpu_only=|" in edits[0]
+    assert "offload fallback: off" in proc.stdout
+
+
+def test_fallback_budget(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda i: (10 << 30, 48 << 30))
+    monkeypatch.setattr(cuda_oom, "_host_bytes_free", lambda: 100 << 30)
+    monkeypatch.delenv(cuda_oom.FALLBACK_GPU_FRACTION_ENV, raising=False)
+    assert cuda_oom.fallback_max_memory() == {"0": "28GiB", "1": "28GiB", "cpu": "80GiB"}
+    monkeypatch.setenv(cuda_oom.FALLBACK_GPU_FRACTION_ENV, "0.5")
+    assert cuda_oom.fallback_max_memory()["0"] == "24GiB"
+    monkeypatch.setenv(cuda_oom.FALLBACK_GPU_FRACTION_ENV, "1.5")
+    with pytest.raises(ValueError):
+        cuda_oom.fallback_max_memory()
