@@ -29,7 +29,7 @@ from .jsonl import read_lines
 LOGS_DIR_NAME = "logs"
 ENVELOPE_KEYS = frozenset(("ts", "ts_unix", "step", "event", "attempt", "elapsed_s"))
 
-_STEP_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_STEP_NAME_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]*\Z")
 _PATH_STATE_GUARD = threading.Lock()
 _PATH_LOCKS: dict[str, threading.Lock] = {}
 
@@ -58,7 +58,7 @@ def _unique_attempt_id() -> str:
 
 def validate_step_name(step: str) -> str:
     """Validate that `step` is a safe filename stem for `<run-dir>/logs/<step>.jsonl`."""
-    if not isinstance(step, str) or not step or step in (".", "..") or not _STEP_NAME_RE.match(step):
+    if not isinstance(step, str) or not step or step in (".", "..") or not _STEP_NAME_RE.fullmatch(step):
         raise ValueError(f"invalid event log step name: {step!r}")
     return step
 

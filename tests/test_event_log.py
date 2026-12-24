@@ -192,7 +192,7 @@ def test_step_event_logger_disabled_and_none_run_dir_are_noops(tmp_path: Path):
 
 
 def test_step_event_logger_validates_step_and_attempt(tmp_path: Path):
-    for bad_step in ("", ".", "..", "../escape", "a/b", "a\\b", "bad step"):
+    for bad_step in ("", ".", "..", "../escape", "a/b", "a\\b", "bad step", "extract\n"):
         with pytest.raises(ValueError):
             StepEventLogger(tmp_path, bad_step)
 
