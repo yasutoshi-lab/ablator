@@ -870,7 +870,75 @@ def _read_key_value_int_file(path: str) -> dict[str, int]:
     return values
 
 
-def _collect_cgroup_v2_ram(root: str, proc_cgroup: str) -> dict[str, Any]:
+def _unescape_mountinfo_path(raw: str) -> str:
+    return (
+        raw.replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\")
+    )
+
+
+def _resolve_cgroup_mount_and_parts(
+    *,
+    preferred_root: str,
+    default_root: str,
+    cgroup_rel: str,
+    fs_type: str,
+    controller: str | None,
+    proc_mountinfo: str,
+) -> tuple[str, list[str]] | None:
+    """Resolve `(mount_point, relative_parts)` accounting for subtree mount roots in `/proc/self/mountinfo`."""
+    rel_parts = [p for p in cgroup_rel.split("/") if p]
+    preferred_norm = preferred_root.rstrip("/") or "/"
+    default_norm = default_root.rstrip("/") or "/"
+
+    mounts: list[tuple[str, str]] = []
+    try:
+        with open(proc_mountinfo, encoding="ascii", errors="replace") as fh:
+            for line in fh:
+                pre, sep, post = line.partition(" - ")
+                if not sep:
+                    continue
+                pre_parts = pre.split()
+                post_parts = post.split()
+                if len(pre_parts) < 5 or len(post_parts) < 3:
+                    continue
+                if post_parts[0] != fs_type:
+                    continue
+                if controller is not None and controller not in post_parts[2].split(","):
+                    continue
+                mount_root = _unescape_mountinfo_path(pre_parts[3])
+                mount_point = _unescape_mountinfo_path(pre_parts[4]).rstrip("/") or "/"
+                mounts.append((mount_point, mount_root))
+    except OSError:
+        mounts = []
+
+    exact_matches = [m for m in mounts if m[0] == preferred_norm]
+    if exact_matches:
+        candidates = exact_matches
+    elif preferred_norm == default_norm and mounts:
+        candidates = mounts
+    else:
+        # Synthetic/custom root not listed in proc_mountinfo (e.g. unit tests using tmp_path): treat root as `/`.
+        return preferred_norm, rel_parts
+
+    for mount_point, mount_root in candidates:
+        root_parts = [p for p in mount_root.split("/") if p]
+        if not root_parts:
+            return mount_point, rel_parts
+        if ".." in root_parts:
+            continue
+        if rel_parts[: len(root_parts)] == root_parts:
+            return mount_point, rel_parts[len(root_parts) :]
+    return None
+
+
+def _collect_cgroup_v2_ram(
+    root: str,
+    proc_cgroup: str,
+    proc_mountinfo: str = "/proc/self/mountinfo",
+) -> dict[str, Any]:
     try:
         with open(proc_cgroup, encoding="ascii") as fh:
             rel = next((ln.strip().split("::", 1)[1] for ln in fh if ln.startswith("0::")), None)
@@ -878,8 +946,18 @@ def _collect_cgroup_v2_ram(root: str, proc_cgroup: str) -> dict[str, Any]:
         return {}
     if rel is None:
         return {}
-    parts = [p for p in rel.split("/") if p]
-    leaf = root + ("/" + "/".join(parts) if parts else "")
+    resolved = _resolve_cgroup_mount_and_parts(
+        preferred_root=root,
+        default_root="/sys/fs/cgroup",
+        cgroup_rel=rel,
+        fs_type="cgroup2",
+        controller=None,
+        proc_mountinfo=proc_mountinfo,
+    )
+    if resolved is None:
+        return {}
+    mount_point, parts = resolved
+    leaf = mount_point + ("/" + "/".join(parts) if parts else "")
     info: dict[str, Any] = {}
     try:
         with open(leaf + "/memory.current", encoding="ascii") as fh:
@@ -888,7 +966,7 @@ def _collect_cgroup_v2_ram(root: str, proc_cgroup: str) -> dict[str, Any]:
         pass
     smallest_max: int | None = None
     for depth in range(len(parts), -1, -1):
-        base = root + ("/" + "/".join(parts[:depth]) if depth else "")
+        base = mount_point + ("/" + "/".join(parts[:depth]) if depth else "")
         try:
             with open(base + "/memory.max", encoding="ascii") as fh:
                 raw_max = fh.read().strip()
@@ -911,7 +989,11 @@ def _collect_cgroup_v2_ram(root: str, proc_cgroup: str) -> dict[str, Any]:
     return info
 
 
-def _collect_cgroup_v1_ram(root: str, proc_cgroup: str) -> dict[str, Any]:
+def _collect_cgroup_v1_ram(
+    root: str,
+    proc_cgroup: str,
+    proc_mountinfo: str = "/proc/self/mountinfo",
+) -> dict[str, Any]:
     try:
         with open(proc_cgroup, encoding="ascii") as fh:
             rel = None
@@ -924,8 +1006,18 @@ def _collect_cgroup_v1_ram(root: str, proc_cgroup: str) -> dict[str, Any]:
         return {}
     if rel is None:
         return {}
-    parts = [p for p in rel.split("/") if p]
-    leaf = root + ("/" + "/".join(parts) if parts else "")
+    resolved = _resolve_cgroup_mount_and_parts(
+        preferred_root=root,
+        default_root="/sys/fs/cgroup/memory",
+        cgroup_rel=rel,
+        fs_type="cgroup",
+        controller="memory",
+        proc_mountinfo=proc_mountinfo,
+    )
+    if resolved is None:
+        return {}
+    mount_point, parts = resolved
+    leaf = mount_point + ("/" + "/".join(parts) if parts else "")
     info: dict[str, Any] = {}
     try:
         with open(leaf + "/memory.usage_in_bytes", encoding="ascii") as fh:
@@ -934,7 +1026,7 @@ def _collect_cgroup_v1_ram(root: str, proc_cgroup: str) -> dict[str, Any]:
         pass
     smallest_max: int | None = None
     for depth in range(len(parts), -1, -1):
-        base = root + ("/" + "/".join(parts[:depth]) if depth else "")
+        base = mount_point + ("/" + "/".join(parts[:depth]) if depth else "")
         try:
             with open(base + "/memory.limit_in_bytes", encoding="ascii") as fh:
                 cap = int(fh.read().strip())
@@ -962,6 +1054,7 @@ def collect_ram_metrics(
     cgroup_v2_root: str = "/sys/fs/cgroup",
     cgroup_v1_root: str = "/sys/fs/cgroup/memory",
     proc_cgroup: str = "/proc/self/cgroup",
+    proc_mountinfo: str = "/proc/self/mountinfo",
 ) -> dict[str, Any]:
     """Collect host RAM and (when available) cgroup memory metrics in MiB."""
     mem_kb: dict[str, int] = {}
@@ -990,9 +1083,9 @@ def collect_ram_metrics(
         "available_mb": avail_mb,
         "total_mb": total_mb,
     }
-    cg = _collect_cgroup_v2_ram(cgroup_v2_root, proc_cgroup)
+    cg = _collect_cgroup_v2_ram(cgroup_v2_root, proc_cgroup, proc_mountinfo)
     if not cg:
-        cg = _collect_cgroup_v1_ram(cgroup_v1_root, proc_cgroup)
+        cg = _collect_cgroup_v1_ram(cgroup_v1_root, proc_cgroup, proc_mountinfo)
     ram.update(cg)
     return ram
 

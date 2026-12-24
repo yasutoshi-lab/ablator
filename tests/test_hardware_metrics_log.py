@@ -262,6 +262,52 @@ def test_collect_ram_metrics_parses_meminfo_and_cgroup_v2_and_v1(tmp_path: Path)
     assert ram_v1["cgroup_shmem_mb"] == 64.0
     assert ram_v1["cgroup_oom_kill"] == 1
 
+    # Subtree-mounted cgroup v2 & v1 (mount_root != "/") must strip mount_root from /proc/self/cgroup.
+    sub_cg2 = tmp_path / "sub_cg2"
+    sub_cg2_leaf = sub_cg2 / "worker"
+    sub_cg2_leaf.mkdir(parents=True)
+    (sub_cg2 / "memory.max").write_text(str(3072 * 1024 * 1024) + "\n", encoding="ascii")
+    (sub_cg2_leaf / "memory.current").write_text(str(768 * 1024 * 1024) + "\n", encoding="ascii")
+    (sub_cg2_leaf / "memory.events").write_text("oom_kill 3\n", encoding="ascii")
+    mountinfo_v2 = tmp_path / "mountinfo_v2"
+    mountinfo_v2.write_text(
+        f"42 1 0:29 /kubepods/pod123 {sub_cg2} ro,nosuid - cgroup2 cgroup2 rw\n",
+        encoding="ascii",
+    )
+    proc_sub_v2 = tmp_path / "proc_sub_v2"
+    proc_sub_v2.write_text("0::/kubepods/pod123/worker\n", encoding="ascii")
+    ram_sub_v2 = collect_ram_metrics(
+        meminfo_path=str(meminfo),
+        cgroup_v2_root=str(sub_cg2),
+        cgroup_v1_root=str(tmp_path / "missing_cg1"),
+        proc_cgroup=str(proc_sub_v2),
+        proc_mountinfo=str(mountinfo_v2),
+    )
+    assert ram_sub_v2["cgroup_cur_mb"] == 768.0
+    assert ram_sub_v2["cgroup_max_mb"] == 3072.0
+    assert ram_sub_v2["cgroup_oom_kill"] == 3
+
+    sub_cg1 = tmp_path / "sub_cg1"
+    sub_cg1.mkdir(parents=True)
+    (sub_cg1 / "memory.limit_in_bytes").write_text(str(1024 * 1024 * 1024) + "\n", encoding="ascii")
+    (sub_cg1 / "memory.usage_in_bytes").write_text(str(256 * 1024 * 1024) + "\n", encoding="ascii")
+    mountinfo_v1 = tmp_path / "mountinfo_v1"
+    mountinfo_v1.write_text(
+        f"43 1 0:30 /docker/abc123 {sub_cg1} rw - cgroup cgroup rw,memory\n",
+        encoding="ascii",
+    )
+    proc_sub_v1 = tmp_path / "proc_sub_v1"
+    proc_sub_v1.write_text("4:memory:/docker/abc123\n", encoding="ascii")
+    ram_sub_v1 = collect_ram_metrics(
+        meminfo_path=str(meminfo),
+        cgroup_v2_root=str(tmp_path / "missing_cg2"),
+        cgroup_v1_root=str(sub_cg1),
+        proc_cgroup=str(proc_sub_v1),
+        proc_mountinfo=str(mountinfo_v1),
+    )
+    assert ram_sub_v1["cgroup_cur_mb"] == 256.0
+    assert ram_sub_v1["cgroup_max_mb"] == 1024.0
+
 
 def test_cpu_utilization_reader_computes_aggregate_pct_without_per_core_fields(tmp_path: Path):
     stat_file = tmp_path / "stat"
