@@ -370,18 +370,27 @@ def cap_record(device: Any, cap: dict[Any, Any] | None, *, loaded: bool,
     if loaded and not isinstance(device, dict):
         # The offload retry run.sh makes loads a named card through an inferred map (issue #1349), so the record
         # names the map and the budget the load used, not the device the call named (PR #1352 agy review round 2).
-        from .cuda_oom import (FALLBACK_CPU_FRACTION, GPU_ONLY_BUDGET_RECORD, _INFERRED_MAPS, gpu_only_requested,
-                               offload_fallback_reason, plan_load)
+        from .cuda_oom import (FALLBACK_CPU_FRACTION, GPU_ONLY_BUDGET_RECORD, _INFERRED_MAPS, _fallback_gpu_fraction,
+                               gpu_only_requested, offload_fallback_reason, plan_load)
 
         if offload_fallback_reason():
-            requested_cpu = (cap or {}).get("cpu")
+            requested = dict(cap or {})
             device, cap, _gpu_only = plan_load(device, cap)
-            if cap and "cpu" in cap and requested_cpu is not None:
-                # The CPU side was bounded by the host memory left at the load, which the model has used since, so
-                # the record names the rule and the request instead of a number read again now (PR #1352 codex
-                # review round 9).
-                cap = {**cap, "cpu": (f"the smaller of {requested_cpu} and {FALLBACK_CPU_FRACTION} of the host "
-                                      "memory left at the load")}
+            if cap:
+                # Both the host and GPU sides were bounded by the memory left at the load, which the model has used
+                # since, so the record names the rule and the request instead of numbers read again now (PR #1352
+                # codex review rounds 9 and 12, agy review round 12).
+                recorded = dict(cap)
+                if "cpu" in recorded and requested.get("cpu") is not None:
+                    recorded["cpu"] = (f"the smaller of {requested['cpu']} and {FALLBACK_CPU_FRACTION} of the host "
+                                       "memory left at the load")
+                if torch.cuda.is_available():
+                    room = 1 - _fallback_gpu_fraction()
+                    for key in list(recorded):
+                        if isinstance(key, int) and key in requested:
+                            recorded[key] = (f"the smaller of {requested[key]} and the card's free memory at the load "
+                                             f"less {room:g} of the card (at least 0)")
+                cap = recorded
         elif gpu_only_requested() and not cap and str(device) in _INFERRED_MAPS and torch.cuda.is_available():
             # The first attempt loaded under a budget it set from the cards (issue #1349), not under none.
             cap = dict(GPU_ONLY_BUDGET_RECORD)

@@ -301,8 +301,9 @@ def test_the_cap_record_names_the_retry_map(monkeypatch):
     retry = cap_record("cuda:1", cap, loaded=True)
     monkeypatch.delenv(cuda_oom.FALLBACK_ENV)
     named = cap_record("cuda:1", cap, loaded=True)
-    assert retry["device"] == "auto" and retry["max_memory"][1] == 28 << 30
-    # The CPU side is named as the rule it was bounded by at the load (codex round 9).
+    assert retry["device"] == "auto" and 0 not in retry["max_memory"]
+    # Both GPU and CPU sides are named as the rules they were bounded by at the load (codex rounds 9 and 12, agy 12).
+    assert "free memory at the load" in retry["max_memory"][1] and str(28 << 30) in retry["max_memory"][1]
     assert "host memory left at the load" in retry["max_memory"]["cpu"]
     assert str(80 << 30) in retry["max_memory"]["cpu"]
     assert retry["cap_enforced_by_the_device_map"] is True
@@ -417,21 +418,24 @@ def test_the_cap_record_names_the_gpu_only_budget(monkeypatch):
     assert cap_record("auto", None, loaded=True)["max_memory"] is None
 
 
-def test_the_cap_record_does_not_read_the_host_after_the_load(monkeypatch):
-    # The host memory left after the load is smaller than at it; the record names the rule, not a number read now
-    # (PR #1352 codex and agy review round 9).
+def test_the_cap_record_does_not_read_the_host_or_gpu_after_the_load(monkeypatch):
+    # The host and GPU memory left after the load are smaller than at it; the record names the rules, not numbers
+    # read now (PR #1352 codex and agy review rounds 9 and 12).
     from ablator.provenance import cap_record
 
-    _cuda(monkeypatch)
+    _cuda(monkeypatch, total=48 << 30, free=48 << 30)
     monkeypatch.delenv(cuda_oom.GPU_ONLY_ENV, raising=False)
+    monkeypatch.delenv(cuda_oom.FALLBACK_GPU_FRACTION_ENV, raising=False)
     monkeypatch.setenv(cuda_oom.FALLBACK_ENV, "eval ran out of GPU memory")
     cap = {0: 28 << 30, "cpu": 80 << 30}
     monkeypatch.setattr(cuda_oom, "_host_bytes_free", lambda: 100 << 30)
     before = cap_record("auto", cap, loaded=True)["max_memory"]
     monkeypatch.setattr(cuda_oom, "_host_bytes_free", lambda: 11 << 30)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda i: (10 << 30, 48 << 30))
     after = cap_record("auto", cap, loaded=True)["max_memory"]
     assert before == after
     assert str(80 << 30) in after["cpu"] and "left at the load" in after["cpu"]
+    assert str(28 << 30) in after[0] and "free memory at the load" in after[0]
 
 
 def test_a_cgroup_v1_memory_limit_is_read(tmp_path):
