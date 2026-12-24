@@ -2559,13 +2559,10 @@ class StrengthSearch:
         if rule.get("name") != "weighted_score" or rule.get("not_read"):
             return trial
         if rule.get("quality_terms_optional"):
+            # Every reading is checked, not only the first: a two-stage search reads the reference again at its full
+            # budget, and that one can fail where the short one did not (PR #1350 codex review round 3).
             why = self._quality_reference_unreadable(trial)
-            rq = trial.get("response_quality")
-            if why is None and isinstance(rq, dict) and isinstance(rq.get("reference"), dict):
-                # The base reference was read and carries the terms; it is the same for every later trial, so the
-                # terms stay for the run (PR #1350 agy review round 2).
-                rule.pop("quality_terms_optional", None)
-            elif why is not None:
+            if why is not None:
                 # The reference is the base's reading, the same for every trial: when it cannot be read, no trial
                 # reads the quality terms, so the default rule drops them for the whole run and scores the trials it
                 # already scored again on the same footing (PR #1350 codex review round 1).

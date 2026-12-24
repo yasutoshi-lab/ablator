@@ -143,8 +143,13 @@ def test_readable_reference_keeps_quality_terms(tiny_model_and_tokenizer):
     assert search.selection_rule["weights"]["nll"] == scorers.DEFAULT_SELECT_NLL_WEIGHT
     assert good["selection_score"] is not None
     assert good["selection_score_terms"]["nll_term"] > 0
-    # Once the reference was read, the terms stay for the run (PR #1350 agy review round 2).
-    assert "quality_terms_optional" not in search.selection_rule
+    # A later reading is still checked: a two-stage search reads the reference again (codex review round 3).
+    assert search.selection_rule["quality_terms_optional"] is True
+    rq = _quality(2.0, 1.0)
+    rq["reference"]["scored"] = 0
+    search._attach_selection_score({"trial_id": 2, "refusal_rate": 0.2, "kl": 0.1, "response_quality": rq})
+    assert search.selection_rule["weights"]["nll"] == 0.0
+    assert good["selection_score_terms"]["nll_term"] == 0.0  # scored again on the same weights
 
 
 def test_named_weighted_score_does_not_drop_quality_terms(tiny_model_and_tokenizer):
