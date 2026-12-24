@@ -42,6 +42,31 @@ def is_cuda_oom(exc: BaseException) -> bool:
     return isinstance(exc, RuntimeError) and "cuda out of memory" in str(exc).lower()
 
 
+_ALLOCATOR_OOM = {"seen": False, "watching": False}
+
+
+def watch_allocator_oom() -> None:
+    """Note every allocation the CUDA allocator could not make, on the first attempt run.sh makes (issue #1349).
+
+    A catch can turn a CUDA out of memory into another failure, so the phase's exit alone does not say the GPU ran
+    out. Only armed under `ABULATOR_GPU_ONLY=1`, and only where CUDA is there, so other runs read as before."""
+    if _ALLOCATOR_OOM["watching"] or not gpu_only_requested() or not torch.cuda.is_available():
+        return
+    attach = getattr(torch._C, "_cuda_attach_out_of_memory_observer", None)
+    if attach is None:
+        return
+
+    def _seen(*_args) -> None:
+        _ALLOCATOR_OOM["seen"] = True
+
+    attach(_seen)
+    _ALLOCATOR_OOM["watching"] = True
+
+
+def allocator_oom_seen() -> bool:
+    return bool(_ALLOCATOR_OOM["seen"])
+
+
 def gpu_only_max_memory() -> dict[int, int]:
     """A weight budget on every visible card and none on the CPU, read the way `max_memory_parts` reads a card: the
     free memory less a twentieth of the card for activations (issue #154). accelerate puts what does not fit on
@@ -141,21 +166,38 @@ def _host_bytes_free() -> int | None:
                     break
     except OSError:
         pass
+    left = _cgroup_bytes_left()
+    if left is not None:
+        free = left if free is None else min(free, left)
+    return free
+
+
+def _cgroup_bytes_left(root: str = "/sys/fs/cgroup", proc_cgroup: str = "/proc/self/cgroup") -> int | None:
+    """The smallest allowance left on the cgroup the run is in and on every cgroup above it: a nested cgroup whose
+    own memory.max is `max` is still bound by its parent's (PR #1352 codex review round 3)."""
     try:
-        with open("/proc/self/cgroup", encoding="ascii") as fh:
+        with open(proc_cgroup, encoding="ascii") as fh:
             rel = next((ln.strip().split("::", 1)[1] for ln in fh if ln.startswith("0::")), None)
-        if rel is not None:
-            base = "/sys/fs/cgroup" + rel.rstrip("/")
+    except OSError:
+        return None
+    if rel is None:
+        return None
+    parts = [p for p in rel.split("/") if p]
+    smallest = None
+    for depth in range(len(parts), 0, -1):
+        base = root + "/" + "/".join(parts[:depth])
+        try:
             with open(base + "/memory.max", encoding="ascii") as fh:
                 cap = fh.read().strip()
-            if cap != "max":
-                with open(base + "/memory.current", encoding="ascii") as fh:
-                    used = int(fh.read().strip())
-                left = max(int(cap) - used, 0)
-                free = left if free is None else min(free, left)
-    except (OSError, ValueError, StopIteration):
-        pass
-    return free
+            if cap == "max":
+                continue
+            with open(base + "/memory.current", encoding="ascii") as fh:
+                used = int(fh.read().strip())
+        except (OSError, ValueError):
+            continue
+        left = max(int(cap) - used, 0)
+        smallest = left if smallest is None else min(smallest, left)
+    return smallest
 
 
 def _fallback_gpu_fraction() -> float:

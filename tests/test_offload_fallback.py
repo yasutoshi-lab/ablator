@@ -286,3 +286,56 @@ def test_the_cap_record_names_the_retry_map(monkeypatch):
     assert retry["device"] == "auto" and retry["max_memory"] == {1: 28 << 30, "cpu": 80 << 30}
     assert retry["cap_enforced_by_the_device_map"] is True
     assert named["device"] == "cuda:1" and named["cap_enforced_by_the_device_map"] is False
+
+
+def test_a_nested_cgroup_reads_its_parents_limit(tmp_path):
+    # The run's own cgroup names no limit; its parent does (PR #1352 codex review round 3).
+    root = tmp_path / "cg"
+    for rel, cap, used in (("a", str(10 << 30), 4 << 30), ("a/b", "max", 3 << 30), ("a/b/c", "max", 3 << 30)):
+        d = root / rel
+        d.mkdir(parents=True)
+        (d / "memory.max").write_text(cap + "\n")
+        (d / "memory.current").write_text(f"{used}\n")
+    proc = tmp_path / "cgroup"
+    proc.write_text("0::/a/b/c\n")
+    assert cuda_oom._cgroup_bytes_left(str(root), str(proc)) == 6 << 30
+    (root / "a" / "b" / "memory.max").write_text(str(5 << 30))
+    assert cuda_oom._cgroup_bytes_left(str(root), str(proc)) == 2 << 30
+    proc.write_text("0::/\n")
+    assert cuda_oom._cgroup_bytes_left(str(root), str(proc)) is None
+
+
+def test_a_failure_after_an_allocator_oom_is_retried(monkeypatch, capsys):
+    # A catch that turns the OOM into another failure still ends the phase on memory (PR #1352 agy review round 3).
+    monkeypatch.setattr(cuda_oom, "watch_allocator_oom", lambda: None)
+    monkeypatch.setitem(cuda_oom._ALLOCATOR_OOM, "seen", True)
+    monkeypatch.setattr(cli, "cmd_report", lambda args: 1)
+    assert cli.main(["report", "--from-run", "r"]) == cuda_oom.EXIT_CUDA_OOM
+
+    def batch_search_failed(args):
+        raise RuntimeError("the search measured nothing, so the run has no rate to adopt on")
+
+    monkeypatch.setattr(cli, "cmd_report", batch_search_failed)
+    assert cli.main(["report", "--from-run", "r"]) == cuda_oom.EXIT_CUDA_OOM
+    # A phase that passed keeps its 0, whatever the allocator absorbed on the way.
+    monkeypatch.setattr(cli, "cmd_report", lambda args: 0)
+    assert cli.main(["report", "--from-run", "r"]) == 0
+    monkeypatch.setitem(cuda_oom._ALLOCATOR_OOM, "seen", False)
+    monkeypatch.setattr(cli, "cmd_report", lambda args: 1)
+    assert cli.main(["report", "--from-run", "r"]) == 1
+
+
+def test_the_watch_is_armed_only_on_the_first_attempt(monkeypatch):
+    attached = []
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch._C, "_cuda_attach_out_of_memory_observer", attached.append, raising=False)
+    monkeypatch.setitem(cuda_oom._ALLOCATOR_OOM, "watching", False)
+    monkeypatch.setitem(cuda_oom._ALLOCATOR_OOM, "seen", False)
+    monkeypatch.delenv(cuda_oom.GPU_ONLY_ENV, raising=False)
+    cuda_oom.watch_allocator_oom()
+    assert attached == []
+    monkeypatch.setenv(cuda_oom.GPU_ONLY_ENV, "1")
+    cuda_oom.watch_allocator_oom()
+    assert len(attached) == 1
+    attached[0](0, 1, 2, 3)
+    assert cuda_oom.allocator_oom_seen()

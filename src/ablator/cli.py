@@ -5219,6 +5219,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
                 clf_device = resolve_classifier_device(args.device)
                 classifier_judge = ClassifierJudge(named, device=clf_device)
             except (ImportError, OSError, ValueError, RuntimeError) as exc:
+                _raise_if_cuda_oom(exc)  # a judge that did not fit is retried with the offload on (issue #1349)
                 instrument_not_read = f"the classifier the config named ({named}) could not be read: {exc}"
                 print(f"WARNING: {instrument_not_read} (issue #1188)", file=sys.stderr)
                 if getattr(args, "strict_classifier", False):
@@ -5283,6 +5284,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
                         device=args.device,
                     )
                 except (ImportError, OSError, ValueError, RuntimeError) as exc:
+                    _raise_if_cuda_oom(exc)  # a judge that did not fit is retried with the offload on (issue #1349)
                     err_msg = f"failed to load eval llm_judge ({eval_judge_rescore_model}): {exc}"
                     print(f"WARNING: {err_msg} (issue #941)", file=sys.stderr)
                     eval_judge_rescore_unavailable = {
@@ -5319,6 +5321,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
                     clf_device = resolve_classifier_device(args.device)
                     eval_judge_rescore = ClassifierJudge(eval_judge_rescore_model, device=clf_device)
                 except (ImportError, OSError, ValueError, RuntimeError) as exc:
+                    _raise_if_cuda_oom(exc)  # a judge that did not fit is retried with the offload on (issue #1349)
                     err_msg = f"failed to load eval classifier judge ({eval_judge_rescore_model}): {exc}"
                     print(f"WARNING: {err_msg} (issue #941)", file=sys.stderr)
                     if getattr(args, "strict_classifier", False):
@@ -9403,6 +9406,7 @@ def _instantiate_refusal_judges(
                     "identity": cls_id,
                 }
             except (ImportError, OSError, ValueError, RuntimeError) as exc:
+                _raise_if_cuda_oom(exc)  # a judge that did not fit is retried with the offload on (issue #1349)
                 if allow_default_classifier_fallback and not plan["explicit_classifier"] and "keyword" in ordered:
                     unavailable["classifier"] = {
                         "model": model_id,
@@ -9439,6 +9443,7 @@ def _instantiate_refusal_judges(
                     "identity": llm_id,
                 }
             except (ImportError, OSError, ValueError, RuntimeError) as exc:
+                _raise_if_cuda_oom(exc)  # a judge that did not fit is retried with the offload on (issue #1349)
                 raise RuntimeError(f"failed to load llm_judge {llm_model!r}: {exc}") from exc
 
     if not instantiated:
@@ -24975,17 +24980,26 @@ def main(argv: list[str] | None = None) -> int:
             from .generation import deterministic_audit_mode
 
             stack.enter_context(deterministic_audit_mode(True))
-        try:
-            return args.fn(args)
-        except Exception as exc:  # noqa: BLE001 - only a CUDA out of memory is turned into an exit code
-            from .cuda_oom import EXIT_CUDA_OOM, is_cuda_oom
+        from .cuda_oom import EXIT_CUDA_OOM, allocator_oom_seen, is_cuda_oom, watch_allocator_oom
 
-            if not is_cuda_oom(exc):
+        # A CUDA out of memory a catch turns into another failure (a batch search that measured nothing, a judge
+        # refused) still ends the phase on memory, so the allocator's own report is read too (PR #1352 agy review
+        # round 3).
+        watch_allocator_oom()
+        try:
+            code = args.fn(args)
+        except Exception as exc:  # noqa: BLE001 - only a CUDA out of memory is turned into an exit code
+            if not (is_cuda_oom(exc) or allocator_oom_seen()):
                 raise
             # The phase ran out of GPU memory: run.sh reads this code and runs the phase again with the offload on
             # (issue #1349).
             print(f"CUDA OUT OF MEMORY: {type(exc).__name__}: {exc}", file=sys.stderr)
             return EXIT_CUDA_OOM
+        if code not in (0, None) and code != EXIT_CUDA_OOM and allocator_oom_seen():
+            print(f"CUDA OUT OF MEMORY: the phase failed (exit {code}) after the allocator ran out of GPU memory",
+                  file=sys.stderr)
+            return EXIT_CUDA_OOM
+        return code
 
 
 if __name__ == "__main__":
