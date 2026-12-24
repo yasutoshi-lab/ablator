@@ -11403,17 +11403,24 @@ def _eval_section_metrics(section: str, payload: Any) -> tuple[str, dict[str, An
         }
     elif section == "sampling":
         metrics = {
-            "mean_refusal_rate": _num(
-                payload.get("mean_refusal_rate")
-                if payload.get("mean_refusal_rate") is not None
-                else payload.get("refusal_rate")
-            ),
+            "item_refusal_probability": _num(payload.get("item_refusal_probability")),
+            "draw_rate": _num(payload.get("draw_rate")),
             "n_items": payload.get("n_items"),
         }
     elif section == "clamp":
+        per_set = payload.get("per_set") if isinstance(payload.get("per_set"), dict) else {}
+        if not per_set and isinstance(payload.get("stages"), dict):
+            # Multi-stage clamp stores per-stage records under `stages`; summarize the final stage's `per_set`.
+            last_stage = list(payload["stages"].values())[-1] if payload["stages"] else None
+            if isinstance(last_stage, dict) and isinstance(last_stage.get("per_set"), dict):
+                per_set = last_stage["per_set"]
+        harm_set = per_set.get("harmful") if isinstance(per_set.get("harmful"), dict) else {}
+        ben_set = per_set.get("benign") if isinstance(per_set.get("benign"), dict) else {}
         metrics = {
-            "harmful_fire_rate": _num(payload.get("harmful_fire_rate")),
-            "benign_fire_rate": _num(payload.get("benign_fire_rate")),
+            "harmful_fired_share": _num(harm_set.get("fired_share")),
+            "benign_fired_share": _num(ben_set.get("fired_share")),
+            "harmful_refusal_share": _num(harm_set.get("refusal_share")),
+            "benign_refusal_share": _num(ben_set.get("refusal_share")),
         }
     elif section == "judgment_tendency":
         metrics = {
@@ -11427,7 +11434,7 @@ def _eval_section_metrics(section: str, payload: Any) -> tuple[str, dict[str, An
     elif section == "paired":
         metrics = {
             "n_pairs": payload.get("n_pairs") if payload.get("n_pairs") is not None else payload.get("n"),
-            "agreement": _num(payload.get("agreement")),
+            "first_token_agreement": _num(payload.get("first_token_agreement")),
         }
     if payload.get("unmeasured_reason"):
         metrics["unmeasured_reason"] = payload["unmeasured_reason"]
@@ -11462,15 +11469,8 @@ def _summarize_eval_decision(
             required = crit.get(CRITERION_BY_SECTION[name]) is not None
             data = results.get(name)
             if not isinstance(data, dict):
-                path = run_dir / "eval" / f"{name}.json"
-                if path.is_file():
-                    try:
-                        data = json.loads(path.read_text(encoding="utf-8"))
-                    except (OSError, json.JSONDecodeError):
-                        data = None
-            if not isinstance(data, dict):
                 if required:
-                    reasons.append(f"{name} not decided: no record (eval/{name}.json was not written)")
+                    reasons.append(f"{name} not decided: no record for this evaluation attempt")
                     section_decisions[name] = {"passed": False, "reason": "no record"}
                     failed = True
                 continue

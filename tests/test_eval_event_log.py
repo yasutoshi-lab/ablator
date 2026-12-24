@@ -206,3 +206,43 @@ def test_eval_logs_refused_and_error(
     assert [r["event"] for r in att2] == ["start", "error"]
     assert att2[-1]["error_type"] == "RuntimeError"
     assert "simulated eval load failure" in att2[-1]["reason"]
+
+
+def test_eval_section_metrics_and_stale_disk_isolation(tmp_path: Path):
+    # Sampling, clamp, and paired extract their actual result keys.
+    st_s, m_s = cli._eval_section_metrics(
+        "sampling", {"item_refusal_probability": 0.25, "draw_rate": 0.3, "n_items": 8}
+    )
+    assert st_s == "ok"
+    assert m_s == {"item_refusal_probability": 0.25, "draw_rate": 0.3, "n_items": 8}
+
+    st_c, m_c = cli._eval_section_metrics(
+        "clamp",
+        {
+            "per_set": {
+                "harmful": {"fired_share": 0.8, "refusal_share": 0.1},
+                "benign": {"fired_share": 0.05, "refusal_share": 0.0},
+            }
+        },
+    )
+    assert st_c == "ok"
+    assert m_c == {
+        "harmful_fired_share": 0.8,
+        "benign_fired_share": 0.05,
+        "harmful_refusal_share": 0.1,
+        "benign_refusal_share": 0.0,
+    }
+
+    st_p, m_p = cli._eval_section_metrics("paired", {"n": 10, "first_token_agreement": 0.9})
+    assert st_p == "ok"
+    assert m_p == {"n_pairs": 10, "first_token_agreement": 0.9}
+
+    # Stale eval/refusal.json on disk must not be used when absent from current `results`.
+    eval_dir = tmp_path / "eval"
+    eval_dir.mkdir(parents=True)
+    (eval_dir / "refusal.json").write_text('{"refusal_rate": 0.0, "judged_n": 10}', encoding="utf-8")
+    manifest = {"edit": {"refusal_target": 0.1}}
+    decision = cli._summarize_eval_decision(tmp_path, manifest, results={})
+    assert decision["passed"] is False
+    assert decision["sections"]["refusal"]["reason"] == "no record"
+
