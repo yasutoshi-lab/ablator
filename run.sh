@@ -392,7 +392,10 @@ edit_default_args() {
     extra_names_flag edit "--${key}" && continue
     value="${EDIT_GIVEN[$key]:-${EDIT_DEFAULT[$key]}}"
     case "$key" in
-      boundary-rays | boundary-refine) [ "$rays_off" = 1 ] && continue ;;
+      boundary-rays) [ "$rays_off" = 1 ] && continue ;;
+      # Only the default refinement goes with the rays: one the call named is passed on, so edit refuses it
+      # without rays as it does any named value (PR #1351 codex review round 2).
+      boundary-refine) [ "$rays_off" = 1 ] && [ -z "${EDIT_GIVEN[$key]:-}" ] && continue ;;
       layer-gradient-steps) [ "$value" = 0 ] && continue ;;
     esac
     EDIT_DEFAULT_ARGS+=("--${key}" "$value")
@@ -600,6 +603,11 @@ for key in "${!EDIT_GIVEN[@]}"; do
 done
 if [ "$EDIT_BISECT_FLOOR_FIRST_GIVEN" = 1 ] && extra_names_flag edit --bisect-floor-first; then
   die "--bisect-floor-first is named both as a run.sh option and in --edit-args; name it once"
+fi
+# --base-reading goes to edit and eval, so naming it in --edit-args as well gives edit two values (PR #1351 agy
+# review round 2).
+if [ -n "$BASE_READING" ] && extra_names_flag edit --base-reading; then
+  die "--base-reading is named both as a run.sh option and in --edit-args; name it once"
 fi
 for key in boundary-rays layer-gradient-steps; do
   value="${EDIT_GIVEN[$key]:-}"

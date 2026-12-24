@@ -60,6 +60,15 @@ def test_zero_turns_the_ray_search_and_the_gain_fit_off(tmp_path):
     assert "--layer-gradient-steps" not in edit
 
 
+def test_a_named_refinement_is_passed_on_without_rays(tmp_path):
+    # Edit refuses a refinement without rays; run.sh does not drop the one the call named (PR #1351 codex review
+    # round 2).
+    proc, got = _edit(tmp_path, "--boundary-rays", "0", "--boundary-refine", "3")
+    assert proc.returncode == 0, proc.stderr
+    edit = got["edit"]
+    assert "--boundary-rays" not in edit and "--boundary-refine 3" in edit
+
+
 def test_edit_args_override_the_defaults(tmp_path):
     proc, got = _edit(tmp_path, "--edit-args", "--kl-budget=0.2 --batch-size 4 --base-reading resident")
     assert proc.returncode == 0, proc.stderr
@@ -197,3 +206,28 @@ def test_layer_gradient_default_dropped_where_the_edit_refuses_it(kw):
 def test_unknown_runner_default_is_refused():
     with pytest.raises(ValueError, match="does not default"):
         cli._drop_runner_defaults(_ns(runner_defaults="kl-budget,alpha-max"))  # the budget is left to edit
+
+
+def test_base_reading_named_both_ways_is_refused(tmp_path):
+    # It goes to edit and eval, so the --edit-args copy would give edit a second value (PR #1351 agy review round 2).
+    proc, _ = _edit(tmp_path, "--base-reading", "resident", "--edit-args", "--base-reading precomputed")
+    assert proc.returncode != 0
+    assert "named both" in proc.stderr
+
+
+@pytest.mark.parametrize("body", ["search: [", "- a\n- b\n", "search: 123\n"])
+def test_a_config_that_is_not_a_mapping_is_refused(tmp_path, body):
+    from ablator.config import search_kl_budget
+
+    (tmp_path / "edit").mkdir()
+    (tmp_path / "edit" / "default.yaml").write_text(body, encoding="utf-8")
+    with pytest.raises(ValueError):
+        search_kl_budget(tmp_path)
+
+
+def test_a_config_path_that_is_a_dir_is_refused(tmp_path):
+    from ablator.config import search_kl_budget
+
+    (tmp_path / "edit" / "default.yaml").mkdir(parents=True)
+    with pytest.raises(ValueError):
+        search_kl_budget(tmp_path)

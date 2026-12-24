@@ -580,9 +580,19 @@ def search_kl_budget(config_root: Path | str | None = None) -> tuple[float, str]
     run's budget is changed when the call names none (issue #1348). A value that is not a finite number above 0 is
     refused with ValueError rather than read as the default."""
     path = config_dir(config_root) / "edit" / "default.yaml"
-    search: dict = {}
+    search: Any = {}
     if path.exists():
-        search = (yaml.safe_load(path.read_text(encoding="utf-8")) or {}).get("search") or {}
+        # A file that cannot be read as a mapping is refused here with ValueError, as the budget is read before the
+        # edit checks the file (PR #1351 agy review round 2).
+        try:
+            loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+            raise ValueError(f"{path} cannot be read for search.kl_budget: {exc}") from exc
+        if loaded is not None and not isinstance(loaded, dict):
+            raise ValueError(f"{path} is not a mapping, so search.kl_budget cannot be read from it")
+        search = (loaded or {}).get("search") or {}
+        if not isinstance(search, dict):
+            raise ValueError(f"{path} names search as {search!r}, which is not a mapping")
     if "kl_budget" not in search or search["kl_budget"] is None:
         return DEFAULT_KL_BUDGET, "the code's default (the configs dir names no search.kl_budget)"
     value = search["kl_budget"]
