@@ -520,9 +520,7 @@ def read_hardware_metrics(run_dir: Path | str) -> list[dict[str, Any]]:
 def hardware_logging_enabled() -> bool:
     """Return whether background hardware metrics logging is enabled by environment."""
     raw = (os.environ.get(HARDWARE_ENABLED_ENV) or "").strip().lower()
-    if raw in ("0", "false", "off", "no"):
-        return False
-    return True
+    return raw not in ("0", "false", "off", "no")
 
 
 def resolve_hardware_interval(interval_s: float | None = None) -> float:
@@ -573,29 +571,33 @@ def _parse_optional_float(raw: str) -> float | None:
     return val if math.isfinite(val) else None
 
 
+_NVIDIA_SMI_TIMEOUT_S = 2.0
+
+
 def _normalize_gpu_uuid(raw: Any) -> str:
     text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw or "")
-    text = text.strip().lower()
-    if text.startswith("gpu-"):
-        text = text[4:]
-    return text
+    return text.strip().lower().removeprefix("gpu-")
 
 
 def _cuda_visible_uuids_from_torch() -> list[str] | None:
-    """Return normalized GPU UUIDs in CUDA runtime's own visible order (honoring `CUDA_DEVICE_ORDER`)."""
-    try:
-        import torch
-    except Exception:  # noqa: BLE001
+    """Return normalized GPU UUIDs in CUDA runtime's own visible order WITHOUT initializing CUDA.
+
+    Only queries `torch.cuda.get_device_properties` when PyTorch CUDA has already been initialized by the caller,
+    so background hardware sampling never creates a CUDA context on CPU runs or before forked worker startup.
+    """
+    torch = sys.modules.get("torch")
+    if torch is None:
         return None
     try:
-        if not torch.cuda.is_available():
+        cuda = getattr(torch, "cuda", None)
+        if cuda is None or not cuda.is_initialized():
             return None
-        count = int(torch.cuda.device_count())
+        count = int(cuda.device_count())
         if count <= 0:
             return None
         uuids: list[str] = []
         for idx in range(count):
-            props = torch.cuda.get_device_properties(idx)
+            props = cuda.get_device_properties(idx)
             raw_uuid = getattr(props, "uuid", None)
             if not raw_uuid:
                 return None
@@ -610,8 +612,14 @@ def _select_visible_gpu_rows(
     visible_tokens: list[str] | None,
     torch_uuids: list[str] | None,
 ) -> list[dict[str, Any]] | None:
-    """Order and filter `(phys_index, uuid, entry)` rows to match CUDA's visible devices."""
-    rows_by_index = {str(r["phys_index"]): r["entry"] for r in all_rows}
+    """Order and filter `(phys_index, pci_bus_id, uuid_norm, entry)` rows to match CUDA's visible devices."""
+    cuda_order = (os.environ.get("CUDA_DEVICE_ORDER") or "").strip().upper()
+    if cuda_order == "PCI_BUS_ID":
+        indexed_rows = sorted(all_rows, key=lambda r: (str(r.get("pci_bus_id") or ""), int(r["phys_index"])))
+        rows_by_index = {str(pos): r["entry"] for pos, r in enumerate(indexed_rows)}
+    else:
+        indexed_rows = all_rows
+        rows_by_index = {str(r["phys_index"]): r["entry"] for r in all_rows}
     rows_by_uuid = {r["uuid_norm"]: r["entry"] for r in all_rows if r.get("uuid_norm")}
 
     if torch_uuids is not None:
@@ -626,7 +634,7 @@ def _select_visible_gpu_rows(
         return matched
 
     if visible_tokens is None:
-        return [dict(r["entry"]) for r in all_rows]
+        return [{**r["entry"], "index": pos} for pos, r in enumerate(indexed_rows)]
 
     selected: list[dict[str, Any]] = []
     for vis_idx, tok in enumerate(visible_tokens):
@@ -667,6 +675,14 @@ def _collect_gpus_pynvml(
                 uuid_norm = _normalize_gpu_uuid(raw_uuid)
             except Exception:  # noqa: BLE001
                 uuid_norm = ""
+            pci_bus_id = ""
+            try:
+                raw_bus = pynvml.nvmlDeviceGetPciInfo(handle).busId
+                pci_bus_id = (
+                    raw_bus.decode("ascii", errors="ignore") if isinstance(raw_bus, bytes) else str(raw_bus or "")
+                ).strip().lower()
+            except Exception:  # noqa: BLE001
+                pci_bus_id = ""
             mem = pynvml.nvmlDeviceGetMemoryInfo(handle)
             util_pct: float | None = None
             try:
@@ -681,6 +697,7 @@ def _collect_gpus_pynvml(
             all_rows.append(
                 {
                     "phys_index": phys_idx,
+                    "pci_bus_id": pci_bus_id,
                     "uuid_norm": uuid_norm,
                     "entry": {
                         "index": phys_idx,
@@ -713,12 +730,12 @@ def _collect_gpus_nvidia_smi(
         proc = subprocess.run(
             [
                 exe,
-                "--query-gpu=index,uuid,name,memory.used,memory.total,utilization.gpu,power.draw",
+                "--query-gpu=index,pci.bus_id,uuid,name,memory.used,memory.total,utilization.gpu,power.draw",
                 "--format=csv,noheader,nounits",
             ],
             capture_output=True,
             text=True,
-            timeout=5.0,
+            timeout=_NVIDIA_SMI_TIMEOUT_S,
             check=False,
         )
     except (OSError, subprocess.SubprocessError):
@@ -731,9 +748,9 @@ def _collect_gpus_nvidia_smi(
         if not line:
             continue
         parts = [p.strip() for p in line.split(",")]
-        if len(parts) < 7:
+        if len(parts) < 8:
             continue
-        idx_str, uuid_str, name, used_s, total_s, util_s, power_s = parts[:7]
+        idx_str, pci_bus_id, uuid_str, name, used_s, total_s, util_s, power_s = parts[:8]
         try:
             phys_idx = int(idx_str)
         except ValueError:
@@ -741,6 +758,7 @@ def _collect_gpus_nvidia_smi(
         all_rows.append(
             {
                 "phys_index": phys_idx,
+                "pci_bus_id": pci_bus_id.lower(),
                 "uuid_norm": _normalize_gpu_uuid(uuid_str),
                 "entry": {
                     "index": phys_idx,
@@ -756,22 +774,22 @@ def _collect_gpus_nvidia_smi(
 
 
 def _collect_gpus_torch() -> list[dict[str, Any]]:
-    try:
-        import torch
-    except Exception:  # noqa: BLE001
+    torch = sys.modules.get("torch")
+    if torch is None:
         return []
     try:
-        if not torch.cuda.is_available():
+        cuda = getattr(torch, "cuda", None)
+        if cuda is None or not cuda.is_initialized():
             return []
-        count = int(torch.cuda.device_count())
+        count = int(cuda.device_count())
         out: list[dict[str, Any]] = []
         for idx in range(count):
-            free, total = torch.cuda.mem_get_info(idx)
+            free, total = cuda.mem_get_info(idx)
             used = max(int(total) - int(free), 0)
             out.append(
                 {
                     "index": idx,
-                    "name": str(torch.cuda.get_device_name(idx)),
+                    "name": str(cuda.get_device_name(idx)),
                     "mem_used_mb": round(used / _BYTES_PER_MIB, 2),
                     "mem_total_mb": round(int(total) / _BYTES_PER_MIB, 2),
                     "util_pct": None,
@@ -1009,7 +1027,7 @@ class HardwareMetricsSampler:
         self._cpu_reader = CpuUtilizationReader() if cpu_collector is None else None
         self._cpu_collector = cpu_collector or self._cpu_reader.read  # type: ignore[union-attr]
         self.pid: int = os.getpid() if pid is None else int(pid)
-        self._stop_event = threading.Event()
+        self._stop_event: threading.Event | None = None
         self._state_lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._warned_write_error = False
@@ -1019,8 +1037,7 @@ class HardwareMetricsSampler:
             self._warned_write_error = True
             print(f"WARNING: failed to append hardware log {self.path}: {exc}", file=sys.stderr)
 
-    def sample_once(self) -> dict[str, Any] | None:
-        """Collect one hardware metrics snapshot and append it immediately to `hardware.jsonl`."""
+    def _sample_record(self, *, cancel_event: threading.Event | None = None) -> dict[str, Any] | None:
         if not self.enabled or self.path is None:
             return None
         ts, ts_unix = now_timestamp(self._clock)
@@ -1036,6 +1053,8 @@ class HardwareMetricsSampler:
             cpu = dict(self._cpu_collector() or {})
         except Exception:  # noqa: BLE001
             cpu = {"cpu_pct": None}
+        if cancel_event is not None and cancel_event.is_set():
+            return None
         record: dict[str, Any] = {
             "ts": ts,
             "ts_unix": ts_unix,
@@ -1050,35 +1069,55 @@ class HardwareMetricsSampler:
             self._warned_write_error = False
         return written
 
-    def _run_loop(self) -> None:
-        while not self._stop_event.wait(self.interval_s):
-            self.sample_once()
+    def sample_once(self) -> dict[str, Any] | None:
+        """Collect one hardware metrics snapshot and append it immediately to `hardware.jsonl`."""
+        return self._sample_record()
+
+    def _run_loop(self, stop_event: threading.Event) -> None:
+        while not stop_event.wait(self.interval_s):
+            self._sample_record(cancel_event=stop_event)
 
     def start(self) -> None:
         """Record an initial snapshot and start the background daemon sampling thread."""
         if not self.enabled:
             return
         with self._state_lock:
+            existing = self._thread
+            existing_stop = self._stop_event
+            if existing is not None and existing.is_alive():
+                if existing_stop is not None and not existing_stop.is_set():
+                    return
+            else:
+                existing = None
+        if existing is not None and existing is not threading.current_thread():
+            existing.join(timeout=_NVIDIA_SMI_TIMEOUT_S + 3.0)
+        with self._state_lock:
             if self._thread is not None and self._thread.is_alive():
                 return
-            self._stop_event.clear()
-            self.sample_once()
+            stop_event = threading.Event()
+            self._stop_event = stop_event
+            self._sample_record(cancel_event=stop_event)
             thread = threading.Thread(
                 target=self._run_loop,
+                args=(stop_event,),
                 name=f"ablator-hw-{self.step}",
                 daemon=True,
             )
             self._thread = thread
             thread.start()
 
-    def stop(self, *, timeout: float = 2.0) -> None:
-        """Stop the background sampling thread and wait up to `timeout` seconds for exit."""
+    def stop(self, *, timeout: float | None = None) -> None:
+        """Stop the background sampling thread and wait for any in-flight sample to finish."""
+        wait_s = (_NVIDIA_SMI_TIMEOUT_S + 3.0) if timeout is None else float(timeout)
         with self._state_lock:
             thread = self._thread
-            self._stop_event.set()
-            self._thread = None
+            if self._stop_event is not None:
+                self._stop_event.set()
         if thread is not None and thread is not threading.current_thread():
-            thread.join(timeout=timeout)
+            thread.join(timeout=wait_s)
+        with self._state_lock:
+            if self._thread is thread and (thread is None or not thread.is_alive()):
+                self._thread = None
 
     def __enter__(self) -> HardwareMetricsSampler:
         self.start()
