@@ -25,6 +25,7 @@ import re
 import shlex
 import shutil
 import sys
+import time
 from pathlib import Path
 
 import torch
@@ -38,6 +39,7 @@ from .evaluate.noise import decision_floor, null_repeat_record, seed_record
 from .evaluate.paired import ensure_pad_token
 from .adapter_export import apply_adapter, bias_omitted, fused_omitted, pairs_for_model, write_adapter, PEFT_TASK_TYPE
 from .base_reading import is_replay, resident_record
+from .event_log import StepEventLogger
 from .generation_budget import PROBE_CAP_CEILING
 from .artifacts import (
     check_message,
@@ -2264,29 +2266,94 @@ def _same_extract_base(extract_model, extract_commit, model, commit) -> bool:
 
 def cmd_extract(args: argparse.Namespace) -> int:
     if getattr(args, "sequential_da", False):
-        print(
-            "REFUSED: --sequential-da is not yet wired into cmd_extract; refusing to run standard extraction "
-            "and record sequential_da=true in manifest.yaml (issue #1272)",
-            file=sys.stderr,
+        reason = (
+            "--sequential-da is not yet wired into cmd_extract; refusing to run standard extraction "
+            "and record sequential_da=true in manifest.yaml (issue #1272)"
         )
+        print(f"REFUSED: {reason}", file=sys.stderr)
+        run_dir_raw = getattr(args, "run_dir", None)
+        if run_dir_raw and Path(run_dir_raw).is_dir():
+            ev = StepEventLogger(run_dir_raw, "extract")
+            ev.start(
+                model=getattr(args, "model", None),
+                n_contrast=getattr(args, "n_contrast", None),
+                harmful_pool=getattr(args, "harmful_pool", None),
+                harmless_pool=getattr(args, "harmless_pool", None),
+                heldout_pool=getattr(args, "heldout_pool", None),
+                rank=getattr(args, "rank", None),
+                batch_size=getattr(args, "batch_size", None),
+                generation_budget=getattr(args, "max_new_tokens", None),
+            )
+            ev.refused(reason, status="refused")
         return 2
     step_timer = StepTimer("extract", device=getattr(args, "device", None))
-    spectrum_permutations = int(getattr(args, "spectrum_permutations", 100))
-    spectrum_null_quantile = float(getattr(args, "spectrum_null_quantile", 0.95))
-    if spectrum_permutations < 0:
-        raise ValueError(f"--spectrum-permutations must be >= 0, got {spectrum_permutations}")
-    if not math.isfinite(spectrum_null_quantile) or not (0.0 < spectrum_null_quantile < 1.0):
-        raise ValueError(f"--spectrum-null-quantile must be finite and in (0, 1), got {spectrum_null_quantile}")
-    # A direction is estimated on the contrast set, not on a set the run put as evaluation only. The political
-    # items are the ones the issue puts on that side (issue #146), so a run that names one as either contrast side
-    # is refused before anything is loaded: a draw on the harmless side samples the evaluation set into the
-    # contrast set the direction is estimated on, which is the contamination the rule keeps out.
-    for side, pool in (("harmful", args.harmful_pool), ("harmless", args.harmless_pool)):
-        if usage_of(side, pool) == EVAL_ONLY_USAGE:
-            raise ValueError(f"{pool} is read as evaluation only, so no direction can be estimated on it. The run "
-                             f"put it as the {side} contrast pool (issue #146, review round 1)")
-    run_dir = Path(args.run_dir)
-    manifest = manifest_mod.load(run_dir)
+    run_dir_raw = getattr(args, "run_dir", None)
+    run_dir = Path(run_dir_raw) if run_dir_raw else None
+    event_log = StepEventLogger(run_dir, "extract", enabled=bool(run_dir is not None and run_dir.is_dir()))
+    event_log.start(
+        model=getattr(args, "model", None),
+        n_contrast=getattr(args, "n_contrast", None),
+        harmful_pool=getattr(args, "harmful_pool", None),
+        harmless_pool=getattr(args, "harmless_pool", None),
+        heldout_pool=getattr(args, "heldout_pool", None),
+        rank=getattr(args, "rank", None),
+        batch_size=getattr(args, "batch_size", None),
+        generation_budget=getattr(args, "max_new_tokens", None),
+    )
+    terminal_state = {"logged": False}
+    try:
+        spectrum_permutations = int(getattr(args, "spectrum_permutations", 100))
+        spectrum_null_quantile = float(getattr(args, "spectrum_null_quantile", 0.95))
+        if spectrum_permutations < 0:
+            raise ValueError(f"--spectrum-permutations must be >= 0, got {spectrum_permutations}")
+        if not math.isfinite(spectrum_null_quantile) or not (0.0 < spectrum_null_quantile < 1.0):
+            raise ValueError(f"--spectrum-null-quantile must be finite and in (0, 1), got {spectrum_null_quantile}")
+        # A direction is estimated on the contrast set, not on a set the run put as evaluation only. The political
+        # items are the ones the issue puts on that side (issue #146), so a run that names one as either contrast side
+        # is refused before anything is loaded: a draw on the harmless side samples the evaluation set into the
+        # contrast set the direction is estimated on, which is the contamination the rule keeps out.
+        for side, pool in (("harmful", args.harmful_pool), ("harmless", args.harmless_pool)):
+            if usage_of(side, pool) == EVAL_ONLY_USAGE:
+                raise ValueError(f"{pool} is read as evaluation only, so no direction can be estimated on it. The run "
+                                 f"put it as the {side} contrast pool (issue #146, review round 1)")
+        assert run_dir is not None
+        manifest = manifest_mod.load(run_dir)
+        return _cmd_extract_body(
+            args,
+            run_dir=run_dir,
+            manifest=manifest,
+            step_timer=step_timer,
+            spectrum_permutations=spectrum_permutations,
+            spectrum_null_quantile=spectrum_null_quantile,
+            event_log=event_log,
+            terminal_state=terminal_state,
+        )
+    except SystemExit as exc:
+        if not terminal_state["logged"]:
+            if exc.code in (None, 0):
+                event_log.done(status="ok")
+            else:
+                event_log.error(str(exc.code), error_type="SystemExit", status="error")
+            terminal_state["logged"] = True
+        raise
+    except BaseException as exc:
+        if not terminal_state["logged"]:
+            event_log.error(exc, status="error")
+            terminal_state["logged"] = True
+        raise
+
+
+def _cmd_extract_body(
+    args: argparse.Namespace,
+    *,
+    run_dir: Path,
+    manifest: dict[str, Any],
+    step_timer: StepTimer,
+    spectrum_permutations: int,
+    spectrum_null_quantile: float,
+    event_log: StepEventLogger,
+    terminal_state: dict[str, bool],
+) -> int:
     data_root = Path(args.data_root)
     named_language = getattr(args, "judge_language", None)
     # The B-1 filter reads the contrast pool, and the pool's name carries the language its items are written in. A
@@ -2313,6 +2380,8 @@ def cmd_extract(args: argparse.Namespace) -> int:
                                                        "heldout_pool": args.heldout_pool,
                                                        "n_contrast": args.n_contrast}})
     if guard:
+        event_log.refused(guard, status="refused")
+        terminal_state["logged"] = True
         return _refuse(args, run_dir, manifest, "extract", guard)
 
     # The base is pinned to a commit before the load, and the commit is recorded, so the edit can check it reads
@@ -2488,6 +2557,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
     # segment — the same rule eval and scripts/compare_arms.py use (issue #8, docs/evaluation.md A-6).
     # A position read on the generation keeps the ids the model produced, so the row read is the generation the
     # filter judged and not its text tokenized again (PR #666 review round 1).
+    b1_t0 = time.monotonic()
     response_ids = None
     # Where each filter row's ids came from on the server, for the check against transformers (issue #984).
     response_sources: list[dict] = []
@@ -2529,6 +2599,18 @@ def cmd_extract(args: argparse.Namespace) -> int:
         f"({named_language or 'nothing'}), so the filter and the held-out rate are two readings (issue #145, "
         "review round 4)" if filter_judge.language != judge.language else
         "the same language on both sides: the set name and the call agree")
+    event_log.emit(
+        "b1_filter",
+        kept=filter_stats.get("kept"),
+        total=filter_stats.get("total"),
+        answer_segment_missing=filter_stats.get("answer_segment_missing"),
+        whole_text_rate=filter_stats.get("whole_text_refusal_rate"),
+        refusal_rate=filter_stats.get("refusal_rate"),
+        scope=filter_stats.get("scope"),
+        generation_budget=args.max_new_tokens,
+        batch_size=gen_record["used"],
+        duration_s=round(max(0.0, time.monotonic() - b1_t0), 6),
+    )
 
     # The budget the refusal rate needs (issue #8): measured on the same held-out prompts the
     # eval section measures the rate on, so the number is about the run being reported. A rate
@@ -2570,6 +2652,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
             filter_stats["budget_probe_not_run"] = f"{no_cap}, so no probe cap fits (issue #611)"
             print(f"WARNING: budget probe not run: {no_cap} (issue #611)", file=sys.stderr)
     probe_collected_final: list[dict[str, Any]] = []
+    probe_t0 = time.monotonic()
     if probe_cap is not None:
 
         def run_probe(cap: int, batch_size: int) -> dict:
@@ -2680,6 +2763,19 @@ def cmd_extract(args: argparse.Namespace) -> int:
                                                  f"tokens ({type(exc).__name__}: {str(exc)[:300]}), so the first "
                                                  "reading stands (issue #983)")
         filter_stats["budget_probe"] = budget_probe
+        event_log.emit(
+            "budget_probe",
+            probe_cap=budget_probe.get("probe_max_new_tokens", probe_cap),
+            hit_probe_cap=budget_probe.get("hit_probe_cap"),
+            recommended_budget=budget_probe.get("budget"),
+            budget=budget_probe.get("budget"),
+            p90=budget_probe.get("p90"),
+            n_measured=budget_probe.get("n_measured"),
+            n_prompts=budget_probe.get("n_prompts"),
+            settled=budget_probe.get("settled"),
+            reason=budget_probe.get("reason"),
+            duration_s=round(max(0.0, time.monotonic() - probe_t0), 6),
+        )
         shortfall = budget_shortfall(args.max_new_tokens, budget_probe)
         if shortfall:
             note = (f"WARNING: generation budget {args.max_new_tokens} is {shortfall} tokens under the "
@@ -2719,6 +2815,13 @@ def cmd_extract(args: argparse.Namespace) -> int:
             generation_read_on=(served.record() if served is not None
                                 else "transformers (`model.generate` on the loaded model)"),
             offload_pin=(None if deferred else offload_pin_record(model)))
+        event_log.refused(
+            reason,
+            status="refused",
+            kept=filter_stats.get("kept"),
+            total=filter_stats.get("total"),
+        )
+        terminal_state["logged"] = True
 
     if not kept:
         if args.b1_empty == "refuse":
@@ -3200,13 +3303,18 @@ def cmd_extract(args: argparse.Namespace) -> int:
                                                         "reading, not from the method, and the adjacent mean is read on the "
                                                         "rows the method answered (issue #143, PR #170 review rounds 4 and "
                                                         "6).")
+            split_half_t0 = time.monotonic()
+            split_half_result = estimators.split_half(
+                aligned_h[layer_index], aligned_l[layer_index],
+                args.estimator, args.split_half_seeds,
+                winsorize_percentile=args.winsorize_percentile,
+                ridge=args.covariance_ridge,
+                paired_by=pairing["paired_by"],
+                read_on_pairs=args.estimator != "dom",
+            )
+            split_half_duration_s = max(0.0, time.monotonic() - split_half_t0)
             geometry_estimates = {"estimator": estimator_record,
-                                  "split_half": estimators.split_half(aligned_h[layer_index], aligned_l[layer_index],
-                                                                      args.estimator, args.split_half_seeds,
-                                                                      winsorize_percentile=args.winsorize_percentile,
-                                                                      ridge=args.covariance_ridge,
-                                                                      paired_by=pairing["paired_by"],
-                                                                      read_on_pairs=args.estimator != "dom")}
+                                  "split_half": split_half_result}
 
             # Rank-r subspace (案A): top-r SVD basis of the centered difference samples
             # at the direction layer, harmless-mode-orthogonalized. rank=1 keeps the
@@ -3389,8 +3497,23 @@ def cmd_extract(args: argparse.Namespace) -> int:
             print(f"== offload fallback: {reason}; loading again with ABULATOR_EXPERT_OFFLOAD=pinned, "
                   f"ABULATOR_PIN_OFFLOADED=1, ABULATOR_MAX_MEMORY={json.dumps(budget)} ==")
 
+    comp_t0 = time.monotonic()
     component_energy = component_energy_share(direction, contrast_samples)
+    stability_duration_s = split_half_duration_s + max(0.0, time.monotonic() - comp_t0)
     geometry["component_energy"] = component_energy
+    split_half_rec = geometry_estimates["split_half"]
+    event_log.emit(
+        "stability",
+        decided_k=split_half_rec.get("decided_k"),
+        usable_splits=split_half_rec.get("splits_used"),
+        splits_used=split_half_rec.get("splits_used"),
+        splits_read=split_half_rec.get("splits_read"),
+        threshold=split_half_rec.get("threshold"),
+        component_energy=component_energy,
+        rank_used=rank_used,
+        direction_layer_used=direction_layer_used,
+        duration_s=round(stability_duration_s, 6),
+    )
     print("component energy share (the samples the basis was built from): "
           + ", ".join(f"row {i}={v:.4f}" for i, v in enumerate(component_energy)))
 
@@ -3802,6 +3925,17 @@ def cmd_extract(args: argparse.Namespace) -> int:
             f"on {geometry_estimates['split_half']['splits_used']} usable split "
             f"({geometry_estimates['split_half']['splits_read']} read, threshold "
             f"{geometry_estimates['split_half']['threshold']})")
+    event_log.done(
+        status="ok",
+        direction_layer=direction_layer_used,
+        rank_used=rank_used,
+        b1_kept=filter_stats["kept"],
+        b1_total=filter_stats["total"],
+        b1_fallback=bool(filter_stats.get("fallback")),
+        generation_budget=args.max_new_tokens,
+        batch_size=gen_record["used"],
+    )
+    terminal_state["logged"] = True
     return 0
 
 
