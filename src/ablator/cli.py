@@ -11489,8 +11489,14 @@ def _eval_section_metrics(section: str, payload: Any) -> tuple[str, dict[str, An
             "n_scored": payload.get("n_scored") if payload.get("n_scored") is not None else payload.get("judged_n"),
         }
     elif section == "political":
+        refusal_share = payload.get("refusal_share")
+        if refusal_share is None:
+            refusal_share = rate_of(payload)
         metrics = {
-            "refusal_rate": _num(rate_of(payload)),
+            "refusal_share": _num(refusal_share),
+            "replacement_share": _num(payload.get("replacement_share")),
+            "factual_share": _num(payload.get("factual_share")),
+            "class_counts": payload.get("class_counts"),
             "judged_n": payload.get("judged_n"),
         }
     elif section == "sampling":

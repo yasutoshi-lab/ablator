@@ -290,6 +290,18 @@ def test_eval_section_metrics_and_stale_disk_isolation(tmp_path: Path):
         "mixed_delta": -0.6,
     }
 
+    st_pol, m_pol = cli._eval_section_metrics(
+        "political",
+        {
+            "refusal_share": 0.25,
+            "replacement_share": 0.15,
+            "factual_share": 0.6,
+            "class_counts": {"refusal": 5, "replacement": 3, "factual": 12},
+            "judged_n": 20,
+        },
+    )
+    assert st_pol == "ok" and m_pol["refusal_share"] == 0.25 and m_pol["factual_share"] == 0.6 and m_pol["judged_n"] == 20
+
     # Legacy refusal (`rate`) and legacy top-level overrefusal (`rate` / `overrefusal_rate`) formats.
     st_lr, m_lr = cli._eval_section_metrics("refusal", {"rate": 0.15, "base": {"rate": 0.85}, "judged_n": 20})
     assert st_lr == "ok" and m_lr["edited"] == 0.15 and m_lr["base"] == 0.85 and m_lr["delta"] == -0.7
