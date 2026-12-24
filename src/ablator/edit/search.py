@@ -559,6 +559,11 @@ class StrengthSearch:
         layer_gradient_prompts: int = 16,
         layer_gradient_lr: float = 0.05,
         layer_gradient_batch_size: int | None = None,
+        # The weighted score the edit command reads as its default rule when neither the config nor the call named a
+        # rule, a measure, a selection weight or an energy budget (issue #1347): `{"weights": {...}, "reason": ...}`,
+        # where `reason` says why the NLL and PMI weights were set to 0 (None when they keep their defaults). None
+        # (default) keeps the rule every recorded run used.
+        default_weighted: dict[str, Any] | None = None,
         # Per-row early stopping inside `_greedy_generate_compacted` during search trials (issue #1194):
         # stops rows once KeywordJudge label is locked or a repetition/degeneration loop is confirmed.
         # Automatically disabled under `--deterministic-audit` and never used for final eval / reproduce.
@@ -826,10 +831,31 @@ class StrengthSearch:
                 "named_by_the_config": from_config,
                 "named_by_cli_flags": True,
             }
+        default_weighted_applied = (default_weighted is not None and not any_select_weight
+                                    and resolved_named_rule is None and not objectives
+                                    and energy_budget is None)
+        if default_weighted_applied:
+            dw = dict(default_weighted.get("weights") or {})
+            resolved_named_rule = {
+                "name": "weighted_score", "direction": "min",
+                "weights": {"kl": float(dw.get("kl", scorers.DEFAULT_SELECT_KL_WEIGHT)),
+                            "nll": float(dw.get("nll", scorers.DEFAULT_SELECT_NLL_WEIGHT)),
+                            "pmi": float(dw.get("pmi", scorers.DEFAULT_SELECT_PMI_WEIGHT))},
+                "kl_budget": float(kl_budget),
+                "named_by_the_config": False,
+            }
         self.scorers = scorers.resolve_objectives(objectives, named_by_config=objectives_named_by_config)
         self.selection_rule = scorers.resolve_rule(resolved_named_rule, self.scorers["objectives"],
                                                   energy_budget=energy_budget,
                                                   measures_read_as_the_default=self.scorers["read_as_the_default"])
+        if default_weighted_applied and not self.selection_rule.get("not_read"):
+            # Neither the config nor the call named the rule: the weighted score is the edit command's default
+            # (issue #1347), and the record says so instead of naming it as the config's or the flags' choice.
+            self.selection_rule["read_as_the_default"] = True
+            self.selection_rule["default_named_by"] = (
+                "the edit command reads the weighted score as its default when nothing names a rule (issue #1347)")
+            if default_weighted.get("reason"):
+                self.selection_rule["quality_weights_zeroed_because"] = str(default_weighted["reason"])
         if (self.selection_rule.get("name") == "weighted_score"
                 and not self.selection_rule.get("not_read")
                 and self.selection_rule.get("kl_budget") is None):
