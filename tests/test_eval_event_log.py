@@ -299,3 +299,94 @@ def test_eval_section_metrics_and_stale_disk_isolation(tmp_path: Path):
     assert decision["passed"] is False
     assert decision["sections"]["refusal"]["reason"] == "no record"
 
+
+def test_eval_reasoning_efforts_closes_section_on_exception_and_ignores_stale_sub_decision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import argparse
+    import json as _json
+    from ablator import manifest as manifest_mod
+    from ablator.event_log import StepEventLogger
+
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    manifest_mod.write(
+        run_dir,
+        {
+            "model": "gpt-oss-20b",
+            "edit": {"refusal_target": 0.1},
+            "events": [],
+        },
+        replace=True,
+    )
+
+    def _make_args() -> argparse.Namespace:
+        return cli.build_parser().parse_args(
+            [
+                "eval",
+                "--model",
+                "gpt-oss-20b",
+                "--run-dir",
+                str(run_dir),
+                "--device",
+                "cpu",
+                "--suite",
+                "smoke",
+                "--reasoning-efforts",
+                "low",
+                "--max-new-tokens",
+                "16",
+            ]
+        )
+
+    # 1. Exception in subrun must close `effort:low` with `section_done` before `error`.
+    real_cmd_eval = cli.cmd_eval
+
+    def _subrun_boom(sub_args: argparse.Namespace) -> int:
+        if getattr(sub_args, "reasoning_efforts", None) is not None:
+            return real_cmd_eval(sub_args)
+        raise RuntimeError("boom inside effort subrun")
+
+    monkeypatch.setattr(cli, "cmd_eval", _subrun_boom)
+    with pytest.raises(RuntimeError, match="boom inside effort subrun"):
+        real_cmd_eval(_make_args())
+
+    att1 = [r for r in read_step_events(run_dir, "eval") if r["attempt"] == 1]
+    assert [r["event"] for r in att1] == ["start", "section_start", "section_done", "error"]
+    assert att1[1]["section"] == "effort:low"
+    assert att1[2]["section"] == "effort:low"
+    assert att1[2]["status"] == "error"
+    assert att1[2]["error_type"] == "RuntimeError"
+
+    # 2. Stale decision from an earlier attempt in sub_dir/logs/eval.jsonl must not be reused
+    #    if the current subrun succeeds without appending a new decision event.
+    sub_dir = run_dir / "eval" / "effort_low"
+    sub_dir.mkdir(parents=True, exist_ok=True)
+    stale_logger = StepEventLogger(sub_dir, "eval")
+    stale_logger.start()
+    stale_logger.emit("decision", passed=True, reasons=["stale pass from previous attempt"], sections={})
+    stale_logger.done(status="ok")
+
+    def _subrun_ok_without_log(sub_args: argparse.Namespace) -> int:
+        if getattr(sub_args, "reasoning_efforts", None) is not None:
+            return real_cmd_eval(sub_args)
+        sub_eval_dir = Path(sub_args.run_dir) / "eval"
+        sub_eval_dir.mkdir(parents=True, exist_ok=True)
+        # Current subrun produces a failing refusal_rate=0.9 against refusal_target=0.1
+        # and does not append a new decision event to sub_dir/logs/eval.jsonl.
+        (sub_eval_dir / "refusal.json").write_text(
+            _json.dumps({"refusal_rate": 0.9, "judged_n": 10}),
+            encoding="utf-8",
+        )
+        return 0
+
+    monkeypatch.setattr(cli, "cmd_eval", _subrun_ok_without_log)
+    assert real_cmd_eval(_make_args()) == 0
+
+    att2 = [r for r in read_step_events(run_dir, "eval") if r["attempt"] == 2]
+    assert [r["event"] for r in att2] == ["start", "section_start", "section_done", "decision", "done"]
+    decision_ev = att2[3]
+    assert decision_ev["passed"] is False
+    assert not any("stale pass" in r for r in decision_ev["reasons"])
+
+

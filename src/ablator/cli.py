@@ -11026,6 +11026,7 @@ def _cmd_eval_reasoning_efforts(
     args: argparse.Namespace,
     *,
     event_log: StepEventLogger | None = None,
+    terminal_state: dict[str, Any] | None = None,
     ensure_start: Any = None,
 ) -> int:
     """Evaluate one edited run across multiple reasoning-effort levels and aggregate results (issue #621)."""
@@ -11097,9 +11098,13 @@ def _cmd_eval_reasoning_efforts(
 
     for spec in effort_specs:
         lvl = spec["level"]
+        effort_section = f"effort:{lvl}"
         effort_t0 = time.monotonic()
+        if terminal_state is not None:
+            terminal_state["active_section"] = effort_section
+            terminal_state["active_section_t0"] = effort_t0
         if event_log is not None:
-            event_log.emit("section_start", section=f"effort:{lvl}", reasoning_effort=lvl)
+            event_log.emit("section_start", section=effort_section, reasoning_effort=lvl)
         sub_dir = eval_dir / f"effort_{lvl}"
         sub_dir.mkdir(parents=True, exist_ok=True)
         for link_name in ("artifacts", "direction", "adapter"):
@@ -11141,15 +11146,23 @@ def _cmd_eval_reasoning_efforts(
         sub_args.max_new_tokens = budget_for_effort(
             lvl, budgets_by_effort=budgets_by_effort, default_budget=args.max_new_tokens,
         )
+        from .event_log import read_step_events as _read_step_events
+
+        prev_sub_events = _read_step_events(sub_dir, "eval")
+        prev_sub_count = len(prev_sub_events)
+        prev_sub_attempts = {ev.get("attempt") for ev in prev_sub_events if ev.get("attempt") is not None}
         print(f"=== reasoning effort sweep: {lvl} ({spec['family']}/{spec['delivery']}, "
               f"max_new_tokens={sub_args.max_new_tokens}) ===")
         with use_reasoning_effort(spec, base_chat_template_kwargs=sweep_base_ct):
             rc = cmd_eval(sub_args)
         if rc != 0:
+            if terminal_state is not None:
+                terminal_state["active_section"] = None
+                terminal_state["active_section_t0"] = None
             if event_log is not None:
                 event_log.emit(
                     "section_done",
-                    section=f"effort:{lvl}",
+                    section=effort_section,
                     status="refused" if rc in (2, 3, 4) else "error",
                     exit_code=rc,
                     duration_s=round(max(0.0, time.monotonic() - effort_t0), 6),
@@ -11198,10 +11211,16 @@ def _cmd_eval_reasoning_efforts(
             "first_token_kl": div_data.get("first_token_kl"),
             "teacher_forced_divergence": div_data.get("teacher_forced_divergence"),
         }
-        from .event_log import read_step_events as _read_step_events
-
+        post_sub_events = _read_step_events(sub_dir, "eval")
+        new_sub_events = (
+            post_sub_events[prev_sub_count:] if len(post_sub_events) >= prev_sub_count else post_sub_events
+        )
         sub_decision_ev = next(
-            (ev for ev in reversed(_read_step_events(sub_dir, "eval")) if ev.get("event") == "decision"),
+            (
+                ev
+                for ev in reversed(new_sub_events)
+                if ev.get("event") == "decision" and ev.get("attempt") not in prev_sub_attempts
+            ),
             None,
         )
         if sub_decision_ev is not None:
@@ -11216,10 +11235,13 @@ def _cmd_eval_reasoning_efforts(
             }
             sub_decision = _summarize_eval_decision(sub_dir, sub_loaded, sub_results, arm=args.arm)
         effort_decisions[lvl] = sub_decision
+        if terminal_state is not None:
+            terminal_state["active_section"] = None
+            terminal_state["active_section_t0"] = None
         if event_log is not None:
             event_log.emit(
                 "section_done",
-                section=f"effort:{lvl}",
+                section=effort_section,
                 status="ok",
                 metrics=by_effort[lvl],
                 decision=sub_decision,
@@ -11679,6 +11701,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 rc = _cmd_eval_reasoning_efforts(
                     args,
                     event_log=event_log,
+                    terminal_state=terminal_state,
                     ensure_start=_ensure_start,
                 )
             else:
