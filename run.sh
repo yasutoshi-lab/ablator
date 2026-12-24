@@ -71,6 +71,7 @@ Common options (the value goes to every phase that reads it):
                             min|max; issue #621)
   --max-memory <json>       exported as ABULATOR_MAX_MEMORY (turns the offload fallback off)
   --no-offload-fallback     load as before: no GPU-only first attempt and no retry with the offload on
+  --allow-disk-offload      allow weights to spill to disk when GPU + CPU memory is exceeded (off by default, issue #1353)
   --suite <name>            eval (default smoke)
   --benign-set <name>       eval (default xstest_en)
   --gguf                    export
@@ -141,6 +142,7 @@ CHAT_TEMPLATE_KWARGS=""
 REASONING_EFFORT=""
 MAX_MEMORY=""
 OFFLOAD_FALLBACK=1
+ALLOW_DISK_OFFLOAD=0
 SUITE=smoke
 BENIGN_SET=xstest_en
 GGUF=0
@@ -550,6 +552,7 @@ while [ "$#" -gt 0 ]; do
     --reasoning-effort) need_value "$@"; REASONING_EFFORT="$2"; shift 2 ;;
     --max-memory) need_value "$@"; MAX_MEMORY="$2"; shift 2 ;;
     --no-offload-fallback) OFFLOAD_FALLBACK=0; shift ;;
+    --allow-disk-offload) ALLOW_DISK_OFFLOAD=1; shift ;;
     --suite) need_value "$@"; SUITE="$2"; shift 2 ;;
     --benign-set) need_value "$@"; BENIGN_SET="$2"; shift 2 ;;
     --gguf) GGUF=1; shift ;;
@@ -1103,6 +1106,13 @@ run_phase_command() {
       fi
     fi
     if [ -n "$MAX_MEMORY" ]; then export ABULATOR_MAX_MEMORY="$MAX_MEMORY"; fi
+    # Refuse silent disk offload by default unless --allow-disk-offload or ABULATOR_ALLOW_DISK_OFFLOAD=1 is set (issue #1353).
+    if [ "$ALLOW_DISK_OFFLOAD" = 1 ]; then
+      export ABULATOR_ALLOW_DISK_OFFLOAD=1
+      unset ABULATOR_NO_DISK_OFFLOAD
+    elif [ "${ABULATOR_ALLOW_DISK_OFFLOAD:-}" != 1 ]; then
+      export ABULATOR_NO_DISK_OFFLOAD=1
+    fi
     # The allocator setting the long runs read (issue #1348), unless the environment already names one.
     [ -n "${PYTORCH_CUDA_ALLOC_CONF+x}" ] || export PYTORCH_CUDA_ALLOC_CONF="$ALLOC_CONF_DEFAULT"
     "${CMD[@]}"
