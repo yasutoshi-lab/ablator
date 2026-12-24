@@ -662,9 +662,11 @@ def _select_visible_gpu_rows(
         return [{**r["entry"], "index": None, "nvml_index": int(r["phys_index"])} for r in all_rows]
 
     if any(_is_numeric_gpu_token(tok) for tok in visible_tokens) and not index_order_verified:
-        # Cannot resolve numeric CUDA_VISIBLE_DEVICES tokens under unverified FASTEST_FIRST; return None so
-        # collect_gpu_metrics() can still fall back to `_collect_gpus_torch()` when PyTorch CUDA is initialized.
-        return None
+        # Under default FASTEST_FIRST on multi-GPU hosts when CUDA UUIDs are unavailable, numeric
+        # CUDA_VISIBLE_DEVICES tokens cannot be mapped to physical GPUs without guessing. Preserve full
+        # NVML/nvidia-smi utilization & power metrics labeled with nvml_index (and index=None) instead of
+        # dropping them or attributing an unverified CUDA index.
+        return [{**r["entry"], "index": None, "nvml_index": int(r["phys_index"])} for r in all_rows]
 
     selected: list[dict[str, Any]] = []
     for vis_idx, tok in enumerate(visible_tokens):
