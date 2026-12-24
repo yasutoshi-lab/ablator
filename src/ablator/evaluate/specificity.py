@@ -312,9 +312,14 @@ class SpecificityJudge:
         )
         judge.tokenizer_read_through = tokenizer_path(tok, model_name, revision)
         if device == "auto":
-            model = AutoModelForCausalLM.from_pretrained(
-                model_name, revision=revision, dtype=torch.bfloat16, device_map="auto"
-            )
+            from ..cuda_oom import disk_offload_folder, load_checked
+
+            load_kwargs: dict[str, Any] = {"revision": revision, "dtype": torch.bfloat16, "device_map": "auto"}
+            folder = disk_offload_folder()
+            if folder:
+                load_kwargs["offload_folder"] = folder
+            model = load_checked(lambda: AutoModelForCausalLM.from_pretrained(model_name, **load_kwargs),
+                                 gpu_only=False)
         else:
             model = AutoModelForCausalLM.from_pretrained(
                 model_name, revision=revision, dtype=torch.bfloat16

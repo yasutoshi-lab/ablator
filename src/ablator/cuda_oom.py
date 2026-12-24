@@ -56,6 +56,8 @@ def disk_offload_folder() -> str | None:
 
     Each load gets its own temporary subdirectory (cleaned up at process exit) so two models loaded in the same
     process (such as base and edited) cannot overwrite each other's offloaded tensors."""
+    if disk_offload_disallowed():
+        return None
     base = (os.environ.get(OFFLOAD_FOLDER_ENV) or "").strip() or None
     if not (disk_offload_allowed() or base):
         return None

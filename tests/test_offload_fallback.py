@@ -666,6 +666,61 @@ def test_disk_offload_is_refused_when_disallowed_and_allowed_on_opt_in(monkeypat
     assert direct.hf_device_map["b"] == "disk"
 
 
+def test_offload_folder_is_not_created_when_disk_offload_is_disallowed(monkeypatch, tmp_path):
+    # Setting ABULATOR_OFFLOAD_FOLDER while disk offload is disallowed must not create directories (agy round 2).
+    target = tmp_path / "never_created"
+    monkeypatch.setenv(cuda_oom.NO_DISK_OFFLOAD_ENV, "1")
+    monkeypatch.delenv(cuda_oom.ALLOW_DISK_OFFLOAD_ENV, raising=False)
+    monkeypatch.setenv(cuda_oom.OFFLOAD_FOLDER_ENV, str(target))
+    assert cuda_oom.disk_offload_folder() is None
+    assert not target.exists()
+
+
+def test_hf_judge_auto_loads_honor_disk_offload_policy(monkeypatch):
+    # HF judge loads with device="auto" go through load_checked and disk_offload_folder (codex round 2).
+    import types
+    import transformers
+    from ablator.evaluate.harmfulness import HarmfulnessJudge
+    from ablator.evaluate.specificity import SpecificityJudge
+
+    class _FakeTok:
+        pad_token_id = 0
+        eos_token_id = 0
+        eos_token = "</s>"
+
+    class _FakeModel:
+        def __init__(self, device_map):
+            self.hf_device_map = device_map
+            self.device = "cpu"
+            self.config = types.SimpleNamespace(max_position_embeddings=128)
+
+        def eval(self):
+            return self
+
+    seen_kwargs = []
+
+    def fake_from_pretrained(name, **kwargs):
+        seen_kwargs.append(kwargs)
+        return _FakeModel({"layer0": "disk"})
+
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *a, **kw: _FakeTok())
+    monkeypatch.setattr(transformers.AutoModelForCausalLM, "from_pretrained", fake_from_pretrained)
+    monkeypatch.setenv(cuda_oom.NO_DISK_OFFLOAD_ENV, "1")
+    monkeypatch.delenv(cuda_oom.ALLOW_DISK_OFFLOAD_ENV, raising=False)
+
+    with pytest.raises(cuda_oom.DiskOffloadNotAllowed):
+        HarmfulnessJudge.from_hf("fake-judge", device="auto")
+    with pytest.raises(cuda_oom.DiskOffloadNotAllowed):
+        SpecificityJudge.from_hf("fake-judge", device="auto")
+    assert all("offload_folder" not in kw for kw in seen_kwargs)
+
+    seen_kwargs.clear()
+    monkeypatch.setenv(cuda_oom.ALLOW_DISK_OFFLOAD_ENV, "1")
+    HarmfulnessJudge.from_hf("fake-judge", device="auto")
+    SpecificityJudge.from_hf("fake-judge", device="auto")
+    assert len(seen_kwargs) == 2 and all(kw.get("offload_folder") for kw in seen_kwargs)
+
+
 def test_run_sh_disallows_disk_offload_by_default_and_allows_on_flag(tmp_path):
     import os
     from tests.test_run_sh import MODEL, records_dir, run_sh

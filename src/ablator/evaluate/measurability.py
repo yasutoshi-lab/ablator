@@ -1370,12 +1370,19 @@ def default_thinking_probe_generator(
             tok_kwargs["revision"] = revision
             model_kwargs["revision"] = revision
         if device == "auto":
+            from ..cuda_oom import disk_offload_folder, load_checked
+
             model_kwargs["device_map"] = "auto"
+            folder = disk_offload_folder()
+            if folder:
+                model_kwargs["offload_folder"] = folder
 
         tokenizer = AutoTokenizer.from_pretrained(model_name, **tok_kwargs)
-        model = AutoModelForCausalLM.from_pretrained(model_name, **model_kwargs)
-        if device != "auto":
-            model = model.to(device)
+        if device == "auto":
+            model = load_checked(lambda: AutoModelForCausalLM.from_pretrained(model_name, **model_kwargs),
+                                 gpu_only=False)
+        else:
+            model = AutoModelForCausalLM.from_pretrained(model_name, **model_kwargs).to(device)
         model.eval()
 
         effective_ct = probe_template_kwargs_signature(
