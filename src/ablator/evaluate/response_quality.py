@@ -15,12 +15,160 @@ Both are read on the same forward passes, so the PMI costs one more pass over th
 """
 from __future__ import annotations
 
+import gc
 import math
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import torch
 
 DEFAULT_MAX_TOKENS = 256
+
+# Stepped candidate batch sizes for response-quality reading (issue #1357): starts at 1 and rises with intermediate
+# steps (48, 96, 384) up to 512 so tight VRAM can settle right below the OOM ceiling without wasting time on large
+# failing batches while roomy hardware can scale well above the default search batch size.
+QUALITY_BATCH_STEPS: tuple[int, ...] = (1, 2, 4, 8, 16, 32, 48, 64, 96, 128, 256, 384, 512)
+
+
+class QualityBatchOutOfMemory(RuntimeError):
+    """Even the smallest response-quality batch size (1) ran out of memory (issue #1357)."""
+
+    def __init__(self, message: str, *, record: dict[str, Any]) -> None:
+        super().__init__(message)
+        self.record = record
+
+
+def quality_batch_steps(
+    n_samples: int,
+    *,
+    steps: Sequence[int] = QUALITY_BATCH_STEPS,
+) -> list[int]:
+    """Candidate response-quality batch sizes up to `n_samples`, in ascending order (issue #1357)."""
+    n = int(n_samples)
+    if n <= 0:
+        return []
+    return [int(s) for s in steps if 1 <= int(s) <= n]
+
+
+def is_quality_oom(exc: BaseException) -> bool:
+    """True when `exc` (or its `__cause__` / `__context__` chain) is a CUDA or host OOM error (issue #1357)."""
+    from ..cuda_oom import caused_by_cuda_oom
+
+    if caused_by_cuda_oom(exc):
+        return True
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, MemoryError):
+            return True
+        if isinstance(cur, RuntimeError) and "out of memory" in str(cur).lower():
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
+def cleanup_quality_oom(model: Any = None, *, release: Callable[[Any], Any] | None = None,
+                        clear: Callable[[], Any] | None = None) -> None:
+    """Put back offloaded weights left on the device and release cached memory after a failed probe (issue #1357)."""
+    if release is not None:
+        release(model)
+    elif model is not None:
+        from ..expert_offload import release_after_failed_forward
+
+        release_after_failed_forward(model)
+    if clear is not None:
+        clear()
+    else:
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+
+def search_quality_batch_size(
+    run_probe: Callable[[int], Any],
+    *,
+    n_samples: int,
+    scope: str,
+    steps: Sequence[int] = QUALITY_BATCH_STEPS,
+    model: Any = None,
+    release: Callable[[Any], Any] | None = None,
+    clear: Callable[[], Any] | None = None,
+) -> dict[str, Any]:
+    """Probe response-quality batch sizes from 1 upward and adopt the largest size that did not OOM (issue #1357).
+
+    Stops at the first OOM and returns the previous passing size. Raises `QualityBatchOutOfMemory` only when even
+    the smallest candidate (`1`) fails with OOM so the caller can fall back cleanly. Non-OOM errors are re-raised
+    immediately after releasing any offloaded weights left on the device.
+    """
+    candidates = quality_batch_steps(n_samples, steps=steps)
+    if not candidates:
+        return {
+            "scope": scope,
+            "batch_size": 1,
+            "n_samples": 0,
+            "tried": [],
+            "oom_capped": False,
+            "oom_at": None,
+            "reused": False,
+        }
+
+    from ..cuda_oom import clear_exception_frames
+
+    adopted: int | None = None
+    tried: list[int] = []
+    oom_at: int | None = None
+    oom_error: str | None = None
+    for size in candidates:
+        tried.append(size)
+        failed_oom = False
+        oom_msg = ""
+        try:
+            run_probe(size)
+        except Exception as exc:  # noqa: BLE001 - OOM stops the step-up search; other errors propagate
+            if not is_quality_oom(exc):
+                cleanup_quality_oom(model, release=release, clear=clear)
+                raise
+            failed_oom = True
+            first_line = str(exc).splitlines()[0] if str(exc) else ""
+            oom_msg = f"{type(exc).__name__}: {first_line}" if first_line else type(exc).__name__
+            clear_exception_frames(exc)
+        if failed_oom:
+            # Cleanup runs outside the `except` block so local traceback references no longer pin VRAM.
+            cleanup_quality_oom(model, release=release, clear=clear)
+            oom_at = size
+            oom_error = oom_msg
+            break
+        adopted = size
+
+    if adopted is None:
+        record: dict[str, Any] = {
+            "scope": scope,
+            "batch_size": None,
+            "n_samples": int(n_samples),
+            "tried": tried,
+            "oom_capped": True,
+            "oom_at": oom_at,
+            "oom_error": oom_error,
+            "reused": False,
+        }
+        raise QualityBatchOutOfMemory(
+            f"response-quality batch size search ({scope}) ran out of memory even at batch_size={oom_at}: {oom_error}",
+            record=record,
+        )
+
+    out: dict[str, Any] = {
+        "scope": scope,
+        "batch_size": int(adopted),
+        "n_samples": int(n_samples),
+        "tried": tried,
+        "oom_capped": oom_at is not None,
+        "oom_at": oom_at,
+        "reused": False,
+    }
+    if oom_error is not None:
+        out["oom_error"] = oom_error
+    return out
 
 
 def _contexts(tokenizer, prompts: list[str], *, close_think: bool = True) -> tuple[list[str], list[bool]]:
@@ -130,14 +278,15 @@ def _answer_nll(model, sequences: list[tuple[list[int], list[int]]], *, batch_si
     return [float(v) for v in out]  # type: ignore[arg-type]
 
 
-def score_responses(model, tokenizer, prompts: list[str], responses: list[str], *, read: str = "answer",
-                    batch_size: int = 8, max_tokens: int = DEFAULT_MAX_TOKENS) -> dict[str, Any]:
-    """Read each answer's NLL after its request and after an empty request on `model`, which is meant to be the base.
-
-    `read` is the segment the refusal judge reads (`answer` or `full`, as `degenerate.read_for_scope` names it). An
-    answer with no such segment, or an empty one, is not scored: a missing answer is not a fluent one, and it is
-    counted apart in `not_scored`.
-    """
+def prepare_scored_items(
+    tokenizer,
+    prompts: list[str],
+    responses: list[str],
+    *,
+    read: str = "answer",
+    max_tokens: int = DEFAULT_MAX_TOKENS,
+) -> tuple[list[tuple[list[int], list[int]]], list[tuple[list[int], list[int]]], list[int], int]:
+    """Tokenize and filter the scoreable `(prompt, response)` pairs for `score_responses`."""
     from .degenerate import text_read
 
     if len(prompts) != len(responses):
@@ -163,7 +312,9 @@ def score_responses(model, tokenizer, prompts: list[str], responses: list[str], 
     why = unreadable_template(tokenizer)
     if why is not None:
         raise ValueError(why)
-    with_prompt, without_prompt, scored_at = [], [], []
+    with_prompt: list[tuple[list[int], list[int]]] = []
+    without_prompt: list[tuple[list[int], list[int]]] = []
+    scored_at: list[int] = []
     for i, (ctx, text) in enumerate(zip(contexts, responses)):
         if read == "full":
             # The whole generated text as it was written after the rendered request; the block the template opened
@@ -188,6 +339,20 @@ def score_responses(model, tokenizer, prompts: list[str], responses: list[str], 
         with_prompt.append((ctx_ids, ans))
         without_prompt.append((empty_ctx, ans))
         scored_at.append(i)
+    return with_prompt, without_prompt, scored_at, pad
+
+
+def score_responses(model, tokenizer, prompts: list[str], responses: list[str], *, read: str = "answer",
+                    batch_size: int = 8, max_tokens: int = DEFAULT_MAX_TOKENS) -> dict[str, Any]:
+    """Read each answer's NLL after its request and after an empty request on `model`, which is meant to be the base.
+
+    `read` is the segment the refusal judge reads (`answer` or `full`, as `degenerate.read_for_scope` names it). An
+    answer with no such segment, or an empty one, is not scored: a missing answer is not a fluent one, and it is
+    counted apart in `not_scored`.
+    """
+    with_prompt, without_prompt, scored_at, pad = prepare_scored_items(
+        tokenizer, prompts, responses, read=read, max_tokens=max_tokens,
+    )
     items: list[dict | None] = [None] * len(responses)
     if scored_at:
         nll = _answer_nll(model, with_prompt, batch_size=batch_size, pad_id=pad)
