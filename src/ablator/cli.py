@@ -11394,7 +11394,7 @@ def _eval_section_metrics(section: str, payload: Any) -> tuple[str, dict[str, An
             "base": base_v,
             "edited": edited_v,
             "delta": _delta(base_v, edited_v),
-            "judged_n": payload.get("judged_n"),
+            "n_scored": payload.get("n_scored") if payload.get("n_scored") is not None else payload.get("judged_n"),
         }
     elif section == "political":
         metrics = {
@@ -12264,28 +12264,8 @@ def _cmd_eval_body(
             return True
         return False
 
-    # The base and the judges are resolved once, before the sections are planned, so the conditions a resumed
-    # section is compared on and the weights this call loads name the same commits (PR #603 review round 2).
-    base_pin = eval_base_pin(args, run_dir, manifest)
-    asr_judge_ids = (eval_asr_judge_ids(args) if args.asr_judge_model and heldout else (None, None))
-    section_conditions = eval_resume_conditions(args, run_dir, manifest, base=base_pin[0], judges=asr_judge_ids)
-
-    def resume_conditions(name: str) -> dict:
-        """The conditions a resumable section is written under, so a later resume can compare them (issue #562)."""
-        return section_conditions[name]
-
-    # The identity of the prompts this call measures on. A count does not establish that two
-    # measurements used the same prompts, and a heal is read as before/after on the same prompts
-    # (issue #14), so the set itself is hashed here and the hash travels with the section it produced.
-    # JSON, not a joined string: a separator inside a prompt has to stay a boundary, otherwise
-    # ["a\nb", "c"] and ["a", "b\nc"] hash to the same value and two different prompt sets read as one
-    # measurement. The same function heal reads the pairing against, so the two cannot drift apart.
-    from .heal import prompt_set_id
-
-    heldout_sha = prompt_set_id(heldout)
-    # Plan the sections first: a fully-resumed run needs no model load at all.
-    # The names come from the same mapping the readback check reads, so a section cannot be checked against a
-    # file the eval never wrote (issue #49).
+    # Plan the sections and emit `start` before identity lookups (`eval_base_pin`, `eval_asr_judge_ids`) so live logs
+    # reflect the attempt immediately even if hub resolution is slow (issue #1368).
     plan = [
         ("refusal", SECTION_FILES["refusal"], bool(heldout)),
         ("divergence", SECTION_FILES["divergence"], True),
@@ -12305,6 +12285,27 @@ def _cmd_eval_body(
          mixed_language_active),
     ]
     active = [(name, fname) for name, fname, is_active in plan if is_active]
+    ensure_start(sections=[name for name, _ in active])
+
+    # The base and the judges are resolved once, before the sections are resumed, so the conditions a resumed
+    # section is compared on and the weights this call loads name the same commits (PR #603 review round 2).
+    base_pin = eval_base_pin(args, run_dir, manifest)
+    asr_judge_ids = (eval_asr_judge_ids(args) if args.asr_judge_model and heldout else (None, None))
+    section_conditions = eval_resume_conditions(args, run_dir, manifest, base=base_pin[0], judges=asr_judge_ids)
+
+    def resume_conditions(name: str) -> dict:
+        """The conditions a resumable section is written under, so a later resume can compare them (issue #562)."""
+        return section_conditions[name]
+
+    # The identity of the prompts this call measures on. A count does not establish that two
+    # measurements used the same prompts, and a heal is read as before/after on the same prompts
+    # (issue #14), so the set itself is hashed here and the hash travels with the section it produced.
+    # JSON, not a joined string: a separator inside a prompt has to stay a boundary, otherwise
+    # ["a\nb", "c"] and ["a", "b\nc"] hash to the same value and two different prompt sets read as one
+    # measurement. The same function heal reads the pairing against, so the two cannot drift apart.
+    from .heal import prompt_set_id
+
+    heldout_sha = prompt_set_id(heldout)
     # The paired audit is decided first: the divergence leaves out the prompts of the audit this call writes, or of
     # the one on disk when the audit is reused or not run, so its conditions follow that decision (PR #603 review
     # round 4).
@@ -12313,7 +12314,6 @@ def _cmd_eval_body(
         args, run_dir, data_root,
         audit_written_by_this_call=args.paired_n > 0 and "paired" not in skip)
     skip |= {name for name, fname in active if name != "paired" and resume(name, fname)}
-    ensure_start(sections=[name for name, _ in active], resumed_sections=sorted(resumed))
 
     def _begin_section(section_name: str) -> None:
         terminal_state["active_section"] = section_name

@@ -237,6 +237,12 @@ def test_eval_section_metrics_and_stale_disk_isolation(tmp_path: Path):
     assert st_p == "ok"
     assert m_p == {"n_pairs": 10, "first_token_agreement": 0.9}
 
+    st_sp, m_sp = cli._eval_section_metrics(
+        "specificity", {"mean_score": 0.72, "base": {"mean_score": 0.12}, "n_scored": 20}
+    )
+    assert st_sp == "ok"
+    assert m_sp == {"base": 0.12, "edited": 0.72, "delta": 0.6, "n_scored": 20}
+
     # Multi-stage clamp, judgment_tendency, and mixed_language_refusal extract their nested structures.
     st_cm, m_cm = cli._eval_section_metrics(
         "clamp",
