@@ -107,9 +107,23 @@ def test_hardware_sampler_records_multi_gpu_mock_and_cuda_visible_devices(
     assert rec["gpus"][1]["mem_used_mb"] == 24000.0
     assert rec["gpus"][2]["power_w"] is None
 
-    # Numeric CUDA_VISIBLE_DEVICES under unverified multi-GPU FASTEST_FIRST before CUDA init must not guess.
+    # Numeric CUDA_VISIBLE_DEVICES under unverified multi-GPU FASTEST_FIRST before CUDA init must not guess,
+    # and falls back to Torch when Torch CUDA is initialized without UUIDs.
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2,GPU-aaaa")
     assert collect_gpu_metrics() == []
+    torch_fallback_row = [
+        {
+            "index": 0,
+            "name": "NVIDIA RTX PRO 6000",
+            "mem_used_mb": 24000.0,
+            "mem_total_mb": 98304.0,
+            "util_pct": None,
+            "power_w": None,
+        }
+    ]
+    monkeypatch.setattr(event_log_mod, "_collect_gpus_torch", lambda: list(torch_fallback_row))
+    assert collect_gpu_metrics() == torch_fallback_row
+    monkeypatch.setattr(event_log_mod, "_collect_gpus_torch", lambda: [])
 
     # UUID-only CUDA_VISIBLE_DEVICES is independent of CUDA_DEVICE_ORDER even before CUDA init.
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-cccc,GPU-aaaa")
