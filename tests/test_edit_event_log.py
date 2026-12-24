@@ -190,13 +190,14 @@ def test_cmd_edit_writes_full_lifecycle_and_handles_refused_and_error(
     assert done_ev["status"] == "ok"
     assert isinstance(done_ev["duration_s"], float) and done_ev["duration_s"] >= 0.0
 
-    # Refused invocation (--wrdo) appends attempt 2 with start -> refused.
+    # Refused invocation (--wrdo) appends attempt 2 with start -> refused and preserves the reason.
     rc_refused = cli.main(["edit", *common, "--data-root", str(mini_data), "--wrdo"])
     assert rc_refused == 2
     all_records = read_step_events(run_dir, "edit")
     att2 = [r for r in all_records if r["attempt"] == 2]
     assert [r["event"] for r in att2] == ["start", "refused"]
     assert att2[-1]["status"] == "refused"
+    assert "--wrdo" in att2[-1]["reason"]
 
     # Unexpected exception appends attempt 3 with start -> error.
     def _boom(*args, **kwargs):

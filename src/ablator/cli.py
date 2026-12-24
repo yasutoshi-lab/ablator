@@ -17,6 +17,7 @@ Every command appends to the manifest regardless of success/failure.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import math
@@ -4537,6 +4538,77 @@ def _resolve_kl_budget(args: argparse.Namespace) -> str:
     return named_by
 
 
+class _DiagnosticTee:
+    """Pass-through stream wrapper that records the latest diagnostic lines for event logs (issue #1367)."""
+
+    _PREFIXES = ("REFUSED:", "INPUT ERROR:", "ERROR:", "INCOMPLETE:", "TARGET NOT REACHED:", "TARGET NOT READ:")
+
+    def __init__(self, stream, sink: list[str], *, capture_all_nonempty: bool = False) -> None:
+        self._stream = stream
+        self._sink = sink
+        self._capture_all_nonempty = capture_all_nonempty
+        self._buf = ""
+
+    def _record_line(self, line: str) -> None:
+        text = line.strip()
+        if not text:
+            return
+        for prefix in self._PREFIXES:
+            if text.startswith(prefix):
+                body = text[len(prefix):].strip()
+                self._sink.append(body or text)
+                return
+        if self._capture_all_nonempty:
+            self._sink.append(text)
+
+    def write(self, data: str) -> int:
+        res = self._stream.write(data)
+        if data:
+            self._buf += data
+            while "\n" in self._buf:
+                line, self._buf = self._buf.split("\n", 1)
+                self._record_line(line)
+        return res
+
+    def flush(self) -> None:
+        if self._buf:
+            self._record_line(self._buf)
+            self._buf = ""
+        self._stream.flush()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._stream, name)
+
+
+@contextlib.contextmanager
+def _capture_cli_diagnostics():
+    """Tee stdout/stderr without altering output, returning captured diagnostic messages (stderr preferred)."""
+    stderr_diag: list[str] = []
+    stdout_diag: list[str] = []
+    orig_err, orig_out = sys.stderr, sys.stdout
+    tee_err = _DiagnosticTee(orig_err, stderr_diag)
+    tee_out = _DiagnosticTee(orig_out, stdout_diag)
+    sys.stderr = tee_err
+    sys.stdout = tee_out
+    try:
+        yield stderr_diag, stdout_diag
+    finally:
+        try:
+            tee_err.flush()
+            tee_out.flush()
+        finally:
+            sys.stderr = orig_err
+            sys.stdout = orig_out
+
+
+def _latest_diagnostic_reason(stderr_diag: list[str], stdout_diag: list[str]) -> str | None:
+    if stderr_diag:
+        return stderr_diag[-1]
+    if stdout_diag:
+        return stdout_diag[-1]
+    return None
+
+
 def _edit_start_selection_rule(args: argparse.Namespace) -> str:
     """Summarize the configured selection rule name for the edit `start` event without failing on bad configs."""
     if any(
@@ -4599,12 +4671,13 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         terminal_state["logged"] = True
         return 2
     try:
-        rc = _cmd_edit_body(
-            args,
-            runner_notes=runner_notes,
-            event_log=event_log,
-            terminal_state=terminal_state,
-        )
+        with _capture_cli_diagnostics() as (stderr_diag, stdout_diag):
+            rc = _cmd_edit_body(
+                args,
+                runner_notes=runner_notes,
+                event_log=event_log,
+                terminal_state=terminal_state,
+            )
     except SystemExit as exc:
         if not terminal_state["logged"]:
             if exc.code in (None, 0):
@@ -4619,17 +4692,18 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             terminal_state["logged"] = True
         raise
     if not terminal_state["logged"]:
+        diag_reason = terminal_state.get("reason") or _latest_diagnostic_reason(stderr_diag, stdout_diag)
         if rc == 0:
             event_log.done(status="ok")
         elif rc in (2, 3, 4):
             event_log.refused(
-                terminal_state.get("reason") or f"edit refused (exit code {rc})",
+                diag_reason or f"edit refused (exit code {rc})",
                 status="refused",
                 exit_code=rc,
             )
         else:
             event_log.error(
-                terminal_state.get("reason") or f"edit failed (exit code {rc})",
+                diag_reason or f"edit failed (exit code {rc})",
                 status="error",
                 exit_code=rc,
             )
