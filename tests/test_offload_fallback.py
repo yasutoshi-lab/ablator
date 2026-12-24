@@ -259,3 +259,30 @@ def test_a_saved_artifact_is_loaded_gpu_only_too(monkeypatch, tmp_path):
     with pytest.raises(cuda_oom.GpuOnlyLoadDoesNotFit):
         provenance.load_artifact_model(tmp_path, device="auto")
     assert seen["max_memory"]["cpu"] == 0
+
+
+def test_a_catch_that_ends_the_phase_lets_a_cuda_oom_through():
+    # The judge load in eval catches RuntimeError and returns 1; an OOM passes it so main exits 75 (PR #1352 codex
+    # review round 2).
+    with pytest.raises(torch.cuda.OutOfMemoryError):
+        try:
+            raise torch.cuda.OutOfMemoryError("CUDA out of memory. Tried to allocate 1 GiB")
+        except RuntimeError as exc:
+            cli._raise_if_cuda_oom(exc)
+    cli._raise_if_cuda_oom(RuntimeError("a judge that is not installed"))
+
+
+def test_the_cap_record_names_the_retry_map(monkeypatch):
+    # The retry loads a named card through an inferred map, and the record says so (PR #1352 agy review round 2).
+    from ablator.provenance import cap_record
+
+    _cuda(monkeypatch, count=2)
+    monkeypatch.delenv(cuda_oom.GPU_ONLY_ENV, raising=False)
+    cap = {0: 28 << 30, 1: 28 << 30, "cpu": 80 << 30}
+    monkeypatch.setenv(cuda_oom.FALLBACK_ENV, "edit ran out of GPU memory")
+    retry = cap_record("cuda:1", cap, loaded=True)
+    monkeypatch.delenv(cuda_oom.FALLBACK_ENV)
+    named = cap_record("cuda:1", cap, loaded=True)
+    assert retry["device"] == "auto" and retry["max_memory"] == {1: 28 << 30, "cpu": 80 << 30}
+    assert retry["cap_enforced_by_the_device_map"] is True
+    assert named["device"] == "cuda:1" and named["cap_enforced_by_the_device_map"] is False

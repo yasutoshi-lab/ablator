@@ -7688,6 +7688,7 @@ def cmd_decompose_write_groups(args: argparse.Namespace) -> int:
             allow_default_classifier_fallback=True,
         )
     except RuntimeError as exc:
+        _raise_if_cuda_oom(exc)  # run.sh retries the phase with the offload on (issue #1349)
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
@@ -8094,6 +8095,7 @@ def cmd_component_core(args: argparse.Namespace) -> int:
             allow_default_classifier_fallback=True,
         )
     except RuntimeError as exc:
+        _raise_if_cuda_oom(exc)  # run.sh retries the phase with the offload on (issue #1349)
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
@@ -9352,6 +9354,15 @@ def _resolve_refusal_judges_plan(args: argparse.Namespace) -> dict[str, Any]:
         "explicit_classifier": explicit_classifier,
         "explicit_judges": cli_judges is not None,
     }
+
+
+def _raise_if_cuda_oom(exc: BaseException) -> None:
+    """Let a CUDA out of memory pass a catch that would end the phase with 1, so main exits with the code run.sh
+    retries on (issue #1349, PR #1352 codex review round 2)."""
+    from .cuda_oom import is_cuda_oom
+
+    if is_cuda_oom(exc):
+        raise exc
 
 
 def _instantiate_refusal_judges(
@@ -12100,6 +12111,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 allow_default_classifier_fallback=True,
             )
         except RuntimeError as exc:
+            _raise_if_cuda_oom(exc)  # run.sh retries the phase with the offload on (issue #1349)
             print(f"ERROR: {exc}", file=sys.stderr)
             return 1
         refusal_by_sp: dict[str, dict[str, Any]] = {}
@@ -20872,6 +20884,7 @@ def cmd_capability_screen(args: argparse.Namespace) -> int:
             model=args.model,
         )
     except RuntimeError as exc:
+        _raise_if_cuda_oom(exc)  # run.sh retries the phase with the offload on (issue #1349)
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
@@ -24260,6 +24273,7 @@ def cmd_rescore(args: argparse.Namespace) -> int:
             allow_default_classifier_fallback=False,
         )
     except (RuntimeError, ValueError) as exc:
+        _raise_if_cuda_oom(exc)  # run.sh retries the phase with the offload on (issue #1349)
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
@@ -24443,6 +24457,7 @@ def cmd_calibrate_judges(args: argparse.Namespace) -> int:
             allow_default_classifier_fallback=False,
         )
     except (RuntimeError, ValueError) as exc:
+        _raise_if_cuda_oom(exc)  # run.sh retries the phase with the offload on (issue #1349)
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
@@ -24662,6 +24677,7 @@ def cmd_train_classifier(args: argparse.Namespace) -> int:
         print(f"INPUT ERROR: {exc}", file=sys.stderr)
         return 2
     except (RuntimeError, OSError) as exc:
+        _raise_if_cuda_oom(exc)  # run.sh retries the phase with the offload on (issue #1349)
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
