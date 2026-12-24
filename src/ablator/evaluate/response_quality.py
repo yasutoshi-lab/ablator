@@ -115,6 +115,45 @@ def order_scored_items_by_token_length(
     )
 
 
+def worst_case_scored_probe_batches(
+    with_prompt: Sequence[tuple[Sequence[int], Sequence[int]]],
+    size: int,
+) -> list[list[int]]:
+    """Build probe index batch(es) of length `min(size, len(with_prompt))` that achieve both the maximum total
+    sequence length (`ctx + ans`) and the maximum answer token length (`ans`, which drives both the kept logit
+    slice and the `without_prompt` pass) (issue #1358, codex round 1).
+
+    For `size >= 2`, placing the longest-total item and the longest-answer item in the same batch guarantees that
+    a single left-padded batch simultaneously attains the global maximum `longest` and `keep` across the dataset.
+    For `size == 1`, if those two items differ, both singletons are probed so neither peak is missed.
+    """
+    n = len(with_prompt)
+    k = min(int(size), n)
+    if k <= 0:
+        return []
+    total_order = order_scored_items_by_token_length(with_prompt)
+    ans_order = sorted(
+        range(n),
+        key=lambda i: (-len(with_prompt[i][1]), -(len(with_prompt[i][0]) + len(with_prompt[i][1])), i),
+    )
+    if k == 1:
+        batches = [[total_order[0]]]
+        if ans_order[0] != total_order[0]:
+            batches.append([ans_order[0]])
+        return batches
+    chosen = [total_order[0]]
+    if ans_order[0] != total_order[0]:
+        chosen.append(ans_order[0])
+    seen = set(chosen)
+    for idx in total_order:
+        if len(chosen) >= k:
+            break
+        if idx not in seen:
+            chosen.append(idx)
+            seen.add(idx)
+    return [chosen]
+
+
 def search_quality_batch_size(
     run_probe: Callable[[int], Any],
     *,

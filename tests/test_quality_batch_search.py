@@ -14,6 +14,7 @@ from ablator.evaluate.response_quality import (
     order_scored_items_by_token_length,
     quality_batch_steps,
     search_quality_batch_size,
+    worst_case_scored_probe_batches,
 )
 
 from tests.test_kl_budget_sweep import _searcher
@@ -395,4 +396,22 @@ def test_longest_samples_are_probed_first_for_generation_and_scoring(tiny_model_
     assert quality["batch_size_search"]["harmful"]["probe_strategy"] == "longest_first"
     assert quality["batch_size_search"]["benign"]["batch_size"] == 2
     assert quality["batch_size_search"]["benign"]["oom_at"] == 4
+
+
+def test_worst_case_scored_probe_includes_both_longest_total_and_longest_answer():
+    """PR #1358 codex round 1: a short prompt with the longest answer must also be probed alongside the
+    longest total-length item so wide kept logit slices / without-prompt passes cannot escape probing."""
+    items = [
+        ([1] * 40, [2] * 2),   # idx 0: longest total (42), short answer (2)
+        ([1] * 35, [2] * 3),   # idx 1: 2nd longest total (38), short answer (3)
+        ([1] * 30, [2] * 2),   # idx 2: 3rd longest total (32), short answer (2)
+        ([1] * 2, [2] * 25),   # idx 3: shorter total (27), but longest answer (25)
+    ]
+    # For size=1, both the longest-total item (0) and longest-answer item (3) are probed.
+    assert worst_case_scored_probe_batches(items, 1) == [[0], [3]]
+    # For size=2, one batch contains both idx 0 (max total) and idx 3 (max answer).
+    assert worst_case_scored_probe_batches(items, 2) == [[0, 3]]
+    # For size=3, idx 0 and idx 3 are both included, filled with next longest total (idx 1).
+    assert worst_case_scored_probe_batches(items, 3) == [[0, 3, 1]]
+
 

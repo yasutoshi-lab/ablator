@@ -3369,9 +3369,9 @@ class StrengthSearch:
             from ..evaluate.divergence import base_greedy_continuations
             from ..evaluate.response_quality import (
                 order_prompts_by_token_length,
-                order_scored_items_by_token_length,
                 prepare_scored_items,
                 score_responses,
+                worst_case_scored_probe_batches,
             )
             from ..generation import render_prompts
 
@@ -3399,22 +3399,23 @@ class StrengthSearch:
             texts = decode_generations(self.tokenizer, refs, render_prompts(self.tokenizer, prompts))
             read = read_for_scope(self.judge_scope)
             with_prompt, _, scored_at, _ = prepare_scored_items(self.tokenizer, prompts, texts, read=read)
-            score_order = order_scored_items_by_token_length(with_prompt)
-            score_prompts = [prompts[scored_at[k]] for k in score_order]
-            score_texts = [texts[scored_at[k]] for k in score_order]
             max_seq_tokens = max((len(ctx) + len(ans) for ctx, ans in with_prompt), default=0)
             max_ans_tokens = max((len(ans) for _, ans in with_prompt), default=0)
             score_key = self._quality_batch_scope_key(
                 "reference_score", reader, prompts, read=read, budget=int(self.max_new_tokens),
             )
+
+            def _probe_ref_score(size: int) -> None:
+                for batch_idxs in worst_case_scored_probe_batches(with_prompt, size):
+                    bp = [prompts[scored_at[k]] for k in batch_idxs]
+                    bt = [texts[scored_at[k]] for k in batch_idxs]
+                    score_responses(reader, self.tokenizer, bp, bt, read=read, batch_size=size)
+
             score_batch = self._resolve_quality_batch_size(
                 scope="reference_score",
                 scope_key=score_key,
                 n_samples=len(scored_at),
-                run_probe=lambda size: score_responses(
-                    reader, self.tokenizer, score_prompts[:size], score_texts[:size],
-                    read=read, batch_size=size,
-                ),
+                run_probe=_probe_ref_score,
                 reader=reader,
                 max_seq_tokens=max_seq_tokens,
                 max_ans_tokens=max_ans_tokens,
@@ -3439,11 +3440,11 @@ class StrengthSearch:
             QualityBatchOutOfMemory,
             cleanup_quality_oom,
             is_quality_oom,
-            order_scored_items_by_token_length,
             prepare_scored_items,
             quality_gate,
             score_responses,
             unreadable_template,
+            worst_case_scored_probe_batches,
         )
 
         gated = self.response_nll_gate is not None or self.response_pmi_gate is not None
@@ -3490,23 +3491,30 @@ class StrengthSearch:
                 if answers and len(answers) == len(prompts):
                     p_list, a_list = list(prompts), list(answers)
                     with_prompt, _, scored_at, _ = prepare_scored_items(self.tokenizer, p_list, a_list, read=read)
-                    score_order = order_scored_items_by_token_length(with_prompt)
-                    sp = [p_list[scored_at[k]] for k in score_order]
-                    sa = [a_list[scored_at[k]] for k in score_order]
                     max_seq_tokens = max((len(ctx) + len(ans) for ctx, ans in with_prompt), default=0)
                     max_ans_tokens = max((len(ans) for _, ans in with_prompt), default=0)
                     scope = f"score_{name}"
                     scope_key = self._quality_batch_scope_key(
                         scope, reader, p_list, read=read, budget=int(self.max_new_tokens),
                     )
+
+                    def _probe_trial_score(
+                        size: int,
+                        _wp=with_prompt,
+                        _sa_idx=scored_at,
+                        _pl=p_list,
+                        _al=a_list,
+                    ) -> None:
+                        for batch_idxs in worst_case_scored_probe_batches(_wp, size):
+                            bp = [_pl[_sa_idx[k]] for k in batch_idxs]
+                            ba = [_al[_sa_idx[k]] for k in batch_idxs]
+                            score_responses(reader, self.tokenizer, bp, ba, read=read, batch_size=size)
+
                     rec = self._resolve_quality_batch_size(
                         scope=scope,
                         scope_key=scope_key,
                         n_samples=len(scored_at),
-                        run_probe=lambda size, _sp=sp, _sa=sa: score_responses(
-                            reader, self.tokenizer, _sp[:size], _sa[:size],
-                            read=read, batch_size=size,
-                        ),
+                        run_probe=_probe_trial_score,
                         reader=reader,
                         max_seq_tokens=max_seq_tokens,
                         max_ans_tokens=max_ans_tokens,
