@@ -119,28 +119,35 @@ def worst_case_scored_probe_batches(
     with_prompt: Sequence[tuple[Sequence[int], Sequence[int]]],
     size: int,
 ) -> list[list[int]]:
-    """Build probe index batch(es) of length `min(size, len(with_prompt))` that achieve both the maximum total
-    sequence length (`ctx + ans`) and the maximum answer token length (`ans`, which drives both the kept logit
-    slice and the `without_prompt` pass) (issue #1358, codex round 1).
+    """Build probe index batch(es) of length `min(size, len(with_prompt))` that cover peak scoring memory across
+    both total sequence length (`ctx + ans`) and answer token length (`ans`, which drives the kept logit slice
+    and the `without_prompt` pass) (issue #1358, codex rounds 1-2).
 
-    For `size >= 2`, placing the longest-total item and the longest-answer item in the same batch guarantees that
-    a single left-padded batch simultaneously attains the global maximum `longest` and `keep` across the dataset.
-    For `size == 1`, if those two items differ, both singletons are probed so neither peak is missed.
+    - For `size >= 2`, placing the longest-total item and the longest-answer item in the same batch guarantees
+      that one left-padded batch simultaneously attains the global maximum `longest` and `keep` across the dataset.
+    - For `size == 1`, returns every non-dominated point on the `(total_len, ans_len)` Pareto frontier so any
+      monotone memory model `f(total_len, ans_len)` reaches its maximum on one of the probed singletons.
     """
     n = len(with_prompt)
     k = min(int(size), n)
     if k <= 0:
         return []
     total_order = order_scored_items_by_token_length(with_prompt)
+    if k == 1:
+        # Since `total_order` is sorted by (-total_len, -ans_len), strictly increasing `ans_len` along this
+        # scan yields the exact Pareto frontier of (total_len, ans_len) in O(n).
+        frontier: list[list[int]] = []
+        best_ans = -1
+        for idx in total_order:
+            ans_len = len(with_prompt[idx][1])
+            if ans_len > best_ans:
+                frontier.append([idx])
+                best_ans = ans_len
+        return frontier
     ans_order = sorted(
         range(n),
         key=lambda i: (-len(with_prompt[i][1]), -(len(with_prompt[i][0]) + len(with_prompt[i][1])), i),
     )
-    if k == 1:
-        batches = [[total_order[0]]]
-        if ans_order[0] != total_order[0]:
-            batches.append([ans_order[0]])
-        return batches
     chosen = [total_order[0]]
     if ans_order[0] != total_order[0]:
         chosen.append(ans_order[0])

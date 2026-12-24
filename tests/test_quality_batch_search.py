@@ -399,16 +399,16 @@ def test_longest_samples_are_probed_first_for_generation_and_scoring(tiny_model_
 
 
 def test_worst_case_scored_probe_includes_both_longest_total_and_longest_answer():
-    """PR #1358 codex round 1: a short prompt with the longest answer must also be probed alongside the
-    longest total-length item so wide kept logit slices / without-prompt passes cannot escape probing."""
+    """PR #1358 codex rounds 1-2: singleton probes cover the entire (total_len, ans_len) Pareto frontier, and
+    multi-item probes combine the longest-total and longest-answer items in one batch."""
     items = [
-        ([1] * 40, [2] * 2),   # idx 0: longest total (42), short answer (2)
-        ([1] * 35, [2] * 3),   # idx 1: 2nd longest total (38), short answer (3)
-        ([1] * 30, [2] * 2),   # idx 2: 3rd longest total (32), short answer (2)
-        ([1] * 2, [2] * 25),   # idx 3: shorter total (27), but longest answer (25)
+        ([1] * 40, [2] * 2),   # idx 0: longest total (42), short answer (2) -> Pareto optimal
+        ([1] * 28, [2] * 10),  # idx 1: intermediate total (38) and answer (10) -> Pareto optimal
+        ([1] * 30, [2] * 5),   # idx 2: total 35, answer 5 -> dominated by idx 1
+        ([1] * 2, [2] * 25),   # idx 3: shorter total (27), longest answer (25) -> Pareto optimal
     ]
-    # For size=1, both the longest-total item (0) and longest-answer item (3) are probed.
-    assert worst_case_scored_probe_batches(items, 1) == [[0], [3]]
+    # For size=1, every non-dominated point on the (total_len, ans_len) frontier is probed (idx 2 excluded).
+    assert worst_case_scored_probe_batches(items, 1) == [[0], [1], [3]]
     # For size=2, one batch contains both idx 0 (max total) and idx 3 (max answer).
     assert worst_case_scored_probe_batches(items, 2) == [[0, 3]]
     # For size=3, idx 0 and idx 3 are both included, filled with next longest total (idx 1).
