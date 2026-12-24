@@ -4239,6 +4239,13 @@ def _default_weighted_decision(args: argparse.Namespace, *, any_select_weight: b
         return True, "--no-response-quality switches the response quality reading off"
     if getattr(args, "trial_generation_server", None):
         return True, "a trial server generates the answers, and the response quality is read on the local base"
+    top, explore = getattr(args, "rescore_top_k", None), getattr(args, "explore_budget", None)
+    if top and explore and top > 0 and explore > 0:
+        # The short budget picks the top k on the base reference it read, and the full budget reads the reference
+        # again; dropping the terms only then would leave the top k chosen on another rule (PR #1350 codex review
+        # round 4), so a two-budget reading starts without them.
+        return True, ("a two-budget reading (--rescore-top-k with --explore-budget) reads the base reference at two "
+                      "budgets, and its top k is chosen before the second reading")
     if getattr(args, "reuse_trials_from", None):
         # A reused trial may carry no response quality, and a score that leaves it unread would keep it out of the
         # choice against the trials measured now (PR #1350 agy review round 1).

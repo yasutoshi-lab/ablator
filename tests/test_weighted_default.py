@@ -27,7 +27,7 @@ def _search(tiny_model_and_tokenizer, kl_budget: float = 0.3, **kwargs):
 def _args(**kw) -> argparse.Namespace:
     base = {"energy_budget": None, "kl_budget": 0.3, "no_response_quality": False, "trial_generation_server": None,
             "base_reading": "resident", "disclaimer_split": False, "taxonomy_split": False,
-            "reuse_trials_from": None}
+            "reuse_trials_from": None, "rescore_top_k": None, "explore_budget": None}
     base.update(kw)
     return argparse.Namespace(**base)
 
@@ -85,6 +85,8 @@ def test_library_default_without_spec_is_unchanged(tiny_model_and_tokenizer):
     ({"base_reading": "precomputed", "taxonomy_split": True}, (True, "precomputed")),
     ({"base_reading": "precomputed"}, (True, None)),
     ({"reuse_trials_from": "runs/x"}, (True, "--reuse-trials-from")),
+    ({"rescore_top_k": 2, "explore_budget": 8}, (True, "two-budget")),
+    ({"rescore_top_k": 2, "explore_budget": 0}, (True, None)),
 ])
 def test_default_weighted_decision(kw, expect):
     applies, reason = cli._default_weighted_decision(_args(**kw), any_select_weight=False, config_rule=None,
