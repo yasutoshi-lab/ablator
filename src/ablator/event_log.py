@@ -659,14 +659,20 @@ def _select_visible_gpu_rows(
             return [{**r["entry"], "index": pos} for pos, r in enumerate(indexed_rows)]
         # Under default FASTEST_FIRST on multi-GPU hosts before CUDA initializes, NVML physical order may differ
         # from CUDA's device indices; report physical metrics without claiming an unverified CUDA index.
-        return [{**r["entry"], "index": None, "nvml_index": int(r["phys_index"])} for r in all_rows]
+        return [
+            {**r["entry"], "index": None, "nvml_index": int(r["phys_index"]), "scope": "visible_unordered"}
+            for r in all_rows
+        ]
 
     if any(_is_numeric_gpu_token(tok) for tok in visible_tokens) and not index_order_verified:
         # Under default FASTEST_FIRST on multi-GPU hosts when CUDA UUIDs are unavailable, numeric
         # CUDA_VISIBLE_DEVICES tokens cannot be mapped to physical GPUs without guessing. Preserve full
-        # NVML/nvidia-smi utilization & power metrics labeled with nvml_index (and index=None) instead of
-        # dropping them or attributing an unverified CUDA index.
-        return [{**r["entry"], "index": None, "nvml_index": int(r["phys_index"])} for r in all_rows]
+        # NVML/nvidia-smi utilization & power metrics while explicitly marking them `scope="host_unfiltered"`
+        # and `index=None` so consumers never confuse host-wide physical rows with visible-device metrics.
+        return [
+            {**r["entry"], "index": None, "nvml_index": int(r["phys_index"]), "scope": "host_unfiltered"}
+            for r in all_rows
+        ]
 
     selected: list[dict[str, Any]] = []
     for vis_idx, tok in enumerate(visible_tokens):

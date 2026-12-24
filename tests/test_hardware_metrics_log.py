@@ -97,6 +97,7 @@ def test_hardware_sampler_records_multi_gpu_mock_and_cuda_visible_devices(
     assert rec["gpus"][0] == {
         "index": None,
         "nvml_index": 0,
+        "scope": "visible_unordered",
         "name": "NVIDIA RTX PRO 6000",
         "mem_used_mb": 12000.0,
         "mem_total_mb": 98304.0,
@@ -108,11 +109,12 @@ def test_hardware_sampler_records_multi_gpu_mock_and_cuda_visible_devices(
     assert rec["gpus"][2]["power_w"] is None
 
     # Numeric CUDA_VISIBLE_DEVICES under unverified multi-GPU FASTEST_FIRST without Torch UUIDs must not guess
-    # a CUDA index, while still preserving NVML/nvidia-smi utilization & power metrics labeled by nvml_index.
+    # a CUDA index, while still preserving NVML/nvidia-smi utilization & power metrics explicitly marked as
+    # `scope="host_unfiltered"` so consumers can distinguish them from visible-device metrics.
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2,GPU-aaaa")
     unverified_numeric = collect_gpu_metrics()
     assert len(unverified_numeric) == 3
-    assert all(row["index"] is None for row in unverified_numeric)
+    assert all(row["index"] is None and row["scope"] == "host_unfiltered" for row in unverified_numeric)
     assert [row["nvml_index"] for row in unverified_numeric] == [0, 1, 2]
     assert unverified_numeric[0]["util_pct"] == 85.0 and unverified_numeric[0]["power_w"] == 310.5
 
