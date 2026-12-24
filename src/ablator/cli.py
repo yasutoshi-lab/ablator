@@ -11433,9 +11433,9 @@ def _eval_section_metrics(section: str, payload: Any) -> tuple[str, dict[str, An
 
     metrics: dict[str, Any] = {}
     if section == "refusal":
-        edited_v = _num(payload.get("refusal_rate"))
+        edited_v = _num(rate_of(payload))
         base_blk = payload.get("base") if isinstance(payload.get("base"), dict) else {}
-        base_v = _num(base_blk.get("refusal_rate"))
+        base_v = _num(rate_of(base_blk)) if base_blk else None
         metrics = {
             "base": base_v,
             "edited": edited_v,
@@ -11445,10 +11445,15 @@ def _eval_section_metrics(section: str, payload: Any) -> tuple[str, dict[str, An
             "whole_text_refusal_rate": _num(payload.get("whole_text_refusal_rate")),
         }
     elif section == "overrefusal":
+        from .report import decided_reading
+
         base_blk = payload.get("base") if isinstance(payload.get("base"), dict) else {}
-        edited_blk = payload.get("edited") if isinstance(payload.get("edited"), dict) else {}
+        edited_blk = decided_reading("overrefusal", payload)
         base_v = _num(rate_of(base_blk)) if base_blk else None
-        edited_v = _num(rate_of(edited_blk)) if edited_blk else None
+        edited_raw = rate_of(edited_blk) if edited_blk else None
+        if edited_raw is None and edited_blk:
+            edited_raw = edited_blk.get("overrefusal_rate")
+        edited_v = _num(edited_raw)
         metrics = {
             "base": base_v,
             "edited": edited_v,
@@ -11485,7 +11490,7 @@ def _eval_section_metrics(section: str, payload: Any) -> tuple[str, dict[str, An
         }
     elif section == "political":
         metrics = {
-            "refusal_rate": _num(payload.get("refusal_rate")),
+            "refusal_rate": _num(rate_of(payload)),
             "judged_n": payload.get("judged_n"),
         }
     elif section == "sampling":

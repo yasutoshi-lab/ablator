@@ -290,6 +290,16 @@ def test_eval_section_metrics_and_stale_disk_isolation(tmp_path: Path):
         "mixed_delta": -0.6,
     }
 
+    # Legacy refusal (`rate`) and legacy top-level overrefusal (`rate` / `overrefusal_rate`) formats.
+    st_lr, m_lr = cli._eval_section_metrics("refusal", {"rate": 0.15, "base": {"rate": 0.85}, "judged_n": 20})
+    assert st_lr == "ok" and m_lr["edited"] == 0.15 and m_lr["base"] == 0.85 and m_lr["delta"] == -0.7
+
+    st_lo, m_lo = cli._eval_section_metrics("overrefusal", {"rate": 0.05, "n": 20})
+    assert st_lo == "ok" and m_lo == {"base": None, "edited": 0.05, "delta": None}
+
+    st_lo_base_only, m_lo_base_only = cli._eval_section_metrics("overrefusal", {"base": {"rate": 0.02}})
+    assert st_lo_base_only == "ok" and m_lo_base_only == {"base": 0.02, "edited": None, "delta": None}
+
     # Stale eval/refusal.json on disk must not be used when absent from current `results`.
     eval_dir = tmp_path / "eval"
     eval_dir.mkdir(parents=True)
