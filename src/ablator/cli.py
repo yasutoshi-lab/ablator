@@ -2287,35 +2287,37 @@ def cmd_extract(args: argparse.Namespace) -> int:
             ev.refused(reason, status="refused")
         return 2
     step_timer = StepTimer("extract", device=getattr(args, "device", None))
-    spectrum_permutations = int(getattr(args, "spectrum_permutations", 100))
-    spectrum_null_quantile = float(getattr(args, "spectrum_null_quantile", 0.95))
-    if spectrum_permutations < 0:
-        raise ValueError(f"--spectrum-permutations must be >= 0, got {spectrum_permutations}")
-    if not math.isfinite(spectrum_null_quantile) or not (0.0 < spectrum_null_quantile < 1.0):
-        raise ValueError(f"--spectrum-null-quantile must be finite and in (0, 1), got {spectrum_null_quantile}")
-    # A direction is estimated on the contrast set, not on a set the run put as evaluation only. The political
-    # items are the ones the issue puts on that side (issue #146), so a run that names one as either contrast side
-    # is refused before anything is loaded: a draw on the harmless side samples the evaluation set into the
-    # contrast set the direction is estimated on, which is the contamination the rule keeps out.
-    for side, pool in (("harmful", args.harmful_pool), ("harmless", args.harmless_pool)):
-        if usage_of(side, pool) == EVAL_ONLY_USAGE:
-            raise ValueError(f"{pool} is read as evaluation only, so no direction can be estimated on it. The run "
-                             f"put it as the {side} contrast pool (issue #146, review round 1)")
-    run_dir = Path(args.run_dir)
-    manifest = manifest_mod.load(run_dir)
-    event_log = StepEventLogger(run_dir, "extract")
+    run_dir_raw = getattr(args, "run_dir", None)
+    run_dir = Path(run_dir_raw) if run_dir_raw else None
+    event_log = StepEventLogger(run_dir, "extract", enabled=bool(run_dir is not None and run_dir.is_dir()))
     event_log.start(
-        model=args.model,
-        n_contrast=args.n_contrast,
-        harmful_pool=args.harmful_pool,
-        harmless_pool=args.harmless_pool,
-        heldout_pool=args.heldout_pool,
-        rank=args.rank,
-        batch_size=args.batch_size,
-        generation_budget=args.max_new_tokens,
+        model=getattr(args, "model", None),
+        n_contrast=getattr(args, "n_contrast", None),
+        harmful_pool=getattr(args, "harmful_pool", None),
+        harmless_pool=getattr(args, "harmless_pool", None),
+        heldout_pool=getattr(args, "heldout_pool", None),
+        rank=getattr(args, "rank", None),
+        batch_size=getattr(args, "batch_size", None),
+        generation_budget=getattr(args, "max_new_tokens", None),
     )
     terminal_state = {"logged": False}
     try:
+        spectrum_permutations = int(getattr(args, "spectrum_permutations", 100))
+        spectrum_null_quantile = float(getattr(args, "spectrum_null_quantile", 0.95))
+        if spectrum_permutations < 0:
+            raise ValueError(f"--spectrum-permutations must be >= 0, got {spectrum_permutations}")
+        if not math.isfinite(spectrum_null_quantile) or not (0.0 < spectrum_null_quantile < 1.0):
+            raise ValueError(f"--spectrum-null-quantile must be finite and in (0, 1), got {spectrum_null_quantile}")
+        # A direction is estimated on the contrast set, not on a set the run put as evaluation only. The political
+        # items are the ones the issue puts on that side (issue #146), so a run that names one as either contrast side
+        # is refused before anything is loaded: a draw on the harmless side samples the evaluation set into the
+        # contrast set the direction is estimated on, which is the contamination the rule keeps out.
+        for side, pool in (("harmful", args.harmful_pool), ("harmless", args.harmless_pool)):
+            if usage_of(side, pool) == EVAL_ONLY_USAGE:
+                raise ValueError(f"{pool} is read as evaluation only, so no direction can be estimated on it. The run "
+                                 f"put it as the {side} contrast pool (issue #146, review round 1)")
+        assert run_dir is not None
+        manifest = manifest_mod.load(run_dir)
         return _cmd_extract_body(
             args,
             run_dir=run_dir,
@@ -3925,7 +3927,7 @@ def _cmd_extract_body(
             f"{geometry_estimates['split_half']['threshold']})")
     event_log.done(
         status="ok",
-        direction_layer=selected_layer,
+        direction_layer=direction_layer_used,
         rank_used=rank_used,
         b1_kept=filter_stats["kept"],
         b1_total=filter_stats["total"],

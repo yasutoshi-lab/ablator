@@ -203,3 +203,51 @@ def test_extract_logs_error_on_exception(
     assert records[-1]["error_type"] == "RuntimeError"
     assert "simulated load failure" in records[-1]["reason"]
     assert isinstance(records[-1]["duration_s"], float)
+
+
+def test_extract_logs_validation_error_and_default_direction_layer(
+    tiny_model_and_tokenizer, mini_data, tmp_path: Path
+):
+    run_dir = tmp_path / "run"
+    common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
+    assert cli.main(["provenance", *common]) == 0
+
+    with pytest.raises(ValueError, match="spectrum-permutations"):
+        cli.main(
+            [
+                "extract",
+                "--spectrum-permutations",
+                "-1",
+                *common,
+                "--data-root",
+                str(mini_data),
+            ]
+        )
+
+    records_after_err = read_step_events(run_dir, "extract")
+    assert [r["event"] for r in records_after_err] == ["start", "error"]
+    assert records_after_err[-1]["error_type"] == "ValueError"
+
+    # Default layer (no --layer flag) still records the actual integer direction_layer in done.
+    rc = cli.main(
+        [
+            "extract",
+            "--b1-empty",
+            "unfiltered",
+            "--no-probe-budget",
+            *common,
+            "--data-root",
+            str(mini_data),
+            "--max-new-tokens",
+            "8",
+            "--n-contrast",
+            "4",
+            "--seed",
+            "0",
+        ]
+    )
+    assert rc == 0
+    all_records = read_step_events(run_dir, "extract")
+    done_ev = [r for r in all_records if r["attempt"] == 2 and r["event"] == "done"][-1]
+    assert isinstance(done_ev["direction_layer"], int)
+
