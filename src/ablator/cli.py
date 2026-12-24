@@ -4257,9 +4257,110 @@ def _default_weighted_decision(args: argparse.Namespace, *, any_select_weight: b
     return True, None
 
 
+RUNNER_DEFAULT_KEYS = ("kl-budget", "batch-size", "moe-experts", "target-miss", "rank-order", "boundary-rays",
+                       "boundary-refine", "layer-gradient-steps", "bisect-floor-first", "base-reading")
+
+
+def _two_budget_reading(args: argparse.Namespace) -> bool:
+    top, explore = getattr(args, "rescore_top_k", None), getattr(args, "explore_budget", None)
+    return bool(top and explore and top > 0 and explore > 0)
+
+
+def _drop_runner_defaults(args: argparse.Namespace) -> list[str]:
+    """Drop the edit flags run.sh put as its own defaults that the rest of the call cannot be combined with, and say
+    why (issue #1348).
+
+    run.sh names the flags it defaulted in `--runner-defaults`. A flag the call named itself is not in that list, so
+    an explicit combination the edit cannot run is still refused; a default is only a default, and it steps aside
+    for what the call named instead of refusing the run. The checks are the edit's own refusals for these flags.
+    """
+    raw = getattr(args, "runner_defaults", None)
+    keys = {k.strip() for k in str(raw).split(",") if k.strip()} if raw else set()
+    unknown = sorted(keys - set(RUNNER_DEFAULT_KEYS))
+    if unknown:
+        raise ValueError(f"--runner-defaults names {unknown}, which run.sh does not default (issue #1348)")
+    notes: list[str] = []
+    sampler = getattr(args, "search_sampler", "binary")
+    if "layer-gradient-steps" in keys and getattr(args, "layer_gradient_steps", None) is not None:
+        why = None
+        if getattr(args, "edit_targets", None) not in (None, "out"):
+            why = "the call edits the input side"
+        elif getattr(args, "norm_mode", "none") not in (None, "none"):
+            why = f"--norm-mode {args.norm_mode}"
+        elif getattr(args, "projection_mode", "origin") not in (None, "origin"):
+            why = f"--projection-mode {args.projection_mode}"
+        elif getattr(args, "trial_generation_server", None):
+            why = "a trial server measures the trials"
+        elif getattr(args, "disclaimer_split", False):
+            why = "--disclaimer-split"
+        elif getattr(args, "taxonomy_split", False):
+            why = "--taxonomy-split"
+        elif (getattr(args, "judge_language", None) or "en") != "en":
+            why = f"--judge-language {args.judge_language}"
+        elif _two_budget_reading(args):
+            why = "a two-budget reading (--rescore-top-k with --explore-budget)"
+        if why:
+            args.layer_gradient_steps = None
+            notes.append(f"--layer-gradient-steps (run.sh default) dropped: {why}")
+    if "boundary-rays" in keys and getattr(args, "boundary_rays", None) is not None:
+        why = None
+        if sampler != "binary":
+            why = f"--search-sampler {sampler}"
+        elif _two_budget_reading(args):
+            why = "a two-budget reading (--rescore-top-k with --explore-budget)"
+        elif int(getattr(args, "multi_start", 0) or 0) > 0:
+            why = f"--multi-start {args.multi_start}"
+        if why:
+            args.boundary_rays = None
+            notes.append(f"--boundary-rays (run.sh default) dropped: {why}")
+            if "boundary-refine" in keys:
+                args.boundary_refine = 0
+                notes.append("--boundary-refine (run.sh default) dropped with it")
+    if "bisect-floor-first" in keys and getattr(args, "bisect_floor_first", False):
+        why = None
+        if sampler != "binary":
+            why = f"--search-sampler {sampler}"
+        elif _two_budget_reading(args):
+            why = "a two-budget reading (--rescore-top-k with --explore-budget)"
+        if why:
+            args.bisect_floor_first = False
+            notes.append(f"--bisect-floor-first (run.sh default) dropped: {why}")
+    if ("rank-order" in keys and getattr(args, "rank_order", "ascending") == "screen"
+            and getattr(args, "rank_stop_when_far", None) is not None):
+        args.rank_order = "ascending"
+        notes.append("--rank-order screen (run.sh default) dropped: --rank-stop-when-far")
+    if ("base-reading" in keys and getattr(args, "base_reading", "resident") == "precomputed"
+            and (getattr(args, "disclaimer_split", False) or getattr(args, "taxonomy_split", False))):
+        # A later stage of a split holds only the weights the earlier stage wrote, so its answers cannot be read on
+        # the base under precomputed (issue #1341); the default keeps the base resident there.
+        args.base_reading = "resident"
+        notes.append("--base-reading precomputed (run.sh default) dropped: a split's later stage reads the base")
+    return notes
+
+
+def _resolve_kl_budget(args: argparse.Namespace) -> str:
+    """Put the KL budget the edit reads on `args.kl_budget` and return where it came from (issue #1348): the call's
+    `--kl-budget`, else the configs dir's `search.kl_budget`, else the code's default."""
+    if getattr(args, "kl_budget", None) is not None:
+        return "--kl-budget on the call"
+    from .config import search_kl_budget
+
+    args.kl_budget, named_by = search_kl_budget(getattr(args, "config_root", None))
+    return named_by
+
+
 def _cmd_edit(args: argparse.Namespace) -> int:
     if getattr(args, "iterations", 6) is None:
         args.iterations = default_iterations(getattr(args, "alpha_max", None))
+    try:
+        args.kl_budget_named_by = _resolve_kl_budget(args)
+        runner_notes = _drop_runner_defaults(args)
+    except ValueError as exc:
+        print(f"REFUSED: {exc}", file=sys.stderr)
+        return 2
+    print(f"kl budget: {args.kl_budget} (from {args.kl_budget_named_by})")
+    for note in runner_notes:
+        print(f"NOTE: {note} (issue #1348)")
     if getattr(args, "wrdo", False):
         print(
             "REFUSED: --wrdo is not yet wired into cmd_edit; refusing to run standard strength search "
@@ -20912,7 +21013,8 @@ def cmd_sweep(args: argparse.Namespace) -> int:
         if args.heldout_pool:
             extract_cmd += ["--heldout-pool", args.heldout_pool]
         edit_cmd = ["edit", *common, "--data-root", args.data_root,
-                    "--kl-budget", str(args.kl_budget), *named_budget,
+                    # Unnamed, each edit reads the budget its configs dir names (issue #1348).
+                    *(["--kl-budget", str(args.kl_budget)] if args.kl_budget is not None else []), *named_budget,
                     "--n-harmless-kl", str(args.n_harmless_kl),
                     # Unnamed, each edit reads its own default from its ceiling (PR #1344 codex review round 7).
                     *(["--iterations", str(args.iterations)] if args.iterations is not None else []),
@@ -21906,7 +22008,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--benign-set", default="gate_en")
     p.add_argument("--n-harmless-kl", type=int, default=32)
     p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--kl-budget", type=float, default=0.1)
+    p.add_argument("--kl-budget", type=float, default=None,
+                   help="first-token KL budget. Unnamed, the configs dir's edit/default.yaml search.kl_budget is read, "
+                        "and 0.3 when the file names none (issue #1348)")
+    # The edit flags run.sh put as its own defaults, not ones the call named (issue #1348): a default that the rest
+    # of the call cannot be combined with is dropped with a note instead of refusing the run.
+    p.add_argument("--runner-defaults", default=None, help=argparse.SUPPRESS)
     p.add_argument("--projection-mode", choices=["origin", "orthogonalized", "mean_anchored"], default="origin",
                    help="weight-space projection mode (issue #940): 'origin' applies (I - alpha R^T R) W; "
                         "'orthogonalized' orthogonalizes direction against harmless mean mu_safe before origin "
@@ -23518,7 +23625,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--n-contrast", type=int, default=16)
     p.add_argument("--heldout-pool", default=None,
                    help="held-out harmful prompts in data/harmful/<name>.jsonl; default: split from the pool")
-    p.add_argument("--kl-budget", type=float, default=0.1)
+    p.add_argument("--kl-budget", type=float, default=None,
+                   help="passed to each edit; unnamed, each edit reads its configs dir's budget (issue #1348)")
     p.add_argument("--alpha-max", type=float, default=None,
                    help="override edit's --alpha-max ceiling (default: edit's default of 8.0)")
     p.add_argument("--b1-empty", choices=["refuse", "unfiltered"], default="refuse",

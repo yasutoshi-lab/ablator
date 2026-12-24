@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import copy
+import math
 from pathlib import Path
 from typing import Any
 
@@ -566,6 +567,29 @@ def search_objective(config_root: Path | None = None) -> dict[str, Any]:
             out[key] = copy.deepcopy(default)
             out[f"{key}_named_by_the_config"] = False
     return out
+
+
+# The KL budget an edit reads when neither the call nor the configs dir names one (issue #1348).
+DEFAULT_KL_BUDGET = 0.3
+
+
+def search_kl_budget(config_root: Path | str | None = None) -> tuple[float, str]:
+    """The KL budget the configs dir's `edit/default.yaml` names under `search.kl_budget`, and where it came from.
+
+    `--kl-budget` on the call wins over this; the file wins over the code's default, so the file is the one place a
+    run's budget is changed when the call names none (issue #1348). A value that is not a finite number above 0 is
+    refused with ValueError rather than read as the default."""
+    path = config_dir(config_root) / "edit" / "default.yaml"
+    search: dict = {}
+    if path.exists():
+        search = (yaml.safe_load(path.read_text(encoding="utf-8")) or {}).get("search") or {}
+    if "kl_budget" not in search or search["kl_budget"] is None:
+        return DEFAULT_KL_BUDGET, "the code's default (the configs dir names no search.kl_budget)"
+    value = search["kl_budget"]
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)) \
+            or float(value) <= 0.0:
+        raise ValueError(f"{path} names search.kl_budget {value!r}, which is not a finite number above 0")
+    return float(value), f"{path} (search.kl_budget)"
 
 
 def named_measures(cfg: dict[str, Any]) -> set[str]:

@@ -4,7 +4,7 @@ kernel:
   position: 0.6        # fraction of L where the kernel peaks
   half_width: 0.4      # fraction of L for the full decay window
 search:
-  kl_budget: 0.1       # first-token KL upper bound
+  kl_budget: 0.3       # first-token KL upper bound; `--kl-budget` on the call wins over it (issue #1348)
   refusal_target: 0.05 # dev residual-refusal target before MLP stage kicks in
   overrefusal_gate: 10 # max benign keyword refusals on the gate set
   # The eval's over-refusal pass criterion is a rate, named with --overrefusal-rate-max. The gate above is a count on
