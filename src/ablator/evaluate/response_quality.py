@@ -16,6 +16,7 @@ Both are read on the same forward passes, so the PMI costs one more pass over th
 from __future__ import annotations
 
 import gc
+import inspect
 import math
 from collections.abc import Callable, Sequence
 from typing import Any
@@ -28,6 +29,12 @@ DEFAULT_MAX_TOKENS = 256
 # steps (48, 96, 384) up to 512 so tight VRAM can settle right below the OOM ceiling without wasting time on large
 # failing batches while roomy hardware can scale well above the default search batch size.
 QUALITY_BATCH_STEPS: tuple[int, ...] = (1, 2, 4, 8, 16, 32, 48, 64, 96, 128, 256, 384, 512)
+
+# Consecutive probe batches per candidate size and extra confirmation batch on the final adopted size (issue #1359):
+# running 2 consecutive varied-length batches per size catches allocator fragmentation and release/alloc overlap
+# without paying 5x per size, and 1 extra confirmation batch validates the adopted size across 3 batches total.
+QUALITY_PROBE_BATCHES: int = 2
+QUALITY_FINAL_CONFIRM_BATCHES: int = 1
 
 
 class QualityBatchOutOfMemory(RuntimeError):
@@ -161,8 +168,69 @@ def worst_case_scored_probe_batches(
     return [chosen]
 
 
+def varied_length_prompt_probe_batch(
+    ordered_indices: Sequence[int],
+    size: int,
+    batch_index: int,
+) -> list[int]:
+    """Select a batch of `min(size, len(ordered_indices))` indices whose sequence lengths vary across consecutive
+    `batch_index` steps (issue #1359).
+
+    - `batch_index == 0`: longest items (worst-case peak, issue #1358).
+    - `batch_index == 1`: shifted into a shorter-length band when `len(ordered_indices) > size` so consecutive
+      allocations have different sequence shapes and exercise allocator fragmentation.
+    - `batch_index >= 2`: alternates intermediate and worst-case offsets for final confirmation.
+    """
+    n = len(ordered_indices)
+    k = min(int(size), n)
+    if k <= 0:
+        return []
+    if batch_index <= 0 or n <= k:
+        return [int(i) for i in ordered_indices[:k]]
+    if batch_index == 1:
+        offset = min(k, n - k)
+    elif batch_index % 2 == 0:
+        offset = max(1, (n - k) // 2)
+    else:
+        offset = min(k, n - k)
+    return [int(i) for i in ordered_indices[offset:offset + k]]
+
+
+def varied_length_scored_probe_batches(
+    with_prompt: Sequence[tuple[Sequence[int], Sequence[int]]],
+    size: int,
+    batch_index: int,
+) -> list[list[int]]:
+    """Select scoring probe batch(es) for `batch_index` (issue #1358, #1359).
+
+    `batch_index == 0` runs the worst-case batch(es) covering both longest total length and longest answer length;
+    subsequent indices shift to varied-length bands so consecutive batches exercise fragmentation and transient
+    allocator peaks.
+    """
+    if batch_index <= 0:
+        return worst_case_scored_probe_batches(with_prompt, size)
+    total_order = order_scored_items_by_token_length(with_prompt)
+    batch = varied_length_prompt_probe_batch(total_order, size, batch_index)
+    return [batch] if batch else []
+
+
+def _probe_accepts_batch_index(run_probe: Callable[..., Any]) -> bool:
+    """True when `run_probe` accepts `(size, batch_index)` rather than only `(size,)`."""
+    try:
+        params = list(inspect.signature(run_probe).parameters.values())
+    except (TypeError, ValueError):
+        return False
+    positional = 0
+    for p in params:
+        if p.kind == inspect.Parameter.VAR_POSITIONAL:
+            return True
+        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD):
+            positional += 1
+    return positional >= 2
+
+
 def search_quality_batch_size(
-    run_probe: Callable[[int], Any],
+    run_probe: Callable[..., Any],
     *,
     n_samples: int,
     scope: str,
@@ -171,13 +239,20 @@ def search_quality_batch_size(
     release: Callable[[Any], Any] | None = None,
     clear: Callable[[], Any] | None = None,
     probe_strategy: str = "longest_first",
+    probe_batches: int = QUALITY_PROBE_BATCHES,
+    final_confirm_batches: int = QUALITY_FINAL_CONFIRM_BATCHES,
 ) -> dict[str, Any]:
-    """Probe response-quality batch sizes from 1 upward and adopt the largest size that did not OOM (issue #1357).
+    """Probe response-quality batch sizes from 1 upward and adopt the largest size that did not OOM
+    (issues #1357, #1358, #1359).
 
-    Stops at the first OOM and returns the previous passing size. Raises `QualityBatchOutOfMemory` only when even
-    the smallest candidate (`1`) fails with OOM so the caller can fall back cleanly. Non-OOM errors are re-raised
-    immediately after releasing any offloaded weights left on the device.
+    Runs `probe_batches` (default 2) consecutive batches per candidate size without clearing cache between them to
+    catch allocator fragmentation and transient release/allocation overlap, then runs `final_confirm_batches`
+    (default 1) additional confirmation batch(es) on the adopted size (stepping down if confirmation OOMs).
+    Raises `QualityBatchOutOfMemory` only when even the smallest candidate (`1`) fails with OOM. Non-OOM errors
+    are re-raised immediately after releasing any offloaded weights left on the device.
     """
+    per_size = max(int(probe_batches), 1)
+    confirm_count = max(int(final_confirm_batches), 0)
     candidates = quality_batch_steps(n_samples, steps=steps)
     if not candidates:
         return {
@@ -189,21 +264,24 @@ def search_quality_batch_size(
             "oom_at": None,
             "reused": False,
             "probe_strategy": probe_strategy,
+            "probe_batches_per_size": per_size,
+            "final_confirm_batches": confirm_count,
         }
 
     from ..cuda_oom import clear_exception_frames
 
-    adopted: int | None = None
-    tried: list[int] = []
-    oom_at: int | None = None
-    oom_error: str | None = None
-    for size in candidates:
-        tried.append(size)
+    takes_index = _probe_accepts_batch_index(run_probe)
+
+    def _run_sequence(size: int, batch_indices: Sequence[int]) -> tuple[bool, str | None]:
         failed_oom = False
-        oom_msg = ""
+        oom_msg: str | None = None
         try:
-            run_probe(size)
-        except Exception as exc:  # noqa: BLE001 - OOM stops the step-up search; other errors propagate
+            for b_idx in batch_indices:
+                if takes_index:
+                    run_probe(size, b_idx)
+                else:
+                    run_probe(size)
+        except Exception as exc:  # noqa: BLE001 - OOM stops this size; other errors propagate
             if not is_quality_oom(exc):
                 cleanup_quality_oom(model, release=release, clear=clear)
                 raise
@@ -214,11 +292,42 @@ def search_quality_batch_size(
         if failed_oom:
             # Cleanup runs outside the `except` block so local traceback references no longer pin VRAM.
             cleanup_quality_oom(model, release=release, clear=clear)
-            oom_at = size
-            oom_error = oom_msg
-            break
-        adopted = size
+            return False, oom_msg
+        return True, None
 
+    passed: list[int] = []
+    tried: list[int] = []
+    oom_at: int | None = None
+    oom_error: str | None = None
+    for size in candidates:
+        tried.append(size)
+        ok, err = _run_sequence(size, range(per_size))
+        if not ok:
+            oom_at = size
+            oom_error = err
+            break
+        passed.append(size)
+
+    # Confirm the final adopted candidate with additional batch(es) so it is validated across `per_size +
+    # confirm_count` (default 3) consecutive batches (issue #1359). If an earlier larger candidate or confirmation
+    # OOMed and reset the allocator via cleanup, rerun the full `0 .. per_size + confirm_count - 1` sequence on the
+    # fallback candidate so every length band and full consecutive depth are verified (PR #1359 codex round 1).
+    final_confirm_oom_at: list[int] = []
+    cleaned_since_last = oom_at is not None
+    while passed and confirm_count > 0:
+        cand = passed[-1]
+        extra = list(range(per_size, per_size + confirm_count))
+        seq = list(range(per_size + confirm_count)) if cleaned_since_last else extra
+        ok, err = _run_sequence(cand, seq)
+        if ok:
+            break
+        final_confirm_oom_at.append(cand)
+        oom_at = cand
+        oom_error = err
+        cleaned_since_last = True
+        passed.pop()
+
+    adopted = passed[-1] if passed else None
     if adopted is None:
         record: dict[str, Any] = {
             "scope": scope,
@@ -230,7 +339,11 @@ def search_quality_batch_size(
             "oom_error": oom_error,
             "reused": False,
             "probe_strategy": probe_strategy,
+            "probe_batches_per_size": per_size,
+            "final_confirm_batches": confirm_count,
         }
+        if final_confirm_oom_at:
+            record["final_confirm_oom_at"] = final_confirm_oom_at
         raise QualityBatchOutOfMemory(
             f"response-quality batch size search ({scope}) ran out of memory even at batch_size={oom_at}: {oom_error}",
             record=record,
@@ -245,9 +358,13 @@ def search_quality_batch_size(
         "oom_at": oom_at,
         "reused": False,
         "probe_strategy": probe_strategy,
+        "probe_batches_per_size": per_size,
+        "final_confirm_batches": confirm_count,
     }
     if oom_error is not None:
         out["oom_error"] = oom_error
+    if final_confirm_oom_at:
+        out["final_confirm_oom_at"] = final_confirm_oom_at
     return out
 
 

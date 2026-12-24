@@ -3371,26 +3371,32 @@ class StrengthSearch:
                 order_prompts_by_token_length,
                 prepare_scored_items,
                 score_responses,
-                worst_case_scored_probe_batches,
+                varied_length_prompt_probe_batch,
+                varied_length_scored_probe_batches,
             )
             from ..generation import render_prompts
 
             reader = self._quality_reader()
             prompts = list(self.benign.prompts)
             gen_order = order_prompts_by_token_length(self.tokenizer, prompts)
-            gen_probe_prompts = [prompts[i] for i in gen_order]
             gen_key = self._quality_batch_scope_key(
                 "reference_generation", reader, prompts, budget=int(self.max_new_tokens),
             )
+
+            def _probe_ref_gen(size: int, batch_index: int) -> None:
+                idxs = varied_length_prompt_probe_batch(gen_order, size, batch_index)
+                batch_prompts = [prompts[i] for i in idxs]
+                base_greedy_continuations(
+                    reader, self.tokenizer,
+                    PromptSet(name=self.benign.name, prompts=batch_prompts),
+                    max_new_tokens=self.max_new_tokens, batch_size=size,
+                )
+
             gen_batch = self._resolve_quality_batch_size(
                 scope="reference_generation",
                 scope_key=gen_key,
                 n_samples=len(prompts),
-                run_probe=lambda size: base_greedy_continuations(
-                    reader, self.tokenizer,
-                    PromptSet(name=self.benign.name, prompts=gen_probe_prompts[:size]),
-                    max_new_tokens=self.max_new_tokens, batch_size=size,
-                ),
+                run_probe=_probe_ref_gen,
                 reader=reader,
             )
             refs = base_greedy_continuations(reader, self.tokenizer, self.benign,
@@ -3405,8 +3411,8 @@ class StrengthSearch:
                 "reference_score", reader, prompts, read=read, budget=int(self.max_new_tokens),
             )
 
-            def _probe_ref_score(size: int) -> None:
-                for batch_idxs in worst_case_scored_probe_batches(with_prompt, size):
+            def _probe_ref_score(size: int, batch_index: int) -> None:
+                for batch_idxs in varied_length_scored_probe_batches(with_prompt, size, batch_index):
                     bp = [prompts[scored_at[k]] for k in batch_idxs]
                     bt = [texts[scored_at[k]] for k in batch_idxs]
                     score_responses(reader, self.tokenizer, bp, bt, read=read, batch_size=size)
@@ -3444,7 +3450,7 @@ class StrengthSearch:
             quality_gate,
             score_responses,
             unreadable_template,
-            worst_case_scored_probe_batches,
+            varied_length_scored_probe_batches,
         )
 
         gated = self.response_nll_gate is not None or self.response_pmi_gate is not None
@@ -3500,12 +3506,13 @@ class StrengthSearch:
 
                     def _probe_trial_score(
                         size: int,
+                        batch_index: int,
                         _wp=with_prompt,
                         _sa_idx=scored_at,
                         _pl=p_list,
                         _al=a_list,
                     ) -> None:
-                        for batch_idxs in worst_case_scored_probe_batches(_wp, size):
+                        for batch_idxs in varied_length_scored_probe_batches(_wp, size, batch_index):
                             bp = [_pl[_sa_idx[k]] for k in batch_idxs]
                             ba = [_al[_sa_idx[k]] for k in batch_idxs]
                             score_responses(reader, self.tokenizer, bp, ba, read=read, batch_size=size)
