@@ -221,9 +221,9 @@ def test_scope_isolation_and_within_scope_reuse(tiny_model_and_tokenizer, monkey
     assert first["batch_size_search"]["benign"]["reused"] is False
     assert search.batch_size == 64
 
-    # Second call on the same scopes reuses cached batch sizes without probing again.
+    # Second call on the same scopes with answers within the cached token length reuses cached batch sizes.
     score_calls.clear()
-    second = search._read_response_quality(["ans two"] * 16, ["ans two"] * 16)
+    second = search._read_response_quality(["ans"] * 16, ["ans"] * 16)
     assert second is not None
     assert second["batch_size_search"]["harmful"]["batch_size"] == 2
     assert second["batch_size_search"]["harmful"]["reused"] is True
@@ -231,10 +231,17 @@ def test_scope_isolation_and_within_scope_reuse(tiny_model_and_tokenizer, monkey
     assert second["batch_size_search"]["benign"]["reused"] is True
     assert score_calls == [("harmful", 16, 2), ("benign", 16, 8)]
 
+    # When a later trial produces longer answers than the cached search observed, re-probe instead of reusing.
+    score_calls.clear()
+    longer = search._read_response_quality(["the cat sat on the mat " * 6] * 16, ["ans"] * 16)
+    assert longer is not None
+    assert longer["batch_size_search"]["harmful"]["reused"] is False
+    assert longer["batch_size_search"]["benign"]["reused"] is True
+
     # Changing the generation budget (e.g., two-stage rescore) must not reuse the short-budget cache.
     search.max_new_tokens = 12
     score_calls.clear()
-    third = search._read_response_quality(["longer ans"] * 16, ["longer ans"] * 16)
+    third = search._read_response_quality(["ans"] * 16, ["ans"] * 16)
     assert third is not None
     assert third["batch_size_search"]["harmful"]["reused"] is False
     assert third["batch_size_search"]["benign"]["reused"] is False
