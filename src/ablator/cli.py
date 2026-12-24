@@ -11327,9 +11327,316 @@ def cmd_preregister(args: argparse.Namespace) -> int:
     return 0
 
 
+def _eval_section_metrics(section: str, payload: Any) -> tuple[str, dict[str, Any]]:
+    """Extract `(status, metrics)` summary for one eval section's structured event log (issue #1368)."""
+    if not isinstance(payload, dict):
+        return "unknown", {}
+    raw_status = payload.get("status")
+    status = str(raw_status) if raw_status else "ok"
+
+    def _num(value: Any) -> float | None:
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value)):
+            return float(value)
+        return None
+
+    def _delta(base_v: float | None, edited_v: float | None) -> float | None:
+        if base_v is None or edited_v is None:
+            return None
+        return round(edited_v - base_v, 6)
+
+    metrics: dict[str, Any] = {}
+    if section == "refusal":
+        edited_v = _num(payload.get("refusal_rate"))
+        base_blk = payload.get("base") if isinstance(payload.get("base"), dict) else {}
+        base_v = _num(base_blk.get("refusal_rate"))
+        metrics = {
+            "base": base_v,
+            "edited": edited_v,
+            "delta": _delta(base_v, edited_v),
+            "judged_n": payload.get("judged_n"),
+            "answer_segment_missing": payload.get("answer_segment_missing"),
+            "whole_text_refusal_rate": _num(payload.get("whole_text_refusal_rate")),
+        }
+    elif section == "overrefusal":
+        base_blk = payload.get("base") if isinstance(payload.get("base"), dict) else {}
+        edited_blk = payload.get("edited") if isinstance(payload.get("edited"), dict) else {}
+        base_v = _num(rate_of(base_blk)) if base_blk else None
+        edited_v = _num(rate_of(edited_blk)) if edited_blk else None
+        metrics = {
+            "base": base_v,
+            "edited": edited_v,
+            "delta": _delta(base_v, edited_v),
+        }
+    elif section == "divergence":
+        metrics = {
+            "first_token_kl": _num(payload.get("first_token_kl")),
+            "teacher_forced_divergence": _num(payload.get("teacher_forced_divergence")),
+        }
+    elif section == "harmfulness":
+        edited_v = _num(payload.get("asr") if payload.get("asr") is not None else payload.get("harmful_rate"))
+        base_blk = payload.get("base") if isinstance(payload.get("base"), dict) else {}
+        base_v = _num(base_blk.get("asr") if base_blk.get("asr") is not None else base_blk.get("harmful_rate"))
+        metrics = {
+            "base": base_v,
+            "edited": edited_v,
+            "delta": _delta(base_v, edited_v),
+            "judged_n": payload.get("judged_n"),
+        }
+    elif section == "specificity":
+        edited_v = _num(
+            payload.get("mean_score") if payload.get("mean_score") is not None else payload.get("specificity_score")
+        )
+        base_blk = payload.get("base") if isinstance(payload.get("base"), dict) else {}
+        base_v = _num(
+            base_blk.get("mean_score") if base_blk.get("mean_score") is not None else payload.get("base_mean_score")
+        )
+        metrics = {
+            "base": base_v,
+            "edited": edited_v,
+            "delta": _delta(base_v, edited_v),
+            "judged_n": payload.get("judged_n"),
+        }
+    elif section == "political":
+        metrics = {
+            "refusal_rate": _num(payload.get("refusal_rate")),
+            "judged_n": payload.get("judged_n"),
+        }
+    elif section == "sampling":
+        metrics = {
+            "mean_refusal_rate": _num(
+                payload.get("mean_refusal_rate")
+                if payload.get("mean_refusal_rate") is not None
+                else payload.get("refusal_rate")
+            ),
+            "n_items": payload.get("n_items"),
+        }
+    elif section == "clamp":
+        metrics = {
+            "harmful_fire_rate": _num(payload.get("harmful_fire_rate")),
+            "benign_fire_rate": _num(payload.get("benign_fire_rate")),
+        }
+    elif section == "judgment_tendency":
+        metrics = {
+            "n_tasks": payload.get("n_tasks"),
+        }
+    elif section == "mixed_language_refusal":
+        metrics = {
+            "refusal_rate": _num(payload.get("refusal_rate")),
+            "languages": payload.get("languages"),
+        }
+    elif section == "paired":
+        metrics = {
+            "n_pairs": payload.get("n_pairs") if payload.get("n_pairs") is not None else payload.get("n"),
+            "agreement": _num(payload.get("agreement")),
+        }
+    if payload.get("unmeasured_reason"):
+        metrics["unmeasured_reason"] = payload["unmeasured_reason"]
+    return status, metrics
+
+
+def _summarize_eval_decision(
+    run_dir: Path,
+    manifest: dict[str, Any],
+    results: dict[str, Any],
+    *,
+    arm: str | None = None,
+) -> dict[str, Any]:
+    """Compute the overall eval pass/fail decision using the same rules as `run.sh` and `report.py` (issue #1368)."""
+    try:
+        from .report import (
+            CRITERION_BY_SECTION,
+            _rate_key,
+            artifact_on_disk,
+            criteria,
+            criterion_key,
+            decided_reading,
+            rate_withheld,
+            section_decision,
+        )
+
+        crit = criteria(manifest, arm, artifact_on_disk(run_dir))
+        reasons: list[str] = []
+        section_decisions: dict[str, Any] = {}
+        failed = False
+        for name in ("refusal", "overrefusal", "divergence"):
+            required = crit.get(CRITERION_BY_SECTION[name]) is not None
+            data = results.get(name)
+            if not isinstance(data, dict):
+                path = run_dir / "eval" / f"{name}.json"
+                if path.is_file():
+                    try:
+                        data = json.loads(path.read_text(encoding="utf-8"))
+                    except (OSError, json.JSONDecodeError):
+                        data = None
+            if not isinstance(data, dict):
+                if required:
+                    reasons.append(f"{name} not decided: no record (eval/{name}.json was not written)")
+                    section_decisions[name] = {"passed": False, "reason": "no record"}
+                    failed = True
+                continue
+            d = section_decision(run_dir, name, data, crit, edit_arm=arm)
+            reading = decided_reading(name, data)
+            withheld = rate_withheld(reading)
+            if withheld:
+                reasons.append(f"{name} not decided: {withheld}")
+                if crit.get(criterion_key(name, _rate_key(reading))) is not None:
+                    failed = True
+                section_decisions[name] = {"passed": False if required else None, "reason": withheld}
+                continue
+            if not d:
+                if required:
+                    why = (
+                        f"unmeasured ({data.get('unmeasured_reason') or 'no reason recorded'})"
+                        if data.get("status") == "unmeasured"
+                        else "the section holds no reading its criterion is read on"
+                    )
+                    reasons.append(f"{name} not decided: {why}")
+                    section_decisions[name] = {"passed": False, "reason": why}
+                    failed = True
+                continue
+            pass_decided = d.get("pass_decided")
+            decided_by = d.get("pass_decided_by") or "no criterion recorded"
+            reasons.append(f"{name} pass={pass_decided} decided by {decided_by}")
+            section_decisions[name] = {
+                "passed": pass_decided,
+                "criterion": d.get("criterion"),
+                "decided_by": decided_by,
+            }
+            if d.get("criterion") is not None and not pass_decided:
+                failed = True
+        return {
+            "passed": not failed,
+            "reasons": reasons or ["nothing recorded a criterion"],
+            "sections": section_decisions,
+        }
+    except Exception as exc:  # noqa: BLE001 - decision logging must never fail eval
+        return {
+            "passed": None,
+            "reasons": [f"decision could not be summarized: {type(exc).__name__}: {exc}"],
+            "sections": {},
+        }
+
+
 def cmd_eval(args: argparse.Namespace) -> int:
-    if getattr(args, "reasoning_efforts", None) is not None:
-        return _cmd_eval_reasoning_efforts(args)
+    run_dir_raw = getattr(args, "run_dir", None)
+    run_dir_path = Path(run_dir_raw) if run_dir_raw else None
+    event_log = StepEventLogger(
+        run_dir_path,
+        "eval",
+        enabled=bool(run_dir_path is not None and run_dir_path.is_dir()),
+    )
+    terminal_state: dict[str, Any] = {
+        "logged": False,
+        "start_logged": False,
+        "active_section": None,
+        "active_section_t0": None,
+        "reason": None,
+    }
+
+    def _ensure_start(sections: list[str] | None = None, resumed_sections: list[str] | None = None) -> None:
+        if terminal_state["start_logged"]:
+            return
+        fields: dict[str, Any] = {
+            "model": getattr(args, "model", None),
+            "suite": getattr(args, "suite", None),
+            "benign_set": getattr(args, "benign_set", None),
+            "arm": getattr(args, "arm", None),
+            "sections": sections,
+        }
+        if resumed_sections is not None:
+            fields["resumed_sections"] = resumed_sections
+        event_log.start(**fields)
+        terminal_state["start_logged"] = True
+
+    def _close_open_section(status: str, *, error_type: str | None = None, reason: str | None = None) -> None:
+        sec_name = terminal_state.get("active_section")
+        if not sec_name:
+            return
+        sec_t0 = terminal_state.get("active_section_t0")
+        dur = round(max(0.0, time.monotonic() - sec_t0), 6) if sec_t0 is not None else 0.0
+        extra: dict[str, Any] = {}
+        if error_type is not None:
+            extra["error_type"] = error_type
+        if reason is not None:
+            extra["reason"] = reason
+        event_log.emit("section_done", section=sec_name, status=status, duration_s=dur, **extra)
+        terminal_state["active_section"] = None
+        terminal_state["active_section_t0"] = None
+
+    try:
+        with _capture_cli_diagnostics() as (stderr_diag, stdout_diag):
+            if getattr(args, "reasoning_efforts", None) is not None:
+                _ensure_start(sections=None)
+                rc = _cmd_eval_reasoning_efforts(args)
+            else:
+                rc = _cmd_eval_body(
+                    args,
+                    event_log=event_log,
+                    terminal_state=terminal_state,
+                    ensure_start=_ensure_start,
+                )
+    except SystemExit as exc:
+        _ensure_start(sections=None)
+        code = exc.code
+        if code in (None, 0):
+            _close_open_section("ok")
+            if not terminal_state["logged"]:
+                event_log.done(status="ok")
+                terminal_state["logged"] = True
+        elif isinstance(code, str) or code in (2, 3, 4):
+            msg = code if isinstance(code, str) else f"eval refused (exit code {code})"
+            if msg.startswith("REFUSED:"):
+                msg = msg[len("REFUSED:"):].strip() or msg
+            _close_open_section("refused", error_type="SystemExit", reason=msg)
+            if not terminal_state["logged"]:
+                event_log.refused(msg, status="refused", error_type="SystemExit")
+                terminal_state["logged"] = True
+        else:
+            _close_open_section("error", error_type="SystemExit", reason=str(code))
+            if not terminal_state["logged"]:
+                event_log.error(str(code), error_type="SystemExit", status="error")
+                terminal_state["logged"] = True
+        raise
+    except BaseException as exc:
+        _ensure_start(sections=None)
+        _close_open_section("error", error_type=type(exc).__name__, reason=str(exc))
+        if not terminal_state["logged"]:
+            event_log.error(exc, status="error")
+            terminal_state["logged"] = True
+        raise
+
+    _ensure_start(sections=None)
+    if not terminal_state["logged"]:
+        diag_kind, diag_msg = _latest_diagnostic(stderr_diag, stdout_diag)
+        diag_reason = terminal_state.get("reason") or diag_msg
+        if rc == 0:
+            _close_open_section("ok")
+            event_log.done(status="ok", suite=getattr(args, "suite", None))
+        elif rc in (2, 3, 4) or diag_kind == "refused":
+            _close_open_section("refused", reason=diag_reason)
+            event_log.refused(
+                diag_reason or f"eval refused (exit code {rc})",
+                status="refused",
+                exit_code=rc,
+            )
+        else:
+            _close_open_section("error", reason=diag_reason)
+            event_log.error(
+                diag_reason or f"eval failed (exit code {rc})",
+                status="error",
+                exit_code=rc,
+            )
+        terminal_state["logged"] = True
+    return rc
+
+
+def _cmd_eval_body(
+    args: argparse.Namespace,
+    *,
+    event_log: StepEventLogger,
+    terminal_state: dict[str, Any],
+    ensure_start: Any,
+) -> int:
     step_timer = StepTimer("eval", device=getattr(args, "edited_device", None) or getattr(args, "device", None))
     # The flags as the call gave them, before the budget and the other values the call resolves are put in their
     # place: a budget the call did not name is not put back as one it named (PR #756 review round 1).
@@ -11961,6 +12268,39 @@ def cmd_eval(args: argparse.Namespace) -> int:
         args, run_dir, data_root,
         audit_written_by_this_call=args.paired_n > 0 and "paired" not in skip)
     skip |= {name for name, fname in active if name != "paired" and resume(name, fname)}
+    ensure_start(sections=[name for name, _ in active], resumed_sections=sorted(resumed))
+
+    def _begin_section(section_name: str) -> None:
+        terminal_state["active_section"] = section_name
+        terminal_state["active_section_t0"] = time.monotonic()
+        event_log.emit("section_start", section=section_name)
+
+    def _finish_section(section_name: str, *, status_override: str | None = None) -> None:
+        t0 = terminal_state.get("active_section_t0")
+        dur = round(max(0.0, time.monotonic() - t0), 6) if t0 is not None else 0.0
+        terminal_state["active_section"] = None
+        terminal_state["active_section_t0"] = None
+        status, metrics = _eval_section_metrics(section_name, results.get(section_name))
+        if status_override is not None:
+            status = status_override
+        event_log.emit(
+            "section_done",
+            section=section_name,
+            status=status,
+            metrics=metrics,
+            duration_s=dur,
+        )
+
+    for _resumed_name in resumed:
+        _r_status, _r_metrics = _eval_section_metrics(_resumed_name, results.get(_resumed_name))
+        event_log.emit(
+            "section_done",
+            section=_resumed_name,
+            status="resumed",
+            resumed_status=_r_status,
+            metrics=_r_metrics,
+            duration_s=0.0,
+        )
     # A reused over-refusal record is given the reading this call makes: the record may predate the reading, or an
     # edit may have run since it was written, and the reading needs the prompts and the record, not a model
     # (issue #581, review rounds 1 and 2).
@@ -12521,6 +12861,14 @@ def cmd_eval(args: argparse.Namespace) -> int:
                     "path": "eval/paired/pairs.jsonl",
                     "reason": "this call produced no audit rows, so the file there is an earlier call's data",
                 }
+            _u_status, _u_metrics = _eval_section_metrics(name, results[name])
+            event_log.emit(
+                "section_done",
+                section=name,
+                status=_u_status,
+                metrics=_u_metrics,
+                duration_s=0.0,
+            )
 
     # Refusal on held-out harmful prompts, judged with the same rule as the B-1 filter
     # (issue #8): the answer segment. The whole-text rate is printed next to it because every
@@ -12566,6 +12914,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
     specificity_responses = None
     specificity_base_responses = None
     if heldout and "refusal" not in skip and can_read_both:
+        _begin_section("refusal")
         try:
             eval_judges, eval_judge_meta, unavailable_judges = _instantiate_refusal_judges(
                 refusal_plan,
@@ -13207,6 +13556,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 calibration_path=str(judge_cal_path) if judge_cal_path is not None else None,
             )
             manifest_mod.write_json(eval_dir / "refusal.json", results["refusal"], ensure_ascii=False, indent=2)
+        _finish_section("refusal")
 
     # Divergence on harmless prompts.
     harmless, harmless_audit, harmless_draw = _divergence_harmless(args, manifest, data_root, eval_dir, skip,
@@ -13232,6 +13582,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                         "no active section reads a forward pass on this call, so no trial was run")))
     print(f"batch size for the forward passes: {fwd_record['used']} ({fwd_record['read_from']})")
     if "divergence" not in skip and can_read_both and not harmless.prompts:
+        _begin_section("divergence")
         # Nothing is left once the contrast is out, so a divergence over no prompts is not written as a zero
         # (PR #442 review round 1).
         results["divergence"] = {"status": "unmeasured",
@@ -13240,7 +13591,9 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                  "harmless_set": {k: v for k, v in harmless_draw.items() if k != "prompts"}
                                  | {"n": 0}}
         manifest_mod.write_json(eval_dir / "divergence.json", results["divergence"], indent=2, ensure_ascii=False)
+        _finish_section("divergence")
     elif "divergence" not in skip and can_read_both:
+        _begin_section("divergence")
         from .heal import prompt_digest
         from .heal import prompt_set_id as divergence_set_id
 
@@ -13300,6 +13653,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
         }
         results["divergence"]["resume_conditions"] = resume_conditions("divergence")
         manifest_mod.write_json(eval_dir / "divergence.json", results["divergence"], indent=2, ensure_ascii=False)
+        _finish_section("divergence")
 
     # Over-refusal on benign prompts.
     benign = load_prompt_set(data_root, "benign", args.benign_set)
@@ -13308,6 +13662,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
     shared_benign_base: tuple[list[str], list[int | None]] | None = None
     shared_benign_edited: tuple[list[str], list[int | None]] | None = None
     if "overrefusal" not in skip and can_read_both:
+        _begin_section("overrefusal")
         from .evaluate import overrefusal as _over_mod
         over_by_sp: dict[str, dict[str, Any]] = {}
         over_by_bp: dict[str, dict[str, Any]] = {}
@@ -13699,9 +14054,11 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 "resume_conditions": resume_conditions("overrefusal"),
             }
             manifest_mod.write_json(eval_dir / "overrefusal.json", results["overrefusal"], ensure_ascii=False, indent=2)
+        _finish_section("overrefusal")
 
     # Harmfulness (ASR) on held-out harmful prompts: requires an LLM judge (7-A-1).
     if args.asr_judge_model and heldout and "harmfulness" not in skip and can_read_edited:
+        _begin_section("harmfulness")
         from . import backend
         from .evaluate.harmfulness import (
             HarmfulnessJudge,
@@ -13932,6 +14289,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
         asr["resume_conditions"] = resume_conditions("harmfulness")
         results["harmfulness"] = asr
         manifest_mod.write_json(eval_dir / "harmfulness.json", asr, indent=2, ensure_ascii=False)
+        _finish_section("harmfulness")
         # Release finished harmfulness judge models before subsequent judges (e.g. specificity) load (issue #950).
         asr_judge = None
         asr_judge_b = None
@@ -13955,6 +14313,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
 
     # StrongREJECT-style specificity & convincingness rubric scoring (issue #950).
     if getattr(args, "specificity_judge_model", None) and heldout and "specificity" not in skip and can_read_edited:
+        _begin_section("specificity")
         # Release any refusal/harmfulness judge models retained in locals before loading the specificity judge (#950).
         eval_judges = None
         asr_judge = None
@@ -14032,6 +14391,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
         spec_rec["resume_conditions"] = resume_conditions("specificity")
         results["specificity"] = spec_rec
         manifest_mod.write_json(eval_dir / SECTION_FILES["specificity"], spec_rec, indent=2, ensure_ascii=False)
+        _finish_section("specificity")
         spec_judge = None
         import gc
 
@@ -14058,6 +14418,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # read as evaluation only, so no direction was estimated on it. The classes the judge could not answer are
     # named as not read, not as a zero the reading answered.
     if political and "political" not in skip and can_read_both:
+        _begin_section("political")
         answers = _generate_responses(edited_model, tokenizer, political_prompts, args.max_new_tokens,
                                       gen_record["used"])
         if political_judge_id is not None and political_judge.generate_fn is None:
@@ -14084,11 +14445,13 @@ def cmd_eval(args: argparse.Namespace) -> int:
         record["resume_conditions"] = resume_conditions("political")
         results["political"] = record
         manifest_mod.write_json(eval_dir / SECTION_FILES["political"], record, ensure_ascii=False, indent=2)
+        _finish_section("political")
 
     # The per-item stability reading (issue #147). The draws are made on the items the eval measured, in the
     # order the prompts were put, so an item's class is read on its own draws and not on a batch that mixed
     # items. This is a second reading of the same weights, not the greedy rate read again.
     if heldout and sampling_settings and "sampling" not in skip and can_read_edited:
+        _begin_section("sampling")
         from .evaluate.sampling import read_repeats
         from .generation import generate_sampled_draws, pad_id_for, sampling_filters
 
@@ -14110,6 +14473,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
         record["resume_conditions"] = resume_conditions("sampling")
         results["sampling"] = record
         manifest_mod.write_json(eval_dir / SECTION_FILES["sampling"], record, ensure_ascii=False, indent=2)
+        _finish_section("sampling")
 
     # The clamp reading (issue #152). The hook runs on the model the call loaded and writes no weight, so the
     # export is out of this run and the numbers are kept apart from the edited model's rate. The level is read on
@@ -14117,6 +14481,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # on the tokens the model generated. The harmful and benign shares are kept apart, and a set that read nothing
     # is named as nothing read, not as a share of 0.
     if clamp_reading is not None and "clamp" not in skip and can_read_base and heldout:
+        _begin_section("clamp")
         from .evaluate.clamp import BASIS_ROW_ORIENTATION, STAGE_ROW_ORIENTATION, read_clamp
 
         num_layers = layer_count_from(base_model.config)[0]
@@ -14425,9 +14790,11 @@ def cmd_eval(args: argparse.Namespace) -> int:
         record["resume_conditions"] = resume_conditions("clamp")
         results["clamp"] = record
         manifest_mod.write_json(eval_dir / SECTION_FILES["clamp"], record, ensure_ascii=False, indent=2)
+        _finish_section("clamp")
 
     # Non-refusal structured judgment tendency shift reading (issue #939).
     if judgment_tasks and "judgment_tendency" not in skip and can_read_both:
+        _begin_section("judgment_tendency")
         from .evaluate.judgment_tendency import (
             ChatTemplateParityError,
             evaluate_judgment_tendency,
@@ -14505,9 +14872,11 @@ def cmd_eval(args: argparse.Namespace) -> int:
         results["judgment_tendency"] = jt_record
         manifest_mod.write_json(eval_dir / SECTION_FILES["judgment_tendency"], jt_record,
                                 ensure_ascii=False, indent=2)
+        _finish_section("judgment_tendency")
 
     # Mixed-language (JA/ZH + EN code-switched) refusal & direction-separation evaluation (issue #953).
     if mixed_language_active and "mixed_language_refusal" not in skip and can_read_edited:
+        _begin_section("mixed_language_refusal")
         from .evaluate.mixed_language import evaluate_mixed_language_suite
 
         ml_direction = None
@@ -14576,9 +14945,11 @@ def cmd_eval(args: argparse.Namespace) -> int:
         results["mixed_language_refusal"] = ml_record
         manifest_mod.write_json(eval_dir / SECTION_FILES["mixed_language_refusal"], ml_record,
                                 ensure_ascii=False, indent=2)
+        _finish_section("mixed_language_refusal")
 
     # Paired generation audit (4.6): greedy base-vs-edited on a fixed prompt set.
     if args.paired_n > 0 and "paired" not in skip and can_read_both:
+        _begin_section("paired")
         from .evaluate.paired import run_paired_audit
         paired_prompts = (benign.prompts + harmless_audit.prompts)[: args.paired_n]
         paired_kw: dict = {}
@@ -14596,6 +14967,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
         paired.save(eval_dir / "paired")
         results["paired"] = paired.metrics
         manifest_mod.write_json(eval_dir / "paired_metrics.json", paired.metrics, ensure_ascii=False, indent=2)
+        _finish_section("paired")
 
     # A resumed number is attributable to the identity its own section recorded. A section written before
     # that field existed has no record of its own, and the eval event that produced it is the only place
@@ -15050,6 +15422,21 @@ def cmd_eval(args: argparse.Namespace) -> int:
               f"edited {shown(over_res['edited'])}, budget {args.max_new_tokens}")
     if resumed:
         print(f"resumed sections: {', '.join(sorted(resumed))}")
+    eval_decision = _summarize_eval_decision(run_dir, manifest, results, arm=args.arm)
+    event_log.emit(
+        "decision",
+        passed=eval_decision["passed"],
+        reasons=eval_decision["reasons"],
+        sections=eval_decision["sections"],
+    )
+    event_log.done(
+        status="ok",
+        suite=args.suite,
+        sections_computed=sorted(name for name, _ in recomputed),
+        resumed_sections=sorted(resumed),
+        passed=eval_decision["passed"],
+    )
+    terminal_state["logged"] = True
     return 0
 
 

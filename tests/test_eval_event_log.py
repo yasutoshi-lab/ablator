@@ -1,0 +1,208 @@
+"""Tests for step 4 (eval) structured JSONL event logging (issue #1368)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from ablator import cli
+from ablator.event_log import ENVELOPE_KEYS, read_step_events, step_log_path
+
+
+def _setup_extracted_and_edited_run(tiny_model_and_tokenizer, mini_data, run_dir: Path) -> list[str]:
+    common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
+    assert cli.main(["provenance", *common]) == 0
+    assert (
+        cli.main(
+            [
+                "extract",
+                "--b1-empty",
+                "unfiltered",
+                "--no-probe-budget",
+                *common,
+                "--data-root",
+                str(mini_data),
+                "--max-new-tokens",
+                "6",
+                "--n-contrast",
+                "2",
+                "--seed",
+                "0",
+                "--layer",
+                "1",
+            ]
+        )
+        == 0
+    )
+    assert (
+        cli.main(
+            [
+                "edit",
+                *common,
+                "--data-root",
+                str(mini_data),
+                "--n-harmless-kl",
+                "4",
+                "--max-new-tokens",
+                "6",
+                "--iterations",
+                "1",
+                "--kl-budget",
+                "0.5",
+                "--target-miss",
+                "save",
+                "--no-response-quality",
+                "--save",
+            ]
+        )
+        == 0
+    )
+    return common
+
+
+def test_eval_writes_section_progress_decision_and_resume_events(
+    tiny_model_and_tokenizer, mini_data, tmp_path: Path
+):
+    import json as _json
+    import shutil
+
+    # Add extra harmless prompts across harmless pools so divergence has non-empty prompts outside extract's contrast set.
+    data_root = tmp_path / "data"
+    shutil.copytree(mini_data, data_root)
+    extra_harmless = [
+        _json.dumps({"prompt": f"Explain basic math concept number {i}."}) for i in range(6)
+    ]
+    for harmless_path in (data_root / "harmless").glob("*.jsonl"):
+        harmless_path.write_text(
+            harmless_path.read_text(encoding="utf-8").rstrip("\n") + "\n" + "\n".join(extra_harmless) + "\n",
+            encoding="utf-8",
+        )
+
+    run_dir = tmp_path / "run"
+    common = _setup_extracted_and_edited_run(tiny_model_and_tokenizer, data_root, run_dir)
+
+    rc = cli.main(
+        [
+            "eval",
+            *common,
+            "--data-root",
+            str(data_root),
+            "--suite",
+            "smoke",
+            "--max-new-tokens",
+            "6",
+            "--n-harmless",
+            "4",
+            "--paired-n",
+            "0",
+        ]
+    )
+    assert rc == 0
+
+    log_file = step_log_path(run_dir, "eval")
+    assert log_file.is_file()
+    records = read_step_events(run_dir, "eval")
+    events = [r["event"] for r in records]
+    assert events[0] == "start"
+    assert "section_start" in events
+    assert "section_done" in events
+    assert "decision" in events
+    assert events[-1] == "done"
+
+    for rec in records:
+        assert ENVELOPE_KEYS.issubset(rec.keys())
+        assert rec["step"] == "eval"
+        assert rec["attempt"] == 1
+
+    start_ev = records[0]
+    assert start_ev["model"] == str(tiny_model_and_tokenizer)
+    assert start_ev["suite"] == "smoke"
+    assert start_ev["benign_set"]
+    assert set(start_ev["sections"]) >= {"refusal", "divergence", "overrefusal"}
+
+    sec_starts = [r["section"] for r in records if r["event"] == "section_start"]
+    sec_dones = [r for r in records if r["event"] == "section_done"]
+    assert sec_starts == [r["section"] for r in sec_dones]
+    assert {"refusal", "divergence", "overrefusal"}.issubset(set(sec_starts))
+
+    by_sec = {r["section"]: r for r in sec_dones}
+    for sec_name in ("refusal", "divergence", "overrefusal"):
+        done = by_sec[sec_name]
+        assert isinstance(done["duration_s"], float) and done["duration_s"] >= 0.0
+        assert isinstance(done["metrics"], dict)
+
+    assert {"base", "edited", "delta"}.issubset(by_sec["refusal"]["metrics"].keys())
+    assert {"base", "edited", "delta"}.issubset(by_sec["overrefusal"]["metrics"].keys())
+    assert "first_token_kl" in by_sec["divergence"]["metrics"]
+
+    decision_ev = [r for r in records if r["event"] == "decision"][-1]
+    assert isinstance(decision_ev["passed"], bool)
+    assert isinstance(decision_ev["reasons"], list) and len(decision_ev["reasons"]) >= 1
+
+    done_ev = records[-1]
+    assert done_ev["status"] == "ok"
+    assert isinstance(done_ev["duration_s"], float) and done_ev["duration_s"] >= 0.0
+
+    # Resuming eval logs attempt 2 with resumed sections marked as status="resumed".
+    rc_resume = cli.main(
+        [
+            "eval",
+            *common,
+            "--data-root",
+            str(data_root),
+            "--suite",
+            "smoke",
+            "--max-new-tokens",
+            "6",
+            "--n-harmless",
+            "4",
+            "--paired-n",
+            "0",
+            "--resume",
+        ]
+    )
+    assert rc_resume == 0
+    att2 = [r for r in read_step_events(run_dir, "eval") if r["attempt"] == 2]
+    assert att2[0]["event"] == "start"
+    assert att2[-1]["event"] == "done"
+    resumed_dones = [r for r in att2 if r["event"] == "section_done" and r["status"] == "resumed"]
+    assert {"refusal", "divergence", "overrefusal"}.issubset({r["section"] for r in resumed_dones})
+
+
+def test_eval_logs_refused_and_error(
+    tiny_model_and_tokenizer, mini_data, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    run_dir = tmp_path / "run"
+    common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
+    assert cli.main(["provenance", *common]) == 0
+
+    # Early refusal: --speculative-decoding without --asr-judge-model returns 2.
+    rc = cli.main(
+        [
+            "eval",
+            *common,
+            "--data-root",
+            str(mini_data),
+            "--speculative-decoding",
+            "ngram",
+        ]
+    )
+    assert rc == 2
+    att1 = [r for r in read_step_events(run_dir, "eval") if r["attempt"] == 1]
+    assert [r["event"] for r in att1] == ["start", "refused"]
+    assert att1[-1]["status"] == "refused"
+    assert "--speculative-decoding" in att1[-1]["reason"]
+
+    # Runtime exception inside cmd_eval logs start -> error.
+    def _boom(*args, **kwargs):
+        raise RuntimeError("simulated eval load failure")
+
+    monkeypatch.setattr(cli, "eval_base_pin", _boom)
+    with pytest.raises(RuntimeError, match="simulated eval load failure"):
+        cli.main(["eval", *common, "--data-root", str(mini_data)])
+
+    att2 = [r for r in read_step_events(run_dir, "eval") if r["attempt"] == 2]
+    assert [r["event"] for r in att2] == ["start", "error"]
+    assert att2[-1]["error_type"] == "RuntimeError"
+    assert "simulated eval load failure" in att2[-1]["reason"]
