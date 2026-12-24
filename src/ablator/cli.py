@@ -4257,7 +4257,7 @@ def _default_weighted_decision(args: argparse.Namespace, *, any_select_weight: b
     return True, None
 
 
-RUNNER_DEFAULT_KEYS = ("kl-budget", "batch-size", "moe-experts", "target-miss", "rank-order", "boundary-rays",
+RUNNER_DEFAULT_KEYS = ("batch-size", "moe-experts", "target-miss", "rank-order", "boundary-rays",
                        "boundary-refine", "layer-gradient-steps", "bisect-floor-first", "base-reading")
 
 

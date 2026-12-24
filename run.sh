@@ -82,7 +82,8 @@ Edit defaults (issue #1348): the values run.sh hands edit when the call names no
 same flag in --edit-args, overrides it; naming one item both ways is refused. A default that the rest of the call
 cannot be combined with (for example --boundary-rays with --edit-args "--search-sampler tpe") is dropped by edit
 with a note instead of refusing the run; a value named here is not dropped.
-  --kl-budget <x>           first-token KL budget (default 0.3; edit reads configs/edit/default.yaml when unnamed)
+  --kl-budget <x>           first-token KL budget; unnamed, edit reads search.kl_budget from the configs dir it
+                            runs with (0.3 in configs/edit/default.yaml)
   --batch-size <n>          default 64
   --moe-experts <scope>     default all
   --target-miss <rule>      default save (refuse: fail without saving when the target is missed)
@@ -124,8 +125,11 @@ declare -A PHASE_EDITED_DEVICE=()
 BASE_READING=""
 # The edit's defaults (issue #1348): what run.sh hands edit when the call names nothing. A run.sh option names its
 # own value, a flag in --edit-args stays the edit's, and naming one item both ways is refused.
-EDIT_DEFAULT_KEYS=(kl-budget batch-size moe-experts target-miss rank-order boundary-rays boundary-refine layer-gradient-steps)
-declare -A EDIT_DEFAULT=([kl-budget]=0.3 [batch-size]=64 [moe-experts]=all [target-miss]=save [rank-order]=screen
+# The KL budget is not among them: edit reads it from the configs dir it runs with (0.3 in configs/edit), so a
+# custom --config-root keeps its own budget; run.sh passes --kl-budget only when the call names it (PR #1351 codex
+# review round 1).
+EDIT_DEFAULT_KEYS=(batch-size moe-experts target-miss rank-order boundary-rays boundary-refine layer-gradient-steps)
+declare -A EDIT_DEFAULT=([batch-size]=64 [moe-experts]=all [target-miss]=save [rank-order]=screen
                          [boundary-rays]=5 [boundary-refine]=2 [layer-gradient-steps]=20)
 declare -A EDIT_GIVEN=()
 EDIT_BISECT_FLOOR_FIRST=1
@@ -381,6 +385,9 @@ edit_default_args() {
   local key value rays_off=0
   local rays="${EDIT_GIVEN[boundary-rays]:-${EDIT_DEFAULT[boundary-rays]}}"
   if ! extra_names_flag edit --boundary-rays && [ "$rays" = 0 ]; then rays_off=1; fi
+  if [ -n "${EDIT_GIVEN[kl-budget]:-}" ] && ! extra_names_flag edit --kl-budget; then
+    EDIT_DEFAULT_ARGS+=(--kl-budget "${EDIT_GIVEN[kl-budget]}")
+  fi
   for key in "${EDIT_DEFAULT_KEYS[@]}"; do
     extra_names_flag edit "--${key}" && continue
     value="${EDIT_GIVEN[$key]:-${EDIT_DEFAULT[$key]}}"

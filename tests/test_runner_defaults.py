@@ -11,7 +11,7 @@ from ablator.config import DEFAULT_KL_BUDGET, search_kl_budget
 
 from tests.test_run_sh import MODEL, commands, records_dir, run_sh
 
-DEFAULT_FLAGS = ("--kl-budget 0.3", "--batch-size 64", "--moe-experts all", "--target-miss save",
+DEFAULT_FLAGS = ("--batch-size 64", "--moe-experts all", "--target-miss save",
                  "--rank-order screen", "--boundary-rays 5", "--boundary-refine 2", "--layer-gradient-steps 20",
                  "--bisect-floor-first", "--base-reading precomputed")
 
@@ -27,6 +27,8 @@ def test_run_sh_hands_edit_the_defaults(tmp_path):
     for flag in DEFAULT_FLAGS:
         assert flag in got["edit"], flag
     assert "--runner-defaults" in got["edit"]
+    # The budget is left to edit, which reads the configs dir it runs with (PR #1351 codex review round 1).
+    assert "--kl-budget" not in got["edit"]
     # eval keeps its own base reading unless the call names one.
     assert "--base-reading" not in got["eval"]
     assert "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True (run.sh default" in proc.stdout
@@ -44,7 +46,7 @@ def test_run_sh_options_override_the_defaults(tmp_path):
                  "--base-reading resident"):
         assert flag in edit, flag
     assert "--bisect-floor-first" not in edit
-    assert "--kl-budget 0.3" not in edit and "--batch-size 64" not in edit
+    assert edit.count("--kl-budget") == 1 and "--batch-size 64" not in edit
     # Values the call named are not handed to edit as run.sh's own defaults, so edit does not drop them.
     assert "--runner-defaults" not in edit
     assert "--base-reading resident" in got["eval"]
@@ -62,7 +64,7 @@ def test_edit_args_override_the_defaults(tmp_path):
     proc, got = _edit(tmp_path, "--edit-args", "--kl-budget=0.2 --batch-size 4 --base-reading resident")
     assert proc.returncode == 0, proc.stderr
     edit = got["edit"]
-    assert "--kl-budget=0.2" in edit and "--kl-budget 0.3" not in edit
+    assert "--kl-budget=0.2" in edit and edit.count("--kl-budget") == 1
     assert "--batch-size 4" in edit and "--batch-size 64" not in edit
     assert edit.count("--base-reading") == 1
     runner = edit.split("--runner-defaults ", 1)[1].split(" ", 1)[0].replace("\\,", ",")
@@ -70,9 +72,15 @@ def test_edit_args_override_the_defaults(tmp_path):
 
 
 def test_a_flag_after_the_separator_is_not_a_flag(tmp_path):
-    proc, got = _edit(tmp_path, "--edit-args", "-- --kl-budget 0.2")
+    proc, got = _edit(tmp_path, "--edit-args", "-- --batch-size 2")
     assert proc.returncode == 0, proc.stderr
-    assert "--kl-budget 0.3" in got["edit"]
+    assert "--batch-size 64" in got["edit"]
+
+
+def test_a_custom_config_root_keeps_its_own_budget(tmp_path):
+    proc, got = _edit(tmp_path, "--edit-args", "--config-root my-configs")
+    assert proc.returncode == 0, proc.stderr
+    assert "--kl-budget" not in got["edit"]
 
 
 def test_naming_one_item_both_ways_is_refused(tmp_path):
@@ -134,6 +142,8 @@ def test_edit_parser_and_sweep_leave_the_budget_unnamed():
     args = parser.parse_args(["edit", "--model", "m", "--run-dir", "r"])
     assert args.kl_budget is None
     assert args.runner_defaults is None
+    # The sweep leaves it unnamed too, so each edit reads its configs dir (PR #1351 agy review round 1).
+    assert parser.parse_args(["sweep", "--model", "m"]).kl_budget is None
 
 
 def _ns(**kw):
@@ -186,4 +196,4 @@ def test_layer_gradient_default_dropped_where_the_edit_refuses_it(kw):
 
 def test_unknown_runner_default_is_refused():
     with pytest.raises(ValueError, match="does not default"):
-        cli._drop_runner_defaults(_ns(runner_defaults="kl-budget,alpha-max"))
+        cli._drop_runner_defaults(_ns(runner_defaults="kl-budget,alpha-max"))  # the budget is left to edit
