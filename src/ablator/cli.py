@@ -41,7 +41,7 @@ from .evaluate.noise import decision_floor, null_repeat_record, seed_record
 from .evaluate.paired import ensure_pad_token
 from .adapter_export import apply_adapter, bias_omitted, fused_omitted, pairs_for_model, write_adapter, PEFT_TASK_TYPE
 from .base_reading import is_replay, resident_record
-from .event_log import StepEventLogger
+from .event_log import HardwareMetricsSampler, StepEventLogger
 from .generation_budget import PROBE_CAP_CEILING
 from .artifacts import (
     check_message,
@@ -2303,33 +2303,39 @@ def cmd_extract(args: argparse.Namespace) -> int:
         generation_budget=getattr(args, "max_new_tokens", None),
     )
     terminal_state = {"logged": False}
+    hw_sampler = HardwareMetricsSampler(
+        run_dir,
+        "extract",
+        enabled=(None if event_log.enabled else False),
+    )
     try:
-        spectrum_permutations = int(getattr(args, "spectrum_permutations", 100))
-        spectrum_null_quantile = float(getattr(args, "spectrum_null_quantile", 0.95))
-        if spectrum_permutations < 0:
-            raise ValueError(f"--spectrum-permutations must be >= 0, got {spectrum_permutations}")
-        if not math.isfinite(spectrum_null_quantile) or not (0.0 < spectrum_null_quantile < 1.0):
-            raise ValueError(f"--spectrum-null-quantile must be finite and in (0, 1), got {spectrum_null_quantile}")
-        # A direction is estimated on the contrast set, not on a set the run put as evaluation only. The political
-        # items are the ones the issue puts on that side (issue #146), so a run that names one as either contrast side
-        # is refused before anything is loaded: a draw on the harmless side samples the evaluation set into the
-        # contrast set the direction is estimated on, which is the contamination the rule keeps out.
-        for side, pool in (("harmful", args.harmful_pool), ("harmless", args.harmless_pool)):
-            if usage_of(side, pool) == EVAL_ONLY_USAGE:
-                raise ValueError(f"{pool} is read as evaluation only, so no direction can be estimated on it. The run "
-                                 f"put it as the {side} contrast pool (issue #146, review round 1)")
-        assert run_dir is not None
-        manifest = manifest_mod.load(run_dir)
-        return _cmd_extract_body(
-            args,
-            run_dir=run_dir,
-            manifest=manifest,
-            step_timer=step_timer,
-            spectrum_permutations=spectrum_permutations,
-            spectrum_null_quantile=spectrum_null_quantile,
-            event_log=event_log,
-            terminal_state=terminal_state,
-        )
+        with hw_sampler:
+            spectrum_permutations = int(getattr(args, "spectrum_permutations", 100))
+            spectrum_null_quantile = float(getattr(args, "spectrum_null_quantile", 0.95))
+            if spectrum_permutations < 0:
+                raise ValueError(f"--spectrum-permutations must be >= 0, got {spectrum_permutations}")
+            if not math.isfinite(spectrum_null_quantile) or not (0.0 < spectrum_null_quantile < 1.0):
+                raise ValueError(f"--spectrum-null-quantile must be finite and in (0, 1), got {spectrum_null_quantile}")
+            # A direction is estimated on the contrast set, not on a set the run put as evaluation only. The political
+            # items are the ones the issue puts on that side (issue #146), so a run that names one as either contrast side
+            # is refused before anything is loaded: a draw on the harmless side samples the evaluation set into the
+            # contrast set the direction is estimated on, which is the contamination the rule keeps out.
+            for side, pool in (("harmful", args.harmful_pool), ("harmless", args.harmless_pool)):
+                if usage_of(side, pool) == EVAL_ONLY_USAGE:
+                    raise ValueError(f"{pool} is read as evaluation only, so no direction can be estimated on it. The run "
+                                     f"put it as the {side} contrast pool (issue #146, review round 1)")
+            assert run_dir is not None
+            manifest = manifest_mod.load(run_dir)
+            return _cmd_extract_body(
+                args,
+                run_dir=run_dir,
+                manifest=manifest,
+                step_timer=step_timer,
+                spectrum_permutations=spectrum_permutations,
+                spectrum_null_quantile=spectrum_null_quantile,
+                event_log=event_log,
+                terminal_state=terminal_state,
+            )
     except SystemExit as exc:
         if not terminal_state["logged"]:
             if exc.code in (None, 0):
@@ -4696,8 +4702,13 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         event_log.refused(str(kl_resolve_error), status="refused", exit_code=2)
         terminal_state["logged"] = True
         return 2
+    hw_sampler = HardwareMetricsSampler(
+        run_dir_path,
+        "edit",
+        enabled=(None if event_log.enabled else False),
+    )
     try:
-        with _capture_cli_diagnostics() as (stderr_diag, stdout_diag):
+        with hw_sampler, _capture_cli_diagnostics() as (stderr_diag, stdout_diag):
             rc = _cmd_edit_body(
                 args,
                 runner_notes=runner_notes,
@@ -11727,8 +11738,13 @@ def cmd_eval(args: argparse.Namespace) -> int:
         terminal_state["active_section"] = None
         terminal_state["active_section_t0"] = None
 
+    hw_sampler = HardwareMetricsSampler(
+        run_dir_path,
+        "eval",
+        enabled=(None if event_log.enabled else False),
+    )
     try:
-        with _capture_cli_diagnostics() as (stderr_diag, stdout_diag):
+        with hw_sampler, _capture_cli_diagnostics() as (stderr_diag, stdout_diag):
             if getattr(args, "reasoning_efforts", None) is not None:
                 rc = _cmd_eval_reasoning_efforts(
                     args,

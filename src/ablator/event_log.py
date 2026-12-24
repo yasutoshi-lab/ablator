@@ -14,6 +14,8 @@ import json
 import math
 import os
 import re
+import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -495,3 +497,529 @@ class StepEventLogger:
         elif err is not None:
             fields.setdefault("reason", str(err))
         return self._emit("error", fields, default_duration_to_elapsed=True)
+
+
+HARDWARE_LOG_STEP = "hardware"
+DEFAULT_HARDWARE_INTERVAL_S = 20.0
+HARDWARE_INTERVAL_ENV = "ABLATOR_HARDWARE_LOG_INTERVAL"
+HARDWARE_ENABLED_ENV = "ABLATOR_HARDWARE_LOG"
+_BYTES_PER_MIB = float(1 << 20)
+_CGROUP_V1_UNLIMITED = 1 << 62
+
+
+def hardware_log_path(run_dir: Path | str) -> Path:
+    """Return `<run-dir>/logs/hardware.jsonl`."""
+    return step_log_path(run_dir, HARDWARE_LOG_STEP)
+
+
+def read_hardware_metrics(run_dir: Path | str) -> list[dict[str, Any]]:
+    """Read recorded hardware metrics from `<run-dir>/logs/hardware.jsonl`."""
+    return read_jsonl_records(hardware_log_path(run_dir))
+
+
+def hardware_logging_enabled() -> bool:
+    """Return whether background hardware metrics logging is enabled by environment."""
+    raw = (os.environ.get(HARDWARE_ENABLED_ENV) or "").strip().lower()
+    if raw in ("0", "false", "off", "no"):
+        return False
+    return True
+
+
+def resolve_hardware_interval(interval_s: float | None = None) -> float:
+    """Resolve sampling interval in seconds from explicit argument or `ABLATOR_HARDWARE_LOG_INTERVAL`."""
+    if interval_s is not None:
+        val = float(interval_s)
+        return val if math.isfinite(val) else DEFAULT_HARDWARE_INTERVAL_S
+    raw = (os.environ.get(HARDWARE_INTERVAL_ENV) or "").strip()
+    if not raw:
+        return DEFAULT_HARDWARE_INTERVAL_S
+    try:
+        val = float(raw)
+    except ValueError:
+        print(
+            f"WARNING: invalid {HARDWARE_INTERVAL_ENV}={raw!r}; using default {DEFAULT_HARDWARE_INTERVAL_S}s",
+            file=sys.stderr,
+        )
+        return DEFAULT_HARDWARE_INTERVAL_S
+    if not math.isfinite(val):
+        return DEFAULT_HARDWARE_INTERVAL_S
+    return val
+
+
+def _parse_visible_gpu_tokens(env_val: str | None) -> tuple[bool, list[str] | None]:
+    """Parse `CUDA_VISIBLE_DEVICES`.
+
+    Returns `(any_visible, tokens)` where `tokens is None` means all GPUs are visible without filtering.
+    """
+    if env_val is None:
+        return True, None
+    stripped = env_val.strip()
+    if not stripped or stripped.lower() in ("-1", "none", "nodevfiles"):
+        return False, []
+    tokens = [tok.strip() for tok in stripped.split(",") if tok.strip()]
+    if not tokens or all(tok == "-1" for tok in tokens):
+        return False, []
+    return True, [tok for tok in tokens if tok != "-1"]
+
+
+def _parse_optional_float(raw: str) -> float | None:
+    text = raw.strip()
+    if not text or text.lower() in ("n/a", "[n/a]", "[not supported]", "not supported", "none", "null"):
+        return None
+    try:
+        val = float(text)
+    except ValueError:
+        return None
+    return val if math.isfinite(val) else None
+
+
+def _collect_gpus_pynvml(visible_tokens: list[str] | None) -> list[dict[str, Any]] | None:
+    try:
+        import pynvml  # type: ignore[import-not-found]
+    except Exception:  # noqa: BLE001
+        return None
+    try:
+        pynvml.nvmlInit()
+    except Exception:  # noqa: BLE001
+        return None
+    try:
+        handles: list[tuple[int, Any]] = []
+        if visible_tokens is None:
+            count = int(pynvml.nvmlDeviceGetCount())
+            for idx in range(count):
+                handles.append((idx, pynvml.nvmlDeviceGetHandleByIndex(idx)))
+        else:
+            for vis_idx, tok in enumerate(visible_tokens):
+                try:
+                    if tok.isdigit():
+                        handle = pynvml.nvmlDeviceGetHandleByIndex(int(tok))
+                    else:
+                        handle = pynvml.nvmlDeviceGetHandleByUUID(tok.encode("ascii"))
+                except Exception:  # noqa: BLE001
+                    continue
+                handles.append((vis_idx, handle))
+        out: list[dict[str, Any]] = []
+        for idx, handle in handles:
+            raw_name = pynvml.nvmlDeviceGetName(handle)
+            name = raw_name.decode("utf-8", errors="replace") if isinstance(raw_name, bytes) else str(raw_name)
+            mem = pynvml.nvmlDeviceGetMemoryInfo(handle)
+            util_pct: float | None = None
+            try:
+                util_pct = float(pynvml.nvmlDeviceGetUtilizationRates(handle).gpu)
+            except Exception:  # noqa: BLE001
+                util_pct = None
+            power_w: float | None = None
+            try:
+                power_w = round(float(pynvml.nvmlDeviceGetPowerUsage(handle)) / 1000.0, 2)
+            except Exception:  # noqa: BLE001
+                power_w = None
+            out.append(
+                {
+                    "index": idx,
+                    "name": name,
+                    "mem_used_mb": round(float(mem.used) / _BYTES_PER_MIB, 2),
+                    "mem_total_mb": round(float(mem.total) / _BYTES_PER_MIB, 2),
+                    "util_pct": util_pct,
+                    "power_w": power_w,
+                }
+            )
+        return out
+    except Exception:  # noqa: BLE001
+        return None
+    finally:
+        try:
+            pynvml.nvmlShutdown()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _collect_gpus_nvidia_smi(visible_tokens: list[str] | None) -> list[dict[str, Any]] | None:
+    exe = shutil.which("nvidia-smi")
+    if not exe:
+        return None
+    try:
+        proc = subprocess.run(
+            [
+                exe,
+                "--query-gpu=index,uuid,name,memory.used,memory.total,utilization.gpu,power.draw",
+                "--format=csv,noheader,nounits",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    rows_by_index: dict[str, dict[str, Any]] = {}
+    rows_by_uuid: dict[str, dict[str, Any]] = {}
+    ordered_rows: list[dict[str, Any]] = []
+    for raw_line in proc.stdout.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 7:
+            continue
+        idx_str, uuid_str, name, used_s, total_s, util_s, power_s = parts[:7]
+        try:
+            phys_idx = int(idx_str)
+        except ValueError:
+            continue
+        entry = {
+            "index": phys_idx,
+            "name": name,
+            "mem_used_mb": _parse_optional_float(used_s),
+            "mem_total_mb": _parse_optional_float(total_s),
+            "util_pct": _parse_optional_float(util_s),
+            "power_w": _parse_optional_float(power_s),
+        }
+        ordered_rows.append(entry)
+        rows_by_index[idx_str] = entry
+        if uuid_str:
+            rows_by_uuid[uuid_str] = entry
+    if visible_tokens is None:
+        return ordered_rows
+    selected: list[dict[str, Any]] = []
+    for vis_idx, tok in enumerate(visible_tokens):
+        row = rows_by_index.get(tok) or rows_by_uuid.get(tok)
+        if row is None and tok:
+            # Support partial GPU UUID prefixes if CUDA_VISIBLE_DEVICES uses shortened MIG/UUID forms.
+            row = next((v for k, v in rows_by_uuid.items() if k.startswith(tok)), None)
+        if row is not None:
+            selected.append({**row, "index": vis_idx})
+    return selected
+
+
+def _collect_gpus_torch() -> list[dict[str, Any]]:
+    try:
+        import torch
+    except Exception:  # noqa: BLE001
+        return []
+    try:
+        if not torch.cuda.is_available():
+            return []
+        count = int(torch.cuda.device_count())
+        out: list[dict[str, Any]] = []
+        for idx in range(count):
+            free, total = torch.cuda.mem_get_info(idx)
+            used = max(int(total) - int(free), 0)
+            out.append(
+                {
+                    "index": idx,
+                    "name": str(torch.cuda.get_device_name(idx)),
+                    "mem_used_mb": round(used / _BYTES_PER_MIB, 2),
+                    "mem_total_mb": round(int(total) / _BYTES_PER_MIB, 2),
+                    "util_pct": None,
+                    "power_w": None,
+                }
+            )
+        return out
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def collect_gpu_metrics() -> list[dict[str, Any]]:
+    """Collect metrics for all visible GPUs; returns `[]` on CPU-only environments without raising."""
+    any_visible, visible_tokens = _parse_visible_gpu_tokens(os.environ.get("CUDA_VISIBLE_DEVICES"))
+    if not any_visible:
+        return []
+    pynvml_res = _collect_gpus_pynvml(visible_tokens)
+    if pynvml_res is not None:
+        return pynvml_res
+    smi_res = _collect_gpus_nvidia_smi(visible_tokens)
+    if smi_res is not None:
+        return smi_res
+    return _collect_gpus_torch()
+
+
+def _read_key_value_int_file(path: str) -> dict[str, int]:
+    values: dict[str, int] = {}
+    try:
+        with open(path, encoding="ascii") as fh:
+            for line in fh:
+                parts = line.strip().split()
+                if len(parts) >= 2:
+                    try:
+                        values[parts[0]] = int(parts[1])
+                    except ValueError:
+                        continue
+    except OSError:
+        pass
+    return values
+
+
+def _collect_cgroup_v2_ram(root: str, proc_cgroup: str) -> dict[str, Any]:
+    try:
+        with open(proc_cgroup, encoding="ascii") as fh:
+            rel = next((ln.strip().split("::", 1)[1] for ln in fh if ln.startswith("0::")), None)
+    except OSError:
+        return {}
+    if rel is None:
+        return {}
+    parts = [p for p in rel.split("/") if p]
+    leaf = root + ("/" + "/".join(parts) if parts else "")
+    info: dict[str, Any] = {}
+    try:
+        with open(leaf + "/memory.current", encoding="ascii") as fh:
+            info["cgroup_cur_mb"] = round(int(fh.read().strip()) / _BYTES_PER_MIB, 2)
+    except (OSError, ValueError):
+        pass
+    smallest_max: int | None = None
+    for depth in range(len(parts), -1, -1):
+        base = root + ("/" + "/".join(parts[:depth]) if depth else "")
+        try:
+            with open(base + "/memory.max", encoding="ascii") as fh:
+                raw_max = fh.read().strip()
+            if raw_max == "max":
+                continue
+            cap = int(raw_max)
+            smallest_max = cap if smallest_max is None else min(smallest_max, cap)
+        except (OSError, ValueError):
+            continue
+    if smallest_max is not None:
+        info["cgroup_max_mb"] = round(smallest_max / _BYTES_PER_MIB, 2)
+    stat = _read_key_value_int_file(leaf + "/memory.stat")
+    if "anon" in stat:
+        info["cgroup_anon_mb"] = round(stat["anon"] / _BYTES_PER_MIB, 2)
+    if "shmem" in stat:
+        info["cgroup_shmem_mb"] = round(stat["shmem"] / _BYTES_PER_MIB, 2)
+    events = _read_key_value_int_file(leaf + "/memory.events")
+    if "oom_kill" in events:
+        info["cgroup_oom_kill"] = int(events["oom_kill"])
+    return info
+
+
+def _collect_cgroup_v1_ram(root: str, proc_cgroup: str) -> dict[str, Any]:
+    try:
+        with open(proc_cgroup, encoding="ascii") as fh:
+            rel = None
+            for line in fh:
+                fields = line.strip().split(":", 2)
+                if len(fields) == 3 and "memory" in fields[1].split(","):
+                    rel = fields[2]
+                    break
+    except OSError:
+        return {}
+    if rel is None:
+        return {}
+    parts = [p for p in rel.split("/") if p]
+    leaf = root + ("/" + "/".join(parts) if parts else "")
+    info: dict[str, Any] = {}
+    try:
+        with open(leaf + "/memory.usage_in_bytes", encoding="ascii") as fh:
+            info["cgroup_cur_mb"] = round(int(fh.read().strip()) / _BYTES_PER_MIB, 2)
+    except (OSError, ValueError):
+        pass
+    smallest_max: int | None = None
+    for depth in range(len(parts), -1, -1):
+        base = root + ("/" + "/".join(parts[:depth]) if depth else "")
+        try:
+            with open(base + "/memory.limit_in_bytes", encoding="ascii") as fh:
+                cap = int(fh.read().strip())
+            if cap >= _CGROUP_V1_UNLIMITED:
+                continue
+            smallest_max = cap if smallest_max is None else min(smallest_max, cap)
+        except (OSError, ValueError):
+            continue
+    if smallest_max is not None:
+        info["cgroup_max_mb"] = round(smallest_max / _BYTES_PER_MIB, 2)
+    stat = _read_key_value_int_file(leaf + "/memory.stat")
+    if "rss" in stat:
+        info["cgroup_anon_mb"] = round(stat["rss"] / _BYTES_PER_MIB, 2)
+    if "shmem" in stat:
+        info["cgroup_shmem_mb"] = round(stat["shmem"] / _BYTES_PER_MIB, 2)
+    oom = _read_key_value_int_file(leaf + "/memory.oom_control")
+    if "oom_kill" in oom:
+        info["cgroup_oom_kill"] = int(oom["oom_kill"])
+    return info
+
+
+def collect_ram_metrics(
+    *,
+    meminfo_path: str = "/proc/meminfo",
+    cgroup_v2_root: str = "/sys/fs/cgroup",
+    cgroup_v1_root: str = "/sys/fs/cgroup/memory",
+    proc_cgroup: str = "/proc/self/cgroup",
+) -> dict[str, Any]:
+    """Collect host RAM and (when available) cgroup memory metrics in MiB."""
+    mem_kb: dict[str, int] = {}
+    try:
+        with open(meminfo_path, encoding="ascii") as fh:
+            for line in fh:
+                key, _, rest = line.partition(":")
+                if key in ("MemTotal", "MemAvailable", "MemFree", "Buffers", "Cached"):
+                    fields = rest.strip().split()
+                    if fields:
+                        try:
+                            mem_kb[key] = int(fields[0])
+                        except ValueError:
+                            continue
+    except OSError:
+        pass
+    total_kb = mem_kb.get("MemTotal")
+    avail_kb = mem_kb.get("MemAvailable")
+    if avail_kb is None and "MemFree" in mem_kb:
+        avail_kb = mem_kb["MemFree"] + mem_kb.get("Buffers", 0) + mem_kb.get("Cached", 0)
+    total_mb = round(total_kb / 1024.0, 2) if total_kb is not None else None
+    avail_mb = round(avail_kb / 1024.0, 2) if avail_kb is not None else None
+    used_mb = round(max(total_mb - avail_mb, 0.0), 2) if (total_mb is not None and avail_mb is not None) else None
+    ram: dict[str, Any] = {
+        "used_mb": used_mb,
+        "available_mb": avail_mb,
+        "total_mb": total_mb,
+    }
+    cg = _collect_cgroup_v2_ram(cgroup_v2_root, proc_cgroup)
+    if not cg:
+        cg = _collect_cgroup_v1_ram(cgroup_v1_root, proc_cgroup)
+    ram.update(cg)
+    return ram
+
+
+class CpuUtilizationReader:
+    """Stateful aggregate CPU utilization reader based on `/proc/stat` deltas (no per-core bloat)."""
+
+    def __init__(self, stat_path: str = "/proc/stat") -> None:
+        self._stat_path = stat_path
+        self._prev: tuple[int, int] | None = self._read_totals()
+
+    def _read_totals(self) -> tuple[int, int] | None:
+        try:
+            with open(self._stat_path, encoding="ascii") as fh:
+                first = fh.readline().strip()
+        except OSError:
+            return None
+        parts = first.split()
+        if len(parts) < 5 or parts[0] != "cpu":
+            return None
+        try:
+            nums = [int(x) for x in parts[1:]]
+        except ValueError:
+            return None
+        idle = nums[3] + (nums[4] if len(nums) > 4 else 0)
+        total = sum(nums)
+        return total, idle
+
+    def read(self) -> dict[str, Any]:
+        cur = self._read_totals()
+        if cur is None:
+            return {"cpu_pct": None}
+        prev = self._prev
+        self._prev = cur
+        if prev is None:
+            return {"cpu_pct": None}
+        d_total = cur[0] - prev[0]
+        d_idle = cur[1] - prev[1]
+        if d_total <= 0:
+            return {"cpu_pct": None}
+        busy_pct = 100.0 * (1.0 - max(d_idle, 0) / float(d_total))
+        return {"cpu_pct": round(max(0.0, min(100.0, busy_pct)), 2)}
+
+
+class HardwareMetricsSampler:
+    """Daemon-thread hardware sampler writing periodic snapshots to `<run-dir>/logs/hardware.jsonl` (issue #1369)."""
+
+    def __init__(
+        self,
+        run_dir: Path | str | None,
+        step: str,
+        *,
+        interval_s: float | None = None,
+        enabled: bool | None = None,
+        clock: Callable[[], datetime] | None = None,
+        gpu_collector: Callable[[], list[dict[str, Any]]] | None = None,
+        ram_collector: Callable[[], dict[str, Any]] | None = None,
+        cpu_collector: Callable[[], dict[str, Any]] | None = None,
+        pid: int | None = None,
+    ) -> None:
+        self.step = validate_step_name(step)
+        self.run_dir: Path | None = Path(run_dir) if run_dir is not None else None
+        self.path: Path | None = hardware_log_path(self.run_dir) if self.run_dir is not None else None
+        self.interval_s: float = resolve_hardware_interval(interval_s)
+        env_enabled = hardware_logging_enabled() if enabled is None else bool(enabled)
+        self.enabled: bool = bool(env_enabled and self.run_dir is not None and self.interval_s > 0.0)
+        self._clock = clock
+        self._gpu_collector = gpu_collector or collect_gpu_metrics
+        self._ram_collector = ram_collector or collect_ram_metrics
+        self._cpu_reader = CpuUtilizationReader() if cpu_collector is None else None
+        self._cpu_collector = cpu_collector or self._cpu_reader.read  # type: ignore[union-attr]
+        self.pid: int = os.getpid() if pid is None else int(pid)
+        self._stop_event = threading.Event()
+        self._state_lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self._warned_write_error = False
+
+    def _handle_write_error(self, exc: Exception) -> None:
+        if not self._warned_write_error:
+            self._warned_write_error = True
+            print(f"WARNING: failed to append hardware log {self.path}: {exc}", file=sys.stderr)
+
+    def sample_once(self) -> dict[str, Any] | None:
+        """Collect one hardware metrics snapshot and append it immediately to `hardware.jsonl`."""
+        if not self.enabled or self.path is None:
+            return None
+        ts, ts_unix = now_timestamp(self._clock)
+        try:
+            gpus = list(self._gpu_collector() or [])
+        except Exception:  # noqa: BLE001 - sampler must never abort a run
+            gpus = []
+        try:
+            ram = dict(self._ram_collector() or {})
+        except Exception:  # noqa: BLE001
+            ram = {}
+        try:
+            cpu = dict(self._cpu_collector() or {})
+        except Exception:  # noqa: BLE001
+            cpu = {"cpu_pct": None}
+        record: dict[str, Any] = {
+            "ts": ts,
+            "ts_unix": ts_unix,
+            "step": self.step,
+            "pid": self.pid,
+            "gpus": gpus,
+            "ram": ram,
+            "cpu": cpu,
+        }
+        written = append_jsonl_record(self.path, record, on_error=self._handle_write_error)
+        if written is not None:
+            self._warned_write_error = False
+        return written
+
+    def _run_loop(self) -> None:
+        while not self._stop_event.wait(self.interval_s):
+            self.sample_once()
+
+    def start(self) -> None:
+        """Record an initial snapshot and start the background daemon sampling thread."""
+        if not self.enabled:
+            return
+        with self._state_lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop_event.clear()
+            self.sample_once()
+            thread = threading.Thread(
+                target=self._run_loop,
+                name=f"ablator-hw-{self.step}",
+                daemon=True,
+            )
+            self._thread = thread
+            thread.start()
+
+    def stop(self, *, timeout: float = 2.0) -> None:
+        """Stop the background sampling thread and wait up to `timeout` seconds for exit."""
+        with self._state_lock:
+            thread = self._thread
+            self._stop_event.set()
+            self._thread = None
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=timeout)
+
+    def __enter__(self) -> HardwareMetricsSampler:
+        self.start()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.stop()
