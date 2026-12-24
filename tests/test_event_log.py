@@ -242,3 +242,43 @@ def test_concurrent_append_jsonl_produces_valid_lines(tmp_path: Path):
     records = read_step_events(tmp_path, "edit")
     assert len(records) == 100
     assert sanitize_json_value({1, 2}) == [1, 2]
+
+
+def test_corrupted_utf8_and_incomplete_trailing_line_are_tolerated(tmp_path: Path):
+    target = step_log_path(tmp_path, "extract")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    # Valid record followed by truncated UTF-8 / incomplete JSON line with no trailing newline.
+    target.write_bytes(
+        b'{"ts":"2026-12-24T10:00:00+09:00","ts_unix":1.0,"step":"extract","event":"start","attempt":2,"elapsed_s":0.0}\n'
+        b'{"partial": "\xff\xfe'
+    )
+
+    # Logger initialization must not crash on invalid UTF-8, and must pick attempt=3.
+    logger = StepEventLogger(tmp_path, "extract")
+    rec = logger.start(model="recovered")
+    assert rec is not None
+    assert rec["attempt"] == 3
+
+    # The new record must be separated onto its own valid line, not concatenated to the partial line.
+    records = read_step_events(tmp_path, "extract")
+    assert len(records) == 2
+    assert [r["attempt"] for r in records] == [2, 3]
+    assert records[1]["model"] == "recovered"
+
+
+def test_concurrent_loggers_initialized_before_emit_reserve_distinct_attempts(tmp_path: Path):
+    logger_a = StepEventLogger(tmp_path, "edit")
+    logger_b = StepEventLogger(tmp_path, "edit")
+    # Accessing `.attempt` before emitting also reserves distinct values.
+    logger_c = StepEventLogger(tmp_path, "edit")
+    att_c = logger_c.attempt
+
+    rec_a = logger_a.start(tag="a")
+    rec_b = logger_b.start(tag="b")
+    rec_c = logger_c.start(tag="c")
+
+    assert rec_a is not None and rec_b is not None and rec_c is not None
+    assert rec_c["attempt"] == att_c
+    attempts = {rec_a["attempt"], rec_b["attempt"], rec_c["attempt"]}
+    assert attempts == {1, 2, 3}
+

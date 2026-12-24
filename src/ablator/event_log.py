@@ -22,24 +22,47 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
+from .jsonl import lines as split_jsonl_lines
 from .jsonl import read_lines
 
 LOGS_DIR_NAME = "logs"
 ENVELOPE_KEYS = frozenset(("ts", "ts_unix", "step", "event", "attempt", "elapsed_s"))
 
 _STEP_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
-_PATH_LOCKS_GUARD = threading.Lock()
+_PATH_STATE_GUARD = threading.Lock()
 _PATH_LOCKS: dict[str, threading.Lock] = {}
+_RESERVED_ATTEMPTS: dict[str, int] = {}
+
+
+def _path_key(path: Path) -> str:
+    return os.path.abspath(os.fspath(path))
 
 
 def _lock_for_path(path: Path) -> threading.Lock:
-    key = os.path.abspath(os.fspath(path))
-    with _PATH_LOCKS_GUARD:
+    key = _path_key(path)
+    with _PATH_STATE_GUARD:
         lock = _PATH_LOCKS.get(key)
         if lock is None:
             lock = threading.Lock()
             _PATH_LOCKS[key] = lock
         return lock
+
+
+def _record_reserved_attempt(path: Path, attempt: int | str) -> None:
+    if isinstance(attempt, int) and not isinstance(attempt, bool):
+        key = _path_key(path)
+        with _PATH_STATE_GUARD:
+            if attempt > _RESERVED_ATTEMPTS.get(key, 0):
+                _RESERVED_ATTEMPTS[key] = attempt
+
+
+def _reserve_next_attempt(path: Path, disk_max: int) -> int:
+    key = _path_key(path)
+    with _PATH_STATE_GUARD:
+        base = max(disk_max, _RESERVED_ATTEMPTS.get(key, 0))
+        chosen = base + 1
+        _RESERVED_ATTEMPTS[key] = chosen
+        return chosen
 
 
 def validate_step_name(step: str) -> str:
@@ -104,6 +127,105 @@ def _encode_jsonl_line(record: Mapping[str, Any]) -> tuple[dict[str, Any], str]:
     return sanitized, line
 
 
+def _parse_jsonl_text(text: str) -> list[dict[str, Any]]:
+    records: list[dict[str, Any]] = []
+    for raw in split_jsonl_lines(text):
+        stripped = raw.strip()
+        if not stripped:
+            continue
+        try:
+            parsed = json.loads(stripped)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict):
+            records.append(parsed)
+    return records
+
+
+def _max_int_attempt(records: list[dict[str, Any]]) -> int:
+    max_attempt = 0
+    for rec in records:
+        att = rec.get("attempt")
+        if isinstance(att, int) and not isinstance(att, bool) and att > max_attempt:
+            max_attempt = att
+    return max_attempt
+
+
+def _open_for_append(target: Path):
+    """Open `target` for locked binary append, allowing read-back when permissions permit."""
+    try:
+        return open(target, "a+b"), True
+    except PermissionError:
+        return open(target, "ab"), False
+
+
+def _append_jsonl_locked(
+    target: Path,
+    build_record: Callable[[int | None], Mapping[str, Any]],
+    *,
+    need_disk_max_attempt: bool = False,
+    on_error: Callable[[Exception], None] | None = None,
+) -> dict[str, Any] | None:
+    try:
+        lock = _lock_for_path(target)
+        with lock:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            fh, readable = _open_for_append(target)
+            with fh:
+                locked = False
+                try:
+                    import fcntl
+
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+                    locked = True
+                except (ImportError, OSError):
+                    pass
+                try:
+                    disk_max: int | None = None
+                    if need_disk_max_attempt:
+                        if readable:
+                            fh.seek(0)
+                            raw_bytes = fh.read()
+                            disk_max = _max_int_attempt(
+                                _parse_jsonl_text(raw_bytes.decode("utf-8", errors="replace"))
+                            )
+                        else:
+                            disk_max = 0
+
+                    record = build_record(disk_max)
+                    sanitized, line = _encode_jsonl_line(record)
+
+                    prefix = b""
+                    if readable:
+                        fh.seek(0, os.SEEK_END)
+                        size = fh.tell()
+                        if size > 0:
+                            fh.seek(size - 1, os.SEEK_SET)
+                            if fh.read(1) != b"\n":
+                                prefix = b"\n"
+                            fh.seek(0, os.SEEK_END)
+
+                    fh.write(prefix + (line + "\n").encode("utf-8"))
+                    fh.flush()
+                    if "attempt" in sanitized:
+                        _record_reserved_attempt(target, sanitized["attempt"])
+                    return sanitized
+                finally:
+                    if locked:
+                        try:
+                            import fcntl
+
+                            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                        except OSError:
+                            pass
+    except Exception as exc:  # noqa: BLE001 - logging must never abort a run
+        if on_error is not None:
+            on_error(exc)
+        else:
+            print(f"WARNING: failed to append event log {target}: {exc}", file=sys.stderr)
+        return None
+
+
 def append_jsonl_record(
     path: Path | str,
     record: Mapping[str, Any],
@@ -114,47 +236,15 @@ def append_jsonl_record(
 
     Returns the sanitized record dict on success, or `None` on failure (never raises for I/O errors).
     """
-    target = Path(path)
-    try:
-        sanitized, line = _encode_jsonl_line(record)
-        lock = _lock_for_path(target)
-        with lock:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with open(target, "a", encoding="utf-8") as fh:
-                locked = False
-                try:
-                    import fcntl
-
-                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-                    locked = True
-                except (ImportError, OSError):
-                    pass
-                try:
-                    fh.write(line + "\n")
-                    fh.flush()
-                finally:
-                    if locked:
-                        try:
-                            import fcntl
-
-                            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-                        except OSError:
-                            pass
-        return sanitized
-    except Exception as exc:  # noqa: BLE001 - logging must never abort a run
-        if on_error is not None:
-            on_error(exc)
-        else:
-            print(f"WARNING: failed to append event log {target}: {exc}", file=sys.stderr)
-        return None
+    return _append_jsonl_locked(Path(path), lambda _disk_max: record, on_error=on_error)
 
 
 def read_jsonl_records(path: Path | str) -> list[dict[str, Any]]:
     """Read valid JSON object lines from a JSONL file; returns `[]` if missing or unreadable."""
     target = Path(path)
     try:
-        raw_lines = read_lines(target)
-    except OSError:
+        raw_lines = read_lines(target, errors="replace")
+    except (OSError, UnicodeError):
         return []
     records: list[dict[str, Any]] = []
     for raw in raw_lines:
@@ -177,12 +267,7 @@ def read_step_events(run_dir: Path | str, step: str) -> list[dict[str, Any]]:
 
 def next_attempt(path: Path | str) -> int:
     """Determine the next integer attempt number by scanning existing records in `path`."""
-    max_attempt = 0
-    for rec in read_jsonl_records(path):
-        att = rec.get("attempt")
-        if isinstance(att, int) and not isinstance(att, bool) and att > max_attempt:
-            max_attempt = att
-    return max_attempt + 1
+    return _max_int_attempt(read_jsonl_records(path)) + 1
 
 
 class StepEventLogger:
@@ -210,12 +295,29 @@ class StepEventLogger:
                 isinstance(attempt, str) and not attempt
             ):
                 raise ValueError(f"attempt must be an int or non-empty str, got {attempt!r}")
-            self.attempt: int | str = attempt
-        elif self.enabled and self.path is not None:
-            self.attempt = next_attempt(self.path)
+            self._attempt: int | str | None = attempt
+        elif not self.enabled or self.path is None:
+            self._attempt = 1
         else:
-            self.attempt = 1
+            # Deferred until first emit (under the file lock) or explicit `.attempt` access so concurrent loggers
+            # across threads and processes reserve distinct attempt numbers atomically.
+            self._attempt = None
+        self._attempt_lock = threading.Lock()
         self._warned_write_error = False
+
+    @property
+    def attempt(self) -> int | str:
+        if self._attempt is not None:
+            return self._attempt
+        with self._attempt_lock:
+            if self._attempt is not None:
+                return self._attempt
+            if not self.enabled or self.path is None:
+                self._attempt = 1
+                return self._attempt
+            disk_max = _max_int_attempt(read_jsonl_records(self.path))
+            self._attempt = _reserve_next_attempt(self.path, disk_max)
+            return self._attempt
 
     def __enter__(self) -> StepEventLogger:
         return self
@@ -246,20 +348,35 @@ class StepEventLogger:
             return None
         ts, ts_unix = now_timestamp(self._clock)
         elapsed = self.elapsed_s()
-        record: dict[str, Any] = {
-            "ts": ts,
-            "ts_unix": ts_unix,
-            "step": self.step,
-            "event": str(event),
-            "attempt": self.attempt,
-            "elapsed_s": elapsed,
-        }
-        for key, value in fields.items():
-            if key not in ENVELOPE_KEYS:
-                record[key] = value
-        if default_duration_to_elapsed and "duration_s" not in record:
-            record["duration_s"] = elapsed
-        written = append_jsonl_record(self.path, record, on_error=self._handle_write_error)
+        extra = {k: v for k, v in fields.items() if k not in ENVELOPE_KEYS}
+        if default_duration_to_elapsed and "duration_s" not in extra:
+            extra["duration_s"] = elapsed
+
+        def _build(disk_max: int | None) -> dict[str, Any]:
+            attempt = self._attempt
+            if attempt is None:
+                with self._attempt_lock:
+                    if self._attempt is None:
+                        assert self.path is not None
+                        self._attempt = _reserve_next_attempt(self.path, disk_max or 0)
+                    attempt = self._attempt
+            record: dict[str, Any] = {
+                "ts": ts,
+                "ts_unix": ts_unix,
+                "step": self.step,
+                "event": str(event),
+                "attempt": attempt,
+                "elapsed_s": elapsed,
+            }
+            record.update(extra)
+            return record
+
+        written = _append_jsonl_locked(
+            self.path,
+            _build,
+            need_disk_max_attempt=(self._attempt is None),
+            on_error=self._handle_write_error,
+        )
         if written is not None:
             self._warned_write_error = False
         return written
