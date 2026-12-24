@@ -367,6 +367,33 @@ def cap_record(device: Any, cap: dict[Any, Any] | None, *, loaded: bool,
     The dtype is not part of this. A cap moves modules off a card; it does not quantize them (docs/evaluation.md
     3.2 [1]).
     """
+    if loaded and not isinstance(device, dict):
+        # The offload retry run.sh makes loads a named card through an inferred map (issue #1349), so the record
+        # names the map and the budget the load used, not the device the call named (PR #1352 agy review round 2).
+        from .cuda_oom import (FALLBACK_CPU_FRACTION, GPU_ONLY_BUDGET_RECORD, _INFERRED_MAPS, _fallback_gpu_fraction,
+                               gpu_only_requested, offload_fallback_reason, plan_load)
+
+        if offload_fallback_reason():
+            requested = dict(cap or {})
+            device, cap, _gpu_only = plan_load(device, cap)
+            if cap:
+                # Both the host and GPU sides were bounded by the memory left at the load, which the model has used
+                # since, so the record names the rule and the request instead of numbers read again now (PR #1352
+                # codex review rounds 9 and 12, agy review round 12).
+                recorded = dict(cap)
+                if "cpu" in recorded and requested.get("cpu") is not None:
+                    recorded["cpu"] = (f"the smaller of {requested['cpu']} and {FALLBACK_CPU_FRACTION} of the host "
+                                       "memory left at the load")
+                if torch.cuda.is_available():
+                    room = 1 - _fallback_gpu_fraction()
+                    for key in list(recorded):
+                        if isinstance(key, int) and key in requested:
+                            recorded[key] = (f"the smaller of {requested[key]} and the card's free memory at the load "
+                                             f"less {room:g} of the card (at least 0)")
+                cap = recorded
+        elif gpu_only_requested() and not cap and str(device) in _INFERRED_MAPS and torch.cuda.is_available():
+            # The first attempt loaded under a budget it set from the cards (issue #1349), not under none.
+            cap = dict(GPU_ONLY_BUDGET_RECORD)
     inferred = isinstance(device, dict) or str(device) in ("auto", "balanced", "balanced_low_0", "sequential")
     # The loader passes `max_memory` only when the dict is non-empty, so an empty budget is not a cap. The record
     # has to read it the same way the load did (issue #83, PR #117 review round 2).
@@ -448,11 +475,16 @@ def load_artifact_model(source: Path | str, *, device: str, dtype: torch.dtype =
     msg = check_message(artifact)
     if msg:
         raise RuntimeError(msg + " (issue #26)")
+    from .cuda_oom import load_checked, plan_load
+
     cap = max_memory if max_memory is not None else max_memory_for_load()
+    # The GPU-only first attempt and the offload retry run.sh makes read here as on the base load (issue #1349, PR
+    # #1352 agy review round 1).
+    device, cap, gpu_only = plan_load(device, cap)
     kwargs: dict[str, Any] = {"device_map": device, "dtype": dtype}
     if cap:
         kwargs["max_memory"] = cap
-    model = AutoModelForCausalLM.from_pretrained(str(artifact), **kwargs)
+    model = load_checked(lambda: AutoModelForCausalLM.from_pretrained(str(artifact), **kwargs), gpu_only)
     model.eval()
     return model, cap
 
@@ -960,13 +992,17 @@ def load_model_and_tokenizer(
                 or quantized_files(source, revision))
     if named_by:
         refuse_quantized(source, named_by)
-    kwargs: dict[str, Any] = {"device_map": device}
+    from .cuda_oom import load_checked, plan_load
+
     cap = max_memory if max_memory is not None else max_memory_for_load()
+    # The first attempt run.sh makes puts the whole model on the GPU, and its retry after a CUDA out of memory infers
+    # an offloaded map on the card the call named (issue #1349).
+    device, cap, gpu_only = plan_load(device, cap)
+    kwargs: dict[str, Any] = {"device_map": device}
     if cap:
         kwargs["max_memory"] = cap
-    model = AutoModelForCausalLM.from_pretrained(
-        source, revision=revision, dtype=dtype, **kwargs
-    )
+    model = load_checked(lambda: AutoModelForCausalLM.from_pretrained(
+        source, revision=revision, dtype=dtype, **kwargs), gpu_only)
     model.eval()
     # A quantization the config did not name (a loader that quantizes on its own) is read on the model it loaded.
     # A Hub checkpoint's files are in the cache once the load read them, so they are read here too.

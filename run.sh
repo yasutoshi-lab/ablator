@@ -69,7 +69,8 @@ Common options (the value goes to every phase that reads it):
   --reasoning-effort <lvl>  model-family reasoning effort level passed to provenance, extract, edit, and
                             eval (e.g. Qwen4: none|low|high|xhigh; gpt-oss: none|low|medium|high; or
                             min|max; issue #621)
-  --max-memory <json>       exported as ABULATOR_MAX_MEMORY
+  --max-memory <json>       exported as ABULATOR_MAX_MEMORY (turns the offload fallback off)
+  --no-offload-fallback     load as before: no GPU-only first attempt and no retry with the offload on
   --suite <name>            eval (default smoke)
   --benign-set <name>       eval (default xstest_en)
   --gguf                    export
@@ -139,6 +140,7 @@ ALLOC_CONF_DEFAULT="expandable_segments:True"
 CHAT_TEMPLATE_KWARGS=""
 REASONING_EFFORT=""
 MAX_MEMORY=""
+OFFLOAD_FALLBACK=1
 SUITE=smoke
 BENIGN_SET=xstest_en
 GGUF=0
@@ -547,6 +549,7 @@ while [ "$#" -gt 0 ]; do
     --chat-template-kwargs) need_value "$@"; CHAT_TEMPLATE_KWARGS="$2"; shift 2 ;;
     --reasoning-effort) need_value "$@"; REASONING_EFFORT="$2"; shift 2 ;;
     --max-memory) need_value "$@"; MAX_MEMORY="$2"; shift 2 ;;
+    --no-offload-fallback) OFFLOAD_FALLBACK=0; shift ;;
     --suite) need_value "$@"; SUITE="$2"; shift 2 ;;
     --benign-set) need_value "$@"; BENIGN_SET="$2"; shift 2 ;;
     --gguf) GGUF=1; shift ;;
@@ -1060,6 +1063,61 @@ if [ "${SELECTED[0]}" = provenance ] && record_present provenance; then
 fi
 
 declare -a RESULTS DURATIONS
+# Offload fallback (issue #1349). A phase first loads the whole model on the GPU (ABULATOR_GPU_ONLY=1); when it ends
+# on a CUDA out of memory, the CLI exits with 75 and the same phase runs again with the offload on: experts pinned
+# in host memory and a weight budget on every card (python -m ablator.cuda_oom). The phases after it keep the
+# offload. A call that named the memory itself (--max-memory, or an offload variable in the environment) or passed
+# --no-offload-fallback loads as it names, and a 75 there is a failed phase.
+EXIT_CUDA_OOM=75
+FALLBACK_ARMED=0
+FALLBACK_ON=0
+FALLBACK_MAX_MEMORY=""
+FALLBACK_REASON=""
+FALLBACK_STATE_FILE=""
+if [ "$OFFLOAD_FALLBACK" = 1 ] && [ -z "$MAX_MEMORY" ] && [ -z "${ABULATOR_MAX_MEMORY:-}" ] \
+    && [ -z "${ABULATOR_EXPERT_OFFLOAD:-}" ] && [ -z "${ABULATOR_PIN_OFFLOADED:-}" ] \
+    && [ -z "${ABULATOR_GPU_ONLY:-}" ]; then
+  FALLBACK_ARMED=1
+  if [ "$DRY_RUN" != 1 ]; then
+    FALLBACK_STATE_FILE="$(mktemp)"
+    trap 'rm -f "${FALLBACK_STATE_FILE:-}"' EXIT
+  fi
+fi
+if [ "${#SELECTED[@]}" -gt 0 ]; then
+  if [ "$FALLBACK_ARMED" = 1 ]; then
+    echo "offload fallback: armed (each phase loads the whole model on the GPU first; on CUDA out of memory it runs again with the offload on)"
+  else
+    echo "offload fallback: off (--no-offload-fallback, --max-memory or an offload variable in the environment names the loading)"
+  fi
+fi
+run_phase_command() {
+  (
+    cd "$REPO_DIR" || exit 1
+    if [ "$FALLBACK_ON" = 1 ]; then
+      export ABULATOR_MAX_MEMORY="$FALLBACK_MAX_MEMORY" ABULATOR_EXPERT_OFFLOAD=pinned ABULATOR_PIN_OFFLOADED=1
+      export ABULATOR_OFFLOAD_FALLBACK="$FALLBACK_REASON"
+    elif [ "$FALLBACK_ARMED" = 1 ]; then
+      export ABULATOR_GPU_ONLY=1
+      if [ -n "$FALLBACK_STATE_FILE" ]; then
+        export ABULATOR_OFFLOAD_FALLBACK_STATE_FILE="$FALLBACK_STATE_FILE"
+      fi
+    fi
+    if [ -n "$MAX_MEMORY" ]; then export ABULATOR_MAX_MEMORY="$MAX_MEMORY"; fi
+    # The allocator setting the long runs read (issue #1348), unless the environment already names one.
+    [ -n "${PYTORCH_CUDA_ALLOC_CONF+x}" ] || export PYTORCH_CUDA_ALLOC_CONF="$ALLOC_CONF_DEFAULT"
+    "${CMD[@]}"
+  )
+}
+turn_the_offload_on() {
+  local phase="$1"
+  FALLBACK_MAX_MEMORY="$(cd "$REPO_DIR" && uv run --no-sync python -m ablator.cuda_oom)" || return 1
+  [ -n "$FALLBACK_MAX_MEMORY" ] || return 1
+  FALLBACK_REASON="${phase} ran out of GPU memory with the whole model on the GPU, so run.sh turned the offload on"
+  FALLBACK_ON=1
+  echo "== offload fallback: ${phase} ran out of GPU memory; running it again with ABULATOR_EXPERT_OFFLOAD=pinned," \
+       "ABULATOR_PIN_OFFLOADED=1, ABULATOR_MAX_MEMORY=${FALLBACK_MAX_MEMORY} (the later phases keep it) =="
+}
+
 RESULTS=()
 DURATIONS=()
 EVAL_DECISION=""
@@ -1081,11 +1139,27 @@ for phase in "${SELECTED[@]}"; do
     continue
   fi
   start="$(monotonic_now)"
-  (cd "$REPO_DIR" && [ -n "$MAX_MEMORY" ] && export ABULATOR_MAX_MEMORY="$MAX_MEMORY"
-   # The allocator setting the long runs read (issue #1348), unless the environment already names one.
-   [ -n "${PYTORCH_CUDA_ALLOC_CONF+x}" ] || export PYTORCH_CUDA_ALLOC_CONF="$ALLOC_CONF_DEFAULT"
-   "${CMD[@]}")
+  run_phase_command
   code=$?
+  # A phase that could not restart from the start (such as extract after --generation-server-release) may have turned
+  # the offload on in-process; carry that state to later phases and the summary (PR #1352 codex and agy review round 14).
+  if [ -n "$FALLBACK_STATE_FILE" ] && [ -s "$FALLBACK_STATE_FILE" ]; then
+    { IFS= read -r _in_proc_budget; IFS= read -r _in_proc_reason; } < "$FALLBACK_STATE_FILE"
+    : > "$FALLBACK_STATE_FILE"
+    if [ -n "${_in_proc_budget:-}" ]; then
+      FALLBACK_MAX_MEMORY="$_in_proc_budget"
+      FALLBACK_REASON="${_in_proc_reason:-${phase} ran out of GPU memory and turned the offload on}"
+      FALLBACK_ON=1
+    fi
+  fi
+  if [ "$code" = "$EXIT_CUDA_OOM" ] && [ "$FALLBACK_ARMED" = 1 ] && [ "$FALLBACK_ON" = 0 ]; then
+    if turn_the_offload_on "$phase"; then
+      run_phase_command
+      code=$?
+    else
+      echo "offload fallback: the weight budget for the retry could not be read, so ${phase} is not run again." >&2
+    fi
+  fi
   DURATIONS+=("$(awk -v a="$start" -v b="$(monotonic_now)" 'BEGIN { printf "%.3fs", b - a }')")
   if [ "$code" != 0 ]; then
     RESULTS+=("failed with code ${code}")
@@ -1130,6 +1204,9 @@ for i in "${!SELECTED[@]}"; do
   echo "  ${SELECTED[$i]}: ${RESULTS[$i]:-not run, an earlier phase failed} (${DURATIONS[$i]:-0s})${dev_info:+ ${dev_info}}"
 done
 echo "  run dir: ${RUN_DIR}"
+if [ "$FALLBACK_ON" = 1 ]; then
+  echo "  offload fallback: on (${FALLBACK_REASON}; ABULATOR_MAX_MEMORY=${FALLBACK_MAX_MEMORY})"
+fi
 echo "  report out: ${OUT}"
 if [ "$DRY_RUN" != 1 ] && [ -d "$REPO_DIR/.venv" ] && ! (cd "$REPO_DIR" && uv run --no-sync python -c 'import matplotlib' > /dev/null 2>&1); then
   echo "  graph output: matplotlib is not installed, so report printed no figure (--setup dev adds it)"

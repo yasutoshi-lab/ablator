@@ -181,6 +181,11 @@ def search(run_trial: Callable[[int], dict[str, Any]], *, kind: str, max_new_tok
         except Exception as exc:  # noqa: BLE001 - a size the environment cannot answer is a result to record
             trial["status"] = "failed"
             trial["reason"] = f"{type(exc).__name__}: {exc}"
+            # Read by used_size: a search whose sizes all ran out of GPU memory ends the phase on memory, so run.sh
+            # can retry it with the offload on (issue #1349, PR #1352 agy review round 3).
+            from .cuda_oom import caused_by_cuda_oom
+
+            trial["cuda_out_of_memory"] = caused_by_cuda_oom(exc)
             trial["cache_cleared"] = (clear or clear_cache)()
             trials.append(trial)
             break
@@ -276,10 +281,24 @@ def cache_record(result: dict[str, Any], model: str, host: str,
             "conditions": conditions}
 
 
+def raise_if_out_of_memory(record: dict[str, Any]) -> None:
+    """Raise `BatchSearchOutOfMemory` when the search measured no size because every size it tried ran out of GPU
+    memory, so the phase ends on memory and run.sh can retry it with the offload on (issue #1349). Called by every
+    caller that ends a phase on a search that adopted nothing (PR #1352 agy review round 6)."""
+    trials = record.get("trials") or []
+    failed = [t for t in trials if t.get("status") == "failed"]
+    if failed and all(t.get("cuda_out_of_memory") for t in failed):
+        from .cuda_oom import BatchSearchOutOfMemory
+
+        reason = record.get("reason") or "the batch-size search adopted no size"
+        raise BatchSearchOutOfMemory(f"{reason} (the sizes tried ran out of GPU memory)")
+
+
 def used_size(record: dict[str, Any]) -> int:
     """The size a resolved record says the run uses, or an error that names why there is none (issue #176)."""
     used = record.get("used", record.get("adopted"))
     if used is None:
+        raise_if_out_of_memory(record)
         raise RuntimeError(record.get("reason") or "the batch-size search adopted no size")
     return int(used)
 

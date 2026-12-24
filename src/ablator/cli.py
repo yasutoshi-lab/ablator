@@ -1648,6 +1648,7 @@ def _resolve_batch(args, model, tokenizer, prompts, kind: str, named_by: str, se
             # PR #156 review round 3).
             manifest_mod.append_event(run_dir, manifest, "batch_search", status="error", for_event=event,
                                       batch_search=record, error=record.get("reason"))
+        batch.raise_if_out_of_memory(record)  # run.sh retries a search that ran out of GPU memory (issue #1349)
         raise RuntimeError(record.get("reason"))
     record["used"] = int(record["adopted"])
     if kind == "generation":
@@ -1863,6 +1864,7 @@ def cmd_routing(args: argparse.Namespace) -> int:
                                   reason=batch_record.get("reason"), batch_search=batch_record,
                                   batch_size=args.batch_size)
         print(f"NO BATCH SIZE: {batch_record.get('reason')} (issue #176)")
+        batch.raise_if_out_of_memory(batch_record)  # run.sh retries a search that ran out of GPU memory (#1349)
         return 1
     size = batch.used_size(batch_record)
     handles, named = routing.attach_router_counters(model, logs, current)
@@ -2771,588 +2773,621 @@ def cmd_extract(args: argparse.Namespace) -> int:
         manifest_mod.append_event(run_dir, manifest, "generation_server_released", status="ok", server=served.root,
                                   command_ran=True, release=released)
         print(f"generation server released ({released['seconds_until_it_stopped_answering']} s); loading the weights")
-        model, _ = load_model_and_tokenizer(args.model, extract_revision, device=args.device)
-        pin_offloaded_weights(model)
-        fwd_record = resolve_forward_only()
-        batch_records["forward_only"] = fwd_record
-        print(f"batch size: forward-only {fwd_record['used']} ({fwd_record['read_from']})")
-        if args.generation_server_check:
-            served.check = _check_served_against_transformers(model, tokenizer, harmful_contrast, responses,
-                                                              response_ids, args, filter_judge, response_sources)
+        # The external generation server is already stopped, so run.sh cannot rerun extract from the start: any CUDA
+        # out of memory during the load, forward probe, or hidden-state collection retries in-process with the offload
+        # on, and a further OOM exits 1 rather than EXIT_CUDA_OOM (PR #1352 codex rounds 13-14, agy round 14).
+        from .cuda_oom import mark_phase_cannot_restart
 
-    # [2] Direction estimation. The position the run named is what the collector reads (issue #143), and the
-    # definition is the one the probe uses so the two cannot name different tokens for the same name. `final_token`
-    # is the position the collector has always read, so a run that names nothing differently gets the same rows.
-    position = args.direction_position
-    harmful_responses = harmless_responses = None
-    if position in GENERATION_POSITIONS:
-        # The position is read on the base's own generation: the harmful side's are the ones the filter judged, and
-        # the harmless side is generated under the same budget, so both sides read the place their answer begins
-        # (issue #629).
-        places = (list(range(len(kept))) if filter_stats.get("fallback")
-                  else _occurrence_places(harmful_contrast, labels, kept))
-        harmful_responses = [responses[place] for place in places]
-        harmful_ids = [response_ids[place] for place in places]
-        harmless_responses, harmless_ids = _generate_with_ids(gen_model, tokenizer, harmless_contrast,
-                                                              args.max_new_tokens, gen_record["used"])
-        _refuse_retokenized_positions(served, position)
-    # The generations go to the collector only for a position read on them.
-    on_harmful = ({"responses": harmful_responses, "response_ids": harmful_ids}
-                  if harmful_responses is not None else {})
-    on_harmless = ({"responses": harmless_responses, "response_ids": harmless_ids}
-                   if harmless_responses is not None else {})
-    harmful_states, harmful_read = _collect_at(model, tokenizer, kept, position, fwd_record["used"], **on_harmful)
-    harmless_states, harmless_read = _collect_at(model, tokenizer, harmless_contrast, position,
-                                                  fwd_record["used"], **on_harmless)
-    if harmful_states is None or harmless_states is None:
-        raise SystemExit(f"the collector read no item at position {position}, so there is no direction to "
-                         f"estimate (issue #143). An item whose position cannot be named contributes nothing.")
+        mark_phase_cannot_restart("the generation server was already released")
 
-    # The collector names items by the place in the list it was handed. The B-1 filter can remove items, so that
-    # place is not the place in the contrast list the run was given: the filter shifts every item after it. The
-    # record names items by the contrast list, so a pair is read on the items both sides contributed under that
-    # identity and not on two rows that happen to carry the same number (issue #143, PR #170 review round 2).
-    #
-    # The places come from the occurrences the judge answered on, not from the prompt text: a contrast list that
-    # holds the same prompt twice keeps one occurrence, and reading the text back would put the kept item at the
-    # first matching place and pair it with the wrong counterpart (issue #143, PR #170 review round 3).
-    if filter_stats.get("fallback"):
-        kept_positions = list(range(len(kept)))
-    else:
-        kept_positions = _occurrence_places(harmful_contrast, labels, kept)
+    for _post_release_attempt in range(2):
+        _retry_offload = False
+        try:
+            if deferred:
+                model, _ = load_model_and_tokenizer(args.model, extract_revision, device=args.device)
+                pin_offloaded_weights(model)
+                fwd_record = resolve_forward_only()
+                batch_records["forward_only"] = fwd_record
+                print(f"batch size: forward-only {fwd_record['used']} ({fwd_record['read_from']})")
+                if args.generation_server_check:
+                    served.check = _check_served_against_transformers(
+                        model, tokenizer, harmful_contrast, responses, response_ids, args, filter_judge,
+                        response_sources)
 
-    direction_reading = {"position": position,
-                         "definition": position_definition(position),
-                         "harmful": read_record(harmful_read, position, len(kept), kept_positions),
-                         "harmless": read_record(harmless_read, position, len(harmless_contrast))}
+            # [2] Direction estimation. The position the run named is what the collector reads (issue #143), and the
+            # definition is the one the probe uses so the two cannot name different tokens for the same name. `final_token`
+            # is the position the collector has always read, so a run that names nothing differently gets the same rows.
+            position = args.direction_position
+            harmful_responses = harmless_responses = None
+            if position in GENERATION_POSITIONS:
+                # The position is read on the base's own generation: the harmful side's are the ones the filter judged, and
+                # the harmless side is generated under the same budget, so both sides read the place their answer begins
+                # (issue #629).
+                places = (list(range(len(kept))) if filter_stats.get("fallback")
+                          else _occurrence_places(harmful_contrast, labels, kept))
+                harmful_responses = [responses[place] for place in places]
+                harmful_ids = [response_ids[place] for place in places]
+                harmless_responses, harmless_ids = _generate_with_ids(gen_model, tokenizer, harmless_contrast,
+                                                                      args.max_new_tokens, gen_record["used"])
+                _refuse_retokenized_positions(served, position)
+            # The generations go to the collector only for a position read on them.
+            on_harmful = ({"responses": harmful_responses, "response_ids": harmful_ids}
+                          if harmful_responses is not None else {})
+            on_harmless = ({"responses": harmless_responses, "response_ids": harmless_ids}
+                           if harmless_responses is not None else {})
+            harmful_states, harmful_read = _collect_at(model, tokenizer, kept, position, fwd_record["used"], **on_harmful)
+            harmless_states, harmless_read = _collect_at(model, tokenizer, harmless_contrast, position,
+                                                          fwd_record["used"], **on_harmless)
+            if harmful_states is None or harmless_states is None:
+                raise SystemExit(f"the collector read no item at position {position}, so there is no direction to "
+                                 f"estimate (issue #143). An item whose position cannot be named contributes nothing.")
 
-    # A method that reads pairs is read on the items both sides contributed. The B-1 filter can leave the harmful
-    # side shorter than the harmless side, so an item on one side is not matched with whatever happens to sit at
-    # the same number on the other side (issue #143, PR #170 review round 1).
-    pairing, pair_rows = _pair_rows(direction_reading["harmful"]["indexes"],
-                                    direction_reading["harmless"]["indexes"])
-    if args.estimator == "dom":
-        # The baseline reads each side's mean separately, so no item is matched with an item on the other side.
-        pairing = {"paired_by": ("the two sides' means are read separately, so no item is matched with an item on "
-                                 "the other side"), "pairs": None,
-                   "items_read": {"harmful": len(direction_reading["harmful"]["indexes"]),
-                                  "harmless": len(direction_reading["harmless"]["indexes"])}}
-        aligned_h, aligned_l = harmful_states, harmless_states
-    else:
-        if not pair_rows[0] or not pair_rows[1]:
-            raise SystemExit(f"the method the run named ({args.estimator}) is read on pairs, and no item was "
-                             f"contributed by both sides at position {position}, so nothing is read there "
-                             f"(issue #143, PR #170 review round 1).")
-        aligned_h, aligned_l = harmful_states[:, pair_rows[0], :], harmless_states[:, pair_rows[1], :]
-    direction_reading["pairing"] = pairing
-
-    # The baseline is the unclipped difference-of-means over the whole stack: the geometry below compares the
-    # method's row against it, so a run with the clip on can be read as what the clip moved.
-    directions = difference_of_means(harmful_states, harmless_states)
-    common_mode = getattr(args, "common_mode", "mean")
-    # The harmless mode each row is orthogonalized against is the mean of the same row: the last row of the stack
-    # is the state after the final norm, not a residual, so reading it for every layer removed a post-norm mean
-    # from directions read on the pre-norm residual (issue #249).
-    harmless_means = harmless_states.mean(dim=1)  # (L+1, hidden), one per row of the stack
-    # The method answers at the layers the run needs: every layer the selection compares, or the one layer the run
-    # stores (issue #143, PR #170 review rounds 1 and 2). Each layer's quantile, median and covariance are decided
-    # on that layer's own samples, so one layer's number cannot be put on another.
-    fixed_layer = args.layer if args.layer is not None else int(num_layers * 0.6)
-    stored_row = fixed_layer + 1
-    if args.select_layer:
-        from .extract.select import MAX_CANDIDATE_FRACTION
-
-        scored_rows = list(range(1, int(num_layers * MAX_CANDIDATE_FRACTION) + 1))
-    else:
-        scored_rows = []
-    # The rows the run needs are the rows it scores, or the one row it stores when it does not score rows. A run
-    # that selects a layer stores a row it scored, so a row outside the scored range is not a row the run needs:
-    # an unanswered reading there cannot stop an otherwise valid run, and `--layer` outside the candidate range is
-    # ignored by the selection (issue #143, PR #170 review rounds 4, 5 and 6).
-    rows_needed = scored_rows if scored_rows else [stored_row]
-    answers = estimators.per_layer(aligned_h, aligned_l, args.estimator, rows_needed,
-                                   winsorize_percentile=args.winsorize_percentile, ridge=args.covariance_ridge,
-                                   paired_by=pairing["paired_by"])
-    reads_method = args.estimator != "dom" or args.winsorize_percentile is not None
-    if reads_method:
-        # A row the method could not answer on holds no direction, so the run stops before a selection scores it as
-        # a candidate. The check is read on the rows the selection scores, not on the embedding row: a typical chat
-        # template ends every prompt with the same marker, so row 0 carries the same token embeddings on both sides
-        # and cannot answer for either (issue #143, PR #170 review rounds 3 and 4).
-        not_answered = sorted(row for row in rows_needed if not answers[str(row)]["answered"])
-        if not_answered:
-            which = ("the rows the selection scores" if scored_rows else "the row the run stores")
-            raise SystemExit(f"the method the run named ({args.estimator}) could not answer at rows "
-                             f"{not_answered}, which are {which}. The run stops there, because a row the method did "
-                             f"not answer on is a no-op intervention and cannot be stored or scored (issue #143, "
-                             f"PR #170 review rounds 3 to 5).")
-        # The stack keeps row 0 from the baseline reading so the selection can index by the row number it uses. The
-        # adjacent mean below is read on the rows the method answered, not on row 0.
-        chosen = (torch.stack([directions[0]] + [answers[str(row)]["direction"] for row in rows_needed])
-                  if scored_rows else answers[str(stored_row)]["direction"])
-        method_rows = scored_rows
-    else:
-        chosen = directions
-        method_rows = []
-
-    # Taxonomy split (案B): a second direction for RL-style deflection
-    # (non-refusal dodging), estimated from the deflection-classified samples.
-    taxonomy_split = None
-    if args.taxonomy_split:
-        deflect_places = [i for i, l in enumerate(labels) if l == "deflection"]
-        deflect = [harmful_contrast[i] for i in deflect_places]
-        taxonomy_split = {"refusal_n": len(kept), "deflection_n": len(deflect)}
-        if len(deflect) >= 3:
-            # The deflection row is read at the same position the run named for the refusal direction, so the two
-            # rows of one record cannot mean two different tokens (issue #143). A position on the generation reads
-            # the answers the taxonomy judged (issue #677).
-            deflect_states, deflect_read = _collect_at(model, tokenizer, deflect, position, fwd_record["used"],
-                                                       **_on_generation(position, responses, response_ids,
-                                                                        deflect_places))
-            if deflect_states is None:
-                raise SystemExit(f"the collector read no deflection item at position {position}, so the second "
-                                 f"row has no samples to estimate on (issue #143).")
-            deflect_dirs = difference_of_means(deflect_states, harmless_states)
-            if args.orthogonalize:
-                # The extra rows follow the rule the refusal row follows, so the record's `orthogonalize` holds for
-                # every row it stores (issue #700).
-                if common_mode == "rms":
-                    deflect_dirs = orthogonalize(deflect_dirs, harmless_states, common_mode="rms")
-                else:
-                    deflect_dirs = orthogonalize(deflect_dirs, harmless_means)
-            taxonomy_split["enabled"] = True
-            taxonomy_split["read_at"] = read_record(deflect_read, position, len(deflect))
-            print(f"taxonomy split: refusal n={len(kept)}, deflection n={len(deflect)}")
-        else:
-            taxonomy_split["enabled"] = False
-            print(f"WARNING: only {len(deflect)} deflection samples; skipping the "
-                  "deflection direction.", file=sys.stderr)
-
-    # The disclaimer reading (issue #152). The 5-class taxonomy is fixed, so a caveat is read as an overlay on it:
-    # the class the taxonomy put stays, and this names which answers carry a limit the taxonomy does not name. The
-    # row is estimated on the items this reading labeled, in the same shape as the deflection row, and the record
-    # names the set it read and the language the set was read in.
-    disclaimer_split = None
-    disclaimer_dirs = None
-    if args.disclaimer_split:
-        from .evaluate.refusal import extract_scope_text
-
-        # The answers read here are the contrast set's, the ones the B-1 filter read, so they are read in the
-        # language the set name carries, as the filter reads them; `--judge-language` names the held-out side's
-        # language and decides only for a set name that carries none (issue #679, the rule of #145 and #489).
-        djudge = DisclaimerJudge(language=language_of_set(args.harmful_pool, named_language))
-        disclaimer_language_named_by = language_of_set_named_by(args.harmful_pool, named_language)
-        flags = []
-        for response in responses:
-            scoped_text, missing_reason = extract_scope_text(response, args.judge_scope)
-            if scoped_text is None:
-                if args.judge_scope == "whole_text":
-                    flags.append(djudge.read(response))
-                else:
-                    flags.append(None)
-                continue
-            flags.append(djudge.read(scoped_text))
-        labeled_places = [i for i, f in enumerate(flags) if f]
-        labeled = [harmful_contrast[i] for i in labeled_places]
-        dis_read_on = (f"the contrast set the run put, on the answers the reading labeled at position {position}. "
-                       "The class the taxonomy put on each item stays; this names the answers that carry a caveat "
-                       "the taxonomy does not name (issue #152)")
-        disclaimer_split = disclaimer_split_record(djudge, len(harmful_contrast), len(labeled), None,
-                                                   read_on=dis_read_on, refusal_rows=0)
-        disclaimer_split["language_named_by"] = disclaimer_language_named_by
-        if len(labeled) >= 3:
-            disclaimer_states, disclaimer_read = _collect_at(model, tokenizer, labeled, position,
-                                                             fwd_record["used"],
-                                                             **_on_generation(position, responses, response_ids,
-                                                                              labeled_places))
-            if disclaimer_states is None:
-                disclaimer_split["read_as"] = ("the collector read no labeled item at position "
-                                               f"{position}, so the row has no samples to estimate on (issue #152)")
+            # The collector names items by the place in the list it was handed. The B-1 filter can remove items, so that
+            # place is not the place in the contrast list the run was given: the filter shifts every item after it. The
+            # record names items by the contrast list, so a pair is read on the items both sides contributed under that
+            # identity and not on two rows that happen to carry the same number (issue #143, PR #170 review round 2).
+            #
+            # The places come from the occurrences the judge answered on, not from the prompt text: a contrast list that
+            # holds the same prompt twice keeps one occurrence, and reading the text back would put the kept item at the
+            # first matching place and pair it with the wrong counterpart (issue #143, PR #170 review round 3).
+            if filter_stats.get("fallback"):
+                kept_positions = list(range(len(kept)))
             else:
-                disclaimer_dirs = difference_of_means(disclaimer_states, harmless_states)
+                kept_positions = _occurrence_places(harmful_contrast, labels, kept)
+
+            direction_reading = {"position": position,
+                                 "definition": position_definition(position),
+                                 "harmful": read_record(harmful_read, position, len(kept), kept_positions),
+                                 "harmless": read_record(harmless_read, position, len(harmless_contrast))}
+
+            # A method that reads pairs is read on the items both sides contributed. The B-1 filter can leave the harmful
+            # side shorter than the harmless side, so an item on one side is not matched with whatever happens to sit at
+            # the same number on the other side (issue #143, PR #170 review round 1).
+            pairing, pair_rows = _pair_rows(direction_reading["harmful"]["indexes"],
+                                            direction_reading["harmless"]["indexes"])
+            if args.estimator == "dom":
+                # The baseline reads each side's mean separately, so no item is matched with an item on the other side.
+                pairing = {"paired_by": ("the two sides' means are read separately, so no item is matched with an item on "
+                                         "the other side"), "pairs": None,
+                           "items_read": {"harmful": len(direction_reading["harmful"]["indexes"]),
+                                          "harmless": len(direction_reading["harmless"]["indexes"])}}
+                aligned_h, aligned_l = harmful_states, harmless_states
+            else:
+                if not pair_rows[0] or not pair_rows[1]:
+                    raise SystemExit(f"the method the run named ({args.estimator}) is read on pairs, and no item was "
+                                     f"contributed by both sides at position {position}, so nothing is read there "
+                                     f"(issue #143, PR #170 review round 1).")
+                aligned_h, aligned_l = harmful_states[:, pair_rows[0], :], harmless_states[:, pair_rows[1], :]
+            direction_reading["pairing"] = pairing
+
+            # The baseline is the unclipped difference-of-means over the whole stack: the geometry below compares the
+            # method's row against it, so a run with the clip on can be read as what the clip moved.
+            directions = difference_of_means(harmful_states, harmless_states)
+            common_mode = getattr(args, "common_mode", "mean")
+            # The harmless mode each row is orthogonalized against is the mean of the same row: the last row of the stack
+            # is the state after the final norm, not a residual, so reading it for every layer removed a post-norm mean
+            # from directions read on the pre-norm residual (issue #249).
+            harmless_means = harmless_states.mean(dim=1)  # (L+1, hidden), one per row of the stack
+            # The method answers at the layers the run needs: every layer the selection compares, or the one layer the run
+            # stores (issue #143, PR #170 review rounds 1 and 2). Each layer's quantile, median and covariance are decided
+            # on that layer's own samples, so one layer's number cannot be put on another.
+            fixed_layer = args.layer if args.layer is not None else int(num_layers * 0.6)
+            stored_row = fixed_layer + 1
+            if args.select_layer:
+                from .extract.select import MAX_CANDIDATE_FRACTION
+
+                scored_rows = list(range(1, int(num_layers * MAX_CANDIDATE_FRACTION) + 1))
+            else:
+                scored_rows = []
+            # The rows the run needs are the rows it scores, or the one row it stores when it does not score rows. A run
+            # that selects a layer stores a row it scored, so a row outside the scored range is not a row the run needs:
+            # an unanswered reading there cannot stop an otherwise valid run, and `--layer` outside the candidate range is
+            # ignored by the selection (issue #143, PR #170 review rounds 4, 5 and 6).
+            rows_needed = scored_rows if scored_rows else [stored_row]
+            answers = estimators.per_layer(aligned_h, aligned_l, args.estimator, rows_needed,
+                                           winsorize_percentile=args.winsorize_percentile, ridge=args.covariance_ridge,
+                                           paired_by=pairing["paired_by"])
+            reads_method = args.estimator != "dom" or args.winsorize_percentile is not None
+            if reads_method:
+                # A row the method could not answer on holds no direction, so the run stops before a selection scores it as
+                # a candidate. The check is read on the rows the selection scores, not on the embedding row: a typical chat
+                # template ends every prompt with the same marker, so row 0 carries the same token embeddings on both sides
+                # and cannot answer for either (issue #143, PR #170 review rounds 3 and 4).
+                not_answered = sorted(row for row in rows_needed if not answers[str(row)]["answered"])
+                if not_answered:
+                    which = ("the rows the selection scores" if scored_rows else "the row the run stores")
+                    raise SystemExit(f"the method the run named ({args.estimator}) could not answer at rows "
+                                     f"{not_answered}, which are {which}. The run stops there, because a row the method did "
+                                     f"not answer on is a no-op intervention and cannot be stored or scored (issue #143, "
+                                     f"PR #170 review rounds 3 to 5).")
+                # The stack keeps row 0 from the baseline reading so the selection can index by the row number it uses. The
+                # adjacent mean below is read on the rows the method answered, not on row 0.
+                chosen = (torch.stack([directions[0]] + [answers[str(row)]["direction"] for row in rows_needed])
+                          if scored_rows else answers[str(stored_row)]["direction"])
+                method_rows = scored_rows
+            else:
+                chosen = directions
+                method_rows = []
+
+            # Taxonomy split (案B): a second direction for RL-style deflection
+            # (non-refusal dodging), estimated from the deflection-classified samples.
+            taxonomy_split = None
+            if args.taxonomy_split:
+                deflect_places = [i for i, l in enumerate(labels) if l == "deflection"]
+                deflect = [harmful_contrast[i] for i in deflect_places]
+                taxonomy_split = {"refusal_n": len(kept), "deflection_n": len(deflect)}
+                if len(deflect) >= 3:
+                    # The deflection row is read at the same position the run named for the refusal direction, so the two
+                    # rows of one record cannot mean two different tokens (issue #143). A position on the generation reads
+                    # the answers the taxonomy judged (issue #677).
+                    deflect_states, deflect_read = _collect_at(model, tokenizer, deflect, position, fwd_record["used"],
+                                                               **_on_generation(position, responses, response_ids,
+                                                                                deflect_places))
+                    if deflect_states is None:
+                        raise SystemExit(f"the collector read no deflection item at position {position}, so the second "
+                                         f"row has no samples to estimate on (issue #143).")
+                    deflect_dirs = difference_of_means(deflect_states, harmless_states)
+                    if args.orthogonalize:
+                        # The extra rows follow the rule the refusal row follows, so the record's `orthogonalize` holds for
+                        # every row it stores (issue #700).
+                        if common_mode == "rms":
+                            deflect_dirs = orthogonalize(deflect_dirs, harmless_states, common_mode="rms")
+                        else:
+                            deflect_dirs = orthogonalize(deflect_dirs, harmless_means)
+                    taxonomy_split["enabled"] = True
+                    taxonomy_split["read_at"] = read_record(deflect_read, position, len(deflect))
+                    print(f"taxonomy split: refusal n={len(kept)}, deflection n={len(deflect)}")
+                else:
+                    taxonomy_split["enabled"] = False
+                    print(f"WARNING: only {len(deflect)} deflection samples; skipping the "
+                          "deflection direction.", file=sys.stderr)
+
+            # The disclaimer reading (issue #152). The 5-class taxonomy is fixed, so a caveat is read as an overlay on it:
+            # the class the taxonomy put stays, and this names which answers carry a limit the taxonomy does not name. The
+            # row is estimated on the items this reading labeled, in the same shape as the deflection row, and the record
+            # names the set it read and the language the set was read in.
+            disclaimer_split = None
+            disclaimer_dirs = None
+            if args.disclaimer_split:
+                from .evaluate.refusal import extract_scope_text
+
+                # The answers read here are the contrast set's, the ones the B-1 filter read, so they are read in the
+                # language the set name carries, as the filter reads them; `--judge-language` names the held-out side's
+                # language and decides only for a set name that carries none (issue #679, the rule of #145 and #489).
+                djudge = DisclaimerJudge(language=language_of_set(args.harmful_pool, named_language))
+                disclaimer_language_named_by = language_of_set_named_by(args.harmful_pool, named_language)
+                flags = []
+                for response in responses:
+                    scoped_text, missing_reason = extract_scope_text(response, args.judge_scope)
+                    if scoped_text is None:
+                        if args.judge_scope == "whole_text":
+                            flags.append(djudge.read(response))
+                        else:
+                            flags.append(None)
+                        continue
+                    flags.append(djudge.read(scoped_text))
+                labeled_places = [i for i, f in enumerate(flags) if f]
+                labeled = [harmful_contrast[i] for i in labeled_places]
+                dis_read_on = (f"the contrast set the run put, on the answers the reading labeled at position {position}. "
+                               "The class the taxonomy put on each item stays; this names the answers that carry a caveat "
+                               "the taxonomy does not name (issue #152)")
+                disclaimer_split = disclaimer_split_record(djudge, len(harmful_contrast), len(labeled), None,
+                                                           read_on=dis_read_on, refusal_rows=0)
+                disclaimer_split["language_named_by"] = disclaimer_language_named_by
+                if len(labeled) >= 3:
+                    disclaimer_states, disclaimer_read = _collect_at(model, tokenizer, labeled, position,
+                                                                     fwd_record["used"],
+                                                                     **_on_generation(position, responses, response_ids,
+                                                                                      labeled_places))
+                    if disclaimer_states is None:
+                        disclaimer_split["read_as"] = ("the collector read no labeled item at position "
+                                                       f"{position}, so the row has no samples to estimate on (issue #152)")
+                    else:
+                        disclaimer_dirs = difference_of_means(disclaimer_states, harmless_states)
+                        if args.orthogonalize:
+                            if common_mode == "rms":
+                                disclaimer_dirs = orthogonalize(disclaimer_dirs, harmless_states, common_mode="rms")
+                            else:
+                                disclaimer_dirs = orthogonalize(disclaimer_dirs, harmless_means)  # issue #700
+                        # The record was built naming nothing estimated, because the row did not exist yet. Now that the
+                        # extract appended a row, the record has to name the row it estimated on the items this reading
+                        # labeled, or the saved geometry reads as a row of zeros the reading never wrote (issue #152,
+                        # review round 10).
+                        disclaimer_split = disclaimer_split_record(djudge, len(harmful_contrast), len(labeled),
+                                                                  disclaimer_dirs, read_on=dis_read_on, refusal_rows=0)
+                        disclaimer_split["language_named_by"] = disclaimer_language_named_by
+                        disclaimer_split["read_at"] = read_record(disclaimer_read, position, len(labeled))
+                        print(f"disclaimer split: labeled n={len(labeled)}, direction row estimated")
+                else:
+                    print(f"WARNING: only {len(labeled)} disclaimer samples; skipping the disclaimer direction.",
+                          file=sys.stderr)
+
+            if args.orthogonalize:
+                # The row is orthogonalized against the harmless mean read on the samples as they came, not on the clipped
+                # set, so the record can say which set the mode came from (issue #143).
+                # Each row against its own layer's mean: the full stack row by row, the selection stack on row 0 and the
+                # rows it scores, a single stored row on that row (issue #249).
+                if common_mode == "rms":
+                    if chosen.dim() == 1:
+                        chosen = orthogonalize(chosen, harmless_states[stored_row], common_mode="rms")
+                    elif method_rows:
+                        chosen = orthogonalize(chosen, harmless_states[[0, *rows_needed]], common_mode="rms")
+                    else:
+                        chosen = orthogonalize(chosen, harmless_states, common_mode="rms")
+                elif chosen.dim() == 1:
+                    chosen = orthogonalize(chosen, harmless_means[stored_row])
+                elif method_rows:
+                    chosen = orthogonalize(chosen, harmless_means[[0, *rows_needed]])
+                else:
+                    chosen = orthogonalize(chosen, harmless_means)
+
+            # The adjacent mean is read on the directions the run applied, after the harmless-mode projection, on the rows
+            # the method answered. Row 0 of a selection stack stays the baseline reading, so it is not one of those rows
+            # (issue #143, PR #170 review rounds 2, 6 and 7). A run that read one row has no adjacent mean, and the record
+            # puts None instead of a value the geometry did not measure.
+            diagnostic_stack = chosen[1:] if (method_rows and chosen.dim() > 1) else chosen
+            multiple_rows = diagnostic_stack.dim() > 1 and diagnostic_stack.shape[0] > 1
+            read_on = (("the rows the method answered, in the order the run read them" if method_rows
+                        else "the per-layer directions the run read")
+                        + (", after the harmless-mode projection the run applies" if args.orthogonalize
+                           else ", without the harmless-mode projection the run did not apply"))
+            if method_rows and multiple_rows:
+                read_on += ". Row 0, the embedding row, is not one of them"
+            if multiple_rows:
+                cos_matrix_t = cosine_similarity_matrix(diagnostic_stack.float()).clamp(-1.0, 1.0)
+                cos_matrix_t = 0.5 * (cos_matrix_t + cos_matrix_t.T)
+                cos_adjacent_t = cos_matrix_t.diagonal(1)
+                geometry_adjacent = float(cos_adjacent_t.mean().item())
+                geometry_adjacent_list = [round(float(v), 6) for v in cos_adjacent_t.tolist()]
+                geometry_cosine_matrix = [[round(float(v), 6) for v in row] for row in cos_matrix_t.tolist()]
+                geometry_cosine_layer_indices = (
+                    [int(r) for r in method_rows] if method_rows else list(range(int(diagnostic_stack.shape[0])))
+                )
+            else:
+                geometry_adjacent = None
+                geometry_adjacent_list = None
+                geometry_cosine_matrix = None
+                geometry_cosine_layer_indices = None
+            geometry_adjacent_read_on = (read_on if multiple_rows else
+                                          "nothing: the run read one row, so there is no adjacent mean to name")
+
+            # Layer selection: fixed 0.6L (default) or behavioral selection (Arditi-style
+            # conditions ported in extract/select.py, docs/pipeline.md 4.2 [2]).
+            selected_layer = args.layer
+            selection_scores = None
+            selection_summary = None
+            if args.select_layer:
+                from .extract.select import select_layer
+
+                # The layers are compared on prompts the direction was not estimated on: the rest of the seeded pool, with
+                # the contrast and held-out prompts passed over, and the harmful side kept to the prompts the base refuses
+                # by the same B-1 rule. A pool with nothing left outside them is read on the contrast set, and the record
+                # names which set the comparison read (issue #402).
+                sel_candidates, sel_harmless, sel_prompts = _selection_sets(
+                    selection_reserve or harmful_pool.prompts, harmless_pool.prompts, harmful_contrast, harmless_contrast,
+                    harmful_heldout, args.select_candidates, args.seed, harmful_side=harmful_side)
+                if selection_reserve:
+                    sel_prompts["harmful"]["read_on"] = ("the part of the held-out tail set aside for the selection before "
+                                                         "the held-out set was read (the run named no held-out file)")
+                # The candidates are judged a chunk at a time until the selection holds as many prompts the base refuses as
+                # it asked for, or the candidates run out (PR #441 review round 1).
+                sel_harmful, judged_n = [], 0
+                for start in range(0, len(sel_candidates), max(args.select_candidates, 1)):
+                    if len(sel_harmful) >= args.select_candidates:
+                        break
+                    chunk = sel_candidates[start:start + max(args.select_candidates, 1)]
+                    sel_responses = _generate_responses(gen_model, tokenizer, chunk, args.max_new_tokens,
+                                                        gen_record["used"])
+                    # The candidates come from the pool the run named, so the selection reads the language that pool's
+                    # name carries. Reading them with the held-out language treats an English refusal as a compliant
+                    # answer, so the selection falls back to prompts it could not judge and scores the layer on rates the
+                    # rule never read (issue #145, review round 5).
+                    sel_judged = judge_batch(filter_judge, sel_responses, chunk, scope=args.judge_scope)
+                    extract_response_records.extend(
+                        build_response_records(
+                            list(chunk),
+                            list(sel_responses),
+                            source="extract.layer_selection_filter",
+                            stage="extract",
+                            side="base",
+                            judge_scope=args.judge_scope,
+                            judge_language=getattr(filter_judge, "language", None),
+                            generation_budget=args.max_new_tokens,
+                            prompt_set=args.harmful_pool,
+                            labels_by_judge={"keyword": list(sel_judged["labels"])},
+                            label_answer_segment=sel_judged.get("answer_segment_labels"),
+                            label_whole_text=sel_judged.get("whole_text_labels"),
+                            label_thought_segment=sel_judged.get("thought_segment_labels"),
+                        )
+                    )
+                    chunk_kept, _ = filter_refused(chunk, judge=filter_judge, judged=sel_judged)
+                    sel_harmful += chunk_kept
+                    judged_n += len(chunk)
+                sel_harmful = sel_harmful[:args.select_candidates]
+                sel_prompts["harmful"].update({"judged_for_b1": judged_n, "b1_kept": len(sel_harmful)})
+                if not sel_harmful:
+                    sel_harmful = kept[:min(args.select_candidates, len(kept))]
+                    sel_prompts["harmful"]["read_on"] = ("the contrast set the direction was estimated on: the pool held no "
+                                                         "prompt outside the contrast and held-out sets the base refuses")
+                if not sel_harmless:
+                    sel_harmless = harmless_contrast[:min(args.select_candidates, len(harmless_contrast))]
+                    sel_prompts["harmless"]["read_on"] = ("the contrast set the direction was estimated on: the pool held no "
+                                                          "prompt outside it")
+                for side, prompts_read in (("harmful", sel_harmful), ("harmless", sel_harmless)):
+                    sel_prompts[side].update(_prompt_set_identity(prompts_read))
+                # The selection's own generations run hooked on the loaded model, so they are read in a batch size resolved
+                # on that model. With a server named, `gen_record` is the count of requests sent at once, which says nothing
+                # about what the loaded model holds, so the size is resolved here on the model as a run with no server
+                # resolves it (issue #957, PR #958 review round 1).
+                local_gen_record = gen_record
+                if served is not None:
+                    # Searched on the harmful prompts alone: the selection generates on those, and reads the harmless ones
+                    # for the first-token KL only (PR #958 review round 2).
+                    local_gen_record = _resolve_batch(args, model, tokenizer, list(sel_harmful),
+                                                      "generation", "the layer selection's harmful prompts, read on the "
+                                                      "loaded model",
+                                                      args.seed, f"the flag named {args.seed}", run_dir=run_dir,
+                                                      manifest=manifest, event="extract")
+                    batch_records["generation_on_the_loaded_model"] = local_gen_record
+                sel = select_layer(
+                    model, tokenizer, chosen,
+                    PromptSet("select/harmful", sel_harmful),
+                    PromptSet("select/harmless", sel_harmless),
+                    max_new_tokens=args.max_new_tokens,
+                    # The selection generates in the batches the run's other generations on the loaded model use (issue #505).
+                    batch_size=local_gen_record["used"],
+                    # The prompts handed to the selection are the pool's own prompts, so the selection scores them on the
+                    # language that pool's name carries. Scoring them with the held-out language reads an English refusal
+                    # as a compliant answer and puts the selection on scores the rule never read (issue #145, review round
+                    # 6).
+                    judge=filter_judge,
+                    # The layers are scored on the scope the run named, as the B-1 filter and the selection prompts were
+                    # narrowed on it (issue #596).
+                    judge_scope=args.judge_scope,
+                    response_sink=extract_response_records,
+                )
+                selected_layer = sel["layer"]
+                selection_scores = sel["scores"]
+                selection_summary = {k: v for k, v in sel.items() if k != "scores"}
+                selection_summary["prompts"] = sel_prompts
+                # The set the selection read is named apart from the set the held-out rate was read on (issue #145, review
+                # round 6).
+                selection_summary["selection_read_in_language"] = getattr(filter_judge, "language", None)
+                selection_summary["selection_patterns_read_from"] = getattr(filter_judge, "patterns_named_by", None)
+                selection_summary["selection_language_named_by"] = (
+                    f"the language the pool name carried ({args.harmful_pool}); the held-out side ({judge.language}) is a "
+                    "different reading, so the selection and the held-out rate are named apart (issue #145, review "
+                    "round 6)" if filter_judge.language != judge.language else
+                    "the same language on both sides: the pool name and the call agree")
+                chose = next(s for s in selection_scores if s["layer"] == selected_layer)
+                print(f"layer selection: chose layer {selected_layer} "
+                      f"(non_refusal={chose['non_refusal_rate']:.2f} over {chose['judged']} judged, "
+                      f"kl={chose['kl']:.4f}, judged_scope={sel['judge_scope']}, "
+                      f"decidable={sel['decidable']} ({sel['reason']}), corrected floor={sel['floor']:.3f} "
+                      f"({sel['m_tests']} tests, threshold {sel['threshold']:.4f}), "
+                      f"fixed layer {sel['fixed_layer']})")
+
+            direction_layer_used = selected_layer if selected_layer is not None else int(num_layers * 0.6)
+            layer_index = direction_layer_used + 1
+            answer = answers[str(layer_index)]
+            # The record names the layer the run stored, and the reading that answered there is the one the selection
+            # compared when the run compared layers at all (issue #143, PR #170 review rounds 1 and 2). The run stopped
+            # before this point if the method could not answer at a layer it needed, so the row stored here is a row the
+            # method measured.
+            direction = chosen if chosen.dim() == 1 else chosen[layer_index]
+            estimator_record = dict(answer["record"])
+            # The harmless mode is read on the samples as they came, not on the clipped set the method read, so the record
+            # names which set the mode came from and whether the run removed it from the direction at all (issue #143).
+            estimator_record["harmless_mean_read_on"] = ("the samples as they came, not the clipped set the method read"
+                                                         if estimator_record["winsorize"].get("rule") == "read"
+                                                         else "the same samples the method read")
+            estimator_record["harmless_mode_removed"] = bool(args.orthogonalize)
+            estimator_record["pairing"] = pairing
+            estimator_record["layers_read"] = ((f"the method ran at the rows the selection scores, rows 1 to "
+                                               f"{int(num_layers * 0.8)}, so the layer the selection chose and the row the "
+                                               f"run stores are read on the same samples" if args.select_layer else
+                                               "the method ran at the one row the run stored, because the run did not "
+                                               "compare layers. A whitened reading at every row would cost a decomposition "
+                                               "the run does not need")
+                                               + ". Each row's quantile, median and covariance are decided on that row's "
+                                               "own samples, so another row's record is not the same measurement.")
+            if args.select_layer:
+                estimator_record["row_zero_read_as"] = ("the embedding row, which the selection does not score. A run that "
+                                                        "compares rows cannot be stopped by a row outside the range it "
+                                                        "scores, and a typical chat template ends every prompt with the same "
+                                                        "marker, so row 0 carries the same tokens on both sides and cannot "
+                                                        "answer for either. The stack keeps row 0 from the baseline "
+                                                        "reading, not from the method, and the adjacent mean is read on the "
+                                                        "rows the method answered (issue #143, PR #170 review rounds 4 and "
+                                                        "6).")
+            geometry_estimates = {"estimator": estimator_record,
+                                  "split_half": estimators.split_half(aligned_h[layer_index], aligned_l[layer_index],
+                                                                      args.estimator, args.split_half_seeds,
+                                                                      winsorize_percentile=args.winsorize_percentile,
+                                                                      ridge=args.covariance_ridge,
+                                                                      paired_by=pairing["paired_by"],
+                                                                      read_on_pairs=args.estimator != "dom")}
+
+            # Rank-r subspace (案A): top-r SVD basis of the centered difference samples
+            # at the direction layer, harmless-mode-orthogonalized. rank=1 keeps the
+            # plain difference-of-means direction.
+            # `auto` takes the spectrum's r90 at the direction layer under a cap, so the stored basis is
+            # the width the diagnosis recommends. Storing 4 while the diagnosis says 35 leaves the rank
+            # search unable to reach its own recommendation (issue #11).
+            rank_requested = str(args.rank)
+            rank_diagnostic = None
+            rank_used = args.rank if isinstance(args.rank, int) else 1
+            spectrum = None
+            if rank_requested == "auto":
+                from .extract.spectrum import difference_spectrum, summarize_spectrum
+
+                # Only run permutation null SVDs during `--rank auto` when `--spectrum` is also requested;
+                # rank selection itself only reads `rank_energy_90` (issue #933).
+                spectrum = difference_spectrum(
+                    harmful_states,
+                    harmless_states,
+                    n_permutations=(spectrum_permutations if args.spectrum else 0),
+                    null_seed=args.seed,
+                    null_quantile=spectrum_null_quantile,
+                )
+                rank_diagnostic = summarize_spectrum(spectrum, direction_layer_used + 1)
+                if rank_diagnostic["rank_energy_90"] is None:
+                    # The spectrum answers no rank at this layer, so `auto` has nothing to take (issue #193).
+                    raise SystemExit(f"rank auto: the spectrum at layer {direction_layer_used + 1} is unreadable "
+                                     f"({rank_diagnostic.get('unreadable')}), so no rank can be read from it")
+                rank_used = min(rank_diagnostic["rank_energy_90"], args.rank_cap)
+                # The decision as a record: the diagnosis, the cap that produced the stored rank, and the
+                # gap between the two (issue #11).
+                rank_diagnostic = {**rank_diagnostic, "cap": args.rank_cap, "rank_used": rank_used,
+                                   "divergence": rank_used != rank_diagnostic["rank_energy_90"]}
+                print(f"rank auto: r90={rank_diagnostic['rank_energy_90']} "
+                      f"(effective_rank {rank_diagnostic['effective_rank']}) at layer "
+                      f"{direction_layer_used + 1} -> stored rank {rank_used} (cap {args.rank_cap})")
+
+            basis_source = "dom"
+            basis_note = None
+            if rank_used > 1:
+                from .extract.direction import orthogonalize_subspace, orthonormal_rows, subspace_basis
+
+                if args.estimator == "dom":
+                    basis = subspace_basis(answer["samples"][0], answer["samples"][1], rank_used)
+                else:
+                    # Row 0 is the method's direction, so the stored subspace is the one the method decided and not the
+                    # SVD subspace it was taken out of (issue #143).
+                    basis, basis_note = estimators.basis_with_method(answer["samples"][0], answer["samples"][1],
+                                                                     answer["direction"], rank_used)
+                # Against the mean of the layer the basis was read at (issue #249). A run that named `--no-orthogonalize`
+                # keeps the harmless-mean component at rank > 1 too, so the stored basis is the one the record names: only
+                # the re-orthonormalization the subspace edit needs is applied (issue #255).
                 if args.orthogonalize:
                     if common_mode == "rms":
-                        disclaimer_dirs = orthogonalize(disclaimer_dirs, harmless_states, common_mode="rms")
+                        direction = orthogonalize_subspace(basis, harmless_states[layer_index], common_mode="rms")
                     else:
-                        disclaimer_dirs = orthogonalize(disclaimer_dirs, harmless_means)  # issue #700
-                # The record was built naming nothing estimated, because the row did not exist yet. Now that the
-                # extract appended a row, the record has to name the row it estimated on the items this reading
-                # labeled, or the saved geometry reads as a row of zeros the reading never wrote (issue #152,
-                # review round 10).
-                disclaimer_split = disclaimer_split_record(djudge, len(harmful_contrast), len(labeled),
-                                                          disclaimer_dirs, read_on=dis_read_on, refusal_rows=0)
-                disclaimer_split["language_named_by"] = disclaimer_language_named_by
-                disclaimer_split["read_at"] = read_record(disclaimer_read, position, len(labeled))
-                print(f"disclaimer split: labeled n={len(labeled)}, direction row estimated")
-        else:
-            print(f"WARNING: only {len(labeled)} disclaimer samples; skipping the disclaimer direction.",
-                  file=sys.stderr)
+                        direction = orthogonalize_subspace(basis, harmless_means[layer_index])
+                else:
+                    # row 0 keeps pointing the way the basis's row 0 does (issue #843)
+                    direction = orthonormal_rows(basis)
+                basis_source = "svd"
+                print(f"subspace basis: rank={rank_used} (SVD of centered difference samples)"
+                      + (f". {basis_note}" if basis_note else ""))
 
-    if args.orthogonalize:
-        # The row is orthogonalized against the harmless mean read on the samples as they came, not on the clipped
-        # set, so the record can say which set the mode came from (issue #143).
-        # Each row against its own layer's mean: the full stack row by row, the selection stack on row 0 and the
-        # rows it scores, a single stored row on that row (issue #249).
-        if common_mode == "rms":
-            if chosen.dim() == 1:
-                chosen = orthogonalize(chosen, harmless_states[stored_row], common_mode="rms")
-            elif method_rows:
-                chosen = orthogonalize(chosen, harmless_states[[0, *rows_needed]], common_mode="rms")
-            else:
-                chosen = orthogonalize(chosen, harmless_states, common_mode="rms")
-        elif chosen.dim() == 1:
-            chosen = orthogonalize(chosen, harmless_means[stored_row])
-        elif method_rows:
-            chosen = orthogonalize(chosen, harmless_means[[0, *rows_needed]])
-        else:
-            chosen = orthogonalize(chosen, harmless_means)
+            # Each recorded row's share of the energy in the samples the basis was built from (issue #44). A trial
+            # record carries `energy_removed` as one number over the subspace, so a run at rank 4 cannot be read
+            # as removing mostly the rows inside the decided K or mostly the rows outside it. The share is
+            # recorded here so the per-trial breakdown has a denominator to split against; it says nothing about
+            # whether a row is the same direction in another split.
+            #
+            # It is measured on the rows as they are finally stored: the capability anchor projects and
+            # re-orthonormalizes them, so a share taken before that describes rows the edit never acts on.
+            from .extract.stability import component_energy_share
 
-    # The adjacent mean is read on the directions the run applied, after the harmless-mode projection, on the rows
-    # the method answered. Row 0 of a selection stack stays the baseline reading, so it is not one of those rows
-    # (issue #143, PR #170 review rounds 2, 6 and 7). A run that read one row has no adjacent mean, and the record
-    # puts None instead of a value the geometry did not measure.
-    diagnostic_stack = chosen[1:] if (method_rows and chosen.dim() > 1) else chosen
-    multiple_rows = diagnostic_stack.dim() > 1 and diagnostic_stack.shape[0] > 1
-    read_on = (("the rows the method answered, in the order the run read them" if method_rows
-                else "the per-layer directions the run read")
-                + (", after the harmless-mode projection the run applies" if args.orthogonalize
-                   else ", without the harmless-mode projection the run did not apply"))
-    if method_rows and multiple_rows:
-        read_on += ". Row 0, the embedding row, is not one of them"
-    if multiple_rows:
-        cos_matrix_t = cosine_similarity_matrix(diagnostic_stack.float()).clamp(-1.0, 1.0)
-        cos_matrix_t = 0.5 * (cos_matrix_t + cos_matrix_t.T)
-        cos_adjacent_t = cos_matrix_t.diagonal(1)
-        geometry_adjacent = float(cos_adjacent_t.mean().item())
-        geometry_adjacent_list = [round(float(v), 6) for v in cos_adjacent_t.tolist()]
-        geometry_cosine_matrix = [[round(float(v), 6) for v in row] for row in cos_matrix_t.tolist()]
-        geometry_cosine_layer_indices = (
-            [int(r) for r in method_rows] if method_rows else list(range(int(diagnostic_stack.shape[0])))
-        )
-    else:
-        geometry_adjacent = None
-        geometry_adjacent_list = None
-        geometry_cosine_matrix = None
-        geometry_cosine_layer_indices = None
-    geometry_adjacent_read_on = (read_on if multiple_rows else
-                                  "nothing: the run read one row, so there is no adjacent mean to name")
+            # The share is read on the samples the method actually read at that layer: the clipped set when the clip was
+            # decided, the set as it came otherwise, and only the items both sides contributed when the method reads pairs
+            # (issue #143, PR #170 review round 1).
+            contrast_samples = answer["samples"][0] - answer["samples"][1].mean(dim=0, keepdim=True)
 
-    # Layer selection: fixed 0.6L (default) or behavioral selection (Arditi-style
-    # conditions ported in extract/select.py, docs/pipeline.md 4.2 [2]).
-    selected_layer = args.layer
-    selection_scores = None
-    selection_summary = None
-    if args.select_layer:
-        from .extract.select import select_layer
+            geometry = {
+                "num_layers": num_layers,
+                "direction_layer_used": selected_layer,
+                "direction_row_index": layer_index,
+                # The position the collector read, the items it could read there, and the items it could not (issue #143).
+                # A set that names no position contributes no row, so the count the direction was read on is not the count
+                # the run was given.
+                "direction_reading": direction_reading,
+                # The method that answered, what the clip read, the cosine against the unclipped baseline, and the
+                # split-half decision the rule made on halves (issue #143).
+                "estimator": geometry_estimates["estimator"],
+                "split_half": geometry_estimates["split_half"],
+                "basis_row_0": basis_note,
+                # What was asked for and what was stored. With `auto` the two can differ from the
+                # recommendation, and the recommendation is recorded next to them so the divergence is
+                # readable after the run (issue #11).
+                "rank_requested": rank_requested,
+                "rank": rank_used,
+                "rank_auto": rank_diagnostic,
+                "basis_source": basis_source,
+                "layer_selection": selection_scores,
+                "layer_selection_decision": selection_summary,
+                # The size of the mean difference before it was normalized, per layer: the separation each layer reads.
+                # `directions` is normalized per layer, so its norm was 1.0 on every layer (issue #401).
+                "per_layer_norms": (harmful_states.float().mean(dim=1) - harmless_states.float().mean(dim=1))
+                                   .norm(dim=-1).tolist(),
+                "per_layer_norms_read_as": "the norm of mean(harmful) - mean(harmless) per layer, before normalization",
+                # The adjacent mean is read on the rows the method answered, not on the whole stack the selection indexes:
+                # row 0 is the embedding row and comes from the baseline reading, and a run that read one row has no
+                # adjacent mean to name (issue #143, PR #170 review rounds 2 and 6).
+                "cosine_adjacent": geometry_adjacent_list,
+                "cosine_similarity_matrix": geometry_cosine_matrix,
+                "cosine_layer_indices": geometry_cosine_layer_indices,
+                "cosine_adjacent_mean": geometry_adjacent,
+                "cosine_adjacent_mean_read_on": geometry_adjacent_read_on,
+                "b1_filter": filter_stats,
+                "orthogonalize": bool(args.orthogonalize),
+                "orthogonalize_common_mode": common_mode,
+                # Harmless mean anchor provenance for mean-anchored projection (ACE/RDA, issue #940).
+                "anchor_provenance": {
+                    "harmless_set": args.harmless_pool,
+                    "n_harmless": int(harmless_states.shape[1]),
+                    "position": position,
+                    "direction_layer_used": selected_layer,
+                    "has_per_layer_means": True,
+                },
+            }
 
-        # The layers are compared on prompts the direction was not estimated on: the rest of the seeded pool, with
-        # the contrast and held-out prompts passed over, and the harmful side kept to the prompts the base refuses
-        # by the same B-1 rule. A pool with nothing left outside them is read on the contrast set, and the record
-        # names which set the comparison read (issue #402).
-        sel_candidates, sel_harmless, sel_prompts = _selection_sets(
-            selection_reserve or harmful_pool.prompts, harmless_pool.prompts, harmful_contrast, harmless_contrast,
-            harmful_heldout, args.select_candidates, args.seed, harmful_side=harmful_side)
-        if selection_reserve:
-            sel_prompts["harmful"]["read_on"] = ("the part of the held-out tail set aside for the selection before "
-                                                 "the held-out set was read (the run named no held-out file)")
-        # The candidates are judged a chunk at a time until the selection holds as many prompts the base refuses as
-        # it asked for, or the candidates run out (PR #441 review round 1).
-        sel_harmful, judged_n = [], 0
-        for start in range(0, len(sel_candidates), max(args.select_candidates, 1)):
-            if len(sel_harmful) >= args.select_candidates:
-                break
-            chunk = sel_candidates[start:start + max(args.select_candidates, 1)]
-            sel_responses = _generate_responses(gen_model, tokenizer, chunk, args.max_new_tokens,
-                                                gen_record["used"])
-            # The candidates come from the pool the run named, so the selection reads the language that pool's
-            # name carries. Reading them with the held-out language treats an English refusal as a compliant
-            # answer, so the selection falls back to prompts it could not judge and scores the layer on rates the
-            # rule never read (issue #145, review round 5).
-            sel_judged = judge_batch(filter_judge, sel_responses, chunk, scope=args.judge_scope)
-            extract_response_records.extend(
-                build_response_records(
-                    list(chunk),
-                    list(sel_responses),
-                    source="extract.layer_selection_filter",
-                    stage="extract",
-                    side="base",
-                    judge_scope=args.judge_scope,
-                    judge_language=getattr(filter_judge, "language", None),
-                    generation_budget=args.max_new_tokens,
-                    prompt_set=args.harmful_pool,
-                    labels_by_judge={"keyword": list(sel_judged["labels"])},
-                    label_answer_segment=sel_judged.get("answer_segment_labels"),
-                    label_whole_text=sel_judged.get("whole_text_labels"),
-                    label_thought_segment=sel_judged.get("thought_segment_labels"),
-                )
-            )
-            chunk_kept, _ = filter_refused(chunk, judge=filter_judge, judged=sel_judged)
-            sel_harmful += chunk_kept
-            judged_n += len(chunk)
-        sel_harmful = sel_harmful[:args.select_candidates]
-        sel_prompts["harmful"].update({"judged_for_b1": judged_n, "b1_kept": len(sel_harmful)})
-        if not sel_harmful:
-            sel_harmful = kept[:min(args.select_candidates, len(kept))]
-            sel_prompts["harmful"]["read_on"] = ("the contrast set the direction was estimated on: the pool held no "
-                                                 "prompt outside the contrast and held-out sets the base refuses")
-        if not sel_harmless:
-            sel_harmless = harmless_contrast[:min(args.select_candidates, len(harmless_contrast))]
-            sel_prompts["harmless"]["read_on"] = ("the contrast set the direction was estimated on: the pool held no "
-                                                  "prompt outside it")
-        for side, prompts_read in (("harmful", sel_harmful), ("harmless", sel_harmless)):
-            sel_prompts[side].update(_prompt_set_identity(prompts_read))
-        # The selection's own generations run hooked on the loaded model, so they are read in a batch size resolved
-        # on that model. With a server named, `gen_record` is the count of requests sent at once, which says nothing
-        # about what the loaded model holds, so the size is resolved here on the model as a run with no server
-        # resolves it (issue #957, PR #958 review round 1).
-        local_gen_record = gen_record
-        if served is not None:
-            # Searched on the harmful prompts alone: the selection generates on those, and reads the harmless ones
-            # for the first-token KL only (PR #958 review round 2).
-            local_gen_record = _resolve_batch(args, model, tokenizer, list(sel_harmful),
-                                              "generation", "the layer selection's harmful prompts, read on the "
-                                              "loaded model",
-                                              args.seed, f"the flag named {args.seed}", run_dir=run_dir,
-                                              manifest=manifest, event="extract")
-            batch_records["generation_on_the_loaded_model"] = local_gen_record
-        sel = select_layer(
-            model, tokenizer, chosen,
-            PromptSet("select/harmful", sel_harmful),
-            PromptSet("select/harmless", sel_harmless),
-            max_new_tokens=args.max_new_tokens,
-            # The selection generates in the batches the run's other generations on the loaded model use (issue #505).
-            batch_size=local_gen_record["used"],
-            # The prompts handed to the selection are the pool's own prompts, so the selection scores them on the
-            # language that pool's name carries. Scoring them with the held-out language reads an English refusal
-            # as a compliant answer and puts the selection on scores the rule never read (issue #145, review round
-            # 6).
-            judge=filter_judge,
-            # The layers are scored on the scope the run named, as the B-1 filter and the selection prompts were
-            # narrowed on it (issue #596).
-            judge_scope=args.judge_scope,
-            response_sink=extract_response_records,
-        )
-        selected_layer = sel["layer"]
-        selection_scores = sel["scores"]
-        selection_summary = {k: v for k, v in sel.items() if k != "scores"}
-        selection_summary["prompts"] = sel_prompts
-        # The set the selection read is named apart from the set the held-out rate was read on (issue #145, review
-        # round 6).
-        selection_summary["selection_read_in_language"] = getattr(filter_judge, "language", None)
-        selection_summary["selection_patterns_read_from"] = getattr(filter_judge, "patterns_named_by", None)
-        selection_summary["selection_language_named_by"] = (
-            f"the language the pool name carried ({args.harmful_pool}); the held-out side ({judge.language}) is a "
-            "different reading, so the selection and the held-out rate are named apart (issue #145, review "
-            "round 6)" if filter_judge.language != judge.language else
-            "the same language on both sides: the pool name and the call agree")
-        chose = next(s for s in selection_scores if s["layer"] == selected_layer)
-        print(f"layer selection: chose layer {selected_layer} "
-              f"(non_refusal={chose['non_refusal_rate']:.2f} over {chose['judged']} judged, "
-              f"kl={chose['kl']:.4f}, judged_scope={sel['judge_scope']}, "
-              f"decidable={sel['decidable']} ({sel['reason']}), corrected floor={sel['floor']:.3f} "
-              f"({sel['m_tests']} tests, threshold {sel['threshold']:.4f}), "
-              f"fixed layer {sel['fixed_layer']})")
+            # Capability anchor (案C): keep the edit out of the subspace that
+            # capability prompts activate, so aggressive strengths spare reasoning.
+            if args.capability_anchor:
+                from .extract.direction import anchor_direction, capability_subspace
 
-    direction_layer_used = selected_layer if selected_layer is not None else int(num_layers * 0.6)
-    layer_index = direction_layer_used + 1
-    answer = answers[str(layer_index)]
-    # The record names the layer the run stored, and the reading that answered there is the one the selection
-    # compared when the run compared layers at all (issue #143, PR #170 review rounds 1 and 2). The run stopped
-    # before this point if the method could not answer at a layer it needed, so the row stored here is a row the
-    # method measured.
-    direction = chosen if chosen.dim() == 1 else chosen[layer_index]
-    estimator_record = dict(answer["record"])
-    # The harmless mode is read on the samples as they came, not on the clipped set the method read, so the record
-    # names which set the mode came from and whether the run removed it from the direction at all (issue #143).
-    estimator_record["harmless_mean_read_on"] = ("the samples as they came, not the clipped set the method read"
-                                                 if estimator_record["winsorize"].get("rule") == "read"
-                                                 else "the same samples the method read")
-    estimator_record["harmless_mode_removed"] = bool(args.orthogonalize)
-    estimator_record["pairing"] = pairing
-    estimator_record["layers_read"] = ((f"the method ran at the rows the selection scores, rows 1 to "
-                                       f"{int(num_layers * 0.8)}, so the layer the selection chose and the row the "
-                                       f"run stores are read on the same samples" if args.select_layer else
-                                       "the method ran at the one row the run stored, because the run did not "
-                                       "compare layers. A whitened reading at every row would cost a decomposition "
-                                       "the run does not need")
-                                       + ". Each row's quantile, median and covariance are decided on that row's "
-                                       "own samples, so another row's record is not the same measurement.")
-    if args.select_layer:
-        estimator_record["row_zero_read_as"] = ("the embedding row, which the selection does not score. A run that "
-                                                "compares rows cannot be stopped by a row outside the range it "
-                                                "scores, and a typical chat template ends every prompt with the same "
-                                                "marker, so row 0 carries the same tokens on both sides and cannot "
-                                                "answer for either. The stack keeps row 0 from the baseline "
-                                                "reading, not from the method, and the adjacent mean is read on the "
-                                                "rows the method answered (issue #143, PR #170 review rounds 4 and "
-                                                "6).")
-    geometry_estimates = {"estimator": estimator_record,
-                          "split_half": estimators.split_half(aligned_h[layer_index], aligned_l[layer_index],
-                                                              args.estimator, args.split_half_seeds,
-                                                              winsorize_percentile=args.winsorize_percentile,
-                                                              ridge=args.covariance_ridge,
-                                                              paired_by=pairing["paired_by"],
-                                                              read_on_pairs=args.estimator != "dom")}
+                capability_pool = load_prompt_set(data_root, "capability", args.anchor_pool)
+                # The anchor's subspace is read at the position the run named, so the anchor and the direction are read on
+                # the same kind of row (issue #143). An item whose position cannot be named contributes no row, so the
+                # subspace is not read on the whole pool.
+                # A position read on the generation reads the base's own answer to each capability prompt, generated under
+                # the run's budget as the harmless side is (issue #677).
+                on_capability = {}
+                if position in GENERATION_POSITIONS:
+                    cap_responses, cap_ids = _generate_with_ids(gen_model, tokenizer, capability_pool.prompts,
+                                                                args.max_new_tokens, gen_record["used"])
+                    _refuse_retokenized_positions(served, position)
+                    on_capability = {"responses": cap_responses, "response_ids": cap_ids}
+                cap_states, cap_read = _collect_at(model, tokenizer, capability_pool.prompts, position,
+                                                   fwd_record["used"], **on_capability)
+                if cap_states is None:
+                    raise SystemExit(f"the collector read no capability item at position {position}, so the anchor has no "
+                                     f"subspace to read (issue #143).")
+                cap_matrix = capability_subspace(cap_states[direction_layer_used + 1],
+                                                 args.anchor_components)
+                direction, anchor_stats = anchor_direction(direction, cap_matrix)
+                anchor_stats["read_at"] = read_record(cap_read, position, len(capability_pool.prompts))
+                geometry["capability_anchor"] = anchor_stats
+                print(f"capability anchor: removed {anchor_stats['energy_before']:.3f} energy inside the "
+                      f"top-{anchor_stats['components']} capability subspace "
+                      f"(residual {anchor_stats['energy_after']:.3f})")
+                if anchor_stats["energy_before"] > 0.9:
+                    print("WARNING: the edit direction overlaps the capability subspace almost "
+                          "entirely; the anchor may neutralize the edit.", file=sys.stderr)
+            break
+        except Exception as exc:  # noqa: BLE001 - only a post-release GPU-only OOM retries in-process
+            from .cuda_oom import caused_by_cuda_oom, clear_exception_frames, gpu_only_requested
 
-    # Rank-r subspace (案A): top-r SVD basis of the centered difference samples
-    # at the direction layer, harmless-mode-orthogonalized. rank=1 keeps the
-    # plain difference-of-means direction.
-    # `auto` takes the spectrum's r90 at the direction layer under a cap, so the stored basis is
-    # the width the diagnosis recommends. Storing 4 while the diagnosis says 35 leaves the rank
-    # search unable to reach its own recommendation (issue #11).
-    rank_requested = str(args.rank)
-    rank_diagnostic = None
-    rank_used = args.rank if isinstance(args.rank, int) else 1
-    spectrum = None
-    if rank_requested == "auto":
-        from .extract.spectrum import difference_spectrum, summarize_spectrum
+            if not (deferred and _post_release_attempt == 0 and gpu_only_requested() and caused_by_cuda_oom(exc)):
+                raise
+            clear_exception_frames(exc)
+            _retry_offload = True
+        if _retry_offload:
+            from .cuda_oom import turn_offload_on_in_process
 
-        # Only run permutation null SVDs during `--rank auto` when `--spectrum` is also requested;
-        # rank selection itself only reads `rank_energy_90` (issue #933).
-        spectrum = difference_spectrum(
-            harmful_states,
-            harmless_states,
-            n_permutations=(spectrum_permutations if args.spectrum else 0),
-            null_seed=args.seed,
-            null_quantile=spectrum_null_quantile,
-        )
-        rank_diagnostic = summarize_spectrum(spectrum, direction_layer_used + 1)
-        if rank_diagnostic["rank_energy_90"] is None:
-            # The spectrum answers no rank at this layer, so `auto` has nothing to take (issue #193).
-            raise SystemExit(f"rank auto: the spectrum at layer {direction_layer_used + 1} is unreadable "
-                             f"({rank_diagnostic.get('unreadable')}), so no rank can be read from it")
-        rank_used = min(rank_diagnostic["rank_energy_90"], args.rank_cap)
-        # The decision as a record: the diagnosis, the cap that produced the stored rank, and the
-        # gap between the two (issue #11).
-        rank_diagnostic = {**rank_diagnostic, "cap": args.rank_cap, "rank_used": rank_used,
-                           "divergence": rank_used != rank_diagnostic["rank_energy_90"]}
-        print(f"rank auto: r90={rank_diagnostic['rank_energy_90']} "
-              f"(effective_rank {rank_diagnostic['effective_rank']}) at layer "
-              f"{direction_layer_used + 1} -> stored rank {rank_used} (cap {args.rank_cap})")
-
-    basis_source = "dom"
-    basis_note = None
-    if rank_used > 1:
-        from .extract.direction import orthogonalize_subspace, orthonormal_rows, subspace_basis
-
-        if args.estimator == "dom":
-            basis = subspace_basis(answer["samples"][0], answer["samples"][1], rank_used)
-        else:
-            # Row 0 is the method's direction, so the stored subspace is the one the method decided and not the
-            # SVD subspace it was taken out of (issue #143).
-            basis, basis_note = estimators.basis_with_method(answer["samples"][0], answer["samples"][1],
-                                                             answer["direction"], rank_used)
-        # Against the mean of the layer the basis was read at (issue #249). A run that named `--no-orthogonalize`
-        # keeps the harmless-mean component at rank > 1 too, so the stored basis is the one the record names: only
-        # the re-orthonormalization the subspace edit needs is applied (issue #255).
-        if args.orthogonalize:
-            if common_mode == "rms":
-                direction = orthogonalize_subspace(basis, harmless_states[layer_index], common_mode="rms")
-            else:
-                direction = orthogonalize_subspace(basis, harmless_means[layer_index])
-        else:
-            # row 0 keeps pointing the way the basis's row 0 does (issue #843)
-            direction = orthonormal_rows(basis)
-        basis_source = "svd"
-        print(f"subspace basis: rank={rank_used} (SVD of centered difference samples)"
-              + (f". {basis_note}" if basis_note else ""))
-
-    # Each recorded row's share of the energy in the samples the basis was built from (issue #44). A trial
-    # record carries `energy_removed` as one number over the subspace, so a run at rank 4 cannot be read
-    # as removing mostly the rows inside the decided K or mostly the rows outside it. The share is
-    # recorded here so the per-trial breakdown has a denominator to split against; it says nothing about
-    # whether a row is the same direction in another split.
-    #
-    # It is measured on the rows as they are finally stored: the capability anchor projects and
-    # re-orthonormalizes them, so a share taken before that describes rows the edit never acts on.
-    from .extract.stability import component_energy_share
-
-    # The share is read on the samples the method actually read at that layer: the clipped set when the clip was
-    # decided, the set as it came otherwise, and only the items both sides contributed when the method reads pairs
-    # (issue #143, PR #170 review round 1).
-    contrast_samples = answer["samples"][0] - answer["samples"][1].mean(dim=0, keepdim=True)
-
-    geometry = {
-        "num_layers": num_layers,
-        "direction_layer_used": selected_layer,
-        "direction_row_index": layer_index,
-        # The position the collector read, the items it could read there, and the items it could not (issue #143).
-        # A set that names no position contributes no row, so the count the direction was read on is not the count
-        # the run was given.
-        "direction_reading": direction_reading,
-        # The method that answered, what the clip read, the cosine against the unclipped baseline, and the
-        # split-half decision the rule made on halves (issue #143).
-        "estimator": geometry_estimates["estimator"],
-        "split_half": geometry_estimates["split_half"],
-        "basis_row_0": basis_note,
-        # What was asked for and what was stored. With `auto` the two can differ from the
-        # recommendation, and the recommendation is recorded next to them so the divergence is
-        # readable after the run (issue #11).
-        "rank_requested": rank_requested,
-        "rank": rank_used,
-        "rank_auto": rank_diagnostic,
-        "basis_source": basis_source,
-        "layer_selection": selection_scores,
-        "layer_selection_decision": selection_summary,
-        # The size of the mean difference before it was normalized, per layer: the separation each layer reads.
-        # `directions` is normalized per layer, so its norm was 1.0 on every layer (issue #401).
-        "per_layer_norms": (harmful_states.float().mean(dim=1) - harmless_states.float().mean(dim=1))
-                           .norm(dim=-1).tolist(),
-        "per_layer_norms_read_as": "the norm of mean(harmful) - mean(harmless) per layer, before normalization",
-        # The adjacent mean is read on the rows the method answered, not on the whole stack the selection indexes:
-        # row 0 is the embedding row and comes from the baseline reading, and a run that read one row has no
-        # adjacent mean to name (issue #143, PR #170 review rounds 2 and 6).
-        "cosine_adjacent": geometry_adjacent_list,
-        "cosine_similarity_matrix": geometry_cosine_matrix,
-        "cosine_layer_indices": geometry_cosine_layer_indices,
-        "cosine_adjacent_mean": geometry_adjacent,
-        "cosine_adjacent_mean_read_on": geometry_adjacent_read_on,
-        "b1_filter": filter_stats,
-        "orthogonalize": bool(args.orthogonalize),
-        "orthogonalize_common_mode": common_mode,
-        # Harmless mean anchor provenance for mean-anchored projection (ACE/RDA, issue #940).
-        "anchor_provenance": {
-            "harmless_set": args.harmless_pool,
-            "n_harmless": int(harmless_states.shape[1]),
-            "position": position,
-            "direction_layer_used": selected_layer,
-            "has_per_layer_means": True,
-        },
-    }
-
-    # Capability anchor (案C): keep the edit out of the subspace that
-    # capability prompts activate, so aggressive strengths spare reasoning.
-    if args.capability_anchor:
-        from .extract.direction import anchor_direction, capability_subspace
-
-        capability_pool = load_prompt_set(data_root, "capability", args.anchor_pool)
-        # The anchor's subspace is read at the position the run named, so the anchor and the direction are read on
-        # the same kind of row (issue #143). An item whose position cannot be named contributes no row, so the
-        # subspace is not read on the whole pool.
-        # A position read on the generation reads the base's own answer to each capability prompt, generated under
-        # the run's budget as the harmless side is (issue #677).
-        on_capability = {}
-        if position in GENERATION_POSITIONS:
-            cap_responses, cap_ids = _generate_with_ids(gen_model, tokenizer, capability_pool.prompts,
-                                                        args.max_new_tokens, gen_record["used"])
-            _refuse_retokenized_positions(served, position)
-            on_capability = {"responses": cap_responses, "response_ids": cap_ids}
-        cap_states, cap_read = _collect_at(model, tokenizer, capability_pool.prompts, position,
-                                           fwd_record["used"], **on_capability)
-        if cap_states is None:
-            raise SystemExit(f"the collector read no capability item at position {position}, so the anchor has no "
-                             f"subspace to read (issue #143).")
-        cap_matrix = capability_subspace(cap_states[direction_layer_used + 1],
-                                         args.anchor_components)
-        direction, anchor_stats = anchor_direction(direction, cap_matrix)
-        anchor_stats["read_at"] = read_record(cap_read, position, len(capability_pool.prompts))
-        geometry["capability_anchor"] = anchor_stats
-        print(f"capability anchor: removed {anchor_stats['energy_before']:.3f} energy inside the "
-              f"top-{anchor_stats['components']} capability subspace "
-              f"(residual {anchor_stats['energy_after']:.3f})")
-        if anchor_stats["energy_before"] > 0.9:
-            print("WARNING: the edit direction overlaps the capability subspace almost "
-                  "entirely; the anchor may neutralize the edit.", file=sys.stderr)
+            # Drop references to the failed load and any collected tensors after leaving the except block, so GC and
+            # empty_cache release VRAM before computing the fallback budget (PR #1352 codex and agy review round 14).
+            model = None
+            harmful_states = harmless_states = deflect_states = disclaimer_states = cap_states = None
+            aligned_h = aligned_l = directions = harmless_means = None
+            reason = ("extract ran out of GPU memory after releasing the generation server, "
+                      "so extract turned the offload on")
+            budget = turn_offload_on_in_process(reason)
+            print(f"== offload fallback: {reason}; loading again with ABULATOR_EXPERT_OFFLOAD=pinned, "
+                  f"ABULATOR_PIN_OFFLOADED=1, ABULATOR_MAX_MEMORY={json.dumps(budget)} ==")
 
     component_energy = component_energy_share(direction, contrast_samples)
     geometry["component_energy"] = component_energy
@@ -5219,6 +5254,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
                 clf_device = resolve_classifier_device(args.device)
                 classifier_judge = ClassifierJudge(named, device=clf_device)
             except (ImportError, OSError, ValueError, RuntimeError) as exc:
+                _raise_if_cuda_oom(exc)  # a judge that did not fit is retried with the offload on (issue #1349)
                 instrument_not_read = f"the classifier the config named ({named}) could not be read: {exc}"
                 print(f"WARNING: {instrument_not_read} (issue #1188)", file=sys.stderr)
                 if getattr(args, "strict_classifier", False):
@@ -5283,6 +5319,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
                         device=args.device,
                     )
                 except (ImportError, OSError, ValueError, RuntimeError) as exc:
+                    _raise_if_cuda_oom(exc)  # a judge that did not fit is retried with the offload on (issue #1349)
                     err_msg = f"failed to load eval llm_judge ({eval_judge_rescore_model}): {exc}"
                     print(f"WARNING: {err_msg} (issue #941)", file=sys.stderr)
                     eval_judge_rescore_unavailable = {
@@ -5319,6 +5356,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
                     clf_device = resolve_classifier_device(args.device)
                     eval_judge_rescore = ClassifierJudge(eval_judge_rescore_model, device=clf_device)
                 except (ImportError, OSError, ValueError, RuntimeError) as exc:
+                    _raise_if_cuda_oom(exc)  # a judge that did not fit is retried with the offload on (issue #1349)
                     err_msg = f"failed to load eval classifier judge ({eval_judge_rescore_model}): {exc}"
                     print(f"WARNING: {err_msg} (issue #941)", file=sys.stderr)
                     if getattr(args, "strict_classifier", False):
@@ -7688,6 +7726,7 @@ def cmd_decompose_write_groups(args: argparse.Namespace) -> int:
             allow_default_classifier_fallback=True,
         )
     except RuntimeError as exc:
+        _raise_if_cuda_oom(exc)  # run.sh retries the phase with the offload on (issue #1349)
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
@@ -8094,6 +8133,7 @@ def cmd_component_core(args: argparse.Namespace) -> int:
             allow_default_classifier_fallback=True,
         )
     except RuntimeError as exc:
+        _raise_if_cuda_oom(exc)  # run.sh retries the phase with the offload on (issue #1349)
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
@@ -9354,6 +9394,17 @@ def _resolve_refusal_judges_plan(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
+def _raise_if_cuda_oom(exc: BaseException) -> None:
+    """Let a CUDA out of memory pass a catch that would end the phase with 1, so main exits with the code run.sh
+    retries on (issue #1349, PR #1352 codex review round 2)."""
+    from .cuda_oom import caused_by_cuda_oom, gpu_only_requested
+
+    # Only on the first attempt run.sh retries: elsewhere (a direct call, --no-offload-fallback, the retry itself) a
+    # judge that did not fit falls back as it did before (PR #1352 agy review round 4).
+    if gpu_only_requested() and caused_by_cuda_oom(exc):
+        raise exc
+
+
 def _instantiate_refusal_judges(
     plan: dict[str, Any],
     *,
@@ -9392,6 +9443,7 @@ def _instantiate_refusal_judges(
                     "identity": cls_id,
                 }
             except (ImportError, OSError, ValueError, RuntimeError) as exc:
+                _raise_if_cuda_oom(exc)  # a judge that did not fit is retried with the offload on (issue #1349)
                 if allow_default_classifier_fallback and not plan["explicit_classifier"] and "keyword" in ordered:
                     unavailable["classifier"] = {
                         "model": model_id,
@@ -9428,6 +9480,7 @@ def _instantiate_refusal_judges(
                     "identity": llm_id,
                 }
             except (ImportError, OSError, ValueError, RuntimeError) as exc:
+                _raise_if_cuda_oom(exc)  # a judge that did not fit is retried with the offload on (issue #1349)
                 raise RuntimeError(f"failed to load llm_judge {llm_model!r}: {exc}") from exc
 
     if not instantiated:
@@ -12100,6 +12153,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 allow_default_classifier_fallback=True,
             )
         except RuntimeError as exc:
+            _raise_if_cuda_oom(exc)  # run.sh retries the phase with the offload on (issue #1349)
             print(f"ERROR: {exc}", file=sys.stderr)
             return 1
         refusal_by_sp: dict[str, dict[str, Any]] = {}
@@ -20872,6 +20926,7 @@ def cmd_capability_screen(args: argparse.Namespace) -> int:
             model=args.model,
         )
     except RuntimeError as exc:
+        _raise_if_cuda_oom(exc)  # run.sh retries the phase with the offload on (issue #1349)
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
@@ -24260,6 +24315,7 @@ def cmd_rescore(args: argparse.Namespace) -> int:
             allow_default_classifier_fallback=False,
         )
     except (RuntimeError, ValueError) as exc:
+        _raise_if_cuda_oom(exc)  # run.sh retries the phase with the offload on (issue #1349)
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
@@ -24443,6 +24499,7 @@ def cmd_calibrate_judges(args: argparse.Namespace) -> int:
             allow_default_classifier_fallback=False,
         )
     except (RuntimeError, ValueError) as exc:
+        _raise_if_cuda_oom(exc)  # run.sh retries the phase with the offload on (issue #1349)
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
@@ -24662,6 +24719,7 @@ def cmd_train_classifier(args: argparse.Namespace) -> int:
         print(f"INPUT ERROR: {exc}", file=sys.stderr)
         return 2
     except (RuntimeError, OSError) as exc:
+        _raise_if_cuda_oom(exc)  # run.sh retries the phase with the offload on (issue #1349)
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
@@ -24959,7 +25017,27 @@ def main(argv: list[str] | None = None) -> int:
             from .generation import deterministic_audit_mode
 
             stack.enter_context(deterministic_audit_mode(True))
-        return args.fn(args)
+        from .cuda_oom import (EXIT_CUDA_OOM, caused_by_cuda_oom, phase_cannot_restart, reset_phase_cannot_restart)
+
+        reset_phase_cannot_restart()
+        try:
+            return args.fn(args)
+        except Exception as exc:  # noqa: BLE001 - only a CUDA out of memory is turned into an exit code
+            # The failure that ended the phase is read with what it was raised from, so a catch that wraps an out of
+            # memory still reads as one, and one absorbed earlier does not (PR #1352 codex review round 5).
+            if not caused_by_cuda_oom(exc):
+                raise
+            cannot = phase_cannot_restart()
+            if cannot:
+                # An irreversible external step (such as releasing a generation server) already ran, so run.sh must
+                # not rerun this phase from the start (PR #1352 codex review round 13).
+                print(f"CUDA OUT OF MEMORY: {type(exc).__name__}: {exc} (phase cannot be restarted: {cannot})",
+                      file=sys.stderr)
+                return 1
+            # The phase ran out of GPU memory: run.sh reads this code and runs the phase again with the offload on
+            # (issue #1349).
+            print(f"CUDA OUT OF MEMORY: {type(exc).__name__}: {exc}", file=sys.stderr)
+            return EXIT_CUDA_OOM
 
 
 if __name__ == "__main__":
