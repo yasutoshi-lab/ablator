@@ -212,8 +212,11 @@ def fallback_max_memory() -> dict[str, str]:
         _free, total = torch.cuda.mem_get_info(index)
         budget[str(index)] = _gib(total * fraction)
     host = _host_bytes_free()
-    if host:
-        budget["cpu"] = _gib(host * FALLBACK_CPU_FRACTION)
+    if host is not None:
+        # A cgroup with nothing left reads 0, which is a budget, not a measurement that failed: the CPU key stays, so
+        # accelerate does not infer a larger host budget than the cgroup allows (PR #1352 codex review round 6). MiB
+        # keeps a small allowance from rounding up to a whole GiB.
+        budget["cpu"] = f"{int(host * FALLBACK_CPU_FRACTION) // (1 << 20)}MiB"
     return budget
 
 

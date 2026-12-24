@@ -176,7 +176,12 @@ def test_fallback_budget(monkeypatch):
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda i: (10 << 30, 48 << 30))
     monkeypatch.setattr(cuda_oom, "_host_bytes_free", lambda: 100 << 30)
     monkeypatch.delenv(cuda_oom.FALLBACK_GPU_FRACTION_ENV, raising=False)
-    assert cuda_oom.fallback_max_memory() == {"0": "28GiB", "1": "28GiB", "cpu": "80GiB"}
+    assert cuda_oom.fallback_max_memory() == {"0": "28GiB", "1": "28GiB", "cpu": "81920MiB"}
+    # Nothing left on the cgroup is a zero budget, kept; an unread host leaves the key out (codex round 6).
+    monkeypatch.setattr(cuda_oom, "_host_bytes_free", lambda: 0)
+    assert cuda_oom.fallback_max_memory()["cpu"] == "0MiB"
+    monkeypatch.setattr(cuda_oom, "_host_bytes_free", lambda: None)
+    assert "cpu" not in cuda_oom.fallback_max_memory()
     monkeypatch.setenv(cuda_oom.FALLBACK_GPU_FRACTION_ENV, "0.5")
     assert cuda_oom.fallback_max_memory()["0"] == "24GiB"
     monkeypatch.setenv(cuda_oom.FALLBACK_GPU_FRACTION_ENV, "1.5")
@@ -356,3 +361,19 @@ def test_a_batch_search_that_ran_out_everywhere_is_an_oom():
     with pytest.raises(RuntimeError) as info:
         batch.used_size({"used": None, "trials": []})
     assert not isinstance(info.value, cuda_oom.BatchSearchOutOfMemory)
+
+
+def test_a_wrapped_oom_in_a_batch_trial_is_read_as_one():
+    # A trial that wraps the OOM is still an OOM, and the search's record says so (PR #1352 agy review round 6).
+    from ablator import batch
+
+    def run_trial(size):
+        try:
+            raise torch.cuda.OutOfMemoryError("CUDA out of memory")
+        except RuntimeError as exc:
+            raise RuntimeError("trial failed") from exc
+
+    record = batch.search(run_trial, kind="generation", limit=2, warmup=0, clear=lambda: {})
+    assert record["trials"][0]["cuda_out_of_memory"] is True
+    with pytest.raises(cuda_oom.BatchSearchOutOfMemory):
+        batch.raise_if_out_of_memory(record)

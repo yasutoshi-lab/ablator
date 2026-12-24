@@ -1648,6 +1648,7 @@ def _resolve_batch(args, model, tokenizer, prompts, kind: str, named_by: str, se
             # PR #156 review round 3).
             manifest_mod.append_event(run_dir, manifest, "batch_search", status="error", for_event=event,
                                       batch_search=record, error=record.get("reason"))
+        batch.raise_if_out_of_memory(record)  # run.sh retries a search that ran out of GPU memory (issue #1349)
         raise RuntimeError(record.get("reason"))
     record["used"] = int(record["adopted"])
     if kind == "generation":
@@ -1863,6 +1864,7 @@ def cmd_routing(args: argparse.Namespace) -> int:
                                   reason=batch_record.get("reason"), batch_search=batch_record,
                                   batch_size=args.batch_size)
         print(f"NO BATCH SIZE: {batch_record.get('reason')} (issue #176)")
+        batch.raise_if_out_of_memory(batch_record)  # run.sh retries a search that ran out of GPU memory (#1349)
         return 1
     size = batch.used_size(batch_record)
     handles, named = routing.attach_router_counters(model, logs, current)
