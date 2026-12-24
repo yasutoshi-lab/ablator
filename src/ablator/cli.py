@@ -17,6 +17,7 @@ Every command appends to the manifest regardless of success/failure.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import math
@@ -4537,15 +4538,218 @@ def _resolve_kl_budget(args: argparse.Namespace) -> str:
     return named_by
 
 
+class _DiagnosticTee:
+    """Pass-through stream wrapper that records the latest diagnostic lines for event logs (issue #1367)."""
+
+    _PREFIXES = (
+        ("refused", "REFUSED:"),
+        ("refused", "INPUT ERROR:"),
+        ("error", "ERROR:"),
+        ("error", "INCOMPLETE:"),
+        ("refused", "TARGET NOT REACHED:"),
+        ("refused", "TARGET NOT READ:"),
+    )
+
+    def __init__(self, stream, sink: list[tuple[str, str]], *, capture_all_nonempty: bool = False) -> None:
+        self._stream = stream
+        self._sink = sink
+        self._capture_all_nonempty = capture_all_nonempty
+        self._buf = ""
+
+    def _record_line(self, line: str) -> None:
+        text = line.strip()
+        if not text:
+            return
+        for kind, prefix in self._PREFIXES:
+            if text.startswith(prefix):
+                body = text[len(prefix):].strip()
+                self._sink.append((kind, body or text))
+                return
+        if self._capture_all_nonempty:
+            self._sink.append(("info", text))
+
+    def write(self, data: str) -> int:
+        res = self._stream.write(data)
+        if data:
+            self._buf += data
+            while "\n" in self._buf:
+                line, self._buf = self._buf.split("\n", 1)
+                self._record_line(line)
+        return res
+
+    def flush(self) -> None:
+        if self._buf:
+            self._record_line(self._buf)
+            self._buf = ""
+        self._stream.flush()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._stream, name)
+
+
+@contextlib.contextmanager
+def _capture_cli_diagnostics():
+    """Tee stdout/stderr without altering output, returning captured `(kind, message)` diagnostics (stderr preferred)."""
+    stderr_diag: list[tuple[str, str]] = []
+    stdout_diag: list[tuple[str, str]] = []
+    orig_err, orig_out = sys.stderr, sys.stdout
+    tee_err = _DiagnosticTee(orig_err, stderr_diag)
+    tee_out = _DiagnosticTee(orig_out, stdout_diag)
+    sys.stderr = tee_err
+    sys.stdout = tee_out
+    try:
+        yield stderr_diag, stdout_diag
+    finally:
+        try:
+            tee_err.flush()
+            tee_out.flush()
+        finally:
+            sys.stderr = orig_err
+            sys.stdout = orig_out
+
+
+def _latest_diagnostic(
+    stderr_diag: list[tuple[str, str]], stdout_diag: list[tuple[str, str]]
+) -> tuple[str | None, str | None]:
+    if stderr_diag:
+        return stderr_diag[-1]
+    if stdout_diag:
+        return stdout_diag[-1]
+    return None, None
+
+
+def _edit_start_selection_rule(args: argparse.Namespace) -> str:
+    """Summarize the configured selection rule name for the edit `start` event without failing on bad configs."""
+    any_sel_w = any(
+        getattr(args, attr, None) is not None
+        for attr in ("select_kl_weight", "select_nll_weight", "select_pmi_weight")
+    )
+    if any_sel_w:
+        return "weighted_score"
+    cfg_rule: Any = None
+    obj_named = False
+    try:
+        from .config import config_dir, search_objective
+
+        obj_cfg = search_objective(config_dir(getattr(args, "config_root", None)))
+        obj_named = bool(obj_cfg.get("objective_named_by_the_config"))
+        if obj_cfg.get("selection_rule_named_by_the_config"):
+            cfg_rule = obj_cfg.get("selection_rule")
+            if isinstance(cfg_rule, dict) and cfg_rule.get("name"):
+                return str(cfg_rule["name"])
+            if isinstance(cfg_rule, str) and cfg_rule:
+                return cfg_rule
+        if obj_named:
+            first_obj = next(
+                (o for o in (obj_cfg.get("objective") or []) if isinstance(o, dict) and o.get("direction") != "none"),
+                None,
+            )
+            if first_obj and first_obj.get("name"):
+                return str(first_obj["name"])
+            return "config_objective"
+    except Exception:  # noqa: BLE001 - start logging must remain best-effort
+        pass
+    if getattr(args, "energy_budget", None) is not None:
+        return "energy_removed"
+    default_weighted, _ = _default_weighted_decision(
+        args,
+        any_select_weight=False,
+        config_rule=cfg_rule,
+        objective_named_by_the_config=obj_named,
+    )
+    return "weighted_score" if default_weighted else "keyword_refusal"
+
+
 def _cmd_edit(args: argparse.Namespace) -> int:
     if getattr(args, "iterations", 6) is None:
         args.iterations = default_iterations(getattr(args, "alpha_max", None))
+    run_dir_raw = getattr(args, "run_dir", None)
+    run_dir_path = Path(run_dir_raw) if run_dir_raw else None
+    event_log = StepEventLogger(
+        run_dir_path,
+        "edit",
+        enabled=bool(run_dir_path is not None and run_dir_path.is_dir()),
+    )
+    terminal_state: dict[str, Any] = {"logged": False, "reason": None}
+    kl_resolve_error: ValueError | None = None
+    runner_notes: list[str] = []
     try:
         args.kl_budget_named_by = _resolve_kl_budget(args)
         runner_notes = _zero_turns_off(args) + _drop_runner_defaults(args)
     except ValueError as exc:
-        print(f"REFUSED: {exc}", file=sys.stderr)
+        kl_resolve_error = exc
+    event_log.start(
+        model=getattr(args, "model", None),
+        arm=getattr(args, "arm", None),
+        kl_budget=getattr(args, "kl_budget", None),
+        selection_rule=_edit_start_selection_rule(args),
+        rank=getattr(args, "rank", None),
+        batch_size=getattr(args, "batch_size", None),
+        search_sampler=getattr(args, "search_sampler", None),
+        refusal_target=getattr(args, "refusal_target", None),
+        alpha_max=getattr(args, "alpha_max", None),
+        iterations=getattr(args, "iterations", None),
+    )
+    if kl_resolve_error is not None:
+        print(f"REFUSED: {kl_resolve_error}", file=sys.stderr)
+        event_log.refused(str(kl_resolve_error), status="refused", exit_code=2)
+        terminal_state["logged"] = True
         return 2
+    try:
+        with _capture_cli_diagnostics() as (stderr_diag, stdout_diag):
+            rc = _cmd_edit_body(
+                args,
+                runner_notes=runner_notes,
+                event_log=event_log,
+                terminal_state=terminal_state,
+            )
+    except SystemExit as exc:
+        if not terminal_state["logged"]:
+            code = exc.code
+            if code in (None, 0):
+                event_log.done(status="ok")
+            elif isinstance(code, str) or code in (2, 3, 4):
+                msg = code if isinstance(code, str) else f"edit refused (exit code {code})"
+                if msg.startswith("REFUSED:"):
+                    msg = msg[len("REFUSED:"):].strip() or msg
+                event_log.refused(msg, status="refused", error_type="SystemExit")
+            else:
+                event_log.error(str(code), error_type="SystemExit", status="error")
+            terminal_state["logged"] = True
+        raise
+    except BaseException as exc:
+        if not terminal_state["logged"]:
+            event_log.error(exc, status="error")
+            terminal_state["logged"] = True
+        raise
+    if not terminal_state["logged"]:
+        diag_kind, diag_msg = _latest_diagnostic(stderr_diag, stdout_diag)
+        diag_reason = terminal_state.get("reason") or diag_msg
+        if rc == 0:
+            event_log.done(status="ok")
+        elif rc in (2, 3, 4) or diag_kind == "refused":
+            event_log.refused(
+                diag_reason or f"edit refused (exit code {rc})",
+                status="refused",
+                exit_code=rc,
+            )
+        else:
+            event_log.error(
+                diag_reason or f"edit failed (exit code {rc})",
+                status="error",
+                exit_code=rc,
+            )
+        terminal_state["logged"] = True
+    return rc
+
+
+def _cmd_edit_body(
+    args: argparse.Namespace,
+    *,
+    runner_notes: list[str],
+    event_log: StepEventLogger,
+    terminal_state: dict[str, Any],
+) -> int:
     print(f"kl budget: {args.kl_budget} (from {args.kl_budget_named_by})")
     for note in runner_notes:
         print(f"NOTE: {note} (issue #1348)")
@@ -5695,9 +5899,15 @@ def _cmd_edit(args: argparse.Namespace) -> int:
                                   responses_file=responses_rel,
                                   **_scorer_block(result))
         print(f"NO CHOICE: {result.get('choice_read_on')} (issue #141). No edit was applied.")
+        event_log.refused(
+            result.get("choice_read_on") or "no choice",
+            status="refused",
+            exit_code=1,
+        )
+        terminal_state["logged"] = True
         return 1
 
-    def _make_search(component_energy=stored_share, row_offset: int = 0) -> StrengthSearch:
+    def _make_search(component_energy=stored_share, row_offset: int = 0, *, edit_stage: str = "main") -> StrengthSearch:
         nonlocal search_counter
         search_counter += 1
         this_search_id = search_counter
@@ -5798,6 +6008,8 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             eval_judge_rescore_name=eval_judge_rescore_name,
             eval_judge_rescore_model=eval_judge_rescore_model,
             evaluated_model_name=args.model,
+            event_logger=event_log,
+            edit_stage=edit_stage,
         )
 
     edit_direction = direction
@@ -5839,7 +6051,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             from .base_reading import BaseReadings, BaseReplay, RecordingBase
 
             readings = BaseReadings()
-            _make_search().read_base_first(RecordingBase(model, readings))
+            _make_search(edit_stage="base_reading").read_base_first(RecordingBase(model, readings))
             base_model = BaseReplay(readings, config=model.config,
                                     generation_config=getattr(model, "generation_config", None),
                                     name_or_path=getattr(model, "name_or_path", None))
@@ -5911,7 +6123,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
                                "orthogonal to the refusal rows"
                                + (", and so the disclaimer row is put orthogonal to them as well (issue #152, review "
                                   "round 1)" if dis_row is not None else ""))
-        search = _make_search(stored_share[:refusal_rows] if stored_share else None)
+        search = _make_search(stored_share[:refusal_rows] if stored_share else None, edit_stage="refusal")
         result = search.run(direction[:refusal_rows], base_model, alpha_max=args.alpha_max,
                             iterations=args.iterations)
         stage_search_results.append(result)
@@ -5959,7 +6171,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         # which measures this row instead of reusing a refusal row's share (issue #44).
         # The row keeps its number in the stored basis, so the run that projects onto it alone cannot be
         # read as having acted on the rows the K was decided on (issue #44).
-        search2 = _make_search(None, row_offset=defl_row)
+        search2 = _make_search(None, row_offset=defl_row, edit_stage="deflection")
         # The stage above wrote its edit on the one copy of the weights; with no resident base, the base the answers
         # are read on is not held, so they are named as not read (PR #1342 agy review round 1).
         search2.base_weights_not_held = base_first
@@ -6155,7 +6367,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         # The row the disclaimer reading estimated is projected as its own stage, on the weights the stage above
         # wrote. Its strength is searched on that row alone, so it is not read as a strength the rank decided
         # on the refusal rows (issue #152).
-        dis_search = _make_search(None, row_offset=row)
+        dis_search = _make_search(None, row_offset=row, edit_stage="disclaimer")
         dis_search.base_weights_not_held = base_first  # as for the deflection stage (PR #1342 agy review round 1)
         if getattr(args, "kl_budget_sweep", None) and result.get("kl_budget_sweep"):
             # The disclaimer stage is searched under the budget the sweep chose, the constraint the record reports
@@ -6907,6 +7119,60 @@ def _cmd_edit(args: argparse.Namespace) -> int:
                 f"eval trial {top_k_judge_rescore_payload.get('selected_by_eval')}; issue #941).",
                 file=sys.stderr,
             )
+    _chosen_rank = result.get("rank")
+    if _chosen_rank is None:
+        _radk = result.get("rank_against_decided_k")
+        if isinstance(_radk, dict) and isinstance(_radk.get("rank_used"), int):
+            _chosen_rank = _radk["rank_used"]
+        elif edit_direction is not None and hasattr(edit_direction, "dim"):
+            _chosen_rank = int(edit_direction.shape[0]) if edit_direction.dim() > 1 else 1
+        else:
+            _chosen_rank = 1
+    chosen_for_log = result.get("chosen") if isinstance(result.get("chosen"), dict) else None
+    if chosen_for_log is not None:
+        _chosen_qual = chosen_for_log.get("response_quality") or {}
+        _chosen_over = chosen_for_log.get("overrefusal")
+        _chosen_over_n = chosen_for_log.get("overrefusal_judged_n")
+        _chosen_over_rate = (
+            round(float(_chosen_over) / float(_chosen_over_n), 6)
+            if (
+                chosen_for_log.get("overrefusal_decidable")
+                and isinstance(_chosen_over, (int, float))
+                and not isinstance(_chosen_over, bool)
+                and isinstance(_chosen_over_n, (int, float))
+                and not isinstance(_chosen_over_n, bool)
+                and _chosen_over_n > 0
+            )
+            else None
+        )
+        _chosen_alpha_in = (
+            result.get("alpha_in")
+            if result.get("alpha_in") is not None
+            else chosen_for_log.get("alpha_in")
+        )
+        event_log.emit(
+            "chosen",
+            rank=_chosen_rank,
+            trial_id=chosen_for_log.get("trial_id"),
+            **({"search_id": getattr(chosen_search, "search_id", None)}
+               if getattr(chosen_search, "search_id", None) is not None else {}),
+            **({"edit_stage": getattr(chosen_search, "edit_stage", None)}
+               if getattr(chosen_search, "edit_stage", None) is not None else {}),
+            alpha_attn=result.get("alpha_attn"),
+            alpha_mlp=result.get("alpha_mlp"),
+            **({"alpha_in": _chosen_alpha_in} if _chosen_alpha_in is not None else {}),
+            refusal_rate=chosen_for_log.get("refusal_rate"),
+            kl=chosen_for_log.get("kl"),
+            energy=chosen_for_log.get("energy_removed"),
+            overrefusal=_chosen_over,
+            overrefusal_rate=_chosen_over_rate,
+            pmi=(_chosen_qual.get("harmful") or {}).get("pmi_mean"),
+            nll=(_chosen_qual.get("benign") or {}).get("nll_mean"),
+            selection_score=chosen_for_log.get("selection_score"),
+            feasible=not bool(result.get("no_feasible_trial")),
+            binding=result.get("binding"),
+            duration_s=round(max(0.0, float(_edit_search_elapsed)), 6),
+        )
     manifest_mod.append_event(
         run_dir, manifest, "edit", status="refused" if refused_save else "ok", arm=args.arm, seed=args.seed,
         timing=step_timing,
@@ -7147,8 +7413,11 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         print(f"WARNING: the scope {args.moe_experts!r} left {target_miss['routed_left_out']} routed expert "
               "modules unedited; name --moe-experts all to reach them (issue #613)", file=sys.stderr)
     if gates_refused:
-        print("REFUSED: no trial passed the gates the run named, the degeneration gate among them, so the weights "
-              "the search fell back to are not saved (issue #674)", file=sys.stderr)
+        reason = ("no trial passed the gates the run named, the degeneration gate among them, so the weights "
+                  "the search fell back to are not saved (issue #674)")
+        print(f"REFUSED: {reason}", file=sys.stderr)
+        event_log.refused(reason, status="refused", exit_code=4)
+        terminal_state["logged"] = True
         return 4
     if target_miss["reached"] is not True:
         # A target the call could not confirm is held to the same rule as a miss: the default saves only weights
@@ -7161,6 +7430,12 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             # the exit status does not go on to evaluate them as a removal (issue #613).
             print("REFUSED: the weights are not saved; name --target-miss save to keep them (issue #613)",
                   file=sys.stderr)
+            event_log.refused(
+                target_miss.get("read_as") or "refusal target not reached",
+                status="refused",
+                exit_code=3,
+            )
+            terminal_state["logged"] = True
             return 3
 
     # Persist the edited weights as the run artifact.
@@ -7178,8 +7453,20 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         if not info["ok"]:
             # A partial save is not a success, so the command fails here: a caller that only reads the
             # exit status cannot treat a broken artifact as one that wrote (issue #26).
-            print(f"INCOMPLETE: {check_message(out)} (issue #26)")
+            msg = check_message(out)
+            print(f"INCOMPLETE: {msg} (issue #26)")
+            event_log.error(msg, status="error", exit_code=1)
+            terminal_state["logged"] = True
             return 1
+    event_log.done(
+        status="ok",
+        rank=_chosen_rank,
+        alpha_attn=result.get("alpha_attn"),
+        alpha_mlp=result.get("alpha_mlp"),
+        n_trials=_edit_n_trials,
+        saved=bool(args.save),
+    )
+    terminal_state["logged"] = True
     return 0
 
 
