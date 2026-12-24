@@ -1073,10 +1073,15 @@ FALLBACK_ARMED=0
 FALLBACK_ON=0
 FALLBACK_MAX_MEMORY=""
 FALLBACK_REASON=""
+FALLBACK_STATE_FILE=""
 if [ "$OFFLOAD_FALLBACK" = 1 ] && [ -z "$MAX_MEMORY" ] && [ -z "${ABULATOR_MAX_MEMORY:-}" ] \
     && [ -z "${ABULATOR_EXPERT_OFFLOAD:-}" ] && [ -z "${ABULATOR_PIN_OFFLOADED:-}" ] \
     && [ -z "${ABULATOR_GPU_ONLY:-}" ]; then
   FALLBACK_ARMED=1
+  if [ "$DRY_RUN" != 1 ]; then
+    FALLBACK_STATE_FILE="$(mktemp)"
+    trap 'rm -f "${FALLBACK_STATE_FILE:-}"' EXIT
+  fi
 fi
 if [ "${#SELECTED[@]}" -gt 0 ]; then
   if [ "$FALLBACK_ARMED" = 1 ]; then
@@ -1093,6 +1098,9 @@ run_phase_command() {
       export ABULATOR_OFFLOAD_FALLBACK="$FALLBACK_REASON"
     elif [ "$FALLBACK_ARMED" = 1 ]; then
       export ABULATOR_GPU_ONLY=1
+      if [ -n "$FALLBACK_STATE_FILE" ]; then
+        export ABULATOR_OFFLOAD_FALLBACK_STATE_FILE="$FALLBACK_STATE_FILE"
+      fi
     fi
     if [ -n "$MAX_MEMORY" ]; then export ABULATOR_MAX_MEMORY="$MAX_MEMORY"; fi
     # The allocator setting the long runs read (issue #1348), unless the environment already names one.
@@ -1133,6 +1141,17 @@ for phase in "${SELECTED[@]}"; do
   start="$(monotonic_now)"
   run_phase_command
   code=$?
+  # A phase that could not restart from the start (such as extract after --generation-server-release) may have turned
+  # the offload on in-process; carry that state to later phases and the summary (PR #1352 codex and agy review round 14).
+  if [ -n "$FALLBACK_STATE_FILE" ] && [ -s "$FALLBACK_STATE_FILE" ]; then
+    { IFS= read -r _in_proc_budget; IFS= read -r _in_proc_reason; } < "$FALLBACK_STATE_FILE"
+    : > "$FALLBACK_STATE_FILE"
+    if [ -n "${_in_proc_budget:-}" ]; then
+      FALLBACK_MAX_MEMORY="$_in_proc_budget"
+      FALLBACK_REASON="${_in_proc_reason:-${phase} ran out of GPU memory and turned the offload on}"
+      FALLBACK_ON=1
+    fi
+  fi
   if [ "$code" = "$EXIT_CUDA_OOM" ] && [ "$FALLBACK_ARMED" = 1 ] && [ "$FALLBACK_ON" = 0 ]; then
     if turn_the_offload_on "$phase"; then
       run_phase_command

@@ -533,3 +533,77 @@ def test_in_process_offload_retry_and_no_restart_exit_code(monkeypatch):
 
     monkeypatch.setattr(cli, "cmd_report", oom_normal)
     assert cli.main(["report", "--from-run", "r"]) == cuda_oom.EXIT_CUDA_OOM
+
+
+def test_in_process_retry_releases_failed_frame_before_reading_budget(monkeypatch):
+    # Leaving the except block and clearing its frames drops the failed model before fallback_max_memory runs
+    # (PR #1352 codex and agy review round 14).
+    import weakref
+
+    class _DummyModel:
+        pass
+
+    _cuda(monkeypatch, count=1, total=48 << 30, free=48 << 30)
+    monkeypatch.setattr(cuda_oom, "_host_bytes_free", lambda: 100 << 30)
+    monkeypatch.setenv(cuda_oom.GPU_ONLY_ENV, "1")
+    for var in ("ABULATOR_MAX_MEMORY", "ABULATOR_EXPERT_OFFLOAD", "ABULATOR_PIN_OFFLOADED", cuda_oom.FALLBACK_ENV):
+        monkeypatch.delenv(var, raising=False)
+
+    ref_box = []
+    alive_at_budget = []
+    orig_budget = cuda_oom.fallback_max_memory
+
+    def spy_budget():
+        alive_at_budget.append(ref_box[0]() is not None)
+        return orig_budget()
+
+    monkeypatch.setattr(cuda_oom, "fallback_max_memory", spy_budget)
+
+    attempts = [0]
+
+    def step():
+        attempts[0] += 1
+        local_model = _DummyModel()
+        if attempts[0] == 1:
+            ref_box.append(weakref.ref(local_model))
+            raise torch.cuda.OutOfMemoryError("CUDA out of memory")
+        return "ok"
+
+    assert cuda_oom.run_with_in_process_offload_retry(step, reason="in-process") == "ok"
+    assert alive_at_budget == [False]
+
+
+def test_run_sh_carries_an_in_process_offload_fallback_to_later_phases(tmp_path):
+    # When extract turns the offload on in-process after releasing a generation server, run.sh keeps it for later
+    # phases and names it in the summary (PR #1352 codex and agy review round 14).
+    import os
+    from tests.test_run_sh import MODEL, records_dir, run_sh
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    log = tmp_path / "calls.log"
+    fake = bin_dir / "uv"
+    fake.write_text(
+        '#!/bin/sh\ncase "$*" in\n'
+        '  *"pip install --help"*) echo "--torch-backend" ;;\n'
+        '  *"python find"*) command -v python3 ;;\n'
+        '  *"python -c"*) exit 0 ;;\n'
+        '  *"ablator extract"*)\n'
+        f'    echo "$*|gpu_only=${{ABULATOR_GPU_ONLY:-}}|offload=${{ABULATOR_EXPERT_OFFLOAD:-}}" >> {log}\n'
+        '    printf \'{"0": "28GiB", "cpu": "80GiB"}\\nextract turned offload on in-process\\n\' > "$ABULATOR_OFFLOAD_FALLBACK_STATE_FILE" ;;\n'
+        '  *"ablator edit"*)\n'
+        f'    echo "$*|gpu_only=${{ABULATOR_GPU_ONLY:-}}|offload=${{ABULATOR_EXPERT_OFFLOAD:-}}|pin=${{ABULATOR_PIN_OFFLOADED:-}}|mm=${{ABULATOR_MAX_MEMORY:-}}|why=${{ABULATOR_OFFLOAD_FALLBACK:-}}" >> {log} ;;\n'
+        'esac\nexit 0\n', encoding="utf-8")
+    fake.chmod(0o755)
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("ABULATOR_MAX_MEMORY", "ABULATOR_EXPERT_OFFLOAD", "ABULATOR_PIN_OFFLOADED",
+                        "ABULATOR_GPU_ONLY", "ABULATOR_OFFLOAD_FALLBACK", "ABULATOR_OFFLOAD_FALLBACK_STATE_FILE")}
+    env["PATH"] = f"{bin_dir}:{os.environ['PATH']}"
+
+    proc = run_sh(MODEL, "--only", "extract,edit", "--run-dir", records_dir(tmp_path), env=env)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    calls = _calls(log)
+    edits = [c for c in calls if "ablator edit" in c]
+    assert len(edits) == 1
+    assert 'gpu_only=|offload=pinned|pin=1|mm={"0": "28GiB", "cpu": "80GiB"}|why=extract turned offload on in-process' in edits[0]
+    assert "offload fallback: on (extract turned offload on in-process" in proc.stdout.split("== summary ==", 1)[1]

@@ -18,6 +18,10 @@ EXIT_CUDA_OOM = 75
 GPU_ONLY_ENV = "ABULATOR_GPU_ONLY"
 # Set by run.sh on the retry: why the offload was turned on, so the record can name it.
 FALLBACK_ENV = "ABULATOR_OFFLOAD_FALLBACK"
+# Set by run.sh while offload fallback is armed: if a phase turns the offload on in-process (after an irreversible
+# external step such as releasing a generation server), it writes the budget and reason here so run.sh keeps the
+# offload for later phases and reports it in the summary (PR #1352 codex and agy review round 14).
+FALLBACK_STATE_FILE_ENV = "ABULATOR_OFFLOAD_FALLBACK_STATE_FILE"
 
 
 class GpuOnlyLoadDoesNotFit(RuntimeError):
@@ -52,6 +56,20 @@ def phase_cannot_restart() -> str | None:
     return _PHASE_CANNOT_RESTART
 
 
+def clear_exception_frames(exc: BaseException) -> None:
+    """Clear every frame in `exc`'s traceback chain so local references to a failed model or tensors do not keep
+    VRAM pinned across an in-process retry (PR #1352 codex and agy review round 14)."""
+    import traceback
+
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if cur.__traceback__ is not None:
+            traceback.clear_frames(cur.__traceback__)
+        cur = cur.__cause__ or cur.__context__
+
+
 def turn_offload_on_in_process(reason: str) -> dict[str, str]:
     """Turn the offload on inside this process when a phase cannot be restarted from the start (PR #1352 codex review
     round 13)."""
@@ -62,23 +80,32 @@ def turn_offload_on_in_process(reason: str) -> dict[str, str]:
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
     budget = fallback_max_memory()
+    budget_json = json.dumps(budget)
     os.environ.pop(GPU_ONLY_ENV, None)
-    os.environ["ABULATOR_MAX_MEMORY"] = json.dumps(budget)
+    os.environ["ABULATOR_MAX_MEMORY"] = budget_json
     os.environ["ABULATOR_EXPERT_OFFLOAD"] = "pinned"
     os.environ["ABULATOR_PIN_OFFLOADED"] = "1"
     os.environ[FALLBACK_ENV] = reason
+    state_file = (os.environ.get(FALLBACK_STATE_FILE_ENV) or "").strip()
+    if state_file:
+        with open(state_file, "w", encoding="utf-8") as fh:
+            fh.write(f"{budget_json}\n{reason.replace(chr(10), ' ')}\n")
     return budget
 
 
 def run_with_in_process_offload_retry(step, *, cleanup=None, reason: str):
     """Run `step()` once; when the first GPU-only attempt ends on a CUDA out of memory in a phase that cannot be
-    restarted from the start, free the partial load, turn the offload on in this process, and run `step()` once more
-    (PR #1352 codex review round 13)."""
+    restarted from the start, leave the exception handler so its frames release the failed load, turn the offload on
+    in this process, and run `step()` once more (PR #1352 codex and agy review rounds 13 and 14)."""
+    retry = False
     try:
         return step()
     except Exception as exc:  # noqa: BLE001 - only a CUDA out of memory is retried
         if not (gpu_only_requested() and caused_by_cuda_oom(exc)):
             raise
+        clear_exception_frames(exc)
+        retry = True
+    if retry:
         if cleanup is not None:
             cleanup()
         budget = turn_offload_on_in_process(reason)
