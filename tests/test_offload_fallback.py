@@ -209,7 +209,7 @@ def _cuda(monkeypatch, *, count=1, total=48 << 30, free=40 << 30):
 def test_the_retry_infers_a_map_on_the_named_card(monkeypatch):
     # A device named as it is ignores the budget, so the retry infers the map on that card and the CPU (PR #1352
     # codex and agy review round 1).
-    _cuda(monkeypatch, count=2)
+    _cuda(monkeypatch, count=2, free=48 << 30)
     monkeypatch.delenv(cuda_oom.GPU_ONLY_ENV, raising=False)
     monkeypatch.setenv(cuda_oom.FALLBACK_ENV, "edit ran out of GPU memory")
     cap = {0: 28 << 30, 1: 28 << 30, "cpu": 80 << 30}
@@ -294,7 +294,7 @@ def test_the_cap_record_names_the_retry_map(monkeypatch):
     # The retry loads a named card through an inferred map, and the record says so (PR #1352 agy review round 2).
     from ablator.provenance import cap_record
 
-    _cuda(monkeypatch, count=2)
+    _cuda(monkeypatch, count=2, free=48 << 30)
     monkeypatch.delenv(cuda_oom.GPU_ONLY_ENV, raising=False)
     cap = {0: 28 << 30, 1: 28 << 30, "cpu": 80 << 30}
     monkeypatch.setenv(cuda_oom.FALLBACK_ENV, "edit ran out of GPU memory")
@@ -448,3 +448,39 @@ def test_a_cgroup_v1_memory_limit_is_read(tmp_path):
     assert cuda_oom._cgroup_v1_bytes_left(str(root), str(proc)) == 12 << 30
     proc.write_text("0::/user.slice\n")
     assert cuda_oom._cgroup_v1_bytes_left(str(root), str(proc)) is None
+
+
+def test_the_retry_gpu_budget_keeps_the_activation_room_at_each_load(monkeypatch):
+    # The second model on one card is bounded by what the first left, less the activations' room (codex round 11).
+    _cuda(monkeypatch, total=48 << 30, free=48 << 30)
+    monkeypatch.delenv(cuda_oom.GPU_ONLY_ENV, raising=False)
+    monkeypatch.delenv(cuda_oom.FALLBACK_GPU_FRACTION_ENV, raising=False)
+    monkeypatch.setenv(cuda_oom.FALLBACK_ENV, "edit ran out of GPU memory")
+    _device, cap, _ = cuda_oom.plan_load("auto", {0: 28 << 30})
+    assert cap[0] == 28 << 30
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda i: (24 << 30, 48 << 30))
+    _device, cap, _ = cuda_oom.plan_load("auto", {0: 28 << 30})
+    assert cap[0] == int((24 << 30) - (48 << 30) * 0.4)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda i: (10 << 30, 48 << 30))
+    _device, cap, _ = cuda_oom.plan_load("auto", {0: 28 << 30})
+    assert cap[0] == 0
+
+
+def test_reclaimable_file_cache_is_not_read_as_used(tmp_path):
+    # The shards the failed first attempt read stay charged to the cgroup as cache (agy round 11).
+    root = tmp_path / "cg"
+    d = root / "run"
+    d.mkdir(parents=True)
+    (d / "memory.max").write_text(str(96 << 30))
+    (d / "memory.current").write_text(str(90 << 30))
+    (d / "memory.stat").write_text(f"anon {4 << 30}\nfile {86 << 30}\ninactive_file {80 << 30}\n")
+    proc = tmp_path / "cgroup"
+    proc.write_text("0::/run\n")
+    assert cuda_oom._cgroup_bytes_left(str(root), str(proc)) == 86 << 30
+    v1 = tmp_path / "memory"
+    (v1 / "job").mkdir(parents=True)
+    (v1 / "job" / "memory.limit_in_bytes").write_text(str(96 << 30))
+    (v1 / "job" / "memory.usage_in_bytes").write_text(str(90 << 30))
+    (v1 / "job" / "memory.stat").write_text(f"total_inactive_file {80 << 30}\n")
+    proc.write_text("5:memory:/job\n")
+    assert cuda_oom._cgroup_v1_bytes_left(str(v1), str(proc)) == 86 << 30

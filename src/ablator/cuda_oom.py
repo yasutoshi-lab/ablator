@@ -96,7 +96,7 @@ def plan_load(device, cap):
     dev = str(device)
     single = dev == "cuda" or dev.startswith("cuda:")
     if offload_fallback_reason() and cap:
-        cap = _cpu_bounded_now(cap)
+        cap = _gpu_bounded_now(_cpu_bounded_now(cap))
     if offload_fallback_reason() and cap and single and torch.cuda.is_available():
         index = int(dev.split(":", 1)[1]) if ":" in dev else torch.cuda.current_device()
         kept = {k: v for k, v in cap.items() if k == index or not isinstance(k, int)}
@@ -123,6 +123,24 @@ def _cpu_bounded_now(cap):
 
     bounded = dict(cap)
     bounded["cpu"] = int(min(_memory_bytes(cap["cpu"]), left * FALLBACK_CPU_FRACTION))
+    return bounded
+
+
+def _gpu_bounded_now(cap):
+    """The retry's budget on each card bounded by the memory free on it at this load, less the activations' room: a
+    phase that keeps a base and an edited copy on one card would otherwise leave the second load only the twentieth
+    `max_memory_for_load` keeps (PR #1352 codex review round 11)."""
+    if not torch.cuda.is_available():
+        return cap
+    fraction = _fallback_gpu_fraction()
+    bounded = dict(cap)
+    for key, value in cap.items():
+        if not isinstance(key, int):
+            continue
+        free, total = torch.cuda.mem_get_info(key)
+        from .provenance import _memory_bytes
+
+        bounded[key] = int(max(min(_memory_bytes(value), free - total * (1 - fraction)), 0))
     return bounded
 
 
@@ -184,6 +202,21 @@ def _host_bytes_free() -> int | None:
     return free
 
 
+def _reclaimable(base: str, key: str) -> int:
+    """The file cache a cgroup holds that the kernel can drop (`memory.stat`), 0 when it cannot be read. The shards
+    the failed first attempt read stay charged to the cgroup as cache after the process exits, so they are not read
+    as used (PR #1352 agy review round 11)."""
+    try:
+        with open(base + "/memory.stat", encoding="ascii") as fh:
+            for line in fh:
+                name, _, value = line.partition(" ")
+                if name == key:
+                    return int(value.strip())
+    except (OSError, ValueError):
+        pass
+    return 0
+
+
 def _cgroup_v1_bytes_left(root: str = "/sys/fs/cgroup/memory",
                           proc_cgroup: str = "/proc/self/cgroup") -> int | None:
     """The smallest allowance left on the cgroup v1 memory controller the run is in and its parents (PR #1352 codex
@@ -211,6 +244,7 @@ def _cgroup_v1_bytes_left(root: str = "/sys/fs/cgroup/memory",
                 continue
             with open(base + "/memory.usage_in_bytes", encoding="ascii") as fh:
                 used = int(fh.read().strip())
+            used = max(used - _reclaimable(base, "total_inactive_file"), 0)
         except (OSError, ValueError):
             continue
         left = max(cap - used, 0)
@@ -241,6 +275,7 @@ def _cgroup_bytes_left(root: str = "/sys/fs/cgroup", proc_cgroup: str = "/proc/s
                 continue
             with open(base + "/memory.current", encoding="ascii") as fh:
                 used = int(fh.read().strip())
+            used = max(used - _reclaimable(base, "inactive_file"), 0)
         except (OSError, ValueError):
             continue
         left = max(int(cap) - used, 0)
