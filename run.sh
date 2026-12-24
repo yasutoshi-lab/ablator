@@ -61,8 +61,9 @@ Common options (the value goes to every phase that reads it):
   --edited-device <dev|map> edit and eval (the two phases that load a base and an edited copy); accepts a
                             single device or edit=device,eval=device pairs (also --edit-edited-device,
                             --eval-edited-device)
-  --base-reading <mode>     edit and eval: resident (default) holds the base beside the edited copy;
-                            precomputed reads the base first, releases it, then loads the edited copy
+  --base-reading <mode>     edit and eval: resident holds the base beside the edited copy; precomputed reads
+                            the base first, releases it, then loads the edited copy (edit's default: precomputed;
+                            eval's: resident)
   --chat-template-kwargs <json>  JSON object passed to tokenizer.apply_chat_template across the run
                             (e.g. '{"enable_thinking": false}', issue #620)
   --reasoning-effort <lvl>  model-family reasoning effort level passed to provenance, extract, edit, and
@@ -76,6 +77,23 @@ Common options (the value goes to every phase that reads it):
   --stop-on-eval-fail       stop before export when eval's own record does not pass the run's criteria
   --eval-fail-exit-code <n> end with exit code <n> (3 to 125) when eval's own record does not pass the run's
                             criteria; without it such a run ends with 0 (issue #733)
+
+Edit defaults (issue #1348): the values run.sh hands edit when the call names nothing. Naming one here, or the
+same flag in --edit-args, overrides it; naming one item both ways is refused. A default that the rest of the call
+cannot be combined with (for example --boundary-rays with --edit-args "--search-sampler tpe") is dropped by edit
+with a note instead of refusing the run; a value named here is not dropped.
+  --kl-budget <x>           first-token KL budget; unnamed, edit reads search.kl_budget from the configs dir it
+                            runs with (0.3 in configs/edit/default.yaml)
+  --batch-size <n>          default 64
+  --moe-experts <scope>     default all
+  --target-miss <rule>      default save (refuse: fail without saving when the target is missed)
+  --rank-order <order>      default screen (ascending: rank 1 upward)
+  --boundary-rays <k>       default 5 (0 turns the boundary ray search off, and --boundary-refine with it)
+  --boundary-refine <n>     default 2
+  --layer-gradient-steps <n>  default 20 (0 turns the per-layer gain fit off)
+  --bisect-floor-first / --no-bisect-floor-first  default on
+  --base-reading <mode>     the edit's default is precomputed (eval keeps its own default unless named)
+  PYTORCH_CUDA_ALLOC_CONF   set to expandable_segments:True for the phases unless the environment sets it
 
 Phase options, passed through to that phase as docs/how-to-use.md writes them:
   --provenance-args "<args>"  --extract-args "<args>"  --edit-args "<args>"
@@ -105,6 +123,19 @@ EDITED_DEVICE=""
 declare -A PHASE_DEVICE=()
 declare -A PHASE_EDITED_DEVICE=()
 BASE_READING=""
+# The edit's defaults (issue #1348): what run.sh hands edit when the call names nothing. A run.sh option names its
+# own value, a flag in --edit-args stays the edit's, and naming one item both ways is refused.
+# The KL budget is not among them: edit reads it from the configs dir it runs with (0.3 in configs/edit), so a
+# custom --config-root keeps its own budget; run.sh passes --kl-budget only when the call names it (PR #1351 codex
+# review round 1).
+EDIT_DEFAULT_KEYS=(batch-size moe-experts target-miss rank-order boundary-rays boundary-refine layer-gradient-steps)
+declare -A EDIT_DEFAULT=([batch-size]=64 [moe-experts]=all [target-miss]=save [rank-order]=screen
+                         [boundary-rays]=5 [boundary-refine]=2 [layer-gradient-steps]=20)
+declare -A EDIT_GIVEN=()
+EDIT_BISECT_FLOOR_FIRST=1
+EDIT_BISECT_FLOOR_FIRST_GIVEN=0
+EDIT_DEFAULT_BASE_READING=precomputed
+ALLOC_CONF_DEFAULT="expandable_segments:True"
 CHAT_TEMPLATE_KWARGS=""
 REASONING_EFFORT=""
 MAX_MEMORY=""
@@ -331,6 +362,59 @@ inspect_extra_devices() {
     idx=$((idx + 1))
   done
 }
+# Whether a phase's --<phase>-args names a flag, as `--flag value` or `--flag=value` (issue #1348).
+extra_names_flag() {
+  local phase="$1" flag="$2" word
+  local extra="${EXTRA[$phase]:-}"
+  [ -n "$extra" ] || return 1
+  local -a words
+  mapfile -td '' words < <(split_args "$extra")
+  for word in "${words[@]}"; do
+    # After `--` a word is a value, not a flag (issue #615 reads --device the same way).
+    [ "$word" = "--" ] && return 1
+    if [ "$word" = "$flag" ] || [ "${word#"$flag"=}" != "$word" ]; then return 0; fi
+  done
+  return 1
+}
+# The edit defaults this call hands edit (issue #1348), in EDIT_DEFAULT_ARGS, and the names of the ones run.sh put
+# itself (not named by the call) in EDIT_RUNNER_DEFAULTS, so edit can drop such a default when the rest of the call
+# cannot be combined with it. A flag --edit-args names is left to --edit-args.
+edit_default_args() {
+  EDIT_DEFAULT_ARGS=()
+  EDIT_RUNNER_DEFAULTS=()
+  local key value rays_off=0
+  local rays="${EDIT_GIVEN[boundary-rays]:-${EDIT_DEFAULT[boundary-rays]}}"
+  if ! extra_names_flag edit --boundary-rays && [ "$rays" = 0 ]; then rays_off=1; fi
+  if [ -n "${EDIT_GIVEN[kl-budget]:-}" ] && ! extra_names_flag edit --kl-budget; then
+    EDIT_DEFAULT_ARGS+=(--kl-budget "${EDIT_GIVEN[kl-budget]}")
+  fi
+  for key in "${EDIT_DEFAULT_KEYS[@]}"; do
+    extra_names_flag edit "--${key}" && continue
+    value="${EDIT_GIVEN[$key]:-${EDIT_DEFAULT[$key]}}"
+    case "$key" in
+      boundary-rays) [ "$rays_off" = 1 ] && continue ;;
+      # Only the default refinement goes with the rays: one the call named is passed on, so edit refuses it
+      # without rays as it does any named value (PR #1351 codex review round 2).
+      boundary-refine) [ "$rays_off" = 1 ] && [ -z "${EDIT_GIVEN[$key]:-}" ] && continue ;;
+      layer-gradient-steps) [ "$value" = 0 ] && continue ;;
+    esac
+    EDIT_DEFAULT_ARGS+=("--${key}" "$value")
+    [ -n "${EDIT_GIVEN[$key]:-}" ] || EDIT_RUNNER_DEFAULTS+=("$key")
+  done
+  if [ "$EDIT_BISECT_FLOOR_FIRST" = 1 ] && ! extra_names_flag edit --bisect-floor-first; then
+    EDIT_DEFAULT_ARGS+=(--bisect-floor-first)
+    [ "$EDIT_BISECT_FLOOR_FIRST_GIVEN" = 1 ] || EDIT_RUNNER_DEFAULTS+=(bisect-floor-first)
+  fi
+  if [ -z "$BASE_READING" ] && ! extra_names_flag edit --base-reading; then
+    EDIT_DEFAULT_ARGS+=(--base-reading "$EDIT_DEFAULT_BASE_READING")
+    EDIT_RUNNER_DEFAULTS+=(base-reading)
+  fi
+  if [ "${#EDIT_RUNNER_DEFAULTS[@]}" -gt 0 ]; then
+    local joined
+    joined="$(IFS=,; echo "${EDIT_RUNNER_DEFAULTS[*]}")"
+    EDIT_DEFAULT_ARGS+=(--runner-defaults "$joined")
+  fi
+}
 resolve_phase_devices() {
   local phase="$1"
   EFFECTIVE_DEVICE=""
@@ -455,6 +539,11 @@ while [ "$#" -gt 0 ]; do
       ;;
     --*-device) die "unknown or unsupported device option '$1'" ;;
     --base-reading) need_value "$@"; BASE_READING="$2"; shift 2 ;;
+    --kl-budget | --batch-size | --moe-experts | --target-miss | --rank-order | --boundary-rays | --boundary-refine \
+      | --layer-gradient-steps)
+      need_value "$@"; EDIT_GIVEN["${1#--}"]="$2"; shift 2 ;;
+    --bisect-floor-first) EDIT_BISECT_FLOOR_FIRST=1; EDIT_BISECT_FLOOR_FIRST_GIVEN=1; shift ;;
+    --no-bisect-floor-first) EDIT_BISECT_FLOOR_FIRST=0; EDIT_BISECT_FLOOR_FIRST_GIVEN=1; shift ;;
     --chat-template-kwargs) need_value "$@"; CHAT_TEMPLATE_KWARGS="$2"; shift 2 ;;
     --reasoning-effort) need_value "$@"; REASONING_EFFORT="$2"; shift 2 ;;
     --max-memory) need_value "$@"; MAX_MEMORY="$2"; shift 2 ;;
@@ -505,6 +594,30 @@ if [ -n "$ONLY" ] && { [ -n "$UNTIL" ] || [ -n "$FROM" ]; }; then
   die "--only cannot be combined with --until or --from"
 fi
 
+# An edit item named both as a run.sh option and in --edit-args has two values, and neither is the one the call
+# meant over the other (issue #1348).
+for key in "${!EDIT_GIVEN[@]}"; do
+  if extra_names_flag edit "--${key}"; then
+    die "--${key} is named both as a run.sh option and in --edit-args; name it once"
+  fi
+done
+if [ "$EDIT_BISECT_FLOOR_FIRST_GIVEN" = 1 ] && extra_names_flag edit --bisect-floor-first; then
+  die "--bisect-floor-first is named both as a run.sh option and in --edit-args; name it once"
+fi
+# --base-reading goes to edit and eval, so naming it in --edit-args as well gives edit two values (PR #1351 agy
+# review round 2).
+if [ -n "$BASE_READING" ] && extra_names_flag edit --base-reading; then
+  die "--base-reading is named both as a run.sh option and in --edit-args; name it once"
+fi
+for key in boundary-rays layer-gradient-steps; do
+  value="${EDIT_GIVEN[$key]:-}"
+  if [ -n "$value" ]; then
+    case "$value" in
+      *[!0-9]*) die "--${key} needs a whole number (0 turns it off), got '${value}'" ;;
+    esac
+  fi
+done
+
 SELECTED=()
 if [ -n "$ONLY" ]; then
   wanted=()
@@ -534,6 +647,12 @@ if [ -z "$RUN_DIR" ] && [ -n "$MODEL" ]; then RUN_DIR="runs/$(basename -- "$MODE
 if [ -n "$RUN_DIR" ] && [ "${RUN_DIR:0:1}" != "/" ]; then RUN_DIR="$REPO_DIR/$RUN_DIR"; fi
 
 echo "== phases: ${SELECTED[*]} =="
+# The allocator setting the phases run under (issue #1348): the environment's own value when it names one.
+if [ -n "${PYTORCH_CUDA_ALLOC_CONF+x}" ]; then
+  echo "== PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF} (from the environment) =="
+else
+  echo "== PYTORCH_CUDA_ALLOC_CONF=${ALLOC_CONF_DEFAULT} (run.sh default, issue #1348) =="
+fi
 
 # The record each phase needs from the phase before it (issue #102). A phase this same run will execute
 # writes that record itself, so a run that starts earlier is not stopped for a record it is about to produce
@@ -834,6 +953,10 @@ build_command() {
         [ -z "$BASE_READING" ] || cmd+=(--base-reading "$BASE_READING")
         ;;
     esac
+    if [ "$phase" = edit ]; then
+      edit_default_args
+      cmd+=("${EDIT_DEFAULT_ARGS[@]}")
+    fi
   fi
   extra="${EXTRA[$phase]:-}"
   if [ -n "$extra" ]; then
@@ -958,7 +1081,10 @@ for phase in "${SELECTED[@]}"; do
     continue
   fi
   start="$(monotonic_now)"
-  (cd "$REPO_DIR" && [ -n "$MAX_MEMORY" ] && export ABULATOR_MAX_MEMORY="$MAX_MEMORY"; "${CMD[@]}")
+  (cd "$REPO_DIR" && [ -n "$MAX_MEMORY" ] && export ABULATOR_MAX_MEMORY="$MAX_MEMORY"
+   # The allocator setting the long runs read (issue #1348), unless the environment already names one.
+   [ -n "${PYTORCH_CUDA_ALLOC_CONF+x}" ] || export PYTORCH_CUDA_ALLOC_CONF="$ALLOC_CONF_DEFAULT"
+   "${CMD[@]}")
   code=$?
   DURATIONS+=("$(awk -v a="$start" -v b="$(monotonic_now)" 'BEGIN { printf "%.3fs", b - a }')")
   if [ "$code" != 0 ]; then

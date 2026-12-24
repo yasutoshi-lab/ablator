@@ -121,7 +121,7 @@ def test_the_flags_are_read_and_refused(tmp_path, capsys):
     (cfg / "edit").mkdir(parents=True, exist_ok=True)
     (cfg / "edit" / "default.yaml").write_text("search: {}\n", encoding="utf-8")
     base = ["edit", "--model", "m", "--run-dir", str(run), "--config-root", str(cfg)]
-    for extra, said in ((["--layer-gradient-steps", "0"], "at least 1"),
+    for extra, said in ((["--layer-gradient-steps", "-1"], "at least 1"),
                         (["--layer-gradient-steps", "5", "--edit-targets", "out+qkv"], "output side only"),
                         (["--layer-gradient-steps", "5", "--norm-mode", "pre"], "--norm-mode none"),
                         (["--layer-gradient-steps", "5", "--projection-mode", "mean_anchored"], "origin")):
