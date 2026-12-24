@@ -199,7 +199,24 @@ def test_cmd_edit_writes_full_lifecycle_and_handles_refused_and_error(
     assert att2[-1]["status"] == "refused"
     assert "--wrdo" in att2[-1]["reason"]
 
-    # Unexpected exception appends attempt 3 with start -> error.
+    # Explicit SystemExit refusal (--stable-core without a stability record) logs `refused`, not `error`.
+    with pytest.raises(SystemExit):
+        cli.main(
+            [
+                "edit",
+                *common,
+                "--data-root",
+                str(mini_data),
+                "--stable-core",
+            ]
+        )
+    all_records = read_step_events(run_dir, "edit")
+    att3 = [r for r in all_records if r["attempt"] == 3]
+    assert [r["event"] for r in att3] == ["start", "refused"]
+    assert att3[-1]["status"] == "refused"
+    assert "stable-core" in att3[-1]["reason"]
+
+    # Unexpected exception appends attempt 4 with start -> error.
     def _boom(*args, **kwargs):
         raise RuntimeError("simulated edit load failure")
 
@@ -216,7 +233,7 @@ def test_cmd_edit_writes_full_lifecycle_and_handles_refused_and_error(
             ]
         )
     all_records = read_step_events(run_dir, "edit")
-    att3 = [r for r in all_records if r["attempt"] == 3]
-    assert [r["event"] for r in att3] == ["start", "error"]
-    assert att3[-1]["error_type"] == "RuntimeError"
-    assert "simulated edit load failure" in att3[-1]["reason"]
+    att4 = [r for r in all_records if r["attempt"] == 4]
+    assert [r["event"] for r in att4] == ["start", "error"]
+    assert att4[-1]["error_type"] == "RuntimeError"
+    assert "simulated edit load failure" in att4[-1]["reason"]

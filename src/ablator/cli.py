@@ -4680,10 +4680,16 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             )
     except SystemExit as exc:
         if not terminal_state["logged"]:
-            if exc.code in (None, 0):
+            code = exc.code
+            if code in (None, 0):
                 event_log.done(status="ok")
+            elif isinstance(code, str) or code in (2, 3, 4):
+                msg = code if isinstance(code, str) else f"edit refused (exit code {code})"
+                if msg.startswith("REFUSED:"):
+                    msg = msg[len("REFUSED:"):].strip() or msg
+                event_log.refused(msg, status="refused", error_type="SystemExit")
             else:
-                event_log.error(str(exc.code), error_type="SystemExit", status="error")
+                event_log.error(str(code), error_type="SystemExit", status="error")
             terminal_state["logged"] = True
         raise
     except BaseException as exc:
