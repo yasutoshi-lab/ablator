@@ -95,6 +95,8 @@ def plan_load(device, cap):
     """
     dev = str(device)
     single = dev == "cuda" or dev.startswith("cuda:")
+    if offload_fallback_reason() and cap:
+        cap = _cpu_bounded_now(cap)
     if offload_fallback_reason() and cap and single and torch.cuda.is_available():
         index = int(dev.split(":", 1)[1]) if ":" in dev else torch.cuda.current_device()
         kept = {k: v for k, v in cap.items() if k == index or not isinstance(k, int)}
@@ -106,6 +108,27 @@ def plan_load(device, cap):
     if gpu_only and dev in _INFERRED_MAPS:
         cap = {**gpu_only_max_memory(), "cpu": 0}
     return device, cap, gpu_only
+
+
+def _cpu_bounded_now(cap):
+    """The retry's CPU budget bounded by the host memory left at this load: a phase that holds a base and an edited
+    copy loads twice, and the budget read before the phase would let the two together pass what the host or the
+    cgroup allows (PR #1352 codex review round 8)."""
+    if "cpu" not in cap:
+        return cap
+    left = _host_bytes_free()
+    if left is None:
+        return cap
+    from .provenance import _memory_bytes
+
+    bounded = dict(cap)
+    bounded["cpu"] = int(min(_memory_bytes(cap["cpu"]), left * FALLBACK_CPU_FRACTION))
+    return bounded
+
+
+# What a GPU-only load is read under, for the record: the budget is set at the load from each card's free memory,
+# so the rule is named rather than a number read again after the load (PR #1352 codex review round 8).
+GPU_ONLY_BUDGET_RECORD = {"cpu": 0, "cuda": "each card's free memory at the load, less a twentieth of the card"}
 
 
 def load_checked(load, gpu_only: bool):

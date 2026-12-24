@@ -370,10 +370,14 @@ def cap_record(device: Any, cap: dict[Any, Any] | None, *, loaded: bool,
     if loaded and not isinstance(device, dict):
         # The offload retry run.sh makes loads a named card through an inferred map (issue #1349), so the record
         # names the map and the budget the load used, not the device the call named (PR #1352 agy review round 2).
-        from .cuda_oom import offload_fallback_reason, plan_load
+        from .cuda_oom import (GPU_ONLY_BUDGET_RECORD, _INFERRED_MAPS, gpu_only_requested, offload_fallback_reason,
+                               plan_load)
 
         if offload_fallback_reason():
             device, cap, _gpu_only = plan_load(device, cap)
+        elif gpu_only_requested() and not cap and str(device) in _INFERRED_MAPS and torch.cuda.is_available():
+            # The first attempt loaded under a budget it set from the cards (issue #1349), not under none.
+            cap = dict(GPU_ONLY_BUDGET_RECORD)
     inferred = isinstance(device, dict) or str(device) in ("auto", "balanced", "balanced_low_0", "sequential")
     # The loader passes `max_memory` only when the dict is non-empty, so an empty budget is not a cap. The record
     # has to read it the same way the load did (issue #83, PR #117 review round 2).

@@ -198,6 +198,8 @@ def test_fallback_budget(monkeypatch):
 
 
 def _cuda(monkeypatch, *, count=1, total=48 << 30, free=40 << 30):
+    # The host is read as unknown unless a test names it, so the retry's CPU budget stays as the test wrote it.
+    monkeypatch.setattr(cuda_oom, "_host_bytes_free", lambda: None)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "device_count", lambda: count)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
@@ -385,3 +387,28 @@ def test_a_wrapped_oom_in_a_batch_trial_is_read_as_one():
     assert record["trials"][0]["cuda_out_of_memory"] is True
     with pytest.raises(cuda_oom.BatchSearchOutOfMemory):
         batch.raise_if_out_of_memory(record)
+
+
+def test_the_retry_cpu_budget_is_read_again_at_each_load(monkeypatch):
+    # A phase that loads a base and an edited copy reads the host memory left at each load (codex round 8).
+    _cuda(monkeypatch)
+    monkeypatch.delenv(cuda_oom.GPU_ONLY_ENV, raising=False)
+    monkeypatch.setenv(cuda_oom.FALLBACK_ENV, "edit ran out of GPU memory")
+    monkeypatch.setattr(cuda_oom, "_host_bytes_free", lambda: 50 << 30)
+    _device, cap, _ = cuda_oom.plan_load("auto", {0: 20 << 30, "cpu": 80 << 30})
+    assert cap["cpu"] == int((50 << 30) * cuda_oom.FALLBACK_CPU_FRACTION)
+    monkeypatch.setattr(cuda_oom, "_host_bytes_free", lambda: 500 << 30)
+    _device, cap, _ = cuda_oom.plan_load("auto", {0: 20 << 30, "cpu": 80 << 30})
+    assert cap["cpu"] == 80 << 30
+
+
+def test_the_cap_record_names_the_gpu_only_budget(monkeypatch):
+    from ablator.provenance import cap_record
+
+    _cuda(monkeypatch)
+    monkeypatch.delenv(cuda_oom.FALLBACK_ENV, raising=False)
+    monkeypatch.setenv(cuda_oom.GPU_ONLY_ENV, "1")
+    row = cap_record("auto", None, loaded=True)
+    assert row["max_memory"]["cpu"] == 0 and row["cap_enforced_by_the_device_map"] is True
+    monkeypatch.delenv(cuda_oom.GPU_ONLY_ENV)
+    assert cap_record("auto", None, loaded=True)["max_memory"] is None
