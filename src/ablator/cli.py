@@ -4640,6 +4640,12 @@ def _edit_start_selection_rule(args: argparse.Namespace) -> str:
             if isinstance(cfg_rule, str) and cfg_rule:
                 return cfg_rule
         if obj_named:
+            first_obj = next(
+                (o for o in (obj_cfg.get("objective") or []) if isinstance(o, dict) and o.get("direction") != "none"),
+                None,
+            )
+            if first_obj and first_obj.get("name"):
+                return str(first_obj["name"])
             return "config_objective"
     except Exception:  # noqa: BLE001 - start logging must remain best-effort
         pass
@@ -7112,6 +7118,15 @@ def _cmd_edit_body(
                 f"eval trial {top_k_judge_rescore_payload.get('selected_by_eval')}; issue #941).",
                 file=sys.stderr,
             )
+    _chosen_rank = result.get("rank")
+    if _chosen_rank is None:
+        _radk = stable_block or result.get("rank_against_decided_k")
+        if isinstance(_radk, dict) and isinstance(_radk.get("rank_used"), int):
+            _chosen_rank = _radk["rank_used"]
+        elif edit_direction is not None and hasattr(edit_direction, "dim"):
+            _chosen_rank = int(edit_direction.shape[0]) if edit_direction.dim() > 1 else 1
+        else:
+            _chosen_rank = 1
     chosen_for_log = result.get("chosen") if isinstance(result.get("chosen"), dict) else None
     if chosen_for_log is not None:
         _chosen_qual = chosen_for_log.get("response_quality") or {}
@@ -7136,7 +7151,7 @@ def _cmd_edit_body(
         )
         event_log.emit(
             "chosen",
-            rank=result.get("rank", 1),
+            rank=_chosen_rank,
             trial_id=chosen_for_log.get("trial_id"),
             alpha_attn=result.get("alpha_attn"),
             alpha_mlp=result.get("alpha_mlp"),
@@ -7440,7 +7455,7 @@ def _cmd_edit_body(
             return 1
     event_log.done(
         status="ok",
-        rank=result.get("rank", 1),
+        rank=_chosen_rank,
         alpha_attn=result.get("alpha_attn"),
         alpha_mlp=result.get("alpha_mlp"),
         n_trials=_edit_n_trials,
