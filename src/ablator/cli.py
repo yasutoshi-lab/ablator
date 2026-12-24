@@ -7109,12 +7109,18 @@ def _cmd_edit_body(
             )
             else None
         )
+        _chosen_alpha_in = (
+            result.get("alpha_in")
+            if result.get("alpha_in") is not None
+            else chosen_for_log.get("alpha_in")
+        )
         event_log.emit(
             "chosen",
             rank=result.get("rank", 1),
             trial_id=chosen_for_log.get("trial_id"),
             alpha_attn=result.get("alpha_attn"),
             alpha_mlp=result.get("alpha_mlp"),
+            **({"alpha_in": _chosen_alpha_in} if _chosen_alpha_in is not None else {}),
             refusal_rate=chosen_for_log.get("refusal_rate"),
             kl=chosen_for_log.get("kl"),
             energy=chosen_for_log.get("energy_removed"),

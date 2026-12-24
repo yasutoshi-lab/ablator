@@ -4043,6 +4043,11 @@ class StrengthSearch:
         }
         if phase is not None:
             fields["phase"] = phase
+        alpha_in = result.get("alpha_in")
+        if alpha_in is None and chosen is not None:
+            alpha_in = chosen.get("alpha_in")
+        if alpha_in is not None:
+            fields["alpha_in"] = alpha_in
         logger.emit("rank_done", **fields)
 
     def _log_fast_probe_progress(
