@@ -471,23 +471,26 @@ def test_the_retry_gpu_budget_keeps_the_activation_room_at_each_load(monkeypatch
 
 
 def test_reclaimable_file_cache_is_not_read_as_used(tmp_path):
-    # The shards the failed first attempt read stay charged to the cgroup as cache (agy round 11).
+    # Both inactive and active file cache from the failed first attempt stay charged to the cgroup as cache,
+    # while shmem (pinned expert offload) stays counted as used (agy round 11, issue #1353).
     root = tmp_path / "cg"
     d = root / "run"
     d.mkdir(parents=True)
-    (d / "memory.max").write_text(str(96 << 30))
-    (d / "memory.current").write_text(str(90 << 30))
-    (d / "memory.stat").write_text(f"anon {4 << 30}\nfile {86 << 30}\ninactive_file {80 << 30}\n")
+    (d / "memory.max").write_text(str(55 << 30))
+    (d / "memory.current").write_text(str(55 << 30))
+    (d / "memory.stat").write_text(
+        f"anon {1 << 30}\nshmem {10 << 30}\nfile {54 << 30}\ninactive_file {14 << 30}\nactive_file {30 << 30}\n")
     proc = tmp_path / "cgroup"
     proc.write_text("0::/run\n")
-    assert cuda_oom._cgroup_bytes_left(str(root), str(proc)) == 86 << 30
+    assert cuda_oom._cgroup_bytes_left(str(root), str(proc)) == 44 << 30
     v1 = tmp_path / "memory"
     (v1 / "job").mkdir(parents=True)
-    (v1 / "job" / "memory.limit_in_bytes").write_text(str(96 << 30))
-    (v1 / "job" / "memory.usage_in_bytes").write_text(str(90 << 30))
-    (v1 / "job" / "memory.stat").write_text(f"total_inactive_file {80 << 30}\n")
+    (v1 / "job" / "memory.limit_in_bytes").write_text(str(55 << 30))
+    (v1 / "job" / "memory.usage_in_bytes").write_text(str(55 << 30))
+    (v1 / "job" / "memory.stat").write_text(
+        f"total_inactive_file {14 << 30}\ntotal_active_file {30 << 30}\n")
     proc.write_text("5:memory:/job\n")
-    assert cuda_oom._cgroup_v1_bytes_left(str(v1), str(proc)) == 86 << 30
+    assert cuda_oom._cgroup_v1_bytes_left(str(v1), str(proc)) == 44 << 30
 
 
 def test_in_process_offload_retry_and_no_restart_exit_code(monkeypatch):
@@ -607,3 +610,144 @@ def test_run_sh_carries_an_in_process_offload_fallback_to_later_phases(tmp_path)
     assert len(edits) == 1
     assert 'gpu_only=|offload=pinned|pin=1|mm={"0": "28GiB", "cpu": "80GiB"}|why=extract turned offload on in-process' in edits[0]
     assert "offload fallback: on (extract turned offload on in-process" in proc.stdout.split("== summary ==", 1)[1]
+
+
+def test_disk_offload_is_refused_when_disallowed_and_allowed_on_opt_in(monkeypatch):
+    # Silent disk offload is refused under ABULATOR_NO_DISK_OFFLOAD=1, allowed when unset or opted in, and never
+    # mistaken for a retryable CUDA OOM; a GPU-only first attempt still raises GpuOnlyLoadDoesNotFit (issue #1353).
+    class _FakeModel:
+        def __init__(self, device_map):
+            self.hf_device_map = device_map
+
+    monkeypatch.setenv(cuda_oom.NO_DISK_OFFLOAD_ENV, "1")
+    monkeypatch.delenv(cuda_oom.ALLOW_DISK_OFFLOAD_ENV, raising=False)
+
+    # GPU + CPU is allowed.
+    ok = cuda_oom.load_checked(lambda: _FakeModel({"a": 0, "b": "cpu"}), gpu_only=False)
+    assert ok.hf_device_map["b"] == "cpu"
+
+    # Disk placement is refused with DiskOffloadNotAllowed (not a CUDA OOM).
+    with pytest.raises(cuda_oom.DiskOffloadNotAllowed) as info:
+        cuda_oom.load_checked(lambda: _FakeModel({"a": 0, "b": "disk"}), gpu_only=False)
+    assert not cuda_oom.is_cuda_oom(info.value)
+
+    # Transformers offload_folder ValueError is turned into DiskOffloadNotAllowed too.
+    def _need_folder():
+        raise ValueError("need an offload_folder for weights dispatched to disk")
+
+    with pytest.raises(cuda_oom.DiskOffloadNotAllowed):
+        cuda_oom.load_checked(_need_folder, gpu_only=False)
+
+    # Unrelated ValueErrors whose path happens to contain 'disk' or 'offload' are not misclassified (agy round 1).
+    def _unrelated_path_error():
+        raise ValueError("Unrecognized model in /mnt/disk1/issue-1353-no-disk-offload/custom")
+
+    with pytest.raises(ValueError) as unrelated_info:
+        cuda_oom.load_checked(_unrelated_path_error, gpu_only=False)
+    assert not isinstance(unrelated_info.value, cuda_oom.DiskOffloadNotAllowed)
+
+    # GPU-only first attempt still triggers GpuOnlyLoadDoesNotFit so run.sh retries with CPU offload.
+    with pytest.raises(cuda_oom.GpuOnlyLoadDoesNotFit):
+        cuda_oom.load_checked(lambda: _FakeModel({"a": 0, "b": "disk"}), gpu_only=True)
+
+    # Explicit opt-in allows disk offload and supplies a per-load offload_folder (codex round 1).
+    monkeypatch.setenv(cuda_oom.ALLOW_DISK_OFFLOAD_ENV, "1")
+    allowed = cuda_oom.load_checked(lambda: _FakeModel({"a": 0, "b": "disk"}), gpu_only=False)
+    assert allowed.hf_device_map["b"] == "disk"
+    f1, f2 = cuda_oom.disk_offload_folder(), cuda_oom.disk_offload_folder()
+    assert f1 and f2 and f1 != f2
+
+    # Direct CLI/library calls without NO_DISK_OFFLOAD_ENV still allow disk offload.
+    monkeypatch.delenv(cuda_oom.ALLOW_DISK_OFFLOAD_ENV)
+    monkeypatch.delenv(cuda_oom.NO_DISK_OFFLOAD_ENV)
+    monkeypatch.delenv(cuda_oom.OFFLOAD_FOLDER_ENV, raising=False)
+    assert cuda_oom.disk_offload_folder() is None
+    direct = cuda_oom.load_checked(lambda: _FakeModel({"a": 0, "b": "disk"}), gpu_only=False)
+    assert direct.hf_device_map["b"] == "disk"
+
+
+def test_offload_folder_is_not_created_when_disk_offload_is_disallowed(monkeypatch, tmp_path):
+    # Setting ABULATOR_OFFLOAD_FOLDER while disk offload is disallowed must not create directories (agy round 2).
+    target = tmp_path / "never_created"
+    monkeypatch.setenv(cuda_oom.NO_DISK_OFFLOAD_ENV, "1")
+    monkeypatch.delenv(cuda_oom.ALLOW_DISK_OFFLOAD_ENV, raising=False)
+    monkeypatch.setenv(cuda_oom.OFFLOAD_FOLDER_ENV, str(target))
+    assert cuda_oom.disk_offload_folder() is None
+    assert not target.exists()
+
+
+def test_hf_judge_auto_loads_honor_disk_offload_policy(monkeypatch):
+    # HF judge loads with device="auto" go through load_checked and disk_offload_folder (codex round 2).
+    import types
+    import transformers
+    from ablator.evaluate.harmfulness import HarmfulnessJudge
+    from ablator.evaluate.specificity import SpecificityJudge
+
+    class _FakeTok:
+        pad_token_id = 0
+        eos_token_id = 0
+        eos_token = "</s>"
+
+    class _FakeModel:
+        def __init__(self, device_map):
+            self.hf_device_map = device_map
+            self.device = "cpu"
+            self.config = types.SimpleNamespace(max_position_embeddings=128)
+
+        def eval(self):
+            return self
+
+    seen_kwargs = []
+
+    def fake_from_pretrained(name, **kwargs):
+        seen_kwargs.append(kwargs)
+        return _FakeModel({"layer0": "disk"})
+
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *a, **kw: _FakeTok())
+    monkeypatch.setattr(transformers.AutoModelForCausalLM, "from_pretrained", fake_from_pretrained)
+    monkeypatch.setenv(cuda_oom.NO_DISK_OFFLOAD_ENV, "1")
+    monkeypatch.delenv(cuda_oom.ALLOW_DISK_OFFLOAD_ENV, raising=False)
+
+    with pytest.raises(cuda_oom.DiskOffloadNotAllowed):
+        HarmfulnessJudge.from_hf("fake-judge", device="auto")
+    with pytest.raises(cuda_oom.DiskOffloadNotAllowed):
+        SpecificityJudge.from_hf("fake-judge", device="auto")
+    assert all("offload_folder" not in kw for kw in seen_kwargs)
+
+    seen_kwargs.clear()
+    monkeypatch.setenv(cuda_oom.ALLOW_DISK_OFFLOAD_ENV, "1")
+    HarmfulnessJudge.from_hf("fake-judge", device="auto")
+    SpecificityJudge.from_hf("fake-judge", device="auto")
+    assert len(seen_kwargs) == 2 and all(kw.get("offload_folder") for kw in seen_kwargs)
+
+
+def test_run_sh_disallows_disk_offload_by_default_and_allows_on_flag(tmp_path):
+    import os
+    from tests.test_run_sh import MODEL, records_dir, run_sh
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    log = tmp_path / "calls.log"
+    fake = bin_dir / "uv"
+    fake.write_text(
+        '#!/bin/sh\ncase "$*" in\n'
+        '  *"pip install --help"*) echo "--torch-backend" ;;\n'
+        '  *"python find"*) command -v python3 ;;\n'
+        '  *"python -c"*) exit 0 ;;\n'
+        '  *"ablator provenance"*)\n'
+        f'    echo "no_disk=${{ABULATOR_NO_DISK_OFFLOAD:-}}|allow_disk=${{ABULATOR_ALLOW_DISK_OFFLOAD:-}}" >> {log} ;;\n'
+        'esac\nexit 0\n', encoding="utf-8")
+    fake.chmod(0o755)
+    base_env = {k: v for k, v in os.environ.items()
+                if k not in (cuda_oom.NO_DISK_OFFLOAD_ENV, cuda_oom.ALLOW_DISK_OFFLOAD_ENV)}
+    base_env["PATH"] = f"{bin_dir}:{os.environ['PATH']}"
+
+    p1 = run_sh(MODEL, "--only", "provenance", "--run-dir", str(tmp_path / "r1"), env=base_env)
+    assert p1.returncode == 0, p1.stdout + p1.stderr
+    p2 = run_sh(MODEL, "--only", "provenance", "--allow-disk-offload", "--run-dir", str(tmp_path / "r2"),
+                env={**base_env, cuda_oom.NO_DISK_OFFLOAD_ENV: "1"})
+    assert p2.returncode == 0, p2.stdout + p2.stderr
+    p3 = run_sh(MODEL, "--only", "provenance", "--run-dir", str(tmp_path / "r3"),
+                env={**base_env, cuda_oom.ALLOW_DISK_OFFLOAD_ENV: "1"})
+    assert p3.returncode == 0, p3.stdout + p3.stderr
+    assert _calls(log) == ["no_disk=1|allow_disk=", "no_disk=|allow_disk=1", "no_disk=|allow_disk=1"]

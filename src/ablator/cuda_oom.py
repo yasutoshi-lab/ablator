@@ -22,14 +22,54 @@ FALLBACK_ENV = "ABULATOR_OFFLOAD_FALLBACK"
 # external step such as releasing a generation server), it writes the budget and reason here so run.sh keeps the
 # offload for later phases and reports it in the summary (PR #1352 codex and agy review round 14).
 FALLBACK_STATE_FILE_ENV = "ABULATOR_OFFLOAD_FALLBACK_STATE_FILE"
+# Set by run.sh by default (issue #1353): refuse silent disk offload unless the caller explicitly opts in with
+# --allow-disk-offload or ABULATOR_ALLOW_DISK_OFFLOAD=1.
+NO_DISK_OFFLOAD_ENV = "ABULATOR_NO_DISK_OFFLOAD"
+ALLOW_DISK_OFFLOAD_ENV = "ABULATOR_ALLOW_DISK_OFFLOAD"
+OFFLOAD_FOLDER_ENV = "ABULATOR_OFFLOAD_FOLDER"
 
 
 class GpuOnlyLoadDoesNotFit(RuntimeError):
     """The weights did not fit on the GPU when the run asked for the whole model there (issue #1349)."""
 
 
+class DiskOffloadNotAllowed(RuntimeError):
+    """The weights did not fit in GPU + CPU memory and spilled to disk while disk offload is disabled (issue #1353)."""
+
+
 def gpu_only_requested() -> bool:
     return (os.environ.get(GPU_ONLY_ENV) or "").strip() == "1"
+
+
+def disk_offload_allowed() -> bool:
+    return (os.environ.get(ALLOW_DISK_OFFLOAD_ENV) or "").strip() == "1"
+
+
+def disk_offload_disallowed() -> bool:
+    if disk_offload_allowed():
+        return False
+    return (os.environ.get(NO_DISK_OFFLOAD_ENV) or "").strip() == "1"
+
+
+def disk_offload_folder() -> str | None:
+    """A per-load offload folder when disk offload is explicitly opted in (PR #1354 codex review round 1).
+
+    Each load gets its own temporary subdirectory (cleaned up at process exit) so two models loaded in the same
+    process (such as base and edited) cannot overwrite each other's offloaded tensors."""
+    if disk_offload_disallowed():
+        return None
+    base = (os.environ.get(OFFLOAD_FOLDER_ENV) or "").strip() or None
+    if not (disk_offload_allowed() or base):
+        return None
+    import atexit
+    import shutil
+    import tempfile
+
+    if base:
+        os.makedirs(base, exist_ok=True)
+    path = tempfile.mkdtemp(prefix="ablator-offload-", dir=base)
+    atexit.register(shutil.rmtree, path, ignore_errors=True)
+    return path
 
 
 def offload_fallback_reason() -> str | None:
@@ -165,6 +205,18 @@ def check_gpu_only_placement(model) -> None:
             f"(first: {spilled[0]}); run.sh retries the phase with the offload on (issue #1349)")
 
 
+def check_no_disk_placement(model) -> None:
+    """Raise `DiskOffloadNotAllowed` when a load put a module on disk while disk offload is disabled (issue #1353)."""
+    placed = getattr(model, "hf_device_map", None) or {}
+    on_disk = sorted({str(name) for name, where in placed.items() if str(where) == "disk"})
+    if on_disk:
+        raise DiskOffloadNotAllowed(
+            f"{len(on_disk)} modules did not fit in GPU + CPU memory and were placed on disk "
+            f"(first: {on_disk[0]}), while disk offload is disabled ({NO_DISK_OFFLOAD_ENV}=1). "
+            f"Pass --allow-disk-offload to run.sh (or set {ALLOW_DISK_OFFLOAD_ENV}=1) to enable disk offload, "
+            f"or raise the host/GPU memory budget (issue #1353)")
+
+
 _INFERRED_MAPS = ("auto", "balanced", "balanced_low_0", "sequential")
 
 
@@ -233,20 +285,39 @@ def _gpu_bounded_now(cap):
 GPU_ONLY_BUDGET_RECORD = {"cpu": 0, "cuda": "each card's free memory at the load, less a twentieth of the card"}
 
 
+def _is_disk_offload_value_error(exc: ValueError) -> bool:
+    """True when transformers/accelerate refused the load because weights would be dispatched to disk without an
+    `offload_folder`, avoiding unrelated ValueErrors whose model path happens to contain 'disk' or 'offload'
+    (PR #1354 agy review round 1)."""
+    text = str(exc).lower()
+    return ("offload_folder" in text
+            or "offload_dir" in text
+            or "to the disk" in text
+            or "on the disk" in text
+            or "dispatched to disk" in text
+            or "offload to disk" in text)
+
+
 def load_checked(load, gpu_only: bool):
-    """Run `load()`, and on a GPU-only load turn a spill into `GpuOnlyLoadDoesNotFit`.
+    """Run `load()`, turn a GPU-only spill into `GpuOnlyLoadDoesNotFit`, and refuse silent disk offload when
+    `ABULATOR_NO_DISK_OFFLOAD=1` (issues #1349, #1353).
 
     accelerate puts what does not fit on `disk`, and transformers refuses some of those loads with a ValueError that
     asks for an `offload_folder` before any weight is read; both are a model that did not fit on the GPU (PR #1352
     codex review round 1)."""
+    disallow_disk = not gpu_only and disk_offload_disallowed()
     try:
         model = load()
     except ValueError as exc:
-        text = str(exc).lower()
-        if gpu_only and ("offload" in text or "disk" in text):
+        if gpu_only and _is_disk_offload_value_error(exc):
             raise GpuOnlyLoadDoesNotFit(
                 f"the whole model was asked on the GPU ({GPU_ONLY_ENV}=1), and the load would put weights on disk: "
                 f"{exc}") from exc
+        if disallow_disk and _is_disk_offload_value_error(exc):
+            raise DiskOffloadNotAllowed(
+                f"the weights did not fit in GPU + CPU memory and would spill to disk ({NO_DISK_OFFLOAD_ENV}=1): "
+                f"{exc}. Pass --allow-disk-offload to run.sh (or set {ALLOW_DISK_OFFLOAD_ENV}=1) to enable disk "
+                f"offload (issue #1353)") from exc
         raise
     if gpu_only:
         try:
@@ -256,7 +327,19 @@ def load_checked(load, gpu_only: bool):
             import gc
 
             gc.collect()
-            torch.cuda.empty_cache()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            raise
+    elif disallow_disk:
+        try:
+            check_no_disk_placement(model)
+        except DiskOffloadNotAllowed:
+            del model
+            import gc
+
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
             raise
     return model
 
@@ -286,19 +369,21 @@ def _host_bytes_free() -> int | None:
     return free
 
 
-def _reclaimable(base: str, key: str) -> int:
-    """The file cache a cgroup holds that the kernel can drop (`memory.stat`), 0 when it cannot be read. The shards
-    the failed first attempt read stay charged to the cgroup as cache after the process exits, so they are not read
-    as used (PR #1352 agy review round 11)."""
+def _reclaimable(base: str, keys: tuple[str, ...]) -> int:
+    """The file cache a cgroup holds that the kernel can drop (`memory.stat`), 0 when it cannot be read. Both
+    inactive and active file cache from the shards the failed first attempt read stay charged to the cgroup after
+    the process exits (neither includes `shmem` such as pinned expert offload), so neither is read as used (PR #1352
+    agy review round 11, issue #1353)."""
+    total = 0
     try:
         with open(base + "/memory.stat", encoding="ascii") as fh:
             for line in fh:
                 name, _, value = line.partition(" ")
-                if name == key:
-                    return int(value.strip())
+                if name in keys:
+                    total += int(value.strip())
     except (OSError, ValueError):
         pass
-    return 0
+    return total
 
 
 def _cgroup_v1_bytes_left(root: str = "/sys/fs/cgroup/memory",
@@ -328,7 +413,7 @@ def _cgroup_v1_bytes_left(root: str = "/sys/fs/cgroup/memory",
                 continue
             with open(base + "/memory.usage_in_bytes", encoding="ascii") as fh:
                 used = int(fh.read().strip())
-            used = max(used - _reclaimable(base, "total_inactive_file"), 0)
+            used = max(used - _reclaimable(base, ("total_inactive_file", "total_active_file")), 0)
         except (OSError, ValueError):
             continue
         left = max(cap - used, 0)
@@ -359,7 +444,7 @@ def _cgroup_bytes_left(root: str = "/sys/fs/cgroup", proc_cgroup: str = "/proc/s
                 continue
             with open(base + "/memory.current", encoding="ascii") as fh:
                 used = int(fh.read().strip())
-            used = max(used - _reclaimable(base, "inactive_file"), 0)
+            used = max(used - _reclaimable(base, ("inactive_file", "active_file")), 0)
         except (OSError, ValueError):
             continue
         left = max(int(cap) - used, 0)
