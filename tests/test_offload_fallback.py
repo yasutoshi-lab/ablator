@@ -173,17 +173,25 @@ def test_run_sh_leaves_a_named_loading_alone(tmp_path, how):
 
 def test_fallback_budget(monkeypatch):
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
-    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda i: (10 << 30, 48 << 30))
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda i: (48 << 30, 48 << 30))
     monkeypatch.setattr(cuda_oom, "_host_bytes_free", lambda: 100 << 30)
     monkeypatch.delenv(cuda_oom.FALLBACK_GPU_FRACTION_ENV, raising=False)
-    assert cuda_oom.fallback_max_memory() == {"0": "28GiB", "1": "28GiB", "cpu": "81920MiB"}
+    gib = 1 << 10
+    assert cuda_oom.fallback_max_memory() == {"0": f"{int(48 * gib * 0.6)}MiB", "1": f"{int(48 * gib * 0.6)}MiB",
+                                              "cpu": "81920MiB"}
+    # A card another process holds part of: the free memory less the activations' room bounds it (codex round 7).
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda i: (30 << 30, 48 << 30))
+    assert cuda_oom.fallback_max_memory()["0"] == f"{int((30 - 48 * 0.4) * gib)}MiB"
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda i: (10 << 30, 48 << 30))
+    assert cuda_oom.fallback_max_memory()["0"] == "0MiB"
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda i: (48 << 30, 48 << 30))
     # Nothing left on the cgroup is a zero budget, kept; an unread host leaves the key out (codex round 6).
     monkeypatch.setattr(cuda_oom, "_host_bytes_free", lambda: 0)
     assert cuda_oom.fallback_max_memory()["cpu"] == "0MiB"
     monkeypatch.setattr(cuda_oom, "_host_bytes_free", lambda: None)
     assert "cpu" not in cuda_oom.fallback_max_memory()
     monkeypatch.setenv(cuda_oom.FALLBACK_GPU_FRACTION_ENV, "0.5")
-    assert cuda_oom.fallback_max_memory()["0"] == "24GiB"
+    assert cuda_oom.fallback_max_memory()["0"] == f"{24 * gib}MiB"
     monkeypatch.setenv(cuda_oom.FALLBACK_GPU_FRACTION_ENV, "1.5")
     with pytest.raises(ValueError):
         cuda_oom.fallback_max_memory()

@@ -39,7 +39,7 @@ VRAM が足りなくても量子化はせず、CPU にオフロードします�
 関連:（[#83](https://github.com/yasutoshi-lab/ablator/issues/83)）
 
 `--max-memory` もオフロードの環境変数（`ABULATOR_MAX_MEMORY`・`ABULATOR_EXPERT_OFFLOAD`・`ABULATOR_PIN_OFFLOADED`）も指定しないとき、run.sh は各段でまずモデル全体を GPU に載せます。
-段が CUDA out of memory で終わると（終了コード 75）、`ABULATOR_EXPERT_OFFLOAD=pinned`・`ABULATOR_PIN_OFFLOADED=1` と、各 GPU の容量の 6 割を重みの上限にした `ABULATOR_MAX_MEMORY` で、同じ段を初めからやり直します。
+段が CUDA out of memory で終わると（終了コード 75）、`ABULATOR_EXPERT_OFFLOAD=pinned`・`ABULATOR_PIN_OFFLOADED=1` と、各 GPU の容量の 6 割（他のプロセスが使っている分があれば、空き容量から活性の分を引いた値まで）を重みの上限にした `ABULATOR_MAX_MEMORY` で、同じ段を初めからやり直します。
 以降の段もオフロードを有効にしたまま走ります。
 やり直したことと使った上限は、run.sh の最後の要約と、各段の記録（`timings` の `offload_fallback`・`offload_fallback_max_memory`）に残ります。
 GPU 側の比率は `ABULATOR_OFFLOAD_FALLBACK_GPU_FRACTION` で変えられます。自動のやり直しを切るには `--no-offload-fallback` を指定します。

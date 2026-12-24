@@ -145,10 +145,6 @@ FALLBACK_GPU_FRACTION_ENV = "ABULATOR_OFFLOAD_FALLBACK_GPU_FRACTION"
 FALLBACK_CPU_FRACTION = 0.8
 
 
-def _gib(n: float) -> str:
-    return f"{max(int(n) // (1 << 30), 1)}GiB"
-
-
 def _host_bytes_free() -> int | None:
     free = None
     try:
@@ -209,8 +205,12 @@ def fallback_max_memory() -> dict[str, str]:
     fraction = _fallback_gpu_fraction()
     budget: dict[str, str] = {}
     for index in range(torch.cuda.device_count()):
-        _free, total = torch.cuda.mem_get_info(index)
-        budget[str(index)] = _gib(total * fraction)
+        free, total = torch.cuda.mem_get_info(index)
+        # The share of the card's total, bounded by what is free now less the same room for activations: on a card
+        # another process holds part of, the weights go to the CPU instead of running out again (PR #1352 codex
+        # review round 7). MiB keeps a small or zero budget from rounding up to a whole GiB.
+        weights = max(min(total * fraction, free - total * (1 - fraction)), 0)
+        budget[str(index)] = f"{int(weights) // (1 << 20)}MiB"
     host = _host_bytes_free()
     if host is not None:
         # A cgroup with nothing left reads 0, which is a budget, not a measurement that failed: the CPU key stays, so
