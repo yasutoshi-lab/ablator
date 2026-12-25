@@ -1359,10 +1359,11 @@ def default_thinking_probe_generator(
     """Build a local Hugging Face generator for base-model think-on stability probing."""
     def _generate(prompts: list[str], max_new_tokens: int) -> list[ThinkingProbeSample]:
         import torch
-        from transformers import AutoModelForCausalLM, AutoTokenizer
+        from transformers import AutoTokenizer
 
         from ..chat_template import render_user_prompt
         from ..generation import pad_id_for
+        from ..provenance import _auto_model_loader_for_path
 
         tok_kwargs: dict[str, Any] = {}
         model_kwargs: dict[str, Any] = {"torch_dtype": torch.bfloat16}
@@ -1378,11 +1379,12 @@ def default_thinking_probe_generator(
                 model_kwargs["offload_folder"] = folder
 
         tokenizer = AutoTokenizer.from_pretrained(model_name, **tok_kwargs)
+        auto_cls, _ = _auto_model_loader_for_path(model_name, revision)
         if device == "auto":
-            model = load_checked(lambda: AutoModelForCausalLM.from_pretrained(model_name, **model_kwargs),
+            model = load_checked(lambda: auto_cls.from_pretrained(model_name, **model_kwargs),
                                  gpu_only=False)
         else:
-            model = AutoModelForCausalLM.from_pretrained(model_name, **model_kwargs).to(device)
+            model = auto_cls.from_pretrained(model_name, **model_kwargs).to(device)
         model.eval()
 
         effective_ct = probe_template_kwargs_signature(

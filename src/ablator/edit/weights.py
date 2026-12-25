@@ -76,6 +76,7 @@ _GEMMA_STYLE = {"attn": "post_attention_layernorm", "mlp": "post_feedforward_lay
 POSTNORM_NORMS: dict[str, dict[str, str]] = {
     "gemma2": _GEMMA_STYLE, "gemma3": _GEMMA_STYLE, "gemma3_text": _GEMMA_STYLE,
     "gemma4": _GEMMA_STYLE, "gemma4_text": _GEMMA_STYLE,
+    "muse_glimmer": _GEMMA_STYLE, "muse_glimmer_text": _GEMMA_STYLE,
     "olmo2": _GEMMA_STYLE, "olmo3": _GEMMA_STYLE, "exaone4": _GEMMA_STYLE,
     "glm4": {"attn": "post_self_attn_layernorm", "mlp": "post_mlp_layernorm"},
 }
@@ -94,8 +95,9 @@ POSTNORM_SUM_MARKERS = ("post_feedforward_layernorm_1", "post_feedforward_layern
 # forward applies is not the tensor the checkpoint holds (transformers `Gemma2RMSNorm`, `Gemma3RMSNorm`; issue #243).
 # Qwen3-Next and Qwen3.5 store their norm weights as the same offset (`x * (1 + weight)`, read from their forward on
 # transformers 5.24.1, issue #564).
-UNIT_OFFSET_NORM_ARCHS = {"gemma", "gemma2", "gemma3", "gemma3_text", "qwen3_next", "qwen3_5", "qwen3_5_text",
-                          "qwen3_5_moe", "qwen3_5_moe_text"}
+# MuseGlimmer's `MuseGlimmerTextCenteredRMSNorm` also multiplies by `1 + weight` (transformers 5.24+, issue #1378).
+UNIT_OFFSET_NORM_ARCHS = {"gemma", "gemma2", "gemma3", "gemma3_text", "muse_glimmer", "muse_glimmer_text",
+                          "qwen3_next", "qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text"}
 # The smallest gain magnitude a division by the gain reads. The sign is kept: a negative gain flips the update, and
 # flooring it at a positive number would divide that entry by the floor instead (issue #243).
 GAIN_FLOOR = 1e-12

@@ -310,6 +310,13 @@ def check_message(path: Path, expected: dict[str, int] | None = None,
 _OFFLOAD_DEFAULT_MAX_SHARD_SIZE = "5GB"
 _OFFLOAD_SHARD_BYTES = 5 * (1 << 30)
 _FALLBACK_MAX_CPU_WITHOUT_HOST_READ = 8 * (1 << 30)
+_PROCESSOR_SIDE_FILES = (
+    "processor_config.json",
+    "preprocessor_config.json",
+    "image_processor_config.json",
+    "video_preprocessor_config.json",
+    "feature_extractor_config.json",
+)
 _SHARD_SIZE_BYTES = {
     "50GB": 50 * (1 << 30),
     "10GB": 10 * (1 << 30),
@@ -749,6 +756,202 @@ def _save_pretrained_safe(model_obj: Any, staging: Path) -> dict[str, Any]:
     raise last_exc
 
 
+def _looks_like_hub_repo_id(source: str) -> bool:
+    """True when `source` matches the shape of a Hugging Face Hub repo id (`name` or `org/name`), not a local path."""
+    if not source or "\\" in source or source.startswith((".", "/", "~")):
+        return False
+    if Path(source).is_absolute():
+        return False
+    parts = source.split("/")
+    return len(parts) <= 2 and all(bool(p) and p not in (".", "..") for p in parts)
+
+
+def _is_hub_not_found(exc: BaseException) -> bool:
+    """True only when the Hub confirmed that the requested file does not exist in the repository (HTTP 404),
+    excluding offline `LocalEntryNotFoundError` and repo/revision-not-found errors."""
+    try:
+        from huggingface_hub.utils import (
+            EntryNotFoundError,
+            HfHubHTTPError,
+            LocalEntryNotFoundError,
+            RepositoryNotFoundError,
+            RevisionNotFoundError,
+        )
+    except ImportError:
+        return False
+    if isinstance(exc, (LocalEntryNotFoundError, RepositoryNotFoundError, RevisionNotFoundError)):
+        return False
+    if isinstance(exc, EntryNotFoundError):
+        return True
+    if isinstance(exc, HfHubHTTPError):
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        return status == 404
+    return False
+
+
+_ENV_TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
+
+
+def _hf_offline_enabled() -> bool:
+    """Match `huggingface_hub` truthy parsing (`1`, `true`, `yes`, `on`, case-insensitive) (PR #1379 agy round 5)."""
+    return (os.environ.get("HF_HUB_OFFLINE") or "").strip().lower() in _ENV_TRUE_VALUES or (
+        os.environ.get("TRANSFORMERS_OFFLINE") or ""
+    ).strip().lower() in _ENV_TRUE_VALUES
+
+
+def _validate_processor_files(found: dict[str, Path], source_str: str, *, model_type: str = "") -> None:
+    """Verify that resolved multimodal processor files are valid JSON and contain all required processor
+    components (e.g. both `image_processor` and `video_processor` for MuseGlimmer), without requiring optional
+    vision libraries such as `torchvision` (PR #1379 codex review rounds 5, 7, and 8)."""
+    if not found:
+        raise RuntimeError(
+            f"no multimodal processor files found for {source_str!r} "
+            f"(checked: {', '.join(_PROCESSOR_SIDE_FILES)})"
+        )
+    parsed: dict[str, dict[str, Any]] = {}
+    for name, path in found.items():
+        try:
+            obj = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise RuntimeError(
+                f"multimodal processor file {name!r} for {source_str!r} is unreadable or invalid JSON: {exc}"
+            ) from exc
+        if not isinstance(obj, dict):
+            raise RuntimeError(
+                f"multimodal processor file {name!r} for {source_str!r} must be a JSON object"
+            )
+        parsed[name] = obj
+
+    p_cfg = parsed.get("processor_config.json") or {}
+    has_image = bool(isinstance(p_cfg.get("image_processor"), dict) and p_cfg.get("image_processor")) or any(
+        n in parsed for n in ("preprocessor_config.json", "image_processor_config.json")
+    )
+    has_video = (
+        bool(isinstance(p_cfg.get("video_processor"), dict) and p_cfg.get("video_processor"))
+        or "video_preprocessor_config.json" in parsed
+    )
+    has_feature = (
+        bool(isinstance(p_cfg.get("feature_extractor"), dict) and p_cfg.get("feature_extractor"))
+        or "feature_extractor_config.json" in parsed
+    )
+
+    is_muse_glimmer = model_type.lower() == "muse_glimmer" or p_cfg.get("processor_class") == "MuseGlimmerProcessor"
+    if is_muse_glimmer:
+        missing = [part for part, ok in (("image_processor", has_image), ("video_processor", has_video)) if not ok]
+        if missing:
+            raise RuntimeError(
+                f"multimodal processor files for {source_str!r} are incomplete: missing {', '.join(missing)}"
+            )
+    elif "processor_config.json" in parsed and not (has_image or has_video or has_feature):
+        raise RuntimeError(
+            f"multimodal processor files for {source_str!r} are incomplete: "
+            "`processor_config.json` embeds no image/video/feature processor config and no companion "
+            "`preprocessor_config.json` was found"
+        )
+
+
+def resolve_processor_files(
+    source: Path | str,
+    revision: str | None = None,
+    *,
+    allow_hub: bool = False,
+    model_type: str = "",
+) -> dict[str, Path]:
+    """Resolve multimodal processor side files for `source` to local file paths (issue #1378, PR #1379 rounds 2-8).
+
+    - When `source` is an existing directory, returns any present files from `_PROCESSOR_SIDE_FILES` and, when
+      `allow_hub=True` (multimodal model), validates processor completeness so local incomplete checkpoints fail fast.
+    - When `allow_hub=True` and `source` is a Hub repo id:
+      - In offline mode (`HF_HUB_OFFLINE` / `TRANSFORMERS_OFFLINE` truthy), reads whichever candidate files exist in
+        the local Hub cache and validates processor completeness so absent optional files succeed while incomplete
+        caches fail fast.
+      - In online mode, resolves each candidate at `revision`, skipping only confirmed 404 / `EntryNotFoundError`
+        misses, raising on offline/auth/transport failures, and validating processor completeness.
+    """
+    source_str = str(source)
+    source_path = Path(source_str)
+    found: dict[str, Path] = {}
+    if source_path.is_dir():
+        for name in _PROCESSOR_SIDE_FILES:
+            src_file = source_path / name
+            if src_file.is_file():
+                found[name] = src_file
+        if allow_hub:
+            _validate_processor_files(found, source_str, model_type=model_type)
+        return found
+
+    if not allow_hub:
+        return found
+
+    if not _looks_like_hub_repo_id(source_str):
+        raise FileNotFoundError(
+            f"multimodal processor source directory not found: {source_str!r} (issue #1378)"
+        )
+
+    from huggingface_hub import hf_hub_download
+    from huggingface_hub.utils import LocalEntryNotFoundError
+
+    if _hf_offline_enabled():
+        for name in _PROCESSOR_SIDE_FILES:
+            try:
+                cached = hf_hub_download(source_str, filename=name, revision=revision, local_files_only=True)
+            except LocalEntryNotFoundError:
+                continue
+            except Exception as exc:  # noqa: BLE001
+                raise RuntimeError(
+                    f"failed to read cached multimodal processor file {name!r} for {source_str!r}: {exc}"
+                ) from exc
+            if cached and Path(cached).is_file():
+                found[name] = Path(cached)
+        _validate_processor_files(found, source_str, model_type=model_type)
+        return found
+
+    for name in _PROCESSOR_SIDE_FILES:
+        try:
+            cached = hf_hub_download(source_str, filename=name, revision=revision)
+        except Exception as exc:  # noqa: BLE001 - distinguish confirmed 404 from transport/auth/offline failures
+            if _is_hub_not_found(exc):
+                continue
+            raise RuntimeError(
+                f"failed to fetch multimodal processor file {name!r} from {source_str!r}: {exc}"
+            ) from exc
+        if cached and Path(cached).is_file():
+            found[name] = Path(cached)
+    _validate_processor_files(found, source_str, model_type=model_type)
+    return found
+
+
+def _collect_processor_files(model_obj: Any) -> dict[str, Path]:
+    """Return local paths of multimodal processor side files to copy into a saved artifact (issue #1378)."""
+    cached = getattr(model_obj, "_ablator_processor_files", None)
+    if isinstance(cached, dict) and cached and all(Path(p).is_file() for p in cached.values()):
+        return {str(k): Path(v) for k, v in cached.items()}
+
+    source = getattr(model_obj, "_ablator_source", None) or getattr(
+        getattr(model_obj, "config", None), "_name_or_path", None
+    )
+    if not source:
+        return {}
+    loader_cls = getattr(model_obj, "_ablator_loader_class", None)
+    model_type = (getattr(getattr(model_obj, "config", None), "model_type", "") or "").lower()
+    is_multimodal = loader_cls == "AutoModelForImageTextToText" or model_type == "muse_glimmer"
+    revision = getattr(getattr(model_obj, "config", None), "_commit_hash", None) or getattr(
+        model_obj, "_ablator_revision", None
+    )
+    return resolve_processor_files(source, revision=revision, allow_hub=is_multimodal, model_type=model_type)
+
+
+def _copy_processor_files(processor_files: dict[str, Path], staging: Path) -> list[str]:
+    """Copy resolved processor side files into `staging` without overwriting files already written by save_pretrained."""
+    copied: list[str] = []
+    for name, src_file in processor_files.items():
+        dst_file = staging / name
+        if not dst_file.exists():
+            shutil.copy2(src_file, dst_file)
+            copied.append(name)
+    return copied
+
+
 def save_and_verify(model_obj, tokenizer, out: Path, run_dir: Path | None = None,
                     manifest: dict | None = None, event: str = "save", arm: str | None = None,
                     compare_against: dict[str, str] | None = None, **extra) -> dict[str, Any]:
@@ -783,8 +986,12 @@ def save_and_verify(model_obj, tokenizer, out: Path, run_dir: Path | None = None
     staging = Path(tempfile.mkdtemp(prefix=f".{out.name}.tmp.", dir=str(out.parent)))
     save_meta: dict[str, Any] = {}
     try:
+        # Resolve processor side files before writing multi-GB weights so missing/unreachable Hub processor files
+        # fail fast without wasting time or discarding a freshly written checkpoint (PR #1379 rounds 2-3).
+        processor_files = _collect_processor_files(model_obj)
         save_meta = _save_pretrained_safe(model_obj, staging)
         tokenizer.save_pretrained(staging)
+        _copy_processor_files(processor_files, staging)
     except Exception as exc:
         info = verify_artifact(staging)
         info["hashes"] = artifact_hashes(staging)

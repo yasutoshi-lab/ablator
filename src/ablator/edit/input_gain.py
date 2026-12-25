@@ -63,6 +63,7 @@ ATTENTION_INPUT_NORMS: dict[str, str | None] = {
     "qwen2_moe": "input_layernorm", "qwen3": "input_layernorm", "qwen3_moe": "input_layernorm",
     "gemma": "input_layernorm", "gemma2": "input_layernorm", "gemma3": "input_layernorm",
     "gemma3_text": "input_layernorm", "gemma4": "input_layernorm", "gemma4_text": "input_layernorm",
+    "muse_glimmer": "input_layernorm", "muse_glimmer_text": "input_layernorm",
     "glm4": "input_layernorm", "phi3": "input_layernorm", "phi": "input_layernorm",
     "starcoder2": "input_layernorm",
     # Families whose decoder layer calls `input_layernorm` and hands its answer to the attention module (read from
@@ -86,6 +87,7 @@ ATTENTION_INPUT_NORM_FORMS = {
     "llama": "rmsnorm", "mistral": "rmsnorm", "qwen2": "rmsnorm", "qwen2_moe": "rmsnorm",
     "qwen3": "rmsnorm", "qwen3_moe": "rmsnorm", "gemma": "rmsnorm", "gemma2": "rmsnorm",
     "gemma3": "rmsnorm", "gemma3_text": "rmsnorm", "gemma4": "rmsnorm", "gemma4_text": "rmsnorm",
+    "muse_glimmer": "rmsnorm", "muse_glimmer_text": "rmsnorm",
     "glm4": "rmsnorm", "phi3": "rmsnorm",
     # Starcoder2 puts `nn.LayerNorm` in front of its attention, which subtracts the mean (transformers 5.24.1,
     # issue #567).
