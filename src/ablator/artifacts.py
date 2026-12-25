@@ -310,6 +310,12 @@ def check_message(path: Path, expected: dict[str, int] | None = None,
 _OFFLOAD_DEFAULT_MAX_SHARD_SIZE = "5GB"
 _OFFLOAD_SHARD_BYTES = 5 * (1 << 30)
 _FALLBACK_MAX_CPU_WITHOUT_HOST_READ = 8 * (1 << 30)
+_SHARD_SIZE_BYTES = {
+    "50GB": 50 * (1 << 30),
+    "10GB": 10 * (1 << 30),
+    "5GB": 5 * (1 << 30),
+    "2GB": 2 * (1 << 30),
+}
 _REVERT_PATCH_LOCK = threading.Lock()
 
 
@@ -343,6 +349,22 @@ def _is_offloaded_model(model_obj: Any) -> bool:
     return False
 
 
+def _storage_identity(tensor: Any) -> tuple[Any, ...]:
+    """Stable storage/view identity for deduplicating tied tensors across devices."""
+    if tensor.device.type == "meta":
+        return ("meta", id(tensor))
+    storage_ptr = tensor.untyped_storage().data_ptr()
+    return (
+        tensor.device.type,
+        tensor.device.index,
+        storage_ptr,
+        tensor.data_ptr(),
+        tuple(tensor.shape),
+        tuple(tensor.stride()),
+        tensor.dtype,
+    )
+
+
 def _model_cuda_bytes(model_obj: Any) -> int:
     """Total bytes of unique CUDA parameter/buffer storages held by `model_obj`."""
     try:
@@ -356,12 +378,66 @@ def _model_cuda_bytes(model_obj: Any) -> int:
     for tensor in (*model_obj.parameters(), *model_obj.buffers()):
         if not isinstance(tensor, torch.Tensor) or tensor.device.type != "cuda":
             continue
-        key = (tensor.device.index, tensor.data_ptr())
+        key = (tensor.device.index, tensor.untyped_storage().data_ptr() if tensor.numel() > 0 else id(tensor))
         if key in seen:
             continue
         seen.add(key)
         total += tensor.numel() * tensor.element_size()
     return total
+
+
+def _model_total_bytes(model_obj: Any) -> int:
+    """Total bytes of all unique parameters and buffers on `model_obj` (including CPU and `meta` offloaded ones)."""
+    try:
+        import torch
+    except ImportError:
+        return 0
+    if not isinstance(model_obj, torch.nn.Module):
+        return 0
+    seen: set[tuple[Any, ...]] = set()
+    total = 0
+    for tensor in (*model_obj.parameters(), *model_obj.buffers()):
+        if not isinstance(tensor, torch.Tensor):
+            continue
+        if tensor.device.type == "meta":
+            key: tuple[Any, ...] = ("meta", id(tensor))
+        elif tensor.numel() > 0:
+            key = (tensor.device.type, tensor.device.index, tensor.untyped_storage().data_ptr())
+        else:
+            key = (tensor.device.type, tensor.device.index, id(tensor))
+        if key in seen:
+            continue
+        seen.add(key)
+        total += tensor.numel() * tensor.element_size()
+    return total
+
+
+def _state_dict_cuda_bytes(state_dict: dict[str, Any]) -> int:
+    """Total bytes of unique CUDA tensor storages referenced by `state_dict`."""
+    try:
+        import torch
+    except ImportError:
+        return 0
+    seen: set[tuple[int | None, int]] = set()
+    total = 0
+    for tensor in state_dict.values():
+        if not isinstance(tensor, torch.Tensor) or tensor.device.type != "cuda":
+            continue
+        key = (tensor.device.index, tensor.untyped_storage().data_ptr() if tensor.numel() > 0 else id(tensor))
+        if key in seen:
+            continue
+        seen.add(key)
+        total += tensor.numel() * tensor.element_size()
+    return total
+
+
+def _read_host_bytes_free() -> int | None:
+    try:
+        from .cuda_oom import _host_bytes_free
+
+        return _host_bytes_free()
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def _can_pass_state_dict(model_obj: Any) -> bool:
@@ -387,31 +463,70 @@ def _can_stage_state_dict_on_cpu(cuda_bytes: int) -> bool:
     """True when copying `cuda_bytes` of GPU tensors to CPU RAM leaves safe host/cgroup headroom (issue #1375)."""
     if cuda_bytes <= 0:
         return False
-    try:
-        from .cuda_oom import _host_bytes_free
-
-        host_free = _host_bytes_free()
-    except Exception:  # noqa: BLE001
-        host_free = None
+    host_free = _read_host_bytes_free()
     if host_free is None:
         return cuda_bytes <= _FALLBACK_MAX_CPU_WITHOUT_HOST_READ
     working_headroom = min(cuda_bytes, _OFFLOAD_SHARD_BYTES)
     return cuda_bytes + working_headroom < int(host_free * 0.85)
 
 
-def _build_cpu_state_dict(model_obj: Any) -> dict[str, Any]:
-    """Copy only CUDA tensors in `model_obj.state_dict()` to CPU, keeping CPU and `meta` tensors untouched."""
+def _shard_size_fits_host_ram(shard_label: str, *, total_bytes: int, staged_cpu_bytes: int) -> bool:
+    """True when materializing and reverting one shard of `shard_label` fits safely in available host/cgroup RAM."""
+    shard_bytes = _SHARD_SIZE_BYTES.get(shard_label)
+    if shard_bytes is None:
+        return False
+    effective_shard = min(total_bytes, shard_bytes) if total_bytes > 0 else shard_bytes
+    # A shard may hold loaded tensors plus converted/contiguous copies during revert_weight_conversion.
+    needed = int(effective_shard * 1.5) + staged_cpu_bytes
+    host_free = _read_host_bytes_free()
+    if host_free is None:
+        return needed <= _FALLBACK_MAX_CPU_WITHOUT_HOST_READ
+    return needed < int(host_free * 0.80)
+
+
+def _stage_state_dict_cuda_to_cpu(raw: dict[str, Any], *, pop_source: bool = False) -> dict[str, Any]:
+    """Copy CUDA tensors in `raw` to CPU while preserving tied-weight storage sharing (issue #1375)."""
     import torch
 
-    raw = model_obj.state_dict()
     cpu_sd: dict[str, Any] = {}
-    for key in list(raw.keys()):
-        tensor = raw.pop(key)
+    copied: dict[tuple[Any, ...], Any] = {}
+    keys = list(raw.keys())
+    for key in keys:
+        tensor = raw.pop(key) if pop_source else raw[key]
         if isinstance(tensor, torch.Tensor) and tensor.device.type == "cuda":
-            cpu_sd[key] = tensor.detach().to("cpu")
+            if tensor.numel() > 0:
+                ident = _storage_identity(tensor)
+                existing = copied.get(ident)
+                if existing is None:
+                    existing = tensor.detach().to("cpu")
+                    copied[ident] = existing
+                cpu_sd[key] = existing
+            else:
+                cpu_sd[key] = tensor.detach().to("cpu")
         else:
             cpu_sd[key] = tensor
     return cpu_sd
+
+
+def _build_cpu_state_dict(model_obj: Any) -> dict[str, Any]:
+    """Copy only CUDA tensors in `model_obj.state_dict()` to CPU, preserving tied-weight aliasing and keeping
+    CPU and `meta` tensors untouched."""
+    return _stage_state_dict_cuda_to_cpu(model_obj.state_dict(), pop_source=True)
+
+
+def _model_has_weight_conversions(model_obj: Any) -> bool:
+    """True when transformers' `revert_weight_conversion` has non-empty conversion rules for `model_obj`."""
+    weight_conversions = getattr(model_obj, "_weight_conversions", None)
+    if weight_conversions is not None:
+        return bool(weight_conversions)
+    try:
+        from transformers.conversion_mapping import get_model_conversion_mapping
+        from transformers.core_model_loading import PrefixChange
+
+        conversions = get_model_conversion_mapping(model_obj, add_legacy=False) or []
+        return any(not isinstance(c, PrefixChange) for c in conversions)
+    except Exception:  # noqa: BLE001
+        return True
 
 
 def _free_gpu_cache() -> None:
@@ -450,30 +565,27 @@ def _clean_staging(staging: Path) -> None:
 
 @contextmanager
 def _cpu_revert_weight_conversion_context():
-    """Ensure transformers' `revert_weight_conversion` operates on CPU tensors so weight splitting/chunking never
-    allocates temporary buffers on a full GPU during `save_pretrained` (issue #1375)."""
+    """Ensure transformers' `revert_weight_conversion` operates on CPU tensors when the subset being converted fits
+    in host/cgroup RAM, so weight splitting/chunking avoids GPU OOM without risking host OOM kills (issue #1375)."""
     try:
-        import torch
         from transformers import modeling_utils
     except ImportError:
         yield
         return
-    orig = getattr(modeling_utils, "revert_weight_conversion", None)
-    if not callable(orig):
-        yield
-        return
-
-    def _cpu_revert(model, state_dict):
-        if isinstance(state_dict, dict):
-            has_cuda = any(isinstance(v, torch.Tensor) and v.device.type == "cuda" for v in state_dict.values())
-            if has_cuda:
-                state_dict = {
-                    k: (v.detach().to("cpu") if isinstance(v, torch.Tensor) and v.device.type == "cuda" else v)
-                    for k, v in state_dict.items()
-                }
-        return orig(model, state_dict)
 
     with _REVERT_PATCH_LOCK:
+        orig = getattr(modeling_utils, "revert_weight_conversion", None)
+        if not callable(orig):
+            yield
+            return
+
+        def _cpu_revert(model, state_dict):
+            if isinstance(state_dict, dict) and _model_has_weight_conversions(model):
+                sd_cuda_bytes = _state_dict_cuda_bytes(state_dict)
+                if sd_cuda_bytes > 0 and _can_stage_state_dict_on_cpu(sd_cuda_bytes):
+                    state_dict = _stage_state_dict_cuda_to_cpu(state_dict)
+            return orig(model, state_dict)
+
         modeling_utils.revert_weight_conversion = _cpu_revert
         try:
             yield
@@ -499,6 +611,7 @@ def _save_pretrained_safe(model_obj: Any, staging: Path) -> dict[str, Any]:
 
     _prepare_model_for_save(model_obj)
 
+    total_bytes = _model_total_bytes(model_obj)
     supports_state_dict = _can_pass_state_dict(model_obj)
     supports_max_shard = _supports_save_kwarg(model_obj.save_pretrained, "max_shard_size")
     supports_orig_fmt = _supports_save_kwarg(model_obj.save_pretrained, "save_original_format")
@@ -532,9 +645,10 @@ def _save_pretrained_safe(model_obj: Any, staging: Path) -> dict[str, Any]:
         raise last_exc
 
     # Build ordered retry plan: prefer keeping `save_original_format=True` (via CPU staging / shard-size
-    # adjustment) before falling back to `save_original_format=False`.
+    # adjustment bounded by actual host/cgroup RAM) before falling back to `save_original_format=False`.
     _free_gpu_cache()
     can_cpu_sd_now = supports_state_dict and _can_stage_state_dict_on_cpu(cuda_bytes)
+    staged_bytes = cuda_bytes if can_cpu_sd_now else 0
     plan: list[tuple[str | None, bool, bool | None]] = []
     if is_oom:
         if can_cpu_sd_now and not can_cpu_sd:
@@ -544,10 +658,11 @@ def _save_pretrained_safe(model_obj: Any, staging: Path) -> dict[str, Any]:
                 plan.append((shard, can_cpu_sd_now, None))
     if is_wc:
         if supports_max_shard:
-            # When the whole state_dict fits in CPU RAM, a 50GB single shard eliminates shard boundaries altogether.
-            shard_candidates = ("50GB", "10GB", "2GB") if can_cpu_sd_now else ("10GB", "2GB")
-            for shard in shard_candidates:
-                plan.append((shard, can_cpu_sd_now, None))
+            for shard in ("50GB", "10GB", "2GB"):
+                if shard == "2GB" or _shard_size_fits_host_ram(
+                    shard, total_bytes=total_bytes, staged_cpu_bytes=staged_bytes
+                ):
+                    plan.append((shard, can_cpu_sd_now, None))
         if supports_orig_fmt:
             plan.append((initial_shard, can_cpu_sd_now, False))
 

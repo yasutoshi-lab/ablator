@@ -370,9 +370,10 @@ def test_save_and_verify_offloaded_moe_model_saves_and_reloads(tmp_path):
     assert "save_original_format" not in event["details"]
 
 
-def test_save_and_verify_retries_shard_size_and_falls_back_to_non_original_format(tmp_path, capsys):
+def test_save_and_verify_retries_shard_size_and_falls_back_to_non_original_format(tmp_path, capsys, monkeypatch):
     """Issue #1375: on weight-conversion revert RuntimeError, save_and_verify cleans staging, retries shard sizes
-    while preserving original format, and falls back to save_original_format=False only if all shard sizes fail."""
+    while preserving original format (gated by host RAM), and falls back to save_original_format=False only if all
+    shard sizes fail."""
     wc_msg = (
         "We could not revert some weight conversions because of offlading, and several weights needed for a single "
         "conversion operation living in different shard files."
@@ -399,7 +400,8 @@ def test_save_and_verify_retries_shard_size_and_falls_back_to_non_original_forma
             (out / "model.safetensors").write_text("weights" * 4, encoding="utf-8")
             (out / "config.json").write_text("{}", encoding="utf-8")
 
-    # 1. Succeeds when shard size changes (keeps save_original_format=True).
+    # 1. With 25 GiB free RAM (fits 10GB shard, not 50GB): skips 50GB and succeeds on 10GB (keeps original format).
+    monkeypatch.setattr("ablator.cuda_oom._host_bytes_free", lambda: 25 << 30)
     r1 = tmp_path / "r1"
     manifest_mod.init_manifest(r1, model="m", config="c")
     m1 = manifest_mod.load(r1)
@@ -411,14 +413,16 @@ def test_save_and_verify_retries_shard_size_and_falls_back_to_non_original_forma
     ev1 = manifest_mod.load(r1)["events"][-1]
     assert ev1["status"] == "ok" and "save_original_format" not in ev1["details"]
 
-    # 2. All original-format shard sizes fail -> falls back to save_original_format=False and records it.
+    # 2. Tight host RAM (14 GiB) on a large offloaded model skips 50GB and 10GB shards, tries 2GB, then falls back
+    # to save_original_format=False and records it in manifest.
+    monkeypatch.setattr("ablator.cuda_oom._host_bytes_free", lambda: 14 << 30)
     r2 = tmp_path / "r2"
     manifest_mod.init_manifest(r2, model="m", config="c")
     m2 = manifest_mod.load(r2)
     w2 = ShardSensitiveOffloadedWriter(succeed_on_shard=None, succeed_on_non_orig=True)
     info2 = save_and_verify(w2, FakeWriter({"tokenizer_config.json": "{}"}), r2 / "artifacts", r2, m2)
     assert info2["ok"], info2
-    assert w2.calls[-1] == ("5GB", False)
+    assert w2.calls == [("5GB", True), ("2GB", True), ("5GB", False)]
     assert not (r2 / "artifacts" / "partial.safetensors").exists()
     assert "save_original_format=False" in capsys.readouterr().err
     ev2 = manifest_mod.load(r2)["events"][-1]
@@ -551,3 +555,149 @@ def test_release_runtime_buffers_frees_hot_and_staging_without_unpinning():
     # Pinned metadata and CPU parameter remain intact for saving.
     assert hasattr(mod, "_ablator_pinned")
     assert mod.down_proj.device.type == "cpu" and mod.down_proj.shape == (4, 2, 2)
+
+
+def test_stage_state_dict_cuda_to_cpu_preserves_tied_weight_aliasing(monkeypatch):
+    """PR #1376 Round 1 (agy P1): tied weights sharing storage must share one CPU tensor after staging so
+    transformers' `remove_tied_weights_from_state_dict` still detects them."""
+    import torch
+    from ablator import artifacts as artifacts_mod
+
+    shared = torch.ones(8, 4)
+    alias = shared.view_as(shared)
+    other = torch.zeros(8, 4)
+
+    class _FakeCudaTensor(torch.Tensor):
+        pass
+
+    copy_calls = 0
+
+    class _ProxyTensor:
+        def __init__(self, backing: torch.Tensor):
+            self._backing = backing
+            self.device = type("Dev", (), {"type": "cuda", "index": 0})()
+            self.shape = backing.shape
+            self.dtype = backing.dtype
+
+        def numel(self):
+            return self._backing.numel()
+
+        def element_size(self):
+            return self._backing.element_size()
+
+        def data_ptr(self):
+            return self._backing.data_ptr()
+
+        def stride(self):
+            return self._backing.stride()
+
+        def untyped_storage(self):
+            return self._backing.untyped_storage()
+
+        def detach(self):
+            return self
+
+        def to(self, device):
+            nonlocal copy_calls
+            assert device == "cpu"
+            copy_calls += 1
+            return self._backing.clone()
+
+    # Patch isinstance check for torch.Tensor by using real tensors and overriding _storage_identity + device check via
+    # a thin wrapper around _stage_state_dict_cuda_to_cpu's tensor type.
+    t1 = _ProxyTensor(shared)
+    t2 = _ProxyTensor(alias)
+    t3 = _ProxyTensor(other)
+    monkeypatch.setattr(torch, "Tensor", (torch.Tensor, _ProxyTensor))
+    staged = artifacts_mod._stage_state_dict_cuda_to_cpu(
+        {"model.embed_tokens.weight": t1, "lm_head.weight": t2, "other.weight": t3}
+    )
+    assert copy_calls == 2
+    assert staged["model.embed_tokens.weight"] is staged["lm_head.weight"]
+    assert staged["model.embed_tokens.weight"].data_ptr() == staged["lm_head.weight"].data_ptr()
+    assert staged["other.weight"].data_ptr() != staged["model.embed_tokens.weight"].data_ptr()
+
+
+def test_cpu_revert_respects_host_ram_and_conversion_presence(monkeypatch):
+    """PR #1376 Round 1 (codex P1, agy P1): _cpu_revert skips CPU copying when model has no conversions or
+    when the state_dict's CUDA bytes exceed host/cgroup RAM headroom."""
+    from types import SimpleNamespace
+    from transformers import modeling_utils
+    from ablator import artifacts as artifacts_mod
+
+    staged_calls = []
+
+    def fake_stage(sd, *, pop_source=False):
+        staged_calls.append(dict(sd))
+        return sd
+
+    monkeypatch.setattr(artifacts_mod, "_stage_state_dict_cuda_to_cpu", fake_stage)
+    monkeypatch.setattr(artifacts_mod, "_state_dict_cuda_bytes", lambda _sd: 20 << 30)
+    monkeypatch.setattr(modeling_utils, "revert_weight_conversion", lambda _m, sd: sd)
+
+    # 1. Model with no weight conversions: never stages to CPU even with ample host RAM.
+    monkeypatch.setattr("ablator.cuda_oom._host_bytes_free", lambda: 100 << 30)
+    dense_model = SimpleNamespace(_weight_conversions=[])
+    with artifacts_mod._cpu_revert_weight_conversion_context():
+        modeling_utils.revert_weight_conversion(dense_model, {"w": "placeholder"})
+    assert staged_calls == []
+
+    # 2. Model with weight conversions but tight host RAM (14 GiB < 20 GiB): must not copy to CPU.
+    monkeypatch.setattr("ablator.cuda_oom._host_bytes_free", lambda: 14 << 30)
+    moe_model = SimpleNamespace(_weight_conversions=["conv"])
+    with artifacts_mod._cpu_revert_weight_conversion_context():
+        modeling_utils.revert_weight_conversion(moe_model, {"w": "placeholder"})
+    assert staged_calls == []
+
+    # 3. Model with weight conversions and sufficient host RAM (60 GiB): stages to CPU.
+    monkeypatch.setattr("ablator.cuda_oom._host_bytes_free", lambda: 60 << 30)
+    with artifacts_mod._cpu_revert_weight_conversion_context():
+        modeling_utils.revert_weight_conversion(moe_model, {"w": "placeholder"})
+    assert len(staged_calls) == 1
+
+
+def test_cpu_revert_weight_conversion_context_concurrent_restores_original():
+    """PR #1376 Round 1 (codex P2): concurrent context entries capture orig under the lock and restore it cleanly."""
+    import threading
+    from transformers import modeling_utils
+    from ablator.artifacts import _cpu_revert_weight_conversion_context
+
+    orig = modeling_utils.revert_weight_conversion
+    entered = threading.Event()
+    release = threading.Event()
+
+    def worker1():
+        with _cpu_revert_weight_conversion_context():
+            entered.set()
+            release.wait(timeout=5.0)
+
+    def worker2():
+        entered.wait(timeout=5.0)
+        with _cpu_revert_weight_conversion_context():
+            pass
+
+    t1 = threading.Thread(target=worker1)
+    t2 = threading.Thread(target=worker2)
+    t1.start()
+    t2.start()
+    entered.wait(timeout=5.0)
+    release.set()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+    assert modeling_utils.revert_weight_conversion is orig
+
+
+def test_shard_size_retry_gates_by_total_model_size_and_host_ram(monkeypatch):
+    """PR #1376 Round 1 (agy P2): shard-size retry candidates account for total offloaded model bytes and host
+    RAM rather than `cuda_bytes` alone."""
+    from ablator import artifacts as artifacts_mod
+
+    # 60 GiB offloaded model with 4 GiB CUDA and 15 GiB free RAM: 50GB and 10GB shards must be rejected.
+    monkeypatch.setattr("ablator.cuda_oom._host_bytes_free", lambda: 15 << 30)
+    assert not artifacts_mod._shard_size_fits_host_ram("50GB", total_bytes=60 << 30, staged_cpu_bytes=4 << 30)
+    assert not artifacts_mod._shard_size_fits_host_ram("10GB", total_bytes=60 << 30, staged_cpu_bytes=4 << 30)
+    assert artifacts_mod._shard_size_fits_host_ram("2GB", total_bytes=60 << 30, staged_cpu_bytes=4 << 30)
+
+    # 12 GiB offloaded model with 4 GiB CUDA and 40 GiB free RAM: 50GB single shard fits (effective shard = 12 GiB).
+    monkeypatch.setattr("ablator.cuda_oom._host_bytes_free", lambda: 40 << 30)
+    assert artifacts_mod._shard_size_fits_host_ram("50GB", total_bytes=12 << 30, staged_cpu_bytes=4 << 30)
