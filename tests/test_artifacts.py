@@ -701,3 +701,99 @@ def test_shard_size_retry_gates_by_total_model_size_and_host_ram(monkeypatch):
     # 12 GiB offloaded model with 4 GiB CUDA and 40 GiB free RAM: 50GB single shard fits (effective shard = 12 GiB).
     monkeypatch.setattr("ablator.cuda_oom._host_bytes_free", lambda: 40 << 30)
     assert artifacts_mod._shard_size_fits_host_ram("50GB", total_bytes=12 << 30, staged_cpu_bytes=4 << 30)
+
+
+def test_save_and_verify_clears_failed_traceback_frames_before_retry(tmp_path, monkeypatch):
+    """PR #1376 Round 2 (codex P1, agy P1): failed save_pretrained traceback frames are cleared before retrying so
+    staged tensors in the failed frame are released before the next attempt."""
+    import gc
+    import weakref
+    import torch
+    from ablator import artifacts as artifacts_mod
+
+    class _TrackedBuffer:
+        pass
+
+    leaked_ref = None
+    seen_alive_on_retry = []
+
+    class FailOnceHoldingRef(torch.nn.Module):
+        hf_device_map = {"w": 0, "other": "cpu"}
+
+        def __init__(self):
+            super().__init__()
+            self.w = torch.nn.Parameter(torch.ones(2, 2))
+            self.calls = 0
+
+        def save_pretrained(self, out, safe_serialization=True, max_shard_size="50GB",
+                            save_original_format=True, state_dict=None):
+            nonlocal leaked_ref
+            self.calls += 1
+            out = Path(out)
+            out.mkdir(parents=True, exist_ok=True)
+            if self.calls == 1:
+                buf = _TrackedBuffer()
+                leaked_ref = weakref.ref(buf)
+                raise torch.cuda.OutOfMemoryError("CUDA out of memory")
+            gc.collect()
+            seen_alive_on_retry.append(leaked_ref is not None and leaked_ref() is not None)
+            (out / "model.safetensors").write_text("weights" * 4, encoding="utf-8")
+            (out / "config.json").write_text("{}", encoding="utf-8")
+
+    monkeypatch.setattr(artifacts_mod, "_model_cuda_bytes", lambda _m: 20 << 30)
+    monkeypatch.setattr("ablator.cuda_oom._host_bytes_free", lambda: 10 << 30)
+    mod = FailOnceHoldingRef()
+    info = save_and_verify(mod, FakeWriter({}), tmp_path / "artifacts")
+    assert info["ok"] and mod.calls == 2
+    assert seen_alive_on_retry == [False]
+
+
+def test_save_and_verify_recomputes_cuda_bytes_after_prepare_and_unwraps_final_oom(tmp_path, monkeypatch):
+    """PR #1376 Round 2 (agy P3, codex P2): cuda_bytes is recomputed after `_prepare_model_for_save`, and when
+    every retry fails with a weight-conversion RuntimeError wrapping a genuine CUDA OOM, the underlying
+    OutOfMemoryError is raised directly."""
+    import torch
+    from ablator import artifacts as artifacts_mod
+
+    # 1. Recomputing cuda_bytes after _prepare_model_for_save allows CPU staging once stranded GPU modules drop.
+    cuda_readings = iter([30 << 30, 4 << 30])
+    monkeypatch.setattr(artifacts_mod, "_model_cuda_bytes", lambda _m: next(cuda_readings))
+    monkeypatch.setattr("ablator.cuda_oom._host_bytes_free", lambda: 15 << 30)
+
+    class StrandedModel(torch.nn.Module):
+        hf_device_map = {"w": 0, "other": "cpu"}
+
+        def __init__(self):
+            super().__init__()
+            self.w = torch.nn.Parameter(torch.ones(2, 2))
+            self.saw_state_dict = None
+
+        def save_pretrained(self, out, safe_serialization=True, max_shard_size="50GB",
+                            save_original_format=True, state_dict=None):
+            self.saw_state_dict = state_dict is not None
+            out = Path(out)
+            out.mkdir(parents=True, exist_ok=True)
+            (out / "model.safetensors").write_text("weights" * 4, encoding="utf-8")
+            (out / "config.json").write_text("{}", encoding="utf-8")
+
+    m = StrandedModel()
+    assert save_and_verify(m, FakeWriter({}), tmp_path / "a1")["ok"]
+    assert m.saw_state_dict is True
+
+    # 2. All retries fail with weight-conversion RuntimeError wrapping CUDA OOM -> surfaces OutOfMemoryError.
+    class AlwaysWrappedOom:
+        hf_device_map = {"w": 0, "other": "cpu"}
+
+        def save_pretrained(self, out, safe_serialization=True, max_shard_size="50GB"):
+            try:
+                raise torch.cuda.OutOfMemoryError("CUDA out of memory. Tried to allocate 224.00 MiB.")
+            except Exception:
+                raise RuntimeError("We could not revert some weight conversions because of offlading.")
+
+    monkeypatch.setattr(artifacts_mod, "_model_cuda_bytes", lambda _m: 0)
+    try:
+        save_and_verify(AlwaysWrappedOom(), FakeWriter({}), tmp_path / "a2")
+    except torch.cuda.OutOfMemoryError as exc:
+        assert "224.00 MiB" in str(exc)
+    else:
+        raise AssertionError("expected underlying OutOfMemoryError to be surfaced")

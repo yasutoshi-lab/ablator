@@ -607,9 +607,17 @@ def _save_pretrained_safe(model_obj: Any, staging: Path) -> dict[str, Any]:
         model_obj.save_pretrained(staging, safe_serialization=True)
         return {}
 
-    from .cuda_oom import caused_by_cuda_oom, is_weight_conversion_save_error
+    from .cuda_oom import (
+        caused_by_cuda_oom,
+        clear_exception_frames,
+        find_cuda_oom,
+        is_weight_conversion_save_error,
+    )
 
     _prepare_model_for_save(model_obj)
+    # Recompute after `_prepare_model_for_save` because `release_after_failed_forward` may have returned stranded
+    # offloaded modules back to `meta` (PR #1376 agy review round 2).
+    cuda_bytes = _model_cuda_bytes(model_obj)
 
     total_bytes = _model_total_bytes(model_obj)
     supports_state_dict = _can_pass_state_dict(model_obj)
@@ -632,18 +640,21 @@ def _save_pretrained_safe(model_obj: Any, staging: Path) -> dict[str, Any]:
     initial_shard = _OFFLOAD_DEFAULT_MAX_SHARD_SIZE if (is_offloaded and supports_max_shard) else None
     tried: set[tuple[str | None, bool, bool | None]] = {(initial_shard, can_cpu_sd, None)}
 
+    last_exc: Exception | None = None
     try:
         _run_attempt(initial_shard, use_cpu_sd=can_cpu_sd, save_original_format=None)
         return {}
     except Exception as exc:
-        last_exc: Exception = exc
+        is_wc = is_weight_conversion_save_error(exc)
+        is_oom = caused_by_cuda_oom(exc)
+        if not (is_wc or is_oom):
+            raise
+        # Clear traceback frames before leaving the handler so staged CPU/CUDA tensors from the failed attempt are
+        # not pinned across GC and retries (PR #1376 codex and agy review round 2).
+        clear_exception_frames(exc)
+        last_exc = exc
 
-    is_wc = is_weight_conversion_save_error(last_exc)
-    inner_exc = last_exc.__cause__ or last_exc.__context__
-    is_oom = caused_by_cuda_oom(last_exc) or (is_wc and inner_exc is not None and caused_by_cuda_oom(inner_exc))
-    if not (is_wc or is_oom):
-        raise last_exc
-
+    assert last_exc is not None
     # Build ordered retry plan: prefer keeping `save_original_format=True` (via CPU staging / shard-size
     # adjustment bounded by actual host/cgroup RAM) before falling back to `save_original_format=False`.
     _free_gpu_cache()
@@ -673,12 +684,16 @@ def _save_pretrained_safe(model_obj: Any, staging: Path) -> dict[str, Any]:
         tried.add(key)
         _clean_staging(staging)
         _free_gpu_cache()
+        failed_exc: Exception | None = None
         try:
             _run_attempt(shard_size, use_cpu_sd=use_cpu_sd, save_original_format=orig_fmt)
         except Exception as exc:
-            last_exc = exc
             if not (is_weight_conversion_save_error(exc) or caused_by_cuda_oom(exc)):
                 raise
+            clear_exception_frames(exc)
+            failed_exc = exc
+        if failed_exc is not None:
+            last_exc = failed_exc
             continue
         if orig_fmt is False:
             reason = f"weight conversion revert failed during save_pretrained; fell back to save_original_format=False ({last_exc})"
@@ -686,6 +701,13 @@ def _save_pretrained_safe(model_obj: Any, staging: Path) -> dict[str, Any]:
             return {"save_original_format": False, "save_fallback_reason": reason}
         return {}
 
+    # If transformers wrapped a genuine CUDA OOM in its generic weight-conversion RuntimeError and every retry
+    # still ended in OOM, surface the underlying CUDA OOM directly instead of the misleading offloading message
+    # (issue #1375, PR #1376 codex review round 2).
+    if is_weight_conversion_save_error(last_exc):
+        inner_oom = find_cuda_oom(last_exc)
+        if inner_oom is not None:
+            raise inner_oom from None
     raise last_exc
 
 
