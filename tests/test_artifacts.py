@@ -797,3 +797,45 @@ def test_save_and_verify_recomputes_cuda_bytes_after_prepare_and_unwraps_final_o
         assert "224.00 MiB" in str(exc)
     else:
         raise AssertionError("expected underlying OutOfMemoryError to be surfaced")
+
+
+def test_save_and_verify_expands_plan_when_oom_retry_hits_conversion_error(tmp_path, monkeypatch):
+    """PR #1376 Round 3 (codex P2): if an initial CUDA OOM falls back to a smaller shard and that retry hits a
+    weight-conversion revert RuntimeError, the retry plan expands to conversion remedies (including
+    save_original_format=False) and succeeds."""
+    import torch
+    from ablator import artifacts as artifacts_mod
+
+    wc_msg = "We could not revert some weight conversions because of offlading."
+
+    class OomThenConversionFailModel(torch.nn.Module):
+        hf_device_map = {"w": 0, "other": "cpu"}
+
+        def __init__(self):
+            super().__init__()
+            self.w = torch.nn.Parameter(torch.ones(2, 2))
+            self.calls = []
+
+        def save_pretrained(self, out, safe_serialization=True, max_shard_size="50GB",
+                            save_original_format=True, state_dict=None):
+            self.calls.append((max_shard_size, save_original_format))
+            out = Path(out)
+            out.mkdir(parents=True, exist_ok=True)
+            if len(self.calls) == 1:
+                raise torch.cuda.OutOfMemoryError("CUDA out of memory")
+            if save_original_format:
+                raise RuntimeError(wc_msg)
+            (out / "model.safetensors").write_text("weights" * 4, encoding="utf-8")
+            (out / "config.json").write_text("{}", encoding="utf-8")
+
+    monkeypatch.setattr(artifacts_mod, "_model_cuda_bytes", lambda _m: 20 << 30)
+    monkeypatch.setattr(artifacts_mod, "_model_total_bytes", lambda _m: 40 << 30)
+    monkeypatch.setattr("ablator.cuda_oom._host_bytes_free", lambda: 14 << 30)
+    manifest_mod.init_manifest(tmp_path, model="m", config="c")
+    manifest = manifest_mod.load(tmp_path)
+    mod = OomThenConversionFailModel()
+    info = save_and_verify(mod, FakeWriter({"tokenizer_config.json": "{}"}), tmp_path / "artifacts", tmp_path, manifest)
+    assert info["ok"], info
+    assert mod.calls == [("5GB", True), ("2GB", True), ("2GB", False)]
+    ev = manifest_mod.load(tmp_path)["events"][-1]
+    assert ev["status"] == "ok" and ev["details"]["save_original_format"] is False

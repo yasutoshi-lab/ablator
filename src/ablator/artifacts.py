@@ -638,7 +638,6 @@ def _save_pretrained_safe(model_obj: Any, staging: Path) -> dict[str, Any]:
             model_obj.save_pretrained(staging, **kwargs)
 
     initial_shard = _OFFLOAD_DEFAULT_MAX_SHARD_SIZE if (is_offloaded and supports_max_shard) else None
-    tried: set[tuple[str | None, bool, bool | None]] = {(initial_shard, can_cpu_sd, None)}
 
     last_exc: Exception | None = None
     try:
@@ -655,51 +654,87 @@ def _save_pretrained_safe(model_obj: Any, staging: Path) -> dict[str, Any]:
         last_exc = exc
 
     assert last_exc is not None
-    # Build ordered retry plan: prefer keeping `save_original_format=True` (via CPU staging / shard-size
-    # adjustment bounded by actual host/cgroup RAM) before falling back to `save_original_format=False`.
-    _free_gpu_cache()
-    can_cpu_sd_now = supports_state_dict and _can_stage_state_dict_on_cpu(cuda_bytes)
-    staged_bytes = cuda_bytes if can_cpu_sd_now else 0
-    plan: list[tuple[str | None, bool, bool | None]] = []
-    if is_oom:
-        if can_cpu_sd_now and not can_cpu_sd:
-            plan.append((initial_shard, True, None))
-        if supports_max_shard:
-            for shard in ("5GB", "2GB"):
-                plan.append((shard, can_cpu_sd_now, None))
-    if is_wc:
-        if supports_max_shard:
-            for shard in ("50GB", "10GB", "2GB"):
-                if shard == "2GB" or _shard_size_fits_host_ram(
-                    shard, total_bytes=total_bytes, staged_cpu_bytes=staged_bytes
-                ):
-                    plan.append((shard, can_cpu_sd_now, None))
-        if supports_orig_fmt:
-            plan.append((initial_shard, can_cpu_sd_now, False))
+    # Build a dynamic retry queue: prefer keeping `save_original_format=True` (via CPU staging / shard-size
+    # adjustment bounded by actual host/cgroup RAM), expanding remedies if a retry hits a different recoverable
+    # failure class, and only fall back to `save_original_format=False` after all original-format retries fail
+    # (issue #1375, PR #1376 codex review round 3).
+    plan: list[tuple[str | None, bool]] = []
+    queued: set[tuple[str | None, bool]] = {(initial_shard, can_cpu_sd)}
+    allow_non_orig_fallback = False
+    saw_any_oom = False
 
-    for shard_size, use_cpu_sd, orig_fmt in plan:
-        key = (shard_size, use_cpu_sd, orig_fmt)
-        if key in tried:
-            continue
-        tried.add(key)
+    def _enqueue_candidate(shard: str | None, use_cpu: bool) -> None:
+        key = (shard, use_cpu)
+        if key not in queued:
+            queued.add(key)
+            plan.append(key)
+
+    def _expand_plan(*, saw_oom: bool, saw_wc: bool) -> None:
+        nonlocal allow_non_orig_fallback, saw_any_oom
+        _free_gpu_cache()
+        can_cpu_now = supports_state_dict and _can_stage_state_dict_on_cpu(cuda_bytes)
+        staged_bytes = cuda_bytes if can_cpu_now else 0
+        if saw_oom:
+            saw_any_oom = True
+            if can_cpu_now:
+                _enqueue_candidate(initial_shard, True)
+            if supports_max_shard:
+                for shard in ("5GB", "2GB"):
+                    _enqueue_candidate(shard, can_cpu_now)
+        if saw_wc:
+            if supports_max_shard:
+                for shard in ("50GB", "10GB", "2GB"):
+                    if shard == "2GB" or _shard_size_fits_host_ram(
+                        shard, total_bytes=total_bytes, staged_cpu_bytes=staged_bytes
+                    ):
+                        _enqueue_candidate(shard, can_cpu_now)
+            if supports_orig_fmt:
+                allow_non_orig_fallback = True
+
+    _expand_plan(saw_oom=is_oom, saw_wc=is_wc)
+
+    idx = 0
+    while idx < len(plan):
+        shard_size, use_cpu_sd = plan[idx]
+        idx += 1
         _clean_staging(staging)
         _free_gpu_cache()
         failed_exc: Exception | None = None
+        retry_wc = False
+        retry_oom = False
         try:
-            _run_attempt(shard_size, use_cpu_sd=use_cpu_sd, save_original_format=orig_fmt)
+            _run_attempt(shard_size, use_cpu_sd=use_cpu_sd, save_original_format=None)
         except Exception as exc:
-            if not (is_weight_conversion_save_error(exc) or caused_by_cuda_oom(exc)):
+            retry_wc = is_weight_conversion_save_error(exc)
+            retry_oom = caused_by_cuda_oom(exc)
+            if not (retry_wc or retry_oom):
                 raise
             clear_exception_frames(exc)
             failed_exc = exc
         if failed_exc is not None:
             last_exc = failed_exc
+            _expand_plan(saw_oom=retry_oom, saw_wc=retry_wc)
             continue
-        if orig_fmt is False:
+        return {}
+
+    if allow_non_orig_fallback and supports_orig_fmt:
+        _clean_staging(staging)
+        _free_gpu_cache()
+        can_cpu_now = supports_state_dict and _can_stage_state_dict_on_cpu(cuda_bytes)
+        fallback_shard = "2GB" if (saw_any_oom and supports_max_shard) else initial_shard
+        failed_exc = None
+        try:
+            _run_attempt(fallback_shard, use_cpu_sd=can_cpu_now, save_original_format=False)
+        except Exception as exc:
+            if not (is_weight_conversion_save_error(exc) or caused_by_cuda_oom(exc)):
+                raise
+            clear_exception_frames(exc)
+            failed_exc = exc
+        if failed_exc is None:
             reason = f"weight conversion revert failed during save_pretrained; fell back to save_original_format=False ({last_exc})"
             print(f"WARNING: {reason} (issue #1375)", file=sys.stderr)
             return {"save_original_format": False, "save_fallback_reason": reason}
-        return {}
+        last_exc = failed_exc
 
     # If transformers wrapped a genuine CUDA OOM in its generic weight-conversion RuntimeError and every retry
     # still ended in OOM, surface the underlying CUDA OOM directly instead of the misleading offloading message
