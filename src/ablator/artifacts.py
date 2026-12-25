@@ -680,11 +680,14 @@ def _save_pretrained_safe(model_obj: Any, staging: Path) -> dict[str, Any]:
                 _enqueue_candidate(initial_shard, True)
             if supports_max_shard:
                 for shard in ("5GB", "2GB"):
-                    _enqueue_candidate(shard, can_cpu_now)
+                    if _shard_size_fits_host_ram(
+                        shard, total_bytes=total_bytes, staged_cpu_bytes=staged_bytes
+                    ):
+                        _enqueue_candidate(shard, can_cpu_now)
         if saw_wc:
             if supports_max_shard:
                 for shard in ("50GB", "10GB", "2GB"):
-                    if shard == "2GB" or _shard_size_fits_host_ram(
+                    if _shard_size_fits_host_ram(
                         shard, total_bytes=total_bytes, staged_cpu_bytes=staged_bytes
                     ):
                         _enqueue_candidate(shard, can_cpu_now)

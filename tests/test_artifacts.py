@@ -702,6 +702,28 @@ def test_shard_size_retry_gates_by_total_model_size_and_host_ram(monkeypatch):
     monkeypatch.setattr("ablator.cuda_oom._host_bytes_free", lambda: 40 << 30)
     assert artifacts_mod._shard_size_fits_host_ram("50GB", total_bytes=12 << 30, staged_cpu_bytes=4 << 30)
 
+    # Very tight host RAM (2 GiB): even the 2GB shard candidate must be rejected (PR #1376 codex round 4).
+    monkeypatch.setattr("ablator.cuda_oom._host_bytes_free", lambda: 2 << 30)
+    assert not artifacts_mod._shard_size_fits_host_ram("2GB", total_bytes=60 << 30, staged_cpu_bytes=0)
+
+    calls = []
+
+    class TightRamWriter:
+        hf_device_map = {"w": 0, "other": "cpu"}
+
+        def save_pretrained(self, out, safe_serialization=True, max_shard_size="50GB"):
+            calls.append(max_shard_size)
+            raise RuntimeError("We could not revert some weight conversions because of offlading.")
+
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as td:
+        try:
+            save_and_verify(TightRamWriter(), FakeWriter({}), Path(td) / "artifacts")
+        except RuntimeError:
+            pass
+    assert calls == ["5GB"]
+
 
 def test_save_and_verify_clears_failed_traceback_frames_before_retry(tmp_path, monkeypatch):
     """PR #1376 Round 2 (codex P1, agy P1): failed save_pretrained traceback frames are cleared before retrying so
