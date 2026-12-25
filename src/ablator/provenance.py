@@ -455,6 +455,34 @@ def cap_record(device: Any, cap: dict[Any, Any] | None, *, loaded: bool,
     return row
 
 
+# Model types registered under `AutoModelForImageTextToText` rather than `AutoModelForCausalLM` (issue #1378;
+# generic auto-detection across model classes is tracked in issue #1377).
+_IMAGE_TEXT_TO_TEXT_MODEL_TYPES = frozenset({"muse_glimmer"})
+
+
+def _auto_model_loader_for_config(config: Any) -> tuple[Any, str]:
+    """Select the transformers AutoModel class for `config` (issue #1378)."""
+    model_type = (getattr(config, "model_type", "") or "").lower()
+    if model_type in _IMAGE_TEXT_TO_TEXT_MODEL_TYPES:
+        mapping = getattr(AutoModelForCausalLM, "_model_mapping", None)
+        if mapping is None or type(config) not in mapping:
+            from transformers import AutoModelForImageTextToText
+
+            return AutoModelForImageTextToText, "AutoModelForImageTextToText"
+    return AutoModelForCausalLM, "AutoModelForCausalLM"
+
+
+def _auto_model_loader_for_path(source: Path | str, revision: str | None = None) -> tuple[Any, str]:
+    """Best-effort AutoModel loader selection for a local artifact or Hub source."""
+    try:
+        from transformers import AutoConfig
+
+        cfg = AutoConfig.from_pretrained(str(source), revision=revision)
+    except Exception:  # noqa: BLE001 - fall back to AutoModelForCausalLM for mocked/minimal test paths
+        return AutoModelForCausalLM, "AutoModelForCausalLM"
+    return _auto_model_loader_for_config(cfg)
+
+
 def load_artifact_model(source: Path | str, *, device: str, dtype: torch.dtype = BF16,
                         max_memory: dict[Any, Any] | None = None) -> tuple[Any, dict[Any, Any] | None]:
     """Load a saved artifact as it stands, under the cap this load can be read under (issue #83).
@@ -488,7 +516,12 @@ def load_artifact_model(source: Path | str, *, device: str, dtype: torch.dtype =
         folder = disk_offload_folder()
         if folder:
             kwargs["offload_folder"] = folder
-    model = load_checked(lambda: AutoModelForCausalLM.from_pretrained(str(artifact), **kwargs), gpu_only)
+    auto_cls, loader_name = _auto_model_loader_for_path(artifact)
+    model = load_checked(lambda: auto_cls.from_pretrained(str(artifact), **kwargs), gpu_only)
+    try:
+        model._ablator_loader_class = loader_name
+    except AttributeError:
+        pass
     model.eval()
     return model, cap
 
@@ -992,8 +1025,8 @@ def load_model_and_tokenizer(
     # The tokenizer is read first: it checks the artifact's files, so a partial artifact is named as the short file
     # rather than as the config's parse error.
     tokenizer = load_tokenizer(source, revision)
-    named_by = (quantization_named_by(AutoConfig.from_pretrained(source, revision=revision))
-                or quantized_files(source, revision))
+    config = AutoConfig.from_pretrained(source, revision=revision)
+    named_by = quantization_named_by(config) or quantized_files(source, revision)
     if named_by:
         refuse_quantized(source, named_by)
     from .cuda_oom import disk_offload_folder, load_checked, plan_load
@@ -1009,8 +1042,13 @@ def load_model_and_tokenizer(
         folder = disk_offload_folder()
         if folder:
             kwargs["offload_folder"] = folder
-    model = load_checked(lambda: AutoModelForCausalLM.from_pretrained(
+    auto_cls, loader_name = _auto_model_loader_for_config(config)
+    model = load_checked(lambda: auto_cls.from_pretrained(
         source, revision=revision, dtype=dtype, **kwargs), gpu_only)
+    try:
+        model._ablator_loader_class = loader_name
+    except AttributeError:
+        pass
     model.eval()
     # A quantization the config did not name (a loader that quantizes on its own) is read on the model it loaded.
     # A Hub checkpoint's files are in the cache once the load read them, so they are read here too.
@@ -1049,7 +1087,7 @@ def load_model_and_tokenizer(
 
 
 def loader_record(model: Any, *, named_by: str,
-                  named_class: str = "AutoModelForCausalLM") -> dict[str, Any]:
+                  named_class: str | None = None) -> dict[str, Any]:
     """The class the load resolved, named apart from the class the caller asked for (issue #153).
 
     A mapping can hand back a base model class. `AutoModelForCausalLM` resolved to `Qwen3_5Model` for `qwen3_5` on
@@ -1065,14 +1103,17 @@ def loader_record(model: Any, *, named_by: str,
     `get_output_embeddings` and answers `None` from it, so the method's existence says nothing about logits
     (issue #153, PR #155 review round 1).
     """
+    requested = named_class if named_class is not None else (
+        getattr(model, "_ablator_loader_class", None) or "AutoModelForCausalLM"
+    )
     resolved = type(model).__name__
     head = getattr(model, "lm_head", None)
     reader = getattr(model, "get_output_embeddings", None)
     embedding = reader() if callable(reader) else None
     can_read = head is not None or embedding is not None
-    return {"requested_class": named_class, "resolved_class": resolved,
-            "resolved_from": (named_by if resolved != named_class else "the class the caller named"),
-            "resolved_is_the_class_the_caller_named": resolved == named_class,
+    return {"requested_class": requested, "resolved_class": resolved,
+            "resolved_from": (named_by if resolved != requested else "the class the caller named"),
+            "resolved_is_the_class_the_caller_named": resolved == requested,
             "lm_head_named": head is not None,
             "output_embedding_answered": embedding is not None,
             "logits_can_be_read": can_read,
