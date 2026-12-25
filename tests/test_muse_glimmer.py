@@ -61,7 +61,11 @@ def _build_tiny_muse_glimmer_dir(tmp_path: Path, tokenizer_source: Path) -> Path
     out = tmp_path / "tiny-muse-glimmer"
     model.save_pretrained(out, safe_serialization=True)
     tok.save_pretrained(out)
-    (out / "processor_config.json").write_text('{"processor_class": "MuseGlimmerProcessor"}\n', encoding="utf-8")
+    (out / "processor_config.json").write_text(
+        '{"processor_class": "MuseGlimmerProcessor", '
+        '"image_processor": {"image_processor_type": "MuseGlimmerImageProcessor", "patch_size": 14}}\n',
+        encoding="utf-8",
+    )
     return out
 
 
@@ -173,14 +177,19 @@ def test_preserve_processor_files_fetches_from_hub_and_fails_on_transport_error(
     missing local source dirs without discarding written weights, and make no Hub calls for text-only models."""
     import huggingface_hub
     from huggingface_hub.utils import EntryNotFoundError, LocalEntryNotFoundError
-    import transformers
 
     # Isolate online assertions from ambient offline environment variables (PR #1379 agy review round 5).
     monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
     monkeypatch.delenv("TRANSFORMERS_OFFLINE", raising=False)
 
     cached_proc = tmp_path / "cached_processor_config.json"
-    cached_proc.write_text('{"processor_class": "MuseGlimmerProcessor"}\n', encoding="utf-8")
+    cached_proc.write_text(
+        '{"processor_class": "MuseGlimmerProcessor", '
+        '"image_processor": {"image_processor_type": "MuseGlimmerImageProcessor"}}\n',
+        encoding="utf-8",
+    )
+    bare_proc = tmp_path / "bare_processor_config.json"
+    bare_proc.write_text('{"processor_class": "MuseGlimmerProcessor"}\n', encoding="utf-8")
     calls = []
 
     def fake_download(repo_id, filename, revision=None):
@@ -250,8 +259,9 @@ def test_preserve_processor_files_fetches_from_hub_and_fails_on_transport_error(
     assert artifacts._collect_processor_files(llama_model) == {}
     assert calls == []
 
-    # Offline mode (`HF_HUB_OFFLINE=true`): succeeds when cached files reconstruct AutoProcessor offline,
-    # rejects incomplete caches where AutoProcessor fails offline, and fails when none is cached (PR #1379 rounds 4-5).
+    # Offline mode (`HF_HUB_OFFLINE=true`): succeeds when cached files are complete (embedded image_processor),
+    # rejects incomplete caches (bare processor_config.json with no companion preprocessor_config.json), and fails
+    # when none is cached (PR #1379 rounds 4-7).
     monkeypatch.setenv("HF_HUB_OFFLINE", "true")
 
     def fake_offline_download(repo_id, filename, revision=None, local_files_only=False):
@@ -261,21 +271,17 @@ def test_preserve_processor_files_fetches_from_hub_and_fails_on_transport_error(
         raise LocalEntryNotFoundError(f"not cached: {filename}")
 
     monkeypatch.setattr(huggingface_hub, "hf_hub_download", fake_offline_download)
-    monkeypatch.setattr(
-        transformers.AutoProcessor,
-        "from_pretrained",
-        lambda repo, revision=None, local_files_only=False: SimpleNamespace(ok=True, local=local_files_only),
-    )
     offline_resolved = artifacts._collect_processor_files(mg_model)
     assert offline_resolved == {"processor_config.json": cached_proc}
 
-    # Partial offline cache where AutoProcessor cannot reconstruct (e.g. missing preprocessor_config.json) fails.
-    monkeypatch.setattr(
-        transformers.AutoProcessor,
-        "from_pretrained",
-        lambda *_a, **_k: (_ for _ in ()).throw(OSError("preprocessor_config.json missing in cache")),
-    )
-    with pytest.raises(RuntimeError, match="cached multimodal processor files offline.*incomplete"):
+    # Partial offline cache: bare processor_config.json without companion preprocessor_config.json fails.
+    def fake_offline_incomplete(repo_id, filename, revision=None, local_files_only=False):
+        if filename == "processor_config.json":
+            return str(bare_proc)
+        raise LocalEntryNotFoundError(f"not cached: {filename}")
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", fake_offline_incomplete)
+    with pytest.raises(RuntimeError, match="multimodal processor files.*incomplete"):
         artifacts._collect_processor_files(mg_model)
 
     monkeypatch.setattr(
@@ -283,8 +289,24 @@ def test_preserve_processor_files_fetches_from_hub_and_fails_on_transport_error(
         "hf_hub_download",
         lambda *_a, **_k: (_ for _ in ()).throw(LocalEntryNotFoundError("none cached")),
     )
-    with pytest.raises(RuntimeError, match="no cached multimodal processor files found offline"):
+    with pytest.raises(RuntimeError, match="no multimodal processor files found"):
         artifacts._collect_processor_files(mg_model)
+
+    # Local multimodal directory with missing or bare processor files also fails fast (PR #1379 codex round 7).
+    empty_local = tmp_path / "empty-local-mg"
+    empty_local.mkdir()
+    empty_local_model = SimpleNamespace(
+        _ablator_loader_class="AutoModelForImageTextToText",
+        _ablator_source=str(empty_local),
+        _ablator_revision=None,
+        config=SimpleNamespace(model_type="muse_glimmer"),
+    )
+    with pytest.raises(RuntimeError, match="no multimodal processor files found"):
+        artifacts._collect_processor_files(empty_local_model)
+
+    (empty_local / "processor_config.json").write_text('{"processor_class": "MuseGlimmerProcessor"}\n', encoding="utf-8")
+    with pytest.raises(RuntimeError, match="multimodal processor files.*incomplete"):
+        artifacts._collect_processor_files(empty_local_model)
 
 
 @_SKIP_NO_MUSE_GLIMMER

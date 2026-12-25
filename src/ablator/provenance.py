@@ -521,10 +521,17 @@ def load_artifact_model(source: Path | str, *, device: str, dtype: torch.dtype =
     from .artifacts import resolve_processor_files
 
     try:
+        proc_files: dict[str, Path] | None = resolve_processor_files(
+            artifact, allow_hub=(loader_name == "AutoModelForImageTextToText")
+        )
+    except Exception:  # noqa: BLE001
+        proc_files = None
+    try:
         model._ablator_loader_class = loader_name
         model._ablator_source = str(artifact)
         model._ablator_revision = None
-        model._ablator_processor_files = resolve_processor_files(artifact, allow_hub=False)
+        if proc_files is not None:
+            model._ablator_processor_files = proc_files
     except AttributeError:
         pass
     model.eval()

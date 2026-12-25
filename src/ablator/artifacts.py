@@ -799,18 +799,47 @@ def _hf_offline_enabled() -> bool:
     ).strip().lower() in _ENV_TRUE_VALUES
 
 
-def _verify_offline_processor_cache(source_str: str, *, revision: str | None) -> None:
-    """Confirm that the locally cached processor files can actually instantiate `AutoProcessor` offline so an
-    incomplete cache (e.g. `processor_config.json` without a required `preprocessor_config.json`) cannot pass an
-    offline save (PR #1379 codex review round 5)."""
-    from transformers import AutoProcessor
-
-    try:
-        AutoProcessor.from_pretrained(source_str, revision=revision, local_files_only=True)
-    except Exception as exc:  # noqa: BLE001
+def _validate_processor_files(found: dict[str, Path], source_str: str) -> None:
+    """Verify that resolved multimodal processor files are valid JSON and not an incomplete cache/directory
+    (e.g. a bare `processor_config.json` missing its companion `preprocessor_config.json`), without requiring
+    optional vision libraries such as `torchvision` (PR #1379 codex review rounds 5 and 7)."""
+    if not found:
         raise RuntimeError(
-            f"cached multimodal processor files offline for {source_str!r} are incomplete: {exc}"
-        ) from exc
+            f"no multimodal processor files found for {source_str!r} "
+            f"(checked: {', '.join(_PROCESSOR_SIDE_FILES)})"
+        )
+    parsed: dict[str, dict[str, Any]] = {}
+    for name, path in found.items():
+        try:
+            obj = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise RuntimeError(
+                f"multimodal processor file {name!r} for {source_str!r} is unreadable or invalid JSON: {exc}"
+            ) from exc
+        if not isinstance(obj, dict):
+            raise RuntimeError(
+                f"multimodal processor file {name!r} for {source_str!r} must be a JSON object"
+            )
+        parsed[name] = obj
+
+    companion_names = (
+        "preprocessor_config.json",
+        "image_processor_config.json",
+        "video_preprocessor_config.json",
+        "feature_extractor_config.json",
+    )
+    if "processor_config.json" in parsed and not any(n in parsed for n in companion_names):
+        p_cfg = parsed["processor_config.json"]
+        has_embedded = any(
+            isinstance(p_cfg.get(k), dict) and bool(p_cfg.get(k))
+            for k in ("image_processor", "video_processor", "feature_extractor")
+        )
+        if not has_embedded:
+            raise RuntimeError(
+                f"multimodal processor files for {source_str!r} are incomplete: "
+                "`processor_config.json` embeds no image/video/feature processor config and no companion "
+                "`preprocessor_config.json` was found"
+            )
 
 
 def resolve_processor_files(
@@ -819,15 +848,16 @@ def resolve_processor_files(
     *,
     allow_hub: bool = False,
 ) -> dict[str, Path]:
-    """Resolve multimodal processor side files for `source` to local file paths (issue #1378, PR #1379 rounds 2-5).
+    """Resolve multimodal processor side files for `source` to local file paths (issue #1378, PR #1379 rounds 2-7).
 
-    - When `source` is an existing directory, returns any present files from `_PROCESSOR_SIDE_FILES`.
+    - When `source` is an existing directory, returns any present files from `_PROCESSOR_SIDE_FILES` and, when
+      `allow_hub=True` (multimodal model), validates processor completeness so local incomplete checkpoints fail fast.
     - When `allow_hub=True` and `source` is a Hub repo id:
       - In offline mode (`HF_HUB_OFFLINE` / `TRANSFORMERS_OFFLINE` truthy), reads whichever candidate files exist in
-        the local Hub cache and verifies offline `AutoProcessor` reconstruction so absent optional files succeed
-        while incomplete caches fail fast.
+        the local Hub cache and validates processor completeness so absent optional files succeed while incomplete
+        caches fail fast.
       - In online mode, resolves each candidate at `revision`, skipping only confirmed 404 / `EntryNotFoundError`
-        misses and raising on offline/auth/transport failures so a save never silently omits required processor files.
+        misses, raising on offline/auth/transport failures, and validating processor completeness.
     """
     source_str = str(source)
     source_path = Path(source_str)
@@ -837,6 +867,8 @@ def resolve_processor_files(
             src_file = source_path / name
             if src_file.is_file():
                 found[name] = src_file
+        if allow_hub:
+            _validate_processor_files(found, source_str)
         return found
 
     if not allow_hub:
@@ -862,12 +894,7 @@ def resolve_processor_files(
                 ) from exc
             if cached and Path(cached).is_file():
                 found[name] = Path(cached)
-        if not found:
-            raise RuntimeError(
-                f"no cached multimodal processor files found offline for {source_str!r} "
-                f"(checked: {', '.join(_PROCESSOR_SIDE_FILES)})"
-            )
-        _verify_offline_processor_cache(source_str, revision=revision)
+        _validate_processor_files(found, source_str)
         return found
 
     for name in _PROCESSOR_SIDE_FILES:
@@ -881,13 +908,14 @@ def resolve_processor_files(
             ) from exc
         if cached and Path(cached).is_file():
             found[name] = Path(cached)
+    _validate_processor_files(found, source_str)
     return found
 
 
 def _collect_processor_files(model_obj: Any) -> dict[str, Path]:
     """Return local paths of multimodal processor side files to copy into a saved artifact (issue #1378)."""
     cached = getattr(model_obj, "_ablator_processor_files", None)
-    if isinstance(cached, dict) and all(Path(p).is_file() for p in cached.values()):
+    if isinstance(cached, dict) and cached and all(Path(p).is_file() for p in cached.values()):
         return {str(k): Path(v) for k, v in cached.items()}
 
     source = getattr(model_obj, "_ablator_source", None) or getattr(
