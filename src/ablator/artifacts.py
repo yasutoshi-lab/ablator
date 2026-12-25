@@ -789,10 +789,28 @@ def _is_hub_not_found(exc: BaseException) -> bool:
     return False
 
 
+_ENV_TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
+
+
 def _hf_offline_enabled() -> bool:
-    return (os.environ.get("HF_HUB_OFFLINE") or "").strip() == "1" or (
+    """Match `huggingface_hub` truthy parsing (`1`, `true`, `yes`, `on`, case-insensitive) (PR #1379 agy round 5)."""
+    return (os.environ.get("HF_HUB_OFFLINE") or "").strip().lower() in _ENV_TRUE_VALUES or (
         os.environ.get("TRANSFORMERS_OFFLINE") or ""
-    ).strip() == "1"
+    ).strip().lower() in _ENV_TRUE_VALUES
+
+
+def _verify_offline_processor_cache(source_str: str, *, revision: str | None) -> None:
+    """Confirm that the locally cached processor files can actually instantiate `AutoProcessor` offline so an
+    incomplete cache (e.g. `processor_config.json` without a required `preprocessor_config.json`) cannot pass an
+    offline save (PR #1379 codex review round 5)."""
+    from transformers import AutoProcessor
+
+    try:
+        AutoProcessor.from_pretrained(source_str, revision=revision, local_files_only=True)
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(
+            f"cached multimodal processor files offline for {source_str!r} are incomplete: {exc}"
+        ) from exc
 
 
 def resolve_processor_files(
@@ -801,13 +819,13 @@ def resolve_processor_files(
     *,
     allow_hub: bool = False,
 ) -> dict[str, Path]:
-    """Resolve multimodal processor side files for `source` to local file paths (issue #1378, PR #1379 rounds 2-4).
+    """Resolve multimodal processor side files for `source` to local file paths (issue #1378, PR #1379 rounds 2-5).
 
     - When `source` is an existing directory, returns any present files from `_PROCESSOR_SIDE_FILES`.
     - When `allow_hub=True` and `source` is a Hub repo id:
-      - In offline mode (`HF_HUB_OFFLINE=1` or `TRANSFORMERS_OFFLINE=1`), reads whichever candidate files exist in
-        the local Hub cache so absent optional files never fail offline runs, and raises only if no processor file
-        is cached at all.
+      - In offline mode (`HF_HUB_OFFLINE` / `TRANSFORMERS_OFFLINE` truthy), reads whichever candidate files exist in
+        the local Hub cache and verifies offline `AutoProcessor` reconstruction so absent optional files succeed
+        while incomplete caches fail fast.
       - In online mode, resolves each candidate at `revision`, skipping only confirmed 404 / `EntryNotFoundError`
         misses and raising on offline/auth/transport failures so a save never silently omits required processor files.
     """
@@ -849,6 +867,7 @@ def resolve_processor_files(
                 f"no cached multimodal processor files found offline for {source_str!r} "
                 f"(checked: {', '.join(_PROCESSOR_SIDE_FILES)})"
             )
+        _verify_offline_processor_cache(source_str, revision=revision)
         return found
 
     for name in _PROCESSOR_SIDE_FILES:
