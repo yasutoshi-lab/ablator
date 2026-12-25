@@ -4,17 +4,30 @@ from __future__ import annotations
 
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
-from transformers import AutoTokenizer, MuseGlimmerConfig, MuseGlimmerForConditionalGeneration
+from transformers import AutoTokenizer
+
+try:
+    from transformers import MuseGlimmerConfig, MuseGlimmerForConditionalGeneration
+except ImportError:
+    MuseGlimmerConfig = None
+    MuseGlimmerForConditionalGeneration = None
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from ablator import artifacts, provenance
+from ablator import artifacts, manifest as manifest_mod, provenance
 from ablator.cli import main
 from ablator.edit import input_gain, weights
+from ablator.evaluate import diagnostics, measurability
+
+_SKIP_NO_MUSE_GLIMMER = pytest.mark.skipif(
+    MuseGlimmerConfig is None or MuseGlimmerForConditionalGeneration is None,
+    reason="installed transformers does not provide MuseGlimmer",
+)
 
 
 def _build_tiny_muse_glimmer_dir(tmp_path: Path, tokenizer_source: Path) -> Path:
@@ -51,6 +64,18 @@ def _build_tiny_muse_glimmer_dir(tmp_path: Path, tokenizer_source: Path) -> Path
     return out
 
 
+def test_auto_model_loader_selects_image_text_to_text_for_muse_glimmer():
+    """Version-independent check: muse_glimmer resolves AutoModelForImageTextToText; other configs stay CausalLM."""
+    from transformers import AutoModelForCausalLM, AutoModelForImageTextToText
+
+    cls_mg, name_mg = provenance._auto_model_loader_for_config(SimpleNamespace(model_type="muse_glimmer"))
+    assert cls_mg is AutoModelForImageTextToText and name_mg == "AutoModelForImageTextToText"
+
+    cls_llama, name_llama = provenance._auto_model_loader_for_config(SimpleNamespace(model_type="llama"))
+    assert cls_llama is AutoModelForCausalLM and name_llama == "AutoModelForCausalLM"
+
+
+@_SKIP_NO_MUSE_GLIMMER
 def test_muse_glimmer_loads_via_image_text_to_text_and_records_loader(tmp_path, tiny_model_and_tokenizer):
     model_dir = _build_tiny_muse_glimmer_dir(tmp_path, tiny_model_and_tokenizer)
     model, tokenizer = provenance.load_model_and_tokenizer(str(model_dir), device="cpu")
@@ -70,7 +95,8 @@ def test_muse_glimmer_loads_via_image_text_to_text_and_records_loader(tmp_path, 
     assert rec2["requested_class"] == "AutoModelForImageTextToText"
 
 
-def test_muse_glimmer_postnorm_unit_offset_and_input_gain(tmp_path, tiny_model_and_tokenizer):
+@_SKIP_NO_MUSE_GLIMMER
+def test_muse_glimmer_postnorm_unit_offset_and_input_gain(tmp_path, tiny_model_and_tokenizer, monkeypatch):
     model_dir = _build_tiny_muse_glimmer_dir(tmp_path, tiny_model_and_tokenizer)
     model, _ = provenance.load_model_and_tokenizer(str(model_dir), device="cpu")
 
@@ -78,6 +104,7 @@ def test_muse_glimmer_postnorm_unit_offset_and_input_gain(tmp_path, tiny_model_a
     with torch.no_grad():
         model.model.language_model.layers[0].post_attention_layernorm.weight.fill_(0.5)
         model.model.language_model.layers[0].post_feedforward_layernorm.weight.fill_(0.25)
+        model.model.language_model.norm.weight.fill_(2.0)
 
     modules = weights.find_edit_modules(model)
     assert len(modules["attn"]) == 2
@@ -87,6 +114,14 @@ def test_muse_glimmer_postnorm_unit_offset_and_input_gain(tmp_path, tiny_model_a
     assert "attn" in gammas and "mlp" in gammas
     assert torch.allclose(gammas["attn"][0].float(), torch.full((32,), 1.5), atol=1e-2)
     assert torch.allclose(gammas["mlp"][0].float(), torch.full((32,), 1.25), atol=1e-2)
+
+    # Final norm is MuseGlimmerRMSNorm (direct weight scaling, NOT 1 + weight) even when probe is skipped
+    # (PR #1379 agy review round 1).
+    monkeypatch.setattr(diagnostics, "_read_rms_gain", lambda _norm, _w: (None, False))
+    fg, fg_desc = diagnostics.final_gain(model)
+    assert fg is not None
+    assert torch.allclose(fg.float(), torch.full((32,), 2.0), atol=1e-2)
+    assert "one plus" not in fg_desc
 
     assert input_gain.ATTENTION_INPUT_NORMS["muse_glimmer"] == "input_layernorm"
     assert input_gain.ATTENTION_INPUT_NORMS["muse_glimmer_text"] == "input_layernorm"
@@ -125,6 +160,37 @@ def test_muse_glimmer_postnorm_unit_offset_and_input_gain(tmp_path, tiny_model_a
     assert diff == 0.0
 
 
+@_SKIP_NO_MUSE_GLIMMER
+def test_muse_glimmer_thinking_probe_and_failed_provenance_loader_record(
+    tmp_path, tiny_model_and_tokenizer, monkeypatch
+):
+    """PR #1379 Round 1 (agy P2, P3): thinking-probe generator loads MuseGlimmer via AutoModelForImageTextToText,
+    and a failed provenance load records requested_class=AutoModelForImageTextToText."""
+    model_dir = _build_tiny_muse_glimmer_dir(tmp_path, tiny_model_and_tokenizer)
+
+    # 1. default_thinking_probe_generator succeeds on MuseGlimmer.
+    gen = measurability.default_thinking_probe_generator(str(model_dir), device="cpu")
+    samples = gen(["Hello"], max_new_tokens=4)
+    assert len(samples) == 1
+
+    # 2. Failed provenance load records requested_class="AutoModelForImageTextToText".
+    run_dir = tmp_path / "failed-run"
+    from transformers import AutoModelForImageTextToText
+
+    monkeypatch.setattr(
+        AutoModelForImageTextToText,
+        "from_pretrained",
+        lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("simulated load failure")),
+    )
+    with pytest.raises(RuntimeError, match="simulated load failure"):
+        main(["provenance", "--model", str(model_dir), "--run-dir", str(run_dir), "--device", "cpu"])
+    ev = [e for e in manifest_mod.load(run_dir)["events"] if e["event"] == "provenance"][-1]
+    assert ev["status"] == "error"
+    assert ev["details"]["loader"]["requested_class"] == "AutoModelForImageTextToText"
+    assert ev["details"]["loader"]["resolved_class"] is None
+
+
+@_SKIP_NO_MUSE_GLIMMER
 def test_muse_glimmer_end_to_end_pipeline(tmp_path, tiny_model_and_tokenizer):
     """Verify provenance -> extract -> edit --save -> eval -> export -> report works end to end on MuseGlimmer."""
     model_dir = _build_tiny_muse_glimmer_dir(tmp_path, tiny_model_and_tokenizer)

@@ -261,7 +261,10 @@ def final_gain(model) -> tuple[torch.Tensor | None, str]:
                             "its forward applies, read off the forward")
         return applied, (f"the gain the final norm the model put ({type(norm).__name__}) applies in its forward, "
                          "which is neither its weight nor one plus it")
-    if (model_type or "").lower() in UNIT_OFFSET_NORM_ARCHS:
+    # MuseGlimmer's decoder layers use `MuseGlimmerTextCenteredRMSNorm` (`1 + weight`), but its final norm before
+    # `lm_head` is `MuseGlimmerRMSNorm`, which multiplies directly by `weight` (PR #1379 agy review round 1).
+    direct_scale_final_norm = type(norm).__name__ == "MuseGlimmerRMSNorm"
+    if (model_type or "").lower() in UNIT_OFFSET_NORM_ARCHS and not direct_scale_final_norm:
         # Gemma's norm multiplies by `1 + weight`, so the gain is read as that sum, not as the stored offset
         # (issue #243).
         return norm_gain(weight, model_type), (f"one plus the key weight on the final norm the model put "

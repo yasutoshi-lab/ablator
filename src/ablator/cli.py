@@ -1718,11 +1718,15 @@ def cmd_provenance(args: argparse.Namespace) -> int:
         # A load that resolved no class and a load that resolved a class and then failed later are two cases. The
         # record writes no resolved class only for the first, so a tokenizer or config failure cannot be read as
         # the mapping answering nothing (issue #153, PR #155 review round 11).
+        from .provenance import _auto_model_loader_for_path
+
+        _, requested_loader = _auto_model_loader_for_path(args.model, args.revision)
         manifest_mod.append_event(run_dir, manifest, "provenance", status="error", error=str(exc),
                                   loader=resolved or unresolved_loader(
                                       named_by="the mapping the load asked for, which answered nothing because the "
                                               "load raised",
-                                      reason=f"no class was resolved: {exc}"),
+                                      reason=f"no class was resolved: {exc}",
+                                      named_class=requested_loader),
                                   read_under=slot)
         raise
 
