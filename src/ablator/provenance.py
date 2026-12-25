@@ -522,7 +522,9 @@ def load_artifact_model(source: Path | str, *, device: str, dtype: torch.dtype =
 
     try:
         proc_files: dict[str, Path] | None = resolve_processor_files(
-            artifact, allow_hub=(loader_name == "AutoModelForImageTextToText")
+            artifact,
+            allow_hub=(loader_name == "AutoModelForImageTextToText"),
+            model_type=(getattr(getattr(model, "config", None), "model_type", "") or ""),
         )
     except Exception:  # noqa: BLE001
         proc_files = None
@@ -1067,7 +1069,10 @@ def load_model_and_tokenizer(
     # writing an artifact (PR #1379 codex and agy review round 4).
     try:
         proc_files: dict[str, Path] | None = resolve_processor_files(
-            source, revision=resolved_revision, allow_hub=(loader_name == "AutoModelForImageTextToText")
+            source,
+            revision=resolved_revision,
+            allow_hub=(loader_name == "AutoModelForImageTextToText"),
+            model_type=(getattr(getattr(model, "config", None), "model_type", "") or ""),
         )
     except Exception:  # noqa: BLE001
         proc_files = None

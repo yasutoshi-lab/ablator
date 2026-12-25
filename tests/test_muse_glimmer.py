@@ -63,7 +63,8 @@ def _build_tiny_muse_glimmer_dir(tmp_path: Path, tokenizer_source: Path) -> Path
     tok.save_pretrained(out)
     (out / "processor_config.json").write_text(
         '{"processor_class": "MuseGlimmerProcessor", '
-        '"image_processor": {"image_processor_type": "MuseGlimmerImageProcessor", "patch_size": 14}}\n',
+        '"image_processor": {"image_processor_type": "MuseGlimmerImageProcessor", "patch_size": 14}, '
+        '"video_processor": {"video_processor_type": "MuseGlimmerVideoProcessor", "patch_size": 14}}\n',
         encoding="utf-8",
     )
     return out
@@ -185,6 +186,13 @@ def test_preserve_processor_files_fetches_from_hub_and_fails_on_transport_error(
     cached_proc = tmp_path / "cached_processor_config.json"
     cached_proc.write_text(
         '{"processor_class": "MuseGlimmerProcessor", '
+        '"image_processor": {"image_processor_type": "MuseGlimmerImageProcessor"}, '
+        '"video_processor": {"video_processor_type": "MuseGlimmerVideoProcessor"}}\n',
+        encoding="utf-8",
+    )
+    image_only_proc = tmp_path / "image_only_processor_config.json"
+    image_only_proc.write_text(
+        '{"processor_class": "MuseGlimmerProcessor", '
         '"image_processor": {"image_processor_type": "MuseGlimmerImageProcessor"}}\n',
         encoding="utf-8",
     )
@@ -282,6 +290,16 @@ def test_preserve_processor_files_fetches_from_hub_and_fails_on_transport_error(
 
     monkeypatch.setattr(huggingface_hub, "hf_hub_download", fake_offline_incomplete)
     with pytest.raises(RuntimeError, match="multimodal processor files.*incomplete"):
+        artifacts._collect_processor_files(mg_model)
+
+    # Image-only MuseGlimmer cache missing video_processor is also rejected (PR #1379 codex review round 8).
+    def fake_offline_image_only(repo_id, filename, revision=None, local_files_only=False):
+        if filename == "processor_config.json":
+            return str(image_only_proc)
+        raise LocalEntryNotFoundError(f"not cached: {filename}")
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", fake_offline_image_only)
+    with pytest.raises(RuntimeError, match="missing video_processor"):
         artifacts._collect_processor_files(mg_model)
 
     monkeypatch.setattr(

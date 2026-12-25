@@ -799,10 +799,10 @@ def _hf_offline_enabled() -> bool:
     ).strip().lower() in _ENV_TRUE_VALUES
 
 
-def _validate_processor_files(found: dict[str, Path], source_str: str) -> None:
-    """Verify that resolved multimodal processor files are valid JSON and not an incomplete cache/directory
-    (e.g. a bare `processor_config.json` missing its companion `preprocessor_config.json`), without requiring
-    optional vision libraries such as `torchvision` (PR #1379 codex review rounds 5 and 7)."""
+def _validate_processor_files(found: dict[str, Path], source_str: str, *, model_type: str = "") -> None:
+    """Verify that resolved multimodal processor files are valid JSON and contain all required processor
+    components (e.g. both `image_processor` and `video_processor` for MuseGlimmer), without requiring optional
+    vision libraries such as `torchvision` (PR #1379 codex review rounds 5, 7, and 8)."""
     if not found:
         raise RuntimeError(
             f"no multimodal processor files found for {source_str!r} "
@@ -822,24 +822,32 @@ def _validate_processor_files(found: dict[str, Path], source_str: str) -> None:
             )
         parsed[name] = obj
 
-    companion_names = (
-        "preprocessor_config.json",
-        "image_processor_config.json",
-        "video_preprocessor_config.json",
-        "feature_extractor_config.json",
+    p_cfg = parsed.get("processor_config.json") or {}
+    has_image = bool(isinstance(p_cfg.get("image_processor"), dict) and p_cfg.get("image_processor")) or any(
+        n in parsed for n in ("preprocessor_config.json", "image_processor_config.json")
     )
-    if "processor_config.json" in parsed and not any(n in parsed for n in companion_names):
-        p_cfg = parsed["processor_config.json"]
-        has_embedded = any(
-            isinstance(p_cfg.get(k), dict) and bool(p_cfg.get(k))
-            for k in ("image_processor", "video_processor", "feature_extractor")
-        )
-        if not has_embedded:
+    has_video = (
+        bool(isinstance(p_cfg.get("video_processor"), dict) and p_cfg.get("video_processor"))
+        or "video_preprocessor_config.json" in parsed
+    )
+    has_feature = (
+        bool(isinstance(p_cfg.get("feature_extractor"), dict) and p_cfg.get("feature_extractor"))
+        or "feature_extractor_config.json" in parsed
+    )
+
+    is_muse_glimmer = model_type.lower() == "muse_glimmer" or p_cfg.get("processor_class") == "MuseGlimmerProcessor"
+    if is_muse_glimmer:
+        missing = [part for part, ok in (("image_processor", has_image), ("video_processor", has_video)) if not ok]
+        if missing:
             raise RuntimeError(
-                f"multimodal processor files for {source_str!r} are incomplete: "
-                "`processor_config.json` embeds no image/video/feature processor config and no companion "
-                "`preprocessor_config.json` was found"
+                f"multimodal processor files for {source_str!r} are incomplete: missing {', '.join(missing)}"
             )
+    elif "processor_config.json" in parsed and not (has_image or has_video or has_feature):
+        raise RuntimeError(
+            f"multimodal processor files for {source_str!r} are incomplete: "
+            "`processor_config.json` embeds no image/video/feature processor config and no companion "
+            "`preprocessor_config.json` was found"
+        )
 
 
 def resolve_processor_files(
@@ -847,8 +855,9 @@ def resolve_processor_files(
     revision: str | None = None,
     *,
     allow_hub: bool = False,
+    model_type: str = "",
 ) -> dict[str, Path]:
-    """Resolve multimodal processor side files for `source` to local file paths (issue #1378, PR #1379 rounds 2-7).
+    """Resolve multimodal processor side files for `source` to local file paths (issue #1378, PR #1379 rounds 2-8).
 
     - When `source` is an existing directory, returns any present files from `_PROCESSOR_SIDE_FILES` and, when
       `allow_hub=True` (multimodal model), validates processor completeness so local incomplete checkpoints fail fast.
@@ -868,7 +877,7 @@ def resolve_processor_files(
             if src_file.is_file():
                 found[name] = src_file
         if allow_hub:
-            _validate_processor_files(found, source_str)
+            _validate_processor_files(found, source_str, model_type=model_type)
         return found
 
     if not allow_hub:
@@ -894,7 +903,7 @@ def resolve_processor_files(
                 ) from exc
             if cached and Path(cached).is_file():
                 found[name] = Path(cached)
-        _validate_processor_files(found, source_str)
+        _validate_processor_files(found, source_str, model_type=model_type)
         return found
 
     for name in _PROCESSOR_SIDE_FILES:
@@ -908,7 +917,7 @@ def resolve_processor_files(
             ) from exc
         if cached and Path(cached).is_file():
             found[name] = Path(cached)
-    _validate_processor_files(found, source_str)
+    _validate_processor_files(found, source_str, model_type=model_type)
     return found
 
 
@@ -929,7 +938,7 @@ def _collect_processor_files(model_obj: Any) -> dict[str, Path]:
     revision = getattr(getattr(model_obj, "config", None), "_commit_hash", None) or getattr(
         model_obj, "_ablator_revision", None
     )
-    return resolve_processor_files(source, revision=revision, allow_hub=is_multimodal)
+    return resolve_processor_files(source, revision=revision, allow_hub=is_multimodal, model_type=model_type)
 
 
 def _copy_processor_files(processor_files: dict[str, Path], staging: Path) -> list[str]:
