@@ -898,7 +898,9 @@ def _collect_processor_files(model_obj: Any) -> dict[str, Path]:
     loader_cls = getattr(model_obj, "_ablator_loader_class", None)
     model_type = (getattr(getattr(model_obj, "config", None), "model_type", "") or "").lower()
     is_multimodal = loader_cls == "AutoModelForImageTextToText" or model_type == "muse_glimmer"
-    revision = getattr(model_obj, "_ablator_revision", None)
+    revision = getattr(getattr(model_obj, "config", None), "_commit_hash", None) or getattr(
+        model_obj, "_ablator_revision", None
+    )
     return resolve_processor_files(source, revision=revision, allow_hub=is_multimodal)
 
 

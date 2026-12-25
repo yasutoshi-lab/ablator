@@ -194,8 +194,8 @@ def test_preserve_processor_files_fetches_from_hub_and_fails_on_transport_error(
     mg_model = SimpleNamespace(
         _ablator_loader_class="AutoModelForImageTextToText",
         _ablator_source="meta-models/Muse-Glimmer-1.5-30B",
-        _ablator_revision="4bc2b4050e6e",
-        config=SimpleNamespace(model_type="muse_glimmer"),
+        _ablator_revision="main",
+        config=SimpleNamespace(model_type="muse_glimmer", _commit_hash="4bc2b4050e6e"),
     )
     resolved = artifacts._collect_processor_files(mg_model)
     staging = tmp_path / "staging"
@@ -203,6 +203,7 @@ def test_preserve_processor_files_fetches_from_hub_and_fails_on_transport_error(
     copied = artifacts._copy_processor_files(resolved, staging)
     assert copied == ["processor_config.json"]
     assert (staging / "processor_config.json").read_text(encoding="utf-8") == cached_proc.read_text(encoding="utf-8")
+    # Uses `config._commit_hash` over mutable branch name `"main"` (PR #1379 codex review round 6).
     assert ("meta-models/Muse-Glimmer-1.5-30B", "processor_config.json", "4bc2b4050e6e") in calls
 
     # Non-404 error (e.g., offline / transient Hub failure) fails fast before save_pretrained runs.
