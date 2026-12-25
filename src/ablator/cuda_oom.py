@@ -160,6 +160,12 @@ class BatchSearchOutOfMemory(RuntimeError):
     """The batch-size search measured no size because every size it tried ran out of GPU memory (issue #1349)."""
 
 
+def is_weight_conversion_save_error(exc: BaseException) -> bool:
+    """True when transformers' `save_pretrained` raised its weight-conversion revert RuntimeError on an offloaded
+    model (issue #1375)."""
+    return isinstance(exc, RuntimeError) and "could not revert some weight conversions" in str(exc).lower()
+
+
 def is_cuda_oom(exc: BaseException) -> bool:
     """A CUDA allocation the card could not make, as torch raises it, or a GPU-only load that did not fit."""
     if isinstance(exc, (GpuOnlyLoadDoesNotFit, BatchSearchOutOfMemory)):
@@ -170,18 +176,29 @@ def is_cuda_oom(exc: BaseException) -> bool:
     return isinstance(exc, RuntimeError) and "cuda out of memory" in str(exc).lower()
 
 
+def find_cuda_oom(exc: BaseException | None) -> BaseException | None:
+    """Return the first CUDA out-of-memory exception in `exc`'s `__cause__`/`__context__` chain, or None."""
+    seen: set[int] = set()
+    cur = exc
+    while cur is not None and id(cur) not in seen:
+        if is_cuda_oom(cur):
+            return cur
+        seen.add(id(cur))
+        cur = cur.__cause__ or cur.__context__
+    return None
+
+
 def caused_by_cuda_oom(exc: BaseException) -> bool:
     """The failure is a CUDA out of memory or was raised while handling one (`__cause__` / `__context__`).
 
     Only the exception that ended the phase is read: an out of memory a phase absorbed earlier (a batch halved) and
-    a later failure of another kind are not tied together (PR #1352 codex review round 5)."""
-    seen: set[int] = set()
-    while exc is not None and id(exc) not in seen:
-        if is_cuda_oom(exc):
-            return True
-        seen.add(id(exc))
-        exc = exc.__cause__ or exc.__context__
-    return False
+    a later failure of another kind are not tied together (PR #1352 codex review round 5).
+
+    transformers' `save_pretrained` wraps any per-shard `revert_weight_conversion` failure in a generic
+    `RuntimeError("We could not revert some weight conversions because of offlading...")`. A pure conversion
+    failure has no CUDA OOM in its chain and returns `False`; a wrapped genuine CUDA OOM keeps its OOM
+    classification so recovery still works (issue #1375, PR #1376 codex review round 2)."""
+    return find_cuda_oom(exc) is not None
 
 
 def gpu_only_max_memory() -> dict[int, int]:

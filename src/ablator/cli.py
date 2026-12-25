@@ -6112,6 +6112,8 @@ def _cmd_edit_body(
               "a per-layer or momentum direction, one stored row, or a shape search), which would search at "
               "--kl-budget alone (issue #1337)", file=sys.stderr)
         return 2
+    search2 = None
+    dis_search = None
     if use_split:
         # Two-stage removal (案B): first the refusal subspace, then the
         # deflection direction on top, both under the same KL budget. KL and
@@ -7452,6 +7454,27 @@ def _cmd_edit_body(
 
     # Persist the edited weights as the run artifact.
     if args.save:
+        # Release search state, reference model, and inference-only GPU caches before saving so VRAM headroom is
+        # maximized for `save_pretrained` (issue #1375).
+        base_model = None
+        search = None
+        chosen_search = None
+        search2 = None
+        dis_search = None
+        direction = None
+        edit_direction = None
+        try:
+            from .expert_offload import release_runtime_buffers
+
+            release_runtime_buffers(model)
+        except Exception:  # noqa: BLE001 - best-effort pre-save cleanup
+            pass
+        import gc
+
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
         out = run_dir / "artifacts"
         # The write is checked against what it should contain and the sizes go into the event, so a
         # half-written artifact (a full disk) is named per file here instead of failing later inside

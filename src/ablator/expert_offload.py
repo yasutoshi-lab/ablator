@@ -1627,6 +1627,40 @@ def unpin_offloaded_experts(model) -> dict[str, int]:
     return {"modules": unpinned_modules, "released_bytes": int(released_bytes)}
 
 
+def release_runtime_buffers(model: Any) -> dict[str, int]:
+    """Release inference-only GPU buffers on `model` without altering parameters or offload hooks (issue #1375).
+
+    Drops GPU-resident hot-expert copies, per-device ping-pong staging pools, prefetched offload tensors, and any
+    offloaded weights left on GPU by a failed forward. Pinned CPU expert parameters and accelerate hooks stay
+    intact so `save_pretrained` can still read every weight cleanly.
+    """
+    hot = clear_hot_experts(model)
+    failed = release_after_failed_forward(model)
+    seen_pools: set[int] = set()
+    staging_bytes = 0
+
+    if hasattr(model, "modules"):
+        for module in model.modules():
+            pool = getattr(module, "_ablator_staging", None)
+            if pool is not None and id(pool) not in seen_pools:
+                seen_pools.add(id(pool))
+                staging_bytes += pool.release()
+
+    model_pools = getattr(model, "_ablator_staging_pools", None)
+    if isinstance(model_pools, dict):
+        for pool in model_pools.values():
+            if pool is not None and id(pool) not in seen_pools:
+                seen_pools.add(id(pool))
+                staging_bytes += pool.release()
+
+    return {
+        "hot_bytes": int(hot["released_bytes"]),
+        "staging_bytes": int(staging_bytes),
+        "modules_offloaded": int(failed["modules_offloaded"]),
+        "prefetches_dropped": int(failed["prefetches_dropped"]),
+    }
+
+
 def _contiguous_runs(indices: list[int]) -> list[tuple[int, int]]:
     """Merge sorted expert indices into contiguous `[start, stop)` slices to reduce copy calls (issue #1071)."""
     if not indices:

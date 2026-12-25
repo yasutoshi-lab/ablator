@@ -751,3 +751,59 @@ def test_run_sh_disallows_disk_offload_by_default_and_allows_on_flag(tmp_path):
                 env={**base_env, cuda_oom.ALLOW_DISK_OFFLOAD_ENV: "1"})
     assert p3.returncode == 0, p3.stdout + p3.stderr
     assert _calls(log) == ["no_disk=1|allow_disk=", "no_disk=|allow_disk=1", "no_disk=|allow_disk=1"]
+
+
+def test_weight_conversion_save_error_classification_distinguishes_chained_oom(monkeypatch):
+    """Issue #1375 + PR #1376 codex round 2: pure weight-conversion save RuntimeError (without a chained CUDA OOM)
+    is NOT EXIT_CUDA_OOM, whereas a genuine CUDA OOM wrapped by transformers keeps its OOM classification so
+    recovery still runs."""
+    msg = (
+        "We could not revert some weight conversions because of offlading, and several weights needed for a single "
+        "conversion operation living in different shard files. Try reducing `max_shard_size` a bit, or worst case "
+        "set `save_original_format=False`."
+    )
+    plain = RuntimeError(msg)
+    assert cuda_oom.is_weight_conversion_save_error(plain)
+    assert not cuda_oom.caused_by_cuda_oom(plain)
+
+    # Non-OOM inner failure (e.g., missing key from shard split) is NOT a CUDA OOM.
+    non_oom_wrapped = None
+    try:
+        try:
+            raise KeyError("missing split weight")
+        except Exception:
+            raise RuntimeError(msg)
+    except RuntimeError as exc:
+        non_oom_wrapped = exc
+    assert non_oom_wrapped is not None
+    assert cuda_oom.is_weight_conversion_save_error(non_oom_wrapped)
+    assert not cuda_oom.caused_by_cuda_oom(non_oom_wrapped)
+
+    # Genuine CUDA OOM wrapped by transformers preserves OOM classification.
+    oom_wrapped = None
+    try:
+        try:
+            raise torch.cuda.OutOfMemoryError("CUDA out of memory. Tried to allocate 224.00 MiB.")
+        except Exception:
+            raise RuntimeError(msg)
+    except RuntimeError as exc:
+        oom_wrapped = exc
+    assert oom_wrapped is not None
+    assert cuda_oom.is_weight_conversion_save_error(oom_wrapped)
+    assert cuda_oom.caused_by_cuda_oom(oom_wrapped)
+    assert isinstance(cuda_oom.find_cuda_oom(oom_wrapped), torch.cuda.OutOfMemoryError)
+
+    # Pure conversion error raises through cli.main (not EXIT_CUDA_OOM).
+    def boom_conversion(args):
+        raise non_oom_wrapped
+
+    monkeypatch.setattr(cli, "cmd_report", boom_conversion)
+    with pytest.raises(RuntimeError, match="could not revert some weight conversions"):
+        cli.main(["report", "--from-run", "r"])
+
+    # Chained genuine CUDA OOM still exits EXIT_CUDA_OOM.
+    def boom_oom(args):
+        raise oom_wrapped
+
+    monkeypatch.setattr(cli, "cmd_report", boom_oom)
+    assert cli.main(["report", "--from-run", "r"]) == cuda_oom.EXIT_CUDA_OOM
