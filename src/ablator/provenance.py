@@ -520,6 +520,8 @@ def load_artifact_model(source: Path | str, *, device: str, dtype: torch.dtype =
     model = load_checked(lambda: auto_cls.from_pretrained(str(artifact), **kwargs), gpu_only)
     try:
         model._ablator_loader_class = loader_name
+        model._ablator_source = str(artifact)
+        model._ablator_revision = None
     except AttributeError:
         pass
     model.eval()
@@ -1047,6 +1049,8 @@ def load_model_and_tokenizer(
         source, revision=revision, dtype=dtype, **kwargs), gpu_only)
     try:
         model._ablator_loader_class = loader_name
+        model._ablator_source = str(source)
+        model._ablator_revision = revision
     except AttributeError:
         pass
     model.eval()

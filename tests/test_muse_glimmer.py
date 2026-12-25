@@ -61,6 +61,7 @@ def _build_tiny_muse_glimmer_dir(tmp_path: Path, tokenizer_source: Path) -> Path
     out = tmp_path / "tiny-muse-glimmer"
     model.save_pretrained(out, safe_serialization=True)
     tok.save_pretrained(out)
+    (out / "processor_config.json").write_text('{"processor_class": "MuseGlimmerProcessor"}\n', encoding="utf-8")
     return out
 
 
@@ -147,17 +148,66 @@ def test_muse_glimmer_postnorm_unit_offset_and_input_gain(tmp_path, tiny_model_a
     assert provenance.causal_lm_config(model.config) is model.config
     assert weights.layer_count_from(model.config)[0] == 2
 
-    # Saving and reloading via save_and_verify + load_artifact_model preserves edited weights.
+    # Saving and reloading via save_and_verify + load_artifact_model preserves edited weights and processor files
+    # (PR #1379 codex review round 2).
     saved_dir = tmp_path / "saved"
     tok = AutoTokenizer.from_pretrained(model_dir)
     info = artifacts.save_and_verify(model, tok, saved_dir)
     assert info["ok"], info
+    assert (saved_dir / "processor_config.json").is_file()
+    assert (saved_dir / "processor_config.json").read_text(encoding="utf-8") == (
+        model_dir / "processor_config.json"
+    ).read_text(encoding="utf-8")
+    assert "processor_config.json" in info["sizes"] and "processor_config.json" in info["hashes"]
     reloaded, _ = provenance.load_artifact_model(saved_dir, device="cpu")
     diff = (
         reloaded.model.language_model.layers[0].self_attn.o_proj.weight
         - model.model.language_model.layers[0].self_attn.o_proj.weight
     ).abs().max().item()
     assert diff == 0.0
+
+
+def test_preserve_processor_files_fetches_from_hub_for_muse_glimmer(tmp_path, monkeypatch):
+    """PR #1379 Round 2 (codex P1): Hub-loaded MuseGlimmer models copy processor_config.json from the pinned
+    revision into the saved artifact, while non-multimodal Hub models make no Hub calls."""
+    import huggingface_hub
+
+    cached_proc = tmp_path / "cached_processor_config.json"
+    cached_proc.write_text('{"processor_class": "MuseGlimmerProcessor"}\n', encoding="utf-8")
+    calls = []
+
+    def fake_download(repo_id, filename, revision=None):
+        calls.append((repo_id, filename, revision))
+        if filename == "processor_config.json":
+            return str(cached_proc)
+        raise FileNotFoundError(filename)
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", fake_download)
+
+    mg_model = SimpleNamespace(
+        _ablator_loader_class="AutoModelForImageTextToText",
+        _ablator_source="meta-models/Muse-Glimmer-1.5-30B",
+        _ablator_revision="4bc2b4050e6e",
+        config=SimpleNamespace(model_type="muse_glimmer"),
+    )
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    copied = artifacts._preserve_processor_files(mg_model, staging)
+    assert copied == ["processor_config.json"]
+    assert (staging / "processor_config.json").read_text(encoding="utf-8") == cached_proc.read_text(encoding="utf-8")
+    assert ("meta-models/Muse-Glimmer-1.5-30B", "processor_config.json", "4bc2b4050e6e") in calls
+
+    calls.clear()
+    llama_model = SimpleNamespace(
+        _ablator_loader_class="AutoModelForCausalLM",
+        _ablator_source="meta-llama/Llama-3-8B",
+        _ablator_revision="deadbeef",
+        config=SimpleNamespace(model_type="llama"),
+    )
+    staging2 = tmp_path / "staging2"
+    staging2.mkdir()
+    assert artifacts._preserve_processor_files(llama_model, staging2) == []
+    assert calls == []
 
 
 @_SKIP_NO_MUSE_GLIMMER
@@ -214,4 +264,5 @@ def test_muse_glimmer_end_to_end_pipeline(tmp_path, tiny_model_and_tokenizer):
         "--suite", "smoke", "--max-new-tokens", "8", "--n-harmless", "8", "--base-reading", "precomputed",
     ]) == 0
     assert main(["export", *common]) == 0
+    assert (run_dir / "artifacts" / "processor_config.json").is_file()
     assert main(["report", "--from-run", str(run_dir), "--out", str(tmp_path / "reports")]) == 0

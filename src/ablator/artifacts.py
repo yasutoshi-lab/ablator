@@ -310,6 +310,13 @@ def check_message(path: Path, expected: dict[str, int] | None = None,
 _OFFLOAD_DEFAULT_MAX_SHARD_SIZE = "5GB"
 _OFFLOAD_SHARD_BYTES = 5 * (1 << 30)
 _FALLBACK_MAX_CPU_WITHOUT_HOST_READ = 8 * (1 << 30)
+_PROCESSOR_SIDE_FILES = (
+    "processor_config.json",
+    "preprocessor_config.json",
+    "image_processor_config.json",
+    "video_preprocessor_config.json",
+    "feature_extractor_config.json",
+)
 _SHARD_SIZE_BYTES = {
     "50GB": 50 * (1 << 30),
     "10GB": 10 * (1 << 30),
@@ -749,6 +756,51 @@ def _save_pretrained_safe(model_obj: Any, staging: Path) -> dict[str, Any]:
     raise last_exc
 
 
+def _preserve_processor_files(model_obj: Any, staging: Path) -> list[str]:
+    """Copy multimodal processor config files from the source checkpoint into `staging` so saved multimodal
+    artifacts remain loadable with `AutoProcessor` (issue #1378, PR #1379 codex review round 2)."""
+    source = getattr(model_obj, "_ablator_source", None) or getattr(
+        getattr(model_obj, "config", None), "_name_or_path", None
+    )
+    if not source:
+        return []
+    source_str = str(source)
+    source_path = Path(source_str)
+    copied: list[str] = []
+    if source_path.is_dir():
+        for name in _PROCESSOR_SIDE_FILES:
+            src_file = source_path / name
+            dst_file = staging / name
+            if src_file.is_file() and not dst_file.exists():
+                shutil.copy2(src_file, dst_file)
+                copied.append(name)
+        return copied
+
+    # Only fetch processor side files from the Hub for multimodal models so text-only saves make no Hub calls.
+    loader_cls = getattr(model_obj, "_ablator_loader_class", None)
+    model_type = (getattr(getattr(model_obj, "config", None), "model_type", "") or "").lower()
+    if loader_cls != "AutoModelForImageTextToText" and model_type != "muse_glimmer":
+        return []
+    revision = getattr(model_obj, "_ablator_revision", None)
+    try:
+        from huggingface_hub import hf_hub_download
+        from huggingface_hub.utils import EntryNotFoundError, HfHubHTTPError, LocalEntryNotFoundError
+    except ImportError:
+        return []
+    for name in _PROCESSOR_SIDE_FILES:
+        dst_file = staging / name
+        if dst_file.exists():
+            continue
+        try:
+            cached = hf_hub_download(source_str, filename=name, revision=revision)
+        except (EntryNotFoundError, LocalEntryNotFoundError, HfHubHTTPError, OSError):
+            continue
+        if cached and Path(cached).is_file():
+            shutil.copy2(cached, dst_file)
+            copied.append(name)
+    return copied
+
+
 def save_and_verify(model_obj, tokenizer, out: Path, run_dir: Path | None = None,
                     manifest: dict | None = None, event: str = "save", arm: str | None = None,
                     compare_against: dict[str, str] | None = None, **extra) -> dict[str, Any]:
@@ -785,6 +837,7 @@ def save_and_verify(model_obj, tokenizer, out: Path, run_dir: Path | None = None
     try:
         save_meta = _save_pretrained_safe(model_obj, staging)
         tokenizer.save_pretrained(staging)
+        _preserve_processor_files(model_obj, staging)
     except Exception as exc:
         info = verify_artifact(staging)
         info["hashes"] = artifact_hashes(staging)
