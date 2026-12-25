@@ -323,3 +323,231 @@ def test_save_and_verify_replaces_stale_single_file_and_zero_byte_remnants(tmp_p
         pass
     assert {p.name for p in out.iterdir()} == present
     assert [p.name for p in tmp_path.iterdir() if p.name.startswith(".artifacts.")] == []
+
+
+def test_save_and_verify_offloaded_moe_model_saves_and_reloads(tmp_path):
+    """Issue #1375: an offloaded MoE model (hf_device_map containing 'cpu') saves cleanly with weight conversion
+    reverted and reloads identically."""
+    import torch
+    from accelerate import dispatch_model
+    from transformers import AutoModelForCausalLM, Lfm2MoeConfig, Lfm2MoeForCausalLM
+
+    cfg = Lfm2MoeConfig(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        moe_intermediate_size=32,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        num_experts=4,
+        num_experts_per_tok=2,
+        num_dense_layers=0,
+        layer_types=["full_attention", "full_attention"],
+    )
+    model = Lfm2MoeForCausalLM(cfg).to(torch.bfloat16)
+    with torch.no_grad():
+        model.model.layers[0].feed_forward.experts.down_proj.fill_(0.25)
+    dmap = {
+        "model.embed_tokens": "cpu",
+        "model.layers.0": "cpu",
+        "model.layers.1": "cpu",
+        "model.embedding_norm": "cpu",
+        "lm_head": "cpu",
+    }
+    model = dispatch_model(model, device_map=dmap)
+    manifest_mod.init_manifest(tmp_path, model="lfm2_moe", config="c")
+    manifest = manifest_mod.load(tmp_path)
+
+    out = tmp_path / "artifacts"
+    info = save_and_verify(model, FakeWriter({"tokenizer_config.json": "{}"}), out, tmp_path, manifest)
+    assert info["ok"], info
+    reloaded = AutoModelForCausalLM.from_pretrained(out, dtype=torch.bfloat16)
+    diff = (reloaded.model.layers[0].feed_forward.experts.down_proj - 0.25).abs().max().item()
+    assert diff == 0.0
+    event = manifest_mod.load(tmp_path)["events"][-1]
+    assert event["status"] == "ok"
+    assert "save_original_format" not in event["details"]
+
+
+def test_save_and_verify_retries_shard_size_and_falls_back_to_non_original_format(tmp_path, capsys):
+    """Issue #1375: on weight-conversion revert RuntimeError, save_and_verify cleans staging, retries shard sizes
+    while preserving original format, and falls back to save_original_format=False only if all shard sizes fail."""
+    wc_msg = (
+        "We could not revert some weight conversions because of offlading, and several weights needed for a single "
+        "conversion operation living in different shard files."
+    )
+
+    class ShardSensitiveOffloadedWriter:
+        hf_device_map = {"model.layers.0": 0, "model.layers.1": "cpu"}
+
+        def __init__(self, succeed_on_shard=None, succeed_on_non_orig=False):
+            self.calls = []
+            self.succeed_on_shard = succeed_on_shard
+            self.succeed_on_non_orig = succeed_on_non_orig
+
+        def save_pretrained(self, out, safe_serialization=True, max_shard_size="50GB", save_original_format=True,
+                            state_dict=None):
+            self.calls.append((max_shard_size, save_original_format))
+            out = Path(out)
+            out.mkdir(parents=True, exist_ok=True)
+            if save_original_format and max_shard_size != self.succeed_on_shard:
+                (out / "partial.safetensors").write_text("", encoding="utf-8")
+                raise RuntimeError(wc_msg)
+            if not save_original_format and not self.succeed_on_non_orig:
+                raise RuntimeError(wc_msg)
+            (out / "model.safetensors").write_text("weights" * 4, encoding="utf-8")
+            (out / "config.json").write_text("{}", encoding="utf-8")
+
+    # 1. Succeeds when shard size changes (keeps save_original_format=True).
+    r1 = tmp_path / "r1"
+    manifest_mod.init_manifest(r1, model="m", config="c")
+    m1 = manifest_mod.load(r1)
+    w1 = ShardSensitiveOffloadedWriter(succeed_on_shard="10GB")
+    info1 = save_and_verify(w1, FakeWriter({"tokenizer_config.json": "{}"}), r1 / "artifacts", r1, m1)
+    assert info1["ok"], info1
+    assert w1.calls == [("5GB", True), ("10GB", True)]
+    assert not (r1 / "artifacts" / "partial.safetensors").exists()
+    ev1 = manifest_mod.load(r1)["events"][-1]
+    assert ev1["status"] == "ok" and "save_original_format" not in ev1["details"]
+
+    # 2. All original-format shard sizes fail -> falls back to save_original_format=False and records it.
+    r2 = tmp_path / "r2"
+    manifest_mod.init_manifest(r2, model="m", config="c")
+    m2 = manifest_mod.load(r2)
+    w2 = ShardSensitiveOffloadedWriter(succeed_on_shard=None, succeed_on_non_orig=True)
+    info2 = save_and_verify(w2, FakeWriter({"tokenizer_config.json": "{}"}), r2 / "artifacts", r2, m2)
+    assert info2["ok"], info2
+    assert w2.calls[-1] == ("5GB", False)
+    assert not (r2 / "artifacts" / "partial.safetensors").exists()
+    assert "save_original_format=False" in capsys.readouterr().err
+    ev2 = manifest_mod.load(r2)["events"][-1]
+    assert ev2["status"] == "ok" and ev2["details"]["save_original_format"] is False
+    assert "save_fallback_reason" in ev2["details"]
+
+
+def test_save_and_verify_stages_cuda_state_dict_to_cpu_only_when_ram_allows(tmp_path, monkeypatch):
+    """Issue #1375: GPU tensors are staged to CPU before save_pretrained when host RAM allows, and skipped
+    when staging would exceed host/cgroup RAM."""
+    import torch
+    from ablator import artifacts as artifacts_mod
+
+    class TinyModule(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w = torch.nn.Parameter(torch.ones(4, 4))
+            self.seen_kwargs = []
+
+        def save_pretrained(self, out, safe_serialization=True, max_shard_size="50GB",
+                            save_original_format=True, state_dict=None):
+            self.seen_kwargs.append({"max_shard_size": max_shard_size, "has_state_dict": state_dict is not None})
+            out = Path(out)
+            out.mkdir(parents=True, exist_ok=True)
+            (out / "model.safetensors").write_text("weights" * 4, encoding="utf-8")
+            (out / "config.json").write_text("{}", encoding="utf-8")
+
+    # Simulate 10 GiB of CUDA weights with plenty of RAM (40 GiB) -> stages CPU state_dict.
+    monkeypatch.setattr(artifacts_mod, "_model_cuda_bytes", lambda _m: 10 << 30)
+    monkeypatch.setattr("ablator.cuda_oom._host_bytes_free", lambda: 40 << 30)
+    mod1 = TinyModule()
+    info1 = save_and_verify(mod1, FakeWriter({}), tmp_path / "a1")
+    assert info1["ok"] and mod1.seen_kwargs == [{"max_shard_size": "50GB", "has_state_dict": True}]
+
+    # Simulate 29 GiB of CUDA weights with only 14 GiB free RAM -> does not stage whole state_dict on CPU.
+    monkeypatch.setattr(artifacts_mod, "_model_cuda_bytes", lambda _m: 29 << 30)
+    monkeypatch.setattr("ablator.cuda_oom._host_bytes_free", lambda: 14 << 30)
+    mod2 = TinyModule()
+    mod2.hf_device_map = {"w": 0, "other": "cpu"}
+    info2 = save_and_verify(mod2, FakeWriter({}), tmp_path / "a2")
+    assert info2["ok"] and mod2.seen_kwargs == [{"max_shard_size": "5GB", "has_state_dict": False}]
+
+
+def test_save_and_verify_retries_on_oom_and_cleans_staging(tmp_path, monkeypatch):
+    """Issue #1375: a CUDA OOM (or weight-conversion RuntimeError wrapping a CUDA OOM) retries with bounded
+    shards after clearing staging and succeeds without logging a spurious error event."""
+    import torch
+    from ablator import artifacts as artifacts_mod
+
+    class OomOnceModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w = torch.nn.Parameter(torch.ones(2, 2))
+            self.calls = 0
+
+        def save_pretrained(self, out, safe_serialization=True, max_shard_size="50GB",
+                            save_original_format=True, state_dict=None):
+            self.calls += 1
+            out = Path(out)
+            out.mkdir(parents=True, exist_ok=True)
+            if self.calls == 1:
+                (out / "junk.safetensors").write_text("", encoding="utf-8")
+                raise torch.cuda.OutOfMemoryError("CUDA out of memory. Tried to allocate 224.00 MiB.")
+            (out / "model.safetensors").write_text("weights" * 4, encoding="utf-8")
+            (out / "config.json").write_text("{}", encoding="utf-8")
+
+    monkeypatch.setattr(artifacts_mod, "_model_cuda_bytes", lambda _m: 20 << 30)
+    monkeypatch.setattr("ablator.cuda_oom._host_bytes_free", lambda: 10 << 30)
+    manifest_mod.init_manifest(tmp_path, model="m", config="c")
+    manifest = manifest_mod.load(tmp_path)
+    mod = OomOnceModel()
+    info = save_and_verify(mod, FakeWriter({}), tmp_path / "artifacts", tmp_path, manifest)
+    assert info["ok"] and mod.calls == 2
+    assert not (tmp_path / "artifacts" / "junk.safetensors").exists()
+    events = [e for e in manifest_mod.load(tmp_path)["events"] if e["event"] == "save"]
+    assert len(events) == 1 and events[0]["status"] == "ok"
+
+
+def test_cpu_revert_weight_conversion_context_restores_original():
+    """Issue #1375: _cpu_revert_weight_conversion_context wraps transformers.modeling_utils.revert_weight_conversion
+    and restores it even if the body raises."""
+    from transformers import modeling_utils
+    from ablator.artifacts import _cpu_revert_weight_conversion_context
+
+    orig = modeling_utils.revert_weight_conversion
+    with _cpu_revert_weight_conversion_context():
+        assert modeling_utils.revert_weight_conversion is not orig
+    assert modeling_utils.revert_weight_conversion is orig
+
+    try:
+        with _cpu_revert_weight_conversion_context():
+            assert modeling_utils.revert_weight_conversion is not orig
+            raise ValueError("boom")
+    except ValueError:
+        pass
+    assert modeling_utils.revert_weight_conversion is orig
+
+
+def test_release_runtime_buffers_frees_hot_and_staging_without_unpinning():
+    """Issue #1375: release_runtime_buffers releases hot experts and staging pools while keeping pinned CPU
+    parameters intact for save_pretrained."""
+    import torch
+    from ablator.expert_offload import _DeviceStagingPool, _ModuleHotExperts, release_runtime_buffers
+
+    class FakeExpert(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.down_proj = torch.nn.Parameter(torch.ones(4, 2, 2), requires_grad=False)
+
+    mod = FakeExpert()
+    pool = _DeviceStagingPool(torch.device("cpu"), 1024)
+    assert pool.total_bytes > 0
+    mod._ablator_pinned = {"device": torch.device("cpu"), "names": ["down_proj"]}
+    mod._ablator_staging = pool
+    mod._ablator_hot = _ModuleHotExperts(
+        mod,
+        torch.device("cpu"),
+        ["down_proj"],
+        4,
+        [0, 1],
+    )
+    parent = torch.nn.Module()
+    parent.expert = mod
+    parent._ablator_staging_pools = {torch.device("cpu"): pool}
+
+    rec = release_runtime_buffers(parent)
+    assert rec["hot_bytes"] > 0 and rec["staging_bytes"] > 0
+    assert mod._ablator_hot is None
+    assert pool.total_bytes == 0
+    # Pinned metadata and CPU parameter remain intact for saving.
+    assert hasattr(mod, "_ablator_pinned")
+    assert mod.down_proj.device.type == "cpu" and mod.down_proj.shape == (4, 2, 2)

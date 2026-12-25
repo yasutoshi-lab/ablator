@@ -13,12 +13,17 @@ package.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+import gc
 import hashlib
+import inspect
 import json
 import os
 from pathlib import Path
 import shutil
+import sys
 import tempfile
+import threading
 from typing import Any
 import uuid
 
@@ -302,6 +307,273 @@ def check_message(path: Path, expected: dict[str, int] | None = None,
     return f"artifact incomplete ({'; '.join(parts)}) — {info['path']}"
 
 
+_OFFLOAD_DEFAULT_MAX_SHARD_SIZE = "5GB"
+_OFFLOAD_SHARD_BYTES = 5 * (1 << 30)
+_FALLBACK_MAX_CPU_WITHOUT_HOST_READ = 8 * (1 << 30)
+_REVERT_PATCH_LOCK = threading.Lock()
+
+
+def _supports_save_kwarg(fn: Any, name: str) -> bool:
+    """True if `fn` accepts keyword argument `name` (or `**kwargs`)."""
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(p.name == name or p.kind is inspect.Parameter.VAR_KEYWORD for p in params)
+
+
+def _is_offloaded_model(model_obj: Any) -> bool:
+    """True when `model_obj` has CPU/disk offload entries in `hf_device_map`, pinned experts, or offloading hooks."""
+    device_map = getattr(model_obj, "hf_device_map", None)
+    if isinstance(device_map, dict) and any(str(v) in ("cpu", "disk") for v in device_map.values()):
+        return True
+    if hasattr(model_obj, "modules") and callable(model_obj.modules):
+        try:
+            for mod in model_obj.modules():
+                if hasattr(mod, "_ablator_pinned"):
+                    return True
+                hook = getattr(mod, "_hf_hook", None)
+                if hook is not None and getattr(hook, "offload", False):
+                    return True
+                for sub in getattr(hook, "hooks", ()) or ():
+                    if getattr(sub, "offload", False):
+                        return True
+        except Exception:  # noqa: BLE001
+            return False
+    return False
+
+
+def _model_cuda_bytes(model_obj: Any) -> int:
+    """Total bytes of unique CUDA parameter/buffer storages held by `model_obj`."""
+    try:
+        import torch
+    except ImportError:
+        return 0
+    if not isinstance(model_obj, torch.nn.Module):
+        return 0
+    seen: set[tuple[int | None, int]] = set()
+    total = 0
+    for tensor in (*model_obj.parameters(), *model_obj.buffers()):
+        if not isinstance(tensor, torch.Tensor) or tensor.device.type != "cuda":
+            continue
+        key = (tensor.device.index, tensor.data_ptr())
+        if key in seen:
+            continue
+        seen.add(key)
+        total += tensor.numel() * tensor.element_size()
+    return total
+
+
+def _can_pass_state_dict(model_obj: Any) -> bool:
+    """True when `model_obj.save_pretrained` can safely receive a pre-built CPU `state_dict`."""
+    try:
+        import torch
+    except ImportError:
+        return False
+    if not isinstance(model_obj, torch.nn.Module):
+        return False
+    if getattr(model_obj, "hf_quantizer", None) is not None:
+        return False
+    if getattr(model_obj, "_hf_peft_config_loaded", False):
+        return False
+    if getattr(model_obj, "_tp_size", None) is not None:
+        return False
+    if getattr(getattr(model_obj, "config", None), "distributed_config", None) is not None:
+        return False
+    return _supports_save_kwarg(model_obj.save_pretrained, "state_dict")
+
+
+def _can_stage_state_dict_on_cpu(cuda_bytes: int) -> bool:
+    """True when copying `cuda_bytes` of GPU tensors to CPU RAM leaves safe host/cgroup headroom (issue #1375)."""
+    if cuda_bytes <= 0:
+        return False
+    try:
+        from .cuda_oom import _host_bytes_free
+
+        host_free = _host_bytes_free()
+    except Exception:  # noqa: BLE001
+        host_free = None
+    if host_free is None:
+        return cuda_bytes <= _FALLBACK_MAX_CPU_WITHOUT_HOST_READ
+    working_headroom = min(cuda_bytes, _OFFLOAD_SHARD_BYTES)
+    return cuda_bytes + working_headroom < int(host_free * 0.85)
+
+
+def _build_cpu_state_dict(model_obj: Any) -> dict[str, Any]:
+    """Copy only CUDA tensors in `model_obj.state_dict()` to CPU, keeping CPU and `meta` tensors untouched."""
+    import torch
+
+    raw = model_obj.state_dict()
+    cpu_sd: dict[str, Any] = {}
+    for key in list(raw.keys()):
+        tensor = raw.pop(key)
+        if isinstance(tensor, torch.Tensor) and tensor.device.type == "cuda":
+            cpu_sd[key] = tensor.detach().to("cpu")
+        else:
+            cpu_sd[key] = tensor
+    return cpu_sd
+
+
+def _free_gpu_cache() -> None:
+    gc.collect()
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except ImportError:
+        pass
+
+
+def _prepare_model_for_save(model_obj: Any) -> None:
+    """Release inference-only GPU buffers and CUDA allocator cache before `save_pretrained` (issue #1375)."""
+    try:
+        from .expert_offload import release_runtime_buffers
+
+        release_runtime_buffers(model_obj)
+    except Exception:  # noqa: BLE001 - best-effort cleanup
+        pass
+    _free_gpu_cache()
+
+
+def _clean_staging(staging: Path) -> None:
+    """Remove partial files left by a failed `save_pretrained` attempt before retrying in `staging`."""
+    for child in list(staging.iterdir()):
+        if child.is_dir():
+            shutil.rmtree(child, ignore_errors=True)
+        else:
+            try:
+                child.unlink()
+            except OSError:
+                pass
+
+
+@contextmanager
+def _cpu_revert_weight_conversion_context():
+    """Ensure transformers' `revert_weight_conversion` operates on CPU tensors so weight splitting/chunking never
+    allocates temporary buffers on a full GPU during `save_pretrained` (issue #1375)."""
+    try:
+        import torch
+        from transformers import modeling_utils
+    except ImportError:
+        yield
+        return
+    orig = getattr(modeling_utils, "revert_weight_conversion", None)
+    if not callable(orig):
+        yield
+        return
+
+    def _cpu_revert(model, state_dict):
+        if isinstance(state_dict, dict):
+            has_cuda = any(isinstance(v, torch.Tensor) and v.device.type == "cuda" for v in state_dict.values())
+            if has_cuda:
+                state_dict = {
+                    k: (v.detach().to("cpu") if isinstance(v, torch.Tensor) and v.device.type == "cuda" else v)
+                    for k, v in state_dict.items()
+                }
+        return orig(model, state_dict)
+
+    with _REVERT_PATCH_LOCK:
+        modeling_utils.revert_weight_conversion = _cpu_revert
+        try:
+            yield
+        finally:
+            modeling_utils.revert_weight_conversion = orig
+
+
+def _save_pretrained_safe(model_obj: Any, staging: Path) -> dict[str, Any]:
+    """Save `model_obj` into `staging` safely across GPU-only and offloaded MoE models (issue #1375).
+
+    Prevents pre-save CUDA OOM inside transformers 5.x `revert_weight_conversion` (which otherwise allocates
+    unsplit/contiguous copies on GPU and, on offloaded models, wraps the OOM in a misleading weight-conversion
+    `RuntimeError`), bounds per-shard memory on offloaded saves, and retries with alternative shard sizes or
+    `save_original_format=False` if shard boundaries split a multi-tensor weight conversion.
+    """
+    is_offloaded = _is_offloaded_model(model_obj)
+    cuda_bytes = _model_cuda_bytes(model_obj)
+    if not is_offloaded and cuda_bytes == 0:
+        model_obj.save_pretrained(staging, safe_serialization=True)
+        return {}
+
+    from .cuda_oom import caused_by_cuda_oom, is_weight_conversion_save_error
+
+    _prepare_model_for_save(model_obj)
+
+    supports_state_dict = _can_pass_state_dict(model_obj)
+    supports_max_shard = _supports_save_kwarg(model_obj.save_pretrained, "max_shard_size")
+    supports_orig_fmt = _supports_save_kwarg(model_obj.save_pretrained, "save_original_format")
+    can_cpu_sd = supports_state_dict and _can_stage_state_dict_on_cpu(cuda_bytes)
+
+    def _run_attempt(max_shard_size: str | None, *, use_cpu_sd: bool,
+                     save_original_format: bool | None) -> None:
+        kwargs: dict[str, Any] = {"safe_serialization": True}
+        if max_shard_size is not None and supports_max_shard:
+            kwargs["max_shard_size"] = max_shard_size
+        if save_original_format is not None and supports_orig_fmt:
+            kwargs["save_original_format"] = save_original_format
+        if use_cpu_sd and supports_state_dict:
+            kwargs["state_dict"] = _build_cpu_state_dict(model_obj)
+        with _cpu_revert_weight_conversion_context():
+            model_obj.save_pretrained(staging, **kwargs)
+
+    initial_shard = _OFFLOAD_DEFAULT_MAX_SHARD_SIZE if (is_offloaded and supports_max_shard) else None
+    tried: set[tuple[str | None, bool, bool | None]] = {(initial_shard, can_cpu_sd, None)}
+
+    try:
+        _run_attempt(initial_shard, use_cpu_sd=can_cpu_sd, save_original_format=None)
+        return {}
+    except Exception as exc:
+        last_exc: Exception = exc
+
+    is_wc = is_weight_conversion_save_error(last_exc)
+    inner_exc = last_exc.__cause__ or last_exc.__context__
+    is_oom = caused_by_cuda_oom(last_exc) or (is_wc and inner_exc is not None and caused_by_cuda_oom(inner_exc))
+    if not (is_wc or is_oom):
+        raise last_exc
+
+    # Build ordered retry plan: prefer keeping `save_original_format=True` (via CPU staging / shard-size
+    # adjustment) before falling back to `save_original_format=False`.
+    _free_gpu_cache()
+    can_cpu_sd_now = supports_state_dict and _can_stage_state_dict_on_cpu(cuda_bytes)
+    plan: list[tuple[str | None, bool, bool | None]] = []
+    if is_oom:
+        if can_cpu_sd_now and not can_cpu_sd:
+            plan.append((initial_shard, True, None))
+        if supports_max_shard:
+            for shard in ("5GB", "2GB"):
+                plan.append((shard, can_cpu_sd_now, None))
+    if is_wc:
+        if supports_max_shard:
+            # When the whole state_dict fits in CPU RAM, a 50GB single shard eliminates shard boundaries altogether.
+            shard_candidates = ("50GB", "10GB", "2GB") if can_cpu_sd_now else ("10GB", "2GB")
+            for shard in shard_candidates:
+                plan.append((shard, can_cpu_sd_now, None))
+        if supports_orig_fmt:
+            plan.append((initial_shard, can_cpu_sd_now, False))
+
+    for shard_size, use_cpu_sd, orig_fmt in plan:
+        key = (shard_size, use_cpu_sd, orig_fmt)
+        if key in tried:
+            continue
+        tried.add(key)
+        _clean_staging(staging)
+        _free_gpu_cache()
+        try:
+            _run_attempt(shard_size, use_cpu_sd=use_cpu_sd, save_original_format=orig_fmt)
+        except Exception as exc:
+            last_exc = exc
+            if not (is_weight_conversion_save_error(exc) or caused_by_cuda_oom(exc)):
+                raise
+            continue
+        if orig_fmt is False:
+            reason = f"weight conversion revert failed during save_pretrained; fell back to save_original_format=False ({last_exc})"
+            print(f"WARNING: {reason} (issue #1375)", file=sys.stderr)
+            return {"save_original_format": False, "save_fallback_reason": reason}
+        return {}
+
+    raise last_exc
+
+
 def save_and_verify(model_obj, tokenizer, out: Path, run_dir: Path | None = None,
                     manifest: dict | None = None, event: str = "save", arm: str | None = None,
                     compare_against: dict[str, str] | None = None, **extra) -> dict[str, Any]:
@@ -334,8 +606,9 @@ def save_and_verify(model_obj, tokenizer, out: Path, run_dir: Path | None = None
     # Stage into a clean sibling temporary directory, verify, then atomically swap into `out` so stale files
     # from previous runs (single-file vs sharded weights, extra shards, 0-byte remnants) never survive (#1270).
     staging = Path(tempfile.mkdtemp(prefix=f".{out.name}.tmp.", dir=str(out.parent)))
+    save_meta: dict[str, Any] = {}
     try:
-        model_obj.save_pretrained(staging, safe_serialization=True)
+        save_meta = _save_pretrained_safe(model_obj, staging)
         tokenizer.save_pretrained(staging)
     except Exception as exc:
         info = verify_artifact(staging)
@@ -371,5 +644,5 @@ def save_and_verify(model_obj, tokenizer, out: Path, run_dir: Path | None = None
         append_event(run_dir, manifest, event, status="ok" if info["ok"] else "error",
                      path=str(out), sizes=info["sizes"], hashes=info["hashes"], empty=info["empty"],
                      missing=info["missing"], arm=arm, ablator_commit=ablator_commit(),
-                     **comparison(compare_against, info["hashes"], event), **extra)
+                     **comparison(compare_against, info["hashes"], event), **save_meta, **extra)
     return info

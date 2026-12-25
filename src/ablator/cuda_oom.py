@@ -160,6 +160,12 @@ class BatchSearchOutOfMemory(RuntimeError):
     """The batch-size search measured no size because every size it tried ran out of GPU memory (issue #1349)."""
 
 
+def is_weight_conversion_save_error(exc: BaseException) -> bool:
+    """True when transformers' `save_pretrained` raised its weight-conversion revert RuntimeError on an offloaded
+    model (issue #1375)."""
+    return isinstance(exc, RuntimeError) and "could not revert some weight conversions" in str(exc).lower()
+
+
 def is_cuda_oom(exc: BaseException) -> bool:
     """A CUDA allocation the card could not make, as torch raises it, or a GPU-only load that did not fit."""
     if isinstance(exc, (GpuOnlyLoadDoesNotFit, BatchSearchOutOfMemory)):
@@ -174,9 +180,15 @@ def caused_by_cuda_oom(exc: BaseException) -> bool:
     """The failure is a CUDA out of memory or was raised while handling one (`__cause__` / `__context__`).
 
     Only the exception that ended the phase is read: an out of memory a phase absorbed earlier (a batch halved) and
-    a later failure of another kind are not tied together (PR #1352 codex review round 5)."""
+    a later failure of another kind are not tied together (PR #1352 codex review round 5).
+
+    transformers' `save_pretrained` wraps any failure inside per-shard `revert_weight_conversion` in a generic
+    `RuntimeError("We could not revert some weight conversions because of offlading...")`; that save error is not
+    treated as `EXIT_CUDA_OOM` so a save-format failure is never misclassified as a retryable OOM (issue #1375)."""
     seen: set[int] = set()
     while exc is not None and id(exc) not in seen:
+        if is_weight_conversion_save_error(exc):
+            return False
         if is_cuda_oom(exc):
             return True
         seen.add(id(exc))

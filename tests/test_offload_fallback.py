@@ -751,3 +751,46 @@ def test_run_sh_disallows_disk_offload_by_default_and_allows_on_flag(tmp_path):
                 env={**base_env, cuda_oom.ALLOW_DISK_OFFLOAD_ENV: "1"})
     assert p3.returncode == 0, p3.stdout + p3.stderr
     assert _calls(log) == ["no_disk=1|allow_disk=", "no_disk=|allow_disk=1", "no_disk=|allow_disk=1"]
+
+
+def test_weight_conversion_save_error_is_not_classified_as_cuda_oom(monkeypatch):
+    """Issue #1375: transformers' per-shard weight-conversion revert RuntimeError is not EXIT_CUDA_OOM even when
+    its implicit `__context__` is an OutOfMemoryError."""
+    msg = (
+        "We could not revert some weight conversions because of offlading, and several weights needed for a single "
+        "conversion operation living in different shard files. Try reducing `max_shard_size` a bit, or worst case "
+        "set `save_original_format=False`."
+    )
+    plain = RuntimeError(msg)
+    assert cuda_oom.is_weight_conversion_save_error(plain)
+    assert not cuda_oom.caused_by_cuda_oom(plain)
+
+    wrapped = None
+    try:
+        try:
+            raise torch.cuda.OutOfMemoryError("CUDA out of memory. Tried to allocate 224.00 MiB.")
+        except Exception:
+            raise RuntimeError(msg)
+    except RuntimeError as exc:
+        wrapped = exc
+    assert wrapped is not None
+    assert cuda_oom.is_weight_conversion_save_error(wrapped)
+    assert not cuda_oom.caused_by_cuda_oom(wrapped)
+
+    # Non-save wrappers around a CUDA OOM still classify as CUDA OOM (PR #1352 codex round 5).
+    normal_wrapped = None
+    try:
+        try:
+            raise torch.cuda.OutOfMemoryError("CUDA out of memory.")
+        except Exception as inner:
+            raise RuntimeError("step failed") from inner
+    except RuntimeError as exc:
+        normal_wrapped = exc
+    assert normal_wrapped is not None and cuda_oom.caused_by_cuda_oom(normal_wrapped)
+
+    def boom(args):
+        raise wrapped
+
+    monkeypatch.setattr(cli, "cmd_report", boom)
+    with pytest.raises(RuntimeError, match="could not revert some weight conversions"):
+        cli.main(["report", "--from-run", "r"])
