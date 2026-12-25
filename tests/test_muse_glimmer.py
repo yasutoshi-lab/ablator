@@ -167,10 +167,12 @@ def test_muse_glimmer_postnorm_unit_offset_and_input_gain(tmp_path, tiny_model_a
     assert diff == 0.0
 
 
-def test_preserve_processor_files_fetches_from_hub_for_muse_glimmer(tmp_path, monkeypatch):
-    """PR #1379 Round 2 (codex P1): Hub-loaded MuseGlimmer models copy processor_config.json from the pinned
-    revision into the saved artifact, while non-multimodal Hub models make no Hub calls."""
+def test_preserve_processor_files_fetches_from_hub_and_fails_on_transport_error(tmp_path, monkeypatch):
+    """PR #1379 Rounds 2-3 (codex P1, agy P2): Hub-loaded MuseGlimmer models copy processor_config.json from the
+    pinned revision while skipping only confirmed 404/EntryNotFoundError, fail fast on offline/transport errors or
+    missing local source dirs without discarding written weights, and make no Hub calls for text-only models."""
     import huggingface_hub
+    from huggingface_hub.utils import EntryNotFoundError, LocalEntryNotFoundError
 
     cached_proc = tmp_path / "cached_processor_config.json"
     cached_proc.write_text('{"processor_class": "MuseGlimmerProcessor"}\n', encoding="utf-8")
@@ -180,7 +182,7 @@ def test_preserve_processor_files_fetches_from_hub_for_muse_glimmer(tmp_path, mo
         calls.append((repo_id, filename, revision))
         if filename == "processor_config.json":
             return str(cached_proc)
-        raise FileNotFoundError(filename)
+        raise EntryNotFoundError(f"404: {filename}")
 
     monkeypatch.setattr(huggingface_hub, "hf_hub_download", fake_download)
 
@@ -190,23 +192,56 @@ def test_preserve_processor_files_fetches_from_hub_for_muse_glimmer(tmp_path, mo
         _ablator_revision="4bc2b4050e6e",
         config=SimpleNamespace(model_type="muse_glimmer"),
     )
+    resolved = artifacts._collect_processor_files(mg_model)
     staging = tmp_path / "staging"
     staging.mkdir()
-    copied = artifacts._preserve_processor_files(mg_model, staging)
+    copied = artifacts._copy_processor_files(resolved, staging)
     assert copied == ["processor_config.json"]
     assert (staging / "processor_config.json").read_text(encoding="utf-8") == cached_proc.read_text(encoding="utf-8")
     assert ("meta-models/Muse-Glimmer-1.5-30B", "processor_config.json", "4bc2b4050e6e") in calls
 
+    # Non-404 error (e.g., offline / transient Hub failure) fails fast before save_pretrained runs.
+    monkeypatch.setattr(
+        huggingface_hub,
+        "hf_hub_download",
+        lambda *_a, **_k: (_ for _ in ()).throw(LocalEntryNotFoundError("offline")),
+    )
+    save_called = False
+
+    class _FailFastWriter:
+        _ablator_loader_class = "AutoModelForImageTextToText"
+        _ablator_source = "meta-models/Muse-Glimmer-1.5-30B"
+        _ablator_revision = "4bc2b4050e6e"
+        config = SimpleNamespace(model_type="muse_glimmer")
+
+        def save_pretrained(self, out, *args, **kwargs):
+            nonlocal save_called
+            save_called = True
+
+    with pytest.raises(RuntimeError, match="failed to fetch multimodal processor file"):
+        artifacts.save_and_verify(_FailFastWriter(), SimpleNamespace(save_pretrained=lambda *_a, **_k: None), tmp_path / "out_fail")
+    assert save_called is False
+
+    # Missing local source dir raises FileNotFoundError instead of falling through to hf_hub_download.
+    missing_local = SimpleNamespace(
+        _ablator_loader_class="AutoModelForImageTextToText",
+        _ablator_source=str(tmp_path / "deleted-local-model"),
+        _ablator_revision=None,
+        config=SimpleNamespace(model_type="muse_glimmer"),
+    )
+    with pytest.raises(FileNotFoundError, match="multimodal processor source directory not found"):
+        artifacts._collect_processor_files(missing_local)
+
+    # Non-multimodal Hub model makes no Hub calls.
     calls.clear()
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", fake_download)
     llama_model = SimpleNamespace(
         _ablator_loader_class="AutoModelForCausalLM",
         _ablator_source="meta-llama/Llama-3-8B",
         _ablator_revision="deadbeef",
         config=SimpleNamespace(model_type="llama"),
     )
-    staging2 = tmp_path / "staging2"
-    staging2.mkdir()
-    assert artifacts._preserve_processor_files(llama_model, staging2) == []
+    assert artifacts._collect_processor_files(llama_model) == {}
     assert calls == []
 
 

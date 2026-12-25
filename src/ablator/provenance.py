@@ -518,10 +518,13 @@ def load_artifact_model(source: Path | str, *, device: str, dtype: torch.dtype =
             kwargs["offload_folder"] = folder
     auto_cls, loader_name = _auto_model_loader_for_path(artifact)
     model = load_checked(lambda: auto_cls.from_pretrained(str(artifact), **kwargs), gpu_only)
+    from .artifacts import resolve_processor_files
+
     try:
         model._ablator_loader_class = loader_name
         model._ablator_source = str(artifact)
         model._ablator_revision = None
+        model._ablator_processor_files = resolve_processor_files(artifact, allow_hub=False)
     except AttributeError:
         pass
     model.eval()
@@ -1047,10 +1050,16 @@ def load_model_and_tokenizer(
     auto_cls, loader_name = _auto_model_loader_for_config(config)
     model = load_checked(lambda: auto_cls.from_pretrained(
         source, revision=revision, dtype=dtype, **kwargs), gpu_only)
+    from .artifacts import resolve_processor_files
+
+    proc_files = resolve_processor_files(
+        source, revision=revision, allow_hub=(loader_name == "AutoModelForImageTextToText")
+    )
     try:
         model._ablator_loader_class = loader_name
         model._ablator_source = str(source)
         model._ablator_revision = revision
+        model._ablator_processor_files = proc_files
     except AttributeError:
         pass
     model.eval()
