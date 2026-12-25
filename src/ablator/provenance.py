@@ -1052,14 +1052,21 @@ def load_model_and_tokenizer(
         source, revision=revision, dtype=dtype, **kwargs), gpu_only)
     from .artifacts import resolve_processor_files
 
-    proc_files = resolve_processor_files(
-        source, revision=revision, allow_hub=(loader_name == "AutoModelForImageTextToText")
-    )
+    # Best-effort prefetch of processor side files at load time so read-only commands (provenance, extract, eval)
+    # still work offline when a model is cached without processor files; save_and_verify enforces completeness when
+    # writing an artifact (PR #1379 codex and agy review round 4).
+    try:
+        proc_files: dict[str, Path] | None = resolve_processor_files(
+            source, revision=revision, allow_hub=(loader_name == "AutoModelForImageTextToText")
+        )
+    except Exception:  # noqa: BLE001
+        proc_files = None
     try:
         model._ablator_loader_class = loader_name
         model._ablator_source = str(source)
         model._ablator_revision = revision
-        model._ablator_processor_files = proc_files
+        if proc_files is not None:
+            model._ablator_processor_files = proc_files
     except AttributeError:
         pass
     model.eval()

@@ -789,18 +789,27 @@ def _is_hub_not_found(exc: BaseException) -> bool:
     return False
 
 
+def _hf_offline_enabled() -> bool:
+    return (os.environ.get("HF_HUB_OFFLINE") or "").strip() == "1" or (
+        os.environ.get("TRANSFORMERS_OFFLINE") or ""
+    ).strip() == "1"
+
+
 def resolve_processor_files(
     source: Path | str,
     revision: str | None = None,
     *,
     allow_hub: bool = False,
 ) -> dict[str, Path]:
-    """Resolve multimodal processor side files for `source` to local file paths (issue #1378, PR #1379 rounds 2-3).
+    """Resolve multimodal processor side files for `source` to local file paths (issue #1378, PR #1379 rounds 2-4).
 
     - When `source` is an existing directory, returns any present files from `_PROCESSOR_SIDE_FILES`.
-    - When `allow_hub=True` and `source` is a Hub repo id, downloads/resolves each file at `revision`, skipping
-      only confirmed 404 / `EntryNotFoundError` misses and raising on offline/auth/transport failures so a save
-      never silently succeeds without required multimodal processor files.
+    - When `allow_hub=True` and `source` is a Hub repo id:
+      - In offline mode (`HF_HUB_OFFLINE=1` or `TRANSFORMERS_OFFLINE=1`), reads whichever candidate files exist in
+        the local Hub cache so absent optional files never fail offline runs, and raises only if no processor file
+        is cached at all.
+      - In online mode, resolves each candidate at `revision`, skipping only confirmed 404 / `EntryNotFoundError`
+        misses and raising on offline/auth/transport failures so a save never silently omits required processor files.
     """
     source_str = str(source)
     source_path = Path(source_str)
@@ -821,6 +830,26 @@ def resolve_processor_files(
         )
 
     from huggingface_hub import hf_hub_download
+    from huggingface_hub.utils import LocalEntryNotFoundError
+
+    if _hf_offline_enabled():
+        for name in _PROCESSOR_SIDE_FILES:
+            try:
+                cached = hf_hub_download(source_str, filename=name, revision=revision, local_files_only=True)
+            except LocalEntryNotFoundError:
+                continue
+            except Exception as exc:  # noqa: BLE001
+                raise RuntimeError(
+                    f"failed to read cached multimodal processor file {name!r} for {source_str!r}: {exc}"
+                ) from exc
+            if cached and Path(cached).is_file():
+                found[name] = Path(cached)
+        if not found:
+            raise RuntimeError(
+                f"no cached multimodal processor files found offline for {source_str!r} "
+                f"(checked: {', '.join(_PROCESSOR_SIDE_FILES)})"
+            )
+        return found
 
     for name in _PROCESSOR_SIDE_FILES:
         try:

@@ -244,6 +244,28 @@ def test_preserve_processor_files_fetches_from_hub_and_fails_on_transport_error(
     assert artifacts._collect_processor_files(llama_model) == {}
     assert calls == []
 
+    # Offline mode (HF_HUB_OFFLINE=1): succeeds when at least one processor file is cached (skipping absent
+    # optional files that raise LocalEntryNotFoundError), and fails when none is cached (PR #1379 round 4).
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+
+    def fake_offline_download(repo_id, filename, revision=None, local_files_only=False):
+        assert local_files_only is True
+        if filename == "processor_config.json":
+            return str(cached_proc)
+        raise LocalEntryNotFoundError(f"not cached: {filename}")
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", fake_offline_download)
+    offline_resolved = artifacts._collect_processor_files(mg_model)
+    assert offline_resolved == {"processor_config.json": cached_proc}
+
+    monkeypatch.setattr(
+        huggingface_hub,
+        "hf_hub_download",
+        lambda *_a, **_k: (_ for _ in ()).throw(LocalEntryNotFoundError("none cached")),
+    )
+    with pytest.raises(RuntimeError, match="no cached multimodal processor files found offline"):
+        artifacts._collect_processor_files(mg_model)
+
 
 @_SKIP_NO_MUSE_GLIMMER
 def test_muse_glimmer_thinking_probe_and_failed_provenance_loader_record(
