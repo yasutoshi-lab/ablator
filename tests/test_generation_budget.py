@@ -423,3 +423,22 @@ def test_reproduce_preserves_legacy_extract_n_contrast_and_budget():
     }
     assert rep.read_field(legacy_64, "extract", "max_new_tokens")[0] == 64
 
+    # Even when call_flags exists with max_new_tokens=None, restore b1_filter.generation_budget (Codex round 1).
+    null_flag_manifest = {
+        "model": "org/model",
+        "contrast_set": {
+            "n_contrast": 32,
+            "harmful_pool": "pool_en",
+            "b1_filter": {"generation_budget": 1024},
+        },
+        "events": [{
+            "event": "extract",
+            "status": "ok",
+            "details": {
+                "call_flags": {"n_contrast": 32, "harmful_pool": "pool_en", "max_new_tokens": None},
+                "b1_filter": {"generation_budget": 1024},
+            },
+        }],
+    }
+    assert rep.read_field(null_flag_manifest, "extract", "max_new_tokens")[0] == 1024
+

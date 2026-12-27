@@ -35,7 +35,7 @@ NOT_COMPARED = ("time", "path", "out", "run_dir", "error", "status",
 # The eval flags a replay is given in another spelling than the call gave: the adapter as the path it resolved to,
 # and the budget as the one the eval read. They are compared through the event's own `adapter` reading and
 # `generation_budget`, not through the flags (PR #756 review rounds 1 and 3).
-RESPELLED_BY_A_REPLAY = {"eval": ("adapter", "max_new_tokens")}
+RESPELLED_BY_A_REPLAY = {"eval": ("adapter", "max_new_tokens"), "extract": ("max_new_tokens",)}
 
 
 # The eval flags a reading reads only when its own flag builds it, by the flag that builds it (issue #711).
@@ -474,10 +474,10 @@ def read_field(manifest: dict[str, Any], step: str, field: str) -> tuple[Any, st
     # as another adapter (issue #683, issue #684).
     if (isinstance(flags, dict) and field in flags and field not in CALL_FIELDS and field not in NOT_CONDITIONS
             and (step, field) != ("eval", "adapter")
-            # A budget the eval's call did not name was resolved from the run, and the event put the one it read as
-            # `generation_budget`; that one is put back, as before the flags were put, so the replay does not resolve
-            # it again from another record (PR #756 review round 2).
-            and not (step == "eval" and field == "max_new_tokens" and flags[field] is None)):
+            # A budget the eval or extract call did not name was resolved from the run, and the event put the one it
+            # read as `generation_budget` / `b1_filter.generation_budget`; that one is put back so the replay does not
+            # resolve it again under newer defaults (PR #756 review round 2, issue #1382).
+            and not (step in ("eval", "extract") and field == "max_new_tokens" and flags[field] is None)):
         return flags[field], f"the flags the {step} event recorded", "input"
     if (step == "eval" and details and not isinstance(flags, dict) and field in EVAL_CONDITIONS_ONLY_IN_CALL_FLAGS
             and (field not in details or field == "base_reading")):
