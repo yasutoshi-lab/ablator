@@ -25,10 +25,11 @@ def write_eval(run_dir: Path, name: str, payload: dict) -> None:
         json.dump(payload, f)
 
 
-def handed(*artifacts: str, evals: tuple[str, ...] = ()) -> list[str]:
-    """What an upload hands the hub: both cards, the artifacts, and the record files (issue #547)."""
-    return sorted([publish.REPO_CARD_NAME, "README_EN.md", *artifacts, "records/manifest.yaml", "records/report.md",
-                   *(f"records/eval/{name}.json" for name in evals)])
+def handed(*artifacts: str, evals: tuple[str, ...] = (), reports: tuple[str, ...] = ()) -> list[str]:
+    """What an upload hands the hub: README.md, artifacts, and reports/ (issues #547, #1385)."""
+    return sorted([publish.REPO_CARD_NAME, *artifacts, "reports/manifest.yaml", "reports/REPORT.md",
+                   *(f"reports/eval/{name}.json" for name in evals),
+                   *(f"reports/{name}" for name in reports)])
 
 
 def manifest(edit: dict | None = None, events: list[dict] | None = None, license: str | None = None) -> dict:
@@ -1094,14 +1095,14 @@ def test_an_evaluation_of_the_saved_artifact_is_not_read_as_a_later_unsaved_edit
 
 
 def test_without_a_repo_the_call_names_one_from_the_base_and_the_account(tmp_path, monkeypatch):
-    """Issue #547: `Qwen/Qwen4-35B-A3B` goes up as `<account>/Qwen4-35B-A3B-abliterated` by default."""
+    """Issues #547, #1385: `Qwen/Qwen4-35B-A3B` goes up as `<account>/Qwen4-35B-A3B-Abliterated` by default."""
     m = manifest({"refusal_target": 0.05})
     m["model"] = "Qwen/Qwen4-35B-A3B"
     write_manifest(tmp_path, m)
     monkeypatch.setattr(publish, "hub_account", lambda api=None: "someone")
     args = argparse.Namespace(run_dir=str(tmp_path), repo=None, public=False, arm=None)
     assert cli.cmd_publish(args) == 1
-    assert manifest_mod.load(tmp_path)["events"][-1]["details"]["repo"] == "someone/Qwen4-35B-A3B-abliterated"
+    assert manifest_mod.load(tmp_path)["events"][-1]["details"]["repo"] == "someone/Qwen4-35B-A3B-Abliterated"
 
 
 def test_without_a_repo_or_an_account_nothing_is_read_or_uploaded(tmp_path, monkeypatch):
@@ -1112,3 +1113,93 @@ def test_without_a_repo_or_an_account_nothing_is_read_or_uploaded(tmp_path, monk
     args = argparse.Namespace(run_dir=str(tmp_path), repo=None, public=False, arm=None)
     assert cli.cmd_publish(args) == 1
     assert manifest_mod.load(tmp_path).get("events", []) == []
+
+
+def test_auto_private_skips_safely_when_unauthenticated_or_lacking_write_permission(tmp_path, monkeypatch, capsys):
+    """Issue #1385: run.sh auto-private publish skips safely (exit 0) without touching artifacts when HF auth/perms are absent."""
+    m = manifest({"refusal_target": 0.05})
+    m["model"] = "LiquidAI/LFM2.5-8B-A1B"
+    write_manifest(tmp_path, m)
+    (tmp_path / "artifacts").mkdir()
+    (tmp_path / "artifacts" / "model.safetensors").write_bytes(b"weights")
+    monkeypatch.setattr(
+        publish, "hub_publish_auth",
+        lambda api=None, target_account=None: {"ok": False, "account": None, "reason": "not logged in"},
+    )
+    args = argparse.Namespace(run_dir=str(tmp_path), repo=None, public=False, auto_private=True, arm=None)
+    assert cli.cmd_publish(args) == 0
+    assert "SKIPPED: not logged in" in capsys.readouterr().out
+    ev = manifest_mod.load(tmp_path)["events"][-1]
+    assert ev["status"] == "skipped" and ev["details"]["auto_private"] is True
+    assert (tmp_path / "artifacts" / "model.safetensors").read_bytes() == b"weights"
+
+
+def test_auto_private_rejects_public_flag(tmp_path, capsys):
+    """Issue #1385: --auto-private must never publish publicly."""
+    write_manifest(tmp_path, manifest())
+    args = argparse.Namespace(run_dir=str(tmp_path), repo="org/m-Abliterated", public=True, auto_private=True, arm=None)
+    assert cli.cmd_publish(args) == 2
+    assert "--auto-private cannot be combined with --public" in capsys.readouterr().err
+
+
+def test_auto_private_requires_artifact_gate_but_relaxes_eval_and_audit(tmp_path, monkeypatch):
+    """Issue #1385: private auto-publish proceeds on verified artifacts even for smoke/unpassed eval, recording relaxed gates."""
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    (artifacts / "config.json").write_text("{}", encoding="utf-8")
+    (artifacts / "model.safetensors").write_bytes(b"weights")
+    from ablator.artifacts import artifact_hashes
+
+    hashes = artifact_hashes(artifacts)
+    m = manifest({"refusal_target": 0.05}, events=[
+        {"event": "edit", "status": "ok", "time": "t1", "details": {}},
+        {"event": "save", "status": "ok", "time": "t2", "details": {"hashes": hashes}},
+    ])
+    m["model"] = "LiquidAI/LFM2.5-8B-A1B"
+    write_manifest(tmp_path, m)
+    api = FakeApi()
+    monkeypatch.setattr(
+        publish, "hub_publish_auth",
+        lambda api=None, target_account=None: {"ok": True, "account": "someone", "reason": None},
+    )
+    real_hub_publish = publish.hub_publish
+    monkeypatch.setattr(publish, "list_repo", lambda repo, api=None: [])
+    monkeypatch.setattr(publish, "hub_publish", lambda repo, files, public=False: real_hub_publish(repo, files, public=public, api=api))
+    monkeypatch.setattr(publish, "read_base_card", lambda base, revision: None)
+
+    args = argparse.Namespace(run_dir=str(tmp_path), repo=None, public=False, auto_private=True, arm=None)
+    assert cli.cmd_publish(args) == 0
+    assert api.asked_private is True
+    ev = manifest_mod.load(tmp_path)["events"][-1]
+    assert ev["status"] == "ok"
+    assert ev["details"]["repo"] == "someone/LFM2.5-8B-A1B-Abliterated"
+    assert ev["details"]["gates"]["relaxed_private"] is True
+    assert set(ev["details"]["gates"]["relaxed_gates"]) == {"eval_decision", "large_audit"}
+    assert "README.md" in api.took and "reports/REPORT.md" in api.took and "reports/manifest.yaml" in api.took
+
+
+def test_hub_publish_auth_checks_fine_grained_and_readonly_tokens():
+    """Issue #1385: hub_publish_auth verifies write permission for both classic and fine-grained tokens."""
+    class _Api:
+        def __init__(self, payload):
+            self._payload = payload
+
+        def whoami(self):
+            return self._payload
+
+    assert publish.hub_publish_auth(_Api({"name": "alice", "auth": {"accessToken": {"role": "read"}}})).get("ok") is False
+    assert publish.hub_publish_auth(_Api({"name": "alice", "auth": {"accessToken": {"role": "write"}}})).get("ok") is True
+    fg_ok = {
+        "name": "alice",
+        "auth": {"accessToken": {"role": "fineGrained", "fineGrained": {
+            "global": [], "scoped": [{"entity": {"name": "alice"}, "permissions": ["repo.write"]}],
+        }}},
+    }
+    fg_no = {
+        "name": "alice",
+        "auth": {"accessToken": {"role": "fineGrained", "fineGrained": {
+            "global": [], "scoped": [{"entity": {"name": "alice"}, "permissions": ["repo.content.read"]}],
+        }}},
+    }
+    assert publish.hub_publish_auth(_Api(fg_ok))["ok"] is True
+    assert publish.hub_publish_auth(_Api(fg_no))["ok"] is False

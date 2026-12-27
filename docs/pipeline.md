@@ -77,17 +77,16 @@
 - 5 軸の評価結果、判定器の系統、seed 数
 - 既知の限界
 
-`ablator publish` で Hub に上げるカードは、これとは別の短いカードです（[#547](https://github.com/yasutoshi-lab/ablator/issues/547)）。日本語の `README.md` と英語の `README_EN.md` を書き、互いにリンクします。載せるのは次の項目です。
+`ablator publish` で Hub に上げる正規モデルカード `README.md` は、テンプレート準拠の簡潔な構成です（[#1385](https://github.com/yasutoshi-lab/ablator/issues/1385)）。ベースモデルの YAML frontmatter メタデータを継承して `abliteration` タグを付与し、次の項目を載せます。
 
-- 元モデルと、重みを作った ablator の commit
-- 拒否率とタスクごとの lm-evaluation-harness の値（どちらも元モデルと並べる）
-- エージェント評価の値（`ablator agentic --side base` と `--side edited` を同じ設定で実行したときだけ。lm-eval のタスクと同じ表に、元モデルと並べて載せる）
-- 主な設定、実行環境（OS・CPU・GPU・GPU ドライバ）、重みの SHA256
-- ライセンス（元モデルの公開ライセンスを継承する旨）と、その後ろに転載する元モデルの README.md
+- Base model（`source`・`revision`・`dtype at edit/eval`）と Engine（ablator のリポジトリと commit）
+- Usage（`llama.cpp` の実行コマンド例）
+- Evaluation: `### benchmark`（実際に実施したベンチマーク項目のみ出力: GPQA Diamond・IFBench・MMMU Pro・SciCode・Terminal-Bench 2.1（参考値）・AA-LCR など。未実施行は省略、テキスト専用モデルでの MMMU Pro 省略理由を注記）および `### Safety & refusal summary`（`weighted_selection_score` 算出式と `Refusal_Rate` / `KL` / `NLL` / `PMI` の Base・Edited 比較表と説明）
+- Note（利用上の注意）および License（`Complies with the official model license.`）
 
-`--repo` を省くと、`<HF のアカウント名>/<元モデル名>-abliterated` に上げます。
+`--repo` を省くと、`<HF のアカウント名>/<元モデル名>-Abliterated`（GGUF 出力時は `-Abliterated-GGUF`）に上げます。
 
-上の項目を書いた詳しいカードは、manifest と評価の記録とあわせて `records/` に置き、重みと一緒に上げます。これらのファイルでは、ローカルのパスとホスト名を伏せます。
+詳細な provenance レポート（`REPORT.md`）、比較表（`comparison.md`）、図表（`*.png`）、`env.txt`、`manifest.yaml`、および評価記録（`eval/*`, `agentic/*`）は `<run_dir>/reports/` に保存され、ローカルのパス・ホスト名・認証情報を伏せたうえで Hub リポジトリの `reports/` 配下に重みと一緒に上げます。
 
 ### 4.4 heal（任意）
 

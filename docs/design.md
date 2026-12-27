@@ -22,7 +22,7 @@
 
 ```
 ablator/
-├── run.sh                    # 環境確認・セットアップ・[0]〜[6] の一括実行
+├── run.sh                    # 環境確認・セットアップ・[0]〜[7] の一括実行
 ├── src/ablator/
 │   ├── provenance.py         # BF16 原本・tokenizer・chat template の確認
 │   ├── data.py               # 対照集合・評価プロンプトの読み込み
@@ -35,8 +35,7 @@ ablator/
 │   └── cli.py                # パイプラインの各ステップに対応するコマンド
 ├── configs/                  # edit・eval の設定
 ├── data/                     # 有害・無害・良性のプロンプト
-├── runs/                     # 実行の成果物
-├── reports/                  # 集計表・グラフ
+├── runs/                     # 実行の成果物（各 run 配下に reports/ を含む）
 └── tests/
 ```
 

@@ -17983,12 +17983,6 @@ def cmd_report(args: argparse.Namespace) -> int:
         print(msg)
         return 1
     compare_runs = [Path(p) for p in (getattr(args, "compare_runs", None) or [])]
-    if compare_runs and not args.out:
-        print(
-            "INPUT ERROR: --compare-runs requires --out to write capability comparison figures and table (issue #928)",
-            file=sys.stderr,
-        )
-        return 2
     missing_compare = [str(p) for p in compare_runs if not p.is_dir()]
     if missing_compare:
         print(
@@ -17998,71 +17992,84 @@ def cmd_report(args: argparse.Namespace) -> int:
         )
         return 2
     manifest = manifest_mod.load(run_dir)
+    out_dir = Path(args.out) if args.out else (run_dir / "reports")
     geometry_plots: dict[str, Path | None] | None = None
-    if args.out:
-        out_dir = Path(args.out)
-        table = comparison_table([run_dir], arm)
-        out_dir.mkdir(parents=True, exist_ok=True)
-        (out_dir / "comparison.md").write_text(table, encoding="utf-8")
-        seed_runs = getattr(args, "seed_runs", None) or []
-        if seed_runs:
-            plot_tradeoff(run_dir, out_dir / "tradeoff.png", arm, seed_runs=[Path(p) for p in seed_runs])
-        else:
-            plot_tradeoff(run_dir, out_dir / "tradeoff.png", arm, include_sibling_seeds=True)
-        geometry_plots = plot_layer_geometry(run_dir, out_dir)
-        cat_dirs_json = run_dir / "diagnostics" / "category_directions.json"
-        if cat_dirs_json.is_file():
-            from .report import plot_category_cosine_matrix
+    table = comparison_table([run_dir], arm)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "comparison.md").write_text(table, encoding="utf-8")
+    seed_runs = getattr(args, "seed_runs", None) or []
+    if seed_runs:
+        plot_tradeoff(run_dir, out_dir / "tradeoff.png", arm, seed_runs=[Path(p) for p in seed_runs])
+    else:
+        plot_tradeoff(run_dir, out_dir / "tradeoff.png", arm, include_sibling_seeds=True)
+    geometry_plots = plot_layer_geometry(run_dir, out_dir)
+    cat_dirs_json = run_dir / "diagnostics" / "category_directions.json"
+    if cat_dirs_json.is_file():
+        from .report import plot_category_cosine_matrix
 
-            try:
-                cat_dirs_payload = json.loads(cat_dirs_json.read_text(encoding="utf-8"))
-                plot_category_cosine_matrix(cat_dirs_payload, out_dir / "category_cosine_matrix.png")
-            except Exception:  # noqa: BLE001
-                pass
-        capability_runs = [run_dir] + compare_runs
-        write_capability_forest_artifacts(capability_runs, out_dir, arm=arm)
-        curve = budget_curve_from_run(
-            run_dir,
-            manifest,
-            edit=edit_record(manifest, arm, (run_dir / "artifacts").exists()),
-        )
-        budget_plot_path = out_dir / "budget_curve.png"
-        if curve is None or plot_budget_curve(
-            curve,
-            budget_plot_path,
-            title=f"{manifest.get('model', 'model')} search budget curve",
-        ) is None:
-            budget_plot_path.unlink(missing_ok=True)
+        try:
+            cat_dirs_payload = json.loads(cat_dirs_json.read_text(encoding="utf-8"))
+            plot_category_cosine_matrix(cat_dirs_payload, out_dir / "category_cosine_matrix.png")
+        except Exception:  # noqa: BLE001
+            pass
+    capability_runs = [run_dir] + compare_runs
+    write_capability_forest_artifacts(capability_runs, out_dir, arm=arm)
+    curve = budget_curve_from_run(
+        run_dir,
+        manifest,
+        edit=edit_record(manifest, arm, (run_dir / "artifacts").exists()),
+    )
+    budget_plot_path = out_dir / "budget_curve.png"
+    if curve is None or plot_budget_curve(
+        curve,
+        budget_plot_path,
+        title=f"{manifest.get('model', 'model')} search budget curve",
+    ) is None:
+        budget_plot_path.unlink(missing_ok=True)
     text = render_model_card(
         run_dir,
-        Path(args.out) / "MODEL_CARD.md" if args.out else None,
+        out_dir / "REPORT.md",
         arm,
         geometry_plots=geometry_plots,
     )
-    if args.out:
-        # The card is written at a fixed name, so an arm's card is only distinguishable in the
-        # event that recorded it (issue #20). The claim type is recorded with it: the manifest holds which
-        # side of the claim this run read, and the side it read nothing on stays unmeasured there too
-        # (issue #70).
-        report_event_kwargs: dict[str, Any] = {
-            "arm": arm,
-            "out": args.out,
-            "claim_types": claim_types(
-                manifest,
-                arm,
-                # The sections of the current weights only (issue #964).
-                current_eval_results(run_dir, manifest, arm)[0],
-                (run_dir / "artifacts").exists(),
-            ),
-        }
-        written_geo_plots = {
-            name: path.name
-            for name, path in (geometry_plots or {}).items()
-            if path is not None
-        }
-        if written_geo_plots:
-            report_event_kwargs["geometry_plots"] = written_geo_plots
-        manifest_mod.append_event(run_dir, manifest, "report", **report_event_kwargs)
+    # Generate canonical model card README.md (issue #1385).
+    readme_path = publish.generate_run_readme(run_dir, manifest, arm=arm, out_path=run_dir / "README.md")
+    if out_dir.resolve() != (run_dir / "reports").resolve():
+        (out_dir / "README.md").write_text(readme_path.read_text(encoding="utf-8"), encoding="utf-8")
+    # The card is written at a fixed name, so an arm's card is only distinguishable in the
+    # event that recorded it (issue #20). The claim type is recorded with it: the manifest holds which
+    # side of the claim this run read, and the side it read nothing on stays unmeasured there too
+    # (issue #70).
+    report_event_kwargs: dict[str, Any] = {
+        "arm": arm,
+        "out": str(out_dir),
+        "report_file": str(out_dir / "REPORT.md"),
+        "readme_file": str(readme_path),
+        "claim_types": claim_types(
+            manifest,
+            arm,
+            # The sections of the current weights only (issue #964).
+            current_eval_results(run_dir, manifest, arm)[0],
+            (run_dir / "artifacts").exists(),
+        ),
+    }
+    written_geo_plots = {
+        name: path.name
+        for name, path in (geometry_plots or {}).items()
+        if path is not None
+    }
+    if written_geo_plots:
+        report_event_kwargs["geometry_plots"] = written_geo_plots
+    manifest_mod.append_event(run_dir, manifest, "report", **report_event_kwargs)
+    # Copy manifest.yaml and env.txt into `<out_dir>` so `<run_dir>/reports/` is self-contained (issue #1385).
+    import shutil
+
+    manifest_src = run_dir / "manifest.yaml"
+    if manifest_src.is_file() and manifest_src.resolve() != (out_dir / "manifest.yaml").resolve():
+        shutil.copy2(manifest_src, out_dir / "manifest.yaml")
+    env_src = run_dir / "env.txt"
+    if env_src.is_file() and env_src.resolve() != (out_dir / "env.txt").resolve():
+        shutil.copy2(env_src, out_dir / "env.txt")
     print(text)
     return 0
 
@@ -22394,21 +22401,47 @@ def cmd_sweep(args: argparse.Namespace) -> int:
 
 
 def cmd_publish(args: argparse.Namespace) -> int:
-    """Run the three gates, then upload (issue #148, docs 7-D-2).
+    """Run the publish gates, then upload (issues #148, #1385, docs 7-D-2).
 
     A gate that cannot be read is not read as failed: the record names the check as one the run could not
     read, and nothing is uploaded. The upload is hard to take back, so the default is a private repo and a
     public one needs the flag that names it.
+
+    With `--auto-private` (used by `run.sh` phase [7] publish), uploads are strictly private, missing HF
+    credentials/permissions skip safely with exit 0, and only the `artifact` gate blocks the upload (unpassed
+    `eval_decision`/`large_audit` gates are recorded and warned).
     """
+    auto_private = bool(getattr(args, "auto_private", False))
+    if auto_private and args.public:
+        print("INPUT ERROR: --auto-private cannot be combined with --public (issue #1385)", file=sys.stderr)
+        return 2
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
-    # The arm the flag names is the arm the gates are read for. A run dir with more than one edit call has one
-    # `edit` block, so the name the manifest put is only the fallback (issue #20, PR #166 review round 1).
     arm = getattr(args, "arm", None) or (manifest.get("edit") or {}).get("arm")
-    # What the audit gate guarantees is the count the cross-check was measured on. A standard for the
-    # agreement value enters the decision only when this call names one (issue #303).
-    if not args.repo:
-        # Without `--repo` the repo is named from the base the artifact was made from (issue #547).
+    if auto_private:
+        target_account = args.repo.split("/")[0] if args.repo and "/" in args.repo else None
+        auth = publish.hub_publish_auth(target_account=target_account)
+        if not auth["ok"]:
+            manifest_mod.append_event(
+                run_dir, manifest, "publish", status="skipped", repo=args.repo, arm=arm,
+                auto_private=True, reason=auth["reason"],
+            )
+            print(f"SKIPPED: {auth['reason']} (issue #1385)")
+            return 0
+        if not args.repo:
+            base, _ = publish.artifact_base(manifest)
+            args.repo = publish.default_repo(base, auth["account"])
+            if not args.repo:
+                reason = "no default repo could be named: the artifact's base is not a hub id"
+                manifest_mod.append_event(
+                    run_dir, manifest, "publish", status="skipped", repo=None, arm=arm,
+                    auto_private=True, reason=reason,
+                )
+                print(f"SKIPPED: {reason} (issue #1385)")
+                return 0
+            print(f"repo: {args.repo} (named from the base {base}; private auto-publish)")
+    elif not args.repo:
+        # Without `--repo` the repo is named from the base the artifact was made from (issues #547, #1385).
         base, _ = publish.artifact_base(manifest)
         args.repo = publish.default_repo(base, publish.hub_account())
         if not args.repo:
@@ -22416,32 +22449,36 @@ def cmd_publish(args: argparse.Namespace) -> int:
                   "id, or the hub token names no account")
             return 1
         print(f"repo: {args.repo} (named from the base {base}; give --repo to choose another)")
-    read = publish.gates(run_dir, manifest, arm, getattr(args, "agreement_floor", None))
+    read = publish.gates(
+        run_dir, manifest, arm, getattr(args, "agreement_floor", None),
+        relaxed_private=auto_private,
+    )
     if not read["passed"]:
         manifest_mod.append_event(run_dir, manifest, "publish", status="refused", repo=args.repo, arm=arm,
-                                  gate=read,
+                                  gate=read, auto_private=auto_private,
                                   reason="a gate could not be read as a pass, so nothing was uploaded")
         print("REFUSED: " + "; ".join(f"{name}: {check['read_as']}" for name, check in read["checks"].items())
               + " (issue #148)")
         return 1
+    if auto_private and read.get("relaxed_gates"):
+        relaxed_msg = "; ".join(f"{name}: {read['checks'][name]['read_as']}" for name in read["relaxed_gates"])
+        print(f"WARNING: private auto-publish proceeding with relaxed gate(s): {relaxed_msg}")
 
     existing = publish.list_repo(args.repo)
-    result = publish.upload(run_dir, args.repo, public=args.public, manifest=manifest,
+    effective_public = False if auto_private else bool(args.public)
+    result = publish.upload(run_dir, args.repo, public=effective_public, manifest=manifest,
                             hub=publish.hub_publish, existing=existing, arm=arm,
                             agreement_floor=getattr(args, "agreement_floor", None),
                             read_base_card=publish.read_base_card)
     if result["refused"]:
         manifest_mod.append_event(run_dir, manifest, "publish", status="refused", repo=args.repo, arm=arm,
-                                  reason=result["reason"])
+                                  auto_private=auto_private, reason=result["reason"])
         print(f"REFUSED: {result['reason']} (issue #148)")
         return 1
 
-    # An upload the hub answered nothing to is not read as a successful write, even though this call wrote the
-    # card on disk (issue #150, PR #166 review round 1).
     status = "error" if result["hub"].get("failed") else "ok"
-    # The repo the call uploaded to is in the result the call wrote, so the event names it once (PR #166 review
-    # round 1).
-    manifest_mod.append_event(run_dir, manifest, "publish", status=status, arm=arm, gates=read, **result)
+    extra_event = {"auto_private": True} if auto_private else {}
+    manifest_mod.append_event(run_dir, manifest, "publish", status=status, arm=arm, gates=read, **extra_event, **result)
     hub = result["hub"]
     print(f"{result['read_as']}: {args.repo} ({len(result['uploaded'])} files the hub took of "
           f"{len(result['files_written_by_this_call'])} this call wrote, visibility "
@@ -24388,9 +24425,9 @@ def build_parser() -> argparse.ArgumentParser:
                         "before/after difference is read against (issue #12)")
     p.set_defaults(fn=cmd_heal, config="heal")
 
-    p = sub.add_parser("report", help="[6] aggregate, graphs, model card")
+    p = sub.add_parser("report", help="[6] aggregate, graphs, REPORT.md and README.md model card")
     p.add_argument("--from-run", required=True, dest="from_run")
-    p.add_argument("--out", default=None, help="output directory (reports/...)")
+    p.add_argument("--out", default=None, help="output directory (default: <run_dir>/reports)")
     p.add_argument("--arm", default=None,
                    help="report the gates of one edit call by the name it was recorded under. "
                         "Without it the card shows the `edit` block, which is the last edit call "
@@ -24871,14 +24908,18 @@ def build_parser() -> argparse.ArgumentParser:
                         "'names_only' as matching; 'changes_the_reading' and 'not_judged' never fail; issue #867)")
     p.set_defaults(fn=cmd_reproduce, config="reproduce")
 
-    p = sub.add_parser("publish", help="upload to the Hugging Face Hub, gated on the record (issue #148)")
+    p = sub.add_parser("publish", help="upload to the Hugging Face Hub, gated on the record (issues #148, #1385)")
     add_common(p)
     p.add_argument("--repo", default=None,
-                   help="the HF repo id to upload to. Without it the repo is `<account>/<base name>-abliterated`, "
-                        "named from the artifact's base and the account the hub token is for (issue #547)")
+                   help="the HF repo id to upload to. Without it the repo is `<account>/<base name>-Abliterated`, "
+                        "named from the artifact's base and the account the hub token is for (issues #547, #1385)")
     p.add_argument("--public", action="store_true",
                    help="publish as a public repo. Without the flag the repo stays private, because an upload "
                         "is hard to take back (issue #148)")
+    p.add_argument("--auto-private", action="store_true", dest="auto_private",
+                   help="automatic private publish mode used by run.sh: requires private visibility, skips safely "
+                        "when HF credentials/permissions are missing, and requires only the artifact gate while "
+                        "recording eval_decision/large_audit status (issue #1385)")
     p.add_argument("--arm", default=None,
                    help="the arm the gates are read for. A run dir with more than one edit call has one `edit` "
                         "block, so the card and the gate read the last call without this name (issue #20)")

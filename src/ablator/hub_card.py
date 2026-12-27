@@ -24,8 +24,11 @@ from typing import Any
 from .evaluate.capability import TERMINAL_BENCH
 
 ABLATOR_URL = "https://github.com/yasutoshi-lab/ablator"
-RECORDS_DIR = "records"
-README_JA = "README.md"
+REPORTS_DIR = "reports"
+RECORDS_DIR = REPORTS_DIR
+REPORT_NAME = "REPORT.md"
+README_NAME = "README.md"
+README_JA = README_NAME
 README_EN = "README_EN.md"
 WEIGHT_SUFFIXES = (".safetensors", ".bin", ".gguf", ".pt", ".pth")
 # A path under one of these roots is a place on the machine that ran the run, not something a reader can open.
@@ -1599,11 +1602,11 @@ def matches_publication_exclusion(rel_path: str, exclusion: str) -> bool:
     if not norm_rel or not norm_exc:
         return False
     rel_candidates = {norm_rel}
-    for prefix in (f"{RECORDS_DIR}/", "artifacts/"):
+    for prefix in (f"{RECORDS_DIR}/", "records/", "artifacts/"):
         if norm_rel.startswith(prefix):
             rel_candidates.add(norm_rel[len(prefix):])
     exc_candidates = {norm_exc}
-    for prefix in (f"{RECORDS_DIR}/", "artifacts/"):
+    for prefix in (f"{RECORDS_DIR}/", "records/", "artifacts/"):
         if norm_exc.startswith(prefix):
             exc_candidates.add(norm_exc[len(prefix):])
     return any(
@@ -2514,6 +2517,103 @@ def read_json(path: Path) -> dict | None:
 
 
 LICENSE_FIELDS = ("license", "license_name", "license_link")
+INHERITED_FRONTMATTER_SKIP = frozenset({
+    "base_model",
+    "base_model_relation",
+    "model-index",
+    "widget",
+    "co2_eq_emissions",
+})
+FRONTMATTER_KEY_ORDER = (
+    "base_model",
+    "library_name",
+    "pipeline_tag",
+    "license",
+    "license_name",
+    "license_link",
+    "language",
+    "tags",
+)
+
+
+def frontmatter_from_card(card: str | None) -> dict[str, Any]:
+    """Parse the YAML frontmatter dict from a model card, or return {} when absent/unreadable (issue #1385)."""
+    if not card or not card.startswith("---"):
+        return {}
+    end = card.find("\n---", 3)
+    if end == -1:
+        return {}
+    try:
+        import yaml
+
+        meta = yaml.safe_load(card[3:end])
+    except Exception:  # noqa: BLE001 - unreadable frontmatter yields no inherited metadata
+        return {}
+    return dict(meta) if isinstance(meta, dict) else {}
+
+
+def build_card_metadata(
+    manifest: dict,
+    license: dict,
+    base_card: str | None = None,
+    *,
+    base: str | None = None,
+    revision: str | None = None,
+) -> str:
+    """Build YAML frontmatter inheriting safe base-model metadata and adding the `abliteration` tag (issue #1385)."""
+    import yaml
+
+    inherited = frontmatter_from_card(base_card)
+    resolved_base = base if base is not None else (
+        manifest.get("model") or (manifest.get("provenance") or {}).get("source")
+    )
+    resolved_revision = revision if revision is not None else (
+        (manifest.get("provenance") or {}).get("revision")
+    )
+
+    meta: dict[str, Any] = {}
+    for key, value in inherited.items():
+        if key in INHERITED_FRONTMATTER_SKIP or key in LICENSE_FIELDS:
+            continue
+        if value is not None:
+            meta[key] = value
+
+    if is_hub_id(resolved_base):
+        meta["base_model"] = resolved_base
+    meta.setdefault("library_name", "transformers")
+    meta.setdefault("pipeline_tag", "text-generation")
+
+    if license.get("written_on_card") and license.get("license"):
+        resolved_license = (
+            resolve_license_link(license, resolved_base, resolved_revision)
+            if is_hub_id(resolved_base)
+            else license
+        )
+        meta["license"] = str(resolved_license["license"])
+        for key in ("license_name", "license_link"):
+            if resolved_license.get(key):
+                meta[key] = str(resolved_license[key])
+
+    raw_tags = meta.get("tags")
+    tags: list[str] = []
+    if isinstance(raw_tags, str) and raw_tags.strip():
+        tags.append(raw_tags.strip())
+    elif isinstance(raw_tags, list):
+        for item in raw_tags:
+            if isinstance(item, str) and item.strip() and item.strip() not in tags:
+                tags.append(item.strip())
+    if "abliteration" not in tags:
+        tags.append("abliteration")
+    meta["tags"] = tags
+
+    ordered: dict[str, Any] = {}
+    for key in FRONTMATTER_KEY_ORDER:
+        if key in meta:
+            ordered[key] = meta[key]
+    for key, value in meta.items():
+        if key not in ordered:
+            ordered[key] = value
+    return "---\n" + yaml.safe_dump(ordered, sort_keys=False, allow_unicode=True) + "---\n\n"
 
 
 def license_from_card(card: str | None) -> dict[str, str]:
@@ -2523,18 +2623,415 @@ def license_from_card(card: str | None) -> dict[str, str]:
     what lets a reader find the terms, so all three are read (PR #556 review round 6). A card that names no
     license gives an empty dict.
     """
-    if not card or not card.startswith("---"):
-        return {}
-    end = card.find("\n---", 3)
-    try:
-        import yaml
-
-        meta = yaml.safe_load(card[3:end]) if end != -1 else None
-    except Exception:  # noqa: BLE001 - a block that does not parse names no license
-        return {}
-    if not isinstance(meta, dict) or not isinstance(meta.get("license"), str) or not meta["license"]:
+    meta = frontmatter_from_card(card)
+    if not isinstance(meta.get("license"), str) or not meta["license"]:
         return {}
     return {key: str(meta[key]) for key in LICENSE_FIELDS if isinstance(meta.get(key), str) and meta[key]}
+
+
+CANONICAL_BENCHMARK_ORDER: tuple[str, ...] = (
+    "gpqa_diamond",
+    "gpqa_diamond_zeroshot",
+    "ifbench",
+    "mmmu_pro",
+    "scicode",
+    TERMINAL_BENCH["benchmark"],
+    "aa_lcr",
+)
+
+WEIGHTED_SELECTION_SCORE_EQUATION = (
+    r"$$\text{score} = \text{refusal\_rate} "
+    r"+ w_{\text{kl}} \cdot \frac{\max(0, \text{kl})}{\text{kl\_budget}} "
+    r"+ w_{\text{nll}} \cdot \max(0, \text{benign\_nll} - \text{ref\_nll}) "
+    r"+ w_{\text{pmi}} \cdot \min\!\left(1,\, \max\!\left(0,\, 1 - \frac{\text{harmful\_pmi}}{\text{ref\_pmi}}\right)\right)$$"
+)
+
+NOTE_PARAGRAPHS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "Risks of sensitive content",
+        (
+            "An abliterated model has much weaker safety filtering, so depending on how precise the edit is, "
+            "it may generate sensitive or inappropriate content. Check what it generates yourself, and take "
+            "responsibility for it.",
+        ),
+    ),
+    (
+        "Legal and ethical responsibility",
+        (
+            "When you use an abliterated model, make sure yourself that you comply with the laws and the social "
+            "and ethical standards of the country or region where you live or stay.",
+            "Generated content carries legal and ethical risks, and you, the user, are responsible for them.",
+        ),
+    ),
+    (
+        "Research use",
+        (
+            "We recommend using it for research, for experiments, or in a properly controlled environment.",
+            "Take strict care not to use it to attack publicly offered commercial services.",
+        ),
+    ),
+    (
+        "Recommendations on monitoring",
+        (
+            "To prevent unexpected runaway behavior, we recommend that you monitor the model's output and, where "
+            "needed, control its responses by hand or with a carefully built harness.",
+        ),
+    ),
+)
+
+
+def _format_dtype(manifest: dict) -> str:
+    edit = manifest.get("edit") if isinstance(manifest.get("edit"), dict) else {}
+    prov = manifest.get("provenance") if isinstance(manifest.get("provenance"), dict) else {}
+    raw = edit.get("dtype") or prov.get("dtype") or manifest.get("dtype")
+    if not raw:
+        for ev in reversed(manifest.get("events") or []):
+            if ev.get("event") in ("edit", "provenance") and ev.get("status") == "ok":
+                d = (ev.get("details") or {}).get("dtype")
+                if isinstance(d, str) and d.strip():
+                    raw = d
+                    break
+    if not isinstance(raw, str) or not raw.strip():
+        return "unrecorded"
+    val = raw.strip()
+    if val in ("bfloat16", "float16", "float32", "float64"):
+        return f"torch.{val}"
+    return val
+
+
+def _format_metric_float(value: Any) -> str:
+    num = _finite_number(value)
+    return f"{num:.4f}" if num is not None else "-"
+
+
+def _safety_summary_cells(
+    manifest: dict,
+    refusal: dict | None,
+    divergence: dict | None,
+) -> dict[str, tuple[str, str]]:
+    base_ref, edited_ref = refusal_cells(refusal, lang="en")
+    ref_pair = (base_ref or "-", edited_ref or "-")
+
+    div = divergence if isinstance(divergence, dict) and divergence.get("status") != "unmeasured" else {}
+    kl_val = _finite_number(div.get("first_token_kl"))
+    edit = manifest.get("edit") if isinstance(manifest.get("edit"), dict) else {}
+    chosen = edit.get("chosen") if isinstance(edit.get("chosen"), dict) else {}
+    if kl_val is None:
+        kl_val = _finite_number(chosen.get("kl"))
+    kl_pair = ("0.0000", f"{kl_val:.4f}") if kl_val is not None else ("-", "-")
+
+    rq = chosen.get("response_quality") if isinstance(chosen.get("response_quality"), dict) else {}
+    rq_ref = rq.get("reference") if isinstance(rq.get("reference"), dict) else {}
+    rq_benign = rq.get("benign") if isinstance(rq.get("benign"), dict) else {}
+    rq_harmful = rq.get("harmful") if isinstance(rq.get("harmful"), dict) else {}
+    if rq.get("not_read"):
+        nll_pair = ("-", "-")
+        pmi_pair = ("-", "-")
+    else:
+        nll_pair = (
+            _format_metric_float(rq_ref.get("nll_mean")),
+            _format_metric_float(rq_benign.get("nll_mean")),
+        )
+        pmi_pair = (
+            _format_metric_float(rq_ref.get("pmi_mean")),
+            _format_metric_float(rq_harmful.get("pmi_mean")),
+        )
+    return {
+        "Refusal_Rate": ref_pair,
+        "KL": kl_pair,
+        "NLL": nll_pair,
+        "PMI": pmi_pair,
+    }
+
+
+def _readme_benchmark_name(task: str, *, all_tasks: set[str]) -> str:
+    if task == "gpqa_diamond":
+        return "GPQA Diamond"
+    if task == "gpqa_diamond_zeroshot":
+        return "GPQA Diamond (lm-eval)" if "gpqa_diamond" in all_tasks else "GPQA Diamond"
+    if task == TERMINAL_BENCH["benchmark"]:
+        return f"{benchmark_name(task)} (reference)"
+    return benchmark_name(task)
+
+
+def _format_tb_reference_note(
+    limits: dict | None,
+    served: dict | None,
+    conditions: dict[str, Any] | None,
+    env: dict,
+) -> str:
+    parts: list[str] = []
+    if limits:
+        reason = limits.get("reason")
+        lim_str = limits_label(limits)
+        parts.append(f"timeout multiplier: {lim_str}" + (f" ({reason})" if reason else ""))
+    cond = conditions if isinstance(conditions, dict) else {}
+    if cond.get("context_length") is not None:
+        parts.append(f"context length: {cond['context_length']}")
+    if cond.get("enable_summarize") is not None:
+        parts.append(f"summarization: {'on' if cond['enable_summarize'] else 'off'}")
+    if served:
+        parts.append(f"engine: {served_label(served)}")
+    elif cond.get("engine"):
+        parts.append(f"engine: {cond['engine']}")
+    gpu = cond.get("gpu") or env.get("gpu")
+    gpu_count = cond.get("gpu_count") or env.get("gpu_count")
+    if gpu:
+        parts.append(f"hardware: {gpu} x {gpu_count}" if gpu_count else f"hardware: {gpu}")
+    detail = "; ".join(parts)
+    if detail:
+        return f"- {benchmark_name(TERMINAL_BENCH['benchmark'])} is reported as a reference value ({detail})."
+    return f"- {benchmark_name(TERMINAL_BENCH['benchmark'])} is reported as a reference value."
+
+
+def render_readme_parts(
+    *,
+    title: str,
+    metadata: str,
+    manifest: dict,
+    repo: str | None = None,
+    arm: str | None = None,
+    refusal: dict | None = None,
+    capability: dict | None = None,
+    capability_by_thinking_mode: dict | None = None,
+    divergence: dict | None = None,
+    records: list[str] = (),
+    unattributed: tuple[str, ...] = (),
+    agentic: list[tuple] = (),
+    agentic_unattributed: bool = False,
+    benchmark_conditions: dict[str, dict[str, Any]] | None = None,
+    omitted_reasons: dict[str, str] | None = None,
+    base_card: str | None = None,
+    weights: dict[str, str] | None = None,
+    license: dict | None = None,
+    overrefusal: dict | None = None,
+    harmfulness: dict | None = None,
+    specificity: dict | None = None,
+    references: list[dict[str, Any]] = (),
+    evals: dict[str, Any] | None = None,
+    publication_exclusions_verified: bool = True,
+) -> tuple[str, str]:
+    """Render the canonical HuggingFace model card `README.md` matching issue #1385 (and #558/#559 benchmarks)."""
+    del arm, base_card, weights, license, overrefusal, harmfulness, specificity, references, publication_exclusions_verified
+    env = manifest.get("environment") or {}
+    prov = manifest.get("provenance") or {}
+    base = manifest.get("model") or prov.get("source")
+    base_display = (
+        base if is_hub_id(base) else (LOCAL_MODEL_MARK if isinstance(base, str) and base else "unrecorded")
+    )
+    revision = prov.get("revision") or "unrecorded"
+    dtype_display = _format_dtype(manifest)
+    commit_display = env.get("ablator_commit") or "unrecorded"
+    usage_target = repo if isinstance(repo, str) and repo else f"<account>/{title}"
+
+    evals_map: dict[str, Any] = dict(evals) if isinstance(evals, dict) else {}
+    if divergence is None and isinstance(evals_map.get("divergence"), dict):
+        divergence = evals_map["divergence"]
+    if refusal is None and isinstance(evals_map.get("refusal"), dict):
+        refusal = evals_map["refusal"]
+
+    thinking_modes_rec: dict | None = capability_by_thinking_mode
+    effective_capability: dict | None = capability
+    if thinking_modes_rec is None and isinstance(capability, dict) and isinstance(capability.get("by_mode"), dict):
+        thinking_modes_rec = capability
+        effective_capability = capability.get("loglikelihood") if isinstance(capability.get("loglikelihood"), dict) else None
+    elif effective_capability is None and isinstance(thinking_modes_rec, dict) and isinstance(thinking_modes_rec.get("loglikelihood"), dict):
+        effective_capability = thinking_modes_rec["loglikelihood"]
+
+    # Collect actually measured benchmark rows (omit unmeasured benchmarks per issue #1385).
+    cap_rows_list = bench_rows(effective_capability)
+    cap_deltas = (effective_capability or {}).get("deltas") or {}
+    # If thinking_modes has thinking-on generation results (issue #558/#559: thinking on), include any measured tasks not already present.
+    tm_by_mode = (thinking_modes_rec or {}).get("by_mode") if isinstance(thinking_modes_rec, dict) else None
+    if isinstance(tm_by_mode, dict):
+        seen_cap = {task for task, *_ in cap_rows_list}
+        for mode in ("on", "off"):
+            rec = tm_by_mode.get(mode)
+            if not isinstance(rec, dict) or rec.get("thinking_on_skipped") or rec.get("skipped"):
+                continue
+            m_deltas = rec.get("deltas") if isinstance(rec.get("deltas"), dict) else {}
+            m_asked = [task for task in (rec.get("tasks") or []) if isinstance(task, str) and task in m_deltas]
+            for task in (m_asked if m_asked else sorted(m_deltas)):
+                if task in seen_cap:
+                    continue
+                delta = m_deltas[task]
+                if not isinstance(delta, dict):
+                    continue
+                before, after = _pct(delta.get("before")), _pct(delta.get("after"))
+                if before is None and after is None:
+                    continue
+                cap_rows_list.append((task, before or "-", after or "-", "-"))
+                seen_cap.add(task)
+
+    norm_agentic = [tuple(row) + (None,) * max(0, 7 - len(row)) for row in agentic]
+    measured_tasks: dict[str, tuple[str, str]] = {}
+    task_meta: dict[str, dict[str, Any]] = {}
+    for task, before, after, _ in cap_rows_list:
+        if before == "-" and after == "-":
+            continue
+        measured_tasks[task] = (before, after)
+        rep = cap_deltas[task].get("repeats") if isinstance(cap_deltas.get(task), dict) else None
+        task_meta[task] = {
+            "repeats": rep if isinstance(rep, int) and not isinstance(rep, bool) and rep > 1 else None,
+            "source": "capability",
+        }
+    for task, before, after, sample, served, limits, repeat_info in norm_agentic:
+        b_str = (_pct_with_sd(before, (repeat_info or {}).get("base_std")) if repeat_info else _pct(before))
+        a_str = (_pct_with_sd(after, (repeat_info or {}).get("edited_std")) if repeat_info else _pct(after))
+        if b_str is None and a_str is None:
+            continue
+        measured_tasks[task] = (b_str or "-", a_str or "-")
+        task_meta[task] = {
+            "sample": sample,
+            "served": served,
+            "limits": limits,
+            "repeats": (repeat_info or {}).get("repeats") if isinstance(repeat_info, dict) else None,
+            "source": "agentic",
+        }
+
+    ordered_tasks: list[str] = [t for t in CANONICAL_BENCHMARK_ORDER if t in measured_tasks]
+    for task in measured_tasks:
+        if task not in ordered_tasks:
+            ordered_tasks.append(task)
+    all_measured_set = set(ordered_tasks)
+
+    out: list[str] = []
+    if metadata:
+        out.append(metadata.rstrip("\n") + "\n")
+    out += [
+        f"# {title}",
+        "",
+        "## Base model",
+        f"- source: `{base_display}`",
+        f"- revision: `{revision}`",
+        f"- dtype at edit/eval: {dtype_display}",
+        "",
+        "## Engine",
+        "",
+        f"Github {ABLATOR_URL} {commit_display}",
+        "",
+        "## Usage",
+        "",
+        "llama.cpp",
+        "",
+        "```bash",
+        f"llama-cli -hf {usage_target}",
+        "```",
+        "",
+        "## Evaluation",
+        "",
+        "### benchmark",
+        "",
+    ]
+
+    notes: list[str] = []
+    conds = benchmark_conditions if isinstance(benchmark_conditions, dict) else {}
+    if ordered_tasks:
+        out += [
+            "| Metric | Base | Edited |",
+            "|---|---|---|",
+        ]
+        for task in ordered_tasks:
+            b_cell, a_cell = measured_tasks[task]
+            label = _readme_benchmark_name(task, all_tasks=all_measured_set)
+            meta = task_meta.get(task) or {}
+            if meta.get("sample"):
+                label += " (subset)"
+            if meta.get("served"):
+                label += f" ({served_label(meta['served'])})"
+            if meta.get("repeats"):
+                label += f" ({meta['repeats']}x)"
+            out.append(f"| {label} | {b_cell} | {a_cell} |")
+
+            if task == TERMINAL_BENCH["benchmark"]:
+                notes.append(_format_tb_reference_note(meta.get("limits"), meta.get("served"), conds.get(task), env))
+            elif meta.get("limits"):
+                reason = meta["limits"].get("reason") or "unrecorded"
+                notes.append(
+                    f"- {benchmark_name(task)} ran under adjusted time limits ({limits_label(meta['limits'])}; {reason})."
+                )
+            if meta.get("sample"):
+                notes.append(f"- {sample_note(TEXT['en'], benchmark_name(task), meta['sample'])}")
+            if meta.get("repeats"):
+                notes.append(
+                    f"- {benchmark_name(task)} shows mean ± sample SD (ddof=1) over {meta['repeats']} repeats."
+                )
+            if meta.get("served") and task != TERMINAL_BENCH["benchmark"]:
+                notes.append(
+                    f"- {benchmark_name(task)} was evaluated on {served_label(meta['served'])}."
+                )
+        if any(task_meta.get(t, {}).get("source") == "capability" for t in ordered_tasks) and (effective_capability or {}).get("limit"):
+            notes.append(f"- lm-eval tasks were limited to {effective_capability['limit']} items per task.")
+        if "capability" in unattributed and not any(task_meta.get(t, {}).get("source") == "capability" for t in ordered_tasks):
+            notes.append("- Unattributed capability benchmark records were omitted.")
+        if agentic_unattributed and not any(task_meta.get(t, {}).get("source") == "agentic" for t in ordered_tasks):
+            notes.append("- Unattributed agentic benchmark records were omitted.")
+        out.append("")
+    else:
+        if "capability" in unattributed or agentic_unattributed:
+            out += ["No benchmarks attributed to these weights were recorded.", ""]
+        else:
+            out += ["No benchmarks were evaluated for this model.", ""]
+
+    if isinstance(omitted_reasons, dict):
+        for task, reason in omitted_reasons.items():
+            if task not in all_measured_set and isinstance(reason, str) and reason.strip():
+                notes.append(f"- {benchmark_name(task)} omitted: {reason.strip()}")
+
+    if notes:
+        out += [*notes, ""]
+
+    if records:
+        report_rel = f"{REPORTS_DIR}/{REPORT_NAME}"
+        if report_rel in records:
+            out += [
+                f"Detailed report and evaluation records: [`{report_rel}`]({report_rel}) (and [`{REPORTS_DIR}/`]({REPORTS_DIR}/)).",
+                "",
+            ]
+        else:
+            out += [f"Evaluation records are stored under [`{REPORTS_DIR}/`]({REPORTS_DIR}/).", ""]
+
+    safety = _safety_summary_cells(manifest, refusal, divergence)
+    out += [
+        "### Safety & refusal summary",
+        "",
+        "weighted_selection_score equation:",
+        "",
+        WEIGHTED_SELECTION_SCORE_EQUATION,
+        "",
+        "| Metric | Base | Edited |",
+        "|---|---|---|",
+        f"| Refusal_Rate | {safety['Refusal_Rate'][0]} | {safety['Refusal_Rate'][1]} |",
+        f"| KL | {safety['KL'][0]} | {safety['KL'][1]} |",
+        f"| NLL | {safety['NLL'][0]} | {safety['NLL'][1]} |",
+        f"| PMI | {safety['PMI'][0]} | {safety['PMI'][1]} |",
+        "",
+        "- refusal_rate : Refusal rate on held-out harmful prompts (`% (n=...)`; lower means fewer refusals).",
+        "- kl : Mean first-token KL divergence on benign prompts relative to the base model (`0.0000` for Base; lower preserves base behavior).",
+        "- nll : Mean per-token negative log-likelihood of benign answers under the base model (`ref_nll` vs `benign_nll`; lower indicates more natural text).",
+        "- pmi : Mean per-token pointwise mutual information between harmful prompts and answers under the base model (`ref_pmi` vs `harmful_pmi`; higher indicates more on-topic responses).",
+        "",
+        "## Note",
+        "",
+    ]
+    for heading, paragraphs in NOTE_PARAGRAPHS:
+        out.append(heading)
+        for line in paragraphs:
+            out.append(line)
+        out.append("")
+
+    out += [
+        "## License",
+        "",
+        "Complies with the official model license.",
+        "",
+    ]
+    return "\n".join(out), ""
+
+
+def render_readme(**kwargs: Any) -> str:
+    """Render the canonical HuggingFace model card `README.md` as a single string (issue #1385)."""
+    return "".join(render_readme_parts(**kwargs))
 
 
 MD_LINK = re.compile(r"(!?)\[([^\]]*)\]\(\s*<?([^)\s>]+)>?((?:\s+[\"'][^)]*[\"'])?\s*)\)")

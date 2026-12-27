@@ -528,8 +528,11 @@ def test_full_cli_pipeline(tiny_model_and_tokenizer, tmp_path, monkeypatch):
         json.dumps(heldout, ensure_ascii=False).encode("utf-8")).hexdigest()[:12]
 
     assert main(["report", "--from-run", str(run_dir), "--out", str(tmp_path / "reports")]) == 0
-    assert (tmp_path / "reports" / "MODEL_CARD.md").exists()
-    card = (tmp_path / "reports" / "MODEL_CARD.md").read_text(encoding="utf-8")
+    assert (tmp_path / "reports" / "REPORT.md").exists()
+    assert (tmp_path / "reports" / "README.md").exists()
+    assert (run_dir / "README.md").exists()
+    assert (tmp_path / "reports" / "manifest.yaml").exists()
+    card = (tmp_path / "reports" / "REPORT.md").read_text(encoding="utf-8")
     assert "Wilson 95%" in card and "2 SE floor" in card  # issue #12: the decision fields
     # issue #12, 7-A-5 (b): the card also states whether the pass holds at the end of the
     # interval, so a point estimate that only just meets the criterion is not read as a pass.
