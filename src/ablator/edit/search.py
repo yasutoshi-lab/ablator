@@ -4439,11 +4439,15 @@ class StrengthSearch:
                 "fixed_in": fixed_in, "raw_fixed_in": raw_fixed_in, "two_stage": two_stage}
 
     def _export_search_records(self) -> dict[str, Any]:
-        """Export lightweight cross-phase search records for checkpointing (issue #1383)."""
-        from .checkpoints import serialize_monotonicity_by_stage
+        """Export lightweight cross-phase search records for checkpointing (issue #1383, #1384)."""
+        from .checkpoints import serialize_monotonicity_by_stage, serialize_rng_state
 
         return {
             "run_number": int(getattr(self, "_run_number", 0)),
+            "rng_state": (
+                serialize_rng_state(self._rng.getstate())
+                if getattr(self, "_rng", None) is not None else None
+            ),
             "floor_first_stages": [dict(x) for x in (getattr(self, "_floor_first_stages", None) or [])],
             "kl_spent_stages": [dict(x) for x in (getattr(self, "_kl_spent_stages", None) or [])],
             "boundary_rays_read": [dict(x) for x in (getattr(self, "_boundary_rays_read", None) or [])],
@@ -4457,13 +4461,17 @@ class StrengthSearch:
         }
 
     def _restore_search_records(self, data: dict[str, Any] | None) -> None:
-        """Restore lightweight cross-phase search records from checkpoint (issue #1383)."""
-        from .checkpoints import deserialize_monotonicity_by_stage
+        """Restore lightweight cross-phase search records from checkpoint (issue #1383, #1384)."""
+        from .checkpoints import deserialize_monotonicity_by_stage, deserialize_rng_state
 
         if not isinstance(data, dict):
             return
         if "run_number" in data:
             self._run_number = int(data["run_number"])
+        if data.get("rng_state") is not None and getattr(self, "_rng", None) is not None:
+            restored_rng = deserialize_rng_state(data["rng_state"])
+            if restored_rng is not None:
+                self._rng.setstate(restored_rng)
         if isinstance(data.get("floor_first_stages"), list):
             self._floor_first_stages = [dict(x) for x in data["floor_first_stages"] if isinstance(x, dict)]
         if isinstance(data.get("kl_spent_stages"), list):

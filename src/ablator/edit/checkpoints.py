@@ -406,6 +406,13 @@ def conditions_fingerprint(conditions: dict[str, Any]) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+# Keys added after initial #1383 rollout whose absence in legacy checkpoints equals these default values (#1384).
+LEGACY_OPTIONAL_CONDITION_DEFAULTS: dict[str, Any] = {
+    "reuse_trials_from": None,
+    "reuse_trials_from_manifest_sha256": None,
+}
+
+
 def diff_conditions(recorded: dict[str, Any], current: dict[str, Any]) -> list[str]:
     """Compare recorded vs current checkpoint conditions and return human-readable mismatch descriptions."""
     rec = _sanitize_json(recorded) if isinstance(recorded, dict) else {}
@@ -413,8 +420,12 @@ def diff_conditions(recorded: dict[str, Any], current: dict[str, Any]) -> list[s
     mismatches: list[str] = []
     for key in sorted(set(rec) | set(cur)):
         if key not in rec:
+            if key in LEGACY_OPTIONAL_CONDITION_DEFAULTS and cur[key] == LEGACY_OPTIONAL_CONDITION_DEFAULTS[key]:
+                continue
             mismatches.append(f"{key}: missing in checkpoint (current={cur[key]!r})")
         elif key not in cur:
+            if key in LEGACY_OPTIONAL_CONDITION_DEFAULTS and rec[key] == LEGACY_OPTIONAL_CONDITION_DEFAULTS[key]:
+                continue
             mismatches.append(f"{key}: missing in current run (checkpoint={rec[key]!r})")
         elif rec[key] != cur[key]:
             mismatches.append(f"{key}: checkpoint={rec[key]!r} != current={cur[key]!r}")

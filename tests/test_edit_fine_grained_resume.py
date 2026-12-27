@@ -104,6 +104,16 @@ def test_progress_store_tensors_rng_adam_and_fingerprint_guard(tmp_path):
     assert not list(store.root.glob("progress-3c-grad-rank-1*.safetensors"))
     assert store.load_progress("3c-grad-rank-1") is None
 
+    # Legacy #1383 checkpoints without reuse_trials_from keys remain compatible when trial reuse is off (Codex R2 [P1]).
+    assert cp_mod.diff_conditions(
+        {"kl_budget": 0.3},
+        {"kl_budget": 0.3, "reuse_trials_from": None, "reuse_trials_from_manifest_sha256": None},
+    ) == []
+    assert cp_mod.diff_conditions(
+        {"kl_budget": 0.3},
+        {"kl_budget": 0.3, "reuse_trials_from": "/tmp/prev", "reuse_trials_from_manifest_sha256": "abc"},
+    ) != []
+
 
 def test_fit_layer_gains_mid_step_interrupt_and_resume_exact_equivalence(tiny_model_and_tokenizer, tmp_path):
     """Unit test: interrupting fit_layer_gains after step 1 of 4 and resuming matches uninterrupted fit bit-for-bit."""
