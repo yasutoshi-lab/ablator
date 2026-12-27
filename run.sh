@@ -63,8 +63,10 @@ Common options (the value goes to every phase that reads it):
                             single device or edit=device,eval=device pairs (also --edit-edited-device,
                             --eval-edited-device)
   --base-reading <mode>     edit and eval: resident holds the base beside the edited copy; precomputed reads
-                            the base first, releases it, then loads the edited copy (edit's default: precomputed;
-                            eval's: resident)
+                            the base first, releases it, then loads the edited copy (default: precomputed for
+                            both edit and eval; stays resident when --edited-device names a distinct device from
+                            --device, or when incompatible options such as --clamp / --judgment-tendency /
+                            --taxonomy-split / --disclaimer-split are used)
   --chat-template-kwargs <json>  JSON object passed to tokenizer.apply_chat_template across the run
                             (e.g. '{"enable_thinking": false}', issue #620)
   --reasoning-effort <lvl>  model-family reasoning effort level passed to provenance, extract, edit, and
@@ -97,7 +99,8 @@ with a note instead of refusing the run; a value named here is not dropped.
   --boundary-refine <n>     default 2
   --layer-gradient-steps <n>  default 20 (0 turns the per-layer gain fit off)
   --bisect-floor-first / --no-bisect-floor-first  default on
-  --base-reading <mode>     the edit's default is precomputed (eval keeps its own default unless named)
+  --base-reading <mode>     default is precomputed for both edit and eval (steps aside for distinct
+                            --edited-device or incompatible options unless explicitly named)
   PYTORCH_CUDA_ALLOC_CONF   set to expandable_segments:True for the phases unless the environment sets it
 
 Phase options, passed through to that phase as docs/how-to-use.md writes them:
@@ -141,6 +144,7 @@ declare -A EDIT_GIVEN=()
 EDIT_BISECT_FLOOR_FIRST=1
 EDIT_BISECT_FLOOR_FIRST_GIVEN=0
 EDIT_DEFAULT_BASE_READING=precomputed
+EVAL_DEFAULT_BASE_READING=precomputed
 ALLOC_CONF_DEFAULT="expandable_segments:True"
 CHAT_TEMPLATE_KWARGS=""
 REASONING_EFFORT=""
@@ -388,6 +392,21 @@ extra_names_flag() {
   done
   return 1
 }
+normalize_device_for_compare() {
+  local d="${1,,}"
+  [ -z "$d" ] && d="auto"
+  [ "$d" = "cuda" ] && d="cuda:0"
+  echo "$d"
+}
+# True when the phase's resolved --edited-device explicitly targets a different device from --device
+# (e.g. --device cuda:0 --edited-device cuda:1), preserving the 2-GPU resident path (issue #1390).
+has_distinct_edited_device() {
+  [ -n "$EFFECTIVE_EDITED_DEVICE" ] || return 1
+  local base_dev ed_dev
+  base_dev="$(normalize_device_for_compare "$EFFECTIVE_DEVICE")"
+  ed_dev="$(normalize_device_for_compare "$EFFECTIVE_EDITED_DEVICE")"
+  [ "$ed_dev" != "$base_dev" ]
+}
 # The edit defaults this call hands edit (issue #1348), in EDIT_DEFAULT_ARGS, and the names of the ones run.sh put
 # itself (not named by the call) in EDIT_RUNNER_DEFAULTS, so edit can drop such a default when the rest of the call
 # cannot be combined with it. A flag --edit-args names is left to --edit-args.
@@ -417,7 +436,7 @@ edit_default_args() {
     EDIT_DEFAULT_ARGS+=(--bisect-floor-first)
     [ "$EDIT_BISECT_FLOOR_FIRST_GIVEN" = 1 ] || EDIT_RUNNER_DEFAULTS+=(bisect-floor-first)
   fi
-  if [ -z "$BASE_READING" ] && ! extra_names_flag edit --base-reading; then
+  if [ -z "$BASE_READING" ] && ! extra_names_flag edit --base-reading && ! has_distinct_edited_device; then
     EDIT_DEFAULT_ARGS+=(--base-reading "$EDIT_DEFAULT_BASE_READING")
     EDIT_RUNNER_DEFAULTS+=(base-reading)
   fi
@@ -425,6 +444,22 @@ edit_default_args() {
     local joined
     joined="$(IFS=,; echo "${EDIT_RUNNER_DEFAULTS[*]}")"
     EDIT_DEFAULT_ARGS+=(--runner-defaults "$joined")
+  fi
+}
+# The eval defaults this call hands eval (issue #1390): aligns --base-reading precomputed with edit while keeping
+# the 2-GPU resident path (--device cuda:0 --edited-device cuda:1) and allowing eval to drop the runner default
+# when incompatible options (--clamp, --judgment-tendency, etc.) are requested.
+eval_default_args() {
+  EVAL_DEFAULT_ARGS=()
+  EVAL_RUNNER_DEFAULTS=()
+  if [ -z "$BASE_READING" ] && ! extra_names_flag eval --base-reading && ! has_distinct_edited_device; then
+    EVAL_DEFAULT_ARGS+=(--base-reading "$EVAL_DEFAULT_BASE_READING")
+    EVAL_RUNNER_DEFAULTS+=(base-reading)
+  fi
+  if [ "${#EVAL_RUNNER_DEFAULTS[@]}" -gt 0 ]; then
+    local joined
+    joined="$(IFS=,; echo "${EVAL_RUNNER_DEFAULTS[*]}")"
+    EVAL_DEFAULT_ARGS+=(--runner-defaults "$joined")
   fi
 }
 resolve_phase_devices() {
@@ -620,10 +655,13 @@ done
 if [ "$EDIT_BISECT_FLOOR_FIRST_GIVEN" = 1 ] && extra_names_flag edit --bisect-floor-first; then
   die "--bisect-floor-first is named both as a run.sh option and in --edit-args; name it once"
 fi
-# --base-reading goes to edit and eval, so naming it in --edit-args as well gives edit two values (PR #1351 agy
-# review round 2).
+# --base-reading goes to edit and eval, so naming it in --edit-args or --eval-args as well gives that phase two
+# values (PR #1351 agy review round 2, issue #1390).
 if [ -n "$BASE_READING" ] && extra_names_flag edit --base-reading; then
   die "--base-reading is named both as a run.sh option and in --edit-args; name it once"
+fi
+if [ -n "$BASE_READING" ] && extra_names_flag eval --base-reading; then
+  die "--base-reading is named both as a run.sh option and in --eval-args; name it once"
 fi
 for key in boundary-rays layer-gradient-steps; do
   value="${EDIT_GIVEN[$key]:-}"
@@ -1019,6 +1057,9 @@ build_command() {
     if [ "$phase" = edit ]; then
       edit_default_args
       cmd+=("${EDIT_DEFAULT_ARGS[@]}")
+    elif [ "$phase" = eval ]; then
+      eval_default_args
+      cmd+=("${EVAL_DEFAULT_ARGS[@]}")
     fi
   fi
   extra="${EXTRA[$phase]:-}"

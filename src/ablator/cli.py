@@ -4497,6 +4497,46 @@ def _default_weighted_decision(args: argparse.Namespace, *, any_select_weight: b
 
 RUNNER_DEFAULT_KEYS = ("batch-size", "moe-experts", "target-miss", "rank-order", "boundary-rays",
                        "boundary-refine", "layer-gradient-steps", "bisect-floor-first", "base-reading")
+EVAL_RUNNER_DEFAULT_KEYS = ("base-reading",)
+
+
+def _has_distinct_edited_device(args: argparse.Namespace) -> bool:
+    """True when `--edited-device` explicitly targets a different device from `--device` (issue #1390)."""
+    ed = getattr(args, "edited_device", None)
+    if not ed:
+        return False
+
+    def _norm(dev: str | None) -> str:
+        s = str(dev or "auto").strip().lower()
+        return "cuda:0" if s == "cuda" else s
+
+    return _norm(ed) != _norm(getattr(args, "device", None))
+
+
+def _drop_eval_runner_defaults(
+    args: argparse.Namespace,
+    active_names: set[str],
+    skip: set[str],
+) -> list[str]:
+    """Drop eval flags defaulted by run.sh (`--runner-defaults`) when incompatible with the call (issue #1390)."""
+    raw = getattr(args, "runner_defaults", None)
+    keys = {k.strip() for k in str(raw).split(",") if k.strip()} if raw else set()
+    unknown = sorted(keys - set(EVAL_RUNNER_DEFAULT_KEYS))
+    if unknown:
+        raise ValueError(f"--runner-defaults names {unknown}, which run.sh does not default for eval (issue #1390)")
+    notes: list[str] = []
+    if "base-reading" in keys and getattr(args, "base_reading", "resident") == "precomputed":
+        why = None
+        if "clamp" in active_names and "clamp" not in skip:
+            why = "clamp reads the base live through a hook"
+        elif "judgment_tendency" in active_names and "judgment_tendency" not in skip:
+            why = "judgment_tendency samples base and edited models live"
+        elif _has_distinct_edited_device(args):
+            why = f"--edited-device {args.edited_device} names a distinct device from --device {args.device}"
+        if why:
+            args.base_reading = "resident"
+            notes.append(f"--base-reading precomputed (run.sh default) dropped: {why}")
+    return notes
 
 
 def _two_budget_reading(args: argparse.Namespace) -> bool:
@@ -4572,12 +4612,18 @@ def _drop_runner_defaults(args: argparse.Namespace) -> list[str]:
             and getattr(args, "rank_stop_when_far", None) is not None):
         args.rank_order = "ascending"
         notes.append("--rank-order screen (run.sh default) dropped: --rank-stop-when-far")
-    if ("base-reading" in keys and getattr(args, "base_reading", "resident") == "precomputed"
-            and (getattr(args, "disclaimer_split", False) or getattr(args, "taxonomy_split", False))):
-        # A later stage of a split holds only the weights the earlier stage wrote, so its answers cannot be read on
-        # the base under precomputed (issue #1341); the default keeps the base resident there.
-        args.base_reading = "resident"
-        notes.append("--base-reading precomputed (run.sh default) dropped: a split's later stage reads the base")
+    if ("base-reading" in keys and getattr(args, "base_reading", "resident") == "precomputed"):
+        if getattr(args, "disclaimer_split", False) or getattr(args, "taxonomy_split", False):
+            # A later stage of a split holds only the weights the earlier stage wrote, so its answers cannot be read on
+            # the base under precomputed (issue #1341); the default keeps the base resident there.
+            args.base_reading = "resident"
+            notes.append("--base-reading precomputed (run.sh default) dropped: a split's later stage reads the base")
+        elif _has_distinct_edited_device(args):
+            args.base_reading = "resident"
+            notes.append(
+                f"--base-reading precomputed (run.sh default) dropped: "
+                f"--edited-device {args.edited_device} names a distinct device from --device {args.device}"
+            )
     return notes
 
 
@@ -13012,6 +13058,15 @@ def _cmd_eval_body(
             "read_on_the_selection_set") in (True, "partly"):
         print(f"NOTE: the reused over-refusal is read on {args.benign_set}, which holds prompts the edit's strength "
               "search gated on, so it is not a reading on unseen prompts (issue #581)", file=sys.stderr)
+    try:
+        eval_runner_notes = _drop_eval_runner_defaults(args, {name for name, _ in active}, skip)
+    except ValueError as exc:
+        print(f"REFUSED: {exc}", file=sys.stderr)
+        return 2
+    for note in eval_runner_notes:
+        print(f"note: {note}", file=sys.stderr)
+    if eval_runner_notes:
+        parsed_flags["base_reading"] = args.base_reading
     base_first = getattr(args, "base_reading", "resident") == "precomputed"
     if base_first and any(name == "clamp" and name not in skip for name, _ in active):
         # The clamp reading attaches a hook to the base and reads it live, so it cannot be answered from readings
@@ -25040,6 +25095,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("eval", help="[4] evaluation suite")
     add_common(p, model=True)
     add_base_reading_args(p)
+    p.add_argument("--runner-defaults", default=None, help=argparse.SUPPRESS)
     p.add_argument("--data-root", default="data")
     p.add_argument("--harmful-heldout", default=None,
                    help="override the held-out harmful prompt set (a name under <data-root>/harmful/ or a path to a "

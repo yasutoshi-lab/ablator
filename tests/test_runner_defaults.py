@@ -29,8 +29,9 @@ def test_run_sh_hands_edit_the_defaults(tmp_path):
     assert "--runner-defaults" in got["edit"]
     # The budget is left to edit, which reads the configs dir it runs with (PR #1351 codex review round 1).
     assert "--kl-budget" not in got["edit"]
-    # eval keeps its own base reading unless the call names one.
-    assert "--base-reading" not in got["eval"]
+    # eval shares edit's precomputed base-reading default under run.sh (issue #1390).
+    assert "--base-reading precomputed" in got["eval"]
+    assert "--runner-defaults base-reading" in got["eval"]
     assert "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True (run.sh default" in proc.stdout
 
 
@@ -50,6 +51,7 @@ def test_run_sh_options_override_the_defaults(tmp_path):
     # Values the call named are not handed to edit as run.sh's own defaults, so edit does not drop them.
     assert "--runner-defaults" not in edit
     assert "--base-reading resident" in got["eval"]
+    assert "--runner-defaults" not in got["eval"]
 
 
 def test_zero_turns_the_ray_search_and_the_gain_fit_off(tmp_path):
@@ -251,3 +253,96 @@ def test_a_named_refinement_without_rays_is_kept_for_the_refusal():
     cli._zero_turns_off(args)
     cli._drop_runner_defaults(args)
     assert args.boundary_rays is None and args.boundary_refine == 3
+
+
+# --- issue #1390: eval precomputed default, 2-GPU resident path, and incompatible-option drop ---------------------
+
+def test_eval_distinct_edited_device_keeps_two_gpu_resident_path(tmp_path):
+    """Issue #1390: `--device cuda:0 --edited-device cuda:1` keeps the 2-GPU resident path unless precomputed is explicit."""
+    proc, got = _edit(tmp_path, "--device", "cuda:0", "--edited-device", "cuda:1")
+    assert proc.returncode == 0, proc.stderr
+    assert "--device cuda:0" in got["eval"] and "--edited-device cuda:1" in got["eval"]
+    assert "--base-reading precomputed" not in got["eval"]
+    assert "--runner-defaults" not in got["eval"]
+    # edit also steps aside from default precomputed when two distinct cards are explicitly named.
+    assert "--base-reading precomputed" not in got["edit"]
+
+    # Same device (`cuda:0` and `cuda:0`) still gets default precomputed.
+    proc_same, got_same = _edit(tmp_path, "--device", "cuda:0", "--edited-device", "cuda:0")
+    assert proc_same.returncode == 0, proc_same.stderr
+    assert "--base-reading precomputed" in got_same["eval"]
+    assert "--runner-defaults base-reading" in got_same["eval"]
+
+    # Per-phase `--eval-edited-device cuda:1` with `--device cuda:0` preserves resident for eval while edit stays precomputed.
+    proc_phase, got_phase = _edit(tmp_path, "--device", "cuda:0", "--eval-edited-device", "cuda:1")
+    assert proc_phase.returncode == 0, proc_phase.stderr
+    assert "--base-reading precomputed" in got_phase["edit"]
+    assert "--base-reading precomputed" not in got_phase["eval"]
+
+    # Explicit `--base-reading precomputed` overrides even with distinct devices.
+    proc_exp, got_exp = _edit(tmp_path, "--device", "cuda:0", "--edited-device", "cuda:1",
+                              "--base-reading", "precomputed")
+    assert proc_exp.returncode == 0, proc_exp.stderr
+    assert "--base-reading precomputed" in got_exp["eval"]
+    assert "--runner-defaults" not in got_exp["eval"]
+
+
+def test_eval_args_base_reading_override_and_conflict(tmp_path):
+    """Issue #1390: --eval-args --base-reading resident overrides default; naming both ways is refused."""
+    proc, got = _edit(tmp_path, "--eval-args", "--base-reading resident")
+    assert proc.returncode == 0, proc.stderr
+    assert got["eval"].count("--base-reading") == 1
+    assert "--base-reading resident" in got["eval"]
+    assert "--runner-defaults" not in got["eval"]
+
+    proc_dup, _ = _edit(tmp_path, "--base-reading", "resident", "--eval-args", "--base-reading precomputed")
+    assert proc_dup.returncode == 2
+    assert "named both" in proc_dup.stderr
+
+
+@pytest.mark.parametrize("section", ["clamp", "judgment_tendency"])
+def test_eval_runner_default_base_reading_drops_for_incompatible_sections(section):
+    """Issue #1390: run.sh's defaulted precomputed steps aside to resident for clamp / judgment_tendency,
+    while explicit --base-reading precomputed (without --runner-defaults) is kept for refusal."""
+    args_default = argparse.Namespace(
+        runner_defaults="base-reading", base_reading="precomputed", device="cuda:0", edited_device=None,
+    )
+    notes = cli._drop_eval_runner_defaults(args_default, {section, "refusal"}, set())
+    assert args_default.base_reading == "resident"
+    assert notes and section in notes[0]
+
+    # Already skipped (resumed) section does not drop precomputed.
+    args_skipped = argparse.Namespace(
+        runner_defaults="base-reading", base_reading="precomputed", device="cuda:0", edited_device=None,
+    )
+    assert cli._drop_eval_runner_defaults(args_skipped, {section, "refusal"}, {section}) == []
+    assert args_skipped.base_reading == "precomputed"
+
+    # Explicit precomputed (not in runner_defaults) is never dropped so eval still refuses it.
+    args_explicit = argparse.Namespace(
+        runner_defaults=None, base_reading="precomputed", device="cuda:0", edited_device=None,
+    )
+    assert cli._drop_eval_runner_defaults(args_explicit, {section, "refusal"}, set()) == []
+    assert args_explicit.base_reading == "precomputed"
+
+
+def test_eval_runner_default_drops_for_distinct_edited_device_and_rejects_unknown():
+    args_2gpu = argparse.Namespace(
+        runner_defaults="base-reading", base_reading="precomputed", device="cuda:0", edited_device="cuda:1",
+    )
+    notes = cli._drop_eval_runner_defaults(args_2gpu, {"refusal"}, set())
+    assert args_2gpu.base_reading == "resident"
+    assert notes and "distinct device" in notes[0]
+
+    with pytest.raises(ValueError, match="does not default for eval"):
+        cli._drop_eval_runner_defaults(
+            argparse.Namespace(runner_defaults="batch-size", base_reading="precomputed"),
+            {"refusal"},
+            set(),
+        )
+
+
+def test_eval_parser_accepts_runner_defaults():
+    parser = cli.build_parser()
+    args = parser.parse_args(["eval", "--model", "m", "--run-dir", "r", "--runner-defaults", "base-reading"])
+    assert args.runner_defaults == "base-reading"

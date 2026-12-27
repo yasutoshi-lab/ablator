@@ -234,7 +234,7 @@ EVAL_CONDITIONS_ONLY_IN_CALL_FLAGS = frozenset({"harmless_pool", "benign_set", "
 NOT_CONDITIONS = frozenset({"fn", "config", "command", "run_dir", "reports_dir", "overwrite_cited",
                             "cost_per_million_tokens", "batch_size", "batch_search_limit", "batch_search_warmup",
                             "batch_search_sample", "batch_search_cache", "save", "edited_device",
-                            "resume", "discard_checkpoints", "save_checkpoint_weights"})
+                            "resume", "discard_checkpoints", "save_checkpoint_weights", "runner_defaults"})
 # The generation server, the shell command that stops it, and how long the run waits for it: what the machine the
 # run read on held, not a condition of the reading. The record keeps them as the facts of that run, but a
 # reproduction does not put them back, because the command is a shell command the record carries and the server is
