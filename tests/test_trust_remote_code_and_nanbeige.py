@@ -1,0 +1,419 @@
+"""Tests for --trust-remote-code opt-in, custom-code artifact saving, legacy tied-weights compatibility,
+and Looped Transformer final-norm capture (issue #1387, Nanbeige4.3-3B)."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import subprocess
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+import torch
+import torch.nn as nn
+
+from ablator import artifacts as artifacts_mod
+from ablator import cli as cli_mod
+from ablator import provenance as provenance_mod
+from ablator.data import PromptSet
+from ablator.extract.residuals import collect_hidden_states
+
+
+# ---------------------------------------------------------------------------
+# 1. trust_remote_code opt-in & propagation
+# ---------------------------------------------------------------------------
+
+
+def test_trust_remote_code_defaults_false(monkeypatch):
+    monkeypatch.delenv(provenance_mod.TRUST_REMOTE_CODE_ENV, raising=False)
+    assert provenance_mod.trust_remote_code_enabled() is False
+    assert provenance_mod._trust_remote_code_kwargs() == {}
+
+
+def test_trust_remote_code_env_and_context(monkeypatch):
+    monkeypatch.setenv(provenance_mod.TRUST_REMOTE_CODE_ENV, "1")
+    assert provenance_mod.trust_remote_code_enabled() is True
+    assert provenance_mod._trust_remote_code_kwargs() == {"trust_remote_code": True}
+
+    with provenance_mod.use_trust_remote_code(False):
+        assert provenance_mod.trust_remote_code_enabled() is False
+        assert provenance_mod._trust_remote_code_kwargs() == {}
+
+    monkeypatch.delenv(provenance_mod.TRUST_REMOTE_CODE_ENV, raising=False)
+    assert provenance_mod.trust_remote_code_enabled() is False
+    with provenance_mod.use_trust_remote_code(True):
+        assert provenance_mod.trust_remote_code_enabled() is True
+        assert provenance_mod._trust_remote_code_kwargs() == {"trust_remote_code": True}
+    assert provenance_mod.trust_remote_code_enabled() is False
+
+
+def test_load_tokenizer_and_config_propagate_trust_remote_code(monkeypatch):
+    monkeypatch.delenv(provenance_mod.TRUST_REMOTE_CODE_ENV, raising=False)
+    tok_calls: list[dict] = []
+    cfg_calls: list[dict] = []
+
+    class FakeTok:
+        pad_token = "<pad>"
+        pad_token_id = 0
+        eos_token = "</s>"
+        eos_token_id = 1
+
+    def fake_tok_from_pretrained(source, **kwargs):
+        tok_calls.append({"source": source, **kwargs})
+        return FakeTok()
+
+    def fake_cfg_from_pretrained(source, **kwargs):
+        cfg_calls.append({"source": source, **kwargs})
+        return SimpleNamespace(model_type="nanbeige", num_hidden_layers=22, architectures=["NanbeigeForCausalLM"])
+
+    with patch.object(provenance_mod.AutoTokenizer, "from_pretrained", side_effect=fake_tok_from_pretrained), \
+         patch("transformers.AutoConfig.from_pretrained", side_effect=fake_cfg_from_pretrained):
+        # Default: trust_remote_code kwarg is NOT passed at all.
+        provenance_mod.load_tokenizer("Nanbeige/Nanbeige4.3-3B")
+        provenance_mod.load_config_only("Nanbeige/Nanbeige4.3-3B")
+        assert "trust_remote_code" not in tok_calls[-1]
+        assert "trust_remote_code" not in cfg_calls[-1]
+
+        # Opt-in via context manager: trust_remote_code=True is propagated.
+        with provenance_mod.use_trust_remote_code(True):
+            provenance_mod.load_tokenizer("Nanbeige/Nanbeige4.3-3B")
+            provenance_mod.load_config_only("Nanbeige/Nanbeige4.3-3B")
+            provenance_mod._auto_model_loader_for_path("Nanbeige/Nanbeige4.3-3B")
+        assert tok_calls[-1]["trust_remote_code"] is True
+        assert cfg_calls[-2]["trust_remote_code"] is True
+        assert cfg_calls[-1]["trust_remote_code"] is True
+
+
+def test_cli_parser_accepts_trust_remote_code():
+    parser = cli_mod.build_parser()
+    for subcmd in ("provenance", "extract", "edit", "eval", "export"):
+        args_default = parser.parse_args([subcmd, "--model", "org/m", "--run-dir", "runs/x"])
+        assert args_default.trust_remote_code is False
+        args_enabled = parser.parse_args(
+            [subcmd, "--model", "org/m", "--run-dir", "runs/x", "--trust-remote-code"]
+        )
+        assert args_enabled.trust_remote_code is True
+
+    sweep_args = parser.parse_args(["sweep", "--model", "org/m", "--trust-remote-code"])
+    assert sweep_args.trust_remote_code is True
+
+
+def test_run_sh_dry_run_passes_trust_remote_code():
+    repo_root = Path(__file__).resolve().parents[1]
+    run_sh = repo_root / "run.sh"
+    res = subprocess.run(
+        [
+            "bash",
+            str(run_sh),
+            "Nanbeige/Nanbeige4.3-3B",
+            "--dry-run",
+            "--trust-remote-code",
+            "--no-publish",
+        ],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    for phase in ("provenance", "extract", "edit", "eval", "export"):
+        lines = [ln for ln in res.stdout.splitlines() if f"ablator {phase} " in ln]
+        assert lines, f"missing dry-run line for {phase}: {res.stdout}"
+        assert "--trust-remote-code" in lines[0]
+
+    # Without the flag, --trust-remote-code must not appear.
+    res_off = subprocess.run(
+        ["bash", str(run_sh), "Nanbeige/Nanbeige4.3-3B", "--dry-run", "--no-publish"],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_off.returncode == 0, res_off.stderr
+    assert "--trust-remote-code" not in res_off.stdout
+
+
+# ---------------------------------------------------------------------------
+# 2. Legacy list _tied_weights_keys compatibility for transformers 5.x save_pretrained
+# ---------------------------------------------------------------------------
+
+
+class _LegacyTiedModel(nn.Module):
+    _tied_weights_keys = ["lm_head.weight"]
+
+    def __init__(self, *, tie_word_embeddings: bool, actually_shared: bool):
+        super().__init__()
+        self.config = SimpleNamespace(tie_word_embeddings=tie_word_embeddings)
+        self.embed = nn.Embedding(8, 4)
+        self.lm_head = nn.Linear(4, 8, bias=False)
+        if actually_shared:
+            self.lm_head.weight = self.embed.weight
+
+    def save_pretrained(self, out_dir, safe_serialization=True, **kwargs):
+        # Emulate transformers 5.x `_get_tied_weight_keys`: calls `.keys()` on `_tied_weights_keys`.
+        tied = getattr(self, "_tied_weights_keys", {}) or {}
+        tied_keys = list(tied.keys())  # Raises AttributeError if `_tied_weights_keys` is still a list!
+        out_path = Path(out_dir)
+        out_path.mkdir(parents=True, exist_ok=True)
+        (out_path / "config.json").write_text(json.dumps({"tied_keys_seen": tied_keys}), encoding="utf-8")
+        (out_path / "model.safetensors").write_bytes(b"fake-weights")
+
+
+def test_compat_tied_weights_keys_untied_preserves_lm_head(tmp_path):
+    model = _LegacyTiedModel(tie_word_embeddings=False, actually_shared=False)
+    artifacts_mod._save_pretrained_safe(model, tmp_path)
+    saved = json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
+    assert saved["tied_keys_seen"] == []
+    # Class attribute must be restored cleanly without leaving an instance shadow.
+    assert "_tied_weights_keys" not in model.__dict__
+    assert model._tied_weights_keys == ["lm_head.weight"]
+
+
+def test_compat_tied_weights_keys_genuinely_tied(tmp_path):
+    model = _LegacyTiedModel(tie_word_embeddings=True, actually_shared=True)
+    artifacts_mod._save_pretrained_safe(model, tmp_path)
+    saved = json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
+    assert saved["tied_keys_seen"] == ["lm_head.weight"]
+    assert "_tied_weights_keys" not in model.__dict__
+
+
+def test_compat_tied_weights_keys_tie_flag_true_but_unshared_storage(tmp_path):
+    model = _LegacyTiedModel(tie_word_embeddings=True, actually_shared=False)
+    artifacts_mod._save_pretrained_safe(model, tmp_path)
+    saved = json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
+    assert saved["tied_keys_seen"] == []
+
+
+def test_compat_tied_weights_keys_offloaded_meta_parameters(tmp_path):
+    # (a) Shared meta Parameter identity preserves the tie mapping (as created under init_empty_weights + tie_weights).
+    model_shared_meta = _LegacyTiedModel(tie_word_embeddings=True, actually_shared=False)
+    model_shared_meta.to("meta")
+    model_shared_meta.lm_head.weight = model_shared_meta.embed.weight
+    seen_shared: dict[str, str] = {}
+
+    def _capture_shared(out_dir, safe_serialization=True, **kwargs):
+        nonlocal seen_shared
+        seen_shared = dict(getattr(model_shared_meta, "_tied_weights_keys", {}))
+
+    model_shared_meta.save_pretrained = _capture_shared  # type: ignore[method-assign]
+    artifacts_mod._save_pretrained_safe(model_shared_meta, tmp_path)
+    assert seen_shared == {"lm_head.weight": "embed.weight"}
+    assert "_tied_weights_keys" not in model_shared_meta.__dict__
+
+    # (b) Offloaded meta parameters backed by shared CPU storage in `_hf_hook.weights_map` preserve the tie.
+    model_hook = _LegacyTiedModel(tie_word_embeddings=True, actually_shared=False)
+    model_hook.to("meta")
+    shared_cpu = torch.randn(8, 4)
+    model_hook.embed._hf_hook = SimpleNamespace(weights_map={"weight": shared_cpu})
+    model_hook.lm_head._hf_hook = SimpleNamespace(weights_map={"weight": shared_cpu})
+    seen_hook: dict[str, str] = {}
+
+    def _capture_hook(out_dir, safe_serialization=True, **kwargs):
+        nonlocal seen_hook
+        seen_hook = dict(getattr(model_hook, "_tied_weights_keys", {}))
+
+    model_hook.save_pretrained = _capture_hook  # type: ignore[method-assign]
+    artifacts_mod._save_pretrained_safe(model_hook, tmp_path)
+    assert seen_hook == {"lm_head.weight": "embed.weight"}
+
+    # (c) Independent offloaded meta parameters must NOT be guessed as tied.
+    model_indep = _LegacyTiedModel(tie_word_embeddings=True, actually_shared=False)
+    model_indep.to("meta")
+    seen_indep: dict[str, str] = {"stale": "x"}
+
+    def _capture_indep(out_dir, safe_serialization=True, **kwargs):
+        nonlocal seen_indep
+        seen_indep = dict(getattr(model_indep, "_tied_weights_keys", {}))
+
+    model_indep.save_pretrained = _capture_indep  # type: ignore[method-assign]
+    artifacts_mod._save_pretrained_safe(model_indep, tmp_path)
+    assert seen_indep == {}
+
+    # (d) Legacy regex pattern entries in `_tied_weights_keys` are matched against parameter names.
+    class _RegexTiedModel(_LegacyTiedModel):
+        _tied_weights_keys = [r"lm_head\.weight$"]
+
+    model_rx = _RegexTiedModel(tie_word_embeddings=True, actually_shared=True)
+    artifacts_mod._save_pretrained_safe(model_rx, tmp_path)
+    saved_rx = json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
+    assert saved_rx["tied_keys_seen"] == ["lm_head.weight"]
+
+
+# ---------------------------------------------------------------------------
+# 3. Custom-code auto_map .py resolution & artifact saving (including symlinks)
+# ---------------------------------------------------------------------------
+
+
+def test_resolve_and_save_custom_code_files_with_symlinks_and_relative_imports(tmp_path):
+    # Mimic HF Hub cache layout where snapshot files are symlinks to sibling `blobs/`
+    blobs_dir = tmp_path / "blobs"
+    blobs_dir.mkdir()
+    snap_dir = tmp_path / "snapshots" / "rev123"
+    snap_dir.mkdir(parents=True)
+
+    (blobs_dir / "cfg_blob").write_text("class NanbeigeConfig: pass\n", encoding="utf-8")
+    (blobs_dir / "helper_blob").write_text("HELPER = 1\n", encoding="utf-8")
+    (blobs_dir / "mod_blob").write_text(
+        "from .configuration_nanbeige import NanbeigeConfig\n"
+        "from .helper_utils import HELPER\n"
+        "class NanbeigeForCausalLM: pass\n",
+        encoding="utf-8",
+    )
+    os.symlink(blobs_dir / "cfg_blob", snap_dir / "configuration_nanbeige.py")
+    os.symlink(blobs_dir / "helper_blob", snap_dir / "helper_utils.py")
+    os.symlink(blobs_dir / "mod_blob", snap_dir / "modeling_nanbeige.py")
+
+    cfg = SimpleNamespace(
+        auto_map={
+            "AutoConfig": "configuration_nanbeige.NanbeigeConfig",
+            "AutoModelForCausalLM": "modeling_nanbeige.NanbeigeForCausalLM",
+            "AutoFeatureExtractor": "other-org/other-repo--ext_mod.ExtClass",
+        },
+        _name_or_path=str(snap_dir),
+    )
+    resolved = artifacts_mod.resolve_custom_code_files(snap_dir, config=cfg, allow_hub=False)
+    assert sorted(resolved.keys()) == [
+        "configuration_nanbeige.py",
+        "helper_utils.py",
+        "modeling_nanbeige.py",
+    ]
+
+    class FakeModel(_LegacyTiedModel):
+        def __init__(self):
+            super().__init__(tie_word_embeddings=False, actually_shared=False)
+            self.config = cfg
+            self._ablator_source = str(snap_dir)
+
+    class FakeTok:
+        def save_pretrained(self, out_dir):
+            (Path(out_dir) / "tokenizer_config.json").write_text("{}", encoding="utf-8")
+
+    out_dir = tmp_path / "artifacts"
+    info = artifacts_mod.save_and_verify(FakeModel(), FakeTok(), out_dir)
+    assert info["ok"] is True
+    for fname in ("configuration_nanbeige.py", "helper_utils.py", "modeling_nanbeige.py"):
+        assert (out_dir / fname).is_file()
+        assert fname in info["hashes"]
+
+
+def test_resolve_custom_code_files_package_and_parent_relative_imports(tmp_path):
+    pkg_dir = tmp_path / "pkg"
+    utils_dir = pkg_dir / "utils"
+    utils_dir.mkdir(parents=True)
+    (tmp_path / "common.py").write_text("SHARED = 42\n", encoding="utf-8")
+    (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
+    (utils_dir / "__init__.py").write_text("from .helper import val\n", encoding="utf-8")
+    (utils_dir / "helper.py").write_text("from ...common import SHARED\nval = SHARED\n", encoding="utf-8")
+    (pkg_dir / "modeling_pkg.py").write_text(
+        "from .utils import helper\nfrom ..common import SHARED\nclass PkgModel: pass\n",
+        encoding="utf-8",
+    )
+
+    cfg = SimpleNamespace(
+        auto_map={"AutoModelForCausalLM": "pkg.modeling_pkg.PkgModel"},
+        _name_or_path=str(tmp_path),
+    )
+    resolved = artifacts_mod.resolve_custom_code_files(tmp_path, config=cfg, allow_hub=False)
+    assert sorted(resolved.keys()) == [
+        "common.py",
+        "pkg/__init__.py",
+        "pkg/modeling_pkg.py",
+        "pkg/utils/__init__.py",
+        "pkg/utils/helper.py",
+    ]
+
+
+def test_local_auto_map_rejects_path_traversal():
+    bad_cfg = SimpleNamespace(auto_map={"AutoConfig": "../evil.EvilConfig"})
+    with pytest.raises(ValueError, match="unsafe auto_map"):
+        artifacts_mod._local_auto_map_modules(bad_cfg)
+
+
+# ---------------------------------------------------------------------------
+# 4. Looped Transformer final-norm residual capture
+# ---------------------------------------------------------------------------
+
+
+class _FakeLoopedInner(nn.Module):
+    def __init__(self, hidden: int = 4):
+        super().__init__()
+        self.norm = nn.Identity()
+
+
+class _FakeLoopedModel(nn.Module):
+    def __init__(self, *, num_loops: int, actual_norm_calls: int, skip_loop_final_norm: bool = False):
+        super().__init__()
+        self.config = SimpleNamespace(
+            num_hidden_layers=2,
+            hidden_size=4,
+            num_loops=num_loops,
+            skip_loop_final_norm=skip_loop_final_norm,
+        )
+        self.model = _FakeLoopedInner(4)
+        self._actual_norm_calls = actual_norm_calls
+        self.dummy_param = nn.Parameter(torch.zeros(1))
+
+    def forward(self, input_ids, attention_mask=None, output_hidden_states=False, **kwargs):
+        bsz, seq = input_ids.shape
+        h0 = torch.full((bsz, seq, 4), 1.0)
+        h1 = torch.full((bsz, seq, 4), 2.0)
+        last_out = None
+        for call_idx in range(self._actual_norm_calls):
+            pre_norm = torch.full((bsz, seq, 4), float(10 + call_idx))
+            last_out = self.model.norm(pre_norm) * 0.0  # distinct post-norm value
+        return SimpleNamespace(hidden_states=(h0, h1, last_out))
+
+
+class _TinyBatch(dict):
+    def to(self, _device):
+        return self
+
+
+class _TinyTokenizer:
+    padding_side = "left"
+    pad_token_id = 0
+    chat_template = None
+
+    def __call__(self, prompts, return_tensors="pt", padding=True, **kwargs):
+        return _TinyBatch(
+            {
+                "input_ids": torch.ones((len(prompts), 3), dtype=torch.long),
+                "attention_mask": torch.ones((len(prompts), 3), dtype=torch.long),
+            }
+        )
+
+
+def test_collect_hidden_states_looped_model_takes_last_loop_norm_input():
+    model = _FakeLoopedModel(num_loops=2, actual_norm_calls=2, skip_loop_final_norm=False)
+    pset = PromptSet(name="t", prompts=["p1", "p2"])
+    states = collect_hidden_states(model, _TinyTokenizer(), pset, batch_size=2, device="cpu", last_row_before_norm=True)
+    assert states.shape == (3, 2, 4)
+    # Final loop (index 1 -> value 11.0) must be captured in stacked[-1], not loop 0 (10.0) or post-norm (0.0).
+    assert torch.allclose(states[-1], torch.full((2, 4), 11.0))
+
+
+def test_collect_hidden_states_non_looped_rejects_multiple_norm_calls():
+    model = _FakeLoopedModel(num_loops=1, actual_norm_calls=2, skip_loop_final_norm=False)
+    pset = PromptSet(name="t", prompts=["p1"])
+    with pytest.raises(ValueError, match="final norm ran 2 times"):
+        collect_hidden_states(model, _TinyTokenizer(), pset, batch_size=1, device="cpu", last_row_before_norm=True)
+
+
+def test_collect_hidden_states_looped_rejects_unexpected_norm_call_count():
+    model = _FakeLoopedModel(num_loops=2, actual_norm_calls=3, skip_loop_final_norm=False)
+    pset = PromptSet(name="t", prompts=["p1"])
+    with pytest.raises(ValueError, match="final norm ran 3 times"):
+        collect_hidden_states(model, _TinyTokenizer(), pset, batch_size=1, device="cpu", last_row_before_norm=True)
+
+
+def test_collect_hidden_states_skip_loop_final_norm_expects_one_call():
+    model = _FakeLoopedModel(num_loops=2, actual_norm_calls=1, skip_loop_final_norm=True)
+    pset = PromptSet(name="t", prompts=["p1"])
+    states = collect_hidden_states(model, _TinyTokenizer(), pset, batch_size=1, device="cpu", last_row_before_norm=True)
+    assert torch.allclose(states[-1], torch.full((1, 4), 10.0))
+
+    bad_model = _FakeLoopedModel(num_loops=2, actual_norm_calls=2, skip_loop_final_norm=True)
+    with pytest.raises(ValueError, match="final norm ran 2 times"):
+        collect_hidden_states(bad_model, _TinyTokenizer(), pset, batch_size=1, device="cpu", last_row_before_norm=True)

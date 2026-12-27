@@ -12,6 +12,7 @@ package.
 
 from __future__ import annotations
 
+import ast
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import gc
@@ -20,6 +21,7 @@ import inspect
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sys
 import tempfile
@@ -600,6 +602,147 @@ def _cpu_revert_weight_conversion_context():
             modeling_utils.revert_weight_conversion = orig
 
 
+def _resolve_offloaded_param_tensor(submodule: Any, full_param_name: str, param: Any) -> Any:
+    """Return the backing CPU/offloaded tensor for a `meta` parameter via accelerate's `_hf_hook.weights_map`, if any."""
+    if not getattr(param, "is_meta", False):
+        return param
+    parts = full_param_name.split(".")
+    cur = submodule
+    for idx, part in enumerate(parts[:-1]):
+        hook = getattr(cur, "_hf_hook", None)
+        wmap = getattr(hook, "weights_map", None)
+        if wmap is not None:
+            rel = ".".join(parts[idx:])
+            try:
+                if rel in wmap:
+                    t = wmap[rel]
+                    if not getattr(t, "is_meta", False):
+                        return t
+            except Exception:  # noqa: BLE001
+                pass
+        cur = getattr(cur, part, None)
+        if cur is None:
+            return param
+    hook = getattr(cur, "_hf_hook", None)
+    wmap = getattr(hook, "weights_map", None)
+    if wmap is not None:
+        leaf = parts[-1]
+        try:
+            if leaf in wmap:
+                t = wmap[leaf]
+                if not getattr(t, "is_meta", False):
+                    return t
+        except Exception:  # noqa: BLE001
+            pass
+    return param
+
+
+def _expand_legacy_tied_patterns(legacy_keys: list[str] | tuple[str, ...] | set[str],
+                                 param_names: list[str]) -> set[str]:
+    """Expand legacy `_tied_weights_keys` literal names and regex patterns against `param_names` (issue #1387)."""
+    matched: set[str] = set()
+    for raw in legacy_keys:
+        pat = str(raw)
+        if not pat:
+            continue
+        try:
+            rx = re.compile(pat)
+        except re.error:
+            rx = re.compile(re.escape(pat))
+        for name in param_names:
+            if name == pat or rx.search(name):
+                matched.add(name)
+    return matched
+
+
+def _build_legacy_tied_weights_dict(submodule: Any, legacy_keys: list[str] | tuple[str, ...] | set[str],
+                                    root_model: Any) -> dict[str, str]:
+    """Convert transformers 4.x list/set `_tied_weights_keys` to transformers 5.x `dict[target, source]` (issue #1387).
+
+    When `tie_word_embeddings` is explicitly False (e.g. Nanbeige4.3-3B), returns `{}` so transformers 5.x
+    `remove_tied_weights_from_state_dict` does not drop an actually independent `lm_head.weight`. Otherwise:
+    - Legacy entries (literal names or regex patterns) are expanded against `named_parameters(remove_duplicate=False)`.
+    - Ties are recorded ONLY when a genuine shared source is established:
+      1. Shared underlying tensor storage (including CPU-offloaded tensors resolved via `_hf_hook.weights_map`), or
+      2. Shared `Parameter` object identity (`id(param)`) when both parameters remain on `meta`.
+      Independent or unproven offloaded parameters are never guessed as tied so weights are never silently dropped.
+    """
+    cfg = getattr(submodule, "config", None) or getattr(root_model, "config", None)
+    if getattr(cfg, "tie_word_embeddings", None) is False:
+        return {}
+    if not hasattr(submodule, "named_parameters"):
+        return {}
+    try:
+        params = list(submodule.named_parameters(remove_duplicate=False))
+    except TypeError:
+        try:
+            params = list(submodule.named_parameters())
+        except Exception:  # noqa: BLE001
+            return {}
+    except Exception:  # noqa: BLE001
+        return {}
+    param_names = [name for name, _ in params]
+    legacy_set = _expand_legacy_tied_patterns(legacy_keys, param_names)
+    if not legacy_set:
+        return {}
+
+    by_storage: dict[tuple[Any, ...], list[str]] = {}
+    meta_by_id: dict[int, list[str]] = {}
+    for name, param in params:
+        backing = _resolve_offloaded_param_tensor(submodule, name, param)
+        if getattr(backing, "is_meta", False):
+            meta_by_id.setdefault(id(param), []).append(name)
+            continue
+        try:
+            sid = _storage_identity(backing)
+        except Exception:  # noqa: BLE001
+            continue
+        by_storage.setdefault(sid, []).append(name)
+
+    mapping: dict[str, str] = {}
+    for groups in (by_storage.values(), meta_by_id.values()):
+        for shared_names in groups:
+            if len(shared_names) < 2:
+                continue
+            sources = [n for n in shared_names if n not in legacy_set]
+            if not sources:
+                sources = [shared_names[0]]
+            src = sources[0]
+            for target in shared_names:
+                if target != src and target in legacy_set and target not in mapping:
+                    mapping[target] = src
+    return mapping
+
+
+@contextmanager
+def _compat_tied_weights_keys(model_obj: Any):
+    """Temporarily normalize legacy list/tuple/set `_tied_weights_keys` to dicts for transformers 5.x `save_pretrained`
+    (issue #1387). Restores original instance attributes in `finally`."""
+    if not hasattr(model_obj, "named_modules"):
+        yield
+        return
+    sentinel = object()
+    saved: list[tuple[Any, Any]] = []
+    try:
+        for _name, sub in model_obj.named_modules():
+            tied = getattr(sub, "_tied_weights_keys", None)
+            if isinstance(tied, (list, tuple, set)):
+                had_instance = "_tied_weights_keys" in getattr(sub, "__dict__", {})
+                prev = sub.__dict__["_tied_weights_keys"] if had_instance else sentinel
+                sub._tied_weights_keys = _build_legacy_tied_weights_dict(sub, tied, model_obj)
+                saved.append((sub, prev))
+        yield
+    finally:
+        for sub, prev in reversed(saved):
+            if prev is sentinel:
+                try:
+                    delattr(sub, "_tied_weights_keys")
+                except AttributeError:
+                    pass
+            else:
+                sub._tied_weights_keys = prev
+
+
 def _save_pretrained_safe(model_obj: Any, staging: Path) -> dict[str, Any]:
     """Save `model_obj` into `staging` safely across GPU-only and offloaded MoE models (issue #1375).
 
@@ -611,7 +754,8 @@ def _save_pretrained_safe(model_obj: Any, staging: Path) -> dict[str, Any]:
     is_offloaded = _is_offloaded_model(model_obj)
     cuda_bytes = _model_cuda_bytes(model_obj)
     if not is_offloaded and cuda_bytes == 0:
-        model_obj.save_pretrained(staging, safe_serialization=True)
+        with _compat_tied_weights_keys(model_obj):
+            model_obj.save_pretrained(staging, safe_serialization=True)
         return {}
 
     from .cuda_oom import (
@@ -641,7 +785,7 @@ def _save_pretrained_safe(model_obj: Any, staging: Path) -> dict[str, Any]:
             kwargs["save_original_format"] = save_original_format
         if use_cpu_sd and supports_state_dict:
             kwargs["state_dict"] = _build_cpu_state_dict(model_obj)
-        with _cpu_revert_weight_conversion_context():
+        with _cpu_revert_weight_conversion_context(), _compat_tied_weights_keys(model_obj):
             model_obj.save_pretrained(staging, **kwargs)
 
     initial_shard = _OFFLOAD_DEFAULT_MAX_SHARD_SIZE if (is_offloaded and supports_max_shard) else None
@@ -952,6 +1096,230 @@ def _copy_processor_files(processor_files: dict[str, Path], staging: Path) -> li
     return copied
 
 
+_SAFE_PY_SEGMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _local_auto_map_modules(config: Any) -> list[str]:
+    """Return relative `.py` filenames referenced by local entries in `config.auto_map` (issue #1387).
+
+    External Hub references (`org/repo--module.Class`) are skipped because transformers resolves them from the
+    external repo directly. Unsafe paths (`..`, leading slashes, non-identifier segments) are rejected.
+    """
+    auto_map = getattr(config, "auto_map", None)
+    if not isinstance(auto_map, dict) or not auto_map:
+        return []
+    raw_entries: list[str] = []
+    for val in auto_map.values():
+        if isinstance(val, str):
+            raw_entries.append(val)
+        elif isinstance(val, (list, tuple)):
+            for item in val:
+                if isinstance(item, str):
+                    raw_entries.append(item)
+    seen: set[str] = set()
+    files: list[str] = []
+    for entry in raw_entries:
+        entry = entry.strip()
+        if not entry or "--" in entry:
+            continue
+        if "." not in entry:
+            raise ValueError(f"invalid auto_map entry {entry!r}: expected 'module.ClassName'")
+        mod_path, _cls_name = entry.rsplit(".", 1)
+        segments = mod_path.split(".")
+        if not segments or not all(_SAFE_PY_SEGMENT.match(seg) for seg in segments):
+            raise ValueError(f"unsafe auto_map module reference {entry!r}")
+        rel = "/".join(segments) + ".py"
+        if rel not in seen:
+            seen.add(rel)
+            files.append(rel)
+    return files
+
+
+def _relative_py_imports(py_path: Path, rel_name: str) -> list[str]:
+    """Statically parse relative imports (`from .foo import bar`, `from ..pkg import baz`) in a custom-code `.py`
+    file, returning candidate module and package (`__init__.py`) relative paths within the repo root (issue #1387)."""
+    try:
+        tree = ast.parse(py_path.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError, UnicodeDecodeError):
+        return []
+    # For a package `__init__.py`, relative level=1 resolves inside its own directory; for a normal module
+    # `pkg/mod.py`, level=1 also resolves inside `pkg/`. Each extra dot moves one directory up.
+    rel_parts = list(Path(rel_name).parent.parts)
+    if rel_parts == ["."]:
+        rel_parts = []
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def _add(parts: list[str]) -> None:
+        if not parts:
+            return
+        rel = "/".join(parts)
+        if rel not in seen:
+            seen.add(rel)
+            found.append(rel)
+
+    def _add_module_and_pkg(base_parts: list[str], mod_segments: list[str]) -> None:
+        # Include any intermediate `__init__.py` along the package path, plus both `<mod>.py` and `<mod>/__init__.py`.
+        for prefix_len in range(1, len(mod_segments)):
+            _add([*base_parts, *mod_segments[:prefix_len], "__init__.py"])
+        _add([*base_parts, *mod_segments[:-1], f"{mod_segments[-1]}.py"])
+        _add([*base_parts, *mod_segments, "__init__.py"])
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.ImportFrom) or node.level < 1:
+            continue
+        up = node.level - 1
+        if up > len(rel_parts):
+            # Escapes the checkpoint root; ignore safely.
+            continue
+        base_parts = rel_parts[: len(rel_parts) - up] if up > 0 else list(rel_parts)
+        # Ensure parent package `__init__.py` files are also considered when traversing upward.
+        for prefix_len in range(1, len(base_parts) + 1):
+            _add([*base_parts[:prefix_len], "__init__.py"])
+
+        if node.module:
+            mod_segments = node.module.split(".")
+            if not mod_segments or not all(_SAFE_PY_SEGMENT.match(seg) for seg in mod_segments):
+                continue
+            _add_module_and_pkg(base_parts, mod_segments)
+            for alias in node.names:
+                if alias.name and alias.name != "*" and _SAFE_PY_SEGMENT.match(alias.name):
+                    _add_module_and_pkg(base_parts, [*mod_segments, alias.name])
+        else:
+            for alias in node.names:
+                if alias.name and alias.name != "*" and _SAFE_PY_SEGMENT.match(alias.name):
+                    _add_module_and_pkg(base_parts, [alias.name])
+    return found
+
+
+def resolve_custom_code_files(
+    source: Path | str,
+    revision: str | None = None,
+    *,
+    config: Any = None,
+    allow_hub: bool = False,
+) -> dict[str, Path]:
+    """Resolve local `.py` custom-code files declared in `config.auto_map` (and their relative imports) so saved
+    artifacts remain self-contained and reloadable with `trust_remote_code=True` (issue #1387)."""
+    required = _local_auto_map_modules(config)
+    if not required:
+        return {}
+    source_str = str(source)
+    source_path = Path(source_str)
+    is_local_dir = source_path.is_dir()
+    if not is_local_dir and not allow_hub:
+        return {}
+    if not is_local_dir and not _looks_like_hub_repo_id(source_str):
+        raise FileNotFoundError(
+            f"custom-code source directory not found: {source_str!r} (issue #1387)"
+        )
+
+    hf_hub_download = None
+    LocalEntryNotFoundError: type[BaseException] = FileNotFoundError
+    if not is_local_dir:
+        from huggingface_hub import hf_hub_download as _dl
+        from huggingface_hub.utils import LocalEntryNotFoundError as _lenf
+
+        hf_hub_download = _dl
+        LocalEntryNotFoundError = _lenf
+
+    offline = _hf_offline_enabled()
+
+    def _resolve_one(rel_name: str, *, optional: bool) -> Path | None:
+        if is_local_dir:
+            rel_parts = Path(rel_name).parts
+            if Path(rel_name).is_absolute() or any(p in ("", ".", "..") for p in rel_parts):
+                raise ValueError(f"custom-code path escapes source directory: {rel_name!r}")
+            # Keep logical path under `source_path` without rejecting HF cache snapshot symlinks into `../../blobs/`.
+            candidate = source_path.joinpath(*rel_parts)
+            if candidate.is_file():
+                return candidate
+            if optional:
+                return None
+            raise FileNotFoundError(
+                f"custom-code file {rel_name!r} declared in auto_map was not found under {source_str!r} (issue #1387)"
+            )
+        assert hf_hub_download is not None
+        try:
+            cached = hf_hub_download(
+                source_str, filename=rel_name, revision=revision, local_files_only=offline
+            )
+        except LocalEntryNotFoundError as exc:
+            if optional:
+                return None
+            raise RuntimeError(
+                f"cached custom-code file {rel_name!r} not found for {source_str!r}: {exc} (issue #1387)"
+            ) from exc
+        except Exception as exc:  # noqa: BLE001
+            if optional and _is_hub_not_found(exc):
+                return None
+            raise RuntimeError(
+                f"failed to fetch custom-code file {rel_name!r} from {source_str!r}: {exc} (issue #1387)"
+            ) from exc
+        if cached and Path(cached).is_file():
+            return Path(cached)
+        if optional:
+            return None
+        raise FileNotFoundError(f"custom-code file {rel_name!r} could not be resolved for {source_str!r}")
+
+    resolved: dict[str, Path] = {}
+    queue: list[tuple[str, bool]] = [(rel, False) for rel in required]
+    for rel in required:
+        parent_parts = list(Path(rel).parent.parts)
+        if parent_parts and parent_parts != ["."]:
+            for prefix_len in range(1, len(parent_parts) + 1):
+                queue.append(("/".join([*parent_parts[:prefix_len], "__init__.py"]), True))
+    visited: set[str] = set()
+    while queue:
+        rel_name, optional = queue.pop(0)
+        if rel_name in visited:
+            continue
+        visited.add(rel_name)
+        path = _resolve_one(rel_name, optional=optional)
+        if path is None:
+            continue
+        resolved[rel_name] = path
+        for dep in _relative_py_imports(path, rel_name):
+            if dep not in visited:
+                queue.append((dep, True))
+    return resolved
+
+
+def _collect_custom_code_files(model_obj: Any) -> dict[str, Path]:
+    """Return local paths of custom-code `.py` files to copy into a saved artifact (issue #1387)."""
+    config = getattr(model_obj, "config", None)
+    required = _local_auto_map_modules(config)
+    if not required:
+        return {}
+    cached = getattr(model_obj, "_ablator_custom_code_files", None)
+    if (
+        isinstance(cached, dict)
+        and all(req in cached for req in required)
+        and all(Path(p).is_file() for p in cached.values())
+    ):
+        return {str(k): Path(v) for k, v in cached.items()}
+    source = getattr(model_obj, "_ablator_source", None) or getattr(config, "_name_or_path", None)
+    if not source:
+        return {}
+    revision = getattr(config, "_commit_hash", None) or getattr(model_obj, "_ablator_revision", None)
+    return resolve_custom_code_files(source, revision=revision, config=config, allow_hub=True)
+
+
+def _copy_custom_code_files(custom_files: dict[str, Path], staging: Path) -> list[str]:
+    """Copy resolved custom-code `.py` files into `staging` without overwriting files already written."""
+    copied: list[str] = []
+    staging_root = staging.resolve()
+    for rel_name, src_file in custom_files.items():
+        dst_file = (staging / rel_name).resolve()
+        if staging_root not in dst_file.parents:
+            raise ValueError(f"custom-code destination escapes staging directory: {rel_name!r}")
+        if not dst_file.exists():
+            dst_file.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src_file, dst_file)
+            copied.append(rel_name)
+    return copied
+
+
 def save_and_verify(model_obj, tokenizer, out: Path, run_dir: Path | None = None,
                     manifest: dict | None = None, event: str = "save", arm: str | None = None,
                     compare_against: dict[str, str] | None = None, **extra) -> dict[str, Any]:
@@ -986,12 +1354,14 @@ def save_and_verify(model_obj, tokenizer, out: Path, run_dir: Path | None = None
     staging = Path(tempfile.mkdtemp(prefix=f".{out.name}.tmp.", dir=str(out.parent)))
     save_meta: dict[str, Any] = {}
     try:
-        # Resolve processor side files before writing multi-GB weights so missing/unreachable Hub processor files
-        # fail fast without wasting time or discarding a freshly written checkpoint (PR #1379 rounds 2-3).
+        # Resolve side files before writing multi-GB weights so missing/unreachable Hub files
+        # fail fast without wasting time or discarding a freshly written checkpoint (PR #1379, issue #1387).
         processor_files = _collect_processor_files(model_obj)
+        custom_code_files = _collect_custom_code_files(model_obj)
         save_meta = _save_pretrained_safe(model_obj, staging)
         tokenizer.save_pretrained(staging)
         _copy_processor_files(processor_files, staging)
+        _copy_custom_code_files(custom_code_files, staging)
     except Exception as exc:
         info = verify_artifact(staging)
         info["hashes"] = artifact_hashes(staging)

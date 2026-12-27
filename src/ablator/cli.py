@@ -1673,7 +1673,7 @@ def _resolve_batch(args, model, tokenizer, prompts, kind: str, named_by: str, se
 
 
 def cmd_provenance(args: argparse.Namespace) -> int:
-    from .provenance import verify
+    from .provenance import trust_remote_code_enabled, verify
 
     run_dir = Path(args.run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -1699,12 +1699,13 @@ def cmd_provenance(args: argparse.Namespace) -> int:
         # The class the load resolved is part of the event, not the class the caller named (issue #153). The
         # mapping answered `Qwen3_5Model` for `qwen3_5`, and that object has no head to produce logits, so the
         # event has to say which class this call read before any generation rate is attributed to the model.
+        trc_extra = {"trust_remote_code": True} if trust_remote_code_enabled() else {}
         manifest_mod.append_event(run_dir, manifest, "provenance", revision=info.get("revision"),
                                   loader=info.get("loader"),
                                   # The cap is named as the number this call read at the moment of its load, so a
                                   # provenance run is read under the same shape an eval run is read under (issue
                                   # #154, PR #154). The weight budget and the activation headroom are not one number.
-                                  read_under=slot)
+                                  read_under=slot, **trc_extra)
         print(f"revision: {info.get('revision')}")
         print(f"chat template: {'ok' if info.get('has_chat_template') else 'none (raw prompts)'}")
         la_info = info.get("linear_attention") if isinstance(info.get("linear_attention"), dict) else None
@@ -5292,8 +5293,11 @@ def _cmd_edit_body(
     if named_exclusions:
         try:
             from transformers import AutoConfig
+            from .provenance import _trust_remote_code_kwargs
 
-            config_layers = layer_count_from(AutoConfig.from_pretrained(args.model, revision=load_revision))[0]
+            config_layers = layer_count_from(
+                AutoConfig.from_pretrained(args.model, revision=load_revision, **_trust_remote_code_kwargs())
+            )[0]
         except Exception:  # noqa: BLE001 - the check runs again after the load
             config_layers = None
         outside = exclude_layers_outside(named_exclusions, config_layers)
@@ -12696,7 +12700,9 @@ def _cmd_eval_body(
                     and ((artifacts / "tokenizer_config.json").is_file()
                          or (artifacts / "tokenizer.json").is_file())):
                 from transformers import AutoTokenizer
-                edited_tokenizer = AutoTokenizer.from_pretrained(str(artifacts))
+                from .provenance import _trust_remote_code_kwargs
+
+                edited_tokenizer = AutoTokenizer.from_pretrained(str(artifacts), **_trust_remote_code_kwargs())
             if hasattr(edited_model, "named_modules"):
                 pin_offloaded_weights(edited_model)
             edited_shard = largest_shard_file(artifacts)
@@ -18107,7 +18113,11 @@ def cmd_heal(args: argparse.Namespace) -> int:
         # The artifact this call loaded is the model whose shard size the record can name (issue #154, PR #156
         # review round 2).
         heal_shard = largest_shard_file(artifacts)
-        tokenizer = AutoTokenizer.from_pretrained(tokenizer_source[0], revision=tokenizer_source[1])
+        from .provenance import _trust_remote_code_kwargs
+
+        tokenizer = AutoTokenizer.from_pretrained(
+            tokenizer_source[0], revision=tokenizer_source[1], **_trust_remote_code_kwargs()
+        )
         ensure_pad_token(tokenizer)  # the training batches pad as every other step does (issue #185)
         # A training step's time is not the throughput the doubling search measures: it depends on the optimizer
         # and the adapter as much as on the batch shape, so the search's reading does not apply here. The run uses
@@ -22355,6 +22365,8 @@ def cmd_sweep(args: argparse.Namespace) -> int:
         # own report cites its seed dirs, a rerun in place is refused unless the choice is stated, and the
         # sweep has no way to state it for the steps it runs (issue #49).
         chosen = ["--overwrite-cited"] if args.overwrite_cited else []
+        if getattr(args, "trust_remote_code", False):
+            chosen.append("--trust-remote-code")
         # Every step reads the commit the sweep resolved once, so a seed is not read at the head of the branch while
         # another reads the commit the call asked for, and a branch that moves during the sweep does not move one
         # step's base (issue #280, PR #347 review round 2).
@@ -23135,6 +23147,9 @@ def build_parser() -> argparse.ArgumentParser:
         if model:
             p.add_argument("--model", required=True, help="base model id or path")
         p.add_argument("--revision", default=None)
+        p.add_argument("--trust-remote-code", action="store_true", default=False,
+                       help="opt in to Hugging Face `trust_remote_code=True` when loading custom-code models "
+                            "(off by default; can also be enabled via ABULATOR_TRUST_REMOTE_CODE=1, issue #1387)")
         p.add_argument("--device", default=_default_device())
         p.add_argument("--edited-device", default=None,
                       help="device for the edited copy when base + edited do not fit on one GPU "
@@ -25017,6 +25032,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--model", required=True, help="base model ID or local path")
     p.add_argument("--revision", default=None, help="base model commit/revision")
+    p.add_argument("--trust-remote-code", action="store_true", default=False,
+                   help="opt in to Hugging Face `trust_remote_code=True` for custom-code models (issue #1387)")
     p.add_argument("--device", default=_default_device())
     p.add_argument("--candidates", default=None,
                    help="comma-separated candidate run directories to screen")
@@ -25090,6 +25107,8 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("sweep", help="multi-seed extract+edit+eval with spread aggregation (3.2-2)")
     p.add_argument("--model", required=True)
     p.add_argument("--revision", default=None)
+    p.add_argument("--trust-remote-code", action="store_true", default=False,
+                   help="opt in to Hugging Face `trust_remote_code=True` for custom-code models (issue #1387)")
     p.add_argument("--device", default=_default_device())
     p.add_argument("--seeds", default="0,1", help="comma-separated seeds (minimum 2, 3.2-2)")
     p.add_argument("--config-root", default=None,
@@ -26429,6 +26448,10 @@ def main(argv: list[str] | None = None) -> int:
             return 2
 
     with ExitStack() as stack:
+        if getattr(args, "trust_remote_code", False):
+            from .provenance import use_trust_remote_code
+
+            stack.enter_context(use_trust_remote_code(True))
         if ct_kwargs is not None:
             stack.enter_context(use_chat_template_kwargs(ct_kwargs))
         if effort_spec is not None:
