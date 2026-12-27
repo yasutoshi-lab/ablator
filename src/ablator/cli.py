@@ -586,8 +586,14 @@ def _directory_digest(path: Path) -> str | None:
     return h.hexdigest()
 
 
-def _local_base_fingerprint(model_ref: str, model, resolved_revision: str | None) -> str | None:
-    """Content fingerprint for non-pinned / local base weights so checkpoint resume detects weight changes (#1383)."""
+def _local_base_fingerprint(
+    model_ref: str,
+    model,
+    resolved_revision: str | None,
+    *,
+    exclude_dir: Path | None = None,
+) -> str | None:
+    """Content fingerprint for non-pinned / local base weights so checkpoint resume/export detects weight changes (#1383)."""
     if resolved_revision and resolved_revision != "local":
         return None
     import hashlib
@@ -595,11 +601,22 @@ def _local_base_fingerprint(model_ref: str, model, resolved_revision: str | None
     h = hashlib.sha256()
     model_path = Path(model_ref)
     if model_path.is_dir():
-        files = sorted(f for f in model_path.rglob("*") if f.is_file() and not f.name.startswith("."))
+        model_root = model_path.resolve()
+        excl_root = exclude_dir.resolve() if exclude_dir is not None else None
+        files: list[Path] = []
+        for f in sorted(model_root.rglob("*")):
+            if not f.is_file():
+                continue
+            rel = f.relative_to(model_root)
+            if any(part.startswith(".") for part in rel.parts):
+                continue
+            if excl_root is not None and f.resolve().is_relative_to(excl_root):
+                continue
+            files.append(f)
         if not files:
             return None
         for f in files:
-            h.update(str(f.relative_to(model_path)).encode("utf-8"))
+            h.update(str(f.relative_to(model_root)).encode("utf-8"))
             h.update(b"\0")
             with f.open("rb") as fh:
                 while True:
@@ -6142,7 +6159,7 @@ def _cmd_edit_body(
         "model": manifest.get("model") or args.model,
         "resolved_revision": base_record.get("resolved_revision"),
         "local_base_sha256": _local_base_fingerprint(
-            args.model, model, base_record.get("resolved_revision")
+            args.model, model, base_record.get("resolved_revision"), exclude_dir=run_dir
         ),
         "direction_sha256": _tensor_sha256(direction),
         "direction_dir_sha256": _directory_digest(run_dir / "direction"),
@@ -6186,6 +6203,8 @@ def _cmd_edit_body(
         "multi_start": args.multi_start,
         "search_sampler": args.search_sampler,
         "tpe_trials": args.tpe_trials,
+        "seed_from_study": (str(args.seed_from_study) if args.seed_from_study else None),
+        "seeded_points": seeded,
         "norm_mode": args.norm_mode,
         "moe_experts": args.moe_experts,
         "targets": edit_target,
@@ -16736,9 +16755,56 @@ def _export_from_edit_checkpoint(args: argparse.Namespace, run_dir: Path, manife
 
     out = Path(args.out) if getattr(args, "out", None) else (store.root / f"checkpoint-{phase_id}")
     provenance = manifest.get("provenance", {})
-    _, load_revision = pinned_commit(manifest.get("edit", {}), provenance, args.model, args.revision)
+    loaded, load_revision = pinned_commit(manifest.get("edit", {}), provenance, args.model, args.revision)
+    cp_state = store.load_state() or {}
+    cp_conds = cp_state.get("conditions") or {}
+    exp_model = cp_conds.get("model")
+    if exp_model:
+        def _norm_model_id(m: str) -> str:
+            p = Path(m)
+            return str(p.resolve()) if p.exists() else str(m)
+
+        if _norm_model_id(str(args.model)) != _norm_model_id(str(exp_model)):
+            print(
+                f"REFUSED: --from-checkpoint model mismatch: checkpoint was recorded for {exp_model!r}, "
+                f"got {args.model!r} (issue #1383)",
+                file=sys.stderr,
+            )
+            return 2
+    exp_rev = cp_conds.get("resolved_revision")
+    if exp_rev and loaded.get("resolved_revision") != exp_rev:
+        print(
+            f"REFUSED: --from-checkpoint revision mismatch: checkpoint was recorded for {exp_rev!r}, "
+            f"got {loaded.get('resolved_revision')!r} (issue #1383)",
+            file=sys.stderr,
+        )
+        return 2
+    exp_fp = cp_conds.get("local_base_sha256")
+    if exp_fp and Path(args.model).is_dir():
+        cur_fp = _local_base_fingerprint(
+            args.model, None, loaded.get("resolved_revision"), exclude_dir=run_dir
+        )
+        if cur_fp != exp_fp:
+            print(
+                "REFUSED: --from-checkpoint local base model weights changed since the checkpoint was recorded "
+                "(issue #1383)",
+                file=sys.stderr,
+            )
+            return 2
+
     device = getattr(args, "device", None) or "cpu"
     model, tokenizer = load_model_and_tokenizer(args.model, load_revision, device=device)
+    if exp_fp and not Path(args.model).is_dir():
+        cur_fp = _local_base_fingerprint(
+            args.model, model, loaded.get("resolved_revision"), exclude_dir=run_dir
+        )
+        if cur_fp != exp_fp:
+            print(
+                "REFUSED: --from-checkpoint base model weights changed since the checkpoint was recorded "
+                "(issue #1383)",
+                file=sys.stderr,
+            )
+            return 2
 
     from safetensors.torch import load_file as _load_st
 

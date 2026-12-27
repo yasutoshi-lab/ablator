@@ -356,8 +356,91 @@ def test_edit_resume_refuses_modified_local_base_weights(
     # Resume must refuse with exit 2 because local_base_sha256 changed.
     assert cli.main([*flags, "--resume"]) == 2
     assert cli.main(flags) == 2
+    # Checkpoint export against modified local weights or wrong --model must also refuse with exit 2 (Codex R3 [P1] #1).
+    other_model = tmp_path / "other-model"
+    shutil.copytree(tiny_model_and_tokenizer, other_model)
+    # Build a synthetic candidate on phase 3a so export reaches base validation.
+    store = cp_mod.EditCheckpointStore(run_dir)
+    store.save_phase(
+        "3a",
+        {"rank": 1},
+        candidate=cp_mod.build_candidate_snapshot(alpha_attn=0.1, alpha_mlp=0.1, rank=1, kernel_shape={}),
+    )
+    assert cli.main([
+        "export", "--model", str(local_model), "--run-dir", str(run_dir), "--device", "cpu",
+        "--from-checkpoint", "3a", "--out", str(tmp_path / "exp-changed"),
+    ]) == 2
+    assert cli.main([
+        "export", "--model", str(other_model), "--run-dir", str(run_dir), "--device", "cpu",
+        "--from-checkpoint", "3a", "--out", str(tmp_path / "exp-wrong-model"),
+    ]) == 2
     # Restarting with --discard-checkpoints succeeds.
     assert cli.main([*flags, "--discard-checkpoints"]) == 0
+
+
+def test_edit_resume_nested_run_dir_inside_local_model_and_seed_study_guard(
+    tiny_model_and_tokenizer, mini_data, tmp_path, monkeypatch
+):
+    """Codex R3 [P2] #2 & #3: nested run_dir inside local model dir does not break fingerprint; seed_from_study changes are guarded."""
+    import json
+    import shutil
+
+    local_model = tmp_path / "nested-local-model"
+    shutil.copytree(tiny_model_and_tokenizer, local_model)
+    run_dir = local_model / "runs" / "nested-run"
+    _run_provenance_and_extract(local_model, run_dir, mini_data, rank=2)
+
+    study_a = tmp_path / "study-a"
+    study_a.mkdir()
+
+    def _write_study(alpha_val: float) -> None:
+        mp = study_a / manifest_mod.MANIFEST_NAME
+        if mp.exists():
+            mp.unlink()
+        manifest_mod.write(study_a, {
+            "events": [{
+                "event": "edit",
+                "status": "ok",
+                "details": {
+                    "search_trace": [{
+                        "alpha_attn": alpha_val, "alpha_mlp": alpha_val, "kl": 0.05,
+                        "kl_ok": True, "over_ok": True, "capability_ok": True,
+                        "energy_ok": True, "degeneration_ok": True, "refusal_rate": 0.1,
+                    }],
+                },
+            }],
+        })
+
+    _write_study(0.2)
+
+    orig_save = cp_mod.EditCheckpointStore.save_phase
+
+    def _stop_after_p1(self, phase_id, payload, **kwargs):
+        res = orig_save(self, phase_id, payload, **kwargs)
+        if cp_mod.normalize_phase_name(phase_id) == "1":
+            raise RuntimeError("stop after 1")
+        return res
+
+    flags = [
+        "edit", "--model", str(local_model), "--run-dir", str(run_dir), "--device", "cpu",
+        "--data-root", str(mini_data), "--max-new-tokens", "6", "--n-harmless-kl", "4",
+        "--overrefusal-gate", "20", "--iterations", "2", "--multi-start", "1",
+        "--search-sampler", "tpe", "--tpe-trials", "2",
+        "--seed-from-study", str(study_a),
+        "--base-reading", "precomputed", "--target-miss", "save",
+    ]
+    monkeypatch.setattr(cp_mod.EditCheckpointStore, "save_phase", _stop_after_p1)
+    with pytest.raises(RuntimeError, match="stop after 1"):
+        cli.main(flags)
+    monkeypatch.setattr(cp_mod.EditCheckpointStore, "save_phase", orig_save)
+
+    # Modifying the study contents must cause resume to refuse with exit 2.
+    _write_study(0.4)
+    assert cli.main(flags) == 2
+
+    # Restoring the study contents allows resume even though run_dir lives inside local_model!
+    _write_study(0.2)
+    assert cli.main(flags) == 0
 
 
 def test_save_checkpoint_weights_modes_and_export_from_checkpoint(tiny_model_and_tokenizer, mini_data, tmp_path):
