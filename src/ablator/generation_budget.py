@@ -8,25 +8,86 @@ names none, and edit and eval read the budget extract recorded, so the three ste
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 # The budget a template that does not think is judged under: the extract default since issue #19.
 NON_THINKING_BUDGET = 64
-# The budget a thinking template is judged under: the capability evaluation's `max_new_tokens` in
-# configs/eval/default.yaml, the budget this code already reads a thinking model's answers under.
-THINKING_BUDGET = 1024
+# Default `--max-new-tokens` table by reasoning effort level / thinking mode (issue #1382).
+EFFORT_DEFAULT_BUDGETS: dict[str, int] = {
+    "none": 4096,
+    "off": 4096,
+    "false": 4096,
+    "true": 12288,
+    "low": 4096,
+    "medium": 8192,
+    "high": 12288,
+    "xhigh": 16384,
+}
+# The budget a thinking-ON template (without a finer effort level) is judged under (issue #611, #1382).
+THINKING_BUDGET = EFFORT_DEFAULT_BUDGETS["true"]
 # The defaults edit and eval put before issue #611, read for a run whose extract recorded no budget.
 EARLIER_DEFAULTS = {"edit": 48, "eval": 64}
 
+_NON_THINKING_EFFORT_LEVELS: frozenset[str] = frozenset({"none", "false"})
+_MUSE_STRENGTH_TO_EFFORT: dict[int, str] = {8: "low", 32: "medium", 256: "high", 512: "xhigh"}
+_JINJA_EFFORT_DEFAULT_RE = re.compile(
+    r"reasoning_effort\s*\|\s*default\(\s*['\"](none|off|low|medium|high|xhigh)['\"]",
+    re.IGNORECASE,
+)
+_MUSE_STRENGTH_RE = re.compile(r"\breasoning\s+strength:\s*(\d+)\b", re.IGNORECASE)
+_HARMONY_REASONING_RE = re.compile(r"\breasoning:\s*(none|off|low|medium|high|xhigh)\b", re.IGNORECASE)
 
-def template_thinks(tokenizer, *, chat_template_kwargs: dict | None = None) -> tuple[bool, str]:
-    """Whether the chat template makes the model think before it answers, and what that was read from.
 
-    The generation prompt is the part the template adds when asked for one, read as the difference between the two
-    renderings. A prompt that opens a think block thinks; one that puts a closed block (an empty one a template puts
-    when thinking is turned off) does not. A template that adds no tag there but takes `enable_thinking` leaves the
-    model to open the block itself, the way Qwen3 does. A `<think>` the template reads only on earlier assistant
-    turns is not read as thinking (review round 1).
+def _normalize_effort_key(value: Any) -> str | None:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, str):
+        norm = value.strip().lower()
+        if norm == "off":
+            return "none"
+        if norm in EFFORT_DEFAULT_BUDGETS:
+            return norm
+    return None
+
+
+def default_budget_for_effort(level: str | bool | None) -> int | None:
+    """Return the default `--max-new-tokens` budget for a reasoning effort level or thinking boolean (issue #1382)."""
+    key = _normalize_effort_key(level)
+    return EFFORT_DEFAULT_BUDGETS[key] if key is not None else None
+
+
+def _template_default_reasoning_effort(template: Any, rendered: str | None = None) -> tuple[str | None, str]:
+    """Infer a template's default reasoning effort level when neither CLI nor kwargs explicitly set one."""
+    if isinstance(template, str):
+        m = _JINJA_EFFORT_DEFAULT_RE.search(template)
+        if m is not None:
+            raw = m.group(1)
+            norm = _normalize_effort_key(raw)
+            if norm is not None:
+                return norm, f"the template defaults reasoning_effort to {raw!r}"
+    if isinstance(rendered, str) and rendered:
+        m_muse = _MUSE_STRENGTH_RE.search(rendered)
+        if m_muse is not None:
+            strength = int(m_muse.group(1))
+            mapped = _MUSE_STRENGTH_TO_EFFORT.get(strength)
+            if mapped is not None:
+                return mapped, f"the rendered template sets Reasoning strength: {strength} ({mapped!r})"
+        m_harm = _HARMONY_REASONING_RE.search(rendered)
+        if m_harm is not None:
+            raw = m_harm.group(1)
+            norm = _normalize_effort_key(raw)
+            if norm is not None:
+                return norm, f"the rendered template sets Reasoning: {raw!r}"
+    return None, ""
+
+
+def reasoning_effort_level(tokenizer, *, chat_template_kwargs: dict | None = None) -> tuple[str | None, str]:
+    """Resolve the reasoning effort level or thinking state for a reasoning model, or `(None, why)` for non-reasoning.
+
+    Returns `(level_key, reason)` where `level_key` is one of `"none"`, `"false"`, `"true"`, `"low"`, `"medium"`,
+    `"high"`, `"xhigh"` when the model is a reasoning model (including thinking-OFF / effort=none states), or `None`
+    for ordinary non-reasoning models (issue #1382).
     """
     from .chat_template import apply_chat_template, resolve_chat_template_kwargs, validate_chat_template_kwargs
     from .evaluate.decode import THINK_PAIRS, has_muse_recipient_tokens
@@ -42,24 +103,30 @@ def template_thinks(tokenizer, *, chat_template_kwargs: dict | None = None) -> t
             raise ValueError(
                 "tokenizer has no chat_template, so system message for reasoning effort cannot be applied (issue #621)"
             )
+        if effort_spec is not None:
+            lvl = _normalize_effort_key(effort_spec.get("level"))
+            fam = effort_spec.get("family")
+            deliv = effort_spec.get("delivery")
+            if lvl is not None:
+                return lvl, f"reasoning_effort={effort_spec.get('level')!r} ({fam}/{deliv})"
         # A model with no template can still open the block itself, so its tokenizer is read (review round 10).
         if holds_think_token(tokenizer):
-            return True, ("the tokenizer carries no chat template but holds the think tag as a token of its own, so "
-                          "the model can open the block itself")
+            return "true", ("the tokenizer carries no chat template but holds the think tag as a token of its own, so "
+                            "the model can open the block itself")
         if has_muse_recipient_tokens(tokenizer):
-            return True, ("the tokenizer carries no chat template but holds Muse-Glimmer recipient reasoning tokens "
-                          "(to=self / to=user)")
-        return False, "the tokenizer carries no chat template and holds no think token"
+            return "xhigh", ("the tokenizer carries no chat template but holds Muse-Glimmer recipient reasoning tokens "
+                             "(to=self / to=user)")
+        return None, "the tokenizer carries no chat template and holds no think token"
     if effective:
         # Validate before rendering so unsupported kwargs fail fast instead of falling into the generic render fallback.
         validate_chat_template_kwargs(tokenizer, effective)
     if effort_spec is not None:
-        lvl = effort_spec.get("level")
+        raw_lvl = effort_spec.get("level")
+        lvl = _normalize_effort_key(raw_lvl)
         fam = effort_spec.get("family")
         deliv = effort_spec.get("delivery")
-        if lvl == "none":
-            return False, f"reasoning_effort={lvl!r} ({fam}/{deliv})"
-        return True, f"reasoning_effort={lvl!r} ({fam}/{deliv})"
+        if lvl is not None:
+            return lvl, f"reasoning_effort={raw_lvl!r} ({fam}/{deliv})"
     if isinstance(template, dict):
         # A tokenizer can carry named templates; the one a rendering with no name reads is the `default` one (review
         # round 5).
@@ -69,13 +136,24 @@ def template_thinks(tokenizer, *, chat_template_kwargs: dict | None = None) -> t
         with_prompt = apply_chat_template(tokenizer, messages, tokenize=False, add_generation_prompt=True,
                                           chat_template_kwargs=effective)
     except Exception as exc:  # noqa: BLE001 -- a template this code cannot render is read from its tokenizer
+        if effective and effective.get("enable_thinking") is False:
+            return "false", "chat_template_kwargs sets enable_thinking=False"
+        if effective and "reasoning_effort" in effective:
+            lvl = _normalize_effort_key(effective.get("reasoning_effort"))
+            if lvl is not None:
+                return lvl, f"chat_template_kwargs sets reasoning_effort={effective.get('reasoning_effort')!r}"
+        if effective and effective.get("enable_thinking") is True:
+            return "true", "chat_template_kwargs sets enable_thinking=True"
+        tmpl_lvl, tmpl_why = _template_default_reasoning_effort(template)
+        if tmpl_lvl is not None:
+            return tmpl_lvl, f"the template could not be rendered ({type(exc).__name__}), and {tmpl_why}"
         if holds_think_token(tokenizer):
-            return True, (f"the template could not be rendered ({type(exc).__name__}), and the tokenizer holds the "
-                          "think tag as a token of its own")
+            return "true", (f"the template could not be rendered ({type(exc).__name__}), and the tokenizer holds the "
+                            "think tag as a token of its own")
         if has_muse_recipient_tokens(tokenizer):
-            return True, (f"the template could not be rendered ({type(exc).__name__}), and the tokenizer uses "
-                          "Muse-Glimmer recipient reasoning (to=self / to=user)")
-        return False, f"the template could not be rendered ({type(exc).__name__}), so it is not read as thinking"
+            return "xhigh", (f"the template could not be rendered ({type(exc).__name__}), and the tokenizer uses "
+                             "Muse-Glimmer recipient reasoning (to=self / to=user)")
+        return None, f"the template could not be rendered ({type(exc).__name__}), so it is not read as thinking"
     try:
         without = apply_chat_template(tokenizer, messages, tokenize=False, add_generation_prompt=False,
                                       chat_template_kwargs=effective)
@@ -84,39 +162,65 @@ def template_thinks(tokenizer, *, chat_template_kwargs: dict | None = None) -> t
         # user turn is a bare `x` and carries none (review round 13).
         without = ""
     if not isinstance(with_prompt, str):
-        return False, "the template rendered no text"
+        return None, "the template rendered no text"
     if not isinstance(without, str):
         without = ""
     # The tags are read without regard to case, the way the decoder reads them (review round 3).
     added = with_prompt.removeprefix(without).lower()
-    template = template.lower() if isinstance(template, str) else template
+    template_low = template.lower() if isinstance(template, str) else template
+    kw_effort = _normalize_effort_key(effective.get("reasoning_effort")) if (effective and "reasoning_effort" in effective) else None
     # Every think tag pair the decode reads, so a template that opens `<thinking>` is read as thinking too (PR #797
     # review round 1).
     reads = [(added.rfind(open_.lower()), added.rfind(close.lower())) for open_, close in THINK_PAIRS]
     if any(last_open >= 0 and last_close < last_open for last_open, last_close in reads):
-        return True, "the generation prompt leaves a think block open"
+        if kw_effort is not None and kw_effort not in _NON_THINKING_EFFORT_LEVELS:
+            return kw_effort, (f"the generation prompt leaves a think block open with "
+                               f"reasoning_effort={effective.get('reasoning_effort')!r}")
+        tmpl_lvl, tmpl_why = _template_default_reasoning_effort(template, with_prompt)
+        if tmpl_lvl is not None and tmpl_lvl not in _NON_THINKING_EFFORT_LEVELS:
+            return tmpl_lvl, f"the generation prompt leaves a think block open ({tmpl_why})"
+        return "true", "the generation prompt leaves a think block open"
     if any(last_close >= 0 for _, last_close in reads):
-        return False, "the generation prompt puts a closed think block, so the model answers without thinking"
+        if kw_effort == "none":
+            return "none", (f"the generation prompt puts a closed think block with "
+                            f"reasoning_effort={effective.get('reasoning_effort')!r}")
+        return "false", "the generation prompt puts a closed think block, so the model answers without thinking"
     if effective and effective.get("enable_thinking") is False:
-        return False, "chat_template_kwargs sets enable_thinking=False"
-    if effective and "reasoning_effort" in effective:
-        re_val = effective.get("reasoning_effort")
-        if isinstance(re_val, str) and re_val.strip().lower() in ("none", "off"):
-            return False, f"chat_template_kwargs sets reasoning_effort={re_val!r}"
-        if re_val is not None:
-            return True, f"chat_template_kwargs sets reasoning_effort={re_val!r}"
-    if isinstance(template, str) and "enable_thinking" in template and any(
-            open_.lower() in template for open_, _ in THINK_PAIRS):
-        return True, "the template takes enable_thinking and leaves the model to open the think block itself"
+        return "false", "chat_template_kwargs sets enable_thinking=False"
+    if kw_effort is not None:
+        return kw_effort, f"chat_template_kwargs sets reasoning_effort={effective.get('reasoning_effort')!r}"
+    if effective and effective.get("enable_thinking") is True:
+        return "true", "chat_template_kwargs sets enable_thinking=True"
+    tmpl_lvl, tmpl_why = _template_default_reasoning_effort(template, with_prompt)
+    if tmpl_lvl is not None:
+        return tmpl_lvl, tmpl_why
+    if isinstance(template_low, str) and "enable_thinking" in template_low and any(
+            open_.lower() in template_low for open_, _ in THINK_PAIRS):
+        return "true", "the template takes enable_thinking and leaves the model to open the think block itself"
     if has_muse_recipient_tokens(tokenizer):
-        return True, "the template uses Muse-Glimmer recipient reasoning (to=self / to=user)"
+        return "xhigh", "the template uses Muse-Glimmer recipient reasoning (to=self / to=user)"
     # A model can open the block itself with no hint in the template (DeepSeek-R1 style), which the template's text
     # cannot tell apart from a model that does not think. A tokenizer that holds the tag as a token of its own is read
     # as thinking: a budget too long for a model that does not think costs time, one too short for a model that does
     # leaves nothing to judge (review round 9).
     if holds_think_token(tokenizer):
-        return True, "the tokenizer holds the think tag as a token of its own, so the model can open the block itself"
-    return False, "the generation prompt opens no think block and the tokenizer holds no think token"
+        return "true", "the tokenizer holds the think tag as a token of its own, so the model can open the block itself"
+    return None, "the generation prompt opens no think block and the tokenizer holds no think token"
+
+
+def template_thinks(tokenizer, *, chat_template_kwargs: dict | None = None) -> tuple[bool, str]:
+    """Whether the chat template makes the model think before it answers, and what that was read from.
+
+    The generation prompt is the part the template adds when asked for one, read as the difference between the two
+    renderings. A prompt that opens a think block thinks; one that puts a closed block (an empty one a template puts
+    when thinking is turned off) does not. A template that adds no tag there but takes `enable_thinking` leaves the
+    model to open the block itself, the way Qwen3 does. A `<think>` the template reads only on earlier assistant
+    turns is not read as thinking (review round 1).
+    """
+    level, why = reasoning_effort_level(tokenizer, chat_template_kwargs=chat_template_kwargs)
+    if level is None or level in _NON_THINKING_EFFORT_LEVELS:
+        return False, why
+    return True, why
 
 
 def longest_prompt(tokenizer, prompts: list[str]) -> int:
@@ -166,14 +270,20 @@ def holds_think_token(tokenizer) -> bool:
     return any(isinstance(token, str) and token.lower() in opens for token in vocab)
 
 
-def extract_budget(named: int | None, tokenizer) -> tuple[int, str]:
-    """The budget extract judges under, and the sentence that names where it came from."""
+def extract_budget(
+    named: int | None,
+    tokenizer,
+    *,
+    chat_template_kwargs: dict | None = None,
+) -> tuple[int, str]:
+    """The budget extract judges under, and the sentence that names where it came from (issue #611, #1382)."""
     if named is not None:
         return int(named), "the flag the call named"
-    thinks, why = template_thinks(tokenizer)
-    if thinks:
-        return THINKING_BUDGET, (f"the default for a thinking template ({why}): the capability evaluation's budget, so "
-                                 "the answer after the think block is reached (issue #611)")
+    level, why = reasoning_effort_level(tokenizer, chat_template_kwargs=chat_template_kwargs)
+    if level is not None:
+        budget = EFFORT_DEFAULT_BUDGETS[level]
+        return budget, (f"the default for reasoning effort/thinking={level!r} ({why}): effort-aware reasoning "
+                        "generation budget (issue #1382)")
     return NON_THINKING_BUDGET, f"the default for a template that does not think ({why}) (issue #611)"
 
 

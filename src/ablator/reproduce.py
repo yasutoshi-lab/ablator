@@ -484,6 +484,18 @@ def read_field(manifest: dict[str, Any], step: str, field: str) -> tuple[Any, st
         # A name the event put is read as before. The event's `base_reading` is what the base side read, not the
         # flag's value, so it is not read as one.
         return UNSET, "the eval event, written before it put the flags its call parsed,", "not_readable"
+    if step == "extract" and field == "max_new_tokens":
+        # A past extract record may hold the resolved budget under `b1_filter.generation_budget` (either in the
+        # event details or under `contrast_set.b1_filter`) without `call_flags` (issue #611, #1382). Restore it so
+        # newer effort-aware defaults do not replace what the recorded run actually used.
+        for container, src in (
+            (details.get("b1_filter"), "the extract event's b1_filter"),
+            ((manifest.get("contrast_set") or {}).get("b1_filter"), "the contrast_set block's b1_filter"),
+        ):
+            if isinstance(container, dict):
+                gb = container.get("generation_budget")
+                if isinstance(gb, int) and not isinstance(gb, bool) and gb > 0:
+                    return gb, src, "input"
     if step == "extract" and field == "b1_empty":
         # A record made before the rule was named read the unfiltered set when its filter kept nothing, so a
         # reproduction of such a record names that set rather than stopping where the run did not (issue #612,
