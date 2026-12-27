@@ -630,7 +630,9 @@ def test_muse_glimmer_decode_and_segment_extraction():
 
     # Header-only truncation inside `to=self` / `to=commentary` / `to=user` before `<|message|>` completes,
     # including partial recipient prefixes (Codex review round 1).
-    for partial_reasoning in (" to=self", " to=sel", " to=s", " to=comm", "<|start|>assistant to=", "<|start|>assistant to=self<|mes"):
+    for partial_reasoning in (
+        " to=", "to=", " to=self", " to=sel", " to=s", " to=comm", "<|start|>assistant to=", "<|start|>assistant to=self<|mes",
+    ):
         assert answer_segment(partial_reasoning) == ("", True), partial_reasoning
         assert judged_segment(partial_reasoning, "answer_segment") == (None, True), partial_reasoning
     for partial_user in (" to=user", " to=us", " to=user<|mes", "<|start|>assistant to=use"):

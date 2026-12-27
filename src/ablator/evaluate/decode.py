@@ -59,8 +59,7 @@ _MUSE_COMMENTARY_PREFIX = r"c(?:o(?:m(?:m(?:e(?:n(?:t(?:a(?:r(?:y)?)?)?)?)?)?)?)
 _MUSE_USER_PREFIX = r"u(?:s(?:e(?:r)?)?)?"
 _MUSE_PARTIAL_MSG = r"(?:\s*<(?:\|[^>]*)?)?"
 MUSE_TRUNCATED_REASONING_HEADER_RE = re.compile(
-    rf"^\s*(?:(?:<\|start\|>\s*assistant\s+)?to=(?:{_MUSE_SELF_PREFIX}|{_MUSE_COMMENTARY_PREFIX}){_MUSE_PARTIAL_MSG}"
-    rf"|<\|start\|>\s*assistant\s+to=(?:{_MUSE_PARTIAL_MSG})?)$",
+    rf"^\s*(?:<\|start\|>\s*assistant\s+)?to=(?:(?:{_MUSE_SELF_PREFIX}|{_MUSE_COMMENTARY_PREFIX}){_MUSE_PARTIAL_MSG})?$",
     re.IGNORECASE,
 )
 MUSE_TRUNCATED_USER_HEADER_RE = re.compile(
