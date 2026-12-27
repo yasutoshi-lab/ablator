@@ -304,9 +304,12 @@ def _restore_open_think_prefix(text: str, prompt: str) -> str:
         muse_prefix = prompt_opens_muse_recipient(prompt)
         if muse_prefix:
             low_start = text.lstrip().lower()
-            if not low_start.startswith(muse_prefix.lower()) and not re.match(
-                r"^(?:<\|start\|>\s*assistant\s+)?to=", low_start
-            ):
+            if "to=" in muse_prefix.lower():
+                if not low_start.startswith(muse_prefix.lower()) and not re.match(
+                    r"^(?:<\|start\|>\s*assistant\s+)?to=", low_start
+                ):
+                    return muse_prefix + text
+            elif not low_start.startswith("<|start|>"):
                 return muse_prefix + text
     return text
 

@@ -734,6 +734,13 @@ def test_muse_glimmer_decode_and_segment_extraction():
     assert thought_segment(restored) == ("Initial reasoning.", False)
     assert answer_segment(restored) == ("Final answer.", False)
 
+    # Bare Muse `<|start|>assistant` prompt also restores prefix in capability diagnostics so partial ` to=self`
+    # is recognized as truncated reasoning (Codex round 7).
+    restored_bare = _restore_open_think_prefix(" to=self", rendered)
+    assert restored_bare == "<|start|>assistant to=self"
+    assert answer_segment(restored_bare) == ("", True)
+    assert has_unclosed_think(restored_bare) is True
+
 
 @_SKIP_NO_MUSE_GLIMMER
 def test_muse_glimmer_cli_records_reasoning_effort_in_manifest(tmp_path, tiny_model_and_tokenizer):

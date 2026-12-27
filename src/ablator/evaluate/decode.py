@@ -329,10 +329,22 @@ def template_opens_harmony(tokenizer, rendered: str) -> str | None:
 
 
 def prompt_opens_muse_recipient(rendered: str) -> str | None:
-    """Return the trailing Muse-Glimmer recipient header opened by `rendered` (e.g. `<|start|>assistant to=self<|message|>`),
-    or None (issue #1381)."""
-    match = MUSE_ENDS_OPEN.search(rendered or "")
-    return match.group(1) if match is not None else None
+    """Return the trailing Muse-Glimmer recipient prefix opened by `rendered`, or None (issue #1381).
+
+    Matches either an explicit recipient header (`<|start|>assistant to=<recipient>[<|message|>]`) or a bare
+    `<|start|>assistant` generation prompt in a Muse-formatted conversation (`<|message|>` + `<|eot|>`/`<|eom|>`,
+    excluding Harmony `<|channel|>` prompts).
+    """
+    text = rendered or ""
+    match = MUSE_ENDS_OPEN.search(text)
+    if match is not None:
+        return match.group(1)
+    low = text.lower()
+    if "<|message|>" in low and ("<|eot|>" in low or "<|eom|>" in low) and "<|channel|>" not in low:
+        bare = MUSE_ASSISTANT_ENDS_OPEN.search(text)
+        if bare is not None:
+            return bare.group(1)
+    return None
 
 
 def template_opens_muse_recipient(tokenizer, rendered: str) -> str | None:
