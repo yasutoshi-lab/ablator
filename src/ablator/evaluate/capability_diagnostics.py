@@ -14,6 +14,7 @@ from __future__ import annotations
 from fractions import Fraction
 import json
 import math
+import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -301,8 +302,12 @@ def _restore_open_think_prefix(text: str, prompt: str) -> str:
         if harmony_prefix and not text.lstrip().lower().startswith("<|channel|>"):
             return harmony_prefix + text
         muse_prefix = prompt_opens_muse_recipient(prompt)
-        if muse_prefix and not has_muse_recipient_markup(text):
-            return muse_prefix + text
+        if muse_prefix:
+            low_start = text.lstrip().lower()
+            if not low_start.startswith(muse_prefix.lower()) and not re.match(
+                r"^(?:<\|start\|>\s*assistant\s+)?to=", low_start
+            ):
+                return muse_prefix + text
     return text
 
 

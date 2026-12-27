@@ -700,6 +700,16 @@ def test_muse_glimmer_decode_and_segment_extraction():
     assert answer_segment(decoded_open_user) == ("Sure, here is the answer.", False)
     assert thought_segment(decoded_open_user) == (None, False)
 
+    # Capability diagnostics restores prompt-opened `to=self` even when the continuation later switches to `to=user`
+    # (Codex round 4).
+    from ablator.evaluate.capability_diagnostics import _restore_open_think_prefix
+
+    cont_with_later_user = "Initial reasoning.<|eom|><|start|>assistant to=user<|message|>Final answer.<|eot|>"
+    restored = _restore_open_think_prefix(cont_with_later_user, rendered_open_self)
+    assert restored == rendered_open_self[rendered_open_self.rfind("<|start|>"):] + cont_with_later_user
+    assert thought_segment(restored) == ("Initial reasoning.", False)
+    assert answer_segment(restored) == ("Final answer.", False)
+
 
 @_SKIP_NO_MUSE_GLIMMER
 def test_muse_glimmer_cli_records_reasoning_effort_in_manifest(tmp_path, tiny_model_and_tokenizer):
