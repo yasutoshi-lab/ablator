@@ -590,6 +590,11 @@ class StrengthSearch:
         checkpoint_store: Any | None = None,
         checkpoint_kernel_shape: dict[str, Any] | None = None,
         checkpoint_resuming: bool = False,
+        checkpoint_stage_prefix: str = "",
+        checkpoint_prior_stages: list[dict[str, Any]] | None = None,
+        checkpoint_direction_file: str | None = None,
+        checkpoint_anchor_file: str | None = None,
+        checkpoint_direction_orthogonalized: bool = False,
     ):
         self.model = model
         self.tokenizer = tokenizer
@@ -619,6 +624,11 @@ class StrengthSearch:
         self.checkpoint_store = checkpoint_store
         self.checkpoint_kernel_shape = dict(checkpoint_kernel_shape) if isinstance(checkpoint_kernel_shape, dict) else None
         self.checkpoint_resuming = bool(checkpoint_resuming)
+        self.checkpoint_stage_prefix = str(checkpoint_stage_prefix or "")
+        self.checkpoint_prior_stages = list(checkpoint_prior_stages) if checkpoint_prior_stages else None
+        self.checkpoint_direction_file = checkpoint_direction_file
+        self.checkpoint_anchor_file = checkpoint_anchor_file
+        self.checkpoint_direction_orthogonalized = bool(checkpoint_direction_orthogonalized)
         self._trial_responses: dict[int, list[str]] = {}
         self.modules = find_edit_modules(model, moe_experts, targets=targets, input_gain_mode=input_gain_mode,
                                          path_check=path_check)
@@ -4475,6 +4485,10 @@ class StrengthSearch:
         if self.response_sink is not None and isinstance(data.get("response_sink"), list):
             self.response_sink[:] = [dict(r) for r in data["response_sink"] if isinstance(r, dict)]
 
+    def _cp_key(self, phase: str) -> str:
+        prefix = getattr(self, "checkpoint_stage_prefix", "") or ""
+        return f"{prefix}{phase}" if prefix else phase
+
     def _checkpoint_candidate_from_trial(
         self,
         trial: dict[str, Any] | None,
@@ -4490,6 +4504,8 @@ class StrengthSearch:
         if alpha_attn is None or alpha_mlp is None:
             return None
         eff_rank = rank if rank is not None else getattr(self, "_rank_in_use", 1)
+        row_off = int(getattr(self, "row_offset", 0) or 0)
+        dir_rows = [[row_off, row_off + int(eff_rank)]] if eff_rank is not None else None
         return build_candidate_snapshot(
             alpha_attn=float(alpha_attn),
             alpha_mlp=float(alpha_mlp),
@@ -4504,7 +4520,11 @@ class StrengthSearch:
             projection_mode=self.projection_mode,
             input_gain_mode=self.input_gain_mode,
             rows_by_layer=getattr(self, "rows_by_layer", None),
-            direction_rows=([[0, int(eff_rank)]] if eff_rank is not None else None),
+            direction_rows=dir_rows,
+            prior_stages=getattr(self, "checkpoint_prior_stages", None),
+            direction_file=getattr(self, "checkpoint_direction_file", None),
+            anchor_file=getattr(self, "checkpoint_anchor_file", None),
+            direction_already_orthogonalized=bool(getattr(self, "checkpoint_direction_orthogonalized", False)),
             metrics={
                 "refusal_rate": trial.get("refusal_rate"),
                 "kl": trial.get("kl"),
@@ -4630,14 +4650,20 @@ class StrengthSearch:
         # During deferred-rays Phase 3b in rank search, also checkpoint the boundary-ray vs layer-gradient split
         # per rank so stopping right after 3b or 3c resumes without repeating the finished phase (issue #1383).
         ray_phase_rank = getattr(self, "_active_ray_phase_rank", None)
-        phase3a_key = "3a" if single_cp_active else None
+        phase3a_key = self._cp_key("3a") if single_cp_active else None
         phase3b_key = (
-            "3b" if (single_cp_active and boundary)
-            else (f"3b-rank-{ray_phase_rank}-rays" if (store is not None and ray_phase_rank is not None and boundary) else None)
+            self._cp_key("3b") if (single_cp_active and boundary)
+            else (
+                self._cp_key(f"3b-rank-{ray_phase_rank}-rays")
+                if (store is not None and ray_phase_rank is not None and boundary) else None
+            )
         )
         phase3c_key = (
-            "3c" if single_cp_active
-            else (f"3c-rank-{ray_phase_rank}" if (store is not None and ray_phase_rank is not None) else None)
+            self._cp_key("3c") if single_cp_active
+            else (
+                self._cp_key(f"3c-rank-{ray_phase_rank}")
+                if (store is not None and ray_phase_rank is not None) else None
+            )
         )
 
         from .checkpoints import (
@@ -5729,9 +5755,16 @@ class StrengthSearch:
             serialize_carry,
         )
 
+        cp_p2 = self._cp_key("2")
+        cp_p3a = self._cp_key("3a")
+        cp_p3a_prefix = self._cp_key("3a-rank-")
+        cp_p3b = self._cp_key("3b")
+        cp_p3b_prefix = self._cp_key("3b-rank-")
+        cp_p3c = self._cp_key("3c")
+
         if rank_order == "screen":
-            if store is not None and self.checkpoint_resuming and store.has_phase("2"):
-                p2 = store.load_phase("2")
+            if store is not None and self.checkpoint_resuming and store.has_phase(cp_p2):
+                p2 = store.load_phase(cp_p2)
                 screen = {
                     "order": list(p2.get("order") or []),
                     "carry": deserialize_carry(p2.get("carry")),
@@ -5747,7 +5780,7 @@ class StrengthSearch:
                     self.m_tests = named_m_tests
                 if store is not None:
                     store.save_phase(
-                        "2",
+                        cp_p2,
                         {
                             "order": list(screen["order"]),
                             "carry": serialize_carry(screen.get("carry")),
@@ -5890,12 +5923,12 @@ class StrengthSearch:
             self._defer_boundary_search = defer_rays
             continued: list[dict] = []
             continuation_stopped_by: str | None = None
-            phase3a_done = bool(store is not None and self.checkpoint_resuming and store.has_phase("3a"))
+            phase3a_done = bool(store is not None and self.checkpoint_resuming and store.has_phase(cp_p3a))
             completed_3a_ranks: set[int] = set()
             order_loop_stopped = False
 
             if phase3a_done:
-                p3a = store.load_phase("3a")
+                p3a = store.load_phase(cp_p3a)
                 rank_trials = restore_rank_trials(p3a.get("rank_trials"))
                 rank_carry = deserialize_carry(p3a.get("rank_carry"))
                 not_searched = list(p3a.get("not_searched") or [])
@@ -5913,7 +5946,7 @@ class StrengthSearch:
                 if store is not None and self.checkpoint_resuming:
                     latest_3a_rank_phase = None
                     for ph in reversed(store.completed_phases()):
-                        if ph.startswith("3a-rank-"):
+                        if ph.startswith(cp_p3a_prefix):
                             latest_3a_rank_phase = ph
                             break
                     if latest_3a_rank_phase is not None:
@@ -5964,7 +5997,7 @@ class StrengthSearch:
                         if store is not None:
                             cand_r, cand_rank = _best_rank_candidate(rank_trials)
                             store.save_phase(
-                                f"3a-rank-{rank}",
+                                f"{cp_p3a_prefix}{rank}",
                                 {
                                     "rank": rank,
                                     "completed_ranks": sorted(completed_3a_ranks),
@@ -5983,7 +6016,7 @@ class StrengthSearch:
                             )
                             if cand_r is not None and cand_rank is not None:
                                 self._maybe_write_checkpoint_weights(
-                                    f"3a-rank-{rank}", cand_r, directions[:cand_rank],
+                                    f"{cp_p3a_prefix}{rank}", cand_r, directions[:cand_rank],
                                 )
                         if order_loop_stopped:
                             break
@@ -6029,7 +6062,7 @@ class StrengthSearch:
                         if store is not None:
                             cand_r, cand_rank = _best_rank_candidate(rank_trials)
                             store.save_phase(
-                                f"3a-rank-{rank}",
+                                f"{cp_p3a_prefix}{rank}",
                                 {
                                     "rank": rank,
                                     "completed_ranks": sorted(completed_3a_ranks),
@@ -6048,7 +6081,7 @@ class StrengthSearch:
                             )
                             if cand_r is not None and cand_rank is not None:
                                 self._maybe_write_checkpoint_weights(
-                                    f"3a-rank-{rank}", cand_r, directions[:cand_rank],
+                                    f"{cp_p3a_prefix}{rank}", cand_r, directions[:cand_rank],
                                 )
                         if stopped_in_cont:
                             break
@@ -6059,7 +6092,7 @@ class StrengthSearch:
                 if store is not None:
                     cand_3a, cand_3a_rank = _best_rank_candidate(rank_trials)
                     store.save_phase(
-                        "3a",
+                        cp_p3a,
                         {
                             "completed_ranks": sorted(completed_3a_ranks),
                             "rank_trials": rank_trials,
@@ -6076,14 +6109,14 @@ class StrengthSearch:
                         candidate=cand_3a,
                     )
                     if cand_3a is not None and cand_3a_rank is not None:
-                        self._maybe_write_checkpoint_weights("3a", cand_3a, directions[:cand_3a_rank])
+                        self._maybe_write_checkpoint_weights(cp_p3a, cand_3a, directions[:cand_3a_rank])
 
             # Phase 2 (Phase 3b in checkpoint nomenclature): boundary ray search on the selected target rank(s) (issue #1343).
             self._defer_boundary_search = False
             if boundary_requested:
-                phase3b_done = bool(store is not None and self.checkpoint_resuming and store.has_phase("3b"))
+                phase3b_done = bool(store is not None and self.checkpoint_resuming and store.has_phase(cp_p3b))
                 if phase3b_done:
-                    p3b = store.load_phase("3b")
+                    p3b = store.load_phase(cp_p3b)
                     rank_trials = restore_rank_trials(p3b.get("rank_trials"))
                     rank_carry = deserialize_carry(p3b.get("rank_carry"))
                     runs_before = int(p3b.get("runs_before", runs_before))
@@ -6132,7 +6165,7 @@ class StrengthSearch:
                     if defer_rays and store is not None and self.checkpoint_resuming:
                         latest_3b_rank_phase = None
                         for ph in reversed(store.completed_phases()):
-                            if ph.startswith("3b-rank-") and not ph.endswith("-rays"):
+                            if ph.startswith(cp_p3b_prefix) and not ph.endswith("-rays"):
                                 latest_3b_rank_phase = ph
                                 break
                         if latest_3b_rank_phase is not None:
@@ -6152,7 +6185,7 @@ class StrengthSearch:
                             if store is not None:
                                 cand_br, cand_br_rank = _best_rank_candidate(rank_trials)
                                 store.save_phase(
-                                    f"3b-rank-{r}",
+                                    f"{cp_p3b_prefix}{r}",
                                     {
                                         "rank": r,
                                         "completed_ranks": sorted(completed_3b_ranks),
@@ -6165,7 +6198,7 @@ class StrengthSearch:
                                 )
                                 if cand_br is not None and cand_br_rank is not None:
                                     self._maybe_write_checkpoint_weights(
-                                        f"3b-rank-{r}", cand_br, directions[:cand_br_rank],
+                                        f"{cp_p3b_prefix}{r}", cand_br, directions[:cand_br_rank],
                                     )
                     self._ray_rank_plan = {
                         "ray_ranks": eff_ray_ranks,
@@ -6176,7 +6209,7 @@ class StrengthSearch:
                     if store is not None:
                         cand_3b, cand_3b_rank = _best_rank_candidate(rank_trials)
                         store.save_phase(
-                            "3b",
+                            cp_p3b,
                             {
                                 "rank_trials": rank_trials,
                                 "rank_carry": serialize_carry(rank_carry),
@@ -6187,14 +6220,14 @@ class StrengthSearch:
                             candidate=cand_3b,
                         )
                         if cand_3b is not None and cand_3b_rank is not None:
-                            self._maybe_write_checkpoint_weights("3b", cand_3b, directions[:cand_3b_rank])
+                            self._maybe_write_checkpoint_weights(cp_p3b, cand_3b, directions[:cand_3b_rank])
 
             if getattr(self, "layer_gradient_steps", None) and store is not None and not (
-                self.checkpoint_resuming and store.has_phase("3c")
+                self.checkpoint_resuming and store.has_phase(cp_p3c)
             ):
                 cand_3c, cand_3c_rank = _best_rank_candidate(rank_trials)
                 store.save_phase(
-                    "3c",
+                    cp_p3c,
                     {
                         "rank_trials": rank_trials,
                         "rank_carry": serialize_carry(rank_carry),
@@ -6204,7 +6237,7 @@ class StrengthSearch:
                     candidate=cand_3c,
                 )
                 if cand_3c is not None and cand_3c_rank is not None:
-                    self._maybe_write_checkpoint_weights("3c", cand_3c, directions[:cand_3c_rank])
+                    self._maybe_write_checkpoint_weights(cp_p3c, cand_3c, directions[:cand_3c_rank])
         finally:
             self._defer_boundary_search = False
         boundary_rec = self._boundary_record()

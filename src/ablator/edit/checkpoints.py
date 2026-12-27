@@ -91,6 +91,25 @@ def read_json(path: Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def atomic_write_safetensors(path: Path, tensors: dict[str, Any]) -> None:
+    """Atomically write a dictionary of torch tensors to a `.safetensors` file via sibling temp + os.replace."""
+    from safetensors.torch import save_file
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.parent / f".{path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex}.safetensors"
+    cpu_tensors = {k: v.detach().to("cpu").contiguous() for k, v in tensors.items() if v is not None}
+    try:
+        save_file(cpu_tensors, str(tmp_path))
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
 def normalize_phase_name(raw: str) -> str:
     """Normalize user-facing phase names such as `phase-3a`, `phase3a`, `3a`, `3a-rank-2`, `latest`."""
     text = str(raw or "").strip().lower().replace("_", "-")
@@ -303,14 +322,35 @@ def build_candidate_snapshot(
     input_gain_mode: str = "auto",
     rows_by_layer: dict[int, int] | None = None,
     direction_rows: list[list[int]] | None = None,
+    stages: list[dict[str, Any]] | None = None,
+    prior_stages: list[dict[str, Any]] | None = None,
+    direction_file: str | None = None,
+    anchor_file: str | None = None,
+    direction_already_orthogonalized: bool = False,
     metrics: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Build a lightweight candidate description sufficient to materialize transformers weights on demand."""
-    if alpha_attn is None or alpha_mlp is None:
+    def _norm_stage(st: dict[str, Any]) -> dict[str, Any]:
+        rbl = st.get("rows_by_layer")
+        return {
+            "role": st.get("role"),
+            "rows": [int(st["rows"][0]), int(st["rows"][1])] if st.get("rows") is not None else None,
+            "alpha_attn": float(st["alpha_attn"]),
+            "alpha_mlp": float(st["alpha_mlp"]),
+            "alpha_in": float(st["alpha_in"]) if st.get("alpha_in") is not None else None,
+            "excluded": [int(i) for i in (st.get("excluded") if st.get("excluded") is not None else (excluded or []))],
+            "layer_gains": st.get("layer_gains"),
+            "rows_by_layer": ({str(int(k)): int(v) for k, v in rbl.items()} if isinstance(rbl, dict) else None),
+            "direction_file": st.get("direction_file"),
+        }
+
+    norm_stages = [_norm_stage(st) for st in stages] if stages else None
+    if not norm_stages and (alpha_attn is None or alpha_mlp is None):
         return None
+    norm_prior = [_norm_stage(st) for st in prior_stages] if prior_stages else None
     return _sanitize_json({
-        "alpha_attn": float(alpha_attn),
-        "alpha_mlp": float(alpha_mlp),
+        "alpha_attn": float(alpha_attn) if alpha_attn is not None else None,
+        "alpha_mlp": float(alpha_mlp) if alpha_mlp is not None else None,
         "alpha_in": float(alpha_in) if alpha_in is not None else None,
         "rank": int(rank) if rank is not None else None,
         "layer_gains": layer_gains,
@@ -323,6 +363,11 @@ def build_candidate_snapshot(
         "input_gain_mode": str(input_gain_mode or "auto"),
         "rows_by_layer": ({str(int(k)): int(v) for k, v in rows_by_layer.items()} if rows_by_layer else None),
         "direction_rows": direction_rows,
+        "stages": norm_stages,
+        "prior_stages": norm_prior,
+        "direction_file": direction_file,
+        "anchor_file": anchor_file,
+        "direction_already_orthogonalized": bool(direction_already_orthogonalized),
         "metrics": dict(metrics) if isinstance(metrics, dict) else None,
     })
 

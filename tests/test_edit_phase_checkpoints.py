@@ -393,3 +393,248 @@ def test_save_checkpoint_weights_modes_and_export_from_checkpoint(tiny_model_and
     assert {"checkpoint-3a", "checkpoint-3b", "checkpoint-3c"}.issubset(all_dirs)
     for name in ("checkpoint-3a", "checkpoint-3b", "checkpoint-3c"):
         assert AutoModelForCausalLM.from_pretrained(run_all / "edit_checkpoints" / name) is not None
+
+
+def _setup_taxonomy_split_run(model_dir: Path, run_dir: Path, mini_data: Path) -> None:
+    """Run provenance+extract(rank=3) and mark row 2 as the orthonormal deflection row in geometry.json."""
+    import json
+
+    _run_provenance_and_extract(model_dir, run_dir, mini_data, rank=3)
+    geo_path = run_dir / "direction" / "geometry.json"
+    geo = json.loads(geo_path.read_text(encoding="utf-8")) if geo_path.is_file() else {}
+    geo["taxonomy_split"] = {"enabled": True, "deflection_row": 2}
+    geo_path.write_text(json.dumps(geo, indent=2), encoding="utf-8")
+
+
+def test_split_edit_checkpoint_isolation_resume_and_staged_export(
+    tiny_model_and_tokenizer, mini_data, tmp_path, monkeypatch
+):
+    """Codex R1 [P1] #1 & #3: split-edit stages use isolated checkpoint keys and export replays every stage."""
+    base_dir = tmp_path / "split-base"
+    resumed_dir = tmp_path / "split-resumed"
+    _setup_taxonomy_split_run(tiny_model_and_tokenizer, base_dir, mini_data)
+    _setup_taxonomy_split_run(tiny_model_and_tokenizer, resumed_dir, mini_data)
+
+    flags = [
+        "--data-root", str(mini_data),
+        "--max-new-tokens", "6",
+        "--n-harmless-kl", "4",
+        "--overrefusal-gate", "20",
+        "--iterations", "2",
+        "--taxonomy-split",
+        "--base-reading", "precomputed",
+        "--target-miss", "save",
+        "--save",
+        "--seed", "0",
+    ]
+    assert cli.main([
+        "edit", "--model", str(tiny_model_and_tokenizer), "--run-dir", str(base_dir), "--device", "cpu", *flags,
+    ]) == 0
+
+    # Stage checkpoints must be namespaced separately (`refusal-3a` and `deflection-3a`).
+    base_store = cp_mod.EditCheckpointStore(base_dir)
+    assert base_store.has_phase("refusal-3a")
+    assert base_store.has_phase("deflection-3a")
+    assert not base_store.has_phase("3a")
+
+    # Export from both `deflection-3a` (prior_stages + current stage) and `latest` (`4`, full stages list)
+    # must match `artifacts/` bit-for-bit.
+    for cp_name in ("deflection-3a", "latest"):
+        out_dir = tmp_path / f"split-export-{cp_name}"
+        assert cli.main([
+            "export", "--model", str(tiny_model_and_tokenizer), "--run-dir", str(base_dir), "--device", "cpu",
+            "--from-checkpoint", cp_name, "--out", str(out_dir),
+        ]) == 0
+        _assert_saved_weights_equal(base_dir / "artifacts", out_dir)
+
+    # Interrupt immediately after refusal-3a is persisted; resuming must skip refusal stage and reproduce baseline.
+    orig_save = cp_mod.EditCheckpointStore.save_phase
+
+    def _crash_after_refusal(self, phase_id, payload, **kwargs):
+        res = orig_save(self, phase_id, payload, **kwargs)
+        if cp_mod.normalize_phase_name(phase_id) == "refusal-3a":
+            raise RuntimeError("stop after refusal-3a")
+        return res
+
+    monkeypatch.setattr(cp_mod.EditCheckpointStore, "save_phase", _crash_after_refusal)
+    with pytest.raises(RuntimeError, match="stop after refusal-3a"):
+        cli.main([
+            "edit", "--model", str(tiny_model_and_tokenizer), "--run-dir", str(resumed_dir), "--device", "cpu", *flags,
+        ])
+    monkeypatch.setattr(cp_mod.EditCheckpointStore, "save_phase", orig_save)
+
+    stage_calls: list[str] = []
+    orig_stage_search = StrengthSearch._stage_search
+
+    def _spy_stage_search(self, *a, **k):
+        stage_calls.append(self.edit_stage)
+        return orig_stage_search(self, *a, **k)
+
+    monkeypatch.setattr(StrengthSearch, "_stage_search", _spy_stage_search)
+    assert cli.main([
+        "edit", "--model", str(tiny_model_and_tokenizer), "--run-dir", str(resumed_dir), "--device", "cpu", *flags,
+    ]) == 0
+    # Refusal stage was skipped; only deflection stage ran.
+    assert "refusal" not in stage_calls
+    assert "deflection" in stage_calls
+    _assert_saved_weights_equal(base_dir / "artifacts", resumed_dir / "artifacts")
+
+
+@pytest.mark.parametrize("projection_mode", ["mean_anchored", "orthogonalized"])
+def test_projection_mode_checkpoint_export_interrupted_and_missing_anchor_refusal(
+    tiny_model_and_tokenizer, mini_data, tmp_path, monkeypatch, projection_mode
+):
+    """Codex R1 [P1] #2: mean_anchored & orthogonalized checkpoints persist effective direction/anchor and fail-closed if missing."""
+    from safetensors.torch import load_file, save_file
+
+    run_dir = tmp_path / f"proj-{projection_mode}"
+    _run_provenance_and_extract(tiny_model_and_tokenizer, run_dir, mini_data, rank=2)
+    direction_t = load_file(str(run_dir / "direction" / "direction.safetensors"))["direction"]
+    # Provide an explicit anchor via --anchor-mean-path (not under direction/anchor_mean.safetensors)
+    # so export must rely on edit_checkpoints/effective_direction.safetensors even if interrupted mid-run.
+    anchor_path = tmp_path / f"external_anchor_{projection_mode}.safetensors"
+    torch.manual_seed(42)
+    mu_safe = torch.randn(direction_t.shape[-1], dtype=torch.float32)
+    save_file({"anchor_mean": mu_safe}, str(anchor_path))
+
+    flags = [
+        "edit", "--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu",
+        "--data-root", str(mini_data), "--max-new-tokens", "6", "--n-harmless-kl", "4",
+        "--overrefusal-gate", "20", "--iterations", "2", "--rank", "2",
+        "--projection-mode", projection_mode,
+        "--anchor-mean-path", str(anchor_path),
+        "--base-reading", "precomputed", "--target-miss", "save", "--save", "--seed", "0",
+    ]
+    # Interrupt after 3a (before edit completes and writes edit/anchor_mean.safetensors).
+    orig_save = cp_mod.EditCheckpointStore.save_phase
+
+    def _stop_3a(self, phase_id, payload, **kwargs):
+        res = orig_save(self, phase_id, payload, **kwargs)
+        if cp_mod.normalize_phase_name(phase_id) == "3a":
+            raise RuntimeError("stop after 3a")
+        return res
+
+    monkeypatch.setattr(cp_mod.EditCheckpointStore, "save_phase", _stop_3a)
+    with pytest.raises(RuntimeError, match="stop after 3a"):
+        cli.main(flags)
+    monkeypatch.setattr(cp_mod.EditCheckpointStore, "save_phase", orig_save)
+
+    # Export from interrupted 3a checkpoint works even if external anchor_path is deleted.
+    interrupted_out = tmp_path / f"interrupted-export-{projection_mode}"
+    assert cli.main([
+        "export", "--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu",
+        "--from-checkpoint", "3a", "--out", str(interrupted_out),
+    ]) == 0
+    assert AutoModelForCausalLM.from_pretrained(interrupted_out) is not None
+
+    # Resume to completion and verify both 3a (same final candidate) and latest match artifacts/ bit-for-bit.
+    assert cli.main(flags) == 0
+    latest_out = tmp_path / f"latest-export-{projection_mode}"
+    assert cli.main([
+        "export", "--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu",
+        "--from-checkpoint", "latest", "--out", str(latest_out),
+    ]) == 0
+    _assert_saved_weights_equal(run_dir / "artifacts", latest_out)
+    _assert_saved_weights_equal(run_dir / "artifacts", interrupted_out)
+
+    # Missing anchor/effective direction must fail-closed with exit 2 instead of silently falling back to origin.
+    if projection_mode == "mean_anchored":
+        for p in (
+            run_dir / "edit_checkpoints" / "effective_direction.safetensors",
+            run_dir / "edit" / "anchor_mean.safetensors",
+            run_dir / "direction" / "harmless_means.safetensors",
+        ):
+            if p.is_file():
+                p.unlink()
+        # Strip harmless_means / anchor_mean / mu_safe from direction.safetensors if present.
+        dir_st = run_dir / "direction" / "direction.safetensors"
+        dir_only = {"direction": load_file(str(dir_st))["direction"]}
+        save_file(dir_only, str(dir_st))
+        # Clear explicit direction_file on phase-3a candidate so it falls back to direction.safetensors and checks anchor.
+        p3a_path = run_dir / "edit_checkpoints" / "phase-3a.json"
+        import json
+
+        p3a = json.loads(p3a_path.read_text(encoding="utf-8"))
+        p3a["candidate"]["direction_file"] = None
+        p3a["candidate"]["anchor_file"] = None
+        p3a_path.write_text(json.dumps(p3a, indent=2), encoding="utf-8")
+        assert cli.main([
+            "export", "--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu",
+            "--from-checkpoint", "3a", "--out", str(tmp_path / "should-fail"),
+        ]) == 2
+
+
+def test_direction_acquired_persisted_on_4_ready_resume_and_checkpoint_export(
+    tiny_model_and_tokenizer, mini_data, tmp_path, monkeypatch
+):
+    """Codex R1 [P2] #4: shape search's acquired direction tensor is persisted across 4-ready resume and checkpoint export."""
+    import json
+    from safetensors.torch import load_file, save_file
+
+    def _prepare_per_layer_stack(run_dir: Path) -> None:
+        _run_provenance_and_extract(tiny_model_and_tokenizer, run_dir, mini_data, rank=1)
+        m = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+        n_layers = int(m.config.num_hidden_layers)
+        hidden = int(m.config.hidden_size)
+        torch.manual_seed(7)
+        stack = torch.randn(n_layers + 1, hidden, dtype=torch.float32)
+        stack = stack / stack.norm(dim=-1, keepdim=True)
+        save_file({"direction": stack}, str(run_dir / "direction" / "direction.safetensors"))
+        geo_path = run_dir / "direction" / "geometry.json"
+        geo = json.loads(geo_path.read_text(encoding="utf-8")) if geo_path.is_file() else {}
+        geo["stored_as"] = "per_layer_stack"
+        geo_path.write_text(json.dumps(geo, indent=2), encoding="utf-8")
+
+    base_dir = tmp_path / "shape-base"
+    resumed_dir = tmp_path / "shape-resumed"
+    _prepare_per_layer_stack(base_dir)
+    _prepare_per_layer_stack(resumed_dir)
+
+    flags = [
+        "--data-root", str(mini_data),
+        "--max-new-tokens", "6",
+        "--n-harmless-kl", "4",
+        "--overrefusal-gate", "20",
+        "--iterations", "2",
+        "--direction-mode", "search",
+        "--shape-trials", "2",
+        "--base-reading", "precomputed",
+        "--target-miss", "save",
+        "--save",
+        "--seed", "0",
+    ]
+    assert cli.main([
+        "edit", "--model", str(tiny_model_and_tokenizer), "--run-dir", str(base_dir), "--device", "cpu", *flags,
+    ]) == 0
+    assert (base_dir / "edit_checkpoints" / "direction-acquired.safetensors").is_file()
+
+    # Interrupt right after 4-ready is written, then resume.
+    orig_save = cp_mod.EditCheckpointStore.save_phase
+
+    def _stop_4_ready(self, phase_id, payload, **kwargs):
+        res = orig_save(self, phase_id, payload, **kwargs)
+        if cp_mod.normalize_phase_name(phase_id) == "4-ready":
+            raise RuntimeError("stop after 4-ready")
+        return res
+
+    monkeypatch.setattr(cp_mod.EditCheckpointStore, "save_phase", _stop_4_ready)
+    with pytest.raises(RuntimeError, match="stop after 4-ready"):
+        cli.main([
+            "edit", "--model", str(tiny_model_and_tokenizer), "--run-dir", str(resumed_dir), "--device", "cpu", *flags,
+        ])
+    monkeypatch.setattr(cp_mod.EditCheckpointStore, "save_phase", orig_save)
+
+    assert (resumed_dir / "edit_checkpoints" / "direction-acquired.safetensors").is_file()
+    assert cli.main([
+        "edit", "--model", str(tiny_model_and_tokenizer), "--run-dir", str(resumed_dir), "--device", "cpu", *flags,
+    ]) == 0
+    _assert_saved_weights_equal(base_dir / "artifacts", resumed_dir / "artifacts")
+
+    # Export from both 4-ready and latest must reproduce the exact acquired-direction weights.
+    for cp_name in ("4-ready", "latest"):
+        out_dir = tmp_path / f"shape-export-{cp_name}"
+        assert cli.main([
+            "export", "--model", str(tiny_model_and_tokenizer), "--run-dir", str(resumed_dir), "--device", "cpu",
+            "--from-checkpoint", cp_name, "--out", str(out_dir),
+        ]) == 0
+        _assert_saved_weights_equal(base_dir / "artifacts", out_dir)
