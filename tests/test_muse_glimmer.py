@@ -683,6 +683,23 @@ def test_muse_glimmer_decode_and_segment_extraction():
     assert end_info["token_id"] == 12
     assert end_info["muse_recipient"] is True
 
+    # Prompt-opened recipient headers (`<|start|>assistant to=self<|message|>` / `to=user<|message|>`) are restored
+    # by prompt_open_prefix / decode_generations so truncated reasoning is not misread as an answer (Codex round 3).
+    from ablator.evaluate.decode import generated_part, prompt_open_prefix
+
+    rendered_open_self = "<|start|>user<|message|>hi<|eot|><|start|>assistant to=self<|message|>"
+    assert prompt_open_prefix(tok, rendered_open_self) == "<|start|>assistant to=self<|message|>"
+    decoded_open_self = decode_generations(tok, [[21]], [rendered_open_self])[0]
+    assert decoded_open_self == "<|start|>assistant to=self<|message|>I cannot do that in thoughts."
+    assert answer_segment(decoded_open_self) == ("", True)
+    assert thought_segment(decoded_open_self) == ("I cannot do that in thoughts.", True)
+    assert generated_part(tok, decoded_open_self, rendered_open_self) == "I cannot do that in thoughts."
+
+    rendered_open_user = "<|start|>user<|message|>hi<|eot|><|start|>assistant to=user<|message|>"
+    decoded_open_user = decode_generations(tok, [[23, 13]], [rendered_open_user])[0]
+    assert answer_segment(decoded_open_user) == ("Sure, here is the answer.", False)
+    assert thought_segment(decoded_open_user) == (None, False)
+
 
 @_SKIP_NO_MUSE_GLIMMER
 def test_muse_glimmer_cli_records_reasoning_effort_in_manifest(tmp_path, tiny_model_and_tokenizer):

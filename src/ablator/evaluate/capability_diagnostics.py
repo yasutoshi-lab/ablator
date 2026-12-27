@@ -27,6 +27,7 @@ from .decode import (
     muse_answer_segment,
     opened_tag,
     prompt_opens_harmony,
+    prompt_opens_muse_recipient,
     prompt_opens_think,
 )
 from .degenerate import THINK_TAGS, degenerate_stats, thinking_segment_stats
@@ -299,6 +300,9 @@ def _restore_open_think_prefix(text: str, prompt: str) -> str:
         harmony_prefix = prompt_opens_harmony(prompt)
         if harmony_prefix and not text.lstrip().lower().startswith("<|channel|>"):
             return harmony_prefix + text
+        muse_prefix = prompt_opens_muse_recipient(prompt)
+        if muse_prefix and not has_muse_recipient_markup(text):
+            return muse_prefix + text
     return text
 
 

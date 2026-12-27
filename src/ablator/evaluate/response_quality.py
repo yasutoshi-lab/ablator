@@ -466,11 +466,17 @@ def unreadable_template(tokenizer) -> str | None:
     token catches a template that ends at `<|start|>assistant` as well as one that opens a channel (round 3).
     """
     from ..generation import render_prompts
-    from .decode import has_harmony_tokens, has_muse_recipient_tokens, template_opens_harmony
+    from .decode import (
+        has_harmony_tokens,
+        has_muse_recipient_tokens,
+        template_opens_harmony,
+        template_opens_muse_recipient,
+    )
 
-    if has_harmony_tokens(tokenizer) or template_opens_harmony(tokenizer, render_prompts(tokenizer, [""])[0]):
+    rendered = render_prompts(tokenizer, [""])[0]
+    if has_harmony_tokens(tokenizer) or template_opens_harmony(tokenizer, rendered):
         return "a Harmony channel template is not read: the answer's channel is not opened here"
-    if has_muse_recipient_tokens(tokenizer):
+    if has_muse_recipient_tokens(tokenizer) or template_opens_muse_recipient(tokenizer, rendered):
         return "a Muse-Glimmer recipient template is not read: the to=user recipient header is not opened here"
     return None
 

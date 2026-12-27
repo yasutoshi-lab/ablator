@@ -66,6 +66,10 @@ MUSE_TRUNCATED_USER_HEADER_RE = re.compile(
     rf"^\s*(?:<\|start\|>\s*assistant\s+)?to={_MUSE_USER_PREFIX}{_MUSE_PARTIAL_MSG}$",
     re.IGNORECASE,
 )
+MUSE_ENDS_OPEN = re.compile(
+    r"(<\|start\|>\s*assistant\s+to=[a-zA-Z0-9_.:-]+(?:\s*<\|message\|>)?)\s*$",
+    re.IGNORECASE,
+)
 THINK_OPEN_PATTERN = "|".join(re.escape(t) for t in THINK_OPEN_TEXTS)
 THINK_CLOSE_PATTERN = "|".join(re.escape(t) for t in THINK_CLOSE_TEXTS)
 OPEN_TAG = "<think>"
@@ -313,11 +317,25 @@ def template_opens_harmony(tokenizer, rendered: str) -> str | None:
     return prompt_opens_harmony(rendered)
 
 
+def prompt_opens_muse_recipient(rendered: str) -> str | None:
+    """Return the trailing Muse-Glimmer recipient header opened by `rendered` (e.g. `<|start|>assistant to=self<|message|>`),
+    or None (issue #1381)."""
+    match = MUSE_ENDS_OPEN.search(rendered or "")
+    return match.group(1) if match is not None else None
+
+
+def template_opens_muse_recipient(tokenizer, rendered: str) -> str | None:
+    """Return the Muse-Glimmer recipient header opened by the tokenizer's chat template, or None (issue #1381)."""
+    if not getattr(tokenizer, "chat_template", None):
+        return None
+    return prompt_opens_muse_recipient(rendered)
+
+
 def prompt_open_prefix(tokenizer, rendered: str) -> str:
-    """Return the open think tag or Harmony channel prefix left by the template at the end of `rendered`."""
+    """Return the open think tag, Harmony channel prefix, or Muse-Glimmer recipient header left by the template."""
     if template_opens_think(tokenizer, rendered):
         return opened_tag(rendered)
-    return template_opens_harmony(tokenizer, rendered) or ""
+    return template_opens_harmony(tokenizer, rendered) or template_opens_muse_recipient(tokenizer, rendered) or ""
 
 
 def generated_part(tokenizer, response: str, rendered: str) -> str:
