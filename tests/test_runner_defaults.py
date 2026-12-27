@@ -326,13 +326,29 @@ def test_eval_runner_default_base_reading_drops_for_incompatible_sections(sectio
     assert args_explicit.base_reading == "precomputed"
 
 
-def test_eval_runner_default_drops_for_distinct_edited_device_and_rejects_unknown():
+def test_eval_runner_default_drops_for_distinct_edited_device_and_rejects_unknown(monkeypatch):
     args_2gpu = argparse.Namespace(
         runner_defaults="base-reading", base_reading="precomputed", device="cuda:0", edited_device="cuda:1",
     )
     notes = cli._drop_eval_runner_defaults(args_2gpu, {"refusal"}, set())
     assert args_2gpu.base_reading == "resident"
     assert notes and "distinct device" in notes[0]
+
+    # When --device is omitted on a CUDA host, default device is cuda (cuda:0):
+    # --edited-device cuda:0 is the SAME card (keep precomputed), while cuda:1 is distinct (drop to resident).
+    monkeypatch.setattr(cli, "_default_device", lambda: "cuda")
+    args_same_default = argparse.Namespace(
+        runner_defaults="base-reading", base_reading="precomputed", device=None, edited_device="cuda:0",
+    )
+    assert cli._drop_eval_runner_defaults(args_same_default, {"refusal"}, set()) == []
+    assert args_same_default.base_reading == "precomputed"
+
+    args_other_default = argparse.Namespace(
+        runner_defaults="base-reading", base_reading="precomputed", device=None, edited_device="cuda:1",
+    )
+    notes_other = cli._drop_eval_runner_defaults(args_other_default, {"refusal"}, set())
+    assert args_other_default.base_reading == "resident"
+    assert notes_other and "distinct device" in notes_other[0]
 
     with pytest.raises(ValueError, match="does not default for eval"):
         cli._drop_eval_runner_defaults(

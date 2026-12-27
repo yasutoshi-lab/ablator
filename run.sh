@@ -394,14 +394,14 @@ extra_names_flag() {
 }
 normalize_device_for_compare() {
   local d="${1,,}"
-  [ -z "$d" ] && d="auto"
   [ "$d" = "cuda" ] && d="cuda:0"
   echo "$d"
 }
-# True when the phase's resolved --edited-device explicitly targets a different device from --device
-# (e.g. --device cuda:0 --edited-device cuda:1), preserving the 2-GPU resident path (issue #1390).
+# True when the phase's resolved --device and --edited-device are both explicitly specified and target different
+# devices (e.g. --device cuda:0 --edited-device cuda:1), preserving the 2-GPU resident path (issue #1390).
+# When --device is omitted, defer to the CLI's actual default device via --runner-defaults base-reading.
 has_distinct_edited_device() {
-  [ -n "$EFFECTIVE_EDITED_DEVICE" ] || return 1
+  [ -n "$EFFECTIVE_DEVICE" ] && [ -n "$EFFECTIVE_EDITED_DEVICE" ] || return 1
   local base_dev ed_dev
   base_dev="$(normalize_device_for_compare "$EFFECTIVE_DEVICE")"
   ed_dev="$(normalize_device_for_compare "$EFFECTIVE_EDITED_DEVICE")"

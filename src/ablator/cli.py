@@ -4501,13 +4501,13 @@ EVAL_RUNNER_DEFAULT_KEYS = ("base-reading",)
 
 
 def _has_distinct_edited_device(args: argparse.Namespace) -> bool:
-    """True when `--edited-device` explicitly targets a different device from `--device` (issue #1390)."""
+    """True when `--edited-device` explicitly targets a different device from the effective base device (#1390)."""
     ed = getattr(args, "edited_device", None)
     if not ed:
         return False
 
     def _norm(dev: str | None) -> str:
-        s = str(dev or "auto").strip().lower()
+        s = str(dev if dev is not None else _default_device()).strip().lower()
         return "cuda:0" if s == "cuda" else s
 
     return _norm(ed) != _norm(getattr(args, "device", None))
