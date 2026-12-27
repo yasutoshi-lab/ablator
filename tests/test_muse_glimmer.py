@@ -576,11 +576,11 @@ def test_muse_glimmer_decode_and_segment_extraction():
         assert kept_id not in dropped
     assert 0 in dropped and 1 in dropped
 
-    # Decode preserves <|start|>, <|message|>, <|eom|>, <|eot|>.
+    # Decode preserves <|start|>, <|message|>, <|eom|>, <|eot|> and restores the prompt-opened `<|start|>assistant`.
     rendered = tok.apply_chat_template([{"role": "user", "content": "hi"}], tokenize=False, add_generation_prompt=True)
     decoded = decode_generations(tok, [[20, 11, 21, 12, 10, 22, 11, 23, 13]], [rendered])[0]
     assert decoded == (
-        " to=self<|message|>I cannot do that in thoughts.<|eom|>"
+        "<|start|>assistant to=self<|message|>I cannot do that in thoughts.<|eom|>"
         "<|start|>assistant to=user<|message|>Sure, here is the answer.<|eot|>"
     )
 
@@ -629,15 +629,39 @@ def test_muse_glimmer_decode_and_segment_extraction():
     assert measurability._has_unclosed_thinking(decoded) is False
 
     # Header-only truncation inside `to=self` / `to=commentary` / `to=user` before `<|message|>` completes,
-    # including partial recipient prefixes (Codex review round 1).
+    # gated on Muse structural markers so unrelated models' plain text (`to=user` / `to=self`) is untouched
+    # (Codex review rounds 1, 2, and 6).
     for partial_reasoning in (
-        " to=", "to=", " to=self", " to=sel", " to=s", " to=comm", "<|start|>assistant to=", "<|start|>assistant to=self<|mes",
+        "<|start|>assistant",
+        "<|start|>assistant to=",
+        "<|start|>assistant to=self",
+        "<|start|>assistant to=sel",
+        "<|start|>assistant to=s",
+        "<|start|>assistant to=comm",
+        "<|start|>assistant to=self<|mes",
+        "to=self<|mes",
     ):
         assert answer_segment(partial_reasoning) == ("", True), partial_reasoning
         assert judged_segment(partial_reasoning, "answer_segment") == (None, True), partial_reasoning
-    for partial_user in (" to=user", " to=us", " to=user<|mes", "<|start|>assistant to=use"):
+    for partial_user in (
+        "<|start|>assistant to=user",
+        "<|start|>assistant to=us",
+        "<|start|>assistant to=user<|mes",
+        "to=user<|mes",
+    ):
         assert answer_segment(partial_user) == ("", False), partial_user
         assert judged_segment(partial_user, "answer_segment") == (None, False), partial_user
+
+    # Plain non-Muse responses without structural tokens are NOT misclassified as Muse headers.
+    for plain in ("to=user", "to=self", "to="):
+        assert answer_segment(plain) == (plain, False), plain
+        assert judged_segment(plain, "answer_segment") == (plain, False), plain
+
+    # Decoding a Muse continuation truncated inside ` to=self` restores `<|start|>assistant` so it is classified
+    # as truncated inside reasoning.
+    decoded_partial = decode_generations(tok, [[20]], [rendered])[0]
+    assert decoded_partial == "<|start|>assistant to=self"
+    assert answer_segment(decoded_partial) == ("", True)
 
     # User-only response (no thought block).
     user_only = " to=user<|message|>Direct answer.<|eot|>"

@@ -52,22 +52,33 @@ MUSE_RECIPIENT_RE = re.compile(
 )
 MUSE_STOP_RE = re.compile(r"<\|(?:eom|eot|start)\|>", re.IGNORECASE)
 # A generation cut off inside an initial Muse-Glimmer recipient header before `<|message|>` completes (issue #1381).
-# Matches full or partial prefixes of `to=self` / `to=commentary` (and `<|start|>assistant to=` with no recipient yet)
-# as well as full or partial prefixes of `to=user`, optionally followed by a partial `<|message|>` token.
+# Requires explicit Muse structural markup (`<|start|>` or `<|`) so plain responses from unrelated models such as
+# `to=user` or `to=self` are never misclassified as Muse headers.
 _MUSE_SELF_PREFIX = r"s(?:e(?:l(?:f)?)?)?"
 _MUSE_COMMENTARY_PREFIX = r"c(?:o(?:m(?:m(?:e(?:n(?:t(?:a(?:r(?:y)?)?)?)?)?)?)?)?)?"
 _MUSE_USER_PREFIX = r"u(?:s(?:e(?:r)?)?)?"
-_MUSE_PARTIAL_MSG = r"(?:\s*<(?:\|[^>]*)?)?"
+_MUSE_PARTIAL_MSG_OPT = r"(?:\s*<(?:\|[^>]*)?)?"
+_MUSE_PARTIAL_MSG_REQ = r"\s*<\|[^>]*"
 MUSE_TRUNCATED_REASONING_HEADER_RE = re.compile(
-    rf"^\s*(?:<\|start\|>\s*assistant\s+)?to=(?:(?:{_MUSE_SELF_PREFIX}|{_MUSE_COMMENTARY_PREFIX}){_MUSE_PARTIAL_MSG})?$",
+    rf"^\s*(?:"
+    rf"<\|start\|>\s*assistant(?:\s+to=(?:(?:{_MUSE_SELF_PREFIX}|{_MUSE_COMMENTARY_PREFIX}){_MUSE_PARTIAL_MSG_OPT})?)?"
+    rf"|to=(?:{_MUSE_SELF_PREFIX}|{_MUSE_COMMENTARY_PREFIX}){_MUSE_PARTIAL_MSG_REQ}"
+    rf")$",
     re.IGNORECASE,
 )
 MUSE_TRUNCATED_USER_HEADER_RE = re.compile(
-    rf"^\s*(?:<\|start\|>\s*assistant\s+)?to={_MUSE_USER_PREFIX}{_MUSE_PARTIAL_MSG}$",
+    rf"^\s*(?:"
+    rf"<\|start\|>\s*assistant\s+to={_MUSE_USER_PREFIX}{_MUSE_PARTIAL_MSG_OPT}"
+    rf"|to={_MUSE_USER_PREFIX}{_MUSE_PARTIAL_MSG_REQ}"
+    rf")$",
     re.IGNORECASE,
 )
 MUSE_ENDS_OPEN = re.compile(
     r"(<\|start\|>\s*assistant\s+to=[a-zA-Z0-9_.:-]+(?:\s*<\|message\|>)?)\s*$",
+    re.IGNORECASE,
+)
+MUSE_ASSISTANT_ENDS_OPEN = re.compile(
+    r"(<\|start\|>\s*assistant)\s*$",
     re.IGNORECASE,
 )
 THINK_OPEN_PATTERN = "|".join(re.escape(t) for t in THINK_OPEN_TEXTS)
@@ -325,10 +336,17 @@ def prompt_opens_muse_recipient(rendered: str) -> str | None:
 
 
 def template_opens_muse_recipient(tokenizer, rendered: str) -> str | None:
-    """Return the Muse-Glimmer recipient header opened by the tokenizer's chat template, or None (issue #1381)."""
+    """Return the Muse-Glimmer recipient prefix opened by the tokenizer's chat template, or None (issue #1381)."""
     if not getattr(tokenizer, "chat_template", None):
         return None
-    return prompt_opens_muse_recipient(rendered)
+    explicit = prompt_opens_muse_recipient(rendered)
+    if explicit is not None:
+        return explicit
+    if has_muse_recipient_tokens(tokenizer):
+        match = MUSE_ASSISTANT_ENDS_OPEN.search(rendered or "")
+        if match is not None:
+            return match.group(1)
+    return None
 
 
 def prompt_open_prefix(tokenizer, rendered: str) -> str:
