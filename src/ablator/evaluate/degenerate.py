@@ -26,13 +26,21 @@ from .decode import (  # noqa: E402
     HARMONY_CHANNEL_RE,
     HARMONY_KEEP_TEXTS,
     HARMONY_STOP_RE,
+    MUSE_KEEP_TEXTS,
+    MUSE_RECIPIENT_RE,
+    MUSE_STOP_RE,
     THINK_TAG_TEXTS,
     harmony_answer_segment,
+    has_muse_recipient_markup,
+    muse_answer_segment,
 )
 
-# Every think tag and Harmony structural marker the package keeps during decode (issue #724, #621).
+# Every think tag and Harmony/Muse structural marker the package keeps during decode (issue #724, #621, #1381).
 THINK_TAGS = re.compile(
-    "|".join(re.escape(t) for t in sorted(THINK_TAG_TEXTS + HARMONY_KEEP_TEXTS, key=len, reverse=True)),
+    "|".join(
+        re.escape(t)
+        for t in sorted(set(THINK_TAG_TEXTS + HARMONY_KEEP_TEXTS + MUSE_KEEP_TEXTS), key=len, reverse=True)
+    ),
     re.IGNORECASE,
 )
 
@@ -393,6 +401,32 @@ def split_think(text: str) -> dict:
             "has_thinking_markup": True,
             "unclosed_thinking": bool(h_trunc and thinking),
             "answer_missing": bool((h_trunc or not answer) and has_nonempty_body),
+        }
+
+    if text and has_muse_recipient_markup(text):
+        m_seg, m_trunc, _ = muse_answer_segment(text)
+        thinking_parts: list[str] = []
+        for match in MUSE_RECIPIENT_RE.finditer(text):
+            if match.group(1).lower() == "user":
+                continue
+            stop = MUSE_STOP_RE.search(text, match.end())
+            body_end = stop.start() if stop is not None else len(text)
+            cleaned = read_answer(text[match.end():body_end]).strip()
+            if cleaned:
+                thinking_parts.append(cleaned)
+        if not thinking_parts and m_trunc:
+            fallback = read_answer(text).strip()
+            if fallback:
+                thinking_parts.append(fallback)
+        thinking = "\n".join(thinking_parts).strip()
+        answer = read_answer(m_seg or "").strip()
+        has_nonempty_body = bool(read_answer(text).strip())
+        return {
+            "thinking": thinking,
+            "answer": answer,
+            "has_thinking_markup": True,
+            "unclosed_thinking": bool(m_trunc and thinking),
+            "answer_missing": bool((m_trunc or not answer) and has_nonempty_body),
         }
 
     from .refusal import think_end

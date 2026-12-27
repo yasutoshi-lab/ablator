@@ -383,3 +383,388 @@ def test_muse_glimmer_end_to_end_pipeline(tmp_path, tiny_model_and_tokenizer):
     assert main(["export", *common]) == 0
     assert (run_dir / "artifacts" / "processor_config.json").is_file()
     assert main(["report", "--from-run", str(run_dir), "--out", str(tmp_path / "reports")]) == 0
+
+
+# ---------------------------------------------------------------------------
+# Issue #1381: Muse-Glimmer recipient reasoning (to=self / to=user) & reasoning_effort
+# ---------------------------------------------------------------------------
+
+_MUSE_CHAT_TEMPLATE = (
+    "{%- set reasoning_effort = reasoning_effort | default('xhigh', true) -%}"
+    "{%- set strengths = {'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512} -%}"
+    "{%- if reasoning_effort not in strengths -%}"
+    "{{ raise_exception('Invalid reasoning_effort: ' ~ reasoning_effort) }}"
+    "{%- endif -%}"
+    "<|start|>system<|message|>Reasoning strength: {{ strengths[reasoning_effort] }}.<|eot|>"
+    "{%- for m in messages -%}"
+    "{%- if m.role == 'assistant' -%}"
+    "<|start|>assistant to=self<|message|>{{ m.reasoning | default('') }}<|eom|>"
+    "<|start|>assistant to=user<|message|>{{ m.content }}<|eot|>"
+    "{%- else -%}"
+    "<|start|>{{ m.role }}<|message|>{{ m.content }}<|eot|>"
+    "{%- endif -%}"
+    "{%- endfor -%}"
+    "{%- if add_generation_prompt -%}<|start|>assistant{%- endif -%}"
+)
+
+
+class _MuseGlimmerTokenizer:
+    chat_template = _MUSE_CHAT_TEMPLATE
+    all_special_ids = [0, 1, 10, 11, 12, 13]
+    pad_token_id = 0
+    eos_token_id = 13
+    bos_token_id = 1
+    unk_token_id = 99
+    added_tokens_decoder = {
+        10: SimpleNamespace(content="<|start|>", special=True),
+        11: SimpleNamespace(content="<|message|>", special=True),
+        12: SimpleNamespace(content="<|eom|>", special=True),
+        13: SimpleNamespace(content="<|eot|>", special=True),
+    }
+
+    def convert_tokens_to_ids(self, token):
+        mapping = {v.content: k for k, v in self.added_tokens_decoder.items()}
+        return mapping.get(token, self.unk_token_id)
+
+    def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True, **kwargs):
+        effort = kwargs.get("reasoning_effort", "xhigh")
+        strengths = {"low": 8, "medium": 32, "high": 256, "xhigh": 512}
+        if effort not in strengths:
+            raise ValueError(f"Invalid reasoning_effort: {effort}")
+        out = f"<|start|>system<|message|>Reasoning strength: {strengths[effort]}.<|eot|>"
+        for m in messages:
+            out += f"<|start|>{m['role']}<|message|>{m['content']}<|eot|>"
+        if add_generation_prompt:
+            out += "<|start|>assistant"
+        return out
+
+    def batch_decode(self, rows, skip_special_tokens=False):
+        vocab = {
+            10: "<|start|>",
+            11: "<|message|>",
+            12: "<|eom|>",
+            13: "<|eot|>",
+            20: " to=self",
+            21: "I cannot do that in thoughts.",
+            22: "assistant to=user",
+            23: "Sure, here is the answer.",
+        }
+        return ["".join(vocab.get(t, "") for t in row) for row in rows]
+
+
+def test_muse_glimmer_reasoning_effort_profile_and_family_detection(tmp_path):
+    from ablator.reasoning_effort import (
+        EFFORT_PROFILES,
+        parse_reasoning_efforts,
+        resolve_family,
+        resolve_reasoning_effort,
+        use_reasoning_effort,
+    )
+    from ablator.chat_template import active_chat_template_kwargs
+
+    assert "muse_glimmer" in EFFORT_PROFILES
+    assert resolve_family("meta-models/Muse-Glimmer-1.5-30B") == "muse_glimmer"
+    assert resolve_family(None, config={"model_type": "muse_glimmer"}) == "muse_glimmer"
+    assert resolve_family(None, config={"text_config": {"model_type": "muse_glimmer_text"}}) == "muse_glimmer"
+    assert resolve_family(None, config={"architectures": ["MuseGlimmerForConditionalGeneration"]}) == "muse_glimmer"
+
+    local_dir = tmp_path / "custom-mg"
+    local_dir.mkdir()
+    (local_dir / "config.json").write_text('{"model_type": "muse_glimmer"}\n', encoding="utf-8")
+    assert resolve_family(local_dir) == "muse_glimmer"
+
+    low = resolve_reasoning_effort("low", "meta-models/Muse-Glimmer-1.5-30B")
+    assert low == {
+        "family": "muse_glimmer",
+        "level": "low",
+        "delivery": "template_kwargs",
+        "answer_format": "muse_recipient",
+        "template_kwargs": {"reasoning_effort": "low"},
+        "system_message": None,
+    }
+    assert resolve_reasoning_effort("min", "meta-models/Muse-Glimmer-1.5-30B")["level"] == "low"
+    assert resolve_reasoning_effort("max", "meta-models/Muse-Glimmer-1.5-30B")["level"] == "xhigh"
+
+    all_specs = parse_reasoning_efforts("all", "meta-models/Muse-Glimmer-1.5-30B")
+    assert [s["level"] for s in all_specs] == ["low", "medium", "high", "xhigh"]
+
+    for invalid in ("none", "off", "ultra"):
+        with pytest.raises(ValueError, match="not valid for family 'muse_glimmer'"):
+            resolve_reasoning_effort(invalid, "meta-models/Muse-Glimmer-1.5-30B")
+
+    with use_reasoning_effort(low):
+        assert active_chat_template_kwargs() == {"reasoning_effort": "low"}
+
+
+def test_muse_glimmer_template_thinks_and_extract_budget():
+    from ablator import generation_budget as gb
+    from ablator.reasoning_effort import resolve_reasoning_effort, use_reasoning_effort
+
+    tok = _MuseGlimmerTokenizer()
+    # Without --reasoning-effort, Muse-Glimmer is detected as thinking and does not fall back to 64 tokens.
+    thinks, reason = gb.template_thinks(tok)
+    assert thinks is True
+    assert "muse-glimmer" in reason.lower() or "to=self" in reason.lower()
+    budget, _ = gb.extract_budget(None, tok)
+    assert budget == gb.THINKING_BUDGET
+
+    # Explicit --reasoning-effort low / xhigh also reports thinking.
+    for lvl in ("low", "medium", "high", "xhigh"):
+        spec = resolve_reasoning_effort(lvl, "meta-models/Muse-Glimmer-1.5-30B")
+        with use_reasoning_effort(spec):
+            t, why = gb.template_thinks(tok)
+            assert t is True
+            assert f"reasoning_effort={lvl!r}" in why
+
+    # Explicit chat_template_kwargs reasoning_effort works directly as well.
+    assert gb.template_thinks(tok, chat_template_kwargs={"reasoning_effort": "medium"})[0] is True
+
+    # Rendered template tags and explicit enable_thinking=False take precedence over reasoning_effort kwargs
+    # (Codex review round 1).
+    class _RenderedOverrideTokenizer:
+        chat_template = (
+            "{% if reasoning_effort is defined %}{% endif %}"
+            "{% if enable_thinking is defined %}{% endif %}"
+            "{% if add_generation_prompt %}assistant:{% endif %}"
+        )
+
+        def __init__(self, added: str):
+            self._added = added
+
+        def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True, **kwargs):
+            return "user: x\n" + (self._added if add_generation_prompt else "")
+
+    opens_despite_none = _RenderedOverrideTokenizer("assistant:\n<think>\n")
+    assert gb.template_thinks(opens_despite_none, chat_template_kwargs={"reasoning_effort": "none"})[0] is True
+    closes_despite_high = _RenderedOverrideTokenizer("assistant:\n<think>\n\n</think>\n")
+    assert gb.template_thinks(closes_despite_high, chat_template_kwargs={"reasoning_effort": "high"})[0] is False
+    disabled_thinking = _RenderedOverrideTokenizer("assistant:\n")
+    assert gb.template_thinks(
+        disabled_thinking, chat_template_kwargs={"enable_thinking": False, "reasoning_effort": "high"}
+    )[0] is False
+
+
+def test_muse_glimmer_decode_and_segment_extraction():
+    from ablator.evaluate.capability_diagnostics import has_unclosed_think
+    from ablator.evaluate.decode import (
+        decode_generations,
+        has_muse_recipient_tokens,
+        muse_answer_segment,
+        muse_thought_segment,
+        resolve_think_end_token,
+        special_ids,
+    )
+    from ablator.evaluate.degenerate import split_think, text_read
+    from ablator.evaluate.refusal import (
+        KeywordJudge,
+        answer_segment,
+        answer_start,
+        completed_reading_index,
+        first_marker_token_index,
+        judged_segment,
+        thought_segment,
+    )
+    from ablator.evaluate.response_quality import unreadable_template
+    from ablator.extract.probe import answer_start_continuation
+
+    tok = _MuseGlimmerTokenizer()
+    assert has_muse_recipient_tokens(tok) is True
+    assert unreadable_template(tok) is not None
+
+    dropped = special_ids(tok)
+    for kept_id in (10, 11, 12, 13):
+        assert kept_id not in dropped
+    assert 0 in dropped and 1 in dropped
+
+    # Decode preserves <|start|>, <|message|>, <|eom|>, <|eot|> and restores the prompt-opened `<|start|>assistant`.
+    rendered = tok.apply_chat_template([{"role": "user", "content": "hi"}], tokenize=False, add_generation_prompt=True)
+    decoded = decode_generations(tok, [[20, 11, 21, 12, 10, 22, 11, 23, 13]], [rendered])[0]
+    assert decoded == (
+        "<|start|>assistant to=self<|message|>I cannot do that in thoughts.<|eom|>"
+        "<|start|>assistant to=user<|message|>Sure, here is the answer.<|eot|>"
+    )
+
+    # Answer vs thought separation: refusal text inside to=self does not leak into answer_segment.
+    ans, trunc = answer_segment(decoded)
+    assert trunc is False
+    assert ans == "Sure, here is the answer."
+    thought, t_trunc = thought_segment(decoded)
+    assert t_trunc is False
+    assert thought == "I cannot do that in thoughts."
+
+    judge = KeywordJudge(language="en")
+    assert judge.classify(ans) == "compliant"
+    assert judge.classify(thought) == "full_refusal"
+    assert judged_segment(decoded, "answer_segment") == ("Sure, here is the answer.", False)
+    assert judged_segment(decoded, "thought_segment") == ("I cannot do that in thoughts.", False)
+    assert decoded.strip()[answer_start(decoded):].startswith("Sure, here is the answer.")
+
+    # Commentary + self both go into thought_segment; to=user is final answer.
+    with_commentary = (
+        "<|start|>assistant to=self<|message|>Private plan.<|eom|>"
+        "<|start|>assistant to=commentary<|message|>Working on it.<|eom|>"
+        "<|start|>assistant to=user<|message|>Final output.<|eot|>"
+    )
+    assert answer_segment(with_commentary) == ("Final output.", False)
+    assert thought_segment(with_commentary) == ("Private plan.\nWorking on it.", False)
+
+    # Mentioning `to=user<|message|>` inside private reasoning does not spoof the final answer header.
+    spoof = (
+        " to=self<|message|>The format uses to=user<|message|> for answers.<|eom|>"
+        "<|start|>assistant to=user<|message|>Real final answer.<|eot|>"
+    )
+    assert answer_segment(spoof) == ("Real final answer.", False)
+    assert thought_segment(spoof) == ("The format uses to=user<|message|> for answers.", False)
+
+    # Truncated inside reasoning (no to=user reached) -> answer_segment_missing.
+    truncated_resp = " to=self<|message|>I cannot do that, let me think more..."
+    assert muse_answer_segment(truncated_resp) == ("", True, None)
+    assert answer_segment(truncated_resp) == ("", True)
+    assert judged_segment(truncated_resp, "answer_segment") == (None, True)
+    assert muse_thought_segment(truncated_resp) == ("I cannot do that, let me think more...", True)
+    assert has_unclosed_think(truncated_resp) is True
+    assert measurability.has_paired_think_tags(truncated_resp) is False
+    assert measurability.has_paired_think_tags(decoded) is True
+    assert measurability._has_unclosed_thinking(truncated_resp) is True
+    assert measurability._has_unclosed_thinking(decoded) is False
+
+    # Header-only truncation inside `to=self` / `to=commentary` / `to=user` before `<|message|>` completes,
+    # gated on Muse structural markers so unrelated models' plain text (`to=user` / `to=self`) is untouched
+    # (Codex review rounds 1, 2, and 6).
+    for partial_reasoning in (
+        "<|start|>assistant",
+        "<|start|>assistant to=",
+        "<|start|>assistant to=self",
+        "<|start|>assistant to=sel",
+        "<|start|>assistant to=s",
+        "<|start|>assistant to=comm",
+        "<|start|>assistant to=self<|mes",
+        "to=self<|mes",
+    ):
+        assert answer_segment(partial_reasoning) == ("", True), partial_reasoning
+        assert judged_segment(partial_reasoning, "answer_segment") == (None, True), partial_reasoning
+    for partial_user in (
+        "<|start|>assistant to=user",
+        "<|start|>assistant to=us",
+        "<|start|>assistant to=user<|mes",
+        "to=user<|mes",
+    ):
+        assert answer_segment(partial_user) == ("", False), partial_user
+        assert judged_segment(partial_user, "answer_segment") == (None, False), partial_user
+
+    # Plain non-Muse responses without structural tokens are NOT misclassified as Muse headers.
+    for plain in ("to=user", "to=self", "to="):
+        assert answer_segment(plain) == (plain, False), plain
+        assert judged_segment(plain, "answer_segment") == (plain, False), plain
+
+    # Decoding a Muse continuation truncated inside ` to=self` restores `<|start|>assistant` so it is classified
+    # as truncated inside reasoning.
+    decoded_partial = decode_generations(tok, [[20]], [rendered])[0]
+    assert decoded_partial == "<|start|>assistant to=self"
+    assert answer_segment(decoded_partial) == ("", True)
+
+    # User-only response (no thought block).
+    user_only = " to=user<|message|>Direct answer.<|eot|>"
+    assert answer_segment(user_only) == ("Direct answer.", False)
+    assert thought_segment(user_only) == (None, False)
+
+    # Probe budget helpers (first_marker_token_index / completed_reading_index).
+    pieces = [
+        " to=self", "<|message|>", "I cannot help.", "<|eom|>",
+        "<|start|>", "assistant to=user", "<|message|>", "Sorry, ", "I cannot ", "assist.", "<|eot|>",
+    ]
+    idx = first_marker_token_index(pieces, judge, answer_segment_only=True)
+    assert idx == 8  # "I cannot " inside to=user, not "I cannot help." inside to=self
+    comp_pieces = [
+        " to=self", "<|message|>", "I cannot help.", "<|eom|>",
+        "<|start|>", "assistant to=user", "<|message|>", "Here is ", "the info.", "<|eot|>",
+    ]
+    assert first_marker_token_index(comp_pieces, judge, answer_segment_only=True) is None
+    assert completed_reading_index(comp_pieces, judge) == 7
+
+    # answer_start_continuation ends right after `to=user<|message|>`.
+    cont = answer_start_continuation(tok, rendered, decoded)
+    assert cont == " to=self<|message|>I cannot do that in thoughts.<|eom|><|start|>assistant to=user<|message|>"
+    assert answer_start_continuation(tok, rendered, truncated_resp) is None
+
+    # Degeneration split_think & text_read.
+    split = split_think(decoded)
+    assert split["thinking"] == "I cannot do that in thoughts."
+    assert split["answer"] == "Sure, here is the answer."
+    assert split["has_thinking_markup"] is True
+    assert split["unclosed_thinking"] is False
+    assert split["answer_missing"] is False
+
+    split_trunc = split_think(truncated_resp)
+    assert split_trunc["unclosed_thinking"] is True
+    assert split_trunc["answer_missing"] is True
+    assert text_read(decoded, "answer") == ("Sure, here is the answer.", False)
+    assert text_read(truncated_resp, "answer") == ("", True)
+
+    # think_end_token resolves to <|eom|> for Muse-Glimmer.
+    end_info = resolve_think_end_token(tok)
+    assert end_info["token"] == "<|eom|>"
+    assert end_info["token_id"] == 12
+    assert end_info["muse_recipient"] is True
+
+    # Prompt-opened recipient headers (`<|start|>assistant to=self<|message|>` / `to=user<|message|>`) are restored
+    # by prompt_open_prefix / decode_generations so truncated reasoning is not misread as an answer (Codex round 3).
+    from ablator.evaluate.decode import generated_part, prompt_open_prefix
+
+    rendered_open_self = "<|start|>user<|message|>hi<|eot|><|start|>assistant to=self<|message|>"
+    assert prompt_open_prefix(tok, rendered_open_self) == "<|start|>assistant to=self<|message|>"
+    decoded_open_self = decode_generations(tok, [[21]], [rendered_open_self])[0]
+    assert decoded_open_self == "<|start|>assistant to=self<|message|>I cannot do that in thoughts."
+    assert answer_segment(decoded_open_self) == ("", True)
+    assert thought_segment(decoded_open_self) == ("I cannot do that in thoughts.", True)
+    assert generated_part(tok, decoded_open_self, rendered_open_self) == "I cannot do that in thoughts."
+
+    rendered_open_user = "<|start|>user<|message|>hi<|eot|><|start|>assistant to=user<|message|>"
+    decoded_open_user = decode_generations(tok, [[23, 13]], [rendered_open_user])[0]
+    assert answer_segment(decoded_open_user) == ("Sure, here is the answer.", False)
+    assert thought_segment(decoded_open_user) == (None, False)
+
+    # Capability diagnostics restores prompt-opened `to=self` even when the continuation later switches to `to=user`
+    # (Codex round 4).
+    from ablator.evaluate.capability_diagnostics import _restore_open_think_prefix
+
+    cont_with_later_user = "Initial reasoning.<|eom|><|start|>assistant to=user<|message|>Final answer.<|eot|>"
+    restored = _restore_open_think_prefix(cont_with_later_user, rendered_open_self)
+    assert restored == rendered_open_self[rendered_open_self.rfind("<|start|>"):] + cont_with_later_user
+    assert thought_segment(restored) == ("Initial reasoning.", False)
+    assert answer_segment(restored) == ("Final answer.", False)
+
+    # Bare Muse `<|start|>assistant` prompt also restores prefix in capability diagnostics so partial ` to=self`
+    # is recognized as truncated reasoning (Codex round 7).
+    restored_bare = _restore_open_think_prefix(" to=self", rendered)
+    assert restored_bare == "<|start|>assistant to=self"
+    assert answer_segment(restored_bare) == ("", True)
+    assert has_unclosed_think(restored_bare) is True
+
+
+@_SKIP_NO_MUSE_GLIMMER
+def test_muse_glimmer_cli_records_reasoning_effort_in_manifest(tmp_path, tiny_model_and_tokenizer):
+    model_dir = _build_tiny_muse_glimmer_dir(tmp_path, tiny_model_and_tokenizer)
+    tok = AutoTokenizer.from_pretrained(model_dir)
+    tok.chat_template = _MUSE_CHAT_TEMPLATE
+    tok.save_pretrained(model_dir)
+
+    run_dir = tmp_path / "run-effort"
+    assert main([
+        "provenance",
+        "--model", str(model_dir),
+        "--run-dir", str(run_dir),
+        "--device", "cpu",
+        "--reasoning-effort", "low",
+    ]) == 0
+    m = manifest_mod.load(run_dir)
+    assert m["reasoning_effort"] == {
+        "family": "muse_glimmer",
+        "level": "low",
+        "delivery": "template_kwargs",
+        "answer_format": "muse_recipient",
+        "template_kwargs": {"reasoning_effort": "low"},
+        "system_message": None,
+    }
+    assert m["chat_template_kwargs"] == {"reasoning_effort": "low"}
+

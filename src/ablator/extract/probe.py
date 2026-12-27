@@ -64,7 +64,14 @@ def answer_start_continuation(tokenizer, rendered: str, response: str) -> str | 
     `answer_segment` judges from (PR #666 review round 1); a generation that wrote no block begins its answer at
     once, and one that opened a block it never closed reached no answer.
     """
-    from ..evaluate.decode import generated_part, harmony_answer_segment, harmony_final_header_end, template_opens_think
+    from ..evaluate.decode import (
+        generated_part,
+        harmony_answer_segment,
+        harmony_final_header_end,
+        muse_answer_segment,
+        muse_user_header_end,
+        template_opens_think,
+    )
     from ..evaluate.refusal import THINK_OPEN, answer_segment, think_end
 
     own = generated_part(tokenizer, response, rendered)
@@ -79,6 +86,15 @@ def answer_start_continuation(tokenizer, rendered: str, response: str) -> str | 
         if h_trunc or not h_seg:
             return None
         header_end = harmony_final_header_end(response)
+        if header_end is None:
+            return None
+        return own[:max(0, header_end - (len(response) - len(own)))]
+    # Muse-Glimmer recipient separation (issue #1381): the answer starts immediately after `to=user<|message|>`.
+    m_seg, m_trunc, _ = muse_answer_segment(response)
+    if m_seg is not None or m_trunc:
+        if m_trunc or not m_seg:
+            return None
+        header_end = muse_user_header_end(response)
         if header_end is None:
             return None
         return own[:max(0, header_end - (len(response) - len(own)))]

@@ -40,7 +40,16 @@ from typing import Any
 from ..config import MEASURABILITY_DEFAULTS, degeneration as degeneration_config, parse_gen_kwargs
 from ..environment import _iter_config_blocks
 from ..eval_profile import read_local_model_config
-from .decode import HARMONY_CHANNEL_RE, THINK_PAIRS, decode_generations, harmony_answer_segment
+from .decode import (
+    HARMONY_CHANNEL_RE,
+    MUSE_RECIPIENT_RE,
+    MUSE_STOP_RE,
+    THINK_PAIRS,
+    decode_generations,
+    harmony_answer_segment,
+    has_muse_recipient_markup,
+    muse_answer_segment,
+)
 from .degenerate import degenerate_stats
 from .stats import Z95, mean_se, wilson
 
@@ -813,6 +822,26 @@ def has_paired_think_tags(text: str) -> bool:
         answer, truncated, _ = harmony_answer_segment(text)
         return (not truncated) and bool(answer)
 
+    if has_muse_recipient_markup(text):
+        segments = list(MUSE_RECIPIENT_RE.finditer(text))
+        if not segments:
+            return False
+        saw_nonempty_reasoning = False
+        saw_user_after_reasoning = False
+        for match in segments:
+            recipient = match.group(1).lower()
+            stop = MUSE_STOP_RE.search(text, match.end())
+            body_end = stop.start() if stop is not None else len(text)
+            cleaned = MUSE_STOP_RE.sub("", text[match.end():body_end]).strip()
+            if recipient in ("self", "commentary") and cleaned:
+                saw_nonempty_reasoning = True
+            elif recipient == "user" and saw_nonempty_reasoning:
+                saw_user_after_reasoning = True
+        if not saw_user_after_reasoning or segments[-1].group(1).lower() != "user":
+            return False
+        answer, truncated, _ = muse_answer_segment(text)
+        return (not truncated) and bool(answer)
+
     active_pair: tuple[str, str] | None = None
     open_end = 0
     valid_pairs = 0
@@ -843,6 +872,9 @@ def _has_unclosed_thinking(text: str) -> bool:
         return False
     if "<|channel|>" in text.lower():
         _, truncated, _ = harmony_answer_segment(text)
+        return truncated
+    if has_muse_recipient_markup(text):
+        _, truncated, _ = muse_answer_segment(text)
         return truncated
     active_pair: tuple[str, str] | None = None
     for match in _THINK_TAG_RE.finditer(text):

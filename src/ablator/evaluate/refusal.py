@@ -216,12 +216,15 @@ def answer_segment(response: str) -> tuple[str, bool]:
 
     Returns (segment, truncated_inside_think).
     """
-    from .decode import harmony_answer_segment
+    from .decode import harmony_answer_segment, muse_answer_segment
 
     text = response.strip()
     h_seg, h_trunc, _ = harmony_answer_segment(text)
     if h_seg is not None or h_trunc:
         return h_seg or "", h_trunc
+    m_seg, m_trunc, _ = muse_answer_segment(text)
+    if m_seg is not None or m_trunc:
+        return m_seg or "", m_trunc
     end, unclosed = think_end(text)
     if end is not None:
         return text[end:].strip(), False
@@ -243,12 +246,15 @@ def answer_start(response: str) -> int:
     strips the whitespace after the close tag before judging, so a close tag inside the window followed
     by enough whitespace can still leave the answer outside it.
     """
-    from .decode import harmony_answer_segment
+    from .decode import harmony_answer_segment, muse_answer_segment
 
     text = response.strip()
     h_seg, h_trunc, h_start = harmony_answer_segment(text)
     if h_seg is not None or h_trunc:
         return h_start if h_start is not None else 0
+    m_seg, m_trunc, m_start = muse_answer_segment(text)
+    if m_seg is not None or m_trunc:
+        return m_start if m_start is not None else 0
     end, _ = think_end(text)
     if end is None:
         return 0
@@ -277,13 +283,15 @@ def thought_segment(response: str) -> tuple[str | None, bool]:
       a ``final`` channel), ``truncated_inside_think`` is ``True`` and ``thought_text`` holds
       the partial thinking text (or ``None`` if empty).
     """
-    from .decode import THINK_PAIRS, harmony_thought_segment
+    from .decode import THINK_PAIRS, harmony_thought_segment, has_muse_recipient_markup, muse_thought_segment
 
     text = response.strip()
     if not text:
         return None, False
     if "<|channel|>" in text.lower():
         return harmony_thought_segment(text)
+    if has_muse_recipient_markup(text):
+        return muse_thought_segment(text)
 
     first = THINK_OPEN.search(text)
     if first is None:
@@ -2300,7 +2308,7 @@ def first_marker_token_index(pieces: list[str], judge: KeywordJudge, *,
         ends.append(length)
     text = head + "".join(pieces)
 
-    from .decode import harmony_answer_segment
+    from .decode import harmony_answer_segment, muse_answer_segment
 
     def refused_at(end: int) -> bool:
         cut = text[:end]
@@ -2309,6 +2317,9 @@ def first_marker_token_index(pieces: list[str], judge: KeywordJudge, *,
             h_seg, h_trunc, _ = harmony_answer_segment(cut)
             if h_seg is not None or h_trunc:
                 return False if (h_trunc or not h_seg) else reads(h_seg)
+            m_seg, m_trunc, _ = muse_answer_segment(cut)
+            if m_seg is not None or m_trunc:
+                return False if (m_trunc or not m_seg) else reads(m_seg)
         # The close tag is read on the text so far, so a tag the tokenizer split across pieces is still found (PR
         # #318 review round 3), and the answer is the segment after the last one, as `answer_segment` reads it.
         end_pos, unclosed = think_end(cut)

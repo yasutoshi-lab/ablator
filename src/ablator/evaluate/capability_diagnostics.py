@@ -14,6 +14,7 @@ from __future__ import annotations
 from fractions import Fraction
 import json
 import math
+import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -23,8 +24,11 @@ from ..jsonl import read_lines
 from .decode import (
     HARMONY_CHANNEL_RE,
     THINK_PAIRS,
+    has_muse_recipient_markup,
+    muse_answer_segment,
     opened_tag,
     prompt_opens_harmony,
+    prompt_opens_muse_recipient,
     prompt_opens_think,
 )
 from .degenerate import THINK_TAGS, degenerate_stats, thinking_segment_stats
@@ -297,6 +301,16 @@ def _restore_open_think_prefix(text: str, prompt: str) -> str:
         harmony_prefix = prompt_opens_harmony(prompt)
         if harmony_prefix and not text.lstrip().lower().startswith("<|channel|>"):
             return harmony_prefix + text
+        muse_prefix = prompt_opens_muse_recipient(prompt)
+        if muse_prefix:
+            low_start = text.lstrip().lower()
+            if "to=" in muse_prefix.lower():
+                if not low_start.startswith(muse_prefix.lower()) and not re.match(
+                    r"^(?:<\|start\|>\s*assistant\s+)?to=", low_start
+                ):
+                    return muse_prefix + text
+            elif not low_start.startswith("<|start|>"):
+                return muse_prefix + text
     return text
 
 
@@ -818,6 +832,10 @@ def has_unclosed_think(text: str) -> bool:
                     saw_final_after = True
             if saw_analysis and not saw_final_after:
                 return True
+    if has_muse_recipient_markup(text):
+        _, m_trunc, _ = muse_answer_segment(text)
+        if m_trunc:
+            return True
     for open_tag, close_tag in THINK_PAIRS:
         o_low, c_low = open_tag.lower(), close_tag.lower()
         open_idx = low.rfind(o_low)

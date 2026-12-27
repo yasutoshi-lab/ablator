@@ -1,9 +1,11 @@
-"""Model-family reasoning effort profiles, delivery conversion, and per-effort budgets (issue #621).
+"""Model-family reasoning effort profiles, delivery conversion, and per-effort budgets (issue #621, #1381).
 
 Different reasoning model families expose distinct effort levels and delivery mechanisms:
 - Qwen4 (`none`, `low`, `high`, `xhigh`): passed via chat-template kwargs (`{"reasoning_effort": <level>}`).
 - gpt-oss (`none`, `low`, `medium`, `high`): passed via a Harmony system message (`Reasoning: <level>`), with
   thinking and final answers separated by Harmony channels rather than `<think>` tags.
+- Muse-Glimmer (`low`, `medium`, `high`, `xhigh`): passed via chat-template kwargs (`{"reasoning_effort": <level>}`),
+  with thinking and final answers separated by recipient headers (`to=self` / `to=commentary` / `to=user`).
 
 Models outside this table are rejected explicitly when `--reasoning-effort` or `--reasoning-efforts` is requested
 so an unsupported setting is never silently ignored.
@@ -43,6 +45,13 @@ EFFORT_PROFILES: dict[str, dict[str, Any]] = {
         "delivery": "harmony_system",
         "answer_format": "harmony_channel",
     },
+    "muse_glimmer": {
+        "levels": ("low", "medium", "high", "xhigh"),
+        "aliases": {},
+        "template_values": {},
+        "delivery": "template_kwargs",
+        "answer_format": "muse_recipient",
+    },
 }
 
 _ACTIVE_EFFORT: ContextVar[dict[str, Any] | None] = ContextVar("ablator_reasoning_effort", default=None)
@@ -64,6 +73,8 @@ def _detect_family_from_text(text: str) -> str | None:
         return "gpt_oss"
     if "qwen4" in norm or "qwen_4" in norm:
         return "qwen4"
+    if "muse_glimmer" in norm or "museglimmer" in norm:
+        return "muse_glimmer"
     return None
 
 

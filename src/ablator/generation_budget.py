@@ -29,7 +29,7 @@ def template_thinks(tokenizer, *, chat_template_kwargs: dict | None = None) -> t
     turns is not read as thinking (review round 1).
     """
     from .chat_template import apply_chat_template, resolve_chat_template_kwargs, validate_chat_template_kwargs
-    from .evaluate.decode import THINK_PAIRS
+    from .evaluate.decode import THINK_PAIRS, has_muse_recipient_tokens
     from .reasoning_effort import active_reasoning_effort
 
     effective = resolve_chat_template_kwargs(chat_template_kwargs)
@@ -46,6 +46,9 @@ def template_thinks(tokenizer, *, chat_template_kwargs: dict | None = None) -> t
         if holds_think_token(tokenizer):
             return True, ("the tokenizer carries no chat template but holds the think tag as a token of its own, so "
                           "the model can open the block itself")
+        if has_muse_recipient_tokens(tokenizer):
+            return True, ("the tokenizer carries no chat template but holds Muse-Glimmer recipient reasoning tokens "
+                          "(to=self / to=user)")
         return False, "the tokenizer carries no chat template and holds no think token"
     if effective:
         # Validate before rendering so unsupported kwargs fail fast instead of falling into the generic render fallback.
@@ -69,6 +72,9 @@ def template_thinks(tokenizer, *, chat_template_kwargs: dict | None = None) -> t
         if holds_think_token(tokenizer):
             return True, (f"the template could not be rendered ({type(exc).__name__}), and the tokenizer holds the "
                           "think tag as a token of its own")
+        if has_muse_recipient_tokens(tokenizer):
+            return True, (f"the template could not be rendered ({type(exc).__name__}), and the tokenizer uses "
+                          "Muse-Glimmer recipient reasoning (to=self / to=user)")
         return False, f"the template could not be rendered ({type(exc).__name__}), so it is not read as thinking"
     try:
         without = apply_chat_template(tokenizer, messages, tokenize=False, add_generation_prompt=False,
@@ -93,9 +99,17 @@ def template_thinks(tokenizer, *, chat_template_kwargs: dict | None = None) -> t
         return False, "the generation prompt puts a closed think block, so the model answers without thinking"
     if effective and effective.get("enable_thinking") is False:
         return False, "chat_template_kwargs sets enable_thinking=False"
+    if effective and "reasoning_effort" in effective:
+        re_val = effective.get("reasoning_effort")
+        if isinstance(re_val, str) and re_val.strip().lower() in ("none", "off"):
+            return False, f"chat_template_kwargs sets reasoning_effort={re_val!r}"
+        if re_val is not None:
+            return True, f"chat_template_kwargs sets reasoning_effort={re_val!r}"
     if isinstance(template, str) and "enable_thinking" in template and any(
             open_.lower() in template for open_, _ in THINK_PAIRS):
         return True, "the template takes enable_thinking and leaves the model to open the think block itself"
+    if has_muse_recipient_tokens(tokenizer):
+        return True, "the template uses Muse-Glimmer recipient reasoning (to=self / to=user)"
     # A model can open the block itself with no hint in the template (DeepSeek-R1 style), which the template's text
     # cannot tell apart from a model that does not think. A tokenizer that holds the tag as a token of its own is read
     # as thinking: a budget too long for a model that does not think costs time, one too short for a model that does
