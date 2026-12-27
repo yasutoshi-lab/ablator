@@ -501,23 +501,27 @@ def test_muse_glimmer_template_thinks_and_extract_budget():
     from ablator.reasoning_effort import resolve_reasoning_effort, use_reasoning_effort
 
     tok = _MuseGlimmerTokenizer()
-    # Without --reasoning-effort, Muse-Glimmer is detected as thinking and does not fall back to 64 tokens.
+    # Without --reasoning-effort, Muse-Glimmer is detected as thinking (default xhigh -> 16384, issue #1382)
+    # and does not fall back to 64 tokens.
     thinks, reason = gb.template_thinks(tok)
     assert thinks is True
-    assert "muse-glimmer" in reason.lower() or "to=self" in reason.lower()
+    assert "xhigh" in reason.lower() or "muse-glimmer" in reason.lower() or "to=self" in reason.lower()
     budget, _ = gb.extract_budget(None, tok)
-    assert budget == gb.THINKING_BUDGET
+    assert budget == gb.EFFORT_DEFAULT_BUDGETS["xhigh"] == 16384
 
-    # Explicit --reasoning-effort low / xhigh also reports thinking.
-    for lvl in ("low", "medium", "high", "xhigh"):
+    # Explicit --reasoning-effort low / medium / high / xhigh maps to effort-specific budgets (issue #1382).
+    expected_by_lvl = {"low": 4096, "medium": 8192, "high": 12288, "xhigh": 16384}
+    for lvl, expected_budget in expected_by_lvl.items():
         spec = resolve_reasoning_effort(lvl, "meta-models/Muse-Glimmer-1.5-30B")
         with use_reasoning_effort(spec):
             t, why = gb.template_thinks(tok)
             assert t is True
             assert f"reasoning_effort={lvl!r}" in why
+            assert gb.extract_budget(None, tok)[0] == expected_budget
 
     # Explicit chat_template_kwargs reasoning_effort works directly as well.
     assert gb.template_thinks(tok, chat_template_kwargs={"reasoning_effort": "medium"})[0] is True
+    assert gb.extract_budget(None, tok, chat_template_kwargs={"reasoning_effort": "medium"})[0] == 8192
 
     # Rendered template tags and explicit enable_thinking=False take precedence over reasoning_effort kwargs
     # (Codex review round 1).

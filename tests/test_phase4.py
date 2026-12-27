@@ -179,6 +179,7 @@ def test_sweep_command_aggregates(tiny_model_and_tokenizer, tmp_path):
         "--tag", "t",
         "--reports-dir", str(tmp_path / "reports"),
         "--n-contrast", "8",
+        "--heldout-pool", "heldout_en",
         "--max-new-tokens", "8",
         "--iterations", "2",
         "--n-harmless-kl", "8",

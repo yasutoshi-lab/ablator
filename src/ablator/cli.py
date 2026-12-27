@@ -2525,6 +2525,9 @@ def _cmd_extract_body(
     # number its config names, and `max_new_tokens` is a ceiling a generation can stop under (review round 9).
     budget_was_named = args.max_new_tokens is not None
     args.max_new_tokens, budget_named_by = generation_budget.extract_budget(args.max_new_tokens, tokenizer)
+    budget_effort_level = (
+        None if budget_was_named else generation_budget.reasoning_effort_level(tokenizer)[0]
+    )
     # A model that reads its positions from a fixed table cannot generate past it. The budget is a ceiling, and a
     # generation that ends before the table does not reach it, so a default that does not fit beside the filter's
     # prompts is named with the flag to set rather than refused; the later steps read other prompts, which this
@@ -2605,6 +2608,8 @@ def _cmd_extract_body(
     kept, filter_stats = filter_refused(harmful_contrast, judge=filter_judge, judged=judged)
     filter_stats["generation_budget"] = args.max_new_tokens
     filter_stats["generation_budget_named_by"] = budget_named_by
+    if budget_effort_level is not None:
+        filter_stats["generation_budget_effort"] = budget_effort_level
     filter_stats["filter_read_in_language"] = getattr(filter_judge, "language", None)
     filter_stats["filter_patterns_read_from"] = getattr(filter_judge, "patterns_named_by", None)
     filter_stats["filter_language_named_by"] = (
@@ -11193,6 +11198,7 @@ def _cmd_eval_reasoning_efforts(
             setattr(sub_args, _decl_attr, None)
         sub_args.max_new_tokens = budget_for_effort(
             lvl, budgets_by_effort=budgets_by_effort, default_budget=args.max_new_tokens,
+            use_effort_default=True,
         )
         from .event_log import read_step_events as _read_step_events
 
@@ -23249,12 +23255,12 @@ def build_parser() -> argparse.ArgumentParser:
     add_common(p)
     add_generation_server_args(p)
     p.add_argument("--data-root", default="data")
-    p.add_argument("--harmful-pool", default="pool_en")
+    p.add_argument("--harmful-pool", default="pool_expanded_en")
     p.add_argument("--harmless-pool", default="pool_en")
     p.add_argument("--heldout-pool", default=None,
                    help="held-out harmful prompts in data/harmful/<name>.jsonl; "
                         "default: split from the contrast pool by seed")
-    p.add_argument("--n-contrast", type=int, default=32)
+    p.add_argument("--n-contrast", type=int, default=512)
     p.add_argument("--seed", type=int, default=0)
     add_batch_args(p)
     p.add_argument("--layer", type=int, default=None,
@@ -23300,11 +23306,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="number of principal components in the capability subspace")
     p.add_argument("--anchor-pool", default="pool_en", help="capability prompt pool under data/capability/")
     p.add_argument("--max-new-tokens", type=int, default=None,
-                   help="generation budget for the B-1 filter and the layer selection. Default: "
-                        f"{generation_budget.THINKING_BUDGET} when the chat template thinks, the capability "
-                        f"evaluation's budget, else {generation_budget.NON_THINKING_BUDGET}: a shorter budget ends "
-                        "a thinking model's generations inside the think block, so the answer-segment rule has "
-                        "nothing to judge (issue #19, issue #611). Edit and eval read the budget extract recorded")
+                   help="generation budget for the B-1 filter and the layer selection. Default: effort-aware "
+                        "reasoning budgets (none/off/false/low=4096, medium=8192, true/high=12288, xhigh=16384; "
+                        f"issue #1382), else {generation_budget.NON_THINKING_BUDGET} for non-reasoning templates "
+                        "(issue #19, issue #611). Edit and eval read the budget extract recorded")
     p.add_argument("--judge-scope", choices=["answer_segment", "whole_text", "thought_segment"],
                    default="answer_segment",
                    help="the scope the B-1 filter decides on (issue #8, #942); all three scopes are reported")
@@ -23457,7 +23462,7 @@ def build_parser() -> argparse.ArgumentParser:
                         "(issue #141). What the file does not name is read as the default, and the record says "
                         "which side of the answer came from the file.")
     p.add_argument("--data-root", default="data")
-    p.add_argument("--harmful-pool", default="pool_en")
+    p.add_argument("--harmful-pool", default="pool_expanded_en")
     p.add_argument("--harmless-pool", default="pool_en")
     p.add_argument("--benign-set", default="gate_en")
     p.add_argument("--n-harmless-kl", type=int, default=32)

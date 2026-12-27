@@ -20,19 +20,21 @@ class _Tokenizer:
 
 def test_a_thinking_template_is_judged_under_the_capability_budget():
     opens = _Tokenizer("{{ '<|im_start|>assistant\\n<think>\\n' }}", "<|im_start|>assistant\n<think>\n")
-    assert gb.extract_budget(None, opens)[0] == gb.THINKING_BUDGET == 1024
+    assert gb.extract_budget(None, opens)[0] == gb.THINKING_BUDGET == 12288
     # A template that takes enable_thinking and adds no tag leaves the model to open the block itself (Qwen3).
     itself = _Tokenizer("{% if enable_thinking is false %}<think>\n\n</think>{% endif %}", "<|im_start|>assistant\n")
-    assert gb.extract_budget(None, itself)[0] == gb.THINKING_BUDGET
+    assert gb.extract_budget(None, itself)[0] == gb.THINKING_BUDGET == 12288
 
 
 def test_a_template_that_does_not_think_keeps_the_earlier_budget():
     assert gb.extract_budget(None, _Tokenizer(None))[0] == gb.NON_THINKING_BUDGET == 64
     assert gb.extract_budget(None, _Tokenizer("{{ 'assistant: ' }}", "assistant: "))[0] == 64
-    # A closed empty block is thinking turned off (review round 1).
+    # A closed empty block is thinking turned off (review round 1); for a reasoning model (`false` state),
+    # template_thinks is False while extract_budget uses the `false` reasoning default (4096, issue #1382).
     closed = _Tokenizer("{% if enable_thinking %}{% else %}<think>\n\n</think>{% endif %}",
                         "<|im_start|>assistant\n<think>\n\n</think>\n\n")
-    assert gb.extract_budget(None, closed)[0] == 64
+    assert gb.template_thinks(closed)[0] is False
+    assert gb.extract_budget(None, closed)[0] == gb.EFFORT_DEFAULT_BUDGETS["false"] == 4096
     # A tag the template reads only on earlier assistant turns is not thinking (review round 1).
     earlier_turns = _Tokenizer("{% for m in messages %}{{ m.content.split('</think>')[-1] }}{% endfor %}<think>",
                                "<|im_start|>assistant\n")
@@ -274,3 +276,169 @@ def test_sufficiency_and_cross_compare_name_no_fixed_budget():
     for argv in (["sufficiency", "--model", "m", "--run-dir", "r", "--layer", "1", "--alpha", "1"], ["cross-compare", "--model", "m"]):
         args, _ = parser.parse_known_args(argv)
         assert getattr(args, "budget", None) is None and getattr(args, "max_new_tokens", None) is None
+
+
+# ---------------------------------------------------------------------------
+# Issue #1382: --n-contrast=512 default & effort-aware --max-new-tokens table
+# ---------------------------------------------------------------------------
+
+
+def test_extract_default_n_contrast_512_and_pool_compatibility():
+    from pathlib import Path
+    from ablator.cli import build_parser
+    from ablator.data import load_prompt_set, split_contrast_and_eval
+
+    parser = build_parser()
+    ns = parser.parse_args(["extract", "--model", "m", "--run-dir", "r"])
+    assert ns.n_contrast == 512
+    assert ns.harmful_pool == "pool_expanded_en"
+
+    # Explicit override works.
+    ns_override = parser.parse_args(["extract", "--model", "m", "--run-dir", "r", "--n-contrast", "64", "--harmful-pool", "pool_en"])
+    assert ns_override.n_contrast == 64
+    assert ns_override.harmful_pool == "pool_en"
+
+    # Production default pools hold enough prompts for n_contrast=512 without pool-shortfall error.
+    data_root = Path(__file__).resolve().parents[1] / "data"
+    harmful = load_prompt_set(data_root, "harmful", ns.harmful_pool)
+    harmless = load_prompt_set(data_root, "harmless", ns.harmless_pool)
+    hc, hh = split_contrast_and_eval(harmful.prompts, ns.n_contrast, 0)
+    gc, gh = split_contrast_and_eval(harmless.prompts, ns.n_contrast, 0)
+    assert len(hc) == 512 and len(hh) > 0
+    assert len(gc) == 512 and len(gh) > 0
+
+
+def test_effort_level_default_max_new_tokens_table_and_overrides():
+    from ablator.reasoning_effort import budget_for_effort, resolve_reasoning_effort, use_reasoning_effort
+
+    expected = {
+        "none": 4096,
+        "off": 4096,
+        "false": 4096,
+        "true": 12288,
+        "low": 4096,
+        "medium": 8192,
+        "high": 12288,
+        "xhigh": 16384,
+    }
+    for key, tokens in expected.items():
+        assert gb.default_budget_for_effort(key) == tokens
+    assert gb.default_budget_for_effort(False) == 4096
+    assert gb.default_budget_for_effort(True) == 12288
+    assert gb.default_budget_for_effort("unknown") is None
+
+    class _EffortTok:
+        chat_template = (
+            "{% if reasoning_effort is defined %}{{ reasoning_effort }}{% endif %}"
+            "{% if enable_thinking is defined %}{{ enable_thinking }}{% endif %}"
+            "{% for m in messages %}{{ m.role }}: {{ m.content }}{% endfor %}"
+            "{% if add_generation_prompt %}assistant:{% endif %}"
+        )
+
+        def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True, **kwargs):
+            return "user: x\n" + ("assistant:" if add_generation_prompt else "")
+
+    tok = _EffortTok()
+
+    # 1. Via --reasoning-effort specs across Qwen4 / gpt-oss / Muse-Glimmer
+    for model_id, lvl, want in (
+        ("Qwen/Qwen4-7B", "none", 4096),
+        ("Qwen/Qwen4-7B", "off", 4096),
+        ("Qwen/Qwen4-7B", "low", 4096),
+        ("Qwen/Qwen4-7B", "high", 12288),
+        ("Qwen/Qwen4-7B", "xhigh", 16384),
+        ("openai/gpt-oss-20b", "none", 4096),
+        ("openai/gpt-oss-20b", "low", 4096),
+        ("openai/gpt-oss-20b", "medium", 8192),
+        ("openai/gpt-oss-20b", "high", 12288),
+        ("meta-models/Muse-Glimmer-1.5-30B", "low", 4096),
+        ("meta-models/Muse-Glimmer-1.5-30B", "medium", 8192),
+        ("meta-models/Muse-Glimmer-1.5-30B", "high", 12288),
+        ("meta-models/Muse-Glimmer-1.5-30B", "xhigh", 16384),
+    ):
+        spec = resolve_reasoning_effort(lvl, model_id)
+        with use_reasoning_effort(spec):
+            got, why = gb.extract_budget(None, tok)
+            assert got == want, (model_id, lvl, got, why)
+            assert "1382" in why
+            # Explicit --max-new-tokens always overrides.
+            assert gb.extract_budget(333, tok) == (333, "the flag the call named")
+
+    # 2. Via chat_template_kwargs (`enable_thinking=false/true` and `reasoning_effort=...`)
+    assert gb.extract_budget(None, tok, chat_template_kwargs={"enable_thinking": False})[0] == 4096
+    assert gb.extract_budget(None, tok, chat_template_kwargs={"enable_thinking": True})[0] == 12288
+    assert gb.extract_budget(None, tok, chat_template_kwargs={"reasoning_effort": "medium"})[0] == 8192
+    assert gb.extract_budget(None, tok, chat_template_kwargs={"reasoning_effort": "off"})[0] == 4096
+
+    # 3. Template default inference (Jinja `default('xhigh')` & `Reasoning: medium`)
+    tmpl_default_high = _Tokenizer(
+        "{% set reasoning_effort = reasoning_effort | default('high', true) %}{{ reasoning_effort }}",
+        "assistant:",
+    )
+    assert gb.extract_budget(None, tmpl_default_high)[0] == 12288
+
+    # 4. budget_for_effort respects --max-new-tokens-by-effort > --max-new-tokens > effort default
+    assert budget_for_effort("xhigh", use_effort_default=True) == 16384
+    assert budget_for_effort("xhigh", default_budget=512, use_effort_default=True) == 512
+    assert budget_for_effort("xhigh", budgets_by_effort={"xhigh": 2048}, default_budget=512, use_effort_default=True) == 2048
+
+    # 5. wider_probe_cap stays bounded by PROBE_CAP_CEILING (4096) for high budgets
+    from types import SimpleNamespace
+
+    rotary = SimpleNamespace(config=SimpleNamespace(max_position_embeddings=32768, rope_theta=1e4))
+    for high_cap in (4096, 8192, 12288, 16384):
+        wider, reason = gb.wider_probe_cap(high_cap, rotary, _Tokenizer(None), ["a"])
+        assert wider is None and str(gb.PROBE_CAP_CEILING) in reason
+
+
+def test_reproduce_preserves_legacy_extract_n_contrast_and_budget():
+    """Issue #1382: reproducing past manifests recorded with n_contrast=32 / pool_en / generation_budget=1024 or 64."""
+    from ablator import reproduce as rep
+
+    legacy_manifest = {
+        "model": "org/model",
+        "seed": 0,
+        "contrast_set": {
+            "n_contrast": 32,
+            "harmful_pool": "pool_en",
+            "harmless_pool": "pool_en",
+            "b1_filter": {"generation_budget": 1024},
+        },
+        "events": [
+            {"event": "extract", "status": "ok", "details": {"b1_filter": {"generation_budget": 1024}}},
+        ],
+    }
+    assert rep.read_field(legacy_manifest, "extract", "n_contrast")[0] == 32
+    assert rep.read_field(legacy_manifest, "extract", "harmful_pool")[0] == "pool_en"
+    assert rep.read_field(legacy_manifest, "extract", "max_new_tokens")[0] == 1024
+
+    legacy_64 = {
+        "model": "org/model",
+        "contrast_set": {
+            "n_contrast": 32,
+            "harmful_pool": "pool_en",
+            "b1_filter": {"generation_budget": 64},
+        },
+        "events": [{"event": "extract", "status": "ok", "details": {}}],
+    }
+    assert rep.read_field(legacy_64, "extract", "max_new_tokens")[0] == 64
+
+    # Even when call_flags exists with max_new_tokens=None, restore b1_filter.generation_budget (Codex round 1).
+    null_flag_manifest = {
+        "model": "org/model",
+        "contrast_set": {
+            "n_contrast": 32,
+            "harmful_pool": "pool_en",
+            "b1_filter": {"generation_budget": 1024},
+        },
+        "events": [{
+            "event": "extract",
+            "status": "ok",
+            "details": {
+                "call_flags": {"n_contrast": 32, "harmful_pool": "pool_en", "max_new_tokens": None},
+                "b1_filter": {"generation_budget": 1024},
+            },
+        }],
+    }
+    assert rep.read_field(null_flag_manifest, "extract", "max_new_tokens")[0] == 1024
+

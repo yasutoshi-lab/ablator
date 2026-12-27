@@ -322,11 +322,18 @@ def budget_for_effort(
     *,
     budgets_by_effort: dict[str, int] | None = None,
     default_budget: int | None = None,
+    use_effort_default: bool = False,
 ) -> int | None:
-    """Resolve the generation token budget for one effort level."""
+    """Resolve the generation token budget for one effort level (issue #621, #1382)."""
     if budgets_by_effort and level in budgets_by_effort:
         return int(budgets_by_effort[level])
-    return default_budget
+    if default_budget is not None:
+        return default_budget
+    if use_effort_default:
+        from .generation_budget import default_budget_for_effort
+
+        return default_budget_for_effort(level)
+    return None
 
 
 def resolve_run_reasoning_effort(
