@@ -6297,10 +6297,18 @@ def _cmd_edit_body(
     _search_sp_ctx.__enter__()
     try:
         if phase4_ready_data is not None:
-            from .base_reading import BaseReadings, BaseReplay
+            from .base_reading import BaseReadings, BaseReplay, RecordingBase
 
             if base_first:
-                base_model = BaseReplay(BaseReadings(), config=model.config,
+                readings = BaseReadings()
+                needs_kl_recheck = bool(getattr(args, "router_recheck_gates", False)) and (
+                    getattr(args, "router_mode", "none") != "none"
+                    or getattr(args, "transplant_blend", None) not in (None, 0.0)
+                )
+                if needs_kl_recheck:
+                    p1_recheck = _make_search(edit_stage="base_reading")
+                    p1_recheck.read_base_first(RecordingBase(model, readings), kl_only=True)
+                base_model = BaseReplay(readings, config=model.config,
                                         generation_config=getattr(model, "generation_config", None),
                                         name_or_path=getattr(model, "name_or_path", None))
             base_reading_record = phase4_ready_data.get("base_reading_record") or (
@@ -16746,6 +16754,24 @@ def cmd_export(args: argparse.Namespace) -> int:
 
 def _export_from_edit_checkpoint(args: argparse.Namespace, run_dir: Path, manifest: dict[str, Any]) -> int:
     """Materialize a standard transformers checkpoint directory from an `edit` lightweight phase checkpoint (#1383)."""
+    unsupported = [
+        flag
+        for flag, named in (
+            ("--format adapter", getattr(args, "format", "merged") != "merged"),
+            ("--gguf", bool(getattr(args, "gguf", False))),
+            ("--quant-levels", bool(getattr(args, "quant_levels", None))),
+            ("--streaming", bool(getattr(args, "streaming", False))),
+        )
+        if named
+    ]
+    if unsupported:
+        print(
+            f"REFUSED: --from-checkpoint writes a merged Transformers checkpoint and cannot be combined with "
+            f"{', '.join(unsupported)} (issue #1383)",
+            file=sys.stderr,
+        )
+        return 2
+
     from .edit.checkpoints import EditCheckpointStore, deserialize_layer_gains
     from .edit.search import apply_final_edit as _afe
     from .edit.weights import find_edit_modules, layer_count_from
@@ -16758,6 +16784,30 @@ def _export_from_edit_checkpoint(args: argparse.Namespace, run_dir: Path, manife
         return 2
 
     out = Path(args.out) if getattr(args, "out", None) else (store.root / f"checkpoint-{phase_id}")
+    out_res = out.resolve()
+    protected_targets: list[tuple[str, Path]] = [
+        ("run_dir", run_dir.resolve()),
+        ("run_dir/artifacts", (run_dir / "artifacts").resolve()),
+        ("run_dir/direction", (run_dir / "direction").resolve()),
+    ]
+    if Path(args.model).exists():
+        protected_targets.append(("base model directory", Path(args.model).resolve()))
+    for label, prot in protected_targets:
+        inside_protected = (
+            label in ("run_dir/artifacts", "run_dir/direction")
+            and out_res.is_relative_to(prot)
+        ) or (
+            label == "base model directory"
+            and out_res.is_relative_to(prot)
+            and not out_res.is_relative_to(store.root.resolve())
+        )
+        if out_res == prot or prot.is_relative_to(out_res) or inside_protected:
+            print(
+                f"REFUSED: --from-checkpoint --out {out} overlaps protected {label} ({prot}); "
+                "choose a separate output directory (issue #1383)",
+                file=sys.stderr,
+            )
+            return 2
     provenance = manifest.get("provenance", {})
     loaded, load_revision = pinned_commit(manifest.get("edit", {}), provenance, args.model, args.revision)
     cp_state = store.load_state() or {}

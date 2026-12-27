@@ -554,6 +554,17 @@ def test_save_checkpoint_weights_modes_and_export_from_checkpoint(tiny_model_and
         "export", "--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_none), "--device", "cpu",
         "--from-checkpoint", "1",
     ]) == 2
+    # Protected destinations (base model dir, artifacts/, direction/) and unsupported export flags refuse with exit 2 (Codex R5).
+    for bad_out in (tiny_model_and_tokenizer, run_none / "artifacts", run_none / "direction", run_none):
+        assert cli.main([
+            "export", "--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_none), "--device", "cpu",
+            "--from-checkpoint", "3a", "--out", str(bad_out),
+        ]) == 2
+    for bad_flag in (["--format", "adapter"], ["--gguf"], ["--streaming"], ["--quant-levels", "Q4_K_M"]):
+        assert cli.main([
+            "export", "--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_none), "--device", "cpu",
+            "--from-checkpoint", "3a", "--out", str(tmp_path / "unsupported-out"), *bad_flag,
+        ]) == 2
 
     # 2. `latest`: single checkpoint-latest/ directory replaced in place and updated to final Phase 4 weights.
     run_latest = tmp_path / "run-latest"
