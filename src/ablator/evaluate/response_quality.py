@@ -473,10 +473,14 @@ def unreadable_template(tokenizer) -> str | None:
         template_opens_muse_recipient,
     )
 
-    rendered = render_prompts(tokenizer, [""])[0]
-    if has_harmony_tokens(tokenizer) or template_opens_harmony(tokenizer, rendered):
+    if has_harmony_tokens(tokenizer):
         return "a Harmony channel template is not read: the answer's channel is not opened here"
-    if has_muse_recipient_tokens(tokenizer) or template_opens_muse_recipient(tokenizer, rendered):
+    if has_muse_recipient_tokens(tokenizer):
+        return "a Muse-Glimmer recipient template is not read: the to=user recipient header is not opened here"
+    rendered = render_prompts(tokenizer, [""])[0]
+    if template_opens_harmony(tokenizer, rendered):
+        return "a Harmony channel template is not read: the answer's channel is not opened here"
+    if template_opens_muse_recipient(tokenizer, rendered):
         return "a Muse-Glimmer recipient template is not read: the to=user recipient header is not opened here"
     return None
 
