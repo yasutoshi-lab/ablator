@@ -1,0 +1,623 @@
+"""Phase-boundary lightweight checkpoints, resume guards, and standard transformers weight materialization (issue #1383).
+
+`ablator edit` runs six logical phases:
+  1. Phase 1 (`1`): base reading / quality reference (`base_reading` / `[quality-batch]`)
+  2. Phase 2 (`2`): rank screening (`rank screen`)
+  3. Phase 3a (`3a` / `3a-rank-<r>`): axis 2-stage binary search (per rank when searching multiple ranks)
+  4. Phase 3b (`3b` / `3b-rank-<r>`): boundary ray search (`--boundary-rays` / `--boundary-refine`)
+  5. Phase 3c (`3c` / `3c-rank-<r>`): per-layer gradient tuning (`--layer-gradient-steps`)
+  6. Phase 4 (`4`): final edit application, manifest write, and `save_and_verify`
+
+Each phase writes a small JSON state file atomically (`tmp` + `fsync` + `os.replace`) under
+`<run_dir>/edit_checkpoints/`. Heavy KL reference logits are omitted from disk and recomputed quickly on resume,
+while expensive reference generations, quality scores, `[quality-batch]` sizes, and search traces are persisted.
+An optional `--save-checkpoint-weights none|latest|all` flag (default `none`) materializes standard `transformers`
+checkpoints via `save_and_verify`, and `ablator export --from-checkpoint <phase>` materializes any phase on demand
+from the base model, direction, and lightweight checkpoint state.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import shutil
+import uuid
+from typing import Any, Callable
+
+from .search import SearchTrace
+
+CHECKPOINT_DIR_NAME = "edit_checkpoints"
+STATE_FILE_NAME = "state.json"
+SCHEMA_VERSION = 1
+SAVE_WEIGHTS_MODES = ("none", "latest", "all")
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _sanitize_json(value: Any) -> Any:
+    """Recursively convert Python / numeric structures into strict JSON-serializable values."""
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    if isinstance(value, float):
+        if math.isfinite(value):
+            return value
+        return None
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, dict):
+        return {str(k): _sanitize_json(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_json(v) for v in value]
+    if hasattr(value, "item") and callable(value.item):
+        try:
+            return _sanitize_json(value.item())
+        except Exception:  # noqa: BLE001
+            pass
+    if hasattr(value, "tolist") and callable(value.tolist):
+        try:
+            return _sanitize_json(value.tolist())
+        except Exception:  # noqa: BLE001
+            pass
+    return str(value)
+
+
+def atomic_write_json(path: Path, payload: Any) -> None:
+    """Atomically persist JSON to `path` via sibling temp file + fsync + os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.parent / f".{path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex}"
+    data = json.dumps(_sanitize_json(payload), ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def read_json(path: Path) -> Any:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def normalize_phase_name(raw: str) -> str:
+    """Normalize user-facing phase names such as `phase-3a`, `phase3a`, `3a`, `3a-rank-2`, `latest`."""
+    text = str(raw or "").strip().lower().replace("_", "-")
+    if not text:
+        raise ValueError("checkpoint phase name must be non-empty")
+    if text == "latest":
+        return "latest"
+    if text.startswith("phase-"):
+        text = text[len("phase-"):]
+    elif text.startswith("phase") and len(text) > 5 and text[5].isdigit():
+        text = text[5:]
+    return text
+
+
+def deserialize_layer_gains(raw: Any) -> dict[str, dict[int, float]] | None:
+    """Convert JSON-serialized layer_gains (`{'attn': {'0': 1.0}, 'mlp': {'0': 1.0}}`) back to int layer keys."""
+    if not isinstance(raw, dict):
+        return None
+    out: dict[str, dict[int, float]] = {}
+    for side in ("attn", "mlp"):
+        block = raw.get(side)
+        if isinstance(block, dict):
+            out[side] = {int(k): float(v) for k, v in block.items()}
+        else:
+            out[side] = {}
+    return out
+
+
+def _restore_trial_types(trial: dict[str, Any]) -> dict[str, Any]:
+    out = dict(trial)
+    if out.get("layer_gains") is not None:
+        out["layer_gains"] = deserialize_layer_gains(out["layer_gains"])
+    return out
+
+
+def serialize_trace(trace: SearchTrace | None) -> dict[str, Any]:
+    if trace is None:
+        return {"trials": [], "non_monotonic": False, "violations": [], "multi_start_used": False, "good_part": None}
+    return {
+        "trials": [dict(t) for t in trace.trials],
+        "non_monotonic": bool(trace.non_monotonic),
+        "violations": [dict(v) for v in trace.violations],
+        "multi_start_used": bool(trace.multi_start_used),
+        "good_part": trace.good_part,
+    }
+
+
+def deserialize_trace(data: dict[str, Any] | None) -> SearchTrace:
+    trace = SearchTrace()
+    if not isinstance(data, dict):
+        return trace
+    trace.trials = [_restore_trial_types(t) for t in (data.get("trials") or []) if isinstance(t, dict)]
+    trace.non_monotonic = bool(data.get("non_monotonic", False))
+    trace.violations = [dict(v) for v in (data.get("violations") or []) if isinstance(v, dict)]
+    trace.multi_start_used = bool(data.get("multi_start_used", False))
+    trace.good_part = data.get("good_part")
+    return trace
+
+
+def serialize_measured_points(points: dict[tuple, dict] | None) -> list[dict[str, Any]]:
+    if not points:
+        return []
+    out: list[dict[str, Any]] = []
+    for key, trial in points.items():
+        out.append({"key": list(key), "trial": dict(trial)})
+    return out
+
+
+def deserialize_measured_points(items: list[dict[str, Any]] | None) -> dict[tuple, dict[str, Any]]:
+    out: dict[tuple, dict[str, Any]] = {}
+    if not isinstance(items, list):
+        return out
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        raw_key = item.get("key")
+        trial = item.get("trial")
+        if isinstance(raw_key, list) and isinstance(trial, dict):
+            key = tuple(None if v is None else float(v) for v in raw_key)
+            out[key] = _restore_trial_types(trial)
+    return out
+
+
+def serialize_trial_responses(responses: dict[int, Any] | None) -> dict[str, Any]:
+    if not responses:
+        return {}
+    return {str(int(k)): v for k, v in responses.items()}
+
+
+def deserialize_trial_responses(data: dict[str, Any] | None) -> dict[int, Any]:
+    if not isinstance(data, dict):
+        return {}
+    out: dict[int, Any] = {}
+    for k, v in data.items():
+        try:
+            out[int(k)] = v
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def serialize_carry(carry: dict[int, dict[str, Any]] | None) -> dict[str, dict[str, Any]]:
+    if not carry:
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for rank, held in carry.items():
+        out[str(int(rank))] = {
+            "trace": serialize_trace(held.get("trace")),
+            "points": serialize_measured_points(held.get("points")),
+            "responses": serialize_trial_responses(held.get("responses")),
+        }
+    return out
+
+
+def deserialize_carry(data: dict[str, Any] | None) -> dict[int, dict[str, Any]]:
+    if not isinstance(data, dict):
+        return {}
+    out: dict[int, dict[str, Any]] = {}
+    for k, held in data.items():
+        if not isinstance(held, dict):
+            continue
+        out[int(k)] = {
+            "trace": deserialize_trace(held.get("trace")),
+            "points": deserialize_measured_points(held.get("points")),
+            "responses": deserialize_trial_responses(held.get("responses")),
+        }
+    return out
+
+
+def restore_rank_trials(raw_entries: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    if not isinstance(raw_entries, list):
+        return []
+    restored: list[dict[str, Any]] = []
+    for entry in raw_entries:
+        if not isinstance(entry, dict):
+            continue
+        item = dict(entry)
+        if isinstance(item.get("chosen"), dict):
+            item["chosen"] = _restore_trial_types(item["chosen"])
+        if isinstance(item.get("trials"), list):
+            item["trials"] = [_restore_trial_types(t) for t in item["trials"] if isinstance(t, dict)]
+        restored.append(item)
+    return restored
+
+
+def restore_result_types(result: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(result, dict):
+        return None
+    out = dict(result)
+    if isinstance(out.get("chosen"), dict):
+        out["chosen"] = _restore_trial_types(out["chosen"])
+    if out.get("layer_gains") is not None:
+        out["layer_gains"] = deserialize_layer_gains(out["layer_gains"])
+    if isinstance(out.get("trace"), list):
+        out["trace"] = [_restore_trial_types(t) for t in out["trace"] if isinstance(t, dict)]
+    if isinstance(out.get("rank_trials"), list):
+        out["rank_trials"] = restore_rank_trials(out["rank_trials"])
+    return out
+
+
+def serialize_monotonicity_by_stage(mapping: dict[Any, str] | None) -> list[dict[str, Any]]:
+    if not mapping:
+        return []
+    return [{"stage": k, "status": v} for k, v in mapping.items()]
+
+
+def deserialize_monotonicity_by_stage(items: list[dict[str, Any]] | None) -> dict[Any, str]:
+    out: dict[Any, str] = {}
+    if not isinstance(items, list):
+        return out
+    for item in items:
+        if isinstance(item, dict) and "stage" in item:
+            out[item["stage"]] = item.get("status", "")
+    return out
+
+
+def conditions_fingerprint(conditions: dict[str, Any]) -> str:
+    canonical = json.dumps(_sanitize_json(conditions), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def diff_conditions(recorded: dict[str, Any], current: dict[str, Any]) -> list[str]:
+    """Compare recorded vs current checkpoint conditions and return human-readable mismatch descriptions."""
+    rec = _sanitize_json(recorded) if isinstance(recorded, dict) else {}
+    cur = _sanitize_json(current) if isinstance(current, dict) else {}
+    mismatches: list[str] = []
+    for key in sorted(set(rec) | set(cur)):
+        if key not in rec:
+            mismatches.append(f"{key}: missing in checkpoint (current={cur[key]!r})")
+        elif key not in cur:
+            mismatches.append(f"{key}: missing in current run (checkpoint={rec[key]!r})")
+        elif rec[key] != cur[key]:
+            mismatches.append(f"{key}: checkpoint={rec[key]!r} != current={cur[key]!r}")
+    return mismatches
+
+
+def build_candidate_snapshot(
+    *,
+    alpha_attn: float | None,
+    alpha_mlp: float | None,
+    alpha_in: float | None = None,
+    rank: int | None = None,
+    layer_gains: dict[str, dict[int, float]] | None = None,
+    kernel_shape: dict[str, Any] | None = None,
+    excluded: list[int] | None = None,
+    norm_mode: str = "none",
+    targets: str = "out",
+    moe_experts: str = "shared",
+    projection_mode: str = "origin",
+    input_gain_mode: str = "auto",
+    rows_by_layer: dict[int, int] | None = None,
+    direction_rows: list[list[int]] | None = None,
+    metrics: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Build a lightweight candidate description sufficient to materialize transformers weights on demand."""
+    if alpha_attn is None or alpha_mlp is None:
+        return None
+    return _sanitize_json({
+        "alpha_attn": float(alpha_attn),
+        "alpha_mlp": float(alpha_mlp),
+        "alpha_in": float(alpha_in) if alpha_in is not None else None,
+        "rank": int(rank) if rank is not None else None,
+        "layer_gains": layer_gains,
+        "kernel": dict(kernel_shape) if isinstance(kernel_shape, dict) else {},
+        "excluded": [int(i) for i in (excluded or [])],
+        "norm_mode": str(norm_mode),
+        "targets": str(targets or "out"),
+        "moe_experts": str(moe_experts or "shared"),
+        "projection_mode": str(projection_mode or "origin"),
+        "input_gain_mode": str(input_gain_mode or "auto"),
+        "rows_by_layer": ({str(int(k)): int(v) for k, v in rows_by_layer.items()} if rows_by_layer else None),
+        "direction_rows": direction_rows,
+        "metrics": dict(metrics) if isinstance(metrics, dict) else None,
+    })
+
+
+class EditCheckpointStore:
+    """Atomic phase-boundary checkpoint store under `<run_dir>/edit_checkpoints/` (issue #1383)."""
+
+    def __init__(
+        self,
+        run_dir: Path,
+        *,
+        save_weights_mode: str = "none",
+        on_phase_saved: Callable[[str, dict[str, Any]], None] | None = None,
+    ):
+        if save_weights_mode not in SAVE_WEIGHTS_MODES:
+            raise ValueError(
+                f"save_checkpoint_weights must be one of {SAVE_WEIGHTS_MODES}, got {save_weights_mode!r}"
+            )
+        self.run_dir = Path(run_dir)
+        self.root = self.run_dir / CHECKPOINT_DIR_NAME
+        self.state_path = self.root / STATE_FILE_NAME
+        self.save_weights_mode = save_weights_mode
+        self._on_phase_saved = on_phase_saved
+        self._state: dict[str, Any] | None = None
+
+    def exists(self) -> bool:
+        return self.state_path.is_file()
+
+    def load_state(self) -> dict[str, Any] | None:
+        if not self.state_path.is_file():
+            return None
+        data = read_json(self.state_path)
+        if not isinstance(data, dict):
+            raise ValueError(f"corrupted edit checkpoint state at {self.state_path}: expected JSON object")
+        if data.get("schema_version") != SCHEMA_VERSION:
+            raise ValueError(
+                f"unsupported edit checkpoint schema_version={data.get('schema_version')!r} at {self.state_path} "
+                f"(expected {SCHEMA_VERSION})"
+            )
+        self._state = data
+        return data
+
+    def is_completed(self) -> bool:
+        state = self._state if self._state is not None else self.load_state()
+        return bool(state and state.get("completed"))
+
+    def validate_conditions(self, current_conditions: dict[str, Any]) -> list[str]:
+        state = self._state if self._state is not None else self.load_state()
+        if state is None:
+            return []
+        recorded = state.get("conditions")
+        if not isinstance(recorded, dict):
+            return ["conditions block is missing or corrupted in checkpoint state"]
+        return diff_conditions(recorded, current_conditions)
+
+    def discard(self) -> None:
+        if self.root.exists():
+            shutil.rmtree(self.root)
+        self._state = None
+
+    def initialize(self, conditions: dict[str, Any], *, reset: bool = False) -> dict[str, Any]:
+        if reset:
+            self.discard()
+        existing = self.load_state()
+        if existing is not None:
+            return existing
+        self.root.mkdir(parents=True, exist_ok=True)
+        state = {
+            "schema_version": SCHEMA_VERSION,
+            "created_at": _utc_now(),
+            "updated_at": _utc_now(),
+            "conditions": _sanitize_json(conditions),
+            "conditions_sha256": conditions_fingerprint(conditions),
+            "completed": False,
+            "completed_phases": [],
+            "phases": {},
+            "latest_phase": None,
+            "latest_weights_dir": None,
+            "in_progress": {},
+        }
+        atomic_write_json(self.state_path, state)
+        self._state = state
+        return state
+
+    def _ensure_state(self) -> dict[str, Any]:
+        if self._state is None:
+            loaded = self.load_state()
+            if loaded is None:
+                raise RuntimeError(f"edit checkpoint store at {self.root} has not been initialized")
+            self._state = loaded
+        return self._state
+
+    def has_phase(self, phase_id: str) -> bool:
+        norm = normalize_phase_name(phase_id)
+        state = self._state if self._state is not None else self.load_state()
+        if not state:
+            return False
+        return norm in (state.get("phases") or {})
+
+    def completed_phases(self) -> list[str]:
+        state = self._state if self._state is not None else self.load_state()
+        if not state:
+            return []
+        return list(state.get("completed_phases") or [])
+
+    def phase_file_path(self, phase_id: str) -> Path:
+        norm = normalize_phase_name(phase_id)
+        return self.root / f"phase-{norm}.json"
+
+    def save_phase(
+        self,
+        phase_id: str,
+        payload: dict[str, Any],
+        *,
+        candidate: dict[str, Any] | None = None,
+        weights_dir: str | Path | None = None,
+        clear_progress_key: str | None = None,
+    ) -> Path:
+        norm = normalize_phase_name(phase_id)
+        state = self._ensure_state()
+        phase_path = self.phase_file_path(norm)
+        envelope = {
+            "schema_version": SCHEMA_VERSION,
+            "phase": norm,
+            "saved_at": _utc_now(),
+            "conditions_sha256": state.get("conditions_sha256"),
+            "candidate": _sanitize_json(candidate) if candidate is not None else None,
+            "payload": _sanitize_json(payload),
+        }
+        atomic_write_json(phase_path, envelope)
+        phases = state.setdefault("phases", {})
+        entry: dict[str, Any] = {
+            "file": phase_path.name,
+            "saved_at": envelope["saved_at"],
+            "candidate": envelope["candidate"],
+        }
+        if weights_dir is not None:
+            entry["weights_dir"] = str(weights_dir)
+            state["latest_weights_dir"] = str(weights_dir)
+        phases[norm] = entry
+        completed_list = state.setdefault("completed_phases", [])
+        if norm not in completed_list:
+            completed_list.append(norm)
+        state["latest_phase"] = norm
+        state["updated_at"] = envelope["saved_at"]
+        if clear_progress_key:
+            (state.get("in_progress") or {}).pop(clear_progress_key, None)
+            prog_file = self.root / f"progress-{normalize_phase_name(clear_progress_key)}.json"
+            if prog_file.exists():
+                try:
+                    prog_file.unlink()
+                except OSError:
+                    pass
+        atomic_write_json(self.state_path, state)
+        if self._on_phase_saved is not None:
+            self._on_phase_saved(norm, envelope)
+        return phase_path
+
+    def load_phase(self, phase_id: str) -> dict[str, Any] | None:
+        norm = normalize_phase_name(phase_id)
+        state = self._state if self._state is not None else self.load_state()
+        if not state:
+            return None
+        meta = (state.get("phases") or {}).get(norm)
+        if not isinstance(meta, dict) or not meta.get("file"):
+            return None
+        path = self.root / str(meta["file"])
+        if not path.is_file():
+            raise FileNotFoundError(
+                f"edit checkpoint phase {norm!r} is referenced by {self.state_path} but {path} is missing"
+            )
+        envelope = read_json(path)
+        if not isinstance(envelope, dict) or "payload" not in envelope:
+            raise ValueError(f"corrupted edit checkpoint phase file at {path}")
+        expected_sha = state.get("conditions_sha256")
+        file_sha = envelope.get("conditions_sha256")
+        if expected_sha and file_sha and expected_sha != file_sha:
+            raise ValueError(
+                f"edit checkpoint phase file {path} fingerprint {file_sha} disagrees with state {expected_sha}"
+            )
+        return envelope["payload"]
+
+    def save_progress(self, progress_key: str, payload: dict[str, Any]) -> Path:
+        """Extension hook for intra-phase fine-grained resume checkpoints (issue #1384)."""
+        norm = normalize_phase_name(progress_key)
+        state = self._ensure_state()
+        prog_path = self.root / f"progress-{norm}.json"
+        envelope = {
+            "schema_version": SCHEMA_VERSION,
+            "progress_key": norm,
+            "saved_at": _utc_now(),
+            "conditions_sha256": state.get("conditions_sha256"),
+            "payload": _sanitize_json(payload),
+        }
+        atomic_write_json(prog_path, envelope)
+        state.setdefault("in_progress", {})[norm] = {"file": prog_path.name, "saved_at": envelope["saved_at"]}
+        state["updated_at"] = envelope["saved_at"]
+        atomic_write_json(self.state_path, state)
+        return prog_path
+
+    def load_progress(self, progress_key: str) -> dict[str, Any] | None:
+        norm = normalize_phase_name(progress_key)
+        state = self._state if self._state is not None else self.load_state()
+        if not state:
+            return None
+        meta = (state.get("in_progress") or {}).get(norm)
+        if not isinstance(meta, dict) or not meta.get("file"):
+            return None
+        path = self.root / str(meta["file"])
+        if not path.is_file():
+            return None
+        envelope = read_json(path)
+        if not isinstance(envelope, dict) or "payload" not in envelope:
+            return None
+        return envelope["payload"]
+
+    def mark_completed(self) -> None:
+        state = self._ensure_state()
+        state["completed"] = True
+        state["updated_at"] = _utc_now()
+        atomic_write_json(self.state_path, state)
+
+    def resolve_candidate(self, phase_arg: str) -> tuple[str, dict[str, Any]]:
+        """Resolve a phase name (or `'latest'`) to `(phase_id, candidate_dict)` for weight materialization."""
+        state = self._state if self._state is not None else self.load_state()
+        if not state:
+            raise FileNotFoundError(f"no edit checkpoints found at {self.root}")
+        phases = state.get("phases") or {}
+        norm = normalize_phase_name(phase_arg)
+        if norm == "latest":
+            for ph in reversed(state.get("completed_phases") or []):
+                cand = (phases.get(ph) or {}).get("candidate")
+                if isinstance(cand, dict):
+                    return ph, dict(cand)
+            raise ValueError(f"no completed checkpoint phase in {self.root} carries a candidate edit")
+        if norm not in phases:
+            available = ", ".join(state.get("completed_phases") or []) or "none"
+            raise ValueError(
+                f"checkpoint phase {phase_arg!r} (normalized {norm!r}) not found in {self.root}; "
+                f"available phases: {available}"
+            )
+        cand = (phases.get(norm) or {}).get("candidate")
+        if not isinstance(cand, dict):
+            raise ValueError(
+                f"checkpoint phase {norm!r} does not carry a candidate model edit (phases 1 and 2 have no strengths yet)"
+            )
+        return norm, dict(cand)
+
+    def write_weights_checkpoint(
+        self,
+        model,
+        tokenizer,
+        phase_id: str,
+        *,
+        apply_fn: Callable[[], None],
+        restore_fn: Callable[[], None],
+    ) -> Path | None:
+        """Persist standard transformers weights for `phase_id` according to `self.save_weights_mode`."""
+        if self.save_weights_mode == "none":
+            return None
+        from ..artifacts import save_and_verify
+
+        norm = normalize_phase_name(phase_id)
+        target_name = "checkpoint-latest" if self.save_weights_mode == "latest" else f"checkpoint-{norm}"
+        target_dir = self.root / target_name
+        staging_dir = self.root / f".{target_name}.tmp.{os.getpid()}.{uuid.uuid4().hex}"
+        backup_dir = self.root / f".{target_name}.old.{os.getpid()}.{uuid.uuid4().hex}"
+        self.root.mkdir(parents=True, exist_ok=True)
+        try:
+            apply_fn()
+            info = save_and_verify(model, tokenizer, staging_dir)
+            if not info.get("ok"):
+                raise RuntimeError(f"checkpoint weight verification failed for phase {norm!r}: {info}")
+        finally:
+            restore_fn()
+        try:
+            if target_dir.exists():
+                os.replace(target_dir, backup_dir)
+            os.replace(staging_dir, target_dir)
+            if backup_dir.exists():
+                shutil.rmtree(backup_dir, ignore_errors=True)
+        except BaseException:
+            if not target_dir.exists() and backup_dir.exists():
+                try:
+                    os.replace(backup_dir, target_dir)
+                except OSError:
+                    pass
+            if staging_dir.exists():
+                shutil.rmtree(staging_dir, ignore_errors=True)
+            raise
+        # Record weights_dir on the phase metadata if already present.
+        state = self._ensure_state()
+        if norm in (state.get("phases") or {}):
+            state["phases"][norm]["weights_dir"] = str(target_dir.relative_to(self.run_dir))
+        state["latest_weights_dir"] = str(target_dir.relative_to(self.run_dir))
+        state["updated_at"] = _utc_now()
+        atomic_write_json(self.state_path, state)
+        return target_dir

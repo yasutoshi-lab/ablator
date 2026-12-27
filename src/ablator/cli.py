@@ -5951,7 +5951,7 @@ def _cmd_edit_body(
                   f"the reference, so a trial's rate inside the corrected floor for {args.m_tests} "
                   f"tests is recorded as not decidable rather than as a pass (issue #45)")
 
-        return StrengthSearch(
+        search_obj = StrengthSearch(
             model, tokenizer,
             kernel_weights=kernel,
             harmful_dev=harmful_dev, harmless=harmless, benign=benign,
@@ -6035,7 +6035,13 @@ def _cmd_edit_body(
             evaluated_model_name=args.model,
             event_logger=event_log,
             edit_stage=edit_stage,
+            checkpoint_store=(checkpoint_store if edit_stage != "base_reading" else None),
+            checkpoint_kernel_shape=kernel_shape,
+            checkpoint_resuming=checkpoint_resuming,
         )
+        if checkpoint_resuming and phase1_restored_state is not None and edit_stage != "base_reading":
+            search_obj.restore_phase1_state(phase1_restored_state)
+        return search_obj
 
     edit_direction = direction
     # The stored rows `edit_direction` holds, as [start, end) spans, once a stage chose them (issue #716). None while
@@ -6065,6 +6071,136 @@ def _cmd_edit_body(
         strength = stage_input_strengths(edit_target, res, kernel, excluded)
         return strength
 
+    # Phase-boundary lightweight checkpoints and resume guard (issue #1383).
+    from .edit.checkpoints import (
+        EditCheckpointStore,
+        build_candidate_snapshot,
+        restore_result_types,
+    )
+    from .chat_template import active_chat_template_kwargs
+    from .reasoning_effort import active_reasoning_effort
+
+    resume_flag = bool(getattr(args, "resume", False))
+    discard_checkpoints_flag = bool(getattr(args, "discard_checkpoints", False))
+    save_weights_mode = getattr(args, "save_checkpoint_weights", "none") or "none"
+    if resume_flag and discard_checkpoints_flag:
+        reason = "--resume and --discard-checkpoints cannot be combined (issue #1383)"
+        print(f"REFUSED: {reason}", file=sys.stderr)
+        return 2
+
+    cap_prompt_hashes = None
+    if args.capability_gate is not None:
+        _cap_pool_for_cond = load_prompt_set(data_root, "capability", args.capability_pool)
+        _cap_n_for_cond = args.capability_n or len(_cap_pool_for_cond.prompts)
+        cap_prompt_hashes = _prompt_hashes(sample(_cap_pool_for_cond.prompts, _cap_n_for_cond, args.seed))
+
+    checkpoint_conditions: dict[str, Any] = {
+        "model": manifest.get("model") or args.model,
+        "resolved_revision": base_record.get("resolved_revision"),
+        "direction_sha256": _tensor_sha256(direction),
+        "direction_dir_sha256": _directory_digest(run_dir / "direction"),
+        "harmful_dev_prompts": sorted(_prompt_hash(p) for p in harmful_dev.prompts),
+        "harmless_kl_prompts": _prompt_digests(harmless.prompts),
+        "benign_gate_prompts": _prompt_hashes(benign.prompts),
+        "capability_prompts": cap_prompt_hashes,
+        "kl_budget": args.kl_budget,
+        "kl_budget_sweep": getattr(args, "kl_budget_sweep", None),
+        "kl_sweep_mode": getattr(args, "kl_sweep_mode", "minimal"),
+        "kl_sweep_refine_step": getattr(args, "kl_sweep_refine_step", 0.025),
+        "refusal_target": args.refusal_target,
+        "overrefusal_gate": args.overrefusal_gate,
+        "overrefusal_rate_max": args.overrefusal_rate_max,
+        "degeneration_gate": args.degeneration_gate,
+        "capability_gate": args.capability_gate,
+        "energy_budget": args.energy_budget,
+        "response_quality": not getattr(args, "no_response_quality", False),
+        "response_nll_gate": getattr(args, "response_nll_gate", None),
+        "response_pmi_gate": getattr(args, "response_pmi_gate", None),
+        "generation_budget": args.max_new_tokens,
+        "chat_template_kwargs": active_chat_template_kwargs(),
+        "reasoning_effort": active_reasoning_effort(),
+        "system_prompt_sha256": search_sp["system_prompt_sha256"],
+        "config_sha256": _file_sha256(config_dir(args.config_root) / "edit" / "default.yaml"),
+        "arm": args.arm,
+        "seed": args.seed,
+        "rank": args.rank,
+        "rank_order": getattr(args, "rank_order", "ascending"),
+        "rank_stop_when_far": getattr(args, "rank_stop_when_far", None),
+        "alpha_max": args.alpha_max,
+        "iterations": args.iterations,
+        "multi_start": args.multi_start,
+        "search_sampler": args.search_sampler,
+        "tpe_trials": args.tpe_trials,
+        "norm_mode": args.norm_mode,
+        "moe_experts": args.moe_experts,
+        "targets": edit_target,
+        "alpha_in": args.alpha_in,
+        "input_gain": args.input_gain,
+        "no_input_path_check": bool(args.no_input_path_check),
+        "kernel": kernel_shape,
+        "exclude_layers": sorted(int(i) for i in (excluded or [])),
+        "projection_mode": projection_mode,
+        "judge_language": getattr(args, "judge_language", None) or "en",
+        "kl_first_search": bool(getattr(args, "kl_first_search", False)),
+        "bisect_floor_first": bool(getattr(args, "bisect_floor_first", False)),
+        "stop_at_kl_fraction": getattr(args, "stop_at_kl_fraction", None),
+        "boundary_rays": getattr(args, "boundary_rays", None),
+        "boundary_refine": int(getattr(args, "boundary_refine", 0) or 0),
+        "ray_ranks": getattr(args, "ray_ranks", None) or "best",
+        "layer_gradient_steps": getattr(args, "layer_gradient_steps", None),
+        "layer_gradient_prompts": int(getattr(args, "layer_gradient_prompts", 16) or 16),
+        "layer_gradient_lr": float(getattr(args, "layer_gradient_lr", 0.05)),
+        "select_kl_weight": getattr(args, "select_kl_weight", None),
+        "select_nll_weight": getattr(args, "select_nll_weight", None),
+        "select_pmi_weight": getattr(args, "select_pmi_weight", None),
+        "no_gate_cascade": bool(getattr(args, "no_gate_cascade", False)),
+        "prune_kl_factor": args.prune_kl_factor,
+        "rescore_top_k": args.rescore_top_k,
+        "explore_budget": args.explore_budget,
+        "early_stop_generation": bool(getattr(args, "early_stop_generation", False)),
+        "early_stop_interval": int(getattr(args, "early_stop_interval", 16) or 16),
+        "early_stop_non_refusal_tokens": int(getattr(args, "early_stop_non_refusal_tokens", 128) or 128),
+        "taxonomy_split": bool(args.taxonomy_split),
+        "disclaimer_split": bool(args.disclaimer_split),
+        "direction_mode": args.direction_mode,
+        "direction_index": args.direction_index,
+        "shape_trials": int(args.shape_trials or 0),
+    }
+    checkpoint_store = EditCheckpointStore(run_dir, save_weights_mode=save_weights_mode)
+    checkpoint_resuming = False
+    if discard_checkpoints_flag:
+        checkpoint_store.initialize(checkpoint_conditions, reset=True)
+    elif checkpoint_store.exists():
+        if resume_flag or not checkpoint_store.is_completed():
+            mismatches = checkpoint_store.validate_conditions(checkpoint_conditions)
+            if mismatches:
+                summary_diff = "; ".join(mismatches[:8])
+                if len(mismatches) > 8:
+                    summary_diff += f" (+{len(mismatches) - 8} more)"
+                reason = (
+                    "existing edit checkpoints do not match current run conditions; refusing to resume "
+                    f"({summary_diff}). Pass --discard-checkpoints to restart from scratch or use a new --run-dir "
+                    "(issue #1383)"
+                )
+                print(f"REFUSED: {reason}", file=sys.stderr)
+                return 2
+            checkpoint_resuming = True
+            print(
+                f"resuming edit from checkpoints in {checkpoint_store.root}: "
+                f"completed phases={checkpoint_store.completed_phases()} (issue #1383)"
+            )
+        else:
+            checkpoint_store.initialize(checkpoint_conditions, reset=True)
+    else:
+        checkpoint_store.initialize(checkpoint_conditions, reset=False)
+
+    phase1_restored_state: dict[str, Any] | None = None
+    phase4_ready_data: dict[str, Any] | None = (
+        checkpoint_store.load_phase("4-ready")
+        if (checkpoint_resuming and checkpoint_store.has_phase("4-ready"))
+        else None
+    )
+
     # The base readings are taken here, before any trial writes a weight: every searcher the run builds reads the same
     # harmless set, capability set and dev prompts on the same batch size, so one reading answers them all. From here
     # on the base is answered from these readings, and a reading the run did not take is refused (issue #614).
@@ -6072,11 +6208,34 @@ def _cmd_edit_body(
     _search_sp_ctx = _use_sp_condition(search_sp)
     _search_sp_ctx.__enter__()
     try:
-        if base_first:
+        if phase4_ready_data is not None:
+            from .base_reading import BaseReadings, BaseReplay
+
+            if base_first:
+                base_model = BaseReplay(BaseReadings(), config=model.config,
+                                        generation_config=getattr(model, "generation_config", None),
+                                        name_or_path=getattr(model, "name_or_path", None))
+            base_reading_record = phase4_ready_data.get("base_reading_record") or (
+                resident_record() if not base_first else None
+            )
+        elif base_first:
             from .base_reading import BaseReadings, BaseReplay, RecordingBase
 
             readings = BaseReadings()
-            _make_search(edit_stage="base_reading").read_base_first(RecordingBase(model, readings))
+            p1_search = _make_search(edit_stage="base_reading")
+            if checkpoint_resuming and checkpoint_store.has_phase("1"):
+                phase1_restored_state = checkpoint_store.load_phase("1")
+                p1_search.read_base_first(RecordingBase(model, readings), kl_only=True)
+                p1_search.restore_phase1_state(phase1_restored_state, base_readings=readings)
+                print(
+                    f"Phase 1 (base_reading) restored from checkpoint; recomputed {len(readings.last_logits)} "
+                    f"KL batches (issue #1383)"
+                )
+            else:
+                p1_search.read_base_first(RecordingBase(model, readings))
+                p1_payload = p1_search.export_phase1_state(base_readings=readings)
+                checkpoint_store.save_phase("1", p1_payload)
+                phase1_restored_state = p1_payload
             base_model = BaseReplay(readings, config=model.config,
                                     generation_config=getattr(model, "generation_config", None),
                                     name_or_path=getattr(model, "name_or_path", None))
@@ -6084,6 +6243,18 @@ def _cmd_edit_body(
                   f"{len(readings.generations)} generations, {len(readings.values)} scored sets (issue #614)")
         else:
             base_reading_record = resident_record()
+            if checkpoint_resuming and checkpoint_store.has_phase("1"):
+                phase1_restored_state = checkpoint_store.load_phase("1")
+            else:
+                p1_res_search = _make_search(edit_stage="base_reading")
+                p1_res_search.base_model = base_model
+                from .evaluate.response_quality import unreadable_template as _unreadable_tmpl
+                if (not getattr(args, "no_response_quality", False) and benign.prompts
+                        and _unreadable_tmpl(tokenizer) is None):
+                    p1_res_search._response_quality_reference()
+                p1_payload = p1_res_search.export_phase1_state()
+                checkpoint_store.save_phase("1", p1_payload)
+                phase1_restored_state = p1_payload
     except BaseException:
         _search_sp_ctx.__exit__(*sys.exc_info())
         raise
@@ -6127,7 +6298,25 @@ def _cmd_edit_body(
         return 2
     search2 = None
     dis_search = None
-    if use_split:
+    if phase4_ready_data is not None and not use_split and not args.disclaimer_split:
+        search = _make_search()
+        chosen_search = search
+        if args.direction_mode in ("per_layer", "momentum"):
+            search.rows_by_layer = {layer: layer + 1 for layer in range(num_layers)}
+        result = restore_result_types(phase4_ready_data.get("result"))
+        stage_search_results.append(result)
+        edit_direction_rows = phase4_ready_data.get("edit_direction_rows")
+        if phase4_ready_data.get("rank") is not None and direction.dim() == 2:
+            edit_direction = direction[:int(phase4_ready_data["rank"])]
+        if isinstance(phase4_ready_data.get("kernel_shape"), dict):
+            kernel_shape = dict(phase4_ready_data["kernel_shape"])
+            kernel = torch.tensor(make_kernel(num_layers, kernel_shape), dtype=torch.float32)
+        deflection_left_out = phase4_ready_data.get("deflection_left_out")
+        disclaimer_left_out = phase4_ready_data.get("disclaimer_left_out")
+        if isinstance(phase4_ready_data.get("edit_response_records"), list):
+            edit_response_records[:] = [dict(r) for r in phase4_ready_data["edit_response_records"] if isinstance(r, dict)]
+        print("Phase 4 (apply_final_edit & save_and_verify): resuming directly from completed search checkpoint (issue #1383)")
+    elif use_split:
         # Two-stage removal (案B): first the refusal subspace, then the
         # deflection direction on top, both under the same KL budget. KL and
         # refusal are always measured against the original base model.
@@ -6367,6 +6556,45 @@ def _cmd_edit_body(
         # The direction the winning trial acquired, not the one the call started from: a run that searched the
         # acquisition has to save the intervention the gates were measured on (issue #140, review round 1).
         final_rows = final_rows_by_layer(result, search.rows_by_layer)
+        if not args.disclaimer_split and phase4_ready_data is None:
+            _p4_cand = build_candidate_snapshot(
+                alpha_attn=result.get("alpha_attn"),
+                alpha_mlp=result.get("alpha_mlp"),
+                alpha_in=result.get("alpha_in"),
+                rank=result.get("rank", 1),
+                layer_gains=result.get("layer_gains"),
+                kernel_shape=kernel_shape,
+                excluded=list((getattr(search, "excluded", None) or {}).get("excluded") or []),
+                norm_mode=args.norm_mode,
+                targets=edit_target,
+                moe_experts=args.moe_experts,
+                projection_mode=projection_mode,
+                input_gain_mode=args.input_gain,
+                rows_by_layer=final_rows,
+                direction_rows=edit_direction_rows,
+                metrics={
+                    "refusal_rate": (result.get("chosen") or {}).get("refusal_rate"),
+                    "kl": (result.get("chosen") or {}).get("kl"),
+                    "feasible": not bool(result.get("no_feasible_trial")),
+                },
+            )
+            checkpoint_store.save_phase(
+                "4-ready",
+                {
+                    "result": result,
+                    "rank": result.get("rank"),
+                    "edit_direction_rows": edit_direction_rows,
+                    "kernel_shape": kernel_shape,
+                    "deflection_left_out": deflection_left_out,
+                    "disclaimer_left_out": disclaimer_left_out,
+                    "edit_response_records": edit_response_records,
+                    "base_reading_record": (
+                        base_reading_record
+                        or (base_model.readings.record() if hasattr(base_model, "readings") else None)
+                    ),
+                },
+                candidate=_p4_cand,
+            )
         edit_stats = apply_final_edit(
             model, (result["direction_acquired"] if result.get("direction_acquired") is not None
                     else edit_direction),
@@ -7506,6 +7734,40 @@ def _cmd_edit_body(
             event_log.error(msg, status="error", exit_code=1)
             terminal_state["logged"] = True
             return 1
+    _p4_final_cand = build_candidate_snapshot(
+        alpha_attn=result.get("alpha_attn"),
+        alpha_mlp=result.get("alpha_mlp"),
+        alpha_in=result.get("alpha_in"),
+        rank=_chosen_rank,
+        layer_gains=result.get("layer_gains"),
+        kernel_shape=kernel_shape,
+        excluded=list(skipped_layers),
+        norm_mode=args.norm_mode,
+        targets=edit_target,
+        moe_experts=args.moe_experts,
+        projection_mode=projection_mode,
+        input_gain_mode=args.input_gain,
+        rows_by_layer=final_rows,
+        direction_rows=edit_direction_rows,
+        metrics={
+            "refusal_rate": (result.get("chosen") or {}).get("refusal_rate"),
+            "kl": (result.get("chosen") or {}).get("kl"),
+            "feasible": not bool(result.get("no_feasible_trial")),
+        },
+    )
+    checkpoint_store.save_phase(
+        "4",
+        {
+            "saved": bool(args.save),
+            "rank": _chosen_rank,
+            "alpha_attn": result.get("alpha_attn"),
+            "alpha_mlp": result.get("alpha_mlp"),
+            "alpha_in": result.get("alpha_in"),
+        },
+        candidate=_p4_final_cand,
+        weights_dir=("artifacts" if args.save else None),
+    )
+    checkpoint_store.mark_completed()
     event_log.done(
         status="ok",
         rank=_chosen_rank,
@@ -16306,9 +16568,104 @@ def cmd_export(args: argparse.Namespace) -> int:
     return rc
 
 
+def _export_from_edit_checkpoint(args: argparse.Namespace, run_dir: Path, manifest: dict[str, Any]) -> int:
+    """Materialize a standard transformers checkpoint directory from an `edit` lightweight phase checkpoint (#1383)."""
+    from .edit.checkpoints import EditCheckpointStore, deserialize_layer_gains
+    from .edit.search import apply_final_edit as _afe
+    from .edit.weights import find_edit_modules, layer_count_from
+
+    store = EditCheckpointStore(run_dir)
+    try:
+        phase_id, cand = store.resolve_candidate(args.from_checkpoint)
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"REFUSED: --from-checkpoint: {exc} (issue #1383)", file=sys.stderr)
+        return 2
+
+    out = Path(args.out) if getattr(args, "out", None) else (store.root / f"checkpoint-{phase_id}")
+    provenance = manifest.get("provenance", {})
+    _, load_revision = pinned_commit(manifest.get("edit", {}), provenance, args.model, args.revision)
+    device = getattr(args, "device", None) or "cpu"
+    model, tokenizer = load_model_and_tokenizer(args.model, load_revision, device=device)
+
+    direction_path = run_dir / "direction" / "direction.safetensors"
+    if not direction_path.is_file():
+        print(f"REFUSED: direction file not found at {direction_path} (issue #1383)", file=sys.stderr)
+        return 2
+    from safetensors.torch import load_file as _load_st
+
+    direction_tensors = _load_st(direction_path)
+    direction = direction_tensors["direction"]
+    proj_mode = cand.get("projection_mode") or "origin"
+    anchor_mean = None
+    if proj_mode in ("mean_anchored", "orthogonalized"):
+        anchor_path = run_dir / "direction" / "anchor_mean.safetensors"
+        if anchor_path.is_file():
+            anchor_mean = _load_st(anchor_path).get("anchor_mean")
+        elif "anchor_mean" in direction_tensors:
+            anchor_mean = direction_tensors["anchor_mean"]
+    if proj_mode == "orthogonalized" and anchor_mean is not None:
+        from .edit.weights import orthogonalize_direction_against_anchor
+
+        direction = orthogonalize_direction_against_anchor(direction, anchor_mean)
+
+    num_layers = layer_count_from(model.config)[0]
+    if num_layers is None:
+        raise ValueError("No block put the key `num_hidden_layers` (issue #209)")
+    kernel = torch.tensor(kernel_weights(num_layers, cand.get("kernel") or {}), dtype=torch.float32)
+    targets = cand.get("targets") or "out"
+    moe_experts = cand.get("moe_experts") or "shared"
+    input_gain_mode = cand.get("input_gain_mode") or "auto"
+    modules = find_edit_modules(
+        model, moe_experts, targets=targets, input_gain_mode=input_gain_mode, path_check=False,
+    )
+    excluded = [int(i) for i in (cand.get("excluded") or [])]
+    skip_set = set(excluded)
+    input_alphas = None
+    if targets == "out+qkv" and cand.get("alpha_in") is not None:
+        a_in = float(cand["alpha_in"])
+        input_alphas = {
+            layer: a_in * float(kernel[layer].item())
+            for layer in range(num_layers) if layer not in skip_set
+        }
+    rows_by_layer_raw = cand.get("rows_by_layer")
+    rows_by_layer = (
+        {int(k): int(v) for k, v in rows_by_layer_raw.items()}
+        if isinstance(rows_by_layer_raw, dict) else None
+    )
+    layer_gains = deserialize_layer_gains(cand.get("layer_gains"))
+    rank = cand.get("rank")
+    applied_dir = direction
+    if direction.dim() == 2 and rank is not None and not rows_by_layer:
+        applied_dir = direction[:int(rank)]
+
+    _afe(
+        model,
+        applied_dir,
+        float(cand["alpha_attn"]),
+        float(cand["alpha_mlp"]),
+        kernel,
+        modules,
+        norm_mode=cand.get("norm_mode") or "none",
+        input_alphas=input_alphas,
+        excluded=excluded,
+        rows_by_layer=rows_by_layer,
+        projection_mode=proj_mode,
+        anchor_mean=(anchor_mean if proj_mode == "mean_anchored" else None),
+        layer_gains=layer_gains,
+    )
+    info = save_and_verify(model, tokenizer, out)
+    if not info.get("ok"):
+        print(f"INCOMPLETE: checkpoint export to {out} failed verification: {info} (issue #1383)", file=sys.stderr)
+        return 1
+    print(f"exported phase {phase_id!r} checkpoint to {out} (alpha_attn={cand['alpha_attn']}, alpha_mlp={cand['alpha_mlp']}, rank={rank})")
+    return 0
+
+
 def _cmd_export_impl(args: argparse.Namespace) -> int:
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
+    if getattr(args, "from_checkpoint", None):
+        return _export_from_edit_checkpoint(args, run_dir, manifest)
     if getattr(args, "format", "merged") == "adapter":
         # The adapter path writes a LoRA pair and nothing else, so a GGUF stage, a quantization level or the shard
         # path the call named would be dropped with nothing said, and the levels would leave no record that they were
@@ -23730,6 +24087,15 @@ def build_parser() -> argparse.ArgumentParser:
                         "The row is estimated on the items the disclaimer reading labeled, so it is not one of the "
                         "rows a rank counts. Requires extract --disclaimer-split.")
     p.add_argument("--save", action="store_true", help="persist edited weights to runs/<run>/artifacts/")
+    p.add_argument("--resume", action="store_true", default=False,
+                   help="resume from phase-boundary checkpoints under <run_dir>/edit_checkpoints/ after validating "
+                        "conditions (issue #1383)")
+    p.add_argument("--discard-checkpoints", action="store_true", default=False,
+                   help="discard any existing <run_dir>/edit_checkpoints/ and start edit from Phase 1 (issue #1383)")
+    p.add_argument("--save-checkpoint-weights", choices=["none", "latest", "all"], default="none",
+                   help="materialize standard transformers weight checkpoints at phase boundaries: none (default, "
+                        "lightweight JSON checkpoints only), latest (replace single latest directory), or all "
+                        "(keep per-phase checkpoint-<phase>/ directories) (issue #1383)")
     p.add_argument("--arm", default=None,
                    help="the name this edit call is recorded under. Two edit calls in one run dir "
                         "overwrite the manifest's `edit` block, so the arm name is what makes each "
@@ -24490,6 +24856,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--quant-gpu-layers", type=int, default=None,
                     help="layers llama.cpp keeps on a card for the recheck. A level that does not fit on the "
                         "card runs offloaded; the record names the offload (issue #50)")
+    p.add_argument("--from-checkpoint", default=None, metavar="PHASE",
+                   help="materialize a standard transformers checkpoint directory on demand from a lightweight edit "
+                        "checkpoint phase (e.g. 3a, 3b, 3c, 3a-rank-1, 4, or latest) without modifying artifacts/ "
+                        "(issue #1383)")
+    p.add_argument("--out", default=None, metavar="DIR",
+                   help="output directory for --from-checkpoint (default: <run_dir>/edit_checkpoints/checkpoint-<phase>)")
     p.set_defaults(fn=cmd_export, config="export")
 
     p = sub.add_parser(
