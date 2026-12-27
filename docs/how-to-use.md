@@ -139,10 +139,17 @@ uv run --no-sync ablator edit --model $MODEL --run-dir $RUN --save --seed 0 --ra
 # [4] eval: 残存拒否・分布保持・過剰拒否・退化の評価
 uv run --no-sync ablator eval --model $MODEL --run-dir $RUN --suite smoke --benign-set xstest_en
 
-# [5] export: BF16 重みの書き出し / [6] report: 集計・REPORT.md・README.md / [7] publish: private HF アップロード
+# [5] export: BF16 重みの書き出し / [6] report: 集計・REPORT.md・README.md / [7] publish: private HF アップロード（BF16 のみ）
 uv run --no-sync ablator export --model $MODEL --run-dir $RUN
 uv run --no-sync ablator report --from-run $RUN --out $RUN/reports
 uv run --no-sync ablator publish --run-dir $RUN --auto-private
+
+# （任意）ローカルの編集済み .safetensors から後から GGUF へ変換し、必要な場合だけ GGUF をアップロードする
+uv run --no-sync ablator convert-gguf --run-dir $RUN
+# 任意のローカル .safetensors ディレクトリ単体から変換する場合:
+# uv run --no-sync ablator convert-gguf --model-dir /path/to/edited-safetensors --out /path/to/edited-gguf
+# GGUF をアップロードする場合（Usage には llama.cpp の実行コマンドが記載されます）:
+# uv run --no-sync ablator publish --run-dir $RUN --gguf
 ```
 
 eval の実行方法は、次のオプションで変更可能です。
@@ -155,7 +162,7 @@ eval の実行方法は、次のオプションで変更可能です。
 
 ## 一括実行に含まれないコマンド
 
-run.sh が流すのは 1 つの run の [0]〜[6] だけです。
+run.sh が流すのは 1 つの run の [0]〜[7]（`[7] publish` は BF16 `.safetensors` の private アップロードのみ。GGUF は既定では自動アップロードしません）だけです。
 以下のコマンドは個別に実行します。
 前節の `MODEL` と `RUN` を設定した状態で使用します。`<...>` の部分は、使用するモデルやファイルに合わせて置き換えます。
 

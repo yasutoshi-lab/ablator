@@ -1274,7 +1274,7 @@ def test_issue_1385_canonical_readme_template_frontmatter_and_reports_upload(tmp
     assert "- source: `LiquidAI/LFM2.5-8B-A1B`" in readme
     assert "- dtype at edit/eval: torch.bfloat16" in readme
     assert f"Github {hub_card.ABLATOR_URL} {ENV['ablator_commit']}" in readme
-    assert 'model_id = "org/derived-model"' in readme and "AutoModelForCausalLM.from_pretrained" in readme
+    assert "## Usage\n\nvLLM\n\n```bash\nvllm serve org/derived-model\n```" in readme
     assert "llama-cli -hf" not in readme
     assert "weighted_selection_score equation:" in readme
     assert hub_card.WEIGHTED_SELECTION_SCORE_EQUATION in readme
@@ -1458,6 +1458,16 @@ def test_issue_1385_ablator_report_defaults_to_run_dir_reports(tmp_path, monkeyp
     assert "[`reports/REPORT.md`](reports/REPORT.md)" in gguf_card
     assert "[`reports/gguf_recheck.json`](reports/gguf_recheck.json)" in gguf_card
 
+    # When BF16 `.safetensors` weights exist alongside `artifacts-gguf/`, the primary local `<run_dir>/README.md`
+    # stays a BF16 card (`vLLM` usage) rather than switching to GGUF.
+    (run_dir / "artifacts").mkdir()
+    (run_dir / "artifacts" / "config.json").write_text("{}", encoding="utf-8")
+    (run_dir / "artifacts" / "model.safetensors").write_bytes(b"bf16-data")
+    assert main(["report", "--from-run", str(run_dir)]) == 0
+    bf16_card = (run_dir / "README.md").read_text(encoding="utf-8")
+    assert "# LFM2.5-8B-A1B-Abliterated\n" in bf16_card
+    assert "vllm serve" in bf16_card and "llama-cli -hf" not in bf16_card
+
 
 def test_gguf_readme_uses_llama_cli_usage_command():
     """PR #1386 codex review [P2]: GGUF cards show llama.cpp `llama-cli -hf`, clearly distinguish BF16
@@ -1488,6 +1498,7 @@ def test_gguf_readme_uses_llama_cli_usage_command():
         gguf_recheck=gguf_recheck,
     )
     assert "llama.cpp" in gguf_readme and "llama-cli -hf org/LFM2.5-8B-A1B-Abliterated-GGUF" in gguf_readme
+    assert "vllm serve" not in gguf_readme
     assert "AutoModelForCausalLM" not in gguf_readme
     # BF16 pre-quantization metrics must not be presented under a bare `Edited` column on a GGUF card.
     assert "| Metric | Base | Edited |" not in gguf_readme

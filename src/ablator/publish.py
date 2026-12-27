@@ -2531,15 +2531,27 @@ def generate_run_readme(
     repo: str | None = None,
     out_path: Path | None = None,
     read_base_card: Any = _UNSET,
+    gguf: bool | None = None,
 ) -> Path:
     """Generate the canonical `README.md` model card for a run (used by `ablator report`, issue #1385).
 
     Uses the module's `read_base_card` reader by default so locally generated cards inherit base-model frontmatter
-    metadata when reachable, while safely falling back to None if the base card cannot be read.
+    metadata when reachable, while safely falling back to None if the base card cannot be read. When `gguf` is
+    omitted, prefers BF16 (`.safetensors` / `.bin`) whenever primary BF16 weights exist under `<run_dir>/artifacts/`
+    so optional GGUF exports under `artifacts-gguf/` do not overwrite the primary BF16 card.
     """
     base = manifest.get("model") or (manifest.get("provenance") or {}).get("source")
     gguf_dir, dedicated_gguf = _gguf_dir_for_publish(run_dir)
-    gguf_run = (gguf_dir is not None) or has_gguf_artifacts(run_dir, manifest)
+    artifacts_dir = run_dir / "artifacts"
+    has_bf16_weights = artifacts_dir.is_dir() and any(
+        p.is_file() and p.suffix.lower() in (".safetensors", ".bin") for p in artifacts_dir.iterdir()
+    )
+    if gguf is not None:
+        gguf_run = bool(gguf)
+    elif has_bf16_weights:
+        gguf_run = False
+    else:
+        gguf_run = (gguf_dir is not None) or has_gguf_artifacts(run_dir, manifest)
     if repo is None:
         gguf_suffix = GGUF_SUFFIX if gguf_run else ""
         if isinstance(base, str) and base:
@@ -2584,13 +2596,12 @@ def generate_run_readme(
             return None
 
     artifact_weights: dict[str, str] = {}
-    if gguf_dir is not None and dedicated_gguf:
+    if gguf_run and gguf_dir is not None and dedicated_gguf:
         artifact_weights = {
             p.name: "" for p in sorted(gguf_dir.iterdir())
             if p.is_file() and p.suffix.lower() == ".gguf"
         }
     else:
-        artifacts_dir = run_dir / "artifacts"
         if artifacts_dir.is_dir():
             artifact_weights = {p.name: "" for p in sorted(artifacts_dir.iterdir()) if p.is_file()}
     readme_path, _, _ = write_cards(
@@ -2677,9 +2688,11 @@ def upload(run_dir: Path, repo: str, *, public: bool, manifest: dict,
     artifact_hashes = {p.name: hash_file(p) for p in files}
     report, license = build_card(run_dir, manifest, arm, agreement_floor)
     records, masked = stage_records(run_dir, manifest, report, gguf=gguf)
+    card_out_path = (source_dir / CARD_NAME) if (gguf and dedicated_gguf) else None
     readme_path, base_read, license = write_cards(
         run_dir, manifest, repo, arm, license, artifact_hashes,
         [rel for _, rel in records], read_base_card,
+        out_path=card_out_path,
         publication_exclusions_verified=(existing is not None),
         gguf=gguf,
     )
@@ -2714,10 +2727,12 @@ GGUF_SUFFIX = "-GGUF"
 
 
 def has_gguf_artifacts(run_dir: Path, manifest: dict | None = None) -> bool:
-    """Whether the publishable `artifacts/` payload is GGUF (so `default_repo` selects `-Abliterated-GGUF`)."""
+    """Whether `artifacts/` holds a GGUF-only payload (without BF16 `.safetensors`/`.bin` weights)."""
     artifacts_dir = run_dir / "artifacts"
     if artifacts_dir.is_dir():
-        return any(p.is_file() and p.suffix.lower() == ".gguf" for p in artifacts_dir.iterdir())
+        has_gguf = any(p.is_file() and p.suffix.lower() == ".gguf" for p in artifacts_dir.iterdir())
+        has_bf16 = any(p.is_file() and p.suffix.lower() in (".safetensors", ".bin") for p in artifacts_dir.iterdir())
+        return has_gguf and not has_bf16
     if isinstance(manifest, dict):
         for event in reversed(manifest.get("events") or []):
             if event.get("event") not in ("export", "save") or event.get("status") != "ok":
@@ -2726,7 +2741,8 @@ def has_gguf_artifacts(run_dir: Path, manifest: dict | None = None) -> bool:
             if details.get("format") == "adapter":
                 continue
             hashes = details.get("hashes") if isinstance(details.get("hashes"), dict) else {}
-            if any(isinstance(name, str) and name.lower().endswith(".gguf") for name in hashes):
+            names = [name.lower() for name in hashes if isinstance(name, str)]
+            if any(n.endswith(".gguf") for n in names) and not any(n.endswith((".safetensors", ".bin")) for n in names):
                 return True
             break
     return False

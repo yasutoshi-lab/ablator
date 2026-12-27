@@ -80,11 +80,11 @@
 `ablator publish` で Hub に上げる正規モデルカード `README.md` は、テンプレート準拠の簡潔な構成です（[#1385](https://github.com/yasutoshi-lab/ablator/issues/1385)）。ベースモデルの YAML frontmatter メタデータを継承して `abliteration` タグを付与し、次の項目を載せます。
 
 - Base model（`source`・`revision`・`dtype at edit/eval`）と Engine（ablator のリポジトリと commit）
-- Usage（BF16 出力時は `transformers`、GGUF 出力時は `llama.cpp` の実行例）
+- Usage（BF16 `.safetensors` 出力時は `vLLM` の `vllm serve`、GGUF 出力時は `llama.cpp` の `llama-cli -hf` 実行例）
 - Evaluation: `### benchmark`（実際に実施したベンチマーク項目のみ出力: GPQA Diamond・IFBench・MMMU Pro・SciCode・Terminal-Bench 2.1（参考値）・AA-LCR など。未実施行は省略、テキスト専用モデルでの MMMU Pro 省略理由を注記）および `### Safety & refusal summary`（`weighted_selection_score` 算出式と `Refusal_Rate` / `KL` / `NLL` / `PMI` の Base・Edited 比較表と説明）
 - Note（利用上の注意）および License（確認できたベースモデルのライセンス継承と条項確認の案内、未確認時は上流リポジトリ確認を案内）
 
-`--repo` を省くと、`<HF のアカウント名>/<元モデル名>-Abliterated`（GGUF 出力時は `-Abliterated-GGUF`）に上げます。
+`--repo` を省くと、`<HF のアカウント名>/<元モデル名>-Abliterated`（GGUF 出力時は `-Abliterated-GGUF`）に上げます。なお、GGUF は既定では自動アップロードされません。ローカルの編集済み `.safetensors` から後から任意で GGUF へ変換するには `ablator convert-gguf`（`--run-dir <run>` または `--model-dir <dir>`）を使用し、GGUF を公開したい場合のみ `ablator publish --run-dir <run> --gguf` を明示実行します。
 
 詳細な provenance レポート（`REPORT.md`）、比較表（`comparison.md`）、図表（`*.png`）、`env.txt`、`manifest.yaml`、および評価記録（`eval/*`, `agentic/*`）は `<run_dir>/reports/` に保存され、ローカルのパス・ホスト名・認証情報を伏せたうえで Hub リポジトリの `reports/` 配下に重みと一緒に上げます。
 

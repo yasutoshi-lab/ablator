@@ -1206,29 +1206,40 @@ def test_hub_publish_auth_checks_fine_grained_and_readonly_tokens():
 
 
 def test_gguf_default_repo_uses_gguf_suffix_in_publish_and_auto_private(tmp_path, monkeypatch):
-    """PR #1386 codex review [P2]: GGUF artifacts default to `<account>/<model>-Abliterated-GGUF` in both modes."""
-    from ablator.artifacts import artifact_hashes
+    """GGUF is NOT auto-uploaded by default under `--auto-private`; explicit `--gguf` publishes GGUF to
+    `<account>/<model>-Abliterated-GGUF` with `llama.cpp` usage, while default `--auto-private` publishes
+    BF16 `.safetensors` to `<account>/<model>-Abliterated` with `vLLM` usage."""
+    from ablator.artifacts import artifact_hashes, content_digest
 
     artifacts = tmp_path / "artifacts"
     artifacts.mkdir()
     (artifacts / "config.json").write_text("{}", encoding="utf-8")
     (artifacts / "model.safetensors").write_bytes(b"bf16-weights")
-    (artifacts / "model-q4_k_m.gguf").write_bytes(b"gguf-weights")
     hashes = artifact_hashes(artifacts)
+    bf16_digest = content_digest(hashes)
+
+    gguf_dir = tmp_path / "artifacts-gguf"
+    gguf_dir.mkdir()
+    gguf_file = gguf_dir / "model-q4_k_m.gguf"
+    gguf_file.write_bytes(b"gguf-weights")
+    gguf_hashes = {"model-q4_k_m.gguf": publish.hash_file(gguf_file)}
+
     m = manifest({"refusal_target": 0.05}, events=[
         {"event": "edit", "status": "ok", "time": "t1", "details": {}},
         {"event": "export", "status": "ok", "time": "t2", "details": {"hashes": hashes}},
+        {"event": "export-gguf", "status": "ok", "time": "t3",
+         "details": {"recheck": "artifacts-gguf", "hashes": gguf_hashes, "source_bf16_digest": bf16_digest}},
     ])
     m["model"] = "LiquidAI/LFM2.5-8B-A1B"
     write_manifest(tmp_path, m)
 
-    # Ordinary publish (refused on eval/audit gate, still records derived GGUF repo name)
+    # Ordinary publish with explicit `--gguf` derives the `-Abliterated-GGUF` repo name.
     monkeypatch.setattr(publish, "hub_account", lambda api=None: "someone")
-    args_std = argparse.Namespace(run_dir=str(tmp_path), repo=None, public=False, arm=None)
+    args_std = argparse.Namespace(run_dir=str(tmp_path), repo=None, public=False, gguf=True, arm=None)
     assert cli.cmd_publish(args_std) == 1
     assert manifest_mod.load(tmp_path)["events"][-1]["details"]["repo"] == "someone/LFM2.5-8B-A1B-Abliterated-GGUF"
 
-    # Auto-private publish succeeds with the GGUF repo name and excludes BF16 safetensors from GGUF repo
+    # Default `--auto-private` (without `--gguf`) must upload BF16 `.safetensors` only (never auto-upload GGUF).
     api = FakeApi()
     real_hub_publish = publish.hub_publish
     monkeypatch.setattr(
@@ -1241,9 +1252,12 @@ def test_gguf_default_repo_uses_gguf_suffix_in_publish_and_auto_private(tmp_path
 
     args_auto = argparse.Namespace(run_dir=str(tmp_path), repo=None, public=False, auto_private=True, arm=None)
     assert cli.cmd_publish(args_auto) == 0
-    assert manifest_mod.load(tmp_path)["events"][-1]["details"]["repo"] == "someone/LFM2.5-8B-A1B-Abliterated-GGUF"
-    assert "model-q4_k_m.gguf" in api.took
-    assert "model.safetensors" not in api.took
+    assert manifest_mod.load(tmp_path)["events"][-1]["details"]["repo"] == "someone/LFM2.5-8B-A1B-Abliterated"
+    assert "model.safetensors" in api.took
+    assert "model-q4_k_m.gguf" not in api.took
+    bf16_readme = (tmp_path / publish.CARD_NAME).read_text(encoding="utf-8")
+    assert "vllm serve someone/LFM2.5-8B-A1B-Abliterated" in bf16_readme
+    assert "llama-cli -hf" not in bf16_readme
 
 
 def test_publish_gguf_flag_uploads_artifacts_gguf_without_bf16_weights(tmp_path, monkeypatch):
@@ -1315,8 +1329,11 @@ def test_publish_gguf_flag_uploads_artifacts_gguf_without_bf16_weights(tmp_path,
     assert "reports/gguf_recheck.json" in api.took
     staged_recheck = (tmp_path / publish.RECORDS_STAGING / "reports" / "gguf_recheck.json").read_text(encoding="utf-8")
     assert "/home/alice" not in staged_recheck
-    readme = (tmp_path / publish.CARD_NAME).read_text(encoding="utf-8")
+    card_path = Path(ev["details"]["card_written_to"])
+    assert card_path == gguf_dir / publish.CARD_NAME
+    readme = card_path.read_text(encoding="utf-8")
     assert "llama-cli -hf someone/LFM2.5-8B-A1B-Abliterated-GGUF" in readme
+    assert "vllm serve" not in readme
 
 
 def test_auto_private_skips_safely_when_default_repo_already_has_content(tmp_path, monkeypatch, capsys):
@@ -1621,3 +1638,110 @@ def test_public_gguf_publish_requires_passing_gguf_recheck(tmp_path, monkeypatch
     tampered["levels"]["Q4_K_M"]["refusal_rate"] = 0.0
     recheck_path.write_text(json.dumps(tampered), encoding="utf-8")
     assert publish.gates(tmp_path, m, gguf=True)["passed"] is False
+
+
+def test_convert_gguf_from_local_run_dir_and_standalone_model_dir(tmp_path, monkeypatch):
+    """Post-hoc `.safetensors` -> GGUF conversion via `ablator convert-gguf` works for both completed run
+    directories (`--run-dir`) and standalone local `.safetensors` directories (`--model-dir`)."""
+    from ablator import export as export_mod
+    from ablator.artifacts import artifact_hashes
+
+    fake_llama = tmp_path / "llama.cpp"
+    fake_llama.mkdir()
+    (fake_llama / "convert_hf_to_gguf.py").write_text("# stub", encoding="utf-8")
+
+    def _fake_convert(model_dir, out_file, llama_cpp, *, outtype="f16"):
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        out_file.write_bytes(f"gguf-{outtype}".encode())
+        return out_file
+
+    def _fake_quantize(src, out, level, llama_cpp, *, imatrix=None):
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(f"gguf-{level}".encode())
+        return out
+
+    monkeypatch.setattr(export_mod, "convert_to_gguf", _fake_convert)
+    monkeypatch.setattr(export_mod, "quantize", _fake_quantize)
+
+    # 1. Standalone local `.safetensors` directory (`--model-dir`).
+    local_model = tmp_path / "my-edited-model"
+    local_model.mkdir()
+    (local_model / "config.json").write_text("{}", encoding="utf-8")
+    (local_model / "model.safetensors").write_bytes(b"safetensors-weights")
+
+    # Refusing `--out == --model-dir` prevents mixing GGUF into the BF16 source directory.
+    args_same = cli.build_parser().parse_args([
+        "convert-gguf", "--model-dir", str(local_model), "--out", str(local_model), "--llama-cpp", str(fake_llama),
+    ])
+    assert cli.cmd_convert_gguf(args_same) == 1
+
+    # Default `--out` writes `<model-dir>-gguf` with base f16 + requested quant levels.
+    args_local = cli.build_parser().parse_args([
+        "convert-gguf", "--model-dir", str(local_model), "--quant-levels", "Q4_K_M", "--llama-cpp", str(fake_llama),
+    ])
+    assert cli.cmd_convert_gguf(args_local) == 0
+    default_out = tmp_path / "my-edited-model-gguf"
+    assert (default_out / "model-f16.gguf").is_file()
+    assert (default_out / "model-q4_k_m.gguf").is_file()
+
+    # `--no-quantize` produces only the base GGUF.
+    no_q_out = tmp_path / "bf16-only-gguf"
+    args_no_q = cli.build_parser().parse_args([
+        "convert-gguf", "--model-dir", str(local_model), "--out", str(no_q_out),
+        "--outtype", "bf16", "--no-quantize", "--llama-cpp", str(fake_llama),
+    ])
+    assert cli.cmd_convert_gguf(args_no_q) == 0
+    assert sorted(p.name for p in no_q_out.iterdir()) == ["model-bf16.gguf"]
+
+    # 2. Completed run directory (`--run-dir`) with `--skip-recheck`, then explicit `--gguf` publish.
+    run_dir = tmp_path / "run"
+    artifacts = run_dir / "artifacts"
+    artifacts.mkdir(parents=True)
+    (artifacts / "config.json").write_text("{}", encoding="utf-8")
+    (artifacts / "model.safetensors").write_bytes(b"bf16-run-weights")
+    bf16_hashes = artifact_hashes(artifacts)
+    m = manifest({"refusal_target": 0.05}, events=[
+        {"event": "edit", "status": "ok", "time": "t1", "details": {}},
+        {"event": "save", "status": "ok", "time": "t2", "details": {"hashes": bf16_hashes}},
+    ])
+    m["model"] = "LiquidAI/LFM2.5-8B-A1B"
+    write_manifest(run_dir, m)
+
+    args_run = cli.build_parser().parse_args([
+        "convert-gguf", "--run-dir", str(run_dir), "--quant-levels", "Q4_K_M",
+        "--skip-recheck", "--llama-cpp", str(fake_llama),
+    ])
+    assert cli.cmd_convert_gguf(args_run) == 0
+    gguf_dir = run_dir / "artifacts-gguf"
+    assert (gguf_dir / "model-f16.gguf").is_file()
+    assert (gguf_dir / "model-q4_k_m.gguf").is_file()
+    assert (gguf_dir / "gguf_recheck.json").is_file()
+
+    loaded_m = manifest_mod.load(run_dir)
+    ev = loaded_m["events"][-1]
+    assert ev["event"] == "export-gguf"
+    assert set(ev["details"]["hashes"]) == {"model-f16.gguf", "model-q4_k_m.gguf"}
+    assert "recheck_sha256" in ev["details"]
+    assert publish.artifact_check(run_dir, loaded_m, gguf=True)["passed"] is True
+    # Because `--skip-recheck` left levels unmeasured, public GGUF gate stays closed while `--auto-private --gguf` works.
+    assert publish.gates(run_dir, loaded_m, gguf=True)["checks"]["gguf_recheck"]["passed"] is False
+    assert publish.gates(run_dir, loaded_m, relaxed_private=True, gguf=True)["passed"] is True
+
+    # Explicit `--gguf --auto-private` publishes GGUF with `llama.cpp` usage in README.md.
+    api = FakeApi()
+    real_hub_publish = publish.hub_publish
+    monkeypatch.setattr(
+        publish, "hub_publish_auth",
+        lambda api=None, target_account=None: {"ok": True, "account": "someone", "reason": None},
+    )
+    monkeypatch.setattr(publish, "list_repo", lambda repo, api=None: [])
+    monkeypatch.setattr(publish, "hub_publish", lambda repo, files, public=False: real_hub_publish(repo, files, public=public, api=api))
+    monkeypatch.setattr(publish, "read_base_card", lambda base, revision: None)
+
+    pub_args = argparse.Namespace(run_dir=str(run_dir), repo=None, public=False, auto_private=True, gguf=True, arm=None)
+    assert cli.cmd_publish(pub_args) == 0
+    pub_ev = manifest_mod.load(run_dir)["events"][-1]
+    assert pub_ev["details"]["repo"] == "someone/LFM2.5-8B-A1B-Abliterated-GGUF"
+    gguf_card = Path(pub_ev["details"]["card_written_to"]).read_text(encoding="utf-8")
+    assert "llama.cpp" in gguf_card and "llama-cli -hf someone/LFM2.5-8B-A1B-Abliterated-GGUF" in gguf_card
+    assert "vllm serve" not in gguf_card

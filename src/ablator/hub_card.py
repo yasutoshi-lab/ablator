@@ -3024,14 +3024,10 @@ def render_readme_parts(
         ]
     else:
         out += [
-            "transformers",
+            "vLLM",
             "",
-            "```python",
-            "from transformers import AutoModelForCausalLM, AutoTokenizer",
-            "",
-            f'model_id = "{usage_target}"',
-            "tokenizer = AutoTokenizer.from_pretrained(model_id)",
-            'model = AutoModelForCausalLM.from_pretrained(model_id, torch_dtype="auto", device_map="auto")',
+            "```bash",
+            f"vllm serve {usage_target}",
             "```",
             "",
         ]

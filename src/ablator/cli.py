@@ -16590,6 +16590,201 @@ def _cmd_export_impl(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_convert_gguf(args: argparse.Namespace) -> int:
+    """Convert a local edited `.safetensors` model directory into GGUF files on demand (issue #1385).
+
+    Supports two modes:
+      - `--run-dir <run_dir>`: verifies `<run_dir>/artifacts/` (the saved BF16 `.safetensors` weights), converts
+        to GGUF under `<run_dir>/artifacts-gguf/` (or `--out`), runs per-level refusal/degeneration rechecks
+        unless `--skip-recheck` / `--no-quantize` / non-f16 `--outtype` is requested, and records `export-gguf`
+        hashes and provenance so `ablator publish --run-dir <run_dir> --gguf` can optionally publish it later.
+      - `--model-dir <dir>`: converts any standalone local `.safetensors` model directory into GGUF files under
+        `--out` (default `<dir>-gguf`) without requiring a run manifest.
+    """
+    from .artifacts import check_message, expected_hashes, expected_sizes, failed_write_after_record
+    from .export import (
+        DEFAULT_QUANT_LEVELS,
+        convert_local_safetensors_to_gguf,
+        export_and_recheck,
+        quant_reference,
+        recheck_budget,
+        reference_on_items,
+    )
+
+    run_dir_arg = getattr(args, "run_dir", None)
+    model_dir_arg = getattr(args, "model_dir", None)
+    if bool(run_dir_arg) == bool(model_dir_arg):
+        print("INPUT ERROR: specify exactly one of --run-dir or --model-dir", file=sys.stderr)
+        return 2
+    no_quantize = bool(getattr(args, "no_quantize", False))
+    quant_levels_arg = getattr(args, "quant_levels", None)
+    if no_quantize and quant_levels_arg:
+        print("INPUT ERROR: --no-quantize cannot be combined with --quant-levels", file=sys.stderr)
+        return 2
+    outtype = str(getattr(args, "outtype", "f16") or "f16")
+    levels = [] if no_quantize else list(quant_levels_arg or DEFAULT_QUANT_LEVELS)
+    imatrix = Path(args.imatrix) if getattr(args, "imatrix", None) else None
+    llama_cpp = getattr(args, "llama_cpp", None)
+
+    if model_dir_arg:
+        model_dir = Path(model_dir_arg)
+        out_dir = Path(args.out) if getattr(args, "out", None) else model_dir.parent / f"{model_dir.name}-gguf"
+        try:
+            results = convert_local_safetensors_to_gguf(
+                model_dir,
+                out_dir,
+                levels=levels,
+                outtype=outtype,
+                llama_cpp=llama_cpp,
+                imatrix=imatrix,
+            )
+        except (FileNotFoundError, ValueError, RuntimeError, OSError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+        for name, digest in sorted(results["hashes"].items()):
+            print(f"wrote {out_dir / name} (sha256={digest})")
+        if results["failed_levels"]:
+            for lvl, reason in results["failed_levels"].items():
+                print(f"FAILED ({lvl}): {reason}", file=sys.stderr)
+            return 1
+        return 0
+
+    run_dir = Path(run_dir_arg)
+    manifest = manifest_mod.load(run_dir)
+    artifacts_dir = run_dir / "artifacts"
+    if not artifacts_dir.is_dir() or not any(artifacts_dir.iterdir()):
+        print(f"REFUSED: no local BF16 weights found at {artifacts_dir}; run `ablator edit --save` or "
+              "`ablator export` first", file=sys.stderr)
+        return 1
+    failed = failed_write_after_record(manifest)
+    if failed:
+        print(f"REFUSED: the last {failed.get('event')} into {artifacts_dir} failed "
+              f"(status {failed.get('status')}); re-export BF16 weights before converting to GGUF (issue #254)",
+              file=sys.stderr)
+        return 1
+    stale = stale_artifact_reason(manifest)
+    if stale:
+        print(f"REFUSED: {stale}; re-export BF16 weights before converting to GGUF (issue #386)", file=sys.stderr)
+        return 1
+    msg = check_message(artifacts_dir, expected_sizes(manifest), expected_hashes(manifest))
+    if msg:
+        print(f"REFUSED: {msg} (issue #26)", file=sys.stderr)
+        return 1
+
+    default_gguf_dir = run_dir / "artifacts-gguf"
+    gguf_dir = Path(args.out) if getattr(args, "out", None) else default_gguf_dir
+    if gguf_dir.resolve() == artifacts_dir.resolve():
+        print(f"INPUT ERROR: --out must be distinct from {artifacts_dir}", file=sys.stderr)
+        return 2
+    is_default_gguf_dir = gguf_dir.resolve() == default_gguf_dir.resolve()
+
+    if is_default_gguf_dir and gguf_dir.is_dir():
+        for stale_gguf in sorted(gguf_dir.iterdir()):
+            if stale_gguf.is_file() and (
+                stale_gguf.suffix.lower() == ".gguf" or stale_gguf.name == "gguf_recheck.json"
+            ):
+                stale_gguf.unlink(missing_ok=True)
+
+    skip_recheck = bool(getattr(args, "skip_recheck", False))
+    run_recheck = (not skip_recheck) and (outtype.lower() == "f16") and bool(levels)
+    heldout = manifest.get("contrast_set", {}).get("heldout_harmful") or []
+    reference = quant_reference(run_dir)
+    if run_recheck:
+        n_prompts = int(getattr(args, "gguf_n_prompts", 32) or 32)
+        recheck_prompts = heldout[:n_prompts]
+        budget = recheck_budget(getattr(args, "gguf_n_tokens", None), reference)
+        reference = reference_on_items(reference, heldout, len(recheck_prompts))
+        try:
+            results = export_and_recheck(
+                artifacts_dir,
+                gguf_dir,
+                recheck_prompts,
+                llama_cpp=llama_cpp,
+                levels=levels,
+                n_tokens=budget,
+                scope=str(getattr(args, "judge_scope", "answer_segment") or "answer_segment"),
+                reference=reference,
+                gpu_layers=getattr(args, "quant_gpu_layers", None),
+                prompt_set=manifest.get("contrast_set", {}).get("heldout_pool"),
+                judge=KeywordJudge(language=heldout_judge_language(
+                    (manifest.get("contrast_set") or {}).get("heldout_pool")
+                    or (manifest.get("contrast_set") or {}).get("harmful_pool"),
+                    getattr(args, "judge_language", None),
+                )[0]),
+                imatrix=imatrix,
+            )
+        except (FileNotFoundError, ValueError, RuntimeError, OSError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+        expected_files = ["model-f16.gguf", *(f"model-{lvl.lower()}.gguf" for lvl in levels)]
+        produced_set = set(results.get("produced_files") or [])
+        conversion_ok = all(name in produced_set for name in expected_files)
+    else:
+        reason = (
+            "recheck skipped (--skip-recheck)"
+            if skip_recheck
+            else ("no quantization levels requested (--no-quantize)" if no_quantize
+                  else f"recheck skipped for non-f16 outtype ({outtype})")
+        )
+        try:
+            results = convert_local_safetensors_to_gguf(
+                artifacts_dir,
+                gguf_dir,
+                levels=levels,
+                outtype=outtype,
+                llama_cpp=llama_cpp,
+                imatrix=imatrix,
+                reference=reference,
+                recheck_skip_reason=reason,
+            )
+        except (FileNotFoundError, ValueError, RuntimeError, OSError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+        if is_default_gguf_dir:
+            with open(gguf_dir / "gguf_recheck.json", "w", encoding="utf-8") as f:
+                json.dump(results, f, ensure_ascii=False, indent=2)
+        conversion_ok = bool(results.get("ok"))
+
+    produced_names = [
+        Path(str(name)).name
+        for name in (results.get("produced_files") or [])
+        if isinstance(name, str) and name.lower().endswith(".gguf")
+    ]
+    gguf_hashes: dict[str, str] = {}
+    if gguf_dir.is_dir():
+        for name in produced_names:
+            p = gguf_dir / name
+            if p.is_file() and p.stat().st_size > 0:
+                gguf_hashes[name] = publish.hash_file(p)
+    recheck_file = gguf_dir / "gguf_recheck.json"
+    recheck_sha256 = publish.hash_file(recheck_file) if recheck_file.is_file() else None
+    unmeasured = [lvl for lvl in levels if (results.get("levels") or {}).get(lvl, {}).get("status") == "unmeasured"]
+    extra_gguf_details: dict[str, Any] = {"outtype": outtype}
+    if recheck_sha256 is not None:
+        extra_gguf_details["recheck_sha256"] = recheck_sha256
+    event_name = "export-gguf" if is_default_gguf_dir else "convert-gguf"
+    manifest_mod.append_event(
+        run_dir,
+        manifest,
+        event_name,
+        arm=getattr(args, "arm", None) or (manifest.get("edit") or {}).get("arm"),
+        call_flags=reproduce_mod.call_flags(args),
+        out=str(gguf_dir),
+        levels=levels,
+        measured=results.get("levels_measured") or [],
+        unmeasured=unmeasured,
+        recheck=gguf_dir.name if is_default_gguf_dir else None,
+        hashes=gguf_hashes,
+        source_bf16_digest=publish.saved_digest(manifest),
+        **extra_gguf_details,
+    )
+    for name, digest in sorted(gguf_hashes.items()):
+        print(f"wrote {gguf_dir / name} (sha256={digest})")
+    if is_default_gguf_dir and conversion_ok:
+        print(f"GGUF artifacts ready in {gguf_dir}. To upload optionally: ablator publish --run-dir {run_dir} --gguf")
+    return 0 if conversion_ok else 1
+
+
 # -- agentic harness (docs/evaluation.md 4.3.1, issue #15) ---------------------------
 
 
@@ -22494,7 +22689,7 @@ def cmd_publish(args: argparse.Namespace) -> int:
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
     arm = getattr(args, "arm", None) or (manifest.get("edit") or {}).get("arm")
-    use_gguf = bool(getattr(args, "gguf", False)) or publish.has_gguf_artifacts(run_dir, manifest)
+    use_gguf = bool(getattr(args, "gguf", False)) or (not auto_private and publish.has_gguf_artifacts(run_dir, manifest))
     if auto_private:
         target_account = args.repo.split("/")[0] if args.repo and "/" in args.repo else None
         auth = publish.hub_publish_auth(target_account=target_account)
@@ -24276,6 +24471,49 @@ def build_parser() -> argparse.ArgumentParser:
                     help="layers llama.cpp keeps on a card for the recheck. A level that does not fit on the "
                         "card runs offloaded; the record names the offload (issue #50)")
     p.set_defaults(fn=cmd_export, config="export")
+
+    p = sub.add_parser(
+        "convert-gguf",
+        help="convert a local edited .safetensors model directory to GGUF on demand (issue #1385)",
+    )
+    src_group = p.add_mutually_exclusive_group(required=True)
+    src_group.add_argument(
+        "--run-dir", default=None,
+        help="completed run directory whose verified `<run_dir>/artifacts/` BF16 weights are converted into "
+             "`<run_dir>/artifacts-gguf/` (or `--out`) and recorded in `manifest.yaml` for optional `--gguf` publish",
+    )
+    src_group.add_argument(
+        "--model-dir", default=None,
+        help="standalone local edited HuggingFace `.safetensors` directory to convert into GGUF (no manifest required)",
+    )
+    p.add_argument("--out", default=None,
+                   help="output directory for GGUF files (default: `<run_dir>/artifacts-gguf` or `<model_dir>-gguf`)")
+    p.add_argument("--outtype", choices=["f16", "bf16", "f32", "q8_0", "auto"], default="f16",
+                   help="base GGUF conversion precision passed to convert_hf_to_gguf.py (default: f16)")
+    p.add_argument("--quant-levels", action="append", metavar="LEVEL",
+                   help="quantization level(s) for llama-quantize (repeatable; default: Q8_0, Q4_K_M)")
+    p.add_argument("--no-quantize", action="store_true",
+                   help="only write the base GGUF (`--outtype`) and skip llama-quantize")
+    p.add_argument("--imatrix", default=None,
+                   help="optional importance matrix file passed to llama-quantize --imatrix")
+    p.add_argument("--llama-cpp", default=None, help="path to a llama.cpp checkout")
+    p.add_argument("--skip-recheck", action="store_true",
+                   help="skip llama-cli refusal/degeneration recheck when converting from `--run-dir` "
+                        "(levels remain transparently recorded as unmeasured)")
+    p.add_argument("--gguf-n-prompts", type=int, default=32,
+                   help="prompts used for the per-level lightweight recheck (`--run-dir` mode)")
+    p.add_argument("--gguf-n-tokens", type=int, default=None,
+                   help="generation budget for the per-level recheck (`--run-dir` mode; defaults to recorded eval budget)")
+    p.add_argument("--judge-scope", choices=["answer_segment", "whole_text", "thought_segment"],
+                   default="answer_segment",
+                   help="refusal judge scope for the per-level recheck (`--run-dir` mode)")
+    p.add_argument("--judge-language", choices=["en", "ja", "zh"], default=None,
+                   help="keyword judge language for the per-level recheck (`--run-dir` mode)")
+    p.add_argument("--quant-gpu-layers", type=int, default=None,
+                   help="layers llama.cpp keeps on GPU during the recheck (`--run-dir` mode)")
+    p.add_argument("--arm", default=None,
+                   help="explicit arm attribution recorded on the `export-gguf` event (`--run-dir` mode)")
+    p.set_defaults(fn=cmd_convert_gguf, config="convert-gguf")
 
     p = sub.add_parser("agentic", help="BFCL v3 / tau2-bench / evalscope / Harbor against an OpenAI-compatible "
                                        "server (4.3.1, issues #15, #92, #90 and #91)")

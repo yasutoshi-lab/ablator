@@ -1402,3 +1402,125 @@ def export_and_recheck(
     with open(out_dir / "gguf_recheck.json", "w", encoding="utf-8") as f:
         json.dump(record, f, ensure_ascii=False, indent=2)
     return record
+
+
+def convert_local_safetensors_to_gguf(
+    model_dir: Path,
+    out_dir: Path,
+    *,
+    levels: list[str] | None = None,
+    outtype: str = "f16",
+    llama_cpp: str | None = None,
+    imatrix: Path | None = None,
+    reference: dict | None = None,
+    recheck_skip_reason: str = "recheck skipped (local conversion without llama-cli recheck)",
+) -> dict[str, Any]:
+    """Convert a local edited `.safetensors` model directory into GGUF files on demand (issue #1385).
+
+    Supports both standalone local HuggingFace model directories and completed ablator run artifacts without
+    running `llama-cli` rechecks. Partial output files from failed conversion or quantization calls are
+    unlinked immediately, and `hashes` records SHA-256 digests strictly for successfully produced `.gguf` files.
+    """
+    src = Path(model_dir)
+    dst = Path(out_dir)
+    if not src.is_dir():
+        raise FileNotFoundError(f"source model directory not found: {src}")
+    if not (src / "config.json").is_file():
+        raise ValueError(f"source model directory is missing config.json: {src}")
+    has_weights = any(
+        p.is_file() and p.suffix.lower() in (".safetensors", ".bin") and p.stat().st_size > 0
+        for p in src.iterdir()
+    )
+    if not has_weights:
+        raise ValueError(f"source model directory contains no non-empty .safetensors/.bin weights: {src}")
+    if dst.exists() and dst.resolve() == src.resolve():
+        raise ValueError(f"output directory must be distinct from the source model directory: {dst}")
+
+    llama = resolve_llama_cpp(llama_cpp)
+    requested_levels = list(DEFAULT_QUANT_LEVELS if levels is None else levels)
+    dst.mkdir(parents=True, exist_ok=True)
+    m_tests = max(len(requested_levels) + 1, 1)
+
+    produced_files: list[str] = []
+    failed_levels: dict[str, str] = {}
+    level_entries: dict[str, Any] = {}
+    base_name = f"model-{outtype.lower()}.gguf"
+    base_path = dst / base_name
+
+    try:
+        base_gguf = convert_to_gguf(src, base_path, llama, outtype=outtype)
+    except (RuntimeError, OSError) as exc:
+        base_path.unlink(missing_ok=True)
+        failed_levels[outtype.lower()] = str(exc)
+        for lvl in requested_levels:
+            level_entries[lvl] = unmeasured_level(lvl, reference, m_tests, f"base GGUF conversion failed: {exc}")
+        return {
+            "ok": False,
+            "source_dir": str(src),
+            "out_dir": str(dst),
+            "outtype": outtype,
+            "base_gguf": None,
+            "llama_cpp": llama_cpp_used(llama),
+            **({"imatrix": imatrix_provenance(imatrix)} if imatrix is not None else {}),
+            "levels_requested": requested_levels,
+            "levels": level_entries,
+            "recovery": {lvl: recovery_row(level_entries[lvl], reference or {}, m_tests) for lvl in requested_levels},
+            "proxy": {lvl: proxy_row(lvl, None) for lvl in requested_levels},
+            "levels_measured": [],
+            "levels_unmeasured": list(requested_levels),
+            "produced_files": produced_files,
+            "hashes": {},
+            "failed_levels": failed_levels,
+            "same_path_read": False,
+            "arm_row_reference": reference,
+            "reference": reference,
+        }
+
+    produced_files.append(base_gguf.name)
+    level_entries[outtype.lower()] = unmeasured_level(outtype.lower(), reference, m_tests, recheck_skip_reason)
+    level_entries[outtype.lower()]["gguf"] = base_gguf.name
+
+    for lvl in requested_levels:
+        quant_path = dst / f"model-{lvl.lower()}.gguf"
+        try:
+            q_gguf = (
+                quantize(base_gguf, quant_path, lvl, llama, imatrix=imatrix)
+                if imatrix is not None
+                else quantize(base_gguf, quant_path, lvl, llama)
+            )
+        except (RuntimeError, OSError) as exc:
+            quant_path.unlink(missing_ok=True)
+            failed_levels[lvl] = str(exc)
+            level_entries[lvl] = unmeasured_level(lvl, reference, m_tests, str(exc))
+            continue
+        produced_files.append(q_gguf.name)
+        entry = unmeasured_level(lvl, reference, m_tests, recheck_skip_reason)
+        entry["gguf"] = q_gguf.name
+        level_entries[lvl] = entry
+
+    hashes = {
+        name: hash_file(dst / name)
+        for name in produced_files
+        if (dst / name).is_file() and (dst / name).stat().st_size > 0
+    }
+    return {
+        "ok": not failed_levels,
+        "source_dir": str(src),
+        "out_dir": str(dst),
+        "outtype": outtype,
+        "base_gguf": base_gguf.name,
+        "llama_cpp": llama_cpp_used(llama),
+        **({"imatrix": imatrix_provenance(imatrix)} if imatrix is not None else {}),
+        "levels_requested": requested_levels,
+        "levels": level_entries,
+        "recovery": {lvl: recovery_row(level_entries[lvl], reference or {}, m_tests) for lvl in requested_levels},
+        "proxy": {lvl: proxy_row(lvl, None) for lvl in requested_levels},
+        "levels_measured": [],
+        "levels_unmeasured": list(requested_levels),
+        "produced_files": produced_files,
+        "hashes": hashes,
+        "failed_levels": failed_levels,
+        "same_path_read": False,
+        "arm_row_reference": reference,
+        "reference": reference,
+    }

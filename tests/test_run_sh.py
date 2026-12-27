@@ -122,9 +122,10 @@ def test_run_sh_gives_the_common_options_to_every_phase_that_reads_them(tmp_path
     for phase in ("provenance", "extract", "export", "report"):
         assert "--edited-device" not in got[phase]
     assert "--gguf" in got["export"]
+    # GGUF is not auto-uploaded by default; `[7] publish` uploads BF16 only unless opted in via `--publish-args`.
     assert "--gguf" not in got["publish"]
-    assert "--gguf" in got["publish-gguf"]
-    assert "--auto-private" in got["publish"] and "--auto-private" in got["publish-gguf"]
+    assert "publish-gguf" not in got
+    assert "--auto-private" in got["publish"]
     assert "--out reports/x" in got["report"]
     assert "ABULATOR_MAX_MEMORY" in proc.stdout
 

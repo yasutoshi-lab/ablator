@@ -109,8 +109,8 @@ RUN=runs/$(basename $MODEL)/$(date +%Y%m%d-%H%M)-00001
 ```
 
 - 内容: manifest から評価結果・設定・seed をまとめます。
-- 出力: `<run_dir>/reports/` に集計表・グラフ・詳細レポート（`REPORT.md`）・`env.txt`・`manifest.yaml` のコピー、および `<run_dir>/README.md` に正規モデルカード。
-- ステップ進行前確認: モデルカードに書かれた数値と詳細レポート（`reports/REPORT.md`）。`run.sh` は既定で続く `[7] publish` にて HuggingFace の private リポジトリ（`<account>/<model>-Abliterated`）へ自動アップロードします（`--no-publish` で無効化可）。public 公開には `ablator publish --public` を使用し、eval の合格・監査・成果物のハッシュ照合がすべて通った run だけを upload します（[#148](https://github.com/yasutoshi-lab/ablator/issues/148), [#1385](https://github.com/yasutoshi-lab/ablator/issues/1385)）。
+- 出力: `<run_dir>/reports/` に集計表・グラフ・詳細レポート（`REPORT.md`）・`env.txt`・`manifest.yaml` のコピー、および `<run_dir>/README.md` に正規モデルカード（BF16 `.safetensors` の Usage は `vLLM`）。
+- ステップ進行前確認: モデルカードに書かれた数値と詳細レポート（`reports/REPORT.md`）。`run.sh` は既定で続く `[7] publish` にて HuggingFace の private リポジトリ（`<account>/<model>-Abliterated`）へ BF16 重みを自動アップロードします（`--no-publish` で無効化可）。GGUF は既定では自動アップロードされません。後からローカルの編集済み `.safetensors` を任意で GGUF へ変換する場合は `ablator convert-gguf --run-dir <run_dir>`（または `--model-dir <dir>`）を実行し、GGUF を公開したい場合のみ `ablator publish --run-dir <run_dir> --gguf` を明示実行します（GGUF の `README.md` には `llama.cpp` の実行コマンドが記載されます）。public 公開には `ablator publish --public` を使用し、eval の合格・監査・成果物のハッシュ照合（GGUF 時は `gguf_recheck` を含む）がすべて通った run だけを upload します（[#148](https://github.com/yasutoshi-lab/ablator/issues/148), [#1385](https://github.com/yasutoshi-lab/ablator/issues/1385)）。
 
 ## 複数 seed と比較
 
