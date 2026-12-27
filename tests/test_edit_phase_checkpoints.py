@@ -565,6 +565,15 @@ def test_save_checkpoint_weights_modes_and_export_from_checkpoint(tiny_model_and
             "export", "--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_none), "--device", "cpu",
             "--from-checkpoint", "3a", "--out", str(tmp_path / "unsupported-out"), *bad_flag,
         ]) == 2
+    # Non-empty export destination must be refused with exit 2 (Codex R6 [P1] #2).
+    nonempty_out = tmp_path / "already-populated"
+    nonempty_out.mkdir()
+    (nonempty_out / "stale.txt").write_text("keep", encoding="utf-8")
+    assert cli.main([
+        "export", "--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_none), "--device", "cpu",
+        "--from-checkpoint", "3a", "--out", str(nonempty_out),
+    ]) == 2
+    assert (nonempty_out / "stale.txt").read_text(encoding="utf-8") == "keep"
 
     # 2. `latest`: single checkpoint-latest/ directory replaced in place and updated to final Phase 4 weights.
     run_latest = tmp_path / "run-latest"

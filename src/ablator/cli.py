@@ -6189,6 +6189,10 @@ def _cmd_edit_body(
         "rescore_eval_judge": raw_eval_judge_spec,
         "rescore_eval_judge_model": raw_eval_judge_model,
         "rescore_eval_top_k": eval_judge_rescore_top_k,
+        "eval_judge_rescore_name": eval_judge_rescore_name,
+        "eval_judge_rescore_model": eval_judge_rescore_model,
+        "eval_judge_rescore_unavailable": eval_judge_rescore_unavailable,
+        "eval_config_sha256": _file_sha256(config_dir(args.config_root) / "eval" / "default.yaml"),
         "response_quality": not getattr(args, "no_response_quality", False),
         "response_nll_gate": getattr(args, "response_nll_gate", None),
         "response_pmi_gate": getattr(args, "response_pmi_gate", None),
@@ -16808,6 +16812,13 @@ def _export_from_edit_checkpoint(args: argparse.Namespace, run_dir: Path, manife
                 file=sys.stderr,
             )
             return 2
+    if out.exists() and (not out.is_dir() or any(out.iterdir())):
+        print(
+            f"REFUSED: --from-checkpoint destination {out} already exists and is not empty; "
+            "choose a new or empty directory (issue #1383)",
+            file=sys.stderr,
+        )
+        return 2
     provenance = manifest.get("provenance", {})
     loaded, load_revision = pinned_commit(manifest.get("edit", {}), provenance, args.model, args.revision)
     cp_state = store.load_state() or {}
