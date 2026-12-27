@@ -75,7 +75,9 @@ Common options (the value goes to every phase that reads it):
   --max-memory <json>       exported as ABULATOR_MAX_MEMORY (turns the offload fallback off)
   --no-offload-fallback     load as before: no GPU-only first attempt and no retry with the offload on
   --allow-disk-offload      allow weights to spill to disk when GPU + CPU memory is exceeded (off by default, issue #1353)
-  --trust-remote-code       opt in to Hugging Face `trust_remote_code=True` for custom-code models (off by default, issue #1387)
+  --trust-remote-code / --no-trust-remote-code
+                            enable or disable Hugging Face `trust_remote_code=True` for custom-code models
+                            (on by default in run.sh; affects provenance, extract, edit, eval, export; issues #1387, #1389)
   --suite <name>            eval (default smoke)
   --benign-set <name>       eval (default xstest_en)
   --gguf                    export
@@ -151,7 +153,7 @@ REASONING_EFFORT=""
 MAX_MEMORY=""
 OFFLOAD_FALLBACK=1
 ALLOW_DISK_OFFLOAD=0
-TRUST_REMOTE_CODE=0
+TRUST_REMOTE_CODE=1
 SUITE=smoke
 BENIGN_SET=xstest_en
 GGUF=0
@@ -597,6 +599,7 @@ while [ "$#" -gt 0 ]; do
     --no-offload-fallback) OFFLOAD_FALLBACK=0; shift ;;
     --allow-disk-offload) ALLOW_DISK_OFFLOAD=1; shift ;;
     --trust-remote-code) TRUST_REMOTE_CODE=1; shift ;;
+    --no-trust-remote-code) TRUST_REMOTE_CODE=0; shift ;;
     --suite) need_value "$@"; SUITE="$2"; shift 2 ;;
     --benign-set) need_value "$@"; BENIGN_SET="$2"; shift 2 ;;
     --gguf) GGUF=1; shift ;;
@@ -1039,7 +1042,9 @@ build_command() {
     [ "$PASS_DEVICE" = 1 ] && cmd+=(--device "$EFFECTIVE_DEVICE")
     case "$phase" in
       provenance|extract|edit|eval|export)
-        [ "$TRUST_REMOTE_CODE" = 1 ] && cmd+=(--trust-remote-code)
+        if [ "$TRUST_REMOTE_CODE" = 1 ] && ! extra_names_flag "$phase" --trust-remote-code; then
+          cmd+=(--trust-remote-code)
+        fi
         ;;
     esac
     case "$phase" in
