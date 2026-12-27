@@ -69,6 +69,7 @@ GPU・`HF_TOKEN`・ディスクの空きは表示するだけで、停止はし�
 | `--edited-device` | edit と eval（編集済みモデルを置くデバイス）。`edit=cuda:0,eval=auto` のマップ記法や `--edit-edited-device` / `--eval-edited-device` も指定可能。 |
 | `--max-memory` | 環境変数 `ABULATOR_MAX_MEMORY` として設定します。指定すると、オフロードの自動切り替え（下記）は行いません。|
 | `--no-offload-fallback` | オフロードの自動切り替えを行わず、従来どおりに読み込みます（[#1349](https://github.com/yasutoshi-lab/ablator/issues/1349)）。|
+| `--trust-remote-code` / `--no-trust-remote-code` | カスタムコード付きモデル向けの `trust_remote_code=True` を有効 / 無効にします。`run.sh` 既定は有効で、`provenance` / `extract` / `edit` / `eval` / `export` に渡されます（外部ジャッジモデルには伝搬しません; [#1387](https://github.com/yasutoshi-lab/ablator/issues/1387), [#1389](https://github.com/yasutoshi-lab/ablator/issues/1389)）。|
 | `--suite smoke`、`--benign-set xstest_en` | eval |
 | `--gguf` | export |
 | `--out <run-dir>/reports` | report（既定は `<run-dir>/reports`） |

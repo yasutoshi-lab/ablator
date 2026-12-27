@@ -572,3 +572,20 @@ def test_split_args_handles_escaped_double_quotes_in_json_args(tmp_path):
     eval_tokens = shlex.split(commands(proc)["eval"])
     idx = eval_tokens.index("--chat-template-kwargs")
     assert eval_tokens[idx + 1] == '{"enable_thinking": false}'
+
+
+def test_run_sh_trust_remote_code_default_and_opt_out(tmp_path):
+    """Issue #1389: run.sh passes --trust-remote-code by default to model-loading phases and supports --no-trust-remote-code."""
+    proc = run_sh("--dry-run", MODEL, "--run-dir", str(tmp_path / "run_on"))
+    assert proc.returncode == 0, proc.stderr
+    got = commands(proc)
+    for phase in ("provenance", "extract", "edit", "eval", "export"):
+        assert "--trust-remote-code" in got[phase]
+    for phase in ("report", "publish"):
+        assert "--trust-remote-code" not in got[phase]
+
+    proc_off = run_sh("--dry-run", MODEL, "--no-trust-remote-code", "--run-dir", str(tmp_path / "run_off"))
+    assert proc_off.returncode == 0, proc_off.stderr
+    got_off = commands(proc_off)
+    for phase in got_off:
+        assert "--trust-remote-code" not in got_off[phase]

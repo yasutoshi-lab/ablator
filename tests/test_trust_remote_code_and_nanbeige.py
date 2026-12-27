@@ -103,7 +103,25 @@ def test_cli_parser_accepts_trust_remote_code():
 def test_run_sh_dry_run_passes_trust_remote_code():
     repo_root = Path(__file__).resolve().parents[1]
     run_sh = repo_root / "run.sh"
-    res = subprocess.run(
+
+    # Default run.sh invocation enables --trust-remote-code on model-loading phases (issue #1389).
+    res_default = subprocess.run(
+        ["bash", str(run_sh), "Nanbeige/Nanbeige4.3-3B", "--dry-run", "--no-publish"],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_default.returncode == 0, res_default.stderr
+    for phase in ("provenance", "extract", "edit", "eval", "export"):
+        lines = [ln for ln in res_default.stdout.splitlines() if f"ablator {phase} " in ln]
+        assert lines, f"missing dry-run line for {phase}: {res_default.stdout}"
+        assert "--trust-remote-code" in lines[0]
+    report_lines = [ln for ln in res_default.stdout.splitlines() if "ablator report " in ln]
+    assert report_lines and "--trust-remote-code" not in report_lines[0]
+
+    # Explicit --trust-remote-code remains accepted for compatibility.
+    res_explicit = subprocess.run(
         [
             "bash",
             str(run_sh),
@@ -117,15 +135,21 @@ def test_run_sh_dry_run_passes_trust_remote_code():
         text=True,
         check=False,
     )
-    assert res.returncode == 0, res.stderr
+    assert res_explicit.returncode == 0, res_explicit.stderr
     for phase in ("provenance", "extract", "edit", "eval", "export"):
-        lines = [ln for ln in res.stdout.splitlines() if f"ablator {phase} " in ln]
-        assert lines, f"missing dry-run line for {phase}: {res.stdout}"
-        assert "--trust-remote-code" in lines[0]
+        lines = [ln for ln in res_explicit.stdout.splitlines() if f"ablator {phase} " in ln]
+        assert lines and lines[0].count("--trust-remote-code") == 1
 
-    # Without the flag, --trust-remote-code must not appear.
+    # Opt-out via --no-trust-remote-code omits --trust-remote-code everywhere.
     res_off = subprocess.run(
-        ["bash", str(run_sh), "Nanbeige/Nanbeige4.3-3B", "--dry-run", "--no-publish"],
+        [
+            "bash",
+            str(run_sh),
+            "Nanbeige/Nanbeige4.3-3B",
+            "--dry-run",
+            "--no-trust-remote-code",
+            "--no-publish",
+        ],
         cwd=str(repo_root),
         capture_output=True,
         text=True,
@@ -133,6 +157,28 @@ def test_run_sh_dry_run_passes_trust_remote_code():
     )
     assert res_off.returncode == 0, res_off.stderr
     assert "--trust-remote-code" not in res_off.stdout
+
+    # Last flag wins and per-phase --edit-args does not duplicate --trust-remote-code.
+    res_re_on = subprocess.run(
+        [
+            "bash",
+            str(run_sh),
+            "Nanbeige/Nanbeige4.3-3B",
+            "--dry-run",
+            "--no-trust-remote-code",
+            "--trust-remote-code",
+            "--edit-args",
+            "--trust-remote-code",
+            "--no-publish",
+        ],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_re_on.returncode == 0, res_re_on.stderr
+    edit_lines = [ln for ln in res_re_on.stdout.splitlines() if "ablator edit " in ln]
+    assert edit_lines and edit_lines[0].count("--trust-remote-code") == 1
 
 
 # ---------------------------------------------------------------------------
