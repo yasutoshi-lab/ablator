@@ -6215,6 +6215,11 @@ def _cmd_edit_body(
         "tpe_trials": args.tpe_trials,
         "seed_from_study": (str(args.seed_from_study) if args.seed_from_study else None),
         "seeded_points": seeded,
+        "reuse_trials_from": (str(args.reuse_trials_from) if getattr(args, "reuse_trials_from", None) else None),
+        "reuse_trials_from_manifest_sha256": (
+            _file_sha256(Path(args.reuse_trials_from) / manifest_mod.MANIFEST_NAME)
+            if getattr(args, "reuse_trials_from", None) else None
+        ),
         "norm_mode": args.norm_mode,
         "moe_experts": args.moe_experts,
         "targets": edit_target,

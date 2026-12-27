@@ -188,9 +188,124 @@ def deserialize_measured_points(items: list[dict[str, Any]] | None) -> dict[tupl
         raw_key = item.get("key")
         trial = item.get("trial")
         if isinstance(raw_key, list) and isinstance(trial, dict):
-            key = tuple(None if v is None else float(v) for v in raw_key)
+            key = tuple(
+                None if v is None else (int(v) if isinstance(v, int) and not isinstance(v, bool) else float(v))
+                for v in raw_key
+            )
             out[key] = _restore_trial_types(trial)
     return out
+
+
+def serialize_bisection_points(
+    points: dict[int, list[tuple[float, bool, bool]]] | None,
+) -> dict[str, list[list[Any]]]:
+    if not points:
+        return {}
+    return {
+        str(int(stage)): [[float(a), bool(ok), bool(indep)] for a, ok, indep in pts]
+        for stage, pts in points.items()
+    }
+
+
+def deserialize_bisection_points(raw: Any) -> dict[int, list[tuple[float, bool, bool]]]:
+    out: dict[int, list[tuple[float, bool, bool]]] = {}
+    if not isinstance(raw, dict):
+        return out
+    for k, pts in raw.items():
+        if not isinstance(pts, list):
+            continue
+        stage = int(k)
+        out[stage] = [
+            (float(item[0]), bool(item[1]), bool(item[2]))
+            for item in pts
+            if isinstance(item, (list, tuple)) and len(item) >= 3
+        ]
+    return out
+
+
+def serialize_rng_state(state: tuple[Any, ...]) -> list[Any]:
+    """Serialize `random.Random.getstate()` into JSON-safe nested lists."""
+    version, internal, gauss_next = state
+    return [int(version), [int(x) for x in internal], (None if gauss_next is None else float(gauss_next))]
+
+
+def deserialize_rng_state(raw: Any) -> tuple[Any, ...] | None:
+    """Restore `random.Random.setstate(...)` tuple from JSON-safe representation."""
+    if not isinstance(raw, list) or len(raw) != 3:
+        return None
+    version, internal, gauss_next = raw
+    if not isinstance(internal, list):
+        return None
+    return (int(version), tuple(int(x) for x in internal), (None if gauss_next is None else float(gauss_next)))
+
+
+def serialize_adam_optimizer_state(opt) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Serialize a PyTorch Adam optimizer's state without pickle.
+
+    Returns `(meta_json, tensor_dict)` where `tensor_dict` can be written atomically to `.safetensors`.
+    """
+    import torch
+
+    sd = opt.state_dict()
+    meta_state: dict[str, Any] = {}
+    tensors: dict[str, Any] = {}
+    for param_idx, pstate in (sd.get("state") or {}).items():
+        idx_s = str(int(param_idx))
+        entry: dict[str, Any] = {}
+        for k, v in pstate.items():
+            if torch.is_tensor(v):
+                if v.ndim == 0:
+                    entry[k] = {"scalar_tensor": float(v.item()), "dtype": str(v.dtype)}
+                else:
+                    tkey = f"opt_{idx_s}_{k}"
+                    tensors[tkey] = v.detach().to("cpu").contiguous()
+                    entry[k] = {"tensor_key": tkey}
+            else:
+                entry[k] = v
+        meta_state[idx_s] = entry
+    param_groups = []
+    for pg in (sd.get("param_groups") or []):
+        pg_clean = {}
+        for k, v in pg.items():
+            if isinstance(v, tuple):
+                pg_clean[k] = list(v)
+            else:
+                pg_clean[k] = v
+        param_groups.append(pg_clean)
+    return {"state": meta_state, "param_groups": param_groups}, tensors
+
+
+def deserialize_adam_optimizer_state(
+    meta: dict[str, Any],
+    tensors: dict[str, Any],
+    *,
+    device,
+) -> dict[str, Any]:
+    """Reconstruct an Adam `state_dict` on `device` from `(meta_json, loaded_safetensors)`."""
+    import torch
+
+    state_out: dict[int, dict[str, Any]] = {}
+    for idx_s, entry in (meta.get("state") or {}).items():
+        pstate: dict[str, Any] = {}
+        for k, v in entry.items():
+            if isinstance(v, dict) and "tensor_key" in v:
+                tkey = v["tensor_key"]
+                if tkey not in tensors:
+                    raise KeyError(f"missing optimizer tensor {tkey!r} in checkpoint safetensors")
+                pstate[k] = tensors[tkey].to(device=device)
+            elif isinstance(v, dict) and "scalar_tensor" in v:
+                # PyTorch Adam stores `step` as a 0-D CPU float32 tensor by default.
+                pstate[k] = torch.tensor(float(v["scalar_tensor"]), dtype=torch.float32)
+            else:
+                pstate[k] = v
+        state_out[int(idx_s)] = pstate
+    param_groups = []
+    for pg in (meta.get("param_groups") or []):
+        pg_restored = dict(pg)
+        if isinstance(pg_restored.get("betas"), list):
+            pg_restored["betas"] = tuple(float(b) for b in pg_restored["betas"])
+        param_groups.append(pg_restored)
+    return {"state": state_out, "param_groups": param_groups}
 
 
 def serialize_trial_responses(responses: dict[int, Any] | None) -> dict[str, Any]:
@@ -291,6 +406,13 @@ def conditions_fingerprint(conditions: dict[str, Any]) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+# Keys added after initial #1383 rollout whose absence in legacy checkpoints equals these default values (#1384).
+LEGACY_OPTIONAL_CONDITION_DEFAULTS: dict[str, Any] = {
+    "reuse_trials_from": None,
+    "reuse_trials_from_manifest_sha256": None,
+}
+
+
 def diff_conditions(recorded: dict[str, Any], current: dict[str, Any]) -> list[str]:
     """Compare recorded vs current checkpoint conditions and return human-readable mismatch descriptions."""
     rec = _sanitize_json(recorded) if isinstance(recorded, dict) else {}
@@ -298,8 +420,12 @@ def diff_conditions(recorded: dict[str, Any], current: dict[str, Any]) -> list[s
     mismatches: list[str] = []
     for key in sorted(set(rec) | set(cur)):
         if key not in rec:
+            if key in LEGACY_OPTIONAL_CONDITION_DEFAULTS and cur[key] == LEGACY_OPTIONAL_CONDITION_DEFAULTS[key]:
+                continue
             mismatches.append(f"{key}: missing in checkpoint (current={cur[key]!r})")
         elif key not in cur:
+            if key in LEGACY_OPTIONAL_CONDITION_DEFAULTS and rec[key] == LEGACY_OPTIONAL_CONDITION_DEFAULTS[key]:
+                continue
             mismatches.append(f"{key}: missing in current run (checkpoint={rec[key]!r})")
         elif rec[key] != cur[key]:
             mismatches.append(f"{key}: checkpoint={rec[key]!r} != current={cur[key]!r}")
@@ -586,7 +712,71 @@ class EditCheckpointStore:
         envelope = read_json(path)
         if not isinstance(envelope, dict) or "payload" not in envelope:
             return None
-        return envelope["payload"]
+        expected_sha = state.get("conditions_sha256")
+        file_sha = envelope.get("conditions_sha256")
+        if expected_sha and file_sha and expected_sha != file_sha:
+            raise ValueError(
+                f"edit checkpoint progress file {path} fingerprint {file_sha} disagrees with state {expected_sha}"
+            )
+        payload = envelope["payload"]
+        return payload if isinstance(payload, dict) else None
+
+    def save_progress_tensors(
+        self,
+        progress_key: str,
+        tensors: dict[str, Any],
+        *,
+        version: str | int | None = None,
+    ) -> str:
+        """Atomically persist versioned intra-phase tensors under `edit_checkpoints/` without clobbering prior versions."""
+        norm = normalize_phase_name(progress_key)
+        suffix = f"-v-{version}-{uuid.uuid4().hex[:8]}" if version is not None else f"-{uuid.uuid4().hex[:8]}"
+        filename = f"progress-{norm}{suffix}.safetensors"
+        atomic_write_safetensors(self.root / filename, tensors)
+        return filename
+
+    def prune_progress_tensors(self, progress_key: str, *, keep: str | None = None) -> None:
+        """Remove superseded versioned tensor files for `progress_key`, keeping `keep`."""
+        norm = normalize_phase_name(progress_key)
+        for p in self.root.glob(f"progress-{norm}-*.safetensors"):
+            if keep and p.name == keep:
+                continue
+            try:
+                p.unlink()
+            except OSError:
+                pass
+
+    def load_progress_tensors(
+        self,
+        progress_key: str,
+        *,
+        filename: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Load intra-phase tensors for `progress_key` (preferring the exact versioned `filename`), or None."""
+        norm = normalize_phase_name(progress_key)
+        path = (self.root / str(filename)) if filename else (self.root / f"progress-{norm}.safetensors")
+        if not path.is_file():
+            return None
+        from safetensors.torch import load_file
+
+        return load_file(str(path))
+
+    def clear_progress(self, progress_key: str) -> None:
+        """Remove completed intra-phase progress files and unregister `progress_key` from `state.json`."""
+        norm = normalize_phase_name(progress_key)
+        state = self._state if self._state is not None else self.load_state()
+        if state and isinstance(state.get("in_progress"), dict) and norm in state["in_progress"]:
+            state["in_progress"].pop(norm, None)
+            state["updated_at"] = _utc_now()
+            atomic_write_json(self.state_path, state)
+        for suffix in (".json", ".safetensors"):
+            p = self.root / f"progress-{norm}{suffix}"
+            try:
+                if p.is_file():
+                    p.unlink()
+            except OSError:
+                pass
+        self.prune_progress_tensors(progress_key, keep=None)
 
     def mark_completed(self) -> None:
         state = self._ensure_state()
