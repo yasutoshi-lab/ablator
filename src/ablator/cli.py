@@ -625,6 +625,8 @@ def _local_base_fingerprint(
                         break
                     h.update(chunk)
         return h.hexdigest()
+    if model is None or not hasattr(model, "state_dict"):
+        return None
     for name, param in sorted(model.state_dict().items()):
         t = param.detach().to("cpu").contiguous()
         h.update(name.encode("utf-8"))
