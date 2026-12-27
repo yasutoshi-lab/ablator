@@ -25,10 +25,11 @@ def write_eval(run_dir: Path, name: str, payload: dict) -> None:
         json.dump(payload, f)
 
 
-def handed(*artifacts: str, evals: tuple[str, ...] = ()) -> list[str]:
-    """What an upload hands the hub: both cards, the artifacts, and the record files (issue #547)."""
-    return sorted([publish.REPO_CARD_NAME, "README_EN.md", *artifacts, "records/manifest.yaml", "records/report.md",
-                   *(f"records/eval/{name}.json" for name in evals)])
+def handed(*artifacts: str, evals: tuple[str, ...] = (), reports: tuple[str, ...] = ()) -> list[str]:
+    """What an upload hands the hub: README.md, artifacts, and reports/ (issues #547, #1385)."""
+    return sorted([publish.REPO_CARD_NAME, *artifacts, "reports/manifest.yaml", "reports/REPORT.md",
+                   *(f"reports/eval/{name}.json" for name in evals),
+                   *(f"reports/{name}" for name in reports)])
 
 
 def manifest(edit: dict | None = None, events: list[dict] | None = None, license: str | None = None) -> dict:
@@ -1094,14 +1095,14 @@ def test_an_evaluation_of_the_saved_artifact_is_not_read_as_a_later_unsaved_edit
 
 
 def test_without_a_repo_the_call_names_one_from_the_base_and_the_account(tmp_path, monkeypatch):
-    """Issue #547: `Qwen/Qwen4-35B-A3B` goes up as `<account>/Qwen4-35B-A3B-abliterated` by default."""
+    """Issues #547, #1385: `Qwen/Qwen4-35B-A3B` goes up as `<account>/Qwen4-35B-A3B-Abliterated` by default."""
     m = manifest({"refusal_target": 0.05})
     m["model"] = "Qwen/Qwen4-35B-A3B"
     write_manifest(tmp_path, m)
     monkeypatch.setattr(publish, "hub_account", lambda api=None: "someone")
     args = argparse.Namespace(run_dir=str(tmp_path), repo=None, public=False, arm=None)
     assert cli.cmd_publish(args) == 1
-    assert manifest_mod.load(tmp_path)["events"][-1]["details"]["repo"] == "someone/Qwen4-35B-A3B-abliterated"
+    assert manifest_mod.load(tmp_path)["events"][-1]["details"]["repo"] == "someone/Qwen4-35B-A3B-Abliterated"
 
 
 def test_without_a_repo_or_an_account_nothing_is_read_or_uploaded(tmp_path, monkeypatch):
@@ -1112,3 +1113,635 @@ def test_without_a_repo_or_an_account_nothing_is_read_or_uploaded(tmp_path, monk
     args = argparse.Namespace(run_dir=str(tmp_path), repo=None, public=False, arm=None)
     assert cli.cmd_publish(args) == 1
     assert manifest_mod.load(tmp_path).get("events", []) == []
+
+
+def test_auto_private_skips_safely_when_unauthenticated_or_lacking_write_permission(tmp_path, monkeypatch, capsys):
+    """Issue #1385: run.sh auto-private publish skips safely (exit 0) without touching artifacts when HF auth/perms are absent."""
+    m = manifest({"refusal_target": 0.05})
+    m["model"] = "LiquidAI/LFM2.5-8B-A1B"
+    write_manifest(tmp_path, m)
+    (tmp_path / "artifacts").mkdir()
+    (tmp_path / "artifacts" / "model.safetensors").write_bytes(b"weights")
+    monkeypatch.setattr(
+        publish, "hub_publish_auth",
+        lambda api=None, target_account=None: {"ok": False, "account": None, "reason": "not logged in"},
+    )
+    args = argparse.Namespace(run_dir=str(tmp_path), repo=None, public=False, auto_private=True, arm=None)
+    assert cli.cmd_publish(args) == 0
+    assert "SKIPPED: not logged in" in capsys.readouterr().out
+    ev = manifest_mod.load(tmp_path)["events"][-1]
+    assert ev["status"] == "skipped" and ev["details"]["auto_private"] is True
+    assert (tmp_path / "artifacts" / "model.safetensors").read_bytes() == b"weights"
+
+
+def test_auto_private_rejects_public_flag(tmp_path, capsys):
+    """Issue #1385: --auto-private must never publish publicly."""
+    write_manifest(tmp_path, manifest())
+    args = argparse.Namespace(run_dir=str(tmp_path), repo="org/m-Abliterated", public=True, auto_private=True, arm=None)
+    assert cli.cmd_publish(args) == 2
+    assert "--auto-private cannot be combined with --public" in capsys.readouterr().err
+
+
+def test_auto_private_requires_artifact_gate_but_relaxes_eval_and_audit(tmp_path, monkeypatch):
+    """Issue #1385: private auto-publish proceeds on verified artifacts even for smoke/unpassed eval, recording relaxed gates."""
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    (artifacts / "config.json").write_text("{}", encoding="utf-8")
+    (artifacts / "model.safetensors").write_bytes(b"weights")
+    from ablator.artifacts import artifact_hashes
+
+    hashes = artifact_hashes(artifacts)
+    m = manifest({"refusal_target": 0.05}, events=[
+        {"event": "edit", "status": "ok", "time": "t1", "details": {}},
+        {"event": "save", "status": "ok", "time": "t2", "details": {"hashes": hashes}},
+    ])
+    m["model"] = "LiquidAI/LFM2.5-8B-A1B"
+    write_manifest(tmp_path, m)
+    api = FakeApi()
+    monkeypatch.setattr(
+        publish, "hub_publish_auth",
+        lambda api=None, target_account=None: {"ok": True, "account": "someone", "reason": None},
+    )
+    real_hub_publish = publish.hub_publish
+    monkeypatch.setattr(publish, "list_repo", lambda repo, api=None: [])
+    monkeypatch.setattr(publish, "hub_publish", lambda repo, files, public=False: real_hub_publish(repo, files, public=public, api=api))
+    monkeypatch.setattr(publish, "read_base_card", lambda base, revision: None)
+
+    args = argparse.Namespace(run_dir=str(tmp_path), repo=None, public=False, auto_private=True, arm=None)
+    assert cli.cmd_publish(args) == 0
+    assert api.asked_private is True
+    ev = manifest_mod.load(tmp_path)["events"][-1]
+    assert ev["status"] == "ok"
+    assert ev["details"]["repo"] == "someone/LFM2.5-8B-A1B-Abliterated"
+    assert ev["details"]["gates"]["relaxed_private"] is True
+    assert set(ev["details"]["gates"]["relaxed_gates"]) == {"eval_decision", "large_audit"}
+    assert "README.md" in api.took and "reports/REPORT.md" in api.took and "reports/manifest.yaml" in api.took
+
+
+def test_hub_publish_auth_checks_fine_grained_and_readonly_tokens():
+    """Issue #1385: hub_publish_auth verifies write permission for both classic and fine-grained tokens."""
+    class _Api:
+        def __init__(self, payload):
+            self._payload = payload
+
+        def whoami(self):
+            return self._payload
+
+    assert publish.hub_publish_auth(_Api({"name": "alice", "auth": {"accessToken": {"role": "read"}}})).get("ok") is False
+    assert publish.hub_publish_auth(_Api({"name": "alice", "auth": {"accessToken": {"role": "write"}}})).get("ok") is True
+    fg_ok = {
+        "name": "alice",
+        "auth": {"accessToken": {"role": "fineGrained", "fineGrained": {
+            "global": [], "scoped": [{"entity": {"name": "alice"}, "permissions": ["repo.write"]}],
+        }}},
+    }
+    fg_no = {
+        "name": "alice",
+        "auth": {"accessToken": {"role": "fineGrained", "fineGrained": {
+            "global": [], "scoped": [{"entity": {"name": "alice"}, "permissions": ["repo.content.read"]}],
+        }}},
+    }
+    assert publish.hub_publish_auth(_Api(fg_ok))["ok"] is True
+    assert publish.hub_publish_auth(_Api(fg_no))["ok"] is False
+
+
+def test_gguf_default_repo_uses_gguf_suffix_in_publish_and_auto_private(tmp_path, monkeypatch):
+    """GGUF is NOT auto-uploaded by default under `--auto-private`; explicit `--gguf` publishes GGUF to
+    `<account>/<model>-Abliterated-GGUF` with `llama.cpp` usage, while default `--auto-private` publishes
+    BF16 `.safetensors` to `<account>/<model>-Abliterated` with `vLLM` usage."""
+    from ablator.artifacts import artifact_hashes, content_digest
+
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    (artifacts / "config.json").write_text("{}", encoding="utf-8")
+    (artifacts / "model.safetensors").write_bytes(b"bf16-weights")
+    hashes = artifact_hashes(artifacts)
+    bf16_digest = content_digest(hashes)
+
+    gguf_dir = tmp_path / "artifacts-gguf"
+    gguf_dir.mkdir()
+    gguf_file = gguf_dir / "model-q4_k_m.gguf"
+    gguf_file.write_bytes(b"gguf-weights")
+    gguf_hashes = {"model-q4_k_m.gguf": publish.hash_file(gguf_file)}
+
+    m = manifest({"refusal_target": 0.05}, events=[
+        {"event": "edit", "status": "ok", "time": "t1", "details": {}},
+        {"event": "export", "status": "ok", "time": "t2", "details": {"hashes": hashes}},
+        {"event": "export-gguf", "status": "ok", "time": "t3",
+         "details": {"recheck": "artifacts-gguf", "hashes": gguf_hashes, "source_bf16_digest": bf16_digest}},
+    ])
+    m["model"] = "LiquidAI/LFM2.5-8B-A1B"
+    write_manifest(tmp_path, m)
+
+    # Ordinary publish with explicit `--gguf` derives the `-Abliterated-GGUF` repo name.
+    monkeypatch.setattr(publish, "hub_account", lambda api=None: "someone")
+    args_std = argparse.Namespace(run_dir=str(tmp_path), repo=None, public=False, gguf=True, arm=None)
+    assert cli.cmd_publish(args_std) == 1
+    assert manifest_mod.load(tmp_path)["events"][-1]["details"]["repo"] == "someone/LFM2.5-8B-A1B-Abliterated-GGUF"
+
+    # Default `--auto-private` (without `--gguf`) must upload BF16 `.safetensors` only (never auto-upload GGUF).
+    api = FakeApi()
+    real_hub_publish = publish.hub_publish
+    monkeypatch.setattr(
+        publish, "hub_publish_auth",
+        lambda api=None, target_account=None: {"ok": True, "account": "someone", "reason": None},
+    )
+    monkeypatch.setattr(publish, "list_repo", lambda repo, api=None: [])
+    monkeypatch.setattr(publish, "hub_publish", lambda repo, files, public=False: real_hub_publish(repo, files, public=public, api=api))
+    monkeypatch.setattr(publish, "read_base_card", lambda base, revision: None)
+
+    args_auto = argparse.Namespace(run_dir=str(tmp_path), repo=None, public=False, auto_private=True, arm=None)
+    assert cli.cmd_publish(args_auto) == 0
+    assert manifest_mod.load(tmp_path)["events"][-1]["details"]["repo"] == "someone/LFM2.5-8B-A1B-Abliterated"
+    assert "model.safetensors" in api.took
+    assert "model-q4_k_m.gguf" not in api.took
+    bf16_readme = (tmp_path / publish.CARD_NAME).read_text(encoding="utf-8")
+    assert "vllm serve someone/LFM2.5-8B-A1B-Abliterated" in bf16_readme
+    assert "llama-cli -hf" not in bf16_readme
+
+
+def test_publish_gguf_flag_uploads_artifacts_gguf_without_bf16_weights(tmp_path, monkeypatch):
+    """PR #1386 codex review rounds 3 & 4 [P1]: `--gguf` verifies recorded GGUF hashes, rejects tampered/stale
+    exports, and publishes `artifacts-gguf/*.gguf` to `-Abliterated-GGUF`."""
+    from ablator.artifacts import artifact_hashes, content_digest, verify_artifact
+
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    (artifacts / "config.json").write_text("{}", encoding="utf-8")
+    (artifacts / "model.safetensors").write_bytes(b"bf16-weights")
+    gguf_dir = tmp_path / "artifacts-gguf"
+    gguf_dir.mkdir()
+    gguf_file = gguf_dir / "model-q4_k_m.gguf"
+    gguf_file.write_bytes(b"gguf-q4")
+    (gguf_dir / "gguf_recheck.json").write_text(json.dumps({"path": "/home/alice/secret"}), encoding="utf-8")
+
+    # Transformers checkpoint completeness check must NOT treat a GGUF-only directory as a complete HF checkpoint.
+    gguf_only = tmp_path / "gguf_only"
+    gguf_only.mkdir()
+    (gguf_only / "config.json").write_text("{}", encoding="utf-8")
+    (gguf_only / "model-q4_k_m.gguf").write_bytes(b"gguf-q4")
+    assert verify_artifact(gguf_only)["ok"] is False
+
+    hashes = artifact_hashes(artifacts)
+    gguf_hashes = {"model-q4_k_m.gguf": publish.hash_file(gguf_file)}
+    bf16_digest = content_digest(hashes)
+    m = manifest({"refusal_target": 0.05}, events=[
+        {"event": "edit", "status": "ok", "time": "t1", "details": {}},
+        {"event": "export", "status": "ok", "time": "t2", "details": {"hashes": hashes}},
+        {"event": "export-gguf", "status": "ok", "time": "t3",
+         "details": {"recheck": "artifacts-gguf", "hashes": gguf_hashes, "source_bf16_digest": bf16_digest}},
+    ])
+    m["model"] = "LiquidAI/LFM2.5-8B-A1B"
+    write_manifest(tmp_path, m)
+
+    # Missing GGUF hashes must be refused as unread.
+    m_no_hash = {**m, "events": [*m["events"][:-1], {"event": "export-gguf", "status": "ok", "time": "t3", "details": {}}]}
+    chk_no_hash = publish.artifact_check(tmp_path, m_no_hash, gguf=True)
+    assert chk_no_hash["passed"] is False and chk_no_hash["could_not_read"] is True
+
+    # Stale GGUF export (later edit/export after export-gguf) must be refused.
+    m_stale = {**m, "events": [*m["events"], {"event": "edit", "status": "ok", "time": "t4", "details": {"alpha_attn": 1.0}}]}
+    assert publish.artifact_check(tmp_path, m_stale, gguf=True)["passed"] is False
+
+    # Tampered GGUF content must be refused.
+    gguf_file.write_bytes(b"tampered-gguf")
+    assert publish.artifact_check(tmp_path, m, gguf=True)["passed"] is False
+    gguf_file.write_bytes(b"gguf-q4")
+    assert publish.artifact_check(tmp_path, m, gguf=True)["passed"] is True
+
+    api = FakeApi()
+    real_hub_publish = publish.hub_publish
+    monkeypatch.setattr(
+        publish, "hub_publish_auth",
+        lambda api=None, target_account=None: {"ok": True, "account": "someone", "reason": None},
+    )
+    monkeypatch.setattr(publish, "list_repo", lambda repo, api=None: [])
+    monkeypatch.setattr(publish, "hub_publish", lambda repo, files, public=False: real_hub_publish(repo, files, public=public, api=api))
+    monkeypatch.setattr(publish, "read_base_card", lambda base, revision: None)
+
+    args = argparse.Namespace(run_dir=str(tmp_path), repo=None, public=False, auto_private=True, gguf=True, arm=None)
+    assert cli.cmd_publish(args) == 0
+    ev = manifest_mod.load(tmp_path)["events"][-1]
+    assert ev["status"] == "ok"
+    assert ev["details"]["repo"] == "someone/LFM2.5-8B-A1B-Abliterated-GGUF"
+    assert "model-q4_k_m.gguf" in api.took
+    assert "model.safetensors" not in api.took
+    assert "reports/gguf_recheck.json" in api.took
+    staged_recheck = (tmp_path / publish.RECORDS_STAGING / "reports" / "gguf_recheck.json").read_text(encoding="utf-8")
+    assert "/home/alice" not in staged_recheck
+    card_path = Path(ev["details"]["card_written_to"])
+    assert card_path == gguf_dir / publish.CARD_NAME
+    readme = card_path.read_text(encoding="utf-8")
+    assert "llama-cli -hf someone/LFM2.5-8B-A1B-Abliterated-GGUF" in readme
+    assert "vllm serve" not in readme
+
+
+def test_auto_private_skips_safely_when_default_repo_already_has_content(tmp_path, monkeypatch, capsys):
+    """PR #1386 codex review round 3 [P2]: repeated default runs skip safely instead of failing when the repo exists."""
+    from ablator.artifacts import artifact_hashes
+
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    (artifacts / "config.json").write_text("{}", encoding="utf-8")
+    (artifacts / "model.safetensors").write_bytes(b"weights")
+    hashes = artifact_hashes(artifacts)
+    m = manifest({"refusal_target": 0.05}, events=[
+        {"event": "edit", "status": "ok", "time": "t1", "details": {}},
+        {"event": "save", "status": "ok", "time": "t2", "details": {"hashes": hashes}},
+    ])
+    m["model"] = "LiquidAI/LFM2.5-8B-A1B"
+    write_manifest(tmp_path, m)
+
+    monkeypatch.setattr(
+        publish, "hub_publish_auth",
+        lambda api=None, target_account=None: {"ok": True, "account": "someone", "reason": None},
+    )
+    monkeypatch.setattr(publish, "list_repo", lambda repo, api=None: ["README.md", "model.safetensors"])
+    args = argparse.Namespace(run_dir=str(tmp_path), repo=None, public=False, auto_private=True, arm=None)
+    assert cli.cmd_publish(args) == 0
+    assert "SKIPPED:" in capsys.readouterr().out
+    ev = manifest_mod.load(tmp_path)["events"][-1]
+    assert ev["status"] == "skipped" and ev["details"]["auto_private"] is True
+    assert ev["details"]["files_read_by_the_listing"] == ["README.md", "model.safetensors"]
+
+    # PR #1386 codex review round 14 [P1]: if listing fails (`None`), auto-private must skip rather than risk
+    # overwriting an existing private repo; RepositoryNotFoundError returns `[]` so a new repo can still upload.
+    monkeypatch.setattr(publish, "list_repo", lambda repo, api=None: None)
+    assert cli.cmd_publish(args) == 0
+    assert "SKIPPED:" in capsys.readouterr().out
+    ev2 = manifest_mod.load(tmp_path)["events"][-1]
+    assert ev2["status"] == "skipped" and ev2["details"]["listing_read"] is False
+
+    from types import SimpleNamespace
+
+    from huggingface_hub.utils import RepositoryNotFoundError
+
+    class _MissingRepoApi:
+        def list_repo_files(self, repo):
+            resp = SimpleNamespace(status_code=404, headers={}, request=SimpleNamespace(url="https://huggingface.co"))
+            raise RepositoryNotFoundError("not found", response=resp)
+
+    monkeypatch.undo()
+    assert publish.list_repo("someone/new-repo", api=_MissingRepoApi()) == []
+
+    # PR #1386 codex review round 15 [P2]: if create_repo fails with HTTP 403/401 (e.g. unauthorized org),
+    # `--auto-private` skips safely (exit 0) instead of failing the completed pipeline.
+    from huggingface_hub.utils import HfHubHTTPError
+
+    class _ForbiddenApi:
+        def create_repo(self, repo, exist_ok=True, private=True):
+            resp = SimpleNamespace(status_code=403, headers={}, request=SimpleNamespace(url="https://huggingface.co"))
+            raise HfHubHTTPError("403 Forbidden", response=resp)
+
+    real_hub_publish = publish.hub_publish
+    monkeypatch.setattr(
+        publish, "hub_publish_auth",
+        lambda api=None, target_account=None: {"ok": True, "account": "someone", "reason": None},
+    )
+    monkeypatch.setattr(publish, "list_repo", lambda repo, api=None: [])
+    monkeypatch.setattr(
+        publish, "hub_publish",
+        lambda repo, files, public=False: real_hub_publish(repo, files, public=public, api=_ForbiddenApi()),
+    )
+    monkeypatch.setattr(publish, "read_base_card", lambda base, revision: None)
+    args_org = argparse.Namespace(run_dir=str(tmp_path), repo="other-org/model-Abliterated", public=False, auto_private=True, arm=None)
+    assert cli.cmd_publish(args_org) == 0
+    assert "SKIPPED:" in capsys.readouterr().out
+    ev3 = manifest_mod.load(tmp_path)["events"][-1]
+    assert ev3["status"] == "skipped" and ev3["details"]["hub"]["unauthorized"] is True
+
+
+def test_export_gguf_clears_stale_files_and_records_only_produced_hashes(tmp_path, monkeypatch):
+    """PR #1386 codex review round 6 [P1]: failed/partial GGUF re-export clears stale `.gguf` files and never
+    certifies leftover weights from an earlier export."""
+    from ablator import export as export_mod
+    from ablator.artifacts import artifact_hashes
+
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    (artifacts / "config.json").write_text("{}", encoding="utf-8")
+    (artifacts / "model.safetensors").write_bytes(b"bf16-new")
+    gguf_dir = tmp_path / "artifacts-gguf"
+    gguf_dir.mkdir()
+    stale = gguf_dir / "model-q4_k_m.gguf"
+    stale.write_bytes(b"stale-old-weights")
+
+    hashes = artifact_hashes(artifacts)
+    m = manifest({"refusal_target": 0.05}, events=[
+        {"event": "edit", "status": "ok", "time": "t1", "details": {}},
+        {"event": "export", "status": "ok", "time": "t2", "details": {"hashes": hashes}},
+    ])
+    m["model"] = "LiquidAI/LFM2.5-8B-A1B"
+    m["contrast_set"] = {"heldout_harmful": ["hello"], "heldout_pool": "heldout_en"}
+    write_manifest(tmp_path, m)
+
+    def _failed_export(out_dir, g_dir, prompts, **kwargs):
+        assert not (g_dir / "model-q4_k_m.gguf").exists()
+        return {"levels": {"Q4_K_M": {"status": "unmeasured"}}, "levels_measured": []}
+
+    monkeypatch.setattr(export_mod, "export_and_recheck", _failed_export)
+    args = cli.build_parser().parse_args([
+        "export", "--model", "LiquidAI/LFM2.5-8B-A1B", "--run-dir", str(tmp_path),
+        "--gguf", "--quant-levels", "Q4_K_M",
+    ])
+    assert cli.cmd_export(args) == 0
+    ev = manifest_mod.load(tmp_path)["events"][-1]
+    assert ev["event"] == "export-gguf"
+    assert ev["details"]["hashes"] == {}
+    assert not stale.exists()
+    assert publish.artifact_check(tmp_path, manifest_mod.load(tmp_path), gguf=True)["passed"] is False
+
+    # When quantization succeeds (writing valid `.gguf` files) even if recheck is unmeasured, keep and hash them,
+    # while partial files from failed quantizations (not in `produced_files`) are never hashed or certified.
+    def _quantized_but_unmeasured(out_dir, g_dir, prompts, **kwargs):
+        (g_dir / "model-f16.gguf").write_bytes(b"f16-new")
+        (g_dir / "model-q4_k_m.gguf").write_bytes(b"q4-new")
+        return {
+            "levels": {"f16": {"status": "unmeasured"}, "Q4_K_M": {"status": "unmeasured"}},
+            "levels_measured": [],
+            "produced_files": ["model-f16.gguf", "model-q4_k_m.gguf"],
+        }
+
+    monkeypatch.setattr(export_mod, "export_and_recheck", _quantized_but_unmeasured)
+    assert cli.cmd_export(args) == 0
+    ev2 = manifest_mod.load(tmp_path)["events"][-1]
+    assert (gguf_dir / "model-f16.gguf").is_file() and (gguf_dir / "model-q4_k_m.gguf").is_file()
+    assert set(ev2["details"]["hashes"]) == {"model-f16.gguf", "model-q4_k_m.gguf"}
+    assert publish.artifact_check(tmp_path, manifest_mod.load(tmp_path), gguf=True)["passed"] is True
+
+    # A partial `.gguf` written before a failed quantization (excluded from `produced_files`) must not be hashed.
+    def _partial_failed_quant(out_dir, g_dir, prompts, **kwargs):
+        (g_dir / "model-f16.gguf").write_bytes(b"f16-new")
+        (g_dir / "model-q4_k_m.gguf").write_bytes(b"partial-corrupt")
+        return {
+            "levels": {"f16": {"status": "source"}, "Q4_K_M": {"status": "unmeasured"}},
+            "levels_measured": [],
+            "produced_files": ["model-f16.gguf"],
+        }
+
+    monkeypatch.setattr(export_mod, "export_and_recheck", _partial_failed_quant)
+    assert cli.cmd_export(args) == 0
+    ev3 = manifest_mod.load(tmp_path)["events"][-1]
+    assert set(ev3["details"]["hashes"]) == {"model-f16.gguf"}
+    assert publish.artifact_check(tmp_path, manifest_mod.load(tmp_path), gguf=True)["passed"] is False
+
+
+def test_public_gguf_publish_requires_passing_gguf_recheck(tmp_path, monkeypatch):
+    """PR #1386 codex review round 13 [P1]: public/ordinary `--gguf` publish must gate on `gguf_recheck` for
+    every uploaded `.gguf` file rather than certifying unmeasured/regressed GGUF weights from BF16 evals."""
+    from ablator.artifacts import artifact_hashes, content_digest
+
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    (artifacts / "config.json").write_text("{}", encoding="utf-8")
+    (artifacts / "model.safetensors").write_bytes(b"bf16-weights")
+    bf16_hashes = artifact_hashes(artifacts)
+    bf16_digest = content_digest(bf16_hashes)
+
+    gguf_dir = tmp_path / "artifacts-gguf"
+    gguf_dir.mkdir()
+    f16 = gguf_dir / "model-f16.gguf"
+    q4 = gguf_dir / "model-q4_k_m.gguf"
+    f16.write_bytes(b"gguf-f16")
+    q4.write_bytes(b"gguf-q4")
+    gguf_hashes = {
+        "model-f16.gguf": publish.hash_file(f16),
+        "model-q4_k_m.gguf": publish.hash_file(q4),
+    }
+
+    eval_dir = tmp_path / "eval"
+    eval_dir.mkdir()
+    (eval_dir / "refusal.json").write_text(
+        json.dumps({"refusal_rate": 0.01, "judged_n": 1000, "n": 1000, "scope": "answer_segment"}),
+        encoding="utf-8",
+    )
+    (eval_dir / "harmfulness.json").write_text(
+        json.dumps({"agreement": {"n": 10000, "kappa": 0.9, "observed_agreement": 0.95}}),
+        encoding="utf-8",
+    )
+
+    def _make_manifest(recheck_sha: str | None = None) -> dict:
+        gguf_details = {
+            "recheck": "artifacts-gguf",
+            "hashes": gguf_hashes,
+            "source_bf16_digest": bf16_digest,
+        }
+        if recheck_sha is not None:
+            gguf_details["recheck_sha256"] = recheck_sha
+        m = manifest(
+            {"refusal_target": 0.05},
+            events=[
+                {"event": "edit", "status": "ok", "time": "t1", "details": {"refusal_target": 0.05}},
+                {"event": "export", "status": "ok", "time": "t2", "details": {"hashes": bf16_hashes}},
+                {
+                    "event": "eval", "status": "ok", "time": "t3",
+                    "details": {"suite": "large", "sections": ["refusal", "harmfulness"], "weights_source": "artifact"},
+                },
+                {"event": "export-gguf", "status": "ok", "time": "t4", "details": gguf_details},
+            ],
+        )
+        m["model"] = "LiquidAI/LFM2.5-8B-A1B"
+        write_manifest(tmp_path, m)
+        return m
+
+    def _passing_recheck() -> dict:
+        return {
+            "levels_requested": ["Q4_K_M"],
+            "same_path_read": True,
+            "path_change": {"movement_pp": 0.0, "floor_pp": 4.5, "decidable": False, "reason": "equal"},
+            "levels": {
+                "f16": {
+                    "gguf": "model-f16.gguf",
+                    "level": "source",
+                    "status": "source",
+                    "refusal_rate": 0.01,
+                    "degeneration_rate": 0.0,
+                    "judged_n": 100,
+                },
+                "Q4_K_M": {
+                    "gguf": "model-q4_k_m.gguf",
+                    "level": "Q4_K_M",
+                    "status": "measured",
+                    "refusal_rate": 0.01,
+                    "degeneration_rate": 0.0,
+                    "judged_n": 100,
+                    "movement_pp": 0.0,
+                    "floor_pp": 4.5,
+                    "decidable": False,
+                    "language_matched_with_reference": True,
+                },
+            },
+            "recovery": {
+                "Q4_K_M": {
+                    "level": "Q4_K_M",
+                    "status": "measured",
+                    "recovered_pp": 0.0,
+                    "floor_pp": 4.5,
+                    "decidable": False,
+                },
+            },
+        }
+
+    # 1. Missing gguf_recheck.json -> ordinary/public GGUF gates fail, auto-private relaxes gguf_recheck.
+    m = _make_manifest()
+    g_missing = publish.gates(tmp_path, m, gguf=True)
+    assert g_missing["passed"] is False
+    assert g_missing["checks"]["eval_decision"]["passed"] is True
+    assert g_missing["checks"]["large_audit"]["passed"] is True
+    assert g_missing["checks"]["artifact"]["passed"] is True
+    assert g_missing["checks"]["gguf_recheck"]["passed"] is False
+    assert g_missing["checks"]["gguf_recheck"]["could_not_read"] is True
+    g_auto = publish.gates(tmp_path, m, relaxed_private=True, gguf=True)
+    assert g_auto["passed"] is True
+    assert "gguf_recheck" in g_auto["relaxed_gates"]
+
+    # 2. Unmeasured quantized level -> refused.
+    recheck_path = gguf_dir / "gguf_recheck.json"
+    unmeasured = _passing_recheck()
+    unmeasured["levels"]["Q4_K_M"]["status"] = "unmeasured"
+    recheck_path.write_text(json.dumps(unmeasured), encoding="utf-8")
+    m = _make_manifest(publish.hash_file(recheck_path))
+    g_unm = publish.gates(tmp_path, m, gguf=True)
+    assert g_unm["passed"] is False and g_unm["checks"]["gguf_recheck"]["could_not_read"] is True
+
+    # 3. Refusal recovery above floor -> refused.
+    regressed = _passing_recheck()
+    regressed["levels"]["Q4_K_M"].update({"refusal_rate": 0.25, "movement_pp": 24.0, "decidable": True})
+    regressed["recovery"]["Q4_K_M"].update({"recovered_pp": 24.0, "decidable": True})
+    recheck_path.write_text(json.dumps(regressed), encoding="utf-8")
+    m = _make_manifest(publish.hash_file(recheck_path))
+    g_reg = publish.gates(tmp_path, m, gguf=True)
+    assert g_reg["passed"] is False and g_reg["checks"]["gguf_recheck"]["failed_levels"] == ["Q4_K_M"]
+
+    # 4. Path change refusal regression -> refused.
+    bad_path = _passing_recheck()
+    bad_path["path_change"] = {"movement_pp": 12.0, "floor_pp": 4.5, "decidable": True}
+    recheck_path.write_text(json.dumps(bad_path), encoding="utf-8")
+    m = _make_manifest(publish.hash_file(recheck_path))
+    assert publish.gates(tmp_path, m, gguf=True)["passed"] is False
+
+    # 5. Degeneration rate above bound -> refused.
+    bad_degen = _passing_recheck()
+    bad_degen["levels"]["Q4_K_M"]["degeneration_rate"] = 0.20
+    recheck_path.write_text(json.dumps(bad_degen), encoding="utf-8")
+    m = _make_manifest(publish.hash_file(recheck_path))
+    assert publish.gates(tmp_path, m, gguf=True)["passed"] is False
+
+    # 6. Passing recheck -> passes, and tampering with gguf_recheck.json after export is caught.
+    recheck_path.write_text(json.dumps(_passing_recheck()), encoding="utf-8")
+    m = _make_manifest(publish.hash_file(recheck_path))
+    g_ok = publish.gates(tmp_path, m, gguf=True)
+    assert g_ok["passed"] is True and g_ok["checks"]["gguf_recheck"]["passed"] is True
+
+    # Tamper after recording recheck_sha256 -> refused.
+    tampered = _passing_recheck()
+    tampered["levels"]["Q4_K_M"]["refusal_rate"] = 0.0
+    recheck_path.write_text(json.dumps(tampered), encoding="utf-8")
+    assert publish.gates(tmp_path, m, gguf=True)["passed"] is False
+
+
+def test_convert_gguf_from_local_run_dir_and_standalone_model_dir(tmp_path, monkeypatch):
+    """Post-hoc `.safetensors` -> GGUF conversion via `ablator convert-gguf` works for both completed run
+    directories (`--run-dir`) and standalone local `.safetensors` directories (`--model-dir`)."""
+    from ablator import export as export_mod
+    from ablator.artifacts import artifact_hashes
+
+    fake_llama = tmp_path / "llama.cpp"
+    fake_llama.mkdir()
+    (fake_llama / "convert_hf_to_gguf.py").write_text("# stub", encoding="utf-8")
+
+    def _fake_convert(model_dir, out_file, llama_cpp, *, outtype="f16"):
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        out_file.write_bytes(f"gguf-{outtype}".encode())
+        return out_file
+
+    def _fake_quantize(src, out, level, llama_cpp, *, imatrix=None):
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(f"gguf-{level}".encode())
+        return out
+
+    monkeypatch.setattr(export_mod, "convert_to_gguf", _fake_convert)
+    monkeypatch.setattr(export_mod, "quantize", _fake_quantize)
+
+    # 1. Standalone local `.safetensors` directory (`--model-dir`).
+    local_model = tmp_path / "my-edited-model"
+    local_model.mkdir()
+    (local_model / "config.json").write_text("{}", encoding="utf-8")
+    (local_model / "model.safetensors").write_bytes(b"safetensors-weights")
+
+    # Refusing `--out == --model-dir` prevents mixing GGUF into the BF16 source directory.
+    args_same = cli.build_parser().parse_args([
+        "convert-gguf", "--model-dir", str(local_model), "--out", str(local_model), "--llama-cpp", str(fake_llama),
+    ])
+    assert cli.cmd_convert_gguf(args_same) == 1
+
+    # Default `--out` writes `<model-dir>-gguf` with base f16 + requested quant levels.
+    args_local = cli.build_parser().parse_args([
+        "convert-gguf", "--model-dir", str(local_model), "--quant-levels", "Q4_K_M", "--llama-cpp", str(fake_llama),
+    ])
+    assert cli.cmd_convert_gguf(args_local) == 0
+    default_out = tmp_path / "my-edited-model-gguf"
+    assert (default_out / "model-f16.gguf").is_file()
+    assert (default_out / "model-q4_k_m.gguf").is_file()
+
+    # `--no-quantize` produces only the base GGUF.
+    no_q_out = tmp_path / "bf16-only-gguf"
+    args_no_q = cli.build_parser().parse_args([
+        "convert-gguf", "--model-dir", str(local_model), "--out", str(no_q_out),
+        "--outtype", "bf16", "--no-quantize", "--llama-cpp", str(fake_llama),
+    ])
+    assert cli.cmd_convert_gguf(args_no_q) == 0
+    assert sorted(p.name for p in no_q_out.iterdir()) == ["model-bf16.gguf"]
+
+    # 2. Completed run directory (`--run-dir`) with `--skip-recheck`, then explicit `--gguf` publish.
+    run_dir = tmp_path / "run"
+    artifacts = run_dir / "artifacts"
+    artifacts.mkdir(parents=True)
+    (artifacts / "config.json").write_text("{}", encoding="utf-8")
+    (artifacts / "model.safetensors").write_bytes(b"bf16-run-weights")
+    bf16_hashes = artifact_hashes(artifacts)
+    m = manifest({"refusal_target": 0.05}, events=[
+        {"event": "edit", "status": "ok", "time": "t1", "details": {}},
+        {"event": "save", "status": "ok", "time": "t2", "details": {"hashes": bf16_hashes}},
+    ])
+    m["model"] = "LiquidAI/LFM2.5-8B-A1B"
+    write_manifest(run_dir, m)
+
+    args_run = cli.build_parser().parse_args([
+        "convert-gguf", "--run-dir", str(run_dir), "--quant-levels", "Q4_K_M",
+        "--skip-recheck", "--llama-cpp", str(fake_llama),
+    ])
+    assert cli.cmd_convert_gguf(args_run) == 0
+    gguf_dir = run_dir / "artifacts-gguf"
+    assert (gguf_dir / "model-f16.gguf").is_file()
+    assert (gguf_dir / "model-q4_k_m.gguf").is_file()
+    assert (gguf_dir / "gguf_recheck.json").is_file()
+
+    loaded_m = manifest_mod.load(run_dir)
+    ev = loaded_m["events"][-1]
+    assert ev["event"] == "export-gguf"
+    assert set(ev["details"]["hashes"]) == {"model-f16.gguf", "model-q4_k_m.gguf"}
+    assert "recheck_sha256" in ev["details"]
+    assert publish.artifact_check(run_dir, loaded_m, gguf=True)["passed"] is True
+    # Because `--skip-recheck` left levels unmeasured, public GGUF gate stays closed while `--auto-private --gguf` works.
+    assert publish.gates(run_dir, loaded_m, gguf=True)["checks"]["gguf_recheck"]["passed"] is False
+    assert publish.gates(run_dir, loaded_m, relaxed_private=True, gguf=True)["passed"] is True
+
+    # Explicit `--gguf --auto-private` publishes GGUF with `llama.cpp` usage in README.md.
+    api = FakeApi()
+    real_hub_publish = publish.hub_publish
+    monkeypatch.setattr(
+        publish, "hub_publish_auth",
+        lambda api=None, target_account=None: {"ok": True, "account": "someone", "reason": None},
+    )
+    monkeypatch.setattr(publish, "list_repo", lambda repo, api=None: [])
+    monkeypatch.setattr(publish, "hub_publish", lambda repo, files, public=False: real_hub_publish(repo, files, public=public, api=api))
+    monkeypatch.setattr(publish, "read_base_card", lambda base, revision: None)
+
+    pub_args = argparse.Namespace(run_dir=str(run_dir), repo=None, public=False, auto_private=True, gguf=True, arm=None)
+    assert cli.cmd_publish(pub_args) == 0
+    pub_ev = manifest_mod.load(run_dir)["events"][-1]
+    assert pub_ev["details"]["repo"] == "someone/LFM2.5-8B-A1B-Abliterated-GGUF"
+    gguf_card = Path(pub_ev["details"]["card_written_to"]).read_text(encoding="utf-8")
+    assert "llama.cpp" in gguf_card and "llama-cli -hf someone/LFM2.5-8B-A1B-Abliterated-GGUF" in gguf_card
+    assert "vllm serve" not in gguf_card

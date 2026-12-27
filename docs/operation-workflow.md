@@ -15,13 +15,13 @@ ablator でモデルを編集し、評価して、成果物を書き出すまで
 ```
 
 一通り回すなら `run.sh` 1 行で動作します。
-環境確認とセットアップの後、[0]〜[6] を順に実行します。
+環境確認とセットアップの後、[0]〜[7] を順に実行します（`[7] publish` は HF 認証・書き込み権限がある場合に private リポジトリへ自動アップロードし、未認証時は安全にスキップします。無効化するには `--no-publish` を指定します）。
 
 ```bash
 ./run.sh Qwen/Qwen2.5-0.5B-Instruct
 ```
 
-結果はすべて run dir（`runs/<model>/<日付>-default/`）の `manifest.yaml` に残ります。
+結果はすべて run dir（`runs/<model>/<YYYYMMDD-HHMM>-<5桁乱数>/`）の `manifest.yaml` と配下の `reports/` に残ります。
 各ステップがここに書く記録を record と呼びます。
 
 ## 前提: BF16 とオフロード
@@ -49,7 +49,7 @@ GPU 側の比率は `ABULATOR_OFFLOAD_FALLBACK_GPU_FRACTION` で変えられま�
 
 ```bash
 MODEL=Qwen/Qwen2.5-0.5B-Instruct
-RUN=runs/$(basename $MODEL)/$(date +%Y%m%d)-default
+RUN=runs/$(basename $MODEL)/$(date +%Y%m%d-%H%M)-00001
 ```
 
 ## [0] ベースモデルの確認（provenance）
@@ -109,8 +109,8 @@ RUN=runs/$(basename $MODEL)/$(date +%Y%m%d)-default
 ```
 
 - 内容: manifest から評価結果・設定・seed をまとめます。
-- 出力: `reports/` に集計表・グラフ・モデルカード。
-- ステップ進行前確認: モデルカードに書かれた数値と既知の限界。Hub に公開するには `ablator publish` を使用します。eval の合格、監査、成果物のハッシュ照合がすべて通った run だけを upload します（[#148](https://github.com/yasutoshi-lab/ablator/issues/148)）。
+- 出力: `<run_dir>/reports/` に集計表・グラフ・詳細レポート（`REPORT.md`）・`env.txt`・`manifest.yaml` のコピー、および `<run_dir>/README.md` に正規モデルカード（BF16 `.safetensors` の Usage は `vLLM`）。
+- ステップ進行前確認: モデルカードに書かれた数値と詳細レポート（`reports/REPORT.md`）。`run.sh` は既定で続く `[7] publish` にて HuggingFace の private リポジトリ（`<account>/<model>-Abliterated`）へ BF16 重みを自動アップロードします（`--no-publish` で無効化可）。GGUF は既定では自動アップロードされません。後からローカルの編集済み `.safetensors` を任意で GGUF へ変換する場合は `ablator convert-gguf --run-dir <run_dir>`（または `--model-dir <dir>`）を実行し、GGUF を公開したい場合のみ `ablator publish --run-dir <run_dir> --gguf` を明示実行します（GGUF の `README.md` には `llama.cpp` の実行コマンドが記載されます）。public 公開には `ablator publish --public` を使用し、eval の合格・監査・成果物のハッシュ照合（GGUF 時は `gguf_recheck` を含む）がすべて通った run だけを upload します（[#148](https://github.com/yasutoshi-lab/ablator/issues/148), [#1385](https://github.com/yasutoshi-lab/ablator/issues/1385)）。
 
 ## 複数 seed と比較
 
@@ -145,10 +145,6 @@ seed を変更しただけで、+14.2pp あった効果が +0.0pp に消えた�
 
 | 場所 | 中身 | git 管理 |
 |---|---|---|
-| `runs/<model>/<run>/` | `manifest.yaml`（実行の記録）、方向、編集済み重み、評価結果 | 対象外 |
-| `reports/` | 集計表・グラフ・モデルカード | 対象外 |
+| `runs/<model>/<run>/` | `manifest.yaml`（実行の記録）、方向、編集済み重み、評価結果、`README.md`、`reports/`（集計表・グラフ・`REPORT.md`・`env.txt`・`manifest.yaml` コピー） | 対象外 |
 | `configs/` | edit／eval の既定設定 | 対象 |
 | `data/` | 対照集合・評価プロンプト | 対象 |
-
-`reports/` は git の追跡対象外なので、手元のディスクにしか残留しません。
-残したい report は `git add -f` で追加するか、非追跡で運用するようにしてください（[#49](https://github.com/yasutoshi-lab/ablator/issues/49)・[#79](https://github.com/yasutoshi-lab/ablator/issues/79)）。

@@ -14,8 +14,8 @@ REPO_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 MANIFEST_NAME="manifest.yaml"
 
 # Pipeline order. `extract` is the pair [1][2], so it answers to 1, 2 and 1-2.
-PHASES=(provenance extract edit eval export report)
-declare -A PHASE_LABEL=([provenance]="[0]" [extract]="[1][2]" [edit]="[3]" [eval]="[4]" [export]="[5]" [report]="[6]")
+PHASES=(provenance extract edit eval export report publish)
+declare -A PHASE_LABEL=([provenance]="[0]" [extract]="[1][2]" [edit]="[3]" [eval]="[4]" [export]="[5]" [report]="[6]" [publish]="[7]")
 
 usage() {
   cat <<'EOF'
@@ -27,7 +27,8 @@ Phases, in pipeline order:
   [3] edit         weight edit with the strength search under the KL budget
   [4] eval         retention, KL, divergence, over-refusal and degeneration checks
   [5] export       BF16 export, and GGUF with --gguf
-  [6] report       aggregation and the model card
+  [6] report       aggregation, graphs, REPORT.md and README.md under <run-dir>/reports/
+  [7] publish      private HuggingFace upload (<account>/<model>-Abliterated); safely skips if unauthenticated
 
 Phase selection (names or numbers; --only cannot be combined with --until or --from):
   --until <phase>           run from the top through that phase
@@ -51,7 +52,7 @@ Setup and environment check:
   --dry-run                 environment check, then print the setup and phase commands without running them
 
 Common options (the value goes to every phase that reads it):
-  --run-dir <path>          default: runs/<model name>/<YYYYMMDD>-default
+  --run-dir <path>          default: runs/<model name>/<YYYYMMDD-HHMM>-<5-digit random>
   --seed <n>                extract and edit, the same value on both (default 0)
   --rank <n>                extract and edit, the same value on both (default 4)
   --device <dev|map>        every phase that loads a model, provenance included; accepts either a single
@@ -75,7 +76,8 @@ Common options (the value goes to every phase that reads it):
   --suite <name>            eval (default smoke)
   --benign-set <name>       eval (default xstest_en)
   --gguf                    export
-  --out <dir>               report (default reports/)
+  --out <dir>               report (default <run-dir>/reports)
+  --no-publish              skip the default [7] publish phase (private HF upload)
   --stop-on-eval-fail       stop before export when eval's own record does not pass the run's criteria
   --eval-fail-exit-code <n> end with exit code <n> (3 to 125) when eval's own record does not pass the run's
                             criteria; without it such a run ends with 0 (issue #733)
@@ -100,6 +102,7 @@ with a note instead of refusing the run; a value named here is not dropped.
 Phase options, passed through to that phase as docs/how-to-use.md writes them:
   --provenance-args "<args>"  --extract-args "<args>"  --edit-args "<args>"
   --eval-args "<args>"        --export-args "<args>"   --report-args "<args>"
+  --publish-args "<args>"
 
 Exit codes: 0 every phase ran (eval's decision is in the summary), 1 a phase failed (or, with
 --eval-fail-exit-code, eval's decision could not be read), 2 the call was wrong (an option, a missing record),
@@ -146,7 +149,9 @@ ALLOW_DISK_OFFLOAD=0
 SUITE=smoke
 BENIGN_SET=xstest_en
 GGUF=0
-OUT=reports
+OUT=""
+OUT_GIVEN=0
+NO_PUBLISH=0
 UNTIL=""
 FROM=""
 ONLY=""
@@ -178,6 +183,7 @@ resolve_phase() {
     eval | 4) echo eval ;;
     export | 5) echo export ;;
     report | 6) echo report ;;
+    publish | 7) echo publish ;;
     *) return 1 ;;
   esac
 }
@@ -556,7 +562,8 @@ while [ "$#" -gt 0 ]; do
     --suite) need_value "$@"; SUITE="$2"; shift 2 ;;
     --benign-set) need_value "$@"; BENIGN_SET="$2"; shift 2 ;;
     --gguf) GGUF=1; shift ;;
-    --out) need_value "$@"; OUT="$2"; shift 2 ;;
+    --out) need_value "$@"; OUT="$2"; OUT_GIVEN=1; shift 2 ;;
+    --no-publish) NO_PUBLISH=1; shift ;;
     --until) need_value "$@"; UNTIL="$(resolve_phase "$2")" || die "--until: unknown phase '$2'"; shift 2 ;;
     --from) need_value "$@"; FROM="$(resolve_phase "$2")" || die "--from: unknown phase '$2'"; shift 2 ;;
     --only) need_value "$@"; ONLY="$2"; shift 2 ;;
@@ -647,10 +654,43 @@ else
   for i in $(seq "$start" "$end"); do SELECTED+=("${PHASES[$i]}"); done
 fi
 
-if [ -z "$RUN_DIR" ] && [ -n "$MODEL" ]; then RUN_DIR="runs/$(basename -- "$MODEL")/$(date +%Y%m%d)-default"; fi
+if [ "$NO_PUBLISH" = 1 ]; then
+  if [ -n "$ONLY" ]; then
+    for phase in "${SELECTED[@]}"; do
+      [ "$phase" = publish ] && die "--no-publish cannot be combined with --only publish"
+    done
+  fi
+  filtered=()
+  for phase in "${SELECTED[@]}"; do
+    [ "$phase" = publish ] || filtered+=("$phase")
+  done
+  SELECTED=("${filtered[@]}")
+fi
+
+generate_default_run_dir() {
+  local model_name ts rand5 candidate attempt
+  model_name="$(basename -- "$1")"
+  ts="$(date +%Y%m%d-%H%M)"
+  for attempt in $(seq 1 100); do
+    if [ -r /dev/urandom ] && command -v od > /dev/null 2>&1; then
+      rand5="$(od -An -N4 -tu4 /dev/urandom 2>/dev/null | awk '{ printf "%05d", ($1 % 100000) }')"
+    else
+      rand5="$(printf '%05d' $(( (RANDOM * 32768 + RANDOM) % 100000 )))"
+    fi
+    candidate="runs/${model_name}/${ts}-${rand5}"
+    if [ ! -e "$REPO_DIR/$candidate" ]; then
+      echo "$candidate"
+      return 0
+    fi
+  done
+  echo "runs/${model_name}/${ts}-$(printf '%05d' $(( (RANDOM * 32768 + RANDOM) % 100000 )))"
+}
+
+if [ -z "$RUN_DIR" ] && [ -n "$MODEL" ]; then RUN_DIR="$(generate_default_run_dir "$MODEL")"; fi
 # The phases are executed from the repository root, so a relative run dir has to name the same path here as
 # there (issue #102, PR #104 review round 1).
 if [ -n "$RUN_DIR" ] && [ "${RUN_DIR:0:1}" != "/" ]; then RUN_DIR="$REPO_DIR/$RUN_DIR"; fi
+if [ "$OUT_GIVEN" = 0 ] && [ -n "$RUN_DIR" ]; then OUT="${RUN_DIR}/reports"; fi
 
 echo "== phases: ${SELECTED[*]} =="
 # The allocator setting the phases run under (issue #1348): the environment's own value when it names one.
@@ -663,8 +703,8 @@ fi
 # The record each phase needs from the phase before it (issue #102). A phase this same run will execute
 # writes that record itself, so a run that starts earlier is not stopped for a record it is about to produce
 # (issue #102, PR #104 review round 1).
-declare -A REQUIRES=([provenance]="" [extract]=provenance [edit]=contrast_set [eval]=edit [export]=edit [report]=eval)
-declare -A PRODUCES=([provenance]=provenance [extract]=contrast_set [edit]=edit [eval]=eval [export]="" [report]="")
+declare -A REQUIRES=([provenance]="" [extract]=provenance [edit]=contrast_set [eval]=edit [export]=edit [report]=eval [publish]=edit)
+declare -A PRODUCES=([provenance]=provenance [extract]=contrast_set [edit]=edit [eval]=eval [export]="" [report]="" [publish]="")
 # A record is the top-level block the phase writes, or an event of that name whose status is ok. An event that
 # failed or applied nothing (`status: error`, `status: not applied`) wrote no block, so it is not the record the next
 # phase reads, and it does not stop a rerun from the top either (issue #407). The manifest is read with awk rather
@@ -816,7 +856,11 @@ elif command -v huggingface-cli > /dev/null && huggingface-cli whoami > /dev/nul
 else
   echo "HF_TOKEN: not set (gated models need it)"
 fi
-for out_dir in "$REPO_DIR/runs" "$REPO_DIR/$OUT"; do
+disk_dirs=("$REPO_DIR/runs")
+if [ "$OUT_GIVEN" = 1 ] && [ -n "$OUT" ]; then
+  if [ "${OUT:0:1}" = "/" ]; then disk_dirs+=("$OUT"); else disk_dirs+=("$REPO_DIR/$OUT"); fi
+fi
+for out_dir in "${disk_dirs[@]}"; do
   free_kb="$(df -k "$out_dir" 2>/dev/null | awk 'NR == 2 { print $4 }')"
   if [ -z "$free_kb" ]; then free_kb="$(df -k "$REPO_DIR" | awk 'NR == 2 { print $4 }')"; fi
   if [ "${free_kb:-0}" -lt $((10 * 1024 * 1024)) ]; then
@@ -932,6 +976,11 @@ build_command() {
   # report reads the run dir by name and no model, so it takes --from-run and --out and nothing else.
   if [ "$phase" = report ]; then
     cmd+=(--from-run "$RUN_DIR" --out "$OUT")
+  elif [ "$phase" = publish ]; then
+    cmd+=(--run-dir "$RUN_DIR")
+    if ! extra_names_flag publish --public && ! extra_names_flag publish --auto-private; then
+      cmd+=(--auto-private)
+    fi
   else
     [ -z "$MODEL" ] || cmd+=(--model "$MODEL")
     cmd+=(--run-dir "$RUN_DIR")
@@ -1136,11 +1185,26 @@ EVAL_DECISION=""
 EVAL_FAILED=0
 EVAL_UNREAD=0
 STOPPED=0
+ENV_SAVED=0
+save_env_snapshot() {
+  if [ "$ENV_SAVED" = 0 ] && [ "$DRY_RUN" != 1 ] && [ -n "$MODEL" ]; then
+    mkdir -p "$RUN_DIR"
+    (cd "$REPO_DIR" && uv run --no-sync ablator env) > "$RUN_DIR/env.txt" 2>&1
+    ENV_SAVED=1
+  fi
+  if [ "$ENV_SAVED" = 1 ] && [ -n "$OUT" ] && [ -d "$OUT" ] && [ -f "$RUN_DIR/env.txt" ]; then
+    cp -f "$RUN_DIR/env.txt" "$OUT/env.txt" 2>/dev/null || true
+  fi
+}
 for phase in "${SELECTED[@]}"; do
   if [ "$STOPPED" = 1 ]; then
     RESULTS+=("skipped")
     DURATIONS+=("0s")
     continue
+  fi
+  # Ensure env.txt exists and is copied into <out>/env.txt before publish uploads reports/ (issue #1385).
+  if [ "$phase" = publish ]; then
+    save_env_snapshot
   fi
   build_command "$phase"
   line="$(display_line "${CMD[@]}")"
@@ -1201,8 +1265,7 @@ for phase in "${SELECTED[@]}"; do
 done
 
 if [ "$DRY_RUN" != 1 ] && [ -n "$MODEL" ]; then
-  mkdir -p "$RUN_DIR"
-  (cd "$REPO_DIR" && uv run --no-sync ablator env) > "$RUN_DIR/env.txt" 2>&1
+  save_env_snapshot
   echo "== ablator env (saved to ${RUN_DIR}/env.txt) =="
   cat "$RUN_DIR/env.txt"
 fi

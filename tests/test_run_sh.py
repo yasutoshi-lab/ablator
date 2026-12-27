@@ -8,17 +8,18 @@ argument passing are checked without loading a model (issue #94 keeps the suite 
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
-from datetime import date
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 RUN_SH = PROJECT_ROOT / "run.sh"
 MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
-# The phases run from the repository root, so a relative run dir means the same path there as in the checks,
-# and the default run dir is read from there too (issue #102, PR #104 review round 1).
-DEFAULT_RUN = PROJECT_ROOT / "runs" / MODEL.split("/")[-1] / f"{date.today():%Y%m%d}-default"
+# Default run dir naming (issue #1385): runs/<model>/<YYYYMMDD-HHMM>-<5-digit random>
+DEFAULT_RUN_RE = re.compile(
+    rf"{re.escape(str(PROJECT_ROOT / 'runs' / MODEL.split('/')[-1]))}/\d{{8}}-\d{{4}}-\d{{5}}"
+)
 
 
 def run_sh(*args, cwd=None, env=None) -> subprocess.CompletedProcess:
@@ -58,14 +59,27 @@ def commands(proc: subprocess.CompletedProcess) -> dict[str, str]:
 def test_run_sh_prints_the_readme_pipeline_for_the_default_call(tmp_path):
     proc = run_sh("--dry-run", MODEL)
     assert proc.returncode == 0
-    assert phase_names(proc) == ["provenance", "extract", "edit", "eval", "export", "report"]
+    assert phase_names(proc) == ["provenance", "extract", "edit", "eval", "export", "report", "publish"]
     got = commands(proc)
-    assert f"ablator extract --model {MODEL} --run-dir {DEFAULT_RUN} --seed 0" in got["extract"]
+    m = DEFAULT_RUN_RE.search(got["extract"])
+    assert m is not None, got["extract"]
+    run_dir = m.group(0)
+    assert f"ablator extract --model {MODEL} --run-dir {run_dir} --seed 0" in got["extract"]
     assert "--harmful-pool pool_expanded_en --heldout-pool heldout_en --rank 4" in got["extract"]
     assert "--save --seed 0 --rank 4" in got["edit"]
     assert "--suite smoke --benign-set xstest_en" in got["eval"]
-    assert got["report"].endswith(f"ablator report --from-run {DEFAULT_RUN} --out reports")
+    assert got["report"].endswith(f"ablator report --from-run {run_dir} --out {run_dir}/reports")
+    assert got["publish"].endswith(f"ablator publish --run-dir {run_dir} --auto-private")
     assert all("--no-sync" in line for line in phase_lines(proc))
+
+
+def test_run_sh_no_publish_omits_publish_phase(tmp_path):
+    proc = run_sh("--dry-run", MODEL, "--no-publish")
+    assert proc.returncode == 0
+    assert phase_names(proc) == ["provenance", "extract", "edit", "eval", "export", "report"]
+    bad = run_sh("--dry-run", MODEL, "--only", "publish", "--no-publish", "--run-dir", records_dir(tmp_path))
+    assert bad.returncode == 2
+    assert "--no-publish cannot be combined with --only publish" in bad.stderr
 
 
 def test_run_sh_reorders_only_phases_into_pipeline_order(tmp_path):
@@ -81,8 +95,9 @@ def test_run_sh_accepts_phase_numbers_and_the_extract_pair(tmp_path):
     assert phase_names(run_sh("--dry-run", MODEL, "--only", "1-2", "--run-dir", run_dir)) == ["extract"]
     # 1 and 2 name the same phase, so naming both once is one phase, not two.
     assert phase_names(run_sh("--dry-run", MODEL, "--only", "1,2", "--run-dir", run_dir)) == ["extract"]
+    assert phase_names(run_sh("--dry-run", MODEL, "--only", "7", "--run-dir", run_dir)) == ["publish"]
     assert run_sh("--dry-run", MODEL, "--from", "4", "--until", "3", "--run-dir", run_dir).returncode == 2
-    assert run_sh("--dry-run", MODEL, "--only", "7", "--run-dir", run_dir).returncode == 2
+    assert run_sh("--dry-run", MODEL, "--only", "8", "--run-dir", run_dir).returncode == 2
 
 
 def test_run_sh_rejects_only_combined_with_a_range(tmp_path):
@@ -107,6 +122,10 @@ def test_run_sh_gives_the_common_options_to_every_phase_that_reads_them(tmp_path
     for phase in ("provenance", "extract", "export", "report"):
         assert "--edited-device" not in got[phase]
     assert "--gguf" in got["export"]
+    # GGUF is not auto-uploaded by default; `[7] publish` uploads BF16 only unless opted in via `--publish-args`.
+    assert "--gguf" not in got["publish"]
+    assert "publish-gguf" not in got
+    assert "--auto-private" in got["publish"]
     assert "--out reports/x" in got["report"]
     assert "ABULATOR_MAX_MEMORY" in proc.stdout
 

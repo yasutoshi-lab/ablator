@@ -52,7 +52,7 @@ GPU・`HF_TOKEN`・ディスクの空きは表示するだけで、停止はし�
 各ステップは結果を run dir の `manifest.yaml` に記載します。
 ステップごとのこの記録を record と呼びます。
 
-- `--run-dir` の既定は `runs/<モデル名の / より後ろ>/<YYYYMMDD>-default`。相対パスはリポジトリ直下から解釈します。
+- `--run-dir` の既定は `runs/<モデル名の / より後ろ>/<YYYYMMDD-HHMM>-<5桁乱数>`。相対パスはリポジトリ直下から解釈します。
 - 同じ日に同じモデルで [0] からやり直すと record を上書きしてしまうので、run.sh は停止して別名を促します。
 - 途中のステップから開始するためには、前のステップの record が必要です。無ければ run.sh は実行前に停止し、指定すべき `--run-dir` を表示します。
 関連:（[#20](https://github.com/yasutoshi-lab/ablator/issues/20)）
@@ -71,7 +71,8 @@ GPU・`HF_TOKEN`・ディスクの空きは表示するだけで、停止はし�
 | `--no-offload-fallback` | オフロードの自動切り替えを行わず、従来どおりに読み込みます（[#1349](https://github.com/yasutoshi-lab/ablator/issues/1349)）。|
 | `--suite smoke`、`--benign-set xstest_en` | eval |
 | `--gguf` | export |
-| `--out reports/` | report |
+| `--out <run-dir>/reports` | report（既定は `<run-dir>/reports`） |
+| `--no-publish` | 既定の `[7] publish`（private HF アップロード）を無効化します |
 
 ステップ固有のオプションは `--<ステップ名>-args "<args>"` で、そのステップへそのまま渡すことができます。
 
@@ -123,7 +124,7 @@ run.sh が表示するコマンド行と同じ形で、1 ステップずつ実�
 
 ```bash
 MODEL=Qwen/Qwen2.5-0.5B-Instruct
-RUN=runs/$(basename $MODEL)/$(date +%Y%m%d)-default
+RUN=runs/$(basename $MODEL)/$(date +%Y%m%d-%H%M)-00001
 
 # [0] provenance: BF16 原本と tokenizer・chat template の確認
 uv run --no-sync ablator provenance --model $MODEL --run-dir $RUN
@@ -138,9 +139,17 @@ uv run --no-sync ablator edit --model $MODEL --run-dir $RUN --save --seed 0 --ra
 # [4] eval: 残存拒否・分布保持・過剰拒否・退化の評価
 uv run --no-sync ablator eval --model $MODEL --run-dir $RUN --suite smoke --benign-set xstest_en
 
-# [5] export: BF16 重みの書き出し / [6] report: 集計とモデルカード
+# [5] export: BF16 重みの書き出し / [6] report: 集計・REPORT.md・README.md / [7] publish: private HF アップロード（BF16 のみ）
 uv run --no-sync ablator export --model $MODEL --run-dir $RUN
-uv run --no-sync ablator report --from-run $RUN --out reports/
+uv run --no-sync ablator report --from-run $RUN --out $RUN/reports
+uv run --no-sync ablator publish --run-dir $RUN --auto-private
+
+# （任意）ローカルの編集済み .safetensors から後から GGUF へ変換し、必要な場合だけ GGUF をアップロードする
+uv run --no-sync ablator convert-gguf --run-dir $RUN
+# 任意のローカル .safetensors ディレクトリ単体から変換する場合:
+# uv run --no-sync ablator convert-gguf --model-dir /path/to/edited-safetensors --out /path/to/edited-gguf
+# GGUF をアップロードする場合（Usage には llama.cpp の実行コマンドが記載されます）:
+# uv run --no-sync ablator publish --run-dir $RUN --gguf
 ```
 
 eval の実行方法は、次のオプションで変更可能です。
@@ -153,7 +162,7 @@ eval の実行方法は、次のオプションで変更可能です。
 
 ## 一括実行に含まれないコマンド
 
-run.sh が流すのは 1 つの run の [0]〜[6] だけです。
+run.sh が流すのは 1 つの run の [0]〜[7]（`[7] publish` は BF16 `.safetensors` の private アップロードのみ。GGUF は既定では自動アップロードしません）だけです。
 以下のコマンドは個別に実行します。
 前節の `MODEL` と `RUN` を設定した状態で使用します。`<...>` の部分は、使用するモデルやファイルに合わせて置き換えます。
 

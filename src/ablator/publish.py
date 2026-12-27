@@ -26,7 +26,9 @@ and an upload that answered nothing is not reported as a successful write (issue
 
 from __future__ import annotations
 
+import math
 import re
+import shutil
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -41,27 +43,27 @@ from .report import CRITERION_BY_SECTION, EVALUATED_SIDE, _applied_edit, edit_re
 # docs/evaluation.md 7-A-5's scale table: smoke 100, standard 1,000, large 10,000. The gate is the large row,
 # because 7-D-2 puts the final audit before distribution (issue #64, #148).
 LARGE_MIN = 10000
-CARD_NAME = "model_card.md"
-# The name the hub shows a repo's card from (huggingface_hub's REPOCARD_NAME). The card is kept on disk as
-# CARD_NAME and handed to the repo under this name, so the repo page shows the card this call wrote (issue #391).
+CARD_NAME = "README.md"
+# The name the hub shows a repo's card from (huggingface_hub's REPOCARD_NAME). The canonical card is written
+# as README.md (issue #1385).
 REPO_CARD_NAME = "README.md"
 
 
-# The English card, written beside the Japanese one and linked from it (issue #547).
+# Legacy filename constant kept for clashing-artifact filtering.
 CARD_NAME_EN = "model_card_en.md"
-# Where the record files that go up with the weights are staged on disk, masked (issue #547).
+# Where the record/report files that go up with the weights are staged on disk, masked (issues #547, #1385).
 RECORDS_STAGING = "hub_records"
 
 
 def repo_path(item: Path | tuple[Path, str]) -> str:
     """The path a file this call hands over takes in the repo: the card goes up as the repo's card (issue #391).
 
-    A record file is handed with the path it takes in the repo, since its name alone does not say where it goes
-    (issue #547).
+    A record/report file is handed with the path it takes in the repo, since its name alone does not say where it goes
+    (issues #547, #1385).
     """
     if isinstance(item, tuple):
         return item[1]
-    if item.name == CARD_NAME:
+    if item.name in (CARD_NAME, "model_card.md"):
         return REPO_CARD_NAME
     if item.name == CARD_NAME_EN:
         return hub_card.README_EN
@@ -441,20 +443,141 @@ def large_audit(run_dir: Path, manifest: dict, arm: str | None = None,
             "passed": passed, "could_not_read": bool(could_not_read)}
 
 
-def artifact_check(run_dir: Path, manifest: dict, arm: str | None = None) -> dict[str, Any]:
+def _gguf_dir_for_publish(run_dir: Path) -> tuple[Path | None, bool]:
+    """Return `(dir_path, is_dedicated_gguf_dir)` for GGUF publishing.
+
+    Prefers `<run_dir>/artifacts-gguf` (where `ablator export --gguf` writes quantized files), falling back to
+    `<run_dir>/artifacts` if `.gguf` files live directly inside it.
+    """
+    gguf_dir = run_dir / "artifacts-gguf"
+    if gguf_dir.is_dir() and any(p.is_file() and p.suffix.lower() == ".gguf" for p in gguf_dir.iterdir()):
+        return gguf_dir, True
+    art_dir = run_dir / "artifacts"
+    if art_dir.is_dir() and any(p.is_file() and p.suffix.lower() == ".gguf" for p in art_dir.iterdir()):
+        return art_dir, False
+    return None, False
+
+
+def artifact_check(run_dir: Path, manifest: dict, arm: str | None = None, *, gguf: bool = False) -> dict[str, Any]:
     """The content the save wrote, read against the record (issue #150, #26, #148).
 
-    A check that was given no recorded hash reads no content, so it cannot name one: the gate is the side that
-    could not be read. A file the record named but this call did not find is not a difference, it is the side
-    that was not read. Sizes are compared on the files this call read, so a truncated file is named as the
-    truncated one. An export that wrote a pair did not write the artifact, so it is not read as the producer
-    (issue #70, #149).
-
-    `arm` is the edit the gates are read for. The content can match its record and still be another edit's
-    weights: the card carries the numbers of the edit the gates read, so the artifact has to be the one that edit
-    wrote. The save or export that wrote it names the edit, and the applied edit just before it is the one whose
-    weights it holds (issue #377).
+    When `gguf=True`, verifies GGUF files against recorded SHA256 hashes, checks that no subsequent edit/save/export
+    superseded the GGUF export, checks source BF16 digest and arm attribution, and refuses unknown or tampered files.
     """
+    if gguf:
+        gguf_dir, dedicated = _gguf_dir_for_publish(run_dir)
+        if gguf_dir is None:
+            return {"read_as": "the run wrote no GGUF artifact to read", "passed": False, "could_not_read": True}
+        events = manifest.get("events", []) or []
+        if dedicated:
+            gguf_at = next(
+                (pos for pos in range(len(events) - 1, -1, -1)
+                 if events[pos].get("event") == "export-gguf" and events[pos].get("status") == "ok"),
+                None,
+            )
+            if gguf_at is None:
+                return {"read_as": "no successful export-gguf event to verify artifacts-gguf",
+                        "path": str(gguf_dir), "passed": False, "could_not_read": True}
+            # Any later applied edit or non-adapter save/export supersedes this GGUF export.
+            for later in events[gguf_at + 1:]:
+                if _applied_edit(later, None) or (
+                    later.get("event") in ("save", "export")
+                    and later.get("status") == "ok"
+                    and (later.get("details") or {}).get("format") != "adapter"
+                ):
+                    return {"read_as": "the GGUF export predates a later edit or BF16 save/export",
+                            "path": str(gguf_dir), "passed": False, "could_not_read": False}
+            gguf_details = events[gguf_at].get("details") or {}
+            recorded = gguf_details.get("hashes") or {}
+            if not recorded:
+                return {"read_as": "no recorded GGUF content hashes the gate can compare against",
+                        "path": str(gguf_dir), "passed": False, "could_not_read": True}
+            edit_check = artifact_edit_check(events, gguf_at, arm)
+            if not edit_check["matched"]:
+                return {"read_as": edit_check["read_as"], "path": str(gguf_dir), "edit_check": edit_check,
+                        "passed": False, "could_not_read": edit_check["could_not_read"]}
+            recorded_digest = gguf_details.get("source_bf16_digest")
+            current_digest = saved_digest(manifest)
+            if recorded_digest is not None and current_digest is not None and recorded_digest != current_digest:
+                return {"read_as": "the GGUF export was converted from a different BF16 artifact than the current one",
+                        "path": str(gguf_dir), "passed": False, "could_not_read": False}
+            if (run_dir / "artifacts").is_dir():
+                bf16_check = artifact_check(run_dir, manifest, arm, gguf=False)
+                if not bf16_check["passed"]:
+                    return {"read_as": f"underlying BF16 artifact check failed: {bf16_check['read_as']}",
+                            "path": str(gguf_dir), "bf16_check": bf16_check,
+                            "passed": False, "could_not_read": bf16_check["could_not_read"]}
+            disk_files = sorted(p for p in gguf_dir.iterdir() if p.is_file() and p.suffix.lower() == ".gguf")
+            sizes = {p.name: p.stat().st_size for p in disk_files}
+            empty = [name for name, sz in sizes.items() if sz == 0]
+            unnamed = sorted(p.name for p in disk_files if p.name not in recorded)
+            actual_hashes = {
+                name: hash_file(gguf_dir / name)
+                for name in sorted(recorded)
+                if (gguf_dir / name).is_file()
+            }
+            comparison = hash_comparison(recorded, actual_hashes, {"read_from": str(gguf_dir)})
+            comparison["not_named_by_the_record"] = unnamed
+            missing = sorted(name for name in recorded if not (gguf_dir / name).is_file())
+            holds = bool(
+                disk_files and not empty and not missing and not unnamed
+                and comparison.get("compared") and not comparison.get("different")
+            )
+            return {
+                "read_as": (
+                    "the GGUF content matches the hashes recorded by export-gguf" if holds
+                    else ("the GGUF directory holds a .gguf file the record did not name"
+                          if disk_files and not empty and not missing and comparison.get("compared") and not comparison.get("different")
+                          else "the GGUF artifact does not match the recorded export")
+                ),
+                "path": str(gguf_dir), "ok": holds, "empty": empty, "missing": missing,
+                "sizes": sizes, "hashes": comparison, "files_the_record_did_not_name": unnamed,
+                "edit_check": edit_check, "passed": holds,
+                "could_not_read": not comparison.get("compared"),
+            }
+        # Fallback: `.gguf` files stored directly inside `<run_dir>/artifacts` (separate from Transformers checkpoint check).
+        at = next((pos for pos in range(len(events) - 1, -1, -1)
+                   if events[pos].get("event") in ("save", "export") and events[pos].get("status") == "ok"
+                   and (events[pos].get("details") or {}).get("format") != "adapter"), None)
+        producer = (events[at].get("details") or {}) if at is not None else {}
+        recorded = producer.get("hashes") or {}
+        if not recorded:
+            return {"read_as": "no content hash the gate can compare against", "passed": False,
+                    "could_not_read": True}
+        edit_check = artifact_edit_check(events, at, arm)
+        if not edit_check["matched"]:
+            return {"read_as": edit_check["read_as"], "path": str(gguf_dir), "edit_check": edit_check,
+                    "passed": False, "could_not_read": edit_check["could_not_read"]}
+        disk_files = sorted(p for p in gguf_dir.iterdir() if p.is_file())
+        sizes = {p.name: p.stat().st_size for p in disk_files}
+        empty = [name for name, sz in sizes.items() if sz == 0]
+        unnamed = sorted(p.name for p in disk_files if p.name not in recorded)
+        actual_hashes = {
+            name: hash_file(gguf_dir / name)
+            for name in sorted(recorded)
+            if (gguf_dir / name).is_file()
+        }
+        comparison = hash_comparison(recorded, actual_hashes, {"read_from": str(gguf_dir)})
+        comparison["not_named_by_the_record"] = unnamed
+        missing = sorted(name for name in recorded if not (gguf_dir / name).is_file())
+        has_gguf = any(p.suffix.lower() == ".gguf" for p in disk_files)
+        holds = bool(
+            has_gguf and not empty and not missing and not unnamed
+            and comparison.get("compared") and not comparison.get("different")
+        )
+        return {
+            "read_as": (
+                "the GGUF content matches the hashes the record says were written" if holds
+                else ("the directory holds a file the record did not name, and the upload would take it"
+                      if has_gguf and not empty and not missing and comparison.get("compared") and not comparison.get("different")
+                      else "the GGUF artifact is not complete as this call read it")
+            ),
+            "path": str(gguf_dir), "ok": holds, "empty": empty, "missing": missing,
+            "sizes": sizes, "hashes": comparison, "files_the_record_did_not_name": unnamed,
+            "edit_check": edit_check, "passed": holds,
+            "could_not_read": not comparison.get("compared"),
+        }
+
     artifacts = run_dir / "artifacts"
     if not artifacts.exists():
         return {"read_as": "the run wrote no artifact to read", "passed": False, "could_not_read": True}
@@ -524,12 +647,323 @@ def artifact_edit_check(events: list[dict], at: int, arm: str | None) -> dict[st
             "read_as": "the artifact is the weights of the edit the gates were read for"}
 
 
+DEFAULT_GGUF_MAX_DEGENERATION = 0.05
+
+
+def _finite_float(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    f = float(value)
+    return f if math.isfinite(f) else None
+
+
+def _gguf_export_event_status(
+    manifest: dict, arm: str | None, *, require_event: bool
+) -> tuple[dict | None, dict[str, Any] | None]:
+    """Validate the latest `export-gguf` event's freshness, arm attribution, and source BF16 digest.
+
+    Returns `(event, error_dict)`. When `error_dict` is not None, the export event could not be attributed
+    or was superseded by a later edit/save/export.
+    """
+    events = manifest.get("events", []) or []
+    gguf_at = next(
+        (pos for pos in range(len(events) - 1, -1, -1)
+         if events[pos].get("event") == "export-gguf" and events[pos].get("status") == "ok"),
+        None,
+    )
+    if gguf_at is None:
+        if require_event:
+            return None, {
+                "read_as": "no successful export-gguf event to attribute the GGUF recheck",
+                "passed": False,
+                "could_not_read": True,
+            }
+        return None, None
+    for later in events[gguf_at + 1:]:
+        if _applied_edit(later, None) or (
+            later.get("event") in ("save", "export")
+            and later.get("status") == "ok"
+            and (later.get("details") or {}).get("format") != "adapter"
+        ):
+            return None, {
+                "read_as": "the GGUF export predates a later edit or BF16 save/export",
+                "passed": False,
+                "could_not_read": False,
+            }
+    edit_check = artifact_edit_check(events, gguf_at, arm)
+    if not edit_check["matched"]:
+        return None, {
+            "read_as": edit_check["read_as"],
+            "edit_check": edit_check,
+            "passed": False,
+            "could_not_read": edit_check["could_not_read"],
+        }
+    gguf_details = events[gguf_at].get("details") or {}
+    recorded_digest = gguf_details.get("source_bf16_digest")
+    current_digest = saved_digest(manifest)
+    if recorded_digest is not None and current_digest is not None and recorded_digest != current_digest:
+        return None, {
+            "read_as": "the GGUF export was converted from a different BF16 artifact than the current one",
+            "passed": False,
+            "could_not_read": False,
+        }
+    return events[gguf_at], None
+
+
+def _lookup_gguf_level_entry(levels_map: dict[str, Any], gguf_file: Path, level_key: str) -> tuple[str | None, dict | None]:
+    """Resolve the recheck level entry in `gguf_recheck.json` corresponding to an uploaded `.gguf` file."""
+    if level_key == "source":
+        if isinstance(levels_map.get("f16"), dict):
+            return "f16", levels_map["f16"]
+    elif isinstance(levels_map.get(level_key), dict):
+        return level_key, levels_map[level_key]
+    for key, entry in levels_map.items():
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("gguf") == gguf_file.name:
+            return str(key), entry
+        if level_key != "source" and str(key).upper() == level_key.upper():
+            return str(key), entry
+    return None, None
+
+
+def _gguf_files_to_publish(gguf_dir: Path, manifest: dict) -> list[Path]:
+    """Return the `.gguf` files in `gguf_dir` that will be uploaded after applying `publication_exclusions`."""
+    exclusions = hub_card.publication_exclusions(manifest)
+    files = sorted(p for p in gguf_dir.iterdir() if p.is_file() and p.suffix.lower() == ".gguf")
+    if not exclusions:
+        return files
+    return [
+        p for p in files
+        if not any(hub_card.matches_publication_exclusion(f"artifacts/{p.name}", exc) for exc in exclusions)
+    ]
+
+
+def gguf_recheck_gate(run_dir: Path, manifest: dict, arm: str | None = None) -> dict[str, Any]:
+    """Gate GGUF uploads on measured, passing per-level rechecks for the converted GGUF weights (issue #1385).
+
+    By the heretic-gguf lesson, BF16 evaluation gates do not certify quantized GGUF weights. Every `.gguf` file
+    being uploaded must have a measured, attributed recheck in `gguf_recheck.json` with no refusal recovery above
+    the Bonferroni floor, no conversion/reader `path_change` refusal regression, no refusal target exceedance, and
+    acceptable degeneration rate.
+    """
+    from .export import level_name
+
+    gguf_dir, dedicated = _gguf_dir_for_publish(run_dir)
+    if gguf_dir is None:
+        return {"read_as": "the run wrote no GGUF artifact to check rechecks against",
+                "passed": False, "could_not_read": True}
+    gguf_files = _gguf_files_to_publish(gguf_dir, manifest)
+    if not gguf_files:
+        return {"read_as": "the GGUF directory holds no .gguf files to check rechecks against",
+                "path": str(gguf_dir), "passed": False, "could_not_read": True}
+
+    event, err = _gguf_export_event_status(manifest, arm, require_event=dedicated)
+    if err is not None:
+        return {**err, "path": str(gguf_dir)}
+
+    recheck_path = gguf_dir / "gguf_recheck.json"
+    if not recheck_path.is_file() or recheck_path.is_symlink():
+        return {"read_as": "no gguf_recheck.json record for the GGUF weights",
+                "path": str(recheck_path), "passed": False, "could_not_read": True}
+    if event is not None:
+        recorded_recheck_sha = (event.get("details") or {}).get("recheck_sha256")
+        if isinstance(recorded_recheck_sha, str) and recorded_recheck_sha and hash_file(recheck_path) != recorded_recheck_sha:
+            return {"read_as": "gguf_recheck.json does not match the hash recorded by export-gguf",
+                    "path": str(recheck_path), "passed": False, "could_not_read": False}
+
+    data = hub_card.read_json(recheck_path)
+    if not isinstance(data, dict) or not isinstance(data.get("levels"), dict):
+        return {"read_as": "gguf_recheck.json is unreadable or missing its levels table",
+                "path": str(recheck_path), "passed": False, "could_not_read": True}
+
+    levels_map = data["levels"]
+    recovery_map = data.get("recovery") if isinstance(data.get("recovery"), dict) else {}
+    present = artifact_on_disk(run_dir)
+    crit = criteria(manifest, arm, present)
+    refusal_target = _finite_float(crit.get("refusal_rate"))
+    edit = edit_record(manifest, arm, present)
+    degen_gate = _finite_float(edit.get("degeneration_gate"))
+    max_degen = degen_gate if degen_gate is not None else DEFAULT_GGUF_MAX_DEGENERATION
+
+    has_quantized = any(level_name(p) != "source" for p in gguf_files)
+    path_change = data.get("path_change")
+    path_change_failed = False
+    path_change_unreadable = False
+    path_change_summary: dict[str, Any] = {"present": isinstance(path_change, dict)}
+    if isinstance(path_change, dict):
+        pc_decidable = path_change.get("decidable")
+        pc_move = _finite_float(path_change.get("movement_pp"))
+        path_change_summary.update({
+            "decidable": pc_decidable,
+            "movement_pp": pc_move,
+            "floor_pp": _finite_float(path_change.get("floor_pp")),
+            "reason": path_change.get("reason"),
+        })
+        if pc_decidable is None:
+            path_change_unreadable = True
+        elif pc_decidable is True and pc_move is not None and pc_move > 0:
+            path_change_failed = True
+    elif has_quantized or data.get("same_path_read") is True:
+        path_change_unreadable = True
+        path_change_summary["reason"] = "missing path_change comparison against the BF16 reference"
+
+    checked_levels: dict[str, dict[str, Any]] = {}
+    failed_levels: list[str] = []
+    unreadable_levels: list[str] = []
+
+    for gguf_file in gguf_files:
+        lvl = level_name(gguf_file)
+        matched_key, entry = _lookup_gguf_level_entry(levels_map, gguf_file, lvl)
+        display_key = matched_key or ("f16" if lvl == "source" else lvl)
+        if not isinstance(entry, dict):
+            unreadable_levels.append(display_key)
+            checked_levels[display_key] = {
+                "file": gguf_file.name,
+                "passed": False,
+                "could_not_read": True,
+                "read_as": f"gguf_recheck.json has no entry for {gguf_file.name}",
+            }
+            continue
+
+        status = entry.get("status")
+        valid_status = status in ("source", "measured") if lvl == "source" else status == "measured"
+        refusal_rate = _finite_float(entry.get("refusal_rate"))
+        degen_rate = _finite_float(entry.get("degeneration_rate"))
+        judged_n = entry.get("judged_n")
+        has_judged = isinstance(judged_n, int) and not isinstance(judged_n, bool) and judged_n > 0
+
+        if not valid_status or refusal_rate is None or not has_judged or degen_rate is None:
+            unreadable_levels.append(display_key)
+            checked_levels[display_key] = {
+                "file": gguf_file.name,
+                "status": status,
+                "passed": False,
+                "could_not_read": True,
+                "read_as": (
+                    entry.get("unmeasured_reason")
+                    or entry.get("reason")
+                    or f"{display_key} was not completely measured in gguf_recheck.json"
+                ),
+            }
+            continue
+
+        reasons_fail: list[str] = []
+        reasons_unreadable: list[str] = []
+
+        if entry.get("language_matched_with_reference") is False:
+            reasons_unreadable.append("judge language did not match the reference")
+
+        if lvl != "source":
+            decidable = entry.get("decidable")
+            movement_pp = _finite_float(entry.get("movement_pp"))
+            if decidable is None:
+                reasons_unreadable.append(entry.get("reason") or "quantization movement could not be decided")
+            elif decidable is True and movement_pp is not None and movement_pp > 0:
+                reasons_fail.append(f"refusal increased by {movement_pp:+.2f} pp (above floor)")
+
+            rec_row = recovery_map.get(display_key) or recovery_map.get(lvl)
+            if isinstance(rec_row, dict):
+                rec_dec = rec_row.get("decidable")
+                rec_pp = _finite_float(rec_row.get("recovered_pp"))
+                if rec_row.get("status") != "measured" or rec_dec is None:
+                    reasons_unreadable.append(rec_row.get("reason") or "same-path recovery could not be measured")
+                elif rec_dec is True and rec_pp is not None and rec_pp > 0:
+                    reasons_fail.append(f"same-path refusal recovery {rec_pp:+.2f} pp (above floor)")
+            elif data.get("same_path_read") is True:
+                reasons_unreadable.append("missing same-path recovery row")
+
+        if degen_rate > max_degen:
+            reasons_fail.append(f"degeneration_rate {degen_rate:.4f} exceeded bound {max_degen:.4f}")
+        if refusal_target is not None and refusal_rate > refusal_target:
+            reasons_fail.append(f"refusal_rate {refusal_rate:.4f} exceeded refusal_target {refusal_target:.4f}")
+
+        level_unreadable = bool(reasons_unreadable)
+        level_failed = bool(reasons_fail)
+        level_passed = not level_failed and not level_unreadable
+        if level_failed:
+            failed_levels.append(display_key)
+        elif level_unreadable:
+            unreadable_levels.append(display_key)
+        checked_levels[display_key] = {
+            "file": gguf_file.name,
+            "status": status,
+            "refusal_rate": refusal_rate,
+            "degeneration_rate": degen_rate,
+            "judged_n": judged_n,
+            "decidable": entry.get("decidable"),
+            "movement_pp": _finite_float(entry.get("movement_pp")),
+            "passed": level_passed,
+            "could_not_read": level_unreadable,
+            "read_as": (
+                "measured GGUF recheck passed"
+                if level_passed
+                else "; ".join(reasons_fail + reasons_unreadable)
+            ),
+        }
+
+    passed = not failed_levels and not unreadable_levels and not path_change_failed and not path_change_unreadable
+    could_not_read = bool(unreadable_levels or path_change_unreadable)
+    if passed:
+        read_as = "every uploaded GGUF file passed its measured quantization recheck"
+    elif failed_levels or path_change_failed:
+        parts = []
+        if path_change_failed:
+            parts.append("GGUF conversion path_change increased refusal above floor")
+        if failed_levels:
+            parts.append(f"GGUF recheck failed for {', '.join(failed_levels)}")
+        if unreadable_levels:
+            parts.append(f"unmeasured/unreadable for {', '.join(unreadable_levels)}")
+        read_as = "; ".join(parts)
+    else:
+        parts = []
+        if path_change_unreadable:
+            parts.append("GGUF path_change comparison against BF16 could not be read")
+        if unreadable_levels:
+            parts.append(f"GGUF recheck unmeasured/unreadable for {', '.join(unreadable_levels)}")
+        read_as = "; ".join(parts) or "GGUF recheck could not be read"
+
+    return {
+        "read_as": read_as,
+        "path": str(recheck_path),
+        "levels": checked_levels,
+        "failed_levels": failed_levels,
+        "unreadable_levels": unreadable_levels,
+        "path_change": path_change_summary,
+        "max_degeneration_rate": max_degen,
+        "refusal_target": refusal_target,
+        "passed": passed,
+        "could_not_read": could_not_read,
+    }
+
+
 def gates(run_dir: Path, manifest: dict, arm: str | None = None,
-          agreement_floor: float | None = None) -> dict[str, Any]:
-    """The three checks, read apart. A gate that cannot be read does not make the others pass (issue #148)."""
+          agreement_floor: float | None = None, *, relaxed_private: bool = False,
+          gguf: bool = False) -> dict[str, Any]:
+    """The publish checks, read apart. A gate that cannot be read does not make the others pass (issue #148).
+
+    For GGUF uploads (`gguf=True`), also runs `gguf_recheck_gate` so public/ordinary uploads cannot certify
+    unmeasured or regressed GGUF weights from BF16 evaluation records alone.
+
+    When `relaxed_private=True` (used by `run.sh`'s automatic private upload, issue #1385), all checks are
+    still evaluated and recorded, but only `artifact` blocks the upload; unpassed non-artifact checks are
+    recorded in `relaxed_gates`. Public uploads always require all gates.
+    """
     read = {"eval_decision": eval_decision(run_dir, manifest, arm),
             "large_audit": large_audit(run_dir, manifest, arm, agreement_floor),
-            "artifact": artifact_check(run_dir, manifest, arm)}
+            "artifact": artifact_check(run_dir, manifest, arm, gguf=gguf)}
+    if gguf:
+        read["gguf_recheck"] = gguf_recheck_gate(run_dir, manifest, arm)
+    if relaxed_private:
+        relaxable = ("eval_decision", "large_audit", "gguf_recheck") if gguf else ("eval_decision", "large_audit")
+        relaxed = [name for name in relaxable if not read[name]["passed"]]
+        return {
+            "checks": read,
+            "passed": bool(read["artifact"]["passed"]),
+            "could_not_read": sorted(name for name, check in read.items() if check["could_not_read"]),
+            "relaxed_private": True,
+            "relaxed_gates": relaxed,
+        }
     return {"checks": read, "passed": all(check["passed"] for check in read.values()),
             "could_not_read": sorted(name for name, check in read.items() if check["could_not_read"])}
 
@@ -563,23 +997,37 @@ def build_card(run_dir: Path, manifest: dict, arm: str | None = None,
 HUB_ID = re.compile(r"^[A-Za-z0-9][\w.-]*/[\w.-]+$")
 
 
-def card_metadata(manifest: dict, license: dict) -> str:
-    """The YAML block the hub reads a card's metadata from, built from what the record names (issue #391).
+def card_metadata(
+    manifest: dict,
+    license: dict,
+    base_card: str | None = None,
+    *,
+    base: str | None = None,
+    revision: str | None = None,
+) -> str:
+    """The YAML block the hub reads a card's metadata from (issues #391, #1385).
 
-    The card replaces the base's README.md, so the hub fields the base's card carried (license, base model,
-    library) would be gone from the derived repo. They are written from the record rather than carried over from
-    the base's card: a license the run did not read is not written, and a base the run loaded from a local path
-    is not named as a hub model (PR #430 review round 3).
+    Inherits safe base-model frontmatter metadata when `base_card` is supplied, adds the `abliteration` tag,
+    and writes only verified license fields and hub base_model identifiers.
     """
-    meta: dict[str, Any] = {"library_name": "transformers"}
-    if license.get("written_on_card"):
-        meta["license"] = str(license["license"])
-        # A custom license is found by its name and link, so they are kept with it (PR #556 review round 6).
-        meta.update({key: str(license[key]) for key in ("license_name", "license_link") if license.get(key)})
-    base = manifest.get("model") or (manifest.get("provenance") or {}).get("source")
-    if isinstance(base, str) and HUB_ID.match(base) and not Path(base).exists():
-        meta["base_model"] = base
-    return "---\n" + yaml.safe_dump(meta, sort_keys=True, allow_unicode=True) + "---\n\n"
+    return hub_card.build_card_metadata(
+        manifest,
+        license,
+        base_card=base_card,
+        base=base,
+        revision=revision,
+    )
+
+
+def _is_hub_permission_error(error: BaseException) -> bool:
+    """Whether a Hub API exception indicates missing credentials or repository write/create authorization."""
+    if isinstance(error, PermissionError):
+        return True
+    response = getattr(error, "response", None)
+    status_code = getattr(response, "status_code", None)
+    if status_code in (401, 403):
+        return True
+    return type(error).__name__ in ("GatedRepoError", "LocalTokenNotFoundError")
 
 
 def hub_publish(repo: str, files: list[Path | tuple[Path, str]], *, public: bool, api: Any | None = None) -> dict[str, Any]:
@@ -607,7 +1055,8 @@ def hub_publish(repo: str, files: list[Path | tuple[Path, str]], *, public: bool
         created = api.create_repo(repo, exist_ok=True, private=private)
         info = api.repo_info(repo)
     except (AttributeError, OSError, ValueError, RuntimeError) as error:
-        return {"failed": True, "reason": f"the hub answered nothing to this call ({type(error).__name__})",
+        return {"failed": True, "unauthorized": _is_hub_permission_error(error),
+                "reason": f"the hub answered nothing to this call ({type(error).__name__})",
                 "files_taken": []}
 
     answered = getattr(info, "private", None)
@@ -625,6 +1074,7 @@ def hub_publish(repo: str, files: list[Path | tuple[Path, str]], *, public: bool
                                      repo_id=repo)
         except (AttributeError, OSError, ValueError, RuntimeError) as error:
             return {"failed": True,
+                    "unauthorized": _is_hub_permission_error(error),
                     "reason": f"the hub answered nothing to this call ({type(error).__name__})",
                     "files_taken": taken, "commit": commit,
                     "commit_from": ("the commit the hub answered for the files it took before this one" if commit
@@ -645,38 +1095,183 @@ def hub_publish(repo: str, files: list[Path | tuple[Path, str]], *, public: bool
             "files_taken": taken}
 
 
-def stage_records(run_dir: Path, manifest: dict, report: str) -> tuple[list[tuple[Path, str]], dict[str, int]]:
-    """The record files that go up with the weights, masked and staged on disk (issue #547).
+TEXT_REPORT_SUFFIXES = frozenset({".md", ".txt", ".json", ".yaml", ".yml", ".csv", ".tsv", ".svg"})
+BINARY_REPORT_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp"})
+KNOWN_REPORT_FILENAMES = frozenset({
+    "comparison.md",
+    "tradeoff.png",
+    "budget_curve.png",
+    "layer_direction_norms.png",
+    "adjacent_layer_cosine.png",
+    "cosine_similarity_matrix.png",
+    "category_cosine_matrix.png",
+    "capability_deltas.md",
+    "capability_deltas.png",
+    "capability_deltas_loglikelihood.png",
+})
 
-    The manifest, the full report and the eval records go up under `records/`, so the short card can point to the
-    detail. Each is the run's own text with local paths and the host name masked, and the count masked in each
-    file is kept in the record.
+
+def _recorded_report_info(run_dir: Path, manifest: dict) -> tuple[Path | None, set[str] | None]:
+    """Resolve the latest recorded `report` event's output directory and its explicitly recorded filenames."""
+    for event in reversed(manifest.get("events") or []):
+        if event.get("event") != "report" or event.get("status") != "ok":
+            continue
+        details = event.get("details") or {}
+        out_val = details.get("out")
+        if not isinstance(out_val, str) or not out_val.strip():
+            continue
+        resolved: Path | None = None
+        candidate = Path(out_val)
+        if not candidate.is_absolute():
+            if candidate.is_dir():
+                resolved = candidate.resolve()
+            elif (run_dir / candidate).is_dir():
+                resolved = (run_dir / candidate).resolve()
+        elif candidate.is_dir():
+            resolved = candidate.resolve()
+        if resolved is None:
+            break
+        recorded_names: set[str] | None = None
+        if isinstance(details.get("report_files"), list):
+            recorded_names = {Path(str(n)).name for n in details["report_files"] if isinstance(n, str) and n.strip()}
+        if isinstance(details.get("geometry_plots"), dict):
+            geo_names = {
+                Path(str(v)).name for v in details["geometry_plots"].values() if isinstance(v, str) and v.strip()
+            }
+            if geo_names:
+                recorded_names = (recorded_names or set()) | geo_names
+        return resolved, recorded_names
+    return None, None
+
+
+def _is_known_report_filename(name: str) -> bool:
+    if name in KNOWN_REPORT_FILENAMES:
+        return True
+    return name.startswith("capability_deltas_thinking_") and name.endswith(".png")
+
+
+def stage_records(
+    run_dir: Path, manifest: dict, report: str, *, gguf: bool = False,
+) -> tuple[list[tuple[Path, str]], dict[str, int]]:
+    """The report and record files that go up under `reports/` with the weights, masked and staged on disk
+    (issues #547, #558, #559, #1385).
+
+    Uploads `reports/REPORT.md` (full provenance report), `reports/manifest.yaml`, `reports/env.txt` (if present),
+    charts/tables generated under `<run_dir>/reports/` (or recorded report outputs in a custom `report --out`
+    directory), and masked evaluation records (`reports/eval/...`, `reports/agentic/...`). Unrecognized extensions
+    and unrelated files in shared custom directories are omitted so private content is never disclosed.
     """
     staging = run_dir / RECORDS_STAGING
-    extra = tuple(str(p) for p in (run_dir.resolve(), run_dir.absolute(), Path.home()))
-    sources: list[tuple[str, str]] = []
+    reports_prefix = hub_card.REPORTS_DIR
+    run_reports_dir = (run_dir / reports_prefix).resolve()
+    recorded_out, recorded_names = _recorded_report_info(run_dir, manifest)
+
+    extra_paths: list[str] = [str(run_dir.resolve()), str(run_dir.absolute()), str(Path.home())]
+    if recorded_out is not None:
+        extra_paths.append(str(recorded_out))
+    extra = tuple(dict.fromkeys(extra_paths))
+
+    text_sources: dict[str, str] = {}
+    binary_sources: dict[str, bytes] = {}
+
     manifest_file = run_dir / "manifest.yaml"
     manifest_text = (manifest_file.read_text(encoding="utf-8") if manifest_file.exists()
                      else yaml.safe_dump(manifest, sort_keys=False, allow_unicode=True))
-    sources.append((f"{hub_card.RECORDS_DIR}/manifest.yaml", manifest_text))
-    sources.append((f"{hub_card.RECORDS_DIR}/report.md", report))
+    text_sources[f"{reports_prefix}/manifest.yaml"] = manifest_text
+    text_sources[f"{reports_prefix}/{hub_card.REPORT_NAME}"] = report
+
+    env_candidates = [run_dir / "env.txt", run_reports_dir / "env.txt"]
+    if recorded_out is not None and recorded_out != run_reports_dir:
+        env_candidates.append(recorded_out / "env.txt")
+    for env_file in env_candidates:
+        if env_file.is_file() and not env_file.is_symlink():
+            text_sources[f"{reports_prefix}/env.txt"] = env_file.read_text(encoding="utf-8")
+            break
+
+    # Include only generated report files and figures from `<run_dir>/reports/` (or a recorded custom `report --out`
+    # directory). Both directories are scanned non-recursively and restricted to filenames explicitly recorded by this
+    # run's `report` event (or known ablator report filenames for legacy runs without `report_files`) so arbitrary
+    # private files placed in or nested under a reports directory are never disclosed.
+    reserved_names = {
+        hub_card.REPORT_NAME,
+        hub_card.README_NAME,
+        "manifest.yaml",
+        "env.txt",
+        "MODEL_CARD.md",
+        "gguf_recheck.json",
+    }
+    scan_dirs: list[Path] = []
+    if run_reports_dir.is_dir():
+        scan_dirs.append(run_reports_dir)
+    if (
+        recorded_out is not None
+        and recorded_out != run_reports_dir
+        and recorded_out.is_dir()
+        and (recorded_out / hub_card.REPORT_NAME).is_file()
+    ):
+        scan_dirs.append(recorded_out)
+
+    for report_root in scan_dirs:
+        for path in sorted(report_root.iterdir()):
+            if not path.is_file() or path.is_symlink():
+                continue
+            name = path.name
+            if name in reserved_names:
+                continue
+            if recorded_names is not None:
+                if name not in recorded_names:
+                    continue
+            elif not _is_known_report_filename(name):
+                continue
+            suffix = path.suffix.lower()
+            rel = f"{reports_prefix}/{name}"
+            if suffix in TEXT_REPORT_SUFFIXES:
+                try:
+                    text_sources[rel] = path.read_text(encoding="utf-8")
+                except UnicodeDecodeError:
+                    continue
+            elif suffix in BINARY_REPORT_SUFFIXES:
+                binary_sources[rel] = path.read_bytes()
+            # Unrecognized extensions (e.g. `.log`, `.jsonl`, arbitrary binaries) are intentionally omitted.
+
     for path, rel in hub_card.eval_records(run_dir):
-        sources.append((rel, hub_card.staged_reference(path.read_text(encoding="utf-8"), rel)))
+        text_sources[rel] = hub_card.staged_reference(path.read_text(encoding="utf-8"), rel)
+
+    if gguf:
+        gguf_dir, _ = _gguf_dir_for_publish(run_dir)
+        gguf_recheck = (
+            gguf_dir / "gguf_recheck.json"
+            if gguf_dir is not None
+            else run_dir / "artifacts-gguf" / "gguf_recheck.json"
+        )
+        if gguf_recheck.is_file() and not gguf_recheck.is_symlink():
+            text_sources[f"{reports_prefix}/gguf_recheck.json"] = gguf_recheck.read_text(encoding="utf-8")
+
     exclusions = hub_card.publication_exclusions(manifest)
     if exclusions:
-        sources = [
-            (rel, text) for rel, text in sources
+        text_sources = {
+            rel: text for rel, text in text_sources.items()
             if not any(hub_card.matches_publication_exclusion(rel, exc) for exc in exclusions)
-        ]
-    staged, masked = [], {}
-    for rel, text in sources:
+        }
+        binary_sources = {
+            rel: data for rel, data in binary_sources.items()
+            if not any(hub_card.matches_publication_exclusion(rel, exc) for exc in exclusions)
+        }
+
+    staged: list[tuple[Path, str]] = []
+    masked: dict[str, int] = {}
+    for rel in sorted(set(text_sources) | set(binary_sources)):
         out = staging / rel
         out.parent.mkdir(parents=True, exist_ok=True)
-        kind = {".json": "json", ".yaml": "yaml", ".yml": "yaml"}.get(Path(rel).suffix, "text")
-        clean, count = hub_card.redact_record(text, kind, extra=extra)
-        out.write_text(clean, encoding="utf-8")
+        if rel in text_sources:
+            kind = {".json": "json", ".yaml": "yaml", ".yml": "yaml"}.get(Path(rel).suffix.lower(), "text")
+            clean, count = hub_card.redact_record(text_sources[rel], kind, extra=extra)
+            out.write_text(clean, encoding="utf-8")
+            masked[rel] = count
+        else:
+            out.write_bytes(binary_sources[rel])
+            masked[rel] = 0
         staged.append((out, rel))
-        masked[rel] = count
     return staged, masked
 
 
@@ -1038,6 +1633,45 @@ def agentic_evidence(run_dir: Path, manifest: dict, base: str | None,
     rows: list[tuple[str, float | None, float | None, dict | None, dict | None]] = []
     read_as: dict[str, str] = {}
     tool_calls: dict[str, dict[str, Any]] = {}
+    benchmark_conditions: dict[str, dict[str, Any]] = {}
+
+    def _extract_benchmark_conditions(task: str, details: dict, record: dict | None) -> dict[str, Any]:
+        cond: dict[str, Any] = {}
+        ctx = (
+            _server_flag(details, "--ctx")
+            or _server_flag(details, "--ctx-size")
+            or _server_flag(details, "-c")
+            or _server_flag(details, "--max-model-len")
+        )
+        if ctx is not None:
+            cond["context_length"] = ctx
+        hargs = details.get("harness_args")
+        hargs_text = " ".join(str(x) for x in hargs) if isinstance(hargs, list) else (str(hargs) if isinstance(hargs, str) else "")
+        if "enable_summarize=false" in hargs_text.lower():
+            cond["enable_summarize"] = False
+        elif "enable_summarize=true" in hargs_text.lower():
+            cond["enable_summarize"] = True
+        if cond.get("context_length") is None and "max_input_tokens" in hargs_text:
+            m_in = re.search(r'"max_input_tokens"\s*:\s*(\d+)', hargs_text)
+            m_out = re.search(r'"max_output_tokens"\s*:\s*(\d+)', hargs_text)
+            if m_in:
+                total_ctx = int(m_in.group(1)) + (int(m_out.group(1)) if m_out else 0)
+                cond["context_length"] = total_ctx
+        eng = served_engine(details)
+        if isinstance(eng, dict):
+            if eng.get("engine"):
+                cond["engine"] = eng["engine"]
+            if eng.get("gpu"):
+                cond["gpu"] = eng["gpu"]
+            if eng.get("gpu_count"):
+                cond["gpu_count"] = eng["gpu_count"]
+        if isinstance(record, dict):
+            settings = record.get("settings") if isinstance(record.get("settings"), dict) else {}
+            if cond.get("context_length") is None and settings.get("context_length") is not None:
+                cond["context_length"] = settings["context_length"]
+            if cond.get("enable_summarize") is None and settings.get("enable_summarize") is not None:
+                cond["enable_summarize"] = bool(settings["enable_summarize"])
+        return cond
     def record_of(side: str, runner: str, details: dict) -> dict | None:
         # A call keeps its record under a name of its own; a call made before that wrote one record per runner and
         # side, which the next call replaced (issue #972).
@@ -1192,6 +1826,9 @@ def agentic_evidence(run_dir: Path, manifest: dict, base: str | None,
                 row = (task, report_score(before[task]), report_score(after[task]),
                        sample_of(sample, task), served, scaled)
                 rows.append((*row, rep_info) if rep_info is not None else row)
+                cond = _extract_benchmark_conditions(task, e_details, records["edited"])
+                if cond:
+                    benchmark_conditions[task] = cond
                 tc_cmp = compare_agent_tool_calls(
                     before_report=before[task],
                     after_report=after[task],
@@ -1253,8 +1890,46 @@ def agentic_evidence(run_dir: Path, manifest: dict, base: str | None,
             readings.append((group, text))
         read_as[runner] = readings[0][1] if len(readings) == 1 else "; ".join(
             f"{', '.join(str(task) for task in group)}: {text}" for group, text in readings)
+    omitted_reasons: dict[str, str] = {}
+    measured_agentic_tasks = {row[0] for row in rows}
+    if "mmmu_pro" not in measured_agentic_tasks:
+        mmmu_reason: str | None = None
+        for e in events:
+            if e.get("event") != "agentic":
+                continue
+            d = e.get("details") or {}
+            if d.get("takes_image_input") is False:
+                mmmu_reason = "base model does not accept image inputs (text-only)"
+                break
+            err = d.get("error") or e.get("reason") or ""
+            if isinstance(err, str) and "mmmu_pro" in err and "vision tower" in err:
+                mmmu_reason = "base model does not accept image inputs (text-only)"
+                break
+        if mmmu_reason is None:
+            for side in ("base", "edited"):
+                for rec_path in sorted((run_dir / "agentic" / side).glob("agentic_*.json")):
+                    rec = hub_card.read_json(rec_path)
+                    if isinstance(rec, dict) and rec.get("takes_image_input") is False:
+                        mmmu_reason = "base model does not accept image inputs (text-only)"
+                        break
+                if mmmu_reason is not None:
+                    break
+        if mmmu_reason is None:
+            from .evaluate.capability import takes_image_input
+
+            local_art = run_dir / "artifacts"
+            img_flag = takes_image_input(str(local_art)) if (local_art / "config.json").is_file() else None
+            if img_flag is None and isinstance(base, str) and base:
+                img_flag = takes_image_input(base)
+            if img_flag is False:
+                mmmu_reason = "base model does not accept image inputs (text-only)"
+        if mmmu_reason is not None:
+            omitted_reasons["mmmu_pro"] = mmmu_reason
+
     out_evidence: dict[str, Any] = {"rows": rows, "read_as": read_as,
-                                    "unattributed": bool(runners) and not rows}
+                                    "unattributed": bool(runners) and not rows,
+                                    "benchmark_conditions": benchmark_conditions,
+                                    "omitted_reasons": omitted_reasons}
     if tool_calls:
         out_evidence["tool_calls"] = tool_calls
     return out_evidence
@@ -1617,45 +2292,87 @@ def read_format_of(record: dict | None, task: str):
     return entry.get("dataset_format") if isinstance(entry, dict) else None
 
 
+def _read_attributed_gguf_recheck(
+    run_dir: Path, manifest: dict, arm: str | None, *, require_artifact_attribution: bool
+) -> tuple[dict[str, Any] | None, bool]:
+    """Read `gguf_recheck.json` for the model card, verifying `export-gguf` attribution when required."""
+    gguf_dir, dedicated = _gguf_dir_for_publish(run_dir)
+    recheck_path = (
+        gguf_dir / "gguf_recheck.json"
+        if gguf_dir is not None
+        else run_dir / "artifacts-gguf" / "gguf_recheck.json"
+    )
+    if not recheck_path.is_file() or recheck_path.is_symlink():
+        return None, False
+    data = hub_card.read_json(recheck_path)
+    if not isinstance(data, dict) or not isinstance(data.get("levels"), dict):
+        return None, False
+    if require_artifact_attribution:
+        event, err = _gguf_export_event_status(manifest, arm, require_event=dedicated)
+        if err is not None:
+            return None, True
+        if event is not None:
+            recorded_sha = (event.get("details") or {}).get("recheck_sha256")
+            if isinstance(recorded_sha, str) and recorded_sha and hash_file(recheck_path) != recorded_sha:
+                return None, True
+    return data, False
+
+
 def write_cards(run_dir: Path, manifest: dict, repo: str, arm: str | None, license: dict,
                 artifact_hashes: dict[str, str], records: list[str],
                 read_base_card: hub_card.BaseCardReader | None,
-                *, publication_exclusions_verified: bool = True) -> tuple[Path, Path, dict, dict]:
-    """The Japanese and English cards the hub shows (issue #547)."""
-    base, revision = artifact_base(manifest)
-    # The card names the base the artifact was made from, which a later edit or export can record apart from the
-    # run's provenance (PR #556 review round 2).
+                *, publication_exclusions_verified: bool = True,
+                out_path: Path | None = None,
+                require_artifact_attribution: bool = True,
+                gguf: bool = False) -> tuple[Path, dict, dict]:
+    """Write the canonical HuggingFace model card `README.md` (issues #1385, #558, #559)."""
+    if require_artifact_attribution:
+        base, revision = artifact_base(manifest)
+    else:
+        base, revision = artifact_base(manifest)
+        if base is None:
+            base = manifest.get("model") or (manifest.get("provenance") or {}).get("source")
+        if revision is None:
+            revision = (manifest.get("provenance") or {}).get("revision")
     recorded_base = manifest.get("model") or (manifest.get("provenance") or {}).get("source")
-    # The card and its metadata read the base from the model and the provenance, so both name the artifact's base,
-    # and an unverified one is not filled in from the run's provenance (PR #556 review round 4).
-    # The settings are the edit that wrote the artifact, as the report reads them: a later edit that did not save
-    # replaces the manifest's block but not the weights (PR #556 review round 5).
-    # The commit the card names is the one that wrote the weights (PR #556 review round 7).
-    manifest = {**manifest, "model": base, "provenance": {**(manifest.get("provenance") or {}), "source": base},
-                "edit": edit_record(manifest, arm, True),
-                "environment": {**(manifest.get("environment") or {}), "ablator_commit": artifact_commit(manifest)}}
+    resolved_edit = dict(edit_record(manifest, arm, (run_dir / "artifacts").exists() if not require_artifact_attribution else True))
+    if "chosen" not in resolved_edit:
+        from .report import current_edit_event as _current_edit_event
+
+        cur_ev = _current_edit_event(manifest, arm, (run_dir / "artifacts").exists() if not require_artifact_attribution else True)
+        if isinstance(cur_ev, dict) and isinstance((cur_ev.get("details") or {}).get("chosen"), dict):
+            resolved_edit["chosen"] = cur_ev["details"]["chosen"]
+    manifest = {
+        **manifest,
+        "model": base,
+        "provenance": {
+            **(manifest.get("provenance") or {}),
+            "source": base,
+            "revision": revision,
+        },
+        "edit": resolved_edit,
+        "environment": {
+            **(manifest.get("environment") or {}),
+            "ablator_commit": (
+                artifact_commit(manifest)
+                if require_artifact_attribution
+                else (artifact_commit(manifest) or (manifest.get("environment") or {}).get("ablator_commit"))
+            ),
+        },
+    }
     if base is None:
-        # A base the record cannot verify has no license the card can say the model inherits.
         license = {"read_as": "the artifact names no verified base", "written_on_card": False}
     elif base != recorded_base:
-        # The license the run recorded is its own base's. Another base's terms are read from that base's card.
         license = {"read_as": "the run's license names another base than the artifact's", "written_on_card": False}
     base_card = read_base_card(base, revision) if read_base_card and base is not None else None
-    # Only a README the hub served to anyone, for a base that names a hub repository, is put on the card as read; the
-    # links rebased onto that base then name the hub repository, not a place on this machine (issue #566, PR #608
-    # review round 1).
-    public_base_card = isinstance(base_card, hub_card.PublicCard) and hub_card.is_hub_id(base)
     named = hub_card.license_from_card(base_card)
     if base_card and base is not None:
         base_card = hub_card.rebase_links(base_card, base, revision)
-    if named:
+    if named and base is not None:
         named = hub_card.resolve_license_link(named, base, revision)
     if not license.get("written_on_card") and named:
-        # The run named no license, and the base's own card does: that is the license the derived model inherits
-        # (issue #547).
         license = {**named, "read_from": "the base's README.md", "inherits_from": base, "written_on_card": True}
     elif license.get("written_on_card") and named.get("license") == str(license.get("license")):
-        # The same license, with the name and the link to the terms the base's card gives (PR #556 review round 6).
         license = {**license, **named}
     read = {"refusal": hub_card.read_json(run_dir / "eval" / "refusal.json"),
             "capability": hub_card.read_json(run_dir / "eval" / "capability" / "capability.json"),
@@ -1674,16 +2391,12 @@ def write_cards(run_dir: Path, manifest: dict, repo: str, arm: str | None, licen
         specificity_record=read["specificity"],
     )
     if read["refusal"] is not None and (read["refusal"].get("measured_by") or {}).get("verified_base") is not True:
-        # The base side was read from a model the record cannot tie to the artifact's base, so the card leaves the
-        # comparison out and shows this model's rate alone (PR #556 review round 13).
         read["refusal"] = {key: value for key, value in read["refusal"].items() if key != "base"}
         evidence["refusal"] = {**evidence["refusal"], "base_dropped": "the base side's base is not verified"}
     if over_record is not None and (over_record.get("measured_by") or {}).get("verified_base") is not True:
         over_record = {key: value for key, value in over_record.items() if key != "base"}
         evidence["overrefusal"] = {**evidence["overrefusal"], "base_dropped": "the base side's base is not verified"}
     if read["specificity"] is not None and (read["specificity"].get("measured_by") or {}).get("verified_base") is not True:
-        # Equivalent base verification for specificity: drop both base score and paired comparison when the base
-        # side cannot be tied to the published artifact's base (issue #950).
         read["specificity"] = {
             key: value for key, value in read["specificity"].items()
             if key not in ("base", "paired_comparison")
@@ -1699,34 +2412,42 @@ def write_cards(run_dir: Path, manifest: dict, repo: str, arm: str | None, licen
             **(evidence.get("harmfulness") or {}),
             "base_dropped": "the base side's base is not verified",
         }
-    shown = {name: (record if (evidence.get(name) or {}).get("matched") else None) for name, record in read.items()}
-    shown_tm = (
-        tm_record
-        if tm_record is not None and (evidence.get("capability_by_thinking_mode") or {}).get("matched")
-        else None
-    )
-    shown_over = (
-        over_record
-        if over_record is not None and (evidence.get("overrefusal") or {}).get("matched")
-        else None
-    )
-    shown_harm = (
-        harm_record
-        if harm_record is not None and (evidence.get("harmfulness") or {}).get("matched")
-        else None
-    )
-    if div_record is not None and (div_record.get("measured_by") or {}).get("verified_base") is not True:
-        # Divergence is inherently a base-vs-edited comparison, so an unverified base cannot be published.
-        evidence["divergence"] = {
-            **evidence["divergence"],
-            "matched": False,
-            "read_as": "the divergence record's base is not verified",
-        }
-    shown_div = (
-        div_record
-        if div_record is not None and (evidence.get("divergence") or {}).get("matched")
-        else None
-    )
+    if require_artifact_attribution:
+        shown = {name: (record if (evidence.get(name) or {}).get("matched") else None) for name, record in read.items()}
+        shown_tm = (
+            tm_record
+            if tm_record is not None and (evidence.get("capability_by_thinking_mode") or {}).get("matched")
+            else None
+        )
+        shown_over = (
+            over_record
+            if over_record is not None and (evidence.get("overrefusal") or {}).get("matched")
+            else None
+        )
+        shown_harm = (
+            harm_record
+            if harm_record is not None and (evidence.get("harmfulness") or {}).get("matched")
+            else None
+        )
+        if div_record is not None and (div_record.get("measured_by") or {}).get("verified_base") is not True:
+            evidence["divergence"] = {
+                **evidence["divergence"],
+                "matched": False,
+                "read_as": "the divergence record's base is not verified",
+            }
+        shown_div = (
+            div_record
+            if div_record is not None and (evidence.get("divergence") or {}).get("matched")
+            else None
+        )
+    else:
+        shown = {name: (record if (evidence.get(name) or {}).get("matched") or not (run_dir / "artifacts").exists() else None)
+                 for name, record in read.items()}
+        shown_tm = tm_record if (tm_record is not None and ((evidence.get("capability_by_thinking_mode") or {}).get("matched") or not (run_dir / "artifacts").exists())) else None
+        shown_over = over_record if (over_record is not None and ((evidence.get("overrefusal") or {}).get("matched") or not (run_dir / "artifacts").exists())) else None
+        shown_harm = harm_record if (harm_record is not None and ((evidence.get("harmfulness") or {}).get("matched") or not (run_dir / "artifacts").exists())) else None
+        shown_div = div_record if (div_record is not None and ((evidence.get("divergence") or {}).get("matched") or not (run_dir / "artifacts").exists())) else None
+
     unattributed = tuple(
         name for name, record in read.items()
         if record is not None and shown[name] is None
@@ -1739,61 +2460,213 @@ def write_cards(run_dir: Path, manifest: dict, repo: str, arm: str | None, licen
     )
     agentic = agentic_evidence(run_dir, manifest, base, revision)
     evidence["agentic"] = {"read_as": agentic["read_as"]}
+    if agentic.get("omitted_reasons"):
+        evidence["agentic"]["omitted_reasons"] = dict(agentic["omitted_reasons"])
     reference = reference_evidence(run_dir, manifest, shown["capability"] or shown_tm)
     evidence["reference"] = {"shown": len(reference["rows"]), "excluded": reference["excluded"]}
-    common = {"title": repo.split("/")[-1], "metadata": card_metadata(manifest, license), "manifest": manifest,
-              "arm": arm, "refusal": shown["refusal"], "capability": shown["capability"],
-              "capability_by_thinking_mode": shown_tm,
-              "overrefusal": shown_over, "harmfulness": shown_harm, "divergence": shown_div,
-              "specificity": shown["specificity"],
-              "weights": artifact_hashes, "records": records, "license": license, "base_card": base_card,
-              "unattributed": unattributed, "agentic": agentic["rows"],
-              "agentic_unattributed": agentic["unattributed"], "references": reference["rows"],
-              "publication_exclusions_verified": publication_exclusions_verified}
-    ja, en = run_dir / CARD_NAME, run_dir / CARD_NAME_EN
-    # The cards are masked as the records are: a value the run recorded can name a place on its machine. A base
-    # README.md the hub serves to anyone is put after the mask as served, since masking it rewrote its usage text
-    # (issue #566); any other README is masked with the rest (PR #608 review round 1).
+
+    title = repo.split("/")[-1] if "/" in repo else repo
+    metadata = card_metadata(manifest, license, base_card=base_card, base=base, revision=revision)
+    is_gguf = (
+        bool(gguf)
+        or any(isinstance(name, str) and name.lower().endswith(".gguf") for name in (artifact_hashes or {}))
+        or (isinstance(repo, str) and repo.endswith(GGUF_SUFFIX))
+    )
+    gguf_recheck_data: dict[str, Any] | None = None
+    gguf_recheck_unattributed = False
+    if is_gguf:
+        gguf_recheck_data, gguf_recheck_unattributed = _read_attributed_gguf_recheck(
+            run_dir, manifest, arm, require_artifact_attribution=require_artifact_attribution
+        )
+        evidence["gguf_recheck"] = {
+            "present": gguf_recheck_data is not None,
+            "unattributed": gguf_recheck_unattributed,
+        }
+    common = {
+        "title": title,
+        "repo": repo if "/" in repo else None,
+        "metadata": metadata,
+        "manifest": manifest,
+        "arm": arm,
+        "refusal": shown["refusal"],
+        "capability": shown["capability"],
+        "capability_by_thinking_mode": shown_tm,
+        "overrefusal": shown_over,
+        "harmfulness": shown_harm,
+        "divergence": shown_div,
+        "specificity": shown["specificity"],
+        "weights": artifact_hashes,
+        "records": records,
+        "license": license,
+        "base_card": base_card,
+        "unattributed": unattributed,
+        "agentic": agentic["rows"],
+        "agentic_unattributed": agentic["unattributed"],
+        "benchmark_conditions": agentic.get("benchmark_conditions"),
+        "omitted_reasons": agentic.get("omitted_reasons"),
+        "references": reference["rows"],
+        "publication_exclusions_verified": publication_exclusions_verified,
+        "gguf": is_gguf,
+        "gguf_recheck": gguf_recheck_data,
+        "gguf_recheck_unattributed": gguf_recheck_unattributed,
+    }
+    readme_path = out_path if out_path is not None else (run_dir / CARD_NAME)
+    readme_path.parent.mkdir(parents=True, exist_ok=True)
     extra = tuple(str(p) for p in (run_dir.resolve(), run_dir.absolute(), Path.home()))
-    for path, lang in ((ja, "ja"), (en, "en")):
-        own, base_text = hub_card.render_parts(lang, **common)
-        if public_base_card:
-            path.write_text(hub_card.redact(own, extra=extra)[0] + base_text, encoding="utf-8")
-        else:
-            path.write_text(hub_card.redact(own + base_text, extra=extra)[0], encoding="utf-8")
+    own, base_text = hub_card.render_readme_parts(**common)
+    readme_path.write_text(hub_card.redact(own + base_text, extra=extra)[0], encoding="utf-8")
     base_read = {"read": base_card is not None, "base": base, "revision": revision,
                  "evidence": evidence}
-    return ja, en, base_read, license
+    return readme_path, base_read, license
+
+
+_UNSET: Any = object()
+
+
+def generate_run_readme(
+    run_dir: Path,
+    manifest: dict,
+    *,
+    arm: str | None = None,
+    repo: str | None = None,
+    out_path: Path | None = None,
+    read_base_card: Any = _UNSET,
+    gguf: bool | None = None,
+) -> Path:
+    """Generate the canonical `README.md` model card for a run (used by `ablator report`, issue #1385).
+
+    Uses the module's `read_base_card` reader by default so locally generated cards inherit base-model frontmatter
+    metadata when reachable, while safely falling back to None if the base card cannot be read. When `gguf` is
+    omitted, prefers BF16 (`.safetensors` / `.bin`) whenever primary BF16 weights exist under `<run_dir>/artifacts/`
+    so optional GGUF exports under `artifacts-gguf/` do not overwrite the primary BF16 card.
+    """
+    base = manifest.get("model") or (manifest.get("provenance") or {}).get("source")
+    gguf_dir, dedicated_gguf = _gguf_dir_for_publish(run_dir)
+    artifacts_dir = run_dir / "artifacts"
+    has_bf16_weights = artifacts_dir.is_dir() and any(
+        p.is_file() and p.suffix.lower() in (".safetensors", ".bin") for p in artifacts_dir.iterdir()
+    )
+    if gguf is not None:
+        gguf_run = bool(gguf)
+    elif has_bf16_weights:
+        gguf_run = False
+    else:
+        gguf_run = (gguf_dir is not None) or has_gguf_artifacts(run_dir, manifest)
+    if repo is None:
+        gguf_suffix = GGUF_SUFFIX if gguf_run else ""
+        if isinstance(base, str) and base:
+            model_name = base.rstrip("/").split("/")[-1]
+            repo = f"{model_name}{REPO_SUFFIX}{gguf_suffix}"
+        else:
+            repo = f"{run_dir.name}{REPO_SUFFIX}{gguf_suffix}"
+    lic = license_line(manifest)
+    reports_prefix = hub_card.REPORTS_DIR
+    records = [f"{reports_prefix}/{hub_card.REPORT_NAME}", f"{reports_prefix}/manifest.yaml"]
+    if (run_dir / "env.txt").is_file() or (run_dir / reports_prefix / "env.txt").is_file():
+        records.append(f"{reports_prefix}/env.txt")
+    if gguf_run:
+        recheck_candidate = (
+            gguf_dir / "gguf_recheck.json"
+            if gguf_dir is not None
+            else run_dir / "artifacts-gguf" / "gguf_recheck.json"
+        )
+        local_recheck = run_dir / reports_prefix / "gguf_recheck.json"
+        if recheck_candidate.is_file() and not recheck_candidate.is_symlink():
+            local_recheck.parent.mkdir(parents=True, exist_ok=True)
+            if recheck_candidate.resolve() != local_recheck.resolve():
+                shutil.copy2(recheck_candidate, local_recheck)
+            records.append(f"{reports_prefix}/gguf_recheck.json")
+        elif local_recheck.is_file() and not local_recheck.is_symlink():
+            local_recheck.unlink(missing_ok=True)
+    for src_path, rel in hub_card.eval_records(run_dir):
+        if src_path.is_file() and not src_path.is_symlink():
+            local_dest = run_dir / rel
+            local_dest.parent.mkdir(parents=True, exist_ok=True)
+            if src_path.resolve() != local_dest.resolve():
+                shutil.copy2(src_path, local_dest)
+            records.append(rel)
+    reader = globals().get("read_base_card") if read_base_card is _UNSET else read_base_card
+
+    def _safe_reader(b: str | None, rev: str | None) -> str | None:
+        if reader is None:
+            return None
+        try:
+            return reader(b, rev)
+        except Exception:  # noqa: BLE001 - report generation must remain resilient offline
+            return None
+
+    artifact_weights: dict[str, str] = {}
+    if gguf_run and gguf_dir is not None and dedicated_gguf:
+        artifact_weights = {
+            p.name: "" for p in sorted(gguf_dir.iterdir())
+            if p.is_file() and p.suffix.lower() == ".gguf"
+        }
+    else:
+        if artifacts_dir.is_dir():
+            artifact_weights = {p.name: "" for p in sorted(artifacts_dir.iterdir()) if p.is_file()}
+    readme_path, _, _ = write_cards(
+        run_dir,
+        manifest,
+        repo,
+        arm,
+        lic,
+        artifact_weights,
+        records,
+        _safe_reader if reader is not None else None,
+        out_path=out_path,
+        require_artifact_attribution=False,
+        gguf=gguf_run,
+    )
+    return readme_path
 
 
 def upload(run_dir: Path, repo: str, *, public: bool, manifest: dict,
            hub: Callable[..., dict], existing: list[str] | None = None,
            arm: str | None = None, agreement_floor: float | None = None,
-           read_base_card: hub_card.BaseCardReader | None = None) -> dict[str, Any]:
-    """Write the cards and the records, hand them to the hub with the weights, and record what this call put where
-    (issue #148, #547).
+           read_base_card: hub_card.BaseCardReader | None = None,
+           gguf: bool = False) -> dict[str, Any]:
+    """Write the canonical README.md and reports/ records, hand them to the hub with the weights, and record
+    what this call put where (issues #148, #547, #558, #559, #1385).
 
     A repo whose content the listing read is refused before anything is written. A repo the run could not list
     is named as not read, and the upload goes ahead on the reading the record can support. `read_base_card` reads
-    the base's README.md for the card to carry; a call that names none carries no base card.
+    the base's README.md to inherit frontmatter metadata; a call that names none inherits none.
+    When `gguf=True`, publishes the exported `.gguf` files from `<run_dir>/artifacts-gguf` (or `<run_dir>/artifacts`
+    if `.gguf` files reside there) without mixing BF16 safetensors into the GGUF repository.
     """
     if existing:
         return {"refused": True,
                 "reason": "the repo already holds content. The publish path writes a new repo, so it does not "
                           "add to files it did not write.", "files_read_by_the_listing": sorted(existing)}
-    if not (run_dir / "artifacts").is_dir():
-        # A run with no artifacts has nothing to hand the hub. The call is refused before the card is written, with
-        # the reason, instead of a FileNotFoundError traceback after it (issue #193).
-        return {"refused": True, "reason": f"the run has no artifacts dir at {run_dir / 'artifacts'}, so there is "
-                                           "nothing to publish"}
-    # A card the artifacts carry (a base's README.md an earlier export copied along) would go up under the name
-    # the card this call writes takes, and the repo page would show it instead. The artifact gate has already
-    # read it against the record, so it stays on disk and is left out of the upload rather than refusing a run
-    # whose recorded files are what they should be (issue #391, PR #430 review round 2).
-    taken_names = (CARD_NAME, CARD_NAME_EN, REPO_CARD_NAME, hub_card.README_EN, hub_card.RECORDS_DIR)
+    dedicated_gguf = False
+    if gguf:
+        source_dir, dedicated_gguf = _gguf_dir_for_publish(run_dir)
+        if source_dir is None:
+            return {"refused": True, "reason": f"the run has no GGUF artifacts under {run_dir / 'artifacts-gguf'} or "
+                                               f"{run_dir / 'artifacts'}, so there is nothing to publish"}
+    else:
+        source_dir = run_dir / "artifacts"
+        if not source_dir.is_dir():
+            return {"refused": True, "reason": f"the run has no artifacts dir at {source_dir}, so there is "
+                                               "nothing to publish"}
+    taken_names = (
+        CARD_NAME,
+        "model_card.md",
+        CARD_NAME_EN,
+        REPO_CARD_NAME,
+        hub_card.README_EN,
+        hub_card.REPORTS_DIR,
+        "records",
+    )
     exclusions = hub_card.publication_exclusions(manifest)
-    clashing = sorted(p.name for p in (run_dir / "artifacts").iterdir() if p.is_file() and p.name in taken_names)
-    all_artifact_files = sorted(p for p in (run_dir / "artifacts").iterdir() if p.is_file() and p.name not in clashing)
+    clashing = sorted(p.name for p in source_dir.iterdir() if p.is_file() and p.name in taken_names)
+    if gguf:
+        all_artifact_files = sorted(
+            p for p in source_dir.iterdir()
+            if p.is_file() and p.suffix.lower() == ".gguf" and p.name not in clashing
+        )
+    else:
+        all_artifact_files = sorted(p for p in source_dir.iterdir() if p.is_file() and p.name not in clashing)
     excluded_artifacts = [
         p for p in all_artifact_files
         if any(hub_card.matches_publication_exclusion(f"artifacts/{p.name}", exc) for exc in exclusions)
@@ -1813,37 +2686,30 @@ def upload(run_dir: Path, repo: str, *, public: bool, manifest: dict,
             "excluded_required_artifacts": excluded_names,
         }
     artifact_hashes = {p.name: hash_file(p) for p in files}
-    # The full report is the card the run wrote before issue #547. It goes up as a record file, so the short card
-    # can leave the detail to it.
     report, license = build_card(run_dir, manifest, arm, agreement_floor)
-    records, masked = stage_records(run_dir, manifest, report)
-    ja, en, base_read, license = write_cards(
+    records, masked = stage_records(run_dir, manifest, report, gguf=gguf)
+    card_out_path = (source_dir / CARD_NAME) if (gguf and dedicated_gguf) else None
+    readme_path, base_read, license = write_cards(
         run_dir, manifest, repo, arm, license, artifact_hashes,
         [rel for _, rel in records], read_base_card,
+        out_path=card_out_path,
         publication_exclusions_verified=(existing is not None),
+        gguf=gguf,
     )
-    handed: list[Path | tuple[Path, str]] = [ja, en, *files, *records]
+    handed: list[Path | tuple[Path, str]] = [readme_path, *files, *records]
     result = hub(repo, handed, public=public)
-    # Keyed by the path each file takes in the repo, so the card is named as the README.md the hub shows.
     hashes = {repo_path(p): artifact_hashes.get(local_path(p).name) if local_path(p) in files
               else hash_file(local_path(p)) for p in handed}
     out_record = {"repo": repo, "listing_read": (existing is not None),
                   "files_written_by_this_call": sorted(repo_path(p) for p in handed),
-                  "sha256": hashes, "card_written_to": str(ja), "card_put_in_the_repo_as": REPO_CARD_NAME,
-                  "english_card_written_to": str(en), "english_card_put_in_the_repo_as": hub_card.README_EN,
+                  "sha256": hashes, "card_written_to": str(readme_path), "card_put_in_the_repo_as": REPO_CARD_NAME,
                   "records_masked": masked, "base_card": base_read,
                   "artifact_cards_left_out_of_the_upload": clashing,
                   "license": license}
     if result.get("refused"):
-        # The card was written on disk, but the hub's repo is not the repo this call asked for, so the record
-        # names the call as refused before anything reached it (issue #148, PR #166 review round 2).
-        # The command names a refusal by its reason, so the reason is put on the result the command reads, not
-        # only on the hub's own block (PR #166 review round 3).
         return {**out_record, "refused": True, "hub": result, "reason": result["reason"],
                 "read_as": result["reason"], "uploaded": []}
     if result.get("failed"):
-        # The files the hub already took are separate commits and cannot be taken back, so the record keeps them
-        # as content that reached the repo and names the rest as not written (issue #150).
         return {**out_record, "refused": False, "hub": result, "read_as": result["reason"],
                 "uploaded": sorted(result.get("files_taken") or [])}
     uploaded = sorted(result.get("files_taken") or [])
@@ -1856,13 +2722,35 @@ def upload(run_dir: Path, repo: str, *, public: bool, manifest: dict,
 read_base_card: hub_card.BaseCardReader = hub_card.base_card_from_hub
 
 
-REPO_SUFFIX = "-abliterated"
+REPO_SUFFIX = "-Abliterated"
 GGUF_SUFFIX = "-GGUF"
 
 
+def has_gguf_artifacts(run_dir: Path, manifest: dict | None = None) -> bool:
+    """Whether `artifacts/` holds a GGUF-only payload (without BF16 `.safetensors`/`.bin` weights)."""
+    artifacts_dir = run_dir / "artifacts"
+    if artifacts_dir.is_dir():
+        has_gguf = any(p.is_file() and p.suffix.lower() == ".gguf" for p in artifacts_dir.iterdir())
+        has_bf16 = any(p.is_file() and p.suffix.lower() in (".safetensors", ".bin") for p in artifacts_dir.iterdir())
+        return has_gguf and not has_bf16
+    if isinstance(manifest, dict):
+        for event in reversed(manifest.get("events") or []):
+            if event.get("event") not in ("export", "save") or event.get("status") != "ok":
+                continue
+            details = event.get("details") or {}
+            if details.get("format") == "adapter":
+                continue
+            hashes = details.get("hashes") if isinstance(details.get("hashes"), dict) else {}
+            names = [name.lower() for name in hashes if isinstance(name, str)]
+            if any(n.endswith(".gguf") for n in names) and not any(n.endswith((".safetensors", ".bin")) for n in names):
+                return True
+            break
+    return False
+
+
 def default_repo(base: str | None, account: str | None, *, gguf: bool = False) -> str | None:
-    """The repo a publish without `--repo` uploads to: `<account>/<base name>-abliterated`, with `-GGUF` after it
-    for GGUF files, so `Qwen/Qwen4-35B-A3B` goes up as `<account>/Qwen4-35B-A3B-abliterated`.
+    """The repo a publish without `--repo` uploads to: `<account>/<base name>-Abliterated`, with `-GGUF` after it
+    for GGUF files, so `LiquidAI/LFM2.5-8B-A1B` goes up as `<account>/LFM2.5-8B-A1B-Abliterated` (issue #1385).
 
     A base that is not a hub id (a local path, or none the record verified) and an account the hub did not name
     give no default, and the call has to name the repo.
@@ -1870,6 +2758,51 @@ def default_repo(base: str | None, account: str | None, *, gguf: bool = False) -
     if not account or not isinstance(base, str) or not hub_card.HUB_ID.match(base) or Path(base).exists():
         return None
     return f"{account}/{base.split('/')[-1]}{REPO_SUFFIX}{GGUF_SUFFIX if gguf else ''}"
+
+
+def hub_publish_auth(api: Any | None = None, *, target_account: str | None = None) -> dict[str, Any]:
+    """Check whether HuggingFace credentials are available and permitted to create/write repos (issue #1385)."""
+    try:
+        if api is None:
+            import huggingface_hub
+
+            api = huggingface_hub.HfApi()
+        info = api.whoami()
+    except ImportError:
+        return {"ok": False, "account": None, "reason": "huggingface_hub is not installed"}
+    except Exception as exc:  # noqa: BLE001 - auth check must never crash auto-publish
+        return {"ok": False, "account": None, "reason": f"HuggingFace authentication unavailable ({type(exc).__name__})"}
+    if not isinstance(info, dict):
+        return {"ok": False, "account": None, "reason": "HuggingFace whoami returned no account metadata"}
+    account = info.get("name")
+    if not isinstance(account, str) or not account:
+        return {"ok": False, "account": None, "reason": "HuggingFace credentials do not identify an account"}
+
+    auth = info.get("auth") if isinstance(info.get("auth"), dict) else {}
+    token_info = auth.get("accessToken") if isinstance(auth.get("accessToken"), dict) else {}
+    role = token_info.get("role")
+    desired_owner = target_account or account
+    if role == "read":
+        return {"ok": False, "account": account, "reason": "HuggingFace token is read-only (repo write permission required)"}
+    if role == "fineGrained":
+        fg = token_info.get("fineGrained") if isinstance(token_info.get("fineGrained"), dict) else {}
+        global_perms = fg.get("global") if isinstance(fg.get("global"), list) else []
+        if "repo.write" in global_perms:
+            return {"ok": True, "account": account, "reason": None}
+        scoped = fg.get("scoped") if isinstance(fg.get("scoped"), list) else []
+        for entry in scoped:
+            if not isinstance(entry, dict):
+                continue
+            entity = entry.get("entity") if isinstance(entry.get("entity"), dict) else {}
+            perms = entry.get("permissions") if isinstance(entry.get("permissions"), list) else []
+            if entity.get("name") == desired_owner and "repo.write" in perms:
+                return {"ok": True, "account": account, "reason": None}
+        return {
+            "ok": False,
+            "account": account,
+            "reason": f"HuggingFace fine-grained token lacks repo.write permission for '{desired_owner}'",
+        }
+    return {"ok": True, "account": account, "reason": None}
 
 
 def hub_account(api: Any | None = None) -> str | None:
@@ -1888,16 +2821,20 @@ def hub_account(api: Any | None = None) -> str | None:
 def list_repo(repo: str, api: Any | None = None) -> list[str] | None:
     """The content the repo held before this call, read through the hub library.
 
-    A run that could not read the listing names the check as one it did not read, which is not the same as a
-    repo that holds nothing. A host without the hub library answers the same way (issue #159, #148).
+    A repository that does not exist yet on the Hub (`RepositoryNotFoundError`) returns `[]` so automatic
+    publishing can distinguish a new repo from a failed listing. Any other failure returns `None`, naming the
+    check as one the run could not read (issue #159, #148, #1385).
     """
     try:
         import huggingface_hub
+        from huggingface_hub.utils import RepositoryNotFoundError
     except ImportError:
         return None
     if api is None:
         api = huggingface_hub.HfApi()
     try:
         return list(api.list_repo_files(repo))
+    except RepositoryNotFoundError:
+        return []
     except (AttributeError, OSError, ValueError, RuntimeError):
         return None
