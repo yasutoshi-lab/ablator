@@ -60,12 +60,6 @@ def template_thinks(tokenizer, *, chat_template_kwargs: dict | None = None) -> t
         if lvl == "none":
             return False, f"reasoning_effort={lvl!r} ({fam}/{deliv})"
         return True, f"reasoning_effort={lvl!r} ({fam}/{deliv})"
-    if effective and "reasoning_effort" in effective:
-        re_val = effective.get("reasoning_effort")
-        if isinstance(re_val, str) and re_val.strip().lower() in ("none", "off"):
-            return False, f"chat_template_kwargs sets reasoning_effort={re_val!r}"
-        if re_val is not None:
-            return True, f"chat_template_kwargs sets reasoning_effort={re_val!r}"
     if isinstance(template, dict):
         # A tokenizer can carry named templates; the one a rendering with no name reads is the `default` one (review
         # round 5).
@@ -105,6 +99,12 @@ def template_thinks(tokenizer, *, chat_template_kwargs: dict | None = None) -> t
         return False, "the generation prompt puts a closed think block, so the model answers without thinking"
     if effective and effective.get("enable_thinking") is False:
         return False, "chat_template_kwargs sets enable_thinking=False"
+    if effective and "reasoning_effort" in effective:
+        re_val = effective.get("reasoning_effort")
+        if isinstance(re_val, str) and re_val.strip().lower() in ("none", "off"):
+            return False, f"chat_template_kwargs sets reasoning_effort={re_val!r}"
+        if re_val is not None:
+            return True, f"chat_template_kwargs sets reasoning_effort={re_val!r}"
     if isinstance(template, str) and "enable_thinking" in template and any(
             open_.lower() in template for open_, _ in THINK_PAIRS):
         return True, "the template takes enable_thinking and leaves the model to open the think block itself"

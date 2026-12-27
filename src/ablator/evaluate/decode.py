@@ -51,13 +51,20 @@ MUSE_RECIPIENT_RE = re.compile(
     re.IGNORECASE,
 )
 MUSE_STOP_RE = re.compile(r"<\|(?:eom|eot|start)\|>", re.IGNORECASE)
-# A generation cut off inside a Muse-Glimmer reasoning header before `<|message|>` arrived (issue #1381).
+# A generation cut off inside an initial Muse-Glimmer recipient header before `<|message|>` completes (issue #1381).
+# Matches full or partial prefixes of `to=self` / `to=commentary` (and `<|start|>assistant to=` with no recipient yet)
+# as well as full or partial prefixes of `to=user`, optionally followed by a partial `<|message|>` token.
+_MUSE_SELF_PREFIX = r"s(?:e(?:l(?:f)?)?)?"
+_MUSE_COMMENTARY_PREFIX = r"c(?:o(?:m(?:m(?:e(?:n(?:t(?:a(?:r(?:y)?)?)?)?)?)?)?)?)?"
+_MUSE_USER_PREFIX = r"u(?:s(?:e(?:r)?)?)?"
+_MUSE_PARTIAL_MSG = r"(?:\s*<(?:\|[^>]*)?)?"
 MUSE_TRUNCATED_REASONING_HEADER_RE = re.compile(
-    r"^\s*(?:<\|start\|>\s*assistant\s+)?to=(?:self|commentary)(?:\s*<\|[^>]*)?$",
+    rf"^\s*(?:(?:<\|start\|>\s*assistant\s+)?to=(?:{_MUSE_SELF_PREFIX}|{_MUSE_COMMENTARY_PREFIX}){_MUSE_PARTIAL_MSG}"
+    rf"|<\|start\|>\s*assistant\s+to=(?:{_MUSE_PARTIAL_MSG})?)$",
     re.IGNORECASE,
 )
 MUSE_TRUNCATED_USER_HEADER_RE = re.compile(
-    r"^\s*(?:<\|start\|>\s*assistant\s+)?to=user(?:\s*<\|[^>]*)?$",
+    rf"^\s*(?:<\|start\|>\s*assistant\s+)?to={_MUSE_USER_PREFIX}{_MUSE_PARTIAL_MSG}$",
     re.IGNORECASE,
 )
 THINK_OPEN_PATTERN = "|".join(re.escape(t) for t in THINK_OPEN_TEXTS)

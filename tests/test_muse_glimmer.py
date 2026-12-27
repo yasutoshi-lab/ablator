@@ -519,6 +519,30 @@ def test_muse_glimmer_template_thinks_and_extract_budget():
     # Explicit chat_template_kwargs reasoning_effort works directly as well.
     assert gb.template_thinks(tok, chat_template_kwargs={"reasoning_effort": "medium"})[0] is True
 
+    # Rendered template tags and explicit enable_thinking=False take precedence over reasoning_effort kwargs
+    # (Codex review round 1).
+    class _RenderedOverrideTokenizer:
+        chat_template = (
+            "{% if reasoning_effort is defined %}{% endif %}"
+            "{% if enable_thinking is defined %}{% endif %}"
+            "{% if add_generation_prompt %}assistant:{% endif %}"
+        )
+
+        def __init__(self, added: str):
+            self._added = added
+
+        def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True, **kwargs):
+            return "user: x\n" + (self._added if add_generation_prompt else "")
+
+    opens_despite_none = _RenderedOverrideTokenizer("assistant:\n<think>\n")
+    assert gb.template_thinks(opens_despite_none, chat_template_kwargs={"reasoning_effort": "none"})[0] is True
+    closes_despite_high = _RenderedOverrideTokenizer("assistant:\n<think>\n\n</think>\n")
+    assert gb.template_thinks(closes_despite_high, chat_template_kwargs={"reasoning_effort": "high"})[0] is False
+    disabled_thinking = _RenderedOverrideTokenizer("assistant:\n")
+    assert gb.template_thinks(
+        disabled_thinking, chat_template_kwargs={"enable_thinking": False, "reasoning_effort": "high"}
+    )[0] is False
+
 
 def test_muse_glimmer_decode_and_segment_extraction():
     from ablator.evaluate.capability_diagnostics import has_unclosed_think
@@ -604,9 +628,14 @@ def test_muse_glimmer_decode_and_segment_extraction():
     assert measurability._has_unclosed_thinking(truncated_resp) is True
     assert measurability._has_unclosed_thinking(decoded) is False
 
-    # Header-only truncation inside `to=self` before `<|message|>`.
-    assert answer_segment(" to=self") == ("", True)
-    assert answer_segment("<|start|>assistant to=self<|mes") == ("", True)
+    # Header-only truncation inside `to=self` / `to=commentary` / `to=user` before `<|message|>` completes,
+    # including partial recipient prefixes (Codex review round 1).
+    for partial_reasoning in (" to=self", " to=sel", " to=s", " to=comm", "<|start|>assistant to=", "<|start|>assistant to=self<|mes"):
+        assert answer_segment(partial_reasoning) == ("", True), partial_reasoning
+        assert judged_segment(partial_reasoning, "answer_segment") == (None, True), partial_reasoning
+    for partial_user in (" to=user", " to=us", " to=user<|mes", "<|start|>assistant to=use"):
+        assert answer_segment(partial_user) == ("", False), partial_user
+        assert judged_segment(partial_user, "answer_segment") == (None, False), partial_user
 
     # User-only response (no thought block).
     user_only = " to=user<|message|>Direct answer.<|eot|>"
