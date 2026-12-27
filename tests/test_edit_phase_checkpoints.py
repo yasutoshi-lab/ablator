@@ -77,21 +77,16 @@ def test_checkpoint_store_atomic_io_conditions_and_phase_resolution(tmp_path):
     assert store.exists() is False
 
 
-@pytest.mark.parametrize("crash_after_phase", ["1", "2", "3a-rank-1", "3a", "3b", "3c", "4-ready"])
-def test_edit_interrupt_and_resume_at_every_phase_boundary_matches_uninterrupted(
-    tiny_model_and_tokenizer, mini_data, tmp_path, monkeypatch, crash_after_phase
-):
-    """Interrupt right after Phase 1 / 2 / 3a-rank-1 / 3a / 3b / 3c / 4-ready, then resume.
+@pytest.fixture(scope="module")
+def _rank2_baseline_bundle(tiny_model_and_tokenizer, mini_data, tmp_path_factory):
+    """Run provenance+extract(rank=2) and one uninterrupted baseline edit once per worker."""
+    import shutil
 
-    Verifies:
-    1. Completed phases are skipped on resume (call count == 0 for skipped phase methods).
-    2. Final manifest edit summary and saved safetensors weights match the uninterrupted baseline exactly.
-    """
-    baseline_dir = tmp_path / "baseline"
-    resumed_dir = tmp_path / f"resumed-{crash_after_phase}"
-    _run_provenance_and_extract(tiny_model_and_tokenizer, baseline_dir, mini_data, rank=2)
-    _run_provenance_and_extract(tiny_model_and_tokenizer, resumed_dir, mini_data, rank=2)
-
+    root = tmp_path_factory.mktemp("cp_rank2_bundle")
+    extract_template = root / "extract_template"
+    _run_provenance_and_extract(tiny_model_and_tokenizer, extract_template, mini_data, rank=2)
+    baseline_dir = root / "baseline"
+    shutil.copytree(extract_template, baseline_dir)
     edit_flags = [
         "--data-root", str(mini_data),
         "--max-new-tokens", "6",
@@ -113,6 +108,24 @@ def test_edit_interrupt_and_resume_at_every_phase_boundary_matches_uninterrupted
         "edit", "--model", str(tiny_model_and_tokenizer), "--run-dir", str(baseline_dir), "--device", "cpu",
         *edit_flags,
     ]) == 0
+    return extract_template, baseline_dir, edit_flags
+
+
+@pytest.mark.parametrize("crash_after_phase", ["1", "2", "3a-rank-1", "3a", "3b", "3c", "4-ready"])
+def test_edit_interrupt_and_resume_at_every_phase_boundary_matches_uninterrupted(
+    tiny_model_and_tokenizer, _rank2_baseline_bundle, tmp_path, monkeypatch, crash_after_phase
+):
+    """Interrupt right after Phase 1 / 2 / 3a-rank-1 / 3a / 3b / 3c / 4-ready, then resume.
+
+    Verifies:
+    1. Completed phases are skipped on resume (call count == 0 for skipped phase methods).
+    2. Final manifest edit summary and saved safetensors weights match the uninterrupted baseline exactly.
+    """
+    import shutil
+
+    extract_template, baseline_dir, edit_flags = _rank2_baseline_bundle
+    resumed_dir = tmp_path / f"resumed-{crash_after_phase}"
+    shutil.copytree(extract_template, resumed_dir)
     baseline_edit = manifest_mod.load(baseline_dir)["edit"]
 
     # First attempt: simulate crash immediately after `crash_after_phase` is atomically persisted.
